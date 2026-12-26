@@ -3,10 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isolatedEnvironment } from "../../../scripts/local-gate";
+import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
 import { seatTickWakePayload } from "@/lib/monitor/report";
 import { defaultSeatTickSettings, effectiveSeatTickSettings } from "@/lib/monitor/seatTickSettings";
 import { emptySeatTickState, type SeatTickCheckInput, type SeatTickProjectState, type SeatTickSignalInput } from "@/lib/monitor/types";
-import { DEFAULT_SEAT_TICK_POLICY, seatTickDecision, seatTickSignalVersion, seatTickWakeCommit, seatTickWakeCommitPlan } from "@/lib/monitor/seatTick";
+import { DEFAULT_SEAT_TICK_POLICY, seatTickCatchUpItemCursor, seatTickDecision, seatTickSignalVersion, seatTickWakeCommit, seatTickWakeCommitPlan } from "@/lib/monitor/seatTick";
 import { recordDiskCleanerReport, diskCleanerSignals, reconcileDiskCleanerReport } from "./diskReport";
 import type { DiskCleanerPass } from "./diskState";
 import { diskCleanerReportsFile } from "./diskJournal";
@@ -235,7 +236,7 @@ describe("Cleaner delivery on a slowed seat", () => {
     if (verdict.kind !== "wake") return { reasons: [], items: [], text: "", landed: decision.state };
     const payload = seatTickWakePayload({ ...input, ...verdict, mandateCarriesContract: true });
     const commit = seatTickWakeCommitPlan({ ...verdict, items: [...payload.items] },
-      { fingerprint: input.changeFingerprint, eventsThrough: 0, frozenText: payload.text })!;
+      { fingerprint: input.changeFingerprint, eventsThrough: input.events.at(-1)?.seq ?? state.eventsThrough ?? 0, frozenText: payload.text })!;
     return { reasons: verdict.reasons.map(reason => reason.kind), items: payload.items.map(item => item.id),
       text: payload.text, landed: seatTickWakeCommit(decision.state, commit, input.now) };
   }
@@ -302,6 +303,89 @@ describe("Cleaner delivery on a slowed seat", () => {
     expect(first.reasons).toEqual(["disk-cleaner", "worker-ask", "legatus-message"]);
     expect(first.items).toEqual([ask.id, "disk-cleaner:failure", "msg-0", "msg-1", "msg-2"]);
     expect(await lookup(first.landed.itemsShown)).toEqual([]);
+  });
+
+  test.each(["stage_failed", "publication_language_hint", "pipeline_merged"] as const)(
+    "a mixed page delivers %s once and holds the cursor for the next event", async type => {
+      const { lookup } = outcomeQueue();
+      await recordDiskCleanerReport(clean("failed", { errors: 1 }));
+      const seatAgenda = Array.from({ length: 4 }, (_, seq) => ({ seq, id: `msg-${seq}`, kind: "legatus-message" as const,
+        target: project, source_project: "legatus:fixture", ref: "request", task_id: null, text: "Check progress",
+        sender: "sender", urgent: 0 as const, pending: 1 as const }));
+      const at = new Date(now - 30_000).toISOString();
+      const pipelines = type === "stage_failed" ? [{ id: "lane", title: "Export", state: "active" as const,
+        updatedAt: at, stageId: "build", stageActivity: null }] : [];
+      const events = [42, 43].map(seq => ({ seq, type, at, pipelineId: "lane", pipelineTerminal: type !== "stage_failed",
+        summary: `Check the affected stage ${seq}` }));
+      const first = check(await lookup(), { ...recent(), eventsThrough: 41 }, { seatAgenda, pipelines, events });
+      expect(first.reasons).toContain("lane-event");
+      expect(first.items).toEqual(["disk-cleaner:failed", "lane", "msg-0", "msg-1", "msg-2"]);
+      expect(first.text).toContain(events[0]!.summary);
+      expect(first.text).not.toContain(events[1]!.summary);
+      expect(first.landed.eventsThrough).toBe(42);
+      const next = check(await lookup(first.landed.itemsShown), first.landed, { now: now + settings.wakeIntervalMs,
+        seatAgenda: seatAgenda.slice(3), pipelines, events: events.filter(event => event.seq > first.landed.eventsThrough!) });
+      expect(next.items).toEqual(["msg-3", "lane"]);
+      expect(next.text).not.toContain(events[0]!.summary);
+      expect(next.text).toContain(events[1]!.summary);
+      expect(next.landed.eventsThrough).toBe(43);
+
+      const full = check([], { ...recent(), eventsThrough: 41 },
+        { seatAgenda, pipelines, events, policy: { ...DEFAULT_SEAT_TICK_POLICY, itemsPerWake: 4 } });
+      expect(full.items).toEqual(seatAgenda.map(message => message.id));
+      expect(full.landed.eventsThrough).toBe(41);
+      const retry = check([], full.landed, { now: now + settings.wakeIntervalMs, pipelines, events });
+      expect(retry.text).toContain(events[0]!.summary);
+      expect(retry.text).toContain(events[1]!.summary);
+      expect(retry.landed.eventsThrough).toBe(43);
+    });
+
+  test.each([600, 800, 1050])("a catch-up with %i asks credits only a complete cleanup summary", async count => {
+    const { lookup, seat } = outcomeQueue();
+    for (let i = 0; i < 10; i++) await recordDiskCleanerReport(clean(`ok-${i}`));
+    const signals = await lookup();
+    const ago = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
+    const input: SeatTickCheckInput = {
+      project, now, settings, policy: DEFAULT_SEAT_TICK_POLICY, changeFingerprint: "board",
+      state: { ...recent(), unreachableSince: ago(300), lastWakeAt: ago(310) },
+      seat: { ...seat, path: null, designatedAt: null, turn: "idle", activity: null },
+      tasks: [], pipelines: [], ownLanes: [], events: [], children: [], childrenUnavailable: null,
+      signals, pullRequests: [], pullRequestsUnavailable: null,
+      workerAsks: Array.from({ length: count }, (_, i) => ({ id: `worker-request-${String(i).padStart(4, "0")}`,
+        key: `key-${i}`, label: "answer this request" })),
+    };
+    const { verdict, state } = seatTickDecision(input);
+    if (verdict.kind !== "wake" || !verdict.catchUp) throw new Error("expected catch-up");
+    const payload = seatTickWakePayload({ ...input, ...verdict, mandateCarriesContract: true });
+    expect(Buffer.byteLength(payload.text)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES);
+    const line = payload.text.split("\n").find(row => row.includes("disk-cleaner:summary"));
+    if (count === 1050) {
+      expect(payload.items.length).toBeLessThan(verdict.items.length);
+      expect(line).toBeUndefined();
+      const page = { ...verdict, items: [...payload.items], catchUp: { ...verdict.catchUp,
+        pending: true, after: seatTickCatchUpItemCursor(payload.items.at(-1)!) } };
+      const commit = seatTickWakeCommitPlan(page, { fingerprint: input.changeFingerprint, eventsThrough: 0, frozenText: payload.text })!;
+      const landed = seatTickWakeCommit(state, commit, now);
+      expect(await lookup(landed.itemsShown)).toEqual(signals);
+      const next = check(signals, landed, { now: now + settings.wakeIntervalMs, workerAsks: input.workerAsks });
+      expect(next.text).toContain("Проходів із видаленнями: 10");
+      expect(await lookup(next.landed.itemsShown)).toEqual([]);
+      return;
+    }
+    expect(line).toContain("Проходів із видаленнями: 10");
+    expect(line).toContain("disk-cleaner/reports.json");
+    const plan = (frozenText: string) => seatTickWakeCommitPlan({ ...verdict, items: [...payload.items] },
+      { fingerprint: input.changeFingerprint, eventsThrough: 0, frozenText })!;
+    const commit = plan(payload.text);
+    for (const fragment of ["- [signal] disk-cleaner:summary — …", "- s disk-cleaner:summary time-unavailable"]) {
+      const text = payload.text.replace(line!, fragment);
+      const clipped = seatTickWakeCommit(state, plan(text), now);
+      expect(await lookup(clipped.itemsShown)).toEqual(signals);
+      const replay = seatTickWakeCommit({ ...state, outstandingWake: { ...seat, text, commit,
+        clientMessageId: "catch-up", operationId: null } }, commit, now);
+      expect(await lookup(replay.itemsShown)).toEqual(signals);
+    }
+    expect(await lookup(seatTickWakeCommit(state, commit, now).itemsShown)).toEqual([]);
   });
 
   test("old pending removals cannot start a wake or displace a new error", async () => {

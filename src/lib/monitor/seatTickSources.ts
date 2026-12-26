@@ -50,7 +50,7 @@ import type { SeatAgendaPauses } from "@/lib/attention/seatAgenda";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import fs from "node:fs";
 import path from "node:path";
-import { RUNNING_PAGE, RUNNING_ROTATE, SeatTickAccounting, type AccountingChild, type AccountingOutcome, type AccountingOwner, type TicketPosition } from "./seatTickAccounting";
+import { RUNNING_PAGE, RUNNING_ROTATE, SeatTickAccounting, missingLedgerWarning, type AccountingChild, type AccountingOutcome, type AccountingOwner, type TicketPosition } from "./seatTickAccounting";
 import { OUTCOME_LIMIT, readChildLedger } from "./seatTickChildLedger";
 
 import {
@@ -2784,7 +2784,6 @@ async function childWork(
   if (migration) gaps.add(migration);
   const children: SeatTickChildInput[] = [];
   const ledgerWarnings = new Map<string, SeatTickSignalInput>();
-  const shown = new Set(state.itemsShown);
   /* Enumerated once per check and handed to every projection (#1783): the
      roots decide whether a child's transcript is one this Viewer can read. */
   const roots = transcriptRoots();
@@ -2921,12 +2920,12 @@ async function childWork(
     if (ledgerGap) {
       if (child.input.status === "unknown") children.push(child.input);
       const missing = source.cursor.gap === "ledger-missing" && child.owner !== seat.conversationId;
-      const id = `child-ledger:${missing ? "missing:" : ""}${child.input.conversationId}:${generation.id}`;
-      const warning = {
-        id, episode: JSON.stringify([source.cursor.identity, source.cursor.gap]), actionable: true,
+      const warning = missing ? missingLedgerWarning(source, child.input.title) : {
+        id: `child-ledger:${child.input.conversationId}:${generation.id}`,
+        episode: JSON.stringify([source.cursor.identity, source.cursor.gap]), actionable: true,
         label: `${child.input.title} — spawned child's event ledger has incomplete evidence (${source.cursor.gap})`,
       };
-      if (!missing || !shown.has(seatTickSignalVersion(warning, seat))) ledgerWarnings.set(id, warning);
+      if (!missing || source.missingShown !== seatTickSignalVersion(warning, seat)) ledgerWarnings.set(warning.id, warning);
     } else unplaced();
     child.generationIndex = (child.generationIndex + 1) % generations.length;
     /* Resume budget-limited healthy reads first. A damaged ledger keeps its
