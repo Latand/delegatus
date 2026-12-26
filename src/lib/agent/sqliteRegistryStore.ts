@@ -6787,11 +6787,20 @@ export class SqliteAgentRegistryStore {
   }
 
   pendingOperatorLaunchWakes(limit: number): { launchId: string; conversationId: string; project: string }[] {
-    return this.db.query<{ launchId: string; conversationId: string; project: string }, [number]>(`
+    const select = (hint: string) => this.db.query<{ launchId: string; conversationId: string; project: string }, [number]>(`
       SELECT row_key AS launchId, json_extract(value_json,'$.conversationId') AS conversationId,
         json_extract(value_json,'$.operatorLaunchWake.project') AS project
-      FROM registry_rows WHERE ${pendingOperatorLaunch} ORDER BY ${operatorLaunchWakeOrder} LIMIT ?
+      FROM registry_rows${hint} WHERE ${pendingOperatorLaunch} ORDER BY ${operatorLaunchWakeOrder} LIMIT ?
     `).all(limit);
+    // SQLite can otherwise sort every receipt even for an empty outbox.
+    // Let preparation check the hint, including on older read-only files.
+    try {
+      return select(" INDEXED BY registry_operator_launch_wakes");
+    } catch (error) {
+      if (!(error instanceof Error) || (error.message !== "no such index: registry_operator_launch_wakes"
+        && error.message !== "no query solution")) throw error;
+      return select("");
+    }
   }
 
   /** Diagnostic attribution needs one client id, including a conserving

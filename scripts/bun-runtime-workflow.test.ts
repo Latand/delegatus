@@ -338,11 +338,11 @@ test("one stable runtime context receives the PR selection and every runtime job
   expect(readmeRules?.env?.LLV_STATE_DIR).toBe("${{ runner.temp }}/readme-rules-state");
   expect(scripts.join("\n")).not.toContain("capture-readme-media.test.ts");
   const shards = workflow.jobs["pull-request-tests"]!;
-  // Six shards ordinarily, twenty for a large batch; each list is 1..n without gaps.
+  // Six shards ordinarily, twenty-six for a large batch; each list is 1..n without gaps.
   const selection = String(shards.strategy?.matrix.shard);
   expect(selection).toStartWith("${{ fromJSON(github.event.pull_request.changed_files > 150 && ");
   const lists = [...selection.matchAll(/'(\[[\d,]+\])'/g)].map(match => JSON.parse(match[1]!) as number[]);
-  expect(lists).toEqual([20, 6].map(count => Array.from({ length: count }, (_, index) => index + 1)));
+  expect(lists).toEqual([26, 6].map(count => Array.from({ length: count }, (_, index) => index + 1)));
   expect(prSteps.at(-1)!.env?.SHARD).toBe("${{ matrix.shard }}/${{ strategy.job-total }}");
   expect(prSteps.at(-1)!.run).toContain('--shard "$SHARD"');
 });

@@ -5,6 +5,7 @@ import type { BoardTask } from "@/lib/tasks/types";
 import type { LimitSample } from "@/lib/types";
 
 import { doneCandidates, type DoneCandidate, type DoneDeployment } from "./candidates";
+import { archivedTitle } from "./title";
 import { lookupDoneFrame, type DoneFramePorts } from "./frames";
 import { doneActivation, doneDatabase, doneFloor, readDoneMemory, readDoneRowsReadonly, writeDoneProjection } from "./store";
 import type { DoneItemV1 } from "./types";
@@ -78,6 +79,7 @@ export async function projectDoneItems(world: DoneWorld, options: { force?: bool
     limits: world.limits(),
     limitEpisodes: memory.limitEpisodes,
     pipelineRepository: (pipeline) => world.pipelineRepository(pipeline),
+    pipelineTitle: archivedTitle,
     pipelineRecord: (pipelineId) => world.pipelineRecord?.(pipelineId) ?? null,
     repositoryProject: (repository) => world.repositoryProject(repository),
     accountLabel: (engine, accountId) => world.accountLabel(engine, accountId),
