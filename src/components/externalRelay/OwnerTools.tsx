@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { MeterLine } from "@/components/railFooterDensity";
+import { MeterLine } from "@/components/meters";
 import { useLocale } from "@/lib/i18n";
 import type { OwnerToolsProposalView } from "@/lib/externalRelay/ownerToolsSwitch";
 import { call, Dot, LINK, PRIMARY, QUIET } from "./relayUi";
