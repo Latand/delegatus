@@ -1,3 +1,4 @@
+import { isWorkerGrant, isWorkerHold } from "@/lib/state/workerPolicy";
 import { isIssueDelivery } from "@/lib/forge/issueDelivery";
 import { isHostTerminationProgress, isTerminationCursor } from "./hostTerminationProof";
 import { attemptAccountingSchema, laneClassSchema, repeatReasonSchema } from "./accounting";
@@ -322,6 +323,8 @@ function isAttempt(value: unknown, index: number): boolean {
     ["pending", "spawning", "running", "reviewing", "committing", "passed", "failed", "needs_decision", "skipped"].includes(String(attempt.state)) &&
     isEffectiveRole(attempt.effectiveRole) &&
     isNullableString(attempt.launchId) &&
+    (attempt.gitRetiredLaunchId === undefined || typeof attempt.gitRetiredLaunchId === "string") &&
+    (attempt.closedLaunchSettledId === undefined || typeof attempt.closedLaunchSettledId === "string") &&
     isNullableString(attempt.conversationId) &&
     isNullableString(attempt.sessionId) &&
     isNullableString(attempt.agentPath) &&
@@ -357,6 +360,8 @@ function isAttempt(value: unknown, index: number): boolean {
       && typeof (attempt.providerRecoveryBudget as Record<string, unknown>).startedAt === "string"
       && Number.isFinite(Date.parse((attempt.providerRecoveryBudget as Record<string, unknown>).startedAt as string))
     )) &&
+    (attempt.workerGrant === undefined || isWorkerGrant(attempt.workerGrant)) &&
+    (attempt.workerHold === undefined || isWorkerHold(attempt.workerHold)) &&
     (attempt.refusalExitProgress === undefined || isTerminationCursor(attempt.refusalExitProgress)) &&
     isProviderWait(attempt.providerWait) &&
     isRestoreContinuation(attempt.restoreContinuation) &&
@@ -1221,6 +1226,8 @@ function isPipelineShape(value: unknown): value is Pipeline {
       && typeof pipeline.publicationAdmission.id === "string" && /^[0-9a-f]{40}$/i.test(pipeline.publicationAdmission.sha)
       && /^[0-9a-f]{64}$/.test(pipeline.publicationAdmission.fence) && ["pending", "settled"].includes(pipeline.publicationAdmission.state)
       && (pipeline.publicationAdmission.error === undefined || typeof pipeline.publicationAdmission.error === "string"))) &&
+    (pipeline.workerRetry === undefined || (pipeline.workerRetry?.request?.action === "retry-stage"
+      && typeof pipeline.workerRetry.fence === "string" && isWorkerHold(pipeline.workerRetry.hold))) &&
     (pipeline.remoteAction === undefined || (Boolean(pipeline.remoteAction && typeof pipeline.remoteAction === "object")
       && typeof pipeline.remoteAction.id === "string" && ["retry-stage", "takeover", "skip-stage"].includes(pipeline.remoteAction.action)
       && ["pending", "settled"].includes(pipeline.remoteAction.state) && typeof pipeline.remoteAction.fence === "string"

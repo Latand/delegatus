@@ -1091,7 +1091,7 @@ async function runProvisioningJob(id: string, root: string, ports: ProvisionPort
       schedule(pool, at, clock, ports);
       return true;
     }
-    const gitReason = message.startsWith(WORKTREE_INITIALIZATION_HELD) ? "lock" : transientGitFailure(message);
+    const gitReason = message.startsWith(WORKTREE_INITIALIZATION_HELD) || message.includes("index.lock recovery blocked:") ? "lock" : transientGitFailure(message);
     const timeout = error instanceof StepDeadline || signal.reason instanceof StepDeadline;
     const workerFailure = error instanceof ProvisionToolchainFailure && error.reason !== "private-install-unverified";
     if (!timeout && !workerFailure && !gitReason) {

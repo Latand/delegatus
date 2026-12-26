@@ -61,6 +61,9 @@ import { POST as pipelinesPOST } from "@/app/api/pipelines/route";
 import { POST as preflightPOST } from "@/app/api/pipelines/preflight/route";
 import * as scanCache from "@/lib/scanner/scanCache";
 import { GET as conversationsGET } from "@/app/api/conversations/route";
+import { installSpawnCapabilityResolver } from "@/lib/agent/callerClaims";
+import { setCallerConversationResolverForTests } from "@/lib/agent/operatorAuthority";
+import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 import { GET as filesGET } from "@/app/api/files/route";
 import { createFilesProjectionQueue, type FilesProjectionQueue } from "@/app/api/files/projectionQueue";
 import { setFilesResponseWorkerRuntimeForTests, shutdownFilesResponseWorker } from "@/lib/scanner/filesResponseWorker";
@@ -1293,16 +1296,53 @@ describe("a cold pinned board scope the projection queue refuses", () => {
     expect(queue.diagnostics()).toEqual(before);
   });
 
-  test("membership removed during the queue wait gives 403", async () => {
+  test("denied board reads report verified callers and only the final response size", async () => {
     const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+    const lines: string[] = [];
+    const write = spyOn(process.stderr, "write").mockImplementation(((line: string, done?: () => void) => {
+      if (String(line).startsWith("[files timing] ")) lines.push(String(line));
+      if (typeof done === "function") done();
+      return true;
+    }) as typeof process.stderr.write);
+    const at = performance.now();
+    const time = spyOn(performance, "now").mockImplementation(() => at + clock);
+    store.admitConversationMember(ownId, member.id);
+    const check = async (reply: Response, caller: string, bytes: number) => {
+      expect(reply.status).toBe(403);
+      expect(reply.bodyUsed).toBe(false);
+      expect((await reply.arrayBuffer()).byteLength).toBe(bytes);
+      for (let i = 0; i < 3; i++) await new Promise<void>(resolve => setImmediate(resolve));
+      expect(lines).toHaveLength(1);
+      const line = lines.shift()!;
+      for (const marker of [member.id, ownId, foreignId, "repo-beta", "invalid", "a".repeat(43)]) expect(line).not.toContain(marker);
+      expect(JSON.parse(line.slice("[files timing] ".length))).toMatchObject({ status: 403, caller, bytes });
+    };
     try {
+      clock += 2000;
+      const foreign = request("/api/files?project=repo-beta", member);
+      foreign.headers.set(VIEWER_SPAWN_CAPABILITY_HEADER, "invalid");
+      await check(await filesGET(foreign), "member", 102);
+      clock += 2000;
+      installSpawnCapabilityResolver(() => ownId);
+      setCallerConversationResolverForTests(() => ownId);
+      const agent = pinned(foreignId);
+      agent.headers.set(VIEWER_SPAWN_CAPABILITY_HEADER, "a".repeat(43));
+      await check(await filesGET(agent), "agent", 102);
+      expect(queue.diagnostics().waiting).toBe(0);
+      clock += 2000;
       const pending = filesGET(pinned(ownId, member));
       await queued(2);
       expect(queue.diagnostics().waiting).toBe(1);
       store.removeWorkspaceMember(W1, member.id);
       expireWaiting();
-      expect((await pending).status).toBe(403);
-    } finally { warn.mockRestore(); }
+      await check(await pending, "member", 126);
+    } finally {
+      installSpawnCapabilityResolver(null);
+      setCallerConversationResolverForTests(null);
+      time.mockRestore();
+      write.mockRestore();
+      warn.mockRestore();
+    }
   });
 
   test("no session gets the sign-in refusal before the queue", async () => {

@@ -5,6 +5,7 @@ import { hardenedRedact } from "@/lib/view/compactText";
 import { readMessagesPage } from "@/lib/session/messagesPage";
 import { stagedLaunchRecovery } from "@/lib/runtime/structuredSpawn";
 import { prepareControllerArtifactDirectory } from "./controllerArtifacts";
+import { withLaneIndexLockRecovery } from "./indexLock";
 import { settleAttemptAccounting } from "./attemptAccounting";
 import { openRuntimeSwitch, switchOperationKey } from "./runtimeSwitchFence";
 import type { PipelinePorts } from "./engine";
@@ -204,7 +205,7 @@ export async function driveRuntimeSwitch(
   const record = openRuntimeSwitch(attempt);
   if (!record) return;
   const now = ports.now();
-  const expired = Date.parse(now) - Date.parse(record.requestedAt) >= BUDGET;
+  const expired = Date.parse(now) - Date.parse(record.requestedAt) - (record.workerDelayMs ?? 0) >= BUDGET;
   const settle = async (phase: PipelineRuntimeSwitch["phase"], reason: string) => {
     record.phase = phase; record.settledAt = now; record.outcome = reason;
     if (record.continuedAt) attempt.runtimeEvidenceSince = attemptEvidenceFloor(attempt) ?? record.continuedAt;
@@ -446,7 +447,7 @@ export async function driveRuntimeSwitch(
           tail.push(result.code === 0 ? result.stdout.split("\n").slice(0,40).join("\n") : "Git observation unavailable");
         }
         const content = hardenedRedact(`Continue attempt ${attempt.n} from ${record.from.engine}/${record.from.model} on ${record.to.engine}/${record.to.model}. Keep the same worktree and branch. Do not reset, stash or discard work.\n${tail.join("\n")}`);
-        const directory = await prepareControllerArtifactDirectory(pipeline.worktreeDir, ports.exec);
+        const directory = await prepareControllerArtifactDirectory(pipeline.worktreeDir, withLaneIndexLockRecovery(pipeline, ports.exec));
         const digest = crypto.createHash("sha256").update(content).digest("hex");
         const file = path.join(directory, `runtime-handoff-${digest}.md`);
         writeArtifact(file, content);
@@ -487,6 +488,7 @@ export async function driveRuntimeSwitch(
           await persist();
         });
       } catch (error) {
+        if (error instanceof RuntimeSwitchSuperseded) throw error;
         // A reserved launch may already be running. Reconcile it before rollback.
         if (record.launch?.launchId) { ports.scheduleTick?.(1000); return; }
         await rollback(String(error)); return;

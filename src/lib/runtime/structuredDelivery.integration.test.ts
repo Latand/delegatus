@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 
-import { afterAll, expect, setSystemTime, spyOn, test } from "bun:test";
+import { afterAll, afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 
 import { AgentRegistry } from "@/lib/agent/registry";
 import { drainHeldDeliveries, reconcileMigrations } from "@/lib/accounts/migration/coordinator";
@@ -5883,10 +5883,17 @@ test("the real turn boundary drains its queued message even when status publicat
 });
 
 
+const originalState = process.env.LLV_STATE_DIR;
+afterEach(() => {
+  if (originalState === undefined) delete process.env.LLV_STATE_DIR;
+  else process.env.LLV_STATE_DIR = originalState;
+});
+
 /** Real queue, recovery admission, spawn publication and broker. Only the
  * provider executable/auth and runtime transport are local fixture ports. */
 async function claudeTerminalRecoveryFixture(mode: "idle" | "active" | "background" | "lost-echo" | "late-echo" | "late-result" | "unqueued", fixtureName: string = mode) {
   const directory = path.join(sandbox, `claude-terminal-${fixtureName}`);
+  process.env.LLV_STATE_DIR = path.join(directory, "state");
   fs.mkdirSync(directory, { recursive: true });
   const sessionId = "00000000-0000-0000-0000-000000000077";
   const artifactPath = path.join(directory, `${sessionId}.jsonl`);

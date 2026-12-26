@@ -19,6 +19,7 @@ import { useMicPermissionHint } from "@/hooks/useMicPermissionHint";
 import { recallHistory } from "./composerHistory";
 import { Hint } from "./Hint";
 import { FieldGrip } from "./composer/FieldGrip";
+import { useWholeLines } from "./composer/useWholeLines";
 import { WaitingPictures } from "./composer/WaitingPictures";
 import { ImagePickerButton } from "./imageAttachments";
 import { MicButtonView } from "./MicButton";
@@ -433,7 +434,7 @@ export function ComposerBar({
     phoneField,
     measureWaiting,
   } = composer;
-  const { measureOver, measureExtra } = phoneField;
+  const { measureOver, measureExtra, measureNeed } = phoneField;
   const { t } = useLocale();
   const isMobile = useIsMobile();
   /* A slow keystroke is recorded (numbers only) for the Viewer's journal. The
@@ -690,6 +691,10 @@ export function ComposerBar({
     stack.scrollTop = headerYield;
     return () => { stack.scrollTop = 0; };
   }, [headerYield]);
+  const receiptsFloor = receiptsListHoldsRoom ? yieldingFloors ? listFloor - headerYield : receiptsMinHeight! : null;
+  useWholeLines(accessoriesRef, {
+    shown: regionShown, open: receiptsListHoldsRoom ? receiptsMinHeight : null, floor: receiptsFloor, onNeed: isMobile ? measureNeed : undefined,
+  });
   return (
     <>
       {regionShown || receipts ? (
@@ -715,7 +720,7 @@ export function ComposerBar({
               region: a run of failed or uncertain deliveries wraps into rows of
               chips, and each chip carries the controls that settle it. */}
           {receipts ? (
-            <div data-testid="composer-receipts" hidden={receiptsHidden} style={receiptsListHoldsRoom ? { minHeight: yieldingFloors ? listFloor - headerYield : receiptsMinHeight! } : undefined} className={`flex min-h-0 flex-col items-stretch gap-1.5 overflow-y-auto overscroll-contain${headerYield ? " [&_summary]:static" : ""}`}>{receipts}</div>
+            <div data-testid="composer-receipts" hidden={receiptsHidden} style={receiptsFloor === null ? undefined : { minHeight: receiptsFloor }} className={`flex min-h-0 flex-col items-stretch gap-1.5 overflow-y-auto overscroll-contain${headerYield ? " [&_summary]:static" : ""}`}>{receipts}</div>
           ) : null}
         </div>
       ) : null}

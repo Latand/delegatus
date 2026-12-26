@@ -393,6 +393,26 @@ describe("phoneField — the field's two heights, and what the conversation keep
     expect(phoneField({ column: TALL.open, typing: true, tall: false, surfaces: 4 }).lines).toBeGreaterThanOrEqual(1);
   });
 
+  test("a message that has to be answered gets its room from the feed, then from the field's lines", () => {
+    /* A held message with its two buttons on the smallest phone: 40 % of the conversation could not hold it. */
+    const bare = phoneField({ column: SHORT.closed, typing: false, tall: false, over: true, surfaces: 1 });
+    const held = phoneField({ column: SHORT.closed, typing: false, tall: false, over: true, surfaces: 1, need: 208 });
+    expect(bare.budget - taken(bare)).toBeLessThan(208);
+    expect(held.budget - taken(held)).toBeGreaterThanOrEqual(208);
+    expect(SHORT.closed - held.budget).toBeGreaterThanOrEqual(134);
+    /* With the keyboard up the feed keeps its rows, so the field gives up its own. */
+    const list = phoneField({ column: TALL.open, typing: true, tall: false, over: true, surfaces: 1, need: 166 });
+    expect(list.budget).toBe(phoneField({ column: TALL.open, typing: true, tall: false, over: true, surfaces: 1 }).budget);
+    expect(list.budget - taken(list)).toBeGreaterThanOrEqual(166);
+    expect(list.lines).toBeGreaterThanOrEqual(3);
+    /* Where 40 % is enough, nothing changes. */
+    expect(phoneField({ column: TALL.closed, typing: false, tall: false, over: true, need: 60 }).budget).toBe(phoneField({ column: TALL.closed, typing: false, tall: false, over: true }).budget);
+    /* A need no room can hold leaves the feed its rows and the field its line. */
+    const most = phoneField({ column: SHORT.open, typing: true, tall: false, over: true, need: 900 });
+    expect(SHORT.open - most.budget).toBeGreaterThanOrEqual(92);
+    expect(most.lines).toBeGreaterThanOrEqual(1);
+  });
+
   test("a notice in the composer costs the feed a row, not the draft its lines", () => {
     for (const column of [233, 248, 263, TALL.open]) {
       const plain = phoneField({ column, typing: true, tall: false });

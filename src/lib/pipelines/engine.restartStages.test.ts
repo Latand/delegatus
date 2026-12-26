@@ -188,6 +188,43 @@ test("a lane already parked on that wait runs again once its host is proven gone
   } finally { await s.f.end(); }
 });
 
+test("waiting for a worker after losing the host preserves the first continuation and all delivery windows", async () => {
+  const { acquireWorker, activeWorkers, releaseWorker } = await import("@/lib/state/workerSlots");
+  const { setProjectWorkerLimit } = await import("@/lib/operator/workerLimit");
+  const s = await stage();
+  const { lane, attempt } = s.now();
+  const actor = { kind: "operator", via: "test" } as const;
+  let blocker: string | undefined;
+  try {
+    await s.tick();
+    await loseHost(s);
+    await releaseWorker(attempt.workerGrant!.id, "verified-exit");
+    setProjectWorkerLimit(lane.project, 1, actor, null);
+    blocker = (await acquireWorker({ owner: "other", generation: "one", kind: "helper",
+      project: lane.project, now: s.iso(), dispatch: true })).grant!.id;
+    s.advance(30_000);
+    await s.tick();
+    const key = s.now().attempt.restoreContinuation!.clientMessageId;
+    for (let round = 0; round < 4; round++) {
+      s.advance(WINDOW);
+      await s.tick();
+      expect(s.now().attempt).toMatchObject({ workerHold: { running: 1, limit: 1 },
+        restoreContinuation: { count: 1, clientMessageId: key } });
+      expect(s.sends).toHaveLength(0);
+    }
+    await releaseWorker(blocker, "verified-exit");
+    s.advance(10_000);
+    await s.tick();
+    await s.tick();
+    expect(s.sends.map(send => send.clientMessageId)).toEqual([key]);
+    expect(activeWorkers()).toMatchObject([{ grant_id: s.now().attempt.workerGrant!.id }]);
+  } finally {
+    if (blocker) await releaseWorker(blocker, "verified-exit");
+    setProjectWorkerLimit(lane.project, null, actor, null);
+    await s.f.end();
+  }
+});
+
 // Shape 2: the continuation could not be taken inside its first window.
 test("a continuation nobody could take keeps its key through all three windows and is delivered once", async () => {
   const s = await stage({ task: null });

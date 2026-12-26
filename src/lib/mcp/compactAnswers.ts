@@ -263,6 +263,8 @@ export function pipelineStageRead(pipeline: Pipeline, stageId: string, attempt?:
       findings: verdict?.findings ?? [],
       summary: cloud ? cloud.summary : clampChars(selected.report?.summary ?? null, SUMMARY_CHARS),
       result: cloud ? cloud.result : result !== null && result.length > 160 ? clampChars(result, 159) : result,
+      ...(selected.workerGrant ? { workerGrant: selected.workerGrant } : {}),
+      ...(selected.workerHold ? { workerHold: selected.workerHold } : {}),
       ...(cloud?.resultUnsettled ? { resultUnsettled: true } : {}),
       ...(cloud?.diffSaved ? { diffSaved: true } : {}),
       ...(cloud?.remoteTurn ? { remoteTurn: cloud.remoteTurn } : {}),

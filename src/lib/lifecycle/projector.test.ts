@@ -96,11 +96,15 @@ test("the merge journal retains lane, PR and merged head after the lane leaves t
 
 test("pausing and resuming a pipeline through the real action emits stage_paused and stage_resumed (#686)", async () => {
   const id = "pipeline_pause_real";
-  savePipelines([pipelineFixture(id)]);
+  const lane = pipelineFixture(id);
+  lane.stages = [{ id: "build", kind: "run", prompt: "build", effectiveRole: BUILDER_ROLE, next: null } as Pipeline["stages"][number]];
+  lane.runs = lane.runs.slice(0, 1);
+  savePipelines([lane]);
 
   /* The production call site: the same `pipeline_action` the board and the MCP
      tool both drive. */
   const paused = await patchPipeline(id, { action: "pause" });
+  expect(paused.error).toBeUndefined();
   expect(paused.pipeline?.state).toBe("paused");
   expect(paused.pipeline?.pausedAt).toBeTruthy();
 
@@ -368,4 +372,39 @@ test("provider wait and relaunch transitions keep stable lifecycle keys", async 
   expect(projectPipelineEvents([lane])).toEqual(first);
   expect(first.filter((event) => event.type === "stage_waiting")).toHaveLength(1);
   expect(first.filter((event) => event.type === "stage_relaunched")).toHaveLength(1);
+});
+
+test("explicit snapshots cannot replay a trimmed attempt or settlement on an unrelated edit", () => {
+  const lane = pipelineFixture("old-stage", { pausedAt: T0 });
+  const deliveries = Array.from({ length: 10_010 }, (_, i) => ({
+    id: "historical-" + i, conversationId: "conversation_fixture" as const, state: "delivered" as const,
+    createdAt: T0, assignedAt: null, deliveredAt: T0,
+  }));
+  const project = () => refreshLifecycleJournal({ pipelines: [lane], deliveries }, { force: true });
+  expect(project().appended).toBe(10_011);
+  lane.stateDetail = "still paused";
+  expect(project()).toMatchObject({ appended: 0, skipped: 10_011 });
+  lane.resumedAt = T0;
+  expect(project().appended).toBe(1);
+  expect(project().appended).toBe(0);
+}, 60_000);
+
+test("frozen transcript progress and the outstanding stall survive journal eviction and restart", async () => {
+  const { appendLifecycleEvents } = await import("./journal");
+  const record = livenessRecord({ conversationId: "conversation_frozen" });
+  expect(refreshLifecycleJournal({ liveness: [record] }, { force: true }).appended).toBe(1);
+  appendLifecycleEvents(Array.from({ length: 10_000 }, (_, i) => ({ key: "live-fill-" + i, type: "stage_started" as const, at: T0 })));
+  const child = Bun.spawnSync([process.execPath, "-e", `
+    import { refreshLifecycleJournal } from "./src/lib/lifecycle/projector";
+    const record = ${JSON.stringify(record)};
+    console.log(refreshLifecycleJournal({ liveness: [record] }, { now: 12000 }).appended);
+  `], { env: process.env, timeout: 30_000 });
+  expect(child.exitCode, child.stderr.toString()).toBe(0);
+  expect(child.stdout.toString().trim()).toBe("0");
+  const progressed = { ...record, lastRecordAt: "2026-07-26T10:00:00.000Z" };
+  expect(refreshLifecycleJournal({ liveness: [{ ...progressed, lifecycle: "running" }] }, { force: true }).appended).toBe(1);
+  expect(refreshLifecycleJournal({ liveness: [progressed] }, { force: true }).appended).toBe(1);
+  expect(refreshLifecycleJournal({ liveness: [progressed] }, { force: true }).appended).toBe(0);
+  expect(refreshLifecycleJournal({ liveness: [record] }, { force: true }).appended).toBe(0);
+  expect(queryLifecycleEvents({ conversationId: record.conversationId! }).events.map(e => e.type)).toEqual(["agent_resumed", "agent_stalled"]);
 });

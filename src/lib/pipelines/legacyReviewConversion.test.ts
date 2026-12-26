@@ -1,4 +1,4 @@
-import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,7 +10,7 @@ import type { FileEntry } from "@/lib/types";
    action and real ticks. Every port is a mock and the state directory is
    private to this file: nothing reaches a host, an account, a flow row or the
    operator's registry. Fixtures are synthetic. */
-process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "llv-legacy-review-conversion-"));
+const sandbox = process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "llv-legacy-review-conversion-"));
 const { createPipelineFromRequest, patchPipeline, tickPipelines } = await import("./engine");
 const { registerPipelineTick } = await import("./controllerSignal");
 const { archiveSettledPipelines, findPipelineRecord, loadPipelines, pipelineRevision, savePipelines } = await import("./store");
@@ -24,7 +24,10 @@ type Pipeline = import("./types").Pipeline;
 type ViewerMcpDomainDependencies = import("@/lib/mcp/bindings").ViewerMcpDomainDependencies;
 
 registerPipelineTick(async () => {});
-afterAll(() => fs.rmSync(process.env.LLV_STATE_DIR!, { recursive: true, force: true }));
+beforeEach(() => {
+  process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(sandbox, "installation-"));
+});
+afterAll(() => fs.rmSync(sandbox, { recursive: true, force: true }));
 
 const BASE = "48c739bbcc87b3244aee7fb0e2d1b3f8e312548f";
 const HEADS = Array.from({ length: 12 }, (_, index) => String(index + 1).repeat(40).slice(0, 40));

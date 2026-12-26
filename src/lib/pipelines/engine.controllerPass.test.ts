@@ -1761,6 +1761,10 @@ test("off-window survivor evidence prevents a fresh activation until a peer clea
   await create(h.ports,BUILD_ONLY as never);
   await tickPipelines([],h.ports); await tickPipelines([],h.ports);
   const lane = loadPipelines()[0]!, original = lane.runs[0]!.attempts[0]!;
+  // The synthetic history replaces the fixture launch, including its grant.
+  const { releaseWorker } = await import("@/lib/state/workerSlots");
+  expect(await releaseWorker(original.workerGrant!.id, "verified-exit")).toBe(true);
+  delete original.workerGrant;
   lane.state = "running"; lane.cursor!.state = "pending";
   const history = Array.from({ length: 65 },(_,n) => ({ ...structuredClone(original),n: n+1,historical: true,
     accounting: { ...original.accounting!, repeatReason: n ? "unknown" as const : null },

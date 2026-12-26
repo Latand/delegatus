@@ -227,9 +227,13 @@ async function auditColdProvisioning(admission: "direct" | "queued", base: "pinn
   const requestedAt = h.ports.now();
   attempt.suspension = { reason: "account", detail: "suspended producer",
     requestedAt, stoppedAt: requestedAt, retryRequestedAt: requestedAt };
+  // The suspended lanes all resume alongside the cold one.
+  const { setProjectWorkerLimit } = await import("@/lib/operator/workerLimit");
+  setProjectWorkerLimit(old.project, blockerCount + 1, { kind: "operator", via: "fixture" }, null);
   const blockers = [old];
   for (let index = 1; index < blockerCount; index++) {
     const peer = structuredClone(old);
+    delete peer.runs[0]!.attempts[0]!.workerGrant;
     peer.id = `cold-stalled-peer-${index}`;
     peer.delivery = undefined;
     Object.assign(peer, pipelineIdentity(peer.id, peer.task, peer.repoDir));

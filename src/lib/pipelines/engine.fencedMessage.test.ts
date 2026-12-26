@@ -456,6 +456,15 @@ async function fencedLaunchWithRecordedHost(recordedIdentity?: (host: import("@/
   journal.transitionOperation(operationId, "failed", { reason: SEND_LOST_REASON }, { fromStatuses: ["queued"] });
   const lane = loadPipelines().find(item => item.id === pipeline.id)!;
   const attempt = lane.runs[0]!.attempts[0]!;
+  // Replace the synthetic launch with the recorded host at both sides
+  // of the binding. Only this host's exit may free its replacement.
+  const { acquireWorker, releaseWorker } = await import("@/lib/state/workerSlots");
+  expect(await releaseWorker(attempt.workerGrant!.id, "verified-exit")).toBe(true);
+  const { grant } = await acquireWorker({ owner: "lane:" + lane.id, project: lane.project, directory: lane.repoDir,
+    generation: JSON.stringify(["build", attempt.n, "local"]), kind: "local", dispatch: true,
+    binding: begun.receipt.launchId, conversation: begun.receipt.conversationId, now: h.ports.now() });
+  expect(grant).toBeDefined();
+  attempt.workerGrant = grant;
   Object.assign(attempt, { state: "spawning", error: null, launchId: begun.receipt.launchId,
     conversationId: begun.receipt.conversationId, sessionId: null, agentPath: null, paneId: null });
   lane.state = "running";

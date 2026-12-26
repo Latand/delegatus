@@ -239,8 +239,16 @@ function RetryParallelFallback({ entryId }: { entryId: string }) {
   return <button data-retry-fallback onClick={() => actions.onRetry(entryId)}>Retry</button>;
 }
 
+/** The row's own Retry, as the feed offers it on a refused message. */
+async function retryRow(id: string): Promise<void> {
+  const { host, root } = await renderInto(<RetryParallelFallback entryId={id} />);
+  await settle(() => host.querySelector<HTMLButtonElement>("[data-retry-fallback]")!.click());
+  await act(async () => root.unmount());
+  host.remove();
+}
+
 for (const locale of ["en", "uk"] as const) for (const failure of [null, "wire", "ghost"] as const) {
-  test(`parallel fallback keeps the draft until accepted (${locale}, ${failure})`, async () => {
+  test(`the words of a parallel fallback stand in one place (${locale}, ${failure})`, async () => {
     setLocale(locale);
     publishSeatProject("conv-queuefirst", "viewer");
     const calls: { url: string; body: Record<string, unknown> }[] = [];
@@ -264,7 +272,8 @@ for (const locale of ["en", "uk"] as const) for (const failure of [null, "wire",
       await settle(() => appendComposerDraft("conv-queuefirst", "keep this ask"));
       await settle(() => parallel(host));
       for (let i = 0; i < 60 && failure !== "ghost" && calls.length < 2; i++) await settle(() => {});
-      expect((host.querySelector("textarea") as HTMLTextAreaElement).value).toBe("keep this ask");
+      /* A refused ask leaves no row, so the field keeps the words; once the ordinary message has them the field is empty. */
+      expect((host.querySelector("textarea") as HTMLTextAreaElement).value).toBe(failure === "ghost" ? "keep this ask" : "");
       expect(calls[0]?.body).toMatchObject({ text: "keep this ask", seatConversationId: "conv-queuefirst" });
       if (failure === "ghost") {
         expect(calls).toHaveLength(1);
@@ -282,7 +291,8 @@ for (const locale of ["en", "uk"] as const) for (const failure of [null, "wire",
       expect(calls[1]?.body.text).toBe("keep this ask");
       await settle(() => settleWire(Response.json(failure === "wire" ? { ok: false, error: "refused" } : { ok: true })));
       await settle(() => {});
-      expect((host.querySelector("textarea") as HTMLTextAreaElement).value).toBe(failure ? "keep this ask" : "");
+      expect((host.querySelector("textarea") as HTMLTextAreaElement).value).toBe("");
+      expect(readOutbox("conv-queuefirst")[0]).toMatchObject({ text: "keep this ask", state: failure ? "failed" : "delivered" });
       if (!failure) expect(host.textContent).toContain(translate(locale, "composer.parallelSentDirectly"));
     } finally { await act(async () => root.unmount()); }
   });
@@ -319,9 +329,9 @@ test("parallel retry keeps a refused fallback on its original key through remoun
     const failed = readOutbox("conv-queuefirst")[0]!;
     expect((await composerSubmissionPayloads.restore({ conversationId: "conv-queuefirst", key: failed.id }))?.retry).toBe("resend");
 
-    // The seat now reports busy, but this authored generation still belongs
-    // to its failed row and must retry that envelope.
-    await settle(() => parallel(first.host));
+    // The seat now reports busy, but this authored generation belongs to its
+    // failed row, whose Retry sends that envelope.
+    await retryRow(failed.id);
     for (let i = 0; i < 60 && wires.length < 2; i++) await settle(() => {});
     expect(ghosts).toHaveLength(1);
     expect(wires).toHaveLength(2);
@@ -344,7 +354,7 @@ test("parallel retry keeps a refused fallback on its original key through remoun
   } finally { if (!firstUnmounted) await act(async () => first.root.unmount()); }
 });
 
-test("legacy idle fallback records refusals so Send and row Retry reuse its sealed key", async () => {
+test("legacy idle fallback records refusals so row Retry reuses its sealed key", async () => {
   publishSeatProject("conv-queuefirst", "viewer");
   const wires: Record<string, unknown>[] = [];
   const answers: ((response: Response) => void)[] = [];
@@ -374,10 +384,10 @@ test("legacy idle fallback records refusals so Send and row Retry reuse its seal
     for (let i = 0; i < 30 && readOutbox("conv-queuefirst")[0]?.state !== "failed"; i++) await settle(() => {});
     const entry = readOutbox("conv-queuefirst")[0]!;
     expect((await composerSubmissionPayloads.restore({ conversationId: "conv-queuefirst", key: entry.id }))?.retry).toBe("resend");
-    expect((rendered.host.querySelector("textarea") as HTMLTextAreaElement).value).toBe("legacy ask with image");
-    expect(rendered.host.querySelectorAll("img")).toHaveLength(1);
+    expect((rendered.host.querySelector("textarea") as HTMLTextAreaElement).value).toBe("");
+    expect(rendered.host.querySelectorAll("img")).toHaveLength(0);
 
-    await settle(() => rendered.host.querySelector("form")!.dispatchEvent(new dom.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event));
+    await retryRow(entry.id);
     for (let i = 0; i < 60 && wires.length < 2; i++) await settle(() => {});
     expect(wires).toHaveLength(2);
     expect(wires[1]?.idempotencyKey).toBe(key);
@@ -399,8 +409,8 @@ test("legacy idle fallback records refusals so Send and row Retry reuse its seal
 });
 
 
-/* A refused fallback is retained and the draft stays. A file added to that
-   draft and failing must hold every action that would retry it. */
+/* A row an earlier version stored left its words in the field as well. A file
+   added to that draft and failing must hold every action that would retry it. */
 for (const action of ["Ask in parallel", "Send"] as const) test(`${action} retries no retained fallback while the draft shows a failed upload`, async () => {
   publishSeatProject("conv-queuefirst", "viewer");
   const wires: Record<string, unknown>[] = [];
@@ -432,8 +442,10 @@ for (const action of ["Ask in parallel", "Send"] as const) test(`${action} retri
     await settle(() => parallel(host));
     for (let i = 0; i < 60 && readOutbox("conv-queuefirst")[0]?.state !== "failed"; i++) await settle(() => {});
     expect(wires).toHaveLength(1);
-    expect(textarea().value).toBe("keep this ask");
     const key = wires[0]!.idempotencyKey;
+    updateOutbox("conv-queuefirst", readOutbox("conv-queuefirst")[0]!.id, { idleParallelTextSettled: undefined });
+    await settle(() => appendComposerDraft("conv-queuefirst", "keep this ask"));
+    expect(textarea().value).toBe("keep this ask");
 
     const propsKey = Object.keys(textarea()).find((candidate) => candidate.startsWith("__reactProps$"))!;
     await settle(() => (textarea() as unknown as Record<string, { onDrop(event: unknown): void }>)[propsKey]!.onDrop({
@@ -490,7 +502,7 @@ test("late idle fallback delivers to the original conversation after a card swit
   } finally { await act(async () => root.unmount()); }
 });
 
-test("fallback survives a composer remount and consumes the retained draft once admitted", async () => {
+test("fallback survives a composer remount with its words in the row alone", async () => {
   publishSeatProject("conv-queuefirst", "viewer");
   let settleWire: (response: Response) => void = () => {};
   globalThis.fetch = (async (input, init) => {
@@ -512,7 +524,8 @@ test("fallback survives a composer remount and consumes the retained draft once 
   addTaskChip("viewer", { id: "t2", title: "Second" });
   const second = await renderInto(<ConversationComposer file={file} taskChipsFor="viewer" />);
   try {
-    expect((second.host.querySelector("textarea") as HTMLTextAreaElement).value).toBe("retained ask");
+    expect((second.host.querySelector("textarea") as HTMLTextAreaElement).value).toBe("");
+    expect(readOutbox("conv-queuefirst")[0]?.text).toBe("retained ask");
     await settle(() => settleWire(Response.json({ ok: true })));
     for (let i = 0; i < 10; i++) await settle(() => {});
     expect((second.host.querySelector("textarea") as HTMLTextAreaElement).value).toBe("");
@@ -548,7 +561,7 @@ test("a stale running structured view falls back through the ordinary runtime se
     await settle(() => appendComposerDraft("conv-queuefirst", "structured ask"));
     await settle(() => parallel(host));
     for (let i = 0; i < 60 && !wires.length; i++) await settle(() => {});
-    for (let i = 0; i < 60 && (host.querySelector("textarea") as HTMLTextAreaElement).value; i++) await settle(() => {});
+    for (let i = 0; i < 60 && readOutbox("conv-queuefirst")[0]?.state !== "delivered"; i++) await settle(() => {});
     expect(wires).toHaveLength(1);
     expect(wires[0]).toMatchObject({ text: "structured ask", conversationId: "conv-queuefirst", policy: "interrupt-active" });
     expect((host.querySelector("textarea") as HTMLTextAreaElement).value).toBe("");
@@ -588,12 +601,14 @@ for (const failFirst of [false, true]) test(`image-only fallback preserves its g
     await settle(() => answerWire(Response.json(failFirst ? { ok: false, error: "refused" } : { ok: true }, { status: failFirst ? 400 : 200 })));
     for (let i = 0; i < 20; i++) await settle(() => {});
     if (failFirst) {
-      expect(host.querySelectorAll("img")).toHaveLength(1);
+      expect(host.querySelectorAll("img")).toHaveLength(0);
+      expect(readOutbox("conv-queuefirst")[0]).toMatchObject({ state: "failed", images: 1 });
       await settle(() => appendComposerDraft("conv-queuefirst", "new image question"));
       await settle(() => host.querySelector("form")!.dispatchEvent(new dom.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event));
       for (let i = 0; i < 60 && wires.length < 2; i++) await settle(() => {});
       expect(wires).toHaveLength(2);
       expect(wires[1]?.text).toBe("new image question");
+      expect(wires[1]?.images ?? []).toHaveLength(0);
       expect(wires[1]?.idempotencyKey).not.toBe(wires[0]?.idempotencyKey);
       await settle(() => answerWire(Response.json({ ok: true })));
       for (let i = 0; i < 20; i++) await settle(() => {});
@@ -641,7 +656,7 @@ for (const mode of ["legacy-pending", "runtime-refused", "legacy-delivered", "le
       for (let i = 0; i < 60 && !wires.length; i++) await settle(() => {});
       for (let i = 0; i < 10; i++) await settle(() => {});
       expect(wires).toHaveLength(1);
-      expect(sessionStorage.getItem("llvDraft:conv-queuefirst")).toBe(mode === "legacy-delivered" ? null : "offscreen ask");
+      expect(sessionStorage.getItem("llvDraft:conv-queuefirst")).toBeNull();
       const entry = readOutbox("conv-queuefirst")[0]!;
       expect(entry.dispatchedAt).toBeNumber();
       const payload = await composerSubmissionPayloads.restore({ conversationId: "conv-queuefirst", key: entry.id });
@@ -652,7 +667,7 @@ for (const mode of ["legacy-pending", "runtime-refused", "legacy-delivered", "le
         expect(entry.state).toBe("failed");
         expect(payload?.retry).toBe("resend");
         await settle(() => root.render(<ConversationComposer file={file} />));
-        await settle(() => host.querySelector("form")!.dispatchEvent(new dom.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event));
+        await retryRow(entry.id);
         for (let i = 0; i < 60 && wires.length < 2; i++) await settle(() => {});
         expect(wires).toHaveLength(2);
         expect(wires[1]?.idempotencyKey).toBe(wires[0]?.idempotencyKey);
@@ -994,11 +1009,11 @@ for (const withChips of [false, true]) test(`payload-loss recovery preserves ret
     expect(entry.needsReattach).toBe(true);
     const row = messageRowModel((key, args) => translate("en", key, args), entry);
     expect(row.failure?.action).toBe("return");
-    expect((second.host.querySelector("textarea") as HTMLTextAreaElement).value).toBe("one ask");
+    expect((second.host.querySelector("textarea") as HTMLTextAreaElement).value).toBe("");
     await settle(() => appendComposerDraft("conv-queuefirst", "later words"));
     await act(async () => { second.root.render(<><ConversationComposer file={file} taskChipsFor={withChips ? "viewer" : undefined} /><RecoverFallback entryId={entry.id} /></>); });
     await settle(() => (second.host.querySelector("[data-recover]") as HTMLButtonElement).click());
-    expect((second.host.querySelector("textarea") as HTMLTextAreaElement).value).toBe("one ask\n\nlater words");
+    expect((second.host.querySelector("textarea") as HTMLTextAreaElement).value).toBe("later words\n\none ask");
     expect(readOutbox("conv-queuefirst").some(candidate => candidate.id === entry.id)).toBeFalse();
   } finally { await act(async () => second.root.unmount()); }
 });
@@ -1030,7 +1045,7 @@ test("remounted image-only fallback dedupes before payload hydration", async () 
   composerSubmissionPayloads.list=async(id)=>{ await gate; return listOriginal(id); };
   const second=await renderInto(<ConversationComposer file={file} />);
   try {
-    expect(second.host.querySelectorAll("img")).toHaveLength(1);
+    expect(second.host.querySelectorAll("img")).toHaveLength(0);
     await settle(()=>second.host.querySelector("form")!.dispatchEvent(new dom.Event("submit",{bubbles:true,cancelable:true}) as unknown as Event));
     const newKeys=readOutbox("conv-queuefirst").map(e=>e.id);
     hydrate();

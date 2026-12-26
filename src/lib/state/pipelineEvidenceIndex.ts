@@ -3,6 +3,11 @@ import type { Database } from "bun:sqlite";
 import { mayRunStateStartupMutation } from "@/lib/stateOwnership";
 
 const tables = [
+  `CREATE TABLE IF NOT EXISTS lifecycle_projection (
+    source TEXT PRIMARY KEY, checkpoint TEXT NOT NULL
+  )`,
+  "CREATE TABLE IF NOT EXISTS pipeline_lifecycle_actions (revision INTEGER PRIMARY KEY, row_key TEXT NOT NULL, action_json TEXT NOT NULL)",
+  "CREATE INDEX IF NOT EXISTS pipeline_lifecycle_lane ON pipeline_lifecycle_actions(row_key,revision)",
   "CREATE TABLE IF NOT EXISTS pipeline_evidence_clock (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL)",
   "INSERT OR IGNORE INTO pipeline_evidence_clock VALUES (1,0)",
   "CREATE TABLE IF NOT EXISTS pipeline_authority_clock (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL)",
@@ -148,7 +153,29 @@ const recordLaneScopes = (row: string) => `INSERT INTO pipeline_stage_authority_
   VALUES (${row}.collection,${row}.row_key,${scopeKeys(row)})
   ON CONFLICT(collection,row_key) DO UPDATE SET fields=excluded.fields;`;
 const moved = "(OLD.collection IS NOT NEW.collection OR OLD.row_key IS NOT NEW.row_key)";
+// These fields are overwritten in place. Capture just their event inputs
+// under the same evidence revision, including writes by older processes.
+function captureActions(update: boolean) {
+  const header = (row: string) => `json_extract(CASE WHEN json_valid(${row}.value_json) THEN ${row}.value_json END,
+    '$.pausedAt','$.resumedAt','$.remoteAction.id','$.remoteAction.state','$.remoteAction.error')`;
+  const changed = (key: string) => `CASE WHEN json_extract(before,'$[${key}]') IS NOT json_extract(current,'$[${key}]')
+    THEN json_extract(current,'$[${key}]') END`;
+  const remote = `CASE WHEN json_extract(current,'$[3]')='settled' AND json_extract(current,'$[4]') IS NOT NULL
+    AND json_extract(NEW.value_json,'$.remoteAction.action')='takeover' THEN json_extract(NEW.value_json,'$.remoteAction') END`;
+  return `INSERT INTO pipeline_lifecycle_actions
+    SELECT revision, NEW.row_key, json_object('pausedAt',${changed("0")},'resumedAt',${changed("1")},
+      'stageId',json_extract(NEW.value_json,'$.cursor.stageId'),'stateDetail',json_extract(NEW.value_json,'$.stateDetail'),
+      'remoteAction',json(${remote}))
+    FROM (SELECT revision,${update ? header("OLD") : "NULL"} AS before,${header("NEW")} AS current
+      FROM pipeline_evidence_clock WHERE id=1 AND NEW.collection='pipelines')
+    WHERE current IS NOT NULL AND before IS NOT current AND current!='[null,null,null,null,null]';`;
+}
+
 const triggers = [
+  ...["INSERT", "UPDATE"].map(action => `CREATE TRIGGER pipeline_lifecycle_retire_${action.toLowerCase()} AFTER ${action} ON lifecycle_projection
+    WHEN NEW.source='lanes' BEGIN
+      DELETE FROM pipeline_lifecycle_actions WHERE revision<=json_extract(NEW.checkpoint,'$.seq');
+    END`),
   `CREATE TRIGGER pipeline_stage_authority_before_insert BEFORE INSERT ON state_rows WHEN ${tracked("NEW")}
     BEGIN ${clearReplacement} ${captureReplacement} END`,
   `CREATE TRIGGER pipeline_evidence_insert AFTER INSERT ON state_rows WHEN ${tracked("NEW")} BEGIN
@@ -156,9 +183,9 @@ const triggers = [
     ${recordStageAuthority("'insert'", ["NEW"])}
     ${recordReplacement}
     ${recordLaneScopes("NEW")}
-    UPDATE pipeline_evidence_clock SET revision=revision+1 WHERE id=1; ${touch("NEW")} END`,
+    UPDATE pipeline_evidence_clock SET revision=revision+1 WHERE id=1; ${touch("NEW")} ${captureActions(false)} END`,
   `CREATE TRIGGER pipeline_evidence_update AFTER UPDATE ON state_rows WHEN ${tracked("OLD")} OR ${tracked("NEW")} BEGIN
-    UPDATE pipeline_evidence_clock SET revision=revision+1 WHERE id=1; ${touch("OLD")} ${touch("NEW")} ${clearReplacement} END`,
+    UPDATE pipeline_evidence_clock SET revision=revision+1 WHERE id=1; ${touch("OLD")} ${touch("NEW")} ${captureActions(true)} ${clearReplacement} END`,
   `CREATE TRIGGER pipeline_stage_authority_update AFTER UPDATE ON state_rows
     WHEN (${tracked("OLD")} OR ${tracked("NEW")}) AND
       (${moved} OR ${authority("OLD")} IS NOT ${authority("NEW")}) BEGIN
@@ -207,8 +234,8 @@ export function pipelineEvidenceIndexReady(db: Database): boolean {
     holds for as long as the file's schema_version does. */
 export function pipelineEvidenceSchemaReady(db: Database): boolean {
   const rows = db.query<{ name: string; sql: string }, []>(
-    "SELECT name,sql FROM sqlite_master WHERE name IN ('pipeline_evidence_clock','pipeline_authority_clock','pipeline_evidence_rows','pipeline_evidence_insert','pipeline_evidence_update','pipeline_evidence_delete','pipeline_evidence_changed','pipeline_stage_authority','pipeline_stage_authority_lane_scopes','pipeline_stage_authority_before_insert','pipeline_stage_authority_update')",
+    "SELECT name,sql FROM sqlite_master WHERE name IN ('pipeline_lifecycle_actions','pipeline_lifecycle_lane','pipeline_lifecycle_retire_insert','pipeline_lifecycle_retire_update','pipeline_evidence_clock','pipeline_authority_clock','pipeline_evidence_rows','pipeline_evidence_insert','pipeline_evidence_update','pipeline_evidence_delete','pipeline_evidence_changed','pipeline_stage_authority','pipeline_stage_authority_lane_scopes','pipeline_stage_authority_before_insert','pipeline_stage_authority_update')",
   ).all();
-  return historyProjectionReady(db) && rows.length === 6 + triggers.length
+  return historyProjectionReady(db) && rows.length === 8 + triggers.length
     && rows.some(row => row.sql === revisionIndex) && triggers.every(sql => rows.some(row => row.sql === sql));
 }

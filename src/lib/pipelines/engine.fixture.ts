@@ -1,7 +1,7 @@
 import { DEFAULT_CPU_PRESSURE_POLICY } from "@/lib/runtime/cpuPressure";
 import { seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
-import { afterAll, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
 import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -35,6 +35,18 @@ import { repositoryPublicationSource } from "@/lib/git/repositoryCommitIdentity"
 import { prepareStageGitGuard } from "@/lib/git/stageAttemptGuard";
 
 process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-engine-"));
+const fixtureState = process.env.LLV_STATE_DIR;
+// A fresh synthetic lane starts its launch sequence at one. Retire the
+// previous harness's fake hosts before discarding their pipeline records.
+async function releaseFixtureLanes() {
+  const { activeWorkers, releaseWorker } = await import("@/lib/state/workerSlots");
+  for (const owner of activeWorkers()) {
+    if (owner.owner.startsWith("lane:")) await releaseWorker(owner.grant_id, "verified-exit");
+  }
+}
+afterEach(async () => {
+  if (process.env.LLV_STATE_DIR === fixtureState) await releaseFixtureLanes();
+});
 seedForgeCommitAccount();
 /* A stage launch asks the Codex CLI which MCP servers its account configures
    (`codex mcp list --json`). These fixtures give every account an empty
@@ -356,6 +368,7 @@ function finishReported(h: ReturnType<typeof harness>, pathname: string, verdict
 }
 
 async function realWorktreeLane(name: string, stages: unknown[], publication?: "remote-branch", legacyReview = false, defaultOwner = false, { launchError, ...brief }: { task?: string; spec?: string; launchError?: string; mergeHold?: boolean } = {}) {
+  await releaseFixtureLanes();
   savePipelines([]);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `llv-${name}-`));
   const origin = path.join(root, "origin.git");
@@ -468,6 +481,7 @@ export async function provisionBeforeLaunch(ports: PipelinePorts) {
     embedded flow, which is what those tests exercise, so it is stored as the
     older engine stored it. */
 async function create(ports: PipelinePorts, stages = RUN_STAGES as never, request: { publication?: "internal" | "remote-branch"; repoDir?: string } = {}) {
+  await releaseFixtureLanes();
   savePipelines([]);
   const cloudContext = Array.isArray(stages) && (stages as Array<{ runtime?: string }>).some(stage => stage.runtime === "codex-cloud" || stage.runtime === "claude-cloud")
     ? { inputContext: { handoffDigest: "Preserve the accepted scope and validation plan." } } : {};

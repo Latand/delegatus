@@ -5062,6 +5062,43 @@ describe("decision form keeps the operator's typed answer", () => {
   }, 900_000);
 });
 
+describe("project worker admission", () => {
+  browserTest("worker slot wait is readable across desktop, tablet and phone", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "worker-wait");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const theme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
+        for (const width of [1440, 1000, 390]) {
+          const { context, page, pageErrors } = await openFixture(browser, server.base + "?scenario=worker-queue",
+            { width, height: 900 }, theme, lang, "reduce", width === 390);
+          try {
+            if (width === 390) await page.locator('[data-phone-kanban-tab="assigned"]').click();
+            const target = page.locator(width === 390 ? '[data-phone-card="task:t-search"]' : card("t-search"));
+            const line = target.locator("[data-cpu-queue]:visible");
+            await line.waitFor({ timeout: 5000 });
+            const label = translate(lang, "kanban.progress.worker");
+            expect(await line.innerText()).toBe(label);
+            const text = await target.innerText();
+            expect(text.split(label)).toHaveLength(2);
+            expect(text).not.toContain(translate(lang, "kanban.hold.worker"));
+            expect(await target.locator('[data-motion="working"]').count()).toBe(0);
+            expect(await line.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+            expect(pageErrors).toEqual([]);
+            await target.screenshot({ path: path.join(out, `wait-${width}-${lang}-${theme}.png`) });
+            await page.goto(server.base + "?scenario=pipelines");
+            if (width === 390) await page.locator('[data-phone-kanban-tab="assigned"]').click();
+            await target.waitFor({ timeout: 5000 });
+            expect(await target.innerText()).not.toContain(label);
+            expect(await target.innerText()).not.toContain(translate(lang, "kanban.hold.worker"));
+          } finally { await context.close(); }
+        }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 120_000);
+});
+
 describe("CPU admission queue", () => {
   browserTest("the waiting card shows queue position, pressure and elapsed minutes, or a stalled queue, in en and uk", async () => {
     const out = path.resolve(".artifacts/cpu-queue");

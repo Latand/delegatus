@@ -244,6 +244,8 @@ export interface PhoneFieldInput {
   extra?: number;
   /** Surfaces of the accessory region (`accessoryReserve`). */
   surfaces?: number;
+  /** What stands over the field and has to be answered: the least height that shows it whole (`useWholeLines`), 0 for nothing. */
+  need?: number;
 }
 
 export interface PhoneFieldRoom {
@@ -259,7 +261,7 @@ export interface PhoneFieldRoom {
   fixed: boolean;
 }
 
-export function phoneField({ column, rows = 0, typing, tall, pull = 0, over = false, call = false, waiting = 0, extra = 0, surfaces = 0 }: PhoneFieldInput): PhoneFieldRoom {
+export function phoneField({ column, rows = 0, typing, tall, pull = 0, over = false, call = false, waiting = 0, extra = 0, surfaces = 0, need = 0 }: PhoneFieldInput): PhoneFieldRoom {
   const gripless = !typing || (waiting > 0 && column < PHONE_SHORT_COLUMN_PX);
   const nav = over && (typing ? call && gripless : call || !(waiting > 0 && column < PHONE_LINE_OF_PICTURES_PX));
   const padOver = waiting > 0 ? PHONE_PAD_UNDER_PICTURES_PX : PHONE_PAD_OVER_PX;
@@ -270,8 +272,12 @@ export function phoneField({ column, rows = 0, typing, tall, pull = 0, over = fa
   const share = Math.floor(typing ? column - rows - floor : column * (1 - TRANSCRIPT_FLOOR_SHARE) - rows);
   /* One line of text and what waits with it outrank the conversation's share:
      a composer that cannot hold them cannot send them. */
-  const budget = Math.max(share, Math.min(Math.max(least, column - rows), rest + PHONE_LINE_PX));
-  const free = budget - rest - accessoryReserve(surfaces, budget);
+  const bare = Math.max(share, Math.min(Math.max(least, column - rows), rest + PHONE_LINE_PX));
+  /* A message that has to be answered takes its room from the feed first, down to the rows the feed keeps while the
+     operator writes, and then from the field's lines. */
+  const budget = need > 0 ? Math.max(bare, Math.min(column - rows - floor, rest + PHONE_LINE_PX + need)) : bare;
+  const reserve = Math.max(accessoryReserve(surfaces, budget), Math.min(need, Math.max(0, budget - rest - PHONE_LINE_PX)));
+  const free = budget - rest - reserve;
   const fits = (room: number) => Math.max(1, Math.floor(room / PHONE_LINE_PX));
   if (!typing) return { budget, nav, grip: false, lines: Math.min(4, fits(free)), fixed: false };
   const most = Math.min(12, fits(free - PHONE_GRIP_PX + (waiting > 0 ? 0 : PHONE_PAD_OVER_PX)));
