@@ -102,8 +102,10 @@ child.on("close", code => { flush(); process.exit(code ?? 1); });
 export function makeHarness(options: { mirrorMain?: "base" | "behind" | "ahead" } = {}): Harness {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gate-runner-test-")));
   const fixture = path.join(root, "fixture");
-  const base = git(REPOSITORY, "rev-parse", "HEAD");
+  let base = git(REPOSITORY, "rev-parse", "HEAD");
   git(root, "clone", "--quiet", "--shared", "--no-checkout", REPOSITORY, fixture);
+  // A one-commit checkout (hosted CI) cannot give the privacy scan a merge base: start from a parentless commit of its tree.
+  if (git(REPOSITORY, "rev-parse", "--is-shallow-repository") === "true") base = git(fixture, "commit-tree", `${base}^{tree}`, "-m", "fixture base");
   git(fixture, "checkout", "--quiet", "--detach", base);
   // The fixture's tree equals the working tree under test, uncommitted edits included.
   const changed = git(REPOSITORY, "ls-files", "-z", "-m", "-o", "--exclude-standard").split("\0").filter(Boolean);

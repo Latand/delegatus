@@ -65,6 +65,7 @@ export function recorderGatePaths(log: string, temporaryRoot: string, env: Recor
 export type GateRunRecord = {
   runId: string; log: string; rootDirectoryIdentity: string;
   recorder: ReturnType<typeof identitySchema.parse>; directoryIdentity: string; deadlineUptimeMs: number;
+  terminalVersion?: 1;
 };
 
 const indexDirectory = (root: string) => path.join(root, ".gate-runs");

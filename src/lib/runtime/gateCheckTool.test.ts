@@ -1,11 +1,12 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { bindGateCheckRoot, runGateCheckTool } from "./gateCheckTool";
 import * as gateWait from "./gateWait";
 import { cpuOwnerIdentity } from "./signalSandboxContext";
-import { custodyClock, physical } from "../recordedChecks/wire";
+import { CUSTODY_CLEANUP_MS, custodyClock, physical } from "../recordedChecks/wire";
 import { GATE_CHECK_LAUNCH_ROOT_ENV, GATE_CHECK_ROOT_ENV, GATE_CHECK_ROOT_IDENTITY_ENV, publishGateRun, recorderGatePaths } from "./gateCheckRecord";
 
 const roots: string[] = [];
@@ -47,6 +48,56 @@ test.each(["correct", "wrong", "omitted", "foreign", "relative"])("run id return
     expect(answer.success).toBe(true);
     expect(JSON.parse(answer.contentItems[0].text)).toMatchObject({ terminal: true, code: 37, runId: f.runId });
   } finally { abort.abort(); }
+});
+
+test.skipIf(process.platform !== "linux")("log waits distinguish two sequential recordings with similar paths in one root", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "gate-pair-"));
+  roots.push(root);
+  const binding = bindGateCheckRoot(root);
+  const runs = ["check-1.log", "check-10.log"].map(name => {
+    const log = path.join(root, name);
+    const result = spawnSync("/bin/bash", [path.resolve(import.meta.dir, "../../../scripts/gate-slot.sh"),
+      "--record", log, "/bin/true"], {
+      env: { NODE_ENV: "test", PATH: process.env.PATH, HOME: root, TMPDIR: root, XDG_CONFIG_HOME: root,
+        LLV_STATE_DIR: root, LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", LLV_GATE_BUN: process.execPath,
+        LLV_GATE_RUNNER: "off", LLV_GATE_LOCK_DIR: root, DELEGATUS_AGENT_CPU: "off", DELEGATUS_CPU_PRESSURE: "off" },
+      encoding: "utf8", timeout: 20_000,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const runId = result.stdout.match(/runId=([a-f0-9]{64})/)?.[1];
+    expect(runId).toHaveLength(64);
+    return { log, runId };
+  });
+  expect(runs[0]!.runId).not.toBe(runs[1]!.runId);
+  for (const { log, runId } of runs) {
+    const answer = await runGateCheckTool({ log, reason: "sequential check" }, binding, new AbortController().signal);
+    expect(answer.success, answer.contentItems[0].text).toBe(true);
+    expect(JSON.parse(answer.contentItems[0].text)).toMatchObject({ runId, terminal: true, code: 0 });
+  }
+}, 45_000);
+
+test("a log wait returns the recorder's ID and refuses a conflicting index", async () => {
+  const f = registeredFixture();
+  finish(f.dir, 37);
+  const result = await f.call();
+  expect(result.success).toBe(true);
+  expect(JSON.parse(result.contentItems[0].text)).toMatchObject({ runId: f.runId, terminal: true, code: 37 });
+  fs.writeFileSync(f.index, JSON.stringify({ ...f.record, log: path.join(f.root, "other.log") }));
+  expect((await f.call()).success).toBe(false);
+});
+
+test("the published deadline settles a lost recorder with unknown terminal proof", async () => {
+  const f = registeredFixture();
+  const recorder = { ...f.record.recorder, startIdentity: "ended" };
+  const record = { ...f.record, recorder, terminalVersion: 1, deadlineUptimeMs: custodyClock() - CUSTODY_CLEANUP_MS - 1000 };
+  fs.writeFileSync(path.join(f.dir, "owner.json"), JSON.stringify(recorder));
+  fs.writeFileSync(path.join(f.dir, "completion.json"), JSON.stringify(record));
+  fs.writeFileSync(f.index, JSON.stringify(record));
+  const result = await f.call();
+  expect(result.success).toBe(true);
+  expect(JSON.parse(result.contentItems[0].text)).toMatchObject({
+    runId: f.runId, terminal: false, outcome: "unknown", reason: expect.stringContaining("no terminal proof was recorded"),
+  });
 });
 
 test.each(["foreign", "copied", "outside", "indirect", "ticket", "owner", "directory", "index-link", "traversal"])("run id refuses %s evidence without adopting a result", async fault => {

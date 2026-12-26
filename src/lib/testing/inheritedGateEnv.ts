@@ -16,6 +16,7 @@ export const INHERITED_GATE_ENV = [
   "LLV_OWNED_RUN_CPU_QUOTA",
   "LLV_CPU_WAIT_ROOTS",
   "LLV_GATE_CPU_PRIORITY_SOURCE",
+  "LLV_GATE_TERMINAL_BINDING",
 ] as const;
 
 /** Unsets the inherited gate context in a fixture environment, and the agent

@@ -27,13 +27,29 @@ import { prepareTestHome } from "./check-test-home";
 import { testAdmissionOffset, withTestAdmission } from "./check-admission";
 import { withCompilerEntry } from "./check-compiler-entry";
 import { serviceSurvivors } from "./owned-runner.cleanup";
+import { bindGateInvocation, finishGateService, GATE_TERMINAL_ENV, gateTerminalBinding, gateTerminalExit, gateTerminalObligation, loadGateTerminalBinding,
+  readGateTerminal, recordGateManagerFailure, recordGateClientStop, recordGatePortableExit, recordGateServiceCommand, reserveGateService } from "../src/lib/runtime/gateTerminal";
 
 /** `namespace` marks a caller inside an agent signal domain. Its identities
  * are translated to the host, where the service checks them, and the service
  * runs the command inside the owner's namespaces. */
-type Launch = { command: string[]; cwd: string; env: NodeJS.ProcessEnv; owner: ProcessIdentity; parent?: ProcessIdentity; unit: string; timeoutMs: number; namespace?: true; output?: OwnedCommandOutput };
+type Launch = { command: string[]; cwd: string; env: NodeJS.ProcessEnv; owner: ProcessIdentity; parent?: ProcessIdentity; unit: string; timeoutMs: number; namespace?: true; output?: OwnedCommandOutput; terminal?: string };
 if (process.env.LLV_ISOLATED_PHASE === "restart") restartIsolatedTest();
 const args = process.argv.slice(2);
+if (args[0] === "--gate-stop-post") {
+  const binding = loadGateTerminalBinding(args[1]);
+  if (!binding || !args[2]) throw new Error("gate stop hook needs a service binding");
+  finishGateService(binding, args[2]);
+  process.exit(0);
+}
+const timingDir = isolated && process.env.LLV_ISOLATED_PHASE === "runner" ? process.env.LLV_GATE_TIMING_DIRECTORY : undefined;
+const foregroundBinding = timingDir
+  ? JSON.stringify(gateTerminalBinding(timingDir, readEnvelope(path.join(timingDir, "completion.json"))))
+  : process.env[GATE_TERMINAL_ENV];
+delete process.env[GATE_TERMINAL_ENV]; // the first runner owns this ticket
+const serviceLaunch = args[0] === "--service" ? readServiceLaunch(args[1]!) as Launch : undefined;
+const terminal = loadGateTerminalBinding(serviceLaunch?.terminal ?? foregroundBinding);
+if (serviceLaunch && terminal) bindGateInvocation(terminal, serviceLaunch.unit);
 let commandOutput: OwnedCommandOutput | undefined;
 // Capture the direct command separately. The waiting caller owns the runner
 // streams and can attribute admission, deadline and cgroup records to it.
@@ -61,7 +77,6 @@ if (process.env.LLV_CHECK_ADMISSION_FILE) process.env.LLV_GATE_CHECK_ADMISSION_F
 
 // Linux admission observes opens before compiler or test configuration loads.
 // Caller runtime options remain untouched, including native home probes.
-const serviceLaunch = args[0] === "--service" ? readServiceLaunch(args[1]!) as Launch : undefined;
 const broker = await startCheckBroker(serviceLaunch?.owner);
 process.env.LLV_CHECK_BROKER = broker.address;
 delete process.env.DELEGATUS_CHECK_BROKER;
@@ -103,7 +118,7 @@ if (args[0] === "--namespace-guardian") {
   await guardSandboxGate(args[1]!);
 } else if (args[0] === "--namespace") {
   warnGateTaskFallback("namespace cleanup fallback has no systemd gate unit");
-  await runSandboxGate(args.slice(1), timeoutMs, import.meta.path, commandOutput);
+  await runSandboxGate(args.slice(1), timeoutMs, import.meta.path, commandOutput, terminal);
 } else if (args[0] === "--budget") {
   const allowance = Number(args[1]), command = args.slice(2);
   if (!Number.isFinite(allowance) || allowance <= 0 || !command.length) throw new Error("owned runner budget needs a finite allowance and a command");
@@ -134,9 +149,12 @@ if (args[0] === "--namespace-guardian") {
   const command = args.slice(1);
   if (!command.length) throw new Error("owned runner needs a command");
   const recorded = recordedSupervisorObligation();
-  const refused = recordedSupervisorRefusal(recorded);
+  const obligation = recorded ?? gateTerminalObligation(terminal);
+  const refused = recordedSupervisorRefusal(obligation);
   if (refused) {
     producerReport("portable", null, { phase: "close", cleanup: "confirmed" });
+    if (terminal) recordGatePortableExit(terminal, { command: { exit: null, signal: null }, stop: refused,
+      cleanup: "confirmed", runnerExit: refused === "deadline" ? 124 : 137 });
     process.exit(refused === "deadline" ? 124 : 137);
   }
   const parent = process.env.LLV_OWNED_RUN_PARENT_IDENTITY
@@ -229,12 +247,16 @@ if (args[0] === "--namespace-guardian") {
     });
   };
   const parentTimer = setInterval(() => {
-    const refusal = recordedSupervisorRefusal(recorded);
+    const refusal = recordedSupervisorRefusal(obligation) ?? (!parentAlive() ? "owner" : null);
     if (refusal) cancellation ??= supervisorCancellation(refusal);
-    if (refusal || !parentAlive()) cancel(refusal === "deadline" ? 124 : 137);
+    if (refusal) cancel(refusal === "deadline" ? 124 : 137);
   }, 100);
-  process.on("SIGTERM", () => cancel(143)); process.on("SIGINT", () => cancel(130, "SIGINT"));
-  const stopTimer = cpuBudgetTimer(remaining, budget.elapsed, () => { console.error("owned runner: deadline expired"); cancel(124); });
+  process.on("SIGTERM", () => { cancellation ??= supervisorCancellation("SIGTERM"); cancel(143); });
+  process.on("SIGINT", () => { cancellation ??= supervisorCancellation("SIGINT"); cancel(130, "SIGINT"); });
+  const stopTimer = cpuBudgetTimer(remaining, budget.elapsed, () => {
+    cancellation ??= supervisorCancellation("deadline");
+    console.error("owned runner: deadline expired"); cancel(124);
+  });
   const code = await close;
   await cleanup;
   clearInterval(parentTimer); stopTimer();
@@ -255,7 +277,13 @@ if (args[0] === "--namespace-guardian") {
   producerReport("portable", commandIdentity, { ...await execution(), phase: "close", commandExit, commandSignal, cancellation, cleanup: cleanupFailed || !guardianConfirmed ? "unknown" : "confirmed" });
   // An observed exit or signal is a completed command; the caller judges its status.
   if ((commandExit !== null || commandSignal !== null) && !cleanupFailed && guardianConfirmed) writeCompletionReceipt();
-  process.exit(cleanupFailed ? 1 : interrupted || code || guardian.exitCode || 0);
+  // The guardian may observe the recorder loss and stop the command before the next parent poll.
+  if (cancellation?.reason === "owner") interrupted ||= 137;
+  if (cancellation?.reason === "deadline") interrupted ||= 124;
+  const runnerExit = cleanupFailed ? 1 : interrupted || code || guardian.exitCode || 0;
+  if (terminal) recordGatePortableExit(terminal, { command: { exit: commandExit, signal: commandSignal },
+    stop: cancellation?.reason ?? null, cleanup: cleanupFailed || !guardianConfirmed ? "unknown" : "confirmed", runnerExit });
+  process.exit(runnerExit);
 } else if (args[0] === "--service") {
   const file = args[1]!;
   const launch = serviceLaunch!;
@@ -280,7 +308,7 @@ if (args[0] === "--namespace-guardian") {
   delete process.env.DELEGATUS_CHECK_BROKER;
   launch.env.LLV_CHECK_BROKER = broker.address;
   delete launch.env.DELEGATUS_CHECK_BROKER;
-  const recorded = recordedSupervisorObligation();
+  const recorded = recordedSupervisorObligation() ?? gateTerminalObligation(terminal);
   const budget = cpuWaitBudget(launch.env);
   delete budget.env.LLV_OWNED_RUN_COMPLETION_RECEIPT;
   delete budget.env.LLV_OWNED_RUN_COMPLETION_TOKEN;
@@ -312,6 +340,7 @@ if (args[0] === "--namespace-guardian") {
   const serviceEvidence = { unit: launch.unit, invocation: process.env.INVOCATION_ID ?? "", cgroup };
   const refused = recordedSupervisorRefusal(recorded);
   if (refused) {
+    if (terminal) recordGateServiceCommand(terminal, launch.unit, { exit: null, signal: null }, refused);
     producerReport("service", null, { service: serviceEvidence, phase: "close", cleanup: "pending" });
     budget.close(); process.exit(refused === "deadline" ? 124 : 137);
   }
@@ -332,14 +361,25 @@ if (args[0] === "--namespace-guardian") {
   const identity = producerCommandIdentity(child.pid);
   producerReport("service", identity, { service: serviceEvidence, boundary: launch.namespace ? "namespace" : "direct" });
   let commandExit: number | null = null, commandSignal: string | null = null;
+  let commandSettled!: () => void;
+  const commandClosed = new Promise<void>(resolve => { commandSettled = resolve; });
   let cancellation: ProducerReport["cancellation"] = null;
+  let localStop: "task-limit" | "task-observation" | null = null;
   let settled = false;
   let stopExecutionTimer = () => {};
   const finish = async (code: number) => {
     if (settled) return;
     settled = true;
+    if (commandExit === null && commandSignal === null && cancellation) {
+      child.kill("SIGTERM");
+      await Promise.race([commandClosed, Bun.sleep(1_000)]);
+    }
     clearInterval(taskTimer);
     stopExecutionTimer();
+    if (terminal) {
+      try { recordGateServiceCommand(terminal, launch.unit, { exit: commandExit, signal: commandSignal }, cancellation?.reason ?? localStop); }
+      catch { console.error("owned runner: could not retain the gate command status"); }
+    }
     await stopNotify();
     try { if (saveTasks().denied > 0) code = GATE_TASK_LIMIT_EXIT; }
     catch (error) { console.error(isolated ? "isolated service observation refused" : `GATE_TASK_OBSERVATION_FAILED: ${launch.unit}: ${(error as Error).message}`); code = 1; }
@@ -374,19 +414,30 @@ if (args[0] === "--namespace-guardian") {
     process.exit(survivors.length && code === 0 ? 1 : code);
   };
   child.once("error", error => { console.error(`owned runner: command could not start: ${error.message}`); void finish(1); });
-  child.once("exit", (code, signal) => { commandExit = code; commandSignal = signal; void finish(commandStatus(code, signal)); });
+  child.once("exit", (code, signal) => {
+    commandExit = code; commandSignal = signal;
+    commandSettled();
+    if (terminal) {
+      try { recordGateServiceCommand(terminal, launch.unit, { exit: commandExit, signal: commandSignal }, cancellation?.reason ?? localStop); }
+      catch { console.error("owned runner: could not retain the final gate command status"); }
+    }
+    void finish(commandStatus(code, signal));
+  });
   // Reading counters needs no new task, including when fork/clone is refused.
   const taskTimer = setInterval(() => {
-    try { if (tasks.sample().denied > 0) void finish(GATE_TASK_LIMIT_EXIT); }
-    catch (error) { console.error(isolated ? "isolated service observation refused" : `GATE_TASK_OBSERVATION_FAILED: ${launch.unit}: ${(error as Error).message}`); void finish(1); }
+    try { if (tasks.sample().denied > 0) { localStop = "task-limit"; void finish(GATE_TASK_LIMIT_EXIT); } }
+    catch (error) { localStop = "task-observation"; console.error(isolated ? "isolated service observation refused" : `GATE_TASK_OBSERVATION_FAILED: ${launch.unit}: ${(error as Error).message}`); void finish(1); }
   }, 50);
   setInterval(() => {
     const alive = (owner: ProcessIdentity) => processIdentityStatus(owner) === "alive" && !procBackend.processExited(owner.pid);
-    const refusal = recordedSupervisorRefusal(recorded);
+    const refusal = recordedSupervisorRefusal(recorded) ?? (!alive(launch.owner) || (launch.parent && !alive(launch.parent)) ? "owner" : null);
     if (refusal) cancellation ??= supervisorCancellation(refusal);
-    if (refusal || !alive(launch.owner) || (launch.parent && !alive(launch.parent))) void finish(refusal === "deadline" ? 124 : 137);
+    if (refusal) void finish(refusal === "deadline" ? 124 : 137);
   }, 100);
-  stopExecutionTimer = cpuBudgetTimer(launch.timeoutMs, budget.elapsed, () => { console.error("owned runner: deadline expired"); void finish(124); });
+  stopExecutionTimer = cpuBudgetTimer(launch.timeoutMs, budget.elapsed, () => {
+    cancellation ??= supervisorCancellation("deadline");
+    console.error("owned runner: deadline expired"); void finish(124);
+  });
   // A kernel watchdog bounds a hung supervisor while its execution timer
   // excludes queue waits. RuntimeMaxSec cannot be extended on older systemd.
   // A short-lived helper can fail under pressure while the command is healthy.
@@ -431,15 +482,21 @@ if (args[0] === "--namespace-guardian") {
     }
   }
   notify();
-  process.on("SIGTERM", () => { void finish(143); });
-  process.on("SIGINT", () => { void finish(130); });
+  process.on("SIGTERM", () => {
+    cancellation ??= supervisorCancellation("SIGTERM");
+    void finish(143);
+  });
+  process.on("SIGINT", () => {
+    cancellation ??= supervisorCancellation("SIGINT");
+    void finish(130);
+  });
 } else {
   if (!args.length) throw new Error("usage: owned-runner.ts command [args...]");
   const sandbox = signalSandboxContext();
   if (sandbox && spawnSync("systemctl", ["--user", "show-environment"], { stdio: "ignore", timeout: 5_000 }).status !== 0) {
     console.error("owned runner: no reachable systemd user manager, so no gate service; the command runs in a bounded leaf of this agent's own scope instead");
     warnGateTaskFallback("no reachable systemd user manager for a gate unit");
-    await runSandboxGate(args, timeoutMs, import.meta.path, commandOutput);
+    await runSandboxGate(args, timeoutMs, import.meta.path, commandOutput, terminal);
   }
   const unit = `delegatus-gate-${randomUUID()}.service`;
   // The service checks both identities from the host PID namespace.
@@ -454,14 +511,15 @@ if (args[0] === "--namespace-guardian") {
     catch (error) { throw new Error(`owned runner cannot verify its supervising process from the gate service: ${(error as Error).message}`); }
   }
   const payload = JSON.stringify({ command: args, cwd: process.cwd(), env: runnerEnvironment(process.env, "launch", broker.address),
-    owner, parent, unit, timeoutMs, output: commandOutput, ...(sandbox ? { namespace: true as const } : {}) } satisfies Launch);
+    owner, parent, unit, terminal: foregroundBinding, timeoutMs, output: commandOutput, ...(sandbox ? { namespace: true as const } : {}) } satisfies Launch);
   fs.writeFileSync(file, payload, { mode: 0o600 });
   const cpu = [...gateServiceProperties(), ...gateTaskProperties()];
   const recorded = process.env.LLV_RECORDED_CHECK_ID ? [`--setenv=LLV_RECORDED_CHECK_ID=${process.env.LLV_RECORDED_CHECK_ID}`] : [];
+  const receipt = terminal ? ["-p", reserveGateService(terminal, unit, process.execPath, import.meta.path)] : [];
   const entry = isolated
     ? [`--working-directory=${process.cwd()}`, "--", ...isolatedExec("service"), createHash("sha256").update(payload).digest("hex")]
     : ["--", process.execPath];
-  const service = spawn("systemd-run", [...cpu, "--user", "--quiet", "--wait", "--pipe", "--collect", `--unit=${unit}`, ...recorded, "--service-type=exec", "-p", "Delegate=yes", "-p", "KillMode=control-group", "-p", "TimeoutStopSec=2s", "-p", "WatchdogSec=60s", "-p", "NotifyAccess=all", "-p", `MemoryMax=${process.env.LLV_GATE_MEM ?? "14G"}`, ...entry, import.meta.path, "--service", file], {
+  const service = spawn("systemd-run", [...cpu, "--user", "--quiet", "--wait", "--pipe", "--collect", `--unit=${unit}`, ...recorded, ...receipt, "--service-type=exec", "-p", "Delegate=yes", "-p", "KillMode=control-group", "-p", "TimeoutStopSec=2s", "-p", "WatchdogSec=60s", "-p", "NotifyAccess=all", "-p", `MemoryMax=${process.env.LLV_GATE_MEM ?? "14G"}`, ...entry, import.meta.path, "--service", file], {
     stdio: isolated ? ["inherit", "pipe", "pipe"] : "inherit",
   });
   const taskFile = `${file}.tasks`;
@@ -485,16 +543,20 @@ if (args[0] === "--namespace-guardian") {
   // The unit name is a fresh capability created by this invocation. No process
   // search, argv match or recycled process-group number authorizes stopping it.
   let stopping: Promise<void> | undefined;
-  const stop = () => {
+  const stop = (source: "SIGTERM" | "SIGINT" | "task-limit" | "task-observation") => {
     stopping ??= new Promise<void>(resolve => {
+      if (terminal) {
+        try { recordGateClientStop(terminal, unit, source); }
+        catch { console.error("owned runner: could not retain the gate stop source"); }
+      }
       const child = spawn("systemctl", ["--user", "stop", unit], { stdio: "ignore" });
       const bound = setTimeout(() => child.kill("SIGKILL"), 5_000);
       child.once("exit", () => { clearTimeout(bound); resolve(); });
       child.once("error", () => { clearTimeout(bound); resolve(); });
     });
   };
-  process.on("SIGTERM", stop);
-  process.on("SIGINT", stop);
+  process.on("SIGTERM", () => stop("SIGTERM"));
+  process.on("SIGINT", () => stop("SIGINT"));
   // The client is outside the limited unit. It can still stop that exact unit
   // if its supervisor stalls at saturation, and keeps a peak if it is killed.
   let tasks: GateTasks | undefined, taskError = false;
@@ -508,18 +570,34 @@ if (args[0] === "--namespace-guardian") {
         tasks.snapshot = { ...row.snapshot, peak: Math.max(tasks.snapshot.peak ?? 0, row.snapshot.peak ?? 0) || null,
           denied: Math.max(tasks.snapshot.denied, row.snapshot.denied) };
         snapshot = tasks.sample();
-        if (snapshot.denied > 0) stop();
+        if (snapshot.denied > 0) stop("task-limit");
       }
     } catch (error) {
       if (!taskError) console.error(isolated ? "isolated service observation refused" : `GATE_TASK_OBSERVATION_FAILED: ${unit}: ${(error as Error).message}`);
-      taskError = true; stop();
+      taskError = true; stop("task-observation");
     }
   };
   const taskTimer = setInterval(sampleTasks, 50);
-  const code = await close;
+  let code = await close;
   clearInterval(taskTimer);
   sampleTasks();
   await stopping;
+  if (terminal && code !== 0 && !readGateTerminal(terminal)
+    && !fs.existsSync(path.join(terminal.dir, "gate-invocation.json"))
+    && !fs.existsSync(`${file}.tasks`)) {
+    const state = spawnSync("systemctl", ["--user", "show", "--property=LoadState", "--value", unit], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2_000,
+    });
+    const managerState = state.status !== 0 ? "unknown" : state.stdout.trim() === "not-found" ? "absent" : "present";
+    try { recordGateManagerFailure(terminal, code, managerState); }
+    catch { /* A definitive terminal producer may still publish its receipt. */ }
+  }
+  if (terminal && code === 0) {
+    try {
+      const evidence = readGateTerminal(terminal);
+      code = evidence ? gateTerminalExit(evidence) ?? 124 : 124;
+    } catch { code = 124; }
+  }
   let status = snapshot.denied > 0 ? GATE_TASK_LIMIT_EXIT : taskError ? 1 : code;
   try {
     if (isolated && !fs.existsSync(taskFile)) {

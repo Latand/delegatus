@@ -95,7 +95,14 @@ def forward(number, _frame):
 for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(number, forward)
 _, status = os.waitpid(child, 0)
-sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status))
+if os.WIFEXITED(status):
+    sys.exit(os.WEXITSTATUS(status))
+number = os.WTERMSIG(status)
+if number != signal.SIGKILL:
+    signal.signal(number, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {number})
+os.kill(os.getpid(), number)
+os._exit(128 + number)
 `;
 
 /** The argv that enters `owner`'s namespaces and then executes `command`.
