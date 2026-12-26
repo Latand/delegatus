@@ -1,5 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
+import { createHash } from "node:crypto";
+import { statePath } from "@/lib/configDir";
+import { removeTreeWithinAttemptBudget } from "./attemptTempRemoval";
 import path from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { AttemptTempStore, DEFAULT_ATTEMPT_TEMP_CAP_BYTES, sweepAttemptTemps } from "./attemptTempRetention";
@@ -25,6 +28,112 @@ function fixture() {
   const options = { now: () => NOW, scan: () => ({ ownNamespace: null, processes: [] }), references: async () => true };
   return { root, store, make, options };
 }
+
+const exited = { pid: 2147483646, startIdentity: "exited" };
+const claimFile = (id: string) => statePath("attempt-retirements", createHash("sha256").update(id).digest("hex") + ".json");
+
+test.each(["original", "orphan"])("sweeping a sibling preserves a prior %s without a journal", async kind => {
+  const f = fixture(), id = "siblings-" + kind, first = f.make(0, 4096, id), second = f.make(1, 4096, id);
+  try {
+    admitAttemptRetirement(id, first, "before", exited);
+    f.store.forget(first);
+    const retained = kind === "original" ? first : path.join(f.root, ".delegatus-trash-llv-stage-000-interrupted");
+    if (retained !== first) fs.renameSync(first, retained);
+    const write = () => assertPipelineNotRetiring(id, () => "changed");
+    expect(write).toThrow("retirement pending");
+    const report = await sweepAttemptTemps(f.store, { ...f.options, state: async () => "expired" });
+    expect(report.removed).toBe(1);
+    expect(fs.existsSync(second)).toBeFalse();
+    expect(write).toThrow("retirement pending");
+    expect(JSON.parse(fs.readFileSync(claimFile(id), "utf8")).directories).toEqual([first]);
+    expect(fs.readFileSync(path.join(retained, "data"), "utf8")).toBe("payload");
+  } finally { f.store.close(); fs.rmSync(claimFile(id), { force: true }); }
+});
+
+test("settled refusals release only their own original across overlapping admissions", () => {
+  const f = fixture(), id = "refused", first = f.make(0, 4096, id), second = f.make(1, 4096, id);
+  try {
+    const owner = captureProcessIdentity(process.pid);
+    const releaseFirst = admitAttemptRetirement(id, first, "before", owner);
+    const releaseSecond = admitAttemptRetirement(id, second, "before", owner);
+    releaseFirst();
+    expect(() => assertPipelineNotRetiring(id, () => "changed")).toThrow("retirement pending");
+    expect(JSON.parse(fs.readFileSync(claimFile(id), "utf8")).directories).toEqual([second]);
+    releaseSecond();
+    assertPipelineNotRetiring(id, () => "changed");
+    expect(hasAttemptRetirementClaim(id)).toBeFalse();
+    for (const root of [first, second]) expect(fs.readFileSync(path.join(root, "data"), "utf8")).toBe("payload");
+  } finally { f.store.close(); fs.rmSync(claimFile(id), { force: true }); }
+});
+
+test.each(["native", "legacy", "settled"])("writer checks native trash after journal loss (%s)", async kind => {
+  const f = fixture(), id = "native-" + kind, directory = f.make(0, 4096, id);
+  const journal = attemptTempJournalPath(directory);
+  try {
+    admitAttemptRetirement(id, directory, "before", exited);
+    if (kind === "legacy") fs.writeFileSync(claimFile(id), JSON.stringify({ directories: [directory], owner: exited, revision: "before" }));
+    if (kind === "settled") {
+      expect(await removeTreeViaTrash(directory, { journal, disposable: true, held: () => false })).toBeTrue();
+      // An unrelated native claim in this namespace does not own our inode.
+      fs.mkdirSync(path.join(f.root, ".delegatus-trash-claim-0-0-unrelated"));
+      expect(fs.existsSync(journal)).toBeFalse();
+      assertPipelineNotRetiring(id, () => "changed");
+      expect(hasAttemptRetirementClaim(id)).toBeFalse();
+      return;
+    }
+    await expect(removeTreeViaTrash(directory, { journal, disposable: true, held: () => false,
+      remove: (trash, started) => removeTreeWithinAttemptBudget(trash, started, () => {
+        fs.unlinkSync(journal);
+        throw new Error("runner interrupted");
+      }) })).rejects.toThrow("runner interrupted");
+    const native = fs.readdirSync(f.root).find(name => name.startsWith(".delegatus-trash-claim-"))!;
+    expect(() => assertPipelineNotRetiring(id, () => "changed")).toThrow("retirement pending");
+    expect(fs.readFileSync(path.join(f.root, native, "data"), "utf8")).toBe("payload");
+    expect(hasAttemptRetirementClaim(id)).toBeTrue();
+  } finally { f.store.close(); fs.rmSync(claimFile(id), { force: true }); }
+});
+
+test.each(["writer", "sweep", "redirected"])("empty intent retains the registered ancestor binding (%s)", async kind => {
+  const f = fixture(), id = "alias-" + kind;
+  const alias = path.join(f.root, "alias"), physical = path.join(f.root, "physical");
+  const directory = path.join(alias, "cache", "llv-stage-config-alias"), journal = attemptTempJournalPath(directory);
+  try {
+    fs.mkdirSync(physical);
+    fs.symlinkSync(physical, alias, "junction");
+    fs.mkdirSync(directory, { recursive: true });
+    f.store.register({ directory, pipelineId: id, launchId: "finished", retainUntilClose: false, createdAt: NOW - 1000 });
+    f.store.measure(directory, 4096);
+    admitAttemptRetirement(id, directory, "before", exited);
+    await expect(removeTreeViaTrash(directory, { journal, disposable: true, held: () => false,
+      remove: async (trash, started) => {
+        started();
+        fs.rmSync(trash, { recursive: true });
+        throw new Error("lost receipt");
+      } })).rejects.toThrow("lost receipt");
+    if (kind === "redirected") {
+      const replacement = path.join(f.root, "replacement");
+      fs.mkdirSync(path.join(replacement, "cache"), { recursive: true });
+      fs.unlinkSync(alias);
+      fs.symlinkSync(replacement, alias, "junction");
+      expect(() => assertPipelineNotRetiring(id, () => "changed")).toThrow("retirement pending");
+      const original = path.join(physical, "cache", path.basename(journal));
+      fs.copyFileSync(original, journal);
+      await sweepAttemptTemps(f.store, { ...f.options, state: async () => "expired" });
+      expect(() => assertPipelineNotRetiring(id, () => "changed")).toThrow("retirement pending");
+      expect(fs.existsSync(original)).toBeTrue();
+      expect(fs.existsSync(journal)).toBeTrue();
+      return;
+    }
+    if (kind === "sweep") {
+      const report = await sweepAttemptTemps(f.store, { ...f.options, state: async () => "expired" });
+      expect(report.errors).toBe(0);
+      expect(f.store.has(directory)).toBeFalse();
+    }
+    assertPipelineNotRetiring(id, () => "changed");
+    expect(fs.existsSync(journal)).toBeFalse();
+    expect(hasAttemptRetirementClaim(id)).toBeFalse();
+  } finally { f.store.close(); fs.rmSync(claimFile(id), { force: true }); }
+});
 
 test.each(["writer", "sweep"])("the %s recovers a dead remover's empty journal", async recovery => {
   const f = fixture(), id = "lost-" + recovery, directory = f.make(0, 4096, id);
@@ -86,7 +195,7 @@ test.each(["live", "unknown", "invalid-owner", "original", "trash", "claimed", "
     const owner = scenario === "live" ? captureProcessIdentity(process.ppid)
       : scenario === "unknown" ? { pid: process.pid, startIdentity: null }
       : { pid: scenario === "invalid-owner" ? 0 : 2147483646, startIdentity: "exited" };
-    const release = admitAttemptRetirement(id, directory, "before", owner);
+    admitAttemptRetirement(id, directory, "before", owner);
     try {
       let retained = directory;
       if (scenario !== "no-intent") {
@@ -116,7 +225,7 @@ test.each(["live", "unknown", "invalid-owner", "original", "trash", "claimed", "
       if (scenario !== "no-intent" && scenario !== "orphan-trash") expect(fs.lstatSync(journal)).toBeDefined();
       if (["original", "trash", "claimed", "orphan-trash", "no-intent"].includes(scenario))
         expect(fs.readFileSync(path.join(retained, "data"), "utf8")).toBe("payload");
-    } finally { f.store.close(); fs.rmSync(journal, { force: true }); if (hasAttemptRetirementClaim(id)) release(); }
+    } finally { f.store.close(); fs.rmSync(claimFile(id), { force: true }); }
   });
 
 test.each([false, true])("the largest root beyond 32 small roots leads the sweep (pressure=%s)", async pressure => {

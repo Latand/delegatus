@@ -1157,9 +1157,23 @@ export function attemptTempJournalPath(directory: string): string {
   return path.join(path.dirname(directory), `.delegatus-sweep-${createHash("sha256").update(directory).digest("hex")}.json`);
 }
 
-function readAttemptIntent(journal: string, scratch: string) {
+/** Pin the actual parent across a claim, including when a stable ancestor
+ * alias is part of the registered (and hashed) directory name. */
+export function attemptParentBinding(directory: string): string | null {
+  const parent = path.dirname(directory);
+  const stat = fs.statSync(parent, { throwIfNoEntry: false });
+  if (!stat) {
+    if (fs.lstatSync(parent, { throwIfNoEntry: false })) throw new Error("attempt parent unavailable");
+    return null;
+  }
+  if (!stat.isDirectory()) throw new Error("attempt parent changed");
+  return `${stat.dev}:${stat.ino}:${fs.realpathSync(parent)}`;
+}
+
+function readAttemptIntent(journal: string, scratch: string, pinnedParent?: string) {
   try {
-    if (path.dirname(journal) !== scratch || fs.realpathSync(scratch) !== scratch) return null;
+    if (path.dirname(journal) !== scratch || (pinnedParent === undefined
+      ? fs.realpathSync(scratch) !== scratch : attemptParentBinding(journal) !== pinnedParent)) return null;
     const parent = fs.lstatSync(scratch), file = fs.lstatSync(journal);
     if (!parent.isDirectory() || parent.isSymbolicLink() || process.getuid && parent.uid !== process.getuid()
       || !file.isFile() || file.isSymbolicLink() || file.nlink !== 1 || file.size > 16384
@@ -1189,16 +1203,22 @@ function readAttemptIntent(journal: string, scratch: string) {
 /** Only a settled sweep or a writer holding a dead owner's claim can cancel
  * an empty intent. A native remover can rename the trash a second time.
  * An unreadable recovery binding is never proof of empty trash. */
-export function retireEmptyAttemptJournal(directory: string, expectedIdentity?: string): boolean {
+export function retireEmptyAttemptJournal(directory: string, expectedIdentity?: string, expectedParent?: string | null): boolean {
   const journal = attemptTempJournalPath(directory), parent = path.dirname(directory);
   try {
+    const pinned = attemptParentBinding(directory);
+    if (expectedParent !== undefined && pinned !== expectedParent) return false;
+    if (!pinned) return true;
     if (!fs.lstatSync(journal, { throwIfNoEntry: false })) {
-      // A dead owner may have dropped the intent just before exiting.
+      // The intent may have been unlinked first. Older claims cannot
+      // distinguish their own native tombstone from another root's.
       const prefix = `.delegatus-trash-${path.basename(directory)}-`;
-      return !fs.lstatSync(directory, { throwIfNoEntry: false }) && (!fs.lstatSync(parent, { throwIfNoEntry: false })
-        || !fs.readdirSync(parent).some(name => name.startsWith(prefix)));
+      const native = expectedIdentity ? `.delegatus-trash-claim-${expectedIdentity.replace(":", "-")}-` : ".delegatus-trash-claim-";
+      return !fs.lstatSync(directory, { throwIfNoEntry: false })
+        && !fs.readdirSync(parent).some(name => name.startsWith(prefix) || name.startsWith(native))
+        && !fs.lstatSync(journal, { throwIfNoEntry: false }) && attemptParentBinding(directory) === pinned;
     }
-    const intent = readAttemptIntent(journal, parent);
+    const intent = readAttemptIntent(journal, parent, pinned);
     if (!intent) return false;
     const { row, file } = intent;
     if (row.directory !== directory || row.cleaner !== undefined
@@ -1208,7 +1228,8 @@ export function retireEmptyAttemptJournal(directory: string, expectedIdentity?: 
       || fs.readdirSync(parent).some(name => name.startsWith(prefix))) return false;
     if (fs.lstatSync(directory, { throwIfNoEntry: false }) || fs.lstatSync(row.trash, { throwIfNoEntry: false })) return false;
     const current = fs.lstatSync(journal);
-    if (current.dev !== file.dev || current.ino !== file.ino || current.ctimeMs !== file.ctimeMs || current.nlink !== 1) return false;
+    if (current.dev !== file.dev || current.ino !== file.ino || current.ctimeMs !== file.ctimeMs || current.nlink !== 1
+      || attemptParentBinding(directory) !== pinned) return false;
     fs.unlinkSync(journal);
     return true;
   } catch { return false; }
