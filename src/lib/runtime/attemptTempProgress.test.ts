@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -15,14 +16,15 @@ import { SWEEP_YIELD_RSS_BYTES } from "@/lib/maintenance/limits";
 import { FileTransactionBusyError, type SweepLegacyProofGap, legacySweepWriterEnded, sweepAdmissionDecisions, sweepClaimRefusal, sweepLegacyProofPorts, sweepLegacyRefusal, withFileTransactionAsync } from "@/lib/state/fileTransaction";
 import { attemptRetentionCategory, attemptScratchCategories } from "@/lib/state/diskPressure";
 import { seatTickMachineLine } from "@/lib/monitor/seatTickSources";
-import { attemptTempSweepStatus } from "@/lib/tempSweep";
+import { protectedPathsFile } from "@/lib/maintenance/protectedPaths";
+import { scanProcesses, attemptTempSweepStatus } from "@/lib/tempSweep";
 import { attemptTempRemaining, ATTEMPT_TEMP_REPLY_MARGIN_MS, sweepMonotonicNow, withAttemptTempDeadline } from "./attemptTempDeadline";
 import * as evidenceCopies from "./attemptEvidenceCopies";
 import * as filesystem from "./attemptTempFilesystem";
 import { ATTEMPT_SCRATCH_EXPIRY_OFFSET_MS } from "./attemptScratchPolicy";
 import { attemptTempConfigParent } from "./attemptTempPaths";
 import { runAttemptTempSweep } from "./attemptTempProduction";
-import { AttemptTempStore, scheduledRootWindow } from "./attemptTempRetention";
+import { AttemptTempStore, scheduledRootWindow, sweepAttemptTemps, type AttemptTempSweepOptions } from "./attemptTempRetention";
 import { finishedLane } from "./attemptTempRetention.testSupport";
 import { plantKeepMarker, removeKeepMarkers } from "./keepMarker.testSupport";
 
@@ -195,6 +197,9 @@ test("unverified allocation and process reads keep both roots and publish curren
     expect(report().outcomes.map((row: { reasonCode: string }) => row.reasonCode)).toEqual(["allocation_incomplete", "process_scan_unverified"]);
     expect(passState("attempt-temp")).toMatchObject({ notBefore: null, last: { errors: 2, removed: 0 } });
     expect(references).toBe(0);
+    const status = attemptTempSweepStatus();
+    expect(status?.expired).toEqual({ roots: 2, bytes: store.bytes() });
+    expect(seatTickMachineLine(null, undefined, status)).toContain("2 expired roots");
     expect([opaque, uncertain].every(directory => fs.existsSync(directory))).toBeTrue();
     now += 31 * 60_000;
     expect(scheduledRootWindow(store.due(now, 1, true)[0]!)).toBe(30_000);
@@ -672,3 +677,281 @@ test("a large ledger finishes over bounded ticks when every helper reaches its m
     expect(store.owner(eligible[0]!)).toBeNull();
   } finally { clock.mockRestore(); store.close(); }
 }, 240_000);
+
+test("pressure visits large expired roots once per round and a new arrival waits behind the tail", () => {
+  const store = new AttemptTempStore();
+  try {
+    const [small, large] = register(store, ["1", "2"]) as [string, string];
+    store.measure(large, 2e9, now);
+    store.rootEligible(large, false);
+    expect(store.expiredScratch(now)).toEqual({ roots: 2, bytes: 2e9 + 4096 });
+    expect(store.largestExpired(now, 1)[0]?.directory).toBe(large);
+    store.defer(large, now + 60_000);
+    now += 61_000;
+    const [arrival] = register(store, ["3"]) as [string];
+    store.measure(arrival, 4e9, now);
+    expect(store.largestExpired(now, 1)[0]?.directory).toBe(small);
+    store.forget(small);
+    expect(store.largestExpired(now, 1)[0]?.directory).toBe(arrival);
+    store.retainRoot(large, now + 0.5);
+    expect(store.expiredScratch(now)).toEqual({ roots: 1, bytes: 4e9 });
+    expect(store.expiredScratch(now + 1)).toEqual({ roots: 2, bytes: 6e9 });
+  } finally { store.close(); }
+});
+
+test("an unreadable process inventory records one reason across ledger reopens and allows recovery", async () => {
+  savePipelines([finishedLane(root, new Date(NOW - 3 * DAY).toISOString())]);
+  const store = new AttemptTempStore();
+  const [directory] = register(store, ["4"]) as [string];
+  const log = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const unknown = () => runAttemptTempSweep({ ...ports, scan: () => ({ ...ports.scan(), unverified: true }) }, env);
+    expect((await unknown())?.outcomes[0]?.reasonCode).toBe("process_scan_unverified");
+    now += 60_000;
+    expect((await unknown())?.checked).toBe(0);
+    now += 31 * 60_000;
+    expect((await unknown())?.removed).toBe(0);
+    expect(log.mock.calls.filter(call => call[1] === "process_scan_unverified")).toHaveLength(1);
+    expect(fs.existsSync(directory)).toBeTrue();
+    now += 31 * 60_000;
+    expect((await runAttemptTempSweep(ports, env))?.removed).toBe(1);
+    expect(store.expiredScratch(now)).toEqual({ roots: 0, bytes: 0 });
+  } finally { log.mockRestore(); store.close(); }
+});
+
+test("a ledger entry outside both creation namespaces cannot extend the sweep", async () => {
+  savePipelines([finishedLane(root, new Date(NOW - 3 * DAY).toISOString())]);
+  const store = new AttemptTempStore();
+  try {
+    const directory = path.join(root, "llv-stage-999999");
+    fs.mkdirSync(directory);
+    fs.writeFileSync(path.join(directory, "payload"), "private");
+    store.register({ directory, launchId: "foreign", pipelineId: "retention-lane", retainUntilClose: true, createdAt: NOW - 5 * DAY });
+    store.retainRoot(directory, NOW - DAY);
+    const [safe] = register(store, ["1"]) as [string];
+    const report = await runAttemptTempSweep(ports, env);
+    expect(report?.outcomes).toContainEqual(expect.objectContaining({ directory, reasonCode: "root_ancestry_changed" }));
+    expect(fs.readFileSync(path.join(directory, "payload"), "utf8")).toBe("private");
+    expect(fs.existsSync(safe)).toBeFalse();
+  } finally { store.close(); }
+});
+
+test("a completed snapshot survives a later fence timeout and a helper restart, then sees a late pin", async () => {
+  savePipelines([finishedLane(root, new Date(NOW - 3 * DAY).toISOString())]);
+  const store = new AttemptTempStore();
+  const [directory] = register(store, ["5"]) as [string];
+  const nested = path.join(directory, "nested");
+  fs.mkdirSync(nested);
+  const tick = async (mode: string) => {
+    const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "attemptTempRetention.fixture.ts"),
+      "--production-report", String(now), "--fixture-container-inventory", "--fixture-mutation-fence=" + mode],
+    { stdout: "pipe", stderr: "pipe" });
+    const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(code, err).toBe(0);
+    return JSON.parse(out.trim().split("\n").at(-1)!);
+  };
+  try {
+    expect((await tick("timeout")).outcomes[0]?.reasonCode).toBe("mutation_fence_budget");
+    const { AttemptProtectionInventory } = await import("./attemptProtectionInventory");
+    expect(AttemptProtectionInventory.exists(directory)).toBeTrue();
+    plantKeepMarker(path.join(nested, ".delegatus-keep"));
+    now = store.owner(directory)!.checkedAt;
+    expect((await tick("observe")).outcomes[0]?.reasonCode).toBe("protection_changed");
+    expect(fs.existsSync(nested)).toBeTrue();
+    now = store.owner(directory)!.checkedAt;
+    expect((await tick("observe")).outcomes[0]?.reasonCode).toBe("keep_marker");
+    removeKeepMarkers();
+    now = store.owner(directory)!.checkedAt;
+    expect((await tick("observe")).removed).toBe(1);
+    expect(fs.existsSync(directory)).toBeFalse();
+  } finally { store.close(); }
+}, 60_000);
+
+const expiry = (): AttemptTempSweepOptions => ({ ...ports, scheduledOnly: true, requireExpired: true, now: () => now,
+  state: async () => "expired",
+  authority: async () => ({ state: "expired", expiresAt: NOW - DAY, revision: "fixed", isCurrent: () => true }) });
+
+test.each(["original", "quarantine"])("a separate internal gitdir protects local commits and edits at %s", async phase => {
+  const store = new AttemptTempStore();
+  const [directory] = register(store, ["1"]) as [string];
+  const repo = path.join(directory, "work"), metadata = path.join(directory, "metadata");
+  const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim();
+  try {
+    fs.mkdirSync(repo);
+    git("init", "-q", "--separate-git-dir", metadata);
+    fs.writeFileSync(path.join(repo, "tracked"), "committed");
+    git("add", "tracked");
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture", "commit", "-qm", "local");
+    const commit = git("rev-parse", "HEAD");
+    fs.writeFileSync(path.join(repo, "tracked"), "edit");
+    if (phase === "quarantine") fs.renameSync(path.join(repo, ".git"), path.join(repo, "pointer"));
+    const rename = fs.renameSync;
+    const move = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      rename(from, to);
+      if (phase === "quarantine" && from === directory && typeof to === "string")
+        rename(path.join(to, "work/pointer"), path.join(to, "work/.git"));
+    });
+    try {
+      const run = await sweepAttemptTemps(store, expiry());
+      expect(run).toMatchObject({ removed: 0, errors: 0 });
+      expect(run.outcomes[0]?.reasonCode).toBe("git_boundary");
+      expect(move.mock.calls.some(([from]) => from === directory)).toBe(phase === "quarantine");
+    } finally { move.mockRestore(); }
+    expect(git("rev-parse", "HEAD")).toBe(commit);
+    expect(git("show", "HEAD:tracked")).toBe("committed");
+    expect(fs.readFileSync(path.join(repo, "tracked"), "utf8")).toBe("edit");
+  } finally { store.close(); }
+});
+
+test.skipIf(process.platform !== "linux")("a live relative argument with spaces keeps its symlink input until exit", async () => {
+  const store = new AttemptTempStore();
+  const [directory] = register(store, ["1"]) as [string];
+  const cwd = path.join(root, "consumer"), proc = path.join(root, "proc"), payload = path.join(directory, "payload");
+  fs.mkdirSync(cwd); fs.mkdirSync(proc);
+  fs.writeFileSync(payload, "data");
+  fs.symlinkSync(payload, path.join(cwd, "input file"));
+  const child = Bun.spawn(["sh", "-c", 'cat "$1" && read -r line', "fixture", "input file"], {
+    cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { PATH: process.env.PATH },
+  });
+  const errors = new Response(child.stderr).text();
+  const reader = child.stdout.getReader();
+  try {
+    try {
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe("data");
+      fs.symlinkSync("/proc/" + child.pid, path.join(proc, String(child.pid)));
+      const scan = () => scanProcesses(proc);
+      expect(scan().processes[0]?.references).toContain("input file");
+      expect(filesystem.attemptProcessReferencesClear(directory, directory, scan())).toBeFalse();
+      const run = await sweepAttemptTemps(store, { ...expiry(), scan,
+        references: (original, current, sample) => filesystem.attemptReferencesClear(original, current, sample, async () => true) });
+      expect(run.removed).toBe(0);
+      expect(fs.readFileSync(payload, "utf8")).toBe("data");
+    } finally {
+      child.stdin.write("done\n"); child.stdin.end();
+      await Promise.all([reader.read(), errors, child.exited]);
+    }
+    expect(child.exitCode, await errors).toBe(0);
+    now = store.owner(directory)!.checkedAt;
+    expect((await sweepAttemptTemps(store, { ...expiry(), scan: () => scanProcesses(proc) })).removed).toBe(1);
+  } finally { store.close(); }
+});
+
+test.each(["original", "trash", "malformed"])("the protected list changes after rename (%s)", async mode => {
+  const store = new AttemptTempStore();
+  const [directory] = register(store, ["1"]) as [string];
+  const file = protectedPathsFile(), payload = path.join(directory, "payload");
+  fs.writeFileSync(payload, "data");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "{}");
+  const log = spyOn(console, "error").mockImplementation(() => {});
+  let changed = false;
+  try {
+    const run = await sweepAttemptTemps(store, { ...expiry(), references: async (original, current) => {
+      if (current !== original && !changed) {
+        changed = true;
+        fs.writeFileSync(file, mode === "malformed" ? "{" : JSON.stringify({ paths: [
+          { path: path.join(mode === "original" ? original : current, "payload"), reason: "retain" }] }));
+      }
+      return true;
+    } });
+    expect(changed).toBeTrue();
+    expect(run.outcomes[0]?.reasonCode).toBe("skipped_protected");
+    expect(fs.readFileSync(payload, "utf8")).toBe("data");
+    if (mode === "malformed") {
+      now = store.owner(directory)!.checkedAt;
+      expect((await sweepAttemptTemps(store, expiry())).outcomes[0]?.reasonCode).toBe("skipped_protected");
+      expect(log.mock.calls.filter(call => String(call[1]).includes("invalid JSON"))).toHaveLength(1);
+    }
+    fs.writeFileSync(file, "{}");
+    now = store.owner(directory)!.checkedAt;
+    expect((await sweepAttemptTemps(store, expiry())).removed).toBe(1);
+  } finally { log.mockRestore(); store.close(); }
+});
+
+test("a keep marker added during free-space accounting revokes native dispatch", async () => {
+  const store = new AttemptTempStore();
+  const [directory] = register(store, ["1"]) as [string];
+  fs.writeFileSync(path.join(directory, "payload"), "data");
+  const statfs = fs.statfsSync;
+  let pinned = false;
+  const read = spyOn(fs, "statfsSync").mockImplementation(((file: fs.PathLike, options: never) => {
+    if (file === path.dirname(directory) && !pinned) {
+      const trash = fs.readdirSync(file).find(name => name.startsWith(".delegatus-trash-"));
+      if (trash) { plantKeepMarker(path.join(file, trash, ".delegatus-keep")); pinned = true; }
+    }
+    return statfs(file, options);
+  }) as typeof fs.statfsSync);
+  try {
+    const run = await sweepAttemptTemps(store, expiry());
+    expect(pinned).toBeTrue();
+    expect(run).toMatchObject({ removed: 0, reclaimedBytes: 0 });
+    expect(fs.readFileSync(path.join(directory, "payload"), "utf8")).toBe("data");
+    expect(fs.existsSync(path.join(directory, ".delegatus-keep"))).toBeTrue();
+  } finally { read.mockRestore(); store.close(); }
+});
+
+test("ordinary log metadata changes allow all three visits to retire on the first pass", async () => {
+  const store = new AttemptTempStore();
+  const directories = register(store, ["1", "2", "3"]);
+  const checkout = path.join(root, "checkout"), log = path.join(checkout, "log");
+  fs.mkdirSync(path.join(checkout, ".git"), { recursive: true }); fs.writeFileSync(log, "");
+  const visited = new Set<string>();
+  try {
+    const run = await sweepAttemptTemps(store, { ...expiry(),
+      authority: async () => ({ state: "expired", revision: "fixed", isCurrent: () => true, checkout }),
+      references: async original => {
+        if (!visited.has(original)) { visited.add(original); fs.utimesSync(log, 1, visited.size); }
+        return true;
+      },
+    });
+    expect(visited.size).toBe(3);
+    expect(run.removed).toBe(3);
+    expect(directories.some(file => fs.existsSync(file))).toBeFalse();
+  } finally { store.close(); }
+});
+
+test.skipIf(process.platform !== "linux").each(["short", "restored", "listing", "modified listing"])(
+  "fresh helpers resume an interrupted protection snapshot (%s)", async scenario => {
+    const store = new AttemptTempStore();
+    const [directory] = register(store, ["1"]) as [string];
+    const nested = path.join(directory, "nested");
+    fs.mkdirSync(nested);
+    for (let i = 0; i < 8; i++) fs.writeFileSync(path.join(nested, String(i)), "payload");
+    const tick = async (mode: string) => {
+      now = Math.max(now, store.owner(directory)!.checkedAt);
+      const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "attemptTempRetention.fixture.ts"),
+        "--snapshot-slice", String(now), mode, directory], { stdout: "pipe", stderr: "pipe" });
+      const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+      expect(code, err).toBe(0);
+      return JSON.parse(out.trim().split("\n").at(-1)!);
+    };
+    try {
+      if (scenario.endsWith("listing")) {
+        expect((await tick("listing")).names).toHaveLength(4);
+        const firstPage = await tick("listing");
+        expect(firstPage.names.length).toBeGreaterThan(0);
+        if (scenario === "listing") {
+          const seen = [...firstPage.names];
+          for (let i = 0; i < 4 && fs.existsSync(directory); i++) {
+            const next = await tick("listing");
+            expect(next.names.length).toBeLessThanOrEqual(4);
+            seen.push(...next.names);
+          }
+          expect(seen.sort()).toEqual(["0", "1", "2", "3", "4", "5", "6", "7"]);
+          expect(fs.existsSync(directory)).toBeFalse();
+          return;
+        }
+      } else {
+        const first = await tick(scenario);
+        expect(first.result.outcomes[0]?.reasonCode).toBe(scenario === "short" ? "tick_budget" : "root_budget");
+        expect(first.names).toHaveLength(scenario === "short" ? 8 : 16);
+        expect((await tick(scenario)).names).toEqual([]);
+      }
+      plantKeepMarker(path.join(nested, ".delegatus-keep"));
+      expect((await tick("resume")).result.outcomes[0]?.reasonCode).toBe("protection_changed");
+      expect((await tick("resume")).result.outcomes[0]?.reasonCode).toBe("keep_marker");
+      expect(fs.readFileSync(path.join(nested, "7"), "utf8")).toBe("payload");
+      removeKeepMarkers();
+      expect((await tick("resume")).result.removed).toBe(1);
+    } finally { store.close(); }
+  }, 60_000);
