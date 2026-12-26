@@ -892,7 +892,8 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
         if (log && existsSync(log)) {
           const output = readFileSync(log, "utf8").trimEnd();
           if (output) say(output);
-          if (step.name === "privacy" && outcome.code === 75 && !outcome.leaked && output === "privacy publication slot unavailable") {
+          if (step.name === "privacy" && outcome.code === 75 && !outcome.leaked
+            && /^(?:gate-runner: waiting for the privacy publication slot\r?\n)?privacy publication slot unavailable$/.test(output)) {
             throw new AdmittedGateFailed(75, "pre-push: no verdict from privacy admission");
           }
         }
