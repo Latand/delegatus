@@ -84,8 +84,7 @@ const settledOwner = `coalesce((
       AND json_extract(r.value_json,'$.settledDelivery.state') IN ('delivered','failed'))
   ))`;
 
-/** Read the narrow dependencies of a settled row, leaving the payload in
- * SQLite. Repair and liveness have their own indexed selections. */
+/** Read the narrow dependencies of a settled row, leaving the payload in SQLite. */
 export function deliveryHeaderSql(collection: DeliveryCollection, keyed: boolean): string {
   const predicate = collection === "deliveryOperationOwners"
     ? settledOwner
@@ -100,9 +99,17 @@ export function deliveryHeaderSql(collection: DeliveryCollection, keyed: boolean
   const claims = collection === "receipts"
     ? "CASE WHEN json_type(value_json,'$.launchProfile.mcpServers')='array' THEN json_extract(value_json,'$.launchProfile.mcpServers') END"
     : "NULL";
+  // Capture the stored predicate before normalization can discard a legacy
+  // pane. An empty session still permits a match by structured operation id.
+  const host = collection === "receipts" ? `
+    r.rowid AS host_order,
+    CASE WHEN c.archive_id IS NULL AND (json_extract(value_json,'$.verifiedHost.agent') IS NOT NULL
+      OR json_extract(value_json,'$.pane.panePid') IS NOT NULL)
+      THEN coalesce(json_extract(value_json,'$.key.engine')||':'||json_extract(value_json,'$.key.sessionId'),'')
+    END AS host_session,` : "";
   // Visit compatibility keys too. Filtering them in WHERE could spend a
   // whole slice walking a long archived run before returning one live row.
-  return `SELECT r.row_key,r.row_order,c.archive_id,
+  return `SELECT r.row_key,r.row_order,c.archive_id,${host}
     CASE WHEN c.archive_id IS NULL AND NOT coalesce((${predicate}),0) THEN value_json END AS value_json,
     CASE WHEN c.archive_id IS NULL THEN ${operation} END AS operation_id,
     CASE WHEN c.archive_id IS NULL THEN ${claims} END AS servers,

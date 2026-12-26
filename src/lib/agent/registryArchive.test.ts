@@ -320,8 +320,115 @@ test("fleet liveness census skips archived dead entries and completed dead-host 
   expect(metrics.reads).toBeLessThanOrEqual(8);
 });
 
-test("liveness receipt session probes seek selected keys with the old membership and order", () => {
+test.skipIf(process.platform !== "linux")("empty wake and host lookups leave receipt pages unread", () => {
+  const { open, initial } = fixture();
+  const entry = initial.entries[`codex:${id(1)}`]!;
+  const receipt = initial.receipts["archive-launch-0"]!;
+  initial.receipts = {};
+  for (let i = 0; i < 512; i++) {
+    const key = { engine: "codex" as const, sessionId: id(i) };
+    const launchId = `launch-${id(i)}`;
+    initial.entries[`codex:${id(i)}`] = { ...entry, key, status: "unhosted", structuredHostOperationId: launchId };
+    initial.receipts[launchId] = { ...receipt, launchId, key, state: "completed", verifiedHost: null, pane: null,
+      launchDisplay: { prompt: "x".repeat(8192), echo: "fixture", images: 0 } };
+  }
+  const store = open();
+  const db = (store as unknown as { db: Database }).db;
+  db.exec("PRAGMA mmap_size=0");
+  const file = store.readOnlySnapshot().file;
+  // Count reads on this thread, even when the kernel has every page cached.
+  const calls = () => Number(/^syscr: (\d+)/m.exec(fs.readFileSync("/proc/thread-self/io", "utf8"))![1]);
+  const reads = (select: () => void) => {
+    db.exec("PRAGMA shrink_memory");
+    const before = calls();
+    select();
+    return calls() - before;
+  };
+  const wakes = reads(() => expect(store.pendingOperatorLaunchWakes(32)).toEqual([]));
+  const hosts = reads(() => {
+    const rows = registryLivenessRows(file);
+    expect(rows.entries).toHaveLength(512);
+    expect(rows.receipts).toEqual([]);
+  });
+  // Allow the small entry projection, journal, schema and the counter itself.
+  expect(wakes, `wakes=${wakes}, hosts=${hosts}`).toBeLessThan(32);
+  expect(hosts).toBeLessThan(64);
+});
+
+test("pending operator wakes preserve the limit and order on current and older files", () => {
   const { open, initial, filename } = fixture();
+  for (const [i, state] of (["pending", "recorded", "pending", "reserved", "pending"] as const).entries()) {
+    const launchId = `wake-${i}`;
+    initial.receipts[launchId] = { ...initial.receipts["archive-launch-0"]!, launchId,
+      createdAt: i === 4 ? "2026-01-01T00:00:00Z" : "2026-01-02T00:00:00Z",
+      operatorLaunchWake: { project: "fixture", state } };
+  }
+  const store = open();
+  const check = (reader: SqliteAgentRegistryStore) => {
+    expect(reader.pendingOperatorLaunchWakes(2).map(row => row.launchId)).toEqual(["wake-4", "wake-0"]);
+    expect(reader.pendingOperatorLaunchWakes(8).map(row => row.launchId)).toEqual(["wake-4", "wake-0", "wake-2"]);
+  };
+  check(store);
+  const db = new Database(filename);
+  try { db.run("DROP INDEX registry_operator_launch_wakes"); } finally { db.close(); }
+  const reader = new SqliteAgentRegistryStore(filename, { initialSnapshot: initial, normalize: normalizeRegistry, readOnly: true });
+  stores.push(reader);
+  check(reader);
+});
+
+function eagerReader({ filename, initial }: ReturnType<typeof fixture>) {
+  const prior = process.env.LLV_REGISTRY_EAGER_DELIVERIES;
+  try {
+    process.env.LLV_REGISTRY_EAGER_DELIVERIES = "1";
+    const reader = new SqliteAgentRegistryStore(filename, { initialSnapshot: initial, normalize: normalizeRegistry, readOnly: true });
+    stores.push(reader);
+    return reader;
+  } finally {
+    if (prior === undefined) delete process.env.LLV_REGISTRY_EAGER_DELIVERIES;
+    else process.env.LLV_REGISTRY_EAGER_DELIVERIES = prior;
+  }
+}
+
+test("settled host headers match eager SQL across archive, peer changes and held views", async () => {
+  const f = fixture();
+  const { entries, receipts } = f.initial;
+  const entry = entries[`codex:${id(1)}`]!;
+  const pid = { pid: 42, startIdentity: "fixture" };
+  const host = { kind: "tmux" as const, endpoint: "fixture", server: pid, paneId: "pane",
+    panePid: pid, windowName: "fixture", agent: pid, argv: [] };
+  const pane = { endpoint: "fixture", server: pid, paneId: "pane", target: "fixture", panePid: pid };
+  entry.structuredHostOperationId = "operation";
+  const template = receipts["archive-launch-0"]!;
+  for (const launchId of ["host", "pane", "both", "neither", "operation", "cold"]) {
+    receipts[launchId] = { ...template, launchId, key: launchId === "operation" ? null : launchId === "cold" ? template.key : entry.key,
+      verifiedHost: launchId === "neither" || launchId === "pane" ? null : host,
+      pane: launchId === "pane" || launchId === "both" ? pane : null };
+  }
+  const writer = f.open();
+  archiveAll(writer);
+  writer.mutate(file => { file.entries[`codex:${id(0)}`]!.status = "idle"; });
+  const reader = f.open();
+  const eager = eagerReader(f);
+  const selected = (file: ReturnType<typeof normalizeRegistry>) => registryLivenessRows(file).receipts.map(row => row.launchId);
+  const held = (await reader.prepareReadOnlySnapshot()).file;
+  const before = ["archive-launch-2", "host", "pane", "both", "operation"];
+  expect(selected(held)).toEqual(before);
+  expect(selected(eager.readOnlySnapshot().file)).toEqual(before);
+  writer.mutate(file => {
+    file.receipts.host!.verifiedHost = null;
+    file.receipts.neither!.verifiedHost = host;
+    file.receipts.operation!.verifiedHost = null;
+  });
+  const after = ["archive-launch-2", "pane", "both", "neither"];
+  expect(selected((await reader.prepareReadOnlySnapshot()).file)).toEqual(after);
+  expect(selected(eager.readOnlySnapshot().file)).toEqual(after);
+  expect(selected(held)).toEqual(before);
+  expect(selected(f.open().readOnlySnapshot().file)).toEqual(after);
+});
+
+test("eager liveness receipt session probes seek selected keys with the old membership and order", () => {
+  const f = fixture();
+  const { open, initial, filename } = f;
   const template = initial.receipts["archive-launch-0"]!;
   const pane = { panePid: { pid: 42, startIdentity: "fixture" } } as NonNullable<typeof template.pane>;
   const add = (launchId: string, session: number, hosted = true) => {
@@ -340,7 +447,9 @@ test("liveness receipt session probes seek selected keys with the old membership
   add("missing-entry", 99);
   const store = open();
   archiveAll(store);
-  const snapshot = store.readOnlySnapshot().file;
+  const snapshot = eagerReader(f).readOnlySnapshot().file;
+  expect(registryLivenessRows(store.readOnlySnapshot().file).receipts)
+    .toEqual(registryLivenessRows(snapshot).receipts);
   const querySpy = spyOn(Database.prototype, "query");
   let sql: string;
   try {

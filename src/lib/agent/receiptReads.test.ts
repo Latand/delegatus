@@ -158,13 +158,14 @@ test.each([...receiptHotCallers])("%s keeps receipt work narrow with retained hi
 test("empty and absent receipt selections do no payload work", async () => {
   const f = fixture();
   await f.store.prepareRecoveryIndexes();
-  const { plans } = observeReceiptSelections(f.store);
-  f.reset();
   const view = f.store.readOnlySnapshot().file;
+  // Measure the selection separately from building the archive headers.
+  const { plans } = observeReceiptSelections(f.store);
   f.reset();
   expect(registryRowsMatching(view, "receipts", "conversationId", [])).toEqual([]);
   expect(plans).toEqual([]);
   expect(registryRowsMatching(view, "receipts", "conversationId", ["missing", "also-missing", "missing"])).toEqual([]);
+  expect(plans.length).toBeGreaterThan(0);
   expect(f.reads()).toBe(0);
   expect(plans.filter(detail => /(?:SCAN|SEARCH) (registry_rows|registry_hot_rows|a)( |$)/.test(detail) && !detail.includes("<expr>=?"))).toEqual([]);
 });
