@@ -153,6 +153,8 @@ type StartupPassState = {
   generation?: string | null;
   checkpoint?: StartupPassCheckpoint;
   replacedHosts?: Map<string, SessionKey>;
+  /** Live hosts a refused pass did not count, while that import is owed. */
+  owedWorkers?: Map<string, SessionKey>;
   retained?: AdoptedStructuredHost[];
   recoveries?: OrchestratorRestartRecoveryTarget[];
   pending?: Promise<AdoptedStructuredHost[]>;
@@ -4097,16 +4099,25 @@ async function adoptStructuredHostsPass(
     const rows = await startupStructuredHostEntries(adoptionSnapshot, assertActive);
     // The controller upgrade opens the ordinary store, which can migrate
     // legacy files. Only open it after strict startup admission succeeded.
+    // A refused pass leaves its imports owed to a retry of their own.
+    const owedWorkers = new Map<string, SessionKey>();
     if (!resumeDeferred && !authorityUnavailable) await adoptCloudWorkers(assertActive);
     if (!resumeDeferred) for (const entry of rows) {
       if (!entry.structuredHost?.process || processIdentityStatus(entry.structuredHost.process) !== "alive") continue;
-      if (authorityUnavailable && deferredHostKeys.has(sessionKeyId(entry.key))) continue;
+      if (authorityUnavailable && deferredHostKeys.has(sessionKeyId(entry.key))) {
+        owedWorkers.set(sessionKeyId(entry.key), { ...entry.key });
+        continue;
+      }
       assertActive();
       try { await recoverWorker(registry, registry.conversationForPath(entry.artifactPath), entry, undefined, true); }
       catch (error) {
         if (!(error instanceof WorkerRecoveryHeld)) throw error;
         workerHeld(entry);
       }
+    }
+    if (!resumeDeferred) {
+      startupPassState(registry).owedWorkers = authorityUnavailable ? owedWorkers : undefined;
+      if (authorityUnavailable) scheduleOwedWorkerImport(dependencies, registry, owedWorkers);
     }
     const movingHosts = new Set<string>();
     if (signals.changedForAdoption) {
@@ -4999,6 +5010,55 @@ function scheduleOrphanFollowUp(
 function scheduleOutsidePass(dependencies: StructuredStartupDependencies): NonNullable<StructuredStartupDependencies["schedule"]> {
   const schedule = dependencies.schedule ?? ((callback, delayMs) => setTimeout(callback, delayMs));
   return (callback, delayMs) => schedule(() => startupReadBudget.exit(() => outsideStartupWork(callback)), delayMs);
+}
+
+/** Retries the worker import a refused full pass left owed. That pass still
+    completes, and no later one imports, so until this succeeds an upgraded
+    store admits no new worker. The ordinary store stays closed while pipeline
+    authority is refused. A newer full pass replaces the owed set. */
+function scheduleOwedWorkerImport(
+  dependencies: StructuredStartupDependencies,
+  registry: AgentRegistry,
+  owed: Map<string, SessionKey>,
+  delayMs = DEFERRED_STARTUP_REPROBE_INITIAL_MS,
+): void {
+  const state = startupPassState(registry);
+  const assertActive = () => {
+    dependencies.signal?.throwIfAborted();
+    dependencies.assertActive?.();
+  };
+  scheduleOutsidePass(dependencies)(async () => {
+    if (state.owedWorkers !== owed) return;
+    try { assertActive(); } catch { return; }
+    try {
+      await withViewerOperation("runtime.startup-row", async () => {
+        if (!await withPipelineStartupAdmission(async available => available, "importing owed workers",
+          dependencies.observeLeaseHold, true, { signal: dependencies.signal })) return;
+        await adoptCloudWorkers(assertActive, async () => {
+          for (const [id, key] of owed) {
+            assertActive();
+            const entry = registry.hostEntry(key);
+            if (entry?.structuredHost?.process && processIdentityStatus(entry.structuredHost.process) === "alive") {
+              try { await recoverWorker(registry, registry.conversationForPath(entry.artifactPath), entry, undefined, true); }
+              catch (error) {
+                if (!(error instanceof WorkerRecoveryHeld)) throw error;
+                continue;
+              }
+            }
+            owed.delete(id);
+          }
+        });
+        if (owed.size === 0 && state.owedWorkers === owed) state.owedWorkers = undefined;
+      });
+    } catch (error) {
+      console.error("[structured hosts] owed worker import failed; retrying", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    if (state.owedWorkers === owed) {
+      scheduleOwedWorkerImport(dependencies, registry, owed, Math.min(delayMs * 2, DEFERRED_STARTUP_REPROBE_MAX_MS));
+    }
+  }, delayMs).unref?.();
 }
 
 function scheduleDeferredStartupReprobe(

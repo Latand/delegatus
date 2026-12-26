@@ -219,6 +219,90 @@ test("startup imports an existing Cloud task once and retains an uncertain submi
   expect(submits).toHaveLength(1);
 }, 30000);
 
+test("a boot refused pipeline authority counts its workers and admits new ones once authority returns", async () => {
+  const { fixture, submitted, lane } = await import("./engine.cloud.fixture");
+  const { AgentRegistry, Database, fs, path, spawn, stopFixtureProcess } = await import("./engine.fixture");
+  const { withPipelineMutation } = await import("./store");
+  const { initializeStateCollections } = await import("@/lib/state/sqliteStateStore");
+  const { captureProcessIdentity } = await import("@/lib/processIdentity");
+  const { projectForCwd } = await import("@/lib/scanner/describe");
+  const { RuntimeJournal } = await import("@/runtime-host/journal");
+  const { adoptStructuredHostsAtStartup } = await import("@/lib/runtime/startup");
+  const { bindStructuredDeliveryQueue } = await import("@/lib/runtime/structuredDeliveryController");
+  const { addStructuredRestartConversation, runtimeJournalClient } = await import("@/lib/runtime/startupRecipient.fixture");
+  const { h } = await fixture();
+  await submitted(h);
+  const legacy = lane();
+  const attempt = legacy.runs[0]!.attempts.at(-1)!;
+  await releaseWorker(attempt.workerGrant!.id, "verified-exit");
+  delete attempt.workerGrant;
+  savePipelines([legacy]);
+
+  // One live pipeline host: refused evidence fences it, so the pass skips it.
+  const directory = fs.mkdtempSync(path.join(process.env.LLV_STATE_DIR!, "refused-boot-"));
+  const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
+  const engine = spawn("sleep", ["120"], { stdio: "ignore" });
+  const key = { engine: "codex" as const, sessionId: "bbbbbbbb-4444-0444-0444-bbbbbbbbbbbb" };
+  const { conversation } = addStructuredRestartConversation(registry, directory, { ...key, status: "idle", turn: "idle" });
+  registry.rememberMembership(conversation.id, { kind: "pipeline", containerId: "previous",
+    role: "builder", stageId: "build", stageOrder: 0, round: 1, slot: "build:1", parentConversationId: null });
+  const entry = registry.hostEntry(key)!;
+  registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, process: captureProcessIdentity(engine.pid!) } });
+
+  const filename = path.join(process.env.LLV_STATE_DIR!, "state.sqlite");
+  const db = new Database(filename);
+  db.exec(`DELETE FROM pipeline_controller_work WHERE kind='legacy-cloud';
+    UPDATE pipeline_controller_work_meta SET version=2`);
+  initializeStateCollections(filename, []);
+  const fenced = () => !!db.query("SELECT 1 FROM worker_cloud_upgrade").get();
+  expect(fenced()).toBe(true);
+
+  const request = (project: string) => acquireWorker({ owner: "lane:new", generation: "one", project, kind: "local" });
+  const hostProject = projectForCwd(directory)!;
+  for (const project of [legacy.project, hostProject]) setProjectWorkerLimit(project, 1, actor, null);
+  let timers: Array<() => unknown> = [];
+  const elapse = async () => { for (const run of timers.splice(0)) await run(); };
+  const boot = () => adoptStructuredHostsAtStartup({ registry, client: runtimeJournalClient(journal), orchestratorSeats: () => [],
+    refreshTranscriptState: async () => {}, resolveCodexOwner: () => null, resolveClaudeOwner: () => null,
+    adopt: async () => [], adoptClaude: async () => [],
+    schedule: callback => { timers.push(callback); return { unref() {} }; } });
+  const lockWait = process.env.LLV_PIPELINE_LOCK_WAIT_MS;
+  process.env.LLV_PIPELINE_LOCK_WAIT_MS = "400";
+  const held = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const writer = withPipelineMutation(async () => { held.resolve(); await release.promise; });
+  try {
+    await held.promise;
+    await boot();
+    // Authority is still refused: a retry keeps the fence and stays owed.
+    await elapse();
+    expect(fenced()).toBe(true);
+    expect(activeWorkers()).toEqual([]);
+    expect((await request("elsewhere")).hold?.reason).toBe("unavailable");
+    release.resolve();
+    await writer;
+    for (let round = 0; round < 3; round++) {
+      await elapse();
+      await boot();
+    }
+    expect(fenced()).toBe(false);
+    expect(activeWorkers().map(row => [row.kind, row.project]).sort()).toEqual([["cloud", legacy.project], ["helper", hostProject]].sort());
+    expect((await request(legacy.project)).hold).toMatchObject({ reason: "capacity", running: 1 });
+    expect((await request(hostProject)).hold).toMatchObject({ reason: "capacity", running: 1 });
+    expect((await request("elsewhere")).grant).toMatchObject({ before: 0, after: 1 });
+  } finally {
+    release.resolve();
+    await writer;
+    timers = [];
+    if (lockWait === undefined) delete process.env.LLV_PIPELINE_LOCK_WAIT_MS;
+    else process.env.LLV_PIPELINE_LOCK_WAIT_MS = lockWait;
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    await stopFixtureProcess(engine);
+    journal.close();
+    db.close();
+  }
+}, 30000);
+
 test("Git guard refusal survives registry reopen and releases exactly one retry at limit one", async () => {
   const { AgentRegistry, setAgentRegistryForTests, defaultPipelinePorts, accountManager, spyOn, path } = await import("./engine.fixture");
   const runtime = await import("@/lib/runtime/client");

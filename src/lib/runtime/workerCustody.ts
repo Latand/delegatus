@@ -111,8 +111,10 @@ async function coordinationRole(registry: AgentRegistry, conversation: RegistryC
     || !!productionDeputyPrincipal(conversation.id);
 }
 
-/** Upgrade only. Remote execution has no local process to import at boot. */
-export async function adoptCloudWorkers(assertActive: () => void) {
+/** Upgrade only. Remote execution has no local process to import at boot.
+ * `importHosts` counts live hosts a refused boot skipped before new workers
+ * are admitted again. */
+export async function adoptCloudWorkers(assertActive: () => void, importHosts?: () => Promise<void>) {
   const { selectControllerPipelines, resumePipelineControllerUpgrade } = await import("@/lib/pipelines/store");
   const { sharedStateReadonlyDatabase, stateTransactionAsync } = await import("@/lib/state/sqliteStateStore");
   const { statePath } = await import("@/lib/configDir");
@@ -133,6 +135,7 @@ export async function adoptCloudWorkers(assertActive: () => void) {
       if (result.hold && result.hold.reason !== "predecessor") throw new WorkerRecoveryHeld();
     }
   }
+  await importHosts?.();
   if (upgrading) await stateTransactionAsync(file, "worker.cloud-adoption", db => {
     assertActive();
     db.exec("DELETE FROM worker_cloud_upgrade WHERE id=1");
