@@ -495,16 +495,19 @@ test("an old lane without delivery custody still reconciles its hosts", async ()
   expect(laneFinish(final).finished).toBeTrue();
 });
 
-test("a legacy close report without the root copy still reconciles", async () => {
-  const f = host(21, { pid: MISSING_PID, startIdentity: "old-start" });
+test.each(["unconfirmed", "still running"] as const)("a legacy close report of %s hosts without the root copy still reconciles", async kind => {
+  const f = host(kind === "unconfirmed" ? 21 : 121, { pid: MISSING_PID, startIdentity: "old-start" });
   const record = lane([f], "closed");
-  record.closeReport!.unconfirmed = record.unconfirmedHosts!.map(item => ({ ...item }));
-  record.closeReport!.stillRunning = [];
+  if (kind === "unconfirmed") {
+    record.closeReport!.unconfirmed = record.unconfirmedHosts!.map(item => ({ ...item }));
+    record.closeReport!.stillRunning = [];
+  }
+  record.runs[0]!.attempts[0]!.gitRetiredLaunchId = f.target.launchId;
   delete record.unconfirmedHosts;
   savePipelines([record]);
   await tickPipelinesController([], ports());
   const final = loadPipelines()[0]!;
-  expect(final.closeReport!.unconfirmed).toEqual([]);
+  expect(final.closeReport).toMatchObject({ unconfirmed: [], stillRunning: [] });
   expect(laneFinish(final).finished).toBeTrue();
 });
 

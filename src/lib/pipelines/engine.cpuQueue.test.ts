@@ -111,5 +111,14 @@ test.each([false, true])("stage activation uses task priority (%s) independently
     await tickPipelines([], ports);
     expect(launches).toHaveLength(2);
     expect(loadPipelines().every(p => !p.stateDetail?.startsWith("Waiting for the CPU queue"))).toBe(true);
-  } finally { queue.close(); savePipelines([]); saveTasks([]); }
+  } finally {
+    queue.close();
+    const { releaseWorker } = await import("@/lib/state/workerSlots");
+    for (const lane of loadPipelines()) {
+      const grant = lane.runs[0]?.attempts[0]?.workerGrant;
+      if (grant) await releaseWorker(grant.id, "verified-exit");
+    }
+    savePipelines([]);
+    saveTasks([]);
+  }
 });

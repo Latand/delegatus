@@ -10,6 +10,7 @@ import { procBackend } from "@/lib/proc";
 import { mappedFileIdentity } from "@/lib/processFileIdentity";
 import { AgentRegistry, agentRegistry, closeAgentRegistryForTests, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { plantKeepMarker, removeKeepMarkers } from "./runtime/keepMarker.testSupport";
+import { protectedPathsFile } from "./maintenance/protectedPaths";
 import { SWEEP_RSS_CAP_BYTES } from "./maintenance/limits";
 
 import {
@@ -72,6 +73,35 @@ function tempRoot(): string {
   made.push(directory);
   return directory;
 }
+
+test.each(["fresh", "replay"])("a %s trash dispatch rechecks protection after the final callback", async mode => {
+  const scratch = tempRoot(), directory = path.join(scratch, "llv-stage-protected");
+  const file = protectedPathsFile(), journal = attemptTempJournalPath(directory);
+  fs.mkdirSync(directory);
+  fs.writeFileSync(path.join(directory, "payload"), "retained");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const previous = fs.existsSync(file) ? fs.readFileSync(file) : null;
+  let trash = "";
+  const dispatch = (target: string) => {
+    trash = target;
+    fs.writeFileSync(file, JSON.stringify({ paths: [{ path: target, reason: "late hold" }] }));
+    return true;
+  };
+  try {
+    if (mode === "fresh") {
+      expect(await removeTreeViaTrash(directory, { journal, disposable: true, held: () => false, dispatch })).toBeFalse();
+    } else {
+      await expect(removeTreeViaTrash(directory, { journal, disposable: true, held: () => false,
+        remove: async (_, start) => { start(); throw new Error("interrupted"); } })).rejects.toThrow("interrupted");
+      expect(await finishTreeTrash(journal, () => false, undefined, undefined, true, dispatch)).toBeFalse();
+    }
+    expect(trash).not.toBe("");
+    expect(fs.readFileSync(path.join(mode === "fresh" ? directory : trash, "payload"), "utf8")).toBe("retained");
+  } finally {
+    if (previous) fs.writeFileSync(file, previous);
+    else fs.rmSync(file, { force: true });
+  }
+});
 
 test("a process restart resolves an inode-claimed quarantine and completes its journaled removal", async () => {
   const scratch = tempRoot(), directory = path.join(scratch, "llv-stage-recovery"), trash = path.join(scratch, ".delegatus-trash-llv-stage-recovery-first");

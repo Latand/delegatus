@@ -101,8 +101,9 @@ import path from "node:path";
    binary, so a packaged release with no checkout can still name the repository
    it deploys (#1321). */
 import viewerPackageManifest from "../../../package.json";
-import { effectiveWorkerLimit, projectWorkerLimit, readWorkerLimits, setMachineWorkerLimit, setProjectWorkerLimit, isWorkerLimit } from "@/lib/operator/workerLimit";
-import { projectWorkerCounts } from "@/lib/orchestrator/workerCount";
+import { effectiveWorkerLimit, setMachineWorkerLimit, setProjectWorkerLimit, isWorkerLimit } from "@/lib/operator/workerLimit";
+import { workerSnapshot } from "@/lib/state/workerSlots";
+import { isWorkerGrant, isWorkerHold } from "@/lib/state/workerPolicy";
 
 import { activeClaudeAccountId, claudeAccountsForPrivacy, listClaudeAccounts } from "@/lib/accounts/claude";
 import { activeCodexAccountId, codexAccountsForPrivacy, listCodexAccounts } from "@/lib/accounts/codex";
@@ -162,8 +163,8 @@ import { boardFor } from "@/lib/board/store";
 import { conversationDeliverabilityWithQueue } from "@/lib/conversation/deliverability";
 import { backoffDelayMs, DeadlineExceededError, deadlineSignal, systemScheduler, type DeadlineScheduler } from "@/lib/deadline";
 import { getFlowsWithPresets } from "@/lib/flows/store";
-import { pollLifecycleDigest, type LifecycleDigestRequest } from "@/lib/lifecycle/digest";
-import { queryLifecycleEvents, type LifecycleEventQuery } from "@/lib/lifecycle/journal";
+import type { LifecycleDigestRequest } from "@/lib/lifecycle/digest";
+import type { LifecycleEventQuery } from "@/lib/lifecycle/journal";
 import type { CompletedGenerationRead } from "@/lib/lifecycle/inventorySelection";
 import {
   agentLivenessSnapshot,
@@ -173,6 +174,7 @@ import {
   type AgentLivenessRecord,
   type AgentLivenessSources,
 } from "@/lib/lifecycle/liveness";
+import { readLifecycleInWorker } from "@/lib/scanner/filesResponseWorker";
 import { refreshLifecycleJournal } from "@/lib/lifecycle/projector";
 import { isLifecycleEventType } from "@/lib/lifecycle/vocabulary";
 import { recordBridgeDirectiveAnswer, recordBridgeDirectivePendingAnswer, recordManagerReport } from "@/lib/bridge/service";
@@ -1109,9 +1111,9 @@ export interface ViewerMcpDomainDependencies {
       `board_snapshot` reads instead of forcing a private whole-corpus sweep.
       Partial harnesses that build fixed sources may ignore the argument. */
   livenessSources(catalog?: { completedFileScan?: CompletedGenerationRead; catalogBudgetMs?: number }): AgentLivenessSources;
-  queryLifecycleEvents: typeof queryLifecycleEvents;
-  pollLifecycleDigest: typeof pollLifecycleDigest;
   refreshLifecycleJournal: typeof refreshLifecycleJournal;
+  /** Project the durable sources and read the resulting page in one worker request. */
+  readLifecycle: typeof readLifecycleInWorker;
   /** #688 D5: fold the live root session into the rollover chain, so a request
       references the root by an identity that survives the session it was raised
       from. Called on the raise path, which is the moment that identity matters. */
@@ -1718,9 +1720,8 @@ export const productionDomainDependencies: ViewerMcpDomainDependencies = {
   readResourcesWithDiagnostic,
   readFleetSessions: readCachedResourceSessions,
   livenessSources: productionLivenessSources,
-  queryLifecycleEvents,
-  pollLifecycleDigest,
   refreshLifecycleJournal,
+  readLifecycle: readLifecycleInWorker,
   adoptRootSession: () => { adoptLiveRootSession(rootSessionSource()); },
   raiseAttentionRequest,
   attentionAuthority: () => attentionCallerAuthority(attentionCallerSources()),
@@ -2038,6 +2039,9 @@ async function spawnAgent(args: McpToolArgs, control: ViewerControlDependencies,
     || (result.retrySafe !== undefined && result.retrySafe !== (result.state === "failed"))
     || (result.path !== undefined && result.path !== null && !text(result.path))
     || (result.initialMessage === "delivered" && result.launched === false)
+    || (result.workerHold !== undefined && (!isWorkerHold(result.workerHold) || result.state !== "starting"
+      || result.launched !== false || result.workerGrant !== undefined))
+    || (result.workerGrant !== undefined && !isWorkerGrant(result.workerGrant))
     || (result.state === "starting" && result.initialMessage !== "pending")
     || (result.state === "settled" && result.initialMessage !== "delivered")
     || (terminalFailure && (result.initialMessage !== "failed" || result.launched !== false || !text(result.error)))
@@ -2051,6 +2055,8 @@ async function spawnAgent(args: McpToolArgs, control: ViewerControlDependencies,
     operationId: result.launchId,
     launchId: result.launchId,
     state: result.state,
+    ...(result.workerHold ? { workerHold: result.workerHold } : {}),
+    ...(result.workerGrant ? { workerGrant: result.workerGrant } : {}),
     initialMessage: result.initialMessage,
     ...(typeof result.launched === "boolean" ? { launched: result.launched } : {}),
     ...(terminalFailure ? { outcome: "settled", reason: result.error, error: result.error, retrySafe: result.retrySafe } : {}),
@@ -5631,7 +5637,8 @@ async function getOrchestrator(args: McpToolArgs, dependencies: ViewerMcpDomainD
       : peerSeatMessages(link.key) ? null : "unknown" };
   });
   const revocations = orchestratorRevocations().filter((revocation) => revocation.project === project);
-  const workerLimit = { ...effectiveWorkerLimit(project), running: projectWorkerCounts().byProject.get(project) ?? 0 };
+  const workers = workerSnapshot();
+  const workerLimit = { ...workers.effective(project), running: workers.running(project) };
   const base = full ? {
     project, linkedSeats, workerLimit,
     mergeOnReview: mergeOnReviewEnabled(project),
@@ -6230,22 +6237,23 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
     const supplied = dependencies.callerProject?.();
     const caller = !supplied && attribution.conversationId ? agentRegistry().conversation(attribution.conversationId as never) : null;
     const cwd = caller?.generations.at(-1)?.launchProfile.cwd;
-    return { own: supplied ?? caller?.projectOwnership?.project ?? (cwd ? projectForCwd(cwd) : null), counts: projectWorkerCounts() };
+    return supplied ?? caller?.projectOwnership?.project ?? (cwd ? projectForCwd(cwd) : null);
   };
   if (args.overrides === undefined && args.workerLimit === undefined) {
     if (args.expectedRevision !== undefined) throw new Error("expectedRevision applies to a write; send it with overrides");
     if (args.until !== undefined) throw new Error("until ends a project's row; send it with overrides and project");
     const detail = args.detail === true;
-    const { own, counts } = workerContext();
-    const stored = readWorkerLimits();
-    const machine = effectiveWorkerLimit("");
-    const project = own ? canonicalOrchestratorProject(own) : null;
+    const own = workerContext();
+    const counts = workerSnapshot();
+    const stored = counts.settings;
+    const machine = counts.effective("");
+    const project = own ? counts.resolve(own) : null;
     const named = text(args.project) ? await resolveOrchestratorToolProject(text(args.project), dependencies, false) : "";
     /* Without a project the roles are the machine's; the rows of the caller's own project are named beside them. */
     const ownRows = !named && project ? projectRowsAnswer(project) : null;
     return redactPayload({ ...roleRegistryAnswer(loadRoleRegistrySnapshotOrDefaults(named), { detail }), ...(ownRows ? { projectRows: ownRows } : {}), ...(detail ? { choices: roleLaunchChoices() } : {}), workerLimit: {
       machine: { value: machine.machine, source: stored.machine ? "machine" : "default", changedAt: stored.machine?.changedAt ?? null, changedBy: stored.machine?.changedBy ?? null },
-      here: project ? { project, value: projectWorkerLimit(project, stored)?.value ?? null, effective: effectiveWorkerLimit(project).value, source: effectiveWorkerLimit(project).source, running: counts.byProject.get(project) ?? 0 } : null,
+      here: project ? { project, value: counts.override(project)?.value ?? null, effective: counts.effective(project).value, source: counts.effective(project).source, running: counts.running(project) } : null,
       runningMachine: counts.machine, bounds: [1, 64],
       ...(detail ? { projects: stored.projects, history: stored.history.slice(-20) } : {}),
     } });
@@ -6259,13 +6267,14 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
     const reason = text(input.reason);
     if (!reason || reason.length > 300) throw new Error("worker limit reason is required (1 to 300 characters)");
     if (input.project !== undefined && !text(input.project)) throw new Error("project must be non-empty");
-    const { own, counts } = workerContext();
+    const own = workerContext();
     const project = input.project === undefined ? null : await resolveOrchestratorToolProject(text(input.project), dependencies);
     const actor = { kind: attribution.kind as "manager" | "gateway", conversationId: attribution.via?.deputy ?? attribution.conversationId, project: own ? canonicalOrchestratorProject(own) : null, via: "tool" };
     const result = project === null
       ? setMachineWorkerLimit(input.value as number | null, actor, reason, text(args.clientRequestId) || null)
       : setProjectWorkerLimit(project, input.value as number | null, actor, reason, text(args.clientRequestId) || null);
-    return redactPayload({ ...result, scope: project === null ? "machine" : project === canonicalOrchestratorProject(own ?? "") ? "project" : "other-project", running: project ? counts.byProject.get(project) ?? 0 : counts.machine });
+    const counts = workerSnapshot();
+    return redactPayload({ ...result, scope: project === null ? "machine" : project === canonicalOrchestratorProject(own ?? "") ? "project" : "other-project", running: project ? counts.running(project) : counts.machine });
   }
 
   const expectedRevision = args.expectedRevision;
@@ -8741,13 +8750,8 @@ async function lifecycleEvents(
 ): Promise<McpToolPayload> {
   const mode = text(args.mode) || "query";
   if (mode !== "query" && mode !== "digest") throw new Error('mode must be "query" or "digest"');
-  const registry = dependencies.registrySnapshot();
   const deploymentProjection = await deploymentsForProjection(control);
-  const refreshed = dependencies.refreshLifecycleJournal({
-    pipelines: dependencies.getPipelines().pipelines,
-    deliveries: Object.values(registry.heldDeliveries),
-    deployments: deploymentProjection.deployments,
-  });
+  const { deployments } = deploymentProjection;
   const deploymentEvidence = deploymentProjection.error
     ? {
         deploymentsError: deploymentProjection.error,
@@ -8765,14 +8769,10 @@ async function lifecycleEvents(
       maxItems: typeof args.maxItems === "number" ? args.maxItems : undefined,
       acknowledge: args.acknowledge !== false,
     };
-    return redactPayload({
-      mode,
-      journaled: refreshed.appended,
-      ...deploymentEvidence,
-      ...dependencies.pollLifecycleDigest(request),
-    });
+    const result = await dependencies.readLifecycle({ mode, deployments, completeLedger: deploymentProjection.error === undefined, request });
+    return redactPayload({ mode, ...deploymentEvidence, ...result });
   }
-  const page = dependencies.queryLifecycleEvents({
+  const query: LifecycleEventQuery = {
     project: text(args.project) || undefined,
     pipelineId: text(args.pipelineId) || undefined,
     conversationId: text(args.conversationId) || undefined,
@@ -8780,8 +8780,9 @@ async function lifecycleEvents(
     type: lifecycleEventType(args.type),
     afterSeq: typeof args.afterSeq === "number" ? args.afterSeq : undefined,
     limit: typeof args.limit === "number" ? args.limit : undefined,
-  });
-  return redactPayload({ mode, journaled: refreshed.appended, ...deploymentEvidence, ...page });
+  };
+  const page = await dependencies.readLifecycle({ mode, deployments, completeLedger: deploymentProjection.error === undefined, query });
+  return redactPayload({ mode, ...deploymentEvidence, ...page });
 }
 
 /**
@@ -10213,7 +10214,9 @@ async function recoverSpawn(
     evidence: "spawn-receipt",
     reason: `launch receipt is ${receipt.state}`,
     ids,
-    facts: { state: receipt.state, ...(receipt.memoryCap ? { memoryCap: receipt.memoryCap } : {}) },
+    facts: { state: receipt.state, ...(receipt.memoryCap ? { memoryCap: receipt.memoryCap } : {}),
+      ...(receipt.workerHold ? { workerHold: receipt.workerHold, initialMessage: "pending", launched: false } : {}),
+      ...(receipt.workerGrant ? { workerGrant: receipt.workerGrant } : {}) },
     ...(ownership ? { ownership } : {}),
   };
 }
