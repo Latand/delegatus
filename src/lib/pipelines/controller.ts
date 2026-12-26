@@ -1,3 +1,4 @@
+import { structuredHostsEnabled } from "@/lib/runtime/flags";
 import { startupDiagnostic, startupDiagnosticsQuiet } from "@/lib/startupDiagnostics";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { OperationLease, withoutOperationLease } from "@/lib/operationLease";
@@ -518,7 +519,14 @@ export function startFlowPipelineController(): void {
   // Only an indexed existence probe when idle. This also covers a Viewer
   // restart or a lost remote signal while the normal watchdog sleeps.
   if (!controllerHost.__llvReportWatchdog) {
-    const resume = () => void resumePipelineControllerUpgrade().catch(error => {
+    // When local structured hosts are disabled, their startup pass cannot
+    // finish the Cloud import. The controller owns that upgrade instead.
+    const upgrade = async () => {
+      if (structuredHostsEnabled()) return resumePipelineControllerUpgrade();
+      const { adoptCloudWorkers } = await import("@/lib/runtime/workerCustody");
+      await adoptCloudWorkers(() => {});
+    };
+    const resume = () => void upgrade().catch(error => {
       console.error("[pipeline controller] queue upgrade deferred", error);
       setTimeout(resume, 30_000).unref();
     });

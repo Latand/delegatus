@@ -1572,7 +1572,11 @@ async function helperOf(engine: "claude" | "codex", seatId: string) {
   const { response, receipt } = await agentLaunch(engine, seatId);
   expect(response.status).toBe(202);
   expect(receipt!.launchProfile.mcpServers).toEqual(["viewer", "telegram"]);
-  return settledAgent(receipt, engine);
+  const helper = settledAgent(receipt, engine);
+  // The fake initial host has already exited when the first wake arrives.
+  const { releaseWorker } = await import("@/lib/state/workerSlots");
+  expect(await releaseWorker(receipt!.workerGrant!.id, "verified-exit")).toBe(true);
+  return helper;
 }
 
 for (const engine of ["claude", "codex"] as const) test(`a teammate's message to the owner's seat leaves its ${engine} helpers their Telegram, and one to a helper does not`,

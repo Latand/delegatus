@@ -1,3 +1,4 @@
+import { pipelineControllerIndexCurrent } from "./pipelineControllerIndex";
 import { reserveOffLoop } from "./reservation";
 import { currentOperationLease, trackLeasedOperation } from "@/lib/operationLease";
 import { noteWriterAdmitted } from "./admissionWitness";
@@ -126,7 +127,9 @@ export async function reserveOnThread(request: WorkerRequest, cancelled: Int32Ar
         // before grouping it, without filesystem discovery under the writer.
         if (projectRevision(db) !== revision
           || aliases !== JSON.stringify(projectAliasSnapshot({ strict: true }).aliases)) return null;
-        if (request.origin !== "adoption" && db.query("SELECT 1 FROM worker_cloud_upgrade WHERE id=1").get()) {
+        // A rollback can reinstall its index while leaving our tables in place.
+        if (!pipelineControllerIndexCurrent(db)
+          || request.origin !== "adoption" && db.query("SELECT 1 FROM worker_cloud_upgrade WHERE id=1").get()) {
           return wait("unavailable");
         }
         const rows = db.query<ReturnType<typeof activeWorkers>[number], [string, string, string | null, string | null]>(workerCandidatesSql).all(JSON.stringify(keys), request.owner,

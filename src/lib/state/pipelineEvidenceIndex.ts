@@ -3,6 +3,9 @@ import type { Database } from "bun:sqlite";
 import { mayRunStateStartupMutation } from "@/lib/stateOwnership";
 
 const tables = [
+  `CREATE TABLE IF NOT EXISTS lifecycle_projection (
+    source TEXT PRIMARY KEY, checkpoint TEXT NOT NULL
+  )`,
   "CREATE TABLE IF NOT EXISTS pipeline_lifecycle_actions (revision INTEGER PRIMARY KEY, row_key TEXT NOT NULL, action_json TEXT NOT NULL)",
   "CREATE INDEX IF NOT EXISTS pipeline_lifecycle_lane ON pipeline_lifecycle_actions(row_key,revision)",
   "CREATE TABLE IF NOT EXISTS pipeline_evidence_clock (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL)",
@@ -169,9 +172,9 @@ function captureActions(update: boolean) {
 }
 
 const triggers = [
-  ...["INSERT", "UPDATE"].map(action => `CREATE TRIGGER pipeline_lifecycle_retire_${action.toLowerCase()} AFTER ${action} ON state_rows
-    WHEN NEW.collection='lifecycle' AND NEW.row_key='p:lanes' BEGIN
-      DELETE FROM pipeline_lifecycle_actions WHERE revision<=json_extract(NEW.value_json,'$.value.seq');
+  ...["INSERT", "UPDATE"].map(action => `CREATE TRIGGER pipeline_lifecycle_retire_${action.toLowerCase()} AFTER ${action} ON lifecycle_projection
+    WHEN NEW.source='lanes' BEGIN
+      DELETE FROM pipeline_lifecycle_actions WHERE revision<=json_extract(NEW.checkpoint,'$.seq');
     END`),
   `CREATE TRIGGER pipeline_stage_authority_before_insert BEFORE INSERT ON state_rows WHEN ${tracked("NEW")}
     BEGIN ${clearReplacement} ${captureReplacement} END`,

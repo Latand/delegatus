@@ -685,9 +685,6 @@ const interruptionRecipientIndex = `CREATE INDEX IF NOT EXISTS state_rows_interr
   WHERE collection GLOB 'interruption_obligations:*'`;
 
 const stateSchema = [
-  `CREATE TABLE IF NOT EXISTS lifecycle_projection (
-    source TEXT PRIMARY KEY, checkpoint TEXT NOT NULL
-  )`,
   `CREATE TABLE IF NOT EXISTS worker_cloud_upgrade (
     id INTEGER PRIMARY KEY CHECK(id=1)
   )`,
