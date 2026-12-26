@@ -250,6 +250,8 @@ export interface SpawnCommandDependencies {
   assertAccountAdmission?(accountId: string): void;
   /** Trusted context rotation uses subscription capacity and rechecks it at reservation. */
   seatRecovery?: boolean;
+  /** The seat command supplies this identity outside the request body. */
+  rotationIncumbent?: string;
   /** Only the seat intent can attest that a file carries the complete role. */
   seatRulesInFile?: boolean;
   /** Collect trusted caller evidence outside the account lease, then return a
@@ -1128,6 +1130,11 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     };
     let account: HealthySpawnAccountResolution;
     const ranking = dependencies.seatRecovery ? "seat-recovery" : undefined;
+    const incumbentId = () => {
+      if (!ranking || !dependencies.rotationIncumbent || !requestedAccountId) return null;
+      const incumbent = registry.conversation(dependencies.rotationIncumbent as `conversation_${string}`);
+      return incumbent?.engine === engine ? incumbent.generations.at(-1)?.accountId : null;
+    };
     /* Operator decision, 2026-12-19: a launch that names a Claude account which
        cannot start is refused, never started on another Claude account, and
        the operator is asked in a decision form (one per project and account
@@ -1145,7 +1152,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       account = existingAttempt && existingAttempt.accountId !== null && !(existingAttempt.accountPin && requestedAccountId)
         ? dependencies.resolveSpawnAccount(existingAttempt.engine, existingAttempt.accountId)
         : await dependencies.resolveHealthySpawnAccount(engine, requestedAccount, spawnProject, selectedModel.model,
-          launchTier ? { id: launchTier, model: selectedModel.model!, required: tierResolution.required } : undefined, ranking);
+          launchTier ? { id: launchTier, model: selectedModel.model!, required: tierResolution.required } : undefined, ranking, incumbentId());
     } catch (error) {
       if (isAccountAdmissionRetryable(error)) throw error;
       /* The record needs the operator, and until it gets them this launch
@@ -1350,7 +1357,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         if (ranking && (engine === "claude" || engine === "codex")) {
           const selection = selectProjectAccount({ project: spawnProject, engine, model: selectedModel.model,
             accounts: [{ id: account.accountId, authPresent: true }], observations: registry.quotaObservations(engine),
-            bindings: accountProjectBindings(), requestedId: account.accountId, requireCapacity: true, ranking });
+            bindings: accountProjectBindings(), requestedId: account.accountId, incumbentId: incumbentId(), requireCapacity: true, ranking });
           if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
         }
         dependencies.assertAccountAdmission?.(account.accountId);
@@ -1684,7 +1691,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           if (ranking && (engine === "claude" || engine === "codex")) {
             const selection = selectProjectAccount({ project: spawnProject, engine, model: selectedModel.model,
               accounts: [{ id: account.accountId, authPresent: true }], observations: registry.quotaObservations(engine),
-              bindings: accountProjectBindings(), requestedId: account.accountId, requireCapacity: true, ranking });
+              bindings: accountProjectBindings(), requestedId: account.accountId, incumbentId: incumbentId(), requireCapacity: true, ranking });
             if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
           }
           dependencies.assertAccountAdmission?.(account.accountId);

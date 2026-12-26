@@ -140,6 +140,7 @@ function normalizeWakeCommit(value: unknown): SeatTickWakeCommit | null {
     announcedDeploys: conversationIds(raw.announcedDeploys),
     /* A plan from before #2030 records no note, so the next wake shows it. */
     ...(typeof raw.autonomyShown === "string" ? { autonomyShown: raw.autonomyShown } : {}),
+    ...(typeof raw.rotationRefusalShown === "string" ? { rotationRefusalShown: raw.rotationRefusalShown } : {}),
     ...(typeof raw.ordersShown === "string" ? { ordersShown: raw.ordersShown } : {}),
     ...(typeof raw.turboShown === "string" ? { turboShown: raw.turboShown } : {}),
     ...(typeof raw.autonomySummaryFor === "string" ? { autonomySummaryFor: raw.autonomySummaryFor } : {}),

@@ -3619,9 +3619,17 @@ be retried with the same payload; permanent text or format refusals retain
 custody across restart and orphan sweeps, without execution retry or `/send`.
 Only confirmed non-delivery permits switching to the late-send route.
 
-Owner runs durably retain their request and owner context. Startup first stops
-and confirms the interrupted execution, then retries it once with a distinct
-launch attempt id and persisted retry count. The retry delivers through `/send`.
+A confirmed `lease_lost` closes the owner run. The runner stops execution,
+records a terminal `lease_lost` receipt and suppresses further completion and
+late delivery. An accepted completion takes precedence over a racing heartbeat
+refusal. When an earlier completion may have reached the service, the receipt
+retains `delivery: unconfirmed` and recovery preserves the delivery custody.
+The local service deadline still allows the late-delivery route described above
+when the runner has received no terminal lease refusal.
+
+Owner runs durably retain their request and owner context. Startup can retry
+interrupted execution once after confirming its stop, using a distinct launch
+attempt id and a persisted retry count. The retry delivers through `/send`.
 Older custody rows may reconstruct the request from their retained answer
 record only when its owner text matches the verified request. Without delivery
 context their late answer remains pending; reconstruction supplies no numeric
@@ -3675,3 +3683,43 @@ configured Cloud transport credential is withheld in raw and encoded forms.
 If scrubbing changes the text, its original mention offsets are discarded.
 The Cloud transport is isolated in `src/lib/externalRelay/cloud.ts`; tests
 replace it with a fake and never connect to Cloud.
+
+### 2026-12-08 reply targets outside the window
+
+A history row can reply to a message that the service did not include in
+`conversation`. The service currently sends `reply_to: null` for such a row,
+so the agent cannot tell that the row was a reply. Delegatus passes
+`reply_to` through unchanged; the link is lost when the service builds and
+trims its window. The service-side fix is negotiated as the claim feature
+`relay_reply_targets`. The install announces it only when the service's
+descriptor offers it, so older services and installs are unaffected.
+
+With the feature, the service:
+
+- keeps the opaque id of every known reply target, even outside the window,
+  and registers it in the request's reply map;
+- keeps the trigger's reply ancestry in the window, up to four hops;
+- offers a direct read tool `get_message {message_id}`. It answers one row in
+  the `conversation` shape, or `not_found`, for an id this request already
+  names. The chat is always the request's own and is never an argument;
+- sends `external_reply_context` whether or not a quote is present.
+
+Delegatus side, independent of the service release:
+
+- A row whose `reply_to` names no row the agent can see carries
+  `reply_target: "not_in_conversation"`. The rows the agent can see are this
+  prompt's rows and, in a continued conversation, rows an earlier turn showed.
+  One frame sentence tells the agent to read the target with `get_message`
+  when it can call it, to say otherwise that it cannot see it, and never to
+  answer the row as standalone. A prompt with no marked row is unchanged.
+  The answer, tool-round, conversation-turn and owner prompts all apply it.
+- `owner_reply_context.earlier_request` carries its own `reply_to`, so the
+  third hop of an owner's reply chain stays visible.
+- The tool loop admits `get_message` only with exactly `{message_id}`, where
+  the id is a row id of this request's conversation, a `reply_to` on one of
+  those rows, or the id or `reply_to` of a complete `ok` result of an earlier
+  `get_message` in the same request. Anything else is refused locally with
+  `invalid_arguments` and sends nothing. The service's reply map remains the
+  authority; the local ledger keeps a request from naming another request's or
+  another chat's ids. Guests cannot call service tools, and owner agents reach
+  the same loop through `relay_service_tools` on the live lease only.

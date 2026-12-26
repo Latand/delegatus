@@ -6,6 +6,7 @@ import type { PairedRelay, RelayTargetSettings } from "./store";
 import { canonical, createToolLoop, RELAY_TOOL_ROUNDS, toolSleep, type ToolLoopRuntime, type ToolProjection } from "./toolLoop";
 import { compactToolIndex, describeToolIndex, type ToolGuidance } from "./toolIndex";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
+import { ExternalRelayError } from "./client";
 
 export const relayServiceToolsSchema = z.object({
   op: z.enum(["list", "describe", "call"]),
@@ -120,7 +121,10 @@ export function openOwnerServiceTools(relay: PairedRelay, target: RelayTargetSet
             results.push(...repeated.slice(0, calls.length - added.length));
             const reply = { status: "completed", results, callsLeft: loop.callsLeft(), actionSent: loop.actionSent };
             mediaResults.set(reply, added); return reply;
-          } catch { return { status: "relay_tools_unavailable", results: [], callsLeft: 0, actionSent: loop.actionSent }; }
+          } catch (error) {
+            if (error instanceof ExternalRelayError && error.status === 409 && error.code === "lease_lost" && error.payload) lease.lose(true);
+            return { status: "relay_tools_unavailable", results: [], callsLeft: 0, actionSent: loop.actionSent };
+          }
         })();
         batches.set(key, batch);
         active = { key, promise: batch };

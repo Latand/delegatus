@@ -160,7 +160,7 @@ export async function deliverOwnerLateAnswer(relay: PairedRelay, requestId: stri
             row.ownerTurn.diagnostic ?? ownerTurnDiagnostic("exception", "Owner request could not be completed"), [relay.credential],
             ownerFailureHandoffStatus(row.ownerTurn));
         if (!answer) return row;
-        const clean: LateAnswer = { body: { ...pending.body, answer }, files: [] };
+        const clean: LateAnswer = { body: { ...pending.body, answer }, files: [], failureNotice: pending.failureNotice };
         const payloads = payloadsFor(clean, relay.id, requestId, row.ownerTurn.delivery);
         const changed = !isDeepStrictEqual(pending.body, clean.body) || pending.files.length > 0
           || pending.payload !== undefined && !isDeepStrictEqual(pending.payload, payloads?.[0])
