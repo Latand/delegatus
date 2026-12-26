@@ -685,6 +685,12 @@ const interruptionRecipientIndex = `CREATE INDEX IF NOT EXISTS state_rows_interr
   WHERE collection GLOB 'interruption_obligations:*'`;
 
 const stateSchema = [
+  `CREATE TABLE IF NOT EXISTS lifecycle_projection (
+    source TEXT PRIMARY KEY, checkpoint TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS worker_cloud_upgrade (
+    id INTEGER PRIMARY KEY CHECK(id=1)
+  )`,
   `CREATE TABLE IF NOT EXISTS worker_grants (
     id TEXT PRIMARY KEY, owner TEXT NOT NULL, generation TEXT NOT NULL, facts TEXT NOT NULL
   )`,
@@ -1104,6 +1110,11 @@ function openRawDatabase(filename: string): Database {
         const deferred = controllerUpgrade && names.has("pipeline_controller_work_meta")
           && names.has("pipeline_tick_delete") && names.has("pipeline_controller_work_order")
           && !!db.query("SELECT 1 FROM pipeline_controller_work_meta WHERE version IN (2,3)").get();
+        // The previous index cannot identify remote work. Fence new starts
+        // through backfill and adoption, including a restart between them.
+        if (controllerUpgrade && names.has("pipeline_controller_work_meta")) {
+          db.exec("INSERT OR IGNORE INTO worker_cloud_upgrade VALUES (1)");
+        }
         installPipelineControllerIndex(db, path.dirname(filename), deferred);
         const provisioningUpgrade = installProvisioningWaitIndex(db, path.dirname(filename));
         installProvisioningSlotIndex(db, path.dirname(filename));
@@ -3018,8 +3029,9 @@ export class SqliteStateCollection<T> {
         .run(dueAt, Number(parked), work.row_key, work.generation);
       db.query(`DELETE FROM pipeline_tick_work WHERE row_key=? AND generation=? AND NOT EXISTS
         (SELECT 1 FROM state_rows WHERE collection='pipelines' AND row_key=? AND controller_active=1)
-        AND NOT EXISTS (SELECT 1 FROM pipeline_controller_work WHERE row_key=?)`)
-        .run(work.row_key, work.generation, work.row_key, work.row_key);
+        AND NOT EXISTS (SELECT 1 FROM pipeline_controller_work WHERE row_key=?)
+        AND NOT EXISTS (SELECT 1 FROM worker_active WHERE owner='lane:' || ?)`)
+        .run(work.row_key, work.generation, work.row_key, work.row_key, work.row_key);
     });
   }
 

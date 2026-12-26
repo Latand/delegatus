@@ -53,11 +53,12 @@ const predicates = (value: string) => {
       OR ${at("delivery.pendingPullRequestRefresh")} IS NOT NULL)`,
   };
 };
-export function pipelineControllerObligationSql(value: string): string {
+export function pipelineControllerObligationSql(value: string, key?: string): string {
   const hasHost = someAttempt(value, ["conversationId", "agentPath", "paneId"]
     .map(field => `COALESCE(json_extract(attempt.value,'$.${field}'),'')!=''`).join(" OR "));
   return `CASE WHEN NOT json_valid(${value}) THEN 1 ELSE COALESCE((
     json_extract(${value},'$.state') NOT IN ('closed','completed')
+    ${key ? `OR EXISTS (SELECT 1 FROM worker_active WHERE owner='lane:' || ${key})` : ""}
     OR json_array_length(${value},'$.unconfirmedHosts')>0
     OR json_array_length(${value},'$.closeReport.stillRunning')>0
     OR json_extract(${value},'$.provisioningJob') IS NOT NULL
@@ -135,7 +136,7 @@ export function installProvisioningWaitIndex(db: Database, directory: string): b
   return true;
 }
 
-const controllerVersion = 4;
+const controllerVersion = 5;
 
 export function pipelineControllerIndexCurrent(db: Database): boolean {
   return db.query<{ version: number }, []>("SELECT version FROM pipeline_controller_work_meta LIMIT 1").get()?.version === controllerVersion;

@@ -189,7 +189,24 @@ test("startup imports an existing Cloud task once and retains an uncertain submi
   await releaseWorker(attempt.workerGrant!.id, "verified-exit");
   delete attempt.workerGrant;
   savePipelines([legacy]);
-  await adoptCloudWorkers(() => {});
+  const { Database, path } = await import("./engine.fixture");
+  const { initializeStateCollections, advancePipelineControllerUpgrade } = await import("@/lib/state/sqliteStateStore");
+  const filename = path.join(process.env.LLV_STATE_DIR!, "state.sqlite");
+  const db = new Database(filename);
+  const helper = () => acquireWorker({ owner: "other", generation: "one", project: legacy.project, kind: "helper" });
+  setProjectWorkerLimit(legacy.project, 1, actor, null);
+  try {
+    db.exec(`DELETE FROM pipeline_controller_work WHERE kind='legacy-cloud';
+      UPDATE pipeline_controller_work_meta SET version=2`);
+    initializeStateCollections(filename, []);
+    expect(await advancePipelineControllerUpgrade(filename)).toBe(true);
+    expect((await helper()).hold?.reason).toBe("unavailable");
+    // Interruption after the final slice must leave the admission fence up.
+    await expect(adoptCloudWorkers(() => { throw new Error("shutdown"); })).rejects.toThrow("shutdown");
+    expect((await helper()).hold?.reason).toBe("unavailable");
+    await adoptCloudWorkers(() => {});
+    expect((await helper()).hold).toMatchObject({ reason: "capacity", running: 1 });
+  } finally { db.close(); }
   expect(activeWorkers()).toHaveLength(1);
   const id = activeWorkers()[0]!.grant_id;
   expect(workerGrant(id)).toMatchObject({ kind: "cloud", origin: "adoption", after: 1 });
@@ -257,3 +274,47 @@ test("Git guard refusal survives registry reopen and releases exactly one retry 
     registry.close();
   }
 }, 60000);
+
+for (const delayed of [false, true]) {
+  test(`scoped reaping retains the last slot until verified exit (delayed: ${delayed})`, async () => {
+    const { tickPipelinesController } = await import("./controllerPass");
+    const { pipelineCorpus } = await import("./fixtures/corpus");
+    const { selectPipelineControllerWork } = await import("./store");
+    const h = harness();
+    const lane = pipelineCorpus(2, 1)[1]!;
+    lane.stages.length = lane.runs.length = 1;
+    lane.stages[0]!.next = null;
+    lane.publication = "internal";
+    lane.state = "completed";
+    lane.cursor = null;
+    const attempt = lane.runs[0]!.attempts[0]!;
+    Object.assign(attempt, { launchId: "launch", gitRetiredLaunchId: "launch",
+      conversationId: "conversation_fixture", agentPath: "/fixture/session.jsonl" });
+    setProjectWorkerLimit(lane.project, 1, actor, null);
+    attempt.workerGrant = (await acquireWorker({ project: lane.project, owner: "lane:" + lane.id,
+      generation: JSON.stringify(["build", 1, "local"]), kind: "local", binding: "launch",
+      conversation: "conversation_fixture", dispatch: true })).grant;
+    expect(attempt.workerGrant?.after).toBe(1);
+    savePipelines([lane]);
+    let stops = 0, live = true;
+    const ports = { ...h.ports, stageHostTermination: undefined, stageHostTreeStillRunning: () => live ? "conversation_fixture" : null,
+      stageHostResident: async () => live, conversationAgentActive: async () => false,
+      stopStageAgent: async () => {
+        stops++;
+        live = delayed;
+        return { outcome: "stopped" as const };
+      } };
+    const next = () => acquireWorker({ project: lane.project, owner: "next", generation: "one", kind: "helper" });
+    await tickPipelinesController([], ports);
+    expect(stops).toBe(1);
+    if (delayed) {
+      await tickPipelinesController([], ports);
+      expect((await next()).hold).toMatchObject({ reason: "capacity", running: 1, limit: 1 });
+      live = false;
+    }
+    await tickPipelinesController([], ports);
+    expect((await next()).grant).toMatchObject({ before: 0, after: 1 });
+    expect(stops).toBe(1);
+    expect(await selectPipelineControllerWork(Date.parse(ports.now()), [], 4)).toHaveLength(0);
+  });
+}

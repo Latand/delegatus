@@ -65,7 +65,9 @@ test("a full digest and its repeat keep the Viewer responsive and store only bou
   const state = new Database(path.join(dir, "state.sqlite"), { readonly: true });
   try {
     const rows = state.query("SELECT substr(row_key,1,1) AS kind,count(*) AS n FROM state_rows WHERE collection='lifecycle' GROUP BY kind ORDER BY kind").all();
-    expect(rows).toEqual([{ kind: "e", n: 2000 }, { kind: "m", n: 1 }, { kind: "p", n: expect.any(Number) }, { kind: "x", n: 8000 }]);
+    expect(state.query("SELECT source FROM lifecycle_projection WHERE source IN ('lanes','deliveries') ORDER BY source").all())
+      .toEqual([{ source: "deliveries" }, { source: "lanes" }]);
+    expect(rows).toEqual([{ kind: "e", n: 2000 }, { kind: "m", n: 1 }, { kind: "x", n: 8000 }]);
   } finally { state.close(); }
   shutdownFilesResponseWorker();
   // A new process, after the oldest merge has left even the retired window.

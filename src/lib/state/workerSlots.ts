@@ -108,7 +108,7 @@ export async function reserveOnThread(request: WorkerRequest, cancelled: Int32Ar
     if (!request.project || !request.owner || !request.generation) return wait("unavailable");
     const file = filename();
     if (!fs.existsSync(file) || !sharedStateReadonlyDatabase(file).query(
-      "SELECT 1 FROM sqlite_master WHERE name='worker_active_clock'").get()) await initializeStateCollectionsAsync(file, []);
+      "SELECT 1 FROM sqlite_master WHERE name='worker_cloud_upgrade'").get()) await initializeStateCollectionsAsync(file, []);
     const generation = digest(request.generation);
     for (let attempt = 0; attempt < 4; attempt++) {
       if (Atomics.load(cancelled, 0)) return wait("unavailable");
@@ -126,6 +126,9 @@ export async function reserveOnThread(request: WorkerRequest, cancelled: Int32Ar
         // before grouping it, without filesystem discovery under the writer.
         if (projectRevision(db) !== revision
           || aliases !== JSON.stringify(projectAliasSnapshot({ strict: true }).aliases)) return null;
+        if (request.origin !== "adoption" && db.query("SELECT 1 FROM worker_cloud_upgrade WHERE id=1").get()) {
+          return wait("unavailable");
+        }
         const rows = db.query<ReturnType<typeof activeWorkers>[number], [string, string, string | null, string | null]>(workerCandidatesSql).all(JSON.stringify(keys), request.owner,
             request.binding ?? null, request.conversation ?? null);
         const { value: limit, source } = effectiveWorkerLimit(project, settings, resolve);
@@ -210,7 +213,11 @@ export function workerWait(owner: string, generation: string) {
 }
 
 export async function rememberWorkerWait(owner: string, generation: string, hold?: WorkerHold) {
-  await stateTransactionAsync(filename(), "worker_wait", db => {
+  // A missing reservation thread can fail before the first schema open.
+  const file = filename();
+  if (!fs.existsSync(file) || !sharedStateReadonlyDatabase(file).query(
+    "SELECT 1 FROM sqlite_master WHERE name='worker_wait'").get()) await initializeStateCollectionsAsync(file, []);
+  await stateTransactionAsync(file, "worker_wait", db => {
     if (!hold) {
       db.query("DELETE FROM worker_wait WHERE owner=? AND generation=?").run(owner, digest(generation));
       return;

@@ -113,7 +113,13 @@ async function coordinationRole(registry: AgentRegistry, conversation: RegistryC
 
 /** Upgrade only. Remote execution has no local process to import at boot. */
 export async function adoptCloudWorkers(assertActive: () => void) {
-  const { selectControllerPipelines } = await import("@/lib/pipelines/store");
+  const { selectControllerPipelines, resumePipelineControllerUpgrade } = await import("@/lib/pipelines/store");
+  const { sharedStateReadonlyDatabase, stateTransactionAsync } = await import("@/lib/state/sqliteStateStore");
+  const { statePath } = await import("@/lib/configDir");
+  await resumePipelineControllerUpgrade();
+  assertActive();
+  const file = statePath("state.sqlite");
+  const upgrading = sharedStateReadonlyDatabase(file).query("SELECT 1 FROM worker_cloud_upgrade WHERE id=1").get();
   for (const lane of await selectControllerPipelines("legacy-cloud")) {
     for (const run of lane.runs) for (const attempt of run.attempts) {
       const cloud = attempt.cloud;
@@ -127,6 +133,10 @@ export async function adoptCloudWorkers(assertActive: () => void) {
       if (result.hold && result.hold.reason !== "predecessor") throw new WorkerRecoveryHeld();
     }
   }
+  if (upgrading) await stateTransactionAsync(file, "worker.cloud-adoption", db => {
+    assertActive();
+    db.exec("DELETE FROM worker_cloud_upgrade WHERE id=1");
+  });
 }
 
 /** For boot adoption a live process is imported even when the limit was
@@ -203,7 +213,14 @@ export async function recoverWorker(registry: AgentRegistry, conversation: Regis
   const decision = await acquireWorker({ owner, project, directory: cwd, generation: token, binding, since: wait?.since,
     expected: typeof reservation === "object" ? reservation.expected : undefined,
     conversation: id, kind, readOnly, origin: reconnect && live ? "adoption" : "recovery", dispatch: reconnect && live || reservation !== "reserve" });
-  if (wait || decision.hold) await rememberWorkerWait(owner, token, decision.hold);
+  if (wait || decision.hold) {
+    try { await rememberWorkerWait(owner, token, decision.hold); }
+    catch (error) {
+      if (!decision.hold) throw error;
+      // A fenced or unavailable writer must still defer the host claim.
+      console.warn("[worker admission] cannot persist recovery wait", error instanceof Error ? error.name : "unknown");
+    }
+  }
   if (decision.hold) throw new WorkerRecoveryHeld();
   return decision.grant.id;
 }

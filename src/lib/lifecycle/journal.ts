@@ -24,7 +24,7 @@ import {
   type LegacyReconcileSummary,
 } from "@/lib/state/legacyImport";
 import { waitForStateLock } from "@/lib/state/lockWait";
-import type { SqliteStateCollection, StateImportRow } from "@/lib/state/sqliteStateStore";
+import { sharedStateReadonlyDatabase, type SqliteStateCollection, type StateImportRow } from "@/lib/state/sqliteStateStore";
 
 import {
   isLifecycleEventType,
@@ -315,7 +315,9 @@ function withRecoveries(stored: LifecycleJournalFile): LifecycleJournalFile {
  *   x:<eventId>      a retired id { order }: an event trimmed out of the
  *                    bounded history, kept so a late replay cannot add it again
  *   s:<key>          a permanent spawn-failure receipt { order }
- *   p:<source>       projection checkpoints, private to the projector
+ *
+ * Projection checkpoints live in lifecycle_projection. Earlier releases
+ * decode every row in the journal when writing a demotion mirror.
  *
  * An append inserts its events and moves `meta` in one transaction. When the
  * journal holds more than its capacity, the same transaction turns the oldest
@@ -333,7 +335,6 @@ const META_KEY = "meta";
 const EVENT_PREFIX = "e:";
 const RETIRED_PREFIX = "x:";
 const SPAWN_PREFIX = "s:";
-const PROJECTION_PREFIX = "p:";
 
 interface JournalMeta {
   lastSeq: number;
@@ -543,12 +544,20 @@ export function projectJournal(
 ): number {
   const location = journalLocation();
   const collection = writableJournal(location);
+  const checkpoint = (key: string) => {
+    const row = sharedStateReadonlyDatabase(collection.filename).query<{ checkpoint: string }, [string]>(
+      "SELECT checkpoint FROM lifecycle_projection WHERE source=?").get(key);
+    return row && JSON.parse(row.checkpoint);
+  };
   for (let attempt = 0; attempt < 4; attempt++) {
     const revision = collection.revision();
-    const { inputs, checkpoints } = prepare(key => collection.get(PROJECTION_PREFIX + key)?.value, readStoredJournal(collection));
-    if (!inputs.length && !checkpoints.length && collection.revision() === revision) return 0;
+    // A cut with no new events advances only the projection clock.
+    const clock = checkpoint("");
+    const current = () => collection.revision() === revision && checkpoint("") === clock;
+    const { inputs, checkpoints } = prepare(key => checkpoint(key) ?? undefined, readStoredJournal(collection));
+    if (!inputs.length && !checkpoints.length && current()) return 0;
     const result = withFileTransactionAttempt(location.legacyPath, BUSY, () => {
-      if (collection.revision() !== revision) return null;
+      if (!current()) return null;
       return appendStored(collection, inputs, checkpoints);
     });
     if (result) return result.appended.length;
@@ -562,7 +571,7 @@ function appendStored(collection: SqliteStateCollection<JournalRow>, inputs: Lif
     const held = rowCopyFor(collection.filename).read(collection, LIFECYCLE_COLLECTION);
     const journal = storedJournalOf(held.rows.values());
     journal.meta.lastSeq = headOf(journal);
-    const records = checkpoints.map(row => ({ key: PROJECTION_PREFIX + row.key, value: row.value }));
+    const records: JournalRow[] = [];
     /* Recovery events the journal does not hold yet join it with the first
        write after them, as the legacy append folded them into the file. */
     const recovered: LifecycleEvent[] = [];
@@ -610,7 +619,13 @@ function appendStored(collection: SqliteStateCollection<JournalRow>, inputs: Lif
       records.push({ key: `${EVENT_PREFIX}${event.id}`, value: event });
     }
     return withTrim(held.rows, records, trimRows(journal), journal.meta);
-  });
+  }, { afterPersist(db) {
+    if (!checkpoints.length) return;
+    const put = db.query("INSERT OR REPLACE INTO lifecycle_projection(source,checkpoint) VALUES (?,?)");
+    for (const row of checkpoints) put.run(row.key, JSON.stringify(row.value));
+    db.exec(`INSERT INTO lifecycle_projection VALUES ('','1')
+      ON CONFLICT(source) DO UPDATE SET checkpoint=checkpoint+1`);
+  } });
   return outcome;
 }
 
@@ -746,7 +761,7 @@ export function lifecycleJournalLegacyCollection(journalPath = lifecycleJournalP
       const collection = openJournalCollection(journalLocation(journalPath));
       let mirror: { body: unknown; revision: number } | null = null;
       collection.checkpointMirror((rows, revision) => {
-        const stored = storedJournalOf(rows.filter(row => !row.key.startsWith(PROJECTION_PREFIX)).map(row => decodeStoredRow(collection.filename, row.key, row.value)));
+        const stored = storedJournalOf(rows.map(row => decodeStoredRow(collection.filename, row.key, row.value)));
         /* What the Viewer's own reader answers: worktree recovery's demotion
            checkpoint writes the same document over it, byte for byte. */
         mirror = { body: withRecoveries(fileOf(stored)), revision };

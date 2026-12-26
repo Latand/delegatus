@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { workerCandidatesSql, acquireWorker, activeWorkers, releaseWorker, workerGrant, workerOccupancy, type WorkerRequest } from "./workerSlots";
+import { rememberWorkerWait, workerWait, workerCandidatesSql, acquireWorker, activeWorkers, releaseWorker, workerGrant, workerOccupancy, type WorkerRequest } from "./workerSlots";
 import { isWorkerGrant, isWorkerHold } from "./workerPolicy";
 import { effectiveWorkerLimit, setProjectWorkerLimit } from "@/lib/operator/workerLimit";
 import { directoryProjectId, localRepositoryProjectId } from "@/lib/projects/identity";
@@ -245,3 +245,24 @@ test("revoked controller authority cannot commit a queued reservation after the 
   expect((await acquireWorker(lane)).grant?.before).toBe(0);
   expect(activeWorkers().map(row => row.owner)).toEqual([lane.owner]);
 });
+
+for (const failure of ["missing", "crashed"]) {
+  test(`a ${failure} reservation thread on first use persists the hold and retries in process`, async () => {
+    const cwd = process.cwd();
+    const source = path.join(directory, "src/lib/state");
+    fs.mkdirSync(source, { recursive: true });
+    if (failure === "crashed") fs.writeFileSync(path.join(source, "reservation.worker.ts"), 'throw new Error("fixture crash")');
+    try {
+      process.chdir(directory);
+      const { hold } = await acquireWorker(helper);
+      expect(hold?.reason).toBe("unavailable");
+      await rememberWorkerWait(helper.owner, helper.generation, hold);
+      expect(workerWait(helper.owner, helper.generation)).toEqual(hold);
+      expect(activeWorkers()).toHaveLength(0);
+    } finally { process.chdir(cwd); }
+    expect((await acquireWorker(helper)).grant).toMatchObject({ before: 0, after: 1 });
+    expect((await acquireWorker(lane)).hold?.reason).toBe("capacity");
+    await rememberWorkerWait(helper.owner, helper.generation);
+    expect(workerWait(helper.owner, helper.generation)).toBeUndefined();
+  });
+}

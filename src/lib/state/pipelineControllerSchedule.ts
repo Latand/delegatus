@@ -134,18 +134,22 @@ export function installPipelineControllerSchedule(db: Database, directory: strin
   installPriorityCursors(db);
   db.exec("CREATE TABLE IF NOT EXISTS pipeline_tick_clock (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL)");
   db.exec("INSERT OR IGNORE INTO pipeline_tick_clock SELECT 1,COALESCE(MAX(row_revision),0) FROM state_rows");
+  // A stop receipt can precede verified exit. Keep the final lane in
+  // the fair walk until reconciliation can release its exact grant.
+  const obligation = (row: string) => pipelineControllerObligationSql(row + ".value_json",
+    objects.has("worker_active") ? row + ".row_key" : undefined);
   const put = `UPDATE pipeline_tick_clock SET revision=revision+1 WHERE id=1;
-    DELETE FROM pipeline_tick_work WHERE row_key=NEW.row_key AND NOT (${pipelineControllerObligationSql("NEW.value_json")});
-    INSERT INTO pipeline_tick_work(row_key,row_order,generation) SELECT NEW.row_key,NEW.row_order,(SELECT revision FROM pipeline_tick_clock WHERE id=1) WHERE ${pipelineControllerObligationSql("NEW.value_json")}
+    DELETE FROM pipeline_tick_work WHERE row_key=NEW.row_key AND NOT (${obligation("NEW")});
+    INSERT INTO pipeline_tick_work(row_key,row_order,generation) SELECT NEW.row_key,NEW.row_order,(SELECT revision FROM pipeline_tick_clock WHERE id=1) WHERE ${obligation("NEW")}
     ON CONFLICT(row_key) DO UPDATE SET row_order=excluded.row_order,generation=excluded.generation,dirty=1,due_at=0;`;
   db.exec(`CREATE TRIGGER pipeline_tick_insert AFTER INSERT ON state_rows WHEN NEW.collection='pipelines' BEGIN ${put} END`);
   db.exec(`CREATE TRIGGER pipeline_tick_update AFTER UPDATE ON state_rows
     WHEN OLD.collection='pipelines' OR NEW.collection='pipelines' BEGIN
       UPDATE pipeline_tick_clock SET revision=revision+1 WHERE id=1;
       DELETE FROM pipeline_tick_work WHERE row_key=OLD.row_key AND OLD.collection='pipelines'
-        AND (NEW.collection!='pipelines' OR NEW.row_key!=OLD.row_key OR NOT (${pipelineControllerObligationSql("NEW.value_json")}));
+        AND (NEW.collection!='pipelines' OR NEW.row_key!=OLD.row_key OR NOT (${obligation("NEW")}));
       INSERT INTO pipeline_tick_work(row_key,row_order,generation) SELECT NEW.row_key,NEW.row_order,(SELECT revision FROM pipeline_tick_clock WHERE id=1)
-        WHERE NEW.collection='pipelines' AND (${pipelineControllerObligationSql("NEW.value_json")}) ON CONFLICT(row_key) DO UPDATE SET
+        WHERE NEW.collection='pipelines' AND (${obligation("NEW")}) ON CONFLICT(row_key) DO UPDATE SET
         row_order=excluded.row_order,generation=excluded.generation,dirty=1,due_at=0;
     END`);
   db.exec(`CREATE TRIGGER pipeline_tick_delete AFTER DELETE ON state_rows WHEN OLD.collection='pipelines'
@@ -160,11 +164,11 @@ export function installPipelineControllerSchedule(db: Database, directory: strin
   }
   if (refresh) db.exec(`DELETE FROM pipeline_tick_work WHERE NOT EXISTS (
     SELECT 1 FROM state_rows r WHERE r.collection='pipelines' AND r.row_key=pipeline_tick_work.row_key
-      AND (${pipelineControllerObligationSql("r.value_json")})
+      AND (${obligation("r")})
   )`);
   db.exec(`INSERT INTO pipeline_tick_work(row_key,row_order,generation)
     SELECT row_key,row_order,row_revision FROM state_rows r WHERE collection='pipelines'
-      AND (${pipelineControllerObligationSql("r.value_json")})
+      AND (${obligation("r")})
     ON CONFLICT(row_key) DO ${keepClocks ? "NOTHING" : "UPDATE SET dirty=1,due_at=0"}`);
 }
 
@@ -193,7 +197,7 @@ export function backfillControllerBatch(db: Database): boolean {
     else {
       refreshControllerKinds(db, key);
       const owed = db.query(`SELECT 1 FROM state_rows WHERE collection='pipelines' AND row_key=?
-        AND (${pipelineControllerObligationSql("value_json")})`).get(key);
+        AND (${pipelineControllerObligationSql("value_json", "state_rows.row_key")})`).get(key);
       if (owed) db.query(`INSERT OR IGNORE INTO pipeline_tick_work(row_key,row_order,generation)
         SELECT row_key,row_order,row_revision FROM state_rows WHERE collection='pipelines' AND row_key=?`).run(key);
       else db.query("DELETE FROM pipeline_tick_work WHERE row_key=?").run(key);

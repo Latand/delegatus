@@ -1,5 +1,6 @@
 "use client";
 
+import { waitingForWorker } from "@/lib/state/workerPolicy";
 import { CardStatusBadge } from "@/components/CardStatusBadge";
 import { rowStateWord } from "@/components/mobile/mobileBoardModel";
 
@@ -591,7 +592,8 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
   const openHoldTask = card.holdTarget && card.task?.hold?.ref ? () => props.onFocusCard(`task:${card.task!.hold!.ref}`) : undefined;
   /* Under a state line the motion line is its sentence, so a lane row never quiets it. */
   const motionLine = (plain: boolean) => (
-    <TaskMotionLine finding={card.task?.finding} motion={card.motion} working={card.working} nowMs={nowMs} plain={plain} laneShown={!state && !collapsed && card.pipelines.length > 0} cpuWaiting={cardWaitsForCpu(card.pipelines, card.working)}
+    <TaskMotionLine finding={card.task?.finding} motion={card.motion} working={card.working} nowMs={nowMs} plain={plain} laneShown={!state && !collapsed && card.pipelines.length > 0} workerWaitShown={collapsed ? !!topLane && waitingForWorker(topLane.pipeline) : drawnLanes.some(row => waitingForWorker(row.pipeline))}
+      cpuWaiting={cardWaitsForCpu(card.pipelines, card.working)}
       taskTitle={card.holdTarget ? `${card.holdTarget.title}${card.holdTarget.done ? ` (${statusLabel(t, "done")})` : ""}` : undefined}
       onOpenTask={openHoldTask}
       referenceUrl={motionReference}
