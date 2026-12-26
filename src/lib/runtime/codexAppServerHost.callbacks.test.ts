@@ -619,7 +619,11 @@ for (const { midAnswer = false, graceful = false, reconnectFailure, crashBeforeW
       expect(restored.visible).toBe(1);
       expect(restored.closed).toBeTrue();
       const reopened = new FileRuntimeEventStore(directory).load("callback-process-thread");
-      expect(reopened.findLast(event => event.kind === "attention-resolved")).toMatchObject({ codexReceipt: { serverResolution: { outcome: "answered" } } });
+      // The process died after recording intent. The server closed the
+      // request independently, with zero answers on the transport.
+      expect(reopened.findLast(event => event.kind === "attention-resolved")).toMatchObject({
+        resolution: "server-resolved", codexReceipt: { serverResolution: { outcome: "server-resolved" } },
+      });
     }
     const terminal = new FileRuntimeEventStore(directory).load("callback-process-thread").filter(event => event.kind === "attention-resolved");
     expect(terminal).toHaveLength(midAnswer && !crashBeforeWrite ? 0 : 1);
