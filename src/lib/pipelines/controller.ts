@@ -1,3 +1,4 @@
+import { structuredHostsEnabled } from "@/lib/runtime/flags";
 import { startupDiagnostic, startupDiagnosticsQuiet } from "@/lib/startupDiagnostics";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { OperationLease, withoutOperationLease } from "@/lib/operationLease";
@@ -19,7 +20,7 @@ import { PIPELINE_REMOTE_ACTIONS } from "./controllerCapabilities";
 import { withoutControllerPipelineScope } from "./controllerScope";
 import { procBackend } from "@/lib/proc";
 import { tickPipelinesController } from "./controllerPass";
-import { archiveSettledPipelines, loadPipelinesForList } from "./store";
+import { archiveSettledPipelines, loadPipelinesForList, pipelineReportDue, resumePipelineControllerUpgrade } from "./store";
 
 export type FlowPipelineControllerPhase = "pipelines" | "scan" | "idle";
 export type FlowPipelineControllerHeartbeatState =
@@ -503,6 +504,7 @@ export function startFlowPipelineControllerRuntime(
 }
 
 const controllerHost = globalThis as typeof globalThis & {
+  __llvReportWatchdog?: ReturnType<typeof setInterval>;
   __llvFlowPipelineController?: FlowPipelineController;
   __llvFlowPipelineWatchdog?: ReturnType<typeof setInterval>;
   __llvFlowPipelineUnregister?: () => void;
@@ -514,6 +516,31 @@ export function flowPipelineController(): FlowPipelineController {
 }
 
 export function startFlowPipelineController(): void {
+  // Only an indexed existence probe when idle. This also covers a Viewer
+  // restart or a lost remote signal while the normal watchdog sleeps.
+  if (!controllerHost.__llvReportWatchdog) {
+    // When local structured hosts are disabled, their startup pass cannot
+    // finish the Cloud import. The controller owns that upgrade instead.
+    const upgrade = async () => {
+      if (structuredHostsEnabled()) return resumePipelineControllerUpgrade();
+      const { adoptCloudWorkers } = await import("@/lib/runtime/workerCustody");
+      await adoptCloudWorkers(() => {});
+    };
+    const resume = () => void upgrade().catch(error => {
+      console.error("[pipeline controller] queue upgrade deferred", error);
+      setTimeout(resume, 30_000).unref();
+    });
+    setTimeout(resume, 0).unref();
+    let checking = false;
+    controllerHost.__llvReportWatchdog = setInterval(() => {
+      if (checking) return;
+      checking = true;
+      void pipelineReportDue(Date.now()).then(due => due ? flowPipelineController().tick("report-due") : undefined)
+        .catch(error => console.error("[pipeline controller] report poll failed", error))
+        .finally(() => { checking = false; });
+    }, 1_000);
+    controllerHost.__llvReportWatchdog.unref();
+  }
   startFlowPipelineControllerRuntime(
     flowPipelineController(),
     controllerHost,

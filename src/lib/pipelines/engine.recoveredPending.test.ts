@@ -10,7 +10,10 @@ import { harness, create, BUILD_ONLY, fs, finishReported, durableStageTurnEviden
 import { buildManifest, descriptorDigest, digest, physical, identitySchema } from "@/lib/recordedChecks/wire";
 import { RecordedCheckStore, rowSchema } from "@/lib/recordedChecks/store";
 import { captureProcessIdentity } from "@/lib/processIdentity";
-import { buildPipeline } from "./store";
+import { buildPipeline, pipelineReportDue, selectPipelineControllerWork } from "./store";
+import { statePath } from "@/lib/configDir";
+import { wakePipelineReport } from "@/lib/state/sqliteStateStore";
+import { tickPipelinesController } from "./controllerPass";
 
 const retryLane = () => loadPipelines()[0]!;
 const retryAttempt = () => retryLane().runs[0]!.attempts.at(-1)!;
@@ -136,8 +139,105 @@ async function completedFailureRetry(receiptState: "path-pending" | "completed" 
   expect(override.isError, override.raw).toBe(false);
   expect(override.answer.graphEdit).toMatchObject({ appliesFromAttempt: 2 });
   return { h, call, receipt, registry, old: structuredClone(retryAttempt()), transcript: fs.readFileSync(pathname, "utf8"),
-    close: async () => { await client.close(); await server.close(); registry?.close(); setAgentRegistryForTests(null); } };
+    close: async () => {
+      await client.close();
+      await server.close();
+      registry?.close();
+      setAgentRegistryForTests(null);
+      // One test can run several independent retries with the same launch IDs.
+      const { activeWorkers, releaseWorker } = await import("@/lib/state/workerSlots");
+      const worker = activeWorkers().find(row => row.owner === "lane:" + retryLane().id);
+      if (worker) await releaseWorker(worker.grant_id, "verified-exit");
+    } };
 }
+
+test.each(["claude", "codex"] as const)("%s report waits for its terminal transcript and settles on the short retry", async engine => {
+  const h = harness();
+  const spawn = h.ports.spawnAgent;
+  h.ports.spawnAgent = async (...args) => ({ ...await spawn(...args), paneId: null });
+  const role = h.ports.roleLookup!;
+  h.ports.roleLookup = id => id === "builder" && engine === "claude"
+    ? { ...role("architect")!, access: "read-write" } : role(id);
+  await create(h.ports, [{ ...BUILD_ONLY[0], engine }] as never);
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  const current = () => loadPipelines()[0]!.runs[0]!.attempts[0]!;
+  const { conversationId, agentPath } = current();
+  expect(current().effectiveRole.engine).toBe(engine);
+  const report = await engineModule.reportStageCompletion({ verdict: "fail", summary: "Build check failed",
+    findings: [{ severity: "P1", text: "Build check failed" }] }, { kind: "agent", conversationId: conversationId!, role: "builder" }, h.ports);
+  expect(report.error).toBeUndefined();
+  let now = Date.parse(h.ports.now());
+  h.ports.now = () => new Date(now).toISOString();
+  h.setConversationActive(null);
+  h.durableTurns.set(agentPath!, { turn: "busy", message: null, lastRecordAt: now });
+  await tickPipelinesController([], h.ports);
+  expect(current().completedAt).toBeNull();
+  await wakePipelineReport(statePath("state.sqlite"), conversationId!);
+  expect((await selectPipelineControllerWork(now, []))[0]?.priority).toBe("report");
+  await tickPipelinesController([], h.ports);
+  expect(current().completedAt).toBeNull();
+  const transcript = statePath("terminal.jsonl");
+  const timestamp = h.ports.now();
+  const end = engine === "claude"
+    ? { type: "assistant", timestamp, message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Done" }] } }
+    : { type: "event_msg", timestamp, payload: { type: "task_complete", last_agent_message: "Done" } };
+  fs.writeFileSync(transcript, JSON.stringify(end) + "\n");
+  h.ports.durableTurnEvidence = (kind, _, ...args) => durableStageTurnEvidence(kind, transcript, ...args);
+  now += 2_000;
+  expect(await pipelineReportDue(now)).toBe(true);
+  await tickPipelinesController([], h.ports);
+  expect(current()).toMatchObject({ state: "failed", completedAt: h.ports.now() });
+  expect(await pipelineReportDue(now + 30_000)).toBe(false);
+});
+
+test.each(["idle", "busy", "background", "delivery", "successor", "unconfirmed", "rebound", "queued", "survivor"] as const)(
+  "a completed receipt with a resident failed writer checks %s through reset", async scenario => {
+    const f = await completedFailureRetry("completed");
+    let live = true, stops = 0, pending = false;
+    f.h.ports.conversationHostProcess = async () => ({ state: live ? "alive" : "gone", pid: live ? 42 : null });
+    f.h.ports.conversationDeliveryOutstanding = () => pending;
+    if (scenario === "busy") fs.appendFileSync(f.old.agentPath!, JSON.stringify({
+      type: "event_msg", timestamp: f.h.ports.now(), payload: { type: "task_started" },
+    }) + "\n");
+    if (scenario === "background") f.h.ports.durableTurnEvidence = async (...args) => {
+      const evidence = await durableStageTurnEvidence(...args);
+      return evidence && { ...evidence, backgroundTasks: [{ id: "worker", kind: "command", startedAt: 1, expiresAt: null }] };
+    };
+    f.h.ports.stageHostTreeStillRunning = () => scenario === "survivor" ? "writer" : null;
+    f.h.ports.stopSettledStageWriter = async (target, _, guard) => {
+      expect(guard?.()).toBeNull();
+      if (scenario === "queued") {
+        pending = true;
+        expect(guard?.()?.status).toBe(409);
+        return { outcome: "deferred" };
+      }
+      expect(target.launchId).toBe(f.old.launchId);
+      stops++;
+      if (scenario === "unconfirmed") return { outcome: "deferred" };
+      live = false;
+      if (scenario === "rebound") f.h.ports.pathForConversation = () => null;
+      return { outcome: "stopped" };
+    };
+    f.h.ports.withRetryCut = async (_, commit) => {
+      if (scenario === "successor") live = true;
+      if (scenario === "delivery") pending = true;
+      return commit(null);
+    };
+    try {
+      const request = { action: "retry-stage", stageId: "build", clientRequestId: "resident-writer" };
+      const result = await f.call(request);
+      expect(result.isError, result.raw).toBe(scenario !== "idle");
+      if (scenario === "idle") {
+        expect((await f.call(request)).answer.replayed).toBe(true);
+        for (let i = 0; i < 3; i++) await tickPipelines([], f.h.ports);
+      }
+      expect(stops).toBe(["busy", "background", "queued"].includes(scenario) ? 0 : 1);
+      expect(f.h.spawnInputs).toHaveLength(scenario === "idle" ? 2 : 1);
+      expect(retryLane().runs[0]!.attempts[0]).toEqual(f.old);
+    } finally { await f.close(); }
+  },
+);
 
 test.each([
   { state: "path-pending", recordedReport: true },

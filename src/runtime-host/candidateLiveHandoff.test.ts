@@ -485,6 +485,8 @@ test.each(["settled", "held alias", "revoked", "other fence", "restarted control
     const witness = openMarkerWitness();
     const successorWitness = scenario === "restarted controller" ? openMarkerWitness() : undefined;
     const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+    const previousState = process.env.LLV_STATE_DIR;
+    process.env.LLV_STATE_DIR = path.join(directory, "worker-state");
     const previousJournal = process.env.LLV_RUNTIME_JOURNAL;
     process.env.LLV_RUNTIME_JOURNAL = path.join(directory, "runtime-events.sqlite");
     const journal = new RuntimeJournal(process.env.LLV_RUNTIME_JOURNAL, { structuredHosts: true });
@@ -924,6 +926,8 @@ test.each(["settled", "held alias", "revoked", "other fence", "restarted control
       restoreProbe?.();
       if (startup) await bindStructuredDeliveryQueue([], { registry, client: null });
       if (server?.listening) await new Promise<void>(resolve => server!.close(() => resolve()));
+      if (previousState === undefined) delete process.env.LLV_STATE_DIR;
+      else process.env.LLV_STATE_DIR = previousState;
       if (previousJournal === undefined) delete process.env.LLV_RUNTIME_JOURNAL;
       else process.env.LLV_RUNTIME_JOURNAL = previousJournal;
       closeMarkerWitness(successorWitness);

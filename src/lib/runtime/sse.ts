@@ -20,7 +20,7 @@ function controlFrame(event: string, data: unknown): string {
 }
 
 /** SSE blocks on the runtime-host waiter and pulls one bounded replay batch at a time. */
-export function runtimeEventStream(client: RuntimeHostClient, after: number, signal: AbortSignal, authorizeBatch?: () => (event: RuntimeEvent) => boolean): ReadableStream<Uint8Array> {
+export function runtimeEventStream(client: RuntimeHostClient, after: number, signal: AbortSignal, readBatch?: () => (event: RuntimeEvent) => RuntimeEvent | null): ReadableStream<Uint8Array> {
   let cursor = after;
   let stopped = false;
   let pulling = false;
@@ -40,12 +40,15 @@ export function runtimeEventStream(client: RuntimeHostClient, after: number, sig
         }
         if (replay.events.length > 0) {
           const frames: string[] = [];
-          const allowed = authorizeBatch?.();
+          const read = readBatch?.();
           for (const event of replay.events) {
-            if (!allowed || allowed(event)) frames.push(messageFrame(event, event.seq));
+            const seen = read ? read(event) : event;
+            if (seen) frames.push(messageFrame(seen, event.seq));
             cursor = event.seq;
           }
-          controller.enqueue(encoder.encode(frames.join("") || ": heartbeat\n\n"));
+          // A busy foreign workspace may keep every wait nonempty. EventSource
+          // drops comments, so the member watchdog needs a named heartbeat.
+          controller.enqueue(encoder.encode(frames.join("") || controlFrame("heartbeat", {})));
         } else {
           controller.enqueue(encoder.encode(`: heartbeat published=${cursor}\n${controlFrame("heartbeat", { publishedSeq: cursor })}`));
         }

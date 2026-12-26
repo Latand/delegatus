@@ -5,6 +5,7 @@ import type { ExecPort } from "@/lib/workflows/provision";
 import type { Pipeline, PipelineStageAttempt } from "./types";
 import { currentPipelineBranchHead, pipelineLiteralGitEnv } from "./git";
 import { pipelineArtifactsDir } from "./store";
+import { withLaneIndexLockRecovery } from "./indexLock";
 import { CONTROLLER_ARTIFACT_PATHSPECS } from "./controllerArtifacts";
 
 type Repair = NonNullable<PipelineStageAttempt["publicationRepair"]>;
@@ -47,7 +48,7 @@ try {
   const publication = fs.statSync(intent.publicationLock), publicationHeld = fs.fstatSync(4);
   if (publication.dev !== publicationHeld.dev || publication.ino !== publicationHeld.ino) stop("repair-write-fenced", 78);
   const git = (args, output = "ignore") => spawnSync("git", args, {
-    stdio: ["ignore", output, "ignore", 3, 4], encoding: "utf8", env: process.env,
+    stdio: ["ignore", output, args[0] === "restore" ? "inherit" : "ignore", 3, 4], encoding: "utf8", env: process.env,
     timeout: Math.max(1, deadline - Date.now()), killSignal: "SIGKILL",
   });
   const head = git(["rev-parse", "HEAD"], "pipe"), branch = git(["branch", "--show-current"], "pipe");
@@ -74,6 +75,7 @@ export async function restoreRejectedPublicationRepair(
   let changed = false;
   let staleStats = false;
   let gitRefused = false;
+  let lockDetail = "";
   let realIndex = "";
   let expectedHead = repair.rollback?.head ?? baseline?.sha;
   let mutationStats: Map<string, string> | undefined;
@@ -106,7 +108,16 @@ export async function restoreRejectedPublicationRepair(
         head: expectedHead, branch: baseline!.branch, lock: path.join(directory, "remote-action.lock"),
         publicationLock: path.join(directory, "publication.lock") }), { mode: 0o600 });
       await assertIdle();
-      result = await exec(process.execPath, ["-e", WRITE_GUARD, manifest], pipeline.worktreeDir, env, { timeoutMs: 5_000 });
+      // Each restore attempt runs the full child fence and file stamps.
+      // Route the recovery probes through the regular Git executor.
+      const guarded: ExecPort = async (command, argv, cwd, environment, options) => {
+        await assertIdle();
+        return argv[0] === args[0]
+          ? exec(process.execPath, ["-e", WRITE_GUARD, manifest], cwd, environment, options)
+          : exec(command, argv, cwd, environment, options);
+      };
+      guarded.authoritySignal = exec.authoritySignal;
+      result = await withLaneIndexLockRecovery(pipeline, guarded)("git", args, pipeline.worktreeDir, env, { timeoutMs: 5_000 });
       if (result.code === 75 && result.stdout === "repair-write-stale") {
         staleStats = true;
         throw new Error("repair files changed before the write");
@@ -115,10 +126,11 @@ export async function restoreRejectedPublicationRepair(
         changed = true;
         throw new Error("repair write lost its fence");
       }
-    } else result = await exec("git", args, pipeline.worktreeDir, env, { timeoutMs: 5_000 });
+    } else result = await withLaneIndexLockRecovery(pipeline, exec)("git", args, pipeline.worktreeDir, env, { timeoutMs: 5_000 });
     await assertIdle();
     if (result.code !== 0) {
       gitRefused = true;
+      if (result.stderr.startsWith("index.lock ")) lockDetail = result.stderr;
       throw new Error("repair Git operation refused");
     }
     return args.includes("-z") ? result.stdout : result.stdout.trim();
@@ -285,7 +297,7 @@ export async function restoreRejectedPublicationRepair(
     return waiting ? "waiting" : staleStats
       ? { error: "The repair files changed during cleanup; rechecking their pinned snapshot before retrying.", retryable: true }
       : changed ? preserve
-      : { error: "The refused publication repair cleanup was interrupted; its pinned output awaits automatic recovery.", retryable: true };
+      : { error: lockDetail || "The refused publication repair cleanup was interrupted; its pinned output awaits automatic recovery.", retryable: true };
   } finally {
     await fs.promises.rm(scratch, { recursive: true, force: true });
   }

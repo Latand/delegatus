@@ -2,6 +2,7 @@ import { seatMessageKeys as keys } from "./seatDeliveryKeys";
 import { orchestratorSeatSlotFor, orchestratorSeatFor, orchestratorRecipientRefusal, orchestratorRecipientRefusalAsync } from "./seats";
 
 import crypto from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { statePath } from "@/lib/configDir";
 import { initializeStateCollectionsAsync, sharedStateReadonlyDatabase, SqliteStateCollection, stateCollectionsInitialized } from "@/lib/state/sqliteStateStore";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -116,6 +117,11 @@ export function seatChannelRecord(operationId: string): SeatChannelRecord | null
 async function save(row: SeatChannelRecord, registry: AgentRegistry): Promise<SeatChannelRecord> {
   const records = await store();
   const existing = records.get(row.fromOperationId);
+  // A settled-too-late row is reconciled again every second until its journal
+  // moves. The same content under the revision read here is already on disk, so
+  // writing it would only advance the revision. Any difference, a peer's newer
+  // revision included, takes the compare-and-swap below.
+  if (existing && active(existing) && isDeepStrictEqual(existing, JSON.parse(JSON.stringify(row)))) return existing;
   const full = !existing && sharedStateReadonlyDatabase(statePath("state.sqlite")).query(
     "SELECT 1 FROM state_rows WHERE collection = 'seat-channel' LIMIT 1 OFFSET 1999").get();
   const rows = full ? await records.snapshotAsync() : [];

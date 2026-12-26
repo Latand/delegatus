@@ -50,9 +50,10 @@ function snapshot(db: Database) {
   const tables = db.query<{ name: string }, []>(
     "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'registry_*' ORDER BY name").all();
   return Object.fromEntries(tables.map(({ name }) => {
-    // Random invalidation tokens and owner paging cursors are local to each
+    // Random lineage IDs, invalidation tokens and owner paging cursors are local to each
     // database. Compare their payloads, including generation ordinals and duplicates.
     const columns = name === "registry_termination_versions" ? "id,engine,total,length(version)"
+      : name === "registry_lifecycle_origin" ? "id,length(lineage)"
       : name === "registry_termination_owners" ? "conversation_id,entry_key" : "*";
     return [name, db.query(`SELECT ${columns} FROM ${name}`).values().map(row => JSON.stringify(row)).sort()];
   }));

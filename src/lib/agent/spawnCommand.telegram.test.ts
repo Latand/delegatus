@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { Database } from "bun:sqlite";
-import { afterAll, expect, spyOn, test } from "bun:test";
+import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
 import { NextRequest } from "next/server";
 
 import { AgentRegistry, setAgentRegistryForTests } from "./registry";
@@ -79,6 +79,10 @@ afterAll(() => {
   if (previous.ui === undefined) delete process.env.NEXT_PUBLIC_RUNTIME_UI; else process.env.NEXT_PUBLIC_RUNTIME_UI = previous.ui;
   if (previous.codexBinary === undefined) delete process.env.LLV_CODEX_BINARY; else process.env.LLV_CODEX_BINARY = previous.codexBinary;
   fs.rmSync(sandbox, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(sandbox, "installation-"));
 });
 
 const cwd = path.join(sandbox, "repo");
@@ -1568,7 +1572,11 @@ async function helperOf(engine: "claude" | "codex", seatId: string) {
   const { response, receipt } = await agentLaunch(engine, seatId);
   expect(response.status).toBe(202);
   expect(receipt!.launchProfile.mcpServers).toEqual(["viewer", "telegram"]);
-  return settledAgent(receipt, engine);
+  const helper = settledAgent(receipt, engine);
+  // The fake initial host has already exited when the first wake arrives.
+  const { releaseWorker } = await import("@/lib/state/workerSlots");
+  expect(await releaseWorker(receipt!.workerGrant!.id, "verified-exit")).toBe(true);
+  return helper;
 }
 
 for (const engine of ["claude", "codex"] as const) test(`a teammate's message to the owner's seat leaves its ${engine} helpers their Telegram, and one to a helper does not`,

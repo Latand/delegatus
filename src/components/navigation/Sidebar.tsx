@@ -12,6 +12,7 @@ import { SidebarMenu } from "../headerMenu/SidebarMenu";
 import { OVERVIEW, projectKey } from "../projectModel";
 import { ProjectList, type ProjectListProps } from "./ProjectList";
 import { StateDot } from "./StateDot";
+import { useOwnerReadsWithheld } from "../team/teamClient";
 import { SystemBlock } from "./SystemBlock";
 import { useSidebarProjects, type SidebarProjectsInput } from "./useSidebarProjects";
 
@@ -34,6 +35,7 @@ export interface SidebarProps extends Pick<ProjectListProps, "selected" | "loade
 /** The desktop's left panel (docs/design/navigation-rewrite/README.md): where the operator goes, what waits there and what the machine has left. */
 export function Sidebar({ files, projectCatalog, projectDisplayNames, pipelines, workflows, archivedProjects, crownedProjects = EMPTY, projectCwds, catalogFailures = 0, legatusSelected, onOpenLegatus, newAgentOpen, onNewAgent, onHide, ...list }: SidebarProps) {
   const { t } = useLocale();
+  const member = useOwnerReadsWithheld();
   const { fleet, selected, now, onSelect } = list;
   const { summaries, places, roots } = useSidebarProjects({ files, now, workflows, projectCatalog, pipelines, projectDisplayNames, projectCwds, fleet });
   const [creating, setCreating] = useState(false);
@@ -89,7 +91,7 @@ export function Sidebar({ files, projectCatalog, projectDisplayNames, pipelines,
       {/* The list and the block share this height; the block takes less than half of it. */}
       <div className="flex min-h-0 flex-1 flex-col">
         <ProjectList {...list} creating={creating} setCreating={setCreating} summaries={summaries} places={places} roots={roots} busy={busy} archived={archivedProjects} crowned={crownedProjects} catalogFailures={catalogFailures} />
-        <SystemBlock />
+        {!member && <SystemBlock />}
       </div>
     </aside>
   );

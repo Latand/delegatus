@@ -1,3 +1,4 @@
+import { CONTROL_REQUEST_HEADER, controlRequestId } from "./controlRequest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -113,7 +114,7 @@ fs.writeFileSync(path.join(out, "codex_app_server_protocol.schemas.json"), schem
     env: { ...process.env, FIXTURE_MODE: mode, FIXTURE_CALLS: path.join(root, "calls"), FIXTURE_PROBE_PIDS: probePids,
       FIXTURE_SCHEMAS: path.resolve(import.meta.dir, "../accounts/protocol/0.172.0") } };
   const registryPath = path.join(root, "registry.json");
-  let registry = new AgentRegistry(registryPath, undefined, undefined, { sqliteMode: "off" });
+  let registry = new AgentRegistry(registryPath, undefined, undefined, { sqliteMode: "sqlite" });
   setAgentRegistryForTests(registry);
   cleanups.push(() => { setAgentRegistryForTests(null); registry.close(); });
   const journal = new RuntimeJournal(path.join(root, "runtime"));
@@ -157,7 +158,8 @@ fs.writeFileSync(path.join(out, "codex_app_server_protocol.schemas.json"), schem
   let dispatchedBody: Record<string, unknown> | null = null;
   let dispatchedHeaders: Record<string, string> = {};
   const bindings = viewerMcpBindings(undefined, {
-    post: async (pathname, body, headers) => {
+    post: async (pathname, body, headers, context) => {
+      if (context?.binding) headers = { ...headers, [CONTROL_REQUEST_HEADER]: controlRequestId(context.binding, pathname) };
       dispatches++; dispatchedBody = body; dispatchedHeaders = headers ?? {};
       const response = await fetch(new URL(pathname, http.url), { method: "POST",
         headers: { ...headers, origin: http.url.origin, "sec-fetch-site": "same-origin", "content-type": "application/json" },
@@ -180,7 +182,8 @@ fs.writeFileSync(path.join(out, "codex_app_server_protocol.schemas.json"), schem
   cleanups.push(async () => { await client.close(); await server.close(); });
   const args = { clientRequestId: "protocol-spawn-request", cwd: root, engine: "codex", title: "Inspect launch protocol", prompt: "Inspect launch protocol" };
   const call = async (name: string, args: Record<string, unknown>) => (await client.callTool({ name, arguments: args })).structuredContent as Record<string, unknown>;
-  return { root, probePids, registry: () => registry, work, bindings, call, args, account,
+  return { root, probePids, registry: () => registry, work, call, args, account,
+    replayRoute: () => bindings.spawn_agent(args, { binding: store.lookup(`spawn_agent:${args.clientRequestId}`)!.binding! }),
     holdRefusal: () => {
       let enter!: () => void, release!: () => void;
       const ready = new Promise<void>(resolve => { enter = resolve; });
@@ -200,7 +203,7 @@ fs.writeFileSync(path.join(out, "codex_app_server_protocol.schemas.json"), schem
     failWith: (error: unknown, structured = false) => {
       launchFailure = error; useStructured = structured;
     }, dispatches: () => dispatches,
-    restart: () => { registry.close(); registry = new AgentRegistry(registryPath, undefined, undefined, { sqliteMode: "off" });
+    restart: () => { registry.close(); registry = new AgentRegistry(registryPath, undefined, undefined, { sqliteMode: "sqlite" });
       setAgentRegistryForTests(registry); store.close(); store = new SqliteMcpReceiptStore(storePath); service = openService(); },
     asForeign: () => { caller = { ...caller, conversationId: "conversation_foreign" }; domain.callerProject = () => "foreign-project";
       domain.callerAttribution = () => ({ kind: "agent", conversationId: "conversation_foreign", role: "builder" }); },
@@ -281,7 +284,7 @@ test.each(["0.164.0", "0.165.0", "0.166.0", "0.167.0", "0.168.0", "0.169.0", "0.
   expect(attention).toMatchObject({ ok: true });
   expect(JSON.stringify(attention)).toContain(`spawn:${receipt!.launchId}`);
   // The same route response is also consumed directly by the MCP binding.
-  expect(await f.bindings.spawn_agent({ ...f.args, clientRequestId: receipt!.clientAttemptId })).toMatchObject({ state: "failed", launched: false, reason: receipt!.error });
+  expect(await f.replayRoute()).toMatchObject({ state: "failed", launched: false, reason: receipt!.error });
 });
 
 for (const structured of [false, true])
@@ -310,7 +313,7 @@ test(`a deferred protocol refusal keeps supported versions and its redacted caus
     import { viewerMcpBindings, viewerMcpRecoverableTools, viewerMcpToolPolicy, productionDomainDependencies } from "./src/lib/mcp/bindings";
     import { createMcpToolService, SqliteMcpReceiptStore } from "./src/lib/mcp/server";
     import { projectForCwd } from "./src/lib/scanner/describe";
-    const registry = new AgentRegistry(process.env.FIXTURE_REGISTRY, undefined, undefined, { sqliteMode: "off" });
+    const registry = new AgentRegistry(process.env.FIXTURE_REGISTRY, undefined, undefined, { sqliteMode: "sqlite" });
     setAgentRegistryForTests(registry);
     try {
       const domain = { ...productionDomainDependencies,

@@ -2,6 +2,7 @@
 
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
+import { commonStart } from "@/components/composer/draftClaim";
 import { useImageAttachments } from "@/components/imageAttachments";
 import { usePhoneVoiceLive } from "@/components/voiceCompanion/phoneVoiceStore";
 import { performVoiceSend } from "@/hooks/composerVoiceSend";
@@ -63,6 +64,9 @@ export interface UseComposerOptions {
   /** Persist the draft after every edit; called with "" when the draft empties
       so each caller can drop its own storage key. */
   persistText: (value: string) => void;
+  /** Told of every edit before it lands: the draft before and after it, and the
+      offset it began at, null when that cannot be known. */
+  onTextEdit?: (before: string, after: string, from: number | null) => void;
   /** Delivers the current draft with the caller's own send semantics. The hook
       only invokes it from the one-tap voice path; the form/Enter path reads it
       back off the returned object. */
@@ -122,7 +126,7 @@ export interface UseComposerOptions {
  * own delivery (`submit`) and its own surrounding chrome; everything below the
  * text lives in `ComposerBar`.
  */
-export function useComposer({ initialText, persistText, submit, disabled = false, imageCapability = null, acceptFiles = false, uploadProject, blocked = false, holdInputWhileBusy = true, viewActive = true, accessorySurfaces = 0, boxHeight = 0, boxBudget = null, boxColumn = 0, boxRows = 0, dictationScope }: UseComposerOptions) {
+export function useComposer({ initialText, persistText, onTextEdit, submit, disabled = false, imageCapability = null, acceptFiles = false, uploadProject, blocked = false, holdInputWhileBusy = true, viewActive = true, accessorySurfaces = 0, boxHeight = 0, boxBudget = null, boxColumn = 0, boxRows = 0, dictationScope }: UseComposerOptions) {
   /* A remount mid-typing (column reshuffles, draft handovers) restores the
      draft from storage; the ref always holds the latest text so async
      dictation callbacks append to what the user typed meanwhile instead of
@@ -162,19 +166,28 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     draft.current = next;
     for (const listener of [...textListeners.current]) listener();
   }, [draft]);
-  const setText = (value: string | ((prev: string) => string)) => {
-    const next = typeof value === "function" ? value(draft.current) : value;
+  const applyText = (next: string, from: number | null) => {
+    onTextEdit?.(draft.current, next, from);
     publishText(next);
     persistText(next);
   };
+  const setText = (value: string | ((prev: string) => string)) => {
+    if (typeof value !== "function") { applyText(value, null); return; }
+    const next = value(draft.current);
+    applyText(next, commonStart(draft.current, next));
+  };
+  /* Where the edit being made in the field began: its selection at `beforeinput`. */
+  const editFrom = useRef<number | null>(null);
   /* The field shows realtime dictation's unfinished words after the draft. An
      edit read from the field becomes the draft without them; an edit that
      changed them is refused (false), because the provider still owns them. */
   const liveTextRef = useRef("");
   const setFieldText = (value: string): boolean => {
     const next = draftFromLiveField(value, liveTextRef.current);
+    const from = editFrom.current;
+    editFrom.current = null;
     if (next === null) return false;
-    setText(next);
+    applyText(next, from);
     return true;
   };
   /* The draft as a render input for the owner: only whether there is any text,
@@ -229,13 +242,19 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     setField(el);
     if (!el) return;
     let composing = false;
+    /* A replaced word (autocorrect, spelling) leaves the caret behind it, so where that edit began is not known. */
+    const onBeforeInput = (event: Event) => {
+      editFrom.current = (event as InputEvent).inputType === "insertReplacementText" ? null : el.selectionStart;
+    };
     const onCompositionStart = () => { composing = true; };
     const onInput = () => { if (composing) setTextRef.current(el.value); };
     const onCompositionEnd = () => { composing = false; setTextRef.current(el.value); };
+    el.addEventListener("beforeinput", onBeforeInput);
     el.addEventListener("compositionstart", onCompositionStart);
     el.addEventListener("input", onInput);
     el.addEventListener("compositionend", onCompositionEnd);
     detachInput.current = () => {
+      el.removeEventListener("beforeinput", onBeforeInput);
       el.removeEventListener("compositionstart", onCompositionStart);
       el.removeEventListener("input", onInput);
       el.removeEventListener("compositionend", onCompositionEnd);

@@ -43,20 +43,53 @@ function pendingBodies(): Map<string, Pending> {
    one of them, where 64 KB pieces had dozens. */
 const PIECE_BYTES = 1024 * 1024;
 
+type Handover = (bytes: number, cancelled: boolean) => void;
+type StreamState = { done?: Handover; offset: number };
+const streams = new WeakMap<ReadableStream, StreamState>();
+const sizes = new WeakMap<Response, number>();
+
+// Small JSON refusals can replace another response after its body was built.
+export function sizedJson<T extends Response>(response: T, body: unknown): T {
+  sizes.set(response, Buffer.byteLength(JSON.stringify(body)));
+  return response;
+}
+
+export function responseBytes(response: Response) {
+  if (response.status === 304) return 0;
+  const bytes = response.headers.get("x-llv-files-bytes");
+  return bytes === null ? sizes.get(response) : Number(bytes);
+}
+
+/** Observe only the final route body. Internal reads and discarded projections
+ * also use byteStream. Never wrap, pull or lock a stream for diagnostics. */
+export function observeByteStream(stream: ReadableStream | null, done: Handover) {
+  const state = stream && streams.get(stream);
+  if (!state) return;
+  state.done = done;
+  return state;
+}
+
 /** The bytes in pieces, chosen when the first one is asked for. */
 export function byteStream(bytes: () => Uint8Array, cancelled?: () => void): ReadableStream<Uint8Array> {
-  let body: Uint8Array | undefined, offset = 0;
-  return new ReadableStream<Uint8Array>({
+  let body: Uint8Array | undefined;
+  const state: StreamState = { offset: 0 };
+  const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
+      const { offset } = state;
       if (offset) await new Promise<void>((resolve) => { setImmediate(resolve); });
       body ??= bytes();
       const end = Math.min(offset + PIECE_BYTES, body.byteLength);
       if (end > offset) controller.enqueue(body.subarray(offset, end));
-      offset = end;
-      if (offset === body.byteLength) controller.close();
+      state.offset = end;
+      if (end === body.byteLength) {
+        controller.close();
+        state.done?.(end, false);
+      }
     },
-    cancel() { cancelled?.(); },
+    cancel() { cancelled?.(); state.done?.(state.offset, true); },
   }, { highWaterMark: 0 });
+  streams.set(stream, state);
+  return stream;
 }
 
 /** Answer `gzip` under exactly one gzip layer, or `plain` where the encoding cannot be named. */

@@ -1,5 +1,6 @@
 import { keepReportPicturesSoon } from "@/lib/reportMedia/paths";
-import { workspaceRoute, assertWorkspaceProject, filterWorkspaceRows, requestWorkspaceScope } from "@/lib/team/workspaceRoute";
+import { workspaceRoute, assertWorkspaceProject } from "@/lib/team/workspaceRoute";
+import { workspaceRecords } from "@/lib/team/workspaceRecords";
 import { NextRequest, NextResponse } from "next/server";
 
 import { recordOperatorRequest } from "@/lib/activity/requestLedger";
@@ -62,8 +63,8 @@ async function workspacePATCH(
      read themselves take part in a link edit: they name the task's repository,
      say which links are found automatically, and fill the answer below.
      Everything from here to the answer is synchronous, so one scope serves. */
-  const scope = requestWorkspaceScope(req);
-  const visibleLanes = () => filterWorkspaceRows(scope, loadPipelines());
+  const records = workspaceRecords(req);
+  const visibleLanes = () => records.lanes(loadPipelines());
   const before: { status: string | null } = { status: null };
   const result = mutateTasks((tasks) => {
     assertWorkspaceProject(req, readMutationTask(tasks, id)?.project);

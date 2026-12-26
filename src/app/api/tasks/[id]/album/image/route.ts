@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { readTaskAlbumImage } from "@/lib/taskAlbum/album";
-import { productionAlbumDeps } from "@/lib/taskAlbum/world";
+import { productionAlbumDeps, requestAlbumDeps } from "@/lib/taskAlbum/world";
 import type { ApiError } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -25,7 +25,7 @@ async function workspaceGET(req: NextRequest, context: TaskRouteContext): Promis
   const { id } = await context.params;
   const imageId = req.nextUrl.searchParams.get("id") ?? "";
   if (!/^[0-9a-f]{20}$/.test(imageId)) return NextResponse.json({ error: "id is required" }, { status: 400 });
-  const deps = productionAlbumDeps();
+  const deps = requestAlbumDeps(req, productionAlbumDeps());
   if (!deps.world.task(id)) return NextResponse.json({ error: "task not found" }, { status: 404 });
   const image = await readTaskAlbumImage(id, imageId, deps);
   if (!image) return NextResponse.json({ error: "image not found" }, { status: 404 });

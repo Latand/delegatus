@@ -1,8 +1,8 @@
-import { workspaceRoute } from "@/lib/team/workspaceRoute";
+import { requestWorkspaceScope, workspaceRoute } from "@/lib/team/workspaceRoute";
 import { NextRequest, NextResponse } from "next/server";
 
 import type { ApiError } from "@/lib/types";
-import { workerReading } from "@/lib/operator/workerLimitView";
+import { workerReading, type WorkerReading } from "@/lib/operator/workerLimitView";
 
 import { readOrchestratorIncumbent, type OrchestratorIncumbentBody } from "./incumbent";
 
@@ -22,7 +22,11 @@ export const dynamic = "force-dynamic";
 async function workspaceGET(req: NextRequest): Promise<NextResponse<OrchestratorIncumbentBody | ApiError>> {
   const project = req.nextUrl.searchParams.get("project")?.trim() ?? "";
   if (!project) return NextResponse.json({ error: "project is required" }, { status: 400 });
-  return NextResponse.json({ ...await readOrchestratorIncumbent(project), workers: workerReading(project) });
+  const incumbent = await readOrchestratorIncumbent(project);
+  const workers: WorkerReading = workerReading(project);
+  // How many agents run across every project is the owner's to read.
+  if (requestWorkspaceScope(req)?.owner === false) delete workers.runningMachine;
+  return NextResponse.json({ ...incumbent, workers });
 }
 
 export const GET = workspaceRoute("/api/orchestrator/seat/status", workspaceGET);

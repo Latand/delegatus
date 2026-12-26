@@ -65,7 +65,12 @@ import { stateDir } from "@/lib/configDir";
 import { readStorageIncidents } from "@/lib/state/durability";
 import { filesResponseDependencies } from "./dependencies";
 
+// The worker returns string metadata. Keep these private totals separate
+// from the public Server-Timing marks, some of which cover mixed work.
+export type FilesBuildTiming = { storesMs?: string; assembleMs?: string; jsonMs?: string };
+
 interface FilesRouteDependencies {
+  buildTiming?: FilesBuildTiming;
   /** Selected by the HTTP boundary before entering the projection cache. */
   secretRequestNotices?: FilesResponse["secretRequestNotices"];
   /** Transport encoding runs on the owned projected values, before JSON. */
@@ -297,7 +302,14 @@ const ENTRY_HOST_CANDIDATE: RegistryRowProjector<"entries", boolean> = {
 export async function buildFilesResponse(request: Request, dependencies: FilesRouteDependencies): Promise<NextResponse> {
   const routeDependencies = filesResponseDependencies();
   const timings: string[] = [];
-  let timingMark = performance.now();
+  const started = performance.now();
+  let timingMark = started;
+  let storesMs = 0;
+  const readStore = <T>(read: () => T): T => {
+    const start = performance.now();
+    try { return read(); }
+    finally { storesMs += performance.now() - start; }
+  };
   let traceMark = timingMark;
   const traceStep = (name: string) => {
     if (process.env.LLV_FILES_RESPONSE_TRACE !== "1") return;
@@ -313,12 +325,13 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
       console.error(`[files projection] ${name} ${duration.toFixed(1)}ms`);
     }
     timingMark = now;
+    return duration;
   };
   const url = new URL(request.url);
   const selectedProject = url.searchParams.get("project")?.trim() || undefined;
   const pinnedPath = url.searchParams.get("path")?.trim() || undefined;
   const { files, projectCatalog, pinOverlayPaths } = await dependencies.listFilesWithProjectCatalog(selectedProject, pinnedPath);
-  markTiming("files-source");
+  storesMs += markTiming("files-source");
   // A projection worker opens its own connection before its first response.
   const registry = await prepareAgentRegistry(request.signal);
   const responsePinOverlayPaths = new Set(pinOverlayPaths ?? []);
@@ -326,6 +339,7 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
   // A scan is a read model. Runtime reconciliation and notifications belong to
   // the external scheduler, keeping repeated GETs byte-stable for state files.
   const registrySnapshot = registry.readOnlySnapshot();
+  storesMs += performance.now() - timingMark;
   traceStep("registry-snapshot");
   /* Ride-along identity for an explicit pin (#950). The scheme window is
      a board budget, so a conversation outside it — an older project, whatever
@@ -715,14 +729,14 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
   overlayLineageProjectAffinity(files);
   markTiming("files-project-affinity");
   const storedFlows = routeDependencies.loadFlows();
-  markTiming("files-flow-store");
+  storesMs += markTiming("files-flow-store");
   const flows = projectRestoredFlows(storedFlows, files, {
     pinnedPaths: visibilityPinnedPaths,
     memberships: registrySnapshot.memberships,
   });
   markTiming("files-flow-restore");
   const storedTasks = routeDependencies.loadTasks();
-  markTiming("files-task-store");
+  storesMs += markTiming("files-task-store");
   /* Human-authorship pin for the board's worker-class auto-collapse (issue
      #112): the reaper's sticky evidence (PR #125) marks any transcript that
      carries a real user message. Both authorship and fail-closed freshness span
@@ -745,7 +759,7 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
     for (const generationPath of conversation.generationPaths) conversationByPath.set(generationPath, conversation);
     for (const continuityPath of conversation.continuityPaths) conversationByPath.set(continuityPath, conversation);
   }
-  const { userAuthoredPaths, scannedAt } = readAuthorshipEvidence();
+  const { userAuthoredPaths, scannedAt } = readStore(readAuthorshipEvidence);
   /* Live on-disk mtime probe, memoized per request. A clean stamp must be
      checked against the LIVE filesystem, not the scan snapshot's mtime: the
      files scan is a cache that a GET may reuse (scanCache) while a user appends a
@@ -818,7 +832,7 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
       ? conversationLookup.canonicalConversationId(conversationId as `conversation_${string}`)
       : conversationId,
   );
-  let workflows = routeDependencies.filterWorkflowsForFileScan(routeDependencies.loadWorkflows(), files);
+  let workflows = routeDependencies.filterWorkflowsForFileScan(readStore(() => routeDependencies.loadWorkflows()), files);
   /* The pipelines store fails closed on malformed or future-schema state
      (both viewer instances share one config dir, so skew is a normal
      condition) — that must degrade to "pipelines unavailable", never take
@@ -831,8 +845,8 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
   let pipelinesError: string | undefined;
   try {
     /* A GET never takes the pipeline lock and never persists (issue #798). */
-    const loaded = routeDependencies.loadPipelinesForProjection(summaryRead
-      ? source => laneRevisions.set(source.id, storedLaneRevision(source)) : undefined);
+    const loaded = readStore(() => routeDependencies.loadPipelinesForProjection(summaryRead
+      ? source => laneRevisions.set(source.id, storedLaneRevision(source)) : undefined));
     pipelines = routeDependencies.filterPipelinesForFileScan(loaded, files, {
       pinnedPaths: visibilityPinnedPaths,
       memberships: registrySnapshot.memberships,
@@ -853,7 +867,7 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
       }
       const activeIds = new Set(loaded.map(pipeline => pipeline.id));
       const archivedIds = [...archivedOwnerIds].filter(id => !activeIds.has(id));
-      terminalPipelines = [...loaded, ...routeDependencies.loadArchivedPipelinesForOwnership(archivedIds)];
+      terminalPipelines = [...loaded, ...readStore(() => routeDependencies.loadArchivedPipelinesForOwnership(archivedIds))];
     } catch (error) {
       terminalOwnershipComplete = false;
       console.error("[files] archived pipeline ownership unreadable; finished attention is unverified", error);
@@ -896,11 +910,11 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
   );
   markTiming("files-project-rate-limits");
   let effectiveProjectCatalog = projectedProjectCatalog(projectCatalog, registrySnapshot);
-  const projectAliases = projectAliasSnapshot();
+  const projectAliases = readStore(projectAliasSnapshot);
   /* Operator-created projects (rail "create project"): catalog rows with zero
      conversations until real sessions land in their root, at which point the
      scanned entry carries the same minted identity and wins this guard. */
-  const curation = projectCurationSnapshot();
+  const curation = readStore(projectCurationSnapshot);
   {
     const known = new Set(effectiveProjectCatalog.map((entry) => resolveCatalogAlias(entry.project, projectAliases.aliases)));
     for (const manual of curation.manualProjects) {
@@ -956,7 +970,7 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
      conversation's record on its own entries, which the reason model compares
      with the reason it would otherwise flag. */
   overlayAttentionDismissals(projected.files);
-  markTiming("files-attention-dismissals");
+  storesMs += markTiming("files-attention-dismissals");
   const finished = finishedWorkIndex(boardTasks, terminalPipelines, seatIdentityResolver(conversationLookup.canonicalConversationId), [], terminalOwnershipComplete);
   /* The task column receives the same terminal ownership projection as the
      conversation card. Visible pipelines may omit a closed or archived owner,
@@ -971,7 +985,7 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
      the seat escalated stays on its decision form while the form waits, as
      the board draws it: undecided, undismissed, the task's newest round. */
   const summarizedTasks = withPrototypeReviewSummaries(boardTasks);
-  const seatDecisions = seatDecisionNotices();
+  const seatDecisions = readStore(seatDecisionNotices);
   overlayAttentionRoutes(projected.files, pipelines, waitingRoundIds(summarizedTasks, seatDecisions), Date.now() / 1000,
     productionRoutingSources(seatIdentityResolver(conversationLookup.canonicalConversationId)));
   markTiming("files-attention-routes");
@@ -999,7 +1013,7 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
   const projectsFinishedAt = performance.now();
   timings.push(`files-projects;dur=${(projectsFinishedAt - projectsStartedAt).toFixed(1)}`);
   timingMark = projectsFinishedAt;
-  const registryDiagnostics = registry.storageDiagnostics();
+  const registryDiagnostics = readStore(() => registry.storageDiagnostics());
   const registryHealth = {
     backendMode: registryDiagnostics.backendMode,
     revision: registryDiagnostics.revision,
@@ -1010,7 +1024,7 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
     mirrorCheckpointAtMs: registryDiagnostics.mirrorCheckpointAtMs,
     mirrorDirty: registryDiagnostics.mirrorDirty,
   };
-  const storageIncidents = readStorageIncidents(stateDir());
+  const storageIncidents = readStore(() => readStorageIncidents(stateDir()));
   const effectiveProjectAliases = { ...projectAliases.aliases };
   for (const [source, target] of consolidated.projectRemap) {
     delete effectiveProjectAliases[target];
@@ -1035,7 +1049,7 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
   for (const manual of curation.manualProjects) {
     projectDisplayNames[remapProject(resolveCatalogAlias(manual.project, projectAliases.aliases))] = manual.displayName;
   }
-  const presentation = projectPresentationSnapshot();
+  const presentation = readStore(projectPresentationSnapshot);
   const presentedCatalogProjects = new Set<string>();
   for (const entry of effectiveProjectCatalog) {
     if (!presentation[entry.project]?.name) continue;
@@ -1069,7 +1083,7 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
       now: Date.now(), files: projected.files, tasks: responseTasks, flows: projected.flows, pipelines: publicPipelines,
       revisionOf: id => laneRevisions.get(id),
       launchRoutes: launchProjection.routes, conversationAliases: registrySnapshot.conversationAliases,
-      seat: boardSeatRefs(), notices: [...noticeRows, ...seatDecisions], workLinks: fullWorkLinks,
+      seat: readStore(boardSeatRefs), notices: [...noticeRows, ...seatDecisions], workLinks: fullWorkLinks,
     }) : null;
   if (summary) markTiming("files-board-summary");
   const launchRoutes = summary?.launchRoutes ?? launchProjection.routes;
@@ -1099,16 +1113,22 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
     workLinks: summary?.workLinks ?? fullWorkLinks,
     systemHealth: {
       registry: registryHealth,
-      storage: { incidents: storageIncidents, writes: stateWriteHealth(stateDir()) },
+      storage: { incidents: storageIncidents, writes: readStore(() => stateWriteHealth(stateDir())) },
     },
     conversationAliases: registrySnapshot.conversationAliases,
     ...(Object.keys(launchRoutes).length ? { launchRoutes } : {}),
     ...(pipelinesError ? { pipelinesError } : {}),
   } satisfies FilesResponse;
+  const encoding = performance.now();
   const encoded = dependencies.encode?.(data);
   const body = encoded?.body ?? JSON.stringify(data);
   const etag = encoded?.etag ?? `"${createHash("sha1").update(body).digest("hex")}"`;
   markTiming("files-json");
+  if (dependencies.buildTiming) {
+    dependencies.buildTiming.storesMs = storesMs.toFixed(1);
+    dependencies.buildTiming.assembleMs = Math.max(0, encoding - started - storesMs).toFixed(1);
+    dependencies.buildTiming.jsonMs = (timingMark - encoding).toFixed(1);
+  }
   const responseHeaders = { ETag: etag, "server-timing": timings.join(", ") };
   if (request.headers.get("if-none-match") === etag) {
     return new NextResponse(null, { status: 304, headers: responseHeaders });

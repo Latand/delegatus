@@ -3,9 +3,10 @@ import type { HeldDelivery } from "@/lib/accounts/migration/contracts";
 import type { Pipeline, PipelineEdgeActivation, PipelineStageAttempt } from "@/lib/pipelines/types";
 import type { ViewerDeploymentStatus } from "@/lib/runtime/contracts";
 
-import { appendLifecycleEvents, deliveryEventKey, readLifecycleJournal, type LifecycleEventInput, type LifecycleJournalFile } from "./journal";
+import { advance, laneTransition, progress } from "./projectionProgress";
+import { projectJournal, deliveryEventKey, lifecycleEventId, type LifecycleEventInput, type LifecycleJournalFile } from "./journal";
 import type { AgentLivenessRecord } from "./liveness";
-import type { LifecycleEventType, LifecycleState } from "./vocabulary";
+import { isLifecycleState, LIFECYCLE_STATE_FOR_EVENT, type LifecycleEventType, type LifecycleState } from "./vocabulary";
 
 /**
  * Derives lifecycle events from the durable records the Viewer already keeps —
@@ -40,9 +41,9 @@ function isReviewStage(pipeline: Pipeline, stageId: string): boolean {
  * `pause`/`resume` action wrote. Keying on it makes a second pause after a
  * resume a new event while a re-projection of the same one appends nothing.
  */
-function pipelinePauseEvents(pipeline: Pipeline): LifecycleEventInput[] {
+export function pipelineActionEvents(pipeline: Pick<Pipeline, "id" | "project" | "pausedAt" | "resumedAt" | "stateDetail" | "remoteAction">,
+  stageId: string | null): LifecycleEventInput[] {
   const events: LifecycleEventInput[] = [];
-  const stageId = pipeline.cursor?.stageId ?? null;
   const lineage = { project: pipeline.project, pipelineId: pipeline.id, stageId };
   if (pipeline.pausedAt) {
     events.push({
@@ -60,6 +61,18 @@ function pipelinePauseEvents(pipeline: Pipeline): LifecycleEventInput[] {
       type: "stage_resumed",
       at: pipeline.resumedAt,
       summary: `${stageId ?? pipeline.id} resumed`,
+    });
+  }
+  const remote = pipeline.remoteAction;
+  if (remote?.action === "takeover" && remote.state === "settled" && remote.error) {
+    events.push({
+      key: `pipeline:${pipeline.id}:takeover:${remote.id}:refused`,
+      type: "stage_blocked",
+      at: remote.settledAt ?? remote.at,
+      project: pipeline.project,
+      pipelineId: pipeline.id,
+      stageId,
+      summary: `delivery takeover failed: ${remote.error}`,
     });
   }
   return events;
@@ -99,19 +112,7 @@ function repairReadyEvent(
 export function projectPipelineEvents(pipelines: Pipeline[]): LifecycleEventInput[] {
   const events: LifecycleEventInput[] = [];
   for (const pipeline of pipelines) {
-    events.push(...pipelinePauseEvents(pipeline));
-    const remote = pipeline.remoteAction;
-    if (remote?.action === "takeover" && remote.state === "settled" && remote.error) {
-      events.push({
-        key: `pipeline:${pipeline.id}:takeover:${remote.id}:refused`,
-        type: "stage_blocked",
-        at: remote.settledAt ?? remote.at,
-        project: pipeline.project,
-        pipelineId: pipeline.id,
-        stageId: pipeline.cursor?.stageId ?? null,
-        summary: `delivery takeover failed: ${remote.error}`,
-      });
-    }
+    events.push(...pipelineActionEvents(pipeline, pipeline.cursor?.stageId ?? null));
     const merge = pipeline.merge;
     if (merge?.state === "merged") {
       events.push({
@@ -449,8 +450,59 @@ export function refreshLifecycleJournal(
   const last = stamps[domain] ?? 0;
   if (!options.force && now - last < PROJECTION_THROTTLE_MS) return { appended: 0, skipped: 0, throttled: true };
   stamps[domain] = now;
-  const observed = input.observed
-    ?? (input.liveness?.length ? lastObservedAgentState(readLifecycleJournal()) : undefined);
-  const result = appendLifecycleEvents(projectLifecycleEvents({ ...input, observed }));
-  return { appended: result.appended.length, skipped: result.skipped, throttled: false };
+  let offered = 0;
+  const appended = projectJournal((get, file) => {
+    const checkpoints: Array<{ key: string; value: unknown }> = [];
+    const lanes = progress(get, "lane", checkpoints);
+    const deliveries = progress(get, "delivery", checkpoints);
+    const agents = progress(get, "agent", checkpoints);
+    const inputs: LifecycleEventInput[] = [];
+    const events = projectLifecycleEvents({ ...input, liveness: undefined });
+    offered = events.length;
+    for (const event of events) {
+      if (event.pipelineId && event.key.startsWith("pipeline:")) {
+        lanes.visit(event.pipelineId, state => { if (laneTransition(state, event)) inputs.push(event); });
+      } else if (event.key.startsWith("delivery:")) {
+        const id = event.key.slice("delivery:".length, event.key.lastIndexOf(":"));
+        const bit = event.type === "delivery_held" ? 1 : event.type === "delivery_expired" ? 2 : 4;
+        deliveries.visit(id, state => {
+          if (!(bit === 1 && state.states) && advance(state, "states", bit)) inputs.push(event);
+        });
+      } else inputs.push(event);
+    }
+    // A partial inventory says nothing about absent conversations. Keep one
+    // marker and observation per alarm source, including after history trims.
+    if (input.liveness?.length) {
+      const observed = new Map(input.observed ?? lastObservedAgentState(file));
+      for (const record of input.liveness) {
+        if (record.evidenceSource !== "transcript" || record.verified === false) continue;
+        const subject = lifecycleEventId(record.conversationId ?? record.transcriptPath);
+        agents.visit(subject, state => {
+          if (!input.observed && record.conversationId && isLifecycleState(state.observation)) {
+            observed.set(record.conversationId, state.observation);
+          }
+          for (const event of projectLivenessEvents([record], observed)) {
+            offered++;
+            const marker = record.apiRequestAt ?? record.lastRecordAt ?? "unknown";
+            // A slower concurrent inventory can finish after a newer
+            // observation. It must not roll the transcript marker back.
+            if (typeof state.marker === "string" && Date.parse(marker) < Date.parse(state.marker)) continue;
+            if (state.marker !== marker) {
+              state.marker = marker;
+              state.states = 0;
+            }
+            const bit = event.type === "agent_stalled" ? 1 : event.type === "agent_gone" ? 2 : 4;
+            if (!advance(state, "states", bit)) continue;
+            state.observation = LIFECYCLE_STATE_FOR_EVENT[event.type];
+            inputs.push(event);
+          }
+        });
+      }
+    }
+    lanes.finish(false);
+    deliveries.finish(false);
+    agents.finish(false);
+    return { inputs: inputs.sort((a, b) => Date.parse(a.at) - Date.parse(b.at)), checkpoints };
+  });
+  return { appended, skipped: offered - appended, throttled: false };
 }

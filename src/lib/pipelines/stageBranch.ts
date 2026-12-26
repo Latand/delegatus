@@ -7,6 +7,7 @@ import { performanceSpans } from "@/lib/performanceSpans";
 import type { ExecPort } from "@/lib/workflows/provision";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import path from "node:path";
+import { withLaneIndexLockRecovery } from "./indexLock";
 
 import { commitPipelineStage, reconcilePipelineStageHead, type PipelineGitResult, type ProvisionExecPort, type StageCommitControl } from "./git";
 import type { Pipeline, PipelineStageAttempt } from "./types";
@@ -187,7 +188,7 @@ export async function commitAndAdoptStageBranch(
   if (retry && (adoption || checkedOut !== attempt?.report?.provenance.branch
     || (source !== pipeline.branch && source !== deliveryBranch)))
     return { ok: false, error: "the branch no longer matches the saved pass report" };
-  const refused = (reason: string): PipelineGitResult => ({ ok: false, error: `adopting the stage branch: ${reason}` });
+  const refused = (reason: string, deferred?: true): PipelineGitResult => ({ ok: false, ...(deferred ? { deferred } : {}), error: `adopting the stage branch: ${reason}` });
   const names = new Set([pipeline.branch, source, ...(deliveryBranch ? [deliveryBranch] : [])]);
   const deliveryTarget = pipeline.delivery?.target;
   const exactCollision = (other: Pipeline) => other.worktreeDir === cwd
@@ -246,6 +247,8 @@ export async function commitAndAdoptStageBranch(
     }
     return execute(command, args, directory, env, options);
   };
+  exec.authoritySignal = execute.authoritySignal;
+  const updateCheckout = withLaneIndexLockRecovery(pipeline, exec);
   // A finished lane whose delivery claim was released keeps its branch name,
   // and a successor delivering to that pull request branch must not lose it.
   const ownerOf = (name: string) => others.find((other) => other.delivery?.active
@@ -315,8 +318,9 @@ export async function commitAndAdoptStageBranch(
   if (based.code !== 0) return refused(`the stage head does not descend from the pipeline base; ${based.stderr.trim()}`);
   // Validate before the controller commits: a protected or foreign branch must
   // never receive even an automatic stage commit.
-  const changes = adoption ? (await exec("git", ["status", "--porcelain"], cwd)) : null;
-  if (changes && (changes.code !== 0 || changes.stdout.trim())) return refused("the recorded adoption worktree is no longer clean");
+  const changes = adoption ? await exec("git", ["status", "--porcelain"], cwd, { GIT_OPTIONAL_LOCKS: "0" }) : null;
+  if (changes && changes.code !== 0) return refused(`checking the recorded adoption worktree: ${changes.stderr.trim()}`);
+  if (changes?.stdout.trim()) return refused("the recorded adoption worktree is no longer clean");
   let committed = adoption ? { ok: true as const, sha: adoption.adoptedHead ?? adoption.head } : (await commitPipelineStage(pipeline, stageId, true, exec, undefined, undefined, receiptFile, control));
   if (!committed.ok) return committed;
   const stillOnSource = (await exec("git", ["branch", "--show-current"], cwd));
@@ -346,16 +350,16 @@ export async function commitAndAdoptStageBranch(
   for (const ancestor of new Set([pipeline.lastPassedCommit, targetSha])) {
     if ((await exec("git", ["merge-base", "--is-ancestor", ancestor, committed.sha], cwd)).code !== 0) return refused("the adoption would drop an accepted or destination tip");
   }
-  const switched = (await exec("git", ["switch", "--no-overwrite-ignore", destination], cwd));
-  if (switched.code !== 0) return refused(`returning to the pipeline branch: ${switched.stderr.trim()}`);
+  const switched = await updateCheckout("git", ["switch", "--no-overwrite-ignore", destination], cwd);
+  if (switched.code !== 0) return refused(`returning to the pipeline branch: ${switched.stderr.trim()}`, switched.indexLockWait);
   // Git checks the current destination tip again. A concurrent advance cannot
   // be overwritten, and a branch checked out elsewhere cannot be switched to.
-  const advanced = (await exec("git", ["merge", "--ff-only", "--no-overwrite-ignore", committed.sha], cwd));
+  const advanced = await updateCheckout("git", ["merge", "--ff-only", "--no-overwrite-ignore", committed.sha], cwd);
   if (advanced.code !== 0) {
     // Keep retry on the stage's branch. Otherwise the next committing tick
     // could mistake the unchanged destination tip for the stage's work.
-    const restored = (await exec("git", ["switch", "--no-overwrite-ignore", source], cwd));
-    return refused(`fast-forwarding the pipeline branch: ${advanced.stderr.trim()}${restored.code === 0 ? "" : `; restoring the stage branch: ${restored.stderr.trim()}`}`);
+    const restored = await updateCheckout("git", ["switch", "--no-overwrite-ignore", source], cwd);
+    return refused(`fast-forwarding the pipeline branch: ${advanced.stderr.trim()}${restored.code === 0 ? "" : `; restoring the stage branch: ${restored.stderr.trim()}`}`, advanced.indexLockWait);
   }
   const finalHead = (await exec("git", ["rev-parse", "HEAD"], cwd));
   const finalBranch = (await exec("git", ["branch", "--show-current"], cwd));

@@ -96,6 +96,7 @@ export function accountingReport(tasks: readonly BoardTask[], pipelines: readonl
         const start = startedAt && (cohort ? startedAt : new Date(Math.max(from, time(startedAt))).toISOString());
         const end = new Date(Math.min(cutoff, attempt.completedAt ? time(attempt.completedAt) : cutoff)).toISOString();
         return { pipelineId: lane.id, stageId: stage, attempt: attempt.n, admittedAt, startedAt,
+          workerGrant: observed(attempt.workerGrant?.at) ? attempt.workerGrant : null,
           waitBeforeStartMs: admittedAt && startedAt ? Math.max(0, time(startedAt) - time(admittedAt)) : null,
           repeatReason: attempt.n > 1 ? attempt.accounting?.repeatReason ?? "unknown" : null,
           time: cohort && startedAt && time(attempt.completedAt) <= cutoff && attempt.accounting?.time

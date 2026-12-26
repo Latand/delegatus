@@ -1,3 +1,4 @@
+import { workerReading } from "@/lib/operator/workerLimitView";
 import { checkCapacity } from "./capacityGovernor";
 import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, reconcileOperatorLaunchAgenda } from "./seatAgenda";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
@@ -50,7 +51,7 @@ import type { SeatAgendaPauses } from "@/lib/attention/seatAgenda";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import fs from "node:fs";
 import path from "node:path";
-import { RUNNING_PAGE, RUNNING_ROTATE, SeatTickAccounting, type AccountingChild, type AccountingOutcome, type AccountingOwner, type TicketPosition } from "./seatTickAccounting";
+import { RUNNING_PAGE, RUNNING_ROTATE, SeatTickAccounting, SeatTickPassConflictError, missingLedgerWarning, type AccountingChild, type AccountingOutcome, type AccountingOwner, type TicketPosition } from "./seatTickAccounting";
 import { OUTCOME_LIMIT, readChildLedger } from "./seatTickChildLedger";
 
 import {
@@ -69,8 +70,9 @@ import { sessionKeyFromTranscript, sessionKeyId, type SessionKey } from "@/lib/a
 import { statePath } from "@/lib/configDir";
 import { readAuto, type AutoState } from "@/lib/selfUpdate/auto";
 import { readJsonCache } from "@/lib/state/durableJson";
-import { journaledDeliveries, pageFromEvents, readLifecycleJournal } from "@/lib/lifecycle/journal";
-import { refreshLifecycleJournal, type LifecycleDelivery } from "@/lib/lifecycle/projector";
+import { pageFromEvents, readLifecycleJournal } from "@/lib/lifecycle/journal";
+import { refreshLifecycleSources } from "@/lib/lifecycle/sourceProjection";
+import { filesResponseWorkerEnabled, readLifecycleInWorker } from "@/lib/scanner/filesResponseWorker";
 import { scopedReportId } from "@/lib/bridge/store";
 import { recordDeploySnapshots } from "@/lib/bridge/taskChanges";
 import type { SeatTickReportLog } from "./seatTickReports";
@@ -662,7 +664,7 @@ export interface SeatTickSources extends SeatOrderPorts {
   /** Runs the lifecycle projection over the pipelines before the journal is
       paged, so stage events reach `lane-event` (docs/design/orchestrator-reports.md
       §1.9). Absent: the journal is read as it stands. */
-  refreshLifecycle?: (pipelines: readonly Pipeline[], deployments: ViewerDeploymentStatus[]) => void;
+  refreshLifecycle?: (pipelines: readonly Pipeline[], deployments: ViewerDeploymentStatus[]) => void | Promise<void>;
   /** The report log, the project's Bridge reports setting and the operator's
       language (§5.1). Absent: the check keeps no report ledger, as with bridge
       reports off. */
@@ -944,14 +946,9 @@ export function defaultSeatTickSources(): SeatTickSources {
         () => registry.withdrawHeldDelivery(delivery.id, operationId, reason));
       return withdrawn.acquired ? withdrawn.value : "unknown";
     },
-    refreshLifecycle: (pipelines, deployments) => {
-      let deliveries: LifecycleDelivery[] = [];
-      try {
-        deliveries = agentRegistry().lifecycleDeliveries(journaledDeliveries());
-      } catch (error) {
-        console.error("[seat tick] lifecycle deliveries unavailable", error instanceof Error ? error.name : "unknown");
-      }
-      refreshLifecycleJournal({ pipelines: [...pipelines], deliveries, deployments });
+    refreshLifecycle: (_pipelines, deployments) => {
+      if (filesResponseWorkerEnabled()) return readLifecycleInWorker({ mode: "refresh", deployments }).then(() => {});
+      refreshLifecycleSources(deployments);
     },
     reports: {
       log: (project) => withViewerOperation("seat-tick.reports", () => performanceSpans.wait("seat-tick.reports", async () => {
@@ -1884,7 +1881,8 @@ export function seatTickMachineLine(pressure: MemoryPressure | null, sweep: Seat
         : scratch.alarm === "sweep_claim_unverifiable" ? `, alarm ${scratch.alarm} (${scratch.alarmReason ?? "unknown"}): a sweep-journal claim could not be verified and every sweep admission waits behind it; the attempt-temp report names it`
           : "");
     lines.push(scratch.removed === undefined ? `${label}. Counts unavailable.`
-      : `${label}: ${scratch.removed} removed, ${scratch.held} held, ${scratch.deferred} deferred.`);
+      : `${label}: ${scratch.removed} removed, ${scratch.held} held, ${scratch.deferred} deferred.`
+        + (scratch.expired ? ` The ledger still lists ${scratch.expired.roots} expired roots (${(scratch.expired.bytes / 1e9).toFixed(2)} GB).` : ""));
   }
   return lines.join(" ");
 }
@@ -2775,7 +2773,8 @@ async function childWork(
   if (!seat) return { children: [], unavailable: null, catchUpPending: false, ledgerWarnings: [] };
   if (!state.accounting) return { children: [], unavailable: "registry-unreadable", catchUpPending: false, ledgerWarnings: [] };
   assertSeatTickWork();
-  const accounting = guardedSeatTickPort(new SeatTickAccounting(state.accounting.filename, project), "accounting.children");
+  const queues = new SeatTickAccounting(state.accounting.filename, project);
+  const accounting = guardedSeatTickPort(queues, "accounting.children");
   const registry = sources.registry();
   const now = sources.now();
   const catchingUp = !!seatTickCatchUp({ state, now, settings: effectiveSeatTickSettings(sources.settings(project), now, SEAT_TICK_WAKE_INTERVAL_MS), seat });
@@ -2784,6 +2783,7 @@ async function childWork(
   if (migration) gaps.add(migration);
   const children: SeatTickChildInput[] = [];
   const ledgerWarnings = new Map<string, SeatTickSignalInput>();
+  const pendingWarnings = new Map<string, SeatTickSignalInput>();
   /* Enumerated once per check and handed to every projection (#1783): the
      roots decide whether a child's transcript is one this Viewer can read. */
   const roots = transcriptRoots();
@@ -2804,6 +2804,29 @@ async function childWork(
     for (const id of page?.keys ?? []) pages.set(`${owner}/${id}`, page!);
     if (!page) { gaps.add("children-unindexed"); return null; }
     return page;
+  };
+  /* The queue moves of this check are written together: once the polls are
+     done, once more for what the ready page moved, and earlier only when the
+     pass is due by its age or its size. A pass another writer overtook is
+     dropped whole. The tickets and children read from it are void with it, so
+     the visits end there and the check says its ledgers are still to be read. */
+  queues.openPass();
+  let overtaken = false;
+  const commitPass = async (when: "now" | "due" = "now") => {
+    // Asked before every visit, so outside the port that times each call.
+    if (when === "due" && !queues.passDue()) return;
+    try {
+      await seatTickMutation("children", () => accounting.commitPass());
+      // Landing can only acknowledge a warning against a committed source.
+      for (const [id, warning] of pendingWarnings) ledgerWarnings.set(id, warning);
+      pendingWarnings.clear();
+    }
+    catch (error) {
+      if (!(error instanceof SeatTickPassConflictError)) throw error;
+      pendingWarnings.clear();
+      overtaken = true;
+      gaps.add("ledger-pending");
+    }
   };
   let bytesLeft = TICK_LEDGER_BYTES;
   const coldVisits: AccountingChild[] = [];
@@ -2917,14 +2940,6 @@ async function childWork(
     // Keep the cursor and every earlier outcome for a later recovery.
     const ledgerGap = source.cursor.gap !== null && !lost;
     if (ledgerGap && !read.cursor.atEnd && read.outcomes.length >= OUTCOME_LIMIT) readablePageLimited = true;
-    if (ledgerGap) {
-      if (child.input.status === "unknown") children.push(child.input);
-      const id = `child-ledger:${child.input.conversationId}:${generation.id}`;
-      ledgerWarnings.set(id, {
-        id, episode: JSON.stringify([source.cursor.identity, source.cursor.gap]), actionable: true,
-        label: `${child.input.title} — spawned child's event ledger has incomplete evidence (${source.cursor.gap})`,
-      });
-    } else unplaced();
     child.generationIndex = (child.generationIndex + 1) % generations.length;
     /* Resume budget-limited healthy reads first. A damaged ledger keeps its
        cursor and rotates so it cannot repeatedly hold up healthy children. */
@@ -2936,6 +2951,16 @@ async function childWork(
       && child.generationIndex === previousGeneration && JSON.stringify(previousCursor) === JSON.stringify(read.cursor)
       && JSON.stringify(previousInput) === JSON.stringify(child.input)) coldVisits.push(child);
     else await seatTickMutation("ingest", () => accounting.ingest(child, source, read.outcomes, lost || abandonedActiveTurn ? "host-gone-no-transcript" : false, cut ? "head" : "tail"));
+    if (ledgerGap) {
+      if (child.input.status === "unknown") children.push(child.input);
+      const missing = source.cursor.gap === "ledger-missing" && child.owner !== seat.conversationId;
+      const warning = missing ? missingLedgerWarning(source, child.input.title) : {
+        id: `child-ledger:${child.input.conversationId}:${generation.id}`,
+        episode: JSON.stringify([source.cursor.identity, source.cursor.gap]), actionable: true,
+        label: `${child.input.title} — spawned child's event ledger has incomplete evidence (${source.cursor.gap})`,
+      };
+      if (!missing || source.missingShown !== seatTickSignalVersion(warning, seat)) pendingWarnings.set(warning.id, warning);
+    } else unplaced();
     if (cut && projected.turn !== "busy") gaps.add("ledger-pending");
   };
 
@@ -2963,6 +2988,8 @@ async function childWork(
     const running = accounting.page("running", RUNNING_PAGE);
     for (const ticket of running) {
       await yieldToRuntime();
+      await commitPass("due");
+      if (overtaken) break;
       if (ticket.kind !== "running") continue;
       const child = accounting.get(ticket.target);
       if (!child || child.kind !== "child") throw new Error("missing running child");
@@ -2989,10 +3016,12 @@ async function childWork(
       children.push(input);
       observedRunning.add(child.key);
     }
-    await seatTickMutation("rotateRunning", () => accounting.rotateRunning(running.slice(0, RUNNING_ROTATE)));
+    if (!overtaken) await seatTickMutation("rotateRunning", () => accounting.rotateRunning(running.slice(0, RUNNING_ROTATE)));
     let unvisited = catchingUp ? accounting.page("poll", POLL_VISITS + 1).length : 0;
-    for (const ticket of accounting.pollPage(POLL_VISITS)) {
+    for (const ticket of overtaken ? [] : accounting.pollPage(POLL_VISITS)) {
       await yieldToRuntime();
+      await commitPass("due");
+      if (overtaken) break;
       if (bytesLeft <= 0) break;
       if (ticket.kind !== "poll") throw new Error("invalid poll ticket");
       let child = accounting.get(ticket.target);
@@ -3015,7 +3044,9 @@ async function childWork(
         observedRunning.add(child.key);
       }
     }
-    await seatTickMutation("rotateCold", () => accounting.rotateCold(coldVisits));
+    if (!overtaken) await seatTickMutation("rotateCold", () => accounting.rotateCold(coldVisits));
+    // An outcome is on disk before the decision below can name it.
+    await commitPass();
     // One page of the persisted ready queue. Deliveries acknowledge its exact
     // ids; whatever waits behind it is the next check's.
     const readyPage = catchingUp ? CATCH_UP_READY_PAGE : READY_PAGE;
@@ -3066,8 +3097,13 @@ async function childWork(
     // No wake to this seat can acknowledge these, so at the head of the queue
     // they would hold back every outcome behind them for good.
     if (readyMore && passedOver.length) await seatTickMutation("defer", () => accounting.defer(...passedOver));
+    await commitPass();
     catchUpPending = catchingUp && (readyMore || readablePageLimited || unvisited > 0);
-  } catch { gaps.add("registry-unreadable"); }
+  } catch {
+    gaps.add("registry-unreadable");
+    // What was read before the failure still counts, unless the check is over.
+    try { await commitPass(); } catch { /* The next check reads it again. */ }
+  }
   return { children, unavailable: worstChildrenGap(gaps), catchUpPending, ledgerWarnings: [...ledgerWarnings.values()] };
 }
 
@@ -3206,6 +3242,15 @@ function samePipelineSource(current: readonly Pipeline[], prepared: readonly Pip
 function announcedLaneKey(state: SeatTickProjectState, catchUpKey: string | null): string {
   return JSON.stringify([state.announcedLanes ?? [], catchUpKey]);
 }
+export function currentWorkers(project: string, sources: Pick<SeatTickSources, "workerCounts">) {
+  if (sources.workerCounts === projectWorkerCounts) {
+    const { limit, source, machine, running } = workerReading(project);
+    return { limit, source, machine, running };
+  }
+  const limit = effectiveWorkerLimit(project);
+  return { limit: limit.value, source: limit.source, machine: limit.machine,
+    running: sources.workerCounts?.().byProject.get(project) ?? 0 };
+}
 function reuseSeatTickProjection(input: SeatTickCheckInput, sources: SeatTickSources, cache: SeatTickRefreshCache,
   now: number, settings: ReturnType<typeof effectiveSeatTickSettings>): SeatTickCheckInput {
   const pauses = performanceSpans.sync("seat-tick.project", () => pauseInputs(cache.pausedLanes, input.seat, sources, now), cache.pausedLanes.length);
@@ -3229,7 +3274,8 @@ function reuseSeatTickProjection(input: SeatTickCheckInput, sources: SeatTickSou
     && input.pullRequests === cache.pullRequests && input.pullRequestsUnavailable === cache.pullRequestsUnavailable
     && input.settledDeploys === cache.settledDeploys && input.settledMaintenance === cache.settledMaintenance;
   const refreshed: SeatTickCheckInput = {
-    ...input, now, pipelines, tasks: cache.tasks, ownLanes: cache.ownLanes, events: linked, signals, settings,
+    ...input, now, pipelines, tasks: cache.tasks,
+    workers: currentWorkers(input.project, sources), ownLanes: cache.ownLanes, events: linked, signals, settings,
     instructionReview: instructionReviewFor(input.project, now, settings, cache.pipelinesSource, cache.tasksSource, input.seat),
     overdueTasks: overdueTaskInputs(sources, input.project, now, cache.openTasks, input.state.itemsShown ?? [], cache.tasksSource),
     changeFingerprint: fingerprintStable ? cache.fingerprint : seatTickFingerprint(pipelines, cache.tasks, input.children,
@@ -3770,7 +3816,7 @@ async function gatherSeatTickInputWork(
   /* The projection writes stage, verdict, delivery and deploy events into the journal;
      nothing else runs it on a schedule, so the tick runs it before it reads. */
   try {
-    sources.refreshLifecycle?.(hotLanes, latest.recent ?? (latest.state === "ok" && latest.value ? [latest.value] : []));
+    await sources.refreshLifecycle?.(hotLanes, latest.recent ?? (latest.state === "ok" && latest.value ? [latest.value] : []));
   } catch (error) {
     console.error("[seat tick] lifecycle projection failed", error instanceof Error ? error.name : "unknown");
   }
@@ -3815,10 +3861,7 @@ async function gatherSeatTickInputWork(
     now,
     seat,
     ...(machine ? { machine } : {}),
-    workers: { ...(() => {
-      const limit = effectiveWorkerLimit(canonical);
-      return { limit: limit.value, source: limit.source, machine: limit.machine };
-    })(), running: sources.workerCounts?.().byProject.get(canonical) ?? 0 },
+    workers: currentWorkers(canonical, sources),
     ...(seat ? {} : { seatEverHeld: sources.seatEverHeld?.(canonical) ?? true }),
     pipelines,
     tasks,

@@ -1,3 +1,4 @@
+import { addBuildTiming, endQueueWait, type FilesTiming } from "@/lib/filesTiming";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { DeadlineExceededError } from "@/lib/deadline";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
@@ -20,7 +21,7 @@ import { BOARD_PROTOCOL_HEADER, BOARD_SCOPE_HEADER } from "@/lib/boardDelta";
 import { BoardEncoder, boardCursorScope } from "@/lib/boardEncoding";
 import { BoardHistory } from "@/lib/boardHistory";
 import { acceptsGzip, gzipBody } from "@/lib/http/gzipBody";
-import { byteStream, gzipResponse } from "@/lib/http/gzipResponse";
+import { byteStream, gzipResponse, sizedJson } from "@/lib/http/gzipResponse";
 import { readStateCollectionRevision, readStateCollectionRevisions, stateRevisionsOutside } from "@/lib/state/sqliteStateStore";
 import { ensureEmptyTaskBoardVisibilityMigration } from "@/lib/tasks/boardVisibilityMigration";
 import { markBoardViewed } from "@/lib/links/boardPresence";
@@ -29,7 +30,7 @@ import { freshness, listPresence } from "@/lib/view/presenceStore";
 import { keysOwnerGate } from "@/lib/keys/access";
 import { secretRequestNotices } from "@/lib/secretRequests/operatorRead";
 import type { SecretRequestNotice } from "@/lib/secretRequests/view";
-import { buildFilesResponse } from "./response";
+import { buildFilesResponse, type FilesBuildTiming } from "./response";
 import { cachedFileScan, fileScanBootstrapEpoch } from "@/lib/scanner/scanCache";
 import { fileScanWarning } from "@/lib/scanner/fileScanPass";
 import { readSummaryBootstrap, type SummaryBootstrap } from "@/lib/scanner/summaryBootstrap";
@@ -45,12 +46,13 @@ function generationHeader(request: Request, name: string): number | undefined {
 }
 
 type CachedScan = Awaited<ReturnType<typeof cachedFileScan>>;
-type ProjectionRepresentation = {
+type ProjectionRepresentation = FilesBuildTiming & {
   body: string;
   bytes?: number;
   /** The body as gzip, made once by the worker that built it and sent to every
       reader. A body made here compresses on the zlib pool at its first use. */
   gzip?: Uint8Array | Promise<Uint8Array>;
+  gzipMs?: string;
   contentType: string;
   etag: string;
   timing: string;
@@ -566,6 +568,15 @@ function schedulePersistProjection(representation: ProjectionRepresentation): vo
   });
 }
 
+// A joined reader waits only for the remaining part of a queued build.
+type BuildWait = { queued?: number; dispatched?: number; reused?: boolean };
+async function joinBuild(build: Promise<ProjectionRepresentation> & { wait?: BuildWait }, timing?: FilesTiming) {
+  const job = build.wait;
+  if (timing && job?.queued !== undefined) timing.wait = { job, start: performance.now() };
+  try { return await build; }
+  finally { if (timing) endQueueWait(timing, performance.now()); }
+}
+
 async function projectionFor(
   scopeKey: string,
   keys: ProjectionKeys,
@@ -575,6 +586,7 @@ async function projectionFor(
   board = false,
   notices?: SecretRequestNotice[],
   reader: ProjectionReader = "request",
+  timing?: FilesTiming,
 ): Promise<ProjectionResult> {
   const { key, inputs } = keys;
   const cached = projectionCache().get(scopeKey);
@@ -587,9 +599,10 @@ async function projectionFor(
     if (cached) {
       return { representation: cached.representation, cacheStatus: "stale" };
     }
-    return { representation: await current, cacheStatus: "joined" };
+    return { representation: await joinBuild(current, timing), cacheStatus: "joined" };
   }
 
+  const wait: BuildWait = {};
   const promise = (async () => {
     const headers = new Headers(request.headers);
     headers.delete("if-none-match");
@@ -606,8 +619,10 @@ async function projectionFor(
       const built: FilesBuilt = { epoch, generation: scan.generation, sequence: nextProjectionSequence() };
       let encoded: ReturnType<BoardEncoder["encode"]> | undefined;
       const liveness = newLivenessWitness();
+      const buildTiming: FilesBuildTiming = {};
       const response = await buildFilesResponse(new Request(request.url, { headers }), {
         liveness,
+        buildTiming,
         listFilesWithProjectCatalog: async () => ownedSnapshot,
         secretRequestNotices: notices,
         ...(board ? { encode: (data: import("@/lib/types").FilesResponse) => {
@@ -617,6 +632,7 @@ async function projectionFor(
         } } : {}),
       });
       return {
+        ...buildTiming,
         body: await response.text(),
         contentType: response.headers.get("content-type") ?? "application/json",
         etag: response.headers.get("etag") ?? "",
@@ -632,11 +648,13 @@ async function projectionFor(
     let cacheReads: string | undefined = keys.reads;
     if (filesResponseWorkerEnabled() && !filesystemExhausted()) {
       try {
+        wait.queued = performance.now();
         representation = await performanceSpans.wait("files.queue", () => queueProjectionWorker(async () => {
+          wait.dispatched = performance.now();
           /* Superseded while it waited: the scope already holds a body built
              for this very input, so the queued build is discarded. */
           const settled = projectionCache().get(scopeKey);
-          if (settled?.key === key && settled.representation !== cached?.representation) return settled.representation;
+          if (settled?.key === key && settled.representation !== cached?.representation) { wait.reused = true; return settled.representation; }
           /* The build order is taken as the build starts, where it reads the
              stores. The persisted snapshot is read by the worker when its turn
              comes, and a later scan may have replaced it by then: the file
@@ -663,9 +681,12 @@ async function projectionFor(
           return { ...projected, built: { epoch, generation, sequence } };
         }));
       } catch (error) {
+        wait.dispatched ??= error instanceof FilesProjectionQueueError && wait.queued !== undefined
+          ? wait.queued + error.waitedMs : performance.now();
         if ((error instanceof FilesProjectionQueueError || error instanceof DeadlineExceededError) && cached) {
           /* The last representation stands until a build gets its turn, or
              until a build the worker could not finish is tried again. */
+          wait.reused = true;
           return cached.representation;
         }
         if (!isDiskFullError(error)) throw error;
@@ -678,6 +699,7 @@ async function projectionFor(
         currentWriteHealth();
         // A full state filesystem cannot carry the worker result file. Use
         // the retained body, or compute it inline when this is a cold request.
+        wait.reused = Boolean(cached);
         representation = cached?.representation ?? await inlineProjection();
         // A retained body still represents the input that built it.
         cacheKey = cached?.key ?? key;
@@ -706,7 +728,7 @@ async function projectionFor(
     }
     return representation;
   })();
-  projectionInflight().set(scopeKey, promise);
+  projectionInflight().set(scopeKey, Object.assign(promise, { wait }));
   void promise.catch(() => undefined).finally(() => {
     if (projectionInflight().get(scopeKey) === promise) projectionInflight().delete(scopeKey);
   });
@@ -716,16 +738,16 @@ async function projectionFor(
   )) {
     return { representation: cached.representation, cacheStatus: "stale" };
   }
-  if (cached) {
-    const completed = await projectionWithinBudget(promise);
-    return completed
-      ? { representation: completed, cacheStatus: "miss" }
-      : { representation: cached.representation, cacheStatus: "stale" };
-  }
+  if (timing && wait.queued !== undefined) timing.wait = { job: wait, start: wait.queued };
   try {
-    return { representation: await promise, cacheStatus: "miss" };
+    const completed = cached ? await projectionWithinBudget(promise) : await promise;
+    if (!completed) return { representation: cached!.representation, cacheStatus: "stale" };
+    if (timing && !wait.reused) addBuildTiming(timing, completed);
+    if (timing) timing.saved = !!wait.reused;
+    return { representation: completed, cacheStatus: "miss" };
   } finally {
-    if (projectionInflight().get(scopeKey) === promise) projectionInflight().delete(scopeKey);
+    if (timing) endQueueWait(timing, performance.now());
+    if (!cached && projectionInflight().get(scopeKey) === promise) projectionInflight().delete(scopeKey);
   }
 }
 
@@ -795,8 +817,9 @@ function projectionUnavailableResponse(request: Request, error: FilesProjectionQ
     + `pinned ${yesNo(!!url.searchParams.get("path")?.trim())}, summary ${yesNo(url.searchParams.get("view") === "summary")}, `
     + `agent ${yesNo(request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER))}`,
   );
-  return Response.json(
-    { error: "files projection unavailable", code: "files_projection_unavailable", reason },
+  const body = { error: "files projection unavailable", code: "files_projection_unavailable", reason };
+  return sizedJson(Response.json(
+    body,
     {
       status: 503,
       headers: {
@@ -805,10 +828,10 @@ function projectionUnavailableResponse(request: Request, error: FilesProjectionQ
         "server-timing": `files-worker-queue;dur=${waitedMs.toFixed(1)};desc="${reason}"`,
       },
     },
-  );
+  ), body);
 }
 
-export async function GET(request: Request, afterResponse: AfterFilesResponse = nextTurn): Promise<Response> {
+export async function GET(request: Request, afterResponse: AfterFilesResponse = nextTurn, timing?: FilesTiming): Promise<Response> {
   const id = randomUUID();
   performanceSpans.request(id, new URL(request.url).searchParams.get("view") === "storage-health" ? "health" : "files");
   performanceSpans.event("http.dispatch", id);
@@ -816,7 +839,7 @@ export async function GET(request: Request, afterResponse: AfterFilesResponse = 
   try {
     const response = await performanceSpans.correlate(id, () => withViewerOperation("files.get", async () => {
       try {
-        return await getFiles(request, false, afterResponse);
+        return await getFiles(request, false, afterResponse, timing);
       } catch (error) {
         if (error instanceof FilesProjectionQueueError || error instanceof DeadlineExceededError) return projectionUnavailableResponse(request, error);
         throw error;
@@ -895,7 +918,7 @@ async function bootstrapResponse(request: Request, afterResponse: AfterFilesResp
   return acceptsGzip(request) ? gzipResponse(saved.gzip, () => saved.body, headers) : new Response(byteStream(() => saved.body), { headers });
 }
 
-async function getFiles(request: Request, skipBootstrap = false, afterResponse: AfterFilesResponse = nextTurn): Promise<Response> {
+async function getFiles(request: Request, skipBootstrap = false, afterResponse: AfterFilesResponse = nextTurn, timing?: FilesTiming): Promise<Response> {
   const requiredRevision = generationHeader(request, "x-llv-files-revision");
   const requiredGeneration = generationHeader(request, "x-llv-files-generation");
   const url = new URL(request.url);
@@ -915,8 +938,12 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
     && !request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)
     && requiredRevision === undefined && requiredGeneration === undefined) {
     const response = await bootstrapResponse(request, afterResponse);
-    if (response) return response;
+    if (response) {
+      if (timing) timing.saved = true;
+      return response;
+    }
   }
+  const scanStart = performance.now();
   const scan = await performanceSpans.wait("files.scan", () => cachedFileScan(
     selectedProject,
     pinnedPath,
@@ -925,6 +952,8 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
     requiredGeneration,
     { copySnapshot: false, membershipWaitMs: MEMBERSHIP_WAIT_MS },
   ));
+
+  if (timing) timing.storesMs = performance.now() - scanStart;
 
   /* One-time, in the long-lived server process rather than in the per-request
      response worker: the guard there would be re-armed on every spawn, and the
@@ -956,6 +985,7 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
         "server-timing": `files-generation-wait;dur=0.0;desc="generation ${scan.generation} of ${scan.targetGeneration}"`,
       },
     });
+    if (timing) timing.saved = true;
     applyScanHeaders(response, scan, response.headers.get("server-timing"));
     return response;
   }
@@ -976,13 +1006,14 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
   const first = scopeKey === projectionScopeKey(undefined, true, false, true) && requiredRevision === undefined && requiredGeneration === undefined;
   const ownCold = () => first && !projectionCache().has(scopeKey);
   const running = ownCold() && !projectionCache().has(plainScope) ? projectionInflight().get(plainScope) : undefined;
-  if (running) await running.catch(() => undefined);
+  if (running) await joinBuild(running, timing).catch(() => undefined);
   const meanwhile = ownCold() && currentWriteHealth().state === "ok" ? projectionCache().get(plainScope)?.representation : undefined;
   // The plain body carries no board marker, so the answer must not claim one.
   const board = boardAsked && !meanwhile;
   const projected: ProjectionResult = meanwhile || (filesystemExhausted() && cached)
     ? { representation: (meanwhile ?? cached)!, cacheStatus: "stale" }
-    : await projectionFor(scopeKey, keys, request, scan, summary, board, hasNotices ? notices : undefined);
+    : await projectionFor(scopeKey, keys, request, scan, summary, board, hasNotices ? notices : undefined, "request", timing);
+  if (timing && projected.cacheStatus !== "miss") timing.saved = projected.cacheStatus !== "joined";
   if (meanwhile) afterResponse(async () => {
     await projectionFor(scopeKey, keys, request, scan, true, true).catch(() => undefined);
   });
@@ -1034,7 +1065,10 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
           : result?.reason ?? (base ? "unsupported" : "cold");
       }
       if (acceptsGzip(request) && fullBytes >= 1024) {
-        gzip = await gzipOf(projected.representation);
+        const compressing = performance.now();
+        const compressed = gzipOf(projected.representation);
+        gzip = await compressed;
+        if (timing && compressed instanceof Promise) timing.gzipMs = (timing.gzipMs ?? 0) + performance.now() - compressing;
         const refusal = hasNotices ? keysOwnerGate(browser) : null;
         if (refusal) return refusal;
       }

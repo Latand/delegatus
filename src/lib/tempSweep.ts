@@ -219,6 +219,9 @@ export type ScannedProcess = {
   /** Its working directory, as procfs or the platform reported it. Checkout
    * discovery reads only this field, never a position in {@link paths}. */
   cwd?: string;
+  /** Its existing working directory when text cannot carry the name, which
+   * {@link cwd} then misstates. The checkout it belongs to is unknown. */
+  unreadableCwd?: string;
   /** Paths it is using: cwd, open files, and the directories named by {@link IN_USE_ENV}. */
   paths: string[];
   references?: string[];
@@ -273,6 +276,17 @@ function readLink(file: string, failed?: (error: unknown) => void): string | nul
   }
 }
 
+/** Whether a process works in a directory whose name is not valid UTF-8. The
+ * kernel marks a removed one, and a removed directory names no checkout. */
+function workingDirectoryLost(file: string, cwd: string): boolean {
+  if (!cwd.includes("\uFFFD")) return false;
+  try {
+    const bytes = fs.readlinkSync(file, "buffer");
+    if (Buffer.from(bytes.toString("utf8")).equals(bytes)) return false;
+    return !cwd.endsWith(" (deleted)") || !!fs.lstatSync(bytes, { throwIfNoEntry: false });
+  } catch (error) { return !["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? ""); }
+}
+
 /** Every process this user can inspect, in one pass over `/proc`. A process of
     another user answers nothing and cannot be using a 0700 directory of ours.
     A process of this user whose links are refused (the kernel's non-dumpable
@@ -311,6 +325,7 @@ export function scanProcesses(procRoot = "/proc", extraRoots: readonly string[] 
     });
     const cwd = link("cwd");
     if (cwd) paths.add(cwd);
+    const cwdLost = cwd !== null && workingDirectoryLost(path.join(base, "cwd"), cwd);
     try {
       for (const fd of fs.readdirSync(path.join(base, "fd"))) {
         const target = link(path.join("fd", fd));
@@ -354,7 +369,7 @@ export function scanProcesses(procRoot = "/proc", extraRoots: readonly string[] 
       incomplete = true;
     }
     const refused = incomplete ? uninspectableProcess(base, Number(name)) : null;
-    processes.push({ pid: Number(name), namespace, stamped, ...(cwd ? { cwd } : {}), paths: [...paths], references, procDirectory: base,
+    processes.push({ pid: Number(name), namespace, stamped, ...(cwd ? { cwd } : {}), ...(cwdLost ? { unreadableCwd: cwd } : {}), paths: [...paths], references, procDirectory: base,
       mapped: [...mapped], ...(refused && { uninspectable: refused.uninspectable }) });
   }
   return { ownNamespace: readLink(path.join(procRoot, "self", "ns", "mnt")), processes };
@@ -913,7 +928,7 @@ export async function removeTreeViaTrash(directory: string, options: {
     try { held = !options.dispatch(trash); }
     catch (error) { holdError = error; held = true; }
   }
-  if (held) {
+  if (held || protectedPathHold(directory) || protectedPathHold(trash)) {
     try { fs.lstatSync(directory); throw new Error("original path was acquired while trash is held; preserved both paths"); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     fs.renameSync(trash, directory);
@@ -966,7 +981,8 @@ export async function finishTreeTrash(journal: string, held: (trash: string) => 
   if (!final.isDirectory() || final.dev !== fs.statSync(path.dirname(trashPath)).dev
     || `${final.dev}:${final.ino}` !== row.identity || final.uid !== row.uid
     || (process.getuid && final.uid !== process.getuid()) || !matches()
-    || mountPointsUnder(trashPath).length || dispatch && !dispatch(trashPath)) return false;
+    || mountPointsUnder(trashPath).length || dispatch && !dispatch(trashPath)
+    || protectedPathHold(row.directory) || protectedPathHold(trashPath)) return false;
   let mutationStarted = false;
   try {
     await (remove ?? removeTreeWithinAttemptBudget)(
@@ -1975,10 +1991,10 @@ export function attemptTempInterruption(at: unknown, state: PassState) {
 
 export type AttemptTempSweepAlarm = "legacy_lock_unproven" | "sweep_claim_unverifiable";
 export function attemptTempSweepStatus(): { at: string; status?: string; alarm?: AttemptTempSweepAlarm; alarmReason?: string;
-  removed?: number; held?: number; deferred?: number } | null {
+  removed?: number; held?: number; deferred?: number; expired?: { roots: number; bytes: number } } | null {
   const state = passState("attempt-temp");
   try {
-    const { at, stageScratch, status, legacyLock, sweepClaim } = JSON.parse(fs.readFileSync(statePath("attempt-temp-report.json"), "utf8"));
+    const { at, stageScratch, expired, status, legacyLock, sweepClaim } = JSON.parse(fs.readFileSync(statePath("attempt-temp-report.json"), "utf8"));
     // A claim of the previous lock protocol stops every later tick the same
     // way until it is proven ended; it is not ordinary contention. The
     // helper records such a tick as waiting (busy) after writing the report,
@@ -1998,6 +2014,7 @@ export function attemptTempSweepStatus(): { at: string; status?: string; alarm?:
     if (!stageScratch && (status === "blocked" || status === "failed")) return { at, status, ...alarm };
     if (stageScratch && [stageScratch.removed, stageScratch.held, stageScratch.deferred].every(count => Number.isSafeInteger(count) && count >= 0))
       return { at, ...(status === "partial" || status === "failed" ? { status } : {}), ...alarm,
+        ...(expired && [expired.roots, expired.bytes].every(n => Number.isSafeInteger(n) && n >= 0) ? { expired } : {}),
         removed: stageScratch.removed, held: stageScratch.held, deferred: stageScratch.deferred };
   } catch { return attemptTempInterruption(null, state); }
   return null;

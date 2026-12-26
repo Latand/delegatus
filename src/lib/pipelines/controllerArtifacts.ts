@@ -13,10 +13,13 @@ const probeTiming: ProbeTiming = {
   sleep: (ms) => new Promise(resolve => setTimeout(resolve, ms)),
 };
 
+export class ArtifactIndexWait extends Error {}
+
 function gitRefusal(message: string, result: ExecResult): Error {
   const cause = [result.signal ? `signal ${result.signal}` : result.code === null ? "no exit status" : `exit code ${result.code}`,
     result.stderr.trim()].filter(Boolean).join(": ");
-  return new Error(`${message}: ${cause}`);
+  const Failure = result.indexLockWait ? ArtifactIndexWait : Error;
+  return new Failure(`${message}: ${cause}`);
 }
 
 export const CONTROLLER_ARTIFACT_DIRECTORY = ".artifacts/pipeline-stage-inputs";

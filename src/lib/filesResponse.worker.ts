@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { buildFilesResponse } from "@/app/api/files/response";
+import { buildFilesResponse, type FilesBuildTiming } from "@/app/api/files/response";
 import { writeSummaryBootstrap } from "@/lib/scanner/summaryBootstrap";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { stateDir, statePath } from "@/lib/configDir";
@@ -39,6 +39,11 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 
 function workerRequest(value: unknown): FilesResponseWorkerRequest | SeatSourceWorkerRequest | null {
+  if (record(value) && value.type === "lifecycle" && record(value.read) && Array.isArray(value.read.deployments)
+    && (value.read.mode === "refresh" || (value.read.mode === "query" && record(value.read.query))
+      || (value.read.mode === "digest" && record(value.read.request) && typeof value.read.request.subscriberId === "string"))) {
+    return value as unknown as SeatSourceWorkerRequest;
+  }
   if (record(value) && value.type === "seat-liveness" && record(value.query)
     && record(value.scan) && typeof value.scan.snapshotFile === "string" && typeof value.scan.epoch === "string" && Number.isInteger(value.scan.generation)
     && typeof value.query.stallAfterMs === "number" && Number.isFinite(value.query.stallAfterMs)
@@ -186,9 +191,11 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
   let plain: ({ body: string; etag: string; stateWrites: unknown } & Partial<ReturnType<typeof encodeFilesBody>>) | undefined;
   const liveness = newLivenessWitness();
   let health: FilesResponse["systemHealth"] | undefined;
+  const buildTiming: FilesBuildTiming = {};
   const response = await buildFilesResponse(new Request(request.url, {
     headers: new Headers(request.headers),
   }), {
+    buildTiming,
     listFilesWithProjectCatalog: async () => snapshot,
     secretRequestNotices: request.secretRequestNotices,
     liveness,
@@ -213,7 +220,12 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
   /* Every reader of this body gets these bytes, so the Viewer compresses no
      board. They are made on the zlib pool while the files below are written.
      A body the parent already holds keeps the bytes made for it. */
-  const compressing = summary && certified?.etag !== etag ? gzipBody(body) : undefined;
+  const compressionStart = performance.now();
+  let gzipMs: string | undefined;
+  const compressing = summary && certified?.etag !== etag ? gzipBody(body).then(bytes => {
+    gzipMs = (performance.now() - compressionStart).toFixed(1);
+    return bytes;
+  }) : undefined;
   compressing?.catch(() => undefined); // awaited below, after work that may throw first
   const bodyFile = writeHandoverSync(resultDirectory, `${process.pid}-${crypto.randomUUID()}.json`, body);
   let delta: Record<string, string> = {};
@@ -247,6 +259,8 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
   return {
     bodyFile,
     ...(gzipFile ? { gzipFile } : {}),
+    ...buildTiming,
+    ...(gzipMs ? { gzipMs } : {}),
     stateWritesJson: JSON.stringify(stateWrites),
     livenessJson: JSON.stringify(liveness),
     contentType: response.headers.get("content-type") ?? "application/json",
@@ -277,9 +291,22 @@ async function writeCensus(): Promise<void> {
   await fs.promises.rename(`${target}.${process.pid}.tmp`, target);
 }
 
-async function seatSource(request: SeatSourceWorkerRequest): Promise<Record<string, string>> {
+async function seatSource(request: SeatSourceWorkerRequest, id: string): Promise<Record<string, string>> {
   let value: unknown = null;
-  if (request.type === "seat-liveness") {
+  if (request.type === "lifecycle") {
+    const { refreshLifecycleSources } = await import("@/lib/lifecycle/sourceProjection");
+    const { pollLifecycleDigest } = await import("@/lib/lifecycle/digest");
+    const { queryLifecycleEvents } = await import("@/lib/lifecycle/journal");
+    const { waitForStateLock } = await import("@/lib/state/lockWait");
+    const { read } = request;
+    const journaled = await waitForStateLock("lifecycle.project", () => refreshLifecycleSources(read.deployments, {
+      completeLedger: read.completeLedger,
+      diagnostic: lifecycleDiagnostic => reply({ id, lifecycleDiagnostic }),
+    }));
+    const page = await waitForStateLock("lifecycle.read", () => read.mode === "digest" ? pollLifecycleDigest(read.request)
+      : read.mode === "query" ? queryLifecycleEvents(read.query) : {});
+    value = { journaled, ...page };
+  } else if (request.type === "seat-liveness") {
     if (path.dirname(path.resolve(request.scan.snapshotFile)) !== path.resolve(stateDir())) throw new Error("seat liveness inventory is outside its state directory");
     const persisted = JSON.parse(await fs.promises.readFile(request.scan.snapshotFile, "utf8"));
     if (persisted.epoch !== request.scan.epoch || persisted.generation !== request.scan.generation
@@ -403,7 +430,7 @@ async function handle(frame: string): Promise<void> {
     id = envelope.id;
     const request = workerRequest(envelope.request);
     if (!request) throw new Error("files response worker received an invalid request");
-    reply({ id, ok: true, result: await (request.type === "project" ? build(request) : seatSource(request)), rssBytes: residentBytes() });
+    reply({ id, ok: true, result: await (request.type === "project" ? build(request) : seatSource(request, id)), rssBytes: residentBytes() });
     if (request.type === "project") await writeCensus().catch(() => undefined);
   } catch (error) {
     reply({

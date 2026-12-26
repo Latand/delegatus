@@ -383,14 +383,13 @@ test("#1362 the notice holds its anatomy at desktop and 390px in both locales", 
       expect(cause).toContain("truncate");
       expect(classes(summary.querySelector("[data-delivery-notice-count]")!)).toContain("shrink-0");
 
-      /* 44px touch targets: a 44px-tall box whose hit area extends 6px past
-         each side of its 32px width (the composer's icon-button pattern), so
-         two of them leave the cause its width at 390px. */
+      /* 44px touch targets, each a box of its own: the actions stand side by
+         side, so one's touch never reaches past its edge into the next. */
       for (const selector of ["[data-delivery-notice-retry]", "[data-delivery-notice-dismiss]"]) {
         const button = classes(summary.querySelector(selector)!);
         expect(button).toContain("h-11");
-        expect(button).toContain("w-8");
-        expect(button).toContain("before:-inset-x-1.5");
+        expect(button).toContain("w-11");
+        expect(button.filter((name) => name.startsWith("before:"))).toEqual([]);
         expect(button).not.toContain("rounded-full");
       }
 
