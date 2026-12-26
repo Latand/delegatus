@@ -61,7 +61,7 @@ import {
   StructuredDispatchDeferredError,
   StructuredHostAdoptionCleanupError,
 } from "./engineHost";
-import { attachRuntimeEvents, HostEventWindow, refillBeforeSend, type RuntimeEventSubscriber } from "./hostEventWindow";
+import { attachRuntimeEvents, HostEventSync, HostEventWindow, refillBeforeSend, type RuntimeEventSubscriber } from "./hostEventWindow";
 import {
   FileRuntimeEventStore,
   nextRuntimeEventSequence,
@@ -1236,6 +1236,18 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private readonly memoryQueuePath?: string;
   private readonly eventTranscriptPath: string;
   private readonly eventStore: RuntimeEventStore;
+  private readonly eventSync = new HostEventSync(
+    seq => this.eventStore.pendingSync?.(this.identity.sessionId, seq),
+    error => {
+      this.ledgerFailed = true;
+      this.ledgerFailure = error;
+      this.failWithoutLedger(error);
+    },
+    paused => {
+      if (paused) this.child.stdout.pause();
+      else if (!this.stdoutPaused && !this.heldStdoutPaused) this.child.stdout.resume();
+    },
+  );
   private readonly projectLedgerEvent = createEngineHostLedgerProjection();
   private readonly turnSilence: TurnSilence;
   private readonly deliveryLedger: ClaudeDeliveryLedger;
@@ -1721,6 +1733,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       await host.joinNativePersistence("Claude native startup events could not be persisted before discovery ended");
       host.assertLedgerWritable();
       if (stalledTurn) options.assertCurrent?.();
+      if (host.startup) host.flushStartupEvents(host.startup);
+      await host.eventSync.through();
+      options.assertCurrent?.();
       host.restore(stalledTurn);
       host.reconcileTranscript(options.readTranscript
         ? options.readTranscript(options.cwd, sessionId)
@@ -1728,6 +1743,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       // A turn the current child started during discovery is still running.
       host.emit({ kind: "session-status", status: host.activeTurnId ? "active" : "idle" });
       host.assertLedgerWritable();
+      await host.eventSync.through();
+      options.assertCurrent?.();
       return host;
     } catch (error) {
       try {
@@ -1795,11 +1812,18 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     return attachRuntimeEvents(afterSeq, {
       window: () => this.events,
       ledger: () => this.eventStore.load(this.identity.sessionId),
+      sync: this.eventSync,
       subscribers: this.subscribers,
     }, () => this.refillEventWindow());
   }
 
   async send(entry: QueueEntry, _firstDispatch?: import("./engineHost").FirstDispatchEvidence, authorizeDispatch?: () => void,
+    observeTiming?: DeliveryTimingObserver): Promise<DeliveryReceipt> {
+    const receipt = await this.sendInput(entry, authorizeDispatch, observeTiming);
+    return this.eventSync.acknowledge(receipt);
+  }
+
+  private async sendInput(entry: QueueEntry, authorizeDispatch?: () => void,
     observeTiming?: DeliveryTimingObserver): Promise<DeliveryReceipt> {
     const refill = this.dead || this.releasing || this.released ? undefined : this.refillEventWindow();
     if (refill) await refillBeforeSend(refill, "claude");
@@ -2545,6 +2569,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       this.pendingControls.set(requestId, { resolve: () => resolve(), reject, timer, interruptTurnId: turnRef });
       this.write({ type: "control_request", request_id: requestId, request: { subtype: "interrupt" } });
     });
+    await this.eventSync.through();
   }
 
   /**
@@ -2641,7 +2666,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (compaction.timer) clearTimeout(compaction.timer);
     compaction.timer = null;
     if (outcome instanceof StructuredCompactError) compaction.reject(outcome);
-    else compaction.resolve(outcome);
+    else void this.eventSync.acknowledge(outcome).then(compaction.resolve, compaction.reject);
   }
 
   /** Every compaction still awaiting evidence, settled with one verdict. A
@@ -2676,18 +2701,21 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         response: { subtype: "success", request_id: attentionRef, response: answer },
       });
     });
+    await this.eventSync.through();
   }
 
-  async health(): Promise<HostState> { return this.currentState(); }
+  async health(): Promise<HostState> { return this.eventSync.acknowledge(this.currentState()); }
 
   /** The canonical phrase of the terminal CLI exit this child reported, when
       it reported one (#1071). Callers use it as the failure reason a launch
       receipt carries, so the operator sees why a resubmit is needed. */
   terminalExitReason(): string | null { return this.terminalExit; }
 
+  pendingEventSync(): Promise<void> | undefined { return this.eventSync.through(); }
+
   onStateChange(listener: (state: HostState) => void): () => void {
     this.stateListeners.add(listener);
-    listener(this.currentState());
+    this.eventSync.publishState(this.stateListeners, this.currentState(), listener);
     return () => this.stateListeners.delete(listener);
   }
 
@@ -2704,7 +2732,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
 
   async release(): Promise<void> {
     this.turnSilence.stop();
-    if (this.released) { await this.joinNativePersistence(); return; }
+    if (this.released) { await this.joinNativePersistence(); return this.eventSync.through(); }
     if (!this.releasePromise) {
       const attempt = this.releaseAndReap();
       this.releasePromise = attempt;
@@ -2714,6 +2742,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     }
     await this.releasePromise;
     await this.joinNativePersistence();
+    await this.eventSync.through();
   }
 
   private async joinNativePersistence(timeout = "Claude native persistence cleanup could not be confirmed"): Promise<void> {
@@ -2771,7 +2800,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     return { activeTurnRef: this.activeTurnId, pendingAttention: [...this.attentions.keys()], eventCursor: this.cursor,
       nativeTurnId: this.activeTurnId ? this.agentStateNativePromptId : null, startedAt: this.agentStateTurnStartedAt,
       lastActivityAt: this.turnSilence?.activityAtFor(this.activeTurnId),
-      terminalPending: this.nativeBoundaryPending > 0,
+      terminalPending: this.nativeBoundaryPending > 0 || this.eventSync.waiting,
       deliveredNativeTurnId: this.agentStateDeliveredNativePromptId,
       attentionUnverified: [...this.attentions.values()].some(request => !this.agentStateLiveAttentions.has(request)) };
   }
@@ -3145,6 +3174,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   }
 
   private publishEvent(event: RuntimeEvent, persisted: RuntimeEvent): void {
+    this.eventSync.appended(persisted.seq);
     this.cursor = persisted.seq;
     this.observeStartupWrite(persisted);
     if (event.kind === "turn-ended") this.durableWindowTurns.delete(event.turnId);
@@ -3260,7 +3290,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (Buffer.byteLength(this.stdoutBuffer) > MAX_LINE_BYTES) this.fail(new Error("Claude emitted an oversized JSONL frame"));
     if (this.stdoutPaused && !this.dead && !this.released) {
       this.stdoutPaused = false;
-      this.child.stdout.resume();
+      if (!this.eventSync.inputPaused) this.child.stdout.resume();
     }
   }
 
@@ -3948,7 +3978,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private resumeHeldStdout(): void {
     if (!this.heldStdoutPaused || this.dead || this.released || this.releasing) return;
     this.heldStdoutPaused = false;
-    this.child.stdout.resume();
+    if (!this.eventSync.inputPaused) this.child.stdout.resume();
     this.acceptStdout("");
   }
 
@@ -4417,8 +4447,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   }
 
   private notifyStateListeners(): void {
-    const state = this.currentState();
-    for (const listener of this.stateListeners) listener(state);
+    this.eventSync.publishState(this.stateListeners, this.currentState());
   }
 }
 

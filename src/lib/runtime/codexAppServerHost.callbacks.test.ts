@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, spyOn, test } from "bun:test";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { procBackend } from "@/lib/proc";
 import { captureProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
@@ -11,7 +11,7 @@ import { signalFixtureIdentity } from "@/lib/testing/fixtureProcess";
 import { CodexAppServerHost } from "./codexAppServerHost";
 import { FileRuntimeEventStore, type RuntimeEventStore } from "./eventStore";
 import { projectEngineHostEvent } from "./engineHostEvents";
-import { codexHostColumns } from "./registry";
+import { bindCodexHostPersistence, codexHostColumns } from "./registry";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import type { RuntimeHostClient } from "./client";
 import { bindStructuredDeliveryQueue } from "./structuredDeliveryController";
@@ -22,6 +22,158 @@ import { installCodexHostFixture, MemoryEventStore, FakeAppServer, fakeSpawn, wa
 
 let metadataState: string;
 installCodexHostFixture(directory => { metadataState = directory; });
+
+describe("Codex ledger barriers", () => {
+  const threadId = "sync-barrier";
+  const boundary = (server: FakeAppServer, end = false) => server.notify(end ? "turn/completed" : "turn/started",
+    { threadId, turn: { id: "turn", status: end ? "completed" : "inProgress", items: [] } });
+  async function open() {
+    const server = new FakeAppServer(threadId);
+    const store = new FileRuntimeEventStore(metadataState);
+    const host = await CodexAppServerHost.start({ cwd: "/repo", eventStore: store, spawnProcess: fakeSpawn(server) });
+    return { server, store, host };
+  }
+
+  test.each([300, 2000, 6000])("a successful sync delayed %d ms keeps the live stream and receipt ordered", async delay => {
+    const { server, host, store } = await open();
+    const cursor = (await host.health()).eventCursor;
+    const stream = host.attach(cursor)[Symbol.asyncIterator]();
+    const states: number[] = [];
+    host.onStateChange(state => states.push(state.eventCursor));
+    const calls: Array<() => void> = [];
+    jest.useFakeTimers();
+    const sync = spyOn(fs, "fsync").mockImplementation(((_fd, done) => { calls.push(() => done(null)); }) as typeof fs.fsync);
+    try {
+      boundary(server);
+      boundary(server, true);
+      let acknowledged = false;
+      const receipt = host.health().then(state => { acknowledged = true; return state; });
+      void receipt.catch(() => {});
+      const first = stream.next();
+      jest.advanceTimersByTime(delay);
+      expect(calls).toHaveLength(1);
+      expect(states).toEqual([cursor]);
+      calls.shift()!();
+      expect((await first).value.kind).toBe("turn-started");
+      expect(acknowledged).toBeFalse();
+      expect(states).toEqual([cursor, cursor + 1]);
+      expect(calls).toHaveLength(1);
+      calls.shift()!();
+      expect((await stream.next()).value.kind).toBe("turn-ended");
+      expect(await receipt).toMatchObject({ status: "idle", eventCursor: cursor + 2 });
+      expect(states).toEqual([cursor, cursor + 1, cursor + 2]);
+      expect(store.load(threadId).filter(event => event.kind === "turn-ended")).toHaveLength(1);
+      expect(server.signals).toHaveLength(0);
+    } finally {
+      sync.mockRestore();
+      jest.useRealTimers();
+      while (calls.length) calls.shift()!();
+      await stream.return?.();
+      await host.release();
+    }
+  });
+
+  test("a burst coalesces cursor notifications and preserves material boundaries", async () => {
+    const { host, server } = await open();
+    const states: string[] = [];
+    host.onStateChange(state => states.push(state.status));
+    const calls: Array<() => void> = [];
+    const sync = spyOn(fs, "fsync").mockImplementation(((_fd, done) => { calls.push(() => done(null)); }) as typeof fs.fsync);
+    try {
+      boundary(server);
+      for (let i = 0; i < 10_000; i++) server.notify("item/agentMessage/delta", { threadId, turnId: "turn", itemId: "item", delta: "test" });
+      boundary(server, true);
+      expect(states).toEqual(["idle"]);
+      while (calls.length) calls.shift()!();
+      await host.health();
+      expect(states).toHaveLength(4);
+      expect(states).toEqual(["idle", "active", "active", "idle"]);
+    } finally {
+      sync.mockRestore();
+      while (calls.length) calls.shift()!();
+      await host.release();
+    }
+  });
+
+  test("material changes pause the pipe and resume in order after the sync", async () => {
+    const { host, server } = await open();
+    const states: string[] = [];
+    host.onStateChange(state => states.push(state.status));
+    const calls: Array<() => void> = [];
+    const sync = spyOn(fs, "fsync").mockImplementation(((_fd, done) => { calls.push(() => done(null)); }) as typeof fs.fsync);
+    try {
+      for (let i = 0; i < 80; i++) {
+        const turn = { id: "turn-" + i, items: [] };
+        server.notify("turn/started", { threadId, turn: { ...turn, status: "inProgress" } });
+        server.notify("turn/completed", { threadId, turn: { ...turn, status: "completed" } });
+      }
+      expect(server.stdout.isPaused()).toBeTrue();
+      expect(states).toEqual(["idle"]);
+      sync.mockRestore();
+      while (calls.length) calls.shift()!();
+      await waitForCondition(() => states.length === 161, "turn notifications did not drain");
+      expect(server.stdout.isPaused()).toBeFalse();
+      expect(states).toEqual(Array.from({ length: 161 }, (_, i) => i % 2 ? "active" : "idle"));
+    } finally {
+      sync.mockRestore();
+      while (calls.length) calls.shift()!();
+      await host.release();
+    }
+  });
+
+  test.each(["replacement", "EIO", "timeout"])("reap after %s releases only the synced registry prefix", async mode => {
+    const { server, store, host } = await open();
+    const registry = new AgentRegistry(path.join(metadataState, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+    const key = { engine: "codex" as const, sessionId: threadId };
+    registry.upsert({ key, artifactPath: path.join(metadataState, "session.jsonl"), cwd: metadataState, accountId: null,
+      host: null, status: "idle", structuredHost: { ...codexHostColumns(await host.health(), 0), process: null }, claimOwner: null, claimEpoch: 0, pendingAction: null });
+    const writer = captureProcessIdentity(process.pid);
+    const claim = registry.claimStructuredHost(key, writer)!;
+    const binding = await bindCodexHostPersistence(registry, key, host, claim.claimOwner!, claim.claimEpoch);
+    boundary(server);
+    await binding.flush();
+    const cursor = (await host.health()).eventCursor;
+    const file = store.ledgerPath(threadId);
+    const prefix = fs.readFileSync(file);
+    const stream = host.attach(cursor)[Symbol.asyncIterator]();
+    const next = stream.next();
+    void next.catch(() => {});
+    if (mode === "timeout") jest.useFakeTimers();
+    let finish!: (error: Error | null) => void;
+    const sync = spyOn(fs, "fsync").mockImplementation(((_fd, done) => { finish = done; }) as typeof fs.fsync);
+    try {
+      boundary(server, true);
+      sync.mockRestore();
+      if (mode === "replacement") {
+        fs.renameSync(file, file + ".old");
+        fs.writeFileSync(file, prefix);
+      }
+      server.emit("close", 1, null);
+      if (mode === "timeout") jest.advanceTimersByTime(30_000);
+      else finish(mode === "EIO" ? new Error("EIO") : null);
+      await expect(next).rejects.toThrow();
+      await expect(host.health()).rejects.toThrow();
+      await expect(binding.flush()).rejects.toThrow();
+      await expect(binding()).rejects.toThrow();
+      expect(host.agentStateMemory().terminalPending).toBeFalse();
+      const entry = () => registry.snapshot().entries["codex:" + threadId]!;
+      expect(entry().structuredHost?.eventCursor).toBe(cursor);
+      expect(entry().claimOwner).toBeNull();
+      const successor = registry.claimStructuredHost(key, writer, { allowUnhosted: true })!;
+      expect(successor.claimEpoch).toBeGreaterThan(claim.claimEpoch);
+      if (mode === "timeout") finish(null);
+      await expect(host.release()).rejects.toThrow();
+      expect(entry().claimEpoch).toBe(successor.claimEpoch);
+      expect(entry().structuredHost?.eventCursor).toBe(cursor);
+    } finally {
+      sync.mockRestore();
+      if (mode === "timeout") jest.useRealTimers();
+      await stream.return?.();
+      await host.release().catch(() => {});
+      registry.close();
+    }
+  });
+});
 
 describe("durable Codex callbacks", () => {
   const method = "item/commandExecution/requestApproval";
@@ -159,6 +311,7 @@ describe("durable Codex callbacks", () => {
       const first = host.answer(id, response);
       const second = host.answer(id, response);
       await expect(host.answer(id, { decision: "decline" })).rejects.toThrow("different answer");
+      await store.pendingSync("durable-identity");
       const persisted = new FileRuntimeEventStore(metadataState).load("durable-identity").findLast(event => event.kind === "attention");
       expect(persisted).toMatchObject({ codexReceipt: { identity: { requestId: 17, threadId: "durable-identity", turnId: "turn-1", itemId: "item-17", approvalId: "approval-one", method }, dispatch: { digest: expect.any(String) } } });
       server.request(17, method, { approvalId: "approval-one", availableDecisions: ["accept", "decline"] });
@@ -278,6 +431,51 @@ describe("durable Codex callbacks", () => {
       expect(server.requests.filter(message => message.id === "bad")).toEqual([]);
       expect(rows(store, "bad-ingress").at(-1)?.codexReceipt?.protocolError).toContain("server-params");
     } finally { await host.release(); }
+  });
+
+  test.each(["failed sync", "lost owner", "timeout", "server resolution"])("dispatch does not write after %s during sync", async reason => {
+    const thread = "pending-dispatch";
+    const server = new FakeAppServer(thread);
+    const store = new FileRuntimeEventStore(metadataState);
+    const host = await CodexAppServerHost.start({ cwd: "/repo", requestTimeoutMs: 1_000, eventStore: store, spawnProcess: fakeSpawn(server) });
+    let owned = true;
+    host.setWriterFence(() => owned);
+    server.request("held", method, {});
+    const id = (await host.health()).pendingAttention[0]!;
+    const sync = fs.fsync.bind(fs);
+    let finish!: (error: Error | null) => void;
+    const held = spyOn(fs, "fsync").mockImplementation(((fd, done) => {
+      if (fs.fstatSync(fd).ino !== fs.statSync(store.ledgerPath(thread)).ino) return sync(fd, done);
+      finish = done;
+    }) as typeof fs.fsync);
+    try {
+      if (reason === "timeout") jest.useFakeTimers();
+      const answering = host.answer(id, response);
+      if (reason === "timeout") jest.advanceTimersByTime(1_000);
+      held.mockRestore();
+      expect(server.requests.some(row => row.id === "held")).toBe(false);
+      if (reason === "lost owner") owned = false;
+      if (reason === "server resolution") server.notify("serverRequest/resolved", { threadId: thread, requestId: "held" });
+      finish(reason === "failed sync" ? new Error("sync refused") : null);
+      await expect(answering).rejects.toThrow(reason === "failed sync" ? /sync refused/ :
+        reason === "timeout" ? /timed out/ : reason === "lost owner" ? /current owner/ : /resolved before dispatch/);
+      expect(server.requests.some(row => row.id === "held")).toBe(false);
+      if (reason === "failed sync") await expect(host.health()).rejects.toThrow("sync refused");
+      else {
+        owned = true;
+        server.notify("serverRequest/resolved", { threadId: thread, requestId: "held" });
+        await host.health();
+        expect(rows(store, thread).at(-1)).toMatchObject({ resolution: "server-resolved" });
+        await expect(host.answer(id, response)).rejects.toThrow("not delivered");
+        expect(server.requests.some(row => row.id === "held")).toBeFalse();
+      }
+    } finally {
+      if (reason === "timeout") jest.useRealTimers();
+      held.mockRestore();
+      owned = true;
+      if (reason === "failed sync") await expect(host.release()).rejects.toThrow("sync refused");
+      else await host.release();
+    }
   });
 
   test("a failed dispatch journal write prevents stdin delivery", async () => {
@@ -421,7 +619,11 @@ for (const { midAnswer = false, graceful = false, reconnectFailure, crashBeforeW
       expect(restored.visible).toBe(1);
       expect(restored.closed).toBeTrue();
       const reopened = new FileRuntimeEventStore(directory).load("callback-process-thread");
-      expect(reopened.findLast(event => event.kind === "attention-resolved")).toMatchObject({ codexReceipt: { serverResolution: { outcome: "answered" } } });
+      // The process died after recording intent. The server closed the
+      // request independently, with zero answers on the transport.
+      expect(reopened.findLast(event => event.kind === "attention-resolved")).toMatchObject({
+        resolution: "server-resolved", codexReceipt: { serverResolution: { outcome: "server-resolved" } },
+      });
     }
     const terminal = new FileRuntimeEventStore(directory).load("callback-process-thread").filter(event => event.kind === "attention-resolved");
     expect(terminal).toHaveLength(midAnswer && !crashBeforeWrite ? 0 : 1);
