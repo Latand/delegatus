@@ -21,6 +21,7 @@ import type { NativeQueueMutation, NativeQueueSubmission } from "@/hooks/useNati
 import type { TFunction } from "@/lib/i18n";
 import { stripTaskReferenceLines, taskReferencePrelude, taskReferencesFromText, type SelectedContextRef } from "@/lib/selection/selectedContext";
 
+import { useWholeLines } from "./composer/useWholeLines";
 import { TaskChipBadges } from "./orchestrator/TaskChipRow";
 
 function TaskQueueText({ text, selectedContext, fallback }: { text: string; selectedContext?: SelectedContextRef; fallback: string }) {
@@ -139,6 +140,8 @@ export function NativeQueuePanel({ view, error, thread, cardId, binding, unresol
      paragraphs long, and re-rendering the whole queue on every keystroke is the
      kind of cost the operator feels as lag in the one control they are using. */
   const editRef = useRef<HTMLTextAreaElement | null>(null);
+  const rowsRef = useRef<HTMLUListElement | null>(null);
+  useWholeLines(rowsRef, true);
 
   useEffect(() => {
     if (editing) editRef.current?.focus();
@@ -338,11 +341,11 @@ export function NativeQueuePanel({ view, error, thread, cardId, binding, unresol
           stays its content, so a short queue is laid out exactly as before and
           only an overflowing one shrinks against the room above. The floor is
           about half a row: a panel squeezed to almost nothing still shows the
-          queue it is a view of, rather than a bare header over an empty strip —
-          and where even that does not fit, the panel scrolls it. */}
-      <ul data-testid="native-queue-rows" className="min-h-14 divide-y divide-border/40 overflow-y-auto overscroll-contain">
+          queue it is a view of, rather than a bare header over an empty strip.
+          Where a row does not fit, the list ends on the part of it that does. */}
+      <ul ref={rowsRef} data-testid="native-queue-rows" className="min-h-14 divide-y divide-border/40 overflow-y-auto overscroll-contain">
         {view.rows.map((row, index) => (
-          <li key={row.entryId} data-testid="native-queue-row" data-entry={row.entryId} data-state={row.state} className="px-2 py-1.5">
+          <li key={row.entryId} data-testid="native-queue-row" data-entry={row.entryId} data-state={row.state} className="px-2 pb-1.5 pt-0.5">
             {editing === row.entryId ? (
               <div className="flex flex-col gap-1">
                 <TaskChipBadges tasks={row.selectedContext?.tasks ?? taskReferencesFromText(row.text)} project={row.selectedContext?.project} />
@@ -398,8 +401,10 @@ export function NativeQueuePanel({ view, error, thread, cardId, binding, unresol
                 </div>
               </div>
             ) : (
-              <div className="flex items-start gap-2">
-                <p className="min-w-0 flex-1 whitespace-pre-wrap break-words text-ui text-primary">
+              /* In a narrow column the controls take a line of their own: beside
+                 them the words had room for one or two. */
+              <div className="flex flex-wrap items-start justify-end gap-x-2 gap-y-0.5">
+                <p className="min-w-0 shrink grow basis-36 whitespace-pre-wrap break-words text-ui text-primary">
                   <TaskQueueText text={row.text} selectedContext={row.selectedContext} fallback={t("queue.noText", { count: row.imageCount })} />
                 </p>
                 <RowControls

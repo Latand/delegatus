@@ -16,10 +16,34 @@
 /* Codex's box of accessories is there before anything is in it: empty, it takes no gap over the field. */
 .fld-form > [data-testid="composer-accessories"]:not(:has(> :not([hidden], :empty))) { position: absolute; }
 
+/* The opened list's message is one line on the desktop. In a narrow column its words and their cross come first, then
+   the whole state, then the controls. */
+.fld-form:not([data-phone]) [data-runtime-receipt-stack] { container: undelivered-list / inline-size; }
+.fld-form:not([data-phone]) [data-receipt-line] button { white-space: nowrap; flex: none; }
+@container undelivered-list (max-width: 559px) {
+  .fld-form:not([data-phone]) [data-receipt-line] { flex-wrap: wrap; row-gap: 4px; }
+  .fld-form:not([data-phone]) [data-receipt-line] > [data-receipt-message] { flex: 1 1 0; }
+  .fld-form:not([data-phone]) [data-receipt-line] > [data-operation] { order: 1; flex: 0 0 100%; flex-wrap: wrap; row-gap: 2px; }
+  .fld-form:not([data-phone]) [data-receipt-line] > [data-operation]:has(> button)::after { content: ""; order: 1; flex: 0 0 100%; }
+  .fld-form:not([data-phone]) [data-receipt-line] > [data-operation] > button { order: 2; }
+}
+/* What was not delivered: lines as far from each other as from the field. On the phone a line is as high as a finger. */
+.fld-undelivered { display: flex; flex-direction: column; flex: none; gap: 6px; min-width: 0; width: 100%; overflow-x: hidden; overflow-y: auto; overscroll-behavior-y: contain; scroll-snap-type: y mandatory; }
+.fld-form[data-phone] .fld-undelivered { gap: 0; }
+.fld-undelivered > * { flex: none; }
+/* A list that ends on a whole line (useWholeLines) says by a soft edge that there is more. */
+[data-whole-lines] > * { scroll-snap-align: start; }
+[data-whole-lines] { --edge: color-mix(in srgb, var(--color-primary) 30%, transparent); }
+[data-whole-lines][data-below] { box-shadow: inset 0 -8px 6px -8px var(--edge); }
+[data-whole-lines][data-above] { box-shadow: inset 0 8px 6px -8px var(--edge); }
+[data-whole-lines][data-above][data-below] { box-shadow: inset 0 8px 6px -8px var(--edge), inset 0 -8px 6px -8px var(--edge); }
+
 .fld { --hit: 28px; flex: none; min-width: 0; color: var(--color-primary); }
 .fld[data-phone] { --hit: 44px; }
 .fld[data-pinned] { position: sticky; bottom: 0; z-index: 10; background: var(--color-canvas); }
-.fld-form:not([data-phone]) .fld[data-pinned]:not(:has(+ .fld-lines > *)) { margin-bottom: -12px; padding-bottom: 12px; }
+/* It takes the form's own 12 px under it, so nothing scrolls into view there. Its pin goes down with it: measured from
+   the form's padding, a pin of 0 would lift the field over the line above it. */
+.fld-form:not([data-phone]) .fld[data-pinned]:not(:has(+ .fld-lines > *)) { bottom: -12px; margin-bottom: -12px; padding-bottom: 12px; }
 :is(.fld, .viewer) :is(button, a):focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
 
 /* ── The text ─────────────────────────────────────────────────────────── */

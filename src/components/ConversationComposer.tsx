@@ -19,6 +19,7 @@ import type { MessageKey, TFunction } from "@/lib/i18n";
 import type { IngressStopReason } from "@/lib/runtime/ingressStop";
 
 import { Badge, type BadgeTone } from "@/components/ui/Badge";
+import type { ComposerPayloadRef } from "@/lib/composerPayloadStore";
 import { composerSubmissionPayloads, composerSubmissionSaving, presentedPayloadReceipt, withComposerSubmission, type ComposerPayloadReceipt, type RestoredComposerSubmission } from "@/lib/composerSubmissionPayloads";
 import { observeRuntimeAdmission } from "@/hooks/runtimeAdmissionObservation";
 import type { RuntimeAdmissionLookup } from "@/hooks/useRuntime";
@@ -110,6 +111,7 @@ import { publishMessageRowRecovery } from "./conversation/rowRecovery";
 import { useRenderedMessageRows } from "./conversation/renderedRows";
 import { publishUnconfirmedDeliveries, useUnconfirmedDeliveriesPainted, type UnconfirmedDelivery } from "./conversation/unconfirmedDeliveries";
 import { UnconfirmedCounter } from "./conversation/UnconfirmedCounter";
+import { UndeliveredNotices } from "./composer/UndeliveredNotices";
 import {
   ComposerAdmissionTimeoutError,
   COMPOSER_DISCARD_RETRY_DELAYS_MS,
@@ -934,7 +936,7 @@ export function RuntimeComposerReceipts({
             of consuming another 44px line below the whole chip. */}
         {/* The list behind the chip keeps a few lines: on a desktop a message
             is one line with its actions beside it, its whole text on hover. */}
-        <div className={`flex w-full min-w-0 flex-wrap items-start justify-end gap-1.5 max-sm:[&>[data-operation]]:contents ${
+        <div data-receipt-line className={`flex w-full min-w-0 flex-wrap items-start justify-end gap-1.5 max-sm:[&>[data-operation]]:contents ${
           chipNamesState ? "sm:flex-nowrap sm:items-center sm:[&>[data-operation]]:flex-nowrap" : ""
         }`}>
           <span
@@ -2458,11 +2460,15 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       if (entry.state !== "delivered" && !(entry.deliveryReceipt && receiptIsAdmitted(entry.deliveryReceipt.status))) continue;
       parallelFallbacks.current.delete(entry.id);
       updateOutbox(cardId, entry.id, { idleParallelDraft: undefined });
+      /* A row written before the draft left with its durable copy still has
+         the draft to settle. */
       if (entry.idleParallelTextSettled) setText(sessionStorage.getItem(draftKey(cardId)) ?? "");
-      else setText((current) => draftAfterDelivery(current, draft.text));
-      attachments.settleDelivered(draft.images, draft.files);
-      if (entry.idleParallelChips) settleTaskChipSnapshot(entry.idleParallelChips.project, entry.idleParallelChips.snapshot);
-      else if (chipProject) settleTaskChips(chipProject, draft.chips);
+      else {
+        setText((current) => draftAfterDelivery(current, draft.text));
+        attachments.settleDelivered(draft.images, draft.files);
+        if (entry.idleParallelChips) settleTaskChipSnapshot(entry.idleParallelChips.project, entry.idleParallelChips.snapshot);
+        else if (chipProject) settleTaskChips(chipProject, draft.chips);
+      }
       setStatus({ kind: "ok", text: t(seatKey(file.project, "composer.parallelSentDirectly")) });
     }
   }, [outbox, payloadRows, cardId, setText, setStatus, attachments, chipProject, file.project, t]);
@@ -3784,7 +3790,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      current draft — the quick-ack (finding 5). It carries no attachments and
      leaves the composer's typed text and staged tiles exactly where they were. */
   const retainedParallelFallback = (draftText: string) => readOutbox(cardId).find((entry) => {
-    if (typeof entry.idleParallelDraft !== "string") return false;
+    if (typeof entry.idleParallelDraft !== "string" || entry.idleParallelTextSettled) return false;
     if (entry.idleParallelDraft) return draftText.startsWith(entry.idleParallelDraft);
     const snapshot = parallelFallbacks.current.get(entry.id)?.images
       ?? payloadRows.find((row) => row.ref.key === entry.id)?.submission.images;
@@ -3934,13 +3940,38 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       outboxKeys.current.delete(clientMessageId);
       cancelOutbox(cardId, clientMessageId);
     };
-    /* The composer lets go of the submission only once it is durable: until
-       then the draft and its staged attachments are the only copy of some of
-       it, and a preparation that fails must leave the operator whole. */
+    /* THE WORDS ARE ON SCREEN ONCE (2026-12-25: a message read as sending in
+       the feed while its words still stood in the field). They leave the field
+       as soon as a copy a reload finds holds them: the stored row, or else the
+       sealed envelope. The reads that finish an envelope wait for the server,
+       so a slow one used to hold them there. A preparation that fails after
+       that puts them back in front of whatever was typed since. */
+    let wordsLeft = false;
+    const releaseWords = () => {
+      if (preserveDraft || wordsLeft) return;
+      if (options?.idleParallelFallback) {
+        if (payloadOwner.current === cardId) setText((current) => draftAfterDelivery(current, requestedText));
+        else settleStoredParallelDraft(cardId, requestedText, [], [], null);
+        updateOutbox(cardId, clientMessageId, { idleParallelTextSettled: true });
+      } else {
+        if (payloadOwner.current !== cardId) return;
+        if (composer.draftRevision.current === draftRevision) setText("");
+        else setText((current) => draftAfterDelivery(current, requestedText));
+      }
+      wordsLeft = true;
+    };
+    const returnWords = () => {
+      if (!wordsLeft) return;
+      if (payloadOwner.current === cardId) setText((current) => [requestedText, current].filter((part) => part.trim()).join("\n\n"));
+      else appendComposerDraft(cardId, requestedText);
+      wordsLeft = false;
+    };
+    /* The attachments leave only once the complete message is durable: until
+       then the tray holds the only copy of their bytes. */
     const releaseComposer = () => {
       if (payloadOwner.current !== cardId) return;
-      if (!preserveDraft && !options?.idleParallelFallback) {
-        if (composer.draftRevision.current === draftRevision) setText("");
+      if (!preserveDraft) {
+        releaseWords();
         attachments.settleDelivered(requestedImages, requestedFiles);
         /* The chips went with the message; one attached while it was being
            prepared stays for the next. */
@@ -3962,7 +3993,10 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         releaseComposer();
         return;
       }
-    } else if (!reserveSubmission(true)) return;
+    } else {
+      if (!reserveSubmission(true)) return;
+      if (outboxStored(cardId)) releaseWords();
+    }
     // Keep the complete authored generation until both durable phases commit.
     const selectedContext = submittedContext;
     const submittedFile = { path: file.path, project: file.project, pid: file.pid };
@@ -3971,8 +4005,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     const sendRuntime = deliveryRoute ? sendRuntimeFrom(file) : legacyResumeRuntime ? resumeProfileBody(file) : undefined;
     const policy = options?.policy ?? "interrupt-active";
     void withComposerSubmission(cardId, async () => {
+      let kept: ComposerPayloadRef | null = null;
       try {
-        const ref = await composerSubmissionPayloads.retain({ conversationId: cardId, key: clientMessageId }, {
+        const ref = kept = await composerSubmissionPayloads.retain({ conversationId: cardId, key: clientMessageId }, {
           text: requestedText, images: requestedImages, files: requestedFiles, selectedContext,
           runtime: sendRuntime as Record<string, unknown> | undefined, policy,
         });
@@ -4008,16 +4043,18 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
            it. Nothing about the row itself changes — it has been in its final
            form, in its final position, since Send. */
         updateOutbox(cardId, clientMessageId, { preparing: undefined });
-        if (payloadOwner.current !== cardId && !options?.idleParallelFallback) {
+        if (payloadOwner.current !== cardId) {
           if (!preserveDraft) {
             // The queue already owns the sealed submission. Draft storage
             // failure must not withdraw it after the dispatcher can claim it.
             try {
               forgetDraftFiles(cardId, requestedFiles.map(file => file.id));
-              settleStoredParallelDraft(cardId, requestedText, requestedImages, chipsAtSubmit, chipProject);
+              settleStoredParallelDraft(cardId, wordsLeft ? "" : requestedText, requestedImages, chipsAtSubmit, chipProject);
+              wordsLeft = true;
+              if (options?.idleParallelFallback) updateOutbox(cardId, clientMessageId, { idleParallelTextSettled: true });
             } catch { /* The saved draft may remain visible. */ }
           }
-          return;
+          if (!options?.idleParallelFallback) return;
         }
         if (payloadOwner.current !== cardId && options?.idleParallelFallback) {
           // The original composer is gone. Dispatch its sealed normal-message
@@ -4058,14 +4095,12 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
               if (delivered) await composerSubmissionPayloads.settle(ref, structured ? receipt : undefined);
               if (admitted) {
                 if (bridge?.ackToken) commitBridgeFor(clientMessageId);
-                settleStoredParallelDraft(cardId, requestedText, requestedImages, chipsAtSubmit, chipProject);
               } else if (!result.ok) forgetBridgeAcknowledgement(clientMessageId);
               updateOutbox(cardId, clientMessageId, { state: admitted
                 ? !structured && result.outcome !== "held" && result.outcome !== "queued" && result.outcome !== "recovering"
                   || receipt?.status === "delivered" ? "delivered" : "delivering"
                 : uncertain || result.ok ? "delivering" : "failed",
                 deliveryUncertain: uncertain ? true : undefined,
-                ...(admitted ? { idleParallelTextSettled: true } : {}),
                 ...(receipt ? { deliveryReceipt: receipt } : {}), ...(result.operationId ? { operationId: result.operationId } : {}),
                 ...(result.error ? { error: result.error } : {}) });
             };
@@ -4082,9 +4117,21 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         }
         releaseComposer();
       } catch {
+        const reason = t("composer.payloadStorageUnavailable");
+        try { returnWords(); }
+        catch {
+          /* On screen the field holds them although its storage refused. Off
+             screen nothing does, so the row stays and keeps them. */
+          if (payloadOwner.current !== cardId) {
+            updateOutbox(cardId, clientMessageId, { preparing: undefined, state: "failed", error: reason, settledAt: nowMs() });
+            return;
+          }
+        }
         withdrawSubmission();
+        /* The draft has the message again, so its unfinished copy goes. */
+        if (kept) await composerSubmissionPayloads.discardUnprepared(kept).catch(() => false);
         if (payloadOwner.current === cardId) {
-          setStatus({ kind: "err", text: t("composer.payloadStorageUnavailable") });
+          setStatus({ kind: "err", text: reason });
           void refreshPayloads();
         }
       }
@@ -6018,7 +6065,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     itemKey: string; incomplete?: boolean; status: keyof typeof PAYLOAD_STATUS_CHECKED; preview: string; detail: string; checking: boolean; checkedAt: number | null;
     actions?: ReactNode; onRecheck: () => void;
   }) => (
-    <div key={itemKey} {...(incomplete ? { "data-payload-incomplete": itemKey } : { "data-payload-key": itemKey })} className="flex w-full min-w-0 items-center gap-1 px-1.5 text-caption text-secondary sm:gap-1.5">
+    <div key={itemKey} {...(incomplete ? { "data-payload-incomplete": itemKey } : { "data-payload-key": itemKey })} className="flex w-full min-w-0 items-center gap-1 pr-1.5 text-caption text-secondary sm:gap-1.5 sm:pl-1.5">
       <CircleAlert className="h-3 w-3 shrink-0 text-warning" aria-hidden />
       <span className="min-w-0 flex-1 truncate" data-payload-reason title={detail}>
         {/* A check that leaves the line in place answers in the status
@@ -6033,7 +6080,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         <span data-payload-excerpt>{` — ${preview}`}</span>
         <span className="sr-only">{` · ${detail}`}</span>
       </span>
-      <span className="-mr-1 flex shrink-0 items-center sm:mr-0">
+      <span className="flex shrink-0 items-center">
         <button type="button" data-payload-recheck aria-label={t("composer.payloadRecheck")} title={t("composer.payloadRecheck")}
           disabled={checking} className={`${noticeActionClass} hover:text-accent`} onClick={onRecheck}>
           <RotateCw className={`h-3 w-3 ${checking ? "animate-spin motion-reduce:animate-none" : ""}`} aria-hidden />
@@ -6070,7 +6117,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     });
   };
   const payloadRecovery = hasPayloadRecovery ? (
-    <section data-testid="composer-payload-recovery" className="flex w-full min-w-0 flex-col gap-1" aria-label={t("composer.payloadRecovery")}>
+    <UndeliveredNotices label={t("composer.payloadRecovery")}>
       {payloadStorageError ? <p role="alert" className="truncate px-1.5 text-caption text-warning" title={payloadStorageError}>{payloadStorageError}</p> : null}
       {visiblePayloadRows.map(row => {
         const persisted = row.receipt ? { ...row.receipt, kind: "send", at: row.receipt.at ?? "", text: row.submission.text } as RuntimeReceipt : undefined;
@@ -6131,7 +6178,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         });
       })}
       {pendingDeliveries.current.filter(incompleteNoticeShown).map(incompleteNotice)}
-    </section>
+    </UndeliveredNotices>
   ) : null;
   /* THE OTHER WAYS TO SEND: under the desktop's «⋯», after the agent's own
      actions, and in the phone's «Next message» sheet. */

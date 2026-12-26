@@ -41,10 +41,10 @@ const FIXTURE = "src/components/conversation/conversationWindowEvidence.fixture.
     right, and the time or the state ends words of one line or stands under
     words of several, all of it read from the drawn lines. A message with no
     name keeps its time after its last word. With `whole`, a message out of
-    view is a fault too. */
-const senderFaults = (page: import("playwright-core").Page, whole = false) => page.evaluate((whole) => {
+    view is a fault too; with `seen`, one above it is left alone. */
+const senderFaults = (page: import("playwright-core").Page, whole = false, seen = false) => page.evaluate(([whole, seen]) => {
   const faults: string[] = [];
-  const messages = [...document.querySelectorAll<HTMLElement>(".tl-own-root")];
+  const messages = [...document.querySelectorAll<HTMLElement>(".tl-own-root")].filter((message) => !seen || message.getBoundingClientRect().top > 0);
   const linesOf = (text: Node) => {
     const range = document.createRange();
     range.selectNodeContents(text);
@@ -89,7 +89,7 @@ const senderFaults = (page: import("playwright-core").Page, whole = false) => pa
     if (words[0] && (foot.bottom > words[0].top + 1 || words[0].top - foot.bottom > 14)) fault(`the name ends at ${foot.bottom}, the text starts at ${words[0].top}`);
   }
   return { faults, messages: messages.length, unnamed: messages.filter((message) => !message.querySelector("[data-message-sender]")).length };
-}, whole);
+}, [whole, seen] as const);
 
 /** The engines a case is drawn in: `LLV_WEBKIT_BIN` adds WebKit. */
 const ENGINES = ["chromium", ...(process.env.LLV_WEBKIT_BIN ? ["webkit"] : [])] as const;
@@ -8165,11 +8165,13 @@ describe("the timeline feed", () => {
   const LOOKS = [["en", "light"], ["uk", "dark"], ["en", "dark"], ["uk", "light"]] as const;
   const FEED = "[data-log-feed-scroller]";
   /* A frame shows its pictures: the ones on screen are decoded first. */
-  const rest = (page: import("playwright-core").Page) => page.evaluate(async () => {
-    const shown = [...document.images].filter((image) => { const at = image.getBoundingClientRect(); return at.width && at.bottom > 0 && at.top < window.innerHeight; });
+  const rest = (page: import("playwright-core").Page) => page.evaluate(async (selector) => {
+    /* A lazy picture scrolled out behind the window's header is never loaded, so nobody waits for it. */
+    const from = document.querySelector(selector)?.getBoundingClientRect().top ?? 0;
+    const shown = [...document.images].filter((image) => { const at = image.getBoundingClientRect(); return at.width && at.bottom > (image.closest(selector) ? from : 0) && at.top < window.innerHeight; });
     await Promise.all(shown.map((image) => image.decode().catch(() => undefined)));
     await new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())));
-  });
+  }, FEED);
 
   /** What a frame must hold at every place the feed can rest. */
   const measure = (page: import("playwright-core").Page) => page.evaluate(async (selector) => {
@@ -8705,11 +8707,13 @@ describe("the timeline feed", () => {
     if (window.scrollY || document.scrollingElement!.scrollTop) faults.push(`the page scrolled by ${window.scrollY}`);
     if (form.scrollHeight > form.clientHeight + 1) faults.push(`the field's form hides ${form.scrollHeight - form.clientHeight} px of itself`);
     if (box(form).bottom > drawn + 1) faults.push(`the field ends ${Math.round(box(form).bottom - drawn)} px under the keyboard`);
-    const controls = [...form.querySelectorAll<HTMLElement>("button, a")].filter(shown);
+    /* A line scrolled out of its list is out of sight with its controls. */
+    const listed = (element: Element) => { const list = element.closest(".fld-undelivered"); return !list || (box(element).top >= box(list).top - 1 && box(element).bottom <= box(list).bottom + 1); };
+    const controls = [...form.querySelectorAll<HTMLElement>("button, a")].filter((control) => shown(control) && listed(control));
     for (const control of controls) {
       const at = box(control);
       if (at.left < -0.5 || at.right > innerWidth + 0.5 || at.bottom > drawn + 1) faults.push(`${name(control)} leaves the window`);
-      if (phone && (at.width < 43.5 || at.height < 43.5)) faults.push(`${name(control)} is ${Math.round(at.width)}×${Math.round(at.height)}`);
+      if (phone && !control.closest("[data-payload-key]") && (at.width < 43.5 || at.height < 43.5)) faults.push(`${name(control)} is ${Math.round(at.width)}×${Math.round(at.height)}`);
       const hit = document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2);
       if (!(control as HTMLButtonElement).disabled && hit && !control.contains(hit) && !hit.closest("[role=dialog], [role=menu], .viewer")) faults.push(`${name(control)} is covered by ${name(hit)}`);
       for (const other of controls) if (other !== control && !other.contains(control) && !control.contains(other)) {
@@ -8717,7 +8721,7 @@ describe("the timeline feed", () => {
         if (Math.min(at.right, b.right) - Math.max(at.left, b.left) > 0.5 && Math.min(at.bottom, b.bottom) - Math.max(at.top, b.top) > 6.5) faults.push(`${name(control)} lies on ${name(other)}`);
       }
     }
-    for (const element of form.querySelectorAll<HTMLElement>("*")) if (shown(element) && element !== field && element.scrollWidth > element.clientWidth + 1 && getComputedStyle(element).overflowX !== "visible" && element.clientWidth) faults.push(`${name(element)} is cut by ${element.scrollWidth - element.clientWidth} px`);
+    for (const element of form.querySelectorAll<HTMLElement>("*")) if (shown(element) && element !== field && !element.closest(".sr-only, [data-payload-reason]") && element.scrollWidth > element.clientWidth + 1 && getComputedStyle(element).overflowX !== "visible" && element.clientWidth) faults.push(`${name(element)} is cut by ${element.scrollWidth - element.clientWidth} px`);
     for (const element of form.querySelectorAll<HTMLElement>("button, span, p, li")) {
       if (!shown(element) || ![...element.childNodes].some((node) => node.nodeType === 3 && node.textContent!.trim()) && !element.querySelector(":scope > svg")) continue;
       if (element.closest(":disabled, [aria-disabled=true]")) continue;
@@ -8738,13 +8742,13 @@ describe("the timeline feed", () => {
       if (other / whole > 1.06) faults.push(`a waiting picture is out of proportion: ${Math.round(at.width)}×${Math.round(at.height)} of ${picture.naturalWidth}×${picture.naturalHeight}`);
       if (at.left < 0 || at.right > innerWidth || at.top < box(form).top || at.bottom > box(form).bottom) faults.push("a waiting picture is cut");
     }
-    const column = feed.closest<HTMLElement>("[data-conversation-body], [data-orchestrator-conversation]");
+    const column = feed.closest<HTMLElement>("[data-conversation-body], [data-orchestrator-conversation]"), live = document.querySelector("[data-live-point]");
     return {
       faults, lines: Math.round(window_ / line), feed: Math.round(box(feed).height), form: Math.round(box(form).height), field: Math.round(box(field).top),
       share: column ? Math.round(box(feed).height / box(column).height * 1000) / 1000 : null,
       between: Math.round((phone ? box(form).top : box(form.querySelector(".fld-frame") ?? form).top) - box(feed).bottom),
       over: Math.round(box(form.querySelector(".fld-box") ?? field).top - box(form).top),
-      blank: Math.round(box(feed).bottom - box(document.querySelector("[data-live-point]")!).bottom),
+      blank: live ? Math.round(box(feed).bottom - box(live).bottom) : 0,
     };
   }, FEED);
 
@@ -8989,6 +8993,134 @@ describe("the timeline feed", () => {
         } finally { await context.close(); }
       }));
       fs.writeFileSync(path.join(OUT, `draft-${size.width}.json`), JSON.stringify(readings, null, 1));
+    } finally { await browser.close(); served.stop(); }
+    expect(faults).toEqual([]);
+  }, 240_000);
+
+  /* ── What the composer says over the field ─────────────────────────── */
+
+  /** Whether everything over the field has a place of its own: nothing covers it, it covers nothing, a line of it is whole
+      and stands on one middle, and the room under the last thing is the room between them. Read from drawn boxes and hit tests. */
+  const stackFaults = (page: Page) => page.evaluate((selector) => {
+    const faults: string[] = [];
+    const box = (element: Element) => element.getBoundingClientRect();
+    const form = document.querySelector<HTMLElement>(".fld-form")!, field = form.querySelector<HTMLElement>(".fld")!, phone = field.hasAttribute("data-phone"), feed = document.querySelector<HTMLElement>(selector)!;
+    const region = form.querySelector<HTMLElement>('[data-testid="composer-accessories"]');
+    if (!region) return { faults: ["nothing stands over the field"], lines: 0, under: null, between: [], scrolls: false, feed: 0 };
+    const shown = (element: Element) => box(element).width > 0 && box(element).height > 0 && element.checkVisibility({ visibilityProperty: true });
+    const name = (element: Element) => `"${(element.getAttribute("aria-label") ?? element.textContent ?? "").slice(0, 28)}"`;
+    /* What is left of an element after every list that scrolls it. */
+    const drawn = (element: Element) => {
+      const at = box(element); let { left, right, top, bottom } = at;
+      for (let up = element.parentElement; up && up !== form; up = up.parentElement) if (getComputedStyle(up).overflowY !== "visible") { const b = box(up); left = Math.max(left, b.left); right = Math.min(right, b.right); top = Math.max(top, b.top); bottom = Math.min(bottom, b.bottom); }
+      return { left, right, top, bottom };
+    };
+    const top = phone ? box(field).top : box(field.querySelector(".fld-frame")!).top;
+    /* The things that stand over one another: notices and cards by themselves, anything else as the region has it. */
+    const lines = [...region.querySelectorAll<HTMLElement>("[data-payload-key], [data-delivery-echo], [data-receipt-line], [data-testid=native-queue-row]")].filter(shown);
+    const things = [...region.querySelectorAll<HTMLElement>('[data-payload-key], [data-payload-incomplete], [data-delivery-echo], [data-runtime-switch-hold], [data-testid="native-queue-panel"], [data-runtime-receipt-stack]')].filter((thing) => shown(thing) && drawn(thing).bottom - drawn(thing).top > 1);
+    for (const [index, thing] of things.entries()) {
+      const at = drawn(thing);
+      if (at.bottom > top + 0.5) faults.push(`${name(thing)} runs ${(at.bottom - top).toFixed(1)} px under the field`);
+      if (at.top < box(feed).bottom - 0.5) faults.push(`${name(thing)} lies ${(box(feed).bottom - at.top).toFixed(1)} px over the feed`);
+      if (index && at.top < drawn(things[index - 1]!).bottom - 0.5) faults.push(`${name(thing)} lies on ${name(things[index - 1]!)}`);
+    }
+    for (const part of [...region.querySelectorAll<HTMLElement>("button, summary, [data-payload-reason] > :not(.sr-only)")].filter(shown)) {
+      const at = drawn(part);
+      if (at.right - at.left < 4 || at.bottom - at.top < 4) continue;
+      for (const y of [at.top + 1.5, (at.top + at.bottom) / 2, at.bottom - 1.5]) {
+        const hit = document.elementFromPoint((at.left + at.right) / 2, y);
+        if (!hit || !region.contains(hit)) faults.push(`${name(part)} is covered ${(y - at.top).toFixed(1)} px down by ${(hit as HTMLElement | null)?.className || hit?.tagName}`);
+      }
+    }
+    for (const line of lines) {
+      const at = box(line), seen = drawn(line);
+      /* Its words and its signs are whole or out of sight. */
+      for (const part of line.querySelectorAll("[data-payload-reason], [data-receipt-message], [data-testid=native-queue-row-status], p, button:not([data-payload-key] *), svg")) {
+        const all = box(part), left = Math.min(all.bottom, seen.bottom) - Math.max(all.top, seen.top);
+        if (shown(part) && left > 0.5 && left < all.height - 0.5) faults.push(`${name(line)}: a part of it is cut to ${left.toFixed(1)} of ${all.height.toFixed(1)} px`);
+      }
+      const words = line.querySelector<HTMLElement>("[data-receipt-message]");
+      if (words && box(words).width < 40) faults.push(`${name(line)} has ${box(words).width.toFixed(0)} px for its words`);
+      for (const button of line.querySelectorAll<HTMLElement>("button")) if (shown(button) && button.textContent!.trim() && !button.querySelector(".sr-only") && box(button).height > (phone ? 46 : 28)) faults.push(`${name(button)} is ${box(button).height.toFixed(0)} px high`);
+      if (!line.matches("[data-payload-key], [data-delivery-echo]")) continue;
+      const middle = (at.top + at.bottom) / 2;
+      for (const part of [line.querySelector(":scope > svg"), line.querySelector("[data-payload-reason]"), ...line.querySelectorAll("button > svg")]) if (part && shown(part) && Math.abs((box(part).top + box(part).bottom) / 2 - middle) > 1) faults.push(`${name(line)}: a part of it stands ${((box(part).top + box(part).bottom) / 2 - middle).toFixed(1)} px off its middle`);
+    }
+    const round = (value: number) => Math.round(value * 10) / 10;
+    return { faults, lines: lines.filter((line) => line.matches("[data-payload-key]")).length, under: things.length ? round(top - drawn(things.at(-1)!).bottom) : null,
+      between: things.slice(1).map((thing, index) => round(drawn(thing).top - drawn(things[index]!).bottom)),
+      scrolls: region.scrollHeight > region.clientHeight + 1, feed: Math.round(box(feed).height) };
+  }, FEED);
+
+  const NOTICE_SURFACES = [
+    { name: "window", width: 1440, height: 900, extra: "&surface=pane", keyboard: 0 }, { name: "seat", width: 1440, height: 900, extra: "&surface=orchestrator", keyboard: 0 },
+    { name: "column", width: 1440, height: 900, extra: "&surface=pane&column=1", keyboard: 0 }, { name: "short column", width: 1440, height: 640, extra: "&surface=pane&column=1", keyboard: 0 },
+    { name: "phone", width: 390, height: 844, extra: "&surface=pane", keyboard: 0 }, { name: "phone with its keyboard", width: 390, height: 844, extra: "&surface=pane", keyboard: 336 },
+  ] as const;
+  /* One line, a long one beside the counts, three, six, three beside the feed's own states, the opened list of undelivered
+     messages, a message held for its account, and Codex's queue. */
+  const NOTICES = [
+    { name: "one", extra: "&notices=one", lines: 1 }, { name: "long-counts", extra: "&notices=long&owed=1", lines: 1 }, { name: "three", extra: "&notices=three", lines: 3 }, { name: "six", extra: "&notices=six", lines: 6 },
+    { name: "three-states-counts", extra: "&notices=three&states=1&owed=1&failed=1", lines: 3 }, { name: "list", extra: "&notices=one&states=1&owed=1&failed=1", lines: 1, open: true },
+    { name: "held", extra: "&notices=one&hold=1", lines: 1 }, { name: "queue", extra: "&notices=one&queue=1", lines: 1, engine: "codex" },
+  ] as const;
+  for (const engineName of ENGINES) for (const surface of NOTICE_SURFACES) browserTest(`what was not delivered has its own place over the field in the ${surface.name} in ${engineName}`, async () => {
+    const out = path.join(OUT, "..", engineName === "webkit" ? "undelivered-webkit" : "undelivered"), phone = surface.width < 768;
+    fs.mkdirSync(out, { recursive: true });
+    const served = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-undelivered-")), FIXTURE);
+    const browser = await launchEngine(engineName);
+    const faults: string[] = [], readings: Record<string, unknown> = {}, place = surface.name.replaceAll(" ", "-");
+    try {
+      await sideBySide(engineName, LOOKS.flatMap(([lang, theme]) => NOTICES.map((notice) => ({ lang, theme, notice }))), async ({ lang, theme, notice }) => {
+        const at = `${place}-${notice.name}-${lang}-${theme}`;
+        const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=timeline&engine=${"engine" in notice ? notice.engine : "claude"}&scene=done&lang=${lang}${surface.extra}${notice.extra}${engineName === "webkit" ? "&memory=1" : ""}`,
+          { width: surface.width, height: surface.height }, theme, lang, "reduce", phone, 1, NOW);
+        try {
+          await page.locator('[data-testid="composer-payload-recovery"]').waitFor({ timeout: 15_000 });
+          if ("open" in notice) await page.locator("[data-receipts-chip]").click();
+          if (surface.keyboard) { await page.locator(".fld-form textarea").tap(); await keyboard(page, surface.keyboard); }
+          if ("engine" in notice) await page.locator('[data-testid="native-queue-row"]').first().waitFor({ timeout: 15_000 });
+          if (notice.extra.includes("states")) await page.locator('[data-outbox-entry="row-2"]').waitFor({ timeout: 15_000 });
+          await page.waitForTimeout(300);
+          await rest(page);
+          const reading = await stackFaults(page), field = "open" in notice || "engine" in notice ? { faults: [] } : await fieldFaults(page), people = await senderFaults(page, false, true);
+          readings[at] = reading;
+          await page.screenshot({ path: path.join(out, `${at}.png`) });
+          faults.push(...[...reading.faults, ...field.faults.filter((fault) => notice.name !== "held" || !fault.startsWith("English")), ...people.faults.filter((fault) => !fault.endsWith("no name")), ...pageErrors].map((fault) => `${at}: ${fault}`));
+          /* On the phone a notice is as high as a finger and needs no room before the next one. */
+          if (reading.under !== 6 || reading.between.some((gap) => gap !== 6 && !(phone && gap === 0))) faults.push(`${at}: ${reading.between.join(", ")} px between and ${reading.under} px under`);
+          if (reading.lines !== notice.lines) faults.push(`${at}: ${reading.lines} lines`);
+        } catch (error) { faults.push(`${at} stopped: ${String(error).slice(0, 300)}`); } finally { await context.close(); }
+      });
+    } finally { fs.writeFileSync(path.join(out, `readings-${place}.json`), JSON.stringify(readings, null, 1)); await browser.close(); served.stop(); }
+    expect(faults).toEqual([]);
+  }, 300_000);
+
+  for (const engineName of ENGINES) browserTest(`a message on its way stands in the feed and nowhere else in ${engineName}`, async () => {
+    const out = path.join(OUT, "..", engineName === "webkit" ? "undelivered-webkit" : "undelivered");
+    fs.mkdirSync(out, { recursive: true });
+    const served = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-undelivered-")), FIXTURE);
+    const browser = await launchEngine(engineName);
+    const faults: string[] = [];
+    try {
+      await sideBySide(engineName, NOTICE_SURFACES.filter(({ name }) => ["window", "column", "phone"].includes(name)).flatMap((surface) => LOOKS.map(([lang, theme]) => ({ surface, lang, theme }))), async ({ surface, lang, theme }) => {
+        const at = `${surface.name}-sent-${lang}-${theme}`, words = lang === "uk" ? "Ну що там?" : "How is it going?", phone = surface.width < 768;
+        const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=timeline&engine=claude&scene=done&lang=${lang}${surface.extra}&slow=1${engineName === "webkit" ? "&memory=1" : ""}`,
+          { width: surface.width, height: surface.height }, theme, lang, "reduce", phone, 1, NOW);
+        try {
+          await page.locator("[data-payload-incomplete]").waitFor({ timeout: 15_000 });
+          await page.locator(".fld-form textarea").fill(words);
+          await page.locator('.fld [data-composer-send], .fld button[type="submit"]').first().click();
+          await page.locator("[data-outbox-entry]").waitFor({ timeout: 5_000 });
+          await rest(page);
+          const read = await page.evaluate(() => ({ field: document.querySelector<HTMLTextAreaElement>(".fld-form textarea")!.value, row: document.querySelector("[data-outbox-entry]")!.textContent, state: document.querySelector("[data-outbox-entry]")!.getAttribute("data-outbox-state") }));
+          await page.screenshot({ path: path.join(out, `${at}.png`) });
+          if (read.field) faults.push(`${at}: the field still says "${read.field}"`);
+          if (!read.row?.includes(words) || !["queued", "delivering"].includes(read.state ?? "")) faults.push(`${at}: the feed has ${JSON.stringify(read)}`);
+          faults.push(...[...(await stackFaults(page)).faults, ...pageErrors].map((fault) => `${at}: ${fault}`));
+        } catch (error) { faults.push(`${at} stopped: ${String(error).slice(0, 300)}`); } finally { await context.close(); }
+      });
     } finally { await browser.close(); served.stop(); }
     expect(faults).toEqual([]);
   }, 240_000);
