@@ -2779,6 +2779,73 @@ test("a settled child with an unknown registry turn clears the gap and stays ack
   expect(new SeatTickAccounting(first.state.accounting!.filename, fixture.project).ready(10)).toEqual([]);
 });
 
+test("a previous seat's missing child ledger is shown once across receipt eviction and rotation and a new loss still appears", async () => {
+  const { seatTickStateForEpoch } = await import("./seatTickState");
+  const { seatTickWakePayload } = await import("./report");
+  const f = replayChildren("old-ledgers", ["first", "second"].map(title => ({ title, host: "dead", ledger: true })));
+  const first = await childGather(f);
+  const accounting = new SeatTickAccounting(first.state.accounting!.filename, f.project);
+  const removeLedger = (index: number) => fs.unlinkSync(statePath("structured-host-events", `${f.workers[index]!.generation}.jsonl`));
+  const successor = { seatConversationId: f.successorId, seatEpoch: 8 };
+  removeLedger(0);
+  const missing = await childGather(f, successor, seatTickStateForEpoch(first.state, 8));
+  const warning = missing.signals.find(row => row.label.includes("ledger-missing"))!;
+  expect(warning.label).toContain("first");
+  const decision = seatTickDecision(missing);
+  if (decision.verdict.kind !== "wake") throw new Error("expected a missing ledger warning");
+  const payload = seatTickWakePayload({ ...missing, ...decision.verdict, mandateCarriesContract: true });
+  expect(payload.text).toContain(warning.label);
+  const commit = seatTickWakeCommitPlan(decision.verdict, { fingerprint: missing.changeFingerprint, eventsThrough: 0,
+    terminalChildren: missing.children.flatMap(child => child.outcomeId ? [child.outcomeId] : []), frozenText: payload.text })!;
+  const wake = { clientMessageId: "old-ledger-warning", conversationId: f.successorId, seatEpoch: 8, operationId: null, commit, text: payload.text };
+  expect(accounting.prepare(decision.state, wake)).toBe(true);
+  expect(accounting.settle(wake.clientMessageId, decision.state, "unsent")).toBe(true);
+  const retry = await childGather(f, successor, accounting.readState());
+  expect(retry.signals).toContainEqual(warning);
+  // Hold a poll across a restart. Its old snapshot must not undo the
+  // receipt that landed in the new process.
+  const source = accounting.page("source", 2).find(row => row.kind === "source" && row.generation === f.workers[0]!.generation);
+  if (source?.kind !== "source") throw new Error("expected first ledger source");
+  const child = accounting.get(source.child);
+  if (child?.kind !== "child") throw new Error("expected first child");
+  expect(accounting.prepare(retry.state, wake)).toBe(true);
+  const settler = Bun.spawn([process.execPath, "-e", `
+    const { SeatTickAccounting } = await import(${JSON.stringify(path.join(import.meta.dir, "seatTickAccounting.ts"))});
+    const store = new SeatTickAccounting(process.argv[1], process.argv[2]);
+    const state = store.readState();
+    if (!store.settle(state.outstandingWake.clientMessageId, { ...state, lastWakeAt: process.argv[3] }, "landed")) process.exit(1);
+  `, first.state.accounting!.filename, f.project, new Date(f.now).toISOString()], { stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+  const [code, error] = await Promise.all([settler.exited, new Response(settler.stderr).text()]);
+  expect(code, error).toBe(0);
+  accounting.ingest(child, source, []);
+  const receipt = commit.itemsShown!.find(version => version.startsWith("child-ledger:missing:"))!;
+  expect(accounting.readState().itemsShown).toContain(receipt);
+  const interval = 180 * MINUTE_MS;
+  for (let page = 1; page <= 20; page++) {
+    const input = { ...missing, now: f.now + page * interval, state: accounting.readState(), children: [],
+      workerAsks: [{ id: `ask-${page}`, key: "request", label: "Choose an output format" }],
+      signals: Array.from({ length: 100 }, (_, i) => ({ id: `disk-cleaner:${page}-${i}`, label: "healthy", actionable: false })) };
+    const next = seatTickDecision(input);
+    if (next.verdict.kind !== "wake") throw new Error("expected a worker request");
+    const { text } = seatTickWakePayload({ ...input, ...next.verdict, mandateCarriesContract: true });
+    const plan = seatTickWakeCommitPlan(next.verdict, { fingerprint: input.changeFingerprint, eventsThrough: 0, frozenText: text })!;
+    expect(plan.itemsShown).toHaveLength(101);
+    const clientMessageId = `page-${page}`;
+    expect(accounting.prepare(next.state, { ...wake, clientMessageId, text, commit: plan })).toBe(true);
+    expect(accounting.settle(clientMessageId, seatTickWakeCommit(next.state, plan, input.now), "landed")).toBe(true);
+  }
+  const reopened = new SeatTickAccounting(first.state.accounting!.filename, f.project).readState();
+  expect(reopened.itemsShown).toHaveLength(2000);
+  expect(reopened.itemsShown).not.toContain(receipt);
+  const now = f.now + 21 * interval;
+  const again = await childGather(f, { ...successor, now }, reopened);
+  expect(again.signals).not.toContainEqual(warning);
+  expect(seatTickDecision(again).verdict.kind).not.toBe("wake");
+  removeLedger(1);
+  const rotated = await childGather(f, { ...successor, now: now + interval, seatEpoch: 9 }, seatTickStateForEpoch(again.state, 9));
+  expect(rotated.signals.filter(row => row.label.includes("ledger-missing")).map(row => row.label)).toEqual([expect.stringContaining("second")]);
+}, 20_000);
+
 test("one unreadable child ledger is named once and healthy workers stay in the wake", async () => {
   const f = replayChildren("damaged-ledger", [
     { title: "worker with an unreadable ledger", host: "dead" },
