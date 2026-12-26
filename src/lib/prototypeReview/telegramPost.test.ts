@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, setSystemTime, spyOn, test } from "bun:test";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -17,7 +17,9 @@ import { clearSeatRoundsForTests, insertSeatRound, loadSeatRounds } from "./seat
 import { prototypeWorld, type PrototypeWorld } from "./world";
 import { criticLane } from "./criticGate.fixture";
 import { telegramRound, telegramTask } from "./telegram.fixture";
-import { prototypeSlides, renderPrototypeTelegram, postPrototypeReviewToTelegram, renderPrototypeTelegramSummary, prototypeTelegramLink } from "./telegramPost";
+import { prototypeSlides, renderPrototypeTelegram, postPrototypeReviewToTelegram, renderPrototypeTelegramSummary } from "./telegramPost";
+import { prototypeTelegramLink } from "./telegramLink";
+import { safeTelegramPost } from "./telegramPostFailure";
 import { markTelegramPostSeatNotified, telegramPostSignals, type TelegramPostSignalDelivery } from "./telegramPostSignals";
 import { dismissAttention } from "@/lib/attention/dismissals";
 import type { PrototypeDecision, PrototypeReviewRound, PrototypeTelegramPost } from "./types";
@@ -888,6 +890,96 @@ test("rich rendering labels slides, recommendations and bounded copy buttons and
   expect(renderPrototypeTelegram(round, []).markdown.match(/<tg-button-row/g)).toHaveLength(2);
 });
 
+test("a form shows its pull request and the checked revision in every rendering", () => {
+  const round = telegramRound("form-subject");
+  const pr = { number: 27, url: "https://github.com/example/orchard/pull/27", state: null };
+  const reference = { pr, revision: "fd".repeat(20) };
+  const commit = `${pr.url}/commits/${reference.revision}`;
+  for (const rendered of [renderPrototypeTelegram(round, [], "Task", false, reference), renderPrototypeTelegramSummary(round, [], "Task", reference)]) {
+    for (const text of [rendered.markdown, rendered.plainText ?? ""]) {
+      expect(text).toContain(pr.url);
+      expect(text).toContain(commit);
+      // The reference the reply is routed by keeps the second line.
+      expect(text.split("\n")[1]).toBe(prototypeReference(round));
+    }
+  }
+  const unreviewed = renderPrototypeTelegram(round, [], "Task", false, { ...reference, revision: null });
+  expect(unreviewed.markdown).toContain(pr.url);
+  expect(unreviewed.markdown).not.toContain("/commits/");
+  const pageOnly = renderPrototypeTelegram(round, [], "Task", false, { pr: null, revision: null });
+  expect(pageOnly.markdown).toContain(prototypeTelegramLink(round));
+  expect(pageOnly.markdown).not.toContain("github.com");
+});
+
+test("a published form finds the pull request of its task by itself", async () => {
+  const { store, transport } = await connected();
+  transport.handlers.getChat = () => ok({ id: 41, type: "private", first_name: "Owner" });
+  const round = telegramRound("form-subject-sent");
+  round.variants = [];
+  saveTasks([{ ...telegramTask([round]), workLinks: [{ repository: "example/orchard", number: 27, kind: "pr", addedAt: round.createdAt, addedBy: "operator" }] }]);
+  updateRelayStore(s => ({ ...s, relays: [destinationRelay()] }));
+  transport.script("sendRichMessage", ok({ message_id: 10, date: 1 }));
+  expect(await postPrototypeReviewToTelegram(round)).toMatchObject({ state: "sent" });
+  expect(JSON.stringify(transport.callsOf("sendRichMessage")[0]!.params)).toContain("https://github.com/example/orchard/pull/27");
+  expect(store.sendRow("prototype-review", round.id)?.state).toBe("sent");
+});
+
+describe("a rate-limited form whose subject changes before the resend", () => {
+  const github = "https://github.com/example/orchard/pull";
+  const link = (number: number) => ({ repository: "example/orchard", number, kind: "pr" as const, addedAt: "2026-10-11T12:00:00Z", addedBy: "operator" as const });
+  async function refusedForm(key: string, before: number[]) {
+    const { store, transport } = await connected();
+    transport.handlers.getChat = () => ok({ id: 41, type: "private", first_name: "Owner" });
+    const round = { ...telegramRound(key), variants: [] };
+    saveTasks([{ ...telegramTask([round]), workLinks: before.map(link) }]);
+    updateRelayStore(s => ({ ...s, relays: [destinationRelay()] }));
+    transport.script("sendRichMessage", refused(429, "Too Many Requests"), ok({ message_id: 10, date: 1 }));
+    expect(await postPrototypeReviewToTelegram(round)).toMatchObject({ state: "failed", reason: "rate_limited" });
+    const change = (numbers: number[]) => saveTasks(loadTasks().map(task => ({ ...task, workLinks: numbers.map(link) })));
+    const held = () => findPrototypeRound(round.taskId, round.id)!;
+    const sent = () => transport.callsOf("sendRichMessage").map(call => JSON.stringify(call.params.rich_message));
+    return { store, round, change, held, sent };
+  }
+
+  test.each([["gains one", [], [27]], ["moves to another", [27], [31]]] as const)("sends the first message when its task %s", async (_name, before, after) => {
+    const { store, round, change, held, sent } = await refusedForm("subject-retry", [...before]);
+    change([...after]);
+    expect(await postPrototypeReviewToTelegram(held(), `${round.id}:resend:again`)).toMatchObject({ state: "sent", key: round.id });
+    expect(sent()).toHaveLength(2);
+    expect(sent()[1]).toBe(sent()[0]!);
+    expect(sent()[1]!.includes(`${github}/27`)).toBe(before.length > 0);
+    expect(sent()[1]).not.toContain(`${github}/31`);
+    expect(store.sendRow("prototype-review", round.id)?.state).toBe("sent");
+    expect(held().telegramPost).not.toHaveProperty("subject");
+  });
+
+  test("a stopped process resumes the first message", async () => {
+    const { round, change, held, sent } = await refusedForm("subject-stopped", []);
+    // The process stopped after the refusal reached the journal and before it reached the form.
+    mutatePrototypeRound(round.taskId, round.id, item => {
+      const { key, at, subject } = item.telegramPost!;
+      item.telegramPost = { key, state: "pending", at, subject };
+    });
+    change([27]);
+    expect(await postPrototypeReviewToTelegram(held(), round.id)).toMatchObject({ state: "sent", key: round.id });
+    expect(sent()[1]).toBe(sent()[0]!);
+  });
+
+  test("a form refused before subjects were stored resends without one", async () => {
+    const { round, change, held, sent } = await refusedForm("subject-legacy", []);
+    mutatePrototypeRound(round.taskId, round.id, item => { delete item.telegramPost!.subject; });
+    change([27]);
+    expect(await postPrototypeReviewToTelegram(held(), `${round.id}:resend:again`)).toMatchObject({ state: "sent", key: round.id });
+    expect(sent()[1]).toBe(sent()[0]!);
+  });
+
+  test("the stored subject stays out of what readers get", async () => {
+    const { held } = await refusedForm("subject-private", [27]);
+    expect(held().telegramPost!.subject).toMatchObject({ pr: { number: 27 }, revision: null });
+    expect(safeTelegramPost(held().telegramPost)).not.toHaveProperty("subject");
+  });
+});
+
 test("stored media honors 50 slides, variant coverage, WebP, invalid dimensions and unavailable copies", async () => {
   const round = telegramRound();
   const directory = roundDirectory(round.id); await fs.mkdir(directory, { recursive: true }); roots.push(directory);
@@ -1440,8 +1532,10 @@ describe("a thrown post failure keeps its cause", () => {
   function throwingService(error: unknown) {
     const factory = spyOn(bot, "telegramBotService").mockReturnValue({ sendOwnerReview: async () => { throw error; } } as never);
     restores.push(() => factory.mockRestore());
-    const warn = spyOn(console, "warn").mockImplementation(() => {});
-    restores.push(() => warn.mockRestore());
+    // A slow disk logs its own timing line while the post reads its state.
+    const warn = mock((..._args: unknown[]) => {});
+    const spy = spyOn(console, "warn").mockImplementation((...args) => { if (!String(args[0]).startsWith("[blocking-wait]")) warn(...args); });
+    restores.push(() => spy.mockRestore());
     return warn;
   }
   test("an uninspectable thrown value settles the receipt, and replay leaves it settled", async () => {

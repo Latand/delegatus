@@ -19,14 +19,17 @@ export function telegramPostFailureDetail(reason: unknown): string {
 
 /** Old installations stored arbitrary provider prose in reasonDetail. Keep
     the receipt's delivery identity and credit while projecting only a fixed,
-    code-derived diagnostic to readers and retries. */
+    code-derived diagnostic to readers and retries. The retry's own copy of
+    the message subject stays in the stored receipt. */
 export function safeTelegramPost(post: PrototypeTelegramPost | undefined): PrototypeTelegramPost | undefined {
   if (!post) return undefined;
   const reason = isTelegramBotErrorCode(post.reason) || isTelegramDestinationConfigurationReason(post.reason)
     || post.reason === "destination_unavailable" ? post.reason : post.reason ? "unavailable" : undefined;
-  return {
+  const safe: PrototypeTelegramPost = {
     ...post,
     ...(post.reason ? { reason: reason! } : {}),
     ...(post.reasonDetail ? { reasonDetail: telegramPostFailureDetail(reason) } : {}),
   };
+  delete safe.subject;
+  return safe;
 }

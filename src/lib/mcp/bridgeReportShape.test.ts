@@ -51,9 +51,9 @@ let bot: InstanceType<typeof TelegramBotService>;
 let locale: "en" | "uk" | null = "en";
 let tasks: BoardTask[] = [];
 
-function newBot() {
+function newBot(overrides: Partial<ReturnType<typeof productionTelegramBotDependencies>> = {}) {
   return new TelegramBotService({
-    ...productionTelegramBotDependencies(),
+    ...productionTelegramBotDependencies(), ...overrides,
     transportFor: token => token.split(":")[0] === "5151515" && sendingTransport ? sendingTransport : wireTransport ?? transport,
     now: () => NOW,
     sleep: async () => {},
@@ -410,6 +410,41 @@ test("a manager report posts once to the project's chat, silently and as HTML, t
   const replay = await file({ key: "digest-post", summary: "different words" });
   expect(replay.alreadyRecorded).toBe(true);
   expect(transport.callsOf("sendMessage")).toHaveLength(1);
+});
+
+test("a report in the owner's own chat links its pull request and checked revision; a group report about the same task links nothing", async () => {
+  const { destinationRelay } = await import("@/lib/externalRelay/ownerDestination.fixture");
+  const { publicationHead, publicationPr, publicationTask } = await import("@/lib/externalRelay/ownerPublications.fixture");
+  const { updateRelayStore } = await import("@/lib/externalRelay/store");
+  const { savePipelines } = await import("@/lib/pipelines/store");
+  const { saveTasks } = await import("@/lib/tasks/store");
+  // The paired relay names the owner here; the bot itself does the posting.
+  bot = newBot({ clones: undefined });
+  await connectTeamChat();
+  const relay = destinationRelay();
+  const OWNER = { id: Number(relay.owner.id), type: "private", first_name: "Owner" };
+  transport.script("getUpdates", ok([{ update_id: 3, message: { message_id: 1, date: 1, chat: OWNER as never, text: "hello" } }]));
+  await bot.pollOnce(new AbortController().signal);
+  bot.setChat(relay.owner.id, "owner-chat", true);
+  updateRelayStore(store => ({ ...store, relays: [relay] }));
+  const { lane, task } = publicationTask();
+  lane.project = task.project = PROJECT;
+  saveTasks([task]);
+  savePipelines([lane]);
+
+  const post = async (chat: string, key: string, name: string) => {
+    setReportTelegram(PROJECT, { chat, name }, "operator");
+    transport.script("sendMessage", ok({ message_id: 71, date: 100 }));
+    await file({ key: `${key}:${lane.id}`, class: "question", summary: "Keep the compact labels?" });
+    return String(transport.callsOf("sendMessage").at(-1)!.params.text);
+  };
+  const priv = await post("owner-chat", "private", "Delegatus");
+  expect([...priv.matchAll(/<a href="([^"]+)">/g)].map(match => match[1])).toEqual([publicationPr.url, `${publicationPr.url}/commits/${publicationHead}`]);
+  const group = await post("team-reports", "group", "Delegatus");
+  expect(transport.callsOf("sendMessage").at(-1)!.params.chat_id).toBe(TEAM.id);
+  for (const secret of ["<a ", "http", lane.id, task.id, publicationHead]) expect(group).not.toContain(secret);
+  // The bridge copy that other readers see stays free of the link too.
+  expect(readBridgeReportLog().reports.every(row => !row.body.includes("http"))).toBe(true);
 });
 
 test("a manager report carries its topic into message_thread_id and does not retry into a changed topic", async () => {

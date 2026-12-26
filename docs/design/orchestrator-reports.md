@@ -994,6 +994,10 @@ Both answers are tested at the tool; the ask line is tested at the tick.
     `#2233`. Any other `#N` (an issue, or a PR the cache has not seen) stays
     `#N` as plain text; Telegram gives it no preview either. With no link or
     URL in the text, Telegram shows no preview.
+  - One exception since 26 December 2026: when the report chat is the paired
+    owner's own private chat, the copy adds one line linking the pull request (or
+    the task page) and the checked revision. A chat with any other reader keeps
+    the link-free copy (`relay-decision-handoff.md`).
   - `<blockquote expandable>` is in the Bot API's HTML formatting list, and
     `TelegramBotService.send` passes HTML through to Telegram with no local tag
     list, so the existing service carries it unchanged.
@@ -1223,7 +1227,7 @@ mandates.
 | Language | ✓ | named in the wake lines | warning on mismatch (reports and task text) | headings in the interface language |
 | No private information | ✓ | a refused empty report leaves its key owed | warning per class; refusal when nothing is left | items with a hit dropped from both copies |
 | Telegram destination | ✓ | | destinations in the answer | posted by the Viewer to the operator's chosen chat, idempotently and silently, in the compact form |
-| No link previews | ✓ | | | no `<a>`, no URLs; known PRs as "PR N" |
+| No link previews | ✓ | | | no `<a>`, no URLs outside the owner's own chat; known PRs as "PR N" |
 | Skipped step | | | | bridge-only, header name from the fallback |
 
 ### 5.9 Files, one owner

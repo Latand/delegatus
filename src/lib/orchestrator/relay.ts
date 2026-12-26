@@ -110,7 +110,7 @@ export function admitOrchestratorRelay(
   if (!conversationId && request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)) {
     return relayRefused("caller_unidentified", "the relay caller's conversation could not be identified");
   }
-  const handoff = conversationId ? ownerRelayHandoff(text, conversationId) : null;
+  const handoff = conversationId ? ownerRelayHandoff(text, conversationId, project) : null;
   const relayPayload = handoff?.payload;
   const requester = handoff?.requester === true;
   if ((requester && !relayPayload) || (expectedRequesterRequestId !== undefined && expectedRequesterRequestId !== relayPayload?.requesterRequestId))
@@ -307,7 +307,7 @@ export function linkedRelayCaller(conversationId: string | null, project: string
     return matches.length === 1 ? { conversationId, text, ownerQuote: false, seatEpoch: matches[0]!.seatEpoch } : null;
   }
   if (seats.some(seat => seat.conversationId === conversationId) || !linkedOwnerRelayAllowed(conversationId, project)) return null;
-  const handoff = ownerRelayHandoff(text, conversationId);
+  const handoff = ownerRelayHandoff(text, conversationId, project);
   if (!handoff.payload || handoff.payload.requesterRequestId || handoff.requester || !handoff.linkedText) return null;
   if (handoff.forward && canonicalOrchestratorProject(handoff.forward.project) !== canonicalOrchestratorProject(project)) return null;
   return { conversationId, text: handoff.linkedText, ownerQuote: true };
