@@ -8553,6 +8553,14 @@ async function commitPassedStage(
     }, ports.stageBranchProtections?.get(pipeline.id), ports.stageCommitReceiptFile, commitControl, attempt, ports.now())
     : await commitPipelineStage(pipeline, stage.id, false, ports.exec, retry ? [] : attemptStage(stage, attempt).outputs, protectedHead, ports.stageCommitReceiptFile, commitControl);
   if (!result.ok) {
+    if (result.deferred && result.error.includes("index.lock ")) {
+      // No hook verdict was consumed. Retain the committing cursor and any
+      // branch adoption already recorded, including on an artifact retry.
+      if (repair && result.error.startsWith("committing the passed stage:")) delete repair.recommit;
+      pipeline.stateDetail = result.error;
+      ports.scheduleTick?.(1_000);
+      return;
+    }
     if (retry) { await parkStage(result.error); return; }
     if (result.commitTimeout || result.commitCancelled) {
       const failures = (attempt.stageCommitWait?.failures ?? 0) + 1;
@@ -8588,6 +8596,7 @@ async function commitPassedStage(
     await parkStage(result.error);
     return;
   }
+  if (pipeline.stateDetail?.includes("index.lock ")) pipeline.stateDetail = null;
   if (retry) {
     const current = await currentPipelineBranchHead(pipeline, ports.exec);
     if (!current.ok || current.sha !== retry.head || result.sha !== retry.head) {

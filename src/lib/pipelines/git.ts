@@ -50,7 +50,7 @@ import { installedGateAdmissionEnv } from "@/lib/runtime/agentSignalSandbox";
 import { isCpuPressureDetail, machineCpuPressureGate, machineCpuPressurePollMs, waitForCpuPressure } from "@/lib/runtime/cpuPressure";
 import { lessonPublicationEnv, RoleMemoryRefusal } from "@/lib/memory/roleStore";
 import { privacyFailureOf } from "@/lib/memory/privacyFailure";
-import { CONTROLLER_ARTIFACT_GIT_PATHS, CONTROLLER_ARTIFACT_PATHSPECS, protectExistingControllerArtifacts } from "./controllerArtifacts";
+import { ArtifactIndexWait, CONTROLLER_ARTIFACT_GIT_PATHS, CONTROLLER_ARTIFACT_PATHSPECS, protectExistingControllerArtifacts } from "./controllerArtifacts";
 import { DEFAULT_PUBLICATION_PUSH_MS, PIPELINE_PUBLICATION_PUSH_MS, PUBLICATION_PACK_MARGIN_MS, PUBLICATION_TRANSPORT_HOOK_MS, publicationHookDeadline, publicationPushBudgetMs } from "./gateBudget";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { performanceSpans } from "@/lib/performanceSpans";
@@ -155,8 +155,8 @@ async function stageCommitRefusal(staged: readonly string[] | null, exec: ExecPo
   return { paths: index.code === 0 ? index.stdout.split("\0").filter(Boolean) : [] };
 }
 
-function failure(step: string, result: ExecResult): { ok: false; error: string } {
-  return { ok: false, error: `${step}: ${(result.stderr || result.stdout || "no output").trim()}` };
+function failure(step: string, result: ExecResult): { ok: false; error: string; deferred?: true } {
+  return { ok: false, ...(result.indexLockWait ? { deferred: true } : {}), error: `${step}: ${(result.stderr || result.stdout || "no output").trim()}` };
 }
 
 /** Acceptance must inspect the immutable objects Git actually pushes.
@@ -1138,10 +1138,10 @@ export async function commitPipelineStage(
     const unstage = await unstageControllerArtifacts(exec, pipeline.worktreeDir);
     return unstage ?? { ok: true, sha };
   };
-  const stagingFailure = (result: ExecResult): PipelineGitResult => ({
-    ok: false,
-    error: `${failure("staging the passed stage", result).error}\nWorktree changes:\n${status.stdout.trimEnd()}`,
-  });
+  const stagingFailure = (result: ExecResult): PipelineGitResult => {
+    const failed = failure("staging the passed stage", result);
+    return { ...failed, error: `${failed.error}\nWorktree changes:\n${status.stdout.trimEnd()}` };
+  };
   let changedOutputPaths: string[] = [];
   if (!allowCommit) {
     if (declaredOutputs.length === 0) {
@@ -1267,7 +1267,9 @@ async function unstageControllerArtifacts(exec: ExecPort, worktreeDir: string): 
   try {
     await protectExistingControllerArtifacts(worktreeDir, exec);
   } catch (error) {
-    return { ok: false, error: `protecting controller pipeline artifacts: ${error instanceof Error ? error.message : "unknown error"}` };
+    const detail = error instanceof Error ? error.message : "unknown error";
+    return { ok: false, error: `protecting controller pipeline artifacts: ${detail}`,
+      ...(error instanceof ArtifactIndexWait ? { deferred: true } : {}) };
   }
   const result = await exec(
     "git",

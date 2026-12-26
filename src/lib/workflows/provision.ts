@@ -27,6 +27,8 @@ export interface ExecResult {
   code: number | null;
   stdout: string;
   stderr: string;
+  /** The lane recovery verified a transient index refusal before Git could write. */
+  indexLockWait?: true;
   /** The signal that ended the process when it had no exit status. */
   signal?: NodeJS.Signals | null;
 }

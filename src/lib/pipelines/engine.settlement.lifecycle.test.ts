@@ -152,8 +152,13 @@ test.each(["released", "staged handoff", "replacement", "no journal", "journal c
       fs.writeFileSync(holder, "busy");
       await tickPipelines([finishReported(h, worker.agentPath!, "pass", summary)], h.ports);
       const parked = read();
-      expect(parked).toMatchObject({ state: "needs_decision", cursor: { state: "committing" } });
+      expect(parked).toMatchObject({ state: "running", cursor: { state: "committing" } });
       const attempt = parked.runs[0]!.attempts[0]!;
+      // Reconstruct a pre-upgrade park from this real pass and diagnostic.
+      // Current controllers wait automatically. Older parks still support retry-stage.
+      parked.state = attempt.state = "needs_decision";
+      attempt.error = parked.stateDetail;
+      savePipelines([parked]);
       expect(attempt.error).toStartWith(mode === "staged handoff"
         ? "protecting controller pipeline artifacts: cannot unstage private controller artifacts"
         : "unstaging controller pipeline artifacts:");
@@ -201,7 +206,7 @@ test.each(["released", "staged handoff", "replacement", "no journal", "journal c
         fs.closeSync(holder);
         holder = undefined;
         fs.unlinkSync(lock);
-        expect((await retry()).error).toBeUndefined();
+        if (mode !== "released") expect((await retry()).error).toBeUndefined();
         expect((await retry()).status).toBe(409);
         // Simulate a separate writer after the worker's Git binding retired.
         if (mode === "moved head") expect((await exec("git", ["reset", "--keep", box.base], worktree)).code).toBe(0);

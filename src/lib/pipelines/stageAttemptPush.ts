@@ -606,7 +606,8 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
       const merged = await updateCheckout("git", ["merge", "--ff-only", "--no-overwrite-ignore", tip], pipeline.worktreeDir);
       if (merged.code !== 0) {
         const lockDetail = merged.stderr.startsWith("index.lock ") ? `: ${merged.stderr}` : "";
-        return refuse(`the proved push could not fast-forward the lane${lockDetail}`);
+        const failure = refuse(`the proved push could not fast-forward the lane${lockDetail}`);
+        return merged.indexLockWait ? { ...failure, deferred: true } : failure;
       }
     }
     if (await remoteHead() !== tip
