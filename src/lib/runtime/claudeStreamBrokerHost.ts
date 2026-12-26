@@ -1,7 +1,7 @@
 import { StructuredAnswerError } from "./engineHost";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
-import { supportsClaudeNativeDelivery, nativeBoundary, nativeTurnBoundary, nativeTurnBoundaryMember, nativeConsumed, nativeInput, nativeResult, nativeResultMembers, nativeMergedContent, nativeMergedMembers, nativeTerminal, nativeTranscriptMembers, sameNativeWriter,
+import { CLAUDE_NATIVE_RESULT_LIMIT, supportsClaudeNativeDelivery, nativeBoundary, nativeTurnBoundary, nativeTurnBoundaryMember, nativeConsumed, nativeInput, nativeResult, nativeResultMembers, nativeMergedContent, nativeMergedMembers, nativeTerminal, nativeTranscriptMembers, sameNativeWriter,
   deliveryRecord, parseDeliveryRecords, replayClaudeDeliveries, sameNormalizedEntry, type ClaudeNativeTurnBoundary, type ClaudeNativeConsumed, type ClaudeNativeInput, type ClaudeNativeResult, type ClaudeNativeTerminal, type ClaudeNativeWriter } from "./claudeNativeDelivery";
 import { clearEngineHostText, createEngineHostLedgerProjection } from "./engineHostEvents";
 import { releaseIdleHostEventWindow } from "./idleHostEventWindow";
@@ -158,7 +158,7 @@ export type ClaudeDeliveryConfirmation = "accepted" | "already-confirmed" | "ref
 export interface ClaudeDeliveryLedger {
   load(sessionId: string): ClaudeDeliveryState[];
   loadDurable?(sessionId: string, seedNativeCache?: boolean): Promise<ClaudeDeliveryState[]>;
-  recordNativeIntent?(sessionId: string, entry: QueueEntry, disposition: ClaudeDeliveryState["disposition"], input: ClaudeNativeInput): Promise<void>;
+  recordNativeIntent?(sessionId: string, entry: QueueEntry, disposition: ClaudeDeliveryState["disposition"], input: ClaudeNativeInput, absorbed?: ReadonlySet<string>): Promise<void>;
   recordNativeTurnBoundary?(sessionId: string, evidence: ClaudeNativeTurnBoundary): Promise<ClaudeDeliveryConfirmation>;
   recordNativeTerminal?(sessionId: string, evidence: ClaudeNativeTerminal): Promise<ClaudeDeliveryConfirmation>;
   /** Invoke beforePublish synchronously after validation, before exposing bytes,
@@ -284,12 +284,12 @@ export class FileClaudeDeliveryLedger implements ClaudeDeliveryLedger {
     const writer = states.findLast(state => state.native)?.native;
     this.nativeSessions.set(sessionId, states.filter(state => state.native && writer && sameNativeWriter(state.native, writer)
       && !state.nativeResult && !state.nativeTerminal && !state.nativeTurnBoundary && !state.nativeNoWrite)
-      // The bounded active window owns the original payload until a boundary.
+      // Keep payloads for the inputs still eligible for a merged replay.
       // Combined replay validation must not reread retained session history.
       .map(state => ({ ...state })));
   }
 
-  async recordNativeIntent(sessionId: string, entry: QueueEntry, disposition: ClaudeDeliveryState["disposition"], input: ClaudeNativeInput): Promise<void> {
+  async recordNativeIntent(sessionId: string, entry: QueueEntry, disposition: ClaudeDeliveryState["disposition"], input: ClaudeNativeInput, absorbed?: ReadonlySet<string>): Promise<void> {
     return this.serializeNative(async () => {
       const normalized = normalizeQueueEntry(entry);
       const parsed = nativeInput(input);
@@ -307,9 +307,16 @@ export class FileClaudeDeliveryLedger implements ClaudeDeliveryLedger {
       // Admission belongs to one verified writer. Retained previous-writer
       // evidence still fences its own key; it grants no replay or success.
       const active = states.filter(state => state.native && !state.nativeResult && !state.nativeTerminal && !state.nativeTurnBoundary && !state.nativeNoWrite);
-      const current = active.filter(state => sameNativeWriter(state.native!, parsed)).length;
-      if (current >= CLAUDE_NATIVE_INPUT_LIMIT) {
-        throw new ClaudeNativeCapacityRefusal(current, active.length - current);
+      const owned = active.filter(state => sameNativeWriter(state.native!, parsed));
+      // Only a live writer can supply its transcript-proven absorptions.
+      // A reopened ledger keeps the conservative default for every intent.
+      let current = 0;
+      for (const state of owned) {
+        if (absorbed?.has(state.native!.inputUuid)) state.entry = settledDeliveryEntry(state.entry);
+        else current++;
+      }
+      if (current >= CLAUDE_NATIVE_INPUT_LIMIT || owned.length >= CLAUDE_NATIVE_RESULT_LIMIT) {
+        throw new ClaudeNativeCapacityRefusal(current, active.length - owned.length);
       }
       const row: ClaudeDeliveryRecord = { kind: "queued", entry: normalized, disposition, queuedAt: new Date().toISOString(), native: parsed };
       await this.appendNative(sessionId, row);
@@ -1184,6 +1191,19 @@ type HeldStream = { messageId: string | null; frames: HeldFrame[]; bytes: number
 export class ClaudeStreamBrokerHost implements EngineHost {
   readonly supportsSteer = false;
   private readonly nativeAdmission: boolean;
+  private nativeReservations = 0;
+
+  private nativeWindowFull(reservations: number): boolean {
+    return this.turnQueue.length + reservations >= (this.supportsQueuedSend ? CLAUDE_NATIVE_INPUT_LIMIT : 2)
+      || this.nativeOutstanding.size + reservations >= CLAUDE_NATIVE_RESULT_LIMIT;
+  }
+
+  get inputWindowFull(): boolean {
+    // An opening write must establish its turn before followers bind to it.
+    return !!this.nativeWriter && ((!this.activeTurnId && this.nativeReservations > 0)
+      || this.nativeWindowFull(this.nativeReservations));
+  }
+
   get supportsQueuedSend(): boolean { return this.nativeAdmission && !this.nativeUncertain; }
   get resumeDeliveryUnresolved(): boolean {
     return this.stalledTurnHeld || (this.activeTurnId === null && this.nativeUncertain && !this.nativeIdleSafe());
@@ -2007,10 +2027,11 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     const changed = entry.attemptTurnId !== undefined && entry.attemptTurnId !== this.activeTurnId
       || entry.expectedTurnId !== undefined && entry.expectedTurnId !== this.activeTurnId;
     return { outcome: "rejected", reason: "stale-turn", refusal:
-      `claude-native-broker/admission: ${reason}; outstanding=${this.nativeOutstanding.size}; expected=${entry.expectedTurnId === undefined ? "unset" : entry.expectedTurnId === null ? "idle" : "active"}; observed=${this.activeTurnId === null ? "idle" : "active"}; relation=${changed ? "changed" : "same-or-unset"}` };
+      `claude-native-broker/admission: ${reason}; outstanding=${this.turnQueue.length}; expected=${entry.expectedTurnId === undefined ? "unset" : entry.expectedTurnId === null ? "idle" : "active"}; observed=${this.activeTurnId === null ? "idle" : "active"}; relation=${changed ? "changed" : "same-or-unset"}` };
   }
 
   private async sendNative(entry: QueueEntry, authorize?: () => void, timing?: DeliveryTimingObserver): Promise<DeliveryReceipt> {
+    this.nativeReservations++;
     const task = await this.enqueueNative(async (): Promise<{ receipt: DeliveryReceipt } | { pending: PendingDelivery }> => {
       const attemptEpoch = this.nativeDeadlineEpoch;
       const normalized = normalizeQueueEntry(entry);
@@ -2039,7 +2060,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       if (this.nativeUncertain && !this.nativeIdleSafe(entry.id) || this.attentions.size || this.nativeBoundaryPending || this.nativeControlPending || this.stdoutPaused || this.manualCompaction || this.backgroundTurn(this.activeTurnId)
         || this.streamHoldsTurn()
         || !supportsClaudeNativeDelivery(this.protocolVersion) && this.activeTurnId !== null
-        || this.turnQueue.length >= (this.supportsQueuedSend ? CLAUDE_NATIVE_INPUT_LIMIT : 2)
+        || this.nativeWindowFull(0)
         || this.activeTurnId && !this.nativeOutstanding.has(this.activeTurnId)
         || entry.attemptTurnId !== undefined && entry.attemptTurnId !== this.activeTurnId
         || normalized.expectedTurnId !== undefined && normalized.expectedTurnId !== this.activeTurnId) {
@@ -2049,7 +2070,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
           : this.manualCompaction ? "compaction-pending"
           : this.streamHoldsTurn() ? "stream-held"
           : this.backgroundTurn(this.activeTurnId) ? "background-turn"
-          : this.turnQueue.length >= (this.supportsQueuedSend ? CLAUDE_NATIVE_INPUT_LIMIT : 2) ? "input-window-full"
+          : this.nativeWindowFull(0) ? "input-window-full"
           : !supportsClaudeNativeDelivery(this.protocolVersion) && this.activeTurnId !== null ? "protocol-window-contained"
           : this.activeTurnId && !this.nativeOutstanding.has(this.activeTurnId) ? "foreign-turn"
           : "turn-fence-mismatch";
@@ -2058,7 +2079,12 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       // The CLI may replay every pending input in one frame. Keep that frame
       // inside the same byte bound as an individual input before writing any
       // part of an overflowing follow-up. Its original queue slot can wait.
-      const replayEntries = [normalized, ...Array.from(this.nativeOutstanding.values(), state => state.entry)];
+      const absorbed = new Set<string>();
+      const replayEntries = [normalized];
+      for (const prior of this.nativeOutstanding.values()) {
+        if (prior.native && prior.nativeArrival && !this.turnQueue.includes(prior.entry.id)) absorbed.add(prior.native.inputUuid);
+        else replayEntries.push(prior.entry);
+      }
       const replayBytes = replayEntries.reduce((bytes, item) => bytes + Buffer.byteLength(JSON.stringify(item.content.text))
         + item.content.images.reduce((sum, image) => sum + Math.ceil(image.bytes / 3) * 4 + 1024, 0), 1024);
       if (replayBytes > MAX_LINE_BYTES) return { receipt: this.nativeRefusal(entry, "replay-window-full") };
@@ -2087,7 +2113,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       const state: ClaudeDeliveryState = existing ?? { entry: normalized, disposition, native: input, nativeReplayShape: nativeReplayShape(normalized), delivered: false };
       // Keep the in-memory fence even if append/sync has an unknown outcome.
       if (!existing) this.deliveries.push(state);
-      try { await this.deliveryLedger.recordNativeIntent!(this.identity.sessionId, normalized, disposition, input); }
+      try { await this.deliveryLedger.recordNativeIntent!(this.identity.sessionId, normalized, disposition, input, absorbed); }
       catch (error) {
         if (error instanceof ClaudeNativeCapacityRefusal) {
           // This typed predicate ran before append. All other exceptions keep
@@ -2152,7 +2178,11 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       if (!startsTurn) this.scheduleArrivalCheck(this.arrivalCheckMs);
       this.notifyStateListeners();
       return { pending: waiting };
-    }, true);
+    }, true).finally(() => {
+      const wasFull = this.inputWindowFull;
+      this.nativeReservations--;
+      if (wasFull && !this.inputWindowFull) this.notifyStateListeners();
+    });
     return "receipt" in task ? task.receipt : task.pending.promise;
   }
 
@@ -2175,7 +2205,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
           && state.nativeReplayShape.textDigest === crypto.createHash("sha256").update(content.content.text).digest("hex");
       let merged: ClaudeDeliveryState[] | null = null;
       if (!ownContent && !state.nativeConsumed) {
-        const outstanding = [...this.nativeOutstanding.values()].filter(row => row.native && sameNativeWriter(row.native, state.native!)
+        const outstanding = [...this.nativeOutstanding.values()].filter(row => this.turnQueue.includes(row.entry.id)
+          && row.native && sameNativeWriter(row.native, state.native!)
           && !row.nativeResult && !row.nativeTerminal && !row.nativeTurnBoundary && !row.nativeNoWrite);
         const end = outstanding.indexOf(state) + 1;
         for (let count = 2; count <= Math.min(end, CLAUDE_NATIVE_INPUT_LIMIT); count++) {
@@ -2375,6 +2406,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private refreshNativeUncertainty(): void {
     this.nativeUncertain = this.nativePersistenceUncertain || this.nativeReducerDeadlines.size > 0 || this.nativeProtocolUncertain || this.deliveries.some(state => state.nativeUnverified
       || state.native && !state.nativeInterrupted && !state.nativeNoWrite && !state.delivered && !state.nativeEchoAdmission
+        // A validated terminal fences the old input against resend. It no
+        // longer occupies the verified writer's next input window.
+        && !(this.nativeAdmission && state.nativeTerminal)
         && (!this.nativeOutstanding.has(state.entry.id) || this.nativeObservationUncertain.has(state.entry.id)));
   }
 
@@ -2397,8 +2431,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   }
 
   /** Settles the receipts of inputs the transcript shows as read, long before
-   * the result that names them. It settles nothing else: turn ownership, the
-   * outstanding inputs and their slots still wait for that result. */
+   * the result that names them. A proven mid-turn read releases capacity
+   * while terminal ownership still waits for the ordered result. */
   private async checkArrivals(): Promise<void> {
     const awaited = this.awaitedArrivals();
     if (!awaited.length) return;
@@ -2426,19 +2460,32 @@ export class ClaudeStreamBrokerHost implements EngineHost {
 
   private acceptArrival(arrival: ClaudeArrival): void {
     const members = claudeArrivalMembers(this.deliveries, arrival, this.identity.sessionId);
-    if (!members) return;
+    if (!members || !this.nativeCurrent()) return;
+    let released = false;
     for (const state of members) {
       const id = state.entry.id;
+      if (!state.native || !sameNativeWriter(state.native, this.nativeWriter!) || this.nativeOutstanding.get(id) !== state) continue;
       const pending = this.pendingDeliveries.get(id);
       if (!pending?.queued || pending.queued.expired) continue;
       const running = this.activeTurnId !== id ? this.activeTurnId : null;
       const turnId = arrival.midTurn ? running ?? pending.queued.behind ?? id : members[0]!.entry.id;
       const receipt: DeliveryReceipt = { outcome: turnId === id ? state.disposition : "steered", turnId };
       state.nativeArrival = receipt;
+      if (arrival.midTurn && running && this.nativeAdmission) {
+        // Keep the entry in nativeOutstanding for terminal proof and duplicate
+        // detection. A plain stdout replay cannot free this slot.
+        const position = this.turnQueue.indexOf(id);
+        if (position >= 0) {
+          this.turnQueue.splice(position, 1);
+          state.entry = settledDeliveryEntry(state.entry);
+          released = true;
+        }
+      }
       if (pending.timer) clearTimeout(pending.timer);
       this.pendingDeliveries.delete(id);
       pending.resolve(receipt);
     }
+    if (released) this.notifyStateListeners();
   }
 
   private turnUnseen(turnId: string): boolean {

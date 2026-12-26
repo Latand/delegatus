@@ -24,7 +24,7 @@ import { parseMessageOrigin, type MessageOrigin } from "./messageOrigin";
 import { SEAT_QUOTA_RECOVERY_ROLE } from "./recoveryNotices";
 import { CHECKOUT_MERGER_OPERATION_PREFIX } from "./checkoutMergerRecovery";
 import type { RuntimeKillTarget, RuntimeRetirementClaim, RuntimeTransitionOptions, RuntimeInjectionBinding, RuntimeSendSettings, RuntimeTransitionDetails } from "./contracts";
-import { DELIVERY_REASON_LIMIT, MODEL_CHANGE_AWAITS_CONTEXT } from "./contracts";
+import { DELIVERY_REASON_LIMIT, INPUT_WINDOW_RECHECK_MS, MODEL_CHANGE_AWAITS_CONTEXT } from "./contracts";
 import { captureProcessIdentity, processIdentityProvenDead, sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { evidenceAgrees, readEvidence, readEvidenceSync, readEvidenceWithin, readOptionalEvidence, type Evidence } from "./evidence";
 import type { CompactCapableHost, DeliveryAcceptanceObservation, DeliveryReceipt, DeliveryTimingMark, DeliveryTimingObserver, EngineHost, FirstDispatchEvidence, QueueEntry, RuntimeInjectOutcome, RuntimeSteerOutcome } from "./engineHost";
@@ -965,6 +965,13 @@ function forgetRetirementOperation(operationId: string, executorId?: string): vo
   }
 }
 
+interface InputWindowWatch {
+  host: EngineHost;
+  due: number;
+  unsubscribe?: () => void;
+  cancel(): void;
+}
+
 export class StructuredDeliveryQueue {
   private activeDrain: Promise<void> | null = null;
   private postAdmissionDrain: Promise<void> | null = null;
@@ -1119,7 +1126,38 @@ export class StructuredDeliveryQueue {
     return this.passRetry.ready(this.timing.now());
   }
 
+  // One short-lived subscription per blocked recipient. The watchdog also
+  // checks these independently of the global pass, even under constant load.
+  private readonly windows = new Map<string, InputWindowWatch>();
+
+  private watchWindow(id: string, host: EngineHost): void {
+    const current = this.windows.get(id);
+    if (current?.host === host) return;
+    current?.cancel();
+    const oldest = this.windows.keys().next().value;
+    if (oldest !== undefined && this.windows.size >= 1024) this.windows.get(oldest)?.cancel();
+    const watch: InputWindowWatch = { host, due: this.timing.now() + INPUT_WINDOW_RECHECK_MS, cancel: () => {
+      this.windows.delete(id);
+      watch.unsubscribe?.();
+    } };
+    this.windows.set(id, watch);
+    // Leave the deadline armed until a pass actually observes the vacancy.
+    let signaled = false;
+    const check = () => {
+      if (this.windows.get(id) !== watch) return;
+      if (host.inputWindowFull) { signaled = false; return; }
+      if (signaled) return;
+      signaled = true;
+      void this.wakeConversation(id).catch(() => this.retrySoon());
+    };
+    watch.unsubscribe = host.onStateChange?.(check);
+    // A listener can fire synchronously during registration.
+    if (this.windows.get(id) !== watch) watch.unsubscribe?.();
+    else check();
+  }
+
   retire(): void {
+    for (const watch of this.windows.values()) watch.cancel();
     this.retirementExecutor.retired = true;
     this.rerun = false;
   }
@@ -1809,6 +1847,11 @@ export class StructuredDeliveryQueue {
     let wake = now - this.lastPassStartedAt >= this.timing.safetyPassMs;
     const unlistedDue: DeliveryProgressRecord[] = [];
     const freshWakes = new Set<string>();
+    for (const [id, watch] of this.windows) {
+      if (now < watch.due) continue;
+      watch.cancel();
+      freshWakes.add(id);
+    }
     const open = progress?.open() ?? [];
     if (this.lookedAt.size > 0) {
       const waiting = new Set(open.map(record => record.conversationId));
@@ -2669,6 +2712,8 @@ export class StructuredDeliveryQueue {
         continue;
       }
       const host = this.resolveHost(effect.conversationId);
+      const watch = this.windows.get(effect.conversationId);
+      if (watch && (watch.host !== host || !host?.inputWindowFull)) watch.cancel();
       const heldForUpdate = () => (effect.kind === "send" || effect.kind === "steer") && effect.origin?.kind === "agent"
         && !!this.port.autonomousTurnHeld?.(effect.operationId, durableStatuses.get(effect.operationId)?.admittedAt
           ?? durableStatuses.get(effect.operationId)?.at);
@@ -2872,6 +2917,27 @@ export class StructuredDeliveryQueue {
           : { detail: awaitingTurnDetail(effect, host, health, { seatInbox: canCoalesce(effect), relay: legatusRelay || effect.origin?.role === "owner-relay" }) });
         blockRest("awaiting-turn");
         if (health.turnId) this.renewTurnBoundary(effects.slice(index));
+        return true;
+      }
+      if (effect.kind === "send" && !shouldInterrupt && !steersIntoTurn && host.inputWindowFull
+        && (!durable || durable.status === "pending" || durable.status === "queued")) {
+        this.watchWindow(effect.conversationId, host);
+        const waiting = effects.slice(index);
+        this.renewTurnBoundary(waiting);
+        // Followers can outwait the safety interval before reaching the head.
+        // Expose their wait too, without claiming or changing an in-flight send.
+        for (const send of waiting) {
+          if (send.kind !== "send") break;
+          const prior = durableStatuses.get(send.operationId);
+          if (!prior || (prior.status !== "pending" && prior.status !== "queued")) continue;
+          if (prior.reason === "input-window-full") continue;
+          if (lane?.released || this.retirementExecutor.retired || !host.inputWindowFull
+            || this.resolveHost(send.conversationId) !== host) break;
+          await this.transitionUnlessSettled(send.operationId, "queued", { reason: "input-window-full" },
+            { fromStatuses: ["pending", "queued"] });
+        }
+        this.noteWait(effect, "awaiting-turn", { wake: "event", detail: "input-window-full" });
+        blockRest("awaiting-turn", "event", "input-window-full");
         return true;
       }
       if (!replacesTurn && [...this.activeSteers.values()].some(steer =>

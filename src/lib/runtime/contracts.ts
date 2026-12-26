@@ -279,7 +279,11 @@ export function normalizeRuntimeDeliveryFailure(value: unknown): RuntimeDelivery
     ? { status: failure.status, reason: failure.reason?.slice(0, 2048) ?? null } : undefined;
 }
 
+export const INPUT_WINDOW_RECHECK_MS = 30_000;
+
 export interface RuntimeOperationReceipt {
+  /** Computed on read, without rewriting the queued receipt on a timer. */
+  inputWindowOverdue?: true;
   redirectedTo?: { operationId: string; conversationId: string };
   /** Exclusive automatic teardown authority, held until actuation ends. */
   retirementClaim?: RuntimeRetirementClaim | null;

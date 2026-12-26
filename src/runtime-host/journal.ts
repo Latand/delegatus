@@ -37,6 +37,7 @@ import {
   parseRuntimeScope,
   runtimeIdempotencyKeyAdmissible,
   runtimePresentationReceipt,
+  INPUT_WINDOW_RECHECK_MS,
   runtimeScopeKey,
   type RuntimeAttention,
   type RuntimeDeliveryAction,
@@ -1454,6 +1455,12 @@ export class RuntimeJournal {
       } else if (nativeCommand) {
         throw new Error("native queue operations require their native transition and recovery path");
       }
+      // Annotate a queued send once, under the same CAS as its claim.
+      // Never allow another patch or an old retry to rewrite its evidence.
+      const windowWait = this.structuredHosts && command.kind === "send" && status === "queued"
+        && previous.status === "queued" && previous.reason !== "input-window-full"
+        && details.reason === "input-window-full" && Object.keys(details).length === 1
+        && options.fromStatuses?.includes("queued");
       const discarding = (command.kind === "send" || command.kind === "steer")
         && status === "failed"
         && details.reason === RUNTIME_DELIVERY_DISCARDED_REASON;
@@ -1477,7 +1484,7 @@ export class RuntimeJournal {
         if (options.fromStatuses && !options.fromStatuses.includes(previous.status)) {
           throw new Error("runtime operation moved before its transition");
         }
-        if (previous.status === status && !nativeTransition) {
+        if (previous.status === status && !nativeTransition && !windowWait) {
           this.db.exec("COMMIT");
           return { operationId, receipt: previous, replayed: true };
         }
@@ -1514,7 +1521,7 @@ export class RuntimeJournal {
         throw new Error(MODEL_CHANGE_AWAITS_CONTEXT);
       }
       const queueing = status === "queued"
-        && (previous.status === "delivering" || previous.status === "applying"
+        && (windowWait || previous.status === "delivering" || previous.status === "applying"
           || (this.structuredHosts && previous.status === "pending"));
       const beginning = (previous.status === "pending" || previous.status === "queued")
         && (status === "delivering" || (command.kind === "reconfigure" && status === "applying"));
@@ -1967,6 +1974,8 @@ export class RuntimeJournal {
   /** Older receipts recover kill authorship from their durable command. Audit
       events and their hashes remain intact; reasons never classify an origin. */
   private presentReceipt(receipt: RuntimeOperationReceipt): RuntimeOperationReceipt {
+    if (receipt.status === "queued" && receipt.reason === "input-window-full"
+      && this.now() - Date.parse(receipt.at) >= INPUT_WINDOW_RECHECK_MS) return { ...receipt, inputWindowOverdue: true };
     if (receipt.kind !== "kill" || receipt.origin !== undefined) return receipt;
     const row = this.db.query<{ automatic: number | null }, [string]>(`
       SELECT json_type(request_json, '$.onlyIfIdle') = 'object' AS automatic
