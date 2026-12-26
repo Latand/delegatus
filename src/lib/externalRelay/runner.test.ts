@@ -5256,6 +5256,84 @@ test("owner completion with a lost ACK keeps uncertain custody after a racing le
   }
 }, 10_000);
 
+for (const concurrency of [1, 2]) test(`the owner's next turn owns its conversation after a lost ACK and a lost lease (concurrency ${concurrency})`, async () => {
+  const { liveOwnerRelayRequest, ownerRelayHandoff, linkedOwnerRelayAllowed } = await import("./ownerAuthority");
+  const { agentRegistry } = await import("@/lib/agent/registry");
+  const conversationId = `conversation_lost_lease_chain_${concurrency}` as const;
+  const message = (id: string, reply_to: string | null, self = false) => ({ ...contextRequest.input.conversation[0]!, id, reply_to,
+    author: { key: self ? "fixture-bot" : contextRequest.input.requester.key, name: self ? "Assistant" : "Owner", self }, text: `Fixture words ${id}` });
+  const turn = (n: 1 | 2) => requestSchema.parse({ ...contextRequest, request_id: `lost-lease-chain-${concurrency}-${n}`, chat: { key: `lost-lease-chain-${concurrency}` },
+    owner_delivery: { chat_id: -1000000000101, reply_to_message_id: 51, message_thread_id: null },
+    liveness: { ...contextRequest.liveness, heartbeat_interval_s: 2 }, input: { ...contextRequest.input, tools: [], respond_to: `turn-${n}`,
+      requester: { ...contextRequest.input.requester, is_owner: true },
+      conversation: n === 1 ? [message("turn-1", null)] : [message("turn-1", null), message("bot-1", "turn-1", true), message("turn-2", "bot-1")] } });
+  const first = turn(1), second = turn(2);
+  const lost = Promise.withResolvers<void>();
+  const completions: string[] = [], sends: string[] = [], stops: string[] = [];
+  const logger = spyOn(console, "info").mockImplementation((label, frame) => {
+    if (label === "External relay heartbeat" && frame?.phase === "completion_pending") lost.resolve();
+  });
+  const service = await startTestRelay(async req => {
+    const own = req.url!.includes(first.request_id);
+    if (req.url!.endsWith("/complete")) {
+      completions.push(own ? first.request_id : second.request_id);
+      if (own) { await lost.promise; return { drop: true }; }
+    }
+    if (req.url!.endsWith("/send")) sends.push(req.url!);
+    if (req.url!.endsWith("/heartbeat") && own && completions.length) return { status: 409, body: { error: { code: "lease_lost" } } };
+    return { body: { status: "ok" } };
+  });
+  const paired = relay(`${service.origin}/v1`);
+  paired.targets[0]!.ownerTier = true; paired.targets[0]!.concurrency = concurrency;
+  updateRelayStore(store => ({ ...store, relays: [paired] }));
+  setRelaySwitch("chain_conversations", true);
+  let launches = 0, continues = 0;
+  let during: Record<string, unknown> | undefined;
+  const ownerPorts: import("./ownerRun").OwnerRunPorts = {
+    launch: async () => { launches++; return { status: 202, body: { conversationId, initialMessage: "delivered" } }; },
+    continue: async (run, prompt) => {
+      continues++;
+      const held = agentRegistry().holdDelivery(conversationId, prompt, run.clientAttemptId, "text", [], null, { operationId: run.clientAttemptId });
+      agentRegistry().recordDeliveryOutcome(held.id, "delivered");
+      return { ok: true, structured: true, target: conversationId, outcome: "held", operationId: run.clientAttemptId };
+    },
+    observe: async () => {
+      if (continues && !during) {
+        await sweepExternalRelayOrphans(ownerPorts);
+        const quote = ownerRelayHandoff("context", conversationId).payload?.text ?? "";
+        during = { bound: liveOwnerRelayRequest(conversationId)?.requestId, linked: linkedOwnerRelayAllowed(conversationId, "repo-fixture"),
+          quotesSecond: quote.includes("Fixture words turn-2"), quotesFirst: quote.includes("Fixture words turn-1") };
+      }
+      return { state: "ended", finalText: relayReply(continues ? "Second reply" : "First reply") };
+    },
+    stop: async id => { stops.push(id); }, pollMs: 1,
+  };
+  try {
+    expect(await runClaimedRequestWithLeaseWorker(paired, first, undefined, { ownerPorts })).toBeNull();
+    expect(readAnswerRecord(paired.id, first.target_id, first.request_id)).toMatchObject({ outcome: "lease_lost", delivery: "unconfirmed" });
+    expect(runningCount(paired.id, first.target_id)).toBe(0);
+    expect(await runClaimedRequestWithLeaseWorker(paired, second, undefined, { ownerPorts }))
+      .toMatchObject({ outcome: "answered", answer: { text: "Second reply" } });
+    expect({ launches, continues }).toEqual({ launches: 1, continues: 1 });
+    expect(during).toEqual({ bound: second.request_id, linked: true, quotesSecond: true, quotesFirst: false });
+    await sweepExternalRelayOrphans(ownerPorts);
+    expect(stops).toEqual([]);
+    expect(completions).toEqual([first.request_id, second.request_id]);
+    expect(sends).toEqual([]);
+    expect(readRunLedger().runs.find(run => run.requestId === first.request_id)?.ownerTurn).toMatchObject({
+      leaseLoss: { delivery: "unconfirmed" }, completionAttempt: { body: { answer: { text: "First reply" } } } });
+  } finally {
+    lost.resolve();
+    logger.mockRestore();
+    for (const { request_id } of [first, second]) {
+      const row = readRunLedger().runs.find(run => run.requestId === request_id);
+      dropRun(request_id);
+      if (row?.runDir) fs.rmSync(row.runDir, { recursive: true, force: true });
+    }
+    await service.close();
+  }
+}, 20_000);
+
 test("relay_mentionable is advertised only with peer support and rich messages enabled", () => {
   const features = ["relay_rich_messages", RELAY_MENTIONABLE];
   expect(relayClaimCapabilities({ features }).features).toContain(RELAY_MENTIONABLE);

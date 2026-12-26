@@ -469,7 +469,10 @@ export async function runClaimedRequest(
         const leaseLoss = { at: new Date().toISOString(), delivery, answerStartedAt: recorder?.startedAt };
         const markLeaseLoss = (row: RunRecord): RunRecord => row.leaseId === leaseId && row.ownerPid === claimOwnerPid
           && row.ownerIdentity === claimOwnerIdentity && row.ownerTurn && !row.completionAccepted
-          ? { ...row, ownerTurn: { ...row.ownerTurn, leaseLoss, lateAnswer: undefined,
+          // The retained attempt records an unknown delivery. It must not hold
+          // the slot or own the conversation once its execution has ended.
+          ? { ...row, ...(delivery === "unconfirmed" && !ownerRunPending() && !ownerStopPending(row) ? { capacityReleased: true as const } : {}),
+            ownerTurn: { ...row.ownerTurn, leaseLoss, lateAnswer: undefined,
             ...(delivery === null ? { completionAttempt: undefined } : {}) } } : row;
         try {
           // Keep the restart fence ahead of cancellation, leaving the ledger

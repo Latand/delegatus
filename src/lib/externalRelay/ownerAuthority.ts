@@ -85,6 +85,14 @@ export function liveOwnerRelayConversation(conversationId: string): boolean {
   return liveOwnerRelayRun(conversationId) !== null;
 }
 
+/** For refusals only: also true while a run whose lease the service ended still
+ * holds the conversation. Such a run grants nothing, and its agent must not
+ * gain what a live relay turn is refused before its stop is written. */
+export function ownerRelayTurnOpen(conversationId: string): boolean {
+  const authority = conversationRelayAuthority(conversationId);
+  return !!authority && (authority.run !== null || authority.leaseEnded);
+}
+
 export function liveOwnerRelayRequest(conversationId: string) {
   const run = liveOwnerRelayRun(conversationId);
   return run ? { requestId: run.requestId, relayId: run.relayId, targetId: run.targetId, tier: run.ownerTurn?.entry?.tier } : null;
@@ -244,8 +252,8 @@ export function hasRequesterRelayCustody(conversationId: string): boolean {
   });
 }
 
-function conversationRelayAuthority(conversationId: string): { run: RunRecord | null; requester: boolean } | null {
-  let requester = false;
+function conversationRelayAuthority(conversationId: string): { run: RunRecord | null; requester: boolean; leaseEnded: boolean } | null {
+  let requester = false, leaseEnded = false;
   try {
     const ledger = JSON.parse(fs.readFileSync(externalRelayFile("runs"), "utf8")) as RunLedger;
     if (ledger.v !== 1) return null;
@@ -272,15 +280,17 @@ function conversationRelayAuthority(conversationId: string): { run: RunRecord | 
         if (delivery?.conversationId !== conversationId || delivery.state !== "delivered") continue;
       }
       if (guestOwnerTurn(run.ownerTurn) && !verifiedGuestHandoff(run)) continue;
+      // A lease the service ended grants nothing and leaves the next run's authority alone.
+      if (run.ownerTurn.leaseLoss) { leaseEnded = true; continue; }
       const authorized = { ...run, ownerTurn: { ...run.ownerTurn, entry } };
-      if (requesterRun) return { run: authorized, requester: true };
+      if (requesterRun) return { run: authorized, requester: true, leaseEnded };
       owner ??= authorized;
     }
     // A stopped or revoked requester cannot fall through to another authority
     // while its turn still owns the conversation.
-    return requester ? { run: null, requester } : owner && { run: owner, requester };
+    return requester || owner || leaseEnded ? { run: requester ? null : owner, requester, leaseEnded } : null;
   } catch {
-    return requester ? { run: null, requester } : null;
+    return requester ? { run: null, requester, leaseEnded } : null;
   }
 }
 

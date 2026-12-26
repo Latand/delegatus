@@ -30,7 +30,7 @@ const { reserveRun, changeRun, dropRun, readRunLedger, updateRelayStore } = awai
 const { ownerTierFor } = await import("@/lib/externalRelay/profile");
 const { requestSchema } = await import("@/lib/externalRelay/protocol");
 const { contextRequest } = await import("@/lib/externalRelay/request.fixture");
-const { LINKED_OWNER_RELAY_DIRECTIVE, OWNER_RELAY_DIRECTIVE, ownerRelayHandoff } = await import("@/lib/externalRelay/ownerAuthority");
+const { LINKED_OWNER_RELAY_DIRECTIVE, OWNER_RELAY_DIRECTIVE, hasRequesterRelayCustody, linkedOwnerRelayAllowed, liveOwnerRelayConversation, liveOwnerRelayRequest, markGuestOwnerHandoffAttempt, ownerRelayHandoff, ownerRelayTargetMatches, ownerRelayTurnOpen } = await import("@/lib/externalRelay/ownerAuthority");
 const { openRequesterLease, requesterLeaseWriter } = await import("@/lib/externalRelay/requesterLease");
 const { projectIdentityFromRemote } = await import("@/lib/projects/identity");
 const { recordProjectRemote } = await import("@/lib/projects/aliases");
@@ -434,4 +434,38 @@ test("the remote seat's answer to an owner relay reaches this install's seat", a
   acceptSeatMessages(link(), { v: 1, out: [answer] });
   await drainSeatMessages(link());
   expect(arrivals).toHaveLength(1);
+});
+
+test("a run whose lease the service ended quotes nothing to a local seat and yields to the next run of its conversation", async () => {
+  const sender = actor(); ownerRun(sender, "owner-lease-ended");
+  const local = (key: string) => orchestratorPOST(routeRequest(sender.capability,
+    { project: project.project, conversationId: localSeat.id, clientMessageId: key, text: "Local context." }));
+  expect(ownerRelayHandoff("context", sender.id).payload?.text).toContain(OWNER_RELAY_DIRECTIVE);
+  changeRun("owner-lease-ended", row => ({ ...row, ownerTurn: { ...row.ownerTurn!, leaseLoss: { at: "2026-10-01T00:00:00.000Z", delivery: "unconfirmed" } } }));
+  expect(ownerRelayHandoff("context", sender.id)).toEqual({ payload: null, requester: false });
+  expect(ownerRelayTargetMatches(sender.id, project.project, localSeat.id)).toBe(false);
+  expect(await markGuestOwnerHandoffAttempt(sender.id)).toBe(false);
+  const refused = await local("lease-ended-local");
+  expect([refused.status, (await refused.json()).code]).toEqual([403, "orchestrator_relay_refused"]);
+  // It still counts as an open turn for the reads a relay reply is refused.
+  expect(liveOwnerRelayConversation(sender.id)).toBe(false);
+  expect(ownerRelayTurnOpen(sender.id)).toBe(true);
+  // The ended row comes first in the ledger and still holds the conversation.
+  const ended = readRunLedger().runs.find(row => row.requestId === "owner-lease-ended")!;
+  runs.push("owner-next-turn");
+  reserveRun({ ...ended, requestId: "owner-next-turn", leaseId: "next-lease",
+    ownerTurn: { clientAttemptId: "attempt-owner-next-turn", request: { text: "The next instruction.", requestText: null } } });
+  expect(liveOwnerRelayRequest(sender.id)?.requestId).toBe("owner-next-turn");
+  expect(ownerRelayHandoff("context", sender.id).payload?.text).toContain("The next instruction.");
+  expect(ownerRelayHandoff("context", sender.id).payload?.text).not.toContain(ownerWords);
+  expect(linkedOwnerRelayAllowed(sender.id, project.project)).toBe(true);
+});
+
+test("a trusted requester's run whose lease the service ended keeps its conversation restricted", async () => {
+  const sender = actor(); await requesterRun(sender, "requester-lease-ended");
+  expect(ownerRelayHandoff("context", sender.id)).toMatchObject({ requester: true, payload: { requesterRequestId: "requester-lease-ended" } });
+  changeRun("requester-lease-ended", row => ({ ...row, ownerTurn: { ...row.ownerTurn!, leaseLoss: { at: "2026-10-01T00:00:00.000Z", delivery: null } } }));
+  expect(ownerRelayHandoff("context", sender.id)).toEqual({ payload: null, requester: true });
+  expect(hasRequesterRelayCustody(sender.id)).toBe(true);
+  expect(linkedOwnerRelayAllowed(sender.id, project.project)).toBe(false);
 });
