@@ -1926,6 +1926,8 @@ describe("durable account migration coordinator", () => {
       mappedProvider(sources, successors, forks),
       { async deliver() { return "delivered"; } },
       store,
+      // Include all 51 worker admissions in the single board repair pass.
+      { passBudgetMs: 25_000 },
     );
     const committed = boardFor(project);
     expect(committed.revision).toBe(arranged.board.revision + 1);
