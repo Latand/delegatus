@@ -4095,9 +4095,12 @@ async function adoptStructuredHostsPass(
       deferredHostKeys.add(key);
     };
     const rows = await startupStructuredHostEntries(adoptionSnapshot, assertActive);
-    if (!resumeDeferred) await adoptCloudWorkers(assertActive);
+    // The controller upgrade opens the ordinary store, which can migrate
+    // legacy files. Only open it after strict startup admission succeeded.
+    if (!resumeDeferred && !authorityUnavailable) await adoptCloudWorkers(assertActive);
     if (!resumeDeferred) for (const entry of rows) {
       if (!entry.structuredHost?.process || processIdentityStatus(entry.structuredHost.process) !== "alive") continue;
+      if (authorityUnavailable && deferredHostKeys.has(sessionKeyId(entry.key))) continue;
       assertActive();
       try { await recoverWorker(registry, registry.conversationForPath(entry.artifactPath), entry, undefined, true); }
       catch (error) {

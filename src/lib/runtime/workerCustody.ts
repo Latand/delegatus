@@ -173,8 +173,14 @@ export async function recoverWorker(registry: AgentRegistry, conversation: Regis
     for (const member of pipelineLinks) {
       const lane = findPipelineRecord(member.containerId);
       const attempt = lane?.runs.find(run => run.stageId === member.stageId)?.attempts.at(-1);
-      if (!lane || !attempt || lane.cursor?.stageId !== member.stageId || attempt.n !== member.round
+      if (!lane || !attempt || attempt.n !== member.round
         || attempt.conversationId !== conversation.id || attempt.historical) continue;
+      // Close clears the cursor while a claimed host can still owe a
+      // delivery. Keep its exact reservation through the pre-exec check.
+      // The writer rechecks the grant, generation, binding and project.
+      const closingReservation = lane.state === "closed" && typeof reservation === "object"
+        && prior?.grant_id === reservation.expected && prior.owner === "lane:" + lane.id;
+      if (lane.cursor?.stageId !== member.stageId && !closingReservation) continue;
       kind = "local";
       owner = "lane:" + lane.id;
       token = JSON.stringify([member.stageId, attempt.n, kind]);

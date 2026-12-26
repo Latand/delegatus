@@ -7014,6 +7014,12 @@ async function settleSummaryRewrite(pipeline: Pipeline, owner: PipelineStageAtte
   if (!repair.delivered && !outstanding && active !== true) {
     const stage = pipeline.stages.find(item => item.id === repair.stageId);
     if (!stage) return giveUp("the producing stage is unavailable");
+    // Terminal output can belong to a reviewer while the refused summary
+    // belongs to the producer. Retire only a proven exited review host
+    // before asking for the same lane's slot in the producer generation.
+    if (owner !== worker && pipeline.cursor && currentAttempt(pipeline, pipeline.cursor.stageId) === owner) {
+      await releaseExitedStage(pipeline.cursor.stageId, owner, ports);
+    }
     if (!await admitRepairWorker(pipeline, stage, worker, repair, ports, persist)) return false;
   }
   const deadline = unixMs(repair.requestedAt) + SUMMARY_REWRITE_WAIT_MS + (repair.workerDelayMs ?? 0);
