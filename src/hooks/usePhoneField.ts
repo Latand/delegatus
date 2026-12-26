@@ -39,6 +39,7 @@ export function usePhoneField({ active, column, rows, visibleHeight, surfaces, d
   const waitingHeight = useMeasuredHeight(active ? waiting : null);
   const extraHeight = useMeasuredHeight(active ? extra : null);
   const overHeight = useMeasuredHeight(active ? over : null);
+  const [need, setNeed] = useState(0);
   const typing = active && (focused || dictating);
 
   const pressed = useRef(false);
@@ -79,7 +80,7 @@ export function usePhoneField({ active, column, rows, visibleHeight, surfaces, d
   const height = alone ? Math.max(0, visibleHeight - BAR_PX) : column;
   const measured = phoneField({
     column: height,
-    rows, typing, tall: tall || alone, pull, call, over: overHeight > 0, waiting: waitingHeight, extra: extraHeight, surfaces,
+    rows, typing, tall: tall || alone, pull, call, over: overHeight > 0, waiting: waitingHeight, extra: extraHeight, surfaces, need,
   });
   const room = alone ? { ...measured, grip: false, fixed: false } : measured;
   const toggle = useCallback(() => setTall((value) => !value), []);
@@ -87,7 +88,7 @@ export function usePhoneField({ active, column, rows, visibleHeight, surfaces, d
   const release = useCallback(() => {
     setPull((by) => { if (Math.abs(by) > PHONE_LINE_PX) setTall(by > 0); return 0; });
   }, []);
-  return { ...room, typing, tall, call, column: height, enter, leave, toggle, pull: setPull, release, measureWaiting: setWaiting, measureExtra: setExtra, measureOver: setOver };
+  return { ...room, typing, tall, call, column: height, enter, leave, toggle, pull: setPull, release, measureWaiting: setWaiting, measureExtra: setExtra, measureOver: setOver, measureNeed: setNeed };
 }
 
 export type PhoneFieldState = ReturnType<typeof usePhoneField>;
