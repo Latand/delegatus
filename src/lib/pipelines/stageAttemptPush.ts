@@ -10,6 +10,7 @@ import { rollupChecksWithIdentity } from "@/lib/forge/checkRollup";
 import type { ExecPort } from "@/lib/workflows/provision";
 import { pipelineCommitDestination } from "./publication";
 import { DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, verifyPassedHeadIntegration, type PipelineGitResult } from "./git";
+import { withLaneIndexLockRecovery } from "./indexLock";
 import type { Pipeline, PipelineStageAttempt } from "./types";
 
 class StagePushRemoteUnavailable extends Error {}
@@ -210,6 +211,7 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
   const directory = attempt.launchId ? stageGitReceiptDirectory(attempt.launchId) : null;
   const refuse = (detail: string): PipelineGitResult => ({ ok: false, error: `settling the stage push: ${detail}; both tips are preserved` });
   const exec: ExecPort = (command, args, cwd, env, options) => execute(command, args, cwd, pipelineLiteralGitEnv(env), options);
+  exec.authoritySignal = execute.authoritySignal;
   try {
     const refusal = await stageAttemptPushRefusal(attempt.launchId);
     if (refusal !== null) return refuse(refusal);
@@ -600,8 +602,13 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
     const current = await exec("git", ["rev-parse", "HEAD"], pipeline.worktreeDir);
     if (current.code !== 0 || current.stdout.trim() !== head) return refuse("the lane head raced the attempt proof");
     if (head !== tip) {
-      const merged = await exec("git", ["merge", "--ff-only", "--no-overwrite-ignore", tip], pipeline.worktreeDir);
-      if (merged.code !== 0) return refuse("the proved push could not fast-forward the lane");
+      const updateCheckout = withLaneIndexLockRecovery(pipeline, exec);
+      const merged = await updateCheckout("git", ["merge", "--ff-only", "--no-overwrite-ignore", tip], pipeline.worktreeDir);
+      if (merged.code !== 0) {
+        const lockDetail = merged.stderr.startsWith("index.lock ") ? `: ${merged.stderr}` : "";
+        const failure = refuse(`the proved push could not fast-forward the lane${lockDetail}`);
+        return merged.indexLockWait ? { ...failure, deferred: true } : failure;
+      }
     }
     if (await remoteHead() !== tip
       || (integrationBase && !await integrationOrigin(pipeline, integrationBase, deliveryUrl, exec))) return refuse("the adopted remote moved before acceptance");

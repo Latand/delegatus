@@ -890,8 +890,9 @@ test.each(["unchanged", "foreign", "legacy-foreign", "changed-index", "reset-ind
       }
       if (shape === "index-lock") {
         const lock = `${await f.git(f.lane(), "rev-parse", "--path-format=absolute", "--git-path", "index")}.lock`;
-        fs.writeFileSync(lock, "held\n");
-        const refused = await repairController(f, null);
+        const holder = fs.openSync(lock, "wx");
+        fs.writeFileSync(holder, "held\n");
+        const refused = await repairController(f, null).finally(() => fs.closeSync(holder));
         expect(refused.code, refused.stderr).toBe(0);
         expect(current().state).toBe("running");
         expect(current().lastPassedCommit).toBe(accepted);

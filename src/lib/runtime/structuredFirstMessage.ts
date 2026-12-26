@@ -4,14 +4,32 @@ import path from "node:path";
 
 import { MAX_STRUCTURED_TEXT_BYTES } from "./structuredContent";
 import { prepareControllerArtifactDirectory, protectExistingControllerArtifacts } from "@/lib/pipelines/controllerArtifacts";
+import { withLaneIndexLockRecovery } from "@/lib/pipelines/indexLock";
+import { findControllerPipeline } from "@/lib/pipelines/store";
+import { readWorktreeProvenance } from "@/lib/pipelines/worktreeProvenance";
 import { realExec, type ExecPort } from "@/lib/workflows/provision";
 
 const EXCERPT_BYTES = 512;
 
+// Artifact discovery resolves a nested launch directory to its physical
+// repository root. Consult the registered lane only for actual index writes.
+const launchExec: ExecPort = async (command, args, cwd, env, options) => {
+  if (command === "git" && (args[0] === "reset" || args[0] === "rm")) {
+    const owner = readWorktreeProvenance(cwd);
+    if (owner?.creator === "pipeline") {
+      const lane = await findControllerPipeline(owner.id);
+      if (lane && fs.realpathSync(lane.worktreeDir) === cwd) {
+        return withLaneIndexLockRecovery({ ...lane, worktreeDir: cwd }, realExec)(command, args, cwd, env, options);
+      }
+    }
+  }
+  return realExec(command, args, cwd, env, options);
+};
+
 /** Keep an oversized first message complete and readable while bounding the
  * structured envelope. Call after every scaffold and caller brief are composed,
  * and before spawn admission or durable payload identity is calculated. */
-export async function composeStructuredFirstMessage(text: string, worktreeDir: string, exec: ExecPort = realExec): Promise<string> {
+export async function composeStructuredFirstMessage(text: string, worktreeDir: string, exec: ExecPort = launchExec): Promise<string> {
   if (Buffer.byteLength(text, "utf8") <= MAX_STRUCTURED_TEXT_BYTES) {
     await protectExistingControllerArtifacts(worktreeDir, exec);
     return text;
