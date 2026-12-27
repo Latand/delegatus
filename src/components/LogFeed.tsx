@@ -1506,7 +1506,7 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
        screen (round-4 P1). The rule is the invariant, not a retirement
        timing. */
     const adopted = new Set<string>();
-    let rows: ConversationRow[] = visibleItems.flatMap((record, visibleIndex) => {
+    const rows: ConversationRow[] = visibleItems.flatMap((record, visibleIndex) => {
       const { anchorKey, key, item, submissionDedup, src } = record;
       if (submissionDedup && withheldRecords.has(submissionDedup)) return [];
       const at = "ts" in item ? timestampMilliseconds(item.ts) : null;
@@ -1716,11 +1716,15 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
     // including receipts restored without a local outbox after a reload.
     if (!pendingOutbox.length && !receiptRows.length) return rows;
     const pending: { row: ConversationRow; at: number }[] = [];
-    rows = rows.filter(row => {
-      if (row.kind !== "message" || row.canonical || !row.entry || row.entry.launchOwned) return true;
-      pending.push({ row, at: row.entry.at });
-      return false;
-    });
+    // The tail and assistant handoff already placed sends around live work.
+    // A newer record can bring a prompt forward, but the browser clock must
+    // never push it past its answer or pull a waiting send above that work.
+    const pendingPrompt = (row: ConversationRow) =>
+      row.kind === "message" && !row.canonical && !row.waiting && !row.entry?.launchOwned ? row.entry : null;
+    for (const row of rows) {
+      const prompt = pendingPrompt(row);
+      if (prompt) pending.push({ row, at: prompt.at });
+    }
     for (const receipt of receiptRows) {
       pending.push({ row: { kind: "receipt", key: `unconfirmed:${receipt.operationId}`, receipt },
         at: Date.parse(receipt.at) || Infinity });
@@ -1733,7 +1737,9 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
         : row.kind === "item" && row.record ? messageInstant(row.record)
         : row.kind === "delta" ? row.instant : null;
       while (at != null && next < pending.length && pending[next]!.at < at) merged.push(pending[next++]!.row);
-      merged.push(row);
+      // Emit each prompt at its original position unless it moved up already.
+      if (pending[next]?.row === row) merged.push(pending[next++]!.row);
+      else if (!pendingPrompt(row)) merged.push(row);
     }
     while (next < pending.length) merged.push(pending[next++]!.row);
     return merged;

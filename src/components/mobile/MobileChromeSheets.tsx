@@ -9,7 +9,6 @@ import type { FileEntry } from "@/lib/types";
 import { taskBoardStatus } from "@/lib/tasks/boardStatus";
 import type { BoardTask } from "@/lib/tasks/types";
 
-import { readFirstRequest } from "../conversation/firstRequest";
 import { copyText } from "../feed/CopyButton";
 import { LogFeed } from "../onDemand/conversation";
 import { TASK_TONES, taskTitle } from "../tasks/taskModel";
@@ -71,10 +70,12 @@ export function MobileFirstRequestSheet({ file, onClose }: { file: FileEntry; on
   const [read, setRead] = useState<{ state: "loading" | "failed" } | { state: "ready"; text: string | null }>({ state: "loading" });
   useEffect(() => {
     const abort = new AbortController();
-    readFirstRequest({ path, engine, fmt }, abort.signal).then(
-      (text) => { if (!abort.signal.aborted) setRead({ state: "ready", text }); },
-      () => { if (!abort.signal.aborted) setRead({ state: "failed" }); },
-    );
+    import("../conversation/firstRequest")
+      .then(({ readFirstRequest }) => abort.signal.aborted ? null : readFirstRequest({ path, engine, fmt }, abort.signal))
+      .then(
+        (text) => { if (!abort.signal.aborted) setRead({ state: "ready", text }); },
+        () => { if (!abort.signal.aborted) setRead({ state: "failed" }); },
+      );
     return () => abort.abort();
   }, [path, engine, fmt]);
   return (
