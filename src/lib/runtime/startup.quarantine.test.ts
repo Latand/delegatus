@@ -186,7 +186,8 @@ test.each(["delivered", "rejected"] as const)("a pending send on a row retry hol
       expect(cut?.state).toBe("discharged");
       expect(ledger.writes).toHaveLength(0);
     } else {
-      expect(ledger.writes.map(write => write.id)).toEqual([cut?.operationId]);
+      expect(ledger.writes).toHaveLength(1);
+      expect(cut?.operationId).toBe(ledger.writes[0]!.id);
     }
   } finally {
     await bindStructuredDeliveryQueue([], { registry, client: null });
