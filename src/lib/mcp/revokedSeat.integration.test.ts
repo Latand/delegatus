@@ -201,6 +201,20 @@ test("the real task tool writes nothing for a revoked seat and writes for its su
   expect(loadTasks()).toHaveLength(before + 1);
 });
 
+test.each([WORKER, RETIRED, RETIRED_ALIAS])("pipeline checks verify the deputy behind a current manager: %s", async deputy => {
+  const domain = { ...domainFor(deputy) as object,
+    callerAttribution: () => ({ kind: "manager", conversationId: SUCCESSOR, role: "orchestrator", via: { deputy } }),
+  } as never;
+  const posts: string[] = [];
+  const tools = createMcpToolService(viewerMcpBindings(undefined, {
+    post: async route => { posts.push(route); return { ok: true }; },
+  }, domain), new MemoryMcpReceiptStore(), viewerMcpToolPolicy(domain));
+  const result = await tools.callTool("pipeline_checks", { clientRequestId: "deputy-check", pipelineId: "pipeline-fixture" });
+  expect(posts).toEqual(deputy === WORKER ? ["/api/pipelines/pipeline-fixture/checks"] : []);
+  if (deputy === WORKER) expect(result.ok).toBe(true);
+  else expect(result.ok ? "" : result.error).toContain("is revoked");
+});
+
 test.each([
   ["create_pipeline", { task: "Late lane", repoDir: root }],
   ["pipeline_action", { pipelineId: "pipeline-fixture", action: "close" }],
