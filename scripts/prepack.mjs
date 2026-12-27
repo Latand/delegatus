@@ -164,7 +164,7 @@ function runRuntimeHostBuild() {
 async function runGateBuild() {
   await new Promise((resolve, reject) => {
     const bun = process.env.LLV_BUN_EXECUTABLE || "bun";
-    const child = spawn(bun, ["scripts/build-gate.ts"], viewerChildProcessOptions({ cwd: root, env: withoutUnsupportedApiCredentials(process.env), stdio: "inherit" }));
+    const child = spawn(bun, ["scripts/build-gate.ts", join(distDir, "gate"), join(distStandaloneDir, "scripts")], viewerChildProcessOptions({ cwd: root, env: withoutUnsupportedApiCredentials(process.env), stdio: "inherit" }));
     child.once("error", reject);
     child.once("exit", code => code === 0 ? resolve() : reject(new Error("Gate bundle failed")));
   });

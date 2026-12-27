@@ -66,7 +66,7 @@ test("installed bundle guard rejects required CommonJS dependencies in both pack
     for (const root of roots) write(path.join(root, "bin/entry.mjs"), "export {};");
     for (const bundle of bundles) write(bundle, optionalPeers);
     expect(await auditPackagedEntryImports(work)).toBe(6);
-    for (const script of ["dist/gate/odd.ts", "dist/standalone/scripts/nested/odd.mjs", "dist/standalone/src/worker.ts"]) {
+    for (const script of ["dist/gate/odd.ts", "dist/standalone/scripts/nested/odd.mjs", "dist/standalone/src/worker.ts", "dist/standalone/evals/runner.ts"]) {
       write(script, 'import("./missing-worker-dependency");');
       await expect(auditPackagedEntryImports(work)).rejects.toThrow("missing-worker-dependency");
       fs.unlinkSync(path.join(work, script));

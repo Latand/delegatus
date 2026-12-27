@@ -16,6 +16,13 @@ for (const [entry, name] of [
   const result = await Bun.build({ entrypoints: [path.join(root, entry)], target: "bun", format: "esm", naming: name, outdir: output, external: ["bun:test"] });
   if (!result.success) throw new AggregateError(result.logs, `Could not bundle ${name}`);
 }
+// In the npm install, memory publication invokes this entry relative to
+// the standalone server. Bundle its lazy imports as well as the static ones.
+if (process.argv[3]) {
+  const name = "privacy-publication-gate.ts";
+  const result = await Bun.build({ entrypoints: [path.join(root, "scripts", name)], target: "bun", format: "esm", naming: name, outdir: process.argv[3] });
+  if (!result.success) throw new AggregateError(result.logs, `Could not bundle ${name}`);
+}
 for (const name of gateToolingFiles) {
   if (!name.endsWith(".ts")) {
     fs.copyFileSync(path.join(root, "scripts", name), path.join(output, name));

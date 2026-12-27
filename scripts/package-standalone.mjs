@@ -22,7 +22,7 @@ export async function assembleStandaloneRuntime(root, standalone) {
   const ignored = await readFile(join(root, ".gitignore"), "utf8");
   // The trace includes source alternatives to webpack workers and checkout
   // scripts whose imports are only present in the bundles. Keep data files,
-  // the standalone allocation helper and the publication gate's source graph.
+  // the standalone allocation helper and the bundled publication gate.
   const runtime = `
 !/dist/
 !/.next/
@@ -31,12 +31,9 @@ export async function assembleStandaloneRuntime(root, standalone) {
 /.next/cache/
 /src/**/*.{ts,tsx,js,mjs,cjs}
 !/src/lib/runtime/attemptTempAllocationWorker.ts
-!/src/lib/environmentIsolation.ts
-!/src/lib/privacy/{canonicalText,mailbox,staticDetectors}.ts
+/evals/
 /scripts/**/*.{ts,tsx,js,mjs,cjs,sh}
-!/scripts/generate-privacy-known-value-fingerprints.ts
-!/scripts/generate-privacy-placeholders.ts
-!/scripts/privacy-{publication-gate,safe-path,text-preparation,markup,fingerprint-cache,generator-runtime,literal-matcher}.ts
+!/scripts/privacy-publication-gate.ts
 !/scripts/gate-slot.sh
 `;
   await writeFile(join(standalone, ".npmignore"), ignored + runtime);

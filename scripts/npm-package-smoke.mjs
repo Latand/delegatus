@@ -483,13 +483,15 @@ export async function auditPackagedEntryImports(packageRoot, entries) {
         if (name.endsWith("-worker.js")) pending.push(path.join(server, name));
       }
     }
-    for (const dir of roots.flatMap(root => ["bin", "dist/gate", "src", "scripts"].map(name => path.join(root, name)))) {
-      const absolute = path.join(packageRoot, dir);
-      if (!existsSync(absolute)) continue;
-      for (const file of await readdir(absolute, { recursive: true })) {
-        if (/\.(?:[cm]?[jt]sx?)$/.test(file)) pending.push(path.join(dir, file));
+    async function collectScripts(dir) {
+      for (const entry of await readdir(path.join(packageRoot, dir), { withFileTypes: true })) {
+        const file = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (!["node_modules", ".next", "public", "vendor"].includes(entry.name)) await collectScripts(file);
+        } else if (/\.(?:[cm]?[jt]sx?)$/.test(file)) pending.push(file);
       }
     }
+    await collectScripts("");
   }
   const visited = new Set();
   const builtins = new Set(builtinModules);
@@ -808,6 +810,9 @@ async function main() {
     const standalone = path.join(extractedPackage, "dist", "standalone");
     const moduleCount = await auditPackagedEntryImports(extractedPackage);
     console.log(`npm package smoke: ${moduleCount} packaged entry modules have resolvable imports.`);
+    const privacy = await command(bunRuntime, ["scripts/privacy-publication-gate.ts", "--require-known-values", "--paths", "package.json"],
+      { cwd: standalone, env: runtimeEnvironment });
+    assert.equal(privacy, "PRIVACY GATE: PASS");
     await smokeGate(bunRuntime, extractedPackage, runtimeEnvironment);
     await smokeUpdate(tarball, extractedPackage, runtimeEnvironment);
     await smokeBrokenWorker(bunRuntime, extractedPackage, runtimeEnvironment);
