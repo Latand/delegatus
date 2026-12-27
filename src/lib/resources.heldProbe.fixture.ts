@@ -109,6 +109,14 @@ async function exerciseProductionRead(): Promise<void> {
   resetResourcesForTests();
   resetFilesRouteCacheForTests();
   (await import("node:fs")).rmSync(statePath("resources-observation.json"), { force: true });
+  if (process.env.LLV_TEST_SERVING_RELEASE === "1") {
+    // Bind the sweep helper's native file lock to the real OS before the
+    // simulated collector platform selects its process and memory probes.
+    const { acquireSweepWorkerLease } = await import("./pipelines/sweepWorkerLease");
+    const release = await acquireSweepWorkerLease(0);
+    assert.ok(release);
+    release();
+  }
   Object.defineProperty(process, "platform", { value: procBackend.name === "portable" ? "darwin" : "win32" });
   procBackend.processIdentity = (pid) => pid === HOST_PID ? "fixture-start" : null;
   procBackend.readEnvVar = (pid, name) => pid === HOST_PID && name === "LLV_STRUCTURED_HOST" ? statePath() : null;

@@ -1,8 +1,9 @@
 "use client";
 
+import { holdAudioSession } from "@/lib/audio/session";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
-import { setVoiceConnected, setVoiceSpeaking } from "@/lib/audio/app";
+import { prepareCallAudio, setVoiceConnected, setVoiceSpeaking } from "@/lib/audio/app";
 import type { Speaker } from "@/lib/audio/ambientLoop";
 import { speakingFromLines } from "@/lib/audio/speech";
 import { codexRealtimeClient, type CodexRealtimeLine, type CodexRealtimeSnapshot } from "@/lib/realtime/codexRealtimeClient";
@@ -183,14 +184,18 @@ export function useCodexRealtime(
   }, [client, snapshot.phase, workerProgress, workerRunning, workerTurnId]);
   const [preparingVoice, setPreparingVoice] = useState<string | null>(null);
   const startEpoch = useRef(0);
-  const startPending = useRef(false);
+  const startPending = useRef<(() => void) | null>(null);
   const bodyKey = `${conversationId}:${deferredVoiceRevision ?? "full"}`;
   const [bodyState, setBodyState] = useState<{ key: string; deliveries: RuntimeVoiceDelivery[]; acknowledged: string[] } | null>(null);
   const [bodyError, setBodyError] = useState<string | null>(null);
   const requestRef = useRef<{ key: string; promise: Promise<{ deliveries: RuntimeVoiceDelivery[]; acknowledged: string[] }> } | null>(null);
   const currentKey = useRef(bodyKey);
   currentKey.current = bodyKey;
-  useEffect(() => () => { startEpoch.current += 1; startPending.current = false; }, [client, bodyKey]);
+  useEffect(() => () => {
+    startEpoch.current += 1;
+    startPending.current?.();
+    startPending.current = null;
+  }, [client, bodyKey]);
   const latestVoice = useRef({ deliveries: workerDeliveries, acknowledged: acknowledgedVoiceIds });
   latestVoice.current = { deliveries: workerDeliveries, acknowledged: acknowledgedVoiceIds };
   const bodyProjection = useMemo(() => {
@@ -277,9 +282,13 @@ export function useCodexRealtime(
       if (!client || startPending.current || snapshot.phase === "connecting" || snapshot.phase === "live") return;
       const key = bodyKey;
       const epoch = ++startEpoch.current;
-      startPending.current = true;
+      // Spend the activation before fetching deferred deliveries. The client
+      // takes its own lease when it starts, independent of this card's lifetime.
+      const release = holdAudioSession("play-and-record");
+      startPending.current = release;
       setPreparingVoice(bodyKey);
       try {
+        prepareCallAudio();
         const recovered = await hydrateBodies();
         if (currentKey.current !== key || startEpoch.current !== epoch) return;
         // Events can acknowledge or append deliveries while the GET is in
@@ -294,14 +303,18 @@ export function useCodexRealtime(
           throw new Error("Voice delivery recovery is incomplete");
         }
         client.reconcileWorkerDeliveries(projection.deliveries, { authoritative: true, ready: true });
-        await client.start();
+        const started = client.start();
+        release();
+        await started;
       } finally {
-        if (startEpoch.current === epoch) { startPending.current = false; setPreparingVoice(null); }
+        release();
+        if (startEpoch.current === epoch) { startPending.current = null; setPreparingVoice(null); }
       }
     },
     stop: () => {
       startEpoch.current += 1;
-      startPending.current = false;
+      startPending.current?.();
+      startPending.current = null;
       setPreparingVoice(null);
       return client?.stop() ?? Promise.resolve();
     },

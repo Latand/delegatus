@@ -102,6 +102,42 @@ test("a paused automatic release leaves its queued request unannounced", async (
   expect(readReleaseProject(PROJECT).request).toMatchObject({ why: "queued" });
 });
 
+test("legacy release receipts survive the first rotation and expire with the run history", async () => {
+  const { appendReleaseOutcome, mutateReleaseProject, readReleaseProject } = await import("@/lib/release/store");
+  const { readSeatTickState, seatTickStateForEpoch, writeSeatTickState } = await import("./seatTickState");
+  const previous = readReleaseProject(PROJECT);
+  const file = path.join(SANDBOX, "release-wakes.json");
+  try {
+    const run = { key: "release-run", cut: "cut", lastTag: "v1", trigger: "amount", startedAt: NOW - 60_000,
+      outcome: "completed" as const, taskId: "release-task", pipelineId: "release-lane", request: null };
+    const expired = NOW - DEFAULT_SEAT_TICK_POLICY.backlogAfterMs;
+    mutateReleaseProject(PROJECT, row => [expired - 2, expired - 1].reduce<typeof previous>(
+      (history, at) => appendReleaseOutcome(history, { ...run, at }), { ...row, blocked: null }));
+    const emptyFile = path.join(SANDBOX, "old-wakes.json");
+    fs.writeFileSync(emptyFile, JSON.stringify({ version: 1, projects: { [PROJECT]: { seatEpoch: 6 } } }));
+    const legacy = seatTickStateForEpoch(readSeatTickState(PROJECT, emptyFile), 7);
+    expect((await gather({ pipelines: [] }, legacy)).releaseAlerts).toEqual([]);
+
+    mutateReleaseProject(PROJECT, row => [NOW - 30_000, NOW - 20_000, NOW - 10_000].reduce<typeof previous>(
+      (history, at) => appendReleaseOutcome(history, { ...run, at }), { ...row, blocked: null }));
+    const alerts = (await gather({ pipelines: [] })).releaseAlerts!;
+    expect(alerts).toHaveLength(3);
+    const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+    const itemsShown = alerts.map(alert => `${digest(["signal", alert.id])}@${digest([alert.label, null])}`);
+    fs.writeFileSync(file, JSON.stringify({ version: 2, projects: { [PROJECT]: { seatEpoch: 6, itemsShown } } }));
+    const old = seatTickStateForEpoch(readSeatTickState(PROJECT, file), 7);
+    const upgraded = await gather({ pipelines: [] }, old);
+    expect(reasonsOf(seatTickDecision(upgraded))).not.toContain("release-settled");
+    writeSeatTickState(PROJECT, upgraded.state, file);
+    mutateReleaseProject(PROJECT, row => appendReleaseOutcome({ ...row, history: row.history.slice(-2) }, { ...run, at: NOW }));
+    const next = await gather({ pipelines: [], seatEpoch: 8 }, seatTickStateForEpoch(readSeatTickState(PROJECT, file), 8));
+    expect(next.state.itemsShown).toEqual(alerts.slice(1).map(alert => alert.id));
+    const { verdict } = seatTickDecision(next);
+    if (verdict.kind !== "wake") throw new Error("Missing new settlement");
+    expect(verdict.items.map(item => item.id)).toEqual([`release-settled:${run.key}:${NOW}`]);
+  } finally { mutateReleaseProject(PROJECT, () => previous); }
+});
+
 test("drain notice names unfinished work and the operator choices", () => {
   const drain = { id: "drain", target: { sha: "a".repeat(40), short: "aaaaaaa", version: "1", date: "" }, since: "2026-01-01T04:00:00Z", overranAt: "2026-01-01T06:00:00Z",
     blockers: { turns: 1, stages: 1, busy: false, memoryMb: null, unreadable: null, operatorActiveAt: null,

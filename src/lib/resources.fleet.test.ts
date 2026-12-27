@@ -2,7 +2,9 @@ import { afterEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { readCachedResourceSessions, parsePersistedResourceObservation } from "./resources";
+import { parsePersistedResourceObservation, readCachedResourceSessions, readResourcesWithDiagnostic, resetResourcesForTests } from "./resources";
+import { stopWorktreeSweepWorker } from "./pipelines/worktreeSweepWorker";
+import { resetFilesRouteCacheForTests, setFileScanRunnerForTests } from "./scanner/scanCache";
 
 const originalState = process.env.LLV_STATE_DIR;
 const directories: string[] = [];
@@ -26,7 +28,8 @@ test("a fleet memory read uses only the saved table and neither starts nor persi
   const raw = JSON.stringify(observation);
   expect(parsePersistedResourceObservation(raw)).not.toBeNull();
   fs.writeFileSync(filename, raw);
-  expect(readCachedResourceSessions()).toEqual({ sessions: [session], stale: false });
+  // Its age alone cannot establish that the saved rows belong to this boot.
+  expect(readCachedResourceSessions()).toEqual({ sessions: [session], stale: true });
   expect(fs.readFileSync(filename, "utf8")).toBe(raw);
   observation.observation.startedAt -= 700_000; observation.observation.completedAt -= 700_000;
   fs.writeFileSync(filename, JSON.stringify(observation));
@@ -34,4 +37,27 @@ test("a fleet memory read uses only the saved table and neither starts nor persi
   fs.writeFileSync(filename, "invalid");
   expect(readCachedResourceSessions()).toEqual({ sessions: [], stale: true });
   expect(fs.readFileSync(filename, "utf8")).toBe("invalid");
+});
+
+test.skipIf(process.platform !== "linux")("a fleet read stops trusting the last successful write after a failed refresh", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-resources-"));
+  directories.push(directory);
+  process.env.LLV_STATE_DIR = directory;
+  const previous = process.env.LLV_RESOURCE_COLLECTOR_EXECUTABLE;
+  resetResourcesForTests();
+  setFileScanRunnerForTests(async () => ({ files: [], projectCatalog: [], complete: true }));
+  try {
+    expect((await readResourcesWithDiagnostic(true)).diagnostic.status).toBe("complete");
+    expect(readCachedResourceSessions().stale).toBe(false);
+    process.env.LLV_RESOURCE_COLLECTOR_EXECUTABLE = path.join(directory, "missing-worker");
+    expect((await readResourcesWithDiagnostic(true)).diagnostic.status).toBe("failed");
+    expect(readCachedResourceSessions().stale).toBe(true);
+  } finally {
+    if (previous === undefined) delete process.env.LLV_RESOURCE_COLLECTOR_EXECUTABLE;
+    else process.env.LLV_RESOURCE_COLLECTOR_EXECUTABLE = previous;
+    await stopWorktreeSweepWorker();
+    resetFilesRouteCacheForTests();
+    setFileScanRunnerForTests(null);
+    resetResourcesForTests();
+  }
 });

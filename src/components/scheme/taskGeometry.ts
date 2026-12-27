@@ -1,6 +1,7 @@
 import { reviewerBindingTargetsForRound } from "@/components/flows/flowModel";
 import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
 import type { Round } from "@/lib/flows/types";
+import { taskBoardStatus } from "@/lib/tasks/boardStatus";
 import type { BoardTask, TaskStatus } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
@@ -328,7 +329,7 @@ export function buildTaskEdges(
           y1: from.y,
           x2: to.x,
           y2: to.y,
-          status: task.status,
+          status: taskBoardStatus(task),
           failed: false,
           error: null,
         });
@@ -357,7 +358,7 @@ export function buildTaskEdges(
         y1: from.y,
         x2: to.x,
         y2: to.y,
-        status: task.status,
+        status: taskBoardStatus(task),
         failed: assignment.state === "failed",
         error: assignment.error,
       });
