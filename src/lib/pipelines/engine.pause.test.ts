@@ -1,4 +1,4 @@
-import { AgentRegistry, create, defaultPipelinePorts, engineModule, expect, fs, harness, loadPipelines, patchPipeline,
+import { AgentRegistry, create, defaultPipelinePorts, engineModule, expect, frozenWallClock, fs, harness, loadPipelines, patchPipeline,
   path, savePipelines, setAgentRegistryForTests, spawn, stopFixtureProcess, test, tickPipelines } from "./engine.fixture";
 import { beginLegacySpawnFixture, structuredHostFixture } from "@/lib/agent/registryTestFixtures";
 import { captureProcessIdentity, processIdentityMayRun, type ProcessIdentity } from "@/lib/processIdentity";
@@ -28,30 +28,43 @@ async function running(engine: "codex" | "claude") {
 }
 
 for (const engine of ["codex", "claude"] as const) {
-  test.skipIf(process.platform !== "linux")(`pause bypasses a blocked ${engine} queue and reaps a detached tool before resume`, async () => {
+  test.skipIf(process.platform !== "linux")(`pause bypasses a blocked ${engine} queue and reaps a detached flock waiter before resume`, async () => {
     const { h, lane, attempt } = await running(engine);
     const directory = fs.mkdtempSync(path.join(root, "pause-"));
     const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
     const key = { engine, sessionId };
     const artifactPath = path.join(directory, sessionId + ".jsonl");
     fs.writeFileSync(artifactPath, "{}\n");
-    // A real group leader and a tool in its own session. Both ignore TERM.
+    // A peer owns the fixture lock until after pause. The detached waiter
+    // and its parent ignore TERM, so the stop has to finish both trees.
+    const advance = frozenWallClock(h);
+    const peer = ownFixtureTree(spawn("flock", ["-F", "queue.lock", "sh", "-c", "echo locked; read release"],
+      { cwd: directory, stdio: ["pipe", "pipe", "inherit"] }));
+    const locked = once(peer.stdout, "data", { signal: AbortSignal.timeout(3000) });
     // The host will launch a second command if it receives the post-pause cue.
     const host = ownFixtureTree(spawn(process.execPath, ["-e", `
       const { spawn } = require("node:child_process");
       process.on("SIGTERM", () => {});
-      const tool = spawn("sh", ["-c", "trap '' TERM; echo ready; exec sleep 60"], { detached: true });
-      tool.stdout.once("data", () => console.log(tool.pid));
-      process.stdin.once("data", () => spawn("touch", ["late"]));
+      process.stdin.once("data", () => {
+        const tool = spawn("sh", ["-c", "trap '' TERM; echo ready; exec flock -F queue.lock touch admitted"], { detached: true });
+        tool.stdout.once("data", () => console.log(tool.pid));
+        process.stdin.once("data", () => spawn("flock", ["-F", "queue.lock", "touch", "late"]));
+      });
     `], { cwd: directory, detached: true, stdio: ["pipe", "pipe", "inherit"] }));
-    const peer = ownFixtureTree(spawn("sleep", ["60"], { stdio: "ignore" }));
     const identity = captureProcessIdentity(host.pid!);
     const peerIdentity = captureProcessIdentity(peer.pid!);
     let tool: ProcessIdentity | undefined;
     try {
-      const [ready] = await once(host.stdout, "data", { signal: AbortSignal.timeout(3000) });
+      await locked;
+      const waiting = once(host.stdout, "data", { signal: AbortSignal.timeout(3000) });
+      host.stdin.write("queue");
+      const [ready] = await waiting;
       tool = captureProcessIdentity(Number(String(ready).trim()));
       expect(processIdentityMayRun(tool)).toBeTrue();
+      const waiter = tool;
+      const blocked = () => fs.readFileSync(`/proc/${waiter.pid}/stat`, "utf8").includes("(flock) S");
+      for (let i = 0; i < 100 && !blocked(); i++) await Bun.sleep(10);
+      expect(blocked()).toBeTrue();
       const begun = beginLegacySpawnFixture(registry, { engine, cwd: directory, transport: "structured", accountId: "account-a" });
       if (begun.kind !== "created") throw new Error("stage launch unavailable");
       const { launchId, conversationId } = begun.receipt;
@@ -107,9 +120,19 @@ for (const engine of ["codex", "claude"] as const) {
       host.stdin.on("error", () => {});
       if (host.stdin.writable) host.stdin.end("run");
       expect(() => assertPipelineTurnAllowed(conversationId, registry)).toThrow("suspended");
-      await tickPipelines([], h.ports);
-      expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
-      expect(fs.existsSync(path.join(directory, "late"))).toBeFalse();
+      const released = once(peer, "exit", { signal: AbortSignal.timeout(3000) });
+      peer.stdin.end("release\n");
+      expect(await released).toEqual([0, null]);
+      // Exercise controller wakes across a full minute with the queue open.
+      for (let i = 0; i < 6; i++) {
+        advance(10_000);
+        await tickPipelines([], h.ports);
+        const current = loadPipelines()[0]!;
+        expect(current.state).toBe("paused");
+        expect(current.runs[0]!.attempts).toHaveLength(1);
+        expect(fs.existsSync(path.join(directory, "admitted"))).toBeFalse();
+        expect(fs.existsSync(path.join(directory, "late"))).toBeFalse();
+      }
       expect((await patchPipeline(lane.id, { action: "resume" }, h.ports)).pipeline?.state).toBe("running");
       await tickPipelines([], h.ports);
       expect(loadPipelines()[0]!.runs[0]!.attempts[1]?.restartContext?.previousAttempt).toBe(1);
