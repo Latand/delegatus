@@ -450,10 +450,13 @@ test("engine work expands a small diff and reserves time for the last worker and
 
 test("the head estimate waits for both engine slots before each nested file in path order", () => {
   const engine = (name: string) => `src/lib/pipelines/engine.${name}.test.ts`;
-  // Each pair leaves one idle worker while the longer file finishes.
-  const files = ["cloud.deadline", "deliveryConfirmation", "mechanicalRecovery.launch",
-    "publicationLanguage", "restoreContinuation", "routing", "succession.part2"].map(engine);
-  expect(packShards(files.reverse(), 1)[0]!.seconds).toBe(146 + 41 + 167 + 118 + 96);
+  const rest = ["deliveryConfirmation", "mechanicalRecovery.launch",
+    "publicationLanguage", "restoreContinuation", "routing", "succession.part2"];
+  const estimate = (first: string) => packShards([first, ...rest].map(engine).reverse(), 1)[0]!.seconds;
+  // Lifecycle shares the first wave with delivery confirmation. The deadline
+  // fixture reserves both slots for its child, so confirmation takes another 10s.
+  expect(estimate("cloud.lifecycle")).toBe(165 + 41 + 167 + 118 + 96);
+  expect(estimate("cloud.deadline")).toBe(146 + 10 + 41 + 167 + 118 + 96);
 });
 
 test("an ordinary file queued behind a nested reservation runs before the next nested file", () => {
