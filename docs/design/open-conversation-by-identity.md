@@ -19,6 +19,29 @@ The entry route, the shared reader and the client migration are implemented. The
 | Pinned files reads | Kept. Links, search, history and recovery still produce every pin variant |
 | Seat-open case in the candidate runner | Implemented as `--seat-open`, with `--records`, `--hold-board`, `--inline-board` and `--concurrent-board`. The 20,000-record, throttled-network and 60-second append campaigns are open |
 
+### Before and after, one seat open
+
+Measured with `candidatePerformanceRun.ts --seat-open` in headless Chromium against two production builds, main at `377a6e53fe` and this change at `3834418e28`, on isolated state on a shared test machine with a load near 43 at the start. The seat carries the project's former key. Each run uses an untouched server and an empty browser cache. The time runs from page open to the seat's first message on screen, as median and range.
+
+| Client and condition | Runs per build | Before | After |
+| --- | ---: | --- | --- |
+| Desktop, 522 records, page's board reads held | 3 | No message in 10 s | 3,656 ms (3,258–4,327) |
+| Phone, 522 records, page's board reads held | 3 | No message in 10 s | 2,856 ms (2,117–3,518) |
+| Desktop, 522 records, board build queue held | 1 | No message in 10 s | 2,047 ms |
+| Phone, 522 records, board build queue held | 1 | No message in 10 s | 1,885 ms |
+| Desktop, 522 records, board loading alongside | 5 | 2,573 ms (2,124–3,389) | 2,732 ms (1,767–3,031) |
+| Phone, 522 records, board loading alongside | 5 | 2,043 ms (1,398–2,606) | 1,578 ms (1,565–2,328) |
+| Desktop, 5,000 records, board loading alongside | 3 | 2,586 ms (2,534–5,270) | 1,565 ms (1,520–5,265) |
+| Phone, 5,000 records, board loading alongside | 3 | 2,884 ms (2,306–4,084) | 1,524 ms (1,300–3,062) |
+| Desktop, 522 records, board built in the server process | 1 | 3,198 ms | 3,103 ms |
+| Phone, 522 records, board built in the server process | 1 | 2,461 ms | 2,409 ms |
+
+- **Bytes.** The entry answer is 968 bytes decoded and about 542 on the wire at both 522 and 5,000 records. The board answer that the seat waited for before is about 143 KB in this small fixture.
+- **Entry time.** Median 608 ms on desktop and 525 ms on the phone at 522 records, 432 ms and 423 ms at 5,000.
+- **Board builds.** Every build that passes the queue is attributed to the request that asked for it. The seat, entry and transcript routes asked for zero in all 48 queued runs. The four runs with the board built in the server process bypass the queue and its counter, so they carry times only. The remaining builds came from the board screen's own `/api/files` read and from the server's schedule. No run sent a pinned board read.
+
+On a small idle board the desktop times of the two builds overlap. The gain is that the seat opens while the board is slow or absent.
+
 ## What failed
 
 Issue #4273, “Orchestrator panel spins forever outside the board window”, recorded these individual desktop responses on release `05574883`. The designated transcript existed, was ten days old, and carried the repository's former project key. The panel displayed an indefinite opening indicator. These are historical response sizes and elapsed times, with no percentile or mobile measurement attached. (Issue #4273, “Why the panel never resolves”.)
