@@ -55,6 +55,8 @@ export const WORKSPACE_ROUTES = {
   "/api/external-relay/conversations": "owner",
   "/api/external-relay/known": "owner",
   "/api/external-relay/owner-history": "owner",
+  "/api/external-relay/owner-tools": "owner",
+  "/api/external-relay/owner-tools/proposal": "owner",
   "/api/external-relay/pairings": "owner",
   "/api/external-relay/pairings/[id]": "owner",
   "/api/external-relay/relays/[id]": "owner",
