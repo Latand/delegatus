@@ -138,7 +138,7 @@ test.each([false, true])("startup socket adoption preserves skills policy (deleg
   const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const key = { engine: "codex" as const, sessionId: "skills-socket" };
   registry.upsert({ key, artifactPath: path.join(directory, "rollout.jsonl"), cwd: directory, accountId: null,
-    launchProfile: emptyLaunchProfile({ cwd: directory, omitSkillsInstructions: delegated, mcpServers: ["viewer"], plugins: [] }),
+    launchProfile: emptyLaunchProfile({ cwd: directory, readOnly: false, omitSkillsInstructions: delegated, mcpServers: ["viewer"], plugins: [] }),
     status: "idle", host: null, claimEpoch: 1, claimOwner: null, pendingAction: null,
     structuredHost: { kind: "codex-app-server", endpoint: `codex-unix:${socket}`, process: captureProcessIdentity(process.pid)!,
       eventCursor: 0, protocolVersion: "fixture", writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] } });
@@ -182,7 +182,7 @@ test.each(["codex", "claude"] as const)("legacy %s seat profiles receive the cur
   const conversation = registry.ensureConversation(engine, artifactPath, "managed");
   registry.upsert({
     key: { engine, sessionId }, artifactPath, cwd: directory, accountId: "managed",
-    launchProfile: emptyLaunchProfile({ cwd: directory }),
+    launchProfile: emptyLaunchProfile({ cwd: directory, readOnly: false }),
     status: "dead", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null,
   });
   registry.stampOrchestratorSeatIdentity({
@@ -239,7 +239,7 @@ test.each(["codex", "claude"] as const)("a replacement %s boot host can cite the
     now: "2026-11-25T10:00:00.000Z",
   }).left[0]!;
   registry.upsert({ ...registry.hostEntry(key)!, pendingAction: "handoff",
-    launchProfile: emptyLaunchProfile({ cwd: directory, learnedRules: { project, roleId: "legatus" } }) });
+    launchProfile: emptyLaunchProfile({ cwd: directory, readOnly: false, learnedRules: { project, roleId: "legatus" } }) });
   const identity = captureProcessIdentity(process.pid);
   const host = new FakeEngineHost(createFakeDeliveryLedger());
   const state = await host.health();
@@ -288,7 +288,7 @@ test.each(["codex", "claude"] as const)("startup keeps an undesignated pipeline 
   const selector = { project: "pipeline-project", roleId: "builder" };
   const begun = beginLegacySpawnFixture(registry, {
     engine, cwd: directory, role: "orchestrator", explicitProject: "pipeline-project",
-    launchProfile: emptyLaunchProfile({ cwd: directory, cleanMemory: true, learnedRules: selector }),
+    launchProfile: emptyLaunchProfile({ cwd: directory, readOnly: false, cleanMemory: true, learnedRules: selector }),
     memberships: [{ kind: "pipeline", containerId: "pipeline-run", role: "orchestrator", slot: "review:1",
       stageId: "review", stageOrder: 1, round: 1, parentConversationId: null }],
   });
@@ -356,7 +356,7 @@ test("startup publishes the structured controller before transcript refresh sett
     artifactPath,
     cwd: directory,
     accountId: null,
-    launchProfile: emptyLaunchProfile({ cwd: directory }),
+    launchProfile: emptyLaunchProfile({ cwd: directory, readOnly: false }),
     status: "idle",
     host: null,
     structuredHost: {
@@ -6684,7 +6684,7 @@ for (const engine of ["claude", "codex"] as const) for (const change of ["the gr
   fs.writeFileSync(artifactPath, JSON.stringify({ sessionId }) + "\n");
   /* A seat the operator started: the grant on its row is a real one. */
   const begun = beginLegacySpawnFixture(registry, { engine, cwd: directory, role: "orchestrator",
-    origin: { kind: "operator" }, launchProfile: { mcpServers: ["viewer", "telegram"] } });
+    origin: { kind: "operator" }, launchProfile: { readOnly: false, mcpServers: ["viewer", "telegram"] } });
   if (begun.kind !== "created") throw new Error("seat reservation failed");
   if (registry.settleSpawn(begun.receipt.launchId, { key: { engine, sessionId }, artifactPath, cwd: directory,
     accountId: "account", status: "idle", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null,

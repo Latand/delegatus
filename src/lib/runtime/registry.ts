@@ -41,6 +41,7 @@ import {
 } from "@/lib/processIdentity";
 
 import { CodexAppServerHost, type CodexAppServerHostOptions } from "./codexAppServerHost";
+import { codexReconnectAccess } from "./codexLaunchAccess";
 import { ClaudeStreamBrokerHost, type ClaudeStreamBrokerHostOptions } from "./claudeStreamBrokerHost";
 import type { CopilotAcpHost } from "./copilotAcpHost";
 import type { AntigravityAcpHost } from "./antigravityAcpHost";
@@ -1716,18 +1717,32 @@ export async function adoptCodexRegistryHosts(
           return;
         }
         let custody: Awaited<ReturnType<typeof memberAdoptionCustody>> = null;
+        let connected: CodexAppServerHost | undefined;
         try {
           const memberCurrent = memberAdoptionGuard(registry, claimed);
           memberCurrent?.();
           const retainedProtocolVersion = claimed.structuredHost.protocolVersion;
+          const reconnectAccess = socketOwner ? codexReconnectAccess(registry, claimed) : undefined;
           const { memoryDelivery, ...preparedOptions } = await optionsFor(claimed);
           const options = {
             ...preparedOptions,
             initialEventCursor: claimed.structuredHost.eventCursor,
-            ...(socketOwner ? { socketOwner, readProtocolVersion: () => retainedProtocolVersion ?? "unknown" } : {}),
+            ...(socketOwner ? {
+              socketOwner,
+              reconnectAccess,
+              readProtocolVersion: () => retainedProtocolVersion ?? "unknown",
+            } : {}),
           };
           const previousGuard = options.assertCurrent;
-          if (memberCurrent) options.assertCurrent = () => { previousGuard?.(); memberCurrent(); };
+          if (socketOwner || memberCurrent) options.assertCurrent = () => {
+            previousGuard?.();
+            memberCurrent?.();
+            if (socketOwner) {
+              dependencies.assertActive?.();
+              if (!registry.ownsStructuredHostClaim(entry.key, claimed.claimOwner!, claimed.claimEpoch))
+                throw new Error("Codex reconnect writer claim changed");
+            }
+          };
           // Preparing memory can wait for state admission. Recheck both the
           // writer claim and admission before opening a new engine generation.
           const fresh = startupHostSnapshot(registry, entry.key, true);
@@ -1744,7 +1759,8 @@ export async function adoptCodexRegistryHosts(
           const host = await withStructuredSetupCustody(custody, () => dependencies.adoptHost
             ? dependencies.adoptHost(entry.key.sessionId, options)
             : CodexAppServerHost.adopt(entry.key.sessionId, options));
-          memberCurrent?.();
+          connected = host;
+          options.assertCurrent?.();
           const binding = await bindCodexHostPersistence(registry, entry.key, host, claimed.claimOwner!, claimed.claimEpoch,
             "unhosted", { onCheckpoint: custody?.checkpoint });
           if (!socketOwner) {
@@ -1755,6 +1771,7 @@ export async function adoptCodexRegistryHosts(
           adopted.push(item);
           dependencies.onAdopted?.(item);
         } catch (error) {
+          if (socketOwner) connected?.detachForViewerRestart();
           try { await custody?.cleanup(); } catch { /* live setup remains durably owned for reconciliation */ }
           if (error instanceof StructuredHostAdoptionCleanupError
             && error.host instanceof CodexAppServerHost) {
