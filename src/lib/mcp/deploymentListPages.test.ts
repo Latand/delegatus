@@ -17,6 +17,7 @@ import { viewerDeploymentListCursor, type ViewerDeploymentStatus } from "@/lib/r
 import { productionDeps, setSelfUpdateServiceForTests } from "@/lib/selfUpdate/instance";
 import { SelfUpdateService } from "@/lib/selfUpdate/service";
 import { captureProcessIdentity } from "@/lib/processIdentity";
+import { closeAgentRegistryForTests } from "@/lib/agent/registry";
 import { readInventory, PROTECTED_WORK_BUDGET_MS } from "@/lib/selfUpdate/protectedWorkInventory";
 import { saveObservation, compactFile } from "@/lib/selfUpdate/protectedWorkStore";
 import { saveCheckoutDeployment } from "@/lib/selfUpdate/deployments";
@@ -41,6 +42,8 @@ afterEach(async () => {
   for (const stop of stops.splice(0)) await stop();
   setMcpHttpDependenciesForTests(null);
   setSelfUpdateServiceForTests(null);
+  // Keyed MCP reads resolve the caller through the process-wide registry.
+  closeAgentRegistryForTests();
   for (const sandbox of sandboxes.splice(0)) fs.rmSync(sandbox, { recursive: true, force: true });
   for (const key of ENV_KEYS) {
     if (originalEnv[key] === undefined) delete process.env[key];
@@ -205,12 +208,17 @@ test("a packaged install's full list is the same bounded page with full records"
   expect(page).toEqual({ count: 3, deployments: [rows[2], rows[1], rows[0]], nextCursor: null, hasMore: false });
 });
 
-test("a checkout install refuses a cursor it cannot read instead of repeating page one", async () => {
+test("the checkout rejects an invalid cursor and MCP marks a restarted page", async () => {
   const state = await installViewer("checkout");
   writeCheckoutLedger(state, [checkoutRow(1)]);
 
-  const answer = await service().callTool("deployment_status", { clientRequestId: "checkout-bad-cursor", cursor: "not-a-cursor" });
-  expect(answer).toMatchObject({ ok: false, error: "deployment list cursor is invalid", details: { status: 400 } });
+  const args = { clientRequestId: "checkout-bad-cursor", cursor: "not-a-cursor" };
+  await expect(viewerMcpBindings().deployment_status(args)).rejects.toMatchObject({
+    message: "deployment list cursor is invalid", details: { status: 400 },
+  });
+  expect(await service().callTool("deployment_status", args)).toMatchObject({
+    ok: true, cursorReset: true, deployments: [{ deploymentId: "checkout-1" }],
+  });
 });
 
 test("a checkout install's named lookup keeps answering from its ledger", async () => {

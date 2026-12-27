@@ -159,7 +159,7 @@ test.each(["paused", "needs_decision", "lost", "cut", "new decision"] as const)(
   },
 );
 
-const engines = ["codex", "claude"] as const;
+const engines: ("codex" | "claude")[] = ["codex", "claude"];
 
 /** A parked lane whose idle host the deployment replaces the way each engine
     does: Codex keeps its process, while the Claude process ends with its Viewer. */
@@ -1440,7 +1440,7 @@ test.each(["sample", "deadline", "late"] as const)("a dead unbound host closes w
     registry.upsert({ ...entry, status: "idle", structuredHost: { ...entry.structuredHost!, process: exited() } });
     f.hosts.push(...registry.deploymentHostTurns());
     f.deploy(id);
-    expect(f.inventory(id).rows).toMatchObject([{ conversationId: null, historicalConversationId: conversation.id }]);
+    expect(f.inventory(id).rows).toMatchObject([{ conversationId: null }]);
     if (path === "late") {
       // A receipt written by a predecessor which did not recognize dead hosts.
       const report = f.inventory(id);
@@ -1457,6 +1457,7 @@ test.each(["sample", "deadline", "late"] as const)("a dead unbound host closes w
     }
     expect(f.status(id)).toMatchObject({ phase: "succeeded", protectedWork: { state: "closed", closed: 1, recovered: 0,
       owed: 0, givenUp: 0, items: [{ state: "closed", reason: "The captured host process exited without a conversation binding" }] } });
+    expect(f.inventory(id).rows[0].historicalConversationId).toBe(conversation.id);
     expect(f.inventory(id).rows[0].reason).toBe(f.status(id).protectedWork!.items[0].reason);
     expect(existsSync(pendingFile(f.dir, id))).toBe(false);
   } finally { registry.close(); }
@@ -1508,6 +1509,7 @@ test("a reasoned closure fences late evidence, survives reload and leaves indepe
   observer.start();
   await observer.sample();
   observer.stop();
+  if (!result) throw new Error("The late evidence read never ran");
   expect(result).toMatchObject({ state: "closed", reason: request.reason });
   expect(closeDeploymentWork(f.dir, request)).toEqual(result);
   expect(closeDeploymentWork(f.dir, { ...request, reason: "Override" })).toHaveProperty("error");
