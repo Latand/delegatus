@@ -976,16 +976,23 @@ export async function openFixture(
   return { context, page, pageErrors };
 }
 
-/** Opens a Settings dialog by the window event its button sends. The page may
-    still be on its first paint when a case gets here, before the dialog's host
-    listens, so the event is repeated until the dialog is drawn. The hosts only
+/** Dialogs a case opens by the window event their buttons send. */
+const EVENT_DIALOGS = {
+  "delegatus:open-linked-settings": "[data-linked-settings]",
+  "delegatus:open-external-relay-settings": "[data-external-relay-settings]",
+  "llv:open-self-update": "[data-self-update-dialog]",
+  "llv:open-onboarding": "[data-onboarding-dialog]",
+} as const;
+
+/** Sends the event until its dialog is drawn. The page may still be on its first
+    paint when a case gets here, before the dialog's host listens. The hosts only
     set their open state, so a repeat changes nothing. */
-export async function openSettingsDialog(page: Page, name: "linked" | "external-relay") {
-  await page.waitForFunction(({ event, dialog }) => {
+export async function openEventDialog(page: Page, event: keyof typeof EVENT_DIALOGS, detail?: { mode: string; step: string | null }) {
+  await page.waitForFunction(({ event, dialog, detail }) => {
     if (document.querySelector(dialog)) return true;
-    window.dispatchEvent(new Event(event));
+    window.dispatchEvent(new CustomEvent(event, { detail }));
     return false;
-  }, { event: `delegatus:open-${name}-settings`, dialog: `[data-${name}-settings]` }, { polling: 50 });
+  }, { event, dialog: EVENT_DIALOGS[event], detail }, { polling: 50 });
 }
 
 export async function captureSecretRequestCards(browser: Browser, out: string, phone: boolean) {
@@ -6028,7 +6035,7 @@ export async function captureUpdateRecoveryFrames(browser: Browser, base: string
       await page.goto(base);
       await page.evaluate((theme) => document.documentElement.setAttribute("data-theme", theme), theme);
       await page.waitForSelector(phone ? "[data-phone-card], [data-mobile2-shell], [data-mobile-shell]" : "[data-kanban-board]", { timeout: 30_000 });
-      await page.evaluate(() => window.dispatchEvent(new Event("llv:open-self-update")));
+      await openEventDialog(page, "llv:open-self-update");
       const dialog = page.locator("[data-self-update-dialog]");
       await dialog.waitFor();
       for (const state of states) {
