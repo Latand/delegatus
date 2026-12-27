@@ -281,7 +281,9 @@ export class CpuAdmissionQueue {
         const cutoverColumns = new Set(this.db.query<{ name: string }, []>("PRAGMA table_info(legacy_gate_cutover)").all().map(row => row.name));
         return triggers.has("legacy_gate_retired") && triggers.has("tickets_linux_poll_reset") && triggers.get("tickets_fifo") === TICKETS_FIFO && triggers.get("tickets_poll") === TICKETS_POLL
           && ["priority", "source", "low_pressure", "aging", "fifo_seq", "linux_poll", "gate_cap", "gate_first_slot_only"].every(name => columns.has(name)) && cutoverColumns.has("admission")
-          && !!this.db.query("SELECT 1 FROM sqlite_master WHERE name = 'deferred_publications_expiry'").get();
+          && !!this.db.query(`SELECT count(*) FROM sqlite_master WHERE type='index'
+            AND name IN ('deferred_publications_expiry','deferred_publications_fifo','tickets_priority_seq')
+            HAVING count(*)=3`).get();
       };
       if (!schemaReady()) {
         const opened = this.now();
