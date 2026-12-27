@@ -990,7 +990,9 @@ async function browserPhase(input: {
     }
     input.note(`RG2 serving history ${JSON.stringify(input.servingHistory)}; runtime-host loop ${JSON.stringify(input.hostLoop)}`);
     for (const view of result.diagnostics) {
-      input.note(`browser view ${view.view}: slowest ${JSON.stringify(view.slowest.slice(0, 2))}`
+      input.note(`browser view ${view.view}: inputs ${JSON.stringify(view.inputs)}`
+        + (view.nonSuccess.length ? ` non-2xx ${JSON.stringify(view.nonSuccess)}` : "")
+        + ` slowest ${JSON.stringify(view.slowest.slice(0, 2))}`
         + (view.failures.length ? `; failed ${JSON.stringify(view.failures)}` : ""));
     }
     input.note(`browser: the server's event loop ${JSON.stringify(result.measurements.server)}`

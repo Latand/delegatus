@@ -1,4 +1,5 @@
 "use client";
+import { taskBoardStatus } from "@/lib/tasks/boardStatus";
 import { openOlderTaskRecord, readBoardTasks, useMaterializedCreationIds } from "@/hooks/useFiles";
 import { finishedPastRetention } from "@/lib/tasks/boardVisibility";
 
@@ -3517,7 +3518,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
               data-link-task={task.id}
               onClick={() => { menu.close(true); linkTo(linkView, task); }}
             >
-              <span className="pill" data-status={task.status} style={{ pointerEvents: "none" }}>{statusLabel(t, task.status)}</span>
+              <span className="pill" data-status={taskBoardStatus(task)} style={{ pointerEvents: "none" }}>{statusLabel(t, taskBoardStatus(task))}</span>
               <TaskIcon icon={task.icon} title={task.text.split(/\r?\n/, 1)[0]?.trim() ?? ""} size={14} />
               <span className="t"><span className="title">{task.text.split(/\r?\n/, 1)[0]?.trim() || t("kanban.untitled")}</span></span>
             </button>

@@ -1,3 +1,4 @@
+import { taskBoardStatus } from "@/lib/tasks/boardStatus";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 import type { Pipeline } from "@/lib/pipelines/types";
@@ -9,7 +10,7 @@ import type { PhoneKanbanPlace } from "./phoneKanbanPlace";
 export function openingColumn(project: string, place: PhoneKanbanPlace, tasks: BoardTask[], pipelines: Pipeline[], files: FileEntry[]) {
   const { column, offsets } = place;
   if (column === "inbox" || offsets[column]) return null;
-  const rows = tasks.filter(task => task.project === project && task.status === column);
+  const rows = tasks.filter(task => task.project === project && taskBoardStatus(task) === column);
   if (!rows.length || rows.length === tasks.length) return null;
 
   const ids = new Set(rows.map(task => task.id));

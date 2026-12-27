@@ -1345,6 +1345,7 @@ test("the publication hook environment drops the Viewer's settings and keeps the
     // The operator's CPU placement choices reach the hook's gates.
     DELEGATUS_AGENT_CPU: "off", DELEGATUS_CPU_PRESSURE: "off", DELEGATUS_CPU_PRESSURE_HOLD: "30", DELEGATUS_WORK_CPU_QUOTA: "900", DELEGATUS_WORK_SCOPE_CPU_QUOTA: "200",
     LLV_DOCKER_NSENTER_SHIMS: "1" });
+  const caches = path.join("/sandbox/home", ...(process.platform === "darwin" ? ["Library", "Caches"] : [".cache"]));
   expect(env).toStrictEqual({
     DELEGATUS_DEBUG: undefined, LLV_LANG: undefined, LLV_LAUNCHER_CHECKOUT: undefined,
     LLV_LAUNCHER_REEXEC: undefined, LLV_SKIP_HOOKS: undefined, LLV_STATE_OWNER: undefined,
@@ -1352,7 +1353,10 @@ test("the publication hook environment drops the Viewer's settings and keeps the
     LLV_DOCKER_NSENTER_SHIMS: "1",
     BUN_INSTALL_CACHE_DIR: path.join("/sandbox/home", ".bun", "install", "cache"),
     UV_CACHE_DIR: path.join("/sandbox/home", ".cache", "uv"),
+    PIP_CACHE_DIR: path.join(caches, "pip"),
     GOMODCACHE: path.join("/sandbox/home", "go", "pkg", "mod"),
+    GOCACHE: path.join(caches, "go-build"),
+    GOTOOLCHAIN: "auto",
   });
 });
 

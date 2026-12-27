@@ -164,7 +164,7 @@ if (COLD_BOARD) {
    answers nothing about them; the driver serves `/api/links/agents` with this install's id, the host
    and the lanes it publishes. */
 const SYNCED = SCENARIO === "synced-task";
-const PROJECT = SCENARIO === "accepted-creation" ? new URLSearchParams(location.search).get("project")! : SCENARIO === "linked-agents" || SYNCED ? `repo-${"a".repeat(32)}` : "atlas";
+const PROJECT = SCENARIO === "accepted-creation" ? new URLSearchParams(location.search).get("project")! : SCENARIO === "linked-agents" || SCENARIO === "linked-waiting" || SYNCED ? `repo-${"a".repeat(32)}` : "atlas";
 const STAGE_INSTALL = ["22222222", "2222", "4222", "8222", "222222222222"].join("-");
 const SELF_UPDATE_RELOAD = new URLSearchParams(location.search).has("self-update-reload");
 let presenceAnswers = 0;
@@ -2557,6 +2557,19 @@ if (SCENARIO === "stages" && new URLSearchParams(location.search).has("progress"
     const estimate = estimates[row.id];
     if (estimate) Object.assign(row, { progress: { value: estimate.value, setAt: iso(estimate.minutesAgo * MIN), by: estimate.by }, ...(estimate.color ? { color: estimate.color } : {}) });
   }
+}
+
+if (SCENARIO === "linked-waiting") {
+  files.splice(0, files.length, orchestrator);
+  pipelines.splice(0, pipelines.length);
+  const remote = { machine: STAGE_INSTALL, runsHere: false };
+  tasks.splice(0, tasks.length,
+    task("peer-open", "blocked", L("Rebuild the index", "Оновити індекс"), "", 5 * MIN, [], remote),
+    task("peer-request", "blocked", L("Approve the release", "Погодити випуск"), "", 9 * MIN, [], { ...remote, operatorWait: true }),
+    task("local-request", "blocked", L("Schedule backups", "Час копіювання"), "", 8 * MIN, [], {
+      hold: { kind: "operator", note: L("Choose a time", "Виберіть час"), by: "agent", since: iso(8 * MIN) },
+    }),
+  );
 }
 
 // Structured task motion, over the same real Viewer and existing fixture driver.

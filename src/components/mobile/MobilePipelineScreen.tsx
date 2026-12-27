@@ -1,5 +1,6 @@
 "use client";
 
+import { taskBoardStatus } from "@/lib/tasks/boardStatus";
 import { Boxes, Check, CircleX, ClipboardList, Eye, FileDiff, GitMerge, History, Link2, ListChecks, Pause, Play, RotateCcw, SkipForward, Undo2 } from "lucide-react";
 
 import { ChevronLeft, ChevronRight } from "@/components/icons";
@@ -718,7 +719,7 @@ export function MobilePipelineScreen({
                   key={task.id}
                   label={label}
                   ariaLabel={onOpenTask ? t("mobile2.pipeline.openTask", { label }) : undefined}
-                  trailing={<span className="text-caption text-muted">{t(`tasks.status.${task.status}`)}</span>}
+                  trailing={<span className="text-caption text-muted">{t(`tasks.status.${taskBoardStatus(task)}`)}</span>}
                   disabled={!onOpenTask}
                   onSelect={() => {
                     /* A row read by id opens only while its answer still stands. */

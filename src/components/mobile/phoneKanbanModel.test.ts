@@ -97,6 +97,21 @@ test("the opening column takes only matching saved tasks and their conversations
   expect(openingColumn("fixture", { ...place, offsets: { assigned: 400 } }, tasks, pipelines, files)).toBeNull();
 });
 
+test("the first saved column holds a linked task where the full board places it", () => {
+  const files = [file(1), file(2), file(3)];
+  const linked = { machine: "machine-b", runsHere: false };
+  const released = task("released", "blocked", [files[0]!.path], linked);
+  const waiting = task("waiting", "blocked", [files[2]!.path], { ...linked, operatorWait: true });
+  const tasks = [released, waiting, task("mine", "assigned", [files[1]!.path])];
+  const place = { offsets: {}, doneShown: 20 };
+  const board = buildPhoneKanban({ model: desktop(tasks, files), attention: [], now: NOW }).columns;
+  for (const column of ["assigned", "blocked"] as const) {
+    const shown = openingColumn("fixture", { ...place, column }, tasks, [], files)!.tasks.map(row => row.id).sort();
+    expect(shown).toEqual(keys([...board[column].pinned, ...board[column].cards]).sort());
+  }
+  expect(openingColumn("fixture", { ...place, column: "assigned" }, tasks, [], files)!.tasks).toContain(released);
+});
+
 function layout(files: readonly FileEntry[]): SchemeLayout {
   const nodes = files.map((entry, index) => ({ file: entry, x: index * 648, y: 100, w: 600, h: 680, isRoot: true, tasks: [], under: [], lineageOrderKey: String(index).padStart(5, "0") }));
   return {

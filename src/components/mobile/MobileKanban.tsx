@@ -1,4 +1,5 @@
 "use client";
+import { taskBoardStatus } from "@/lib/tasks/boardStatus";
 import { openOlderTaskRecord, readBoardTasks, useMaterializedCreationIds } from "@/hooks/useFiles";
 
 import { CardStatusBadge } from "@/components/CardStatusBadge";
@@ -907,7 +908,7 @@ function PhoneOlderSection({ older, known, projectLabel, onOpenTask, onOpenOlder
             onClick={() => { if (pages.current(task)) onOpenTask(task); }}>
             <span className="line-clamp-2 text-body font-semibold leading-[1.25] text-primary [overflow-wrap:anywhere]">{titleOf(task.text)}</span>
             <span className="min-w-0 truncate text-label text-muted">
-              {[projectLabel?.(task.project) ?? null, statusLabel(t, task.status)].filter(Boolean).join(" · ")}
+              {[projectLabel?.(task.project) ?? null, statusLabel(t, taskBoardStatus(task))].filter(Boolean).join(" · ")}
             </span>
           </button>
           <button
@@ -964,7 +965,7 @@ function HiddenSheet({ rows, older = null, nowMs, projectLabel, onShowGroup, onO
     <MobileSheet name="hidden" title={`${t("kanban.hiddenTitle")} · ${rows.length + (older?.count ?? 0)}`} onClose={onClose}>
       <div data-phone-hidden-sheet={rows.length} className="flex min-h-0 flex-col overflow-y-auto overscroll-y-contain py-1">
         {visible.map((row) => {
-          const status = row.kind === "group" ? row.card.status : row.task.status;
+          const status = row.kind === "group" ? row.card.status : taskBoardStatus(row.task);
           const title = row.kind === "group" ? (row.card.titlePending ? t("kanban.untitled") : row.card.title) : titleOf(row.task.text);
           const project = projectLabel?.(row.kind === "group" ? row.card.project : row.task.project) ?? null;
           let meta: string;

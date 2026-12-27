@@ -14,6 +14,7 @@ import { useDictation } from "@/hooks/useDictation";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useOverlayEscape } from "@/hooks/useOverlayEscape";
 import { usePrototypeReview } from "@/hooks/usePrototypeReview";
+import { mediaPlaybackRef } from "@/lib/audio/session";
 import { useLocale } from "@/lib/i18n";
 import type { PrototypeMediaView, PrototypeRoundView } from "@/lib/prototypeReview/types";
 
@@ -426,7 +427,7 @@ export function PrototypeReview({ taskId, reviewId, taskTitle, onClose }: Protot
             const metadata = [of.frame?.width && !of.caption.includes(String(of.frame.width)) ? of.frame.width : null, of.frame?.lang && !of.caption.includes(of.frame.lang) ? of.frame.lang : null].filter(Boolean).join(" · ");
             const content = <>
               <span data-prototype-tile-square="" className="relative flex aspect-square w-full items-center justify-center overflow-hidden rounded-control border border-border bg-sunken">
-                {shown(media, broken) ? of.video ? <video data-prototype-video={media.id} src={media.url} controls preload="metadata" playsInline aria-label={slideLabel(of)} className="h-full w-full object-contain" onError={() => markBroken(media.id)} /> : <>
+                {shown(media, broken) ? of.video ? <video key={media.url} ref={mediaPlaybackRef} data-prototype-video={media.id} src={media.url} controls preload="metadata" playsInline aria-label={slideLabel(of)} className="h-full w-full object-contain" onError={() => markBroken(media.id)} /> : <>
                   {/* eslint-disable-next-line @next/next/no-img-element -- fenced local media */}
                   <img src={media.url} alt={slideLabel(of)} loading="lazy" decoding="async" draggable={false} className="h-full w-full object-contain" onError={() => markBroken(media.id)} />
                   {of.frame?.original ? <span className="absolute bottom-1 right-1 rounded-sm bg-card p-1"><Film className="h-3 w-3" aria-label={t("proto.pair.mode")} /></span> : null}
