@@ -17,7 +17,7 @@ import { claimDescendantTestSlots, DESCENDANT_TEST_ROOT_ENV, DESCENDANT_TEST_SLO
 
 export { nestedComparisonFile };
 
-export interface TestSite { file: string; suite: string; suitePath?: string[]; name: string; kind: "test" | "error"; occurrence?: number; selection?: string; provenance?: string; identity?: string; ambiguous?: boolean; registration?: string; sourceLine?: number; registrationFingerprint?: string }
+export interface TestSite { file: string; suite: string; suitePath?: string[]; name: string; kind: "test" | "error"; occurrence?: number; selection?: string; provenance?: string; identity?: string; ambiguous?: boolean; registration?: string; sourceLine?: number; registrationFingerprint?: string; registrationIdentity?: string; registrationSource?: string }
 export interface TestRun { failures: TestSite[]; passed: TestSite[]; skipped?: TestSite[]; elapsedMs: number; completed: string[]; selections?: Record<string, string>; incomplete?: Record<string, string> }
 const escapedTemporaryRoot = path.join(gateTemporaryRoot(), "delegatus-test-comparison-").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const privateTestRoot = new RegExp(`${escapedTemporaryRoot}[a-zA-Z0-9]{6}[/\\\\]test-[a-zA-Z0-9]{6}`, "g");
@@ -48,7 +48,7 @@ const completedSiteKey = (site: TestSite) => site.kind === "test"
   ? testNameKey(site)
   : comparisonKey(site);
 const registrationKey = (site: TestSite) => JSON.stringify([
-  site.registrationFingerprint ? ["parsed", site.registrationFingerprint] : ["line", site.registration],
+  site.registrationFingerprint ? ["parsed", site.registrationFingerprint, site.registrationIdentity] : ["line", site.registration],
   site.occurrence ?? 0,
 ]);
 const duplicateRowKey = (site: TestSite) => JSON.stringify([testNameKey(site), registrationKey(site)]);
@@ -415,7 +415,7 @@ export async function confirmFailures(base: TestRun, head: TestRun,
 
 type TestOutcomes = { failures: TestSite[]; passed: TestSite[]; skipped: TestSite[] };
 
-function indexTestOutcomes(run: TestRun) {
+function indexTestOutcomes(run: Pick<TestRun, "failures" | "passed" | "skipped">) {
   const groups = new Map<string, TestOutcomes>();
   for (const outcome of ["failures", "passed", "skipped"] as const) {
     for (const site of run[outcome] ?? []) {
@@ -432,38 +432,80 @@ function indexTestOutcomes(run: TestRun) {
 const registeredSites = (group: TestOutcomes) => [...group.failures, ...group.passed, ...group.skipped];
 
 function sharedRegistration(group: TestOutcomes | undefined): boolean {
-  if (!group) return false;
-  const sites = registeredSites(group);
+  return group !== undefined && oneSourceLine(registeredSites(group));
+}
+
+function oneSourceLine(sites: TestSite[]) {
   const line = sites[0]?.sourceLine;
   return !!line && sites.every(site => site.sourceLine === line);
 }
 
-function duplicateMatchMode(base: TestOutcomes, head: TestOutcomes): "count" | "registration" | "unmatched" {
-  const baseSites = registeredSites(base), headSites = registeredSites(head);
-  if (baseSites.length <= 1 && headSites.length <= 1 && !base.skipped.length && !head.skipped.length) return "count";
-  if (baseSites.length !== headSites.length || ![...baseSites, ...headSites].every(site => site.registrationFingerprint)) return "unmatched";
-  // A complete JUnit inventory supplies the ordinals. Parsed registration
-  // evidence must agree before any of those ordinals can carry a failure.
-  const inventory = (sites: TestSite[]) => sites.map(registrationKey).sort();
-  return JSON.stringify(inventory(baseSites)) === JSON.stringify(inventory(headSites)) ? "registration" : "unmatched";
+function registrationsByFingerprint(sites: TestSite[]) {
+  const groups = new Map<string, TestSite[]>();
+  for (const site of sites) {
+    const fingerprint = site.registrationFingerprint;
+    if (!fingerprint) return undefined;
+    const group = groups.get(fingerprint);
+    if (group) group.push(site);
+    else groups.set(fingerprint, [site]);
+  }
+  return groups;
 }
 
-/** Complete reports match assertion failures as a multiset of test names. */
+function duplicateRegistrationKeys(baseSites: TestSite[], headSites: TestSite[]) {
+  const keys = new Map<TestSite, string>();
+  const before = registrationsByFingerprint(baseSites), after = registrationsByFingerprint(headSites);
+  if (!before || !after || before.size !== after.size
+    || [...before].some(([fingerprint, rows]) => rows.length !== after.get(fingerprint)?.length)) return keys;
+  for (const [fingerprint, baseRows] of before) {
+    const headRows = after.get(fingerprint)!;
+    const rows = [...baseRows, ...headRows];
+    if (baseRows.length === 1) {
+      const old = baseRows[0]!, next = headRows[0]!;
+      // When the ordinal changes, the same callback can come from editing
+      // both registrations in place. Require the same executed callsite.
+      if ((old.occurrence ?? 0) === (next.occurrence ?? 0) || (old.registrationSource && old.sourceLine
+        && old.registrationSource === next.registrationSource && old.sourceLine === next.sourceLine)) {
+        for (const site of rows) keys.set(site, JSON.stringify(["call", fingerprint]));
+      }
+    } else if (oneSourceLine(baseRows) && oneSourceLine(headRows)) {
+      // Parameterized rows share a callsite. Keep row order within the
+      // unchanged registration, as recorded by the complete JUnit inventory.
+      const ordinals = (sites: TestSite[]) => sites.map(site => site.occurrence ?? 0).sort();
+      if (JSON.stringify(ordinals(baseRows)) === JSON.stringify(ordinals(headRows))) {
+        for (const site of rows) keys.set(site, JSON.stringify(["row", fingerprint, site.occurrence ?? 0]));
+      }
+    } else {
+      // A shared fingerprint across callsites needs evidence from the source
+      // actually run. An ordinal cannot tell those callsites apart.
+      for (const site of rows) if (site.registrationIdentity) keys.set(site, site.registrationIdentity);
+    }
+  }
+  return keys;
+}
+
+/** Complete reports consume failures by name and, for namesakes, registration. */
 export function compareTests(base: TestRun, head: TestRun, onMatch?: (head: TestSite, base: TestSite) => void) {
   const completeBase = new Set(base.completed), completeHead = new Set(head.completed);
   const completePair = (site: TestSite) => completeBase.has(site.file) && completeHead.has(site.file);
   const before = indexTestOutcomes(base), after = indexTestOutcomes(head);
-  const modes = new Map<string, ReturnType<typeof duplicateMatchMode>>();
+  const registrationKeys = new Map<string, Map<TestSite, string> | null>();
   const identity = (site: TestSite) => {
     if (site.kind !== "test" || !completePair(site)) return comparableSite(site) ? comparisonKey(site) : undefined;
     const name = testNameKey(site);
     const baseGroup = before.get(name), headGroup = after.get(name);
     if (!baseGroup || !headGroup) return name;
-    let mode = modes.get(name);
-    if (!mode) { mode = duplicateMatchMode(baseGroup, headGroup); modes.set(name, mode); }
-    if (mode === "count") return name;
-    if (mode === "registration") return JSON.stringify([name, registrationKey(site)]);
-    return undefined;
+    let keys = registrationKeys.get(name);
+    if (keys === undefined) {
+      const baseSites = registeredSites(baseGroup), headSites = registeredSites(headGroup);
+      keys = baseSites.length === 1 && headSites.length === 1
+        && !baseGroup.skipped.length && !headGroup.skipped.length && !baseSites[0]!.ambiguous && !headSites[0]!.ambiguous
+        ? null : duplicateRegistrationKeys(baseSites, headSites);
+      registrationKeys.set(name, keys);
+    }
+    if (keys === null) return name;
+    const registration = keys.get(site);
+    return registration === undefined ? undefined : JSON.stringify([name, registration]);
   };
   const remaining = new Map<string, TestSite[]>();
   for (const site of [...base.failures].reverse()) {
@@ -511,11 +553,12 @@ export function compareTests(base: TestRun, head: TestRun, onMatch?: (head: Test
 /** Bun's JUnit format retains describe ancestry and handles multiline/escaped names.
  * Validate totals; a truncated report must never certify a baseline.
  */
-export function parseReport(xml: string, output: string, file: string, root: string, filtered: boolean | string = false): Omit<TestRun, "elapsedMs" | "completed"> & { cleanupFailure?: string } {
+export function parseReport(xml: string, output: string, file: string, root: string, filtered: boolean | string = false,
+  sourceOverride?: string): Omit<TestRun, "elapsedMs" | "completed"> & { cleanupFailure?: string } {
   const selection = typeof filtered === "string" ? filtered : filtered ? "filtered" : "full";
   const failures: TestSite[] = [], passed: TestSite[] = [], skippedSites: TestSite[] = [];
   const sourcePath = path.resolve(root, file);
-  const source = existsSync(sourcePath) ? readFileSync(sourcePath, "utf8") : undefined;
+  const source = sourceOverride ?? (existsSync(sourcePath) ? readFileSync(sourcePath, "utf8") : undefined);
   const sourceLines = source?.split(/\r?\n/) ?? [];
   let cleanupFailure: string | undefined;
   let tests = 0, namedFailures = 0, skipped = 0;
@@ -579,14 +622,38 @@ export function parseReport(xml: string, output: string, file: string, root: str
   parser.write(xml).close();
   // Complete reports establish multiplicity. Keep the ambiguous registration
   // marker for incomplete reports and named-case flake confirmations.
-  const duplicates = [...failures, ...passed, ...skippedSites].filter(site =>
-    site.kind === "test" && (testcaseOccurrences.get(JSON.stringify([site.suitePath ?? [], site.name])) ?? 0) > 1);
-  const lines = new Set(duplicates.flatMap(site => site.sourceLine ? [site.sourceLine] : []));
+  const duplicates = [...indexTestOutcomes({ failures, passed, skipped: skippedSites }).values()]
+    .map(registeredSites).filter(sites => sites.length > 1);
+  const lines = new Set(duplicates.flat().flatMap(site => site.sourceLine ? [site.sourceLine] : []));
   const evidence = source === undefined || !lines.size ? undefined : registrationFingerprints(root, sourcePath, source, lines);
-  for (const site of duplicates) {
-    site.ambiguous = true;
-    const parsed = site.sourceLine && evidence?.get(site.sourceLine);
-    if (parsed) site.registrationFingerprint = parsed;
+  const sourceDigest = source === undefined || !evidence?.size ? undefined : digest(source);
+  for (const sites of duplicates) {
+    for (const site of sites) {
+      site.ambiguous = true;
+      const parsed = site.sourceLine && evidence?.get(site.sourceLine);
+      if (parsed) {
+        site.registrationFingerprint = parsed;
+        site.registrationSource = sourceDigest;
+      }
+    }
+    for (const [fingerprint, rows] of registrationsByFingerprint(sites) ?? []) {
+      if (rows.length === 1) {
+        rows[0]!.registrationIdentity = JSON.stringify(["call", fingerprint]);
+      } else if (!oneSourceLine(rows) && sourceDigest) {
+        // Identical calls can be distinguished by their locations only when
+        // both reports ran the same source. Repeated rows on one line still
+        // have no individual identity that can follow them across a reorder.
+        const counts = new Map<number, number>();
+        for (const { sourceLine } of rows) {
+          if (sourceLine) counts.set(sourceLine, (counts.get(sourceLine) ?? 0) + 1);
+        }
+        for (const site of rows) {
+          if (site.sourceLine && counts.get(site.sourceLine) === 1) {
+            site.registrationIdentity = JSON.stringify(["source", fingerprint, sourceDigest, site.sourceLine]);
+          }
+        }
+      }
+    }
   }
   if (!totals || !/^\d+$/.test(totals.tests ?? "") || !/^\d+$/.test(totals.failures ?? "")
     || tests !== Number(totals.tests) || namedFailures !== Number(totals.failures)

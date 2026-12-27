@@ -1,13 +1,40 @@
 import { expect, test, afterAll, afterEach, beforeAll } from "bun:test";
 import { writeFileSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { attributeBatchTests, halveMembers, report, git, MAX_REQUIRED_CHECK_POLLS, MAX_TEST_CONFIRMATION_RUNS, commandRunner } from "./merge-batch";
-import { batchView, recorded, site, cleanupBatchFixtures, extendPr, fixture, isBatchMerge, isolateBatchGateLocks, landingFixture, restartBatch, successfulCommand, testResult } from "./merge-batch.fixture";
+import { attributeBatchTests, halveMembers, compareBatchTests, report, git, MAX_REQUIRED_CHECK_POLLS, MAX_TEST_CONFIRMATION_RUNS, commandRunner } from "./merge-batch";
+import { batchView, recorded, site, cleanupBatchFixtures, extendPr, fixture, isBatchMerge, isolateBatchGateLocks, realTests, reorderedNamesakes, landingFixture, restartBatch, successfulCommand, testResult } from "./merge-batch.fixture";
 
 afterEach(cleanupBatchFixtures);
 let restoreGateLocks: () => void;
 beforeAll(() => { restoreGateLocks = isolateBatchGateLocks(); });
 afterAll(() => restoreGateLocks());
+
+test.each([false, true])("the real sampler reports a reordered namesake as introduced (shared fingerprint: %s)", async shared => {
+  const f = landingFixture("green", realTests);
+  const { file } = reorderedNamesakes(f, shared);
+  const head = f.addPr(12, "order.js", "exports.reversed = true;\n");
+  const built = await f.batch.build(`12@${head}`);
+  const base = await f.batch["testSubject"](built, [file]);
+  const corpus = { [file]: readFileSync(join(built.work, file)).toString("base64") };
+  const candidate = await f.batch["testSample"](built.work, [file], corpus);
+
+  const locations = (sites: typeof base.failures) => sites.map(site => [site.sourceLine, site.occurrence]);
+  expect(locations(base.failures)).toEqual([[11, 0]]);
+  expect(locations(base.passed)).toEqual([[28, 1]]);
+  expect(locations(candidate.failures)).toEqual([[28, 0]]);
+  expect(locations(candidate.passed)).toEqual([[11, 1]]);
+  const fingerprints = [...base.failures, ...base.passed, ...candidate.failures, ...candidate.passed]
+    .map(site => site.registrationFingerprint);
+  expect(fingerprints.every(Boolean)).toBeTrue();
+  expect(new Set(fingerprints).size).toBe(shared ? 1 : 2);
+  expect(compareBatchTests(base, candidate)).toEqual({
+    preExisting: [], introduced: candidate.failures, uncompared: [],
+  });
+  const unchanged = await f.batch["testSubject"](built, [file]);
+  expect(compareBatchTests(base, unchanged)).toEqual({
+    preExisting: unchanged.failures, introduced: [], uncompared: [],
+  });
+}, 60_000);
 
 test("landing uses hosted checks and leaves optional local test execution out", async () => {
   const f = landingFixture("green", undefined, fixture => {
