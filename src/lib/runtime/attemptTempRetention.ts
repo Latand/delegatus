@@ -1,3 +1,4 @@
+import { darwinTreeIdle } from "./attemptDarwinScan";
 import { attemptTempRemaining, checkAttemptTempDeadline, sweepMonotonicNow, withAttemptTempDeadline, ATTEMPT_TEMP_REPLY_MARGIN_MS } from "./attemptTempDeadline";
 import fs from "node:fs";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
@@ -100,7 +101,9 @@ export const PRESSURE_INVENTORY_PAGE = 512;
 /** Visits that may resume one root's interrupted removal within a pass. */
 const PASS_RESUMES_PER_ROOT = 8;
 export function attemptTempRootWindow(bytes: number) {
-  return Math.min(ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS, ATTEMPT_TEMP_ROOT_BUDGET_MS + Math.floor(Math.max(0, bytes) / 1024 ** 3) * 1000);
+  // A Darwin dispatch includes a fresh process census and vnode inventory.
+  const minimum = process.platform === "darwin" ? 15_000 : ATTEMPT_TEMP_ROOT_BUDGET_MS;
+  return Math.min(ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS, minimum + Math.floor(Math.max(0, bytes) / 1024 ** 3) * 1000);
 }
 /** One pressure pass: an inventory fixed when the pass starts, ordered by
  * recorded size and age, and a durable position.
@@ -1078,7 +1081,7 @@ function initialRootReport(store: AttemptTempStore, options: AttemptTempSweepOpt
     evidenceSelections: {} as Record<string, AttemptEvidenceSelection>,
     bytes: store.bytes(), reclaimedBytes: 0, capBytes, configuredCapBytes, overCapBytes: 0, inventoryWalks: 0, outcomes: [] as Outcome[],
     pressure, lowSpace, freeBytes, lowSpaceThresholdBytes: ATTEMPT_TEMP_LOW_SPACE_BYTES, spaceError,
-    rootBudgetMs: pressure || options.scheduledOnly ? ATTEMPT_TEMP_ROOT_BUDGET_MS : null,
+    rootBudgetMs: pressure || options.scheduledOnly ? attemptTempRootWindow(0) : null,
     rootPageLimit: pressure ? null : budget,
     /** Every root the ledger holds for the operator, not only this page's. */
     blocked: { roots: 0, bytes: 0, listed: [] as BlockedRoot[] },
@@ -1136,7 +1139,8 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
   // the last few seconds. Each destructive step below still waits for
   // `unchangedAll`, which reads every inventoried directory again.
   const routinePage = options.scheduledOnly && !options.selection;
-  const inventory = new RepositoryLinkInventory({ now, budgetMs: routinePage ? remaining() : Math.min(30_000, remaining()),
+  const inventory = new RepositoryLinkInventory({ now, verifyPrivateBoundaries: !!options.scheduledOnly || !!options.cleaner,
+    budgetMs: routinePage ? remaining() : Math.min(30_000, remaining()),
     walkMs: routinePage || options.cleaner?.overCap ? ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS : undefined,
     retained: options.checkoutReads, progress: options.checkoutProgress, validationReuseMs: options.checkoutReads ? 5_000 : 0 });
   const recovery = options.selection || remaining() <= 0
@@ -1473,15 +1477,21 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       const processScanKnown = (snapshot: ProcessScan) => {
         if (attemptProcessScanComplete(snapshot)) return true;
         disposition = "held";
-        reason = "process scan could not establish whether the root has a holder";
+        reason = snapshot.reason ?? "process scan could not establish whether the root has a holder";
         reasonCode = "process_scan_unverified";
         return false;
       };
       const processInputsClear = (directory: string) => {
-        if (!pressure && dispatchState !== "expired" && (dispatchState === undefined || !finished(dispatchState))) return true;
+        if (process.platform !== "darwin" && !inventory.hasPrivateBoundaries && !pressure && dispatchState !== "expired" && (dispatchState === undefined || !finished(dispatchState))) return true;
         const snapshot = options.scan([owner.directory, directory]);
         if (!processScanKnown(snapshot)) return false;
-        if (attemptProcessReferencesClear(owner.directory, directory, snapshot)) return true;
+        if ((process.platform === "darwin" || inventory.hasPrivateBoundaries) && !inventory.unchangedAll(snapshot)) {
+          reason = "checkout changed during process observation";
+          reasonCode = "checkout_changed";
+          return false;
+        }
+        if (attemptProcessReferencesClear(owner.directory, directory, snapshot)
+          && (process.platform !== "darwin" || directory === owner.directory || darwinTreeIdle(directory, snapshot))) return true;
         disposition = "live";
         reason = "live process reference at dispatch";
         reasonCode = "process_reference";
@@ -1640,7 +1650,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
           store.rootEligible(owner.directory, false);
           disposition = "evidence"; reason = "mounted tree"; reasonCode = "mount_boundary"; return false;
         }
-        const proof = pressure || state === "expired" || options.mode === "dry-run" ? await protectedTree(directory) : null;
+        const proof = process.platform === "darwin" || pressure || state === "expired" || options.mode === "dry-run" ? await protectedTree(directory) : null;
         const protection: AttemptProtection = proof?.protection ?? { current: () => true };
         namespaceProtection = protection.namespace;
         const treeHold = proof ? proof.hold : await attemptTreeHold(directory, owner.directory, { budgetMs: remaining(), bytes });
