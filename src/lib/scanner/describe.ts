@@ -26,6 +26,7 @@ import type { Engine, Fmt, RootKey, TranscriptEngine } from "../types";
 import { cleanTitle } from "../title";
 import { globalCache } from "./caches";
 import { nativeCodexSessionMetaResult } from "./codexNative";
+import { bindScannerCaches, fileBinding, type FileDescriptionIdentity } from "./fileIdentity";
 import { HEAD_READ_CHUNK_BYTES, headFingerprint, readHead, type HeadReadResult } from "./head";
 import { readJsonResult, recordValue, recordsValue, stringValue } from "./json";
 import { openclawMessage } from "./openclawNative";
@@ -51,13 +52,7 @@ export interface FileDescription {
   fmt: Fmt;
 }
 
-export interface FileDescriptionIdentity {
-  size: number;
-  mtimeMs: number;
-  sidecarSize: number | null;
-  sidecarMtimeMs: number | null;
-  complete: boolean;
-}
+export type { FileDescriptionIdentity } from "./fileIdentity";
 
 export interface FileDescriptionResult {
   description: FileDescription;
@@ -140,7 +135,7 @@ const sessionStartedAtCache = globalCache<HeadMetadataCache<string | null>>("ses
 
 const HEAD_BYTES = HEAD_READ_CHUNK_BYTES;
 
-function subagentSidecarPath(rootName: RootKey, pathname: string): string | null {
+export function subagentSidecarPath(rootName: RootKey, pathname: string): string | null {
   if (rootName !== "claude-projects" || !path.basename(pathname).startsWith("agent-") || !pathname.endsWith(".jsonl")) {
     return null;
   }
@@ -153,34 +148,33 @@ export function fileDescriptionIdentity(
   st: fs.Stats,
 ): FileDescriptionIdentity {
   const sidecarPath = subagentSidecarPath(rootName, pathname);
-  if (!sidecarPath) {
-    return { size: st.size, mtimeMs: st.mtimeMs, sidecarSize: null, sidecarMtimeMs: null, complete: true };
+  let sidecar: fs.Stats | null = null;
+  let complete = true;
+  if (sidecarPath) {
+    try {
+      sidecar = fs.statSync(sidecarPath);
+    } catch (error) {
+      complete = (error as NodeJS.ErrnoException).code === "ENOENT";
+    }
   }
-  try {
-    const sidecar = fs.statSync(sidecarPath);
-    return {
-      size: st.size,
-      mtimeMs: st.mtimeMs,
-      sidecarSize: sidecar.size,
-      sidecarMtimeMs: sidecar.mtimeMs,
-      complete: true,
-    };
-  } catch (error) {
-    return {
-      size: st.size,
-      mtimeMs: st.mtimeMs,
-      sidecarSize: null,
-      sidecarMtimeMs: null,
-      complete: (error as NodeJS.ErrnoException).code === "ENOENT",
-    };
-  }
+  const binding = fileBinding(st, sidecar);
+  bindScannerCaches(pathname, st, binding);
+  return {
+    size: st.size,
+    mtimeMs: st.mtimeMs,
+    sidecarSize: sidecar?.size ?? null,
+    sidecarMtimeMs: sidecar?.mtimeMs ?? null,
+    binding,
+    complete,
+  };
 }
 
 function sameFileDescriptionIdentity(left: FileDescriptionIdentity, right: FileDescriptionIdentity): boolean {
   return left.size === right.size
     && left.mtimeMs === right.mtimeMs
     && left.sidecarSize === right.sidecarSize
-    && left.sidecarMtimeMs === right.sidecarMtimeMs;
+    && left.sidecarMtimeMs === right.sidecarMtimeMs
+    && left.binding === right.binding;
 }
 
 function readSearchHead(pathname: string, size: number): { text: string; read: number } | null {
@@ -1615,6 +1609,12 @@ function resolveProjectOverlay(
   };
   if (cwdAuthoritative && !singlePass) projectOverlayCache.set(pathname, { ...overlay, stateKey, cwd });
   return overlay;
+}
+
+/** What a transcript's own header and sidecar say, without a project: that
+    needs documents no read of one conversation may open. */
+export function describeTranscriptHeader(rootName: RootKey, pathname: string, st: fs.Stats, identity: FileDescriptionIdentity) {
+  return deriveTranscriptMetadata(rootName, pathname, st, identity);
 }
 
 /** Refresh state-backed project attribution from a durable complete summary.

@@ -1,4 +1,3 @@
-import type { Stats } from "node:fs";
 import { lstat } from "node:fs/promises";
 import path from "node:path";
 
@@ -7,74 +6,89 @@ import type { readConversationEntry } from "@/lib/agent/registry";
 import { overlayAttentionDismissals } from "@/lib/attention/dismissals";
 import { UNRESOLVED_PROJECT } from "@/lib/projects/identity";
 import { applyEntryTitle } from "@/lib/session/titleStore";
-import type { FileEntry } from "@/lib/types";
-import { transcriptEngineForRoot, warmTranscriptTail } from "./activity";
-import { catalogEntryToFileEntry, conversationCatalogEntry } from "./conversationCatalog";
-import { describe } from "./describe";
-import { pendingQuestionFor } from "./questions";
+import type { FileEntry, RootKey } from "@/lib/types";
+import { transcriptEngineForRoot } from "./activity";
+import { catalogEntryToFileEntry } from "./conversationCatalog";
+import { describeTranscriptHeader, subagentSidecarPath } from "./describe";
+import type { FileDescriptionIdentity } from "./fileIdentity";
+import { readProjectCatalogFile } from "./projectCatalogStore";
 import { pathAllowedWithRoots, scanRootEntries } from "./roots";
-import { hydrateTranscriptFacts } from "./transcriptFacts";
+import { applyTranscriptFacts, readTranscriptFacts, storedTranscriptFacts, type TranscriptFacts } from "./transcriptFacts";
 import { createTranscriptPathCanonicalizer } from "./transcriptIdentity";
+import { withOpenTranscript, withTranscriptWindow, type OpenTranscript } from "./transcriptWindow";
 
 export type EntryTarget = Extract<Awaited<ReturnType<typeof readConversationEntry>>, { path: string }>;
 
-/** The file itself, never what a link at that name points to. */
-async function regularFile(pathname: string): Promise<Stats | null> {
-  const found = await lstat(pathname).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
-    throw error;
-  });
-  return found?.isFile() ? found : null;
+type ConversationRootKey = Exclude<RootKey, "claude-tasks">;
+
+interface Description {
+  header: { title: string; worktree?: string; kind: string; fmt: FileEntry["fmt"] };
+  /** What the file itself says about its project. */
+  project: { project?: string; cwd?: string };
+  facts: TranscriptFacts;
 }
 
-/** Describes one transcript from its own header, its tail window and its keyed
-    registry record. Nothing is discovered, linked or listed, so the work grows
-    with this conversation only. A reading this path cannot establish is left
-    out of the answer, and a board row the client already holds keeps it. */
+/** The catalog row as an unfinished entry, for the readers that take one. */
+function bareEntry(root: ConversationRootKey, directory: string, pathname: string, identity: FileDescriptionIdentity, header: Description["header"]) {
+  return catalogEntryToFileEntry({
+    ...header, project: UNRESOLVED_PROJECT, engine: transcriptEngineForRoot(root), root, name: path.relative(directory, pathname),
+    path: pathname, firstPrompt: "", size: identity.size, mtime: identity.mtimeMs / 1000,
+  });
+}
+
+/** What the last catalog pass wrote about exactly this file, or the same facts
+    from at most 64 KiB of its head, its tail and its sidecar each. Null while
+    the file is being replaced. */
+async function describeTranscript(root: ConversationRootKey, directory: string, pathname: string, transcript: OpenTranscript): Promise<Description | null> {
+  const { identity } = transcript;
+  const row = readProjectCatalogFile(pathname, identity);
+  const stored = storedTranscriptFacts(row?.facts);
+  if (row && stored?.questionProven) {
+    return { header: { title: row.title!, worktree: row.worktree, kind: row.kind, fmt: row.fmt! }, project: { project: row.project, cwd: row.cwd ?? undefined }, facts: stored };
+  }
+  const window = await transcript.read();
+  if (!window) return null;
+  return withTranscriptWindow(window, () => {
+    const { metadata } = describeTranscriptHeader(root, pathname, transcript.stat, { ...identity, complete: true });
+    const header = { title: metadata.title, kind: metadata.kind, fmt: metadata.fmt };
+    return {
+      header, project: row ? { project: row.project } : { cwd: metadata.cwd },
+      facts: readTranscriptFacts(bareEntry(root, directory, pathname, identity, header), { tailOnly: window.clipped }),
+    };
+  });
+}
+
+/** Describes one transcript from its own catalog row or its own bytes, and its
+    keyed registry record. Nothing is discovered, linked or listed, so the work
+    grows with this conversation only. A reading this path cannot establish is
+    left out of the answer, and a board row the client already holds keeps it. */
 export async function describeEntry(target: EntryTarget, signal: AbortSignal) {
   const roots = scanRootEntries();
   if (!target.path.endsWith(".jsonl") || !pathAllowedWithRoots(target.path, roots)) return null;
-  const pathname = conversationCatalogEntry(target.path) ? target.path
-    : createTranscriptPathCanonicalizer(roots.map(([, directory]) => directory))(target.path);
-  const root = roots.filter(([name, directory]) => name !== "claude-tasks" && pathname.startsWith(directory + path.sep))
+  const pathname = createTranscriptPathCanonicalizer(roots.map(([, directory]) => directory))(target.path);
+  const root = roots.filter((entry): entry is [ConversationRootKey, string] => entry[0] !== "claude-tasks" && pathname.startsWith(entry[1] + path.sep))
     .sort((left, right) => right[1].length - left[1].length)[0];
   if (!root) return null;
   const engine = transcriptEngineForRoot(root[0]);
   const registered = target.kind === "ready" ? target : null;
   if (registered && registered.engine !== engine) return null;
-
-  // A live agent appends while this reads. Take the window again on a newer
-  // size; after the third the answer stands without turn evidence.
-  let before: Stats | null = null;
-  let complete = false;
-  for (let attempt = 0; !complete && attempt < 3; attempt += 1) {
+  return withOpenTranscript(pathname, subagentSidecarPath(root[0], pathname), signal, async (transcript) => {
+    const described = await describeTranscript(root[0], root[1], pathname, transcript);
     signal.throwIfAborted();
-    before = await regularFile(pathname);
-    if (!before) return null;
-    complete = await warmTranscriptTail(pathname, before);
-  }
-  if (!before) return null;
+    if (!described) throw new Error("the transcript was replaced while it was read");
+    return entryAnswer(registered, bareEntry(root[0], root[1], pathname, transcript.identity, described.header), described, transcript);
+  });
+}
 
-  const catalogued = conversationCatalogEntry(pathname);
-  const size = before.size;
-  const mtime = before.mtimeMs / 1000;
-  let native = catalogued;
-  if (!native) {
-    const header = describe(root[0], root[1], pathname, before, undefined, undefined, { readOnly: true });
-    if (header.engine !== engine) return null;
-    native = { project: UNRESOLVED_PROJECT, worktree: header.worktree, title: header.title, engine, kind: header.kind,
-      fmt: header.fmt, root: root[0], name: path.relative(root[1], pathname), path: pathname, firstPrompt: "", size, mtime };
-  }
+function entryAnswer(registered: Extract<EntryTarget, { kind: "ready" }> | null, file: Partial<FileEntry> & FileEntry, described: Description, transcript: OpenTranscript) {
+  const pathname = file.path;
+  const mtime = file.mtime;
   const profile = registered?.profile ?? null;
-  const project = conversationProjectKey(registered?.ownership, profile, catalogued ? { project: catalogued.project } : {});
-  const file: Partial<FileEntry> & ReturnType<typeof catalogEntryToFileEntry> =
-    catalogEntryToFileEntry({ ...native, project: project ?? UNRESOLVED_PROJECT, size, mtime });
+  const project = conversationProjectKey(registered?.ownership, profile, described.project);
+  file.project = project ?? UNRESOLVED_PROJECT;
   file.pid = registered?.pid ?? null;
   if (file.pid !== null) file.proc = "running";
-  if (complete) {
-    hydrateTranscriptFacts(file, { tailOnly: true });
-    if (file.pid !== null) file.pendingQuestion = pendingQuestionFor(file);
-  }
+  applyTranscriptFacts(file, described.facts);
   if (registered) {
     file.conversationId = registered.id;
     file.generation = registered.generation;
@@ -96,7 +110,7 @@ export async function describeEntry(target: EntryTarget, signal: AbortSignal) {
   }
   file.title = file.title.slice(0, 2_048);
   applyEntryTitle(file, registered?.aliases ?? [], registered?.paths ?? []);
-  overlayAttentionDismissals([file]);
+  const dismissalRead = overlayAttentionDismissals([file]);
 
   const answer: Partial<FileEntry> = file;
   delete answer.parent;
@@ -106,12 +120,15 @@ export async function describeEntry(target: EntryTarget, signal: AbortSignal) {
     delete answer.proc;
     delete answer.pendingQuestion;
   }
-  for (const key of ["model", "launchModel", "effort", "ctx", "plan", "goal"] as const) if (answer[key] == null) delete answer[key];
+  for (const key of ["model", "launchModel", "effort", "ctx", "plan", "goal", "lastTurn", "pendingWakeup"] as const) if (answer[key] == null) delete answer[key];
 
-  const { dev, ino } = before;
+  const { stat } = transcript;
   const unchanged = async () => {
-    const after = await regularFile(pathname);
-    return after?.dev === dev && after.ino === ino;
+    const after = await lstat(pathname).catch(() => null);
+    return after !== null && after.isFile() && after.dev === stat.dev && after.ino === stat.ino && after.size >= stat.size
+      && (after.size > stat.size || after.ctimeMs === stat.ctimeMs);
   };
-  return { file: answer, project, unchanged, attention: { complete } };
+  /* What waits on the operator is settled only when the transcript says so and
+     the record of what they already dismissed could be read. */
+  return { file: answer, project, unchanged, attention: { complete: described.facts.questionProven && dismissalRead } };
 }

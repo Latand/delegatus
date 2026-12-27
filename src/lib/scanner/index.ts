@@ -20,6 +20,7 @@ import type { ConversationCatalogEntry } from "./conversationCatalog";
 import { discoverFiles, discoverFilesWithProjectCatalog } from "./discover";
 import { describeFile } from "./describe";
 import { durableServiceTierIndexForPaths, entryEffort, entryServiceTier } from "./effort";
+import { bindScannerCaches } from "./fileIdentity";
 import { linkEntries } from "./links";
 import { agentProcesses, outputHolders, resourceAgentProcesses, resourceOutputHolders } from "./process";
 import { pendingQuestionFor } from "./questions";
@@ -239,6 +240,7 @@ function refreshEntryIdentity(entry: FileEntry): boolean {
     return false;
   }
   if (!stat.isFile()) return false;
+  if (!entry.path.includes(`${path.sep}subagents${path.sep}`)) bindScannerCaches(entry.path, stat);
   if (stat.size === entry.size && stat.mtimeMs / 1000 === entry.mtime) return true;
   const root = path.resolve(entry.path.slice(0, -entry.name.length));
   const current = describeFile(entry.root, root, entry.path, stat);

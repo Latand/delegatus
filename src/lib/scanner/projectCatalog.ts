@@ -25,7 +25,8 @@ import {
 import { projectSuccessionFor, recordProjectSuccessions } from "@/lib/projects/succession";
 
 import type { Engine, Fmt, ProjectCatalogEntry, RootKey } from "../types";
-import { replaceConversationCatalog, type ConversationCatalogEntry } from "./conversationCatalog";
+import { transcriptEngineForRoot } from "./activity";
+import { catalogEntryToFileEntry, replaceConversationCatalog, type ConversationCatalogEntry } from "./conversationCatalog";
 import {
   describeFile,
   fileDescriptionIdentity,
@@ -35,6 +36,7 @@ import {
 } from "./describe";
 import type { RawEntry } from "./discover";
 import {
+  describesFile,
   isConversation,
   PROJECT_SUMMARY_VERSION,
   readProjectCatalog,
@@ -42,6 +44,7 @@ import {
   type CachedProjectFile,
 } from "./projectCatalogStore";
 import { PROJECT_RESOLUTION_VERSION, projectResolutionStateKey } from "./projectState";
+import { storeTranscriptFacts } from "./transcriptFacts";
 
 export type ParsedFileSummary = FileDescription;
 
@@ -145,7 +148,7 @@ export async function currentProjectAttributions(
       verified = false;
       return;
     }
-    const file = cachedFile(entry, index, stateKey);
+    const file = cachedFile(entry, index, stateKey, false);
     if (file.summaryVersion !== PROJECT_SUMMARY_VERSION) {
       verified = false;
       return;
@@ -193,7 +196,18 @@ function fallbackTitle(raw: RawEntry, kind: string): string {
   return "Background task " + filename.split(".")[0];
 }
 
-function cachedFile(raw: RawEntry, state: ProjectCatalogState, stateKey: string): ProjectCatalogFile {
+/** What the transcript itself says, from the readers the board uses, kept with
+    the row so that one conversation opens without the board. */
+function describeFacts(raw: RawEntry, meta: FileDescription): string {
+  if (!raw.path.endsWith(".jsonl") || raw.rootName === "claude-tasks" || raw.rootName === "opencode-sessions" || meta.engine === "shell") return "";
+  return storeTranscriptFacts(catalogEntryToFileEntry({
+    path: raw.path, root: raw.rootName, name: path.relative(raw.root, raw.path), project: meta.project, title: meta.title, firstPrompt: "",
+    engine: transcriptEngineForRoot(raw.rootName), kind: meta.kind, fmt: meta.fmt, mtime: raw.st.mtimeMs / 1000, size: raw.st.size,
+  }));
+}
+
+/** `keepsFacts`: the pass writes its rows, so they carry what the transcript says. */
+function cachedFile(raw: RawEntry, state: ProjectCatalogState, stateKey: string, keepsFacts: boolean): ProjectCatalogFile {
   if (raw.rootName === "opencode-sessions") {
     return {
       ...raw.description,
@@ -202,6 +216,8 @@ function cachedFile(raw: RawEntry, state: ProjectCatalogState, stateKey: string)
       size: raw.st.size,
       mtimeMs: raw.st.mtimeMs,
       stateKey,
+      binding: "",
+      facts: "",
       summaryVersion: PROJECT_SUMMARY_VERSION,
       session: true,
       projectRoot: raw.description.projectRoot ?? null,
@@ -212,13 +228,7 @@ function cachedFile(raw: RawEntry, state: ProjectCatalogState, stateKey: string)
   /* A record names its own state key only when it differs from the catalog's. */
   const cachedStateKey = cached?.stateKey ?? state.stateKey;
   const identity = fileDescriptionIdentity(raw.rootName, raw.path, raw.st);
-  const durableSummaryMatches = identity.complete
-    && cached?.summaryVersion === PROJECT_SUMMARY_VERSION
-    && cached.size === raw.st.size
-    && cached.mtimeMs === raw.st.mtimeMs
-    && cached.sidecarSize === identity.sidecarSize
-    && cached.sidecarMtimeMs === identity.sidecarMtimeMs
-    && cached.projectRoot !== undefined;
+  const durableSummaryMatches = cached !== undefined && describesFile(cached, identity) && cached.projectRoot !== undefined;
   if (durableSummaryMatches && (
     state.resolutionVersion !== PROJECT_RESOLUTION_VERSION
     || cachedStateKey !== stateKey
@@ -263,10 +273,7 @@ function cachedFile(raw: RawEntry, state: ProjectCatalogState, stateKey: string)
     cached &&
     cached.size === raw.st.size &&
     cached.mtimeMs === raw.st.mtimeMs &&
-    (cached.summaryVersion !== PROJECT_SUMMARY_VERSION || (
-      cached.sidecarSize === identity.sidecarSize &&
-      cached.sidecarMtimeMs === identity.sidecarMtimeMs
-    )) &&
+    (cached.summaryVersion !== PROJECT_SUMMARY_VERSION || durableSummaryMatches) &&
     cachedStateKey === stateKey &&
     cached.projectRoot !== undefined
   ) {
@@ -281,6 +288,8 @@ function cachedFile(raw: RawEntry, state: ProjectCatalogState, stateKey: string)
         summaryIncomplete: refreshProjectMetadata && !described.complete ? true : undefined,
         sidecarSize: identity.sidecarSize,
         sidecarMtimeMs: identity.sidecarMtimeMs,
+        binding: identity.binding,
+        facts: keepsFacts && described.complete ? describeFacts(raw, meta) : undefined,
         path: raw.path,
         project: refreshProjectMetadata ? meta.project || "other" : cached.project,
         projectName: refreshProjectMetadata
@@ -328,6 +337,8 @@ function cachedFile(raw: RawEntry, state: ProjectCatalogState, stateKey: string)
     mtimeMs: raw.st.mtimeMs,
     sidecarSize: identity.sidecarSize,
     sidecarMtimeMs: identity.sidecarMtimeMs,
+    binding: identity.binding,
+    facts: keepsFacts && described.complete ? describeFacts(raw, meta) : undefined,
     stateKey,
     project: prior?.project ?? (meta.project || "other"),
     projectName: prior?.projectName ?? meta.projectName,
@@ -439,7 +450,7 @@ export async function projectCatalogSnapshotFromRaw(raw: RawEntry[], options: {
     previousProjects.set(entry.path, previous?.project);
     previousFolders.set(entry.path, [previous?.projectRoot, previous?.cwd]);
   });
-  const files = await mapCooperatively(raw, (entry) => cachedFile(entry, state, stateKey));
+  const files = await mapCooperatively(raw, (entry) => cachedFile(entry, state, stateKey, persistIndex));
   const complete = options.complete !== false && files.every((file) => file.summaryVersion === PROJECT_SUMMARY_VERSION);
   const claudeSessionProjects = new Map<string, string>();
   await forEachCooperatively(raw, (entry, index) => {
@@ -464,6 +475,8 @@ export async function projectCatalogSnapshotFromRaw(raw: RawEntry[], options: {
       mtimeMs: file.mtimeMs,
       sidecarSize: file.sidecarSize,
       sidecarMtimeMs: file.sidecarMtimeMs,
+      binding: file.binding,
+      facts: file.facts,
       stateKey: file.stateKey,
       project: file.project,
       projectName: file.projectName,

@@ -28,6 +28,7 @@ import { assertStateStartupMutation } from "@/lib/stateOwnership";
 
 import type { Engine, Fmt } from "../types";
 import type { RawEntry } from "./discover";
+import type { FileDescriptionIdentity } from "./fileIdentity";
 
 /*
  * The project catalog in `state.sqlite`: what the scanner learned about each
@@ -66,8 +67,10 @@ const FILE_PREFIX = "f:";
 
 /** Project-summary semantic version. Bumped to 3 for issue #339 so a restart
     re-derives engine-native subagent titles and never replays a pre-#339
-    generic title or a phantom bookkeeping card. */
-export const PROJECT_SUMMARY_VERSION = 4 as const;
+    generic title or a phantom bookkeeping card. Bumped to 5 for issue #4280:
+    a row also says which file it describes and what its transcript says, so one
+    conversation opens from its own row. */
+export const PROJECT_SUMMARY_VERSION = 5 as const;
 
 export type CachedProjectFile = {
   summaryVersion?: typeof PROJECT_SUMMARY_VERSION;
@@ -77,6 +80,11 @@ export type CachedProjectFile = {
   mtimeMs: number;
   sidecarSize?: number | null;
   sidecarMtimeMs?: number | null;
+  /** Which file and sidecar the sizes and times belong to (`fileBinding`). */
+  binding?: string;
+  /** The transcript's own facts as one string (`storeTranscriptFacts`); empty
+      where a file has none. */
+  facts?: string;
   /** Absent: the catalog's own state key (`meta.stateKey`). */
   stateKey?: string;
   project: string;
@@ -96,7 +104,7 @@ export type CachedProjectFile = {
 };
 
 const FILE_FIELDS = [
-  "summaryVersion", "summaryIncomplete", "rootName", "size", "mtimeMs", "sidecarSize", "sidecarMtimeMs",
+  "summaryVersion", "summaryIncomplete", "rootName", "size", "mtimeMs", "sidecarSize", "sidecarMtimeMs", "binding", "facts",
   "project", "projectName", "projectUnresolved", "projectRoot", "kind", "session", "worktree", "cwd",
   "sessionStartedAt", "nativeParentThreadId", "nativeForkSourceThreadId", "title", "engine", "fmt",
 ] as const satisfies readonly (keyof CachedProjectFile)[];
@@ -154,7 +162,11 @@ export function decodeCatalogFile(value: unknown): CachedProjectFile | null {
     && nativeForkSourceThreadId !== undefined
     && file.projectRoot !== undefined
     && sidecarSize !== undefined
-    && sidecarMtimeMs !== undefined;
+    && sidecarMtimeMs !== undefined
+    /* An older release that takes over the inventory writes its own field list,
+       without these two. */
+    && typeof file.binding === "string"
+    && typeof file.facts === "string";
   return {
     summaryVersion: summaryComplete ? PROJECT_SUMMARY_VERSION : undefined,
     summaryIncomplete: !summaryComplete && file.summaryIncomplete === true ? true : undefined,
@@ -163,6 +175,8 @@ export function decodeCatalogFile(value: unknown): CachedProjectFile | null {
     mtimeMs: file.mtimeMs,
     sidecarSize,
     sidecarMtimeMs,
+    binding: typeof file.binding === "string" ? file.binding : undefined,
+    facts: typeof file.facts === "string" ? file.facts : undefined,
     ...(file.stateKey !== undefined ? { stateKey: file.stateKey } : {}),
     project: file.project,
     projectName: typeof file.projectName === "string"
@@ -637,6 +651,36 @@ export function readProjectCatalogRecords(filePath = projectCatalogLegacyPath())
     }
   }
   return written ? records : null;
+}
+
+/**
+ * One file's stored record by its exact key, for a reader that wants nothing
+ * else. Null unless this release wrote the record and it describes the very
+ * file `identity` was read from; the caller then reads that file itself.
+ */
+export function readProjectCatalogFile(pathname: string, identity: FileDescriptionIdentity, filePath = projectCatalogLegacyPath()): CachedProjectFile | null {
+  const key = `${FILE_PREFIX}${pathname}`;
+  const selection = readStateCollectionSelection(legacyDatabasePath(filePath), PROJECT_CATALOG_COLLECTION, { keys: [META_KEY, key] });
+  const rows = new Map<string, CatalogRow>();
+  for (const { key: name, valueJson } of selection?.rows ?? []) {
+    try {
+      const row = decodeRow(JSON.parse(valueJson));
+      if (row) rows.set(name, row);
+    } catch { return null; }
+  }
+  const file = rows.get(key)?.file;
+  return reusable(decodeMeta(rows.get(META_KEY)?.value)) && file && describesFile(file, identity) ? file : null;
+}
+
+/** Whether a complete stored record was derived from exactly this file. */
+export function describesFile(file: CachedProjectFile, identity: FileDescriptionIdentity): boolean {
+  return identity.complete
+    && file.summaryVersion === PROJECT_SUMMARY_VERSION
+    && file.size === identity.size
+    && file.mtimeMs === identity.mtimeMs
+    && file.sidecarSize === identity.sidecarSize
+    && file.sidecarMtimeMs === identity.sidecarMtimeMs
+    && file.binding === identity.binding;
 }
 
 /** The catalog's committed identity, for cache keys. */

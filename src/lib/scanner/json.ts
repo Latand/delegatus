@@ -1,6 +1,7 @@
 import fs from "node:fs";
 
 import { globalCache } from "./caches";
+import { sidecarWindow } from "./transcriptWindow";
 
 const jsonCache = globalCache<[number, number, Record<string, unknown> | null]>("json-v3");
 
@@ -10,6 +11,8 @@ export interface JsonReadResult {
 }
 
 export function readJsonResult(pathname: string): JsonReadResult {
+  const window = sidecarWindow(pathname);
+  if (window) return { value: window.value, complete: window.complete };
   let mtime: number;
   let size: number;
   try {

@@ -60,6 +60,11 @@ function argvEffort(entry: FileEntry): string | null {
   return null;
 }
 
+/** The tier the entry's live process was started with, or null. */
+export function processEffort(entry: FileEntry): string | null {
+  return normalizeEffort(argvEffort(entry));
+}
+
 /**
  * Reasoning-effort tier of a transcript entry, or null when undetectable.
  * Codex uses turn_context. Claude uses explicit argv first, then JSONL thinking
@@ -82,7 +87,7 @@ export function entryEffortResult(entry: FileEntry, tailOnly = false): EntryEffo
   ) {
     return { value: null, complete: true };
   }
-  const argv = normalizeEffort(argvEffort(entry));
+  const argv = processEffort(entry);
   if (entry.root === "claude-projects" && argv) return { value: argv, complete: true };
   const mtimeMs = entry.mtime * 1000;
   const cached = effortCache.get(entry.path);
