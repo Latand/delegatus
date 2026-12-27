@@ -52,7 +52,7 @@ import { pipelineHiddenFromBoard } from "./mobileBoardModel";
 import { RECEIPT_MS, showReceipt, type ReceiptTimers } from "./MobileReceipt";
 import { useTasksByIds } from "@/hooks/useTasksByIds";
 import { WorkLinksPanel } from "@/components/workLinks/WorkLinkChips";
-import { LaneReviewPhoneSheet } from "@/components/laneReview/LaneReviewPhoneSheet";
+import { LaneReviewPhoneSheet } from "@/components/onDemand/dialogs";
 import { useWorkLinks } from "@/components/workLinks/workLinksContext";
 import { MobileSheet, MobileSheetDivider, MobileSheetRow } from "./MobileSheet";
 import { MobileShell, type MobileShellHost, type SheetRenderer } from "./MobileShell";

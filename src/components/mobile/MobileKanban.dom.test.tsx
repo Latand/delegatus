@@ -15,7 +15,8 @@ import { fakeHistory } from "./mobileNavTestHistory";
 import { receipts, useReceipt } from "./MobileReceipt";
 import { resetTaskIconLoaderForTests } from "@/components/tasks/taskIconLoader";
 import { attentionKey } from "./phoneKanbanModel";
-import { resetPhoneKanbanPlaces } from "./phoneKanbanPlace";
+import { firstScreenCards, resetPhoneColumnFillForTests } from "./phoneColumnFill";
+import { readPlace, resetPhoneKanbanPlaces, writePlace } from "./phoneKanbanPlace";
 import { LONG_PRESS_MS } from "./swipeIntent";
 import { CARD_LIFT_MS } from "./phoneCardLift";
 import { timelineStorageKey } from "@/components/kanban/boardTimelineStore";
@@ -71,6 +72,7 @@ beforeEach(() => {
   dom.sessionStorage.clear();
   dom.localStorage.removeItem(timelineStorageKey("fixture"));
   resetPhoneKanbanPlaces();
+  resetPhoneColumnFillForTests("fixture");
   roots = [];
   receipts.dismiss();
 });
@@ -258,6 +260,113 @@ test("column tabs retain their counts and marks beside Timeline, opening on Assi
   /* The loose working conversation is under Not on a task. */
   expect(q(host, "[data-phone-kanban-unlinked]")!.textContent).toBe(en("kanban.notOnTask", { count: 1 }));
   expect(q(host, `[data-phone-card="lineage:${files[4]!.conversationId}"]`)!.textContent).toContain(en("mobile2.kanban.notOnTask"));
+});
+
+test("a cold board draws the open column's first screen at once, then the rest under it and the other columns, with whole counts from the first frame", async () => {
+  resetPhoneColumnFillForTests();
+  const many = Array.from({ length: 40 }, (_, index) => task(`a${index}`, "assigned"));
+  const others = [...Array.from({ length: 3 }, (_, index) => task(`i${index}`, "inbox")), task("w", "blocked")];
+  const { host, render } = mount({ files: [], tasks: [...many, ...others] });
+  const drawn = (status: TaskStatus) => [...host.querySelectorAll(`[data-phone-kanban-column="${status}"] [data-phone-card]`)];
+  const first = drawn("assigned");
+  expect(first).toHaveLength(firstScreenCards(844));
+  expect(host.querySelector('[data-phone-kanban-tab="assigned"] [data-phone-tab-count]')!.getAttribute("data-phone-tab-count")).toBe("40");
+  expect(host.querySelector('[data-phone-kanban-tab="inbox"] [data-phone-tab-count]')!.getAttribute("data-phone-tab-count")).toBe("3");
+  // A column still to be drawn says it is loading; an empty one says it is empty.
+  expect(drawn("inbox")).toHaveLength(0);
+  expect(host.querySelector('[data-phone-kanban-waiting="inbox"][aria-busy="true"]')).not.toBeNull();
+  expect(host.querySelector('[data-phone-kanban-empty="done"]')).not.toBeNull();
+  for (let turn = 0; turn < 100 && host.querySelector("[data-phone-kanban-waiting]"); turn++) await sleep(20);
+  expect(host.querySelector("[data-phone-kanban-waiting]")).toBeNull();
+  expect(drawn("assigned")).toHaveLength(40);
+  // The first cards are the same elements in the same places: nothing on screen moved.
+  expect(drawn("assigned").slice(0, first.length).every((card, index) => card === first[index])).toBe(true);
+  expect(drawn("inbox")).toHaveLength(3);
+  expect(drawn("blocked")).toHaveLength(1);
+  // The same board, opened again in this document, is whole in one frame. The last step is the empty Done column, which leaves no mark.
+  for (let turn = 0; turn < 50; turn++) {
+    await sleep(20);
+    render([...many, ...others], "elsewhere");
+    render([...many, ...others]);
+    if (drawn("assigned").length === 40) break;
+    await sleep(200);
+  }
+  expect(drawn("assigned")).toHaveLength(40);
+});
+
+/** Until the board has drawn every column. */
+async function wholeBoard(host: HTMLElement) {
+  for (let turn = 0; turn < 200 && host.querySelector("[data-phone-kanban-waiting]"); turn++) await sleep(20);
+  expect(host.querySelector("[data-phone-kanban-waiting]")).toBeNull();
+}
+const columnTasks = (...columns: [TaskStatus, number][]) => columns.flatMap(([status, count]) => Array.from({ length: count }, (_, index) => task(`${status}${index}`, status)));
+
+test("a column left before the board is whole keeps the cards it has drawn", async () => {
+  resetPhoneColumnFillForTests();
+  const { host } = mount({ files: [], tasks: columnTasks(["inbox", 20], ["assigned", 40], ["blocked", 20]) });
+  const drawn = (status: TaskStatus) => qa(host, `[data-phone-kanban-column="${status}"] [data-phone-card]`);
+  const left = drawn("assigned");
+  expect(left).toHaveLength(firstScreenCards(844));
+  click(q(host, '[data-phone-kanban-tab="blocked"]'));
+  expect(q(host, '[data-phone-kanban-waiting="assigned"]')).toBeNull();
+  expect(drawn("assigned").length).toBeGreaterThanOrEqual(left.length);
+  expect(drawn("assigned").slice(0, left.length).every((card, index) => card === left[index])).toBe(true);
+  // The column just opened draws its first screen at once.
+  expect(drawn("blocked").length).toBeGreaterThanOrEqual(firstScreenCards(844));
+  for (let turn = 0; turn < 200 && drawn("assigned").length < 40; turn++) await sleep(20);
+  await wholeBoard(host);
+  expect(drawn("assigned")).toHaveLength(40);
+  expect(drawn("assigned").slice(0, left.length).every((card, index) => card === left[index])).toBe(true);
+});
+
+test("a closed column keeps its saved offset through the scroll its placeholders cut short, and stands at it once whole", async () => {
+  resetPhoneColumnFillForTests();
+  writePlace("fixture", { offsets: { inbox: 900, blocked: 1500 } });
+  const { host } = mount({ files: [], tasks: columnTasks(["inbox", 40], ["assigned", 40], ["blocked", 40]) });
+  const page = (status: TaskStatus) => q(host, `[data-phone-kanban-column="${status}"]`)!;
+  // What a browser does with a page too short for its offset.
+  for (const status of ["inbox", "blocked"] as const) {
+    page(status).scrollTop = 79;
+    page(status).dispatchEvent(new dom.Event("scroll") as unknown as Event);
+  }
+  expect(readPlace("fixture").offsets).toEqual({ inbox: 900, blocked: 1500 });
+  // Opened before the board got to it, it draws whole and stands at its offset at once.
+  click(q(host, '[data-phone-kanban-tab="blocked"]'));
+  expect(cardsIn(host, "blocked")).toHaveLength(40);
+  expect(page("blocked").scrollTop).toBe(1500);
+  await wholeBoard(host);
+  expect(page("inbox").scrollTop).toBe(900);
+  expect(readPlace("fixture").offsets).toEqual({ inbox: 900, blocked: 1500 });
+  page("inbox").scrollTop = 640;
+  page("inbox").dispatchEvent(new dom.Event("scroll") as unknown as Event);
+  expect(readPlace("fixture").offsets.inbox).toBe(640);
+});
+
+test("a column scrolled while it shows its first screen keeps that place", async () => {
+  resetPhoneColumnFillForTests();
+  const { host } = mount({ files: [], tasks: columnTasks(["inbox", 20], ["assigned", 40]) });
+  const page = q(host, '[data-phone-kanban-column="assigned"]')!;
+  page.scrollTop = 120;
+  page.dispatchEvent(new dom.Event("scroll") as unknown as Event);
+  await wholeBoard(host);
+  expect(cardsIn(host, "assigned")).toHaveLength(40);
+  expect(page.scrollTop).toBe(120);
+  expect(readPlace("fixture").offsets.assigned).toBe(120);
+});
+
+test("a cold board of no more than one screen of cards is whole in its first frame", () => {
+  resetPhoneColumnFillForTests();
+  const { host } = mount({ files: [], tasks: [task("a", "assigned"), task("i", "inbox"), task("w", "blocked")] });
+  expect(host.querySelector("[data-phone-kanban-waiting]")).toBeNull();
+  expect(cardsIn(host, "inbox")).toHaveLength(1);
+  expect(cardsIn(host, "blocked")).toHaveLength(1);
+});
+
+test("a cold board opened at a kept offset draws that column whole at once", () => {
+  resetPhoneColumnFillForTests();
+  writePlace("fixture", { offsets: { assigned: 1200 } });
+  const { host } = mount({ files: [], tasks: Array.from({ length: 40 }, (_, index) => task(`a${index}`, "assigned")) });
+  expect(host.querySelectorAll('[data-phone-kanban-column="assigned"] [data-phone-card]')).toHaveLength(40);
 });
 
 test("a card with two agents and one working keeps its agent count beside the motion line", () => {
@@ -1042,6 +1151,21 @@ test("Show on an older finished task reads its record and stands its card in Don
   /* The summary carries no task of the project and leaves two older ones out;
      twenty-one tasks finished just now fill the Done window of twenty. */
   const board = scriptOlderTasks("fixture", 2);
+  resetPhoneColumnFillForTests();
+  const frame = globalThis.requestAnimationFrame;
+  const held: FrameRequestCallback[] = [];
+  globalThis.requestAnimationFrame = callback => held.push(callback);
+  const bounds = dom.HTMLElement.prototype.getBoundingClientRect;
+  let measured = 0;
+  dom.HTMLElement.prototype.getBoundingClientRect = function () {
+    const rect = bounds.call(this);
+    if (this.getAttribute("data-phone-card") === "task:kept") {
+      measured++;
+      rect.y = 1200;
+      rect.height = 100;
+    }
+    return rect;
+  };
   const recent = Array.from({ length: 21 }, (_, index) => task(`recent-${String(index).padStart(2, "0")}`, "done"));
   const patches: string[] = [];
   const ports: TaskMutationPorts = {
@@ -1082,7 +1206,7 @@ test("Show on an older finished task reads its record and stands its card in Don
     flushSync(() => root.render(<Page shown />));
     await until(() => counts.at(-1) === 2, "the count of older tasks");
     expect(doneCount()).toBe("21");
-    expect(q(view, "[data-phone-kanban-more]")?.getAttribute("data-phone-kanban-more")).toBe("1");
+    expect(q(view, '[data-phone-kanban-waiting="done"]')).not.toBeNull();
     await openSheet();
     await board.answer(tasksAnswer(olderTask("kept", "fixture"), olderTask("gone", "fixture")));
     expect(olderRows()).toEqual(["kept", "gone"]);
@@ -1105,7 +1229,14 @@ test("Show on an older finished task reads its record and stands its card in Don
     await until(() => board.waiting() > 0, "the retried read");
     expect(receipt()).toBeNull();
     await board.answer(Response.json({ tasks: [full("kept")] }));
+    await until(() => readPlace("fixture").doneShown === 22, "the larger window");
+    expect(receipt()).toBeNull();
+    expect(card("kept")).toBeNull();
+    globalThis.requestAnimationFrame = frame;
+    for (const callback of held) callback(0);
     await until(() => receipt() !== null, "the receipt");
+    expect(measured).toBe(1);
+    expect(q(view, '[data-phone-kanban-column="done"]')!.scrollTop).toBe(1300);
     expect(receiptText()).toBe("«Invoice kept» is back on the board");
     expect(q(view, "[data-test-undo]")).toBeNull();
     expect(card("kept")).not.toBeNull();
@@ -1118,6 +1249,7 @@ test("Show on an older finished task reads its record and stands its card in Don
     // The card stands for the document: the board leaves the screen for a task and comes back with it.
     flushSync(() => root.render(<Page shown={false} />));
     flushSync(() => root.render(<Page shown />));
+    await until(() => card("kept") !== null, "card on return");
     expect(card("kept")).not.toBeNull();
     expect(doneCount()).toBe("22");
 
@@ -1136,6 +1268,8 @@ test("Show on an older finished task reads its record and stands its card in Don
     expect(patches).toEqual([]);
     expect(board.waiting()).toBe(0);
   } finally {
+    globalThis.requestAnimationFrame = frame;
+    dom.HTMLElement.prototype.getBoundingClientRect = bounds;
     flushSync(() => root.unmount());
     roots.splice(roots.indexOf(root), 1);
     resetOpenedOlderTasksForTests();

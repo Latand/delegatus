@@ -49,7 +49,7 @@ afterAll(async () => {
   setLocale("en");
 });
 
-const { AccountRowsSkeleton, BoardRowsSkeleton, FeedSkeleton, KanbanSkeleton, PhoneKanbanSkeleton } = await import("./skeletons");
+const { FirstCardsContext, AccountRowsSkeleton, BoardRowsSkeleton, FeedSkeleton, KanbanSkeleton, PhoneKanbanSkeleton } = await import("./skeletons");
 const { SEAT_HEIGHT_VERSION, SEAT_STORAGE_KEY } = await import("./kanban/kanbanSeatStore");
 
 let roots: Root[] = [];
@@ -206,4 +206,16 @@ test("a phone screen change slides without starting from a blank frame, and a pr
   expect(motion).not.toContain("opacity");
   expect(motion).not.toContain("switch:");
   expect(shell).toContain("motion-reduce:transition-none");
+});
+
+test("the first links belong only to the opening board and carry the selected task's id and progress", () => {
+  const first = { project: "fixture", status: "blocked" as const, cards: [
+    { key: "task:one", title: "Check invoice", href: "#task=one", color: "teal" as const, progress: 45, projectName: undefined },
+  ] };
+  const host = render(<FirstCardsContext.Provider value={first}>
+    <PhoneKanbanSkeleton project="elsewhere" /><PhoneKanbanSkeleton project="fixture" />
+  </FirstCardsContext.Provider>);
+  expect(host.querySelectorAll("[data-phone-card]")).toHaveLength(1);
+  expect(host.querySelector("a")?.getAttribute("href")).toBe("#task=one");
+  expect(host.querySelector("a")?.textContent).toBe("Check invoice45%");
 });

@@ -910,7 +910,7 @@ export function createFilesClientCache(
       }),
     };
     delete merged.omitted;
-    delete merged.boardRevision;
+    // The stage editor needs the revision that supplied the editable prompt.
     mergedPipelines.set(pipeline, { full: entry.pipeline, merged });
     return merged;
   };

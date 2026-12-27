@@ -27,6 +27,12 @@ export function TaskReadNotice({ failed, retry }: { failed: boolean; retry: () =
   return <ReadNotice kind="task" failed={failed} retry={retry} />;
 }
 
+/** Reads the lane and draws nothing: for a surface that says what it shows by itself. */
+export function LaneRead({ id }: { id: string }) {
+  usePipelineFullRecord(id, true);
+  return null;
+}
+
 /** Only opened stages, prompt previews and report bodies need a full lane. */
 export function LaneReadNotice({ id }: { id: string }) {
   const { read, retry } = usePipelineFullRecord(id, true);

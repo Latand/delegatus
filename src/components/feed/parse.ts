@@ -9,7 +9,7 @@ import {
   type ReviewCardItem,
 } from "@/lib/review";
 import { claudeQueuedPromptUser, isClaudeProtocolUser, isClaudeSdkDeliveredUser, isClaudeSdkEnvelope } from "@/lib/claudeProtocolUser";
-import { getLocale, translate } from "@/lib/i18n";
+import { getLocale } from "@/lib/i18n";
 import { inboxImageExt, MAX_INBOX_IMAGE_BYTES, rasterImagePath } from "@/lib/imagePolicy";
 import { messageTextDigest } from "@/lib/runtime/messageTextDigest";
 import { decodeCodexStructuredUserText } from "@/lib/runtime/codexStructuredUserText";
@@ -28,13 +28,12 @@ import { createContextLedger, type ContextTokens } from "./contextTokens";
 import type { CallFacts } from "./items/call";
 import { claudeCall, isClaudeBookkeeping } from "./items/claude";
 import { codexCall, isCodexBookkeeping } from "./items/codex";
+import { tr } from "./tr";
 import { familyOf, isToolSchemaLoader, summarizeTool, type FeedEngine, type ToolFamily } from "./tools";
 import { visualArgs } from "@/lib/visual/tool";
 import { componentSpans, insideComponentSpan, withoutComponentSpans, type ComponentSpan } from "@/lib/visual/componentSpans";
 
-/* Feed labels resolve against the active locale at build/render time; a locale
-   flip rebuilds the feed (see LogFeed's memo), so cached items re-localize. */
-export const tr = (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) => translate(getLocale(), key, params);
+export { tr };
 
 export type ToolStatus = "run" | "ok" | "err";
 
