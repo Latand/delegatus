@@ -102,6 +102,39 @@ test("the first poll reads a legacy root without importing it", async () => {
   expect(JSON.parse(fs.readFileSync(rootLineageFile(), "utf8"))).toEqual(lineage);
 });
 
+test("records-only polls keep phone notices within the history limit", async () => {
+  const interval = OFFER_TTL_MS + 60_000;
+  for (let i = 0; i < 300; i++) {
+    setSystemTime(start + i * interval);
+    const id = "notice-" + i;
+    raiseAttentionRequest({ ...input, delivery: "notice", offeredTo: [] }, { id });
+    expect(await read("records=only")).toMatchObject({ status: 200, notices: [{ id }] });
+  }
+  // The current notice is live alongside the last 50 expired ones.
+  expect(readAttentionFile().requests).toHaveLength(51);
+  expect((await read()).expired).toEqual(Array.from({ length: 50 }, (_, i) => "notice-" + (249 + i)));
+  expect((await read()).expired).toEqual([]);
+});
+
+test("departed devices can collect recent expiries once without pinning all history", async () => {
+  for (let i = 0; i < 300; i++) {
+    const now = start + i * OFFER_TTL_MS;
+    setSystemTime(now);
+    const id = "offer-" + i;
+    raiseAttentionRequest({ ...input, offeredTo: ["first", "away-" + i] }, { id });
+    setSystemTime(now + OFFER_TTL_MS);
+    expect((await read()).expired).toEqual([id]);
+  }
+  expect(readAttentionFile().requests).toHaveLength(50);
+  resetLegacyDocumentStoresForTests();
+  expect((await read("deviceId=away-249")).expired).toEqual([]);
+  for (const i of [250, 299]) {
+    expect((await read("deviceId=away-" + i)).expired).toEqual(["offer-" + i]);
+    expect((await read("deviceId=away-" + i)).expired).toEqual([]);
+  }
+  expect((await read()).expired).toEqual([]);
+});
+
 test("a poll with no expiry never attempts a write", async () => {
   offerRequest();
   const writes: string[] = [];

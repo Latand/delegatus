@@ -262,6 +262,25 @@ test("history trimming waits for both devices to collect a batch of expiries", (
   expect(readAttentionFile().requests).toHaveLength(50);
 });
 
+test("a burst of pending reports can extend history by at most another 50 rows", () => {
+  const { request } = raise({ origin: "operator", offeredTo: [DEVICE, "second", "third"] });
+  const ids = Array.from({ length: 120 }, (_, index) => "entry-" + index);
+  mutateAttention(() => ({ requests: ids.map(id => ({ ...request, id })), result: null }), { now: T0 });
+  const now = later(OFFER_TTL_MS);
+  expect(attentionForDevice(DEVICE, { now }).expired).toEqual(ids);
+  expect(readAttentionFile().requests).toHaveLength(100);
+  const before = later(2 * OFFER_TTL_MS - 1);
+  expect(attentionForDevice("second", { now: before }).expired).toEqual(ids.slice(-100));
+  expect(attentionForDevice("second", { now: before }).expired).toEqual([]);
+  expect(readAttentionFile().requests).toHaveLength(100);
+  // The next write at the boundary prunes the extra rows even if still owed.
+  const boundary = later(2 * OFFER_TTL_MS);
+  mutateAttention(file => ({ requests: file.requests, result: null }), { now: boundary });
+  expect(readAttentionFile().requests).toHaveLength(50);
+  expect(attentionForDevice("third", { now: boundary }).expired).toEqual(ids.slice(-50));
+  expect(attentionForDevice("third", { now: boundary }).expired).toEqual([]);
+});
+
 test("the root identity is resolved server-side, never taken from the caller", () => {
   const { request } = raise();
 

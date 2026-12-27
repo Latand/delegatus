@@ -14,6 +14,7 @@ import {
   MAX_CONTEXT_LABEL_LENGTH,
   MAX_JOURNAL_CANDIDATES,
   MAX_REASON_LENGTH,
+  OFFER_TTL_MS,
   QUEUE_CAP,
   type AttentionFileV1,
   type AttentionOrigin,
@@ -197,12 +198,17 @@ export function attentionSnapshot(filePath = attentionFile()): AttentionFileV1 {
   return attentionStore.readExisting(filePath);
 }
 
-/** A report awaiting delivery is still in flight. Once delivered, its
-    request falls under the same history limit as every other terminal row. */
-function retain(requests: AttentionRequestV1[]): AttentionRequestV1[] {
-  const history = requests.filter(request => isTerminalAttentionState(request.state) && !request.expiryPendingFor?.length);
+/** Keep the last 50 terminal requests in queue order. For a burst of
+    expiries, give other devices one offer window to collect up to 50 more.
+    Start that window at settlement so a busy writer cannot spend it. */
+function retain(requests: AttentionRequestV1[], now: Date): AttentionRequestV1[] {
+  const history = requests.filter(request => isTerminalAttentionState(request.state));
   if (history.length <= MAX_RETAINED_TERMINAL) return requests;
-  const drop = new Set(history.slice(0, -MAX_RETAINED_TERMINAL));
+  const overflow = history.slice(0, -MAX_RETAINED_TERMINAL);
+  const cutoff = now.getTime() - OFFER_TTL_MS;
+  const pending = overflow.filter(request => request.expiryPendingFor?.length && Date.parse(request.stateChangedAt) > cutoff);
+  const drop = new Set(overflow);
+  for (const request of pending.slice(-MAX_RETAINED_TERMINAL)) drop.delete(request);
   return requests.filter(request => !drop.has(request));
 }
 
@@ -248,7 +254,7 @@ export function mutateAttention<R>(
           schemaVersion: ATTENTION_SCHEMA_VERSION,
           revision: current.revision + 1,
           updatedAt: now.toISOString(),
-          requests: retain(outcome.requests ?? requests),
+          requests: retain(outcome.requests ?? requests, now),
         } satisfies AttentionFileV1
         : undefined,
       result: outcome.result,
