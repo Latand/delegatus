@@ -7081,3 +7081,167 @@ export async function readVoiceOverlap(page: Page) {
     };
   });
 }
+
+type NewAgentView = { width: number; height: number; scheme: "light" | "dark"; lang: "en" | "uk" };
+interface NewAgentWalk {
+  page: Page;
+  phone: boolean;
+  /** Picks from the project's or the agent's list: a menu on the desktop, a sheet on the phone. */
+  pick: (of: "project" | "agent", id: string) => Promise<void>;
+  /** Opens what the agent receives. */
+  contents: () => Promise<void>;
+  write: () => Promise<void>;
+  start: () => Promise<void>;
+  /** The phone's keyboard, which shrinks the visual viewport alone. */
+  keyboard: () => Promise<void>;
+  rule: (enter: boolean) => Promise<void>;
+}
+const newAgentClean = (page: Page) => page.click("[data-start-figure='clean']");
+const newAgentRole = (page: Page, role: string) => page.click(`[data-role-choice='${role}']`);
+/** Every state of the New agent window (docs/design/new-agent-window/clean-mode, look 1), reached through its own controls. */
+const NEW_AGENT_STATES: readonly { name: string; seed?: string; only?: "phone" | "desktop"; act?: (walk: NewAgentWalk) => Promise<void> }[] = [
+  { name: "opened" },
+  { name: "clean", act: async ({ page, pick }) => { await newAgentClean(page); await pick("project", "atlas"); } },
+  { name: "role", act: async ({ page, pick, write }) => { await newAgentClean(page); await pick("project", "atlas"); await newAgentRole(page, "architect"); await write(); } },
+  { name: "contents", act: async ({ page, pick, write, contents, rule }) => { await newAgentClean(page); await pick("project", "atlas"); await newAgentRole(page, "architect"); await write(); await contents(); await rule(true); } },
+  { name: "rules", act: async ({ page, write, contents }) => { await newAgentClean(page); await newAgentRole(page, "builder"); await write(); await contents(); await page.click("[data-read-rules]"); } },
+  { name: "writing-rule", act: async ({ page, pick, write, contents, rule }) => { await newAgentClean(page); await pick("project", "atlas"); await write(); await contents(); await rule(false); } },
+  { name: "home-clean", act: async ({ page, contents }) => { await newAgentClean(page); await contents(); } },
+  { name: "usual-project", act: async ({ pick, write, contents }) => { await pick("project", "atlas"); await write(); await contents(); } },
+  { name: "claude-repo", act: async ({ page, pick, write }) => { await newAgentClean(page); await pick("project", "atlas"); await page.click("[data-repository-switch]"); await write(); } },
+  { name: "codex-repo", act: async ({ page, pick, write }) => {
+    await newAgentClean(page); await pick("project", "atlas"); await pick("agent", "codex/"); await newAgentRole(page, "merger"); await page.click("[data-repository-switch]"); await write();
+  } },
+  { name: "projects", act: async ({ page }) => { await page.click("[data-pick='project']"); } },
+  { name: "agents", act: async ({ page }) => { await newAgentClean(page); await page.click("[data-pick='agent']"); } },
+  { name: "refused", seed: "window-refused", act: async ({ page, pick, write, start }) => { await newAgentClean(page); await pick("project", "atlas"); await newAgentRole(page, "deployer"); await write(); await start(); await page.waitForSelector("[data-start-error]"); } },
+  { name: "starting", act: async ({ page, write, start }) => { await newAgentClean(page); await write(); await start(); } },
+  { name: "started", act: async ({ page, pick, write, start }) => { await newAgentClean(page); await pick("project", "atlas"); await newAgentRole(page, "architect"); await write(); await start(); await newAgentAnswered(page); } },
+  { name: "started-usual", act: async ({ page, write, start }) => { await write(); await start(); await newAgentAnswered(page); } },
+  { name: "started-clean", act: async ({ page, write, start }) => { await newAgentClean(page); await write(); await start(); await newAgentAnswered(page); } },
+  { name: "received", act: async ({ page, pick, write, start, contents, rule, phone }) => {
+    await newAgentClean(page); await pick("project", "atlas"); await newAgentRole(page, "architect"); await write(); await contents(); await rule(true);
+    if (phone) await page.keyboard.press("Escape");
+    await start(); await newAgentAnswered(page); await page.click("[data-start-received]"); await page.waitForSelector("[data-start-received-list] [data-read-rules]");
+  } },
+  { name: "keyboard", only: "phone", act: async ({ page, pick, write, keyboard }) => { await newAgentClean(page); await pick("project", "atlas"); await newAgentRole(page, "architect"); await write(); await keyboard(); } },
+  { name: "keyboard-usual", only: "phone", act: async ({ write, keyboard }) => { await write(); await keyboard(); } },
+  { name: "keyboard-started", only: "phone", act: async ({ page, write, start, keyboard }) => { await newAgentClean(page); await write(); await start(); await newAgentAnswered(page); await page.locator("[data-new-agent-screen] textarea").first().focus(); await keyboard(); } },
+];
+const newAgentAnswered = async (page: Page) => {
+  await page.waitForSelector("[data-start-received]");
+  await page.waitForFunction(() => /1,204|1204/.test(document.querySelector("[data-nav-window='new-agent'], [data-new-agent-screen]")?.textContent ?? ""), null, { timeout: 25_000 });
+};
+
+/** What a frame of the window must hold: words whole and readable, controls big enough to press, the question and Start in sight. */
+const readNewAgentFrame = (page: Page, phone: boolean) => page.evaluate((phone) => {
+  const problems = new Set<string>();
+  const place = document.querySelector<HTMLElement>("[data-nav-window='new-agent'], [data-new-agent-screen]");
+  if (!place) return ["the window is not drawn"];
+  const over = [...document.querySelectorAll<HTMLElement>("[data-mobile2-sheet], [data-drop-menu]")].filter((entry) => entry.getClientRects().length);
+  const bottom = window.visualViewport?.height ?? innerHeight;
+  const clipOf = (owner: Element) => {
+    const clip = { left: 0, top: 0, right: innerWidth, bottom };
+    for (let box: Element | null = owner; box && box !== document.body; box = box.parentElement) {
+      const style = getComputedStyle(box);
+      if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+      const edge = box.getBoundingClientRect();
+      clip.left = Math.max(clip.left, edge.left); clip.right = Math.min(clip.right, edge.right); clip.top = Math.max(clip.top, edge.top); clip.bottom = Math.min(clip.bottom, edge.bottom);
+    }
+    return clip;
+  };
+  const paint = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+  const rgba = (color: string) => { paint.clearRect(0, 0, 1, 1); paint.fillStyle = color; paint.fillRect(0, 0, 1, 1); return [...paint.getImageData(0, 0, 1, 1).data] as [number, number, number, number]; };
+  const light = ([r, g, b]: readonly number[]) => { const [x, y, z] = [r!, g!, b!].map((value) => { const part = value / 255; return part <= 0.03928 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4; }); return 0.2126 * x! + 0.7152 * y! + 0.0722 * z!; };
+  for (const root of [place, ...over]) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const owner = node.parentElement!;
+      if (!node.textContent?.trim() || owner.closest(".sr-only, style, [data-log-feed-scroller]") || !owner.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+      const text = node.textContent.trim().slice(0, 50);
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const clip = clipOf(owner);
+      let seen = false;
+      for (const box of range.getClientRects()) {
+        if (box.width < 0.5 || box.bottom <= clip.top + 1 || box.top >= clip.bottom - 1) continue;
+        seen = true;
+        const ellipsis = getComputedStyle(owner).textOverflow === "ellipsis" && (owner.title === node.textContent || owner.matches("[data-mobile2-title-text]"));
+        if (!ellipsis && (box.left < clip.left - 1 || box.right > clip.right + 1)) problems.add(`«${text}» is cut at the side`);
+        if (!phone && root === place && (box.top < clip.top - 1.5 || box.bottom > clip.bottom + 1.5)) problems.add(`«${text}» is cut in half`);
+      }
+      if (!seen || owner.closest(":disabled")) continue;
+      let back = [255, 255, 255];
+      for (let box: Element | null = owner; box; box = box.parentElement) { const color = rgba(getComputedStyle(box).backgroundColor); if (color[3] > 250) { back = color; break; } }
+      const [one, two] = [light(rgba(getComputedStyle(owner).color)), light(back)].sort((a, b) => b - a) as [number, number];
+      const contrast = (one + 0.05) / (two + 0.05);
+      if (contrast < 4.5) problems.add(`«${text}» has a contrast of ${contrast.toFixed(2)}`);
+    }
+  }
+  const form = place.querySelector<HTMLElement>("[data-start-form]");
+  const small = phone ? 44 : 24;
+  for (const control of (form ?? place).querySelectorAll<HTMLElement>(form ? "button" : "[data-start-received], [data-start-close], [data-mobile2-back]")) {
+    const box = control.getBoundingClientRect();
+    if (box.height && box.height < small - 0.5) problems.add(`«${(control.getAttribute("aria-label") ?? control.textContent)?.slice(0, 40)}» is ${Math.round(box.height)} px high`);
+  }
+  if (form && !over.some((entry) => entry.matches("[data-mobile2-sheet]"))) {
+    for (const [what, selector, least] of [["the question", "[data-start-question]", 40], ["Start", "[data-start-agent]", 28]] as const) {
+      const element = form.querySelector<HTMLElement>(selector)!, box = element.getBoundingClientRect(), clip = clipOf(element);
+      const height = Math.min(box.bottom, clip.bottom) - Math.max(box.top, clip.top);
+      if (height < Math.min(least, box.height - 0.5) || (what === "Start" && height < box.height - 1)) problems.add(`${what} shows ${Math.round(height)} of ${Math.round(box.height)} px`);
+    }
+  }
+  if (document.documentElement.scrollWidth > innerWidth + 1) problems.add("the page scrolls sideways");
+  for (const list of place.querySelectorAll<HTMLElement>("*")) if (/auto|scroll/.test(getComputedStyle(list).overflowX) && list.scrollWidth > list.clientWidth + 1 && !list.closest("[data-log-feed-scroller]")) problems.add("a part of the window scrolls sideways");
+  if (!phone && !place.contains(document.activeElement) && !over.some((entry) => entry.contains(document.activeElement))) problems.add("the focus is outside the window");
+  return [...problems];
+}, phone);
+
+/** Draws every state of the New agent window at one size and reads each frame. `only` narrows it by the frame's name. */
+export async function captureNewAgentWindow(browser: Browser, base: string, out: string, { width, height, scheme, lang }: NewAgentView, only: RegExp | null): Promise<{ frames: string[]; failures: string[] }> {
+  const phone = width < 640;
+  const question = lang === "uk" ? "Чому два експорти за той самий місяць мають різні підсумки?" : "Why do two exports of the same month have different totals?";
+  const own = lang === "uk" ? "Покажи розрахунок, перш ніж щось міняти." : "Show the calculation before you change anything.";
+  const frames: string[] = [], failures: string[] = [];
+  const states = NEW_AGENT_STATES.filter((state) => !state.only || (state.only === "phone") === phone);
+  await Promise.all(Array.from({ length: 3 }, async () => {
+    for (let state = states.shift(); state; state = states.shift()) {
+      const frame = `${width}x${height}-${scheme}-${lang}-${state.name}`;
+      if (only && !only.test(frame)) continue;
+      const { context, page, pageErrors } = await openFixture(browser, `${base}?scenario=new-agent&rail=many&naseed=${state.seed ?? "window"}`, { width, height }, scheme, lang, "reduce", phone);
+      try {
+        const field = "[data-start-question]";
+        const walk: NewAgentWalk = {
+          page, phone,
+          pick: async (of, id) => {
+            await page.click(`[data-pick='${of}']`);
+            await page.locator(`[data-drop-choice^='${id}'], [data-start-choice^='${id}']`).first().click();
+            if (phone) await page.waitForSelector("[data-start-choice]", { state: "detached" });
+          },
+          contents: async () => { await page.click("[data-start-gets] [data-start-contents]"); await page.waitForSelector("[data-parts]"); },
+          write: async () => { await page.fill(field, question); },
+          start: async () => { await page.waitForSelector("[data-start-agent]:not([disabled])"); await page.click("[data-start-agent]"); },
+          keyboard: async () => {
+            await page.evaluate(() => { const visual = window.visualViewport!; Object.defineProperty(visual, "height", { configurable: true, value: 508 }); visual.dispatchEvent(new Event("resize")); });
+          },
+          rule: async (enter) => { await page.click("[data-add-rule]"); await page.fill("[data-rule-field]", own); if (enter) await page.keyboard.press("Enter"); },
+        };
+        await page.waitForSelector(phone ? "[data-mobile2-open='projects']" : "[data-rail-new-agent]", { timeout: 30_000 });
+        await page.addStyleTag({ content: "[data-attention-toast], [data-telemetry-notice], [role='tooltip'] { display: none !important; }" });
+        if (phone) { await page.click("[data-mobile2-open='projects']"); await page.click("[data-mobile2-new-agent]"); } else await page.click("[data-rail-new-agent]");
+        await page.waitForSelector(field);
+        await state.act?.(walk);
+        if (!phone) await page.mouse.move(4, height - 4);
+        await page.waitForTimeout(450);
+        await page.screenshot({ path: path.join(out, `${frame}.png`) });
+        frames.push(frame);
+        for (const problem of await readNewAgentFrame(page, phone)) failures.push(`${frame}: ${problem}`);
+        if (pageErrors.length) failures.push(`${frame}: ${pageErrors.join(" | ")}`);
+      } catch (error) {
+        failures.push(`${frame}: ${(error as Error).message.split("\n").slice(0, 3).join(" ")}`);
+        await page.screenshot({ path: path.join(out, `${frame}.failed.png`) }).catch(() => {});
+      } finally { await context.close().catch(() => {}); }
+    }
+  }));
+  return { frames, failures };
+}

@@ -36,7 +36,7 @@ import { DEMO_IDS, demoAnswer, demoInstruction, SCENARIOS, scenarioText } from "
 import { DELEGATION_LINGER_MS, REPORT_CAP } from "@/components/voiceCompanion/VoiceCompanion";
 import { roleAvatarDarkCss } from "@/components/brand/roleAvatarDarkCss";
 import { costumeSvg } from "@/components/brand/roleCostumes";
-import { captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeAlignment, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, serveEvidenceFixture, waitForSectionOpen, captureLaneReviewFrames, captureTaskFilesFrames, captureTaskTimelinePrototype, readTimerFoldedRows } from "./issue1695BrowserHarness";
+import { captureNewAgentWindow, captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeAlignment, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, serveEvidenceFixture, waitForSectionOpen, captureLaneReviewFrames, captureTaskFilesFrames, captureTaskTimelinePrototype, readTimerFoldedRows } from "./issue1695BrowserHarness";
 import { LEGATUS_MOVEMENT } from "@/components/onboarding/explainers/legatusShow";
 import { ORCHESTRATOR_MOVEMENT } from "@/components/onboarding/explainers/orchestratorShow";
 import { kanbanLayoutMode } from "./KanbanBoard";
@@ -38288,6 +38288,72 @@ describe("creating a new agent: the composer alone, and the conversation after S
       fs.writeFileSync("evidence/new-agent-redesign/built.json", `${JSON.stringify({ viewports: views.map((view) => `${view.width}x${view.height}`), readings }, null, 2)}\n`);
     }
   }, 3_600_000);
+});
+
+describe("the New agent window", () => {
+  /*
+   * docs/design/new-agent-window/clean-mode, look 1 as built, over the real Viewer: every state at 1440x900 and
+   * 1000x700, light and dark, en and uk, reached through the window's own controls. A frame fails when a word is cut or
+   * under 4.5 contrast, a control is under 24 px, the question or Start is out of sight, or the focus left the window.
+   * Frames go to `$LLV_EVIDENCE_DIR/new-agent/desktop`; SIDEBAR_FRAMES_ONLY narrows the run by a frame's name.
+   *
+   *   LLV_KANBAN_BROWSER_TEST=1 LLV_EVIDENCE_DIR=<a directory outside the checkout> \
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "the New agent window"
+   */
+  const only = process.env.SIDEBAR_FRAMES_ONLY?.trim() ? new RegExp(process.env.SIDEBAR_FRAMES_ONLY.trim()) : null;
+  const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "new-agent", "desktop");
+  const open = async (run: (browser: Awaited<ReturnType<typeof chromium.launch>>, base: string) => Promise<void>) => {
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "llv-new-agent-")));
+    const browser = await chromium.launch(LAUNCH);
+    try { await run(browser, server.base); } finally { await browser.close(); server.stop(); }
+  };
+  browserTest("every state fits, can be read and keeps the question in sight", () => open(async (browser, base) => {
+    const failures: string[] = [];
+    for (const [width, height] of [[1440, 900], [1000, 700]] as const) for (const scheme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
+      failures.push(...(await captureNewAgentWindow(browser, base, out, { width, height, scheme, lang }, only)).failures);
+    }
+    expect(failures).toEqual([]);
+  }), 1_200_000);
+
+  browserTest("the keyboard alone starts a clean agent, the conversation stays in the window, and closing it gives the focus back", () => open(async (browser, base) => {
+    const { context, page, pageErrors } = await openFixture(browser, `${base}?scenario=new-agent&rail=many&naseed=window`, { width: 1440, height: 900 }, "light", "en", "reduce");
+    type Run = { launchRun: { requests: Record<string, unknown>[] } };
+    try {
+      await page.locator("[data-rail-new-agent]").focus();
+      await page.keyboard.press("Enter");
+      await page.waitForSelector("[data-start-question]:focus");
+      await page.keyboard.type("Why do the totals differ?");
+      /* Back over the figures: the chosen one is the group's only stop. */
+      await page.keyboard.press("Shift+Tab");
+      expect(await page.evaluate(() => (document.activeElement as HTMLElement).dataset.startFigure)).toBe("usual");
+      await page.keyboard.press("ArrowRight");
+      expect(await page.evaluate(() => [(document.activeElement as HTMLElement).dataset.startFigure, document.activeElement!.getAttribute("aria-checked")])).toEqual(["clean", "true"]);
+      await page.keyboard.press("Tab");
+      await page.keyboard.press("Space");
+      expect(await page.locator("[data-role-choice='builder']").getAttribute("aria-pressed")).toBe("true");
+      await page.locator("[data-start-question]").focus();
+      await page.keyboard.press("Enter");
+      await page.waitForSelector("[data-nav-window='new-agent'][data-started] textarea:focus", { timeout: 20_000 });
+      const sent = await page.evaluate(() => (window as unknown as Run).launchRun.requests);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({ cwd: "~", startContext: { clean: true, repository: false, role: "builder", rules: [] } });
+      await page.waitForFunction(() => /1,204/.test(document.querySelector("[data-nav-window='new-agent']")?.textContent ?? ""), null, { timeout: 25_000 });
+      /* The first Escape leaves the conversation's field, the second closes the window. */
+      await page.keyboard.press("Escape");
+      expect(await page.locator("[data-nav-window='new-agent']").count()).toBe(1);
+      await page.keyboard.press("Escape");
+      await page.waitForSelector("[data-nav-window='new-agent']", { state: "detached" });
+      expect(await page.evaluate(() => document.activeElement?.hasAttribute("data-rail-new-agent"))).toBe(true);
+      /* The conversation is a card of its board, and the next press asks a new question. */
+      await page.waitForSelector("[data-id='task:t-launch']", { state: "attached", timeout: 15_000 });
+      await page.keyboard.press("Enter");
+      await page.waitForSelector("[data-start-question]:focus");
+      expect(await page.locator("[data-start-question]").inputValue()).toBe("");
+      expect(await page.locator("[data-start-figure='usual']").getAttribute("aria-checked")).toBe("true");
+      expect(pageErrors).toEqual([]);
+    } finally { await context.close(); }
+  }), 180_000);
 });
 
 describe("the sidebar and the Overview: where to go, what waits there, what the machine has left", () => {

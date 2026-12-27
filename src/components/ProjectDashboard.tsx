@@ -1,6 +1,5 @@
 "use client";
 
-import { takeNewAgentRequest, useNewAgentRequest } from "./legatus/newAgentRequest";
 import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { seatRole } from "@/lib/roleFrames";
@@ -1411,13 +1410,6 @@ function ProjectDashboardView({
     persistDrafts([...drafts, id]);
     pendingFocusRef.current = "draft::" + id;
   };
-  /* The phone sheet's «New agent» lands here as the board's own new draft. */
-  const newAgentNonce = useNewAgentRequest();
-  useEffect(() => {
-    /* eslint-disable-next-line react-hooks/set-state-in-effect -- the sheet's press opens one draft here */
-    if (loaded && takeNewAgentRequest()) addDraft();
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- one request opens one draft
-  }, [newAgentNonce, loaded]);
 
   /* Band-local «+ Agent» (#1586): the draft carries its band so the band layout
      seats it after the band's last member, and the launch request carries the

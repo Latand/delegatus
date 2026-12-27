@@ -23,7 +23,7 @@ import { messageTextDigest } from "@/lib/runtime/messageTextDigest";
 import { deliveredMessageOccurrences } from "@/lib/runtime/deliveredMessageOccurrences";
 import type { TranscriptEntry } from "@/lib/voiceCompanion/transcriptRecord";
 import { firedSentence } from "@/lib/voiceCompanion/timerWords";
-import { caseChromium as chromium, captureProjectSetupHosts, captureAttentionRing, captureWorkerLimitFrames, capturePrototypeQuestions, captureSeatMandateHandover, openFixture, serveEvidenceFixture, captureLaneReviewFrames, captureTaskTimelinePrototype, readOneLine, readTimerFoldedRows } from "@/components/kanban/issue1695BrowserHarness";
+import { caseChromium as chromium, captureNewAgentWindow, captureProjectSetupHosts, captureAttentionRing, captureWorkerLimitFrames, capturePrototypeQuestions, captureSeatMandateHandover, openFixture, serveEvidenceFixture, captureLaneReviewFrames, captureTaskTimelinePrototype, readOneLine, readTimerFoldedRows } from "@/components/kanban/issue1695BrowserHarness";
 import { playPath, recordDrag } from "@/components/kanban/dragFrameMeter";
 import { measureStageChain, stageChainFailures, type StageChainLane } from "@/components/pipelines/stageChainMeasure";
 import { stubVoiceDevices } from "@/test-helpers/voiceDevicesStub";
@@ -8992,6 +8992,56 @@ describe("request_attention on the phone", () => {
     } finally { await browser.close(); server.stop(); }
     expect(failures).toEqual([]);
   }, 300_000);
+});
+
+describe("New agent on the phone", () => {
+  /*
+   * docs/design/new-agent-window/clean-mode, look 1 as built: the same window as the desktop's, as a screen of its own.
+   * Every state at 390x844 with the keyboard down and up, light and dark, en and uk; then the way in, the start, a
+   * reload and the way out. Frames go to `$LLV_EVIDENCE_DIR/new-agent/phone`; SIDEBAR_FRAMES_ONLY narrows the run.
+   */
+  const only = process.env.SIDEBAR_FRAMES_ONLY?.trim() ? new RegExp(process.env.SIDEBAR_FRAMES_ONLY.trim()) : null;
+  const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "new-agent", "phone");
+  const open = async (run: (browser: Awaited<ReturnType<typeof launchChromium>>, base: string) => Promise<void>) => {
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "llv-new-agent-phone-")), "src/components/kanban/issue1695Evidence.fixture.tsx");
+    const browser = await launchChromium();
+    try { await run(browser, server.base); } finally { await browser.close(); server.stop(); }
+  };
+  browserTest("every state fits and can be pressed, with the keyboard down and up", () => open(async (browser, base) => {
+    const failures: string[] = [];
+    for (const scheme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) failures.push(...(await captureNewAgentWindow(browser, base, out, { width: 390, height: 844, scheme, lang }, only)).failures);
+    expect(failures).toEqual([]);
+  }), 900_000);
+
+  browserTest("the question is a screen of the history, its lists close with Back, and the conversation stays on it", () => open(async (browser, base) => {
+    const { context, page, pageErrors } = await openFixture(browser, `${base}?scenario=new-agent&rail=many&naseed=window`, { width: 390, height: 844 }, "dark", "uk", "reduce", true);
+    try {
+      await page.locator("[data-mobile2-open='projects']").tap();
+      await page.locator("[data-mobile2-new-agent]").tap();
+      await page.waitForSelector("[data-new-agent-screen] [data-start-question]");
+      await page.fill("[data-start-question]", "Чому підсумки різні?");
+      await page.locator("[data-pick='project']").tap();
+      await page.waitForSelector("[data-start-choice]");
+      await page.goBack();
+      await page.waitForSelector("[data-start-choice]", { state: "detached" });
+      expect(await page.locator("[data-start-question]").inputValue()).toBe("Чому підсумки різні?");
+      /* Left and opened again, the words are there. */
+      await page.locator("[data-mobile2-back]").tap();
+      await page.waitForSelector("[data-new-agent-screen]", { state: "detached" });
+      await page.locator("[data-mobile2-open='projects']").tap();
+      await page.locator("[data-mobile2-new-agent]").tap();
+      expect(await page.locator("[data-start-question]").inputValue()).toBe("Чому підсумки різні?");
+      await page.locator("[data-start-agent]").tap();
+      await page.waitForSelector("[data-start-received]", { timeout: 20_000 });
+      await page.waitForFunction(() => /1204/.test(document.querySelector("[data-new-agent-screen]")?.textContent ?? ""), null, { timeout: 25_000 });
+      await page.locator("[data-mobile2-back]").tap();
+      await page.waitForSelector("[data-new-agent-screen]", { state: "detached" });
+      await page.waitForSelector("[data-phone-kanban]");
+      expect(await page.evaluate(() => document.activeElement !== document.body)).toBe(true);
+      expect(pageErrors).toEqual([]);
+    } finally { await context.close(); }
+  }), 180_000);
 });
 
 describe("Legatus screen on the phone", () => {
