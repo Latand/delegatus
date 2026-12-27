@@ -29,7 +29,7 @@ import crypto from "node:crypto";
 import { parseRuntimeIdleKillFence } from "@/lib/runtime/commands";
 import fs from "node:fs";
 import path from "node:path";
-import { isDeepStrictEqual } from "node:util";
+import { isDeepStrictEqual, types } from "node:util";
 
 import { statePath } from "@/lib/configDir";
 import { stagedLaunchRecovery } from "@/lib/runtime/stagedRecovery";
@@ -6509,6 +6509,15 @@ function journalStructuredTermination(registryFilename: string, record: Record<s
     past its asynchronous deadline, and wrote nothing. */
 export const REGISTRY_WRITER_BUSY = "the delivery record's write lock is held by another writer";
 
+// The process shares one registry across Next bundles, each with its own
+// error constructor. Only a marked refusal guarantees the write never ran.
+const WRITER_BUSY_BRAND = Symbol.for("delegatus.registry.writerBusy");
+
+export function isRegistryWriterBusyError(error: unknown): error is RegistryWriterBusyError {
+  return types.isNativeError(error)
+    && Object.getOwnPropertyDescriptor(error, WRITER_BUSY_BRAND)?.value === true;
+}
+
 /** A registry write a delivery path waited for off the loop and was refused:
     nothing was written, so the durable state is what it was before the step,
     and the next pass resumes from it. */
@@ -6516,6 +6525,7 @@ export class RegistryWriterBusyError extends Error {
   constructor(readonly label: string, readonly holder?: string) {
     super(`${REGISTRY_WRITER_BUSY} (${label})${holder ? `; ${holder}` : ""}`);
     this.name = "RegistryWriterBusyError";
+    Object.defineProperty(this, WRITER_BUSY_BRAND, { value: true });
   }
 }
 
@@ -9917,7 +9927,7 @@ export class AgentRegistry {
               waitMs: Math.min(ACCOUNT_MUTATION_ADMISSION_WAIT_MS, Math.max(0, deadline - performance.now())),
             });
           } catch (error) {
-            const registryBusy = error instanceof RegistryWriterBusyError
+            const registryBusy = isRegistryWriterBusyError(error)
               || (error instanceof Error && (error as { code?: string }).code === "SQLITE_BUSY");
             if (!options.releaseBeforeWrite || !(registryBusy || error instanceof AccountMutationBusyError || stateLockDeferral(error))) throw error;
             result = { acquired: false };

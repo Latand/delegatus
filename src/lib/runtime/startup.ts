@@ -4701,10 +4701,11 @@ async function adoptStructuredHostsPass(
         registry, store, store.list().filter(row => readIds.has(row.id) && eligibleInterruption(row)),
         orchestratorSeats(), latestMessages, pipelineEvidence.settled,
       ));
-      const continuationSnapshot = owedInterruptions.some(obligation => obligation.state === "owed")
-        ? await preparedStartupSnapshot(registry) : undefined;
       const readyInterruptions = owedInterruptions.filter(obligation => {
-        if (obligation.state !== "owed" || !newerInterruptionMessages(registry, obligation, continuationSnapshot!, latestMessages).some(message => message.pending)) return true;
+        if (obligation.state !== "owed") return true;
+        const snapshot = typeof registry.livenessConversationSnapshot === "function"
+          ? registry.livenessConversationSnapshot(obligation.conversationId) : startupSnapshot(registry);
+        if (!newerInterruptionMessages(registry, obligation, snapshot, latestMessages).some(message => message.pending)) return true;
         waitingContinuationHostKeys.add(obligation.hostKey);
         return false;
       });

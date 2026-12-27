@@ -451,6 +451,18 @@ attempt limit. An updated incumbent accepts earlier passing envelopes when
 no current flag needs confirmation. A current flag with only one recorded
 pair requires fresh evidence for the exact revision.
 
+**Decision on 27 December 2026.** Two refusals of the same commit exposed a
+real server pause during startup retries. It explains the rules-window spike.
+Its role in the browser input delay remains unproven. Comparing the medians
+alone still refused both runs. We also tried requiring every candidate
+reading to exceed every base reading by at least one step. This cleared both
+runs and preserved sensitivity on stable metrics. In 40,000 simulated trials
+with a flagged metric that alternated between two levels, that rule caught
+a real 2.5× slowdown at both levels in 25% of cases. The current rule caught
+81%. We will fix the pause first and measure the 28 December release under
+the current rule. Reopen this decision if browser input alone blocks the
+repaired version twice and both runs include the new wheel delivery timings.
+
 ## 6. Keeping the empty-registry class caught
 
 Release 05d66b73 (#2714) passed every deployment probe because every probe ran
@@ -1169,14 +1181,16 @@ process, with nothing of the caller's environment but its `PATH`:
   seconds after the last board drew because the slowest of a view's two
   dozen opening requests arrive after its board is on screen, and the views
   operating after that.
-  Every `/api/` request is an ordinary request except the
-  page's declared event streams (`/api/streams`, `/api/runtime/stream`,
-  `/api/logs/stream`): a failed one counts the time until it failed, one
-  still open when the window closes counts its age so far, and a 5xx or a
-  failure from any ordinary route is an error. Two ends of Chromium's own
-  are not: a request the page aborted, and one dropped because the machine's
-  network interfaces changed (`net::ERR_NETWORK_CHANGED`, which other
-  containers starting on the host cause); their time still counts.
+  Every `/api/` request except the declared event streams (`/api/streams`,
+  `/api/runtime/stream`, `/api/logs/stream`) counts. A request still open
+  after the drain counts as unfinished and contributes its age if it received
+  no response or has an incomplete 2xx or 3xx body. An unread HTTP error
+  (status 400 or above) counts as a failed answer with its status and the
+  wait to its headers. A failed transfer counts the time until failure.
+  A page abort or a network change alone is excused, including Chromium's
+  abort on a bodyless 304 when the board's ETag still matches. An HTTP error
+  before either event still counts as a failure. Completed responses retain
+  the existing 5xx rule.
 
 Each release reports its event-loop stalls of 100 ms or more and its own
 steps of that length (a registry write, a keyed read, the board handler's
@@ -1204,6 +1218,79 @@ a browser the board is not measured and the run is refused. `--scale 0.1` is a
 quick structural run and is always refused, because only the full dataset is a
 verdict; it skips the browser, as does a run under an induced fault. A local
 run is a developer's measurement; deployments read the artifact's evidence.
+
+### Rules-window pauses and browser input on 26–27 December 2026
+
+Two hosted runs of `377a6e53fe` failed on different readings. The table gives
+milliseconds from the recorded attempts. The first value in each candidate
+row is the initial reading. The next three align with the three fresh base
+readings in order. Both runs compared against the same stored values.
+
+| Run | Revision and role | Rules-window gap (ms) | Browser input (ms) |
+| --- | --- | --- | --- |
+| Both | `8e54f03ee0` stored | 51 | 34 |
+| 51997589468 | `8e54f03ee0` fresh base | 135, 755.4, 29 | 86, 83, 91 |
+| 51997589468 | `377a6e53fe` refused on rules | 611.6, 693.8, 576.4, 623.1 | 183, 63, 166, 42 |
+| 52028535364 | `8e54f03ee0` fresh base | 1551.2, 1620.5, 193.7 | 82, 260, 97 |
+| 52028535364 | `377a6e53fe` refused on input | 1995.4, 1616.4, 1480.7, 1563.8 | 289, 276, 303, 293 |
+| Earlier pass | `1756a65c08` fresh base | 415.8, 1157.4, 688.9 | 231, 159, 209 |
+| Earlier pass | `09a2446922` serving revision | 1596.5, 1473, 1739.3, 1736.1 | 163, 342, 146, 113 |
+
+**Rules window.** The probe records the largest server pause during the
+history read (`src/runtime-host/candidatePerformanceRun.ts:986`). A pause
+of roughly 0.5–1.6 seconds overlapped some windows and missed others.
+Four conversations in the scenario had interrupted turns waiting on pending
+sends. After a release switch each row retries after 1, 2 and 60 seconds
+(`src/lib/runtime/startupRowRetries.ts:99`). At `377a6e53fe` the row copy
+at `src/lib/runtime/startupSnapshot.ts:46` lost the original object's lookup
+index. Checking for a pending send at `src/lib/runtime/startup.ts:1322`
+then synchronously decoded unrelated delivery owners through the fallback at
+`src/lib/agent/sqliteRegistryStore.ts:1164`. This stalled every request.
+
+In three profiles about 96% of the samples during these pauses fell in that
+call chain. With 5,521 archived owners the isolated lookup decoded 9,381
+rows in 242–324 ms on the copy and three rows in 2 ms on the indexed view.
+Both returned the same two matches. The retry now reads the interrupted
+conversation and its aliases at `src/lib/runtime/startup.ts:4668`.
+
+Three alternating pairs on the same test machine measured the repair against
+`377a6e53fe` with the same retained history and browser load.
+
+| Reading | Before | After |
+| --- | --- | --- |
+| Late pauses per run | 4, 4, 4 | 0, 0, 0 |
+| Longest server pause while opening views (ms) | 4776, 3093, 3396 | 622, 743, 691 |
+| Longest server pause while operating views (ms) | 894, 665, 1056 | 348, 320, 242 |
+| Rules-window gap (ms) | 63, 30, 53 | 26, 33, 45 |
+| Browser input (ms) | 94, 108, 172 | 85, 153, 27 |
+
+All six rules windows had low readings. The paired runs establish
+that the repeated pauses disappeared. A change in the hosted distribution
+remains unproven. Across nine hosted runs, gaps of at least 400 ms appeared
+in 9 of 10 attempts with the runtime delivery change and 13 of 25 without.
+The hosted machines varied. Six alternating pairs on one machine gave 2 of
+6 and 0 of 6 respectively. This sample cannot establish that the delivery
+change made an overlap more frequent. The pause existed on both revisions.
+
+**Browser input.** Each view measures two wheel turns through the next
+animation frame (`src/runtime-host/candidateBrowserRun.ts:320–343`).
+The maximum of 16 observations becomes the reading
+(`src/runtime-host/candidateBrowser.ts:134`). The 35 hosted readings span
+34–342 ms with a median of 146 ms. The stored 34 ms was the minimum.
+The recordings show a spread without a clear split into two groups.
+In 11 slow input groups on the test machine most of the wait preceded the
+frame request. No page reported a long task at the time and no server
+pause fell in the preceding 1.5 seconds. The hosted recordings lack that
+breakdown. Each view now logs the start time, wheel call duration and total
+wait. The cause of the longest hosted waits remains open.
+
+**Attention polls.** Runs 51747274587, 51756377846 and 52028538670
+reported unfinished `/api/attention` requests. Chromium can deliver headers
+and omit the completion event when a page leaves a refused response unread.
+The old recordings cannot establish the status of those responses.
+Both polling paths now consume the body. The browser log counts non-2xx
+responses by route and status. A 503 still blocks release even when the
+page cancels the body. The comparison rule in §5 stayed unchanged for this repair.
 
 ### Bounds and why
 

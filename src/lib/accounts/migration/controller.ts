@@ -6,7 +6,7 @@ import { activeCodexAccountId, codexAccountsMutationLocked, listCodexAccounts, s
 import { managedCodexRuntime } from "@/lib/accounts/codexRuntime";
 import { withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import { reapCodexAppServersOnExit } from "@/lib/accounts/codexAppServer";
-import { agentRegistry, RegistryWriterBusyError, type AgentRegistry } from "@/lib/agent/registry";
+import { agentRegistry, isRegistryWriterBusyError, type AgentRegistry } from "@/lib/agent/registry";
 import { sessionKeyFromTranscript } from "@/lib/agent/sessionKey";
 import { yieldToRuntime } from "@/lib/cooperative";
 import { createHash } from "node:crypto";
@@ -201,7 +201,7 @@ export async function reconcileAccountMigrationCycle(
 }
 
 function reconciliationWriterBusy(error: unknown): boolean {
-  return error instanceof RegistryWriterBusyError
+  return isRegistryWriterBusyError(error)
     || (error instanceof Error && (error as { code?: string }).code === "SQLITE_BUSY");
 }
 
