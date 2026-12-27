@@ -23,7 +23,7 @@ import { messageTextDigest } from "@/lib/runtime/messageTextDigest";
 import { deliveredMessageOccurrences } from "@/lib/runtime/deliveredMessageOccurrences";
 import type { TranscriptEntry } from "@/lib/voiceCompanion/transcriptRecord";
 import { firedSentence } from "@/lib/voiceCompanion/timerWords";
-import { caseChromium as chromium, captureProjectSetupHosts, captureAttentionRing, captureWorkerLimitFrames, capturePrototypeQuestions, captureSeatMandateHandover, openFixture, serveEvidenceFixture, captureLaneReviewFrames, captureTaskTimelinePrototype, readOneLine, readTimerFoldedRows } from "@/components/kanban/issue1695BrowserHarness";
+import { caseChromium as chromium, caseWebkit as webkit, captureProjectSetupHosts, captureAttentionRing, captureWorkerLimitFrames, capturePrototypeQuestions, captureSeatMandateHandover, openFixture, serveEvidenceFixture, captureLaneReviewFrames, captureTaskTimelinePrototype, readOneLine, readTimerFoldedRows } from "@/components/kanban/issue1695BrowserHarness";
 import { playPath, recordDrag } from "@/components/kanban/dragFrameMeter";
 import { measureStageChain, stageChainFailures, type StageChainLane } from "@/components/pipelines/stageChainMeasure";
 import { stubVoiceDevices } from "@/test-helpers/voiceDevicesStub";
@@ -18569,3 +18569,183 @@ browserTest("folder picker above System on first open at 390 px", async () => {
     }
   } finally { await browser.close(); sockets.close(); server.stop(); }
 }, 120_000);
+
+describe("phone composer keeps its end in view and leaves no gap", () => {
+  // Playwright has no software keyboard. Model its viewport and the pan Safari can
+  // retain when the picker closes, then measure the actual field, feed and form.
+  const phones = [
+    { width: 390, height: 844, visible: 360, pan: 52 },
+    { width: 320, height: 568, visible: 280, pan: 40 },
+  ] as const;
+  const FIELD = "[data-mobile2-composer] textarea";
+  const URL_TAIL = "/?voice=product&voice-long=1&seatnoise=ii&runtime=structured#c=conversation_running";
+  const DRAFT = { uk: "Це довгий текст, який я набираю з телефона, і весь час хочу бачити його кінець. ", en: "This is a long message typed on a phone, and its end has to stay in view all the time. " } as const;
+
+  const setKeyboard = async (page: Page, visible: number | null, pan = 0) => {
+    await page.evaluate(([height, top]) => {
+      const visual = window.visualViewport!;
+      for (const [key, value] of [["height", height], ["offsetTop", top]] as const) {
+        if (height === null) delete (visual as unknown as Record<string, unknown>)[key];
+        else Object.defineProperty(visual, key, { configurable: true, value });
+      }
+      visual.dispatchEvent(new Event("resize"));
+      visual.dispatchEvent(new Event("scroll"));
+    }, [visible, pan] as const);
+    await frames(page, 5);
+  };
+  const frames = (page: Page, count = 3) => page.evaluate((left) => new Promise<void>((resolve) => {
+    const step = () => { if (--left <= 0) resolve(); else requestAnimationFrame(step); };
+    requestAnimationFrame(step);
+  }), count);
+  /** What the operator sees: the field's place in its text, and where the form lies in the visible area. */
+  const read = (page: Page) => page.evaluate(() => {
+    const rect = (selector: string) => document.querySelector(selector)?.getBoundingClientRect() ?? null;
+    const field = document.querySelector<HTMLTextAreaElement>("[data-mobile2-composer] textarea")!;
+    const style = getComputedStyle(field);
+    const form = rect('[data-testid="bounded-mobile-composer"]')!;
+    const composer = rect("[data-mobile2-composer]")!;
+    const feed = document.querySelector<HTMLElement>("[data-log-feed-scroller]")!;
+    const visual = window.visualViewport!;
+    const round = (value: number) => Math.round(value * 10) / 10;
+    return {
+      hidden: round(field.scrollHeight - field.clientHeight - field.scrollTop), scrollTop: round(field.scrollTop),
+      caret: [field.selectionStart, field.selectionEnd, field.value.length], direction: field.selectionDirection,
+      lines: round((field.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)) / parseFloat(style.lineHeight)),
+      sizing: style.getPropertyValue("field-sizing"), inlineHeight: field.style.height,
+      form: round(form.height), field: round(field.getBoundingClientRect().height),
+      status: round(rect(".fld-lines")?.height ?? 0),
+      fieldBottom: round(field.getBoundingClientRect().bottom - visual.offsetTop),
+      toolsTop: round(rect("[data-mobile2-tools]")!.top - visual.offsetTop),
+      running: !!rect("[data-composer-interrupt]"), feedScroll: feed.scrollTop,
+      strip: round(rect('[data-testid="attachment-tray"]')?.height ?? 0), tiles: document.querySelectorAll('[data-testid="attachment-tray"] img').length,
+      feed: round(feed.getBoundingClientRect().height), band: parseFloat(getComputedStyle(feed).marginBottom),
+      visible: round(visual.height), pan: round(visual.offsetTop), scrollY: Math.round(window.scrollY),
+      gapBelow: round(visual.offsetTop + visual.height - form.bottom), overflowBelow: round(composer.bottom - form.bottom),
+      barTop: round(rect("[data-mobile2-bar]")!.top - visual.offsetTop),
+    };
+  });
+  type Reading = Awaited<ReturnType<typeof read>>;
+  for (const [engine, launcher] of Object.entries({ chromium, webkit })) {
+    browserTest(`phone draft and pictures in ${engine}`, async () => {
+      const out = process.env.LLV_COMPOSER_END_OUT ?? path.join(os.tmpdir(), "phone-composer-end");
+      const bundle = fs.mkdtempSync(path.join(os.tmpdir(), "draft-"));
+      fs.mkdirSync(out, { recursive: true });
+      const server = await serveEvidenceFixture(bundle, "src/components/mobile/issue1671Evidence.fixture.tsx");
+      const browser = await launcher.launch(engine === "chromium" ? { executablePath: process.env.CHROME_BIN, args: ["--no-sandbox"] } : {});
+      const failures: string[] = [];
+      try {
+        for (const phone of phones) for (const scheme of ["light", "dark"] as const) for (const mode of ["native", "measured"]) {
+          const lang = scheme === "light" ? "uk" : "en";
+          const tag = `${engine}-${phone.width}-${scheme}-${mode}`;
+          const { page, context, pageErrors } = await openFixture(browser, server.base.replace(/\/$/, "") + URL_TAIL,
+            { width: phone.width, height: phone.height }, scheme, lang, "reduce", true);
+          const readings: Record<string, Reading> = {};
+          const check = (ok: boolean, what: string) => { if (!ok) failures.push(`${tag} ${what}`); };
+          const note = async (step: string, capture = false) => {
+            await frames(page, 6);
+            const r = readings[step] = await read(page);
+            check(r.barTop === 0 && r.scrollY === 0 && Math.abs(r.gapBelow) <= 1 && r.overflowBelow <= 0, step + " viewport");
+            check(r.toolsTop >= r.fieldBottom && r.toolsTop + 44 <= r.visible && Number.isInteger(r.lines), step + " field");
+            if (capture) await page.screenshot({ path: path.join(out, `${tag}-${step}.png`), clip: { x: 0, y: r.pan, width: phone.width, height: r.visible } });
+            return r;
+          };
+          try {
+            page.setDefaultTimeout(7500);
+            const field = page.locator(FIELD);
+            await field.waitFor();
+            if (mode === "measured") await page.addStyleTag({ content: "textarea[data-composer-field] { field-sizing: fixed !important; }" });
+            const turn = async (state: "idle" | "running") => {
+              await page.evaluate((next) =>
+              (window as unknown as { evidence: { setSeatTurn(turn: string): Promise<void> } }).evidence.setSeatTurn(next), state);
+              await page.locator("[data-composer-interrupt]").waitFor({ state: state === "running" ? "visible" : "detached" });
+            };
+            await turn("running");
+            await field.focus();
+            await setKeyboard(page, phone.visible);
+            await field.fill(DRAFT[lang].repeat(6).trim());
+            await page.keyboard.press("End");
+            const filled = await note("filled");
+            for (const key of " and more") {
+              await page.keyboard.type(key);
+              await frames(page);
+              const r = await read(page);
+              check(r.scrollY === filled.scrollY && r.feedScroll === filled.feedScroll, "outer scroll");
+              check(r.hidden <= 1 && r.caret.every(n => n === r.caret[2]), `key ${key}: ${r.hidden}px hidden`);
+            }
+            const typed = await note("typed", true);
+            check(mode === "native" ? typed.sizing === "content" && typed.inlineHeight === "auto" : typed.inlineHeight.endsWith("px"), "sizing");
+            check(typed.lines >= 2 && Number.isInteger(typed.lines) && typed.scrollTop > 40, `${typed.lines} lines`);
+            const resize = async (width: number) => { await page.setViewportSize({ width, height: phone.height }); await frames(page, 5); };
+            const other = phone.width === 390 ? 340 : 390;
+            await resize(other);
+            check((await note("rewrap")).hidden <= 1, "rewrap");
+            await resize(phone.width);
+            check((await note("return")).hidden <= 1, "return");
+            await field.evaluate(async el => {
+              const event = (type: string) => el.dispatchEvent(new Event(type, { bubbles: true }));
+              event("touchstart"); event("touchmove"); el.scrollTop = 66; event("touchend");
+              await new Promise(requestAnimationFrame);
+              el.scrollTop = 44;
+            });
+            await frames(page);
+            await resize(other);
+            check((await note("manual")).scrollTop === 44, "manual scroll");
+            await resize(phone.width);
+            await page.keyboard.type("!");
+            check((await note("resumed")).hidden <= 1, "resumed");
+            await field.evaluate((el: HTMLTextAreaElement) => { el.setSelectionRange(3, 9, "backward"); el.scrollTop = 0; });
+            await resize(other);
+            await resize(phone.width);
+            const selected = await note("selected");
+            check(selected.caret[0] === 3 && selected.caret[1] === 9 && selected.direction === "backward" && selected.scrollTop === 0, "selection");
+            await field.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(3, 3));
+            await page.keyboard.type("x");
+            const middle = await note("middle");
+            check(middle.caret[0] === 4 && middle.scrollTop === 0, "middle");
+            await field.fill(DRAFT[lang].repeat(6).trim());
+            const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+            const add = async (names: string[]) => page.setInputFiles('input[type="file"]', names.map(name => ({ name: name + ".png", mimeType: "image/png", buffer: png })));
+            const initial = await note("running");
+            const same = (r: Reading) => r.form === initial.form && r.field === initial.field && r.status === initial.status
+              && r.fieldBottom === initial.fieldBottom && r.strip === 0 && r.tiles === 0 && r.gapBelow === initial.gapBelow && r.hidden <= 1;
+            for (const order of ["clear-first", "end-first"]) {
+              await turn("running");
+              await add(["one"]);
+              await setKeyboard(page, phone.visible, phone.pan);
+              const one = await note(order + "-one");
+              await add(["two", "three"]);
+              const three = await note(order + "-three", order === "clear-first");
+              check(one.tiles === 1 && three.tiles === 3 && one.strip > 0 && one.strip === three.strip && one.form === three.form, "one picture row");
+              for (const r of [one, three]) {
+                // With pictures the top padding drops from 8 to 2px.
+                check(r.running && r.hidden <= 1 && r.form - r.field === initial.form - initial.field + r.strip - 6, "picture reserve");
+              }
+              if (order === "end-first") {
+                await turn("idle");
+                const ended = await note("ended-with-pictures");
+                check(!ended.running && ended.strip === three.strip && ended.form === three.form, "turn ends with pictures");
+              }
+              await page.locator("[data-picture-line]").click();
+              for (let i = 0; i < 3; i++) await page.locator("[data-viewer-remove]").click();
+              await field.focus();
+              check(same(await note(order + "-clear")), order + " clear");
+              if (order === "clear-first") await turn("idle");
+              const end = await note(order + "-ended", true);
+              check(!end.running && same(end), order);
+              await setKeyboard(page, phone.visible);
+            }
+            check(!pageErrors.length, pageErrors.join(", "));
+          } finally {
+            fs.writeFileSync(path.join(out, tag + ".json"), JSON.stringify({ version: browser.version(), readings, pageErrors }, null, 2));
+            await context.close();
+          }
+        }
+        expect(failures).toEqual([]);
+      } finally {
+        await browser.close();
+        server.stop();
+        fs.rmSync(bundle, { recursive: true, force: true });
+      }
+    }, 300_000);
+  }
+});

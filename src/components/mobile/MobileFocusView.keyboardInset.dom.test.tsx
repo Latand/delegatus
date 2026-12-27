@@ -40,15 +40,20 @@ const { MobileFocusView } = await import("@/components/mobile/MobileFocusView");
 /* A minimal visualViewport stand-in — happy-dom does not provide one. */
 function makeVisualViewport(height: number) {
   const listeners = new Set<() => void>();
+  const pans = new Set<() => void>();
   return {
     height,
     scale: 1,
     offsetTop: 0,
-    addEventListener(type: string, cb: () => void) { if (type === "resize") listeners.add(cb); },
-    removeEventListener(type: string, cb: () => void) { if (type === "resize") listeners.delete(cb); },
+    addEventListener(type: string, cb: () => void) { if (type === "resize") listeners.add(cb); if (type === "scroll") pans.add(cb); },
+    removeEventListener(type: string, cb: () => void) { if (type === "resize") listeners.delete(cb); if (type === "scroll") pans.delete(cb); },
     resizeTo(next: number) {
       this.height = next;
       for (const cb of [...listeners]) cb();
+    },
+    panTo(next: number) {
+      this.offsetTop = next;
+      for (const cb of [...pans]) cb();
     },
   };
 }
@@ -173,6 +178,28 @@ test("keyboard closes: the visualViewport resize returns the full-height root (#
 
   flushSync(() => vv.resizeTo(800));
   expect(shell().style.paddingBottom).toBe("");
+});
+
+test("a page the browser panned to reach the caret still ends at the keyboard, with its bar in sight", async () => {
+  const vv = makeVisualViewport(455);
+  (dom as unknown as Record<string, unknown>).visualViewport = vv;
+  G.visualViewport = vv;
+  roots.push(mount(view()));
+  await settle();
+  expect([shell().style.paddingTop, shell().style.paddingBottom]).toEqual(["", "345px"]);
+  /* 82 px of pan: the visible area is 82 to 537, and the column fills exactly that. */
+  flushSync(() => vv.panTo(82));
+  expect([shell().style.paddingTop, shell().style.paddingBottom]).toEqual(["82px", "263px"]);
+  /* Safari can report more than there is to pan through. */
+  flushSync(() => vv.panTo(400));
+  expect([shell().style.paddingTop, shell().style.paddingBottom]).toEqual(["345px", ""]);
+  flushSync(() => vv.panTo(0));
+  expect([shell().style.paddingTop, shell().style.paddingBottom]).toEqual(["", "345px"]);
+  /* A pinch zoom pans by the operator's own hand. */
+  vv.scale = 2;
+  vv.height = 400;
+  flushSync(() => vv.panTo(120));
+  expect([shell().style.paddingTop, shell().style.paddingBottom]).toEqual(["", ""]);
 });
 
 test("no visualViewport: the root keeps today's exact layout (#983 fallback)", async () => {

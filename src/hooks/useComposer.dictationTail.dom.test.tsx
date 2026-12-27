@@ -258,6 +258,32 @@ test("OpenAI: the typed draft stays editable in the field while live words are s
   expect(submitted).toEqual([]); expect(composer.status).toBeNull();
 });
 
+test("live words and their commit keep a backward selection up to the draft boundary", async () => {
+  mount("openai", true);
+  flushSync(() => composer.setText("Typed first.   "));
+  await composer.dictation.start(); await tick();
+  const ws = Socket.latest!;
+  ws.open();
+  const el = field();
+  el.focus();
+  el.setSelectionRange(3, 12, "backward");
+  const selection = () => [el.selectionStart, el.selectionEnd, el.selectionDirection];
+  for (let i = 0; i < 4; i++) audio();
+  for (const part of ["One", " two", " three"]) {
+    delta(ws, "item-1", part);
+    await settleReact();
+    expect(selection()).toEqual([3, 12, "backward"]);
+  }
+  expect(el.value).toBe("Typed first. One two three");
+  for (let i = 0; i < 7; i++) audio(0);
+  ws.emit({ type: "input_audio_buffer.committed", item_id: "item-1", previous_item_id: null });
+  ws.emit({ type: "conversation.item.input_audio_transcription.completed", item_id: "item-1", transcript: "One, two, three." });
+  await settleReact();
+  expect(el.value).toBe("Typed first. One, two, three.");
+  expect(selection()).toEqual([3, 12, "backward"]);
+  await composer.dictation.stop();
+});
+
 test("OpenAI: Stop with the socket held open past the drain deadline uploads the unfinished turn once and appends it after the typed draft and earlier turns", async () => {
   mount("openai");
   batchAnswer = () => Response.json({ text: "recovered tail" });

@@ -6,7 +6,7 @@ import type { ReactNode } from "react";
 
 import { Loader2, Mic, Play, X } from "@/components/icons";
 import { ArrowUp, type LucideIcon } from "lucide-react";
-import { useAutosizePinned } from "@/hooks/useAutosizePinned";
+import { readingBack, useAutosizePinned } from "@/hooks/useAutosizePinned";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { COMPOSER_FIELD_RESIZE_EVENT, watchComposerFocus } from "@/lib/composerFocus";
 import { composeLiveField } from "@/lib/composerLiveOverlay";
@@ -63,12 +63,17 @@ function ComposerTextarea({ composer, ...props }: Omit<React.TextareaHTMLAttribu
     if (!el || el.value === value) return;
     // Unfinished dictated words change while the operator may be editing the
     // draft in front of them: a caret inside the text both values share stays put.
-    const keep = live && el.ownerDocument.activeElement === el
-      && Math.max(el.selectionStart, el.selectionEnd) <= sharedPrefix(el.value, value)
-      ? [el.selectionStart, el.selectionEnd] as const : null;
+    const insert = composer.lastInsert.current;
+    const committed = insert?.revision === composer.draftRevision.current;
+    const editing = el.selectionStart !== el.selectionEnd || (committed && el.selectionEnd < insert.draftEnd);
+    const keep = (committed ? editing : live) && el.ownerDocument.activeElement === el
+      && el.selectionEnd <= sharedPrefix(el.value, value)
+      ? [el.selectionStart, el.selectionEnd, el.selectionDirection] as const : null;
+    const top = keep || ((live || committed) && readingBack(el)) ? el.scrollTop : null;
     el.value = value;
-    if (keep) el.setSelectionRange(keep[0], keep[1]);
-  }, [value, dictation.liveText, autosize.field]);
+    if (keep) el.setSelectionRange(...keep);
+    if (top !== null) el.scrollTop = top;
+  }, [value, dictation.liveText, autosize.field, composer.lastInsert, composer.draftRevision]);
   useLayoutEffect(() => {
     const el = fieldRef.current;
     const view = el?.ownerDocument.defaultView;

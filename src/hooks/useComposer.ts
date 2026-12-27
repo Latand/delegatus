@@ -5,11 +5,12 @@ import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExterna
 import { useImageAttachments } from "@/components/imageAttachments";
 import { usePhoneVoiceLive } from "@/components/voiceCompanion/phoneVoiceStore";
 import { performVoiceSend } from "@/hooks/composerVoiceSend";
+import { fieldInteraction, readingBack } from "@/hooks/useAutosizePinned";
 import { useDictation } from "@/hooks/useDictation";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useMeasuredHeight } from "@/hooks/useMeasuredHeight";
 import { usePhoneField } from "@/hooks/usePhoneField";
-import { cardComposerCeiling, keyboardInset, PHONE_LINE_PX, visibleViewportHeight, wholeLineCeiling } from "@/lib/composerScroll";
+import { cardComposerCeiling, caretAtEnd, keyboardInset, keyboardPan, PHONE_LINE_PX, visibleViewportHeight, wholeLineCeiling } from "@/lib/composerScroll";
 import { draftFromLiveField } from "@/lib/composerLiveOverlay";
 import { dictationAudioStore } from "@/lib/transcribe/dictationAudioStore";
 import type { RuntimeImageCapability } from "@/lib/runtime/structuredContent";
@@ -45,7 +46,22 @@ function useViewportHeight(active: boolean): number {
  * visualViewport, desktop — so every other layout is byte-identical.
  */
 export function useKeyboardInset(): number {
-  return useSyncExternalStore(subscribeViewport, () => keyboardInset(window.innerHeight, window.visualViewport), () => 0);
+  return useSyncExternalStore(subscribePan, () => keyboardInset(window.innerHeight, window.visualViewport), () => 0);
+}
+
+// A pan can move the visible area without changing the keyboard's height.
+function subscribePan(onChange: () => void) {
+  const stop = subscribeViewport(onChange);
+  const visual = window.visualViewport;
+  visual?.addEventListener("scroll", onChange);
+  return () => {
+    stop();
+    visual?.removeEventListener("scroll", onChange);
+  };
+}
+
+export function useKeyboardPan(): number {
+  return useSyncExternalStore(subscribePan, () => keyboardPan(window.innerHeight, window.visualViewport), () => 0);
 }
 
 export interface ComposerStatus {
@@ -252,15 +268,20 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     uploadProject,
   });
 
+  const lastInsert = useRef<{ revision: number; draftEnd: number } | null>(null);
   const insertSpoken = (spoken: string) => {
     /* An operator editing inside the typed draft while dictation continues
        keeps the caret there; the words are appended after it. */
     const field = inputRef.current;
-    const editing = field && field.ownerDocument.activeElement === field
-      && Math.max(field.selectionStart, field.selectionEnd) < draft.current.trimEnd().length
-      ? [field.selectionStart, field.selectionEnd] as const : null;
+    const active = field?.ownerDocument.activeElement;
+    const editing = field && active === field && (field.selectionStart !== field.selectionEnd
+      || field.selectionEnd < draft.current.trimEnd().length);
+    const interaction = field && fieldInteraction(field);
     const prefix = draft.current ? draft.current.trimEnd() + " " : "";
-    setText(prefix + spoken);
+    const next = prefix + spoken;
+    const revision = draftRevision.current + 1;
+    lastInsert.current = { revision, draftEnd: draft.current.trimEnd().length };
+    setText(next);
     setStatus(null);
     /* After the state-driven value updates, drop the caret at the end and
        scroll the newest words into view — an insert always follows the text,
@@ -272,13 +293,11 @@ export function useComposer({ initialText, persistText, submit, disabled = false
        chunk yanked the operator's viewport back up — off the Stop control they
        had just scrolled down to reach. The field's own scrollTop below shows
        the newest words without moving anything outside the textarea. */
-    requestAnimationFrame(() => {
+    if (field && !editing && interaction !== null) requestAnimationFrame(() => {
       const el = inputRef.current;
-      if (!el) return;
-      if (editing && el === field && el.ownerDocument.activeElement === el) {
-        el.setSelectionRange(editing[0], editing[1]);
-        return;
-      }
+      if (el !== field || !el.isConnected || draftRevision.current !== revision || el.value !== next
+        || el.ownerDocument.activeElement !== active || fieldInteraction(el) !== interaction || readingBack(el)
+        || !caretAtEnd(el.selectionStart, el.selectionEnd, next.length)) return;
       el.focus({ preventScroll: true });
       const end = el.value.length;
       el.setSelectionRange(end, end);
@@ -369,7 +388,7 @@ export function useComposer({ initialText, persistText, submit, disabled = false
      pins to the bottom on every update so the latest spoken words stay visible;
      while typing it pins only when the caret is at the end. */
   const autosize = useMemo(
-    () => ({ active: viewActive, field, maxPx, minPx, pinned: Boolean(dictation.liveText) }),
+    () => ({ active: viewActive, field, maxPx, minPx, pinned: Boolean(dictation.liveText), liveTail: dictation.liveText.length }),
     [viewActive, field, maxPx, minPx, dictation.liveText],
   );
 
@@ -418,6 +437,7 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     hasText,
     textRef,
     draftRevision,
+    lastInsert,
     subscribeText,
     getText,
     setText,

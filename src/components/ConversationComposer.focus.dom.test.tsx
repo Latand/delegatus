@@ -189,7 +189,7 @@ test("a committed path migration remounts the composer under a new key: focus, c
     flushSync(() => root.render(board(predecessor)));
     const before = host.querySelector("textarea") as HTMLTextAreaElement;
     before.focus();
-    before.setSelectionRange(6, 13);
+    before.setSelectionRange(6, 13, "backward");
     expect(document.activeElement).toBe(before);
 
     const successor = fileFor({
@@ -204,6 +204,7 @@ test("a committed path migration remounts the composer under a new key: focus, c
     expect(document.activeElement).toBe(after);
     expect(after.selectionStart).toBe(6);
     expect(after.selectionEnd).toBe(13);
+    expect(after.selectionDirection).toBe("backward");
     expect(after.value).toBe(draft);
   } finally {
     flushSync(() => root.unmount());
