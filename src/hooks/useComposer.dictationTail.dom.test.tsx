@@ -660,7 +660,7 @@ async function reloadDraft(duringRead?: () => void) {
   await settleAll();
 }
 
-const sendButton = () => dom.document.querySelector<HTMLButtonElement>("button[data-composer-send=recording]")!;
+const sendButton = () => document.querySelector<HTMLButtonElement>("button[data-composer-send=recording]")!;
 function enter() {
   const el = field();
   const props = (el as unknown as Record<string, { onKeyDown(event: unknown): void }>)[Object.keys(el).find(key => key.startsWith("__reactProps$"))!]!;
@@ -699,7 +699,7 @@ test.each(["free", "saving"])("a delayed voice send reaches the conversation out
     mount("soniox");
     dom.sessionStorage.setItem("llvDraft:" + id, "Send");
     flushSync(() => root!.render(<ConversationComposer file={file} />));
-    flushSync(() => dom.document.querySelector<HTMLButtonElement>("[data-mic-phase=idle]")!.click());
+    flushSync(() => document.querySelector<HTMLButtonElement>("[data-mic-phase=idle]")!.click());
     await settleAll(); const ws = Socket.latest!; ws.open(); audio();
     flushSync(enter); await settleReact();
     const finish = async () => { final(ws, "this", 100); ws.emit({ finished: true }); await settleAll(); };
@@ -723,7 +723,7 @@ test.each(["board", "sheet"])("the %s task composer accepts its own voice send a
     ? <KanbanTaskComposer project="draft" onCreated={() => {}} onCancel={() => {}} />
     : <TaskSheet project="draft" initialView="new" files={[]} tasks={[]} onOpenTask={() => {}} onClose={() => {}} />));
   type("Review");
-  flushSync(() => dom.document.querySelector<HTMLButtonElement>("[data-mic-phase=idle]")!.click());
+  flushSync(() => document.querySelector<HTMLButtonElement>("[data-mic-phase=idle]")!.click());
   await settleAll(); const ws = Socket.latest!; ws.open(); audio();
   flushSync(() => sendButton().click()); await settleReact();
   expect(submitted).toEqual([]);
