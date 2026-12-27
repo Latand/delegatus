@@ -4686,7 +4686,9 @@ async function mainThreadShapes(page: Page): Promise<Record<string, string[]>> {
     for (let frame = 0; frame < 30; frame++) await new Promise(resolve => requestAnimationFrame(resolve));
     return [...document.querySelectorAll<HTMLElement>(".kb-page, [data-kanban-seat], .board-frame, .board, .column, .col-body, .card[data-id], .board-timeline, .board-timeline *")].map(element => {
       const box = element.getBoundingClientRect();
-      return `${element.dataset.id ?? element.dataset.status ?? element.className} ${[box.x, box.y, box.width, box.height].map(value => Math.round(value * 10) / 10).join(" ")} ${element.scrollHeight}`;
+      /* The timeline's marks stand where the clock puts them, and the two sides are read at different times. */
+      const timed = element.closest(".board-timeline") && getComputedStyle(element).position === "absolute";
+      return `${element.dataset.id ?? element.dataset.status ?? element.getAttribute("class")} ${(timed ? [box.y, box.height] : [box.x, box.y, box.width, box.height]).map(value => Math.round(value * 10) / 10).join(" ")} ${element.scrollHeight}`;
     });
   });
   const shapes: Record<string, string[]> = {};
