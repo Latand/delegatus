@@ -1585,6 +1585,7 @@ async function startResourceWorker(
         };
     let outcome: WorkerOutcome | null = null;
     let exitFailure: Extract<WorkerOutcome, { type: "failure" }> | null = null;
+    let sawStdout = false;
     let outputBytes = 0;
     const stderrTail = createResourceDiagnosticTail();
     const stderrDecoder = new StringDecoder("utf8");
@@ -2256,10 +2257,10 @@ async function startResourceWorker(
       clearTimeout(workerTimer);
       finishStderr();
       workerClosed = true;
-      // Only unshare can fail here. The entrypoint waits for our acknowledgment
-      // before exec, and we have seen neither a handshake nor any worker output.
-      if (containmentRequested && !requestSent && !outcome && !output && code === 1
-        && /^unshare: .*: (?:Operation not permitted|Permission denied)$/.test(stderrTail.value().trim())
+      // unshare reports setup failures with exit 1 and localized diagnostics.
+      // The entrypoint must print a handshake and wait for our acknowledgment
+      // before exec. Even a rejected handshake consumes its line from the buffer.
+      if (containmentRequested && !requestSent && !outcome && !sawStdout && code === 1
         && probeWorkerGroup() === "absent") {
         settled = true;
         clearLifecycleTimers();
@@ -2290,6 +2291,7 @@ async function startResourceWorker(
     let output = "";
     worker.stdout.setEncoding("utf8");
     const onStdout = (received: string) => {
+      sawStdout = true;
       let chunk = received;
       outputBytes += Buffer.byteLength(chunk);
       /* The handshake can share one read with the output behind it. Taking it
