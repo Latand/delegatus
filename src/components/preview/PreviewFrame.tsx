@@ -3,7 +3,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
-import { above, LAYER } from "@/components/layers";
 import { useOverlayEscape } from "@/hooks/useOverlayEscape";
 import { useLocale } from "@/lib/i18n";
 
@@ -165,9 +164,10 @@ export function usePreviewFrame(open: OpenRequest, mobile: boolean, onClose: () 
   return { containerRef, docked, inset, width, resize, isTopLayer };
 }
 
-export function PreviewFrame({ frame, open, mobile, name, state, kind, children }: {
+export function PreviewFrame({ frame, open, layerZ, mobile, name, state, kind, children }: {
   frame: ReturnType<typeof usePreviewFrame>;
   open: OpenRequest;
+  layerZ: number;
   mobile: boolean;
   name: string;
   state: string;
@@ -176,7 +176,6 @@ export function PreviewFrame({ frame, open, mobile, name, state, kind, children 
 }) {
   const { t } = useLocale();
   const { containerRef, docked, inset, width, resize } = frame;
-  const layerZ = open.layer === "overlay" ? LAYER.overlay : above("reader");
 
   /* Portal to <body>: feed rows live under transformed board panes, and the
      sheet must anchor to the viewport, not a pane. */

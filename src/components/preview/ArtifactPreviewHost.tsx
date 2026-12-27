@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 
+import { above, LAYER } from "@/components/layers";
 import { classifyArtifact } from "@/lib/artifact/classify";
 import { parseArtifactFragment } from "@/lib/artifact/fragment";
 
@@ -103,5 +104,6 @@ export function ArtifactPreviewHost({ mobile }: { mobile: boolean }) {
     setOpen((previous) => (previous ? { ...previous, wide, chosen: wide } : previous));
   }, []);
   if (!open) return null;
-  return <PreviewSheet key="sheet" open={open} mobile={mobile} onClose={close} onGo={go} onWide={widen} />;
+  const layerZ = open.layer === "overlay" ? LAYER.overlay : above("reader");
+  return <PreviewSheet key="sheet" open={open} layerZ={layerZ} mobile={mobile} onClose={close} onGo={go} onWide={widen} />;
 }
