@@ -1183,12 +1183,14 @@ process, with nothing of the caller's environment but its `PATH`:
   operating after that.
   Every `/api/` request except the declared event streams (`/api/streams`,
   `/api/runtime/stream`, `/api/logs/stream`) counts. A request still open
-  after the drain contributes its age if it received no response or has an
-  incomplete 2xx body. An unread non-2xx response counts as a failed answer
-  with its HTTP status and the wait to its headers. A failed transfer counts
-  the time until failure. A page abort or a network change alone is excused.
-  An HTTP refusal before either event still counts as a failure. Completed
-  responses retain the existing 5xx rule.
+  after the drain counts as unfinished and contributes its age if it received
+  no response or has an incomplete 2xx or 3xx body. An unread HTTP error
+  (status 400 or above) counts as a failed answer with its status and the
+  wait to its headers. A failed transfer counts the time until failure.
+  A page abort or a network change alone is excused, including Chromium's
+  abort on a bodyless 304 when the board's ETag still matches. An HTTP error
+  before either event still counts as a failure. Completed responses retain
+  the existing 5xx rule.
 
 Each release reports its event-loop stalls of 100 ms or more and its own
 steps of that length (a registry write, a keyed read, the board handler's
@@ -1271,7 +1273,7 @@ The hosted machines varied. Six alternating pairs on one machine gave 2 of
 change made an overlap more frequent. The pause existed on both revisions.
 
 **Browser input.** Each view measures two wheel turns through the next
-animation frame (`src/runtime-host/candidateBrowserRun.ts:319–342`).
+animation frame (`src/runtime-host/candidateBrowserRun.ts:320–343`).
 The maximum of 16 observations becomes the reading
 (`src/runtime-host/candidateBrowser.ts:134`). The 35 hosted readings span
 34–342 ms with a median of 146 ms. The stored 34 ms was the minimum.

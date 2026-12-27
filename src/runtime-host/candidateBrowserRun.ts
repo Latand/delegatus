@@ -8,7 +8,7 @@
    A request's time runs from the page issuing it to its last byte, so a wait
    for a free browser connection counts: the operator waits through it too.
    A request that failed counts the time until it did, and one still open
-   after the window's bounded drain counts its age so far. A non-2xx answer
+   after the window's bounded drain counts its age so far. An HTTP error
    left unread counts the wait to receive its status. Only the declared event
    streams (`CANDIDATE_BROWSER_STREAM_ROUTES`) stay open by design.
    Main-thread delay is bounded apart for the boot (navigation to a drawn
@@ -261,9 +261,9 @@ export async function measureBoardInBrowser(options: {
         if (tracking.accepting && ordinary(url)) open.set(request, { route: url.pathname, at: Date.now() - navigatedAt, startedAt: Date.now() });
       });
       // Chromium may never emit requestfinished for an unread refusal. Keep
-      // the headers as a fallback. A successful body still has to finish.
+      // only HTTP errors as a fallback. Other responses still have to finish.
       page.on("response", (response) => {
-        if (response.ok()) return;
+        if (response.status() < 400) return;
         const request = response.request();
         const started = open.get(request);
         if (!started) return;
@@ -297,7 +297,8 @@ export async function measureBoardInBrowser(options: {
         open.delete(request);
         const error = request.failure()?.errorText ?? "failed";
         const ms = Date.now() - started.startedAt;
-        requests.push({ route: started.route, files: started.route === "/api/files", status: started.refusal?.status ?? 0,
+        const status = request.existingResponse()?.status() ?? started.refusal?.status ?? 0;
+        requests.push({ route: started.route, files: started.route === "/api/files", status,
           ms, queuedMs: 0, firstByteMs: 0, at: started.at, error });
       });
       navigatedAt = Date.now();
@@ -417,12 +418,13 @@ export async function measureBoardInBrowser(options: {
       /* A poll the page itself abandons for a newer one is the client's
          choice, and a request Chromium drops because the machine's network
          interfaces changed is the host's; the time of either is still
-         counted above. Neither excuses a refusal received before the abort.
+         counted above. Chromium also reports a bodyless 304 as aborted.
+         Neither exception excuses an HTTP error received before the abort.
          Completed requests retain the existing 5xx rule. */
-      const failures = view.requests.filter(request => request.status
-        ? request.status >= 500 || request.error !== undefined
-        : !BROWSER_NOT_A_FAILURE.has(request.error ?? ""));
-      const failureReason = (request: Request) => request.status ? `HTTP ${request.status}` : request.error ?? "failed";
+      const failures = view.requests.filter(request => request.error !== undefined
+        ? request.status >= 400 || !BROWSER_NOT_A_FAILURE.has(request.error)
+        : !request.status || request.status >= 500);
+      const failureReason = (request: Request) => request.status >= 400 ? `HTTP ${request.status}` : request.error ?? "failed";
       const errors = failures.filter(request => request.files).length;
       const otherErrors = failures.filter(request => !request.files);
       readings.push({
