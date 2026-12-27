@@ -2,7 +2,7 @@ import path from "node:path";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import type { Database } from "bun:sqlite";
 
-const sessionHostIndexes = declaredIndexes([
+export const sessionHostIndexes = declaredIndexes([
   "CREATE INDEX IF NOT EXISTS session_host_activity ON session_host_metadata(inactive, id, updated_at)",
   "CREATE INDEX IF NOT EXISTS session_host_inactive_recency ON session_host_metadata(checkpoint_seq DESC, id DESC) WHERE inactive = 1",
 ]);

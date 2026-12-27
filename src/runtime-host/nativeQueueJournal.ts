@@ -1,4 +1,5 @@
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
+import { assertStateStartupMutation } from "@/lib/stateOwnership";
 import path from "node:path";
 import { nativeQueueInputMatches } from "@/lib/runtime/nativeQueueContent";
 import type { RuntimeOperationCommand } from "@/lib/runtime/contracts";
@@ -42,7 +43,7 @@ function entryTargeted(command: NativeQueueCommand): boolean {
   return command.action === "add" || command.entryId !== undefined;
 }
 
-const nativeQueueIndexes = declaredIndexes([
+export const nativeQueueIndexes = declaredIndexes([
   `CREATE INDEX IF NOT EXISTS native_queue_conversation ON native_queue_entries(conversation_id)`,
   `CREATE INDEX IF NOT EXISTS native_queue_operation_holds_entry ON native_queue_operation_holds(entry_id)`,
 ]);
@@ -60,24 +61,24 @@ export class NativeQueueJournal {
     )`);
     db.exec("CREATE TABLE IF NOT EXISTS native_queue_operation_holds (operation_id TEXT PRIMARY KEY, entry_id TEXT NOT NULL)");
     nativeQueueIndexes.install(db, path.dirname(db.filename));
-    /* Rebuilt from the entries on every open, so a journal written before the
-       holds existed gains them before its first compaction. Bounded by the
-       entries they mirror, which are never deleted: at most two ids per
-       unsettled entry (admission refuses a conversation's 2001st), and at most
-       one, its unresolved mutation, per settled entry. */
-    db.exec("BEGIN IMMEDIATE");
-    try {
+    // A predecessor may have written entries without their holds. Compare
+    // both directions in one snapshot, then recheck after writer admission.
+    const expected = `SELECT entry_id AS operation_id, entry_id FROM native_queue_entries
+        WHERE json_extract(state_json, '$.state') NOT IN ('delivered', 'removed', 'refused')
+      UNION ALL SELECT json_extract(state_json, '$.mutationOperationId'), entry_id FROM native_queue_entries
+        WHERE json_extract(state_json, '$.mutationOperationId') IS NOT NULL AND json_extract(state_json, '$.mutationOperationId') <> entry_id`;
+    const stale = db.query(`WITH expected AS (${expected})
+      SELECT 1 WHERE EXISTS (SELECT * FROM expected EXCEPT SELECT operation_id, entry_id FROM native_queue_operation_holds)
+        OR EXISTS (SELECT operation_id, entry_id FROM native_queue_operation_holds EXCEPT SELECT * FROM expected)`);
+    if (!stale.get()) return;
+    const directory = path.dirname(db.filename);
+    assertStateStartupMutation(directory, "native queue operation holds");
+    db.transaction(() => {
+      if (!stale.get()) return;
       db.exec("DELETE FROM native_queue_operation_holds");
-      db.exec(`INSERT OR IGNORE INTO native_queue_operation_holds(operation_id, entry_id)
-        SELECT entry_id, entry_id FROM native_queue_entries WHERE json_extract(state_json, '$.state') NOT IN ('delivered', 'removed', 'refused')`);
-      db.exec(`INSERT OR IGNORE INTO native_queue_operation_holds(operation_id, entry_id)
-        SELECT json_extract(state_json, '$.mutationOperationId'), entry_id FROM native_queue_entries
-        WHERE json_extract(state_json, '$.mutationOperationId') IS NOT NULL AND json_extract(state_json, '$.mutationOperationId') <> entry_id`);
-      db.exec("COMMIT");
-    } catch (error) {
-      try { db.exec("ROLLBACK"); } catch { /* transaction already closed */ }
-      throw error;
-    }
+      db.exec(`INSERT INTO native_queue_operation_holds(operation_id, entry_id) ${expected}`);
+      assertStateStartupMutation(directory, "native queue operation holds");
+    }).immediate();
   }
 
   /** True when this id names a retained entry, settled or not. */

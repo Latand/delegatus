@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +9,7 @@ import { initializeStateCollections } from "./sqliteStateStore";
 import { SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
 import { normalizeRegistry } from "@/lib/agent/registry";
 import { installHistoryProjection } from "./historyProjection";
+import { installPipelineControllerIndex } from "./pipelineControllerIndex";
 import { StateStartupMutationRefused } from "@/lib/stateOwnership";
 
 type Index = { name: string; sql: string };
@@ -15,6 +17,10 @@ function indexes(filename: string): Index[] {
   const db = new Database(filename);
   try { return db.query<Index, []>("SELECT name,sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL ORDER BY name").all().map(row => ({ ...row, sql: row.sql.replace(/('(?:[^']|'')*'|"(?:[^"]|"")*")|\s+/g, (token, quoted: string | undefined) => quoted ?? " ") })); }
   finally { db.close(); }
+}
+function schemaVersion(filename: string): number {
+  using db = new Database(filename, { readonly: true });
+  return db.query<{ schema_version: number }, []>("PRAGMA schema_version").get()!.schema_version;
 }
 function data(filename: string): string {
   const db = new Database(filename);
@@ -39,6 +45,8 @@ test("state reopens with every declared index and preserves all table data", () 
     try {
       fixture.exec("INSERT INTO pipeline_tick_work(row_key,row_order,generation,dirty,due_at,attempt_cursor) VALUES ('fixture',4,9,0,424242,7)");
       fixture.exec("UPDATE pipeline_tick_cursor SET row_order=4,row_key='fixture'");
+      fixture.exec("INSERT INTO pipeline_provision_slot VALUES ('fixture',424242,'cached')");
+      fixture.exec("INSERT INTO pipeline_provision_wait VALUES ('fixture','resource',9,4)");
       fixture.exec("INSERT INTO pipeline_ref_inputs VALUES ('pipelines','fixture','{}')");
       fixture.exec("INSERT INTO pipeline_attempt_refs VALUES ('fixture',1,'build',1,0,0,0,1,1)");
       fixture.exec("INSERT INTO pipeline_owner_refs VALUES ('pipelines','fixture','conversation','conversation_fixture',1)");
@@ -50,13 +58,38 @@ test("state reopens with every declared index and preserves all table data", () 
     for (const index of [queueIndex, ...declared.filter(index => index !== queueIndex)]) {
       const db = new Database(filename);
       try { db.exec(`DROP INDEX "${index.name}"`); } finally { db.close(); }
+      const version = schemaVersion(filename);
       open();
+      if (index.name.startsWith("pipeline_provision_")) {
+        expect(schemaVersion(filename)).toBe(version + 1);
+        open();
+        expect(schemaVersion(filename)).toBe(version + 1);
+      }
       expect(indexes(filename).find(row => row.name === index.name), index.name).toEqual(index);
       expect(data(filename), `${index.name} must not rewrite tables`).toBe(before);
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+
+test("controller index repair keeps the work already projected by row triggers", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "controller-index-"));
+  const filename = path.join(root, "fixture.sqlite");
+  try {
+    using db = new Database(filename, { create: true });
+    db.exec("CREATE TABLE state_rows(collection TEXT, row_key TEXT, value_json TEXT, row_order INTEGER)");
+    installPipelineControllerIndex(db, root);
+    db.exec(`INSERT INTO state_rows VALUES ('pipelines','fixture','{"state":"running","runs":[]}',1)`);
+    const before = data(filename);
+    expect(db.query("SELECT row_key FROM pipeline_controller_work WHERE kind='running'").get()).toEqual({ row_key: "fixture" });
+    db.exec("DROP INDEX pipeline_controller_work_order");
+    const version = schemaVersion(filename);
+    installPipelineControllerIndex(db, root);
+    installPipelineControllerIndex(db, root);
+    expect(schemaVersion(filename)).toBe(version + 1);
+    expect(data(filename)).toBe(before);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
 
 test("a unique-index repair refuses conflicting rows without changing data", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "declared-index-conflict-"));
@@ -105,7 +138,13 @@ test("registry reopens with every declared index and preserves all table data", 
     for (const index of declared) {
       const db = new Database(filename);
       try { db.exec(`DROP INDEX "${index.name}"`); } finally { db.close(); }
+      const version = schemaVersion(filename);
       await open();
+      if (/^registry_(caller_native_host|termination_|operator_launch)/.test(index.name)) {
+        expect(schemaVersion(filename)).toBe(version + 1);
+        await open();
+        expect(schemaVersion(filename)).toBe(version + 1);
+      }
       expect(indexes(filename).find(row => row.name === index.name), index.name).toEqual(index);
       expect(data(filename), `${index.name} must not rewrite tables`).toBe(before);
     }
@@ -278,7 +317,29 @@ const otherStores = [
     const { DeliveryProgressStore } = await import("@/lib/runtime/deliveryProgress");
     const store = new DeliveryProgressStore(file, () => 0);
     try { store.note("fixture", "conversation_fixture", { waitReason: "queued" }); expect(store.flush()).toBe(true); } finally { store.close(); }
+    const { observeMarkerProgress } = await import("@/runtime-host/markerDeliveryProgress");
+    // Install the witness schema. The pending delivery prevents issuing a cut.
+    expect(observeMarkerProgress(file, "fence", "generation", ["conversation_fixture"], ["fixture"])).toBeNull();
   } },
+  { name: "recorded-checks", async open(file: string) {
+    const { RecordedCheckStore } = await import("@/lib/recordedChecks/store");
+    new RecordedCheckStore(file).close();
+  } },
+  { name: "control-evidence", async open(file: string) {
+    const { ControlEvidenceStore } = await import("@/lib/mcp/controlEvidence");
+    new ControlEvidenceStore(file, () => 0).close();
+  } },
+  { name: "temporary-data", async open(file: string) {
+    const { TemporaryDataStore } = await import("@/lib/runtime/temporaryDataStore");
+    new TemporaryDataStore(file).close();
+  } },
+  { name: "attempt-protection", file: (root: string) =>
+    path.join("attempt-protection", createHash("sha256").update(root).digest("hex"), "root.sqlite"),
+    async open() {
+      const { AttemptProtectionInventory } = await import("@/lib/runtime/attemptProtectionInventory");
+      new AttemptProtectionInventory(process.env.LLV_STATE_DIR!, "fixture").close();
+    },
+  },
   { name: "journal", async open(file: string) {
     const { RuntimeJournal } = await import("@/runtime-host/journal");
     const journal = new RuntimeJournal(file, { now: () => 0 });
@@ -319,7 +380,7 @@ test.each(otherStores)("$name reopens with every declared index", async store =>
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "declared-store-indexes-"));
   const previous = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = root;
-  const filename = path.join(root, store.file ?? "fixture.sqlite");
+  const filename = path.join(root, typeof store.file === "function" ? store.file(root) : store.file ?? "fixture.sqlite");
   try {
     await store.open(filename);
     const declared = indexes(filename);
@@ -345,8 +406,13 @@ test.each(otherStores)("$name fences every missing index in operator-shaped stat
   process.env.TMPDIR = sandbox.environment().TMPDIR;
   Object.assign(process.env, { NODE_ENV: "production" });
   process.env.LLV_STATE_DIR = directory;
-  const filename = path.join(directory, store.file ?? "fixture.sqlite");
+  const filename = path.join(directory, typeof store.file === "function" ? store.file(directory) : store.file ?? "fixture.sqlite");
   try {
+    if (store.name === "temporary-data" || store.name === "attempt-protection") {
+      process.env.LLV_STATE_OWNER = "mcp";
+      await expect(store.open(filename)).rejects.toBeInstanceOf(StateStartupMutationRefused);
+      expect(fs.existsSync(filename)).toBe(false);
+    }
     process.env.LLV_STATE_OWNER = "viewer";
     await store.open(filename);
     const declared = indexes(filename);
@@ -360,7 +426,33 @@ test.each(otherStores)("$name fences every missing index in operator-shaped stat
       try { await store.open(filename); } catch { /* explicit refusal */ }
       expect(indexes(filename).some(row => row.name === index.name), index.name).toBe(false);
       expect(data(filename)).toBe(before);
+      if (store.name === "temporary-data" || store.name === "attempt-protection") {
+        process.env.LLV_STATE_OWNER = "tool";
+        await expect(store.open(filename)).rejects.toBeInstanceOf(StateStartupMutationRefused);
+        if (store.name === "attempt-protection") {
+          const { AttemptProtectionInventory } = await import("@/lib/runtime/attemptProtectionInventory");
+          expect(() => AttemptProtectionInventory.forSweep(directory, "fixture", directory, () => {})).toThrow(StateStartupMutationRefused);
+        }
+        expect(indexes(filename).some(row => row.name === index.name)).toBe(false);
+        expect(data(filename)).toBe(before);
+      }
       process.env.LLV_STATE_OWNER = "viewer";
+      if (store.name === "attempt-protection") {
+        const { prepareAttemptProtectionInventories, AttemptProtectionInventory } = await import("@/lib/runtime/attemptProtectionInventory");
+        await prepareAttemptProtectionInventories();
+        expect(indexes(filename)).toEqual(declared);
+        process.env.LLV_STATE_OWNER = "tool";
+        const traversal = AttemptProtectionInventory.forSweep(directory, "fixture", directory, () => {});
+        try { expect(traversal.pending()).toBe(directory); } finally { traversal.close(); }
+        const scratch = path.join(directory, "new-root");
+        const sweep = () => AttemptProtectionInventory.forSweep(scratch, "fixture", scratch, () => {});
+        expect(() => new AttemptProtectionInventory(scratch, "fixture")).toThrow(StateStartupMutationRefused);
+        const first = sweep();
+        try { first.record(scratch, "fixture", true, [], new Map()); } finally { first.close(); }
+        const resumed = sweep();
+        try { expect(resumed.pending()).toBeUndefined(); } finally { resumed.close(); }
+        process.env.LLV_STATE_OWNER = "viewer";
+      }
       await store.open(filename);
       expect(indexes(filename).find(row => row.name === index.name)).toEqual(index);
     }
@@ -373,11 +465,190 @@ test.each(otherStores)("$name fences every missing index in operator-shaped stat
   }
 });
 
+function operatorFixture() {
+  const sandbox = ownershipSandbox();
+  const directory = path.join(sandbox.home, ".config", "delegatus", "state");
+  fs.mkdirSync(directory, { recursive: true });
+  const run = (owner: string, source: string, expected = 0) => {
+    const child = Bun.spawnSync({
+      cmd: [process.execPath, "--preload", OWNERSHIP_PRELOAD, "-e", `
+        try { ${source} } catch (error) {
+          if (error.name !== "StateStartupMutationRefused") throw error;
+          process.exit(7);
+        }`],
+      cwd: path.resolve(import.meta.dir, "../../.."),
+      env: { ...sandbox.environment(), LLV_STATE_DIR: directory, LLV_STATE_OWNER: owner }, stdout: "pipe", stderr: "pipe",
+    });
+    expect(child.exitCode, child.stderr.toString()).toBe(expected);
+    return child.stdout.toString().trim();
+  };
+  return { directory, run, release: sandbox.release };
+}
+
+function versions(db: Database) {
+  return [db.query("PRAGMA schema_version").get(), db.query("PRAGMA data_version").get()];
+}
+
+test("a peer completes task list repair before writer admission", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "peer-index-"));
+  const file = path.join(root, "state.sqlite");
+  const open = () => initializeStateCollections(file, [{ collection: "fixture", schemaVersion: 1, migrationId: "fixture",
+    key: (row: { id: string }) => row.id, loadRecords: () => [] }]);
+  const exec = Database.prototype.exec;
+  try {
+    open();
+    using observer = new Database(file);
+    observer.exec("DROP INDEX state_rows_task_list_v1");
+    let peer: ReturnType<typeof versions> | undefined;
+    let entered = false, builds = 0;
+    Database.prototype.exec = function (this: Database, sql: string) {
+      if (this.filename === file) {
+        if (sql === "BEGIN IMMEDIATE" && !entered) {
+          entered = true;
+          open();
+          peer = versions(observer);
+        }
+        if (/CREATE INDEX IF NOT EXISTS state_rows_task_list_v1 /.test(sql)) builds++;
+      }
+      return exec.call(this, sql);
+    };
+    open();
+    expect(builds).toBe(1);
+    expect(peer).toEqual(versions(observer));
+  } finally { Database.prototype.exec = exec; fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("relay startup repairs the current projection in place before incremental writes", () => {
+  const { directory, run, release } = operatorFixture();
+  const source = `
+    const { externalRelayFile, writeRelayFile, prepareRelayCustodyIndex, custodyForConversation } = await import("./src/lib/externalRelay/store");
+    const file = externalRelayFile("runs");
+    const record = {requestId:"fixture",relayId:"relay",targetId:"target",conversationId:"conversation",ownerTurn:{entry:"fixture"}};
+    const read = () => console.log(custodyForConversation("conversation").length);
+  `;
+  try {
+    run("viewer", source + "writeRelayFile(file,{v:1,runs:[record]})");
+    const ledger = path.join(directory, "external-relay/runs.json"), file = ledger + ".custody.sqlite";
+    const snapshot = () => ({ ledger: fs.statSync(ledger).ino, projection: fs.statSync(file).ino,
+      content: fs.readFileSync(ledger, "utf8"), rows: data(file) });
+    const original = snapshot();
+    const declared = indexes(file);
+    expect(declared.map(index => index.name)).toEqual(["by_conversation"]);
+    using observer = new Database(file);
+    observer.exec("DROP INDEX by_conversation");
+    const before = versions(observer);
+    expect(run("mcp", source + "read()")).toBe("1");
+    run("mcp", source + "prepareRelayCustodyIndex()", 7);
+    expect(versions(observer)).toEqual(before);
+    run("viewer", source + "prepareRelayCustodyIndex()");
+    const repaired = versions(observer);
+    expect(indexes(file)).toEqual(declared);
+    run("viewer", source + "prepareRelayCustodyIndex()");
+    expect(versions(observer)).toEqual(repaired);
+    expect(snapshot()).toEqual(original);
+    expect(run("viewer", source + 'writeRelayFile(file,{v:1,runs:[]},{requestId:"fixture"});read()')).toBe("0");
+    expect(indexes(file)).toEqual(declared);
+    expect(fs.statSync(file).ino).toBe(original.projection);
+  } finally { release(); }
+});
+
+test("temporary data requires startup authority for missing tables and journal mode", () => {
+  const { directory, run, release } = operatorFixture();
+  const open = 'const {TemporaryDataStore}=await import("./src/lib/runtime/temporaryDataStore"); new TemporaryDataStore().close()';
+  try {
+    run("viewer", open);
+    const file = path.join(directory, "temporary-data.sqlite");
+    using observer = new Database(file);
+    for (const sql of ["DROP TABLE metadata", "PRAGMA journal_mode=DELETE"]) {
+      observer.exec(sql);
+      const before = versions(observer);
+      for (const owner of ["mcp", "tool"]) run(owner, open, 7);
+      expect(versions(observer)).toEqual(before);
+      // An existing DELETE connection caches its old mode until it reads
+      // another page. Inspect what a new connection would actually use.
+      const mode = () => {
+        using fresh = new Database(file, { readonly: true });
+        return fresh.query("PRAGMA journal_mode").get();
+      };
+      expect(mode()).toEqual({journal_mode: sql.startsWith("DROP") ? "wal" : "delete"});
+      run("viewer", open);
+      expect(mode()).toEqual({journal_mode:"wal"});
+      expect(observer.query("SELECT * FROM metadata").all()).toEqual([]);
+      run("tool", open);
+    }
+  } finally { release(); }
+});
+
+test("journal opens preserve current holds and fence stale holds and restored files", () => {
+  const { directory, run, release } = operatorFixture();
+  const source = `
+    const { RuntimeJournal } = await import("./src/runtime-host/journal");
+    const file = process.env.LLV_STATE_DIR+"/journal.sqlite";
+    const options = {structuredHosts:true, now:()=>0};
+  `;
+  const open = source + "(await RuntimeJournal.open(file,options)).close()";
+  const direct = source + "new RuntimeJournal(file,options).close()";
+  try {
+    for (const probe of [open, direct]) run("mcp", probe, 7);
+    expect(fs.readdirSync(directory)).toEqual([]);
+    run("runtime-host", source + `
+      const {Database}=await import("bun:sqlite");
+      const {SessionHostMetadata}=await import("./src/runtime-host/journalSessionMetadata");
+      const {parseRuntimeCommand}=await import("./src/lib/runtime/commands");
+      const journal=await RuntimeJournal.open(file,options);
+      using db=new Database(file);
+      new SessionHostMetadata(db).step();
+      const conversationId="conversation_compacted";
+      journal.append({scope:"session:"+conversationId,kind:"session-status",payload:{conversationId,sessionKey:{engine:"codex",sessionId:"thread-compacted"},hostKind:"codex-app-server",host:"hosted",turn:"running",activeTurnId:"active-a",accountId:"account-a",capabilities:{steer:true,structuredAttention:true,nativeQueue:true}}});
+      journal.executeOperation(parseRuntimeCommand("send",{conversationId,operationId:"op-mapped",idempotencyKey:"key-op-mapped",text:"message",policy:"queue"}));
+      journal.close();
+    `);
+    const file = path.join(directory, "journal.sqlite");
+    const restored = path.join(directory, "restored.sqlite");
+    using db = new Database(file);
+    const holds = () => db.query("SELECT * FROM native_queue_operation_holds").all();
+    const expected = holds();
+    expect(expected).toHaveLength(1);
+    const before = versions(db);
+    for (const owner of ["runtime-host","mcp"]) {
+      run(owner, open);
+      expect(versions(db)).toEqual(before);
+    }
+    db.exec("UPDATE native_queue_operation_holds SET entry_id='stale'");
+    const stale = versions(db);
+    run("mcp", open, 7);
+    expect(versions(db)).toEqual(stale);
+    expect(holds()).not.toEqual(expected);
+    run("runtime-host", open);
+    expect(holds()).toEqual(expected);
+    const declared = indexes(file);
+    db.exec("DROP INDEX native_queue_conversation");
+    db.query("VACUUM INTO ?").run(restored);
+    const snapshot = () => ({ entries: fs.readdirSync(directory).sort(), bytes: fs.readFileSync(restored),
+      indexes: indexes(restored), rows: data(restored) });
+    const original = snapshot();
+    const restore = open.replace("journal.sqlite", "restored.sqlite");
+    for (const probe of [restore, direct.replace("journal.sqlite", "restored.sqlite")]) {
+      run("mcp", probe, 7);
+      expect(snapshot()).toEqual(original);
+    }
+    run("runtime-host", restore);
+    expect(indexes(restored)).toEqual(declared);
+    expect(data(restored)).toEqual(original.rows);
+  } finally { release(); }
+});
+
 test("every persistent index declaration has a reopen fixture", () => {
   const covered = [
     "lib/state/sqliteStateStore.ts", "lib/state/pipelineControllerIndex.ts",
     "lib/state/pipelineControllerSchedule.ts", "lib/state/pipelineControllerReferences.ts", "lib/state/historyProjection.ts",
-    "lib/state/pipelineEvidenceIndex.ts",
+    "lib/state/pipelineEvidenceIndex.ts", "lib/state/taskListIndexes.ts", "lib/state/capacityQueue.ts",
+    "lib/decisions/schema.ts", "lib/memory/rolePanelSchema.ts", "lib/monitor/seatAgendaSchema.ts",
+    "lib/prototypeReview/legatusDecisionSchema.ts", "lib/prototypeReview/legatusTimerSchema.ts",
+    "lib/agent/registryDeliveryVersions.ts", "lib/agent/registryEndings.ts",
+    "lib/recordedChecks/store.ts", "lib/mcp/controlEvidence.ts", "lib/externalRelay/store.ts",
+    "lib/runtime/attemptProtectionInventory.ts", "lib/runtime/temporaryDataStore.ts",
+    "lib/runtime/attemptRetentionReporting.ts", "runtime-host/markerDeliveryProgress.ts",
     "lib/agent/sqliteRegistryStore.ts", "lib/agent/registryArchive.ts", "lib/agent/registryArchiveRetirement.ts",
     "lib/activity/store.ts", "lib/activity/tokenStore.ts", "lib/team/store.ts",
     "lib/telegram/bot/store.ts", "lib/telegram/bot/outbound.ts", "lib/runtime/handoffQueueStore.ts",
@@ -395,7 +666,7 @@ test("every persistent index declaration has a reopen fixture", () => {
   const sourceRoot = path.resolve(import.meta.dir, "../..");
   const declarations = [...new Bun.Glob("**/*.ts").scanSync(sourceRoot)].filter(file =>
     !/\.(?:test|fixture|seedChild|sqliteChild)\./.test(file)
-    && /CREATE (?:UNIQUE )?INDEX /.test(fs.readFileSync(path.join(sourceRoot, file), "utf8")));
+    && /CREATE (?:UNIQUE )?INDEX /.test(fs.readFileSync(path.join(sourceRoot, file), "utf8").replace(/^\s*\/\/.*$/gm, "")));
   expect(declarations.sort()).toEqual(covered.sort());
 });
 
@@ -406,7 +677,10 @@ test("the checker-owned CPU queue repairs its index and preserves queued work", 
   try {
     new CpuAdmissionQueue(filename, () => 0).close();
     const db = new Database(filename);
-    try { db.exec("INSERT INTO tickets(key,since,polled,priority,fifo_seq) VALUES ('fixture',0,0,1,1)"); }
+    try {
+      db.exec("INSERT INTO tickets(key,since,polled,priority,fifo_seq) VALUES ('fixture',0,0,1,1)");
+      db.exec("INSERT INTO deferred_publications VALUES ('queued',0,2,0)");
+    }
     finally { db.close(); }
     const declared = indexes(filename);
     expect(declared.length).toBeGreaterThan(0);
@@ -414,7 +688,11 @@ test("the checker-owned CPU queue repairs its index and preserves queued work", 
     for (const index of declared) {
       const db = new Database(filename);
       try { db.exec(`DROP INDEX "${index.name}"`); } finally { db.close(); }
+      const version = schemaVersion(filename);
       new CpuAdmissionQueue(filename, () => 0).close();
+      expect(schemaVersion(filename)).toBe(version + 1);
+      new CpuAdmissionQueue(filename, () => 0).close();
+      expect(schemaVersion(filename)).toBe(version + 1);
       expect(indexes(filename).find(row => row.name === index.name)).toEqual(index);
       expect(data(filename)).toBe(before);
     }
@@ -427,17 +705,21 @@ test("fresh processes repair indexes only with startup authority", () => {
   const directory = path.join(sandbox.home, ".config", "delegatus", "state");
   fs.mkdirSync(directory, { recursive: true });
   const source = `
-    import { initializeStateCollections } from "./src/lib/state/sqliteStateStore";
-    import { SqliteAgentRegistryStore } from "./src/lib/agent/sqliteRegistryStore";
-    import { normalizeRegistry } from "./src/lib/agent/registry";
-    import { RuntimeJournal } from "./src/runtime-host/journal";
-    import { SessionHostMetadata } from "./src/runtime-host/journalSessionMetadata";
     import { Database } from "bun:sqlite";
-    const [kind, filename, registryMode] = process.argv.slice(1);
+    const [kind, filename] = process.argv.slice(1);
     try {
-      if (kind === "state") initializeStateCollections(filename, [{ collection:"fixture", schemaVersion:1, migrationId:"fixture", key:r=>r.id, loadRecords:()=>[{id:"fixture"}] }]);
-      if (kind === "registry") new SqliteAgentRegistryStore(filename, { initialSnapshot: normalizeRegistry({version:2,entries:{},receipts:{}}), normalize: normalizeRegistry, ...(registryMode === "restricted" ? {allowArchiveMigration:false} : {}) }).close();
+      if (kind === "state") {
+        const { initializeStateCollections } = await import("./src/lib/state/sqliteStateStore");
+        initializeStateCollections(filename, [{ collection:"fixture", schemaVersion:1, migrationId:"fixture", key:r=>r.id, loadRecords:()=>[{id:"fixture"}] }]);
+      }
+      if (kind === "registry") {
+        const { SqliteAgentRegistryStore } = await import("./src/lib/agent/sqliteRegistryStore");
+        const { normalizeRegistry } = await import("./src/lib/agent/registry");
+        new SqliteAgentRegistryStore(filename, { initialSnapshot: normalizeRegistry({version:2,entries:{},receipts:{}}), normalize: normalizeRegistry }).close();
+      }
       if (kind === "journal") {
+        const { RuntimeJournal } = await import("./src/runtime-host/journal");
+        const { SessionHostMetadata } = await import("./src/runtime-host/journalSessionMetadata");
         const journal = new RuntimeJournal(filename, {now:()=>0});
         const db = new Database(filename);
         try { new SessionHostMetadata(db).step(); } finally { db.close(); journal.close(); }
@@ -454,7 +736,8 @@ test("fresh processes repair indexes only with startup authority", () => {
       ["state", "pipeline_tick_due"], ["state", "history_path"], ["state", "pipeline_attempt_current"],
       ["state", "state_rows_task_project"], ["registry", "registry_caller_structured_pid"],
       ["registry", "registry_generation_identities_entry"], ["journal", "session_host_activity"],
-      ["journal", "operations_retry_parent"],
+      ["journal", "operations_retry_parent"], ["journal", "startup_active_operations_by_event"],
+      ["state", "pipeline_provision_slot_cache"], ["state", "pipeline_provision_slot_due"], ["state", "pipeline_provision_wait_head"],
     ]) {
       const filename = path.join(directory, `${kind}.sqlite`);
       const seed = run(kind!, filename, "viewer");
@@ -468,9 +751,13 @@ test("fresh processes repair indexes only with startup authority", () => {
       const declared = indexes(filename).find(row => row.name === missing)!;
       expect(declared).toBeDefined();
       for (const allowed of ["viewer", "runtime-host"]) {
-        const db = new Database(filename);
-        try { db.exec(`DROP INDEX "${missing}"`); } finally { db.close(); }
+        // Keep the WAL open across probes so data_version observes commits
+        // against the same WAL generation.
+        using observer = new Database(filename);
+        observer.exec(`DROP INDEX "${missing}"`);
         const before = data(filename);
+        const version = () => observer.query<{ data_version: number }, []>("PRAGMA data_version").get()!.data_version;
+        const unchanged = version();
         if (kind === "state") {
           const target = path.join(directory, "viewer-release.json");
           const authority = path.join(directory, "hot-state-authority.json");
@@ -479,14 +766,18 @@ test("fresh processes repair indexes only with startup authority", () => {
           try {
             const retired = run(kind, filename, "viewer", { LLV_HOT_STATE_RELEASE_REVISION: "b".repeat(40) });
             expect(retired.exitCode).toBe(7);
+            expect(version(), `retired: ${missing}`).toBe(unchanged);
             expect(indexes(filename).some(row => row.name === missing)).toBe(false);
             expect(data(filename)).toBe(before);
           } finally { fs.unlinkSync(target); fs.unlinkSync(authority); }
         }
         for (const owner of [undefined, "launcher", "mcp", "tool", "deploy-adapter"]) {
-          const refused = run(kind!, filename, owner);
-          expect(refused.exitCode, `${kind}:${owner}`).toBe(7);
-          expect(refused.stderr.toString()).toContain("StateStartupMutationRefused");
+          const result = run(kind!, filename, owner);
+          // Matching collection markers permit a read-only state open (#3529).
+          // The registry and journal constructors require the missing indexes.
+          expect(result.exitCode, `${kind}:${missing}:${owner} ${result.stderr}`).toBe(kind === "state" ? 0 : 7);
+          if (kind !== "state") expect(result.stderr.toString()).toContain("StateStartupMutationRefused");
+          expect(version(), `${kind}:${missing}:${owner}`).toBe(unchanged);
           expect(indexes(filename).some(row => row.name === missing)).toBe(false);
           expect(data(filename)).toBe(before);
         }
@@ -499,7 +790,7 @@ test("fresh processes repair indexes only with startup authority", () => {
   } finally { sandbox.release(); }
 }, 120_000);
 
-test("restricted registry opens refuse repair of every missing constructor index", () => {
+test("restricted registry opens refuse required repairs and leave migrations to the owner", () => {
   const sandbox = ownershipSandbox();
   const directory = path.join(sandbox.home, ".config", "delegatus", "state");
   fs.mkdirSync(directory, { recursive: true });
@@ -517,18 +808,28 @@ test("restricted registry opens refuse repair of every missing constructor index
     env: { ...sandbox.environment(), LLV_STATE_DIR: directory, LLV_STATE_OWNER: owner }, stdout: "pipe", stderr: "pipe",
   });
   try {
+    const absent = run("mcp", "restricted");
+    expect(absent.exitCode).toBe(7);
+    expect(absent.stderr.toString()).toContain("StateStartupMutationRefused");
+    expect(fs.existsSync(filename)).toBe(false);
+    const predecessor = run("viewer", "restricted");
+    expect(predecessor.exitCode, predecessor.stderr.toString()).toBe(0);
+    const legacy = indexes(filename);
+    const reader = run("mcp", "restricted");
+    expect(reader.exitCode, reader.stderr.toString()).toBe(0);
+    expect(indexes(filename)).toEqual(legacy);
     const seeded = run("viewer", "full");
     expect(seeded.exitCode, seeded.stderr.toString()).toBe(0);
-    const deferredLookupIndexes = new Set([
+    // A restricted connection skips archive and launch migrations. Exercise
+    // both modes for those indexes too, including a full open without authority.
+    const migrationOnly = new Set([
       ...migrationLookups.map(lookupName),
-      "registry_lookup_launchId", "registry_lookup_requestDigest", "registry_lookup_supersedes_conversationId",
-      "registry_lookup_structuredHost_kind", "registry_lookup_parentConversationId",
-      "registry_lookup_launchProfile_parentConversationId", "registry_lookup_pendingSpawnCapability_operationId",
-      // These belong to the archive migration, which restricted opens skip.
       "registry_changes_collection_seq", "registry_hot_operation", "registry_cold_archive",
+      "registry_delivery_before_seq", "registry_hot_retired_host_cut",
+      "registry_owner_endings_time", "registry_owner_endings_delivery", "registry_owner_endings_unparsed",
+      "registry_launch_setup_by_key_v3", "registry_operator_launch_wakes",
     ]);
-    const declared = indexes(filename).filter(({ name }) =>
-      !name.startsWith("registry_archive_") && !deferredLookupIndexes.has(name));
+    const declared = indexes(filename);
     expect(declared.length).toBeGreaterThan(15);
     expect(declared).toEqual(expect.arrayContaining(expectedLookups(legacyLookups)));
     const before = data(filename);
@@ -539,12 +840,25 @@ test("restricted registry opens refuse repair of every missing constructor index
     for (const index of declared) {
       const db = new Database(filename);
       try { db.exec(`DROP INDEX "${index.name}"`); } finally { db.close(); }
+      if (index.name === "registry_caller_native_host_artifact") {
+        using restore = new Database(filename);
+        restore.exec("PRAGMA journal_mode=DELETE");
+      }
+      const bytes = index.name === "registry_caller_native_host_artifact" ? fs.readFileSync(filename) : undefined;
       const missing = data(filename);
-      const refused = run("mcp", "restricted");
+      const deferred = index.name.startsWith("registry_archive_") || migrationOnly.has(index.name);
+      if (deferred) {
+        const reader = run("mcp", "restricted");
+        expect(reader.exitCode, `${index.name}: ${reader.stderr}`).toBe(0);
+        expect(indexes(filename).some(row => row.name === index.name)).toBe(false);
+        expect(data(filename)).toBe(missing);
+      }
+      const refused = run("mcp", deferred ? "full" : "restricted");
       expect(refused.exitCode, `${index.name}: ${refused.stderr.toString()}`).toBe(7);
       expect(refused.stderr.toString()).toContain("StateStartupMutationRefused");
       expect(indexes(filename).some(row => row.name === index.name), index.name).toBe(false);
       expect(data(filename)).toBe(missing);
+      if (bytes) expect(fs.readFileSync(filename)).toEqual(bytes);
       const repaired = run("viewer", "full");
       expect(repaired.exitCode, repaired.stderr.toString()).toBe(0);
       expect(indexes(filename).find(row => row.name === index.name)).toEqual(index);
@@ -560,10 +874,16 @@ test.skipIf(process.env.LLV_INDEX_REPAIR_BENCHMARK !== "1")("index repair startu
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "index-startup-"));
   const seed = path.join(root, "seed.sqlite");
   const specs = [{ collection: "tasks", schemaVersion: 1, migrationId: "fixture", key: (row: { id: string }) => row.id, loadRecords: () => [] }];
-  const source = `import { initializeStateCollections } from "./src/lib/state/sqliteStateStore";
+  const source = `import { initializeStateCollectionsAsync } from "./src/lib/state/sqliteStateStore";
+    import { prepareStateIndexesAtStartup } from "./src/lib/viewerInstrumentation";
     const start=performance.now();
-    initializeStateCollections(process.argv[1], [{collection:"tasks",schemaVersion:1,migrationId:"fixture",key:r=>r.id,loadRecords:()=>[]}]);
-    console.log(JSON.stringify({ms:performance.now()-start}));`;
+    let last=start, maxGap=0, ticks=0;
+    const tick=()=>{const now=performance.now();maxGap=Math.max(maxGap,now-last);last=now;ticks++};
+    const timer=setInterval(tick,10);
+    await prepareStateIndexesAtStartup(process.env.LLV_STATE_DIR);
+    await initializeStateCollectionsAsync(process.argv[1], [{collection:"tasks",schemaVersion:1,migrationId:"fixture",key:r=>r.id,loadRecords:()=>[]}]);
+    clearInterval(timer);tick();
+    console.log(JSON.stringify({ms:performance.now()-start,maxGap,ticks}));`;
   try {
     initializeStateCollections(seed, specs);
     const db = new Database(seed);
@@ -574,6 +894,8 @@ test.skipIf(process.env.LLV_INDEX_REPAIR_BENCHMARK !== "1")("index repair startu
         SELECT 'tasks',printf('task-%06d',i),json_object('id',printf('task-%06d',i),'project','repo-fixture','text',printf('%02048d',i),'status','inbox'),i,1,1 FROM n`);
       db.exec(`WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<53298)
         INSERT INTO pipeline_tick_work(row_key,row_order,generation,dirty,due_at,attempt_cursor) SELECT printf('pipeline-%06d',i),i,1,i%2,i*1000,i%8 FROM n`);
+      db.exec("INSERT INTO pipeline_provision_slot SELECT row_key,due_at,row_key FROM pipeline_tick_work");
+      db.exec("INSERT INTO pipeline_provision_wait SELECT row_key,'resource',row_order,row_order FROM pipeline_tick_work");
       db.exec("INSERT INTO pipeline_controller_work SELECT 'publication',row_key,row_order FROM pipeline_tick_work");
       db.exec("INSERT INTO pipeline_ref_inputs SELECT 'pipelines',row_key,'{}' FROM pipeline_tick_work");
       db.exec("INSERT INTO pipeline_attempt_refs SELECT row_key,1,'build',1,0,0,0,1,1 FROM pipeline_tick_work");
@@ -584,6 +906,8 @@ test.skipIf(process.env.LLV_INDEX_REPAIR_BENCHMARK !== "1")("index repair startu
       db.exec("COMMIT");
       db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
     } finally { db.close(); }
+    console.log(JSON.stringify({store:"provisioning",rows:53299,
+      ...measureStartup(root, seed, source, ["pipeline_provision_slot_cache","pipeline_provision_slot_due","pipeline_provision_wait_head"])}));
     console.log(JSON.stringify({store:"state",fixture:{stateRows:100000,taskTextBytes:2048,queueRows:53299,attemptRows:53299,seedBytes:fs.statSync(seed).size},
       ...measureStartup(root, seed, source)}));
   } finally { fs.rmSync(root, {recursive:true,force:true}); }
@@ -593,11 +917,13 @@ test.skipIf(process.env.LLV_INDEX_REPAIR_BENCHMARK !== "1")("index repair startu
 function measureStartup(root: string, seed: string, source: string, selected?: readonly string[]) {
   const declared = indexes(seed);
   const dropped = selected ? declared.filter(index => selected.includes(index.name)) : declared;
-  const samples: { completeMs: number; repairedMs: number }[] = [];
+  const samples: { completeMs: number; repairedMs: number; maxGap?: number; ticks?: number }[] = [];
   for (let round = 0; round < 3; round++) {
     const times: number[] = [];
+    let loop = {};
     for (const repair of [false, true]) {
-      const file = path.join(root, `sample-${round}-${repair}.sqlite`);
+      const directory = fs.mkdtempSync(path.join(root, "sample-"));
+      const file = path.join(directory, "state.sqlite");
       fs.copyFileSync(seed, file);
       if (repair) {
         const db = new Database(file);
@@ -607,12 +933,20 @@ function measureStartup(root: string, seed: string, source: string, selected?: r
         } finally { db.close(); }
       }
       const child = Bun.spawnSync({cmd:[process.execPath,"-e",source,file],cwd:path.resolve(import.meta.dir,"../../.."),
-        env:{...process.env,LLV_STATE_DIR:root,LLV_VIEWER_CONTROL_URL:"http://127.0.0.1:1"},stdout:"pipe",stderr:"pipe"});
+        env:{...process.env,LLV_STATE_DIR:directory,LLV_VIEWER_CONTROL_URL:"http://127.0.0.1:1"},stdout:"pipe",stderr:"pipe"});
       expect(child.exitCode,child.stderr.toString()).toBe(0);
-      times.push((JSON.parse(child.stdout.toString()) as {ms:number}).ms);
+      const result = JSON.parse(child.stdout.toString()) as {ms:number; maxGap?:number; ticks?:number};
+      times.push(result.ms);
+      if (repair && result.maxGap !== undefined) {
+        loop = {maxGap:result.maxGap,ticks:result.ticks};
+        expect(result.ticks).toBeGreaterThan(1);
+        expect(result.maxGap).toBeLessThan(1000);
+        expect(result.ms).toBeLessThan(30_000);
+      }
       expect(indexes(file)).toEqual(declared);
+      fs.rmSync(directory, {recursive:true,force:true});
     }
-    samples.push({completeMs:times[0]!,repairedMs:times[1]!});
+    samples.push({completeMs:times[0]!,repairedMs:times[1]!,...loop});
   }
   return {indexes:dropped.length,samples};
 }
