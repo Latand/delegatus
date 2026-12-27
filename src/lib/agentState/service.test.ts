@@ -19,9 +19,9 @@ import { FileRuntimeEventStore } from "@/lib/runtime/eventStore";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { cachedAgentObservation, clearAgentObservations } from "./projectionCache";
 import { AGENT_STATE_POLICY, centralIdleEligible } from "./model";
-import { readAgentProjection, readAgentStateMetrics, subjectId } from "./store";
+import { copyAgentStateRow, readAgentProjection, readAgentStateMetrics, subjectId } from "./store";
 import { VerifiedBackgroundWorkCache } from "@/lib/pipelines/backgroundTasks";
-import { FIXTURE_CONVERSATION, FIXTURE_NOW, FIXTURE_SESSION, fixtureRegistry, fixtureRecords, currentClaudeRecords, type FixtureEngine } from "./testFixture";
+import { FIXTURE_CONVERSATION, FIXTURE_NOW, FIXTURE_SESSION, FIXTURE_TURN, fixtureRegistry, fixtureRecords, currentClaudeRecords, type FixtureEngine } from "./testFixture";
 
 const roots: string[] = [], registries: AgentRegistry[] = [];
 afterEach(() => { clearAgentObservations(); for (const registry of registries.splice(0)) registry.close(); for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
@@ -696,4 +696,197 @@ test("demotion during production startup imports revokes the pending scheduler i
     await starting;
     expect(servingAgentStateService()).toBeNull();
   } finally { stopAgentStateService(); setAgentRegistryForTests(null); }
+});
+
+test("thirty idle cycles per minute commit the registry only once per minute", async () => {
+  const f = fixture();
+  await f.service.request();
+  await f.service.request();
+  const db = new Database(path.join(f.root, "registry.sqlite"), { readonly: true });
+  try {
+    // The registry increments this value once per committed mutation, even
+    // when several collections and the change journal are updated together.
+    const revision = () => Number(db.query<{ value: string }, []>("SELECT value FROM registry_meta WHERE key='revision'").get()!.value);
+    const before = readAgentStateMetrics(f.registry);
+    const samples = [];
+    for (let minute = 0; minute < 3; minute++) {
+      const start = revision();
+      for (let tick = 0; tick < 30; tick++) {
+        f.advance(2_000);
+        await f.service.request();
+      }
+      samples.push(revision() - start);
+    }
+    console.log({ idleRegistryCommits: samples });
+    expect(samples).toEqual([1, 1, 1]);
+    expect(readAgentStateMetrics(f.registry)).toMatchObject({
+      revision: before.revision, journalRows: before.journalRows, pendingProjectionPublications: 0,
+      lastCompleteReconciliationAt: f.service.ports.now(), subjectsDeferred: 0, afterKey: null,
+    });
+    expect(db.query("SELECT row_key FROM registry_rows WHERE collection='agentStateMetrics' AND row_key LIKE 'series:%'").all()).toHaveLength(4);
+  } finally { db.close(); }
+});
+
+async function publicationPeers() {
+  const f = fixture();
+  await f.registry.deliveryWriteOrBusy({ label: "fixture.peers" }, () => f.registry.agentStateWrite(file => {
+    for (let i = 1; i < 6; i++) {
+      const sessionId = FIXTURE_SESSION.slice(0, -1) + i;
+      const entry = copyAgentStateRow(file.entries[`codex:${FIXTURE_SESSION}`]!);
+      entry.key.sessionId = sessionId;
+      file.entries[`codex:${sessionId}`] = entry;
+      const conversation = copyAgentStateRow(file.conversations[FIXTURE_CONVERSATION]!);
+      conversation.id = `conversation_peer_${i}`;
+      conversation.generations[0].id = sessionId;
+      file.conversations[conversation.id] = conversation;
+    }
+  }));
+  return f;
+}
+
+test("one publication batch acknowledges all current subjects in a single registry commit", async () => {
+  const f = await publicationPeers();
+  const admission = spyOn(f.registry, "deliveryWriteOrBusy");
+  try {
+    await f.service.request();
+    expect(f.publications()).toBe(6);
+    expect(admission.mock.calls.filter(([options]) => options.label === "agent-state.publish-ack")).toHaveLength(1);
+    expect(readAgentStateMetrics(f.registry)).toMatchObject({ pendingProjectionPublications: 0, revision: 12, subjectsObserved: 6 });
+    expect(f.registry.agentStateRead(file => Object.values(file.agentStates).map(row => row.pendingPublication))).toEqual(Array(6).fill(false));
+  } finally { admission.mockRestore(); }
+});
+
+test("an active agent's stream events before the page ends keep every publication acknowledged", async () => {
+  const f = await publicationPeers();
+  const active = { engine: "codex" as const, sessionId: FIXTURE_SESSION.slice(0, -1) + 1 }, later = FIXTURE_SESSION.slice(0, -1) + 5;
+  const transcript = path.join(f.root, "active.jsonl");
+  fs.writeFileSync(transcript, fixtureRecords("codex").open.map(row => JSON.stringify(row)).join("\n") + "\n");
+  await f.registry.deliveryWriteOrBusy({ label: "fixture.active" }, () => f.registry.agentStateWrite(file => {
+    const entry = file.entries[`codex:${active.sessionId}`]!;
+    entry.artifactPath = transcript;
+    entry.claimOwner = `structured-host:${JSON.stringify(captureProcessIdentity(process.pid))}`;
+    file.conversations.conversation_peer_1!.generations[0].path = transcript;
+  }));
+  let eventCursor = 1, activeTurnRef = FIXTURE_TURN;
+  f.service.ports.memory = entry => {
+    // The fifth subject is reconciled in a later group than the active one.
+    if (entry.key.sessionId === later) eventCursor++;
+    return entry.key.sessionId === active.sessionId ? { activeTurnRef, pendingAttention: [], eventCursor, startedAt: FIXTURE_NOW } : null;
+  };
+  const filesRevisions: (boolean | undefined)[] = [];
+  f.service.ports.publish = async (row, current) => {
+    if (row.conversationId === "conversation_peer_1") filesRevisions.push(row.pendingFilesRevision);
+    return current();
+  };
+  const cycle = async () => {
+    const before = eventCursor;
+    await f.service.request();
+    f.advance(2_000);
+    expect(eventCursor).toBeGreaterThan(before);
+    expect(readAgentStateMetrics(f.registry).pendingProjectionPublications).toBe(0);
+    const row = readAgentProjection(f.registry, subjectId(f.registry.hostEntry(active)!))!;
+    expect(row).toMatchObject({ pendingPublication: false, turnPublished: true, facts: { turn: { value: { localRef: activeTurnRef } } } });
+    expect(row.handoffTurns ?? []).toEqual([]);
+  };
+  for (let index = 0; index < 4; index++) await cycle();
+  expect(filesRevisions).toEqual([true, false, false, false]);
+  activeTurnRef = "native-turn-two";
+  await cycle();
+  await cycle();
+});
+
+test("a newer stored revision of an earlier sibling stays pending when the batch is acknowledged", async () => {
+  const f = await publicationPeers();
+  let first = "", calls = 0;
+  f.service.ports.publish = async row => {
+    if (++calls === 1) first = row.subject;
+    if (calls === 5) await f.registry.deliveryWriteOrBusy({ label: "fixture.newer-revision" }, () => f.registry.agentStateWrite((file, readMetrics) => {
+      const metrics = readMetrics();
+      file.agentStates[first]!.revision = ++metrics.revision;
+      file.agentStateMetrics.current = metrics;
+    }));
+    return true;
+  };
+  await f.service.request();
+  expect(calls).toBe(6);
+  expect(readAgentStateMetrics(f.registry).pendingProjectionPublications).toBe(1);
+  expect(f.registry.agentStateRead(file => Object.values(file.agentStates)
+    .filter(row => row.pendingPublication).map(row => row.subject))).toEqual([first]);
+});
+
+test("custody lost while the batch waits for admission acknowledges nothing", async () => {
+  const f = await publicationPeers();
+  const admit = f.registry.deliveryWriteOrBusy.bind(f.registry);
+  const admission = spyOn(f.registry, "deliveryWriteOrBusy").mockImplementation(((options, write) => {
+    if (options.label === "agent-state.publish-ack") f.demote();
+    return admit(options, write);
+  }) as typeof f.registry.deliveryWriteOrBusy);
+  try {
+    await f.service.request();
+    expect(f.publications()).toBe(6);
+    expect(readAgentStateMetrics(f.registry).pendingProjectionPublications).toBe(6);
+  } finally { admission.mockRestore(); }
+});
+
+test("an acknowledgement error rolls back the batch and leaves all six publications eligible for retry", async () => {
+  const f = await publicationPeers();
+  const db = new Database(path.join(f.root, "registry.sqlite"));
+  try {
+    db.exec(`CREATE TRIGGER refuse_ack BEFORE UPDATE ON registry_rows
+      WHEN NEW.collection='agentStates' AND json_extract(OLD.value_json,'$.pendingPublication')=1
+      AND json_extract(NEW.value_json,'$.pendingPublication')=0
+      AND json_extract(NEW.value_json,'$.conversationId')='conversation_peer_3'
+      BEGIN SELECT RAISE(ABORT,'acknowledgement refused'); END`);
+    await f.service.request();
+    expect(f.publications()).toBe(6);
+    expect(readAgentStateMetrics(f.registry).pendingProjectionPublications).toBe(6);
+    expect(f.registry.agentStateRead(file => Object.values(file.agentStates).map(row => row.pendingPublication))).toEqual(Array(6).fill(true));
+    db.exec("DROP TRIGGER refuse_ack");
+    await f.service.request();
+    expect(f.publications()).toBe(12);
+    expect(readAgentStateMetrics(f.registry).pendingProjectionPublications).toBe(0);
+  } finally { db.close(); }
+});
+
+test("a real restart replays only the unsaved suffix and preserves the first page failure", async () => {
+  const f = fixture();
+  const child = async (phase: string) => {
+    const proc = Bun.spawn([process.execPath, "-e", `
+      import path from "node:path";
+      import { AgentRegistry } from "./src/lib/agent/registry";
+      import { AgentStateService } from "./src/lib/agentState/service";
+      import { readAgentStateMetrics } from "./src/lib/agentState/store";
+      const { ROOT, PHASE } = process.env;
+      const registry = new AgentRegistry(path.join(ROOT, "registry.json"), undefined, undefined,
+        { sqliteMode: "sqlite", sqliteFilename: path.join(ROOT, "registry.sqlite") });
+      const service = new AgentStateService({ registry, now: () => 120000, owns: () => true,
+        process: () => "alive", memory: () => null, publish: async () => true, release: "fixture" });
+      const live = registry.agentStateProcessEntries()[0];
+      registry.agentStateProcessEntries = () => Array.from({ length: 33 }, (_, i) =>
+        ({ ...live, key: { engine: "codex", sessionId: String(i).padStart(3, "0") } }));
+      let clock = 0;
+      const seen = [];
+      Object.defineProperty(performance, "now", { value: () => clock });
+      service.reconcile = async entry => {
+        seen.push(entry.key.sessionId);
+        if (PHASE === "start" && seen.length === 32) clock += 31000;
+        return PHASE === "start" && seen.length === 1 ? null : { verdict: { missing: [] } };
+      };
+      await service.request();
+      const checkpoint = readAgentStateMetrics(registry);
+      if (PHASE === "start") await service.request();
+      console.log(JSON.stringify({ seen, checkpoint, current: readAgentStateMetrics(registry) }));
+      registry.close();
+    `], { env: { ...process.env, ROOT: f.root, PHASE: phase }, stdout: "pipe", stderr: "inherit" });
+    const output = await new Response(proc.stdout).text();
+    expect(await proc.exited).toBe(0);
+    return JSON.parse(output.trim());
+  };
+  const initial = await child("start");
+  expect(initial.seen).toHaveLength(33);
+  expect(initial.checkpoint).toMatchObject({ afterKey: "codex:031", subjectsDeferred: 2 });
+  expect(initial.current).toMatchObject({ afterKey: null, subjectsDeferred: 1, lastCompleteReconciliationAt: null });
+  const resumed = await child("resume");
+  expect(resumed.seen).toEqual(["032"]);
+  expect(resumed.current).toMatchObject({ afterKey: null, subjectsDeferred: 1, lastCompleteReconciliationAt: null });
 });
