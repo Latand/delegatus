@@ -21,11 +21,11 @@ export function releaseStages(input: ReleaseBrief): PipelineStageInput[] {
 }
 
 /** A separate lane starts only from the merge queue's recorded main commit. */
-export function releasePublishStages(input: ReleaseBrief & { commit: string; pr: number; preparationId?: string }): PipelineStageInput[] {
+export function releasePublishStages(input: ReleaseBrief & { commit: string; pr: number; capturePipelineId?: string }): PipelineStageInput[] {
   const preflight = `bun scripts/release-verify.ts --preflight --cut ${input.cut} --tag vX.Y.Z --pr ${input.pr}`;
-  const evidence = input.preparationId && /^[a-zA-Z0-9_-]+$/.test(input.preparationId)
-    ? `Export LLV_README_EVIDENCE_DIR="$LLV_EVIDENCE_DIR/../${input.preparationId}/readme" for every preflight.`
-    : "Locate the retained evidence directory of the preparation capture and export its readme subdirectory as LLV_README_EVIDENCE_DIR for every preflight.";
+  const evidence = input.capturePipelineId && /^[a-zA-Z0-9_-]+$/.test(input.capturePipelineId)
+    ? `Export LLV_README_EVIDENCE_DIR="$LLV_EVIDENCE_DIR/../${input.capturePipelineId}/readme" for every preflight.`
+    : "Locate the retained evidence directory of the merged capture and export its readme subdirectory as LLV_README_EVIDENCE_DIR for every preflight.";
   const validation = `${evidence} Read X.Y.Z from package.json at HEAD and substitute it in this command, keeping the cut and PR number:\n${preflight}\nRequire the returned tag commit to equal ${input.commit}.`;
   return [
     { id: "review", kind: "run", role: { roleId: "reviewer" }, prompt: `Review integrated main commit ${input.commit} for release PR ${input.pr}. Confirm its release changes, README evidence and compatibility with main. HEAD must stay at ${input.commit}. ${validation} Fail on any finding; no source changes or publication.`,

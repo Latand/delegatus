@@ -159,6 +159,78 @@ if(tool==='bun')out=JSON.stringify({missing:[],chrome:'/fixture/chrome'});consol
       gitLogs: fs.existsSync(gitLogFile) ? fs.readFileSync(gitLogFile, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : [] };
   });
 }
+
+function publisherObservation(result: Awaited<ReturnType<typeof observe>>, cut: string): runModule.ReleasePorts["observe"] {
+  return async (...args) => {
+    const observed = await result.productionObserve(...args);
+    return observed && { ...observed, policy: { ...ready(), live: observed.policy.live, mainVersion: observed.policy.mainVersion,
+      deployments: [{ revision: cut, at: 0 }] } };
+  };
+}
+
+async function publisherFixture() {
+  const h = fixture();
+  for (const row of h.rows) row.delivery!.target.remote = "https://github.com/example/release.git";
+  h.child.runs = [{ stageId: "review", attempts: [{ state: "passed", reviewHeadSha: head } as Pipeline["runs"][number]["attempts"][number]] }];
+  const pr = { title: "Release 1.1.0", number: 7, baseRefName: "main", mergedAt: at, mergeCommit: { oid: head },
+    headRefName: "release", headRefOid: head, isCrossRepository: false, body: `Release-Cut: ${brief.cut}` };
+  const result = await observe(h.rows, [], true, [pr], null, brief.cut, true);
+  h.ports.observe = publisherObservation(result, brief.cut);
+  return { ...h, reconcile: () => result.withForge(() => h.controller.reconcile(project)) };
+}
+
+test.each(["paused", "running"] as const)("a %s comparison allows one publisher after handoff", async state => {
+  const h = await publisherFixture();
+  const comparison = lane("comparison");
+  comparison.state = state;
+  comparison.delivery = { ...h.parent.delivery!, disposition: "comparison", publish: "disabled" };
+  h.rows.push(comparison);
+  expect(await h.reconcile()).toBe("release: launched");
+  await h.reconcile();
+  expect(h.requests).toHaveLength(1);
+  expect(readReleaseProject(project).live).toMatchObject({ phase: "publish", pipelineId: "publisher", releasePipelineId: h.parent.id });
+});
+
+test("a competing preparation blocks admission until only its comparison remains", async () => {
+  const h = await publisherFixture();
+  const owner = lane("competitor"), comparison = lane("comparison");
+  owner.state = comparison.state = "paused";
+  owner.delivery = { ...h.parent.delivery!, ownerId: owner.id, active: true,
+    target: { ...h.parent.delivery!.target, branch: "refs/heads/another", pr: 8 } };
+  comparison.delivery = { ...owner.delivery, disposition: "comparison", active: false, publish: "disabled" };
+  h.rows.push(comparison, owner);
+  expect(await h.reconcile()).toBe("release: release-in-flight");
+  expect(h.requests).toEqual([]);
+  owner.state = "closed";
+  owner.delivery.active = false;
+  expect(await h.reconcile()).toBe("release: launched");
+  expect(h.requests).toHaveLength(1);
+});
+
+test.each(["needs_decision", "paused", "forge"] as const)("a parked preparation follows its reviewed merged successor (%s)", async state => {
+  const h = await publisherFixture();
+  h.parent.state = state === "forge" ? "needs_decision" : state;
+  h.parent.merge = merge("cancelled");
+  if (state === "forge") h.child.merge = undefined;
+  expect(await h.reconcile()).toBe("release: launched");
+  expect(h.requests.map(request => request.baseRef)).toEqual([head]);
+  expect(readReleaseProject(project).live?.releasePipelineId).toBe(h.parent.id);
+});
+
+test.each(["failed", "stale", "active", "unmerged", "comparison", "missing review"])("a parked preparation waits on %s successor evidence", async barrier => {
+  const h = await publisherFixture();
+  h.parent.state = "needs_decision";
+  if (barrier === "failed") h.child.runs[0].attempts[0].state = "failed";
+  if (barrier === "stale") h.child.runs[0].attempts[0].reviewHeadSha = brief.cut;
+  if (barrier === "active") h.parent.delivery!.active = true;
+  if (barrier === "unmerged") h.child.merge = merge("waiting-checks");
+  if (barrier === "comparison") h.child.delivery!.disposition = "comparison";
+  if (barrier === "missing review") h.child.runs = [];
+  expect(await h.reconcile()).toBeNull();
+  expect(h.requests).toEqual([]);
+  expect(readReleaseProject(project).live?.pipelineId).toBe(h.parent.id);
+});
+
 test("a successful publish lane ceases to block future releases", async () => {
   const { policy, archiveReads } = await observe([lane("completed-publish", true)], Array.from({ length: 256 }, (_, i) => lane(`cold-${i}`)));
   expect(policy.live).toBe(false);
@@ -264,7 +336,7 @@ test("production observer and controller recover the closed preparation at its r
   expect(readReleaseProject(project).live).toMatchObject({ cut: oldCut, pipelineId: "recovery-publisher", phase: "publish" });
 });
 
-async function forgeRecovery(scenario: string) {
+async function forgeRecovery(scenario: string, captureRecord?: string) {
   const repoDir = path.join(directory, "repo");
   fs.mkdirSync(repoDir);
   const git = async (...args: string[]) => (await promisify(execFile)("git", args, { cwd: repoDir, env: {
@@ -301,6 +373,10 @@ async function forgeRecovery(scenario: string) {
     await commit("Remove temporary file");
   } else {
     await git("checkout", "-b", "release");
+    if (captureRecord) {
+      fs.mkdirSync(path.join(repoDir, "docs/media/readme"), { recursive: true });
+      write("docs/media/readme/capture-run.json", captureRecord);
+    }
     write("CHANGELOG.md", "Reviewed release notes\n");
     if (scenario === "rebase-range" || scenario === "rebase-range-mismatch") {
       await commit("Reviewed changelog");
@@ -419,6 +495,45 @@ function saveLivePreparation(h: Awaited<ReturnType<typeof forgeRecovery>>) {
     } },
   }));
 }
+
+test.each(["handoff", "recovery", "unchanged"])("both publisher stages can read the merged README capture on %s", async route => {
+  const runId = "llv-readme-merged";
+  const record = JSON.stringify({ runId }) + "\n";
+  const h = await forgeRecovery("successor", record);
+  const successor = h.archived[0];
+  if (route !== "recovery") {
+    saveLivePreparation(h);
+    successor.merge = { ...merge("merged"), prNumber: 23, mergedHead: h.pr.headRefOid, mergeCommit: h.integrated };
+  }
+  for (const source of [h.preparation, successor]) {
+    const folder = path.join(directory, "evidence", source.id, "readme");
+    fs.mkdirSync(folder, { recursive: true });
+    const merged = source === (route === "unchanged" ? h.preparation : successor);
+    fs.writeFileSync(path.join(folder, `${runId}.json`), merged ? record : record.replace("merged", "former"));
+  }
+  const result = await observe([h.preparation], h.archived, true, [h.pr], null, undefined, true, true);
+  result.ports.observe = publisherObservation(result, h.cut);
+  result.ports.task = () => "recovery-task";
+  result.ports.taskDone = () => false;
+  const admitted: CreatePipelineRequest[] = [];
+  result.ports.create = async request => { admitted.push(request); return "publisher"; };
+  const input = { project, seat: { conversationId: "seat", seatEpoch: 1 }, settings: { enabled: true } } as never;
+  expect(await result.withForge(() => result.controller.launchIfDue(input))).toBe("release: launched");
+  expect(readReleaseProject(project).live?.releasePipelineId).toBe(h.preparation.id);
+  expect(admitted).toHaveLength(1);
+  const evidence = path.join(directory, "evidence", "publisher");
+  expect(admitted[0].stages.map(stage => stage.id)).toEqual(["review", "publish"]);
+  for (const stage of admitted[0].stages) {
+    const value = stage.prompt!.match(/LLV_README_EVIDENCE_DIR="([^"]+)"/)![1];
+    expect(fs.readFileSync(path.join(value.replace("$LLV_EVIDENCE_DIR", evidence), `${runId}.json`), "utf8")).toBe(record);
+  }
+  if (route === "unchanged") {
+    fs.unlinkSync(path.join(directory, "evidence", h.preparation.id, "readme", `${runId}.json`));
+    const missing = await result.withForge(() => result.productionObserve(project, h.cut));
+    expect(missing?.recovery?.commit).toBe(h.integrated);
+    expect(missing?.capturePipelineId).toBeUndefined();
+  }
+});
 
 test.each(["batch", "suffixed-title", "wrong-branch", "unmerged", "wrong-base", "outside-receipt", "engine-receipt",
   "engine-receipt-wrong-cut", "engine-receipt-wrong-branch", "engine-receipt-fork", "engine-receipt-wrong-head",
@@ -677,7 +792,7 @@ test("a superseded preparation stays terminal after history rolls over and the w
     let ports;
     const spy = spyOn(run, "productionReleaseController").mockImplementation(value => { ports = value; return {}; });
     releaseControllerForSources({ now: () => Date.parse(${JSON.stringify(at)}), pipelines: () => [preparation], archivedPipelines: () => [],
-      settings: () => ({}), seatFor: () => ({ active: { conversationId: "seat" } }),
+      settings: () => (${JSON.stringify(defaultSeatTickSettings(project))}), seatFor: () => ({ active: { conversationId: "seat" } }),
       registry: () => ({ conversation: () => ({ generations: [{ path: "fixture-seat" }] }) }) });
     spy.mockRestore();
     console.log(JSON.stringify((await ports.observe(${JSON.stringify(project)})).policy.live));

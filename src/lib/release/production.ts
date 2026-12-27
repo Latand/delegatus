@@ -20,7 +20,7 @@ import { productionReleaseController, ReleaseForgeUnavailable, releaseRequestDig
 import { releaseCut, type ReleaseChange, type ReleaseDeployment } from "./policy";
 import { RELEASE_DEFAULTS } from "./settings";
 import { SEAT_TICK_WAKE_INTERVAL_MS } from "@/lib/monitor/seatTick";
-import { proveForgeRelease, proveReleasePrIdentity, releasePrIsAncestor, type MergedReleasePr } from "./mergeProof";
+import { passedReleaseReview, proveForgeRelease, proveReleasePrIdentity, releaseCapturePipeline, releasePrIsAncestor, type MergedReleasePr } from "./mergeProof";
 
 const commitSha = /^[a-f0-9]{40}$/;
 async function command(file: string, args: string[], cwd?: string): Promise<string> {
@@ -253,11 +253,20 @@ export function releaseControllerForSources(sources: SeatTickSources) {
     let deliveryOwners: ReturnType<typeof indexMergeSuccessors> | undefined;
     const retained = () => all ??= [...current, ...sources.archivedPipelines()];
     const resolve = (lane: Pipeline, forForgeProof = false): Pipeline => {
-      if ((lane.state !== "completed" && lane.state !== "closed") || !lane.delivery || lane.delivery.active) return lane;
-      const successor = mergeSuccessor(lane.state === "closed" ? { ...lane, state: "completed" } : lane,
-        forForgeProof ? (deliveryOwners ??= indexMergeSuccessors(retained(), true)) : (owners ??= indexMergeSuccessors(retained())));
-      return successor && canonicalOrchestratorProject(successor.project) === canonicalOrchestratorProject(lane.project)
-        ? successor : lane;
+      if (!lane.delivery || lane.delivery.active || lane.delivery.disposition === "comparison") return lane;
+      const parked = (lane.state === "needs_decision" || lane.state === "paused") && lane.stages.some(stage => stage.id === "prepare");
+      if (!parked && lane.state !== "completed" && lane.state !== "closed") return lane;
+      const successor = mergeSuccessor(lane.state === "completed" ? lane : { ...lane, state: "completed" },
+        forForgeProof || parked ? (deliveryOwners ??= indexMergeSuccessors(retained(), true)) : (owners ??= indexMergeSuccessors(retained())));
+      if (!successor || canonicalOrchestratorProject(successor.project) !== canonicalOrchestratorProject(lane.project)) return lane;
+      // Only a reviewed successor can take a parked preparation through the normal merge proof.
+      if (parked) {
+        const reviewed = passedReleaseReview(successor);
+        const receipt = successor.merge;
+        if (successor.state !== "completed" || successor.delivery?.active || !reviewed || !commitSha.test(reviewed)) return lane;
+        if (receipt && (receipt.state !== "merged" || receipt.by === "auto-merge" && receipt.reviewedHead !== reviewed)) return lane;
+      }
+      return successor;
     };
     return { current, find: (id: string) => current.find(lane => lane.id === id) ?? retained().find(lane => lane.id === id), resolve };
   };
@@ -310,10 +319,12 @@ export function releaseControllerForSources(sources: SeatTickSources) {
       }
       let recovery: { commit: string; pr: number; cut: string | null } | null = null;
       let recoveryForPipeline: string | undefined;
+      let recoveryOwnerId: string | undefined;
+      let capturePipelineId: string | undefined;
       if (releasePrs.length) {
         const { live, history } = releaseProject();
         const recorded = versionMismatch ? [live, ...history] : [live];
-        const proven: { commit: string; pr: number; cut: string; preparationId: string }[] = [];
+        const proven: { commit: string; pr: number; cut: string; preparationId: string; ownerId: string }[] = [];
         for (const runRecord of recorded) {
           if (!runRecord || runRecord.lastTag !== name || !commitSha.test(runRecord.cut)) continue;
           const preparationId = runRecord.releasePipelineId ?? runRecord.pipelineId;
@@ -327,7 +338,7 @@ export function releaseControllerForSources(sources: SeatTickSources) {
               if (receipt.prNumber === releasePr.pr && receipt.mergeCommit === releasePr.commit
                 && receipt.repository?.toLowerCase() === repo.toLowerCase() && receipt.mergedHead === releasePr.head
                 && await proveReleasePrIdentity(repo, releasePr, runRecord.cut, project, preparation, mergeOwner, git)) {
-                proven.push({ ...releasePr, cut: runRecord.cut, preparationId: preparation.id });
+                proven.push({ ...releasePr, cut: runRecord.cut, preparationId: preparation.id, ownerId: mergeOwner.id });
               }
               continue;
             }
@@ -336,7 +347,7 @@ export function releaseControllerForSources(sources: SeatTickSources) {
             // receipt-free batch landing.
             const owner = snapshot.resolve(preparation, true);
             if (await proveForgeRelease(repoDir, repo, main, releasePr, runRecord.cut, project, preparation, owner)) {
-              proven.push({ ...releasePr, cut: runRecord.cut, preparationId: preparation.id });
+              proven.push({ ...releasePr, cut: runRecord.cut, preparationId: preparation.id, ownerId: owner.id });
             }
           }
         }
@@ -345,17 +356,21 @@ export function releaseControllerForSources(sources: SeatTickSources) {
           const proof = unique[0]!;
           recovery = { commit: proof.commit, pr: proof.pr, cut: proof.cut };
           recoveryForPipeline = proof.preparationId;
+          recoveryOwnerId = proof.ownerId;
+          capturePipelineId = await releaseCapturePipeline(repoDir, proof.commit, proof.preparationId, proof.ownerId);
         } else if (versionMismatch && releasePrs.length === 1) {
           // Preserve the named missing-cut blocker when GitHub has a candidate
           // but no recorded preparation proves it.
           recovery = { commit: releasePrs[0]!.commit, pr: releasePrs[0]!.pr, cut: null };
         }
       }
-      return { repoDir, src, recovery, recoveryForPipeline, policy: { now: sources.now(), enabled: setting.enabled, requested: false,
+      return { repoDir, src, recovery, recoveryForPipeline, capturePipelineId, policy: { now: sources.now(), enabled: setting.enabled, requested: false,
         tickEnabled: effectiveSeatTickSettings(sources.settings(project), sources.now(), SEAT_TICK_WAKE_INTERVAL_MS).enabled,
         mergeEnabled: mergeOnReviewEnabled(project),
         live: snapshot.current.some(p => {
-          if (canonicalOrchestratorProject(p.project) !== project || p.state === "closed" || p.id === recoveryForPipeline
+          // A forge-proven successor can lack a local merge receipt. Both lanes belong to this handoff.
+          if (p.delivery?.disposition === "comparison" || p.id === recoveryForPipeline || p.id === recoveryOwnerId
+            || canonicalOrchestratorProject(p.project) !== project || p.state === "closed"
             || !/^(Release\s+(Delegatus|\d)|Реліз\s)/i.test(p.task)) return false;
           const releaseLane = p.stages.some(stage => stage.id === "prepare" || isReleasePublishStage(stage));
           if (!releaseLane) return false;
