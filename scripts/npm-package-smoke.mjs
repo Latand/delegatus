@@ -1,12 +1,12 @@
-import { serveProvisioningFixture } from "./verify-provisioning-release.mjs";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import assert from "node:assert/strict";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createInterface } from "node:readline";
 import { builtinModules, createRequire } from "node:module";
 
@@ -107,7 +107,7 @@ process.stdin.resume();
 `;
 }
 
-function command(command, args, options = {}) {
+function command(command, args, { expectedExit = 0, ...options } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { timeout: startupTimeoutMs, killSignal: "SIGKILL", ...options, stdio: ["ignore", "pipe", "pipe"] });
     let output = "";
@@ -121,7 +121,7 @@ function command(command, args, options = {}) {
     child.stderr.on("data", collect);
     child.once("error", reject);
     child.once("exit", (code, signal) => {
-      if (code === 0) resolve(output.trim());
+      if (code === expectedExit) resolve(output.trim());
       else reject(new Error(`${command} stopped with ${signal ?? code ?? "unknown"}${output.trim() ? `: ${output.trim()}` : ""}`));
     });
   });
@@ -474,6 +474,23 @@ export async function auditPackagedEntryImports(packageRoot, entries) {
   const roots = ["", "dist/standalone"];
   const pending = (entries ?? roots.flatMap(root => [...bins, "dist/mcp-server.mjs", "dist/runtime-host.mjs"]
     .map(entry => path.join(root, entry)))).map(entry => path.normalize(entry));
+  // Next also traces files that no bin imports. Audit every installed script,
+  // including detached workers, even when nothing in this smoke invokes it.
+  if (!entries) {
+    const server = "dist/standalone/.next/server";
+    if (existsSync(path.join(packageRoot, server))) {
+      for (const name of await readdir(path.join(packageRoot, server))) {
+        if (name.endsWith("-worker.js")) pending.push(path.join(server, name));
+      }
+    }
+    for (const dir of roots.flatMap(root => ["bin", "dist/gate", "src", "scripts"].map(name => path.join(root, name)))) {
+      const absolute = path.join(packageRoot, dir);
+      if (!existsSync(absolute)) continue;
+      for (const file of await readdir(absolute, { recursive: true })) {
+        if (/\.(?:[cm]?[jt]sx?)$/.test(file)) pending.push(path.join(dir, file));
+      }
+    }
+  }
   const visited = new Set();
   const builtins = new Set(builtinModules);
   // ws declares these native accelerators as optional peers and catches their
@@ -601,6 +618,105 @@ export async function smokeMcp(command, args, options, timeoutMs = startupTimeou
   }
 }
 
+async function smokeGate(bun, packageRoot, env) {
+  const cwd = path.join(packageRoot, "dist/standalone");
+  const gateEnv = { ...env, LLV_GATE_LOCK_DIR: path.join(env.TMPDIR, "gate locks"), LLV_GATE_RUNNER: "off",
+    DELEGATUS_AGENT_CPU: "off", DELEGATUS_CPU_PRESSURE: "off" };
+  const entry = JSON.parse(await command(bun, ["-e", `
+    const { installedGateAdmissionEnv, resolveSignalTooling } = await import(process.argv[1]);
+    console.log(JSON.stringify({ gate: resolveSignalTooling().gate, launcher: installedGateAdmissionEnv() }));
+  `, path.join(root, "src/lib/runtime/agentSignalSandbox.ts")], { cwd, env: gateEnv }));
+  if (path.basename(path.dirname(entry.gate)) !== "gate") throw new Error("Installed launcher selected checkout tooling");
+  if (process.platform === "linux" && !entry.launcher.LLV_GATE_BUN) throw new Error("Missing agent admission launcher");
+  const gate = path.join(packageRoot, "dist/gate/gate-slot.sh");
+  const routes = [
+    [gate, {}],
+    [path.join(cwd, "scripts/gate-slot.sh"), {}],
+    [gate, entry.launcher],
+    [entry.gate, entry.launcher],
+  ];
+  for (const [file, extra] of routes) {
+    for (const args of [["--help"], ["--", "true"]]) {
+      await command("bash", [file, ...args], { cwd, env: { ...gateEnv, ...extra } });
+    }
+  }
+  console.log("npm package smoke: gate help and no-op passed directly and via agent admission.");
+}
+
+async function smokeBrokenWorker(bun, packageRoot, env) {
+  const worker = path.join(packageRoot, "dist/standalone/.next/server/mcp-task-worker.js");
+  const saved = path.join(env.TMPDIR, "worker.js");
+  const manifest = JSON.parse(await readFile(path.join(packageRoot, "package.json"), "utf8"));
+  const port = await availablePort();
+  const cli = path.join(packageRoot, "bin/cli.mjs");
+  const report = JSON.parse(await command(bun, [cli, "doctor", "--json", "--port", String(port)], {
+    cwd: env.HOME, env: { ...env, PATH: env.TMPDIR }, expectedExit: 1,
+  }));
+  assert(report.capabilities.some(row => row.id === "worker.mcp" && row.state === "available"));
+  assert(report.capabilities.some(row => row.id === "update.node" && row.reason === "NODE_MISSING"));
+  let child;
+  await rename(worker, saved);
+  try {
+    await writeFile(worker, 'import "./missing-worker-dependency.js";');
+    child = spawn(bun, ["dist/standalone/server.js"], {
+      cwd: packageRoot, env: { ...env, PORT: String(port), HOSTNAME: "127.0.0.1", LLV_STRUCTURED_HOSTS: "off" },
+      stdio: "ignore",
+    });
+    await new Promise((resolve, reject) => { child.once("spawn", resolve); child.once("error", reject); });
+    const origin = "http://127.0.0.1:" + port;
+    const signal = AbortSignal.timeout(startupTimeoutMs);
+    let response;
+    while (!response && !signal.aborted && child.exitCode === null && child.signalCode === null) {
+      response = await fetch(origin + "/api/ready?revision=" + manifest.gitHead, { signal }).catch(() => null);
+      if (!response) await delay(100);
+    }
+    await response?.body?.cancel();
+    if (response?.status !== 503) throw new Error("Broken MCP task worker readiness returned " + response?.status);
+    for (const lang of ["en", "uk"]) {
+      const page = await fetch(origin, { headers: { "accept-language": lang }, signal });
+      if (page.status !== 503) throw new Error("Broken MCP task worker needs a repair page");
+      const doctor = await command(bun, [cli, "doctor", "--port", String(port)],
+        { env: { ...env, LLV_LANG: lang }, cwd: env.HOME, expectedExit: 1 });
+      for (const message of [await page.text(), doctor]) {
+        if (!message.includes("MCP") || !message.includes("bun add -g") || !message.includes(lang === "uk" ? "завдань" : "task worker")) {
+          throw new Error("The repair for a broken MCP worker is missing in " + lang);
+        }
+      }
+    }
+    console.log("npm package smoke: broken MCP task worker refused readiness, page and doctor supplied repairs in en and uk.");
+  } finally {
+    if (child) await stop(child, 3000, 5000);
+    await rename(saved, worker);
+  }
+}
+
+async function smokeUpdate(tarball, packageRoot, env) {
+  const { archiveLimit, downloadArchive, requireUpdateNode } = await import(pathToFileURL(path.join(packageRoot, "bin/package-update.mjs")).href);
+  const size = (await stat(tarball)).size;
+  if (size * 1.25 > archiveLimit) throw new Error("Less than 25% update archive headroom");
+  const file = path.join(env.TMPDIR, "update.tgz");
+  const archive = Bun.file(tarball);
+  const digest = await downloadArchive(new Response(archive), file);
+  const hash = new Bun.CryptoHasher("sha512");
+  for await (const chunk of archive.stream()) hash.update(chunk);
+  if (!digest.equals(hash.digest()) || (await stat(file)).size !== size) throw new Error("Update archive mismatch");
+  await rm(file);
+  await assert.rejects(downloadArchive(new Response("x", { headers: { "content-length": String(2 ** 32) } }), file), /size limit/);
+  if (existsSync(file)) throw new Error("Oversized update left an archive");
+  await requireUpdateNode();
+  await assert.rejects(requireUpdateNode({ ...env, PATH: env.TMPDIR }), /Node.js.*PATH/);
+  // Exercise the production runner with no registry or installer available.
+  await command(process.execPath, ["-e", `
+    const { PackageRunner } = await import(process.argv[1]);
+    let requests = 0;
+    const run = new PackageRunner({ releasesDir: process.env.TMPDIR }, process.execPath, {},
+      process.env.TMPDIR, () => {}, undefined, async () => { requests++; throw Error("unexpected registry request"); });
+    await run.start("a".repeat(40), { version: "1.0.0" });
+    if (requests || !/Node.js.*PATH/.test(run.state.steps[0].failure?.text)) throw Error("Missing Node preflight");
+  `, path.join(root, "src/lib/selfUpdate/package.ts")], { cwd: root, env: { ...env, PATH: env.TMPDIR } });
+  console.log(`npm package smoke: update read ${size} of ${archiveLimit} bytes, refused 4 GiB and missing Node.js.`);
+}
+
 async function main() {
   const mcpAssetsOnly = process.argv.includes("--mcp-assets");
   const tarballArgument = process.argv[process.argv.indexOf("--mcp-assets") + 1];
@@ -615,7 +731,7 @@ async function main() {
   let server;
   try {
     const packageDirectory = path.join(tempDirectory, "pack");
-    const extractDirectory = path.join(tempDirectory, "extract");
+    const extractDirectory = path.join(tempDirectory, "Library", "Application Support", "Delegatus");
     const homeDirectory = path.join(tempDirectory, "home");
     const configDirectory = path.join(tempDirectory, "config");
     const stateDirectory = path.join(tempDirectory, "state");
@@ -624,7 +740,7 @@ async function main() {
     const fakeCodex = path.join(tempDirectory, "bin", "codex");
     await Promise.all([
       mkdir(packageDirectory),
-      mkdir(extractDirectory),
+      mkdir(extractDirectory, { recursive: true }),
       mkdir(homeDirectory, { recursive: true }),
       mkdir(configDirectory),
       mkdir(stateDirectory),
@@ -689,6 +805,9 @@ async function main() {
     const standalone = path.join(extractedPackage, "dist", "standalone");
     const moduleCount = await auditPackagedEntryImports(extractedPackage);
     console.log(`npm package smoke: ${moduleCount} packaged entry modules have resolvable imports.`);
+    await smokeGate(bunRuntime, extractedPackage, runtimeEnvironment);
+    await smokeUpdate(tarball, extractedPackage, runtimeEnvironment);
+    await smokeBrokenWorker(bunRuntime, extractedPackage, runtimeEnvironment);
     const assetCount = await auditStandaloneAssets(root, extractedPackage);
     console.log(`npm package smoke: ${assetCount} standalone runtime assets match their inputs.`);
     const vacuum = await smokeJournalVacuum(bunRuntime, extractedPackage, runtimeEnvironment);
@@ -724,6 +843,8 @@ async function main() {
     const safeOutput = () => scrubOutput(output, tempDirectory);
     await waitForOk(port, "/api/files", server, safeOutput);
     console.log("npm package smoke: /api/files returned 200.");
+    const { gitHead } = JSON.parse(await readFile(path.join(extractedPackage, "package.json"), "utf8"));
+    if (gitHead) await waitForOk(port, "/api/ready?revision=" + gitHead, server, safeOutput);
     const report = path.join(stateDirectory, "evidence", "agents", "package-smoke", "report.html");
     const heading = "<h1>Packaged evidence report</h1>";
     await mkdir(path.dirname(report), { recursive: true });
@@ -746,6 +867,7 @@ async function main() {
       throw new Error(`packed audio cue failed: status ${cue.status}, type ${cue.headers["content-type"]}`);
     }
     console.log("npm package smoke: /audio/cues/tool-tick-1.mp3 returned audio bytes.");
+    const { serveProvisioningFixture } = await import("./verify-provisioning-release.mjs");
     const provisioned = await serveProvisioningFixture({ root: standalone, bun: bunRuntime, standalone: true, temporaryRoot: tempDirectory });
     console.log(`npm package smoke: ${provisioned.workerEntry} emitted ready and consumed its verified graph under ${provisioned.runtime}.`);
     if (mcpAssetsOnly) return;

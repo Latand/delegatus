@@ -1382,6 +1382,10 @@ async function main() {
         revision: release.sha, silenceMs: VIEWER_READINESS_SILENCE_MS, deadline,
         allowLegacyFallback: !releaseHasRevisionReadiness(release), signal: lifetime.signal,
         probeAccess, onPhase: readiness.observe, startupProgress: readiness.startupProgress,
+        onWorkerFailure: async () => {
+          const { installMessages } = await import("./install-messages.mjs");
+          throw new Error(installMessages[LANG].worker);
+        },
         onTimeout: ({ reason, phase, lastProgress }) => {
           const message = reason === "ceiling" ? m.serverStartupBudget() : m.serverStartupSilent(VIEWER_READINESS_SILENCE_MS / 1000);
           throw new Error(`${message} ${m.serverStartupProgress(phase, lastProgress)}`);
@@ -1952,7 +1956,10 @@ if (process.argv[2] === "service") {
   // Stay outside launcher custody, release selection and startup side effects.
   try {
     const { runDoctorCommand } = await import("./doctor-command.mjs");
-    process.exitCode = await runDoctorCommand(process.argv.slice(3), { lang: LANG });
+    const standalone = resolve(cliDir, "../dist/standalone");
+    process.exitCode = await runDoctorCommand(process.argv.slice(3), {
+      lang: LANG, standalone: existsSync(join(standalone, "server.bun.js")) ? standalone : undefined,
+    });
   } catch {
     console.error(LANG === "uk" ? "Не вдалося завершити діагностику." : "Diagnostics could not complete.");
     process.exitCode = 2;

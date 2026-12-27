@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import { join } from "node:path";
 import packageInfo from "../../../package.json";
+import { downloadArchive, archiveLimit } from "../../../bin/package-update.mjs";
 import { verifiedPackageArchive } from "./provenance";
 
 const roots: string[] = [];
@@ -73,4 +74,23 @@ test("registry errors and oversized metadata refuse before signature verificatio
       async () => { throw new Error("must not verify"); })).rejects.toThrow("npm provenance");
     expect(await fs.readdir(f.directory)).toEqual([]);
   }
+});
+
+test("streamed archives refuse excess bytes without trusting the header or leaving partial files", async () => {
+  const f = await fixture();
+  const file = join(f.directory, "archive.tgz");
+  const block = new Uint8Array(1024 * 1024);
+  let emitted = 0;
+  let cancelled = false;
+  const stream = new ReadableStream({
+    pull(controller) { emitted += block.length; controller.enqueue(block); },
+    cancel() { cancelled = true; },
+  });
+  await expect(downloadArchive(new Response(stream, { headers: { "content-length": "1" } }), file)).rejects.toThrow("size limit");
+  expect(emitted).toBeGreaterThan(archiveLimit);
+  expect(cancelled).toBe(true);
+  expect(await fs.readdir(f.directory)).toEqual([]);
+  await fs.writeFile(file, "existing");
+  await expect(downloadArchive(new Response("replacement"), file)).rejects.toThrow();
+  expect(await fs.readFile(file, "utf8")).toBe("existing");
 });

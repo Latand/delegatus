@@ -406,7 +406,11 @@ export function resolveSignalTooling(cwd = process.cwd()): { launcher: string; g
       const manifest = JSON.parse(fs.readFileSync(path.join(directory, "package.json"), "utf8"));
       const launcher = path.join(directory, "bin/agent-signal-sandbox.py");
       if (manifest.name === "delegatus-cli" && fs.existsSync(path.join(directory, "bin/cli.mjs")) && fs.statSync(launcher).isFile()) {
-        const candidates = bridge ? [path.join(directory, "dist/gate")] : [path.join(directory, "scripts"), path.join(directory, "dist/gate")];
+        // Next can trace a complete-looking set of checkout helpers without
+        // their dependencies. Only the bundles belong to a standalone server.
+        const packed = bridge || fs.existsSync(path.join(directory, "server.bun.js"));
+        const candidates = packed ? [path.join(directory, "dist/gate")]
+          : [path.join(directory, "scripts"), path.join(directory, "dist/gate")];
         for (const scripts of candidates) {
           try {
             for (const name of gateToolingFiles) fs.accessSync(path.join(scripts, name), fs.constants.R_OK);

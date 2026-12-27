@@ -31,6 +31,10 @@ test("npm preserves assembled entries when Next traces the checkout ignore file"
           ? { tools: [{ name: "fixture_tool" }] } : { protocolVersion: "2024-11-05", serverInfo: { name: "fixture" } } }));
       });`);
     for (const name of ["public/audio/cue.mp3", "public/diagram-frame/dist/renderer.js", "vendor/fixture.txt", "dist/runtime-host.mjs", "dist/gate/owned-runner.ts", "dist/standalone/.next/server.js"]) write(name, "// fixture");
+    write("dist/standalone/scripts/cpu-admission.ts", 'import "../missing";');
+    write("dist/standalone/src/lib/mcpTask.worker.ts", 'import "./missing";');
+    write("dist/standalone/src/lib/runtime/attemptTempAllocationWorker.ts", "export {};");
+    write("dist/standalone/scripts/privacy-publication-gate.ts", "export {};");
     write("dist/standalone/.gitignore", "/dist\n/.next/\n");
     write("dist/standalone/.env.local", "fixture configuration");
     write("dist/standalone/.next/cache/compiler.pack", "fixture compiler cache");
@@ -48,7 +52,10 @@ test("npm preserves assembled entries when Next traces the checkout ignore file"
     command(["npm", "install", "--prefix", env.npm_config_prefix, "--ignore-scripts", "--no-audit", "--no-fund", path.join(work, packed)]);
     const installed = path.join(env.npm_config_prefix, "node_modules/fixture-standalone");
     expect(fs.readFileSync(path.join(installed, "dist/standalone/.next/server.js"), "utf8")).toBe("// fixture");
-    expect(await auditPackagedEntryImports(installed)).toBe(6);
+    for (const file of ["scripts/cpu-admission.ts", "src/lib/mcpTask.worker.ts"]) {
+      expect(fs.existsSync(path.join(installed, "dist/standalone", file))).toBe(false);
+    }
+    expect(await auditPackagedEntryImports(installed)).toBe(10);
     expect(await smokeMcp(process.execPath, ["bin/entry.mjs"], { cwd: path.join(installed, "dist/standalone"), env }, 5_000)).toBe(1);
     fs.unlinkSync(path.join(installed, "dist/standalone/dist/mcp-server.mjs"));
     await expect(auditPackagedEntryImports(installed)).rejects.toThrow(/packaged (?:import|entry module) missing/);

@@ -136,7 +136,7 @@ export function validDoctorPort(port) { return Number.isInteger(port) && port >=
  * @param {import('../src/lib/doctor/contracts').DoctorOptions} [options]
  * @returns {Promise<CapabilityReport>}
  */
-export async function runDoctor({ host = doctorHost(), port = 8898 } = {}) {
+export async function runDoctor({ host = doctorHost(), port = 8898, standalone } = {}) {
   if (!validDoctorPort(port)) throw new Error("invalid diagnostic port");
   const generatedAt = new Date(host.now()).toISOString();
   /** @param {'claude' | 'codex'} engine @returns {Probe} */
@@ -180,6 +180,22 @@ export async function runDoctor({ host = doctorHost(), port = 8898 } = {}) {
       return host.loginService ? host.loginService(signal) : ["unknown", "SERVICE_UNAVAILABLE"];
     }],
   ];
+  // Only the installed CLI requests this. The web diagnostics endpoint
+  // must never start another process on every request.
+  if (standalone) {
+    probes.push(["worker.mcp", async () => {
+      const { taskWorkerReady } = await import("./worker-health.mjs");
+      return await taskWorkerReady(standalone) ? ["available", null] : ["blocked", "MCP_WORKER_FAILED"];
+    }, 12000], ["update.node", async signal => {
+      const name = host.platform === "win32" ? "node.exe" : "node";
+      for (const dir of (host.env.PATH ?? "").split(path.delimiter).filter(Boolean).slice(0, 256)) {
+        signal.throwIfAborted();
+        if (path.basename(dir).startsWith("bun-node-")) continue;
+        if (await host.inspect(path.join(dir, name), "executable", signal) === "present") return ["available", null];
+      }
+      return ["degraded", "NODE_MISSING"];
+    }]);
+  }
   if (host.wslService && !host.wslService.wsl1) {
     const wsl = { ...host.wslService, env: host.env };
     probes.push(["service.wsl.linger", async signal => {

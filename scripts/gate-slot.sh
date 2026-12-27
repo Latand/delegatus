@@ -4,6 +4,13 @@
 # (docs/design/cpu-placement.md). The slot lock files are the ones the installed
 # /var/tmp/llv-gate uses, so both gates count against one set of slots.
 set -euo pipefail
+if [[ ${1:-} == --help ]]; then
+  case ${LLV_LANG:-${LANG:-en}} in
+    uk*) echo "Використання: gate-slot.sh [--] команда [аргументи...]" ;;
+    *) echo "Usage: gate-slot.sh [--] command [args...]" ;;
+  esac
+  exit 0
+fi
 # Reject an ambiguous pool before recording, routing or taking a slot.
 if [[ ${1:-} != --wait && -n ${LLV_GATE_LOCK_DIR:-} ]]; then
   absolute='^/'
@@ -46,7 +53,7 @@ if [[ ! "$slots" =~ ^[1-9][0-9]*$ ]]; then
   echo "LLV_GATE_SLOTS must be a positive integer" >&2
   exit 2
 fi
-if [[ $# -eq 0 ]]; then echo "usage: gate-slot.sh command [args...]" >&2; exit 2; fi
+if [[ $# -eq 0 || ( $# -eq 1 && $1 == -- ) ]]; then echo "usage: gate-slot.sh command [args...]" >&2; exit 2; fi
 export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=11264}"
 poll=${LLV_GATE_POLL_SECONDS:-2}
 
@@ -168,6 +175,7 @@ run() {
 # Bind the bypass to the wrapper that took this branch. The marker can
 # cross exec and service handoff, but it cannot identify a descendant.
 unset LLV_GATE_HOOK_WRAPPER_IDENTITY
+if [[ ${1:-} == -- ]]; then shift; fi
 if pre_push_parent "$@"; then
   if [[ -r /proc/$BASHPID/stat ]] && IFS= read -r wrapper_stat < "/proc/$BASHPID/stat"; then
     read -ra wrapper_fields <<< "${wrapper_stat##*) }"

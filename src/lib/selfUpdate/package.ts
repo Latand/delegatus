@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { requireUpdateNode } from "../../../bin/package-update.mjs";
 import { verifiedPackageArchive, type VerifiedArchive } from "./provenance";
 import { realPorts } from "./steps";
 import { writeAtomic } from "./apply";
@@ -90,6 +91,7 @@ export class PackageRunner implements RunnerPort {
       steps[index] = { ...steps[index]!, state: "running", startedAt: new Date().toISOString() }; this.changed();
       try {
         if (index === 0) {
+          if (this.verifyArchive === verifiedPackageArchive) await requireUpdateNode();
           const revision = await this.registry(version);
           if (!revision.sha || revision.sha !== target) throw new Error("The package revision changed");
           archive = await this.verifyArchive(version, target, container);

@@ -20,5 +20,28 @@ export async function assembleStandaloneRuntime(root, standalone) {
   // The diagram renderer is built into public/ and ignored in the checkout too.
   // Broad traces can also collect the compiler cache; keep it out of npm.
   const ignored = await readFile(join(root, ".gitignore"), "utf8");
-  await writeFile(join(standalone, ".npmignore"), `${ignored}\n# Ship the assembled standalone runtime.\n!/dist/\n!/.next/\n!/node_modules/\n!/public/diagram-frame/dist/\n/.next/cache/\n`);
+  // The trace includes source alternatives to webpack workers and checkout
+  // scripts whose imports are only present in the bundles. Keep data files,
+  // the standalone allocation helper and the publication gate's source graph.
+  const runtime = `
+!/dist/
+!/.next/
+!/node_modules/
+!/public/diagram-frame/dist/
+/.next/cache/
+/src/**/*.{ts,tsx,js,mjs,cjs}
+!/src/lib/runtime/attemptTempAllocationWorker.ts
+!/src/lib/environmentIsolation.ts
+!/src/lib/privacy/{canonicalText,mailbox,staticDetectors}.ts
+/scripts/**/*.{ts,tsx,js,mjs,cjs,sh}
+!/scripts/generate-privacy-known-value-fingerprints.ts
+!/scripts/generate-privacy-placeholders.ts
+!/scripts/privacy-{publication-gate,safe-path,text-preparation,markup,fingerprint-cache,generator-runtime,literal-matcher}.ts
+!/scripts/gate-slot.sh
+`;
+  await writeFile(join(standalone, ".npmignore"), ignored + runtime);
+  // Older briefs name this path. Keep a single implementation of admission.
+  await mkdir(join(standalone, "scripts"), { recursive: true });
+  await writeFile(join(standalone, "scripts/gate-slot.sh"),
+    '#!/usr/bin/env bash\nexec bash "$(dirname "$0")/../dist/gate/gate-slot.sh" "$@"\n', { mode: 0o755 });
 }

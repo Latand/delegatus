@@ -3,9 +3,9 @@ export const CAPABILITY_IDS = [
   "transcripts.codex", "transcription.local", "viewer.server", "service.login",
 ] as const;
 export const WSL_CAPABILITY_IDS = ["service.wsl.linger", "service.wsl.keepalive"] as const;
-export type CapabilityId = typeof CAPABILITY_IDS[number] | typeof WSL_CAPABILITY_IDS[number];
+export type CapabilityId = "worker.mcp" | "update.node" | typeof CAPABILITY_IDS[number] | typeof WSL_CAPABILITY_IDS[number];
 export type CapabilityState = "available" | "degraded" | "blocked" | "unknown";
-export type ReasonCode = "CLI_MISSING" | "AUTH_ABSENT" | "TRANSCRIPT_ROOT_MISSING"
+export type ReasonCode = "MCP_WORKER_FAILED" | "NODE_MISSING" | "CLI_MISSING" | "AUTH_ABSENT" | "TRANSCRIPT_ROOT_MISSING"
   | "WHISPER_VENV_MISSING" | "WHISPER_RUNTIME_UNCHECKED" | "VIEWER_UNREACHABLE"
   | "VIEWER_AUTH_REQUIRED" | "VIEWER_UNRECOGNIZED" | "PROBE_TIMEOUT" | "PROBE_ERROR"
   | "SERVICE_NOT_INSTALLED" | "SERVICE_DISABLED" | "SERVICE_NOT_RUNNING" | "SERVICE_RESTARTING"
@@ -43,4 +43,4 @@ export interface DoctorHost {
   loginService?(signal: AbortSignal): Promise<[CapabilityState, ReasonCode]>;
   wslService?: { uid: number; wsl1?: boolean; run?: typeof import("../../../bin/service-manager.mjs").serviceCommand };
 }
-export interface DoctorOptions { host?: DoctorHost; port?: number }
+export interface DoctorOptions { host?: DoctorHost; port?: number; standalone?: string }

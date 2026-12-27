@@ -1,5 +1,6 @@
 // @ts-check
 import { runDoctor, validDoctorPort } from "./doctor.mjs";
+import { installMessages } from "./install-messages.mjs";
 import { LINGER_FIX } from "./wsl-service.mjs";
 
 const COPY = {
@@ -8,6 +9,7 @@ const COPY = {
     usage: "Usage: delegatus doctor [--json] [--port <n>]",
     failed: "Diagnostics could not complete.",
     labels: {
+      "worker.mcp": "MCP task worker", "update.node": "Node.js for in-app updates",
       "engine.claude": "Claude CLI", "engine.codex": "Codex CLI", "auth.codex": "Codex credential file",
       "transcripts.claude": "Claude transcript root", "transcripts.codex": "Codex transcript root",
       "transcription.local": "Local transcription", "viewer.server": "Viewer listener", "service.login": "Start at login",
@@ -15,6 +17,7 @@ const COPY = {
     },
     states: { available: "present", degraded: "check needed", blocked: "missing", unknown: "unknown" },
     reasons: {
+      MCP_WORKER_FAILED: installMessages.en.worker, NODE_MISSING: installMessages.en.node,
       CLI_MISSING: "Install the engine CLI, then reopen the setup guide.",
       AUTH_ABSENT: "Sign in to Codex through the setup guide. File presence does not verify a login.",
       TRANSCRIPT_ROOT_MISSING: "No transcript directory yet. History remains available for other engines.",
@@ -46,6 +49,7 @@ const COPY = {
     usage: "Використання: delegatus doctor [--json] [--port <n>]",
     failed: "Не вдалося завершити діагностику.",
     labels: {
+      "worker.mcp": "Обробник завдань MCP", "update.node": "Node.js для оновлення в застосунку",
       "engine.claude": "CLI Claude", "engine.codex": "CLI Codex", "auth.codex": "Файл облікових даних Codex",
       "transcripts.claude": "Каталог розмов Claude", "transcripts.codex": "Каталог розмов Codex",
       "transcription.local": "Локальна транскрипція", "viewer.server": "Сервер Delegatus", "service.login": "Запуск під час входу",
@@ -53,6 +57,7 @@ const COPY = {
     },
     states: { available: "наявне", degraded: "потрібна перевірка", blocked: "відсутнє", unknown: "невідомо" },
     reasons: {
+      MCP_WORKER_FAILED: installMessages.uk.worker, NODE_MISSING: installMessages.uk.node,
       CLI_MISSING: "Встановіть CLI рушія й відкрийте посібник із налаштування знову.",
       AUTH_ABSENT: "Увійдіть у Codex через посібник із налаштування. Наявність файлу не підтверджує чинний вхід.",
       TRANSCRIPT_ROOT_MISSING: "Каталогу розмов ще немає. Історія інших рушіїв залишається доступною.",
@@ -95,9 +100,9 @@ export function formatDoctor(report, lang = "en") {
 }
 
 /** @param {string[]} args
- * @param {{ lang?: 'en' | 'uk'; run?: typeof runDoctor; log?: (line: string) => void }} [context]
+ * @param {{ standalone?: string; lang?: 'en' | 'uk'; run?: typeof runDoctor; log?: (line: string) => void }} [context]
  */
-export async function runDoctorCommand(args, { lang = "en", run = runDoctor, log = console.log } = {}) {
+export async function runDoctorCommand(args, { standalone, lang = "en", run = runDoctor, log = console.log } = {}) {
   const copy = COPY[lang];
   let json = false;
   let port = 8898;
@@ -113,7 +118,7 @@ export async function runDoctorCommand(args, { lang = "en", run = runDoctor, log
     return 2;
   }
   try {
-    const report = await run({ port });
+    const report = await run({ port, standalone });
     log(json ? JSON.stringify(report) : formatDoctor(report, lang));
     return report.capabilities.some(capability => capability.state === "blocked") ? 1 : 0;
   } catch { log(copy.failed); return 2; }

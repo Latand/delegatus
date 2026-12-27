@@ -68,6 +68,10 @@ cover removal and updates.
 
 1. Install [Bun](https://bun.com) 1.4 or newer:
    `curl -fsSL https://bun.com/install | bash`
+
+   For in-app updates of the npm package, install [Node.js](https://nodejs.org/)
+   20.9 or later. Delegatus uses it to verify npm provenance. Make sure
+   `node --version` works on the service PATH and restart Delegatus.
 2. Install Claude Code or Codex. The orchestrator runs on one of them.
    - Claude Code: `curl -fsSL https://claude.ai/install.sh | bash`
    - Codex: `curl -fsSL https://chatgpt.com/codex/install.sh | sh`
