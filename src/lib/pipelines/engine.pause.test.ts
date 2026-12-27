@@ -12,11 +12,12 @@ const root = process.env.LLV_STATE_DIR!;
 const now = "2026-01-01T00:00:00.000Z";
 const sessionId = `00000000-0000-4000-8000-${String(1).padStart(12, "0")}`;
 
-async function running(engine: "codex" | "claude") {
+async function running(engine: "codex" | "claude", next = false) {
   const h = harness();
   const prompt = "Build";
   await create(h.ports, [{ id: "build", kind: "run", engine, role: { roleId: engine === "claude" ? "architect" : "builder" },
-    prompt, next: null }] as never);
+    prompt, next: next ? "verify" : null },
+    ...(next ? [{ id: "verify", kind: "run", role: { roleId: "builder" }, prompt, next: null }] : [])] as never);
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
   const lane = loadPipelines()[0]!;
@@ -28,7 +29,7 @@ async function running(engine: "codex" | "claude") {
 }
 
 for (const engine of ["codex", "claude"] as const) {
-  test.skipIf(process.platform !== "linux")(`pause bypasses a blocked ${engine} queue and reaps a detached tool before resume`, async () => {
+  test.skipIf(process.platform !== "linux")(`an immediate pause bypasses a blocked ${engine} queue and reaps a detached tool before resume`, async () => {
     const { h, lane, attempt } = await running(engine);
     const directory = fs.mkdtempSync(path.join(root, "pause-"));
     const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
@@ -96,7 +97,7 @@ for (const engine of ["codex", "claude"] as const) {
       expect(authorized).toBeFalse();
       expect(processIdentityMayRun(identity)).toBeTrue();
       expect(processIdentityMayRun(tool)).toBeTrue();
-      const paused = await patchPipeline(lane.id, { action: "pause" }, h.ports);
+      const paused = await patchPipeline(lane.id, { action: "pause", stopNow: true }, h.ports);
       expect(paused.pipeline?.stateDetail).toContain("host stopped");
       expect(paused.pipeline?.runs[0]!.attempts[0]!.suspension).toMatchObject({ hostResident: true, stoppedAt: expect.any(String) });
       expect(sequence).toEqual(["terminate", "scope", "withdraw"]);
@@ -110,7 +111,7 @@ for (const engine of ["codex", "claude"] as const) {
       await tickPipelines([], h.ports);
       expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
       expect(fs.existsSync(path.join(directory, "late"))).toBeFalse();
-      expect((await patchPipeline(lane.id, { action: "resume" }, h.ports)).pipeline?.state).toBe("running");
+      expect((await patchPipeline(lane.id, { action: "resume" }, h.ports)).pipeline?.state).toBe("paused");
       await tickPipelines([], h.ports);
       expect(loadPipelines()[0]!.runs[0]!.attempts[1]?.restartContext?.previousAttempt).toBe(1);
     } finally {
@@ -141,7 +142,7 @@ test("a paused stop retries its original key and clears stale pending detail eve
     keys.push(options!.operationId!);
     return keys.length === 1 ? { outcome: "unconfirmed", operationId: keys[0]!, detail: "still busy" } : { outcome: "stopped" };
   };
-  const paused = await patchPipeline(lane.id, { action: "pause" }, h.ports);
+  const paused = await patchPipeline(lane.id, { action: "pause", stopNow: true }, h.ports);
   expect(paused.pipeline?.stateDetail).toContain("still busy");
   expect(paused.pipeline?.runs[0]!.attempts[0]!.suspension?.stoppedAt).toBeUndefined();
   expect(() => assertPipelineTurnAllowed(attempt.conversationId!)).toThrow("suspended");
@@ -231,3 +232,101 @@ test("urgent seat sends cross MCP and HTTP, overtake an ordinary waiting note an
     registry.close();
   }
 }, 15_000);
+
+for (const engine of ["codex", "claude"] as const) test(`pause lets a running ${engine} turn report and holds the next stage`, async () => {
+  const { h, lane, attempt } = await running(engine, true);
+  savePipelines([lane]);
+  h.ports.stageHostResident = async () => true;
+  h.ports.conversationAgentActive = async () => true;
+  const paused = await patchPipeline(lane.id, { action: "pause" }, h.ports);
+  expect(paused.pipeline?.state).toBe("paused");
+  expect(paused.pipeline?.runs[0]!.attempts[0]!.suspension).toBeUndefined();
+  expect(h.calls.filter(call => call.startsWith("stop-host:"))).toEqual([]);
+  const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Ready for review" },
+    { kind: "agent", role: attempt.effectiveRole.roleId, conversationId: attempt.conversationId! }, h.ports);
+  expect(report.error).toBeUndefined();
+  h.ports.conversationAgentActive = async () => false;
+  h.ports.stageHostResident = async () => false;
+  await tickPipelines([], h.ports);
+  expect(loadPipelines()[0]!.state).toBe("paused");
+  expect(h.spawnInputs).toHaveLength(1);
+  await patchPipeline(lane.id, { action: "resume" }, h.ports);
+  for (let n = 0; n < 4; n++) await tickPipelines([], h.ports);
+  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.verdict?.status).toBe("pass");
+  expect(h.spawnInputs).toHaveLength(2);
+});
+
+test.each(["late", "missing", "pending"] as const)("resume reconciles a %s withdrawal without showing a running agent", async mode => {
+  const { h, lane } = await running("codex");
+  savePipelines([lane]);
+  h.ports.stageHostResident = async () => false;
+  h.ports.conversationAgentActive = async () => true;
+  const keys = new Set<string>();
+  let confirmed = false;
+  h.ports.invalidateProviderContinuation = async (_id, owner) => {
+    keys.add(owner!.key);
+    if (!confirmed) throw new Error("provider withdrawal awaits a confirmed receipt");
+  };
+  h.ports.conversationDeliveryOutstanding = () => mode === "pending";
+  const paused = await patchPipeline(lane.id, { action: "pause", stopNow: true }, h.ports);
+  expect(paused.pipeline?.runs[0]!.attempts[0]!.suspension?.stoppedAt).toBeDefined();
+  h.advanceWallClock(20_000);
+  h.ports.conversationAgentActive = async () => false;
+  await patchPipeline(lane.id, { action: "resume" }, h.ports);
+  await tickPipelines([], h.ports);
+  expect(loadPipelines()[0]!.state).not.toBe("running");
+  expect(h.spawnInputs).toHaveLength(1);
+  h.advanceWallClock(61_000);
+  confirmed = mode !== "missing";
+  await tickPipelines([], { ...h.ports });
+  const current = loadPipelines()[0]!;
+  expect(keys.size).toBe(1);
+  if (mode === "late") {
+    expect(current.runs[0]!.attempts).toHaveLength(2);
+  } else {
+    expect(current.state).toBe("needs_decision");
+    expect(current.runs[0]!.attempts).toHaveLength(1);
+    expect(current.stateDetail).toContain("retry-stage");
+  }
+});
+
+test.each(["dead", "unhosted", "changed", "active", "attention"] as const)("a lost suspension append reuses its exact revision only after exit (%s)", async mode => {
+  const { attempt } = await running("codex");
+  const conversationId = attempt.conversationId!;
+  const owner = { key: "stage-continuation-withdrawal:fixture-" + mode, artifactPath: attempt.agentPath };
+  const writes: unknown[] = [];
+  let cursor = 0;
+  const session = { conversationId, sessionKey: { engine: "codex", sessionId: "session-" + mode }, artifactPath: owner.artifactPath,
+    revision: 3, host: mode === "unhosted" ? "unhosted" : "dead", writerClaim: null as string | null,
+    attentionIds: [] as string[], activeTurnId: null as string | null };
+  const client = {
+    readSession: async () => session,
+    producerCursor: async () => cursor,
+    appendSessionFenced: async (event: unknown) => {
+      writes.push(event);
+      if (writes.length === 1) throw new Error("lost append");
+      cursor = 1;
+    },
+  } as unknown as import("@/lib/runtime/client").RuntimeHostClient;
+  const withdraw = () => engineModule.invalidateProviderContinuation(conversationId, client, owner);
+  await expect(withdraw()).rejects.toThrow("lost append");
+  if (mode === "changed") session.writerClaim = "new-writer";
+  if (mode === "active") session.activeTurnId = "active";
+  if (mode === "attention") session.attentionIds.push("open");
+  if (mode === "dead" || mode === "unhosted") {
+    await withdraw();
+    await withdraw();
+    expect(writes).toEqual([writes[0], writes[0]]);
+  } else {
+    await expect(withdraw()).rejects.toThrow("confirmed receipt");
+    expect(writes).toHaveLength(1);
+  }
+});
+
+test("an immediate pause from a stale menu retains the new owner", async () => {
+  const { h, lane } = await running("codex");
+  const stopped = await patchPipeline(lane.id, { action: "pause", stopNow: true, expectedStageId: "build", expectedAttempt: 2 }, h.ports);
+  expect(stopped.code).toBe("STAGE_CHANGED");
+  expect(loadPipelines()[0]!.state).toBe("running");
+  expect(h.calls.filter(call => call.startsWith("stop-host:"))).toEqual([]);
+});

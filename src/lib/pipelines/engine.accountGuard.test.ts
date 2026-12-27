@@ -65,9 +65,9 @@ test.each(["binding", "credit", "exhausted", "abort"])("%s stops the old host an
   expect(f.h.spawnInputs.at(-1)).toMatchObject({ requestedAccountId: "account-b", requireAccountCapacity: true, cwd: f.lane.worktreeDir });
 });
 
-test("pause stops a running turn; restart keeps it stopped; resume continues on the newly allowed account", async () => {
+test("an immediate pause stops a running turn and resumes on the newly allowed account after restart", async () => {
   const f = await fixture();
-  expect((await patchPipeline(f.lane.id, { action: "pause" }, f.h.ports)).error).toBeUndefined();
+  expect((await patchPipeline(f.lane.id, { action: "pause", stopNow: true }, f.h.ports)).error).toBeUndefined();
   expect(f.current().state).toBe("paused");
   expect(f.current().runs[0]!.attempts[0]!.suspension?.stoppedAt).toBeDefined();
   f.allow(["account-b"]);
@@ -248,8 +248,8 @@ test.each(["account", "recovered pause"] as const)("account guard stops a denied
     f.h.ports.stopStageAgent = async (_target, options) => ({
       outcome: "unconfirmed", operationId: options?.operationId ?? null, detail: "pause remains pending",
     });
-    expect((await patchPipeline(f.lane.id, { action: "pause" }, f.h.ports)).pipeline?.state).toBe("paused");
-    expect((await patchPipeline(f.lane.id, { action: "resume" }, f.h.ports)).pipeline?.state).toBe("running");
+    expect((await patchPipeline(f.lane.id, { action: "pause", stopNow: true }, f.h.ports)).pipeline?.state).toBe("paused");
+    expect((await patchPipeline(f.lane.id, { action: "resume" }, f.h.ports)).pipeline?.state).toBe("paused");
     expect(f.current().runs[0]!.attempts[0]!.suspension?.reason).toBe("pause");
   }
   const requestedAt = f.h.ports.now();

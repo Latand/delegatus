@@ -5440,6 +5440,7 @@ export async function invalidateProviderContinuation(conversationId: string, cli
   if (!session || session.conversationId !== conversationId || !artifactPath || session.artifactPath !== artifactPath) {
     throw previous ? pending() : new Error("provider withdrawal cannot prove session authority");
   }
+  let replay: WithdrawalBinding | undefined;
   let retry: WithdrawalBinding | undefined;
   let dead: WithdrawalBinding | undefined;
   if (previous) {
@@ -5451,8 +5452,10 @@ export async function invalidateProviderContinuation(conversationId: string, cli
     if (session.revision > previous.revision && deadSession) dead = previous;
     if (!deadSession && (session.host !== "hosted" || session.turn !== "idle" || !session.writerClaim)) throw pending();
     if (session.revision === previous.revision) {
-      if ((session.writerClaim ?? null) !== previous.writerClaim || !await hasWithdrawalRefusal(previous, LEGACY_WITHDRAWAL_REFUSAL)) throw pending();
-      retry = previous;
+      if ((session.writerClaim ?? null) !== previous.writerClaim) throw pending();
+      if (await hasWithdrawalRefusal(previous, LEGACY_WITHDRAWAL_REFUSAL)) retry = previous;
+      else if (deadSession && owner.key.startsWith("stage-continuation-withdrawal:")) replay = previous;
+      else throw pending();
     }
     // Once the row has advanced, the journal cannot admit the old revision.
     // Read its producer receipt again to account for an append that won just
@@ -5470,7 +5473,11 @@ export async function invalidateProviderContinuation(conversationId: string, cli
       if (!await settleDeadWithdrawal(owner.key, dead)) throw pending();
       return null;
     }
-    const claim = retry
+    // An exited writer cannot confirm a lost append. Reissue only that
+    // identical event, fenced at the original session revision. The journal
+    // serializes the revision check and append in the same transaction.
+    if (replay && (await readWithdrawal(owner.key))?.producerPrefix !== replay.producerPrefix) throw pending();
+    const claim = replay ? { acquired: true, binding: replay } : retry
       ? { acquired: await consumeWithdrawalRefusal(retry, LEGACY_WITHDRAWAL_REFUSAL), binding: retry }
       : await claimWithdrawal(owner.key, { conversationId, sessionKey: session.sessionKey,
         artifactPath, revision: session.revision, writerClaim: session.writerClaim ?? null }, previous ?? undefined);
@@ -12219,24 +12226,49 @@ async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, atte
     }
     return true;
   };
+  const waitForWithdrawal = async (reason: string): Promise<false> => {
+    const since = suspension.retryRequestedAt ?? suspension.resumeRequestedAt;
+    if (suspension.reason === "pause" && since && unixMs(ports.now()) - unixMs(since) >= 60_000) {
+      // A deadline ends automatic polling. It can never prove a queued
+      // message harmless or authorize a second agent.
+      delete suspension.retryRequestedAt;
+      delete suspension.resumeRequestedAt;
+      await park(pipeline, reason + "; retry-stage after confirming delivery settlement", attempt);
+      setCursorState(pipeline, stage.id, "pending");
+    } else {
+      pipeline.stateDetail = reason;
+      ports.scheduleTick?.(1_000);
+    }
+    await persist();
+    return false;
+  };
   // A slow continuation withdrawal must never leave a running turn free
   // to launch more tools. Recheck residency after the withdrawal yields.
   if (!await stop()) return false;
   const withdrawalFailure = await withdraw();
   if (withdrawalFailure !== undefined) {
-    pipeline.stateDetail = `${detail}; host stopped, waiting to withdraw queued continuation: ${withdrawalFailure}`;
-    await persist(); ports.scheduleTick?.(1_000); return false;
+    return waitForWithdrawal(`${detail}; host stopped, waiting to withdraw queued continuation: ${withdrawalFailure}`);
   }
   if (!await stop()) return false;
   if (pipelineSurvivorRefusal(pipeline) || attempt.conversationId && ports.conversationDeliveryOutstanding?.(attempt.conversationId)) {
-    pipeline.stateDetail = `${detail}; host stopped, waiting for pending delivery settlement`;
-    await persist(); ports.scheduleTick?.(1_000); return false;
+    return waitForWithdrawal(`${detail}; host stopped, waiting for pending delivery settlement`);
   }
   return true;
 }
 
 async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
   ports: PipelinePorts, persist: () => void | Promise<void>): Promise<boolean> {
+  if (stage.kind === "run" && attempt.suspension?.reason === "pause" && !attempt.report && !attempt.verdict) {
+    const suspension = attempt.suspension;
+    if (pipeline.state === "needs_decision" && !suspension.retryRequestedAt) return true;
+    // Older controllers restored running before the host's withdrawal settled.
+    if (pipeline.state === "running" && !suspension.retryRequestedAt) {
+      suspension.resumeRequestedAt ??= pipeline.resumedAt ?? ports.now();
+      pipeline.pausedState = "running";
+      pipeline.state = "paused";
+      await persist();
+    }
+  }
   if (pipeline.state === "paused" && stage.kind === "run" && attempt.suspension && !attempt.suspension.stoppedAt) {
     // A report, account read failure or runtime switch cannot strand an
     // already requested pause. Paused attempts never select a replacement.
@@ -12292,7 +12324,7 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
   attempt.suspension ??= { reason: "account", detail: blocked!, requestedAt: ports.now() };
   recordAccountHold(attempt, blocked, ports);
   if (!await stopSuspendedStage(pipeline, stage, attempt, ports, persist)) return true;
-  if (pipeline.state === "paused" || attempt.report) return true;
+  if (pipeline.state === "paused" && !attempt.suspension.resumeRequestedAt || attempt.report) return true;
   const retryCancelledByPause = attempt.error === PROVIDER_RETRY_CANCELLED_BY_PAUSE || attempt.error === SUSPENDED_RETRY_CANCELLED_BY_PAUSE;
   if (attempt.suspension.retryRequestedAt && retryCancelledByPause) attempt.error = null;
   if (!attempt.suspension.retryRequestedAt && retryCancelledByPause) return true;
@@ -18931,13 +18963,16 @@ export function stageGuardShapeError(req: PatchPipelineRequest): PipelinePatchRe
   if (req.addRounds !== undefined && req.action !== "continue-review") {
     return { error: "addRounds applies only to continue-review", status: 400, field: "addRounds" };
   }
-  const stageBound = req.action === "retry-stage" || req.action === "skip-stage" || req.action === "resolve-decision";
+  if (req.stopNow !== undefined && (req.action !== "pause" || typeof req.stopNow !== "boolean"))
+    return { error: "stopNow requires a boolean on pause", status: 400 };
+  const stageBound = req.action === "retry-stage" || req.action === "skip-stage" || req.action === "resolve-decision"
+    || req.action === "pause" && req.stopNow === true;
   if (stated("expectedStageDigest")) {
     if (!GRAPH_EDIT_ACTIONS.has(req.action)) return { error: `expectedStageDigest applies only to graph edits (${[...GRAPH_EDIT_ACTIONS].join(", ")})`, status: 400, field: "expectedStageDigest" };
     if ((typeof req.expectedStageDigest !== "string" || !/^[0-9a-f]{7,64}$/i.test(req.expectedStageDigest))) return { error: "expectedStageDigest must be the digest returned by get_pipeline", status: 400, field: "expectedStageDigest" };
   }
   if (stated("expectedStageId")) {
-    if (!stageBound) return { error: "expectedStageId applies only to retry-stage, skip-stage and resolve-decision", status: 400, field: "expectedStageId" };
+    if (!stageBound) return { error: "expectedStageId applies only to retry-stage, skip-stage, resolve-decision and pause with stopNow", status: 400, field: "expectedStageId" };
     if (typeof req.expectedStageId !== "string" || !req.expectedStageId.trim()) return { error: "expectedStageId must be a non-empty stage id", status: 400, field: "expectedStageId" };
   }
   if (stated("expectedAttempt")) {
@@ -18969,7 +19004,9 @@ function expectedStageRefusal(pipeline: Pipeline, req: PatchPipelineRequest, ret
   if (req.expectedStageId === undefined) return null;
   const pendingRetry = req.action === "retry-stage" && ["running", "paused"].includes(pipeline.state)
     && pipeline.cursor?.state === "pending" && unstartedPendingAttempt(currentAttempt(pipeline, pipeline.cursor.stageId));
-  const waiting = pipeline.state === "needs_decision" || (req.action === "retry-stage"
+  const stopping = req.action === "pause" && req.stopNow && pipeline.state === "running"
+    && pipeline.cursor?.state === "running" && currentAttempt(pipeline, pipeline.cursor.stageId)?.state === "running";
+  const waiting = stopping || req.action !== "pause" && pipeline.state === "needs_decision" || (req.action === "retry-stage"
     && (pipeline.state === "running" && ["running", "spawning"].includes(pipeline.cursor?.state ?? "")
       || pipeline.state === "paused" && pipeline.cursor?.state === "spawning")
     && ["running", "spawning"].includes(currentAttempt(pipeline, pipeline.cursor!.stageId)?.state ?? "")) || pendingRetry || retryPublication
@@ -21841,6 +21878,10 @@ async function applyPipelinePatch(
         }
       }
     } else if (req.action === "pause") {
+      if (req.stopNow && req.expectedStageId !== undefined) {
+        const refusal = expectedStageRefusal(pipeline, req);
+        if (refusal) return refusal;
+      }
       const pause = pipelinePauseInputSchema.safeParse({ reason: req.reason, resumeCondition: req.resumeCondition });
       if (!pause.success) return { error: "pause requires a nonempty reason up to 2000 characters and a valid resumeCondition (date or account-usage)", status: 400 };
       if (pipeline.state === "draft") return { error: "draft pipelines can only be started, edited, or deleted", status: 409 };
@@ -21865,7 +21906,8 @@ async function applyPipelinePatch(
         pipeline.stateDetail = pauseResumeDetail("paused", actor);
         if (flow && flow.state !== "paused" && flow.state !== "closed") ports.patchFlow(flow.id, "pause", undefined, actor);
       }
-      if (pipeline.state === "paused" && stage?.kind === "run" && attempt?.state === "running") {
+      if (attempt?.suspension) delete attempt.suspension.resumeRequestedAt;
+      if (req.stopNow === true && pipeline.state === "paused" && stage?.kind === "run" && attempt?.state === "running") {
         // A resident writer can still launch tools even if the runtime
         // reports no active turn. Do not wait on a remote read to stop it.
         let working = true;
@@ -21896,7 +21938,7 @@ async function applyPipelinePatch(
         && !attempt.historical && !attempt.flowId && (!attempt.cloud || attempt.cloud.fallback)
         // A host the pause itself stopped continues on resume. Only one that
         // had already exited when the lane was paused needs a decision.
-        && !attempt.suspension?.hostResident) {
+        && attempt.suspension?.reason !== "pause" && !attempt.suspension?.hostResident) {
         const exit = ports.pausedStageHostExit?.(attempt);
         if (exit) {
           attempt.pausedHostExit = exit.detail;
@@ -21921,8 +21963,12 @@ async function applyPipelinePatch(
       pipeline.resumedAt = ports.now();
       pipeline.controlGeneration = crypto.randomUUID();
       if (attempt?.suspension && !attempt.pausedHostExit) {
-        attempt.suspension.requestedAt = pipeline.resumedAt;
-        delete attempt.suspension.stoppedAt;
+        // A resume observes the original withdrawal, including an ack lost
+        // before the pause was persisted. A revived host gets a new stop revision.
+        if (attempt.suspension.reason !== "pause") {
+          attempt.suspension.requestedAt = pipeline.resumedAt;
+          delete attempt.suspension.stoppedAt;
+        }
         delete attempt.suspension.operatorStoppedAt;
       }
       /* #1938: a resumed needs_review lane still names its unreviewed head. */
@@ -21931,6 +21977,13 @@ async function applyPipelinePatch(
       } else {
         const timeout = pipeline.state === "needs_decision" && stage && attempt ? restoreDeliveryTimeoutError(stage.id, attempt) : null;
         pipeline.stateDetail = timeout ?? attempt?.pausedHostExit ?? pauseResumeDetail("resumed", actor);
+      }
+      if (pipeline.state === "running" && attempt?.suspension?.reason === "pause" && !attempt.report && !attempt.verdict) {
+        attempt.suspension.resumeRequestedAt ??= pipeline.resumedAt;
+        pipeline.pausedState = "running";
+        pipeline.state = "paused";
+        pipeline.stateDetail = "resume requested, waiting for the stopped turn to settle";
+        ports.scheduleTick?.(0);
       }
       if (resumedHead && passed) await parkMovedPassedPublication(pipeline, passed, resumedHead, ports);
       if (flow?.state === "paused") ports.patchFlow(flow.id, "resume", undefined, actor);

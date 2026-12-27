@@ -723,7 +723,7 @@ test("background work that ran to its end renews the continuations", async () =>
 // Shape 9: the lane was paused right after the refusal, and the pause stopped the host.
 async function pauseAndResume(s: Stage) {
   s.ports.resolveProjectSpawn = (() => ({ kind: "available", account: { accountId: "account-a" } })) as unknown as PipelinePorts["resolveProjectSpawn"];
-  const act = (action: "pause" | "resume") => patchPipeline(loadPipelines()[0]!.id, { action }, s.ports, { kind: "operator" });
+  const act = (action: "pause" | "resume") => patchPipeline(loadPipelines()[0]!.id, { action, ...(action === "pause" ? { stopNow: true } : {}) }, s.ports, { kind: "operator" });
   s.advance(1_000);
   expect((await act("pause")).error).toBeUndefined();
   await loseHost(s);
