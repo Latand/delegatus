@@ -2714,7 +2714,7 @@ export class StructuredDeliveryQueue {
         await this.terminalizeUnverified(effect.operationId, DELIVERY_UNVERIFIED_AFTER_ACTUATION);
         continue;
       }
-      const resumeDeadline = isOperatorSend(effect) ? operatorResumeDeadline(progress, progress?.admittedAt ?? durable?.admittedAt) : null;
+      const resumeDeadline = isOperatorSend(effect) ? operatorResumeDeadline(progress, progress?.admittedAt ?? durable?.admittedAt ?? durable?.at) : null;
       const expired = () => resumeDeadline !== null && this.timing.now() >= resumeDeadline;
       const checkAge = () => {
         if (expired()) throw new StructuredSendRefusedError(SEND_LOST_REASON);
@@ -4176,7 +4176,11 @@ export class StructuredDeliveryQueue {
         await this.transitionUnlessSettled(operationId, "failed", { reason },
           { fromStatuses: ["pending", "queued"], requirePristineAdmission: true });
         return;
-      } catch { /* The journal could not prove it, so nothing here may claim it. */ }
+      } catch {
+        // At age expiry another executor may already be delivering. Leave
+        // its claim alone and read the journal again on the next pass.
+        if (reason === SEND_LOST_REASON) { this.retrySoon(); return; }
+      }
     }
     await this.terminalizeUnverified(operationId, DELIVERY_FENCED_BY_SETTLEMENT);
   }

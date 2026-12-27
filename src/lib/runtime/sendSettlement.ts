@@ -46,7 +46,7 @@ import {
   type RuntimeOperationResult,
   type RuntimeReceiptStatus,
 } from "./contracts";
-import { readDeliveryProgress, deliveryProgressPath, ownedDeliveryProgressStore, type DeliveryProgressRecord, type DeliveryProgressSink } from "./deliveryProgress";
+import { isHostResumePhase, readDeliveryProgress, deliveryProgressPath, ownedDeliveryProgressStore, type DeliveryProgressRecord, type DeliveryProgressSink } from "./deliveryProgress";
 import { readEvidence, readEvidenceSync, readEvidenceWithin, unreadableEvidence, type Evidence } from "./evidence";
 import { DELIVERY_NEVER_HANDED_OVER, DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "./unverifiedDeliveryReasons";
 
@@ -158,12 +158,15 @@ export const SEND_UNSETTLEABLE_REASON =
 export const SEND_SETTLEMENT_WINDOW_MS = 10 * 60_000;
 export const OPERATOR_RESUME_LIMIT_MS = 15 * 60_000;
 
-/** Only an open send can wait for a resume. A later assignment or a
-    progress update cannot extend the age of the operator's instruction. */
+/** Startup may have seated the host before the first drain. A reservation
+    predating this process crossed that boundary even without a wait note.
+    Sends accepted during startup or a later recovery retain their marker. */
 export function operatorResumeDeadline(note: DeliveryProgressRecord | null | undefined, admittedAt?: string): number | null {
-  if (!note || (note.waitReason !== "recovering-host" && !note.phaseHistory?.some(step => step.phase === "recovering-host"))) return null;
-  const start = parseTime(admittedAt ?? note.admittedAt);
-  return start === null ? null : start + OPERATOR_RESUME_LIMIT_MS;
+  const start = parseTime(admittedAt ?? note?.admittedAt);
+  if (start === null) return null;
+  const resumed = start < performance.timeOrigin
+    || (note && (isHostResumePhase(note.waitReason) || note.phaseHistory?.some(step => isHostResumePhase(step.phase))));
+  return resumed ? start + OPERATOR_RESUME_LIMIT_MS : null;
 }
 
 /**
@@ -613,7 +616,7 @@ async function fenceOperation(
   client: RuntimeHostClient,
   operationId: string,
   receipt: RuntimeOperationReceipt,
-): Promise<JournalVerdict> {
+): Promise<JournalVerdict | null> {
   if (!pristineJournalAdmission(receipt)) {
     /* Earlier actuation can leave a delivering or requeued receipt. Close it
        as unverified. Older runtime hosts use the same reason on failed. */
@@ -645,6 +648,9 @@ async function fenceOperation(
     catch { throw error; }
     const verdict = journalVerdict(current?.receipt.status ?? null, current?.receipt.reason, current?.receipt.primaryFailure);
     if (verdict) return verdict;
+    // A competing executor won the claim. Re-evaluate the live turn before
+    // ending a delivery whose original deadline only bounded its admission.
+    if (current?.receipt.status === "delivering") return null;
     if (current && !pristineJournalAdmission(current.receipt)) {
       return fenceOperation(client, current.operationId, current.receipt);
     }
@@ -892,9 +898,14 @@ function settlementSubjectForRow(
   };
 }
 
-function settlementSubject(file: RegistryFile, operationId: string, ports: SendSettlementPorts = {}): SettlementSubject | null {
+function settlementSubject(file: RegistryFile, operationId: string, ports: SendSettlementPorts, status?: RuntimeReceiptStatus | null): SettlementSubject | null {
   const row = retryAttemptOwner(file, operationId) ?? deliveryForOperation(file, operationId);
-  return row ? settlementSubjectForRow(row, file.conversations[resolveConversationAlias(file, row.conversationId)], file, ports) : null;
+  if (!row) return null;
+  const subject = settlementSubjectForRow(row, file.conversations[resolveConversationAlias(file, row.conversationId)], file, ports);
+  // A handover already started. Its receipt follows the running turn, including
+  // renewed tool boundaries, on every recheck under the registry writer.
+  if (status === "delivering") subject.resumeDeadline = null;
+  return subject;
 }
 
 function failedSwitchDeadlineAt(acceptedAt: number, ports: Pick<SendSettlementPorts, "windowMs" | "absoluteDeadline">): number {
@@ -1167,10 +1178,10 @@ export async function settleDueSends(
  * it (#1866). Read-only: the original-key lookup asks this before it lets the
  * settling read {@link resolveSendReceipt} answer in place of its projection.
  */
-export function sendSettlementDue(operationId: string, ports: SendSettlementPorts = {}): boolean {
+export function sendSettlementDue(operationId: string, ports: SendSettlementPorts = {}, status?: RuntimeReceiptStatus): boolean {
   const registry = ports.registry ?? agentRegistry();
   const file = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
-  const subject = settlementSubject(file, operationId, ports);
+  const subject = settlementSubject(file, operationId, ports, status);
   return subject !== null && pastSettlementDeadline(registry, file, subject, ports);
 }
 
@@ -1532,7 +1543,7 @@ async function settleSendReceipt(
   if (verdict) return settleProjection(registry, operationId, projected, verdict, "delivery-journal", deliveryRouteOf(receipt), ports.assertActive);
 
   const file = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
-  const subject = settlementSubject(file, operationId, ports);
+  const subject = settlementSubject(file, operationId, ports, status);
   /* Still in flight: the journal's receipt already says how this send is
      reaching a running turn, recorded when its delivery began. */
   if (!subject) return { ...projected, ...routeFields(receipt) };
@@ -1554,7 +1565,7 @@ async function settleSendReceipt(
   const canExpire = (): boolean => {
     ports.assertActive?.();
     const current = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
-    const currentSubject = settlementSubject(current, operationId, ports);
+    const currentSubject = settlementSubject(current, operationId, ports, status);
     const forced = ports.absoluteDeadline !== undefined && (ports.now ?? Date.now)() >= ports.absoluteDeadline;
     if (!forced && currentSubject && !recipientProvenDead(registry, current, subject, ports)
       && (currentSubject.failedSwitch !== subject.failedSwitch
@@ -1608,7 +1619,7 @@ async function settleSendReceipt(
     if (fenced.acquired && fenced.value) return sendReceiptFor(registry.deliverySnapshotForOperation(operationId), operationId);
   }
   const currentFile = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
-  const currentSubject = settlementSubject(currentFile, operationId, ports);
+  const currentSubject = settlementSubject(currentFile, operationId, ports, status);
   const currentReceipt = sendReceiptFor(currentFile, operationId);
   if (currentReceipt && currentReceipt.state !== "in-flight") return currentReceipt;
   if (!currentSubject || !pastSettlementDeadline(registry, currentFile, currentSubject, ports)) return { ...projected, ...routeFields(receipt) };
@@ -1675,10 +1686,8 @@ async function settleSendReceipt(
       return projected;
     }
   }
-  return settleExpired(
-    fenced.readable ? fenced.value : unsettleable,
-    fenced.readable ? "delivery-journal" : "delivery-record",
-  );
+  if (!fenced.readable) return settleExpired(unsettleable, "delivery-record");
+  return fenced.value ? settleExpired(fenced.value, "delivery-journal") : reobserve();
 }
 
 /**

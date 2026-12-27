@@ -39,7 +39,8 @@ import type { FileEntry } from "@/lib/types";
 import { durableSemanticTitle } from "@/lib/title";
 import type { BoardProjectStateV1 } from "@/lib/view/types";
 import { isStructuredDeliveryControllerUnavailable } from "@/lib/runtime/structuredDeliveryController";
-import { resumingHere, SEND_LOST_REASON, SEND_SETTLEMENT_WINDOW_MS } from "@/lib/runtime/sendSettlement";
+import { ownedDeliveryProgressStore } from "@/lib/runtime/deliveryProgress";
+import { operatorResumeDeadline, resumingHere, SEND_LOST_REASON, SEND_SETTLEMENT_WINDOW_MS } from "@/lib/runtime/sendSettlement";
 
 export { INVENTORY_PAGE_SIZE } from "@/lib/scanner/inventoryCatalog";
 // SQLite delivery writers probe every 5 ms. An immediate yield alone can
@@ -142,10 +143,11 @@ function offLoopOrBusy<T>(registry: AgentRegistry, label: string, operationId: s
  * nothing ever dispatched it, and the reservation this writes is the fence the
  * delivery queue reads, so it cannot arrive afterwards and may be sent again.
  */
-function unactuatedFailure(delivery: HeldDelivery, cause: string, now: number): string | null {
+function unactuatedFailure(delivery: HeldDelivery, cause: string, now: number, resumeDeadline: number | null): string | null {
   const acceptedAt = Date.parse(delivery.createdAt);
-  if (Number.isFinite(acceptedAt) && now - acceptedAt < SEND_SETTLEMENT_WINDOW_MS) return null;
-  return `not delivered in ${Math.round(SEND_SETTLEMENT_WINDOW_MS / 60_000)} min: ${cause}`;
+  const windowMs = resumeDeadline === null ? SEND_SETTLEMENT_WINDOW_MS : resumeDeadline - acceptedAt;
+  if (Number.isFinite(acceptedAt) && now - acceptedAt < windowMs) return null;
+  return `not delivered in ${Math.round(windowMs / 60_000)} min: ${cause}`;
 }
 
 function engineOf(entry: FileEntry): MigrationEngine | null {
@@ -1474,8 +1476,10 @@ export async function drainHeldDeliveries(
     if (delivery.actuates && !delivery.actuates()) return;
     // Do not spend the attempt budget polling a resume already in progress.
     // The original request or the next drain will claim it after publication.
-    if (!reconciling && item.command.origin?.kind === "operator" && item.command.kind === "send"
-      && resumingHere(conversationId)) return;
+    const operator = !reconciling && item.command.origin?.kind === "operator" && item.command.kind === "send";
+    const deadline = operator ? operatorResumeDeadline(ownedDeliveryProgressStore()?.getKeyed(operationId), item.createdAt) : null;
+    const expired = () => deadline !== null && (options.now ?? Date.now)() >= deadline;
+    if (operator && !expired() && resumingHere(conversationId)) return;
     /* #1709: a claim and its delivery run in the conversation's actuation section, like every other actuator's.
        A send holding the section is not waited for here, so one slow send never delays this pass for other
        conversations: this delivery is left for the tick requested when the section frees. A later delivery of the
@@ -1486,8 +1490,21 @@ export async function drainHeldDeliveries(
       if (!reconciling) {
         /* Waited for off the loop (rule c). A claim the lock refused claimed
            nothing: the reservation stays assigned for the next pass. */
-        const claim = await offLoop(registry, "delivery.claim", operationId, () => registry.beginDeliveryAttempt(item.id, current.id,
-          options.orphanedDeliveryReason ? { expected: item, reason: options.orphanedDeliveryReason(item) } : undefined, admitted));
+        const claim = await offLoop(registry, "delivery.claim", operationId, () => {
+          // Expire under the same writer as the claim. Preserve zero attempts
+          // so the chat can verify non-delivery against the original row.
+          // A previous claim requires the journal's evidence instead.
+          if (expired()) {
+            if (item.attempts !== 0) return null;
+            const row = registry.heldDeliveryById(item.id);
+            if (row?.state === "assigned" && row.generationId === current.id && row.command.operationId === operationId
+              && row.createdAt === item.createdAt && row.attempts === 0)
+              registry.recordDeliveryOutcome(item.id, "failed", SEND_LOST_REASON, "lost");
+            return null;
+          }
+          return registry.beginDeliveryAttempt(item.id, current.id,
+            options.orphanedDeliveryReason ? { expected: item, reason: options.orphanedDeliveryReason(item) } : undefined, admitted);
+        });
         if (!claim) {
           delivery.wait?.({ delivery: item, registry, reason: "checking", detail: "the writer claim waited past its lock deadline" });
           return;
@@ -1523,7 +1540,7 @@ export async function drainHeldDeliveries(
               ? null
               : settled.error;
             const cause = priorDeferralCause ?? (typeof outcome === "object" ? outcome.cause : null);
-            const failure = cause ? unactuatedFailure(settled, cause, (options.now ?? Date.now)()) : null;
+            const failure = cause ? unactuatedFailure(settled, cause, (options.now ?? Date.now)(), deadline) : null;
             /* Either write refused for the lock leaves the send claimed and
                `delivery-uncertain`, reconciled under its original key (Note 1). */
             if (failure) await offLoop(registry, "delivery.settle", operationId, () => registry.recordDeliveryOutcome(settled.id, "failed", failure, "lost"));

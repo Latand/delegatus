@@ -11,6 +11,7 @@ import { SEND_LOST_REASON } from "./sendSettlement";
 import { structuredContentDigest } from "./structuredContent";
 
 interface JournalFacts {
+  status?: "delivering";
   refusal?: RefusalProof;
   /** False means an entry exists, with no proof for this dispatch. */
   nativeArrival?: boolean;
@@ -126,6 +127,7 @@ export function withOperatorJournal<T>(filename: string, read: (facts: (owner: D
               ? { nativeArrival: false, closed: true } : { nativeArrival: false };
           }
         }
+        if (receipt.status === "delivering") return { status: receipt.status };
         if (!["failed", "rejected", "delivered", "uncertain"].includes(receipt.status)) return {};
         const send = kind === "send" || kind === "steer";
         if (!receipt.admittedAt || !(Date.parse(receipt.admittedAt) >= Date.parse(owner.createdAt))
