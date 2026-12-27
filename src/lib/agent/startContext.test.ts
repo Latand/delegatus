@@ -1,0 +1,104 @@
+import { afterEach, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { cleanCodexArgs, openCleanCodexHome } from "./cleanCodexHome";
+import { applyClaudeSpawnPolicy, claudeSettingSourceArgs } from "./spawnPolicy";
+import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
+import { headlessCodexThreadConfig } from "@/lib/codexHeadlessConfig";
+import { parseStartContext } from "./startContext";
+
+const directories: string[] = [];
+function directory() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "clean-account-"));
+  directories.push(dir);
+  return dir;
+}
+afterEach(() => {
+  for (const dir of directories.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("in-place and atomic sign-in updates converge on the account file, including after interrupted custody", async () => {
+  const account = directory();
+  const auth = path.join(account, "auth.json");
+  fs.writeFileSync(auth, "first");
+  const home = await openCleanCodexHome(account);
+  const local = path.join(home.home, "auth.json");
+  const replace = (value: string) => {
+    fs.writeFileSync(local + ".next", value);
+    fs.renameSync(local + ".next", local);
+  };
+  const shared = (value: string) => {
+    expect(fs.readFileSync(auth, "utf8")).toBe(value);
+    expect(fs.realpathSync(local)).toBe(fs.realpathSync(auth));
+    expect(fs.lstatSync(local).isSymbolicLink()).toBe(true);
+  };
+  try {
+    fs.writeFileSync(local, "second");
+    shared("second");
+    replace("third");
+    const deadline = performance.now() + 3000;
+    while (!fs.lstatSync(local).isSymbolicLink() && performance.now() < deadline) await Bun.sleep(10);
+    shared("third");
+    fs.writeFileSync(auth, "fourth");
+    expect(fs.readFileSync(local, "utf8")).toBe("fourth");
+    replace("fifth");
+  } finally { home.close(); }
+  shared("fifth");
+  replace("interrupted");
+  const resumed = await openCleanCodexHome(account);
+  try {
+    shared("interrupted");
+    expect(resumed.home).toBe(home.home);
+    const file = path.join(home.home, "sessions", "rollout.jsonl");
+    expect(home.transcript(file)).toBe(path.join(fs.realpathSync(account), "sessions", "rollout.jsonl"));
+    fs.writeFileSync(file, "fixture");
+    expect(home.transcript(file)).toBe(fs.realpathSync(file));
+    expect(fs.readlinkSync(path.join(home.home, "rules"))).toBe(path.join(fs.realpathSync(account), "rules"));
+    const other = await openCleanCodexHome(directory());
+    try { expect(other.home).not.toBe(home.home); } finally { other.close(); }
+  } finally { resumed.close(); }
+  fs.unlinkSync(local);
+  fs.symlinkSync(path.join(account, "other"), local);
+  await expect(openCleanCodexHome(account)).rejects.toThrow("Unexpected entry");
+});
+
+test.each([false, true])("clean options retain tool guards and isolate instructions with repository %s", repository => {
+  const home = directory();
+  const cwd = path.join(directory(), "project");
+  fs.mkdirSync(path.join(cwd, ".claude"), { recursive: true });
+  const hook = (command: string) => [{ hooks: [{ type: "command", command }] }];
+  fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify({
+    permissions: { deny: ["Read(./locked)"], ask: ["Bash"] }, env: { EXAMPLE: "kept" }, model: "fixture",
+    hooks: { PreToolUse: hook("guard"), PermissionRequest: hook("decide"), SessionStart: hook("intro"), UserPromptSubmit: hook("submit") },
+  }));
+  fs.writeFileSync(path.join(cwd, ".claude", "settings.json"), JSON.stringify({
+    permissions: { deny: ["Read(./private)"] }, hooks: { PreToolUse: hook("check"), SessionStart: hook("project") },
+  }));
+  const installed = applyClaudeSpawnPolicy(home, { cleanRepository: repository, cwd });
+  const settings = JSON.parse(fs.readFileSync(installed.settingsPath, "utf8"));
+  expect(settings.autoMemoryEnabled).toBe(false);
+  expect(settings.model).toBe("fixture");
+  expect(settings.env.EXAMPLE).toBe("kept");
+  expect(settings.permissions.ask).toEqual(["Bash"]);
+  expect(settings.permissions.deny).toContain("Read(./locked)");
+  expect(settings.hooks.PreToolUse).toContainEqual(hook("guard")[0]);
+  expect(settings.hooks.PermissionRequest).toEqual(hook("decide"));
+  expect(settings.hooks.SessionStart).toBeUndefined();
+  expect(settings.hooks.UserPromptSubmit).toBeUndefined();
+  if (!repository) {
+    expect(settings.permissions.deny).toContain("Read(./private)");
+    expect(settings.hooks.PreToolUse).toContainEqual(hook("check")[0]);
+  } else expect(settings.claudeMdExcludes).toContain(path.join(path.dirname(cwd), "CLAUDE.md").split(path.sep).join("/"));
+  expect(JSON.parse(fs.readFileSync(installed.mcpConfigPath, "utf8")).mcpServers.viewer).toBeDefined();
+  expect(claudeSettingSourceArgs(repository)).toEqual(["--setting-sources", repository ? "project" : ""]);
+  expect(claudeSettingSourceArgs(undefined)).toEqual([]);
+  const args = cleanCodexArgs(repository);
+  expect(args.includes("project_doc_max_bytes=0")).toBe(!repository);
+  expect(args).toContain("cli_auth_credentials_store=file");
+  expect(args).toContain("skills.include_instructions=false");
+  const profile = emptyLaunchProfile({ startContext: parseStartContext({ clean: true, repository }) });
+  const config = headlessCodexThreadConfig({ config: { mcp_servers: {} } }, false, ["viewer"], [], "stdio", [],
+    profile.cleanMemory, profile.omitSkillsInstructions);
+  expect(config).toMatchObject({ features: { memories: false }, skills: { include_instructions: false }, mcp_servers: { viewer: { enabled: true } } });
+});
