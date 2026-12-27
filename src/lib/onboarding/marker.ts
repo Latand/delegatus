@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { statePath } from "@/lib/configDir";
+import { stateLockDeferral } from "@/lib/state/lockWait";
 
 import { ONBOARDING_STEP_IDS, type OnboardingStepId, type OnboardingStepState, type OnboardingWalkState } from "./steps";
 
@@ -117,8 +118,8 @@ export type ExistingInstallEvidence = () => boolean;
 /**
  * The marker as the guide sees it. The first read of an absent marker decides
  * once: existing Viewer state writes `existing-install`; otherwise the marker
- * stays absent and the guide opens. An evidence read that fails counts as an
- * existing install, so a broken store never throws a wizard over a real board.
+ * stays absent and the guide opens. Retry contention with the route's deadline.
+ * Other read failures suppress the guide for this request only.
  */
 export function resolveOnboardingMarker(evidence: ExistingInstallEvidence, now = () => new Date().toISOString(), file = markerFile()): OnboardingMarker | null {
   const current = readOnboardingMarker(file);
@@ -126,8 +127,9 @@ export function resolveOnboardingMarker(evidence: ExistingInstallEvidence, now =
   let existing: boolean;
   try {
     existing = evidence();
-  } catch {
-    existing = true;
+  } catch (error) {
+    if (stateLockDeferral(error)) throw error;
+    return { ...freshMarker(), dismissedAt: now(), reason: "existing-install" };
   }
   if (!existing) return null;
   const marker: OnboardingMarker = { ...freshMarker(), dismissedAt: now(), reason: "existing-install" };

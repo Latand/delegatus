@@ -28,7 +28,7 @@ test("clean machine has actionable English and Ukrainian guidance without loggin
   for (const lang of ["en", "uk"]) {
     const message = agentStartupMessage(lang, options);
     expect(message).toContain("curl -fsSL https://claude.ai/install.sh | bash");
-    expect(message).toContain("curl -fsSL https://chatgpt.com/codex/install.sh | sh");
+    expect(message).toContain("curl -fsSL https://chatgpt.com/codex/install.sh | sh -s -- --release 0.180.0");
     expect(message).toContain("Claude Desktop");
   }
 });

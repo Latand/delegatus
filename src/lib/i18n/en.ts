@@ -7430,6 +7430,8 @@ export const en = {
   "onboarding.engines.wsl": "Delegatus in WSL can only see agent programs installed inside WSL. Install and sign in to your agent here, even if you already use it in Windows.",
   "onboarding.engines.connected": "Connected · {plan}",
   "onboarding.engines.connectedNoPlan": "Connected",
+  "onboarding.engines.codexUnreviewed": "Codex {version} hasn’t been tested with this release. If it fails to start, use Codex {tested}.",
+  "onboarding.engines.deviceCode": "Open the sign-in link and enter this code on the page that opens.",
   "onboarding.engines.signedOut": "Installed, signed out",
   "onboarding.engines.signedOutRow": "Signed out",
   "onboarding.engines.missing": "Not installed",

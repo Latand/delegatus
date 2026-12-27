@@ -66,27 +66,29 @@ its own window. The package supports amd64 and arm64 and uses the system web
 view. [Linux app details](docs/guide/getting-started.md#open-delegatus-as-an-app)
 cover removal and updates.
 
-1. Install [Bun](https://bun.com) 1.4 or newer:
-   `curl -fsSL https://bun.com/install | bash`
-2. Install Claude Code or Codex. The orchestrator runs on one of them.
-   - Claude Code: `curl -fsSL https://claude.ai/install.sh | bash`
-   - Codex: `curl -fsSL https://chatgpt.com/codex/install.sh | sh`
+### From a terminal
 
-   You can add GitHub Copilot as well: `bun add -g @github/copilot`
-3. Start Delegatus: `bunx delegatus-cli`. If neither CLI is found, the start
-   output says how to install each.
-4. Open `http://127.0.0.1:8898/` if your browser did not open it for you.
-5. Follow the setup guide. It opens on a welcome that lists the agent programs
-   it found, shows one row per program to sign in, fits the roles to the
-   accounts you signed in, asks for a project folder and creates the
-   project's orchestrator. On Linux a row of a program that
-   is missing holds **Install**, which installs Claude Code, Codex or
-   Antigravity into your home folder. With a connected GitHub account,
-   agent commits use its noreply address. Without one, local commits use
-   Git’s `user.name` and `user.email`. Publishing to GitHub requires sign-in.
-   Using a service that speaks the Anthropic Messages API? See
-   [Compatible providers](docs/guide/accounts-and-roles.md#compatible-providers).
-6. Tell the orchestrator what you want done.
+1. You need Git and [Bun](https://bun.com) 1.4 or newer. On Ubuntu or Debian,
+   run `sudo apt install git curl unzip` first. If you need Bun, run
+
+   ```bash
+   curl -fsSL https://bun.com/install | bash
+   export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"
+   ```
+
+2. If you have neither agent, install **one**.
+   - Claude Code: `curl -fsSL https://claude.ai/install.sh | bash`
+   - Codex: `curl -fsSL https://chatgpt.com/codex/install.sh | sh -s -- --release 0.180.0`
+3. Run `bunx delegatus-cli`. Keep the terminal open. If the browser stays
+   closed, open the address Delegatus prints.
+4. Sign in to that agent. If the guide stays closed, choose **Setup guide**
+   from the menu. If you installed the agent after
+   starting Delegatus, select **Check again**. Keep the suggested roles
+   and choose **Use an existing folder** to work on a project you already have.
+5. Create the orchestrator and send your first request.
+
+Using a service that speaks the Anthropic Messages API? See
+[Compatible providers](docs/guide/accounts-and-roles.md#compatible-providers).
 
 Linux is the main platform and macOS works; native Windows runs Claude Code
 only, so use WSL 2 for the rest ([Platforms](docs/guide/getting-started.md#platforms)).
@@ -101,9 +103,9 @@ or follow these steps as your regular user in a WSL 2 distribution with systemd 
 Without a Windows keepalive task, WSL shuts down the distribution when its last
 client exits and stops Delegatus, even with systemd linger enabled.
 
-1. Run `command -v unzip` before installing Bun. On Ubuntu or Debian, if it is
-   missing, run `sudo apt-get install -y unzip` in WSL and enter the password
-   yourself, or run `wsl -d <distro> -u root -- apt-get install -y unzip` from
+1. Run `command -v git curl unzip` before installing Bun. On Ubuntu or Debian, if any are
+   missing, run `sudo apt-get install -y git curl unzip` in WSL and enter the password
+   yourself, or run `wsl -d <distro> -u root -- apt-get install -y git curl unzip` from
    PowerShell. Substitute your distribution name.
 2. Download and run each installer you need inside WSL. Run each line in Bash.
 
@@ -117,7 +119,7 @@ client exits and stops Delegatus, even with systemd linger enabled.
    cannot supply the CLI to Delegatus in WSL.
 
    - Claude Code: `(installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSL https://claude.ai/install.sh -o "$installer" && bash "$installer" </dev/null)`, then `claude --version`.
-   - Codex: `(installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSL https://chatgpt.com/codex/install.sh -o "$installer" && sh "$installer" </dev/null)`, then `codex --version`.
+   - Codex: `(installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSL https://chatgpt.com/codex/install.sh -o "$installer" && sh "$installer" --release 0.180.0 </dev/null)`, then `codex --version`.
 
 3. Run `bun add -g delegatus-cli </dev/null`, check `delegatus --version`, then
    run `delegatus service install`. Follow any instructions to enable linger.
@@ -335,7 +337,8 @@ More: [From your phone](docs/guide/phone.md).
 
 Anyone who can reach Delegatus can run commands as you. It binds to
 `127.0.0.1`; any other bind address, and `--tailscale`, turn on the access key.
-Treat a phone-access link as a secret.
+Treat a phone-access link as a secret. The launcher prints private links and
+QR codes only in a terminal. For a service, use **Open on phone** in Delegatus.
 [Security and privacy](docs/guide/security-and-privacy.md) has the rest.
 
 ## What leaves your machine

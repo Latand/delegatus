@@ -520,11 +520,14 @@ test("phone access remembered by the setup guide starts the real CLI in tailnet 
   children.add(child);
   const output = captureOutput(child);
 
-  await output.waitFor("Tailnet:", 15_000);
+  await output.waitFor("Access key required.", 15_000);
   const token = (await readFile(path.join(configDir, "token"), "utf8")).trim();
   expect(token).toMatch(/^[0-9a-f]{32}$/);
   const answer = await fetch(`http://127.0.0.1:${port}/api/access`).then((response) => response.json()) as { tailnetUrl: string | null; host: string | null; gated: boolean };
   expect(answer).toEqual({ tailnetUrl: `https://${STUB_DNS_NAME}/?k=${token}`, host: STUB_DNS_NAME, gated: true });
+  expect(output.text()).not.toContain(token);
+  expect(output.text()).not.toContain("Tailnet:");
+  expect(output.text()).not.toContain("?k=");
   /* Published once, in the background, and never as a foreground child. */
   expect(stub.calls()).toContain(`serve --bg ${port}`);
   expect(stub.calls()).not.toContain(`serve ${port}`);
@@ -554,7 +557,9 @@ test.each(["remembered", "foreground"] as const)("a tailnet banner failure ends 
     await blockingForegroundServe(fixture, stub);
   }
   const port = await availablePort();
-  const child = spawn(process.execPath, ["--bun", fixture.cli, "--no-open", "--port", String(port), ...(mode === "foreground" ? ["--tailscale"] : [])], {
+  const terminal = path.join(state, "terminal.mjs");
+  await writeFile(terminal, 'Object.defineProperty(process.stdout, "isTTY", {value: true});');
+  const child = spawn(process.execPath, ["--bun", "--preload", terminal, fixture.cli, "--no-open", "--port", String(port), ...(mode === "foreground" ? ["--tailscale"] : [])], {
     cwd: path.dirname(path.dirname(fixture.cli)),
     env: { ...fixture.env, PATH: `${stub.dir}:${path.dirname(process.execPath)}`, LLV_LANG: "en" },
     stdio: ["ignore", "pipe", "pipe"],
@@ -582,6 +587,7 @@ test.each(["remembered", "foreground"] as const)("a tailnet banner failure ends 
     expect(owned.every(identity => processIdentityStatus(identity) === "alive")).toBe(true);
     await writeFile(path.join(state, "qr-fail"), "fail");
     expect(await waitForExit(child, 10_000)).toBe(1);
+    expect(output.text()).toContain("Starting Delegatus");
     expect(output.text()).toContain("fixture QR failure");
     expect(owned.map(identity => processIdentityStatus(identity))).toEqual(names.map(() => "dead"));
     expect(await probe("127.0.0.1", port)).toBe(0);
@@ -677,14 +683,14 @@ test("a remembered choice whose publish fails says so and advertises no tailnet 
   children.add(child);
   const output = captureOutput(child);
 
-  await output.waitFor("Open http://", 15_000);
+  await output.waitFor("Access key required.", 15_000);
   await waitForStatus("127.0.0.1", port, 200, fixture.env.LLV_STATE_DIR!);
   /* The publish failed, so the tailnet address answers nothing: the banner
      that would carry it, and its QR, are not printed. */
   expect(output.text()).toContain("listener already in use");
   expect(output.text()).not.toContain("Tailnet:");
-  /* The key was minted for this start, and the local link carries it. */
-  expect(output.text()).toContain(`http://127.0.0.1:${port}/?k=`);
+  expect(output.text()).toContain(`http://127.0.0.1:${port}/`);
+  expect(output.text()).not.toContain("?k=");
 }, 30_000);
 
 test("a remembered choice whose Tailscale went away starts locally and says why", async () => {

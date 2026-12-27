@@ -14,6 +14,7 @@ import { NO_INSTALL, type AgentInstall } from "@/components/onboarding/useAgentI
 import { formatResetClock } from "@/components/rateLimit";
 import type { DotTone } from "@/components/settings/StatusDot";
 import { NONTERMINAL_CLAUDE_LOGIN_PHASES, type AccountOption, type EngineAccountsState } from "@/hooks/useEngineAccounts";
+import { CODEX_PROTOCOL_MANIFESTS, SUPPORTED_CODEX_VERSIONS } from "@/lib/accounts/codexVersions";
 import type { InstallProgram } from "@/lib/agentInstall/sources";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import { agentInstallCommand, type HostPlatform } from "@/lib/onboarding/agentInstallCommands";
@@ -454,7 +455,15 @@ function AccountsRow({ state, cli, install, installer, now, platform, primary, l
     body = <><div>{action}</div>{body}</>;
     action = null;
   }
-  return <ProgramRow program={engine} kind={kind} words={words} action={action}>{body}</ProgramRow>;
+  const version = engine === "codex" && cli === "found" ? install?.version : null;
+  const unreviewed = version && !CODEX_PROTOCOL_MANIFESTS.some(pin => pin.version === version);
+  if (unreviewed) {
+    body = <><p className="text-ui text-secondary">{t("onboarding.engines.codexUnreviewed", { version, tested: SUPPORTED_CODEX_VERSIONS[0]! })}</p>{body}</>;
+  }
+  if (engine === "codex" && kind === "signing-in" && (only?.deviceAuth || signIn.challenge?.deviceAuth)) {
+    body = <><p className="text-ui text-secondary">{t("onboarding.engines.deviceCode")}</p>{body}</>;
+  }
+  return <ProgramRow program={engine} kind={kind} words={unreviewed && words ? { ...words, tone: "warn" } : words} action={action}>{body}</ProgramRow>;
 }
 
 function AntigravityRow({ agy, cli, install, installer, platform, onHost, primary, stacked }: {

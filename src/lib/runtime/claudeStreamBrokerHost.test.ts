@@ -74,6 +74,36 @@ import { cachedAgentObservation, clearAgentObservations } from "@/lib/agentState
 import { entryRevision, readAgentProjection, subjectId } from "@/lib/agentState/store";
 import { stopFixtureIdentity } from "@/lib/testing/fixtureProcess";
 
+test.skipIf(process.platform === "win32")("Claude starts from the detected home install outside PATH and respects explicit overrides", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-home-"));
+  const installed = path.join(home, ".local", "bin", "claude");
+  const original = { HOME: process.env.HOME, LLV_CLAUDE_BINARY: process.env.LLV_CLAUDE_BINARY, LLV_DOCKER_NSENTER_SHIMS: process.env.LLV_DOCKER_NSENTER_SHIMS };
+  try {
+    process.env.HOME = home;
+    delete process.env.LLV_CLAUDE_BINARY;
+    delete process.env.LLV_DOCKER_NSENTER_SHIMS;
+    fs.mkdirSync(path.dirname(installed), { recursive: true });
+    fs.writeFileSync(installed, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    for (const binary of [undefined, "explicit-claude"]) {
+      let launched = "";
+      const start = fakeSpawn(new FakeClaude(new RecordingDeliveryLedger()), {});
+      const host = await ClaudeStreamBrokerHost.start({
+        cwd: home, binary, eventStore: new MemoryEventStore(), readTranscript: () => [],
+        readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+        spawnProcess(command, args, options) { launched = command; return start(command, args, options); },
+      });
+      try { expect(launched).toBe(binary ?? installed); }
+      finally { await host.release(); }
+    }
+  } finally {
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 /* #1905: the config and state root a spawned agent runs under, plus the `gh`
    configuration pinned for it because it no longer inherits XDG_CONFIG_HOME.
    Built from the same inputs the boundary uses, never from its code. */

@@ -4775,7 +4775,7 @@ const FIRST_RUN_ACCOUNTS = {
 const frInstall = (found: boolean, path: string, version: string) => found ? { path, version } : { path: null, version: null };
 const FIRST_RUN_INSTALLS = {
   claude: frInstall(FIRST_RUN_ACCOUNTS.claude.cli === "found", "~/.local/bin/claude", "2.1.4"),
-  codex: frInstall(FIRST_RUN_ACCOUNTS.codex.cli === "found", "~/.npm-global/bin/codex", "0.170.0"),
+  codex: frInstall(FIRST_RUN_ACCOUNTS.codex.cli === "found", "~/.npm-global/bin/codex", FIRST_RUN === "engines-signed-out" ? "99.0.0" : "0.170.0"),
   antigravity: frInstall(FIRST_RUN_AGY.cli === "found", "~/.local/bin/agy", "1.5.17"),
   copilot: frInstall(FIRST_RUN_COPILOT.cli.present, "~/.bun/bin/copilot", "1.0.87"),
 };

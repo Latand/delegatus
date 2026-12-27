@@ -7350,6 +7350,8 @@ export const uk: Record<keyof typeof en, Message> = {
   "onboarding.engines.wsl": "Delegatus у WSL бачить лише програми агентів, встановлені всередині WSL. Встановіть агента й увійдіть до акаунта у WSL, навіть якщо вже користуєтеся ним у Windows.",
   "onboarding.engines.connected": "Підключено · {plan}",
   "onboarding.engines.connectedNoPlan": "Підключено",
+  "onboarding.engines.codexUnreviewed": "Цю версію Delegatus ще не перевіряли з Codex {version}. Якщо запуск не вдасться, скористайтеся Codex {tested}.",
+  "onboarding.engines.deviceCode": "Відкрийте посилання для входу й введіть цей код на сторінці, що відкриється.",
   "onboarding.engines.signedOut": "Встановлено, вхід не виконано",
   "onboarding.engines.signedOutRow": "Вхід не виконано",
   "onboarding.engines.missing": "Не встановлено",

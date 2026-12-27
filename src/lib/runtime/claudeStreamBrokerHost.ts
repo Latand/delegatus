@@ -21,7 +21,7 @@ import { StringDecoder } from "node:string_decoder";
 
 import { statePath } from "@/lib/configDir";
 import { isClaudePrompt } from "@/lib/claudeProtocolUser";
-import { effectiveClaudePermissionMode } from "@/lib/agent/cli";
+import { effectiveClaudePermissionMode, resolveBinary } from "@/lib/agent/cli";
 import { readClaudePermissionMode } from "@/lib/agent/claudePermissionMode";
 import type { ProcessIdentity } from "@/lib/agent/registry";
 import { applyClaudeSpawnPolicy, NATIVE_MULTI_AGENT_TOOLS, viewerMcpTransportForLaunch } from "@/lib/agent/spawnPolicy";
@@ -1572,7 +1572,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         options = { ...options, memoryQueuePath };
       } catch { /* hook installation remains optional */ }
     }
-    const binary = options.binary ?? process.env.LLV_CLAUDE_BINARY ?? "claude";
+    const binary = options.binary ?? process.env.LLV_CLAUDE_BINARY ?? resolveBinary("claude");
     let env: NodeJS.ProcessEnv;
     let auth: ClaudeAuthStatus;
     try {
