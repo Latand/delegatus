@@ -98,8 +98,8 @@ export type HeldDeliveryAttemptOutcome = "delivered" | "failed" | "delivery-unce
 export interface HeldDeliveryPort {
   /* `lease` is the drain's hold on the conversation's actuation section: a delivery that must claim again inside it
      passes the lease on rather than waiting for a section it already holds. */
-  deliver(input: { delivery: HeldDelivery; path: string; clientMessageId: string; lease?: ActuationLease }): Promise<HeldDeliveryAttemptOutcome>;
-  reconcileUncertain?(input: { delivery: HeldDelivery; path: string; clientMessageId: string }): Promise<HeldDeliveryAttemptOutcome>;
+  deliver(input: { delivery: HeldDelivery; path: string; clientMessageId: string; lease?: ActuationLease; onJournalAdmission?: () => void }): Promise<HeldDeliveryAttemptOutcome>;
+  reconcileUncertain?(input: { delivery: HeldDelivery; path: string; clientMessageId: string; onJournalAdmission?: () => void }): Promise<HeldDeliveryAttemptOutcome>;
   /** Records a wait the drain decided itself on the send's progress record. An
       observer's note leaves the acting operation's record alone. */
   wait?(input: { delivery: HeldDelivery; registry: AgentRegistry; reason: DeliveryWaitReason; detail?: string | null; observer?: boolean }): void;
@@ -1444,7 +1444,7 @@ export async function drainHeldDeliveries(
 ): Promise<void> {
   const conversation = registry.conversation(conversationId);
   const current = conversation?.generations.at(-1);
-  if (!current) return;
+  if (!conversation || !current) return;
   const candidates = registry.openDeliveries(conversationId, ["assigned", "delivery-uncertain"], { advance: true });
   if (options.orphanedDeliveryReason) {
     // Preflight exactly the page that can act, before even reconciling an
@@ -1455,6 +1455,9 @@ export async function drainHeldDeliveries(
         () => registry.terminalizeOrphanedHeldDelivery(item, options.orphanedDeliveryReason!(item)))) return;
     }
   }
+  // Only a matching runtime receipt frees a still-uncertain predecessor.
+  // This page's proof is discarded on exit and re-read after a restart.
+  const admitted = conversation.migration?.phase === "rolled-back" ? new Set<string>() : undefined;
   await forEachCooperatively(candidates, async (item) => {
     const reconciling = item.state === "delivery-uncertain";
     if (reconciling && !delivery.reconcileUncertain) return;
@@ -1480,7 +1483,7 @@ export async function drainHeldDeliveries(
         /* Waited for off the loop (rule c). A claim the lock refused claimed
            nothing: the reservation stays assigned for the next pass. */
         const claim = await offLoop(registry, "delivery.claim", operationId, () => registry.beginDeliveryAttempt(item.id, current.id,
-          options.orphanedDeliveryReason ? { expected: item, reason: options.orphanedDeliveryReason(item) } : undefined));
+          options.orphanedDeliveryReason ? { expected: item, reason: options.orphanedDeliveryReason(item) } : undefined, admitted));
         if (!claim) {
           delivery.wait?.({ delivery: item, registry, reason: "checking", detail: "the writer claim waited past its lock deadline" });
           return;
@@ -1491,7 +1494,8 @@ export async function drainHeldDeliveries(
       const settled = claimed;
       const clientMessageId = settled.clientMessageId ?? `migration:${settled.id}`;
       try {
-        const input = { delivery: settled, path: current.path, clientMessageId, lease };
+        const input = { delivery: settled, path: current.path, clientMessageId, lease,
+          ...(admitted ? { onJournalAdmission: () => admitted.add(operationId) } : {}) };
         const outcome = reconciling
           ? await delivery.reconcileUncertain!(input)
           : await delivery.deliver(input);

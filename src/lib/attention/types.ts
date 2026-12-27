@@ -293,6 +293,8 @@ export interface AttentionRequestV1 {
     agents», never a move (docs/design/needs-attention.md §6). */
 export interface AttentionNotice {
   id: string;
+  /** Board fallback for targets without a phone screen. Older servers omit it. */
+  project?: string;
   reason: string;
   target: FocusTarget;
   contextLabel: string | null;

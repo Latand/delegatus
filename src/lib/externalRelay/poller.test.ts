@@ -1319,3 +1319,11 @@ test("history media claims require both history and inbound capabilities in the 
     expect(relayClaimCapabilities({ features }).features).not.toContain("relay_history_media");
   }
 });
+
+test("the install claims relay_reply_targets only when the paired service offers it", () => {
+  const relay = (features: string[]) => ({ features }) as Pick<PairedRelay, "features">;
+  expect(relayClaimCapabilities(relay(["relay_reply_targets"])).features).toContain("relay_reply_targets");
+  for (const features of [[], ["requester_context"], ["relay_reply_target"]])
+    expect(relayClaimCapabilities(relay(features)).features).not.toContain("relay_reply_targets");
+  expect(relayClaimCapabilities().features).not.toContain("relay_reply_targets");
+});

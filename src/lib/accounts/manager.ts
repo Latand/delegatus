@@ -127,6 +127,7 @@ export async function resolveHealthySpawnAccount(
   model?: string | null,
   serviceTier?: { id: string; model: string; required: boolean },
   ranking?: ProjectSpawnRequest["ranking"],
+  incumbentId?: string | null,
 ): Promise<HealthySpawnAccountResolution> {
   if (engine === "antigravity") {
     return antigravityAccountForSpawn(requested ?? null);
@@ -176,7 +177,7 @@ export async function resolveHealthySpawnAccount(
   // capacity pick. Give both passes and tier discovery the same seat pool.
   const codexAccounts = engine === "codex" ? listCodexAccounts() : [];
   const listed = engine === "claude" ? discovered : codexAccounts;
-  const seatPool = ranking ? new Set(automaticSeatAccountIds({ project, engine, bindings, accounts: listed })) : null;
+  const seatPool = ranking ? new Set(automaticSeatAccountIds({ project, engine, bindings, accounts: listed, ranking, incumbentId, requestedId: named })) : null;
   const claudeAccounts = seatPool ? discovered.filter(account => seatPool.has(account.id)) : discovered;
   const selectionInput = {
     project,
@@ -229,7 +230,7 @@ export async function resolveHealthySpawnAccount(
     throw new ProjectAccountRefusedError(automatic, engine, project, appliedTier ? `serviceTier ${appliedTier} is offered by: ${labels}` : undefined);
   }
   if (named !== null) {
-    const pinned = selectProjectAccount({ ...selectionInput, requestedId: named, requestedChoice: "explicit" });
+    const pinned = selectProjectAccount({ ...selectionInput, requestedId: named, requestedChoice: "explicit", incumbentId });
     /* `explicit` cannot answer `not_allowed`, so what is left here is a
        malformed id — refused for what it is, in the one wording. */
     if (pinned.kind !== "available") throw new ProjectAccountRefusedError(pinned, engine, project);

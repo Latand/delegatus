@@ -74,6 +74,7 @@ import { MobileFocusView } from "./mobile/MobileFocusView";
 import { cloudConversationFiles } from "./pipelines/cloudConversation";
 import { useOpenedCloudConversations } from "./pipelines/openedCloud";
 import { MobileHostSheet } from "./mobile/MobileHostSheet";
+import { useWalkStop } from "./onboarding/walkStop";
 import { MobileSeatCard } from "./mobile/MobileSeatCard";
 import { HeaderMenuSheet } from "./headerMenu/HeaderMenu";
 import type { MobileMenuEntry } from "./mobile/MobileMenuSheet";
@@ -1923,12 +1924,16 @@ function ProjectDashboardView({
     mobileNav.closeSheet();
     mobileNav.push({ kind: "pipeline", id: pipeline.id });
   };
+  const walking = useWalkStop() !== null;
   /* «Tell the orchestrator»: the dock and an empty Assigned column are the
      same door — the seat's conversation, or over a vacancy the create draft,
      which is the seat card's own sheet. */
   const tellOrchestrator = () => {
-    if (seatState.kind === "live" && seatFile) openBoardRow(seatFile);
-    else mobileNav.openSheet(seatState.kind === "draft" ? "rotate" : "seat");
+    if (seatState.kind === "live" && seatFile) {
+      // The final tap still needs the chat when the saved list returns.
+      if (walking && projectView === "list") setOpenedSeatTranscript({ project, file: seatFile });
+      openBoardRow(seatFile);
+    } else mobileNav.openSheet(seatState.kind === "draft" ? "rotate" : "seat");
   };
   /* What a board row no task owns lists on its long-press (#1671; the
      column pager owns the sideways swipe since #2072 slice 4). Closing a card
@@ -1987,10 +1992,9 @@ function ProjectDashboardView({
   const [mobileHiddenCount, setMobileHiddenCount] = useState(0);
   const [archiveError, setArchiveError] = useState<{ project: string; text: string } | null>(null);
   const reportMobileKanbanShown = useCallback((paths: readonly string[]) => setMobileKanbanShown(paths.join("\n")), []);
-  /* The phone's board is the leaf when the scheme is this project's view and no
-     conversation sits on top of the stack; the footer and the presence slice
-     both hang off that one answer. */
-  const mobileBoardLeaf = isMobile && projectView === "scheme" && schemeAvailable && mobileConversationKey === null;
+  /* The walk shows the board dock and tabs even over a saved list view.
+     The footer and presence slice follow the same temporary choice. */
+  const mobileBoardLeaf = isMobile && mobileConversationKey === null && (walking || (projectView === "scheme" && schemeAvailable));
   /* The desktop leaf that is the board itself — the one leaf that owns chrome in
      the top-left corner, so it is handed the view switch instead of having one
      floated over it (#1614). */

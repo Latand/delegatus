@@ -1,0 +1,1005 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:delegatus:relay:v1",
+  "$defs": {
+    "Id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "Error": {
+      "type": "object",
+      "required": [
+        "error"
+      ],
+      "properties": {
+        "error": {
+          "type": "object",
+          "required": [
+            "code",
+            "message"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "code": {
+                    "const": "answered_elsewhere"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "target_id"
+                ]
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "code": {
+                    "const": "stale_revision"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "current_revision"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "code": {
+              "type": "string",
+              "pattern": "^[a-z][a-z_]{0,39}$"
+            },
+            "message": {
+              "type": "string",
+              "maxLength": 300
+            },
+            "target_id": {
+              "$ref": "#/$defs/Id",
+              "description": "Present for HTTP 409 answered_elsewhere from target PATCH; the target ID from the URL. The other pairing ID is never exposed."
+            },
+            "retry_after_s": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "current_revision": {
+              "$ref": "#/$defs/AdmittedRequestersRevision",
+              "description": "Stored revision for HTTP 409 stale_revision from the admitted-requesters PUT."
+            },
+            "limit_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "size_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "used": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Characters of pinned chat memory in use, for HTTP 409 budget_full."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The chat's pinned memory budget in characters, for HTTP 409 budget_full."
+            },
+            "key_state": {
+              "enum": [
+                "unused",
+                "pending",
+                "uncertain",
+                "taken"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "OwnerBusinessChatCursor": {
+      "type": "string",
+      "pattern": "^d1\\.[1-9][0-9]{0,15}\\.[a-f0-9]{64}$"
+    },
+    "OwnerBusinessChatsQuery": {
+      "type": "object",
+      "properties": {
+        "q": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "cursor": {
+          "$ref": "#/$defs/OwnerBusinessChatCursor",
+          "description": "Copy next_cursor from the prior page and use the same q, including whether q was omitted."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "additionalProperties": false
+    },
+    "OwnerBusinessChats": {
+      "type": "object",
+      "properties": {
+        "chats": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "properties": {
+              "chat_id": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4503599627370495
+              },
+              "title": {
+                "type": "string"
+              },
+              "username": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "can_reply": {
+                "type": "boolean"
+              },
+              "last_inbound_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "window_ends_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "paused": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "chat_id",
+              "title",
+              "username",
+              "can_reply",
+              "last_inbound_at",
+              "window_ends_at",
+              "paused"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "next_cursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OwnerBusinessChatCursor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "chats",
+        "next_cursor"
+      ],
+      "additionalProperties": false
+    },
+    "OwnerBusinessRefusalCode": {
+      "enum": [
+        "window_closed",
+        "cannot_reply",
+        "not_covered",
+        "paused",
+        "daily_cap",
+        "file_too_large",
+        "file_type_refused"
+      ]
+    },
+    "OwnerBusinessReply": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "enum": [
+            "previewing",
+            "ready",
+            "delivery_unknown",
+            "sent",
+            "preview_unavailable",
+            "rejected",
+            "duplicate",
+            "expired"
+          ]
+        },
+        "message_id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "refusal_code": {
+          "$ref": "#/$defs/OwnerBusinessRefusalCode"
+        }
+      },
+      "required": [
+        "status",
+        "message_id"
+      ],
+      "additionalProperties": false
+    },
+    "OwnerHistoryQuery": {
+      "type": "object",
+      "properties": {
+        "chat_id": {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": -1
+        },
+        "tz": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "from": {
+          "type": "string",
+          "format": "date"
+        },
+        "to": {
+          "type": "string",
+          "format": "date"
+        },
+        "cursor": {
+          "$ref": "#/$defs/OwnerHistoryCursor",
+          "description": "Copy next_cursor and repeat the same effective order, filters, time zone and date arguments. Leave dates omitted when the first request omitted them."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "since": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$",
+          "description": "Inclusive RFC 3339 send timestamp. Use T, Z or an explicit numeric offset, and up to six fractional digits. If both dates are omitted, read from since up to the first request's current time. Use storage time for messages without an original send timestamp."
+        },
+        "since_message_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647,
+          "description": "Exclusive lower bound by chat message ID. Send as an unsigned decimal query value. If both dates are omitted, read all stored dates up to the first request's current time."
+        },
+        "order": {
+          "enum": [
+            "oldest-first",
+            "newest-first"
+          ],
+          "default": "oldest-first",
+          "description": "Traverse the group's message IDs in ascending or descending order."
+        },
+        "message_thread_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647,
+          "description": "Exact stored forum topic ID. Send as an unsigned decimal query value."
+        },
+        "changed_since": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$",
+          "description": "Change mode. Inclusive RFC 3339 change timestamp within the last 31 days. Returns each stored message whose latest recorded change (see OwnerHistoryChange) is at or after it, ordered oldest change first, then by message ID. Combine only with tz, limit, cursor, message_thread_id and order=oldest-first. To poll, pass the last change.at received minus at least one minute, because a write becomes visible at its commit, slightly after its change time. Apply every item as an upsert by message_id that replaces stored content; never skip an item because its message_id, kind and change.at were seen before, since a later edit can repeat them with different content."
+        }
+      },
+      "required": [
+        "chat_id",
+        "tz",
+        "limit"
+      ],
+      "not": {
+        "required": [
+          "since",
+          "since_message_id"
+        ]
+      },
+      "dependentSchemas": {
+        "changed_since": {
+          "properties": {
+            "order": {
+              "const": "oldest-first"
+            }
+          },
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "since"
+                ]
+              },
+              {
+                "required": [
+                  "since_message_id"
+                ]
+              },
+              {
+                "required": [
+                  "from"
+                ]
+              },
+              {
+                "required": [
+                  "to"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "if": {
+        "anyOf": [
+          {
+            "required": [
+              "since"
+            ]
+          },
+          {
+            "required": [
+              "since_message_id"
+            ]
+          },
+          {
+            "required": [
+              "order"
+            ]
+          },
+          {
+            "required": [
+              "message_thread_id"
+            ]
+          },
+          {
+            "required": [
+              "changed_since"
+            ]
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "cursor": {
+            "pattern": "^h1\\."
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "cursor": {
+            "pattern": "^[1-9][0-9]{0,9}$"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "OwnerHistoryCursor": {
+      "type": "string",
+      "maxLength": 62,
+      "pattern": "^(?:[1-9][0-9]{0,9}|h1\\.[A-Za-z0-9_-]{59})$",
+      "description": "An opaque continuation up to 62 characters. Queries with any of since, since_message_id, order, message_thread_id or changed_since use h1. continuations. Other queries use decimal message IDs."
+    },
+    "OwnerChatMemoryKind": {
+      "enum": [
+        "pinned",
+        "searchable"
+      ],
+      "description": "pinned is short-term memory that Celestia's assistant always keeps in context; searchable is long-term memory it finds by search."
+    },
+    "OwnerChatMemoryWrite": {
+      "type": "object",
+      "properties": {
+        "write_key": {
+          "type": "string",
+          "format": "uuid",
+          "description": "Client key per save. Repeating it with the same request returns the first result without saving again."
+        },
+        "kind": {
+          "$ref": "#/$defs/OwnerChatMemoryKind"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "topic_id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 2147483647
+        }
+      },
+      "required": [
+        "write_key",
+        "kind",
+        "title",
+        "content"
+      ],
+      "additionalProperties": false
+    },
+    "OwnerChatMemorySaved": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "const": "saved"
+        },
+        "document_id": {
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/OwnerChatMemoryKind"
+        },
+        "topic_id": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "document_id",
+        "kind",
+        "topic_id"
+      ],
+      "additionalProperties": false
+    },
+    "OwnerChatMemoryEntry": {
+      "type": "object",
+      "properties": {
+        "document_id": {
+          "type": "integer"
+        },
+        "title": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "topic_id": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "inherited": {
+          "type": "boolean",
+          "description": "Inherited from a settings grid; it cannot be deleted through this chat."
+        }
+      },
+      "required": [
+        "document_id",
+        "title",
+        "content",
+        "truncated",
+        "topic_id",
+        "inherited"
+      ],
+      "additionalProperties": false
+    },
+    "OwnerChatMemoryPage": {
+      "type": "object",
+      "properties": {
+        "chat_id": {
+          "type": "integer"
+        },
+        "topic_id": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "pinned": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OwnerChatMemoryEntry"
+          }
+        },
+        "searchable": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OwnerChatMemoryEntry"
+          }
+        },
+        "page": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "has_more": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "chat_id",
+        "topic_id",
+        "pinned",
+        "searchable",
+        "page",
+        "has_more"
+      ],
+      "additionalProperties": false
+    },
+    "OwnerChatMemoryDeleted": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "const": "deleted"
+        },
+        "document_id": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "status",
+        "document_id"
+      ],
+      "additionalProperties": false
+    },
+    "OwnerHistoryMessage": {
+      "type": "object",
+      "properties": {
+        "message_id": {
+          "type": "integer"
+        },
+        "sent_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "edited_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "author": {
+          "type": "object",
+          "properties": {
+            "user_id": {
+              "type": "integer"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "username": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "user_id",
+            "name",
+            "username"
+          ],
+          "additionalProperties": false
+        },
+        "from_assistant": {
+          "type": "boolean"
+        },
+        "thread_id": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reply_to_message_id": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "media": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 1000
+                },
+                "file_name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 128
+                },
+                "mime_type": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 100
+                },
+                "size": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "duration": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "width": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "height": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "fetch": {
+                  "description": "Eligibility from stored media and group binding. Download checks live membership and upstream availability.",
+                  "enum": [
+                    "available",
+                    "too_large",
+                    "protected",
+                    "unsupported_kind",
+                    "unavailable"
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "description"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "change": {
+          "$ref": "#/$defs/OwnerHistoryChange",
+          "description": "Present only in change mode; kind is new or edited."
+        }
+      },
+      "required": [
+        "message_id",
+        "sent_at",
+        "author",
+        "from_assistant",
+        "thread_id",
+        "reply_to_message_id",
+        "text",
+        "media",
+        "truncated"
+      ],
+      "additionalProperties": false
+    },
+    "OwnerHistoryChange": {
+      "type": "object",
+      "description": "A change Celestia recorded. new: a message Celestia stored. edited: an edit Telegram reported for a received message that Celestia saved. deleted: a stored row Celestia marked deleted. Never reported: deletions by users or other admins in Telegram (no Bot API update), Celestia deletions that skip the deletion marker (the row stays new with content), edits of Celestia's own messages (stored text is replaced without an edit record, so the item stays new at its original time), and rows removed by retention. Re-reading a window with the other modes recovers only the current stored text of Celestia's own edited messages. Unrecorded deletions cannot be discovered through either mode: the row stays stored with its content and both keep returning it. oldest_stored_at is the earliest stored row that is neither deleted nor a system notice and carries no retention boundary; a message missing from a later re-read may have been removed by retention or marked deleted by Celestia, and absence alone cannot tell them apart. A deleted tombstone from change mode is the positive evidence of a recorded deletion.",
+      "properties": {
+        "kind": {
+          "enum": [
+            "new",
+            "edited",
+            "deleted"
+          ]
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "UTC change time: the latest of Celestia's write time of the message or of its last tracked edit, Celestia's deletion time and the Telegram edit time (whole seconds). Messages stored before Celestia recorded write times use their Telegram send time in place of the write time."
+        }
+      },
+      "required": [
+        "kind",
+        "at"
+      ],
+      "additionalProperties": false
+    },
+    "OwnerHistoryTombstone": {
+      "type": "object",
+      "description": "Change mode only: a stored message that Celestia recorded as deleted. Carries no text, media or author.",
+      "properties": {
+        "message_id": {
+          "type": "integer"
+        },
+        "sent_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "thread_id": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "change": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/OwnerHistoryChange"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "deleted"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "required": [
+        "message_id",
+        "sent_at",
+        "thread_id",
+        "change"
+      ],
+      "additionalProperties": false
+    },
+    "OwnerHistoryPage": {
+      "type": "object",
+      "properties": {
+        "chat_id": {
+          "type": "integer"
+        },
+        "title": {
+          "type": "string"
+        },
+        "timezone": {
+          "type": "string"
+        },
+        "start": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Start of the calendar window, or the UTC timestamp bound when both dates are omitted. An ID-only bound with both dates omitted uses 0001-01-01T00:00:00+00:00 for the start. In change mode, changed_since in UTC."
+        },
+        "end": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Exclusive calendar window end, or the first request's current UTC time when using a lower bound with both dates omitted. In change mode, this response's read time; it is informational and the cursor carries no end bound."
+        },
+        "oldest_stored_at": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "messages": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/OwnerHistoryMessage"
+              },
+              {
+                "$ref": "#/$defs/OwnerHistoryTombstone"
+              }
+            ]
+          }
+        },
+        "next_cursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OwnerHistoryCursor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Opaque continuation, or null at the end. Requests using the original query parameters receive a legacy decimal cursor."
+        }
+      },
+      "required": [
+        "chat_id",
+        "title",
+        "timezone",
+        "start",
+        "end",
+        "oldest_stored_at",
+        "messages",
+        "next_cursor"
+      ],
+      "additionalProperties": false
+    },
+    "OwnerClonePrivateChatsQuery": {
+      "type": "object",
+      "properties": {
+        "q": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Case-insensitive match on the user's name or username."
+        },
+        "cursor": {
+          "$ref": "#/$defs/OwnerBusinessChatCursor",
+          "description": "Copy next_cursor from the prior page and use the same q, including whether q was omitted."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "limit"
+      ],
+      "additionalProperties": false
+    },
+    "OwnerClonePrivateChats": {
+      "type": "object",
+      "properties": {
+        "chats": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "properties": {
+              "chat_id": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4503599627370495
+              },
+              "title": {
+                "type": "string"
+              },
+              "username": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "last_message_at": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            "required": [
+              "chat_id",
+              "title",
+              "username",
+              "last_message_at"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "next_cursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OwnerBusinessChatCursor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "chats",
+        "next_cursor"
+      ],
+      "additionalProperties": false
+    },
+    "OwnerClonePrivateQuery": {
+      "type": "object",
+      "description": "Owner group history arguments for one clone private chat. Continuations are always scoped h1. cursors.",
+      "properties": {
+        "chat_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4503599627370495
+        },
+        "tz": {
+          "$ref": "#/$defs/OwnerHistoryQuery/properties/tz"
+        },
+        "from": {
+          "$ref": "#/$defs/OwnerHistoryQuery/properties/from"
+        },
+        "to": {
+          "$ref": "#/$defs/OwnerHistoryQuery/properties/to"
+        },
+        "cursor": {
+          "$ref": "#/$defs/OwnerHistoryCursor",
+          "pattern": "^h1\\.",
+          "description": "Copy next_cursor and repeat the same effective order, filters, time zone and date arguments."
+        },
+        "limit": {
+          "$ref": "#/$defs/OwnerHistoryQuery/properties/limit"
+        },
+        "since": {
+          "$ref": "#/$defs/OwnerHistoryQuery/properties/since"
+        },
+        "since_message_id": {
+          "$ref": "#/$defs/OwnerHistoryQuery/properties/since_message_id"
+        },
+        "order": {
+          "enum": [
+            "oldest-first",
+            "newest-first"
+          ],
+          "default": "oldest-first",
+          "description": "Traverse the chat's message IDs in ascending or descending order."
+        },
+        "message_thread_id": {
+          "$ref": "#/$defs/OwnerHistoryQuery/properties/message_thread_id"
+        }
+      },
+      "required": [
+        "chat_id",
+        "tz",
+        "limit"
+      ],
+      "not": {
+        "required": [
+          "since",
+          "since_message_id"
+        ]
+      },
+      "additionalProperties": false
+    },
+    "AdmittedRequestersRevision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    }
+  }
+}

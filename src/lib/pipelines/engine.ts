@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { restoreRejectedPublicationRepair, retainPublicationRepairHead } from "./publicationRepairRollback";
 import { briefTextSnapshot, withBriefWarnings, type BriefTextSnapshot, type BriefWarning } from "./briefWarnings";
 import { DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "@/lib/runtime/unverifiedDeliveryReasons";
@@ -45,7 +46,7 @@ import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { pipelineRuntimeReads } from "./runtimeReads";
 import { readRuntimeSnapshot } from "@/lib/runtime/snapshotReads";
 import { mergeStageRefusal, MergeStageRefusedError } from "./mergeStageAdmission";
-import { pipelinePublishesRemoteBranch, MISSING_DELIVERY_REMOTE, LOCAL_DELIVERY_PUBLISH_REFUSAL, publicationDeadlineKind, publicationTransportLine, PUBLICATION_MEMORY_DEFERRAL } from "./publication";
+import { pipelineCommitDestination, pipelinePublishesRemoteBranch, MISSING_DELIVERY_REMOTE, LOCAL_DELIVERY_PUBLISH_REFUSAL, publicationDeadlineKind, publicationTransportLine, PUBLICATION_MEMORY_DEFERRAL } from "./publication";
 import { StateSnapshotChangedError, type StateCommitFence } from "@/lib/state/sqliteStateStore";
 import { controllerSnapshotPorts, SpawnAdmissionSnapshotRefused } from "./controllerSnapshot";
 import { claimIdleStop, claimWithdrawal, consumeWithdrawalRefusal, hasWithdrawalRefusal, idleStopReceiptMatches, markIdleStopDispatchSkipped, readIdleStop, readWithdrawal, recordWithdrawalRefusal, settleDeadWithdrawal, terminalIdleStopKey, terminalIdleStopOwner, withdrawalSettledDead, type IdleStopBinding, type WithdrawalBinding } from "./stageControlCustody";
@@ -131,6 +132,7 @@ import { conversationTurnLiveness, outstandingDeliverySince, readHostProcessEvid
 import { ORPHANED_HOST_IN_FLIGHT_GRACE_MS, ORPHANED_HOST_STOP_REFUSED_HOLD_MS, reconnectableCodexOrphan, structuredHostOrphaned } from "@/lib/runtime/orphanedHost";
 import { structuredDeliveryPublicationState } from "@/lib/runtime/structuredDeliveryController";
 import { tierCutState as tierCutStateSync } from "@/lib/runtime/tierSwitch";
+import { turnWorkspacePrincipal } from "@/lib/runtime/telegramAuthority";
 import { DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR } from "@/lib/runtime/structuredDeliveryQueue";
 import { enqueueStructuredMessage, idleContinuationDeliveryRetryable } from "@/lib/runtime/structuredMessageDelivery";
 import { delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
@@ -214,7 +216,7 @@ import { matchesShortId, resolveShortId, shortId } from "@/lib/shortIds";
 import { pipelineStageRuntimeProfile, type PipelineStageRuntimeProfile } from "./stageSandbox";
 import { pipelineValidationError, type PipelineValidationViolation } from "./validation";
 import { firstRunsElsewhere, TASK_RUNS_ELSEWHERE } from "@/lib/links/linked";
-import { parkedCodexRefusal, parkedProviderError, pipelineAttemptMayBeWorking, pipelineAttemptReleased, pipelineHostHasLiveWork, pipelinePublicationHoldsHost, providerRecoveryTurnMatches, stageLaunchMatches } from "./hostRetirement";
+import { parkedCodexRefusal, parkedProviderError, runningCodexRefusal, pipelineAttemptMayBeWorking, pipelineAttemptReleased, pipelineHostHasLiveWork, pipelinePublicationHoldsHost, providerRecoveryTurnMatches, stageLaunchMatches } from "./hostRetirement";
 import { procBackend } from "@/lib/proc";
 import { verifiedSignalDomainProcesses } from "@/lib/runtime/agentSignalSandbox";
 import { branchSharesRootHost } from "@/lib/conversation/branchControl";
@@ -409,6 +411,8 @@ export interface PipelinePorts {
     /** Prior-attempt conversation this stage retry terminally supersedes
         (issue #383); attempt chains become round chains automatically. */
     supersedes?: string | null;
+    /** Freshly probed after activation setup. Never persisted on the activation. */
+    refusedWriter?: { launchId: string; sessionId: string; path: string; sourceRevision: string };
     /** Text-free selector persisted with the launch; hosts resolve it at every start. */
     learnedRules?: { project: string; roleId: string | null } | null;
     /** A clean stage (a reviewer, a verifier, the issue reporter or a review
@@ -469,6 +473,7 @@ export interface PipelinePorts {
     expectedSessionId?: string;
     providerRecovery?: import("@/lib/runtime/contracts").RuntimeProviderRecoveryRef;
     admissionGuard?: () => Promise<boolean>;
+    refusalExit?: RefusalExit;
     recordedSurvivors?: readonly ProcessIdentity[] }): Promise<PipelineStageStopResult>;
   /** Read the journal for an admitted idle stop without consulting host eligibility. */
   stageStopReceipt?(operationId: string): Promise<RuntimeOperationResult | null>;
@@ -1118,6 +1123,11 @@ async function spawnPipelineAgent(
       requestDigest: digest,
       supersedes,
       supersedesReason: "stage-retry",
+      ...(input.refusedWriter ? { retireStageWriter: { ...input.refusedWriter, assertCurrent: () => {
+        if (!supersedes || supersedes !== input.supersedes
+          || !pipelineStageHostTerminationSourceCurrent(input.refusedWriter!.sourceRevision)
+          || recordedHostHeld(supersedes)) throw new StateSnapshotChangedError();
+      } } } : {}),
     }, () => {
       assertAdmissionCurrent();
       // A writer retry must recheck the drain before creating its receipt.
@@ -1175,7 +1185,8 @@ async function spawnPipelineAgent(
     const guard = await performanceSpans.wait("pipeline.git-guard-prepare", () =>
       prepareStageGitGuard(begun.receipt.launchId, input.cwd, realExec, new Date().toISOString(), () =>
         onReserved({ launchId: begun.receipt.launchId, conversationId: begun.receipt.conversationId,
-          accountId: begun.receipt.accountId ?? account.accountId }), buildReleaseTagPolicy(guardPipeline, guardStage, input.role)));
+          accountId: begun.receipt.accountId ?? account.accountId }), buildReleaseTagPolicy(guardPipeline, guardStage, input.role),
+      guardPipeline ? pipelineCommitDestination(guardPipeline) : undefined));
     guardedAccount = { ...account, env: { ...account.env, ...guard, ...cpuPriorityEnv(instanceCpuPrioritySource(findPipelineRecord(input.membership.containerId!)?.taskIds ?? [])) } };
     // The same reservation callback rechecks durable activation after setup
     // yielded. A pause or ownership change still prevents native dispatch.
@@ -1266,7 +1277,10 @@ function idleStopHadNoEffect(receipt: RuntimeOperationResult | null | undefined,
     && IDLE_STOP_NO_EFFECT_REASONS.has(receipt.receipt.reason ?? ""));
 }
 
+type RefusalExit = { progress?: HostTerminationInput["progress"]; sourceRevision?: string };
+
 export type StageStopProbes = {
+  refusalExit?: RefusalExit;
   pause?: true;
   eligible?: () => boolean;
   operationId?: string;
@@ -1338,7 +1352,7 @@ type StageHostProbe = {
   entryPresent(): boolean;
   launchMatches(launchId: string): boolean;
   stopIdentities(): ProcessIdentity[];
-  exitConfirmed(identities: readonly ProcessIdentity[]): Promise<boolean>;
+  exitConfirmed(identities: readonly ProcessIdentity[], exit?: RefusalExit): Promise<boolean>;
   /** Nothing can deliver to what still runs (#2790): the row says the stream
       is gone while its recorded engine process runs, or the engine is gone
       and a process a stop captured from its tree may still run. Only their
@@ -1460,6 +1474,16 @@ function provesNoNativeStageTurn(evidence: Awaited<ReturnType<typeof durableStag
     && (evidence.prompts?.length ?? 0) === 0);
 }
 
+async function confirmRefusalExit(target: PipelineStageHostRef, identities: readonly ProcessIdentity[], exit?: RefusalExit) {
+  const proof = await probePipelineStageHostTermination(target, { owner: terminalIdleStopKey(target), identities,
+    identitySourceRevision: JSON.stringify(identities), progress: exit?.progress });
+  if (exit) {
+    exit.progress = proof.progress;
+    exit.sourceRevision = proof.terminated ? proof.sourceRevision : undefined;
+  }
+  return proof.terminated && Boolean(proof.sourceRevision && pipelineStageHostTerminationSourceCurrent(proof.sourceRevision));
+}
+
 async function stageHostProbe(target: PipelineStageHostRef): Promise<StageHostProbe | null> {
   const registry = agentRegistry();
   /* applyConversationAction resolves by id or by path; residency must too, or a
@@ -1490,10 +1514,7 @@ async function stageHostProbe(target: PipelineStageHostRef): Promise<StageHostPr
       return [host?.process, host?.exitProcess, entry?.hostExitProcess, domain?.monitor, domain?.bubblewrap, domain?.init, domain?.native]
         .filter((identity): identity is ProcessIdentity => Boolean(identity));
     },
-    exitConfirmed: async identities => {
-      const proof = await probePipelineStageHostTermination(target, { owner: terminalIdleStopKey(target), identities });
-      return proof.terminated && Boolean(proof.sourceRevision && pipelineStageHostTerminationSourceCurrent(proof.sourceRevision));
-    },
+    exitConfirmed: (identities, exit) => confirmRefusalExit(target, identities, exit),
     /* Re-read every call: the registry read cache invalidates on the file
        signature, so a teardown written by the host process is visible here.
        The row's status describes the stream; the recorded process is the
@@ -1564,7 +1585,7 @@ async function confirmStageStop(probe: StageHostProbe, operationId: string | nul
   const timer = setTimeout(() => confirmation.expire(), Math.max(0, deadline - now()));
   const gone = () => !resident() && (!probes.expectedSessionId || probe.entryPresent())
     && (!probes.providerRecovery?.launchId || confirmation.run(() => awaitLeasedOperation("pipelines.stop-exit-proof",
-      () => probe.exitConfirmed(binding?.stopIdentities ?? []))).catch(() => false));
+      () => probe.exitConfirmed(binding?.stopIdentities ?? [], probes.refusalExit))).catch(() => false));
   let observedStatus = receiptStatus;
   try {
     for (let poll = 0; poll < KILL_CONFIRMATION_MAX_POLLS; poll += 1) {
@@ -1729,9 +1750,11 @@ export async function stopPipelineStageAgent(
           const result = await confirmStageStop(probe, previous.operationId, null, probes, previous);
           return result.outcome === "stopped" ? { outcome: "not-running" } : result;
         }
-        return await probe.exitConfirmed([]) && !stageStopOwnershipRefusal(target, probe, probes) ? { outcome: "not-running" }
+        return await probe.exitConfirmed([], probes.refusalExit) && !stageStopOwnershipRefusal(target, probe, probes) ? { outcome: "not-running" }
           : { outcome: "deferred", detail: "recorded host exit could not be verified" };
       }
+      const recovery = probes.refusalExit && strictLaunch ? probes.providerRecovery : undefined;
+      let replay = false;
       if (previous) {
         if (!probes.onlyIfIdle) return await confirmStageStop(probe, previous.operationId, null, probes, previous);
         if (!previous.dispatchSkipped) {
@@ -1751,10 +1774,16 @@ export async function stopPipelineStageAgent(
             stopObserving?.();
           });
           assertCurrent();
-          if (now() >= receiptDeadline || !receipt || !idleStopReceiptMatches(receipt, previous)) return {
+          // A successful negative journal read can bridge a crash before
+          // dispatch. An unavailable journal or a different cut cannot.
+          replay = receipt === null && !!previous.recovery && !!recovery
+            && isDeepStrictEqual(previous.recovery, recovery)
+            && previous.revision === probes.onlyIfIdle.revision && previous.writerClaim === probes.onlyIfIdle.writerClaim
+            && !!previous.stopIdentities && isDeepStrictEqual(previous.stopIdentities, probe.stopIdentities());
+          if (now() >= receiptDeadline || !(receipt ? idleStopReceiptMatches(receipt, previous) : replay)) return {
             outcome: "unconfirmed", operationId: previous.operationId, detail: "the earlier stage stop has no verified receipt",
           };
-          if (!idleStopHadNoEffect(receipt, previous)) {
+          if (receipt && !idleStopHadNoEffect(receipt, previous)) {
             if (probes.onlyIfIdle.revision <= previous.revision) {
               return await confirmStageStop(probe, previous.operationId, receipt.receipt.status, probes, previous, receiptDeadline);
             }
@@ -1767,10 +1796,12 @@ export async function stopPipelineStageAgent(
       if (strictLaunch && (stageStopOwnershipRefusal(target, probe, probes) || probe.orphaned() || !stopIdentities?.length)) {
         return { outcome: "deferred", detail: "recorded host process ownership could not be verified" };
       }
-      const owned = await claimIdleStop(ownerKey, {
+      const owned = replay && previous ? { acquired: true, binding: previous } : await claimIdleStop(ownerKey, {
         conversationId: probe.conversationId, sessionKey: probe.key, transcriptPath: probe.transcriptPath,
         revision: probes.onlyIfIdle.revision, writerClaim: probes.onlyIfIdle.writerClaim,
         ...(stopIdentities ? { stopIdentities } : {}),
+        ...(recovery?.launchId && recovery.sessionId && recovery.transcriptPath
+          ? { recovery: { ...recovery, launchId: recovery.launchId, sessionId: recovery.sessionId, transcriptPath: recovery.transcriptPath } } : {}),
       }, previous ?? undefined, previous?.operationId);
       binding = owned.binding;
       assertCurrent();
@@ -1779,6 +1810,9 @@ export async function stopPipelineStageAgent(
       const current = await stageHostProbe(target);
       assertCurrent();
       const skipDispatch = async (detail: string): Promise<PipelineStageStopResult> => {
+        // Another controller can be dispatching this same durable intent.
+        // Never rotate its key on a local pre-admission refusal.
+        if (binding!.recovery) return { outcome: "deferred", operationId: binding!.operationId, detail };
         if (!await markIdleStopDispatchSkipped(ownerKey!, binding!)) return { outcome: "unconfirmed",
           operationId: binding!.operationId, detail: "the refused stage stop could not preserve its retryable custody binding" };
         return { outcome: "deferred", operationId: binding!.operationId, detail };
@@ -1819,7 +1853,7 @@ export async function stopPipelineStageAgent(
       }));
     const body = result.body as { ok?: boolean; error?: string; code?: string; operationId?: string; receipt?: { status?: string } };
     if (binding && strictLaunch && body.code === "provider_recovery_admission_refused") {
-      if (!await markIdleStopDispatchSkipped(ownerKey!, binding)) {
+      if (!binding.recovery && !await markIdleStopDispatchSkipped(ownerKey!, binding)) {
         return { outcome: "unconfirmed", operationId: binding.operationId,
           detail: "the refused provider recovery stop could not preserve its retryable custody binding" };
       }
@@ -1906,9 +1940,11 @@ export async function retirePipelineStageAgent(
       || session.attentionIds.length > 0) return defer("recorded host has an active turn or pending attention");
     if (session.retirementBlocked === true) return defer("recorded host has a queued or unsettled runtime operation");
     if (session.retirementBlocked !== false || session.host !== "hosted" || session.turn !== "idle" || !session.writerClaim) return await reconcile();
-    return await stopPipelineStageAgent(target, { ...probes, client,
-      onlyIfIdle: { revision: session.revision, writerClaim: session.writerClaim },
-    });
+    const idle = { revision: session.revision, writerClaim: session.writerClaim };
+    const stop = () => stopPipelineStageAgent(target, { ...probes, client, onlyIfIdle: idle });
+    if (!probes.refusalExit) return await stop();
+    const issued = await tryConversationActuation(probe.conversationId, stop);
+    return issued.acquired ? issued.value : defer("the refused stage host has another operation in flight");
   } catch {
     return defer("recorded host idle state could not be verified");
   }
@@ -2943,7 +2979,7 @@ export function defaultPipelinePorts(
       : options?.onlyIfIdle
       ? retirePipelineStageAgent(target, { operationId: options.operationId, providerRecovery: options.providerRecovery,
         requireIdleEvidence: options.requireIdleEvidence, expectedSessionId: options.expectedSessionId,
-        admissionGuard: options.admissionGuard })
+        admissionGuard: options.admissionGuard, refusalExit: options.refusalExit })
       : stopPipelineStageAgent(target, { operationId: options?.operationId, automatic: options?.automatic,
         pause: options?.pause, eligible: options?.eligible, termination: dependencies.termination,
         endExitedScope: options?.endExitedScope,
@@ -5453,16 +5489,33 @@ async function relaunchCutStage(pipeline: Pipeline, stage: PipelineStage, attemp
   if (!await confirmProviderCut()) return true;
   // The retirement callback validates the durable attempt independently.
   if (providerLimit) await persist();
-  const stopped = await stopStageForRecovery({ stageId: stage.id, attempt: attempt.n, launchId: attempt.launchId,
-    conversationId: attempt.conversationId, agentPath: attempt.agentPath, paneId: attempt.paneId }, ports, providerLimit ? {
+  const host = { stageId: stage.id, attempt: attempt.n, launchId: attempt.launchId,
+    conversationId: attempt.conversationId, agentPath: attempt.agentPath, paneId: attempt.paneId };
+  const refusal = codexCybersecurityRefusal(condition);
+  const exit: RefusalExit = { progress: attempt.refusalExitProgress };
+  let stopped = refusal
+    ? await stopRefusedHost(pipeline, attempt, host, ports, "running", exit)
+    : await stopStageForRecovery(host, ports, providerLimit ? {
       onlyIfIdle: true, providerRecovery: { pipelineId: pipeline.id, stageId: stage.id, attempt: attempt.n,
         turnTs: attempt.providerWait?.turnTs ?? 0, controlGeneration: pipeline.controlGeneration ?? null },
     } : undefined);
+  if (refusal && exit.progress) attempt.refusalExitProgress = exit.progress;
+  if (stopped.outcome === "stopped" || stopped.outcome === "not-running") {
+    if (!await confirmProviderCut()) return true;
+    if (refusal) {
+      const current = () => refusalExitCurrent(host, ports, exit.sourceRevision);
+      if (!await refusalHostQuiet(host, ports) || !current()) {
+        stopped = { outcome: "deferred", detail: "recorded host exit or pending work changed before relaunch" };
+      } else guardHostTerminationCheckpoint(pipeline, current);
+    }
+  }
   if (!["stopped", "not-running"].includes(stopped.outcome)) {
     const now = ports.now();
     if (stopped.outcome === "unresolved") rememberUnresolvedTermination(attempt, stopped, now);
-    const stopReason = redactBounded("error" in stopped ? stopped.error : stopped.outcome, 300);
-    const reason = `stage recovery after ${condition.label} could not terminate its recorded host: ${stopReason}`;
+    const stopReason = redactBounded("error" in stopped ? stopped.error
+      : refusal && "detail" in stopped && stopped.detail ? `${stopped.outcome} (${stopped.detail})` : stopped.outcome, 300);
+    const identity = refusal ? ` for stage ${stage.id} attempt ${attempt.n}` : "";
+    const reason = `stage recovery after ${condition.label} could not terminate its recorded host${identity}: ${stopReason}`;
     if (stopped.outcome === "unresolved" || bookControllerWaitRound(attempt, now, now, ports,
       { budgetMs: SPAWN_HOST_WAIT_BUDGET_MS, retryMaxMs: SPAWN_HOST_RETRY_MAX_MS }) === "exhausted") {
       recordProviderRecovery(attempt, "park", condition, reason, now);
@@ -5472,7 +5525,6 @@ async function relaunchCutStage(pipeline: Pipeline, stage: PipelineStage, attemp
     await persist();
     return true;
   }
-  if (!await confirmProviderCut()) return true;
   delete attempt.controllerWait;
   const now = ports.now();
   recordProviderRecovery(attempt, "relaunch", condition, `relaunching after ${condition.label}; keeping uncommitted work`, now);
@@ -5491,6 +5543,10 @@ async function relaunchCutStage(pipeline: Pipeline, stage: PipelineStage, attemp
       retry.runtimeAccountPin = account;
     }
     retry.input = input;
+    if (refusal && exit.progress) {
+      retry.refusalExitProgress = exit.progress;
+      delete attempt.refusalExitProgress;
+    }
     retry.usageLimitedAccounts = attempt.usageLimitedAccounts;
     retry.providerFallbackRetries = attempt.providerFallbackRetries;
     // A refusal is counted from the stage history; the fresh turn owes no
@@ -11203,9 +11259,12 @@ async function spawnCorrelatedRunStage(
         assertProactivePipelineExecution(current);
         const scopeEvidence = proactiveScopeReviewEvidence(current, stage.id);
         const scopePrompt = (prompt: string) => scopeEvidence ? `${prompt}\n\nFrozen scope-review evidence:\n${scopeEvidence}` : prompt;
+        const refused = refusedPredecessor(current, stage, attempt);
+        const proof = refused ? await refusalLaunchProof(refused, attempt, ports) : {};
+        if (!proof || refused && refused.conversationId !== spawnInput.supersedes) throw new SpawnAdmissionSnapshotRefused();
         enteredAdapter = true;
         spawned = await ports.spawnAgent({
-          ...spawnInput,
+          ...spawnInput, ...proof,
           "prompt": scopePrompt(spawnInput.prompt),
           clientAttemptId: callId,
           spawnAdmissionDeadline,
@@ -11223,6 +11282,7 @@ async function spawnCorrelatedRunStage(
              recorded before the agent is actuated. */
           adoptPipelineFallbackTask(pipeline, tasksForBinding());
           await persist();
+          if (refused && !await refusalHostQuiet(refused, ports)) throw new StateSnapshotChangedError();
           assertProactivePipelineExecution(findPipelineRecord(pipeline.id) ?? pipeline, "dispatch", { id: reservation.accountId ?? null, engine: attempt.effectiveRole.engine, model: attempt.effectiveRole.model });
         }, async () => scopePrompt(await preparePrompt()), async kind => {
           const remaining = switchSpawnAdmissionPhase(attempt, ports.now(), kind);
@@ -11378,6 +11438,7 @@ async function spawnCorrelatedRunStage(
     delete attempt.backgroundWait;
     delete attempt.controllerWait;
     delete attempt.spawnAdmissionBudget;
+    delete attempt.refusalExitProgress;
     if (spawned.memoryCap) attempt.memoryCap = spawned.memoryCap;
     attempt.launchId = spawned.launchId;
     attempt.conversationId = spawned.conversationId;
@@ -13233,6 +13294,44 @@ function cloudPatchDirectory(pipeline: Pipeline, stage: PipelineStage, attempt: 
   return path.join(pipelineArtifactsDir(pipeline.id), "cloud", key);
 }
 
+function refusedPredecessor(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt) {
+  const prior = runFor(pipeline, stage.id)?.attempts.findLast(item => item.n < attempt.n && !item.historical);
+  const recovery = prior?.providerRecoveries?.at(-1);
+  if (!prior || recovery?.action !== "relaunch" || !codexCybersecurityRefusal(recovery.condition)) return null;
+  return { stageId: stage.id, attempt: prior.n, conversationId: prior.conversationId, agentPath: prior.agentPath,
+    paneId: prior.paneId, launchId: prior.launchId, sessionId: prior.sessionId };
+}
+
+function refusalExitCurrent(host: PipelineStageHostRef, ports: PipelinePorts, sourceRevision?: string): boolean {
+  return !!host.conversationId && !recordedHostHeld(host.conversationId)
+    && ports.conversationDeliveryOutstanding?.(host.conversationId) !== true
+    && (sourceRevision ? pipelineStageHostTerminationSourceCurrent(sourceRevision) : !ports.stageHostTermination);
+}
+
+async function refusalHostQuiet(host: PipelineStageHostRef, ports: PipelinePorts) {
+  return !!host.conversationId && await ports.conversationAgentActive(host.conversationId) !== true
+    && !await ports.stageHostResident(host) && !ports.conversationDeliveryOutstanding?.(host.conversationId)
+    && !recordedHostHeld(host.conversationId);
+}
+
+/** Reload the predecessor independently of the attempt that is about to
+ * start. A registry write invalidates even a completed traversal. */
+async function refusalLaunchProof(host: NonNullable<ReturnType<typeof refusedPredecessor>>, attempt: PipelineStageAttempt,
+  ports: PipelinePorts) {
+  if (!host.launchId || !host.sessionId || !host.agentPath || !await refusalHostQuiet(host, ports)) return null;
+  if (!ports.stageHostTermination) return {};
+  const owner = terminalIdleStopKey(host);
+  const binding = await readIdleStop(owner);
+  if (binding && (binding.conversationId !== host.conversationId || binding.sessionKey.sessionId !== host.sessionId
+    || binding.sessionKey.engine !== "codex" || binding.transcriptPath !== host.agentPath)) return null;
+  const identities = binding?.stopIdentities ?? [];
+  const proof = await ports.stageHostTermination(host, { owner, identities, identitySourceRevision: JSON.stringify(identities),
+    progress: attempt.refusalExitProgress });
+  if (proof.progress) attempt.refusalExitProgress = proof.progress;
+  if (!proof.terminated || !proof.sourceRevision || !refusalExitCurrent(host, ports, proof.sourceRevision)) return null;
+  return { refusedWriter: { launchId: host.launchId, sessionId: host.sessionId, path: host.agentPath, sourceRevision: proof.sourceRevision } };
+}
+
 async function holdForPriorStageWriters(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
   ports: PipelinePorts, persist: () => void | Promise<void>): Promise<boolean> {
   /* Two writers never share one worktree (#2790). An earlier attempt whose
@@ -13258,6 +13357,18 @@ async function holdForPriorStageWriters(pipeline: Pipeline, stage: PipelineStage
       ports.scheduleTick?.(PRIOR_WRITER_WAIT_MS);
       return true;
     }
+  }
+  const refused = refusedPredecessor(pipeline, stage, attempt);
+  if (refused && !await refusalLaunchProof(refused, attempt, ports)) {
+    const now = ports.now();
+    const detail = `refused stage ${stage.id} attempt ${refused.attempt} has a resident host, pending work or unverified exit`;
+    if (bookControllerWaitRound(attempt, now, now, ports,
+      { budgetMs: SPAWN_HOST_WAIT_BUDGET_MS, retryMaxMs: SPAWN_HOST_RETRY_MAX_MS }) === "exhausted") {
+      await park(pipeline, PRIOR_WRITER_PARK_PREFIX + detail, attempt);
+    } else pipeline.stateDetail = PRIOR_WRITER_WAIT_PREFIX + detail;
+    ports.cpuAdmissionSuspend?.(cpuStageKey(pipeline));
+    await persist();
+    return true;
   }
   delete attempt.priorWriterStop;
   delete attempt.priorWriterStops;
@@ -16390,26 +16501,46 @@ function idleStopMatchesAttempt(binding: IdleStopBinding, target: PipelineStageH
     && binding.sessionKey.engine === attempt.effectiveRole.engine && binding.sessionKey.sessionId === attempt.sessionId);
 }
 
-/** Revalidate the exact parked provider cut after every yielding admission read.
+/** Running recovery and parked cleanup reconcile the same owned stop. Never
+ * fall back to an unbound stop when the original launch cannot be proved. */
+async function stopRefusedHost(pipeline: Pipeline, attempt: PipelineStageAttempt, target: PipelineStageHostRef,
+  ports: PipelinePorts, mode: "running" | "parked", refusalExit?: RefusalExit): Promise<PipelineStageStopResult> {
+  const { sessionId, providerWait } = attempt;
+  const { launchId, agentPath } = target;
+  if (!target.conversationId || !agentPath || !sessionId || !launchId || target.paneId || !providerWait
+    || !(mode === "running" ? runningCodexRefusal(attempt) : parkedCodexRefusal(attempt))) {
+    return { outcome: "deferred", detail: "recorded refusal or host identity could not be verified" };
+  }
+  return await ports.stopStageAgent(target, {
+    onlyIfIdle: true, requireIdleEvidence: true, expectedSessionId: sessionId, operationId: terminalIdleStopKey(target),
+    providerRecovery: { pipelineId: pipeline.id, stageId: target.stageId, attempt: target.attempt,
+      turnTs: providerWait.turnTs, controlGeneration: pipeline.controlGeneration ?? null, launchId, sessionId, transcriptPath: agentPath },
+    admissionGuard: providerCutAdmissionGuard(pipeline, attempt, target, ports, mode), refusalExit,
+  });
+}
+
+/** Revalidate the exact provider cut after every yielding admission read: a
+ * parked refusal keeps its decision, a running one keeps its unanswered wait.
  * Runtime actuation still independently checks the current writer and idle row. */
-function parkedProviderAdmissionGuard(pipeline: Pipeline, attempt: PipelineStageAttempt, target: PipelineStageHostRef,
-  ports: PipelinePorts): () => Promise<boolean> {
+function providerCutAdmissionGuard(pipeline: Pipeline, attempt: PipelineStageAttempt, target: PipelineStageHostRef,
+  ports: PipelinePorts, mode: "parked" | "running"): () => Promise<boolean> {
   const conversationId = target.conversationId!;
   const agentPath = target.agentPath!;
   const providerWait = attempt.providerWait!;
+  const cutHeld = () => currentAttempt(pipeline, target.stageId) === attempt && attempt.providerWait === providerWait
+    && (mode === "parked" ? pipeline.stateDetail === attempt.error
+      : pipeline.state === "running" && runningCodexRefusal(attempt));
   return async () => {
     if (!ports.sourcePathAllowed(agentPath) || ports.conversationRegistered?.(conversationId) === false
       || ports.conversationDeliveryOutstanding?.(conversationId) !== false || recordedHostHeld(conversationId)
       || await ports.conversationAgentActive(conversationId) === true
-      || pipeline.cursor?.stageId !== target.stageId || pipeline.cursor.state !== "running"
-      || currentAttempt(pipeline, target.stageId) !== attempt || pipeline.stateDetail !== attempt.error) return false;
+      || pipeline.cursor?.stageId !== target.stageId || pipeline.cursor.state !== "running" || !cutHeld()) return false;
     const latest = await ports.durableTurnEvidence(attempt.effectiveRole.engine, agentPath, undefined,
       attemptEvidenceFloor(attempt), undefined, providerWait.turnTs);
     if (await ports.conversationAgentActive(conversationId) === true) return false;
     return ports.sourcePathAllowed(agentPath) && ports.conversationRegistered?.(conversationId) !== false
       && ports.conversationDeliveryOutstanding?.(conversationId) === false && !recordedHostHeld(conversationId)
-      && pipeline.cursor?.stageId === target.stageId && pipeline.cursor.state === "running"
-      && currentAttempt(pipeline, target.stageId) === attempt && pipeline.stateDetail === attempt.error
+      && pipeline.cursor?.stageId === target.stageId && pipeline.cursor.state === "running" && cutHeld()
       && stageTurnEvidenceCurrent(latest) === true
       && !(latest?.requestedCutOpen === false && latest.terminalProviderMessage?.ts === providerWait.turnTs)
       && providerRecoveryTurnMatches(attempt, latest, unixMs(ports.now()));
@@ -16474,12 +16605,7 @@ async function retireParkedRefusalHost(pipeline: Pipeline, attempt: PipelineStag
   if (attempt.error === `stage recovery after ${providerWait.condition.label} could not terminate its recorded host: unconfirmed`) {
     return { outcome: "unconfirmed", operationId: null, detail: "the earlier stage stop has no verified receipt or exit evidence" };
   }
-  const providerRecovery = { pipelineId: pipeline.id, stageId: target.stageId, attempt: target.attempt,
-    turnTs: providerWait.turnTs, controlGeneration: pipeline.controlGeneration ?? null, launchId: target.launchId,
-    sessionId, transcriptPath: agentPath };
-  const admissionGuard = parkedProviderAdmissionGuard(pipeline, attempt, target, ports);
-  return await ports.stopStageAgent(target, { onlyIfIdle: true, requireIdleEvidence: true, expectedSessionId: sessionId,
-    operationId, providerRecovery, admissionGuard });
+  return await stopRefusedHost(pipeline, attempt, target, ports, "parked");
 }
 
 /**
@@ -19116,7 +19242,7 @@ async function admitPipelineFromRequest(
     return options.workspace ?? (options.workspaceMemberId && team
       ? memberWorkspacePrincipal(team, options.workspaceMemberId, project)
       : (options.refreshOf ? findPipelineRecord(options.refreshOf.pipelineId)?.workspace : null)
-        ?? conversationWorkspacePrincipal((id: string) => agentRegistry().conversation(id as ViewerConversationId),
+        ?? turnWorkspacePrincipal((id: string) => agentRegistry().conversation(id as ViewerConversationId),
           options.briefer?.kind === "agent" ? options.briefer.conversationId : authorConversationId));
   };
   const authoringWorkspace = resolveWorkspace();
@@ -20121,14 +20247,12 @@ async function releaseParkedProviderHost(
 
   // The runtime rechecks the cut, host generation, writer, and idle state
   // before signalling. The owned key reconciles a queued stop on a later call.
-  const stopped = await ports.stopStageAgent(target, {
-    onlyIfIdle: true, requireIdleEvidence: true, operationId: terminalIdleStopKey(target),
-    ...(parkedRefusal ? { expectedSessionId: attempt.sessionId! } : {}),
-    providerRecovery: { pipelineId: pipeline.id, stageId: stage.id, attempt: n,
-      turnTs: providerWait.turnTs, controlGeneration: pipeline.controlGeneration ?? null,
-      ...(parkedRefusal ? { launchId: launchId! } : {}) },
-    ...(parkedRefusal ? { admissionGuard: parkedProviderAdmissionGuard(pipeline, attempt, target, ports) } : {}),
-  });
+  const stopped = parkedRefusal ? await stopRefusedHost(pipeline, attempt, target, ports, "parked")
+    : await ports.stopStageAgent(target, {
+      onlyIfIdle: true, requireIdleEvidence: true, operationId: terminalIdleStopKey(target),
+      providerRecovery: { pipelineId: pipeline.id, stageId: stage.id, attempt: n,
+        turnTs: providerWait.turnTs, controlGeneration: pipeline.controlGeneration ?? null },
+    });
   if (stopped.outcome === "unresolved") {
     rememberUnresolvedTermination(attempt, stopped, ports.now());
     await persist();

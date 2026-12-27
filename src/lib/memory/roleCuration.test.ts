@@ -1,8 +1,9 @@
-import { ROLE_MEMORY_BOUND } from "./roleTypes";
+import { ROLE_MEMORY_BOUNDS } from "./roleTypes";
 import { afterAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+const ROLE_MEMORY_BOUND = ROLE_MEMORY_BOUNDS.roleHere;
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-role-curation-"));
 process.env.LLV_STATE_DIR = sandbox;
@@ -82,6 +83,11 @@ test("a start reads exactly its four scopes across projects and never another ro
     expect(block).not.toContain(fixtures[4]![1]!);
     expect(block).not.toContain(fixtures[5]![1]!);
   }
+  const attempt = request("boundary-p");
+  expect(() => store.leaveLessons({ ...attempt, lessons: [], rewrite: { id: "r_boundary_1", rule: newText, why } })).toThrow("only the curator");
+  expect(store.learnedRulesBlock("boundary-q", "builder")).toContain(fixtures[1]![1]!);
+  expect(store.leaveLessons({ ...attempt, lessons: [{ scope: "role", rule: newText, why }] }).left[0]!.scope).toBe("role:boundary-p:builder");
+  expect(store.learnedRulesBlock("boundary-q", "builder")).not.toContain(newText);
   const block = store.learnedRulesBlock("boundary-p", "builder");
   fixtures.forEach(([, rule], index) => index < 4 ? expect(block).toContain(rule!) : expect(block).not.toContain(rule!));
   expect(block).toContain("Builder on every project");
@@ -97,7 +103,7 @@ test("curated and uncurated rules share headroom while duplicates retain their o
   const result = appendRule([low, best, old], incoming, "now", scopeChars([best, low, old, incoming]) - 1);
   expect(result.archived).toEqual([]);
   expect(result.active.map(r => r.id)).toEqual([old.id, incoming.id, low.id, best.id]);
-  const repeat = appendRule([old, incoming, low, best], { ...make("repeat"), rule: old.rule }, "now");
+  const repeat = appendRule([old, incoming, low, best], { ...make("repeat"), rule: old.rule }, "now", ROLE_MEMORY_BOUND);
   expect(repeat.active.map(r => r.id)).toEqual([incoming.id, old.id, low.id, best.id]);
 });
 
@@ -110,16 +116,13 @@ test("a rewrite outside the stage's four scopes leaves its request open", () => 
   expect(store.learnedRulesBlock(other.source.project, "visual-critic")).toContain(oldText);
 });
 
-test("rewrites preserve the project, machine and cross-project role levels", () => {
+test("rewrites preserve project and machine levels", () => {
   for (const level of ["project", "machine"] as const) {
     const first = store.leaveLessons({ ...request("level-rewrite"), lessons: [{ scope: level, rule: oldText, why }] }).left[0]!;
     const changed = store.leaveLessons({ ...request("level-rewrite"), lessons: [], rewrite: { id: first.id, rule: newText, why } }).left[0]!;
     expect(changed.scope).toBe(first.scope);
     expect(changed.id).toBe(first.id);
   }
-  const changed = store.leaveLessons({ ...request("boundary-p"), lessons: [], rewrite: { id: "r_boundary_1", rule: newText, why } }).left[0]!;
-  expect(changed.scope).toBe("role:*:builder");
-  expect(store.learnedRulesBlock("boundary-q", "builder")).toContain(newText);
 });
 
 test("Return protects a rule while a subsequent append repairs an old writer's tail order", () => {

@@ -437,6 +437,7 @@ const STAGE_CHAIN = SCENARIO === "stage-chain";
    `spawn:` projection, the scanned transcript), for the layout shifts of creating an orchestrator. */
 const SEAT_CLS = SCENARIO === "seat-create-cls";
 const ORCH_FIRST = SCENARIO === "orchestrator-first" || SEAT_CLS;
+const TOUR_ENTRY = ORCH_FIRST ? new URLSearchParams(location.search).get("tour") : null;
 const ORCH_FIRST_OVERVIEW = SCENARIO === "orchestrator-first-overview";
 /* The setup guide on a fresh install that still runs on linked earlier state
    (`guide=installer`): the guide opens by itself with the old-state notice, no
@@ -656,7 +657,7 @@ const flowOf = (id: string) => (PIPELINES ? { flowId: id } : {});
 const now = Math.floor(Date.now() / 1000);
 const iso = (secondsAgo: number) => new Date((now - secondsAgo) * 1_000).toISOString();
 const MIN = 60;
-const INSTALLER_PROJECTS = INSTALLER_GUIDE ? [
+const INSTALLER_PROJECTS = INSTALLER_GUIDE || TOUR_ENTRY === "picker" || TOUR_ENTRY === "single" ? [
   { project: `repo-${"1".repeat(32)}`, displayName: "atlas-api", projectRoot: "/repo/atlas-api", conversations: 4, smt: now - 30 * MIN },
   { project: `repo-${"2".repeat(32)}`, displayName: "harbor-docs", projectRoot: "/repo/harbor-docs", conversations: 2, smt: now - 2 * 60 * MIN },
   { project: `repo-${"3".repeat(32)}`, displayName: "ledger-export", projectRoot: "/repo/ledger-export", conversations: 1, smt: now - 26 * 60 * MIN },
@@ -3430,7 +3431,7 @@ let board = {
   schemaVersion: 1, revision: 1, updatedAt: new Date(0).toISOString(), pathAliases: {},
   prefs: {
     manual: [], hidden: oldSpike ? [oldSpike.path] : [], expanded: [], favorites: [], foldedEngineChildIds: [], expandedEngineTrayParentIds: [],
-    viewMode: "scheme", desktopBoard: params.get("face") === "scheme" ? null : "kanban", taskPanelOpen: false,
+    viewMode: TOUR_ENTRY && params.get("face") === "list" ? "list" : "scheme", desktopBoard: params.get("face") === "scheme" ? null : "kanban", taskPanelOpen: false,
   },
 } as unknown as BoardProjectStateV1;
 
@@ -5335,8 +5336,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     } as unknown as FileEntry)) : [];
     if (RAIL_STATE === "unreachable") return json({ error: "the catalog is unreachable in the evidence fixture" }, 503);
     if (RAIL_STATE === "loading") await new Promise(() => {});
-    const scoped = OVERVIEW_EMPTY || RAIL_STATE === "empty"
+    const scoped = OVERVIEW_EMPTY || RAIL_STATE === "empty" || TOUR_ENTRY === "empty"
       ? { files: [], projectCatalog: [], flows: [], pipelines: [], tasks: [] }
+      : TOUR_ENTRY === "single" || TOUR_ENTRY === "picker"
+      ? { files: [], projectCatalog: INSTALLER_PROJECTS.slice(0, TOUR_ENTRY === "single" ? 1 : 3), flows: [], pipelines: [], tasks: [] }
       : ORCH_WALK
       ? { files: seatOnly, projectCatalog: [{ project: PROJECT, conversations: 1, smt: now }], projectCwds: { [PROJECT]: "/repo/atlas" }, flows: [], pipelines: [], tasks: [] }
       : NEEDS_FILTER
@@ -5504,7 +5507,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   if (url.pathname === "/api/tasks" && method === "GET") launchAdvance();
   if (url.pathname === "/api/tasks" && method === "GET") return json({ tasks: OVERVIEW_EMPTY || ORCH_FIRST || (FM_SEAT && !fm.confirmed) || ORCH_WALK ? [] : tasks });
-  if (ORCH_WALK && url.pathname === "/api/onboarding") {
+  if ((ORCH_WALK || TOUR_ENTRY) && url.pathname === "/api/onboarding") {
     const existing = params.get("install") === "existing";
     const stored = sessionStorage.getItem("evidence-walk");
     const marker = {
@@ -6012,6 +6015,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     evidence.seatReadsByScope[url.searchParams.get("scope") === "all" ? "all" : "project"] += 1;
     const all = { conversationIds: [], paths: [], previous: { conversationIds: [], paths: [] } };
     if (url.searchParams.get("scope") === "all") return json({ all });
+    if (TOUR_ENTRY === "unreadable") return json({}, 503);
     return json({ seat: null, pending: null, lastFailure: null, exists: true, viewerMcpRegistered: false, previous: [], currentTask: null, all });
   }
   if (url.pathname === "/api/orchestrator/seat") {

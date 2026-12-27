@@ -209,6 +209,18 @@ test("only an actual admission refusal or a closed pristine journal effect prove
       sessionKey: { engine: "codex", sessionId }, hostKind: "codex-app-server", host: "hosted", turn: "idle",
       activeTurnId: null, provenance: "structured",
     } });
+    for (const id of ["waiting", "claimed"]) {
+      admit(id);
+      if (id === "waiting") {
+        journal.transitionOperation(id, "queued", { reason: "input-window-full" }, { fromStatuses: ["queued"] });
+      } else {
+        journal.transitionOperation(id, "delivering");
+      }
+      journal.transitionOperation(id, "failed", { reason: SEND_LOST_REASON });
+    }
+    expect(await read("waiting", "claimed")).toMatchObject([
+      { state: "lost", proof: "journal-fence" }, { state: "unknown" },
+    ]);
     for (const id of ["first", "second", "raced", "late"]) {
       admit(id);
       if (id === "raced" || id === "late") {

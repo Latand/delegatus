@@ -172,7 +172,9 @@ A result names its inputs only when the turn ends, and one tool call can run for
 
 The record must belong to the same session and hold exactly the content that was handed over. The UUID is generated for one write, so a record proves one send and two sends of the same words need two records. An `enqueue` record, a removal for any other reason, a task notification and the same text under another UUID prove nothing.
 
-This proof settles the receipt and nothing else. Turn ownership, the outstanding inputs and their capacity still wait for the validated result, so `delivered` in the ledger is not set by it. The stdout replay echo is still no proof; it only brings the next transcript check forward.
+A proven mid-turn read on the current verified writer settles the receipt and frees a slot for the next queued send. The opening input still anchors the turn. A stdout replay echo only brings the next transcript check forward. Turn ownership and `delivered` in the ledger still wait for the validated result. A result can name several windows of inputs in order, up to 512 identities per turn.
+
+A full window leaves the send queued with reason `input-window-full`. The queue listens for capacity and rechecks the recipient after 30 seconds if the wake is lost. After that interval a receipt read shows `inputWindowOverdue` without appending another event.
 
 The broker checks the transcript while such an input waits. An unchanged file costs one stat, and a changed file is read backward from its end to the previous check, or to the hand-over. After proof the operation leaves the outbox, which ends the periodic queue kicks for it.
 

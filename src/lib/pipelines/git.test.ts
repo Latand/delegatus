@@ -1,4 +1,4 @@
-import { fixtureForgeAccount, fixtureNoreply, seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
+import { fixtureForgeAccount, fixtureNoreply, seedForgeCommitAccount, seedForgeSignedOut } from "@/test-helpers/forgeCommitAccount";
 import { cpuPriorityFromEnv } from "../runtime/cpuPriority";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { CONTROLLER_ARTIFACT_GIT_PATHS, CONTROLLER_ARTIFACT_PATHSPECS } from "./controllerArtifacts";
@@ -1943,6 +1943,82 @@ test.each([false, true])("read-only output uses owner noreply despite personal G
   } finally {
     fs.rmSync(box.root, { recursive: true, force: true });
   }
+});
+
+test.each([
+  ["rule 2: no remote", "none", undefined, "", null],
+  ["rule 3: a local-only lane beside a GitHub remote", "github", "internal", "github", null],
+  ["rule 4: a lane that publishes to GitHub", "github", undefined, "github", "GitHub commit identity is unavailable"],
+  ["rule 5: no Git identity", "unset", undefined, "", "user.name and user.email"],
+] as const)("a stage commit without a GitHub account follows %s", async (_rule, setup, publication, remote, refusal) => {
+  const box = await isolatedIdentityRepo();
+  const github = "https://github.com/example/project.git";
+  try {
+    seedForgeSignedOut();
+    // An ordinary repository: it never opted into the machine identity policy.
+    await box.run("rm", "-q", "-r", "package.json", "scripts");
+    await box.run("-c", "user.name=Fixture", "-c", "user.email=noreply@example.invalid", "commit", "-qm", "ordinary repository");
+    const email = ["configured", "example.invalid"].join("@");
+    if (setup !== "unset") {
+      await box.run("config", "--global", "user.name", "Configured Test");
+      await box.run("config", "--global", "user.email", email);
+    }
+    if (setup === "github") await box.run("remote", "add", "origin", github);
+    const subject = pipeline();
+    subject.publication = publication;
+    subject.delivery!.target.remote = remote ? github : "";
+    subject.repoDir = subject.worktreeDir = box.repo;
+    subject.baseRef = subject.lastPassedCommit = await box.run("rev-parse", "HEAD");
+    if (refusal) {
+      fs.writeFileSync(path.join(box.repo, "source.ts"), "staged only\n");
+      await box.run("add", "source.ts");
+    }
+    fs.writeFileSync(path.join(box.repo, "source.ts"), "export const value = 2;\n");
+    const result = await commitPipelineStage(subject, "build", true, box.exec);
+    if (refusal) {
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining(refusal) });
+      expect(JSON.stringify(result)).not.toContain(email);
+      expect(await box.run("rev-parse", "HEAD")).toBe(subject.baseRef);
+      expect(await box.run("show", ":source.ts")).toBe("staged only");
+      expect(fs.readFileSync(path.join(box.repo, "source.ts"), "utf8")).toBe("export const value = 2;\n");
+    } else {
+      expect(result).toMatchObject({ ok: true });
+      expect(await box.run("log", "-1", "--format=%an%n%ae%n%cn%n%ce")).toBe(["Configured Test", email, "Configured Test", email].join("\n"));
+      expect(await box.run("log", "-1", "--format=%B")).toContain("Co-Authored-By: Delegatus <");
+    }
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+});
+
+test.each(["local", "github"] as const)("reconciling a rewritten lane without a GitHub account uses the Git identity only off GitHub (%s)", async kind => {
+  const box = await isolatedIdentityRepo();
+  try {
+    seedForgeSignedOut();
+    await box.run("rm", "-q", "-r", "package.json", "scripts");
+    const email = ["configured", "example.invalid"].join("@");
+    await box.run("config", "user.name", "Configured Test");
+    await box.run("config", "user.email", email);
+    await box.run("commit", "-qm", "ordinary repository");
+    const base = await box.run("rev-parse", "HEAD");
+    const subject = pipeline();
+    subject.delivery!.target.remote = kind === "github" ? "https://github.com/example/project.git" : "";
+    subject.repoDir = subject.worktreeDir = box.repo; subject.baseRef = base;
+    await box.run("checkout", "-qb", subject.branch);
+    fs.writeFileSync(path.join(box.repo, "accepted.txt"), "accepted\n");
+    await box.run("add", "accepted.txt"); await box.run("commit", "-qm", "accepted work");
+    subject.lastPassedCommit = await box.run("rev-parse", "HEAD");
+    // The builder rewrote the accepted commit and kept its content.
+    await box.run("commit", "-q", "--amend", "-m", "accepted work, reworded");
+    const head = await box.run("rev-parse", "HEAD");
+    const result = await reconcilePipelineStageHead(subject, head, box.exec);
+    if (kind === "github") {
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining("GitHub commit identity is unavailable") });
+      expect(await box.run("rev-parse", "HEAD")).toBe(head);
+      return;
+    }
+    if (!result.ok) throw new Error(result.error);
+    expect(await box.run("log", "-1", "--format=%P", result.sha)).toBe(`${head} ${subject.lastPassedCommit}`);
+    expect(await box.run("log", "-1", "--format=%an%n%ae%n%cn%n%ce", result.sha)).toBe(["Configured Test", email, "Configured Test", email].join("\n"));
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
 });
 
 test("controller stage commit overrides inherited identities and leaves agent commits untouched", async () => {
