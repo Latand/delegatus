@@ -132,7 +132,7 @@
       "board.alt": "Project Board with four active tasks. Two others wait for finance to confirm a rounding rule and for merchants to switch versions.",
       "install.requires": "Requires Git and Bun 1.4+. On Ubuntu or Debian, first install git, curl and unzip.",
       "start.title": "Start with one real bug",
-      "start.text": "Run Delegatus, then ask the orchestrator to fix a bug in your project and add a test.",
+      "start.text": "Hand the Orchestrator a reproducible bug in your project and ask for a tested fix.",
       /* The page below it, as before. */
       "demo.fullscreen": "Full screen",
       "demo.exitFullscreen": "Exit full screen",
@@ -293,7 +293,7 @@
       "board.alt": "На Дошці чотири активні задачі. Ще дві чекають, поки фінансисти підтвердять правило округлення, а мерчанти перейдуть на нову версію.",
       "start.title": "Перевірте на реальній помилці",
       "install.requires": "Потрібні Git і Bun 1.4+. В Ubuntu або Debian спочатку встановіть git, curl та unzip.",
-      "start.text": "Запустіть Delegatus і попросіть оркестратора виправити помилку у вашому проєкті й додати тест.",
+      "start.text": "Дайте Оркестратору помилку з кроками відтворення й попросіть виправлення з тестом.",
       /* Сторінка під нею, як і раніше. */
       "demo.fullscreen": "На весь екран",
       "demo.exitFullscreen": "Вийти з повного екрана",
