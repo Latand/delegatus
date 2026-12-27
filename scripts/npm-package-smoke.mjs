@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import os from "node:os";
@@ -456,7 +456,8 @@ export async function auditStandaloneAssets(sourceRoot, packageRoot) {
   await compare(path.join(packageRoot, "vendor"), path.join(standalone, "vendor"), "vendor");
   await compare(path.join(packageRoot, "dist", "gate"), path.join(standalone, "dist", "gate"), "dist/gate");
   for (const bundle of ["mcp-server.mjs", "runtime-host.mjs"]) {
-    if (!(await readFile(path.join(packageRoot, "dist", bundle))).equals(await readFile(path.join(standalone, "dist", bundle)))) {
+    if (!(await stat(path.join(packageRoot, "dist", bundle))).size
+      || await readFile(path.join(standalone, "dist", bundle), "utf8") !== `import "../../${bundle}";\n`) {
       throw new Error(`standalone runtime bundle differs: dist/${bundle}`);
     }
     checked++;
@@ -640,12 +641,33 @@ async function smokeGate(bun, packageRoot, env) {
     [gate, entry.launcher],
     [entry.gate, entry.launcher],
   ];
+  if (process.platform === "linux") {
+    // Reproduce the traced scripts selected by 2.9.0. Its launcher pins
+    // this incomplete helper even when the agent switches to a new gate.
+    const launcherSource = process.env.LLV_PREVIOUS_RELEASE || root;
+    const old = path.join(env.TMPDIR, "previous install", "dist/standalone");
+    await mkdir(path.join(old, "scripts"), { recursive: true });
+    await mkdir(path.join(old, "bin"));
+    for (const name of ["package.json", "bin/cli.mjs", "bin/agent-signal-sandbox.py"]) {
+      await copyFile(path.join(packageRoot, name), path.join(old, name));
+    }
+    const { gateToolingFiles } = await import("../src/lib/runtime/gateTooling.ts");
+    for (const name of [...gateToolingFiles, "cpu-admission-lock.ts"]) await copyFile(path.join(launcherSource, "scripts", name), path.join(old, "scripts", name));
+    const inherited = JSON.parse(await command(bun, ["-e", `
+      const { installedGateAdmissionEnv } = await import(process.argv[1]);
+      console.log(JSON.stringify(installedGateAdmissionEnv()));
+    `, path.join(launcherSource, "src/lib/runtime/agentSignalSandbox.ts")], { cwd: old, env: gateEnv }));
+    assert(inherited.LLV_GATE_BUN);
+    await assert.rejects(command(inherited.LLV_GATE_BUN, [path.join(cwd, "dist/gate/cpu-admission.ts"), "--wait"],
+      { cwd, env: gateEnv }), /cpuPriority/);
+    routes.push([gate, inherited], [entry.gate, inherited]);
+  }
   for (const [file, extra] of routes) {
     for (const args of [["--help"], ["--", "true"]]) {
       await command("bash", [file, ...args], { cwd, env: { ...gateEnv, ...extra } });
     }
   }
-  console.log("npm package smoke: gate help and no-op passed directly and via agent admission.");
+  console.log("npm package smoke: gate help and no-op passed directly and via fresh and inherited agent admission.");
 }
 
 async function smokeBrokenWorker(bun, packageRoot, env) {
@@ -663,18 +685,25 @@ async function smokeBrokenWorker(bun, packageRoot, env) {
   await rename(worker, saved);
   try {
     await writeFile(worker, 'import "./missing-worker-dependency.js";');
-    child = spawn(bun, ["dist/standalone/server.js"], {
-      cwd: packageRoot, env: { ...env, PORT: String(port), HOSTNAME: "127.0.0.1", LLV_STRUCTURED_HOSTS: "off" },
-      stdio: "ignore",
-    });
-    await new Promise((resolve, reject) => { child.once("spawn", resolve); child.once("error", reject); });
+    const opener = path.join(env.TMPDIR, process.platform === "darwin" ? "open" : "xdg-open");
+    const opened = path.join(env.TMPDIR, "opened");
+    await writeFile(opener, '#!/bin/sh\nprintf "%s" "$1" > "$TMPDIR/opened"\n', { mode: 0o700 });
     const origin = "http://127.0.0.1:" + port;
     const signal = AbortSignal.timeout(startupTimeoutMs);
-    let response;
-    while (!response && !signal.aborted && child.exitCode === null && child.signalCode === null) {
-      response = await fetch(origin + "/api/ready?revision=" + manifest.gitHead, { signal }).catch(() => null);
-      if (!response) await delay(100);
-    }
+    let output = "";
+    child = Bun.spawn([path.join(packageRoot, "../.bin/delegatus"), "--port", String(port)], {
+      cwd: env.HOME, env: { ...env, PATH: env.TMPDIR + path.delimiter + env.PATH, LLV_LANG: "en" },
+      terminal: { data(_, chunk) { output = (output + Buffer.from(chunk).toString()).slice(-8192); } },
+    });
+    while (!existsSync(opened) && !signal.aborted && child.exitCode == null && child.signalCode == null) await delay(100);
+    if (!existsSync(opened)) throw new Error("Installed CLI did not open worker repair: " + scrubOutput(output, path.dirname(env.TMPDIR)));
+    assert.equal(await readFile(opened, "utf8"), origin + "/");
+    assert.match(output, /MCP task worker.*bun add -g/);
+    const { installId } = cliRuntimeHostConfig(packageRoot, { env });
+    const record = JSON.parse(await readFile(path.join(env.LLV_STATE_DIR, "self-update", `launcher-${installId}.json`), "utf8"));
+    assert.equal(record.web.state, "failed");
+    assert.equal(record.launcher.state, "failed");
+    const response = await fetch(origin + "/api/ready?revision=" + manifest.gitHead, { signal });
     await response?.body?.cancel();
     if (response?.status !== 503) throw new Error("Broken MCP task worker readiness returned " + response?.status);
     for (const lang of ["en", "uk"]) {
@@ -690,15 +719,27 @@ async function smokeBrokenWorker(bun, packageRoot, env) {
     }
     console.log("npm package smoke: broken MCP task worker refused readiness, page and doctor supplied repairs in en and uk.");
   } finally {
-    if (child) await stop(child, 3000, 5000);
+    if (child) {
+      if (child.exitCode == null && child.signalCode == null) child.kill("SIGTERM");
+      const forced = setTimeout(() => child.kill("SIGKILL"), 15000);
+      try { await child.exited; }
+      finally { clearTimeout(forced); child.terminal.close(); }
+    }
     await rename(saved, worker);
   }
+}
+
+// This check runs before publishing the exact tarball. The downloading
+// installation applies its own ceiling before it can run any incoming code.
+export function checkUpdateSize(size, archiveLimit) {
+  if (size > 64 * 1024 * 1024) throw new Error("Archive exceeds the 2.9.0 updater limit of 64 MiB");
+  if (size * 1.25 > archiveLimit) throw new Error("Less than 25% update archive headroom");
 }
 
 async function smokeUpdate(tarball, packageRoot, env) {
   const { archiveLimit, downloadArchive, requireUpdateNode } = await import(pathToFileURL(path.join(packageRoot, "bin/package-update.mjs")).href);
   const size = (await stat(tarball)).size;
-  if (size * 1.25 > archiveLimit) throw new Error("Less than 25% update archive headroom");
+  checkUpdateSize(size, archiveLimit);
   const file = path.join(env.TMPDIR, "update.tgz");
   const archive = Bun.file(tarball);
   const digest = await downloadArchive(new Response(archive), file);
@@ -732,7 +773,7 @@ async function main() {
     return;
   }
 
-  const tempDirectory = await mkdtemp(path.join(os.tmpdir(), "agent-log-viewer-package-smoke-"));
+  const tempDirectory = await mkdtemp(path.join(os.tmpdir(), "dlg-pack-"));
   let server;
   try {
     const packageDirectory = path.join(tempDirectory, "pack");

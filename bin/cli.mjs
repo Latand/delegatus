@@ -1371,6 +1371,7 @@ async function main() {
     record.started("web", handle.child, release);
     return handle;
   };
+  class WorkerStartupError extends Error {}
   const waitForReadiness = async (expiry, { child, state, readiness }, release) => {
     const deadline = performance.now() + (expiry - Date.now());
     const lifetime = new AbortController();
@@ -1384,7 +1385,7 @@ async function main() {
         probeAccess, onPhase: readiness.observe, startupProgress: readiness.startupProgress,
         onWorkerFailure: async () => {
           const { installMessages } = await import("./install-messages.mjs");
-          throw new Error(installMessages[LANG].worker);
+          throw new WorkerStartupError(installMessages[LANG].worker);
         },
         onTimeout: ({ reason, phase, lastProgress }) => {
           const message = reason === "ceiling" ? m.serverStartupBudget() : m.serverStartupSilent(VIEWER_READINESS_SILENCE_MS / 1000);
@@ -1413,6 +1414,7 @@ async function main() {
   }
 
   const { readiness } = serverProcess;
+  let repairMessage;
   try {
     await waitForReadiness(relaunch.startupExpiry() - VIEWER_PAGE_CHECK_TIMEOUT_MS, serverProcess, serverRef.release);
     if (relaunch.isReplacementStart()) {
@@ -1422,8 +1424,15 @@ async function main() {
     readiness.finish();
   } catch (error) {
     readiness.finish(error instanceof Error ? error.message : m.serverNotReady());
-    await stopAll(serverProcess, tailscaleProcessRef.current, runtimeHostSupervisor);
-    fail(error instanceof Error ? error.message : m.serverNotReady());
+    // Keep an interactive local diagnostic reachable through the usual
+    // bind and child checks. Services and replacement trials still fail.
+    if (error instanceof WorkerStartupError && process.stdout.isTTY && !options.noOpen
+      && isLoopbackHostname(options.hostname) && !relaunch.isReplacementStart()) {
+      repairMessage = error.message;
+    } else {
+      await stopAll(serverProcess, tailscaleProcessRef.current, runtimeHostSupervisor);
+      fail(error instanceof Error ? error.message : m.serverNotReady());
+    }
   }
 
   // Verify the kernel-visible bind after readiness. This catches a launcher or
@@ -1458,6 +1467,18 @@ async function main() {
     if (relaunch.hasTrial()) throw new Error("The replacement Viewer exited as it became ready.");
     await stopStartedProcesses();
     process.exit(serverProcess.state.sawAddressInUse ? 1 : (serverProcess.child.exitCode ?? 1));
+  }
+  if (repairMessage) {
+    const failure = { state: "failed", error: { kind: "message", text: repairMessage } };
+    record.set("web", failure);
+    record.set("launcher", failure);
+    startupLock.release();
+    startupOutput.release();
+    console.error(repairMessage);
+    const url = localUrl(options, runtime);
+    console.error(m.bannerOpenUrl(url));
+    await openBrowser(url);
+    return;
   }
   record.set("web", { state: "healthy", error: null });
   // Rotation is a one-shot operator action. Recovery and restart keep the

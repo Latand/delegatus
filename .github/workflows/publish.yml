@@ -413,9 +413,21 @@ jobs:
           bun test ./scripts/braces-patch.test.ts
           bun test ./bin/server-runtime.test.ts ./bin/mcp-server.test.ts ./docs/media/issue-626/evidence.test.ts
 
+      # The updater and inherited agent launcher run code from the
+      # downloading installation. Pin the source of the published 2.9.0.
+      - uses: actions/checkout@v4
+        with:
+          ref: 39ba3ad844533ff639b143c3707a1fb1fd1dd14c
+          path: previous-release
+          persist-credentials: false
+      - name: Install the 2.9.0 updater's dependencies
+        working-directory: previous-release
+        run: bun install --frozen-lockfile --ignore-scripts
+
       - name: Verify installed package MCP tools and audio before publication
         if: steps.registry.outputs.exists == 'false'
         env:
+          LLV_PREVIOUS_RELEASE: ${{ github.workspace }}/previous-release
           HOME: ${{ runner.temp }}/package-home
           XDG_CONFIG_HOME: ${{ runner.temp }}/package-config
           LLV_STATE_DIR: ${{ runner.temp }}/package-state
@@ -604,6 +616,35 @@ jobs:
           cat "$error_file" >&2
           echo "Timed out waiting for ${PACKAGE_NAME}@${PACKAGE_VERSION} to become visible" >&2
           exit 1
+
+      - name: Install the signed release through the 2.9.0 updater
+        working-directory: previous-release
+        timeout-minutes: 6
+        env:
+          RELEASE_REVISION: ${{ needs.verify-tag.outputs.revision }}
+          PACKAGE_VERSION: ${{ steps.registry.outputs.package_version }}
+          DELEGATUS_AGENT_CPU: "off"
+          DELEGATUS_CPU_PRESSURE: "off"
+        run: |
+          set -euo pipefail
+          sandbox="$(mktemp -d "$RUNNER_TEMP/previous-update.XXXXXX")"
+          export HOME="$sandbox/home" XDG_CONFIG_HOME="$sandbox/config" LLV_STATE_DIR="$sandbox/state" TMPDIR="$sandbox/tmp"
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR" "$TMPDIR"
+          bun -e '
+            const { PackageRunner } = await import("./src/lib/selfUpdate/package.ts");
+            const { readFileSync } = await import("node:fs");
+            const { TMPDIR, PACKAGE_VERSION: version, RELEASE_REVISION: target } = process.env;
+            const record = { installRoot: process.cwd(), releasesDir: TMPDIR, releasePointer: TMPDIR + "/release.json" };
+            const runner = new PackageRunner(record, process.execPath, {
+              HOME: process.env.HOME, PATH: process.env.PATH, TMPDIR, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+              LLV_STATE_DIR: process.env.LLV_STATE_DIR,
+            }, TMPDIR, () => {});
+            await runner.start(target, { version });
+            if (runner.state.state !== "done") throw Error(runner.state.steps.find(s => s.failure)?.failure.text || "Update failed");
+            const selected = JSON.parse(readFileSync(record.releasePointer));
+            if (selected.sha !== target || selected.version !== version) throw Error("Unexpected update target");
+            console.log("2.9.0 installed the verified release", version, target);
+          '
 
       - name: Record immutable release for the macOS check
         shell: bash

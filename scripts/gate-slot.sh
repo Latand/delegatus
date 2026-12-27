@@ -40,6 +40,14 @@ if [[ ${1:-} == --record || ${1:-} == --wait ]]; then
 fi
 admit_bun=("$gate_bun")
 owned_bun=("$gate_bun")
+# The 2.9.0 agent launcher redirects a bare cpu-admission.ts --wait or
+# --claim to a partial source tree. Keep its pinned interpreter and use
+# Bun's explicit run form for the complete helper shipped with this gate.
+if [[ $gate_bun == */.cache/delegatus/gate-admission/*/bun &&
+      $(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) == */dist/gate ]] &&
+    grep -Fq '/dist/standalone/scripts/cpu-admission.ts' "$gate_bun"; then
+  admit_bun+=(run)
+fi
 if [[ ${1:-} == --isolated-wrapper ]]; then
   shift
   [[ -n ${LLV_ISOLATED_SOURCE:-} && ${LLV_GATE_RUNNER:-} == off &&

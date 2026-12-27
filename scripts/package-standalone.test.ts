@@ -64,8 +64,9 @@ test("npm preserves assembled entries when Next traces the checkout ignore file"
       expect(fs.existsSync(path.join(installed, "dist/standalone", file))).toBe(true);
     }
     expect(await auditPackagedEntryImports(installed)).toBe(10);
+    expect(await smokeMcp(process.execPath, [path.join(installed, "bin/entry.mjs")], { cwd: path.join(installed, "dist/standalone"), env }, 5_000)).toBe(1);
     expect(await smokeMcp(process.execPath, ["bin/entry.mjs"], { cwd: path.join(installed, "dist/standalone"), env }, 5_000)).toBe(1);
-    fs.unlinkSync(path.join(installed, "dist/standalone/dist/mcp-server.mjs"));
+    fs.unlinkSync(path.join(installed, "dist/mcp-server.mjs"));
     await expect(auditPackagedEntryImports(installed)).rejects.toThrow(/packaged (?:import|entry module) missing/);
   } finally { fs.rmSync(work, { recursive: true, force: true }); }
 }, 60_000);

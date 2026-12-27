@@ -9,8 +9,12 @@ export async function assembleStandaloneRuntime(root, standalone) {
   }
   const bundles = join(standalone, "dist");
   await mkdir(bundles, { recursive: true });
-  for (const bundle of ["mcp-server.mjs", "runtime-host.mjs", "gate"]) {
-    await cp(join(root, "dist", bundle), join(bundles, bundle), { recursive: true });
+  await cp(join(root, "dist/gate"), join(bundles, "gate"), { recursive: true });
+  // The installed CLI and standalone launchers share one pair of bundles.
+  // Keep the nested entry paths for workers and spawned agents. Copying both
+  // bundles twice puts the tarball over the 2.9.0 updater's 64 MiB ceiling.
+  for (const bundle of ["mcp-server.mjs", "runtime-host.mjs"]) {
+    await writeFile(join(bundles, bundle), `import "../../${bundle}";\n`);
   }
   // A broad Next trace can copy the checkout's .gitignore here. npm applies
   // that nested file even though package.json includes the outer dist tree,
