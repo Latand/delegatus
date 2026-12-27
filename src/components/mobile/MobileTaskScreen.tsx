@@ -1020,7 +1020,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
       const currentFile = current ? stageFile(pipeline, current) : null;
       const stageName = current ? stageNames(t, pipeline).get(current) ?? current : "";
       const acting = lane.acting(pipeline);
-      const icons = { pause: Pause, resume: Play, archive: CircleX } as const;
+      const icons = { pause: Pause, stopNow: CircleX, resume: Play, archive: CircleX } as const;
       const laneTitle = cleanTitle(pipelineTitle(t, pipeline), 90);
       const finish = finishesTaskOffer(pipeline, taskId, lanes.map((summary) => summary.pipeline));
       return (
@@ -1081,12 +1081,12 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
                   key={spec.key}
                   icon={<Icon className="h-[18px] w-[18px]" aria-hidden />}
                   label={t(`mobile2.pipeline.${spec.key}`)}
-                  danger={spec.key === "archive"}
+                  danger={spec.key === "archive" || spec.key === "stopNow"}
                   disabled={Boolean(acting)}
                   onSelect={() => {
                     close();
                     if (spec.key === "archive") lane.closeLane(pipeline);
-                    else lane.start(pipeline, spec.action);
+                    else lane.start(pipeline, spec.action, spec.key === "stopNow");
                   }}
                   attrs={{ "data-phone-task-lane-action": spec.key, "data-mobile2-pipeline-patch": spec.action }}
                 />

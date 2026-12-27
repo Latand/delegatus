@@ -90,3 +90,9 @@ test("the finishes-the-task check says it at once, hands the port the flipped re
   expect(shown.at(-1)).toEqual([translate("en", "pipelineBlock.finish.failed", { title: "Ship it", error: "store busy" }), true]);
   expect(sent).toHaveLength(1);
 });
+
+test("resume has no optimistic running state while a stopped turn is awaiting settlement", () => {
+  const paused = lane({ state: "paused", pausedState: "running",
+    cursor: { stageId: "build", state: "running" }, runs: [{ stageId: "build", attempts: [{ suspension: { reason: "pause" } }] }] } as unknown as Partial<Pipeline>);
+  expect(predictedPauseResume(paused, "resume", "2026-10-16T10:01:00.000Z")).toBeNull();
+});
