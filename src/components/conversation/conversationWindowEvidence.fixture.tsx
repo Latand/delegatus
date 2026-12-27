@@ -59,7 +59,7 @@ import { ImagePane } from "@/components/preview/ImagePane";
 import { createFeedSession, splitInboxBatchFeed, buildFeed, type Item } from "@/components/feed/parse";
 import { codexHistoryCorpus, codexHistorySeams, historyCall } from "@/components/feed/__fixtures__/codexHistory";
 import { LogFeed } from "@/components/LogFeed";
-import { appendComposerDraft, RuntimeComposerReceipts, ConversationComposer } from "@/components/ConversationComposer";
+import { appendComposerDraft, RuntimeComposerReceipts, ConversationComposer, writePendingDeliveries } from "@/components/ConversationComposer";
 import { setLogFeedDependenciesForTests } from "@/components/logFeedDependencies";
 import { setConversationComposerRuntimeDependenciesForTests } from "@/components/conversationComposerRuntime";
 import { setRuntimeBusForTests, setRuntimeUiEnabledForTests, type RuntimeBusState } from "@/hooks/runtimeBus";
@@ -67,6 +67,7 @@ import { ConversationAttention } from "@/components/runtime/ConversationAttentio
 import { emptyStore, type RuntimeAttention } from "@/components/runtime/runtimeModel";
 import type { RuntimeSession } from "@/lib/runtime/contracts";
 import { conversationIdentity } from "@/lib/accounts/identity";
+import { installComposerStorageForTests } from "@/test-helpers/composerStorage";
 import { composerSubmissionPayloads } from "@/lib/composerSubmissionPayloads";
 import { OVERVIEW_CONTEXT, OVERVIEW_SLICE, viewBus } from "@/hooks/viewPresenceBus";
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
@@ -600,6 +601,7 @@ const LIFE_SESSION = () => ({
       structuredAttention: false,
       imageInput: { supported: true },
       runtimeSettings: { perTurnEffort: true, perTurnModel: false },
+      ...(params.has("queue") ? { nativeQueue: true } : {}),
     },
     activeTurnId: null,
   },
@@ -2394,6 +2396,59 @@ function installDeliveredMessages(conversationId: string, steps: readonly Step[]
   }) as typeof fetch;
 }
 
+/* Messages the composer still answers for (operator, 2026-12-25), in the
+   conversation `conversationId`. `notices=one|long|three|six` keeps copies in this
+   browser whose rows are gone, so the composer says it over the field: one the
+   server refused, one nobody confirmed, one that was never handed over.
+   `states=1` puts a sending, an unconfirmed and a failed message in the feed.
+   A private window of WebKit stores no files, so `memory=1` keeps the copies in
+   the page. */
+const NOTICE_WORDS = {
+  en: { refused: "Is it ready?", failed: "Put the new prices on the site.", reason: "the recipient changed before dispatch", long: "Tell me how the move to version 19 goes, stage by stage: what is finished, what is left, and who has to look at the receipts before we switch the shop over.",
+    unknown: "And check the printer at the second till.", local: "Leave the night report as it is.",
+    rows: ["Send me the totals for November.", "Did the refund for order 1184 go out?", "Print the labels again, please."] },
+  uk: { refused: "Уже готово?", failed: "Постав нові ціни на сайт.", reason: "одержувач змінився до початку доставки", long: "Розкажи, як іде перехід на версію 19, по етапах: що зроблено, що лишилося і хто має переглянути чеки, перш ніж ми переведемо магазин.",
+    unknown: "І перевір принтер на другій касі.", local: "Нічний звіт лиши як є.",
+    rows: ["Надішли мені підсумки за листопад.", "Чи пішло повернення за замовлення 1184?", "Надрукуй етикетки ще раз, будь ласка."] },
+} as const;
+
+/* `queue=1`: two messages wait in Codex's own queue. */
+const waitingQueue = (conversationId: string, lang: "en" | "uk") => NOTICE_WORDS[lang].rows.slice(0, 2).map((text, index): NativeQueueRecord => ({
+  ...consumedQueueEntry(`queued-${index}`, false), conversationId, binding: { threadId: "thread-timeline", accountId: "account-a" },
+  versions: [{ revision: 1, operationId: `queued-${index}`, text, images: [], contentDigest: `digest-${index}`, input: [{ type: "text", text, text_elements: [] }] }],
+}));
+
+async function keepUndelivered(conversationId: string, lang: "en" | "uk"): Promise<void> {
+  const words = NOTICE_WORDS[lang], asked = params.get("notices");
+  const keep = async (key: string, text: string, ending: "refused" | "unknown" | "local") => {
+    const ref = await composerSubmissionPayloads.retain({ conversationId, key }, { text, images: [], files: [] });
+    if (ending === "local") return;
+    await composerSubmissionPayloads.seal(ref, { route: "runtime", body: { conversationId, text, idempotencyKey: key } });
+    await composerSubmissionPayloads.beginAttempt(ref);
+    composerSubmissionPayloads.consumeAttempt(ref);
+    if (ending === "refused") await composerSubmissionPayloads.refuse(ref, { status: 503, reason: words.reason });
+    else await composerSubmissionPayloads.observe(ref, { operationId: `op-${key}`, idempotencyKey: key, conversationId, revision: 1, status: "queued", at: "2026-12-22T09:20:00.000Z" });
+  };
+  if (asked) await keep("notice-refused", asked === "one" ? words.refused : words.long, "refused");
+  if (asked === "three") {
+    await keep("notice-unknown", words.unknown, "unknown");
+    await keep("notice-local", words.local, "local");
+  }
+  if (asked === "six") for (const [index, text] of [words.unknown, words.local, ...words.rows].entries()) await keep(`notice-${index}`, text, index % 2 ? "refused" : "unknown");
+}
+
+/* Sent from the composer on screen: one it finds when it opens it asks about first. */
+function sendStates(conversationId: string, lang: "en" | "uk"): void {
+  NOTICE_WORDS[lang].rows.forEach((text, index) => {
+    const id = `row-${index}`, at = Date.now() - (4 - index) * 1_000;
+    enqueueOutbox(conversationId, { id, text, images: 0, at });
+    updateOutbox(conversationId, id, index === 0 ? { state: "delivering", dispatchedAt: at, operationId: `op-${id}`,
+      deliveryReceipt: { operationId: `op-${id}`, idempotencyKey: id, conversationId, kind: "send", status: "pending", revision: 1, text, at: new Date(at).toISOString() } as RuntimeReceipt }
+      : index === 1 ? { state: "delivering", dispatchedAt: at, deliveryUncertain: true }
+        : { state: "failed", error: "recipient replaced", settledAt: at });
+  });
+}
+
 function mountTimeline(root: HTMLElement): void {
   const engine: Engine = params.get("engine") === "codex" ? "codex" : "claude";
   const lang = params.get("lang") === "uk" ? "uk" : "en";
@@ -2426,6 +2481,8 @@ function mountTimeline(root: HTMLElement): void {
     model: engine === "claude" ? "claude-opus-5-6" : "gpt-6.3-astra", cwd: "/workspace/demo", userAuthored: true,
     proc: "running", activity: running ? "live" : "idle", mtime: Date.now() / 1000,
     lastTurn: { startedAt: start, endedAt: running ? null : Date.now() - 5_000 }, pendingQuestion: null, waitingInput: null,
+    /* `hold=1`: a message waits because the account it was to go from refused. */
+    ...(params.has("hold") ? { switchHold: { targetAccountId: "default", reason: "target account requires authentication", since: "2026-12-22T09:00:00.000Z" } } : {}),
   }) as unknown as FileEntry;
   let state!: RuntimeBusState;
   let tail!: LogTailState;
@@ -2452,6 +2509,10 @@ function mountTimeline(root: HTMLElement): void {
     start: () => undefined, stop: () => undefined, refresh: async () => true,
   });
   setLogFeedDependenciesForTests({ useLogTail: () => useSyncExternalStore(subscribe, () => tail, () => tail) });
+  if (params.has("memory")) {
+    Object.defineProperty(window, "indexedDB", { value: undefined, writable: true, configurable: true });
+    installComposerStorageForTests();
+  }
   installFakeComposerHost();
   installDeliveredMessages(conversationId, steps, lang);
   if (params.get("agent") !== "starting") publishConversationAvailability(new Set([REVIEWER]), new Map([["native-1", REVIEWER]]));
@@ -2463,7 +2524,24 @@ function mountTimeline(root: HTMLElement): void {
       reason: "delivery was started by an earlier executor; whether it reached the recipient is unverified", resend: "verify-first",
     } as RuntimeReceipt];
   }
+  /* `failed=1`: a message the server refused, which the composer counts and lists. */
+  const words = NOTICE_WORDS[lang];
+  if (params.has("failed")) fakeHost.receipts = [...fakeHost.receipts, {
+    operationId: "timeline-failed", idempotencyKey: "timeline-failed-key", conversationId, kind: "send", status: "failed", revision: 2,
+    text: words.failed, at: new Date(Date.now() - 30_000).toISOString(), reason: words.reason, resend: "safe",
+  } as RuntimeReceipt];
   if (params.has("refuse")) fakeHost.scenario = "safe-failure";
+  if (params.has("queue")) {
+    const answer = window.fetch, entries = waitingQueue(conversationId, lang);
+    window.fetch = (async (input, init) => String(input).startsWith("/api/runtime/queue")
+      ? Response.json({ entries, native: { threadId: "thread-timeline", stale: false, items: [] } }) : answer(input, init)) as typeof fetch;
+  }
+  /* `slow=1`: a message with a picture is still unanswered after a reload, and the server's reads before the next send wait. */
+  if (params.has("slow")) {
+    writePendingDeliveries(conversationId, [{ key: "timeline-earlier", text: words.refused, images: [], payloadComplete: false }]);
+    const answer = window.fetch;
+    window.fetch = (async (input, init) => String(input).startsWith("/api/orchestrator/seat?") ? new Promise<Response>(() => {}) : answer(input, init)) as typeof fetch;
+  }
   /* `dictate=1` answers a recording with words, `dictate=fail` with nothing. */
   if (params.has("dictate")) {
     const answer = window.fetch;
@@ -2529,7 +2607,11 @@ function mountTimeline(root: HTMLElement): void {
     <FinishedAgentView file={file()} surface={surface} width={params.has("column") ? "max-w-[420px]" : ""} />
     {params.has("voice") ? <VoiceCompanionHost project="demo" mobile={window.innerWidth < 768} /> : null}
   </>);
-  render();
+  if (params.has("notices") || params.has("states")) void keepUndelivered(conversationId, lang).then(() => {
+    render();
+    if (params.has("states")) window.setTimeout(() => sendStates(conversationId, lang), 50);
+  });
+  else render();
 }
 const timelineStepsLast = (lang: "en" | "uk") => { const last = timelineSteps(lang, "done", []).at(-1)!; return "say" in last ? last.say : ""; };
 
