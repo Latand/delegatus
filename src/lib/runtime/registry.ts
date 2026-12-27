@@ -960,13 +960,15 @@ async function seatStopGuard(entry: AgentRegistryEntry, { protectedSeat, signatu
   if (!protectedSeat) return () => orchestratorSeatStoreSignature() === signature;
   const version = orphanArtifactVersion(entry);
   const engine = entry.key.engine;
-  if (!version || !entry.artifactPath || (engine !== "claude" && engine !== "codex")) return "a transcript that cannot be read";
-  if (host.pendingAttention.length) return "an unanswered permission or question";
-  if (host.activeTurnRef && !structuredHostOrphaned(entry)) return "an open turn";
+  const hold = (detail: string, proven: boolean) => ({ detail, proven });
+  if (host.pendingAttention.length) return hold("an unanswered permission or question", true);
+  if (!version || !entry.artifactPath || (engine !== "claude" && engine !== "codex"))
+    return hold("a transcript that cannot be read", false);
+  if (host.activeTurnRef && !structuredHostOrphaned(entry)) return hold("an open turn", true);
   const evidence = await readTranscriptCutEvidence(engine, entry.artifactPath);
-  if (!evidence.verified) return "a transcript that cannot be read";
+  if (!evidence.verified) return hold("a transcript that cannot be read", false);
   if (evidence.turn !== "terminal"
-    || host.activeTurnRef && !await abandonedTurnEnded(engine, entry.key.sessionId, entry.artifactPath)) return "a turn not proven finished";
+    || host.activeTurnRef && !await abandonedTurnEnded(engine, entry.key.sessionId, entry.artifactPath)) return hold("a turn not proven finished", evidence.turn === "busy");
   return (current: AgentRegistryEntry | undefined) => !!current?.structuredHost
     && (current.structuredHost.activeTurnRef ?? null) === (host.activeTurnRef ?? null) && !current.structuredHost.pendingAttention.length
     && current.artifactPath === entry.artifactPath && orphanArtifactVersion(current) === version;
@@ -997,7 +999,7 @@ async function terminateVerifiedStructuredOrphan(
   if (!entry) return false;
   const custody = structuredCustodyIdentity(entry);
   const seatIdle = await seatStopGuard(entry, orphanSeatEvidence(snapshot));
-  if (typeof seatIdle === "string") return false;
+  if (typeof seatIdle !== "function") return false;
   // Every recovery caller shares this fence, including terminal rows and
   // skipped adoption. A closed foreground turn does not settle native jobs.
   // A proven-dead root still owes the existing captured-descendant cleanup.
@@ -1302,7 +1304,7 @@ export type OrphanedStructuredHostStop =
   /** The row is no orphan any more (claimed again, ended, or retired) by the
       time the stop looked; the caller reads it again. */
   | { state: "not-orphaned" }
-  | { state: "grace"; protectedSeat: boolean; detail: string; until: number }
+  | { state: "grace"; protectedSeat: boolean; detail: string; until: number | null }
   /** The stop cannot proceed now. `until` bounds how long a send stays held
       behind it; `firstObserved` is true for the call that recorded the first
       refusal of this orphan, which raises the alarm. */
@@ -1382,11 +1384,14 @@ export async function stopOrphanedStructuredHost(
   const custody = structuredCustodyIdentity(entry);
   const now = options.now();
   const seatIdle = await seatStopGuard(entry, seat);
-  const work = typeof seatIdle === "string" ? null : await orphanedHostInFlightWork(entry, now, seat.protectedSeat);
-  if (typeof seatIdle === "string" || work && !work.background.length && seat.protectedSeat) {
-    return { state: "grace", protectedSeat: true, until: now + options.graceMs,
-      detail: `the orchestrator engine still holds ${typeof seatIdle === "string" ? seatIdle : work!.detail}; waiting for settlement or exit` };
+  // An inconclusive read forbids a signal. Only proven work renews a send.
+  if (typeof seatIdle !== "function") {
+    return { state: "grace", protectedSeat: true, until: seatIdle.proven ? now + options.graceMs : null,
+      detail: `the orchestrator engine still holds ${seatIdle.detail}; waiting for settlement or exit` };
   }
+  const work = await orphanedHostInFlightWork(entry, now, seat.protectedSeat);
+  if (work && !work.background.length && seat.protectedSeat)
+    return { state: "grace", protectedSeat: true, until: null, detail: work.detail };
   const inFlight = work?.detail ?? null;
   if (inFlight) {
     const observed = await orphanedHostFirstObservedAt(registry.filename, rowKey, engine, now);

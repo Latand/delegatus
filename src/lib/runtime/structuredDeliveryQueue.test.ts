@@ -4943,8 +4943,9 @@ test("native handover custody follows a new batch owner without blocking its nex
   Object.assign(h.engine, { supportsQueuedSend: true, usesNativeInputIdentity: true, acceptsInputDuringTurn: true });
   let finish!: (receipt: DeliveryReceipt) => void;
   const pending = new Promise<DeliveryReceipt>(resolve => { finish = resolve; });
-  h.engine.send = async (entry, _proof, authorize) => {
+  h.engine.send = async (entry, _proof, authorize, timing) => {
     authorize?.(); h.sends.push(entry);
+    timing?.("claude-write-end");
     return entry.id === "inbox-0" ? pending : { outcome: "steered", turnId: "inbox-0" };
   };
   try {

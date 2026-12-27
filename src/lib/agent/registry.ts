@@ -15412,11 +15412,13 @@ export class AgentRegistry {
       // A restart can lose the actuation section between a released claim
       // and its journal admission. Recovery may spend a pass resuming the
       // host. Keep the claim in order until the journal or settlement speaks.
-      if (conversation.migration?.phase === "rolled-back") {
+      const orderedRecovery = conversation.migration?.phase === "rolled-back" || delivery.recoveryIntent === "reclaimed-host";
+      if (orderedRecovery || admitted) {
         for (const identity of identities) {
           for (const key of registryOpenDeliveryKeys(file, identity, ["delivery-uncertain"], "", 100)) {
             const earlier = file.heldDeliveries[key]!;
-            if (earlier.generationId === generationId && compareDeliveryAdmission(earlier, delivery) < 0
+            if ((orderedRecovery || earlier.recoveryIntent === "reclaimed-host")
+              && earlier.generationId === generationId && compareDeliveryAdmission(earlier, delivery) < 0
               && !admitted?.has(earlier.command.operationId)) return null;
           }
         }

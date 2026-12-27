@@ -1272,7 +1272,8 @@ test("a live turn renews its boundary deadline without inventing a lost wake, th
   expect(journal.ops.get("long-followup")?.status).toBe("delivered");
 });
 
-test.each(["waiting", "single input", "unanswered", "late", "confirmed", "lost reply", "ordinary", "foreign", "revoked"] as const)(
+test.each(["waiting", "single input", "unanswered", "late", "confirmed", "lost reply", "ordinary", "foreign", "revoked",
+  "prewrite refusal", "delayed write", "large", "external"] as const)(
   "a bound urgent relay at the next supported tool boundary (%s)", async scenario => {
     const { bindLegatusRelay } = await import("@/lib/monitor/legatusRelay");
     const time = clock();
@@ -1287,17 +1288,31 @@ test.each(["waiting", "single input", "unanswered", "late", "confirmed", "lost r
     const fenced = deferred<void>();
     const release = deferred<void>();
     const arrived = deferred<void>();
-    const detached = scenario === "unanswered" || scenario === "late" || scenario === "confirmed";
+    const prewrite = scenario === "prewrite refusal" || scenario === "delayed write";
+    const detached = prewrite || scenario === "large" || scenario === "external"
+      || scenario === "unanswered" || scenario === "late" || scenario === "confirmed";
+    let idle = false;
+    let pendingWrite = prewrite;
+    const written = deferred<void>();
+    const requeued = deferred<void>();
     let attention = !detached;
     let revoked = false;
     const writes: string[][] = [];
-    const host = fakeHost(delivered, () => attention
+    const host = fakeHost(delivered, () => idle ? idleState() : attention
       ? { ...idleState("running"), status: "attention", pendingAttention: ["permission"] } : idleState("running"));
     Object.assign(host.engine, { supportsSteer: false, supportsQueuedSend: scenario !== "single input", coalescesQueuedInput: true,
       sendWaitsForRunningTurn: true, acceptsInputDuringTurn: true, usesNativeInputIdentity: scenario !== "single input" });
-    host.engine.send = async (entry, _dispatch, authorize) => {
+    host.engine.send = async (entry, _dispatch, authorize, timing) => {
       authorize?.();
+      if (pendingWrite && entry.id === "earlier") {
+        await release.promise;
+        pendingWrite = false;
+        if (scenario === "prewrite refusal") return { outcome: "rejected", reason: "stale-turn",
+          refusal: "claude-native-broker/admission: persistence-pending" };
+      }
       writes.push(entry.parts?.map(part => part.operationId) ?? [entry.id]);
+      timing?.("claude-write-end");
+      written.resolve();
       if (detached && entry.id === "earlier") return first.promise;
       return delivered();
     };
@@ -1320,13 +1335,16 @@ test.each(["waiting", "single input", "unanswered", "late", "confirmed", "lost r
           await release.promise;
           throw new RuntimeHostUnavailableError("runtime host request timed out");
         }
+        if (args[0] === "earlier" && args[1] === "queued") requeued.resolve();
         if (args[0] === relay && TERMINAL.has(args[1])) arrived.resolve();
       },
     }), { [recipient]: host.engine }, { now: time.now });
     try {
       journal.admit("earlier", recipient, "steer-or-queue");
+      if (scenario === "large") journal.ops.get("earlier")!.text = "a".repeat(31_600);
       await queue.drain();
       journal.admit(relay, recipient, "steer-or-queue");
+      if (scenario === "large") journal.ops.get(relay)!.text = "b".repeat(500);
       progress.note(relay, recipient, { waitReason: "queued", nextWakeMs: 1000 });
       if (scenario === "single input") journal.admit("later", recipient, "steer-or-queue");
       if (attention) {
@@ -1346,6 +1364,13 @@ test.each(["waiting", "single input", "unanswered", "late", "confirmed", "lost r
         expect(writes).toEqual([]);
       }
       await queue.drain({ safety: true });
+      if (prewrite) {
+        expect(writes).toEqual([]);
+        expect(journal.ops.get(relay)?.status).toBe("queued");
+        release.resolve();
+        await (scenario === "prewrite refusal" ? requeued.promise : written.promise);
+        for (let pass = 0; pass < 3; pass++) await queue.drain();
+      }
       if (scenario === "revoked") {
         expect(writes).toEqual([]);
         await arrived.promise;
@@ -1363,12 +1388,27 @@ test.each(["waiting", "single input", "unanswered", "late", "confirmed", "lost r
       if (!detached) expect(writes).toHaveLength(1);
       expect(progress.get(relay)?.wakeLostAt).toBeNull();
       await arrived.promise;
-      if (scenario === "late") first.resolve(await delivered());
+      if (scenario === "external") {
+        await source.transition("earlier", "delivered", { turnId: "running" });
+        time.advance(11 * 60_000);
+        idle = true;
+        journal.admit("later", recipient, "steer-or-queue");
+        await queue.tick();
+        await queue.drain();
+        expect(writes.flat()).toEqual(["earlier", relay, "later"]);
+        const before = journal.transitions.filter(([id]) => id === "earlier");
+        first.resolve({ outcome: "rejected", reason: "stale-turn" });
+        await queue.drain();
+        expect(journal.transitions.filter(([id]) => id === "earlier")).toEqual(before);
+        expect(writes.flat()).toEqual(["earlier", relay, "later"]);
+        return;
+      }
+      if (scenario === "late" || prewrite) first.resolve(await delivered());
       if (scenario === "single input") expect(journal.ops.get("later")?.status).toBe("queued");
       time.advance(39 * 60_000);
       await queue.tick();
       await queue.drain();
-      expect(journal.ops.get("earlier")?.status).toBe(scenario === "unanswered" ? "uncertain" : "delivered");
+      expect(journal.ops.get("earlier")?.status).toBe(scenario === "unanswered" || scenario === "large" ? "uncertain" : "delivered");
       expect(journal.ops.get(relay)?.status).toBe("delivered");
       expect(writes.flat()).toEqual(["earlier", relay]);
     } finally { release.resolve(); first.resolve(await delivered()); queue.retire(); progress.close(); }

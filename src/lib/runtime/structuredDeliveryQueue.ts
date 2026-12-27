@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { hostControlFactsFromHealth, sameHostControlRoute, type HostControlFacts } from "@/lib/agentState/control";
 import { DELIVERY_ATTEMPT_LIMIT } from "@/lib/accounts/migration/contracts";
 import type { ConfirmedSendEvidence } from "./confirmedSend";
-import { operatorResumeDeadline, resumingHere, SEND_LOST_REASON, SEND_SETTLEMENT_WINDOW_MS } from "./sendSettlement";
+import { operatorResumeDeadline, protectedOrphanWorking, resumingHere, SEND_LOST_REASON, SEND_SETTLEMENT_WINDOW_MS } from "./sendSettlement";
 import { DELIVERY_NEVER_HANDED_OVER, DELIVERY_UNVERIFIED_AFTER_ACTUATION, INJECTION_UNVERIFIED_AFTER_ACTUATION } from "./unverifiedDeliveryReasons";
 import { withHostStopOrigin } from "./hostExit";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -998,6 +998,9 @@ export class StructuredDeliveryQueue {
   private readonly activeSteers = new Map<string, { conversationId: string; turnId: string; settling: Promise<void>;
     /** This host binds each admitted input to durable native identity. */
     nativeHost?: EngineHost;
+    /** Shared by all members of one host input. Admission may still refuse
+        without writing until the broker reports the end of the write. */
+    nativeWrite?: { written: boolean };
     /** A later native input reached the same engine, ending the boundary wait. */
     confirmationDue?: number;
     /** Written to a running turn that reads it at its next tool boundary. */
@@ -1755,6 +1758,12 @@ export class StructuredDeliveryQueue {
     catch (error) { this.diagnosticError("[structured delivery] progress record failed", { error: failureReason(error) }); }
   }
 
+  private observeWrite(write: { written: boolean }, mark: DeliveryTimingMark): void {
+    if (mark !== "claude-write-end" || write.written) return;
+    write.written = true;
+    if (!this.retirementExecutor.retired) this.retrySoon();
+  }
+
   private markTiming(operationId: string, mark: DeliveryTimingMark, at = new Date(this.timing.now()).toISOString()): void {
     try { this.port.progress?.mark?.(operationId, mark, at); }
     catch { /* Diagnostics cannot affect delivery. */ }
@@ -2223,10 +2232,20 @@ export class StructuredDeliveryQueue {
         && host.supportsSteer === false
         && this.port.coalescesConversation?.(effect.conversationId) === true && !!this.port.bindDeliveryBatch;
     };
-    // Choose a bounded membership set before any selected message is claimed
-    // `delivering`. Overflow stays in its existing queued slot for the next
-    // turn, so a large inbox adds no claim/requeue write cycle.
-    const coalescingEffects = effects.filter(canCoalesce) as SendEffect[];
+    // Terminal receipts disappear from the outbox. Verify their own key
+    // before retiring an observer whose original host promise never answered.
+    for (const [id, active] of this.activeSteers) {
+      if (!active.nativeWrite || active.conversationId !== conversationId || durableStatuses.has(id)) continue;
+      const status = await readEvidenceWithin(() => this.port.status?.(id), this.timing.reconcileReadMs);
+      if (this.activeSteers.get(id) !== active || !status.readable || !status.value
+        || !TERMINAL_DELIVERY_STATUSES.has(status.value.status)) continue;
+      this.activeSteers.delete(id);
+      this.settleProgress(id, status.value.status, status.value.reason);
+    }
+    // Select before claiming. Overflow stays queued for the next turn.
+    // A previous handover keeps its receipt check below, but takes no
+    // bytes or member slots from the next writable batch.
+    const coalescingEffects = effects.filter(effect => !this.activeSteers.has(effect.operationId) && canCoalesce(effect)) as SendEffect[];
     let urgentThrough: number | undefined;
     const coalescingBacklog = new Map(coalescingEffects.map(effect => [effect.operationId, effect] as const));
     if (coalescingEffects.length) {
@@ -2331,10 +2350,12 @@ export class StructuredDeliveryQueue {
           catch (error) { memberRefused = p; throw error; }
         }
       };
+      const nativeWrite = { written: false };
       const receive = async (): Promise<{ receipt: DeliveryReceipt } | { error: unknown }> => {
         try {
           authorize();
           const observeTiming: DeliveryTimingObserver = mark => {
+            this.observeWrite(nativeWrite, mark);
             for (const p of selected) this.markTiming(p.effect.operationId, mark);
           };
           observeTiming("host-send");
@@ -2352,6 +2373,7 @@ export class StructuredDeliveryQueue {
         }
         let stopped = remaining.length > 0;
         for (const p of selected) {
+          if ((attemptTurnId != null || nativeDetached) && this.activeSteers.get(p.effect.operationId)?.nativeWrite !== nativeWrite) continue;
           this.firstDispatches.delete(p.effect.operationId);
           this.noteWait(p.effect, "dispatching", { lane, detail: `handed over in one message with ${selected.length - 1} others` });
           if ("error" in outcome && !(outcome.error instanceof StructuredDispatchDeferredError)
@@ -2367,14 +2389,16 @@ export class StructuredDeliveryQueue {
         && first.host.sendWaitsForRunningTurn === true;
       if (attemptTurnId != null || nativeDetached) {
         const settling = receive().then(settle).then(() => undefined).finally(() => {
-          for (const p of selected) this.activeSteers.delete(p.effect.operationId);
+          for (const p of selected) {
+            if (this.activeSteers.get(p.effect.operationId)?.nativeWrite === nativeWrite) this.activeSteers.delete(p.effect.operationId);
+          }
           this.retrySoon();
         });
         for (const p of selected) {
           this.firstDispatches.delete(p.effect.operationId);
           this.activeSteers.set(p.effect.operationId, { conversationId: p.effect.conversationId,
-            turnId: attemptTurnId ?? composed.entry.id, nativeHost: first.host, awaitsToolBoundary: true, settling });
-          this.noteWait(p.effect, "dispatching", { wake: "none", detail: "written to the running turn; awaiting native receipt" });
+            turnId: attemptTurnId ?? composed.entry.id, nativeHost: first.host, nativeWrite, awaitsToolBoundary: true, settling });
+          this.noteWait(p.effect, "dispatching", { wake: "none", detail: "waiting for native admission or its receipt" });
         }
         void settling.catch(() => undefined);
         return remaining.length > 0;
@@ -2656,6 +2680,10 @@ export class StructuredDeliveryQueue {
       if (this.activeInjections.has(effect.operationId)) continue;
       const handedOver = this.activeSteers.get(effect.operationId);
       if (handedOver) {
+        if (handedOver.nativeWrite && !handedOver.nativeWrite.written) {
+          blockRest("conversation-busy", "event", "an earlier native input is awaiting admission");
+          return true;
+        }
         if (handedOver.confirmationDue !== undefined) {
           if (this.timing.now() >= handedOver.confirmationDue && durable?.status === "delivering") {
             await this.settleUnanswered(effect.operationId, DELIVERY_UNVERIFIED_AFTER_ACTUATION, undefined,
@@ -2745,7 +2773,9 @@ export class StructuredDeliveryQueue {
         await this.terminalizeUnverified(effect.operationId, DELIVERY_UNVERIFIED_AFTER_ACTUATION);
         continue;
       }
-      const resumeDeadline = isOperatorSend(effect) ? operatorResumeDeadline(progress, progress?.admittedAt ?? durable?.admittedAt ?? durable?.at) : null;
+      let resumeDeadline = isOperatorSend(effect) ? operatorResumeDeadline(progress, progress?.admittedAt ?? durable?.admittedAt ?? durable?.at) : null;
+      if (resumeDeadline !== null && this.timing.now() >= resumeDeadline && await protectedOrphanWorking(effect.operationId))
+        resumeDeadline = this.timing.now() + SEND_SETTLEMENT_WINDOW_MS;
       const expired = () => resumeDeadline !== null && this.timing.now() >= resumeDeadline;
       const checkAge = () => {
         if (expired()) throw new StructuredSendRefusedError(SEND_LOST_REASON);
@@ -3000,7 +3030,7 @@ export class StructuredDeliveryQueue {
       }
       if (!replacesTurn && [...this.activeSteers.values()].some(steer =>
         steer.conversationId === effect.conversationId
-        && !(nativeJoinsRunningTurn && steer.nativeHost === host)
+        && !(nativeJoinsRunningTurn && steer.nativeHost === host && steer.nativeWrite?.written)
         && (!steersIntoTurn || steer.turnId !== health.turnId))) {
         this.noteWait(effect, "conversation-busy", { detail: "a message handed to the running turn is still settling" });
         blockRest("conversation-busy");
@@ -3289,7 +3319,11 @@ export class StructuredDeliveryQueue {
           void settling.catch(() => undefined);
           continue;
         }
-        const receiving = sendWithReadRetry(host, entry, firstDispatch, authorize, mark => this.markTiming(effect.operationId, mark));
+        const nativeWrite = { written: false };
+        const receiving = sendWithReadRetry(host, entry, firstDispatch, authorize, mark => {
+          this.observeWrite(nativeWrite, mark);
+          this.markTiming(effect.operationId, mark);
+        });
         const nativeDetached = host.supportsQueuedSend === true && host.coalescesQueuedInput === true
           && host.sendWaitsForRunningTurn === true && effect.kind === "send";
         if ((queuesDuringTurn || nativeDetached) && !shouldInterrupt && !steersIntoTurn) {
@@ -3297,21 +3331,23 @@ export class StructuredDeliveryQueue {
              which may wait on an answer to this conversation's attention. The
              lane ends here, so controls keep flowing; later messages wait
              behind it like they wait behind a settling steer. */
-          const settling = receiving
+          const settling: Promise<void> = receiving
             .then((receipt) => ({ receipt }), (error: unknown) => ({ error }))
-            .then((settled) => this.settleSendOutcome(effect, host, settled, settlement))
-            .then(() => undefined)
+            .then(async settled => {
+              if (this.activeSteers.get(effect.operationId)?.settling === settling)
+                await this.settleSendOutcome(effect, host, settled, settlement);
+            })
             .finally(() => {
-              this.activeSteers.delete(effect.operationId);
+              if (this.activeSteers.get(effect.operationId)?.settling === settling) this.activeSteers.delete(effect.operationId);
               this.retrySoon();
             });
           this.activeSteers.set(effect.operationId, { conversationId: effect.conversationId, turnId: health.turnId ?? entry.id, settling,
-            ...(nativeDetached ? { nativeHost: host } : {}),
+            ...(nativeDetached ? { nativeHost: host, nativeWrite } : {}),
             ...(joinsRunningTurn ? { awaitsToolBoundary: true } : {}) });
           if (joinsRunningTurn) this.port.progress?.deadline(effect.operationId,
             new Date(this.timing.now() + SEND_SETTLEMENT_WINDOW_MS).toISOString(), "turn-boundary");
           this.noteWait(effect, "dispatching", { wake: "none", detail: joinsRunningTurn
-            ? "written to the running turn; confirmed when the engine reads it at its next tool boundary"
+            ? "waiting for the engine to read this input at its next tool boundary"
             : "queued in the engine behind the running turn; confirmed when its own turn starts" });
           void settling.catch(() => undefined);
           continue;

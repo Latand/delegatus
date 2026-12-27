@@ -1936,7 +1936,7 @@ export async function enqueueStructuredMessage(
      duplicated work against the blob store for bytes that are already there
      under the same content address. */
   let publishedImages = false;
-  const admitDurably = () => withAdmissionSection(admissionKey, async () => {
+  const admitDurably = (recovering = false) => withAdmissionSection(admissionKey, async () => {
     const replay = registry.preflightDeliveryReservation(
       conversation.id,
       content.content.text,
@@ -1972,6 +1972,9 @@ export async function enqueueStructuredMessage(
         content.contentDigest,
         commandInput(request, conversation.engine),
         { admissionGuard: request.admissionGuard,
+          // The orphan can exit before the recovery call or the first drain.
+          // Commit ownership of this resume with the message itself.
+          recoveryIntent: recovering && request.kind !== "inject" ? "reclaimed-host" : null,
           ...(needsAccountReseat && request.kind !== "inject" ? { reseatToActiveAccount: { launchId: request.launchId } } : {}) },
         request.admissionGuardAsync,
       );
@@ -2117,7 +2120,7 @@ export async function enqueueStructuredMessage(
        closure, lock included, so the payload that survives a failed resume is
        the whole message rather than the half of it that needed no bytes. */
     try {
-      recoveryReservation = await admitDurably();
+      recoveryReservation = await admitDurably(true);
     } catch (error) {
       return deliveryFailure(error);
     }
