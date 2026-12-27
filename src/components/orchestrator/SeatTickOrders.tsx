@@ -16,9 +16,9 @@ const quoted = (text: string, locale: string) => locale === "uk" ? `«${text}»`
 const same = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 
 /**
- * The page of the operator's orders in force: their words, the date, how far each order
- * reaches and how long it holds. Striking one out waits for the panel's Save,
- * like every other field here (docs/design/operator-decisions-table.md §3.9).
+ * The page of the operator's orders in force: their words, the date, how far
+ * each order reaches and how long it holds. Striking one out waits for the
+ * panel's Save, like every other field here (docs/design/operator-decisions-table.md §3.9).
  */
 export function SeatTickOrders({ project, orders, struck, phone, disabled, now, onStrike }: {
   project: string;

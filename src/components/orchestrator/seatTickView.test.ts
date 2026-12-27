@@ -96,7 +96,7 @@ test("a queued wake waits for confirmation for one check, even if the reading is
   expect(pending.blocker).toBeNull();
   expect(pending.line).toBe("Tick: every 40 min · sent 27s ago, awaiting confirmation");
   /* The line that always stands keeps to the schedule; the wait is said where the tick is opened. */
-  expect(pending.wakeLine).toBe("Wakes every 40 min · last check 27s ago");
+  expect(pending.wakeLine).toBe("Wakes: every 40 min · last check 27s ago");
   expect(pending.status.headline).toContain("awaiting confirmation");
   expect(pending.status.detail).toBeNull();
   expect(pending.sentence).toContain("confirmation");
@@ -122,7 +122,7 @@ test("a sent wake nobody confirmed is named on no line, and no next wake is prom
     expect(plain.status.detail!.startsWith(`${reading.status.detail} · `)).toBe(true);
   }
   /* A hold the operator can act on still shows through it. */
-  expect(read(answer({ state: { ...unconfirmed.state!, accountingGap: "torn" } })).wakeLine).toContain("Next wake held");
+  expect(read(answer({ state: { ...unconfirmed.state!, accountingGap: "torn" } })).wakeLine).toContain("Held: ");
   expect(read(answer({ state: { ...unconfirmed.state!, retryGuard: [{ kind: "stalled", wakes: 2 }] } })).state).toBe("blocked");
 });
 
