@@ -1,3 +1,4 @@
+import { waitingForWorker } from "@/lib/state/workerPolicy";
 import type { TFunction } from "@/lib/i18n";
 import { failEdgeBudgetSpent, failEdgeExhaustion, failEdgeRoundsUsed, pipelineReviewSummary, terminalReviewPark } from "@/lib/pipelines/failEdgeBudget";
 import { draftDetail, LEGACY_MERGE_REASONS, MERGE_REASON_PATTERNS, MERGE_REASONS, timedOutChecks, type MergeReasonKey } from "@/lib/forge/mergeReasons";
@@ -347,6 +348,7 @@ export function screenCurrentStageId(summary: KanbanPipeline): string | null {
  * "Implement failed · 1 finding". The caller adds the age.
  */
 export function pipelineReason(t: TFunction, pipeline: Pipeline, nameOf: (stage: PipelineStage) => string, nowMs?: number): string | null {
+  if (waitingForWorker(pipeline)) return t("kanban.progress.worker");
   if (pipeline.state === "provisioning" && pipeline.stateDetail?.startsWith("waiting for disk space:")) return pipeline.stateDetail;
   const step = pipeline.provisioningStep;
   if (step && nowMs !== undefined && (pipeline.state === "provisioning" || pipeline.state === "needs_decision")) {

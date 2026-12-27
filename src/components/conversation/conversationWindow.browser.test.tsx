@@ -7692,6 +7692,19 @@ describe("attached pictures on the phone", () => {
   }, 900_000);
 });
 
+browserTest("worker slot wait is readable in a helper conversation and clears on admission", async () => {
+  const { captureWorkerLaunchWait } = await import("@/components/kanban/issue1695BrowserHarness");
+  const sockets = ownedBrowserSocketEnvironment();
+  try {
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN,
+      env: sockets.env, args: ["--no-sandbox"] });
+    try {
+      expect(await captureWorkerLaunchWait(browser, path.join(process.env.LLV_EVIDENCE_DIR!, "launch-8"),
+        [1440, 1000])).toBe(8);
+    } finally { await browser.close(); }
+  } finally { sockets.close(); }
+}, 120_000);
+
 describe("operator delivery evidence", () => {
   for (const engineName of ENGINES) browserTest(`each message shows its own evidence across reload and an explicit late check in ${engineName}`, async () => {
     const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", engineName === "webkit" ? "operator-delivery-webkit" : "operator-delivery");

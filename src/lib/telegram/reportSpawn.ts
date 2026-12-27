@@ -104,6 +104,7 @@ export async function launchReportConversation(input: ReportSpawnInput): Promise
   const response = await executeSpawnRequest(request, {
     ...productionSpawnCommandDependencies,
     ...reportSpawnOverrides(input.grantActive, input.trigger),
+    projectWorker: input.trigger === "scheduled",
   });
   return { status: response.status, body: await response.json() as Record<string, unknown> };
 }

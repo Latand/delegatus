@@ -684,7 +684,29 @@ const interruptionRecipientIndex = `CREATE INDEX IF NOT EXISTS state_rows_interr
   WHERE collection GLOB 'interruption_obligations:*'`;
 
 const stateSchema = [
-  // The source and its recipient index share the same SQLite transaction.
+  `CREATE TABLE IF NOT EXISTS worker_grants (
+    id TEXT PRIMARY KEY, owner TEXT NOT NULL, generation TEXT NOT NULL, facts TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS worker_generation ON worker_grants(owner,generation)`,
+  `CREATE TABLE IF NOT EXISTS worker_active (
+    owner TEXT PRIMARY KEY, generation TEXT NOT NULL, project TEXT NOT NULL, directory TEXT,
+    grant_id TEXT NOT NULL UNIQUE REFERENCES worker_grants(id), kind TEXT NOT NULL,
+    readonly INTEGER NOT NULL, binding TEXT UNIQUE, conversation TEXT UNIQUE,
+    dispatched INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE TABLE IF NOT EXISTS worker_wait (
+    owner TEXT PRIMARY KEY, generation TEXT NOT NULL, detail TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS worker_project ON worker_active(project,kind,readonly,dispatched)`,
+  // Only changes to the set of occupied project paths invalidate the
+  // filesystem evidence prepared outside the admission transaction.
+  `CREATE TABLE IF NOT EXISTS worker_active_clock (
+    id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL
+  )`,
+  ...["INSERT", "DELETE", "UPDATE OF project,directory"].map((event, index) =>
+    `CREATE TRIGGER IF NOT EXISTS worker_active_clock_${index} AFTER ${event} ON worker_active BEGIN
+      INSERT INTO worker_active_clock VALUES(1,1) ON CONFLICT(id) DO UPDATE SET revision=revision+1;
+    END`),
   `CREATE TABLE IF NOT EXISTS state_collections (
     collection TEXT PRIMARY KEY,
     schema_version INTEGER NOT NULL,
@@ -1074,12 +1096,12 @@ function openRawDatabase(filename: string): Database {
         if (!importColumns.some((column) => column.name === "reconciled_sha256")) {
           db.exec("ALTER TABLE state_imports ADD COLUMN reconciled_sha256 TEXT");
         }
-        installPipelineControllerIndex(db, path.dirname(filename));
+        const controllerUpgrade = installPipelineControllerIndex(db, path.dirname(filename));
         const provisioningUpgrade = installProvisioningWaitIndex(db, path.dirname(filename));
         installProvisioningSlotIndex(db, path.dirname(filename));
         // Only a policy upgrade resets the scheduler. Missing indexes repair
         // in place without changing existing queue clocks or cursors.
-        installPipelineControllerSchedule(db, path.dirname(filename), provisioningUpgrade || !pipelineControllerReferencesCurrent(db));
+        installPipelineControllerSchedule(db, path.dirname(filename), controllerUpgrade || provisioningUpgrade || !pipelineControllerReferencesCurrent(db));
         installPipelineControllerReferences(db, path.dirname(filename));
         installPipelineEvidenceIndex(db, path.dirname(filename));
         installPipelineTaskMembership(db, names);

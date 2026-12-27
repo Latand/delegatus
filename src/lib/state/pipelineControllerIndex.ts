@@ -28,13 +28,17 @@ const predicates = (value: string) => {
     "stage-git-failed-launch": `${at("state")} = 'needs_decision' AND ${attempt(`json_extract(attempt.value, '$.launchId') IS NOT NULL
       AND json_extract(attempt.value, '$.state') = 'needs_decision'
       AND json_extract(attempt.value, '$.report') IS NULL AND json_extract(attempt.value, '$.completedAt') IS NULL`)}`,
+    "legacy-cloud": attempt(`json_extract(attempt.value, '$.workerGrant') IS NULL
+      AND json_extract(attempt.value, '$.cloud.phase') NOT IN ('reserved','completed')
+      AND json_extract(attempt.value, '$.cloud.fallback') IS NULL
+      AND coalesce(json_extract(attempt.value, '$.cloud.failureConfirmed'),0) != 1`),
     activation: attempt(`json_extract(attempt.value, '$.activation') IS NOT NULL`),
     "activation-close": `${at("activationCloseRequested")} = 1`,
     close: `${at("closeTeardown")} IS NOT NULL AND (${at("closeTeardown.phase")} != 'settled'
       OR (json_array_length(${value}, '$.closeReport.unconfirmed') > 0
         AND json_array_length(${value}, '$.closeReport.stillRunning') = 0))`,
     cleanup: `json_array_length(${value}, '$.pendingReviewFlowCleanup') > 0`,
-    remote: `${at("remoteAction.state")} = 'pending'`,
+    remote: `${at("remoteAction.state")} = 'pending' OR ${at("workerRetry")} IS NOT NULL`,
     provenance: attempt(`json_extract(attempt.value, '$.report.provenance.state') = 'pending'`),
   };
 };
@@ -122,23 +126,22 @@ export function installProvisioningWaitIndex(db: Database, directory: string): b
 /** Install and backfill under the caller's initialization transaction. Row
     triggers also cover older peers, keyed patches, moves and replacements;
     their candidate flags commit atomically with the authoritative payload. */
-export function installPipelineControllerIndex(db: Database, directory: string): void {
+export function installPipelineControllerIndex(db: Database, directory: string): boolean {
   const objects = new Set(db.query<{ name: string }, []>(`
     SELECT name FROM sqlite_master WHERE name IN ('pipeline_controller_work', 'pipeline_controller_work_order',
       'pipeline_controller_work_insert', 'pipeline_controller_work_update', 'pipeline_controller_work_delete')
   `).all().map(row => row.name));
   // A candidate MCP reader can precede the new Viewer's schema initialization.
   // Ordinary collection reads do not need this optional controller projection.
-  if (!mayRunStateStartupMutation(directory)) return;
+  if (!mayRunStateStartupMutation(directory)) return false;
   db.exec("CREATE TABLE IF NOT EXISTS pipeline_controller_work_meta (version INTEGER NOT NULL)");
   const version = db.query<{ version: number }, []>("SELECT version FROM pipeline_controller_work_meta LIMIT 1").get()?.version;
-  if (objects.size === 5 && version === 2) return;
-  const installed = objects.size === 5 && version === 2;
+  if (objects.size === 5 && version === 3) return false;
   db.exec(`CREATE TABLE IF NOT EXISTS pipeline_controller_work (
     kind TEXT NOT NULL, row_key TEXT NOT NULL, row_order INTEGER NOT NULL,
     PRIMARY KEY(kind, row_key)
   )`);
-  if (version !== 2) {
+  if (version !== 3) {
     db.exec(`DROP TRIGGER IF EXISTS pipeline_controller_work_insert;
       DROP TRIGGER IF EXISTS pipeline_controller_work_update;
       DROP TRIGGER IF EXISTS pipeline_controller_work_delete;
@@ -164,10 +167,10 @@ export function installPipelineControllerIndex(db: Database, directory: string):
     WHEN OLD.collection = 'pipelines' BEGIN
       DELETE FROM pipeline_controller_work WHERE row_key = OLD.row_key;
     END`);
-  if (!installed) {
-    db.exec(`INSERT INTO pipeline_controller_work(kind, row_key, row_order)
+  db.exec(`INSERT OR REPLACE INTO pipeline_controller_work(kind, row_key, row_order)
       SELECT work.value, r.row_key, r.row_order FROM state_rows r, json_each(${kinds("r.value_json")}) work
       WHERE r.collection = 'pipelines' AND work.value IS NOT NULL`);
-  }
-  db.exec("DELETE FROM pipeline_controller_work_meta; INSERT INTO pipeline_controller_work_meta(version) VALUES (2)");
+  db.exec("DELETE FROM pipeline_controller_work_meta; INSERT INTO pipeline_controller_work_meta(version) VALUES (3)");
+  // The scheduler also embeds these predicates in its own row triggers.
+  return version !== 3;
 }

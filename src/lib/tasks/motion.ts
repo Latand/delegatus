@@ -1,3 +1,4 @@
+import { waitingForWorker } from "@/lib/state/workerPolicy";
 import type { TaskHold, TaskStatus } from "./types";
 
 export type TaskMotionKey = "needs-you" | "working" | "waiting" | "stopped" | "not-started" | "done";
@@ -15,7 +16,7 @@ export interface TaskMotionFacts {
   needsYou: boolean;
   working: number;
   inFlight: boolean;
-  pipelines: readonly { state: string; pausedAt?: string | null }[];
+  pipelines: readonly { state: string; pausedAt?: string | null; stateDetail?: string | null; updatedAt?: string }[];
   steps?: readonly { motion: "needs-you" | "working" | "waiting" | "stopped" | "done"; open: boolean; hold?: TaskHold; since?: string }[];
 }
 
@@ -32,6 +33,10 @@ export function taskMotion(facts: TaskMotionFacts, nowMs: number): TaskMotion {
   if (facts.needsYou || hold?.kind === "operator" || needsYouSteps.length) return result("needs-you", hold?.kind === "operator" ? hold : stepOperatorHold ?? null);
   if (facts.working > 0 || facts.inFlight || facts.pipelines.some(p => p.state === "provisioning") || facts.steps?.some(step => step.open && step.motion === "working")) return result("working");
   if (facts.status === "done") return result("done");
+  const queued = facts.pipelines.find(waitingForWorker);
+  if (queued && !hold) return result("waiting", {
+    kind: "worker", since: queued.updatedAt ?? "", by: "agent", note: "",
+  });
   const openStep = facts.steps?.find(step => step.open && step.hold);
   if (openStep?.hold) {
     const due = openStep.hold.kind === "postponed" && Boolean(openStep.hold.until) && Date.parse(openStep.hold.until!) <= nowMs;

@@ -1,3 +1,4 @@
+import { waitingForWorker } from "@/lib/state/workerPolicy";
 import { pipelineEnded, pipelineReason, screenCurrentStageId } from "@/components/pipelines/pipelineBlockModel";
 import { humanizeDuration } from "@/components/turnDuration";
 import { failEdgeExhaustion, failEdgeMaxRounds } from "@/lib/pipelines/failEdgeBudget";
@@ -241,6 +242,10 @@ export function laneWaitsOn(t: TFunction, summary: KanbanPipeline, model: StageT
   /* A stop nobody is asked about waits in grey and still names its reason. */
   if (lane.owner === "waiting" && lane.stop && lane.retryAtMs === null && !lane.cleared) {
     return said(t("cardState.waiting.stop", { why: laneStopWhy(t, pipeline, lane.stop, false, stopName) }));
+  }
+  if (waitingForWorker(pipeline)) {
+    const words = t("kanban.progress.worker");
+    return said(lead(words), words);
   }
   const provider = currentProviderWait(pipeline);
   if (provider) {

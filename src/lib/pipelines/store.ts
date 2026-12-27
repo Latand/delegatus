@@ -610,6 +610,7 @@ function reviveLoadedPipeline(pipeline: Pipeline, resolveProject: (project: stri
     lastPassedCommit: pipeline.lastPassedCommit ?? "",
     publishedCommit: pipeline.publishedCommit ?? null,
     pausedState: pipeline.pausedState ?? null,
+    ...(pipeline.workerRetry ? { workerRetry: copyNested(pipeline.workerRetry) } : {}),
     stateDetail: pipeline.stateDetail ?? null,
     srcPath: pipeline.srcPath ?? null,
     srcConversationId: pipeline.srcConversationId ?? null,
@@ -640,6 +641,8 @@ function reviveLoadedPipeline(pipeline: Pipeline, resolveProject: (project: stri
       attempts: Array.isArray(run.attempts)
         ? run.attempts.map((attempt) => ({
             ...attempt,
+            ...(attempt.workerGrant ? { workerGrant: { ...attempt.workerGrant } } : {}),
+            ...(attempt.workerHold ? { workerHold: { ...attempt.workerHold } } : {}),
             ...(attempt.accounting ? { accounting: copyNested(attempt.accounting) } : {}),
             ...(attempt.setup ? { setup: { ...attempt.setup, command: [...attempt.setup.command] } } : {}),
             ...(attempt.startupOwnerWait ? { startupOwnerWait: { ...attempt.startupOwnerWait } } : {}),

@@ -24,6 +24,8 @@ export function spawnRejectionResponse(error: SpawnAdmissionError): SpawnRejecti
 }
 
 export interface SpawnResponse {
+  workerGrant?: SpawnReceipt["workerGrant"];
+  workerHold?: SpawnReceipt["workerHold"];
   memoryCap?: AgentMemoryCap;
   ok: true;
   target: string | null;
@@ -93,6 +95,8 @@ export function spawnResponseForReceipt(
   return {
     ok: true,
     ...(memoryCap ? { memoryCap } : {}),
+    ...(receipt.workerGrant ? { workerGrant: receipt.workerGrant } : {}),
+    ...(receipt.workerHold && receipt.state === "starting" ? { workerHold: receipt.workerHold } : {}),
     target: receipt.pane?.paneId ?? receipt.target ?? null,
     path: publishedPath,
     ...(structured && receipt.engine === "claude"
@@ -105,7 +109,7 @@ export function spawnResponseForReceipt(
       : null,
     launched,
     retrySafe: receipt.state === "failed",
-    initialMessage: options.initialMessage ?? initialMessageForReceipt(receipt, structured),
+    initialMessage: receipt.workerHold && receipt.state === "starting" ? "pending" : options.initialMessage ?? initialMessageForReceipt(receipt, structured),
     ...(receipt.error ? { error: receipt.error } : {}),
     state: responseStateForReceipt(receipt),
     ...(structured ? { transport: "structured" as const } : {}),
