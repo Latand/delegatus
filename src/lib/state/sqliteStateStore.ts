@@ -32,7 +32,7 @@ import { DEFERRED_TEXT_ACCESSOR_BYTES, deferLongText } from "./deferredText";
 import { cacheCounter } from "../cacheTelemetry";
 import { readAttribution } from "../readAttribution";
 import { forgeSelectionPage, forgeSuccessors, type ForgeSelection, pipelineObservationIndexes, installPipelineControllerSchedule, pipelineControllerScheduleIndexes, pipelineHandoffWaitIndex, selectPipelineHandoffWaits, selectPipelineTickWork, type PipelineTickWork } from "./pipelineControllerSchedule";
-import { installPipelineControllerIndex, installProvisioningSlotIndex, installProvisioningWaitIndex, type PipelineControllerSelection } from "./pipelineControllerIndex";
+import { installPipelineControllerIndex, installProvisioningSlotIndex, installProvisioningWaitIndex, provisioningIndexes, type PipelineControllerSelection } from "./pipelineControllerIndex";
 import { installPipelineControllerReferences, pipelineControllerReferenceIndexesCurrent, pipelineControllerReferencesCurrent, pipelineControllerReferencesReady, type PipelineAttemptReference } from "./pipelineControllerReferences";
 import { installPipelineEvidenceIndex, installPipelineTaskMembership, pipelineEvidenceIndexReady, pipelineEvidenceSchemaReady, pipelineTaskMembershipReady } from "./pipelineEvidenceIndex";
 import { databaseFileIdentity, databaseSwapMarker, databaseSwapInProgress, DatabaseReplacedError, openCurrentDatabase } from "./currentDatabase";
@@ -1029,6 +1029,7 @@ function openRawDatabase(filename: string): Database {
           && pipelineControllerScheduleIndexes.ready(names)
           && (pipelineObservationIndexes.ready(names) || !mayRunStateStartupMutation(path.dirname(filename)))
           && (pipelineHandoffWaitIndex.ready(names) || !mayRunStateStartupMutation(path.dirname(filename)))
+          && (provisioningIndexes.ready(names) || !mayRunStateStartupMutation(path.dirname(filename)))
           && (names.has("pipeline_provision_wait_update") || !mayRunStateStartupMutation(path.dirname(filename)))
           && (names.has("pipeline_provision_slot_update") || !mayRunStateStartupMutation(path.dirname(filename)))
           && ((operatorDecisionSchemaNames.every(name => names.has(name)) && operatorDecisionColumnsCurrent(db))
@@ -1077,6 +1078,7 @@ function openRawDatabase(filename: string): Database {
         installPipelineControllerIndex(db, path.dirname(filename));
         const provisioningUpgrade = installProvisioningWaitIndex(db, path.dirname(filename));
         installProvisioningSlotIndex(db, path.dirname(filename));
+        provisioningIndexes.install(db, path.dirname(filename));
         // Only a policy upgrade resets the scheduler. Missing indexes repair
         // in place without changing existing queue clocks or cursors.
         installPipelineControllerSchedule(db, path.dirname(filename), provisioningUpgrade || !pipelineControllerReferencesCurrent(db));

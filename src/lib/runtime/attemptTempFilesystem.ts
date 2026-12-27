@@ -10,7 +10,6 @@ import { reportMediaIndex } from "@/lib/reportMedia/lookup";
 import { recordedRootHeld } from "@/lib/recordedChecks/store";
 import { AttemptTempBudgetDeferred, attemptTempFailureDetail } from "./attemptTempDiagnostics";
 import { attemptPathWatches, type AttemptMutationWatch } from "./attemptMutationFence";
-import { AttemptProtectionInventory } from "./attemptProtectionInventory";
 import { SWEEP_RECYCLE_RSS_BYTES } from "@/lib/maintenance/limits";
 import type { AttemptAllocationSample } from "./attemptTempAllocationWorker";
 
@@ -1262,6 +1261,7 @@ export function closedAttemptProtection(directory: string): AttemptProtection {
  * to be checked inside the removal namespace. Never follow links. */
 export async function snapshotAttemptProtection(directory: string, budgetMs = 30_000, namespaceRemoval = false, bytes?: number, original = directory):
   Promise<AttemptProtection> {
+  const { AttemptProtectionInventory } = await import("./attemptProtectionInventory");
   const until = performance.now() + attemptTempRemaining(Math.max(0, Math.min(30_000, budgetMs)));
   const directories = new Map<string, string>();
   const markerFiles = new Map<string, { version: string; content?: Buffer }>();

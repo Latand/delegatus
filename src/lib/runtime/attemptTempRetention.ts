@@ -31,7 +31,7 @@ import { attemptTempConfigParent, sameAttemptInode } from "./attemptTempPaths";
 import { diskWarningBytes } from "@/lib/state/diskPressure";
 import { pipelineRecordReader } from "@/lib/pipelines/store";
 import { stateDatabaseBusy } from "@/lib/state/lockWait";
-import { AttemptProtectionInventory, forgetAttemptProtection } from "./attemptProtectionInventory";
+import { attemptProtectionExists, forgetAttemptProtection } from "./attemptProtectionFiles";
 import { ATTEMPT_SCRATCH_AUDIT_INTERVAL_MS, ATTEMPT_SCRATCH_EXPIRY_OFFSET_MS, attemptScratchAuditDue, attemptScratchExpiry } from "./attemptScratchPolicy";
 import type { Pipeline } from "@/lib/pipelines/types";
 
@@ -120,7 +120,7 @@ const extendedWindowReasons = new Set(["checkout_budget", "root_budget", "permis
 const CHECKOUT_PROGRESS_MAX_AGE_MS = 60 * 60_000;
 const CHECKOUT_PROGRESS_BYTES = 32 * 1024 ** 2;
 export function scheduledRootWindow(owner: { directory: string; bytes: number; failure?: string | null }) {
-  return !owner.bytes || extendedWindowReasons.has(owner.failure ?? "") || AttemptProtectionInventory.exists(owner.directory)
+  return !owner.bytes || extendedWindowReasons.has(owner.failure ?? "") || attemptProtectionExists(owner.directory)
     ? ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS : attemptTempRootWindow(owner.bytes);
 }
 /** How long a root waits for the operator to remove what this user cannot. */
@@ -1924,7 +1924,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         const current = store.owner(owner.directory);
         if (current) {
           const actionable = ["tick_budget", "protection_checkpoint", "ledger_busy", "admission_busy"].includes(last.reasonCode)
-            || last.reasonCode === "root_budget" && AttemptProtectionInventory.exists(owner.directory);
+            || last.reasonCode === "root_budget" && attemptProtectionExists(owner.directory);
           const quarantined = !fs.existsSync(owner.directory) && fs.existsSync(attemptTempJournalPath(owner.directory));
           const fullProofWithoutProgress = ["checkout_budget", "namespace_budget", "root_budget", "mutation_fence_budget"].includes(last.reasonCode);
           const retryMs = !options.cleaner && ["checkout_changed", "checkout_link_reference", "permission_budget"].includes(last.reasonCode) ? 0
@@ -2021,7 +2021,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       // The pressure inventory is fixed at its start; each root enters the
       // recorded plan as the pass reaches it.
       plan.admit([owner.directory]);
-      const rootWindow = (options.scheduledOnly && !owner.bytes) || AttemptProtectionInventory.exists(owner.directory)
+      const rootWindow = (options.scheduledOnly && !owner.bytes) || attemptProtectionExists(owner.directory)
         ? ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS : attemptTempRootWindow(owner.bytes);
       const window = Math.min(rootWindow, remaining());
       const removedBefore = report.removed, removedBytesBefore = report.removedBytes, deferredBefore = report.deferred;
