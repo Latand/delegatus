@@ -106,7 +106,7 @@ import { emptyLaunchProfile, type ViewerConversationId } from "@/lib/accounts/mi
 import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import { AUTO_BALANCE_FRESH_MS, effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
 import { freshSpecFor } from "@/lib/agent/cli";
-import { agentRegistry, conversationIdsResolvingTo, deliveryMayHaveArrived, failedUnstagedLaunchSetup, identityMaterializationFence, resolveConversationAlias, RegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
+import { agentRegistry, conversationIdsResolvingTo, deliveryMayHaveArrived, failedUnstagedLaunchSetup, identityMaterializationFence, resolveConversationAlias, isRegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
 import { registryConversationsForPath, registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { transcriptAllowed } from "@/lib/agent/spawnParent";
@@ -10910,7 +10910,7 @@ async function reconcileRoleMemoryDispatch(
     try {
       claim = await ports.claimSpawnRetry(launchId!, retryClaimId);
     } catch (error) {
-      if (!(error instanceof RegistryWriterBusyError)) throw error;
+      if (!isRegistryWriterBusyError(error)) throw error;
       // The writer admission did not mutate the receipt. Re-read transcript
       // and receipt evidence below, then use the original persisted deadline.
     }
@@ -15980,7 +15980,7 @@ async function deferRetiredLaunchRetry(
   let claim: Awaited<ReturnType<PipelinePorts["claimSpawnRetry"]>>;
   try { claim = await ports.claimSpawnRetry(receipt.launchId, claimId); }
   catch (error) {
-    if (!(error instanceof RegistryWriterBusyError)) throw error;
+    if (!isRegistryWriterBusyError(error)) throw error;
     recordSpawnFailure(attempt, ports.now(), "writer", error.message);
     if (bookControllerWaitRound(attempt, since, now, ports,
       { budgetMs: SPAWN_HOST_WAIT_BUDGET_MS, retryMaxMs: SPAWN_HOST_RETRY_MAX_MS }) === "exhausted") return "exhausted";
@@ -16188,7 +16188,7 @@ function isPrepublicationSpawnFailure(failure: string): boolean {
 function isLaunchAdmissionContention(error: unknown): boolean {
   const code = error && typeof error === "object" && "code" in error ? error.code : null;
   return stateDatabaseBusy(error) || stateDatabaseBusy(code)
-    || error instanceof RegistryWriterBusyError || error instanceof AccountCommitBusyError
+    || isRegistryWriterBusyError(error) || error instanceof AccountCommitBusyError
     || error instanceof FileTransactionBusyError || stateLockDeferral(error) !== null;
 }
 

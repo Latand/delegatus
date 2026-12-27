@@ -6,7 +6,7 @@ import { hardenedRedact } from "@/lib/view/compactText";
 import { assertProactiveTaskExecution, proactiveConversationTaskIds } from "@/lib/tasks/proactiveExecution";
 import type { SpawnReceipt } from "./registry";
 import { projectStartSeatOperation } from "@/lib/projects/startContract";
-import { RegistryWriterBusyError } from "./registry";
+import { isRegistryWriterBusyError } from "./registry";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { recordActualSpawnAccountOffLoop } from "./spawnAccountSettlement";
 import { withSpawnDiagnostics, bindSpawnDiagnostics, spawnDiagnosticError } from "./spawnDiagnostics";
@@ -1073,7 +1073,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       catch (error) {
         // Reservation and deferred task membership share the same retryable
         // admission response. Later launch failures keep their own handling.
-        if (error instanceof RegistryWriterBusyError || error instanceof FileTransactionBusyError) throw new AccountMutationBusyError();
+        if (isRegistryWriterBusyError(error) || error instanceof FileTransactionBusyError) throw new AccountMutationBusyError();
         throw error;
       }
     };
