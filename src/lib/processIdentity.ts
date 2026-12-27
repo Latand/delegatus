@@ -89,6 +89,15 @@ export function bootEpochProvesExit(previous: string | null | undefined, current
   return true;
 }
 
+/** Whether the running Linux kernel booted after a recorded time. The kernel
+    reports its own boot time even where a container masks the boot ID. */
+export function kernelBootedAfter(recordedAt: string | undefined): boolean {
+  try {
+    const seconds = /^btime (\d+)$/m.exec(fs.readFileSync("/proc/stat", "utf8"))?.[1];
+    return !!recordedAt && !!seconds && Date.parse(recordedAt) < Number(seconds) * 1_000;
+  } catch { return false; }
+}
+
 const defaultProbe: ProcessIdentityProbe = {
   pidAlive: (pid) => procBackend.pidAlive(pid),
   processIdentity: (pid) => procBackend.processIdentity(pid),
