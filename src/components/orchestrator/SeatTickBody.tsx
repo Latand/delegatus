@@ -4,6 +4,7 @@ import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { ArrowUpRight, Check, ChevronRight, LoaderCircle, RotateCcw } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type KeyboardEvent, type ReactNode, type SetStateAction } from "react";
 
+import { effortTierLabel } from "@/components/builderCopy";
 import { EngineMark } from "@/components/EngineMark";
 import { engineWord } from "@/components/kanban/identityMarks";
 import { ModelMark } from "@/components/kanban/StageGlyph";
@@ -1583,10 +1584,10 @@ function AgentPicker({ runtime, maintainer, state, phone }: {
           value={runtime.effort}
           disabled={state.saving}
           onChange={(event) => state.setRuntime({ ...runtime, effort: event.target.value })}
-          className={phone ? "h-11 w-36" : "w-28"}
+          className={phone ? "h-11 w-40" : "w-32"}
         >
           {efforts.map((effort) => (
-            <option key={effort} value={effort}>{effort}</option>
+            <option key={effort} value={effort}>{effortTierLabel(t, effort)}</option>
           ))}
         </Select>
       </label>

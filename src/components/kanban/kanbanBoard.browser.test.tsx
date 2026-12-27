@@ -47281,6 +47281,7 @@ describe("seat ticker menu: list with sub-pages", () => {
           status: { observation: { count: 12, lastTag: "v1.18.0", reason: "release-version-mismatch" } } },
       },
     };
+    const EFFORT_TIERS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
     const ROWS = ["status", "autonomy", "turbo", "wakes", "orders", "maintenance", "curation", "autoRotate", "release", "details"];
     const given = { scope: "project" as const, term: "changed" as const, about: "other" as const, givenBy: "operator" as const, givenAt: at("09:00") };
     const orders = {
@@ -47477,7 +47478,26 @@ describe("seat ticker menu: list with sub-pages", () => {
               for (const option of await engines().all()) expect(await option.locator("[data-engine-mark]").count()).toBe(1);
               expect(await models().evaluateAll((options) => options.map((option) => option.getAttribute("data-seat-tick-agent-model-option")))).toEqual(offered);
               for (const option of await models().all()) expect(await option.locator("[data-glyph], [data-engine-mark]").count()).toBeGreaterThan(0);
-              expect(await panel.locator("[data-seat-tick-agent-effort]").count()).toBe(1);
+              const effort = panel.locator("[data-seat-tick-agent-effort]");
+              expect(await effort.count()).toBe(1);
+              /* The tier reads in the interface language and is stored as the engine's own token. */
+              expect(await effort.inputValue()).toBe("high");
+              expect(await effort.locator("option:checked").innerText()).toBe(translate(lang, "effortTier.high"));
+              expect(await effort.locator("option").allInnerTexts()).toEqual((["low", "medium", "high"] as const).map((tier) => translate(lang, `effortTier.${tier}`)));
+              /* Every tier the product names, the longest included, fits the closed select: a copy
+                 sized by its own content, arrow and padding included, is no wider than the control. */
+              const labels = EFFORT_TIERS.map((tier) => translate(lang, `effortTier.${tier}`));
+              const effortFit = await effort.evaluate((select, labels) => {
+                const copy = select.cloneNode(false) as HTMLSelectElement;
+                copy.replaceChildren(...labels.map((label) => new Option(label, label)));
+                copy.style.cssText = "position:absolute;visibility:hidden;width:max-content;min-width:0;max-width:none";
+                select.parentElement!.append(copy);
+                const needed = copy.getBoundingClientRect().width;
+                copy.remove();
+                return { selectWidth: select.getBoundingClientRect().width, neededWidth: Math.round(needed * 10) / 10 };
+              }, labels);
+              readings.push({ surface, width, lang, theme, state: "effort-select", engine, ...effortFit });
+              expect(effortFit.neededWidth).toBeLessThanOrEqual(effortFit.selectWidth);
             };
 
             if (!phone) {

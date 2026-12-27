@@ -1210,6 +1210,30 @@ test("the agent picker shows the stored runtime and offers only the launch catal
   expect(save()).toBeNull();
 });
 
+for (const [locale, words] of [
+  ["en", ["low", "medium", "high", "extra high", "max", "ultra"]],
+  ["uk", ["низькі", "середні", "високі", "дуже високі", "максимальні", "ультра"]],
+] as const) {
+  test(`the effort tiers read in ${locale} and Save stores the engine's own tier`, async () => {
+    setLocale(locale);
+    try {
+      const { root } = await mount();
+      await open(root);
+      await go(root, "maintenance");
+      expect([...effortSelect().options].map((option) => option.textContent)).toEqual([...words]);
+      expect(optionsOf(effortSelect())).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+      choose(effortSelect(), "xhigh");
+      expect(effortSelect().selectedOptions[0]?.textContent).toBe(words[3]);
+      press(save());
+      await settle(root);
+      expect(rolePuts()).toHaveLength(1);
+      expect(rolePuts()[0]!.body.overrides).toEqual({ maintainer: { config: { engine: "codex", model: "gpt-6.1-sol", effort: "xhigh" } } });
+    } finally {
+      setLocale("en");
+    }
+  });
+}
+
 test("choosing a model and an effort writes the maintainer row once, with the revision, and nothing to the tick", async () => {
   const { root } = await mount();
   await open(root);
@@ -1263,9 +1287,7 @@ for (const locale of ["en", "uk"] as const) {
       extraChoices = [ANTIGRAVITY_CHOICE];
       const { root } = await mount();
       await open(root);
-    await go(root, "maintenance");
       await go(root, "maintenance");
-  await go(root, "maintenance");
       chooseEngine("antigravity");
       press(save());
       await settle(root);
@@ -1388,7 +1410,6 @@ test("a 428 from the server asks the operator in their language instead of showi
     const { root } = await mount();
     await open(root);
     await go(root, "maintenance");
-  await go(root, "maintenance");
     chooseEngine("claude");
     press(save());
     await settle(root);
