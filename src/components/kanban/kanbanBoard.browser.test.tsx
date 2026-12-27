@@ -32222,7 +32222,7 @@ describe("floating voice companion", () => {
             if (await expand.isVisible()) await expand.click();
           }
           await page.locator(mobile ? "[data-phone-voice-talk]" : "[data-companion-talk]").click();
-          await page.locator(mobile ? '[data-phone-voice][data-phase="idle"]' : '[data-voice-companion][data-phase="idle"]').waitFor();
+          await page.locator(mobile ? '[data-phone-voice][data-phase="idle"]' : '[data-voice-companion][data-phase="idle"]').waitFor({ state: "attached" });
           const selector = mobile ? "[data-phone-voice-hands-free]" : "[data-companion-hands-free]";
           const toggle = page.locator(selector);
           const open = async () => { if (mobile && !await toggle.isVisible()) await head.tap(); await toggle.waitFor(); };
@@ -32240,6 +32240,16 @@ describe("floating voice companion", () => {
           await verify(false);
           await toggle.click();
           await verify(true);
+          type Controls = ReturnType<typeof import("@/components/voiceCompanion/reconnectEvidence.fixture").reconnectEvidence>["controls"];
+          await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.fail());
+          await toggle.click();
+          await open();
+          const retry = translate(lang, "voiceCompanion.handsFree.retry");
+          await toggle.filter({ hasText: retry }).waitFor();
+          expect((await whole(page, selector)).label).toContain(retry);
+          expect((await whole(page, '[data-hands-free-badge="on"]')).label).toContain(translate(lang, "voiceCompanion.handsFree"));
+          await page.screenshot({ path: frame("retry") });
+          await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.recover());
           await toggle.click();
           await open();
           await page.getByText(translate(lang, mobile ? "voiceCompanion.handsFree.enable" : "voiceCompanion.handsFree.off"), { exact: true }).first().waitFor();
@@ -32924,7 +32934,7 @@ describe("floating voice companion", () => {
           const mic = state === "callchosen" || state === "callnext" ? "Навушники AirPods Pro (Bluetooth)" : "Microphone Array (Realtek(R) Audio)";
           const reading = await page.evaluate(() => {
             const block = document.querySelector<HTMLElement>(".vc-block")!;
-            const status = document.querySelector<HTMLElement>("[data-companion-phase]")!;
+            const status = document.querySelector<HTMLElement>(".vc-state")!;
             const line = document.querySelector<HTMLElement>("[data-companion-mic]")!;
             const name = line.querySelector<HTMLElement>(".vc-mic-name")!;
             const controls = document.querySelector<HTMLElement>(".vc-controls")!;
@@ -32940,7 +32950,7 @@ describe("floating voice companion", () => {
             const hit = document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2)?.closest("[data-companion-mic]") === line;
             return { without, block: box(block), status: box(status), line: box(line), controls: box(controls), text: range.getBoundingClientRect().width, title: line.title, hit,
               nameCut: name.scrollWidth > name.clientWidth + 0.5, name: name.textContent ?? "", muteLabel: mute.getAttribute("aria-label") ?? "", muteTitle: mute.title,
-              statusHidden: status.getAttribute("aria-hidden"), blockOverflow: block.scrollHeight - block.clientHeight };
+              statusHidden: status.querySelector("[data-companion-phase]")?.getAttribute("aria-hidden"), blockOverflow: block.scrollHeight - block.clientHeight };
           });
           expect(reading.name, label).toBe(mic);
           expect([reading.title, reading.hit], `${label}: hovering the microphone line shows the whole name`).toEqual([mic, true]);

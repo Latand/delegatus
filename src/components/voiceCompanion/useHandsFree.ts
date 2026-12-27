@@ -11,7 +11,6 @@ export function useHandsFree(store: CompanionStore, state: CompanionState) {
     setPending(true);
     try {
       await store.command({ type: "hands-free", enabled: !state.handsFree });
-      await store.refresh();
     } catch {
       setFailed({ generation: state.generation, enabled: state.handsFree });
     } finally { setPending(false); }

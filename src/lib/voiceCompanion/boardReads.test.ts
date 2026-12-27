@@ -24,6 +24,23 @@ test("agent_fleet speaks compact counts for its project and fences targeted deta
   expect(calls).toHaveLength(1);
 });
 
+test("a card moved after the ownership check yields the same hint as a missing card", async () => {
+  let calls = 0;
+  const reads = new CompanionBoardReads({
+    resolveProject: () => "fixture", recipient: () => null,
+    projectFor: async (_, id) => id === "missing" ? null : id === "foreign" ? "other" : "fixture",
+    call: async () => { calls++; return { task: { id: "moving", project: "other", text: "Private title" } }; },
+    review: () => { throw new Error("unused"); }, frame: async () => { throw new Error("unused"); },
+  });
+  const read = (taskId: string) => reads.call("fixture", "get_task", { taskId });
+  const miss = await read("missing");
+  expect(miss).toMatchObject({ status: "refused", code: "TASK_NOT_FOUND" });
+  expect(await read("foreign")).toEqual(miss);
+  expect(calls).toBe(0);
+  expect(await read("moving")).toEqual(miss);
+  expect(calls).toBe(1);
+});
+
 test("active credentials are masked before a speech projection can cut their fragments", async () => {
   const key = `fixture-private-${"Q7vLm2Xr9TbW4nZc8KpY3dHs6FgJ1aE5".repeat(5)}`;
   const pieces = key.match(/.{1,6}/g)!.join(" ");

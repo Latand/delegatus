@@ -983,7 +983,7 @@ test("collapsed during a muted conversation, the shape keeps a hang-up that ends
     await mount(<VoiceCompanionHost project="project-a" mobile={false} />);
     await click(document.querySelector("[data-companion-talk]"));
     await pause();
-    await click(document.querySelector('[data-voice-companion] [aria-pressed]'));
+    await click(document.querySelector('[data-voice-companion] .vc-controls [aria-pressed]'));
     expect(live.provider.commands.some((row) => row.type === "session.input_audio.mute")).toBe(true);
     await click(document.querySelector("[data-companion-collapse]"));
     const companion = document.querySelector<HTMLElement>("[data-voice-companion]")!;

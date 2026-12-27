@@ -39,6 +39,10 @@ export interface SpeechReadResult {
   scanned?: { bytes: number; capped: boolean };
   [VOICE_IMAGES]?: Array<{ mime: string; data: string }>;
 }
+const missingCard = (): SpeechReadResult => ({
+  status: "refused", code: "TASK_NOT_FOUND", truncated: false,
+  speech: "No such card in this project. Search now with list_tasks using the title or PR number as query. Use the returned handle for get_task.",
+});
 const clean = (value: string) => withoutLocalPaths(hardenedRedact(value).replace(/<!--[^]*?-->/g, ""));
 const encoder = new TextEncoder();
 const NO_SECRETS: readonly string[] = Object.freeze([]);
@@ -128,10 +132,7 @@ export class CompanionBoardReads {
     const id = String(args[kind === "pipeline" ? "pipelineId" : kind === "task" ? "taskId" : "conversationId"] ?? "");
     if (kind && (id || !name.includes("prototype")) && canonicalProject(await this.paths.projectFor(kind,id) ?? "") !== project) {
       // A lookup must not disclose whether a handle belongs to another board.
-      if (name === "get_task") return {
-        status: "refused", code: "TASK_NOT_FOUND", truncated: false,
-        speech: "No such card in this project. Search now with list_tasks using the title or PR number as query. Use the returned handle for get_task.",
-      };
+      if (name === "get_task") return missingCard();
       throw new Error("PROJECT_REFUSED");
     }
     if (name === "read_prototype_review" || name === "view_prototype_frame") {
@@ -192,7 +193,10 @@ export class CompanionBoardReads {
       return { item, speech: item.liveSeat ? `The project's orchestrator is designated (${short(item.engine)}).` : "This project has no designated orchestrator.", truncated: false };
     }
     if (name === "get_task") {
-      const row = object(source.task); const item = {...taskRow(row),note:short(object(row.note).text,320),hold:short(object(row.hold).note,200),steps:rows(row.steps).slice(0,8).map(step=>({text:short(step.text),state:short(step.state,32)}))};
+      const row = object(source.task);
+      // The card can move between the ownership lookup and the record read.
+      if (row.id !== id || typeof row.project !== "string" || canonicalProject(row.project) !== project) return missingCard();
+      const item = {...taskRow(row),note:short(object(row.note).text,320),hold:short(object(row.hold).note,200),steps:rows(row.steps).slice(0,8).map(step=>({text:short(step.text),state:short(step.state,32)}))};
       return {item,speech:short(`${item.title}: ${item.state}. ${item.note} ${item.hold} ${item.steps.map(step=>`${step.text}: ${step.state}`).join(". ")}`,600),truncated:rows(row.steps).length>8};
     }
     if (name === "get_pipeline") {

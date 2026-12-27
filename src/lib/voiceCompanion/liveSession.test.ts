@@ -4029,3 +4029,24 @@ for (const locale of ["en", "uk"] as const) test(`one hands-free brief round, or
     console.log("brief measurement", locale, outputs.length, Buffer.byteLength(speech), Buffer.byteLength(raw));
   } finally { await f.service.close(s.sessionId); }
 });
+
+test("the backend can recover from a PR used as a task handle in the same delegation", async () => {
+  const f = fixture("synthetic-credential", undefined, () => Date.UTC(2026, 10, 4, 12));
+  const s = await f.service.start({ project: "fixture", locale: "en", sdp: "v=0" });
+  try {
+    f.provider.responder = (request, index) => {
+      const result = request.input.filter(row => row.type === "function_call_output").at(-1);
+      const output = result && JSON.parse(String(result.output));
+      const next = !output ? functionCall("lookup", "get_task", { taskId: "2800" })
+        : output.code === "TASK_NOT_FOUND" ? functionCall("search", "list_tasks", { query: "Review the plan" })
+        : output.rows ? functionCall("detail", "get_task", { taskId: output.rows[0].handle })
+        : message(output.item.state);
+      return backendResponse("card-" + index, [next]);
+    };
+    f.provider.replay(s.providerId, said("Read the Review the plan card for PR 2800", 0), delegationCreated("card", 600));
+    await f.service.drain(s.sessionId);
+    expect(f.provider.requests).toHaveLength(4);
+    expect(spoken(f).at(-1)?.content).toBe("inbox");
+    expect(f.sends()).toBe(0);
+  } finally { await f.service.close(s.sessionId); }
+});

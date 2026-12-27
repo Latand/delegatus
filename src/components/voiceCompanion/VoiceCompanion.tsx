@@ -1295,7 +1295,7 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
     return () => { alive = false; clearInterval(timer); };
   }, [reading, adapter, following, waitingForReport, target, observe]);
   const phaseLabel = state.phase === "reconnecting" || state.connectionUnsteady ? companionErrorMessage("RECONNECT_PHASE", speechLocale) : starting && !connected ? t("voiceCompanion.phase.connecting") : t(`voiceCompanion.phase.${state.phase}`);
-  const phase = <span className="vc-phase" aria-hidden><span className="vc-dot" />{state.phase === "reconnecting" || state.connectionUnsteady ? <span className="vc-sr">{phaseLabel}</span> : phaseLabel}</span>;
+  const phase = <span className="vc-phase" data-companion-phase aria-hidden><span className="vc-dot" />{state.phase === "reconnecting" || state.connectionUnsteady ? <span className="vc-sr">{phaseLabel}</span> : phaseLabel}</span>;
   const muteLabel = `${t(muted ? "voiceCompanion.unmute" : "voiceCompanion.mute")}${connected && micInUse?.label ? ` · ${t("voiceCompanion.micInUse", { name: micInUse.label })}` : ""}`;
   const failing = floaters.some((floater) => floater.kind === "notice" && floater.tone === "failure");
   const attention = stage === "awaiting-confirmation" || stage === "answered" || failing;
@@ -1496,13 +1496,13 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
           >
             <CompanionCharacter ref={character} size={CHARACTER} />
           </button>
-          <span className="vc-state" data-companion-phase>
+          <span className="vc-state">
             {connected ? <button type="button" className="vc-hands" data-companion-hands-free
               aria-pressed={state.handsFree} disabled={hands.pending} onClick={hands.toggle}>
-              {phase}
-              <span data-hands-free-badge={state.handsFree ? "on" : "off"}>{t(hands.failed ? "voiceCompanion.handsFree.retry" : state.handsFree ? "voiceCompanion.handsFree.on" : "voiceCompanion.handsFree.off")}</span>
+              {hands.failed ? <span>{t("voiceCompanion.handsFree.retry")}</span> : phase}
+              <span data-hands-free-badge={state.handsFree ? "on" : "off"}>{t(state.handsFree ? "voiceCompanion.handsFree.on" : "voiceCompanion.handsFree.off")}</span>
             </button> : phase}
-            {adapter.mode === "simulated" ? <span className="vc-sim">{t("voiceCompanion.simulated")}</span> : null}{connected && micInUse?.label ? <span className="vc-mic" data-companion-mic title={micInUse.label}><Mic size={10} aria-hidden /><span className="vc-mic-name">{micInUse.label}</span></span> : null}</span>
+            {adapter.mode === "simulated" ? <span className="vc-sim">{t("voiceCompanion.simulated")}</span> : null}{connected && micInUse?.label ? <span className="vc-mic" aria-hidden data-companion-mic title={micInUse.label}><Mic size={10} aria-hidden /><span className="vc-mic-name">{micInUse.label}</span></span> : null}</span>
           <div className="vc-controls">
             {connected || starting ? (
               <>
