@@ -543,6 +543,7 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
       assertCurrent: assertAdoptionCurrent,
       cwd: input.profile.cwd,
       codexHome: input.target.home,
+      startContext: input.profile.startContext,
       cleanMemory: input.profile.cleanMemory === true,
       nativeMemoryEnabled,
       omitSkillsInstructions: input.profile.omitSkillsInstructions === true || sessionOriginFor(migrating ?? {}) === "delegated",
@@ -717,6 +718,7 @@ async function publishClaudeSuccessorHost(
     host = await ClaudeStreamBrokerHost.adopt(input.receipt.nativeId, {
       cwd: input.profile.cwd,
       claudeProjectsDir: input.target.transcriptRoot,
+      startContext: input.profile.startContext,
       cleanMemory: input.profile.cleanMemory === true,
       appendSystemPrompt,
       /* The successor is a re-host like any other, so it carries the grant the
