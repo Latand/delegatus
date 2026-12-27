@@ -20,7 +20,7 @@ import {
   type StructuredDeliveryQueuePort,
   type StructuredHostRecovery,
 } from "./structuredDeliveryQueue";
-import { recoverDeadStructuredConversation, StructuredOrphanGraceError, StructuredOrphanStopRefusedError, StructuredRecoveryHeldForUpdateError } from "./structuredRecovery";
+import { recoverDeadStructuredConversation, StructuredOrphanGraceError, StructuredOrphanStopRefusedError, StructuredRecoveryHeldForUpdateError, StructuredRecoverySynchronizingError } from "./structuredRecovery";
 import { StructuredRecoveryContendedError } from "./structuredRecoveryContention";
 import type { spawnStructuredConversation } from "./structuredSpawn";
 
@@ -625,6 +625,56 @@ test("every other recovery outcome settles on first sight, whatever its message 
     expect({ name, attempts, wakes: tracked.wakes() }).toEqual({ name, attempts: 1, wakes: 0 });
   }
 });
+
+for (const outcome of ["started nothing", "is synchronizing"] as const) {
+  for (const before of ["no host", "a dead host"] as const) {
+    const answer = async () => {
+      if (outcome === "is synchronizing") throw new StructuredRecoverySynchronizingError();
+      return false;
+    };
+    const dead = () => new FakeEngineHost(createFakeDeliveryLedger(), { ...idleHostState("session-raced"), status: "dead" });
+
+    test(`recovery ${outcome} with ${before} registered: the message goes once to a host another caller registered meanwhile`, async () => {
+      const ledger = createFakeDeliveryLedger();
+      let host: FakeEngineHost | null = before === "a dead host" ? dead() : null;
+      let attempts = 0;
+      const tracked = trackedQueue({
+        effect: sendEffect("operation-raced"),
+        host: () => host,
+        recover: async () => {
+          attempts += 1;
+          host = new FakeEngineHost(ledger, idleHostState("session-raced"));
+          return answer();
+        },
+      });
+
+      await tracked.queue.drain();
+      await tracked.queue.drain();
+
+      expect(ledger.writes.map((write) => write.id)).toEqual(["operation-raced"]);
+      expect(attempts).toBe(1);
+      expect(tracked.transitions.filter(([, status]) => status === "failed")).toEqual([]);
+      expect(tracked.status()).toBe("delivered");
+      expect(tracked.wakes()).toBeGreaterThan(0);
+    });
+
+    test(`recovery ${outcome} with ${before} registered: the message fails when no other host came`, async () => {
+      const host = before === "a dead host" ? dead() : null;
+      let attempts = 0;
+      const tracked = trackedQueue({
+        effect: sendEffect("operation-raced"),
+        host: () => host,
+        recover: async () => { attempts += 1; return answer(); },
+      });
+
+      await tracked.queue.drain();
+      await tracked.queue.drain();
+
+      expect(tracked.status()).toBe("failed");
+      expect({ attempts, wakes: tracked.wakes() }).toEqual({ attempts: 1, wakes: 0 });
+    });
+  }
+}
 
 test("a compaction waiting on contended recovery holds inside the spacing and tries again after it", async () => {
   const startedAt = Date.now();

@@ -27,6 +27,7 @@ for (const [name, directory] of Object.entries(isolatedEnvironment)) {
 }
 
 const { AgentRegistry } = await import("@/lib/agent/registry");
+const { captureProcessIdentity } = await import("@/lib/processIdentity");
 const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
 const { RuntimeJournal } = await import("@/runtime-host/journal");
 const { createFakeDeliveryLedger, FakeEngineHost } = await import("./fixtures/fakeEngineHost");
@@ -544,6 +545,49 @@ test("a delivery admitted while the successor is still registering lands exactly
 
   await close();
 });
+
+for (const claimed of [true, false]) {
+  test(`a message for a host this process ${claimed ? "claimed and has not registered yet waits for it" : "never claimed is told that nothing started"}`, async () => {
+    const { registry, journal, directory, client, close } = fixture(`awaits-registration-${claimed}`);
+    const operationId = `operation-awaits-${claimed}`;
+    let recoveries = 0;
+    await bindStructuredDeliveryQueue([], { registry, client, recover: async (request) => {
+      recoveries += 1;
+      return { target: null, path: request.path!, conversationId: request.conversationId as `conversation_${string}`, spawned: false };
+    } });
+    const { conversationId, key } = seedConversation(registry, directory, `awaits-registration-session-${claimed}`);
+    const self = captureProcessIdentity(process.pid);
+    if (claimed) expect(registry.claimStructuredHost(key, self)).not.toBeNull();
+    const entry = registry.hostEntry(key)!;
+    registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, process: self } });
+    journal.append({
+      scope: { type: "session", id: conversationId },
+      kind: "session-status",
+      payload: {
+        conversationId, sessionKey: key, hostKind: "codex-app-server", host: "hosted", turn: "idle",
+        provenance: "structured", artifactPath: entry.artifactPath, capabilities: { steer: true, structuredAttention: true },
+      },
+    });
+    try {
+      journal.executeOperation({
+        kind: "send", operationId, idempotencyKey: `awaits-${claimed}`,
+        conversationId, text: "sent while the host is being published", policy: "queue",
+      });
+      await kickStructuredDeliveryQueue();
+      await settles(() => recoveries > 0);
+      if (!claimed) {
+        await settles(() => journal.operationResult(operationId)?.receipt.status === "failed");
+        return;
+      }
+      await kickStructuredDeliveryQueue();
+      expect(journal.operationResult(operationId)?.receipt.status).toBe("queued");
+      const host = structuredHost();
+      await publishStructuredDeliveryHost({ key, host });
+      await settles(() => journal.operationResult(operationId)?.receipt.status === "delivered");
+      expect(host.ledger.writes.map((write) => write.id)).toEqual([operationId]);
+    } finally { await close(); }
+  });
+}
 
 test("startup cleanup for a prior adapter leaves its successor registered", async () => {
   const { registry, directory, client, close } = fixture("retained-successor");

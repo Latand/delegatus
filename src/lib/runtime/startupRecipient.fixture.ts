@@ -42,7 +42,7 @@ export function runtimeJournalClient(journal: RuntimeJournal): RuntimeHostClient
 export function structuredRestartFixture(
   directory: string,
   engine: "codex" | "claude",
-  status: "dead" | "unhosted" = "dead",
+  status: "dead" | "unhosted" | "live" = "dead",
   structured = true,
 ) {
   const sessionId = engine === "codex"

@@ -8,6 +8,7 @@ import path from "node:path";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
+import { registerAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import { drainHeldDeliveries } from "@/lib/accounts/migration/coordinator";
 import { AgentRegistry, RegistryWriterBusyError, setAgentRegistryForTests, type ProcessIdentity } from "@/lib/agent/registry";
 import { defaultRegistrySqliteFilename } from "@/lib/agent/registryBackendIdentity";
@@ -37,12 +38,14 @@ import {
 import {
   bindStructuredDeliveryQueue,
   handOverHostForDemotion,
+  publishStructuredDeliveryHost,
   recordDemotionInterruption,
   releaseStructuredDeliveryHostsForDemotion,
   releaseStructuredDeliveryHost,
 } from "./structuredDeliveryController";
 import { deliverHeldStructuredMessage, enqueueStructuredMessage } from "./structuredMessageDelivery";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
+import { restartCutEvidenceHolds, restartCutEvidenceUnresolved } from "./restartCutHold";
 
 /*
  * A Viewer release cuts every turn its structured hosts are running (#1835).
@@ -67,9 +70,11 @@ let previousEnvironment: Record<string, string | undefined> = {};
 let directory = "";
 /** Every deferral re-probe a boot scheduled. No case lets one reach a real
     timer: a case that exercises the re-probe runs the callback itself. */
+let probeClock = 0;
 let scheduledProbes: Array<{ callback: () => void | Promise<void>; delayMs: number }> = [];
 
 beforeEach(() => {
+  probeClock = 0;
   scheduledProbes = [];
   directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-release-interruption-"));
   previousEnvironment = Object.fromEntries(isolatedEnvironmentKeys.map((key) => [key, process.env[key]]));
@@ -368,8 +373,9 @@ async function successorBoot(
       registry,
       client: options.client ?? (journal ? journalClient(journal) : null),
       orchestratorSeats: options.seats ?? (() => []),
+      monotonicNow: () => probeClock,
       schedule: (callback, delayMs) => {
-        scheduledProbes.push({ callback, delayMs });
+        scheduledProbes.push({ callback: () => { probeClock += delayMs; return callback(); }, delayMs });
         return { unref() {} };
       },
       ...(options.readHostTurnRecord ? { readHostTurnRecord: options.readHostTurnRecord } : {}),
@@ -3670,6 +3676,383 @@ test.each((["codex", "claude"] as const).flatMap(engine =>
     expect(restartCuts(cut.registryFile)).toEqual([]);
   });
 });
+
+/** More transcript than one background read takes, older than the turn it
+    precedes. */
+function longHistory(): Record<string, unknown>[] {
+  const timestamp = new Date(Date.now() - 10 * 60_000).toISOString();
+  return Array.from({ length: 150 }, (_, index) => ({ type: "assistant", uuid: `history-${index}`, timestamp,
+    message: { model: "claude", content: [{ type: "text", text: "x".repeat(64 * 1024) }] } }));
+}
+
+/** An agent whose turn ended before the restart and whose engine is gone. */
+function endedConversation(journal: RuntimeJournal, index: number): CutConversation {
+  const records = closedClaudeTurn(`ended-${index}`);
+  const ended = incumbentConversation("claude", cutSessionId(index), deadEngine(2_000_001_000 + index), [...longHistory(), ...records]);
+  appendHostLedger(ended, closedTurnLedger("T1", records));
+  markHosted(ended, "idle");
+  runtimeSession(journal, ended);
+  return ended;
+}
+
+/** Fires each deferral timer in turn until `done`, and answers the waits they
+    were armed with added up: the time that has passed on the server. */
+async function waitThroughProbes(done: () => boolean, limitMs: number, beforeEach: () => void = () => {}): Promise<number> {
+  let waited = 0;
+  while (!done() && waited < limitMs && scheduledProbes.length > 0) {
+    beforeEach();
+    const probe = scheduledProbes.pop()!;
+    scheduledProbes.length = 0;
+    waited += probe.delayMs;
+    await probe.callback();
+    await settle(() => done() || scheduledProbes.length > 0, 150);
+  }
+  return waited;
+}
+
+/** The deferral no longer holds these rows. Delivery follows in real time, so
+    the added-up waits are read here and the delivery is awaited after them. */
+const noneHeld = (...rows: CutConversation[]) => () =>
+  !rows.some(row => structuredStartupDeferral()?.hostKeys.includes(row.hostKey));
+
+test("after a restart one live agent that keeps writing delays no ended agent, and a message to one of them arrives once", async () => {
+  await withJournal(async (journal) => {
+    const engine = Bun.spawn(["sleep", "120"], { stdout: "ignore", stderr: "ignore" });
+    try {
+      const live = incumbentConversation("claude", cutSessionId(401), captureProcessIdentity(engine.pid));
+      const write = () => appendTranscript(live, [{ type: "assistant", uuid: crypto.randomUUID(), timestamp: new Date().toISOString(),
+        message: { model: "claude", content: [{ type: "tool_use", id: crypto.randomUUID(), name: "Bash" }] } }]);
+      const ended = [402, 403, 404].map(index => endedConversation(journal, index));
+      const cut = incumbentConversation("claude", cutSessionId(405), deadEngine(2_000_001_405), [...longHistory(), ...midToolTranscript("claude")]);
+      expect(operatorSend(journal, ended[0]!, "send-after-restart", "status after the restart?").status).not.toBe("rejected");
+
+      const ledger = createFakeDeliveryLedger();
+      const registry = new AgentRegistry(live.registryFile);
+      const before = registry.readOnlySnapshot().entries[live.hostKey]!;
+      expect((await successorBoot(live.registryFile, journal, ledger, { registry })).error).toBeNull();
+      // The census prioritizes the journal recipient and leaves unrelated
+      // multi-slice histories for a later probe.
+      expect(structuredStartupDeferral()?.hostKeys).not.toContain(ended[0]!.hostKey);
+      expect(structuredStartupDeferral()?.hostKeys).toEqual(expect.arrayContaining(ended.slice(1).map(item => item.hostKey)));
+      const messages = () => continuationsIn(ledger).filter(text => text === "status after the restart?");
+      const waited = await waitThroughProbes(noneHeld(...ended, cut), 60_000, write);
+      await settle(() => messages().length > 0 && restartContinuations(ledger).length > 0, 20_000);
+      expect(waited).toBeLessThan(30_000);
+      expect(messages()).toHaveLength(1);
+      expect(restartContinuations(ledger)).toHaveLength(1);
+      expect(structuredStartupDeferral()?.hostKeys ?? []).not.toEqual(expect.arrayContaining(ended.map(item => item.hostKey)));
+
+      /* Nothing is sent twice while the live agent goes on, and nothing takes
+         its row or its engine. */
+      for (let probe = 0; probe < 5 && scheduledProbes.length > 0; probe += 1) await waitThroughProbes(() => false, 1, write);
+      expect(ledger.writes).toHaveLength(2);
+      expect(journal.operationResult("send-after-restart-operation")?.receipt.status).not.toBe("failed");
+      expect(restartCuts(live.registryFile).filter(item => item.hostKey !== live.hostKey)).toMatchObject([{ hostKey: cut.hostKey }]);
+      expect(engine.exitCode).toBeNull();
+      expect(registry.readOnlySnapshot().entries[live.hostKey]).toMatchObject({
+        claimEpoch: before.claimEpoch, claimOwner: before.claimOwner, structuredHost: { process: before.structuredHost!.process, activeTurnRef: CUT_TURN } });
+    } finally {
+      engine.kill();
+      await engine.exited;
+    }
+  });
+}, 60_000);
+
+test("a held row that can be decided is decided on its own cadence while another held row keeps moving", async () => {
+  await withJournal(async (journal) => {
+    const moving = incumbentConversation("claude", cutSessionId(406), deadEngine(2_000_001_406));
+    fs.appendFileSync(moving.artifactPath, '{"type":"assist');
+    const cut = incumbentConversation("claude", cutSessionId(407), deadEngine(2_000_001_407));
+    const whole = fs.readFileSync(cut.artifactPath, "utf8");
+    fs.appendFileSync(cut.artifactPath, '{"type":"assist');
+    const ledger = createFakeDeliveryLedger();
+    const registry = new AgentRegistry(cut.registryFile);
+    expect((await successorBoot(cut.registryFile, journal, ledger, { registry })).error).toBeNull();
+    expect([...structuredStartupDeferral()!.hostKeys].sort()).toEqual([moving.hostKey, cut.hostKey].sort());
+
+    const write = () => fs.appendFileSync(moving.artifactPath, "x");
+    await waitThroughProbes(() => false, 3_000, write);
+    expect(ledger.writes).toEqual([]);
+    fs.writeFileSync(cut.artifactPath, whole);
+    const waited = await waitThroughProbes(noneHeld(cut), 60_000, write);
+    expect(waited).toBeLessThanOrEqual(8_000);
+    await settle(() => ledger.writes.length > 0, 10_000);
+    expect(restartContinuations(ledger)).toHaveLength(1);
+    expect(restartCuts(cut.registryFile)).toMatchObject([{ hostKey: cut.hostKey }]);
+    await settle(() => structuredStartupDeferral()?.hostKeys.length === 1);
+    expect(structuredStartupDeferral()?.hostKeys).toEqual([moving.hostKey]);
+  });
+}, 30_000);
+
+test("a held row reaches its own cap while another held row keeps moving", async () => {
+  await withJournal(async (journal) => {
+    const moving = incumbentConversation("claude", cutSessionId(408), deadEngine(2_000_001_408));
+    fs.appendFileSync(moving.artifactPath, '{"type":"assist');
+    const torn = incumbentConversation("claude", cutSessionId(409), deadEngine(2_000_001_409));
+    fs.appendFileSync(torn.artifactPath, '{"type":"assist');
+    runtimeSession(journal, torn);
+    expect(operatorSend(journal, torn, "send-to-a-still-row", "are you there?").status).not.toBe("rejected");
+    const ledger = createFakeDeliveryLedger();
+    const registry = new AgentRegistry(torn.registryFile);
+    expect((await successorBoot(torn.registryFile, journal, ledger, { registry })).error).toBeNull();
+    const waited = await waitThroughProbes(noneHeld(torn), 180_000, () => fs.appendFileSync(moving.artifactPath, "x"));
+    await settle(() => ledger.writes.length > 0, 10_000);
+    /* 1 + 2 + 4 + 8 + 16 + 30 seconds, as for a row held alone, less what the
+       probes themselves took and what waits close together share. */
+    expect(waited).toBeGreaterThanOrEqual(60_000);
+    expect(waited).toBeLessThanOrEqual(75_000);
+    expect(continuationsIn(ledger)).toEqual(["are you there?"]);
+    expect(obligationsFor(torn.registryFile)).toEqual([]);
+  });
+}, 60_000);
+
+test("a drain that runs while a held row is being taken keeps its message for the host that is about to publish", async () => {
+  await withJournal(async (journal) => {
+    const torn = incumbentConversation("claude", cutSessionId(411), deadEngine(2_000_001_411));
+    fs.appendFileSync(torn.artifactPath, '{"type":"assist');
+    runtimeSession(journal, torn);
+    expect(operatorSend(journal, torn, "send-during-adoption", "are you there?").status).not.toBe("rejected");
+    const ledger = createFakeDeliveryLedger();
+    const registry = new AgentRegistry(torn.registryFile);
+    let drained = 0;
+    /* The row is claimed and its host has no registration yet. */
+    const duringAdoption = async () => { drained += 1; await kickStructuredDeliveryQueue(true); };
+    expect((await successorBoot(torn.registryFile, journal, ledger, { registry, duringAdoption })).error).toBeNull();
+    await waitThroughProbes(noneHeld(torn), 180_000);
+    await settle(() => ledger.writes.length > 0, 10_000);
+    expect(drained).toBe(1);
+    expect(journal.operationResult("send-during-adoption-operation")?.receipt.status).not.toBe("failed");
+    expect(continuationsIn(ledger)).toEqual(["are you there?"]);
+  });
+}, 60_000);
+
+test("a message to a row whose evidence never comes to rest is taken up within a bound, once", async () => {
+  await withJournal(async (journal) => {
+    const moving = incumbentConversation("claude", cutSessionId(410), deadEngine(2_000_001_410));
+    fs.appendFileSync(moving.artifactPath, '{"type":"assist');
+    runtimeSession(journal, moving);
+    expect(operatorSend(journal, moving, "send-to-a-moving-row", "are you there?").status).not.toBe("rejected");
+    const ledger = createFakeDeliveryLedger();
+    const registry = new AgentRegistry(moving.registryFile);
+    expect((await successorBoot(moving.registryFile, journal, ledger, { registry })).error).toBeNull();
+    // Each callback runs ten seconds late. The 28th crosses five minutes.
+    await waitThroughProbes(noneHeld(moving), 36_000, () => {
+      probeClock += 10_000;
+      fs.appendFileSync(moving.artifactPath, "x");
+    });
+    await settle(() => ledger.writes.length > 0, 10_000);
+    expect(probeClock).toBe(28 * 11_000);
+    expect(continuationsIn(ledger)).toEqual(["are you there?"]);
+    expect(obligationsFor(moving.registryFile)).toEqual([]);
+  });
+}, 90_000);
+
+const holdsOf = (cut: CutConversation) => ({ held: restartCutEvidenceHolds(cut.hostKey), unresolved: restartCutEvidenceUnresolved(cut.hostKey) });
+
+/** Asks for the agent's host the way a message does, and counts the starts. */
+async function startsOfRecovery(registry: AgentRegistry, journal: RuntimeJournal, cut: CutConversation): Promise<number> {
+  let spawns = 0;
+  await recoverDeadStructuredConversation({ path: cut.artifactPath, conversationId: cut.conversationId }, {
+    registry,
+    client: journalClient(journal),
+    transportAvailable: () => true,
+    resolveAccount: () => ({ engine: "claude", accountId: "default", kind: "managed", home: path.join(directory, "account"), transcriptRoot: directory, env: { NODE_ENV: "test" } }),
+    spawn: async () => {
+      spawns += 1;
+      return { ok: false, error: "no native spawn in this case" } as never;
+    },
+  }).catch((error: unknown) => {
+    if (error instanceof StructuredRecoveryHeldForUpdateError) throw error;
+  });
+  return spawns;
+}
+
+test("a row taken at its cap is held by nothing while another row of the same pass stays held, and a later message starts its agent", async () => {
+  await withJournal(async (journal) => {
+    const taken = incumbentConversation("claude", cutSessionId(412), deadEngine(2_000_001_412));
+    const still = incumbentConversation("claude", cutSessionId(413), deadEngine(2_000_001_413));
+    for (const row of [taken, still]) fs.appendFileSync(row.artifactPath, '{"type":"assist');
+    runtimeSession(journal, taken);
+    expect(operatorSend(journal, taken, "send-beside-a-held-row", "are you there?").status).not.toBe("rejected");
+    const ledger = createFakeDeliveryLedger();
+    const registry = new AgentRegistry(taken.registryFile);
+    expect((await successorBoot(taken.registryFile, journal, ledger, { registry })).error).toBeNull();
+    expect(holdsOf(taken)).toEqual({ held: true, unresolved: true });
+
+    await waitThroughProbes(noneHeld(taken), 180_000);
+    await settle(() => ledger.writes.length > 0, 10_000);
+    expect(continuationsIn(ledger)).toEqual(["are you there?"]);
+    expect(holdsOf(taken)).toEqual({ held: false, unresolved: false });
+    /* The other row keeps its place, past its own cap: a message may take it,
+       and automatic stage recovery still waits. */
+    await settle(() => !holdsOf(still).held);
+    expect(structuredStartupDeferral()?.hostKeys).toEqual([still.hostKey]);
+    expect(holdsOf(still)).toEqual({ held: false, unresolved: true });
+
+    const key = { engine: "claude" as const, sessionId: taken.sessionId };
+    await releaseStructuredDeliveryHost(key);
+    registry.terminateStructuredHost(key);
+    expect(await startsOfRecovery(registry, journal, taken)).toBe(1);
+  });
+}, 60_000);
+
+test("two messages waiting for one held agent, one in the runtime journal and one in the registry, both arrive once in order with one start", async () => {
+  await withJournal(async (journal) => {
+    const records = closedClaudeTurn("two-waiting");
+    const row = incumbentConversation("claude", cutSessionId(419), deadEngine(2_000_001_419), records);
+    appendHostLedger(row, closedTurnLedger("T1", records));
+    markHosted(row, "idle");
+    runtimeSession(journal, row);
+    const whole = fs.readFileSync(row.artifactPath, "utf8");
+    fs.appendFileSync(row.artifactPath, '{"type":"assist');
+    const registry = new AgentRegistry(row.registryFile);
+    const ledger = createFakeDeliveryLedger();
+    const client = journalClient(journal);
+    const self = captureProcessIdentity(process.pid);
+    const key = { engine: "claude" as const, sessionId: row.sessionId };
+    let starts = 0;
+    let foundLive = 0;
+    const secondCaller = Promise.withResolvers<void>();
+    let callers = 0;
+    // Keep the first claim until both drains have requested recovery.
+    const recover: typeof recoverDeadStructuredConversation = async (request) => {
+      if (!restartCutEvidenceHolds(row.hostKey) && ++callers === 2) secondCaller.resolve();
+      return registry.withOperationLock(key, self, async () => {
+        if (restartCutEvidenceHolds(row.hostKey)) throw new StructuredRecoveryHeldForUpdateError("held");
+        const answer = { target: null, path: row.artifactPath, conversationId: row.conversationId };
+        const entry = registry.hostEntry(key)!;
+        if (entry.claimOwner && entry.structuredHost?.process?.pid === process.pid) {
+          foundLive += 1;
+          return { ...answer, spawned: false };
+        }
+        request.admissionGuard?.();
+        const claimed = registry.claimStructuredHost(key, self, { allowUnhosted: true })!;
+        request.acceptSuccessorClaim?.(key);
+        await secondCaller.promise;
+        registry.setStructuredHostClaimed(key, { ...claimed.structuredHost!, endpoint: "fake:recovered", process: self, activeTurnRef: null },
+          "idle", claimed.claimOwner!, claimed.claimEpoch);
+        starts += 1;
+        await publishStructuredDeliveryHost({ key, host: hostFor(ledger) });
+        return { ...answer, spawned: true };
+      });
+    };
+    await bindStructuredDeliveryQueue([], { registry, client, deferStartupWork: true, recover });
+    expect(operatorSend(journal, row, "first-waiting", "first message").status).not.toBe("rejected");
+    expect((await successorBoot(row.registryFile, journal, ledger, { registry, client })).error).toBeNull();
+    expect(holdsOf(row).held).toBe(true);
+    registry.holdDelivery(row.conversationId, "second message", "second-waiting");
+    const drain = () => drainHeldDeliveries(row.conversationId, {
+      deliver: async ({ delivery, path: file, clientMessageId }) => await deliverHeldStructuredMessage({
+        conversationId: row.conversationId, path: file, deliveryId: delivery.id, clientMessageId, text: delivery.text, command: delivery.command,
+      }, { enabled: () => true, client: () => client, registry: () => registry, recover }) ?? "held",
+    }, registry);
+    const unregister = registerAccountMigrationTick(async () => { await drain(); });
+    try {
+      fs.writeFileSync(row.artifactPath, whole);
+      await waitThroughProbes(noneHeld(row), 60_000);
+      await settle(() => starts > 0 && journal.operationResult("first-waiting-operation")?.receipt.status !== "queued", 10_000);
+      /* The registry's own message goes with the coordinator's next tick. */
+      await drain();
+      await settle(() => ledger.writes.length > 1, 10_000);
+    } finally {
+      unregister();
+    }
+    expect(journal.operationResult("first-waiting-operation")?.receipt).toMatchObject({ status: "delivered" });
+    expect(continuationsIn(ledger)).toEqual(["first message", "second message"]);
+    expect(starts).toBe(1);
+    expect(foundLive).toBeGreaterThan(0);
+    expect(holdsOf(row)).toEqual({ held: false, unresolved: false });
+  });
+}, 60_000);
+
+test("a row its pass passes over without a look is released while another row of that pass stays held", async () => {
+  await withJournal(async (journal) => {
+    const gone = incumbentConversation("claude", cutSessionId(414), deadEngine(2_000_001_414));
+    const still = incumbentConversation("claude", cutSessionId(415), deadEngine(2_000_001_415));
+    for (const row of [gone, still]) fs.appendFileSync(row.artifactPath, '{"type":"assist');
+    const ledger = createFakeDeliveryLedger();
+    const registry = new AgentRegistry(gone.registryFile);
+    expect((await successorBoot(gone.registryFile, journal, ledger, { registry })).error).toBeNull();
+    /* 1 + 2 + 4 + 8 + 16 seconds: the next look is the cap of both rows. */
+    await waitThroughProbes(() => false, 30_500);
+    expect(holdsOf(gone)).toEqual({ held: true, unresolved: true });
+
+    /* Its owner gives the row up with its turn over: nothing is left to ask. */
+    registry.reconcileConversations([{ engine: "claude", path: gone.artifactPath, accountId: null, launchProfile: emptyLaunchProfile({ cwd: directory }),
+      turn: { state: "idle", source: "assistant", terminalAt: null }, observedAt: new Date().toISOString() }]);
+    registry.terminateStructuredHost({ engine: "claude", sessionId: gone.sessionId });
+    expect(registry.readOnlySnapshot().entries[gone.hostKey]!.status).toBe("dead");
+    await waitThroughProbes(noneHeld(gone), 60_000);
+    await settle(() => !holdsOf(gone).held);
+    expect(structuredStartupDeferral()?.hostKeys).toEqual([still.hostKey]);
+    expect(holdsOf(gone)).toEqual({ held: false, unresolved: false });
+    expect(holdsOf(still).unresolved).toBe(true);
+    expect(await startsOfRecovery(registry, journal, gone)).toBe(1);
+  });
+}, 60_000);
+
+test("a runtime host replaced while rows are held costs no held row its hold, and each cut turn is continued once", async () => {
+  await withJournal(async (journal) => {
+    const first = incumbentConversation("claude", cutSessionId(416), deadEngine(2_000_001_416));
+    const second = incumbentConversation("claude", cutSessionId(417), deadEngine(2_000_001_417));
+    const whole = [first, second].map(row => fs.readFileSync(row.artifactPath, "utf8"));
+    for (const row of [first, second]) fs.appendFileSync(row.artifactPath, '{"type":"assist');
+    let generation = "generation-a";
+    const client = { ...journalClient(journal), startupGeneration: async () => generation } as RuntimeHostClient;
+    const ledger = createFakeDeliveryLedger();
+    const registry = new AgentRegistry(first.registryFile);
+    expect((await successorBoot(first.registryFile, journal, ledger, { registry, client })).error).toBeNull();
+    expect([...structuredStartupDeferral()!.hostKeys].sort()).toEqual([first.hostKey, second.hostKey].sort());
+
+    generation = "generation-b";
+    fs.writeFileSync(first.artifactPath, whole[0]!);
+    await waitThroughProbes(noneHeld(first), 60_000);
+    await settle(() => ledger.writes.length > 0, 10_000);
+    expect(restartContinuations(ledger)).toHaveLength(1);
+    expect(structuredStartupDeferral()?.hostKeys).toEqual([second.hostKey]);
+    expect(holdsOf(second)).toEqual({ held: true, unresolved: true });
+    expect(scheduledProbes.length).toBeGreaterThan(0);
+
+    fs.writeFileSync(second.artifactPath, whole[1]!);
+    await waitThroughProbes(noneHeld(second), 60_000);
+    await settle(() => ledger.writes.length > 1, 10_000);
+    expect(restartContinuations(ledger)).toHaveLength(2);
+    expect(restartCuts(first.registryFile).map(cut => cut.hostKey).sort()).toEqual([first.hostKey, second.hostKey].sort());
+    expect(holdsOf(second)).toEqual({ held: false, unresolved: false });
+  });
+}, 60_000);
+
+test("a live agent that keeps writing past the bound with a delivery pending is passed over ever less often", async () => {
+  await withJournal(async (journal) => {
+    const engine = Bun.spawn(["sleep", "120"], { stdout: "ignore", stderr: "ignore" });
+    const log = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const live = incumbentConversation("claude", cutSessionId(418), captureProcessIdentity(engine.pid));
+      fs.appendFileSync(live.artifactPath, '{"type":"assist');
+      const ledger = createFakeDeliveryLedger();
+      const registry = new AgentRegistry(live.registryFile);
+      /* The agent writes under every look at it, the one a pass takes included. */
+      const readWhileWriting: typeof readHostTurnRecord = (sessionId, options) => {
+        fs.appendFileSync(live.artifactPath, "x");
+        return readHostTurnRecord(sessionId, options);
+      };
+      expect((await successorBoot(live.registryFile, journal, ledger, { registry, readHostTurnRecord: readWhileWriting })).error).toBeNull();
+      registry.holdDelivery(live.conversationId, "are you there?", "pending-for-a-live-row");
+      const passes = () => log.mock.calls.filter(call => String(call[0]).includes("decided held rows admitted")).length;
+      await waitThroughProbes(() => passes() > 0, 420_000);
+      expect(passes()).toBe(1);
+      await waitThroughProbes(() => false, 120_000);
+      expect(structuredStartupDeferral()?.hostKeys).toEqual([live.hostKey]);
+      expect(passes()).toBeLessThanOrEqual(8);
+      expect(holdsOf(live)).toEqual({ held: false, unresolved: true });
+      expect(engine.exitCode).toBeNull();
+    } finally {
+      log.mockRestore();
+      engine.kill();
+      await engine.exited;
+    }
+  });
+}, 60_000);
 
 /** Drive every admitted send to a durable outcome, including sends whose fake
     host is held across later turns. The runner's parent bounds a hung test. */

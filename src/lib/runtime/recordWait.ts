@@ -27,7 +27,7 @@ import { openReservations, openSettlementOwners, sendReceiptFor, settlementDeadl
  */
 
 export type DeliveryProgressPort = Pick<DeliveryProgressSink, "get" | "note" | "deadline">
-  & Partial<Pick<DeliveryProgressSink, "settle" | "stalled" | "timing">>
+  & Partial<Pick<DeliveryProgressSink, "settle" | "stalled" | "timing" | "releaseRecoveryAttempt">>
   & { rearm?(operationId: string, conversationId: string, note: Parameters<DeliveryProgressSink["note"]>[2]): void };
 
 export interface RecordedWait {

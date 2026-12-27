@@ -24,7 +24,10 @@ const { RuntimeJournal } = await import("@/runtime-host/journal");
 const { StructuredDeliveryQueue } = await import("./structuredDeliveryQueue");
 const { enqueueStructuredMessage } = await import("./structuredMessageDelivery");
 const { recoverDeadStructuredConversation } = await import("./structuredRecovery");
-const { deliveryProgressStore } = await import("./deliveryProgress");
+const { deliverHeldStructuredMessage } = await import("./structuredMessageDelivery");
+const { drainHeldDeliveries } = await import("@/lib/accounts/migration/coordinator");
+const { holdRestartCutRow, releaseRestartCutRow } = await import("./restartCutHold");
+const { deliveryProgressStore, DeliveryProgressStore, deliveryProgressPath } = await import("./deliveryProgress");
 const { FileClaudeDeliveryLedger } = await import("./claudeStreamBrokerHost");
 const { cancelSendFailureNotice, pendingSendFailureNotices, readSendFailureNotice, recordSendFailureNotice, sweepSendFailureNotices } = await import("./sendFailureNotice");
 const {
@@ -77,9 +80,11 @@ function fixture(engine: "claude" | "codex" = "claude") {
       turn: { state: "idle", source: "assistant", terminalAt: null }, observedAt: "2026-12-22T05:00:00.000Z" }]);
     const conversation = registry.conversationForPath(transcriptPath)!;
     const generationId = conversation.generations.at(-1)!.id;
-    const publish = (host: "hosted" | "dead") => {
+    /** `registering`: a resume has published the session, and its host has not
+        claimed it yet. */
+    const publish = (host: "hosted" | "dead" | "registering") => {
       registry.upsert({ key: { engine, sessionId: generationId }, artifactPath: transcriptPath, cwd: directory,
-        accountId: "fixture-account", launchProfile, status: host === "dead" ? "dead" : "idle", host: null,
+        accountId: "fixture-account", launchProfile, status: host === "dead" ? "dead" : host === "registering" ? "starting" : "idle", host: null,
         structuredHost: host === "dead" ? null : { kind: engine === "claude" ? "claude-broker" : "codex-app-server",
           endpoint: "fixture:host", process: null, eventCursor: 0, protocolVersion: "fixture", writerClaimEpoch: 0,
           activeTurnRef: null, pendingAttention: [], activeFlags: [] },
@@ -126,17 +131,25 @@ function fixture(engine: "claude" | "codex" = "claude") {
   };
 
   const text = "carry on from the last commit";
+  const recovery = (spawn: ResumeSpawn): RecoveryDependencies => ({ registry, client, transportAvailable: () => true, park: () => null,
+    resolveAccount: () => ({ engine, accountId: "fixture-account", kind: "legacy", home: directory, transcriptRoot: directory, env: { NODE_ENV: "test" } }),
+    requestDeliveryDrain: () => {}, spawn });
   /** The real send path and the real recovery; only the process start is the test's. */
-  const send = (key: string, spawn: ResumeSpawn) => enqueueStructuredMessage({
-    path: recipient.transcriptPath, conversationId: recipient.conversationId, clientMessageId: key, text, hasImages: false,
+  const send = (key: string, spawn: ResumeSpawn, message = text) => enqueueStructuredMessage({
+    path: recipient.transcriptPath, conversationId: recipient.conversationId, clientMessageId: key, text: message, hasImages: false,
     origin: { kind: "agent", role: "worker", conversationId: sender.conversationId },
   }, {
     enabled: () => true, registry: () => registry, client: () => client,
     republish: async () => false, kick: () => {}, requestMigrationTick: () => {},
-    recover: request => recoverDeadStructuredConversation(request, { registry, client, transportAvailable: () => true, park: () => null,
-      resolveAccount: () => ({ engine, accountId: "fixture-account", kind: "legacy", home: directory, transcriptRoot: directory, env: { NODE_ENV: "test" } }),
-      requestDeliveryDrain: () => {}, spawn }),
+    recover: request => recoverDeadStructuredConversation(request, recovery(spawn)),
   });
+  /** One pass of the drain that owns sends the journal does not hold yet. */
+  const drainHeld = (spawn: ResumeSpawn) => drainHeldDeliveries(recipient.conversationId, {
+    deliver: async ({ delivery, path: deliveryPath, clientMessageId }) => await deliverHeldStructuredMessage({
+      conversationId: recipient.conversationId, path: deliveryPath, deliveryId: delivery.id, clientMessageId, text: delivery.text, command: delivery.command,
+    }, { enabled: () => true, registry: () => registry, client: () => client, republish: async () => false, kick: async () => {},
+      recover: request => recoverDeadStructuredConversation(request, recovery(spawn)) }) ?? "delivery-uncertain",
+  }, registry);
   /** The successor publishes, as the production spawn does before it answers. */
   const published = (input: Parameters<ResumeSpawn>[0]) => {
     recipient.publish("hosted");
@@ -154,7 +167,7 @@ function fixture(engine: "claude" | "codex" = "claude") {
   const sweepNotices = (receipt = (id: string) => resolveSendReceipt(id, ports)) => sweepSendFailureNotices({ registry, assertActive: () => {}, receipt,
     recipient: () => ({ kind: "deliver", conversationId: sender.conversationId, path: sender.transcriptPath }),
     deliver: async request => { notices.push(request.text); return { ok: true }; } });
-  return { registry, registryPath, journal, client, recipient, sender, received, drain, text, send, published, progress, ports,
+  return { registry, registryPath, journal, client, recipient, sender, received, drain, drainHeld, text, send, published, progress, ports,
     operationFor, notices, sweepNotices, receipt: (id: string) => sendReceiptFor(registry.readOnlySnapshot(), id),
     // The notice store is the state directory's, so no case may leave its own behind.
     close: () => { for (const row of pendingSendFailureNotices()) cancelSendFailureNotice(row.operationId); journal.close(); registry.close(); } };
@@ -424,7 +437,7 @@ test("a safe notice waiting to go out is corrected when a repeat under the same 
 
 /** A Viewer that starts over the same files: it mirrors the endings it finds,
     then runs two notice passes. Answers the texts it admitted to the sender. */
-function restartedViewer(active: ReturnType<typeof fixture>): string[] {
+function restartedViewer(active: ReturnType<typeof fixture>, drain = false): string[] {
   active.progress.flush();
   const child = spawnSync(process.execPath, ["--eval", `
     const { AgentRegistry } = await import(${moduleUrl("../agent/registry.ts")});
@@ -436,6 +449,25 @@ function restartedViewer(active: ReturnType<typeof fixture>): string[] {
     await mirrorSettledReceiptsAsync(registry, progress, Date.now(), () => {}, performance.now() + 30000);
     const sender = ${JSON.stringify({ conversationId: active.sender.conversationId, path: active.sender.transcriptPath })};
     const admitted = [];
+    if (${drain}) {
+      const { RuntimeJournal } = await import(${moduleUrl("../../runtime-host/journal.ts")});
+      const { deliverHeldStructuredMessage } = await import(${moduleUrl("./structuredMessageDelivery.ts")});
+      const { drainHeldDeliveries } = await import(${moduleUrl("../accounts/migration/coordinator.ts")});
+      const journal = new RuntimeJournal(${JSON.stringify(path.join(path.dirname(active.registryPath), "runtime.sqlite"))}, { structuredHosts: true });
+      const client = {
+        readSession: async identity => journal.readSession(identity),
+        command: async command => journal.executeOperation(command),
+        operationStatus: async id => journal.operationResult(id),
+      };
+      await drainHeldDeliveries(${JSON.stringify(active.recipient.conversationId)}, {
+        deliver: async ({delivery, path, clientMessageId}) => deliverHeldStructuredMessage({
+          conversationId: delivery.conversationId, path, clientMessageId, deliveryId: delivery.id,
+          command: delivery.command, text: delivery.text,
+        }, { enabled: () => true, registry: () => registry, client: () => client, kick: () => {},
+          recover: async () => { throw new Error("unexpected resume"); } }),
+      }, registry);
+      journal.close();
+    }
     for (let pass = 0; pass < 2; pass += 1) await sweepSendFailureNotices({ registry, assertActive: () => {},
       receipt: id => resolveSendReceipt(id, { registry, client: null, progress }),
       recipient: () => ({ kind: "deliver", ...sender }),
@@ -477,3 +509,303 @@ for (const written of [false, true]) {
     } finally { active.close(); }
   });
 }
+
+/* The Viewer restarted, and startup has not decided yet whether it cut the
+   recipient's turn. */
+test("a message to an agent whose restart evidence is undecided outlives every deadline, says why it waits, and goes out once after the release", async () => {
+  const active = fixture();
+  const hostKey = `claude:${active.recipient.generationId}`;
+  let resumes = 0;
+  const spawn: ResumeSpawn = async input => { resumes += 1; return active.published(input); };
+  try {
+    setSystemTime(ADMITTED);
+    holdRestartCutRow(hostKey);
+    const sent = await active.send("restart-check", spawn);
+    expect(sent).toMatchObject({ ok: true, outcome: "held" });
+    const operationId = active.operationFor("restart-check")!;
+    expect(active.progress.get(operationId)).toMatchObject({ waitReason: "restart-check", terminal: null });
+
+    /* 4 and 37 seconds are when the messages of 2026-12-22 were called failed. */
+    for (const elapsed of [4_000, 37_000, WINDOW_MS + 1, 3 * WINDOW_MS]) {
+      setSystemTime(ADMITTED + elapsed);
+      expect((await settleDueSends(active.ports)).settled).toEqual([]);
+      expect(await resolveSendReceipt(operationId, active.ports)).toMatchObject({ state: "in-flight", resend: null });
+      await active.drainHeld(spawn);
+      expect(active.progress.get(operationId)).toMatchObject({ waitReason: "restart-check", terminal: null });
+    }
+    expect(resumes).toBe(0);
+    expect(readSendFailureNotice(operationId)).toBeNull();
+
+    releaseRestartCutRow(hostKey);
+    expect((await settleDueSends(active.ports)).settled).toEqual([]);
+    await active.drainHeld(spawn);
+    await active.drainHeld(spawn);
+    await active.drain();
+    expect(resumes).toBe(1);
+    expect(active.received).toEqual([active.text]);
+    expect(await resolveSendReceipt(operationId, active.ports)).not.toMatchObject({ state: "failed" });
+  } finally { releaseRestartCutRow(hostKey); active.close(); }
+});
+
+test("a reader outside the serving process goes by the recorded wait, and a wait nobody renews ends", async () => {
+  const active = fixture();
+  const hostKey = `claude:${active.recipient.generationId}`;
+  const spawn: ResumeSpawn = async () => { throw new Error("no resume may start"); };
+  try {
+    setSystemTime(ADMITTED);
+    holdRestartCutRow(hostKey);
+    await active.send("other-process", spawn);
+    const operationId = active.operationFor("other-process")!;
+    /* The hold lives in the Viewer; this reader never sees it. */
+    releaseRestartCutRow(hostKey);
+    setSystemTime(ADMITTED + 37_000);
+    expect(await resolveSendReceipt(operationId, active.ports)).toMatchObject({ state: "in-flight" });
+    setSystemTime(ADMITTED + 5 * 60_000);
+    expect(await resolveSendReceipt(operationId, active.ports)).toMatchObject({ state: "failed" });
+  } finally { releaseRestartCutRow(hostKey); active.close(); }
+});
+
+test("an ordinary startup wait keeps its deadline, though the restart check is stored under the same reason", async () => {
+  const active = fixture();
+  const hostKey = `claude:${active.recipient.generationId}`;
+  const spawn: ResumeSpawn = async () => { throw new Error("no resume may start"); };
+  try {
+    setSystemTime(ADMITTED);
+    holdRestartCutRow(hostKey);
+    await active.send("ordinary-startup", spawn);
+    const operationId = active.operationFor("ordinary-startup")!;
+    releaseRestartCutRow(hostKey);
+    setSystemTime(ADMITTED + WINDOW_MS + 1);
+    active.progress.note(operationId, active.recipient.conversationId, { waitReason: "restart-check", detail: "still asking" });
+    expect(await resolveSendReceipt(operationId, active.ports)).toMatchObject({ state: "in-flight" });
+    active.progress.note(operationId, active.recipient.conversationId, { waitReason: "startup" });
+    expect(await resolveSendReceipt(operationId, active.ports)).toMatchObject({ state: "failed" });
+  } finally { releaseRestartCutRow(hostKey); active.close(); }
+});
+
+test("an explicit cut-off ends a message that waits for the restart check", async () => {
+  const active = fixture();
+  const hostKey = `claude:${active.recipient.generationId}`;
+  try {
+    setSystemTime(ADMITTED);
+    holdRestartCutRow(hostKey);
+    await active.send("cut-off", async () => { throw new Error("no resume may start"); });
+    const operationId = active.operationFor("cut-off")!;
+    setSystemTime(ADMITTED + 5_000);
+    expect(await resolveSendReceipt(operationId, { ...active.ports, absoluteDeadline: Date.now() })).toMatchObject({ state: "failed" });
+  } finally { releaseRestartCutRow(hostKey); active.close(); }
+});
+
+/* 2026-12-22, 13:38:51Z and 13:39:59Z: the recipient's resume had published
+   its session and not its host, and the journal refused both sends. */
+test("a send to a host that is still registering waits for it and is delivered once, without a second send", async () => {
+  const active = fixture();
+  const spawn: ResumeSpawn = async () => { throw new Error("the running resume is not repeated"); };
+  try {
+    setSystemTime(ADMITTED);
+    active.recipient.publish("registering");
+    expect(await active.send("registering", spawn)).toMatchObject({ ok: true, outcome: "held" });
+    const operationId = active.operationFor("registering")!;
+    expect(active.journal.operationResult(operationId)).toBeNull();
+    expect(active.progress.get(operationId)).toMatchObject({ waitReason: "recovering-host", terminal: null });
+
+    await active.drainHeld(spawn);
+    expect(active.journal.operationResult(operationId)).toBeNull();
+    expect(await resolveSendReceipt(operationId, active.ports)).toMatchObject({ state: "in-flight" });
+
+    active.recipient.publish("hosted");
+    await active.drainHeld(spawn);
+    await active.drainHeld(spawn);
+    await active.drain();
+    expect(active.received).toEqual([active.text]);
+    expect(await resolveSendReceipt(operationId, active.ports)).not.toMatchObject({ state: "failed" });
+  } finally { active.close(); }
+});
+
+test("a message already waiting in the drain is not spent on a host that is still registering", async () => {
+  const active = fixture();
+  const hostKey = `claude:${active.recipient.generationId}`;
+  const spawn: ResumeSpawn = async () => { throw new Error("the running resume is not repeated"); };
+  try {
+    setSystemTime(ADMITTED);
+    holdRestartCutRow(hostKey);
+    await active.send("drained", spawn);
+    releaseRestartCutRow(hostKey);
+    active.recipient.publish("registering");
+    await active.drainHeld(spawn);
+    const operationId = active.operationFor("drained")!;
+    expect(active.journal.operationResult(operationId)).toBeNull();
+    expect(active.registry.snapshot().heldDeliveries).not.toEqual({});
+    active.recipient.publish("hosted");
+    await active.drainHeld(spawn);
+    await active.drain();
+    expect(active.received).toEqual([active.text]);
+  } finally { releaseRestartCutRow(hostKey); active.close(); }
+});
+
+function sweepWithDeadlines(active: ReturnType<typeof fixture>, progress = active.progress) {
+  return settleDueSends({ ...active.ports, progress,
+    onDeadline: (id, _, deadline) => progress.deadline(id, deadline?.deadlineAt ?? null, deadline?.policy ?? null) });
+}
+
+test("deadline writes cannot renew an abandoned restart observation across store reopen", async () => {
+  const active = fixture();
+  const hostKey = `claude:${active.recipient.generationId}`;
+  let reopened: InstanceType<typeof DeliveryProgressStore> | undefined;
+  try {
+    setSystemTime(ADMITTED);
+    holdRestartCutRow(hostKey);
+    await active.send("abandoned", async () => { throw new Error("unexpected resume"); });
+    const id = active.operationFor("abandoned")!;
+    releaseRestartCutRow(hostKey);
+    const settled = [];
+    for (let pass = 1; pass <= 80; pass++) {
+      setSystemTime(ADMITTED + pass * 15_000);
+      if (pass === 6) {
+        expect(active.progress.flush()).toBe(true);
+        reopened = new DeliveryProgressStore(deliveryProgressPath());
+        expect(reopened.get(id)?.waitReason).toBe("restart-check");
+      }
+      settled.push(...(await sweepWithDeadlines(active, reopened)).settled);
+    }
+    expect(settled).toMatchObject([{ operationId: id, state: "failed" }]);
+    expect(active.receipt(id)?.state).toBe("failed");
+  } finally { reopened?.close(); releaseRestartCutRow(hostKey); active.close(); }
+});
+
+for (const wait of ["restart-check", "registration"]) {
+  test(`two messages survive repeated ${wait} drains and restart in order`, async () => {
+    const active = fixture();
+    const hostKey = `claude:${active.recipient.generationId}`;
+    let launches = 0;
+    const spawn: ResumeSpawn = async input => { launches++; return active.published(input); };
+    try {
+      setSystemTime(ADMITTED);
+      if (wait === "registration") active.recipient.publish("registering");
+      else holdRestartCutRow(hostKey);
+      for (const [index, key] of ["first", "second"].entries()) {
+        setSystemTime(ADMITTED + 100 * index);
+        expect(await active.send(key, spawn, key)).toMatchObject({ ok: true, outcome: "held" });
+      }
+      const first = active.operationFor("first")!;
+      const before = active.progress.get(first)!.attempt;
+      for (let pass = 1; pass <= 13; pass++) {
+        setSystemTime(ADMITTED + pass * 5_000);
+        await active.drainHeld(spawn);
+      }
+      expect(active.progress.get(first)?.attempt).toBe(before);
+      const reservations = Object.values(active.registry.snapshot().heldDeliveries);
+      expect(reservations.find(item => item.command.operationId === first)?.attempts).toBe(0);
+      for (const key of ["first", "second"]) {
+        const id = active.operationFor(key)!;
+        expect(active.journal.operationResult(id)).toBeNull();
+        expect(active.receipt(id)?.state).toBe("in-flight");
+        expect(readSendFailureNotice(id)).toBeNull();
+      }
+      expect(restartedViewer(active)).toEqual([]);
+      releaseRestartCutRow(hostKey);
+      active.recipient.publish("hosted");
+      expect(restartedViewer(active, true)).toEqual([]);
+      expect(active.journal.operationResult(active.operationFor("first")!)?.receipt.status).toBe("queued");
+      for (let pass = 0; pass < 3; pass++) { await active.drainHeld(spawn); await active.drain(); }
+      expect(active.received).toEqual(["first", "second"]);
+      expect(launches).toBe(0);
+      expect(restartedViewer(active)).toEqual([]);
+    } finally { releaseRestartCutRow(hostKey); active.close(); }
+  }, 30_000);
+}
+
+for (const expire of [false, true]) {
+  test(`registration after a long hold ${expire ? "expires at" : "can deliver inside"} the renewed window`, async () => {
+    const active = fixture();
+    const hostKey = `claude:${active.recipient.generationId}`;
+    const spawn: ResumeSpawn = async () => { throw new Error("unexpected resume"); };
+    try {
+      setSystemTime(ADMITTED);
+      holdRestartCutRow(hostKey);
+      await active.send("long-hold", spawn);
+      const id = active.operationFor("long-hold")!;
+      const release = ADMITTED + WINDOW_MS + 1;
+      setSystemTime(release);
+      await active.drainHeld(spawn);
+      expect((await sweepWithDeadlines(active)).settled).toEqual([]);
+      expect(active.progress.get(id)?.deadlineAt).toBe(new Date(release + WINDOW_MS).toISOString());
+      releaseRestartCutRow(hostKey);
+      active.recipient.publish("registering");
+      await active.drainHeld(spawn);
+      expect(active.receipt(id)?.state).toBe("in-flight");
+      setSystemTime(release + WINDOW_MS - (expire ? 0 : 1));
+      await active.drainHeld(spawn);
+      expect(active.receipt(id)?.state).toBe(expire ? "failed" : "in-flight");
+      active.recipient.publish("hosted");
+      await active.drainHeld(spawn);
+      await active.drain();
+      expect(active.received).toEqual(expire ? [] : [active.text]);
+    } finally { releaseRestartCutRow(hostKey); active.close(); }
+  });
+}
+
+for (const route of ["direct", "held"]) {
+  test(`registration at journal admission preserves one ${route} send`, async () => {
+    const active = fixture();
+    const spawn: ResumeSpawn = async () => { throw new Error("unexpected resume"); };
+    try {
+      setSystemTime(ADMITTED);
+      if (route === "held") {
+        active.recipient.publish("registering");
+        expect(await active.send("racing", spawn)).toMatchObject({ ok: true, outcome: "held" });
+      }
+      active.recipient.publish("hosted");
+      const forward = active.client.command;
+      active.client.command = async (...args) => {
+        active.recipient.publish("registering");
+        return forward(...args);
+      };
+      if (route === "held") await active.drainHeld(spawn);
+      else expect(await active.send("racing", spawn)).toMatchObject({ ok: true });
+      const id = active.operationFor("racing")!;
+      expect(active.journal.operationResult(id)?.receipt.status).toBe("queued");
+      expect(readSendFailureNotice(id)).toBeNull();
+      active.recipient.publish("hosted");
+      await active.drainHeld(spawn);
+      await active.drain();
+      await active.drain();
+      expect(active.received).toEqual([active.text]);
+      expect(active.journal.operationResult(id)?.receipt.status).toBe("delivered");
+    } finally { active.close(); }
+  });
+}
+
+test("a lost journal reply during registration never refunds the uncertain claim", async () => {
+  const active = fixture();
+  const spawn: ResumeSpawn = async () => { throw new Error("unexpected resume"); };
+  try {
+    setSystemTime(ADMITTED);
+    active.recipient.publish("hosted");
+    const forward = active.client.command;
+    let admissions = 0;
+    active.client.command = async (...args) => {
+      active.recipient.publish("registering");
+      admissions++;
+      await forward(...args);
+      throw new Error("reply lost");
+    };
+    expect(await active.send("lost-reply", spawn)).toMatchObject({ transportUncertain: true });
+    const id = active.operationFor("lost-reply")!;
+    expect(active.journal.operationResult(id)?.receipt.status).toBe("queued");
+    await drainHeldDeliveries(active.recipient.conversationId, {
+      deliver: async () => { throw new Error("already claimed"); },
+      reconcileUncertain: async ({ delivery, path, clientMessageId }) => await deliverHeldStructuredMessage({
+        conversationId: delivery.conversationId, path, clientMessageId, deliveryId: delivery.id, reconcileUncertain: true,
+        command: delivery.command, text: delivery.text,
+      }, { enabled: () => true, registry: () => active.registry, client: () => active.client }) ?? "delivery-uncertain",
+    }, active.registry);
+    expect(Object.values(active.registry.snapshot().heldDeliveries)).toMatchObject([{ state: "delivery-uncertain", attempts: 1 }]);
+    active.recipient.publish("hosted");
+    await active.drainHeld(spawn);
+    await active.drain();
+    await active.drain();
+    expect(admissions).toBe(1);
+    expect(active.received).toEqual([active.text]);
+  } finally { active.close(); }
+});

@@ -31,6 +31,11 @@ export const DELIVERY_WAIT_REASONS = [
   "recovery-contended",
   /** The journal or the host's state could not be read; nothing was sent. */
   "evidence-unreadable",
+  /** The server restarted and is finding out whether the restart cut this
+      agent's turn. No deadline ends the message while that lasts. Stored as
+      `startup` (deliveryProgress.ts): an older server refuses a record whose
+      reason it does not know, so a new reason needs the same treatment. */
+  "restart-check",
   /** An automatic update holds new deliveries until it hands over. */
   "update-handoff",
   /** An update drain holds new agent-started work. */
