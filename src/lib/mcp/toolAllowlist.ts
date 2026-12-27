@@ -331,7 +331,8 @@ export function revokedSeatMayCall(tool: McpToolName, args: McpToolArgs): boolea
   if (tool === "leave_lesson" || tool === "stage_report" || tool === "agent_activity" || tool === "lifecycle_events") return true;
   // The pipeline bindings refuse a revoked seat themselves, and stay closed when its record cannot be read.
   if (tool === "create_pipeline" || tool === "pipeline_action" || tool === "pipeline_checks") return true;
-  if (voiceToolsProposalOrRead(tool, args)) return true;
+  // A proposal persists changes even while it awaits operator approval.
+  if (tool === "voice_tools" && (args.action === "list" || args.action === "status")) return true;
   if (args.recoveryOnly === true && RECOVERY_LOOKUP_TOOLS.has(tool)) return true;
   if ((tool === "claude_cloud_task" || tool === "codex_cloud_environment" || tool === "recorded_check" || tool === "curate_rules") && args.action === "read") return true;
   if (tool === "account_project_binding" && (args.action === undefined || args.action === "list")) return true;
