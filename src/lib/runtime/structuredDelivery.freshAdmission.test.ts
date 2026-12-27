@@ -200,8 +200,8 @@ async function fixture(native = false, passBudgetMs = STRUCTURED_DELIVERY_TIMING
         await generalEntered.promise;
         return { run, release: () => { generalBarrier?.release(); generalBarrier = null; } };
       },
-      admit: (id: string, kick = true) => enqueueStructuredMessage({ path: artifactPath, conversationId,
-        kind: "send", policy: "queue", turnId: null, operationId: id, clientMessageId: id,
+      admit: (id: string, kick = true, join = false) => enqueueStructuredMessage({ path: artifactPath, conversationId,
+        kind: "send", policy: join ? "steer-or-queue" : "queue", turnId: join ? undefined : null, operationId: id, clientMessageId: id,
         text: `instruction ${id}`, hasImages: false }, { enabled: () => true, client: () => client,
         registry: () => registry, progress, kick: kick ? kickStructuredDeliveryQueue : () => {} }),
     };
@@ -249,6 +249,23 @@ test.each([["plain", false], ["with a compaction inside it", true]] as const)(
       expect(f.sends).toEqual(["waits-for-turn"]);
     } finally { general?.release(); await general?.run; await f.cleanup(); }
   }, 5000);
+
+test("answering a permission wakes the same running turn while the general listing is blocked", async () => {
+  const f = await fixture();
+  let general: Awaited<ReturnType<typeof f.holdGeneral>> | undefined;
+  try {
+    Object.assign(f.host, { supportsSteer: false, supportsQueuedSend: true, acceptsInputDuringTurn: true,
+      sendWaitsForRunningTurn: true, coalescesQueuedInput: true });
+    f.report({ status: "attention", activeTurnRef: "running", pendingAttention: ["permission"] });
+    general = await f.holdGeneral();
+    expect(await f.admit("after-answer", false, true)).toMatchObject({ ok: true });
+    await bounded(kickStructuredDeliveryQueue(true, f.conversationId));
+    expect(f.sends).toEqual([]);
+    f.report({ status: "active", pendingAttention: [] });
+    await bounded(f.delivered.promise);
+    expect(f.sends).toEqual(["after-answer"]);
+  } finally { general?.release(); await general?.run; await f.cleanup(); }
+}, 5000);
 
 test("an idle fresh native send dispatches without starting a general native reconciliation", async () => {
   const f = await fixture(true);
