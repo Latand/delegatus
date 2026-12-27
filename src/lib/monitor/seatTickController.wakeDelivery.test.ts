@@ -2388,14 +2388,14 @@ test("the final wake admission rechecks engine denial after asynchronous prepara
 
 /* #5490: a successor receives its mandate while the incumbent is still the
    designated seat, and the tick compared only the active seat before sending. */
-const successorIntent = (seatEpoch: number, error: string | null = null) =>
-  ({ project: PROJECT, seatEpoch, intent: { clientRequestId: "successor_fixture", mode: "spawn", error } }) as never;
+const successorIntent = (seatEpoch: number, error: string | null = null, at = NOW) =>
+  ({ project: PROJECT, seatEpoch, designatedAt: new Date(at).toISOString(), intent: { clientRequestId: "successor_fixture", mode: "spawn", error } }) as never;
 function launchRig(over: Parameters<typeof harness>[0] = {}) {
   let pending: ReturnType<typeof successorIntent> | null = null;
   const incumbent = { conversationId: CONVERSATION, seatEpoch: 7, path: "/srv/seat.jsonl", intent: { clientRequestId: "seat_fixture" } };
   const rig = harness({ pipelines: OPEN_LANE, state: OVERDUE, seat: incumbent, ...over });
   rig.deps.sources!.seatFor = () => ({ active: rig.seat as never, pending, history: [] });
-  return { rig, launch: (seatEpoch = 8, error: string | null = null) => { pending = successorIntent(seatEpoch, error); }, end: () => { pending = null; } };
+  return { rig, launch: (seatEpoch = 8, error: string | null = null, at = NOW) => { pending = successorIntent(seatEpoch, error, at); }, end: () => { pending = null; } };
 }
 
 test("the check that launches a successor sends the incumbent no wake, and a failed launch leaves the wake owed", async () => {
@@ -2465,4 +2465,51 @@ test("a refused wake is not re-dispatched while a successor launches, and goes o
   await runSeatTickCheck(fixture.project, failed.deps);
   expect(failed.sent).toHaveLength(1);
   expect(failed.sent[0]).toMatchObject({ clientMessageId: held.clientMessageId });
+});
+
+test.each(["open", "throws"] as const)("a stuck successor releases wakes at the designation deadline with one card (%s)", async mode => {
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(SANDBOX, "late-card-"));
+  try {
+    const { rig, launch, end } = launchRig();
+    const { loadTasks } = await import("@/lib/tasks/store");
+    const notices = () => loadTasks(statePath("tasks.json")).filter(task => task.details?.includes("monitor-ref: seat-successor-late"));
+    delete rig.deps.ensureCard;
+    launch(8, null, NOW - 15 * MINUTE + 1);
+    if (mode === "throws") rig.deps.reconcileSeat = () => { throw new Error("launch unavailable"); };
+    await runSeatTickCheck(PROJECT, rig.deps);
+    expect(rig.sent).toHaveLength(0);
+    expect(notices().filter(task => task.status !== "done")).toHaveLength(0);
+    rig.deps.sources!.now = () => NOW + 1;
+    await runSeatTickCheck(PROJECT, rig.deps);
+    expect(rig.sent.map(message => message.conversationId)).toEqual([CONVERSATION]);
+    await runSeatTickCheck(PROJECT, rig.deps);
+    expect(notices().filter(task => task.status !== "done")).toHaveLength(1);
+    end();
+    await runSeatTickCheck(PROJECT, rig.deps);
+    expect(notices().filter(task => task.status !== "done")).toHaveLength(0);
+  } finally { process.env.LLV_STATE_DIR = previous; }
+});
+
+test("a tick alone settles a failed successor and wakes the seat even with rotation off", async () => {
+  const { productionSeatCommandDependencies, setSeatCommandDependenciesForTests } = await import("@/lib/orchestrator/seatCommand");
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(SANDBOX, "tick-settlement-"));
+  const at = new Date(NOW - MINUTE).toISOString();
+  try {
+    beginOrchestratorSeatIntent({ project: PROJECT, clientRequestId: "incumbent", mode: "existing", mandate: "Run.", conversationId: CONVERSATION, now: at });
+    completeOrchestratorSeatIntent({ project: PROJECT, clientRequestId: "incumbent", conversationId: CONVERSATION, path: null, now: at });
+    beginOrchestratorSeatIntent({ project: PROJECT, clientRequestId: "waiting", mode: "spawn", mandate: "Continue.", now: at });
+    setSeatCommandDependenciesForTests({ ...productionSeatCommandDependencies, now: () => new Date(NOW).toISOString(),
+      launchSettlement: () => ({ kind: "failed", error: "fixture launch ended" }) });
+    const rig = harness({ pipelines: OPEN_LANE, state: OVERDUE, seat: { conversationId: CONVERSATION, seatEpoch: 1, path: null } });
+    rig.deps.sources!.seatFor = orchestratorSeatFor;
+    await runSeatTickCheck(PROJECT, rig.deps);
+    expect(orchestratorSeatFor(PROJECT).pending).toBeNull();
+    expect(orchestratorSeatFor(PROJECT).history?.at(-1)?.seat.intent.error).toBe("fixture launch ended");
+    expect(rig.sent.map(message => message.conversationId)).toEqual([CONVERSATION]);
+  } finally {
+    setSeatCommandDependenciesForTests(null);
+    process.env.LLV_STATE_DIR = previous;
+  }
 });

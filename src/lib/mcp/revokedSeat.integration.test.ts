@@ -336,3 +336,14 @@ test("a former seat can read a wake problem but cannot edit the monitor note", a
   expect(await service(RETIRED).call("role_presets", { problemId: signal!.id })).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
   expect(JSON.stringify(readSeatTickSettings(PROJECT))).toBe(before);
 });
+
+test.each(["revocation", "seat"])("a damaged %s holds its identity and lets another project write", async kind => {
+  if (kind === "revocation") damageStoredRevocation(RETIRED, row => ({ ...row, revokedAt: null }));
+  else addStoredSeatRows([{ key: `seat:${PROJECT}`, value: { project: PROJECT, conversationId: RETIRED, state: "active" } }]);
+  for (const id of [RETIRED, RETIRED_ALIAS]) {
+    const caller = service(id);
+    expect(await caller.call("create_task", { project: OTHER })).toMatchObject({ ok: false, code: "orchestrator_seat_authority_unavailable", retryable: true });
+    expect(caller.calls).toEqual([]);
+  }
+  expect(await service(WORKER + "-elsewhere").call("create_task", { project: OTHER })).toMatchObject({ ok: true });
+});
