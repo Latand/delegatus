@@ -1,6 +1,6 @@
 import type { Step } from "./gate-plan";
 import { cacheDirectory, GateCache } from "./gate-cache";
-import { comparisonWallTime, nestedComparisonFile } from "./gate-test-slots";
+import { comparisonWallTime, nestedComparisonFile, sharesPortableRunner } from "./gate-test-slots";
 import { DEADLINE_RETRY_PUBLICATION_PUSH_MS, PUBLICATION_PACK_MARGIN_MS } from "../src/lib/pipelines/gateBudget";
 
 /** The comparator prints the wall time of every head file it finished, here
@@ -88,16 +88,17 @@ export interface PlanBudget {
   overCap?: string;
 }
 
-function comparisonMs(files: readonly string[], durations: ReadonlyMap<string, number>, runnerCap: number): number {
+function comparisonMs(files: readonly string[], durations: ReadonlyMap<string, number>, runnerCap: number, sharedPortable: boolean): number {
   const time = (file: string) => durations.get(file) ?? untimedMs(file);
-  return COMPARISON_SETUP_MS + comparisonWallTime(files, runnerCap, time);
+  return COMPARISON_SETUP_MS + comparisonWallTime(files, runnerCap, time, sharedPortable);
 }
 
 /** The one estimate behind the publisher's and the direct hook's budget.
  * Steps of a lane run one after another and add up; lanes overlap, so the
  * longest decides. A step outside every lane runs before all of them.
  * `durationsFor` gives the times of the place that will run the step. */
-export function planBudget(checks: readonly PlannedCheck[], durationsFor: (step: Step) => ReadonlyMap<string, number>, runnerCap: number): PlanBudget {
+export function planBudget(checks: readonly PlannedCheck[], durationsFor: (step: Step) => ReadonlyMap<string, number>, runnerCap: number,
+  sharedPortable = sharesPortableRunner()): PlanBudget {
   const lanes = new Map<string, number>();
   let before = 0, tests = 0, timed = 0;
   const local = checks.filter(({ step }) => !PARALLEL_STEPS.has(step.name));
@@ -105,7 +106,7 @@ export function planBudget(checks: readonly PlannedCheck[], durationsFor: (step:
     let ms = STEP_MS[step.name] ?? OTHER_STEP_MS;
     if (COMPARATOR_STEPS.has(step.name)) {
       const durations = durationsFor(step);
-      ms = comparisonMs(files, durations, runnerCap);
+      ms = comparisonMs(files, durations, runnerCap, sharedPortable);
       tests += files.length;
       timed += files.filter(file => durations.has(file)).length;
     }

@@ -66,6 +66,7 @@ import {
   MONITOR_REF_PREFIX,
   monitorClientRequestId,
   monitorRefIn,
+  monitorResolutionTime,
   taskMonitorRef,
   orchestratorAlertCardText,
   seatTickRetryGuardCardText,
@@ -387,8 +388,11 @@ function seatTickCardRunsHere(task: BoardTask, card: SeatTickCard): boolean {
     move replaces the timestamp or names its actor; hiding a card does neither,
     so a hide of a closed schedule card is read from its own instant. */
 function monitorResolved(task: BoardTask, card: SeatTickCard): boolean {
-  if (task.statusBy || !task.details?.split("\n").includes(`monitor-resolved-at: ${task.updatedAt}`)) return false;
-  return card.kind !== "tick-settings" || !task.groupHidden || Date.parse(task.groupHidden.at) <= Date.parse(task.updatedAt);
+  if (task.statusBy) return false;
+  const close = card.kind === "tick-settings" && task.linkedScheduleClose;
+  const resolvedAt = close && close.statusStamp === task.sync?.s.status ? close.resolvedAt : monitorResolutionTime(task);
+  if (!resolvedAt) return false;
+  return card.kind !== "tick-settings" || !task.groupHidden || Date.parse(task.groupHidden.at) <= Date.parse(resolvedAt);
 }
 
 /** Whether a closed schedule card carries the schedule again under its own id.

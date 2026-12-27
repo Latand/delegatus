@@ -4,7 +4,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSy
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fixtureGitEnv } from "./local-gate.fixture";
-import { plan, type PlanEnvironment } from "./gate-plan";
+import { discover, plan, type PlanEnvironment } from "./gate-plan";
 import { DURATION_MAX_AGE_MS, type ExecutionPlace, planBudget, readTestDurations, recordTestDurations, UNTIMED_FILE_MS, UNTIMED_NESTED_FILE_MS, usableDuration, type PlannedCheck } from "./gate-budget";
 import { cacheDirectory } from "./gate-cache";
 import { DEADLINE_RETRY_PUBLICATION_PUSH_MS, DEFAULT_PUBLICATION_PUSH_MS, publicationPushBudgetMs } from "../src/lib/pipelines/gateBudget";
@@ -36,13 +36,27 @@ test("sixteen changed files that select seventy tests get more than the path rul
   expect(budget(changed, checks)).toBe(22 * 60_000);
 });
 
+test("a shared portable runner serializes each selection containing a nested fixture", () => {
+  const tests = ["scripts/merge-batch.test.ts", ...siblings(9)];
+  const { linuxTests } = discover(path.resolve(import.meta.dir, ".."), "base", [], "pre-push", []);
+  const checks = checksFor(tests, tests, { linux: true, linuxTests });
+  const times = new Map([...tests.map(file => [file, 54_000] as const), ...linuxTests.map(file => [file, 30_000] as const)]);
+  const serialMs = 10 * 54_000 + linuxTests.length * 30_000 + 2 * 30_000 + 60_000;
+  const expectedMs = Math.ceil(serialMs * 1.5 / 60_000) * 60_000 + 60_000;
+  const portable = planBudget(checks, () => times, 4, true);
+  expect(publicationPushBudgetMs(tests, false, portable.requiredMs)).toBe(expectedMs);
+  expect(planBudget(checks, () => times, 4, false).requiredMs).toBeLessThan(expectedMs);
+  const ordinary = checksFor(siblings(9), siblings(9));
+  expect(planBudget(ordinary, () => times, 4, true)).toEqual(planBudget(ordinary, () => times, 4, false));
+});
+
 test("queued ordinary files retain their turn between nested reservations", () => {
   const files = ["a.test.ts", "b.test.ts", "scripts/local-gate.a.test.ts", "scripts/local-gate.b.test.ts", "z.test.ts"];
   const times = new Map(files.map((file, i) => [file, [200, 100, 90, 100, 300][i]! * 1_000] as const));
   // The first nested file waits for three slots until 100s. The last ordinary
   // file is already queued behind it and runs from 190s to 490s.
   const checks = [{ step: { name: "touched tests", command: [] }, files: files.reverse() }];
-  expect(planBudget(checks, () => times, 4).requiredMs).toBe(14 * 60_000);
+  expect(planBudget(checks, () => times, 4, false).requiredMs).toBe(14 * 60_000);
 });
 
 test("a small change keeps the path rule's budget", () => {

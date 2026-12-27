@@ -761,7 +761,8 @@ function mainResult(repo: string, main: string, head: string): string | null {
 
 function validationMatches(state: RunState): boolean {
   const receipt = state.gated;
-  if (!receipt || !sameMembership(receipt.members, membershipOf(state))) return false;
+  if (!receipt || receipt.decisions.some(decision => decision.uncompared?.length)
+    || !sameMembership(receipt.members, membershipOf(state))) return false;
   const latest = receipt.carried?.at(-1) ?? { main: receipt.candidate.main, tip: receipt.tip };
   return latest.main === state.base && latest.tip === state.tip
     && sameCandidate(receipt.candidate, { main: receipt.candidate.main, prs: candidateOf(state).prs });
@@ -1666,7 +1667,8 @@ export class MergeBatch {
     // observations. This sample has no lifetime beyond this candidate tuple.
     const baseline = await this.testSubject(state, files);
     const ensureUsable = (sample: BatchTestRun) => {
-      if (state.selected && sample.failures.some(site => site.name === INCOMPLETE_FILE || site.ambiguous
+      // Complete duplicate-name inventories go through registration matching.
+      if (state.selected && sample.failures.some(site => site.name === INCOMPLETE_FILE || (site.ambiguous && !sample.completed.includes(site.file))
         || site.name.startsWith("<runner exit "))) throw new Error("Incomplete or ambiguous batch test evidence");
       return sample;
     };
@@ -1687,10 +1689,10 @@ export class MergeBatch {
             memberTests: sites => this.memberTests(state, baseline, sites),
             record: decision => { validation.decisions[index] = decision; this.save(state); },
           });
-        if (state.selected && decision.uncompared?.length) throw new Error("Native main could not establish test identity");
         for (const entry of decision.attributed) state.attributionLog.push({ ...entry, candidate: validation.candidate, source: detector.source });
         this.save(state);
         if (decision.attributed.length) return false;
+        if (decision.uncompared?.length) throw new Error("Native main could not establish test identity");
       }
       return true;
     } catch (error) {

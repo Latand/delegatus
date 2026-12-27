@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { fs, path, spawn, SANDBOX, NOW, MINUTE, OPEN_LANE, FINISHED_LANE, OVERDUE, harness, offSettings, defaultSeatTickSettings, runSeatTickCheck, readSeatTickState, writeSeatTickState, emptySeatTickState, standingGap } from "./seatTickController.fixture";
 import type { DeliveryOutcome } from "./seatTickController.fixture";
 import { randomUUID } from "node:crypto";
@@ -368,6 +368,37 @@ for (const until of [null, UNTIL]) for (const peer of ["default", "lapsed"] as c
     await round();
     expect(cards("a")[0]!.text).toContain("After the restart");
   });
+});
+
+test.each([true, false])("a linked close racing a schedule rewrite respects its status source (monitor %j)", async monitor => {
+  setSystemTime(NOW);
+  try {
+    await linkedBoards(async ({ send, ownedBy, check, patch, evictReceipts }) => {
+      const settings = slowed(30, UNTIL);
+      await check("a", settings);
+      const { id } = ownedBy("a")[0]!;
+      send("a");
+      const remote = ownedBy("b", "a")[0]!;
+      setSystemTime(NOW + MINUTE);
+      const at = new Date().toISOString();
+      if (monitor) patch("b", id, { status: "done", details: `monitor-resolved-at: ${at}\n\n${remote.details}` }, at);
+      else patch("b", id, { status: "done" }, at, { statusActor: { kind: "operator" } });
+      setSystemTime(NOW + 2 * MINUTE);
+      const revised = write(settings, { reason: "New local reason" });
+      await check("a", revised);
+      const local = ownedBy("a")[0]!;
+      expect(local.sync!.s.text! > ownedBy("b", "a")[0]!.sync!.s.text!).toBe(true);
+      send("b");
+      expect(ownedBy("a")).toMatchObject([{ id, status: "done", text: local.text, details: local.details }]);
+      evictReceipts("a");
+      await check("a", revised);
+      send("b");
+      send("a");
+      for (const side of ["a", "b"] as const) {
+        expect(ownedBy(side, "a")).toMatchObject([{ id, status: monitor ? "inbox" : "done", text: local.text, details: local.details }]);
+      }
+    });
+  } finally { setSystemTime(); }
 });
 
 test("two linked installations each keep their own schedule card", async () => {

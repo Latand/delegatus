@@ -20,7 +20,7 @@ import { readSafeRegularFile } from "./privacy-safe-path";
 import { ciPublicationPlan, gatePlan, isTest, NATIVE_GROUP, pinnedBunVersion, proseOnly, stagedReadEnv, type Mode, type Step } from "./gate-plan";
 import { planBudget, readTestDurations, recordTestDurations, type ExecutionPlace, type PlannedCheck } from "./gate-budget";
 import { publicationMemoryBytes, samplePublicationRss, waitForPublicationMemory } from "./publication-memory";
-import { TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
+import { nestedComparisonFile, sharesPortableRunner, TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
 import { machineHome } from "../src/lib/runtime/cpuAdmission";
 
 export { discover, pinnedBunVersion, plan, NATIVE_GROUP, type Mode, type PlanEnvironment, type Step } from "./gate-plan";
@@ -655,7 +655,13 @@ const executionPlace = (routed: boolean): ExecutionPlace => routed ? "test machi
  * publisher's question and the hook's own deadline both come through here. */
 function pushNeeds(root: string, checks: readonly PlannedCheck[], runnerCap: number, routed: (step: Step) => boolean) {
   const times = { "this machine": readTestDurations(root, "this machine"), "test machine": readTestDurations(root, "test machine") };
-  return planBudget(checks, step => times[executionPlace(routed(step))], runnerCap);
+  // Both callers can plan before gate-slot starts the portable parent. The
+  // local Linux fallback shares it. A dg-run job starts the comparator directly.
+  const localNested = checks.some(({ step, files }) => (step.name === "touched tests" || step.name === "Linux tests")
+    && !routed(step) && files?.some(nestedComparisonFile));
+  const portable = process.platform === "linux" && localNested && (sharesPortableRunner() || !Bun.which("systemd-run")
+    || spawnSync("systemctl", ["--user", "show-environment"], { stdio: "ignore", timeout: 1_000 }).status !== 0);
+  return planBudget(checks, step => times[executionPlace(routed(step))], runnerCap, portable);
 }
 
 /** The receipt dg-run-step.ts left for a routed step. A no-verdict exit is

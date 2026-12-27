@@ -733,11 +733,13 @@ function publishedHeadAccepted(pipeline: Pipeline): boolean {
 
 /** A terminal declared-output commit can remain local. The same proof admits
  * its preceding PR head before either open-PR checks or closed-PR receipts. */
+function canAdmitLocalOutputHead(pipeline: Pipeline, merge: PipelineMerge, head: string): boolean {
+  return merge.updates.length === 0 && merge.chain.length === 1
+    && merge.chain[0] === pipeline.lastPassedCommit && head === headBeforeLocalOutput(pipeline);
+}
+
 function admitLocalOutputHead(pipeline: Pipeline, merge: PipelineMerge, head: string): void {
-  if (merge.updates.length === 0 && merge.chain.length === 1
-    && merge.chain[0] === pipeline.lastPassedCommit && head === headBeforeLocalOutput(pipeline)) {
-    merge.chain = [head];
-  }
+  if (canAdmitLocalOutputHead(pipeline, merge, head)) merge.chain = [head];
 }
 
 /** Return the exact head the latest successful review judged. Older records
@@ -829,8 +831,10 @@ function draftTip(lane: Pipeline, repository: string, number: number) {
   const merge = lane.merge;
   const published = draftPublication(lane);
   if (!merge || merge.prNumber === null) return published;
-  if (merge.repository !== repository || merge.prNumber !== number || merge.reviewedHead !== lane.lastPassedCommit
-    || merge.chain[0] !== published) return null;
+  if (!published || merge.repository !== repository || merge.prNumber !== number || merge.reviewedHead !== lane.lastPassedCommit) return null;
+  // A draft can have stopped before its first open-PR read admitted the
+  // published predecessor. Recheck that proof on every read and write.
+  if (merge.chain[0] !== published) return canAdmitLocalOutputHead(lane, merge, published) ? published : null;
   const tip = merge.chain.at(-1);
   if (merge.chain.length === 1) return published;
   const update = merge.updates.findLast(item => item.head !== null);
@@ -843,7 +847,7 @@ async function reconcileDraftStop(pipeline: Pipeline, expected: string | null | 
   const stopped = pipeline.merge;
   if (!stopped || stopped.state !== "blocked" || stopped.reason === reason
     || (stopped.reason !== MERGE_REASONS.draft && !draftDetail(stopped.reason))
-    || !expected || !stopped.chain.includes(expected)) return;
+    || !expected) return;
   await ports.mutate(pipeline.id, live => {
     const merge = live.merge;
     if (!ports.setting(live.project).enabled || !mergeEligible(live) || !merge
@@ -852,6 +856,7 @@ async function reconcileDraftStop(pipeline: Pipeline, expected: string | null | 
       || live.publishedCommit !== pipeline.publishedCommit || !merge.prNumber
       || draftTip(live, merge.repository, merge.prNumber) !== expected
       || !stillOwnsDraft(live, ports)) return false;
+    admitLocalOutputHead(live, merge, expected);
     merge.updatedAt = iso(Math.max(ports.now(), Date.parse(merge.updatedAt) + 1));
     if (reason) {
       merge.reason = reason;
@@ -2624,7 +2629,11 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
           && (deliveryProof(live) !== deliveryProof(pipeline) || draftPublication(live) !== draftPublication(pipeline)
             || live.baseBranch !== pipeline.baseBranch || live.lastPassedCommit !== pipeline.lastPassedCommit)) return false;
         live.merge = current.merge;
-        if (draft) block(live.merge, draft, ports.now());
+        if (draft) {
+          const published = draftPublication(live);
+          if (published) admitLocalOutputHead(live, live.merge, published);
+          block(live.merge, draft, ports.now());
+        }
         blocked = live.merge.reason;
         return true;
       });

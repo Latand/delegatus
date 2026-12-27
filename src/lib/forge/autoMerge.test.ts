@@ -1068,6 +1068,27 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     expect(h.pipeline("L1").taskFinishes).toMatchObject([{ taskId: "task-1", outcome: "moved" }]);
   });
 
+  test.each([false, true])("a draft with terminal local output recovers when checks pass (legacy chain %j)", async legacy => {
+    const record = lane("draft-output", { head: HEAD_B });
+    record.baseBranch = "main";
+    record.delivery = completedDelivery(record);
+    record.publishedCommit = HEAD_A;
+    record.stages[1]!.outputs = ["docs/critique.md"];
+    record.runs[1]!.attempts[0]!.outputBaseHead = HEAD_A;
+    record.runs[1]!.attempts[0]!.completedAt = record.closedAt;
+    const h = harness({ required: ["ci"], lanes: [record], prs: [openPr(11, { head: HEAD_A, isDraft: true, checks: [pending("ci")] })] });
+    await h.sweep();
+    expect(h.merge(record.id)).toMatchObject({ state: "blocked", reviewedHead: HEAD_B });
+    expect(h.prs.get(11)!.isDraft).toBe(true);
+    if (legacy) h.pipeline(record.id).merge!.chain = [HEAD_B];
+    h.prs.get(11)!.checks = [green("ci")];
+    h.advance(MERGE_POLL_MS);
+    await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS * 2, () => h.merges().length > 0);
+    expect(h.merge(record.id)).toMatchObject({ state: "merged", chain: [HEAD_A], reviewedHead: HEAD_B });
+    expect(h.writes.filter(write => write.args[1] === "ready")).toHaveLength(1);
+    expect(h.merges()).toHaveLength(1);
+  });
+
   test("a terminal read-only declared output keeps the reported PR head for merging", async () => {
     const completed = lane("L1", { head: HEAD_B });
     completed.baseBranch = "main";

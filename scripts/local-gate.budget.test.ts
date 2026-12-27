@@ -21,10 +21,11 @@ beforeAll(() => seedForgeCommitAccount());
 
 /** A branch with `count` new test files. Its comparator is a stub that prints
  * the times the real one prints, `ms` for each file. */
-function branch(count: number, ms = 1_000) {
+function branch(count: number, ms = 1_000, nested = false) {
   const f = fixture();
   f.git("config", "core.hooksPath", "/dev/null");
   const files = Array.from({ length: count }, (_, index) => `src/wide/case${index}.test.ts`);
+  if (nested) files[0] = "scripts/merge-batch.fixture.test.ts";
   fs.mkdirSync(f.writablePath("src/wide"), { recursive: true });
   for (const file of files) fs.writeFileSync(f.writablePath(file), "// selected test\n");
   // The publisher prices only repositories that carry the comparator.
@@ -103,6 +104,17 @@ test("the publisher and the direct hook give a wide branch one budget above the 
   // Forget the publication's passes and recorded times: the hook plans the same work.
   fs.rmSync(f.writablePath(".git/delegatus-gate"), { recursive: true, force: true });
   expect(direct(f).budgetMs).toBe(budgetMs);
+}, 120_000);
+
+test.skipIf(process.platform !== "linux")("a portable publisher and direct hook both budget for serial nested fixtures", async () => {
+  const f = branch(10, 1_000, true);
+  const runner = { LLV_PORTABLE_TEST_RUNNER_PID: String(process.pid), LLV_GATE_TEST_RUNNERS: "4", LLV_GATE_RUNNER: "off" };
+  recordTestDurations(f.dir, "this machine", f.files,
+    f.files.map(file => `touched-tests: head file ${file}: 90000ms wall; 0 failures; complete`).join("\n"));
+  const { plan, budgetMs } = await published(f, { runner });
+  expect(plan.requiredMs).toBeGreaterThanOrEqual(25 * 60_000);
+  expect(budgetMs).toBe(plan.requiredMs);
+  expect(direct(f, { ...runner, HOOK_FAIL: PRIVACY }, Date.now()).budgetMs).toBe(budgetMs);
 }, 120_000);
 
 test("times the hook read from its comparator size the next push", () => {

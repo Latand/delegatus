@@ -11,6 +11,7 @@ import { sharedLinkState } from "./runtimeState";
 import { BOARD_TASKS_PER_PROJECT_LIMIT, deleteTask } from "@/lib/tasks/commands";
 import { mutateLinkedTasks, TASKS_FILE } from "@/lib/tasks/store";
 import { taskFingerprint } from "@/lib/tasks/revision";
+import { monitorResolutionTime, SEAT_TICK_SETTINGS_REF, taskMonitorRef } from "@/lib/monitor/cards";
 import { TASK_SYNC_GROUPS, UNTITLED_TASK_TEXT, type BoardTask, type TaskSyncGroup } from "@/lib/tasks/types";
 
 import { countBoardTasks } from "@/lib/tasks/boardVisibility";
@@ -41,7 +42,14 @@ function assignGroup(target: BoardTask, row: WireTask, group: TaskSyncGroup): vo
       target.text = row.text; set("details", row.details); target.chosen = true;
       if (row.prototypeReviewReplica !== undefined) set("prototypeReviewReplica", row.prototypeReviewReplica ?? undefined);
       break;
-    case "status": target.status = row.status; break;
+    case "status":
+      target.status = row.status;
+      // The settings owner can have newer text than the closing peer. Keep
+      // the close evidence with the accepted status without restamping text.
+      if (row.status === "done" && taskMonitorRef(row) === SEAT_TICK_SETTINGS_REF) {
+        target.linkedScheduleClose = { statusStamp: row.s.status, resolvedAt: monitorResolutionTime(row) };
+      } else delete target.linkedScheduleClose;
+      break;
     case "look": set("color", row.color); set("icon", row.icon); set("priority", row.priority); break;
     case "place": target.placement = row.placement; set("pos", row.pos); break;
     case "links": set("workLinks", row.workLinks); break;
