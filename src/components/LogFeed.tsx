@@ -8,12 +8,11 @@ import { createPortal } from "react-dom";
 import { ArrowDown, ChevronUp } from "@/components/icons";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import type { LogTailState } from "@/hooks/useLogTail";
-import { useRuntimeSessionForConversation } from "@/hooks/useRuntime";
 import { useToolActivityCues } from "@/hooks/useToolActivityCues";
 import { registerLiveFeed } from "@/lib/chime";
 import { accountIdFromPath } from "@/lib/accounts/badge";
 import { MOBILE_LAYOUT_QUERY } from "@/lib/attention/eligibility";
-import { conversationIdentity, isLaunchPlaceholder } from "@/lib/accounts/identity";
+import { conversationIdentity } from "@/lib/accounts/identity";
 import { activeCardMigration, cardMigrationState, migrationHoldsDelivery, migrationTargetName } from "@/lib/accounts/migration";
 import { getLocale, translate, useLocale } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
@@ -82,8 +81,8 @@ import { useConversationGallery } from "./feed/imageGallery";
 import { GalleryOwnerProvider, ImageGalleryProvider } from "./feed/Lightbox";
 import { MessageProvenanceProvider, useDeliveredMessageProvenance } from "./feed/messageProvenance";
 import { RawLineProvider, type RawLineLookup } from "./feed/rawLine";
-import { BoundedLru } from "./feed/scrollMemory";
-import { anchorAfterTravel, anchorDrift, closingAnchor, contentEnd, feedRows, followedPlace, hasBox, keptPlace, layoutScale, readerAnchorAt, rowForAnchor, viewportAnchor, type FollowedPlace, type ReaderAnchor, type ViewportAnchor } from "./feed/readerAnchor";
+import { useLogReader, scrollMemory, rememberScroll, type ScrollMemory } from "./feed/useLogReader";
+import { anchorAfterTravel, anchorDrift, closingAnchor, contentEnd, feedRows, followedPlace, hasBox, keptPlace, layoutScale, readerAnchorAt, rowForAnchor, viewportAnchor, type FollowedPlace, type ReaderAnchor } from "./feed/readerAnchor";
 import { ConversationAttention } from "./runtime/ConversationAttention";
 import { conversationSpeech, ownConversationFeed, SpeechScope } from "./feed/conversationSpeech";
 import { answerFragmentOffset, createSpeakableAnswerResolver, visibleSpeakableAnswer } from "./feed/speakableAnswer";
@@ -195,16 +194,6 @@ const COMPACT_STEP = 500;
     count right after that frame; the magnet keeps the tail in view and a
     released reader keeps its anchor, so nothing the operator sees moves. */
 const FIRST_PAINT_ROWS = 60;
-/** Live-tail window while the magnet holds the bottom. Touch devices run on
-    a far smaller tab memory budget (iOS kills the renderer past it), so the
-    window shrinks there; «show earlier» still walks the full history. */
-const TAIL_CAP = typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches ? 500 : 2500;
-/** Focused (non-compact) panes read with more context but must not grow the
-    window forever while the magnet holds — a live agent left open overnight
-    used to accumulate an unbounded line array. A released reader still keeps
-    everything, so trimming never shifts what is being read. */
-const FOCUS_CAP = typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches ? 1000 : 6000;
-
 const EMPTY_FEED: FeedSnapshot = { items: [], hiddenServiceCount: 0 };
 
 /** How long after a programmatic glue an untagged not-at-bottom scroll event
@@ -226,24 +215,9 @@ type ScrollCause =
   | { kind: "programmatic" }
   | { kind: "user"; fromBottom: number; direction: -1 | 1 | null };
 
-/* Scroll state per stable conversation, surviving pane remounts and native
-   generation changes during account migration. */
-interface ScrollMemory {
-  magnet: boolean;
-  fromBottom: number;
-  anchor: ViewportAnchor | null;
-}
-
 interface PendingRestore extends ScrollMemory {
   path: string;
   applied: boolean;
-}
-
-const SCROLL_MEMORY_CAP = 300;
-const scrollMemory = new BoundedLru<ScrollMemory>(SCROLL_MEMORY_CAP);
-
-function rememberScroll(key: string, memory: ScrollMemory): void {
-  scrollMemory.set(key, memory);
 }
 
 interface PrependViewportProps {
@@ -321,7 +295,7 @@ function launchOutboxState(initialMessage: NonNullable<FileEntry["spawn"]>["init
   return "delivering";
 }
 
-interface Props {
+export interface LogFeedProps {
   file: FileEntry | null;
   showSvc: boolean;
   lineFilter: string;
@@ -380,7 +354,12 @@ const JUMP_FADE = `linear-gradient(to bottom, #000 calc(100% - ${JUMP_FADE_PX}px
 const FEED_AWAY: CSSProperties = { overflowAnchor: "none", scrollPaddingBottom: JUMP_FADE_PX, maskImage: JUMP_FADE, WebkitMaskImage: JUMP_FADE };
 const FEED_AT_TAIL: CSSProperties = { overflowAnchor: "none" };
 
-export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, setFollow, compact = false, readOnly = false, sendBlockedReason = null, onLaunchRetry, deputies: deputiesProp, stepsMount = null, tail: suppliedTail, stale = false, notice = null }: Props) {
+export function LogFeed(props: LogFeedProps) {
+  const reader = useLogReader(props);
+  return <LogFeedBody {...props} reader={reader} />;
+}
+
+export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, paused, follow, setFollow, compact = false, readOnly = false, sendBlockedReason = null, onLaunchRetry, deputies: deputiesProp, stepsMount = null, tail: suppliedTail, stale = false, notice = null }: LogFeedProps & { reader: ReturnType<typeof useLogReader> }) {
   const phone = useIsMobile();
   /* Off-screen rows skip layout and paint (`.feed-cv`) everywhere but the
      phone. The conversation window is `compact` on the phone too, so the
@@ -456,57 +435,13 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
       assistantTurnAt: transcriptAssistantAtMs,
     });
   }, [memoryKey, paneLaunchOwner, transcriptStartedAtMs, transcriptAssistantAtMs]);
-  /* Live streaming text: `delta` events from the structured host render the
-     in-flight assistant reply immediately, ahead of the transcript flush. The
-     host is resolved by conversation identity FIRST (round-1 P1#3): during
-     launch the file path is still `spawn:<launchId>` with no artifact, so an
-     artifact-only lookup would miss the live host and drop the first deltas; the
-     transcript path stays a fallback for subagents that carry no bus id. */
-  const runtimeSession = useRuntimeSessionForConversation(
-    suppliedTail ? null : file?.conversationId ?? null,
-    suppliedTail ? null : file?.path ?? null,
-  )?.session ?? null;
+  const { runtimeSession, scrollKey, magnet, setMagnetState, tailPath, tail } = reader;
   const runtimeLiveTurn = runtimeSession?.liveTurn ?? null;
   /* Liveness for the in-flight exemption (issue #674 review): a `streaming`
      overlay row outranks the transcript only while the turn is actually
      running. Once the turn is idle a lingering one — a broker that died
      mid-stream leaves it streaming forever — is fenced like any other. */
   const runtimeTurn = runtimeSession?.turn ?? null;
-  /* The scroll magnet lives per feed instance, so each column remembers its
-     own state across polls: glued to the live tail, or released by the user.
-     A remount inherits the transcript's remembered state. */
-  /* Supplied lines are held nowhere once their window closes, so there is no
-     place in them to come back to: such a feed opens where `follow` says. */
-  const scrollKey = suppliedTail ? null : memoryKey;
-  const [magnet, setMagnetState] = useState(() => (scrollKey ? (scrollMemory.get(scrollKey)?.magnet ?? follow) : follow));
-  /* The transcript the tail reads (issue #1100): while the board still
-     projects the launch placeholder `spawn:<launchId>` — a path nothing can
-     read — the matching runtime session already names the canonical artifact
-     its host writes, so the SAME tail reads that path from the first turn on.
-     The canonical rows attach as soon as the file has lines, and the live
-     overlay (prose + tool rows from the host stream) yields to them row by row
-     through the identity claims, exactly as after the flip. One subscription
-     either way: when the board flips the card to the artifact the path is
-     unchanged, so nothing re-subscribes, re-parses or resets the reader's
-     position. A placeholder whose host has not named an artifact yet still
-     reads nothing; the late flip itself stays the board's concern (#1108).
-     Conversation identity (`memoryKey`: outbox, claims, scroll memory) keeps
-     keying on the card; only the transcript-stream state below keys on
-     `tailPath`. */
-  const launchArtifactPath = file && isLaunchPlaceholder(file) ? runtimeSession?.artifactPath ?? null : null;
-  const tailFile = useMemo<FileEntry | null>(
-    () => (file && launchArtifactPath ? { ...file, path: launchArtifactPath } : file),
-    [file, launchArtifactPath],
-  );
-  const tailPath = tailFile?.path ?? null;
-  /* Released reader must never lose lines above the viewport: the tail cap
-     applies only while the magnet holds the bottom in view anyway. */
-  const fileTail = logFeedDependencies().useLogTail(
-    suppliedTail ? null : tailFile,
-    paused,
-    magnet ? (compact ? TAIL_CAP : FOCUS_CAP) : 0,
-  );
-  const tail = suppliedTail ?? fileTail;
   const scroller = useRef<HTMLDivElement | null>(null);
   const readerAnchor = useRef<ReaderAnchor | null>(null);
   /* Where the feed's own anchor write left the scroll offset. The first scroll

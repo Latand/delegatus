@@ -108,6 +108,30 @@ test("a future stage defaults to a conversation preview and discloses the full s
   host.remove();
 });
 
+test("a board row's prompt field waits for the full lane, opens on its words, and keeps typed words through the next partial row", () => {
+  const partial = { omitted: { texts: true }, boardRevision: "row" } as Partial<Pipeline>;
+  const { host, root } = mount(<StagePlaceholderPane slot={slot({ pipeline: partial, stage: { prompt: "" } })} interactive />);
+  openConfig(host);
+  const field = () => host.querySelector("textarea") as HTMLTextAreaElement;
+  expect(field().disabled).toBe(true);
+  expect(field().placeholder).toBe("Loading…");
+  expect(host.querySelector("[data-lane-read]")).toBeTruthy();
+  const show = (over: Parameters<typeof slot>[0]) => flushSync(() => root.render(<StagePlaceholderPane slot={slot(over)} interactive />));
+  show({});
+  expect(field().disabled).toBe(false);
+  expect(field().value).toBe("Plan the work");
+  /* React was loaded before this file's document, so it listens for no input event here. */
+  const props = Object.entries(field()).find(([key]) => key.startsWith("__reactProps"))![1] as { onChange: (event: unknown) => void };
+  flushSync(() => props.onChange({ target: { value: "Plan it twice" } }));
+  show({ pipeline: partial, stage: { prompt: "" } });
+  expect(field().disabled).toBe(true);
+  expect(field().value).toBe("Plan it twice");
+  show({});
+  expect(field().value).toBe("Plan it twice");
+  flushSync(() => root.unmount());
+  host.remove();
+});
+
 test("editing the effort + Apply PATCHes override-stage with ONLY the changed field, stageId pinned (live-window apply lifecycle)", async () => {
   const patches: Array<{ url: string; body: Record<string, unknown> }> = [];
   globalThis.fetch = (async (url: string, init?: { method?: string; body?: string }) => {
@@ -178,7 +202,7 @@ test.each(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-
 test("editing the prompt saves on blur with ONLY the prompt", async () => {
   const patches: Array<Record<string, unknown>> = [];
   globalThis.fetch = (async (url: string, init?: { method?: string; body?: string }) => {
-    if (!init?.method || init.method !== "PATCH") return { ok: true, json: async () => ({ roles: [] }) };
+    if (!init?.method || init.method !== "PATCH") return { ok: true, json: async () => ({ roles: [], pipeline: slot().pipeline, stageDigests: { architect: "abcdef12" } }) };
     patches.push(JSON.parse(init.body ?? "{}") as Record<string, unknown>);
     return { ok: true, json: async () => ({}) };
   }) as unknown as typeof fetch;
@@ -197,7 +221,7 @@ test("editing the prompt saves on blur with ONLY the prompt", async () => {
   await Bun.sleep(0);
   /* The edited ADDITIONAL text is reassembled onto the stage's wiring (a
      token-less legacy prompt gains its position default) — issue #221 §5. */
-  expect(patches).toEqual([{ action: "override-stage", stageId: "architect", prompt: "{{task}}\n\nPlan the rework carefully" }]);
+  expect(patches).toEqual([{ action: "override-stage", stageId: "architect", expectedStageDigest: "abcdef12", prompt: "{{task}}\n\nPlan the rework carefully" }]);
   flushSync(() => root.unmount());
   host.remove();
 });
@@ -315,7 +339,7 @@ test("a held prompt save leaves every control usable, and its refusal keeps the 
   const patches: Array<Record<string, unknown>> = [];
   let release: (value: unknown) => void = () => {};
   globalThis.fetch = (async (_url: string, init?: { method?: string; body?: string }) => {
-    if (!init?.method || init.method !== "PATCH") return { ok: true, json: async () => ({ roles: [] }) };
+    if (!init?.method || init.method !== "PATCH") return { ok: true, json: async () => ({ roles: [], pipeline: slot().pipeline, stageDigests: { architect: "abcdef12" } }) };
     patches.push(JSON.parse(init.body ?? "{}") as Record<string, unknown>);
     return await new Promise((resolve) => { release = resolve; });
   }) as unknown as typeof fetch;
@@ -339,3 +363,82 @@ test("a held prompt save leaves every control usable, and its refusal keeps the 
   flushSync(() => root.unmount());
   host.remove();
 });
+
+for (const dirty of [true, false]) test(`a new partial revision blocks blur and submit through a failed read, dirty=${dirty}`, async () => {
+  const writes: unknown[] = [];
+  globalThis.fetch = (async (_url, init) => {
+    if (init?.method === "PATCH") writes.push(init.body);
+    return new Response(null, { status: 503 });
+  }) as typeof fetch;
+  const { host, root } = mount(<StagePlaceholderPane slot={slot()} interactive />);
+  openConfig(host);
+  const field = host.querySelector("textarea")!;
+  const handlers = () => Object.entries(field).find(([key]) => key.startsWith("__reactProps"))![1] as {
+    onChange: (event: unknown) => void; onBlur: () => void;
+  };
+  if (dirty) flushSync(() => handlers().onChange({ target: { value: "Plan the work by Friday" } }));
+  const partial = { boardRevision: "new", omitted: { texts: true } } as Partial<Pipeline>;
+  const submit = () => flushSync(() => {
+    handlers().onBlur();
+    host.querySelector("form")!.dispatchEvent(new dom.Event("submit", { bubbles: true }) as unknown as Event);
+  });
+  flushSync(() => root.render(<StagePlaceholderPane slot={slot({ pipeline: partial, stage: { prompt: "" } })} interactive />));
+  expect(field.disabled).toBe(true);
+  submit();
+  await Bun.sleep(0);
+  submit();
+  expect(field.value).toBe(dirty ? "Plan the work by Friday" : "");
+  flushSync(() => root.render(<StagePlaceholderPane slot={slot({ stage: { prompt: "Review the invoice" } })} interactive />));
+  expect(field.value).toBe(dirty ? "Plan the work by Friday" : "Review the invoice");
+  submit();
+  expect(writes).toEqual([]);
+  flushSync(() => root.unmount());
+});
+
+test("a replacement revision overtakes the save check and keeps the unsent draft", async () => {
+  const pending = Promise.withResolvers<Response>();
+  const writes: unknown[] = [];
+  globalThis.fetch = (async (url, init) => {
+    if (init?.method === "PATCH") writes.push(init.body);
+    if (String(url).endsWith("/pipelines/p1")) return pending.promise;
+    return Response.json({ roles: [] });
+  }) as typeof fetch;
+  const { host, root } = mount(<StagePlaceholderPane slot={slot()} interactive />);
+  openConfig(host);
+  const field = host.querySelector("textarea")!;
+  const handlers = () => Object.entries(field).find(([key]) => key.startsWith("__reactProps"))![1] as {
+    onChange: (event: unknown) => void; onBlur: () => Promise<void>;
+  };
+  flushSync(() => handlers().onChange({ target: { value: "Keep this draft" } }));
+  const check = handlers().onBlur();
+  flushSync(() => root.render(<StagePlaceholderPane slot={slot({ pipeline: { boardRevision: "new" }, stage: { prompt: "Review the invoice" } })} interactive />));
+  pending.resolve(Response.json({ pipeline: slot().pipeline, stageDigests: { architect: "abcdef12" } }));
+  await check;
+  expect(writes).toEqual([]);
+  expect(field.value).toBe("Keep this draft");
+  flushSync(() => root.unmount());
+});
+
+for (const answer of ["unavailable", "revised", "missing digest"] as const) {
+  test(`a prompt draft survives a save check that is ${answer}`, async () => {
+    const writes: unknown[] = [];
+    globalThis.fetch = (async (url, init) => {
+      if (init?.method === "PATCH") writes.push(init.body);
+      if (!String(url).endsWith("/pipelines/p1")) return Response.json({ roles: [] });
+      if (answer === "unavailable") throw new Error("offline");
+      return Response.json({ pipeline: slot().pipeline, revision: answer === "revised" ? "r2" : "r1",
+        stageDigests: answer === "missing digest" ? {} : { architect: "abcdef12" } });
+    }) as typeof fetch;
+    const { host, root } = mount(<StagePlaceholderPane slot={slot({ pipeline: { boardRevision: "r1" } })} interactive />);
+    openConfig(host);
+    const field = host.querySelector("textarea")!;
+    const handlers = () => Object.entries(field).find(([key]) => key.startsWith("__reactProps"))![1] as {
+      onChange: (event: unknown) => void; onBlur: () => Promise<void>;
+    };
+    flushSync(() => handlers().onChange({ target: { value: "Keep these words" } }));
+    await handlers().onBlur();
+    expect(field.value).toBe("Keep these words");
+    expect(writes).toEqual([]);
+    flushSync(() => root.unmount());
+  });
+}

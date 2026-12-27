@@ -6,7 +6,7 @@ import { MarkdownDocument } from "@/components/feed/markdownDocument";
 import { directoryOf } from "@/lib/artifact/linkTarget";
 import { useLocale } from "@/lib/i18n";
 
-import { artifactContentUrl, failureOf, formatBytes, type ArtifactFailure, type ArtifactMeta } from "./artifactResource";
+import { artifactContentUrl, failureOf, formatBytes, frameSource, type ArtifactFailure, type ArtifactMeta } from "./artifactResource";
 import { useAwake, ViewPill, Waiting, type PaneZoom } from "./previewControls";
 import { useDocumentHand } from "./useDocumentHand";
 
@@ -97,11 +97,6 @@ export function MarkdownPane({
       {scale === 1 ? null : <ViewPill zoom={zoom} scale={scale} zoomed awake={awake} mobile={mobile} />}
     </div>
   );
-}
-
-/** The report frame's URL with the in-file anchor the link carried. */
-export function frameSource(frame: string, anchor: string | null): string {
-  return anchor ? `${frame}#${encodeURIComponent(anchor)}` : frame;
 }
 
 /** How much of a page's source is read to learn what it does with the keyboard. */

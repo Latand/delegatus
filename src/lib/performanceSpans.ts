@@ -34,7 +34,7 @@ export const performanceSites = [
   "pipeline.prior-writer-stop",
   "cache.accounting",
   "state.copy",
-  "seat-tick.agenda",
+  "seat-tick.agenda", "files.phone-cards",
 ] as const;
 export type PerformanceSite = typeof performanceSites[number];
 type Slice = { sequence: number; span: number; parent: number; site: number; kind: "sync" | "await" | "event";

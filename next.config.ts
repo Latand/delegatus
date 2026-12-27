@@ -64,6 +64,12 @@ const nextConfig: NextConfig = {
     ],
   },
   webpack(config, { isServer, nextRuntime, dev }) {
+    if (!isServer) {
+      // The server holds both languages; the browser downloads the one on screen.
+      // By file path: Next resolves the "@/" paths before it reads this list.
+      config.resolve ??= {};
+      config.resolve.alias = { ...config.resolve.alias, [`${join(__dirname, "src/lib/i18n/dictionaries")}$`]: join(__dirname, "src/lib/i18n/dictionaries.browser.ts") };
+    }
     if (isServer && nextRuntime === "nodejs" && !dev) {
       // Embed provenance in the server bundle at build time. The launcher
       // expectation is runtime input and must never define what build answers.

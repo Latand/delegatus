@@ -90,3 +90,5 @@ export function resetProjectNameCacheForTest(): void {
   parsedRaw = undefined;
   parsed = {};
 }
+
+export const OVERVIEW = "__overview__";

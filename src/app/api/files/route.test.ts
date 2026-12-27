@@ -4113,7 +4113,8 @@ test("summary clears scaffolds and attempt bodies while full reads retain frozen
   const role = { roleId: "builder" as const, engine: "codex" as const, model: "model", effort: "high", access: "read-write" as const, promptScaffold: "Stage instructions" };
   const lane = buildPipeline({ id: "summary-history", task: "Task", project: "project", repoDir: "/fixture",
     srcPath: null, srcConversationId: null, now: "2026-11-03T00:00:00Z",
-    stages: [{ id: "build", kind: "run", prompt: "Editable prompt", next: null, effectiveRole: role }] });
+    stages: [{ id: "build", kind: "run", prompt: "Started prompt", next: "check", effectiveRole: role },
+      { id: "check", kind: "run", prompt: "{{task}}\n\nReview the invoice", next: null, effectiveRole: role }] });
   lane.runs = [{ stageId: "build", attempts: [{
     n: 1, state: "failed", effectiveRole: { ...role, model: "historical-model", promptScaffold: "Frozen attempt instructions" },
     input: "Full input", output: "Full output", error: "Full failure", verdict: { status: "fail", findings: ["Full finding"] },
@@ -4132,7 +4133,7 @@ test("summary clears scaffolds and attempt bodies while full reads retain frozen
     const data = await summary.json();
     /* The board summary (docs/design/board-cold-load-summary.md): stage
        scaffolds have no browser reader, and an editable lane keeps its prompt. */
-    expect(data.pipelines[0].stages).toEqual(full.pipelines[0].stages.map((stage: { effectiveRole: object }) => ({ ...stage, effectiveRole: { ...stage.effectiveRole, promptScaffold: null } })));
+    expect(data.pipelines[0].stages).toEqual(full.pipelines[0].stages.map((stage: { id: string; prompt: string; effectiveRole: object }) => ({ ...stage, prompt: stage.id === "check" ? stage.prompt : "", effectiveRole: { ...stage.effectiveRole, promptScaffold: null } })));
     const { pipelineRevision } = await import("@/lib/pipelines/store");
     expect(data.pipelines[0].boardRevision).toBe(pipelineRevision(original));
     expect(data.pipelines[0].omitted).toEqual({ texts: true });
@@ -5120,6 +5121,40 @@ describe("a browser's first board read after the server's own readers built the 
   });
   const inflight = () => (globalThis as typeof globalThis & { __llvFilesProjectionInflight: Map<string, Promise<unknown>> }).__llvFilesProjectionInflight;
   const plainScope = JSON.stringify([null, "summary"]);
+
+  test("a phone opening drops the held plain board after a task moves on the v2 board", async () => {
+    const { saveTasks } = await import("@/lib/tasks/store");
+    const { GET: read } = await import("./route");
+    const { FILES_AUTHORITY_HEADER, filesAuthorityStamp } = await import("@/lib/filesAuthority");
+    const at = "2026-10-18T12:00:00Z";
+    const place = (project: string) => saveTasks([{ id: "task_moving", project, text: "Check shipment", status: "assigned",
+      placement: "unplaced", assignments: [], createdAt: at, updatedAt: at }], path.join(stateDir, "tasks.json"));
+    const phone = () => read(new Request("http://localhost/api/files?view=phone-cards&project=first&status=assigned"));
+    setFilesResponseWorkerRuntimeForTests({
+      launch: { executable: process.execPath, workerPath: path.join(process.cwd(), "src/lib/filesResponse.worker.ts") },
+      env: { ...process.env, NODE_ENV: "production", LLV_STATE_DIR: stateDir, LLV_AGENT_REGISTRY_SQLITE: "off", LLV_FILES_RESPONSE_WORKER: "1",
+        HOME: path.join(stateDir, "home"), XDG_CONFIG_HOME: path.join(stateDir, "config"), TMPDIR: stateDir },
+      timeoutMs: 30_000,
+    });
+    try {
+      place("first");
+      await operatorBoardRepresentation();
+      const before = await phone();
+      expect(before.status).toBe(200);
+      expect(before.headers.get(FILES_AUTHORITY_HEADER)).toBe(filesAuthorityStamp("solo", "solo"));
+      expect(await before.text()).toContain("#task=task_moving");
+      place("second");
+      const fresh = await GET(boardRequest({ "x-llv-files-generation": "1" }));
+      expect(fresh.headers.get("x-llv-board-protocol")).toBe("2");
+      expect((await fresh.json()).tasks).toMatchObject([{ id: "task_moving", project: "second" }]);
+      const after = await phone();
+      expect(after.status).toBe(204);
+      expect(await after.text()).toBe("");
+    } finally {
+      setFilesResponseWorkerRuntimeForTests(null);
+      await stopTestWorker();
+    }
+  }, 60_000);
 
   test("it is answered with that board, marked stale, and its own board follows", async () => {
     scannedFiles = [file("/sessions/current.jsonl")];

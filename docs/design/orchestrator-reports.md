@@ -328,7 +328,7 @@ seed the language through storage and will keep working.
   `src/hooks/useTelegramBot.ts` and the operator-only route
   `src/app/api/telegram/bot/route.ts` (`connect`, `refresh`, `chat`,
   `remove`). It is drawn inside the Telegram panel
-  (`src/components/TelegramConnect.tsx`).
+  (`src/components/TelegramPanel.tsx`).
 - A project's catalog name is its local folder name (for this repository,
   the checkout's directory name), so it cannot head a public post. The
   public repository's name can.

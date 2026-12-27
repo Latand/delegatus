@@ -49,8 +49,8 @@ import { taskChipTitle } from "@/lib/selection/selectedContext";
 import { cleanTitle } from "@/lib/title";
 import type { FileEntry } from "@/lib/types";
 
-import { BADGE_LABEL, ConversationRow } from "./MobileBoard";
-import { launchedAt, mobileRowState, nowFragment, type MobileBoardConversation } from "./mobileBoardModel";
+import { ConversationRow } from "./MobileBoard";
+import { BADGE_LABEL, launchedAt, mobileRowState, nowFragment, type MobileBoardConversation } from "./mobileBoardModel";
 import { attentionReason } from "../attention";
 import { takeRequestedLane } from "./taskLaneRequest";
 import { requestPipelineStage } from "./pipelineStageRequest";

@@ -910,7 +910,7 @@ export function createFilesClientCache(
       }),
     };
     delete merged.omitted;
-    delete merged.boardRevision;
+    // The stage editor needs the revision that supplied the editable prompt.
     mergedPipelines.set(pipeline, { full: entry.pipeline, merged });
     return merged;
   };
@@ -2693,6 +2693,15 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
       }
       publishBackgroundData(next);
     }, pinnedPath);
+    // A concurrent mount can yield between reading the cache and subscribing.
+    // Reconcile a restore or a reader change that completed in that interval.
+    if (!committedRef.current.loaded) {
+      const current = cache.readScope(pinnedPath);
+      if (current.restored !== committedRef.current.restored ||
+          (current.restored && current.files !== committedRef.current.files)) {
+        publisher.publish(currentStatus(current), "urgent");
+      }
+    }
     /* Aborted when the tab hides, so a body still downloading for a board
        nobody is looking at stops costing the phone. */
     let inflight = new AbortController();

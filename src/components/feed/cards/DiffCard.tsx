@@ -5,7 +5,8 @@ import { useState, type ReactNode } from "react";
 import { ChevronUp } from "../../icons";
 import { MESSAGE_ACTION } from "../actionStyles";
 import { CopyButton } from "../CopyButton";
-import { tr, type ToolBody } from "../parse";
+import type { ToolBody } from "../parse";
+import { tr } from "../tr";
 import { FileRef } from "./shared";
 import { headingText, type DiffLine, type FileDiff, type Hunk } from "../diff";
 
