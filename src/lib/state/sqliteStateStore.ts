@@ -1622,6 +1622,12 @@ export function pipelineEvidenceRevision(filename: string): string | null {
 
 type TaskPipelineKey = { collection: string; row_key: string };
 
+/** `ORDER BY collection, row_order, row_key`, with keys compared as SQLite compares them. */
+function byCollectionOrder(a: TaskPipelineKey & { row_order: number }, b: TaskPipelineKey & { row_order: number }): number {
+  return a.collection.localeCompare(b.collection) || a.row_order - b.row_order
+    || Buffer.compare(Buffer.from(a.row_key), Buffer.from(b.row_key));
+}
+
 /** Batch lookup for the seat agenda worker. Select each matching row once,
  * including prerequisites that directly reference a lane by id. */
 export function readPipelineRowsForTasks(filename: string, taskIds: readonly string[], laneIds: readonly string[] = []): unknown[] {
@@ -1638,16 +1644,18 @@ export function readPipelineRowsForTasks(filename: string, taskIds: readonly str
     WHERE collection IN ('pipelines','pipelines_archive') AND EXISTS (
       SELECT 1 FROM json_each(CASE WHEN json_valid(r.value_json) THEN r.value_json ELSE '{}' END,'$.taskIds')
       WHERE typeof(key)='integer' AND type='text' AND value IN (SELECT value FROM json_each(?)))`;
-  const rows = db.query<{ value_json: string }, [string, string]>(`
+  // Ordered in SQL, every matched lane's payload went through SQLite's sorter
+  // and out to temporary files. The rows are ordered here by reference.
+  const rows = db.query<TaskPipelineKey & { row_order: number; value_json: string }, [string, string]>(`
     WITH matches AS MATERIALIZED (
       ${membership}
       UNION SELECT r.collection,r.row_key FROM state_rows r
       WHERE r.collection IN ('pipelines','pipelines_archive') AND r.row_key IN (SELECT value FROM json_each(?))
     )
-    SELECT r.value_json FROM matches m CROSS JOIN state_rows r
-    WHERE r.collection=m.collection AND r.row_key=m.row_key ORDER BY r.collection,r.row_order,r.row_key
+    SELECT r.collection,r.row_key,r.row_order,r.value_json FROM matches m CROSS JOIN state_rows r
+    WHERE r.collection=m.collection AND r.row_key=m.row_key
   `).all(JSON.stringify(taskIds), JSON.stringify(laneIds));
-  return rows.map(row => parseSqliteJson(row.value_json, db));
+  return rows.sort(byCollectionOrder).map(row => parseSqliteJson(row.value_json, db));
 }
 
 /** The facts filesystem retention reads from every active lane, cut out of
@@ -1764,8 +1772,7 @@ export function readPipelineRowsForTask(filename: string, taskId: string): unkno
     // Ordering the large source collection made SQLite walk its history-order
     // index and fetch payloads scattered across the database. Sort the compact
     // membership projection after its read instead.
-    const ordered = rows ? [...rows.values()].sort((a, b) => a.collection.localeCompare(b.collection) || a.row_order - b.row_order
-      || Buffer.compare(Buffer.from(a.row_key), Buffer.from(b.row_key))) : [];
+    const ordered = rows ? [...rows.values()].sort(byCollectionOrder) : [];
     let links = rows ? new Map<string, TaskPipelineKey[]>() : null;
     let count = 0;
     if (links) for (const { taskIds, collection, row_key } of ordered) {
@@ -3356,19 +3363,20 @@ export class SqliteStateCollection<T> {
   rowsWithFieldNot(keyPrefix: string, field: string, excluded: string): T[] {
     if (!/^[A-Za-z0-9_]+$/.test(field)) throw new Error(`invalid state row field: ${field}`);
     const context = this.refreshReadCache();
-    const rows: T[] = [];
+    // Read in key order and ordered afterwards, so SQLite sorts no payload.
+    const rows: { row_order: number; record: T }[] = [];
     // The key range keeps the primary-key seek: every key starting with the
     // prefix sorts below the prefix with its last character advanced.
     const upper = keyPrefix.slice(0, -1) + String.fromCharCode(keyPrefix.charCodeAt(keyPrefix.length - 1) + 1);
-    for (const row of this.readDb.query<{ value_json: string }, [string, string, string, string]>(
-      `SELECT value_json FROM state_rows WHERE collection=? AND row_key>=? AND row_key<?
-        AND (value_json ->> '$.${field}') IS NOT ? ORDER BY row_order, row_key`,
+    for (const row of this.readDb.query<{ value_json: string; row_order: number }, [string, string, string, string]>(
+      `SELECT value_json, row_order FROM state_rows WHERE collection=? AND row_key>=? AND row_key<?
+        AND (value_json ->> '$.${field}') IS NOT ? ORDER BY row_key`,
     ).iterate(this.options.collection, keyPrefix, upper, excluded)) {
       const record = this.decodeRow(row.value_json);
-      if (record !== null) rows.push(record);
+      if (record !== null) rows.push({ row_order: row.row_order, record });
     }
     this.assertReadContext(context);
-    return rows;
+    return inRowOrder(rows).map(row => row.record);
   }
 
   /** Cold history never warms the full collection cache. Pages are pinned by
