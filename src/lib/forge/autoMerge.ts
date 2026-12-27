@@ -823,7 +823,7 @@ async function reconcileDraftStop(pipeline: Pipeline, expected: string | null | 
   });
 }
 
-function canReconcileDraft(pipeline: Pipeline, owners: ReturnType<typeof indexMergeSuccessors>, heldBy: ReturnType<typeof indexMergeHolds>): boolean {
+function canReconcileDraft(pipeline: Pipeline, owners: ReturnType<typeof indexMergeSuccessors>, heldBy: ReturnType<typeof indexMergeHolds<Pipeline>>): boolean {
   const delivery = pipeline.delivery;
   return Boolean(delivery?.target.pr && !heldBy(pipeline) && delivery.disposition === "owner"
     && (delivery.active && delivery.publish === "enabled" || pipeline.state === "completed" && pipeline.publishedCommit)
@@ -850,7 +850,7 @@ const draftReadBackoff = () => (draftHost.__llvDraftReadBackoff ??= new Map());
  * required-check policy is read once per repository and base in a pass, and
  * a lane whose read failed is skipped until its backoff ends. */
 async function reconcileDraftReadiness(
-  pipelines: readonly Pipeline[], owners: ReturnType<typeof indexMergeSuccessors>, heldBy: ReturnType<typeof indexMergeHolds>, ports: AutoMergePorts, visit: VisitLane,
+  pipelines: readonly Pipeline[], owners: ReturnType<typeof indexMergeSuccessors>, heldBy: ReturnType<typeof indexMergeHolds<Pipeline>>, ports: AutoMergePorts, visit: VisitLane,
 ): Promise<void> {
   // A failed read is not shared: one transient error must not reach the
   // other lanes of the repository in this pass.

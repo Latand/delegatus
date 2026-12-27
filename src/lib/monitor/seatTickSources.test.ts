@@ -4450,3 +4450,21 @@ test("a native wake observer waits for durable original-key proof without mutati
     expect(JSON.stringify(registry.readOnlySnapshot())).toBe(before);
   } finally { setAgentRegistryForTests(null); }
 });
+
+test("archive facts preserve PR evidence and its ownership recheck", async () => {
+  const { archiveListRow } = await import("@/lib/pipelines/archiveList");
+  const { refreshSeatTickEvidence } = await import("./seatTickSources");
+  const lanes = [archivedLane({ task: "A   long title ".repeat(80), taskFinishWaits: [{ open: ["one", "two"] }],
+    runs: [{ stageId: "work", attempts: [{ state: "passed", report: { provenance: { pullRequest: { number: 1289 } } } }] }] }),
+    archivedLane({ id: "newer", createdAt: new Date(NOW - 5.8 * DAY_MS).toISOString() })];
+  const observe = async (rows: Record<string, unknown>[]) => {
+    const ports = sources({ pipelines: [], archivedPipelines: rows,
+      openPullRequests: [openPullRequest({ createdAt: new Date(NOW - 5.5 * DAY_MS).toISOString() })] });
+    const input = await gatherSeatTickInput(PROJECT, withCursor(0, OVERDUE), DEFAULT_SEAT_TICK_POLICY, ports);
+    const fresh = await refreshSeatTickEvidence(input, ports);
+    return { before: input.pullRequests, after: fresh.pullRequests, local: fresh.signals };
+  };
+  const full = await observe(lanes);
+  expect(full.before[0]).toMatchObject({ pipelineId: "pipeline_z9", taskWaits: 2 });
+  expect(await observe(lanes.map(row => archiveListRow(row as import("@/lib/pipelines/types").Pipeline)))).toEqual(full);
+});

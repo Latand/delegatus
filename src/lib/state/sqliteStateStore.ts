@@ -279,7 +279,7 @@ type CachedRecord<T> = {
 
 type TextVersion = { rowRevision: number; identity: string | null; archiveClock?: number };
 
-type ReadVersion = CollectionMeta & { archiveSchema?: number; archiveClock?: number };
+export type ReadVersion = CollectionMeta & { archiveSchema?: number; archiveClock?: number };
 
 interface CollectionCache<T> extends ReadVersion {
   records: Map<string, CachedRecord<T>>;
@@ -2605,12 +2605,28 @@ export class SqliteStateCollection<T> {
 
   private reusableCache(version: ReadVersion): CollectionCache<T> | null {
     const cache = this.cache;
-    if (!cache || cache.schema_version !== version.schema_version || cache.revision > version.revision
-      || cache.archiveSchema !== version.archiveSchema) return null;
+    return cache && this.canResume(cache, version) ? cache : null;
+  }
+
+  private canResume(cache: ReadVersion, version: ReadVersion): boolean {
+    if (cache.schema_version !== version.schema_version || cache.revision > version.revision
+      || cache.archiveSchema !== version.archiveSchema) return false;
     if (version.archiveClock !== undefined) {
-      return cache.archiveClock !== undefined && cache.archiveClock <= version.archiveClock ? cache : null;
+      return cache.archiveClock !== undefined && cache.archiveClock <= version.archiveClock;
     }
-    return cache.revision >= version.change_floor ? cache : null;
+    return cache.revision >= version.change_floor;
+  }
+
+  /** A separate reader can project payloads off process. Only this connection
+   * decides which keys changed and whether the result may still be published. */
+  projectionSnapshot(start?: ReadVersion) {
+    const context = this.refreshReadCache();
+    const version = this.checkedVersion(start);
+    return {
+      identity: context.identity, authority: context.authority, version,
+      changes: (prior: ReadVersion) => this.canResume(prior, version) ? this.changedKeys(prior, version) : null,
+      assertCurrent: () => { this.checkedVersion(version); this.assertReadContext(context); },
+    };
   }
 
   private archiveChanges(after: number, through: number, limit: number, key = "") {
@@ -2623,7 +2639,7 @@ export class SqliteStateCollection<T> {
 
   /** Select keys before fetching payloads. A missing journal revision cannot
       certify a delta, even when a later revision still has entries. */
-  private async changedKeys(cache: CollectionCache<T>, version: ReadVersion): Promise<Set<string> | null> {
+  private async changedKeys(cache: ReadVersion, version: ReadVersion): Promise<Set<string> | null> {
     const keys = new Set<string>();
     const limit = 256;
     if (version.archiveClock !== undefined && cache.archiveClock !== undefined) {
