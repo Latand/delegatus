@@ -1,3 +1,4 @@
+import { AUTO_BALANCE_FRESH_MS, quotaFreshMs } from "@/lib/accounts/migration/quotaPolicy";
 import { codexAccountSpendsCredits } from "@/lib/accounts/creditPolicy";
 import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { ENGINE_MODELS } from "@/lib/agent/models";
@@ -26,17 +27,29 @@ import { TurboSweep, type TurboCandidate, type TurboSweepPorts } from "./turboSw
 const CONTINUATION = "Delegatus changed this conversation's speed (Turbo). Continue the task from where you stopped.";
 
 type Observation = ReturnType<ReturnType<typeof agentRegistry>["quotaObservations"]>[number];
-const QUOTA_FRESH_MS = 5 * 60_000;
 
-function staleObservation(observation: Observation): boolean {
+/** Preview, sweep and final authorization must see the same balance. A
+ * window-only update cannot renew an earlier proof of zero paid credits. */
+export function turboReading(observation: Observation | undefined, now = Date.now()) {
+  if (!observation) return null;
   const observedAt = Date.parse(observation.observedAt);
-  return observation.provenance.staleSince != null || !Number.isFinite(observedAt) || observedAt > Date.now() || Date.now() - observedAt > QUOTA_FRESH_MS;
+  const horizon = quotaFreshMs(observation.provenance);
+  const stale = observation.provenance.staleSince != null || !Number.isFinite(observedAt)
+    || observedAt > now || now - observedAt > horizon;
+  const limits = observation.limits;
+  const credits = limits?.credits;
+  const at = (credits?.observedAt ?? NaN) * 1000;
+  const balanceAge = at === observedAt ? horizon : Math.min(horizon, AUTO_BALANCE_FRESH_MS);
+  if (limits && credits && !credits.hasCredits && (!Number.isFinite(at) || at > now || now - at > balanceAge)) {
+    return { limits: { ...limits, credits: undefined }, stale };
+  }
+  return { limits, stale };
 }
 
-/** A missing or stale reading counts as holding credits (§2.2). */
 function holdsCredits(observation: Observation | undefined): boolean {
-  const credits = observation?.limits?.credits;
-  return !credits || credits.hasCredits || credits.unlimited || !!observation && staleObservation(observation);
+  const reading = turboReading(observation);
+  const credits = reading?.limits?.credits;
+  return !credits || credits.hasCredits || credits.unlimited || reading!.stale;
 }
 
 /** The allowed Codex accounts and the tier each catalog model gets on each. */
@@ -114,7 +127,7 @@ export async function turboAnswer(project: string, settings: { turbo?: TurboSett
       const observation = observations.find(item => item.accountId === account.accountId);
       return { accountId: account.accountId, label: account.label, plan: account.plan, tiers: account.tiers,
         weeklyPercent: observation?.limits?.weekly?.usedPercent ?? null, weeklyResetsAt: observation?.limits?.weekly?.resetsAt ?? null,
-        balance: observation?.limits?.credits?.balance ?? null, holdsCredits: account.hadCredits,
+        balance: turboReading(observation)?.limits?.credits?.balance ?? null, holdsCredits: holdsCredits(observation),
         otherProjects: projectsForAccount("codex", account.accountId).filter(other => canonicalOrchestratorProject(other) !== project).length,
         unavailable: unavailable(account.accountId) };
     }),
@@ -191,7 +204,7 @@ export function authorizeTurboTier(project: string, episodeKey: string, conversa
   const allowed = allowedAccountIdsForProject(project, "codex");
   if (!generation.accountId || allowed && !allowed.includes(generation.accountId)) throw new Error("Turbo account is no longer allowed");
   const observation = agentRegistry().quotaObservations("codex").find(item => item.accountId === generation.accountId);
-  const verdict = turboAccountVerdict(setting, generation.accountId, observation ? { limits: observation.limits, stale: staleObservation(observation) } : null, Date.now(), codexAccountSpendsCredits(generation.accountId));
+  const verdict = turboAccountVerdict(setting, generation.accountId, turboReading(observation), Date.now(), codexAccountSpendsCredits(generation.accountId));
   if (verdict.verdict === "hold") throw new Error(verdict.reason);
 }
 
@@ -217,7 +230,7 @@ function productionPorts(): TurboSweepPorts {
     spendCredits: codexAccountSpendsCredits,
     reading: accountId => {
       const observation = agentRegistry().quotaObservations("codex").find(item => item.accountId === accountId);
-      return observation ? { limits: observation.limits, stale: staleObservation(observation) } : null;
+      return turboReading(observation);
     },
     setTier: async (conversationId, operationId, tier, cut, authorize, expected, beforeCut) => {
       const { switchConversationTier } = await import("@/lib/runtime/tierSwitch");

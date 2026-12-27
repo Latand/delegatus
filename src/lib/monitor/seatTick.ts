@@ -1415,7 +1415,6 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
      deploy into thirty minutes of paused lanes. */
   const settledDeploys = seatSettledDeploys(input);
   const settledMaintenance = seatSettledMaintenance(input);
-  const shownItems = new Set(input.state.itemsShown ?? []);
   // A delivered run must neither shorten the interval nor ride along as a
   // reason when another run settles. Blockers keep their per-seat delivery.
   const releaseAlerts = (input.releaseAlerts ?? []).filter(alert => alert.kind !== "release-settled" || !shownItems.has(alert.id));

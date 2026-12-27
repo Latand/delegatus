@@ -14,7 +14,7 @@ import { AccountsPanel } from "../AccountsPanel";
 import { BurndownPanel } from "../BurndownPanel";
 import { EngineMark } from "../EngineMark";
 import { fmtLimitsFailureReason, fmtQuotaStaleHint, limitsForActiveAccount, type LimitsSnapshot } from "../limitsSnapshot";
-import { windowLabel } from "../rateLimit";
+import { formatQuotaAsOf, windowLabel } from "../rateLimit";
 import { engineTintOf, fmtAge } from "../utils";
 import { AccountLine } from "./AccountLine";
 import { useOutsidePress } from "./useFlyout";
@@ -112,9 +112,11 @@ export function EngineAccountLines({ engine, label, limits: snapshot, host }: {
         const windows = windowsSummary(t, quota, limits);
         const waiting = active && loading;
         const old = [quota.weekly, quota.session, ...quota.tiers].find((window) => window?.stale) ?? null;
-        const age = limits?.capturedAt && now - limits.capturedAt > LIMITS_FRESHNESS_S ? fmtAge(limits.capturedAt) : null;
+        const age = old && limits?.capturedAt && now - limits.capturedAt > LIMITS_FRESHNESS_S ? fmtAge(limits.capturedAt) : null;
         const failed = active ? failure : null;
-        const staleReason = [fmtQuotaStaleHint(Boolean(old), old?.observedAt ?? null, locale), age ? t("limits.stale", { stale: age }) : null, failed].filter(Boolean).join(" · ") || null;
+        const asOf = old ? fmtQuotaStaleHint(true, old.observedAt, locale)
+          : failed ? formatQuotaAsOf(limits?.capturedAt, locale) : null;
+        const staleReason = [asOf, age ? t("limits.stale", { stale: age }) : null, failed].filter(Boolean).join(" · ") || null;
         const missing = failed ?? (waiting ? "…" : t("limits.noDataYet"));
         return (
           <AccountLine

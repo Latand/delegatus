@@ -1,5 +1,6 @@
 import { isWorkerGrant, isWorkerHold, type WorkerGrant, type WorkerHold } from "@/lib/state/workerPolicy";
 import { DEPLOY_ADMISSION_BUDGET_MS } from "@/lib/runtime/admissionBudget";
+import { RECENT_LAUNCH_MS } from "@/lib/accounts/migration/quotaPolicy";
 import { DEPLOYER_GRANT_TTL_MS, normalizeDeployerGrant, type DeployerGrant, type DeployerGrantApproval } from "@/lib/orchestrator/deployerGrant";
 import { measureRegistryRead } from "./registryReadPerformance";
 import { proveSetupExit, validSetupScope, type SetupExitProof, type SetupScope } from "./setupTreeProof";
@@ -1721,6 +1722,9 @@ function advanceMigrationScopeRevision(
 /** Where an engine's new work goes by default, and the engine-wide switch the
     operator made to that account while conversations were inactive. */
 export interface EngineRoute {
+  /** Latest admitted launch per account (Unix ms). Short turns can finish
+      between quota polls. This activity never advances the routing revision. */
+  recentLaunches?: Record<string, number>;
   activeAccountId: string | null;
   revision: number;
   /** An engine-wide switch moves active conversations itself and leaves the
@@ -6140,6 +6144,8 @@ function normalizeEngineRouting(value: unknown): RegistryFile["engineRouting"] {
     routing[engine] = {
       activeAccountId: typeof route.activeAccountId === "string" ? route.activeAccountId : null,
       revision: Number.isSafeInteger(route.revision) ? route.revision : 0,
+      ...(route.recentLaunches && typeof route.recentLaunches === "object"
+        ? { recentLaunches: Object.fromEntries(Object.entries(route.recentLaunches).filter(([, at]) => Number.isSafeInteger(at))) } : {}),
       ...(Number.isSafeInteger(route.switchOnMessage?.order) ? { switchOnMessage: { order: route.switchOnMessage!.order } } : {}),
     };
   }
@@ -10531,6 +10537,12 @@ export class AgentRegistry {
       /* A rejected launch persists exactly one terminal receipt: no lineage
          edge, no membership, no conversation record, no process (#393). */
       if (rejection) return { kind: "rejected", receipt: clone(receipt) };
+      if (receipt.accountId && (receipt.engine === "claude" || receipt.engine === "codex")) {
+        const route = file.engineRouting[receipt.engine];
+        const at = Date.parse(createdAt);
+        const recent = Object.entries(route.recentLaunches ?? {}).filter(([, time]) => time <= at && at - time < RECENT_LAUNCH_MS);
+        route.recentLaunches = { ...Object.fromEntries(recent), [receipt.accountId]: at };
+      }
       if (input.retireStageWriter) {
         const prior = input.retireStageWriter;
         prior.assertCurrent();

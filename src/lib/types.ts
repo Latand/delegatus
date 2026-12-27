@@ -750,11 +750,15 @@ export interface EngineLimits {
 /** Origin and freshness are independent for each engine. Reasons are safe for
     display/logging and never contain credential material. */
 export interface LimitsProvenance {
+  /** Cadence of the live account probe that supplied this reading. */
+  pollMinutes?: 3 | 10 | 30;
   source: LimitsSource;
   reason: string | null;
   staleSince: string | null;
   /** ISO timestamp for the next provider refresh after a failed read. */
   retryAt?: string | null;
+  /** Outstanding provider deadline when a later attempt failed for another reason. */
+  providerRetryAt?: string | null;
   /** ISO timestamp of the provider rejection that established `retryAt`.
       This lets conversation evidence supersede only an older account wait. */
   throttleAt?: string | null;

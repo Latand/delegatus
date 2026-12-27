@@ -19,12 +19,15 @@ import { emptyLaunchProfile, type SuccessorProviderPort } from "./contracts";
 type Engine = "claude" | "codex";
 
 const sandboxes: string[] = [];
+const previousState = process.env.LLV_STATE_DIR;
 /** Original start/boot identities, registered before readiness waits. */
 const startedIdentities: ProcessIdentity[] = [];
 const startedChildren: ReturnType<typeof spawn>[] = [];
 
 afterEach(async () => {
   setBoardFileForTests(null);
+  if (previousState === undefined) delete process.env.LLV_STATE_DIR;
+  else process.env.LLV_STATE_DIR = previousState;
   for (const child of startedChildren.splice(0)) await stopFixtureProcess(child);
   for (const identity of startedIdentities.splice(0).reverse()) await stopFixtureIdentity(identity);
   for (const sandbox of sandboxes.splice(0)) fs.rmSync(sandbox, { recursive: true, force: true });
@@ -33,6 +36,9 @@ afterEach(async () => {
 function sandboxRegistry(): { registry: AgentRegistry; sandbox: string } {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-turn-authority-"));
   sandboxes.push(sandbox);
+  // Successor reservations live in state.sqlite outside the fixture registry.
+  // Give each simulated host its own state so its grant ends with the fixture.
+  process.env.LLV_STATE_DIR = path.join(sandbox, "state");
   setBoardFileForTests(path.join(sandbox, "board.json"));
   return { registry: new AgentRegistry(path.join(sandbox, "registry.json")), sandbox };
 }
