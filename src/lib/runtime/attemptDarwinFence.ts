@@ -34,8 +34,9 @@ function openQueue() {
   };
 }
 
-/** Vnode notifications have no child name. Watch the entire checkout
- * structure, scratch directories and marker inodes. For selective ancestor
+/** Keep vnode watches for scratch and markers. Bracket structural checkout
+ * reads with nanosecond directory versions so even very large unrelated
+ * checkouts cost no descriptors. For selective ancestor
  * watches compare just the named binding (including absence) around the
  * validators, so unrelated traffic in the home and state roots can continue.
  * A database write requires another row read inside the same fence. */
@@ -54,13 +55,14 @@ export function darwinMutationCurrent(watches: readonly AttemptMutationWatch[], 
   };
   const fds: number[] = [];
   const whole = new Map<string, boolean>();
+  const structural = new Set<string>();
   const entries = new Map<string, boolean | "authority">();
   const version = (file: string, content: boolean | "authority") => {
     budget();
     const st = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
     if (!st) return "absent";
     const binding = [st.dev, st.ino, st.birthtimeNs, st.mode, st.uid, st.gid];
-    if (st.isSymbolicLink() || content && !st.isDirectory()) binding.push(st.ctimeNs, st.mtimeNs, st.size);
+    if (structural.has(file) || st.isSymbolicLink() || content && !st.isDirectory()) binding.push(st.ctimeNs, st.mtimeNs, st.size);
     return binding.join(":");
   };
   let unavailable = false;
@@ -69,7 +71,10 @@ export function darwinMutationCurrent(watches: readonly AttemptMutationWatch[], 
       budget();
       if (typeof watch === "string") whole.set(watch, true);
       else if ("file" in watch) { if (!whole.has(watch.file)) whole.set(watch.file, false); }
-      else if (!watch.entries) whole.set(watch.directory, true);
+      else if (!watch.entries && watch.content === false) {
+        structural.add(watch.directory);
+        if (!entries.has(watch.directory)) entries.set(watch.directory, false);
+      } else if (!watch.entries) whole.set(watch.directory, true);
       else for (const name of watch.entries) {
         const file = path.join(watch.directory, name), prior = entries.get(file);
         const content = watch.content ?? true;

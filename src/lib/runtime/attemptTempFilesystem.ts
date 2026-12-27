@@ -1,3 +1,4 @@
+import { removeDarwinScratch } from "./attemptDarwinRemoval";
 import { attemptTempRemaining, checkAttemptTempDeadline, sweepMonotonicNow } from "./attemptTempDeadline";
 import { removeTreeWithinAttemptBudget, restoreAttemptTempClaim } from "./attemptTempRemoval";
 import fs from "node:fs";
@@ -107,6 +108,20 @@ const vanished = (error: unknown) => ["ENOENT", "ENOTDIR"].includes((error as No
  * or when the pid is present again, the process counts as alive. */
 const allExited = (pids: readonly (number | null)[] | undefined) => process.platform === "linux" && !!pids?.length
   && pids.every(pid => pid !== null && !fs.existsSync(`/proc/${pid}`));
+/** The kernel suffix alone is ambiguous. A live directory can have that
+ * literal name. Require the same proc link and a zero link count for every
+ * holder. This only excuses missing discovery, never other references. */
+function deletedWorkingDirectory(cwd: string, pids: readonly (number | null)[]) {
+  if (process.platform !== "linux" || !cwd.endsWith(" (deleted)")) return false;
+  return pids.every(pid => {
+    if (!pid || !Number.isSafeInteger(pid) || pid < 1) return false;
+    const link = `/proc/${pid}/cwd`;
+    try {
+      const current = fs.statSync(link);
+      return current.isDirectory() && current.nlink === 0 && fs.readlinkSync(link) === cwd;
+    } catch { return false; }
+  });
+}
 /** `/proc` entries describe processes; none of them is a working checkout. */
 const procCwd = (cwd: string) => { const resolved = path.resolve(cwd); return resolved === "/proc" || resolved.startsWith("/proc/"); };
 const LINK_HOP_LIMIT = 256;
@@ -535,7 +550,7 @@ export class RepositoryLinkInventory {
       // Refresh holders so an exited process cannot excuse a change under a new one.
       for (const [cwd, pids] of processWorkingDirectories(scan).holders) {
         if (procCwd(cwd)) continue;
-        if (!this.repositoriesOf.has(cwd) && !allExited(pids)) return false;
+        if (!this.repositoriesOf.has(cwd) && !allExited(pids) && !deletedWorkingDirectory(cwd, pids)) return false;
         this.holders.set(cwd, pids);
       }
     }
@@ -1669,7 +1684,10 @@ export async function removeAttemptTree(directory: string, original = directory,
     settings.beforeRemoval?.();
     try {
       if (settings.nativeRemove) await settings.nativeRemove(directory, () => { mutationStarted = true; settings.mutationStarted?.(); });
-      else await removeTreeWithinAttemptBudget(directory, () => { mutationStarted = true; settings.mutationStarted?.(); }, undefined,
+      else if (process.platform === "darwin") {
+        if (!settings.expectedIdentity) throw new AttemptTempBudgetDeferred("macOS scratch identity unavailable");
+        removeDarwinScratch(directory, settings.expectedIdentity, () => { mutationStarted = true; settings.mutationStarted?.(); });
+      } else await removeTreeWithinAttemptBudget(directory, () => { mutationStarted = true; settings.mutationStarted?.(); }, undefined,
         settings.expectedIdentity, settings.accountCpuSeconds);
       repair?.release();
     }

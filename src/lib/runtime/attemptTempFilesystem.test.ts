@@ -1472,6 +1472,26 @@ test.skipIf(process.platform !== "linux")("a foreign private subtree in a proces
     expect(await observe(held)).toBeFalse();
     expect(await observe(clear)).toBeTrue();
     expect(inventory.unchangedAll(scan)).toBeTrue();
+    const gone = path.join(parent, "gone"), previous = process.cwd();
+    fs.mkdirSync(gone);
+    try {
+      process.chdir(gone);
+      fs.rmdirSync(gone);
+      const cwd = fs.readlinkSync("/proc/self/cwd");
+      expect(cwd.endsWith(" (deleted)")).toBeTrue();
+      const other = { ...proc, pid: process.pid, procDirectory: "/proc/" + process.pid, cwd, paths: [cwd] };
+      const mixed = { ...scan, processes: [proc, other] };
+      expect(await attemptReferencesClear(clear, clear, mixed, async () => true, inventory)).toBeTrue();
+      expect(inventory.unchangedAll(mixed)).toBeTrue();
+      other.paths.push(clear);
+      expect(await attemptReferencesClear(clear, clear, mixed, async () => true, inventory)).toBeFalse();
+      other.paths.pop();
+      other.cwd = gone + "-other (deleted)";
+      expect(inventory.unchangedAll(mixed)).toBeFalse();
+      other.cwd = cwd;
+      process.chdir(previous);
+      expect(inventory.unchangedAll(mixed)).toBeFalse();
+    } finally { process.chdir(previous); }
     expect(retained.size).toBe(0);
     expect(inventory.walks).toEqual([repo]);
     privileged = true;

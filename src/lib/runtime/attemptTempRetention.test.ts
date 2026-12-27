@@ -2235,6 +2235,34 @@ for (const source of ["manifest", "active", "history"] as const) {
   });
 }
 
+test.each(["pin", "partial"] as const)("bound quarantine replay preserves the inode on %s refusal", async kind => {
+  const f = await lostTrashFixture("manifest");
+  try {
+    fs.renameSync(f.trash, f.directory);
+    f.store.register({ directory: f.directory, pipelineId: f.pipeline.id, launchId: "retention-launch",
+      retainUntilClose: true, createdAt: NOW - 4 * 86400_000 });
+    f.store.queueTrashIntent(f.directory, f.identity);
+    fs.renameSync(f.directory, f.trash);
+    if (kind === "pin") plantKeepMarker(path.join(f.trash, ".delegatus-keep"), "pinned");
+    const report = await f.run({ remove: async (_: string, _guard: unknown, _dispatch: unknown, started: () => void) => {
+      started();
+      throw new Error("interrupted during removal");
+    } });
+    expect(report.removed).toBe(0);
+    if (kind === "partial") {
+      expect(report.errors).toBe(1);
+      f.retained();
+      return;
+    }
+    const restored = fs.statSync(f.directory);
+    expect(restored.dev + ":" + restored.ino).toBe(f.identity);
+    expect(fs.readFileSync(path.join(f.directory, ".delegatus-keep"), "utf8")).toBe("pinned");
+    expect(fs.existsSync(f.journal)).toBeFalse();
+    expect(f.store.recoveredTrash(f.directory)).toBeFalse();
+    expect((await f.tick()).removed).toBe(0);
+  } finally { f.close(); }
+});
+
 test("manifest recovered quarantine honors the ledger permission retry time while another due root retires", async () => {
   const f = await lostTrashFixture("manifest");
   const retryAt = NOW + EXPIRED_HOLD_RETRY_MS;

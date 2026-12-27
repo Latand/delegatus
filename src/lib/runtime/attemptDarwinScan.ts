@@ -38,13 +38,18 @@ export function darwinOwners(listing: string, owners: ReadonlyMap<number, string
     if (/^\d+$/.test(fd) && isAttemptWatch(row.pid, Number(fd))) continue;
     const field = (tag: string) => fields.find(item => item.startsWith(tag))?.slice(1);
     const name = field("n"), type = field("t");
-    if (name && !name.startsWith("/") && /error:|permission denied|operation not permitted/i.test(name))
+    if (name && !name.startsWith("/") && /error:|permission denied|operation not permitted|no more information|\(revoked\)/i.test(name))
       return unknown("lsof refused a process or file");
     if (fd === "cwd" || fd === "txt" || type === "REG" || type === "DIR" || type === "FIFO") {
       const dev = field("D"), inode = field("i");
-      if (!dev || !/^(?:0x[\da-f]+|\d+)$/i.test(dev) || !inode || !/^\d+$/.test(inode))
-        return unknown("missing file identity");
-      identities.add(BigInt(dev) + ":" + inode);
+      // Apple omits D for named pipes. Match their inode on any device,
+      // including when the name is an alias or has already disappeared.
+      if (!inode || !/^\d+$/.test(inode)) return unknown("missing file identity");
+      if (type === "FIFO" && dev === undefined) identities.add("fifo:" + inode);
+      else {
+        if (!dev || !/^(?:0x[\da-f]+|\d+)$/i.test(dev)) return unknown("missing file identity");
+        identities.add(BigInt(dev) + ":" + inode);
+      }
       if (fd === "txt" && type === "REG") programs.add(row.pid);
       if (fd === "cwd") {
         if (!name?.startsWith("/")) return unknown("missing working directory");
@@ -67,7 +72,9 @@ export function darwinOwners(listing: string, owners: ReadonlyMap<number, string
 }
 
 /** Called only in the leased sweep helper. Restrict a test observation to
- * its owned processes. Production reads every process of the login user. */
+ * its owned processes. Production reads the login user's checkout and
+ * argument dependencies. The removal guard separately checks every vnode
+ * across all users, including processes that libproc cannot inspect. */
 export function darwinAttemptScan(directories: readonly string[], only?: readonly number[]): ProcessScan {
   const end = performance.now() + attemptTempRemaining(5_000);
   const read = (command: string, args: string[]) => {
@@ -113,15 +120,12 @@ export function darwinTreeIdle(directory: string, scan: ProcessScan): boolean {
   const root = fs.lstatSync(directory, { bigint: true });
   const parent = fs.statSync(path.dirname(directory), { bigint: true });
   if (!root.isDirectory() || root.dev !== parent.dev) throw new AttemptTempBudgetDeferred("mount boundary in macOS scratch");
-  // The inventory can only exclude the login user's processes.
-  if ((root.mode & BigInt(0o077)) && (parent.mode & BigInt(0o077)))
-    throw new AttemptTempBudgetDeferred("macOS process inventory unavailable for shared scratch");
   const pending = new PendingTree();
   for (let file: string | undefined = directory; file !== undefined; file = pending.next()) {
     checkAttemptTempDeadline();
     const st = fs.lstatSync(file, { bigint: true });
     if (st.dev !== root.dev) throw new AttemptTempBudgetDeferred("mount boundary in macOS scratch");
-    if (st.isSocket() || files.has(st.dev + ":" + st.ino)) return false;
+    if (st.isSocket() || st.isFIFO() && files.has("fifo:" + st.ino) || files.has(st.dev + ":" + st.ino)) return false;
     if (st.isDirectory()) pending.push(file, fs.readdirSync(file));
   }
   return true;

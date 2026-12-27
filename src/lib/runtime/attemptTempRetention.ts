@@ -1,3 +1,4 @@
+import { restoreDarwinScratch } from "./attemptDarwinRemoval";
 import { darwinTreeIdle } from "./attemptDarwinScan";
 import { attemptTempRemaining, checkAttemptTempDeadline, sweepMonotonicNow, withAttemptTempDeadline, ATTEMPT_TEMP_REPLY_MARGIN_MS } from "./attemptTempDeadline";
 import fs from "node:fs";
@@ -8,7 +9,7 @@ import type { Database } from "bun:sqlite";
 import { statePath } from "@/lib/configDir";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { withFileTransactionAsync, FileTransactionBusyError } from "@/lib/state/fileTransaction";
-import { attemptTempJournalPath, retireEmptyAttemptJournal, inspectTree, mountPointsUnder, sweepStaleTempDirs, resolvePhysicalPath, type ProcessScan } from "@/lib/tempSweep";
+import { attemptTempJournalPath, readAttemptTempTrash, retireEmptyAttemptJournal, inspectTree, mountPointsUnder, sweepStaleTempDirs, resolvePhysicalPath, type ProcessScan } from "@/lib/tempSweep";
 import { DeletionPlan } from "@/lib/maintenance/deletionPlan";
 import { skippedProtectedReason } from "@/lib/maintenance/protectedPaths";
 import { checkoutMemoryCheckpoint, allocatedAttemptBytes, attemptReferencesClear, attemptTreeHold, attemptProcessReferencesClear, attemptProcessScanComplete, blockedSubtrees, inspectAttemptTree,
@@ -1303,6 +1304,10 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         return;
       }
       const pendingTrash = !stat && pendingJournal;
+      if (pendingTrash && process.platform === "darwin" && options.mode !== "dry-run") {
+        const intent = readAttemptTempTrash(attemptTempJournalPath(owner.directory), parent);
+        if (intent?.identity === owner.identity) restoreDarwinScratch(intent.trash);
+      }
       if (recoveredTrash) {
         if (!store.recoveredTrashCurrent(owner.directory)) {
           store.refreshTrashRecovery(owner.directory);
@@ -1484,7 +1489,12 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       const processInputsClear = (directory: string) => {
         if (process.platform !== "darwin" && !inventory.hasPrivateBoundaries && !pressure && dispatchState !== "expired" && (dispatchState === undefined || !finished(dispatchState))) return true;
         const snapshot = options.scan([owner.directory, directory]);
-        if (!processScanKnown(snapshot)) return false;
+        if (!processScanKnown(snapshot)) {
+          // A false guard becomes a generic authority error in native removal.
+          // Carry the failed observation through that boundary instead.
+          if (snapshot.reason) throw new AttemptTempBudgetDeferred(snapshot.reason);
+          return false;
+        }
         if ((process.platform === "darwin" || inventory.hasPrivateBoundaries) && !inventory.unchangedAll(snapshot)) {
           reason = "checkout changed during process observation";
           reasonCode = "checkout_changed";
@@ -1766,12 +1776,14 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       };
       let beforeRemoval: number | null = null;
       if (cleaner && options.mode !== "dry-run") cleaner.journal("intent", owner.directory, bytes, cleanerProof());
+      let deletionStarted = false;
       const result = await sweepStaleTempDirs({
         roots: [{ path: path.dirname(owner.directory), via: "" }], onlyDirectories: [owner.directory], plan,
         eligible, maxAgeMs: 0, maxRemovals: 1, mode: options.mode, disposable: true, keepRefusedTrash: recoveredTrash,
         ...(cleaner?.overCap ? { idleRequiredMs: cleaner.idleMs } : {}),
         dispatchGuard: dispatchEligible,
-        remove: (directory, mutationStarted) => {
+        remove: (directory, markStarted) => {
+          const mutationStarted = () => { deletionStarted = true; markStarted(); };
           const startRemoval = () => { beforeRemoval ??= free(); mutationStarted(); };
           if (options.remove) return options.remove(directory, () => eligible(directory), () => dispatchEligible(directory), startRemoval);
           const closedRoot = dispatchState !== undefined && disposableClosed(dispatchState);
@@ -1813,8 +1825,21 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       // No removal is in flight once the sweep returns. Cancel a refused
       // replay before releasing its claim so a permanent pin cannot fence
       // retry/reopen forever. Uncertain removals keep their recovery journal.
-      if (!recoveredTrash && !result.removed.length && !result.trashFinished && !result.errors.length && options.mode !== "dry-run")
-        restoreRefusedAttemptTrash(owner.directory, owner.identity);
+      if (!deletionStarted && !result.removed.length && !result.trashFinished && options.mode !== "dry-run") {
+        if (!recoveredTrash) {
+          if (!result.errors.length) restoreRefusedAttemptTrash(owner.directory, owner.identity);
+        } else if (pendingTrash && sameOwner(store.owner(owner.directory)) && pathCurrent(owner.directory)
+          && store.recoveredTrashCurrent(owner.directory)) {
+          // A native claim may already be partially emptied by a previous
+          // process. Only cancel a refusal of the original journaled rename.
+          const intent = readAttemptTempTrash(attemptTempJournalPath(owner.directory), parent);
+          if (intent?.identity === owner.identity && path.basename(intent.trash).startsWith(`.delegatus-trash-${path.basename(owner.directory)}-`)) {
+            restoreRefusedAttemptTrash(owner.directory, owner.identity);
+            store.clearTrashRecovery(owner.directory);
+            recoveredTrash = false;
+          }
+        }
+      }
       if (cleaner && options.mode !== "dry-run" && !result.removed.length && !result.trashFinished
         && !fs.existsSync(attemptTempJournalPath(owner.directory)) && fs.existsSync(owner.directory)) {
         cleaner.journal("refused", owner.directory, bytes, result.errors.join("; ") || reason);
