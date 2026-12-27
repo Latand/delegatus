@@ -226,6 +226,7 @@ function portableSystemSampler(readMemory: NonNullable<ProcBackend["resourceSyst
   const read: CaptureResourceSystem = (previous) => {
     if (performance.now() - sampledAt >= 1_000) {
       void sample().catch((error: unknown) => console.error("[resources] system memory sample failed", error));
+      if (previous === undefined) return null;
     }
     return latest === undefined ? previous ?? null : latest;
   };
@@ -319,6 +320,7 @@ const STRUCTURED_TARGET_PREFIX = "structured:";
 
 const globalStore = globalThis as unknown as {
   __llvResourcesReader?: ResourcesReader;
+  __llvResourceNamespaceRefused?: boolean;
   __llvResourcesReaderVersion?: number;
   __llvResourceTargets?: Map<string, KillTargetRef>;
   __llvLastResourceTargets?: Array<{ target: string; ref: KillTargetRef }>;
@@ -723,6 +725,7 @@ export async function readPressureWithDeadline<T>(
 }
 
 export interface ResourcesReader {
+  isCurrent(collectorId: string, generation: number): boolean;
   read(fresh?: boolean, options?: ResourcesReadOptions): Promise<ResourcesRead>;
 }
 
@@ -785,7 +788,7 @@ exec "$@"
 `;
 const RESOURCE_OBSERVATION_MAX_SESSIONS = 10_000;
 const RESOURCE_OBSERVATION_MAX_TARGETS = 10_000;
-const RESOURCE_READER_VERSION = 4;
+const RESOURCE_READER_VERSION = 5;
 
 function resourceWorkerExecutableCanBeSupervised(executable: string): boolean {
   try {
@@ -1343,8 +1346,10 @@ function persistedObservation(): ResourceObservation<CollectedResources> | null 
  * measuring the Viewer tree, or persisting another observation. */
 export function readCachedResourceSessions(): { sessions: ResourceSession[]; stale: boolean } {
   const observation = persistedObservation();
+  const now = Date.now();
   return { sessions: observation?.value.payload.sessions ?? [],
-    stale: !observation || Date.now() - observation.completedAt >= CACHE_MS
+    stale: !observation || !globalStore.__llvResourcesReader?.isCurrent(observation.collectorId, observation.generation)
+      || observation.completedAt > now || now - observation.completedAt >= CACHE_MS
       || observation.value.payload.sessionsStale === true || observation.degradedReason !== undefined };
 }
 
@@ -1413,32 +1418,7 @@ async function collectResourcesInWorker(
   readHostRecords: () => Promise<StructuredHostRecord[]> = readStructuredHostRecordsForCollection,
 ): Promise<CollectedResources> {
   const launch = resolveResourceWorkerLaunch();
-  const observeTimeoutMs = limits.observeTimeoutMs ?? RESOURCE_OBSERVE_TIMEOUT_MS;
   const inputTimeoutMs = limits.inputTimeoutMs ?? RESOURCE_FILE_HANDOFF_TIMEOUT_MS;
-  const closeTimeoutMs = limits.closeTimeoutMs ?? RESOURCE_WORKER_CLOSE_TIMEOUT_MS;
-  const memberCleanupPhaseMs = Math.max(0, Math.min(100, Math.floor(closeTimeoutMs * 0.75)));
-  const headroomMs = limits.headroomMs ?? RESOURCE_OBSERVE_HEADROOM_MS;
-  const cleanupAbsenceConfirmationMs = Math.min(25, Math.max(5, closeTimeoutMs));
-  const cleanupTimeoutMs = Math.max(
-    closeTimeoutMs + cleanupAbsenceConfirmationMs + 5,
-    limits.cleanupTimeoutMs ?? closeTimeoutMs + Math.floor(headroomMs / 2),
-  );
-  const successCleanupTimeoutMs = Math.max(
-    cleanupTimeoutMs,
-    closeTimeoutMs + cleanupAbsenceConfirmationMs + RESOURCE_WORKER_SUPERVISOR_EXIT_GRACE_MS,
-  );
-  const settlementHeadroomMs = Math.max(
-    Math.min(250, Math.ceil(observeTimeoutMs * 0.2)),
-    RESOURCE_WORKER_SUPERVISOR_EXIT_GRACE_MS + cleanupAbsenceConfirmationMs + Math.max(
-      0,
-      headroomMs - Math.max(0, successCleanupTimeoutMs - closeTimeoutMs),
-    ),
-  );
-  const workerBudgetMs = Math.max(
-    0,
-    observeTimeoutMs - inputTimeoutMs - successCleanupTimeoutMs - settlementHeadroomMs,
-  );
-  const timeoutMs = Math.min(limits.timeoutMs ?? RESOURCE_WORKER_TIMEOUT_MS, workerBudgetMs);
   const filesTask = readFiles(fresh);
   /* The registry is the viewer's to read: the worker runs contained and never
      opens it. Started alongside the file scan and bounded by the same handoff
@@ -1488,7 +1468,6 @@ async function collectResourcesInWorker(
     );
   }
   const request = JSON.stringify(requestValue) + "\n";
-  const outputMaxBytes = limits.outputMaxBytes ?? RESOURCE_WORKER_OUTPUT_MAX_BYTES;
   if (Buffer.byteLength(request) > RESOURCE_WORKER_OUTPUT_MAX_BYTES) {
     throw new ResourceCollectorFailureError(
       "collector-crash",
@@ -1496,20 +1475,60 @@ async function collectResourcesInWorker(
       "resource collector input exceeded transport limit",
     );
   }
-  const superviseWorker = processRuntime === defaultResourceWorkerProcessRuntime
-    && resourceWorkerExecutableCanBeSupervised(launch.executable);
+  return startResourceWorker(launch, request, fresh, targetEpoch, limits, processRuntime);
+}
+
+async function startResourceWorker(
+  launch: ReturnType<typeof resolveResourceWorkerLaunch>,
+  request: string,
+  fresh: boolean,
+  targetEpoch: number,
+  limits: ResourceWorkerLimits,
+  processRuntime: ResourceWorkerProcessRuntime,
+  retryDeadline?: number,
+): Promise<CollectedResources> {
+  const observeTimeoutMs = limits.observeTimeoutMs ?? RESOURCE_OBSERVE_TIMEOUT_MS;
+  const inputTimeoutMs = limits.inputTimeoutMs ?? RESOURCE_FILE_HANDOFF_TIMEOUT_MS;
+  const closeTimeoutMs = limits.closeTimeoutMs ?? RESOURCE_WORKER_CLOSE_TIMEOUT_MS;
+  const memberCleanupPhaseMs = Math.max(0, Math.min(100, Math.floor(closeTimeoutMs * 0.75)));
+  const headroomMs = limits.headroomMs ?? RESOURCE_OBSERVE_HEADROOM_MS;
+  const cleanupAbsenceConfirmationMs = Math.min(25, Math.max(5, closeTimeoutMs));
+  const cleanupTimeoutMs = Math.max(
+    closeTimeoutMs + cleanupAbsenceConfirmationMs + 5,
+    limits.cleanupTimeoutMs ?? closeTimeoutMs + Math.floor(headroomMs / 2),
+  );
+  const successCleanupTimeoutMs = Math.max(
+    cleanupTimeoutMs,
+    closeTimeoutMs + cleanupAbsenceConfirmationMs + RESOURCE_WORKER_SUPERVISOR_EXIT_GRACE_MS,
+  );
+  const settlementHeadroomMs = Math.max(
+    Math.min(250, Math.ceil(observeTimeoutMs * 0.2)),
+    RESOURCE_WORKER_SUPERVISOR_EXIT_GRACE_MS + cleanupAbsenceConfirmationMs + Math.max(
+      0,
+      headroomMs - Math.max(0, successCleanupTimeoutMs - closeTimeoutMs),
+    ),
+  );
+  const workerBudgetMs = Math.max(
+    0,
+    observeTimeoutMs - inputTimeoutMs - successCleanupTimeoutMs - settlementHeadroomMs,
+  );
+  const timeoutMs = Math.min(limits.timeoutMs ?? RESOURCE_WORKER_TIMEOUT_MS, workerBudgetMs);
+  const outputMaxBytes = limits.outputMaxBytes ?? RESOURCE_WORKER_OUTPUT_MAX_BYTES;
+  const canSupervise = resourceWorkerExecutableCanBeSupervised(launch.executable);
+  const linuxWorker = processRuntime === defaultResourceWorkerProcessRuntime && process.platform === "linux"
+    && (canSupervise || !launch.executable.includes(path.sep));
+  const namespaceExecutable = linuxWorker && !globalStore.__llvResourceNamespaceRefused
+    ? ["/usr/bin/unshare", "/bin/unshare"].find(existsSync) : undefined;
+  const containmentRequested = namespaceExecutable !== undefined;
+  // Without a PID namespace the supervisor keeps the group leader alive
+  // through worker exit. Cleanup also checks descendants and the owner stamp.
+  const groupSupervised = linuxWorker && !containmentRequested;
+  const superviseWorker = processRuntime === defaultResourceWorkerProcessRuntime && (groupSupervised || canSupervise);
   const workerOwner = crypto.randomUUID();
   const workerExecutable = superviseWorker ? process.execPath : launch.executable;
   const workerArguments = superviseWorker
     ? ["-e", RESOURCE_WORKER_SUPERVISOR, launch.executable, launch.workerPath]
     : [launch.workerPath];
-  const namespaceExecutable = ["/usr/bin/unshare", "/bin/unshare"].find(existsSync);
-  const invalidAbsoluteExecutable = launch.executable.includes(path.sep)
-    && !resourceWorkerExecutableCanBeSupervised(launch.executable);
-  const containmentRequested = processRuntime === defaultResourceWorkerProcessRuntime
-    && process.platform === "linux"
-    && namespaceExecutable !== undefined
-    && !invalidAbsoluteExecutable;
   const containmentToken = crypto.randomUUID();
   const worker = spawn(
     containmentRequested ? namespaceExecutable : workerExecutable,
@@ -2009,8 +2028,8 @@ async function collectResourcesInWorker(
         && group === "absent"
         && state.active.length === 0
         && !state.uncertain;
-      const absent = processChecksAbsent && containmentScanComplete && containmentMembershipEmpty;
-      if (processChecksAbsent && !containmentProven && cleanupFailure === null) {
+      const absent = processChecksAbsent && (groupSupervised || (containmentScanComplete && containmentMembershipEmpty));
+      if (processChecksAbsent && !groupSupervised && !containmentProven && cleanupFailure === null) {
         cleanupVerificationFailed = true;
         cleanupFailure = new Error("resource collector kernel containment could not be established");
         return true;
@@ -2085,7 +2104,7 @@ async function collectResourcesInWorker(
       sendWorkerRequest();
       return true;
     };
-    if (!containmentRequested && !containmentProven) {
+    if (!containmentRequested && !groupSupervised && !containmentProven) {
       failCleanupVerification("resource collector kernel containment is unavailable");
     }
     const clearLifecycleTimers = () => {
@@ -2199,12 +2218,13 @@ async function collectResourcesInWorker(
       timer.unref();
       ownershipTimers.push(timer);
     }
+    const deadline = retryDeadline ?? performance.now() + timeoutMs;
     const workerTimer = setTimeout(() => finish({
       type: "failure",
       reason: "timeout",
       cause: "worker-timeout",
       message: "resource collector worker timed out",
-    }), timeoutMs);
+    }), retryDeadline === undefined ? timeoutMs : Math.max(0, retryDeadline - performance.now()));
     const onWorkerError = (error: Error) => {
       if (typeof pid !== "number") {
         containmentProven = true;
@@ -2236,6 +2256,22 @@ async function collectResourcesInWorker(
       clearTimeout(workerTimer);
       finishStderr();
       workerClosed = true;
+      // Only unshare can fail here. The entrypoint waits for our acknowledgment
+      // before exec, and we have seen neither a handshake nor any worker output.
+      if (containmentRequested && !requestSent && !outcome && !output && code === 1
+        && /^unshare: .*: (?:Operation not permitted|Permission denied)$/.test(stderrTail.value().trim())
+        && probeWorkerGroup() === "absent") {
+        settled = true;
+        clearLifecycleTimers();
+        releaseWorkerHandles();
+        globalStore.__llvResourceNamespaceRefused = true;
+        if (performance.now() >= deadline) {
+          reject(workerFailure("timeout", "worker-timeout", "resource collector worker timed out"));
+        } else {
+          resolve(startResourceWorker(launch, request, fresh, targetEpoch, limits, processRuntime, deadline));
+        }
+        return;
+      }
       if (!outcome) {
         outcome = exitFailure ?? {
           type: "failure",
@@ -2431,13 +2467,13 @@ const SESSIONS_STALE_AFTER_MS = CACHE_MS + RESOURCE_OBSERVE_TIMEOUT_MS;
 /** The session table's own capture time, and whether it is still current. */
 function sessionTableStamp(
   observation: ResourceObservation<CollectedResources> | null,
-  failed: boolean,
+  stale: boolean,
   now: number,
 ): Required<Pick<ResourcesPayload, "sessionsCapturedAt" | "sessionsStale">> {
   if (!observation) return { sessionsCapturedAt: null, sessionsStale: true };
   return {
     sessionsCapturedAt: new Date(observation.completedAt).toISOString(),
-    sessionsStale: failed || now - observation.completedAt > SESSIONS_STALE_AFTER_MS,
+    sessionsStale: stale || observation.completedAt > now || now - observation.completedAt > SESSIONS_STALE_AFTER_MS,
   };
 }
 
@@ -2471,33 +2507,12 @@ function resourceReadFromResult(
 ): ResourcesRead {
   const { observation, failure } = result;
   const cache = resourceCacheAttribution(observation, result.collectorId, servedFromCache || failure !== undefined);
-  const stamp = sessionTableStamp(observation, failure !== undefined, now);
-  if (!observation) {
-    if (!failure) throw new Error("resource collector returned no observation or failure");
-    return {
-      payload: { system: captureSystem(), sessions: [], ...stamp },
-      diagnostic: {
-        fresh,
-        status: "failed",
-        durationMs: Math.max(0, result.completedAt - result.startedAt),
-        phases: emptyResourceBuildPhases(),
-        generation: result.generation,
-        startedAt: new Date(result.startedAt).toISOString(),
-        completedAt: new Date(result.completedAt).toISOString(),
-        collectorId: result.collectorId,
-        cache,
-        degradedReason: failure.reason,
-        failure: failure.diagnostic,
-      },
-    };
-  }
-  const { payload, diagnostic } = observation.value;
-  if (!failure && observation.collectorId === result.collectorId && observation.value.targetEpoch !== undefined) {
-    applyResourceTargets(observation.generation, observation.value.targets, observation.value.targetEpoch);
-  }
+  // An earlier collector can belong to another machine or boot, even inside
+  // the cache window. Only this reader's observations establish freshness.
+  const stamp = sessionTableStamp(observation, failure !== undefined || cache.status === "durable", now);
   if (failure) {
     return {
-      payload: { ...payload, ...(fresh ? {} : { system: captureSystem(payload.system) }), ...stamp },
+      payload: { ...(observation?.value.payload ?? { sessions: [] }), system: captureSystem(), ...stamp },
       diagnostic: {
         fresh,
         status: "failed",
@@ -2513,8 +2528,13 @@ function resourceReadFromResult(
       },
     };
   }
+  if (!observation) throw new Error("resource collector returned no observation or failure");
+  const { payload, diagnostic } = observation.value;
+  if (!stamp.sessionsStale && observation.collectorId === result.collectorId && observation.value.targetEpoch !== undefined) {
+    applyResourceTargets(observation.generation, observation.value.targets, observation.value.targetEpoch);
+  }
   return {
-    payload: { ...payload, ...(fresh ? {} : { system: captureSystem(payload.system) }), ...stamp },
+    payload: { ...payload, system: fresh ? payload.system : captureSystem(stamp.sessionsStale ? undefined : payload.system), ...stamp },
     diagnostic: {
       ...diagnostic,
       fresh,
@@ -2544,7 +2564,7 @@ export function createResourcesReader(
     workerProcessRuntime?: ResourceWorkerProcessRuntime;
   } = {},
 ): ResourcesReader {
-  // The worker requires Linux kernel containment. Other platforms collect in the Viewer.
+  // Other platforms collect in the Viewer. Linux supervises a separate worker.
   const inProcess = options.inProcess ?? (process.env.LLV_RESOURCE_COLLECTOR_IN_PROCESS === "1" || process.platform !== "linux");
   const collectorId = options.collectorId ?? (inProcess
     ? `in-process:${process.pid}:${crypto.randomUUID()}`
@@ -2573,9 +2593,11 @@ export function createResourcesReader(
   /* A failed collection used to leave no trace outside the read that served
      it, so a request contract that broke on 2026-09-20 went unnoticed for four
      days (#2110). Each failed generation is logged once, with its cause chain. */
+  let latestFailure: ResourceCollectorResult<CollectedResources> | null = null;
   let lastLoggedFailureGeneration = -1;
-  const logFailure = (result: ResourceCollectorResult<CollectedResources>) => {
+  const recordFailure = (result: ResourceCollectorResult<CollectedResources>) => {
     if (!result.failure || result.generation <= lastLoggedFailureGeneration) return;
+    latestFailure = result;
     lastLoggedFailureGeneration = result.generation;
     const { reason, diagnostic } = result.failure;
     const chain = [diagnostic.message, ...diagnostic.causes.filter((cause) => cause !== diagnostic.message)].join(" <- ");
@@ -2589,13 +2611,12 @@ export function createResourcesReader(
   };
   let freshFlight: Promise<ResourcesRead> | null = null;
   let backgroundFlight: Promise<void> | null = null;
-  let latestBackgroundFailure: ResourceCollectorResult<CollectedResources> | null = null;
   const observeTimeoutMs = options.workerLimits?.observeTimeoutMs ?? RESOURCE_OBSERVE_TIMEOUT_MS;
   const { readLiveSystem } = options;
 
-  const clearBackgroundFailure = (observation: ResourceObservation<CollectedResources>) => {
-    if (latestBackgroundFailure && observation.generation >= latestBackgroundFailure.generation) {
-      latestBackgroundFailure = null;
+  const clearFailure = (observation: ResourceObservation<CollectedResources>) => {
+    if (latestFailure && observation.generation >= latestFailure.generation) {
+      latestFailure = null;
     }
   };
 
@@ -2604,12 +2625,11 @@ export function createResourcesReader(
     const task = collector.observe(fence, observeTimeoutMs, false)
       .then((result) => {
         if (result.failure) {
-          logFailure(result);
-          latestBackgroundFailure = result;
+          recordFailure(result);
           return;
         }
         if (result.observation) {
-          clearBackgroundFailure(result.observation);
+          clearFailure(result.observation);
         }
       })
       .finally(() => {
@@ -2621,15 +2641,17 @@ export function createResourcesReader(
   const readOnce = async (fresh: boolean, waitMs?: number): Promise<ResourcesRead> => {
     const latest = collector.latest();
     if (!fresh && latest) {
-      if (now() - latest.completedAt >= CACHE_MS) {
+      clearFailure(latest);
+      const age = now() - latest.completedAt;
+      if (latestFailure || latest.collectorId !== collectorId || age < 0 || age >= CACHE_MS) {
         /* The completed file snapshot remains the response while a bounded
            current scan revalidates in the collector. Its rejection is held
            by the collector, so polling never leaks an unhandled rejection. */
         observeInBackground(latest.generation);
       }
       persist(latest);
-      if (latestBackgroundFailure) {
-        return resourceReadFromResult(latestBackgroundFailure, captureSystem, false, true, now());
+      if (latestFailure) {
+        return resourceReadFromResult(latestFailure, captureSystem, false, true, now());
       }
       return resourceReadFromResult({
         observation: latest,
@@ -2655,13 +2677,16 @@ export function createResourcesReader(
     }
     if (result.observation && !result.failure) {
       persist(result.observation);
-      clearBackgroundFailure(result.observation);
+      clearFailure(result.observation);
     }
-    logFailure(result);
+    recordFailure(result);
     return resourceReadFromResult(result, captureSystem, fresh, false, now());
   };
 
   return {
+    isCurrent(id, generation) {
+      return !latestFailure && id === collectorId && generation === collector.latest()?.generation;
+    },
     async read(fresh = false, options: ResourcesReadOptions = {}): Promise<ResourcesRead> {
       if (!fresh) {
         const read = await readOnce(false, options.waitMs);
@@ -2791,7 +2816,9 @@ export async function readResourcesWithDiagnostic(fresh = false, options: Resour
   const { readAgentStateMetrics } = await import("@/lib/agentState/store");
   const { agentRegistry } = await import("@/lib/agent/registry");
   const { servingAgentStateService } = await import("@/lib/agentState/service");
-  servingAgentStateService()?.observeResourceSample(read.payload.sessions, Date.parse(read.payload.sessionsCapturedAt ?? ""));
+  if (!read.payload.sessionsStale) {
+    servingAgentStateService()?.observeResourceSample(read.payload.sessions, Date.parse(read.payload.sessionsCapturedAt ?? ""));
+  }
   const pressure = await readPressureWithDeadline(
     process.platform,
     deadline,
