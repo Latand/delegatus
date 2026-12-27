@@ -74,6 +74,7 @@ import { isRuntimeHostTransportFailure, readRuntimeSession, runtimeHostClient, R
 import { runtimeHostKindForEngine, runtimeSettingsCapability, runtimeSteerCapability, type RuntimeEventInput, type RuntimeOperationReceipt, type RuntimeSession } from "./contracts";
 import { DELIVERY_NEVER_HANDED_OVER } from "./unverifiedDeliveryReasons";
 import { MissingDeliveryTranscript, readConfirmedSendEvidence, type ConfirmationPage } from "./confirmedSend";
+import { StartupReceiptProgress } from "./startupReceiptProgress";
 import { readEvidence } from "./evidence";
 import { normalizeViewerMcpObservation, type ViewerMcpObservation, StructuredDispatchDeferredError, StructuredSendRefusedError, type EngineHost, type HostState } from "./engineHost";
 import { StructuredDeliveryQueue, TEAMMATE_EDIT_HELD, TELEGRAM_HELD_FOR_OWNER, type StructuredDeliveryQueueTiming } from "./structuredDeliveryQueue";
@@ -589,6 +590,7 @@ async function projectLostTerminalAcknowledgement(
 
 type TerminalCandidate = ReturnType<typeof terminalDeliveryPage>[number];
 interface DeliveryHistory {
+  startup?: StartupReceiptProgress;
   pending: Map<string, TerminalCandidate>;
   ready?: () => void;
   scanned?: boolean;
@@ -677,7 +679,10 @@ async function reconcileTerminalDeliveries(
       page.push(next.value);
     }
     if (!page.length) break;
-    const evidencePage: ConfirmationPage = { assertActive: authorize, transcripts: new Map() };
+    const progress = deferred ? undefined : await history.startup?.page(client);
+    authorize();
+    const codexAbsent = new Set<string>();
+    const evidencePage: ConfirmationPage = { assertActive: authorize, transcripts: new Map(), codexAbsent };
     const outcomes = (await Promise.all(page.map(async (delivery) => {
       const { operationId } = delivery;
       try {
@@ -688,10 +693,13 @@ async function reconcileTerminalDeliveries(
         if (owner?.terminalReason === MISSING_DELIVERY_TRANSCRIPT) return null;
         if (deferred && (owner?.deliveryId !== delivery.id || owner.terminalState === "delivered"
           || (held && held.state !== "failed" && held.state !== "delivery-uncertain"))) return null;
+        const saved = await progress?.(snapshot, delivery.id, operationId);
+        authorize();
+        if (saved?.complete) return null;
         let evidence;
         let missing: MissingDeliveryTranscript | undefined;
         try {
-          evidence = held?.error !== SEND_DISCARDED_REASON
+          evidence = !saved?.sameRecipient && held?.error !== SEND_DISCARDED_REASON
             ? await readConfirmedSendEvidence(snapshot, operationId, true, evidencePage) : null;
         } catch (error) {
           if (!(error instanceof MissingDeliveryTranscript) || error.owner.deliveryId !== delivery.id) throw error;
@@ -733,7 +741,10 @@ async function reconcileTerminalDeliveries(
         });
         if (outcome && (delivery.state !== "failed" || outcome.state === "delivered"
           || outcome.error === SEND_DISCARDED_REASON || outcome.error === DELIVERY_NEVER_HANDED_OVER)) return outcome;
-        if (!missing) return null;
+        if (!missing) {
+          if (delivery.state === "failed" && outcome?.state === "failed") saved?.finish(codexAbsent.has(operationId));
+          return null;
+        }
         // An open or mismatched journal receipt cannot settle this attempt.
         // A successful lookup with no retained receipt supplies no proof.
         if ((result && !outcome) || !await missing.stillMissing(authorize)) {
@@ -3115,12 +3126,14 @@ export async function bindStructuredDeliveryQueue(
       }
       publishedFallbacks.clear();
       await phase("reconciling terminal delivery receipts");
+      history.startup ??= new StartupReceiptProgress();
       await reconcileTerminalDeliveries(registry, client, isCurrent, assertActive, history, failureCutoff());
       await phase("draining startup delivery queue");
       assertActive();
       startupPending = false;
       startupRecipientGuards.clear();
       await queue.drain();
+      if (isCurrent()) history.startup = undefined;
       if (isCurrent() && history.ready && history.pending.size) void state.reconcileOlderFailures?.(history.ready);
     });
     return completion;

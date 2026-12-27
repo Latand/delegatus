@@ -444,3 +444,22 @@ test.each(["codex", "claude"] as const)("%s: a legacy persisted closure without 
   expect(result.turn).toMatchObject({ determined: true, value: { state: "closed", opening: engine === "codex" ? "task_started" : "user" } });
   expect(restarted.counters.payloadBytes).toBeGreaterThan(0);
 });
+
+test("a transcript-only task notice keeps the completed Claude turn closed after restart", async () => {
+  const file = fixture(), rows = currentClaudeRecords();
+  const notice = { type: "user", uuid: "notice", parentUuid: "terminal-frame", isMeta: true, queueTranscriptOnly: true,
+    promptSource: "system", origin: { kind: "task-notification" },
+    message: { role: "user", content: "<task-notification><task-id>job</task-id><status>stopped</status></task-notification>" } };
+  const input = { engine: "claude" as const, path: file, revision: "recorded", localRef: "local-ref", observedAt: FIXTURE_NOW };
+  fs.writeFileSync(file, encode([...rows.open, ...rows.close, notice]));
+  const acquisition = await new AgentTranscriptCache().acquire(input);
+  expect(acquisition.turn).toMatchObject({ determined: true, value: { state: "closed" } });
+  const legacy = JSON.parse(JSON.stringify(acquisition));
+  legacy.transcript.value.boundaryVersion = 1;
+  legacy.turn.value.state = "open";
+  const restarted = new AgentTranscriptCache();
+  restarted.seed(input, legacy);
+  expect((await restarted.acquire(input)).turn).toMatchObject({ determined: true, value: { state: "closed" } });
+  expect(nativeBoundaryEvent({ ...notice, queueTranscriptOnly: false }, "claude")?.kind).toBe("start");
+  expect(nativeBoundaryEvent({ kind: "item", turnId: "local-ref", item: notice }, "claude-ledger", "local-ref")).toBeNull();
+});

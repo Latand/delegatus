@@ -1,4 +1,6 @@
 import { expect, test, spawn, fs, path, ACCOUNT_STORE_BUSY_MESSAGE, AccountMutationBusyError, defaultPipelinePorts, tickPipelines, registerPipelineTick, loadPipelines, savePipelines, interruptionObligationDirectory, patchPipeline, closeAndDrain, ORIGIN_MAIN_SHA, entry, harness, create, exhaustVerdictRecovery, withRuntimeSnapshot, DEPLOY_WINDOW_MS, forbiddenSleep, frozenWallClock, HISTORICAL_VERDICT_MISS, DEPLOY_CUT_HOLD, READ_ONLY_RERUN, deployCutObligations, structuredLatest, reviewParkedAfterRestart, STAGE_HEAD, PASS_TEXT, makeStructuredAttempt, stalledEntry, countDurableReads, runningStructuredStage } from "./engine.fixture";
+import { durableStageTurnEvidence } from "./durableEvidence";
+import { readStableTailRecords } from "@/lib/scanner/activity";
 import type { FileEntry } from "./engine.fixture";
 import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 
@@ -2277,3 +2279,46 @@ test.each(["fetch", "pinned", "failed"] as const)("portable provisioning control
     }
   } finally { savePipelines([]); fs.rmSync(root, { recursive: true, force: true }); }
 }, 30_000);
+
+test.each(["foreign", "interim", "older", "moving", "unfinished", "malformed"])(
+  "a live scan after restart waits for a stable native final answer (%s)", async mode => {
+    const h = harness();
+    await runningStructuredStage(h);
+    h.setConversationActive(true);
+    const file = "/codex/stage-1.jsonl";
+    const rollout = path.join(process.env.LLV_STATE_DIR!, "restart.jsonl");
+    const floor = Date.parse(loadPipelines()[0]!.runs[0]!.attempts[0]!.startedAt!);
+    h.ports.restartRecoveryBootStartedAt = () => floor + 1;
+    const tick = () => tickPipelines([{ ...entry(file), activity: "live", activityReason: "jsonl_turn_open" }], h.ports);
+    const event = (ms: number, type: string, turn_id: string, fields = {}) =>
+      JSON.stringify({ type: "event_msg", timestamp: new Date(floor + ms).toISOString(), payload: { type, turn_id, ...fields } }) + "\n";
+    const start = event(2, "task_started", "current");
+    const pass = event(4, "task_complete", "current", { last_agent_message: PASS_TEXT });
+    const interim = event(3, "agent_message", "current", { phase: "commentary", message: PASS_TEXT });
+    fs.writeFileSync(rollout, event(-1, "task_started", "prior") + (mode === "older" ? "" : start)
+      + (mode === "foreign" ? event(3, "task_complete", "current", { last_agent_message: "no decision" }) : "")
+      + (mode === "foreign" || mode === "older" ? event(4, "task_complete", "prior", { last_agent_message: PASS_TEXT })
+        : mode === "unfinished" ? interim : mode === "interim" ? interim + event(4, "task_complete", "current")
+        : mode === "malformed" ? event(4, "task_complete", "current", { last_agent_message: PASS_TEXT + " trailing" }) : pass));
+    let append = mode === "moving";
+    h.ports.durableTurnEvidence = async (_engine, _file, report, since, _read, ...rest) =>
+      durableStageTurnEvidence("codex", rollout, report, since, async (...args) => {
+        const tail = await readStableTailRecords(...args);
+        if (append) {
+          fs.appendFileSync(rollout, event(5, "task_started", "next"));
+          append = false;
+        }
+        return tail;
+      }, ...rest);
+    await tick();
+    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.state).toBe("running");
+    fs.appendFileSync(rollout, event(6, "task_started", "last")
+      + (mode === "older" ? event(7, "token_count", "last", { padding: "x".repeat(140_000) }) : "")
+      + event(8, "task_complete", "last", { last_agent_message: PASS_TEXT }));
+    await tick();
+    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.state).toBe("passed");
+    await tick();
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+    expect(h.calls.filter(call => call.startsWith("spawn:"))).toHaveLength(2);
+  },
+);
