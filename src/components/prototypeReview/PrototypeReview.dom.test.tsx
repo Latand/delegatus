@@ -1,9 +1,11 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { Window } from "happy-dom";
 
 import { installActEnv } from "@/test-helpers/actEnv";
+import { fakeAudioSession } from "@/test-helpers/audioSession";
+import { allowSharedAudio, holdAudioSession } from "@/lib/audio/session";
 import type { DictationPhase, UseDictationOptions } from "@/hooks/useDictation";
 import type { PrototypeReviewNotice, PrototypeReviewRead } from "@/lib/prototypeReview/types";
 import { setLocale } from "@/lib/i18n";
@@ -528,6 +530,107 @@ describe("the full-screen viewer", () => {
   const scale = () => /scale\(([\d.]+)\)/.exec(visible()[0]!.style.transform)![1];
   const press = (selector: string) => act(async () => { document.querySelector<HTMLElement>(selector)!.click(); });
   const key = (name: string) => act(async () => { dom.document.body.dispatchEvent(new dom.KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true })); });
+
+  describe("prototype video audio", () => {
+    let audio: ReturnType<typeof fakeAudioSession>;
+    const player = () => document.querySelector<HTMLVideoElement>("[data-prototype-video]")!;
+    beforeEach(() => {
+      phoneLayout = true;
+      Object.defineProperty(dom.navigator, "userAgent", { configurable: true, value: "iPhone" });
+      audio = fakeAudioSession();
+      allowSharedAudio();
+    });
+    afterEach(() => {
+      audio.restore();
+      Reflect.deleteProperty(dom.navigator, "userAgent");
+    });
+
+    test.each(["pause", "ended", "error", "emptied", "unmount"])("play holds playback until %s", async stop => {
+      await mountReview(pairRead());
+      const element = player();
+      expect(audio.session.type).toBe("ambient");
+      await element.play();
+      expect(audio.session.type).toBe("playback");
+      await act(async () => {
+        if (stop === "unmount") { root!.unmount(); root = null; }
+        else if (stop === "pause") element.pause();
+        else element.dispatchEvent(new Event(stop));
+      });
+      element.dispatchEvent(new Event("volumechange"));
+      expect(audio.changes).toEqual(["auto", "ambient", "playback", "ambient"]);
+    });
+
+    test("switching rounds replaces the source and releases its owner", async () => {
+      const read = twoRounds();
+      read.rounds[0]!.variants = pairRead().rounds[0]!.variants;
+      read.rounds[1]!.variants[0]!.videos = [video("b")];
+      await mountReview(read);
+      const old = player();
+      const source = old.src;
+      await old.play();
+      await press("[data-prototype-round][aria-pressed=false]");
+      expect(player().src).not.toBe(source);
+      old.dispatchEvent(new Event("play"));
+      expect(audio.changes).toEqual(["auto", "ambient", "playback", "ambient"]);
+    });
+
+    test("a call takes priority across overlapping videos until the last player pauses", async () => {
+      const read = pairRead();
+      read.rounds[0]!.variants[1]!.videos = [video("w")];
+      await mountReview(read);
+      const elements = document.querySelectorAll<HTMLVideoElement>("[data-prototype-video]");
+      await elements[0]!.play();
+      await elements[1]!.play();
+      elements[0]!.pause();
+      const hangUp = holdAudioSession("play-and-record");
+      try {
+        await elements[0]!.play();
+        elements[1]!.pause();
+        expect(audio.session.type).toBe("play-and-record");
+      } finally { hangUp(); }
+      expect(audio.session.type).toBe("playback");
+      elements[0]!.pause();
+      expect(audio.changes).toEqual(["auto", "ambient", "playback", "play-and-record", "playback", "ambient"]);
+    });
+
+    test("only audible playback takes a session as tracks and volume change", async () => {
+      const tracks = Object.assign(new dom.EventTarget(), { length: 0, 0: { enabled: true } });
+      Object.defineProperty(dom.HTMLVideoElement.prototype, "audioTracks", { configurable: true, value: tracks });
+      try { await mountReview(pairRead()); }
+      finally { Reflect.deleteProperty(dom.HTMLVideoElement.prototype, "audioTracks"); }
+      const element = player();
+      await element.play();
+      expect(audio.session.type).toBe("ambient");
+      element.muted = true;
+      tracks.length = 1;
+      element.dispatchEvent(new Event("loadedmetadata"));
+      element.muted = false;
+      element.volume = 0;
+      element.dispatchEvent(new Event("volumechange"));
+      expect(audio.changes).toEqual(["auto", "ambient"]);
+      element.volume = 1;
+      element.dispatchEvent(new Event("volumechange"));
+      expect(audio.session.type).toBe("playback");
+      tracks[0].enabled = false;
+      tracks.dispatchEvent(new dom.Event("change"));
+      expect(audio.session.type).toBe("ambient");
+      tracks[0].enabled = true;
+      tracks.dispatchEvent(new dom.Event("change"));
+      expect(audio.session.type).toBe("playback");
+      element.muted = true;
+      element.dispatchEvent(new Event("volumechange"));
+      expect(audio.session.type).toBe("ambient");
+    });
+
+    test("desktop playback leaves the audio session alone", async () => {
+      Reflect.deleteProperty(dom.navigator, "userAgent");
+      phoneLayout = false;
+      await mountReview(pairRead());
+      await player().play();
+      player().pause();
+      expect(audio.changes).toEqual(["auto", "ambient"]);
+    });
+  });
 
   /* One finger at fit, from one point to another, as the phone sends it. */
   const swipe = async (from: [number, number], to: [number, number]) => {

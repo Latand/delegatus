@@ -43,3 +43,33 @@ export function holdAudioSession(type: "play-and-record" | "playback"): () => vo
     if (owners.delete(owner)) allowSharedAudio();
   };
 }
+
+type NativeMedia = HTMLMediaElement & {
+  // Safari exposes a live list, initially empty until metadata arrives.
+  audioTracks?: EventTarget & ArrayLike<{ enabled: boolean }>;
+};
+
+/** React ref for native media controls. Each mounted source owns its playback. */
+export function mediaPlaybackRef(media: NativeMedia | null) {
+  if (!media || !lockScreenAudioDevice()) return;
+  const controller = new AbortController();
+  const { signal } = controller;
+  const tracks = media.audioTracks;
+  let release: (() => void) | undefined;
+  let playing = false;
+  const sync = () => {
+    if (playing && !media.muted && media.volume > 0 && (!tracks || Array.from(tracks).some(track => track.enabled))) {
+      release ??= holdAudioSession("playback");
+    } else {
+      release?.();
+      release = undefined;
+    }
+  };
+  const start = () => { playing = true; sync(); };
+  const stop = () => { playing = false; sync(); };
+  for (const event of ["play", "playing"]) media.addEventListener(event, start, { signal });
+  for (const event of ["pause", "ended", "error", "emptied"]) media.addEventListener(event, stop, { signal });
+  for (const event of ["loadedmetadata", "volumechange"]) media.addEventListener(event, sync, { signal });
+  for (const event of ["addtrack", "removetrack", "change"]) tracks?.addEventListener(event, sync, { signal });
+  return () => { controller.abort(); stop(); };
+}
