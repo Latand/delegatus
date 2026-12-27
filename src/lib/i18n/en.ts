@@ -1119,7 +1119,6 @@ export const en = {
   "nav.start.more": "{count} more",
   "nav.start.ruleGone": "The wording of this rule is no longer kept.",
   "nav.start.rulesFailed": "Rules not read. Try again",
-  "rail.overview": "Overview",
   "rail.menu": "More",
   "rail.menuLanguage": "Language",
   "rail.menuNotificationsOn": "Notifications: on",

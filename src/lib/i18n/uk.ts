@@ -1114,7 +1114,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "nav.start.more": "Ще {count}",
   "nav.start.ruleGone": "Тексту цього правила вже немає.",
   "nav.start.rulesFailed": "Правила не прочитано. Ще раз",
-  "rail.overview": "Огляд",
   "rail.menu": "Ще",
   "rail.menuLanguage": "Мова",
   "rail.menuNotificationsOn": "Сповіщення: увімкнені",
