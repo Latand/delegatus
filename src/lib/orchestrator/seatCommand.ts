@@ -1018,11 +1018,21 @@ export async function reconcileOrchestratorSeatLaunch(
       as it does on the request's own synchronous path. */
   admission?: Pick<SeatLaunchAdmission, "replacementHold">,
 ): Promise<void> {
+  await reconcileSeatLaunches(project, dependencies, admission);
+}
+
+/** The tick also needs the rollback diagnostic when the active launch died. */
+export async function reconcileSeatLaunches(
+  project: string,
+  dependencies: SeatCommandDependencies = activeSeatCommandDependencies(),
+  admission?: Pick<SeatLaunchAdmission, "replacementHold">,
+): Promise<StillbornSeatRollback | null> {
   const canonical = canonicalOrchestratorProject(project);
-  const activeReconciliation = reconcileActiveSeatLaunch(canonical, dependencies);
-  if (activeReconciliation instanceof Promise) await activeReconciliation;
+  const active = reconcileActiveSeatLaunch(canonical, dependencies);
+  const rollback = active instanceof Promise ? await active : active;
   const reconciliation = reconcilePendingSeatIntent(canonical, dependencies, READ_FAILURE_GRACE_MS, undefined, undefined, admission);
   if (reconciliation) await reconciliation;
+  return rollback;
 }
 
 /** How old a pending intent must be before the pane's read records its launch

@@ -454,7 +454,7 @@ describe("seat auto-rotation through production seams", () => {
     let launch = true;
     f.rig.deps.deliver = async message => {
       if (!message.clientMessageId?.startsWith("seat-autorotate-nudge-")) return { ok: true, target: "structured", outcome: "delivered", structured: true };
-      if (launch) { launch = false; beginOrchestratorSeatIntent({ project: PROJECT, mandate: "Take over.", clientRequestId: "manual_rotation_fixture", mode: "spawn", now: AT }); }
+      if (launch) { launch = false; beginOrchestratorSeatIntent({ project: PROJECT, mandate: "Take over.", clientRequestId: "manual_rotation_fixture", mode: "spawn", now: new Date(f.now()).toISOString() }); }
       try { message.admissionGuard?.(); }
       catch (error) { return { ok: false, outcome: "failed", status: 409, code: (error as { code?: string }).code, error: (error as Error).message, admission: "refused" }; }
       nudges.push(message.conversationId!);
@@ -483,7 +483,7 @@ describe("seat auto-rotation through production seams", () => {
     const nudges: string[] = [];
     f.rig.deps.deliver = async message => {
       if (!message.clientMessageId?.startsWith("seat-autorotate-nudge-")) return { ok: true, target: "structured", outcome: "delivered", structured: true };
-      if (launching) beginOrchestratorSeatIntent({ project: PROJECT, mandate: "Take over.", clientRequestId: "manual_rotation_fixture", mode: "spawn", now: AT });
+      if (launching) beginOrchestratorSeatIntent({ project: PROJECT, mandate: "Take over.", clientRequestId: "manual_rotation_fixture", mode: "spawn", now: new Date(f.now()).toISOString() });
       try { message.admissionGuard?.(); }
       catch (error) { return { ok: false, outcome: "failed", status: 409, code: (error as { code?: string }).code, error: (error as Error).message, admission: "refused" }; }
       nudges.push(message.conversationId!);

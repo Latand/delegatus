@@ -53,7 +53,7 @@ import { operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { deliverConversationMessage, type DeliveryOutcome } from "@/lib/delivery";
-import { canonicalOrchestratorProject, orchestratorSeatFor, type StillbornSeatRollback } from "@/lib/orchestrator/seats";
+import { canonicalOrchestratorProject, DESIGNATION_WAIT_MS, orchestratorSeatFor, type StillbornSeatRollback } from "@/lib/orchestrator/seats";
 import { recordSeatProjectSuccessions, resolveSeatProject } from "@/lib/orchestrator/seatProjectIdentity";
 import { RUNTIME_IDEMPOTENCY_KEY_LIMIT, runtimeIdempotencyKeyAdmissible } from "@/lib/runtime/contracts";
 import { delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
@@ -2443,14 +2443,15 @@ async function check(
       console.error("[seat tick] host recovery alarm write deferred", error instanceof Error ? error.name : "unknown");
     });
   };
-  /* A successor receives its mandate while the incumbent still holds the seat
-     (#5490). While that launch is under way the tick sends the incumbent
-     nothing new: the wake stays owed, to the successor or, when the launch
-     fails, to the incumbent. A dead intent carries its error or an older epoch. */
-  const successorLaunching = () => {
+  // Every admission guard reads the current intent again. A new launch has
+  // its own wait even if a previous one ran past the deadline in this tick.
+  const successorLaunch = () => {
     const { active, pending } = sources.seatFor(canonical);
-    return !!pending && pending.intent.error === null && (!active || pending.seatEpoch > active.seatEpoch);
+    if (!pending || pending.intent.error !== null || (active && pending.seatEpoch <= active.seatEpoch)) return null;
+    const deadline = Date.parse(pending.designatedAt) + DESIGNATION_WAIT_MS;
+    return { epoch: pending.seatEpoch, late: !Number.isFinite(deadline) || sources.now() >= deadline };
   };
+  const successorLaunching = () => successorLaunch()?.late === false;
   const deliverWake: typeof deliverConversationMessage = async message => {
     const dispatchState = readState(canonical);
     const caller = dispatchCall.getStore();
@@ -2534,7 +2535,23 @@ async function check(
      launch it was activated on, so this check opens on the seat the operator
      can actually reach rather than on a provisional one whose launch died. */
   const rollbackDetail = await reconcileProvisionalSeat(canonical, dependencies);
-  const deployPending = await seatTickDeployPending(canonical, readState(canonical), policy, sources);
+  const launch = successorLaunch();
+  // Persist the obligation before touching the board. A refused write or
+  // close retries on the next tick, including after a change of seat.
+  const opening = readState(canonical);
+  if (!legatus && (launch?.late || opening.lateLaunchAlarm)) {
+    try {
+      if (!opening.lateLaunchAlarm) writeState(canonical, { ...opening, lateLaunchAlarm: true });
+      const updated = ensureCard(canonical, { kind: "host-recovery", ref: "seat-successor-late",
+        state: launch?.late ? "open" : "resolved",
+        detail: launch?.late ? `The successor for seat epoch ${launch.epoch} is still pending after the designation wait. Wakes have resumed for the current orchestrator. Check the launch before retrying rotation.` : "",
+      }, new Date(sources.now()).toISOString());
+      if (updated && !launch?.late) writeState(canonical, { ...readState(canonical), lateLaunchAlarm: undefined });
+    } catch (error) {
+      console.error("[seat tick] successor notice deferred", error instanceof Error ? error.name : "unknown");
+    }
+  }
+  const deployPending = await seatTickDeployPending(canonical, launch?.late || opening.lateLaunchAlarm ? readState(canonical) : opening, policy, sources);
   // Deploy settlement cannot wait for the global memory collection. Keep its
   // preparation alive and carry opening credit durably until it is ready.
   if (deployPending && sources.prepareMemoryProblems) {
@@ -3428,8 +3445,8 @@ async function reconcileProvisionalSeat(
 ): Promise<string | null> {
   try {
     const reconcile = dependencies.reconcileSeat ?? (async (target: string) => {
-      const { reconcileActiveOrchestratorSeat } = await import("@/lib/orchestrator/seatCommand");
-      return reconcileActiveOrchestratorSeat(target);
+      const { reconcileSeatLaunches } = await import("@/lib/orchestrator/seatCommand");
+      return reconcileSeatLaunches(target);
     });
     const rolledBack = await reconcile(project);
     if (!rolledBack) return null;
@@ -3438,7 +3455,7 @@ async function reconcileProvisionalSeat(
       ? `the project is designated on ${restored.conversationId} again at epoch ${restored.seatEpoch}`
       : "the project is left undesignated, which is what create_orchestrator answers"}`;
   } catch (error) {
-    console.error("[seat tick] the active seat could not be reconciled", error instanceof Error ? error.name : "unknown");
+    console.error("[seat tick] the seat launches could not be reconciled", error instanceof Error ? error.name : "unknown");
     return null;
   }
 }

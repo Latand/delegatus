@@ -2456,7 +2456,7 @@ test("a refused wake is not re-dispatched while a successor launches, and goes o
   expect(held).toMatchObject({ operationId: null, dispatch: { state: "refused" } });
 
   const launching = childRig(fixture, { realWakeState: true, now: fixture.now + 5 * MINUTE });
-  launching.deps.sources!.seatFor = () => ({ active: fixture.seat as never, pending: successorIntent(fixture.seat.seatEpoch + 1), history: [] });
+  launching.deps.sources!.seatFor = () => ({ active: fixture.seat as never, pending: successorIntent(fixture.seat.seatEpoch + 1, null, fixture.now), history: [] });
   await runSeatTickCheck(fixture.project, launching.deps);
   expect(launching.sent).toEqual([]);
   expect(fixture.row().outstandingWake?.clientMessageId).toBe(held.clientMessageId);
