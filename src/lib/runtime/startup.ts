@@ -10,7 +10,7 @@ import { hasRuntimeSwitchKill } from "@/lib/pipelines/runtimeSwitch";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
 import { startupSnapshot, startupHostSnapshot, startupStructuredHostEntries, withStartupRowScope, startupHostInScope, startupStructuredHostKeys, startupWorkKeys, withStartupWork, outsideStartupWork, type StartupWorkKeys } from "./startupSnapshot";
-import { readStartupPendingOperationSet, startupPendingOperationSetDigest } from "./deploymentLedger";
+import { readStartupPendingOperationSet, startupPendingOperationSetDigest, type StartupOperationEvidence } from "./deploymentLedger";
 import { startupRowRetries, startupRowReason, startupRowNotice, type StartupRowReason } from "./startupRowRetries";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
 import { orphanedHostNoticeContext, unreachableOrphanedHost } from "./orphanedHost";
@@ -68,7 +68,7 @@ import { isRuntimeHostTransportFailure, RuntimeHostUnavailableError, runtimeHost
 import { RUNTIME_RPC_DEADLINE_MS, RUNTIME_STARTUP_READ_DEADLINE_MS } from "./deadlines";
 import { forEachStartupBatch, STRUCTURED_STARTUP_PASS_DEADLINE_MS, StructuredStartupDeadlineError, type StructuredStartupDeadline } from "./startupWork";
 import type { RuntimeSession } from "./contracts";
-import { STARTUP_SESSION_VERSION_BATCH, terminalRetryOperationId, type RuntimeOperationResult, type StartupRuntimeSession } from "./contracts";
+import { STARTUP_SESSION_VERSION_BATCH, terminalRetryOperationId, type RuntimeOperationResult, type RuntimeStartupOperationCursor, type StartupRuntimeSession } from "./contracts";
 import {
   bindStructuredDeliveryQueue,
   completeStructuredDeliveryQueueStartup,
@@ -2093,6 +2093,12 @@ type RuntimeStartupCheckpoint = {
   generation?: string | null;
   sessions: Map<string, { stamp: string | number | null; evidence: StartupRuntimeSession | null }>;
   effects?: StartupRuntimeEffects;
+  operations?: {
+    generation: string;
+    effectsVersion: string;
+    after: RuntimeStartupOperationCursor | null;
+    receipts: StartupOperationEvidence[];
+  };
 };
 type StartupRuntimeEffects = {
   version: string | undefined;
@@ -2229,6 +2235,13 @@ async function startupRuntimeReadIsCurrent(
   return true;
 }
 
+function pruneStartupSessions(checkpoint: RuntimeStartupCheckpoint, conversationIds: readonly string[]) {
+  const selected = new Set(conversationIds);
+  for (const id of checkpoint.sessions.keys()) {
+    if (!selected.has(id)) checkpoint.sessions.delete(id);
+  }
+}
+
 async function readCheckpointedStartupRuntime(
   client: RuntimeHostClient,
   conversationIds: readonly string[],
@@ -2239,10 +2252,6 @@ async function readCheckpointedStartupRuntime(
   if (checkpoint.generation !== witness.generation) {
     checkpoint.generation = witness.generation;
     checkpoint.sessions.clear();
-  }
-  const selected = new Set(conversationIds);
-  for (const id of checkpoint.sessions.keys()) {
-    if (!selected.has(id)) checkpoint.sessions.delete(id);
   }
   const stamps = new Map<string, string | number | null>();
   if (witness.generation !== null) {
@@ -2337,6 +2346,7 @@ async function readStartupContinuationMessages(
   ids: readonly string[],
   checkpoint: RuntimeStartupCheckpoint,
 ): Promise<StructuredStartupSignals["admittedMessages"]> {
+  pruneStartupSessions(checkpoint, ids);
   for (;;) {
     const witness = await startupRuntimeWitness(client);
     const read = witness && (witness.generation !== null || client.readSession)
@@ -2348,44 +2358,60 @@ async function readStartupContinuationMessages(
   }
 }
 
-async function startupOperations(client: RuntimeHostClient, witness: StartupRuntimeWitness | null) {
-  const pendingOperations: StartupRuntimeRead["recentOperations"] = [];
-  // A preceding host answers without operation pages, and its effect
-  // revision does not move with operation receipts. Its journal is read
-  // directly, and a second read of the same set proves the answer current.
-  let predecessorOperations: string | null = null;
-  if (client.startupSessionEvidence && witness?.generation) {
-    let after = { eventSeq: 0, rowId: 0 };
-    for (;;) {
-      const page = await client.startupSessionEvidence([], { ...startupRuntimeReadOptions(), pendingOperationsAfter: after });
-      if (!page?.pendingOperations && client.startupListenerIdentity && after.eventSeq === 0 && after.rowId === 0) {
-        const operations = readStartupPendingOperationSet();
-        predecessorOperations = startupPendingOperationSetDigest(operations);
-        pendingOperations.push(...operations);
-        break;
-      }
-      if (!page?.pendingOperations) break;
-      pendingOperations.push(...page.pendingOperations);
-      const next = page.pendingOperationsNext;
-      if (!next) break;
-      if (next.eventSeq < after.eventSeq || next.eventSeq === after.eventSeq && next.rowId <= after.rowId) {
-        throw new Error("structured startup operation cursor did not advance");
-      }
-      after = next;
-      assertStartupReadActive();
+async function startupOperations(
+  client: RuntimeHostClient,
+  witness: StartupRuntimeWitness | null,
+  checkpoint: RuntimeStartupCheckpoint,
+) {
+  if (!client.startupSessionEvidence || !witness?.generation) return { pendingOperations: [], predecessorOperations: null };
+  // The host reads the active receipt page and its effect revision in the
+  // same transaction. Session-only writes need not rewind this cursor.
+  const held = checkpoint.operations;
+  const scan: NonNullable<RuntimeStartupCheckpoint["operations"]> =
+    held?.generation === witness.generation && held.effectsVersion === witness.effectsVersion ? held : {
+      generation: witness.generation, effectsVersion: witness.effectsVersion,
+      after: { eventSeq: 0, rowId: 0 }, receipts: [],
+    };
+  while (scan.after) {
+    const after: RuntimeStartupOperationCursor = scan.after;
+    const page = await client.startupSessionEvidence([], { ...startupRuntimeReadOptions(), pendingOperationsAfter: after });
+    if (!page?.pendingOperations) {
+      // A predecessor has no receipt revision. Read its journal directly
+      // and recheck the digest before use, without caching the result.
+      checkpoint.operations = undefined;
+      if (after.rowId !== 0) return null;
+      if (!client.startupListenerIdentity) return { pendingOperations: [], predecessorOperations: null };
+      const pendingOperations = readStartupPendingOperationSet();
+      return { pendingOperations, predecessorOperations: startupPendingOperationSetDigest(pendingOperations) };
     }
+    if (page.generation !== scan.generation || page.effectsVersion !== scan.effectsVersion) {
+      checkpoint.operations = undefined;
+      return null;
+    }
+    const next = page.pendingOperationsNext;
+    if (next && (next.eventSeq < after.eventSeq || next.eventSeq === after.eventSeq && next.rowId <= after.rowId)) {
+      throw new Error("structured startup operation cursor did not advance");
+    }
+    // Keep only the four fields used for selection and validation. Drop
+    // message bodies and other payloads with the page.
+    for (const { operationId, conversationId, kind, status } of page.pendingOperations) {
+      scan.receipts.push({ operationId, conversationId, kind, status });
+    }
+    scan.after = next ?? null;
+    checkpoint.operations = scan;
+    assertStartupReadActive();
   }
-  return { pendingOperations, predecessorOperations };
+  return { pendingOperations: scan.receipts, predecessorOperations: null };
 }
 
 // The active-operation index has one revision for the journal. Compare its
 // small projection per owner so another conversation's send cannot veto a claim.
 function startupWorkDigests(
   effects: StartupRuntimeEffects,
-  operations: StartupRuntimeRead["recentOperations"],
+  operations: readonly StartupOperationEvidence[],
   canonical: (id: string) => string,
 ) {
-  const groups = new Map<string, StartupRuntimeRead["recentOperations"]>();
+  const groups = new Map<string, StartupOperationEvidence[]>();
   for (const receipt of operations) {
     const id = canonical(receipt.conversationId);
     const group = groups.get(id) ?? [];
@@ -2441,7 +2467,9 @@ export async function structuredStartupSignals(
       ? await readCheckpointedStartupRuntime(client, selectedIds, witness, checkpoint, options?.onProgress) : undefined;
     if (read === null) continue;
     const effects = await readStartupRuntimeEffects(client, witness, checkpoint);
-    const { pendingOperations, predecessorOperations } = await startupOperations(client, witness);
+    const operations = await startupOperations(client, witness, checkpoint);
+    if (!operations) continue;
+    const { pendingOperations, predecessorOperations } = operations;
     const workConversationIds = new Set(effects.pending);
     for (const receipt of pendingOperations) if (receipt.kind !== "kill") workConversationIds.add(receipt.conversationId);
     const alreadySelected = new Set(selectedIds);
@@ -2450,6 +2478,9 @@ export async function structuredStartupSignals(
         .filter(id => !alreadySelected.has(id))
       : [];
     const ids = [...selectedIds, ...workIds];
+    // Only now is the selection complete. The first read on a retry
+    // must keep sessions found through pending work on the previous pass.
+    pruneStartupSessions(checkpoint, ids);
     if (read && witness && workIds.length) {
       read = await readCheckpointedStartupRuntime(client, ids, witness, checkpoint, options?.onProgress);
       if (read === null) continue;
@@ -2493,7 +2524,8 @@ export async function structuredStartupSignals(
       }
       if (latest.effectsVersion !== witness.effectsVersion || predecessorOperations !== null) {
         const currentEffects = await readStartupRuntimeEffects(client, latest, checkpoint);
-        const current = await startupOperations(client, latest);
+        const current = await startupOperations(client, latest, checkpoint);
+        if (!current) return new Set([...candidates, ...[...read.stamps.keys()].map(canonical)]);
         const before = startupWorkDigests(effects, pendingOperations, canonical);
         const after = startupWorkDigests(currentEffects, current.pendingOperations, canonical);
         for (const id of new Set([...before.keys(), ...after.keys()])) {
@@ -3450,6 +3482,36 @@ async function prepareStructuredStartupRecipientOnce(
   } };
 }
 
+/** What a pass checkpoint holds: each read it kept, by identity. A read
+    replaced by a newer one is a new identity. A resumed membership census
+    keeps its object and advances its cursor in place, so its progress is a
+    read of its own. */
+function startupCheckpointReads(checkpoint: StartupPassCheckpoint): Set<unknown> {
+  const reads = new Set<unknown>();
+  for (const value of checkpoint.restartCuts.values()) reads.add(value);
+  for (const value of checkpoint.transcripts.values()) reads.add(value);
+  for (const runtime of [checkpoint.runtime, checkpoint.continuationSessions]) {
+    if (!runtime) continue;
+    for (const value of runtime.sessions.values()) reads.add(value);
+    if (runtime.operations) {
+      const { generation, effectsVersion, after } = runtime.operations;
+      reads.add(JSON.stringify(["operations", generation, effectsVersion, after]));
+    }
+    if (runtime.effects) reads.add(`effects:${runtime.effects.version ?? ""}:${runtime.effects.afterEventSeq}:${runtime.effects.complete}`);
+  }
+  const census = checkpoint.census;
+  if (census) {
+    reads.add(census);
+    reads.add(`census:${census.completed}:${census.total ?? ""}:${census.value ? "done" : "open"}`);
+  }
+  return reads;
+}
+
+function startupCheckpointAdvanced(before: ReadonlySet<unknown>, checkpoint: StartupPassCheckpoint): boolean {
+  for (const read of startupCheckpointReads(checkpoint)) if (!before.has(read)) return true;
+  return false;
+}
+
 /** Next instrumentation starts adoption in the background for the active Viewer release. */
 export async function adoptStructuredHostsAtStartup(
   dependencies: StructuredStartupDependencies = {},
@@ -3508,12 +3570,28 @@ function startStructuredHostPass(
         bindStructuredDeliveryQueue([], { registry, client, deferStartupWork: true }));
       assertStartupBudget(budget, "structured startup pass deadline exceeded");
     }
+    const readBefore = checkpoint ? startupCheckpointReads(checkpoint) : null;
     const hosts = await startupReadBudget.run(budget, () => withViewerOperation(isolatedRowRetry ? "runtime.startup-row" : "runtime.startup", async () => {
       const retained = replaced ? new Set(current.ready!.map(item => sessionKeyId(item.key))) : null;
       const work: StartupWorkKeys = new Set(resumeDeferred ?? []);
       return withStartupRowScope(registry, isolatedRowRetry ? resumeDeferred : null, () => withStartupWork(work, () =>
         adoptStructuredHostsPass({ ...dependencies, registry, client }, resumeDeferred, admitHeldPendingWork, isolatedRowRetry, dependencies, checkpoint, work, retained)));
-    }));
+    })).catch((error: unknown) => {
+      /* A pass that ran out of budget keeps what it read in the checkpoint.
+         When this attempt added to it, the next attempt continues from there
+         at the first retry delay, since the pass is making headway. */
+      const rpcDeadline = isRuntimeHostTransportFailure(error)
+        && (error as Error).message === "runtime host request timed out"
+        && performance.now() >= budget.deadline && !budget.signal?.aborted;
+      const deadline = rpcDeadline
+        ? Object.assign(new StructuredStartupDeadlineError("structured startup pass deadline exceeded"), { cause: error })
+        : error;
+      if (deadline instanceof StructuredStartupDeadlineError && checkpoint && readBefore
+        && current.checkpoint === checkpoint && startupCheckpointAdvanced(readBefore, checkpoint)) {
+        throw Object.assign(deadline, { resumable: true });
+      }
+      throw error;
+    });
     if (current.checkpoint === checkpoint) current.checkpoint = undefined;
     current.generation = generation;
     // A scoped retry can finish while the first full startup is backed off.
