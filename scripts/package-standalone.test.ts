@@ -32,6 +32,10 @@ test("npm preserves assembled entries when Next traces the checkout ignore file"
       });`);
     for (const name of ["public/audio/cue.mp3", "public/diagram-frame/dist/renderer.js", "vendor/fixture.txt", "dist/runtime-host.mjs", "dist/gate/owned-runner.ts", "dist/standalone/.next/server.js"]) write(name, "// fixture");
     write("dist/standalone/scripts/cpu-admission.ts", 'import "../missing";');
+    write("dist/standalone/next.config.ts", 'import "./src/lib/filePolicy";');
+    write("dist/standalone/docs/prototype/build.mjs", 'import "absent-package";');
+    write("dist/standalone/src/lib/accounts/protocol/current/stable.json", "{}");
+    write("dist/standalone/scripts/privacy-known-value-fingerprints.json", "{}");
     write("dist/standalone/evals/roles/runner.ts", 'import "../../src/lib/agent/models";');
     write("dist/standalone/src/lib/mcpTask.worker.ts", 'import "./missing";');
     write("dist/standalone/src/lib/runtime/attemptTempAllocationWorker.ts", "export {};");
@@ -53,8 +57,11 @@ test("npm preserves assembled entries when Next traces the checkout ignore file"
     command(["npm", "install", "--prefix", env.npm_config_prefix, "--ignore-scripts", "--no-audit", "--no-fund", path.join(work, packed)]);
     const installed = path.join(env.npm_config_prefix, "node_modules/fixture-standalone");
     expect(fs.readFileSync(path.join(installed, "dist/standalone/.next/server.js"), "utf8")).toBe("// fixture");
-    for (const file of ["scripts/cpu-admission.ts", "src/lib/mcpTask.worker.ts", "evals/roles/runner.ts"]) {
+    for (const file of ["scripts/cpu-admission.ts", "src/lib/mcpTask.worker.ts", "evals/roles/runner.ts", "next.config.ts", "docs/prototype/build.mjs"]) {
       expect(fs.existsSync(path.join(installed, "dist/standalone", file))).toBe(false);
+    }
+    for (const file of ["src/lib/accounts/protocol/current/stable.json", "scripts/privacy-known-value-fingerprints.json"]) {
+      expect(fs.existsSync(path.join(installed, "dist/standalone", file))).toBe(true);
     }
     expect(await auditPackagedEntryImports(installed)).toBe(10);
     expect(await smokeMcp(process.execPath, ["bin/entry.mjs"], { cwd: path.join(installed, "dist/standalone"), env }, 5_000)).toBe(1);
