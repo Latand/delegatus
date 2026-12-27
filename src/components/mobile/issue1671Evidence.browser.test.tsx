@@ -708,7 +708,7 @@ describe("shared memory settings", () => {
           expect(await page.locator("[data-message-row-root]", { has: offer }).textContent()).toContain(prompt);
           await page.screenshot({ path: path.join(out, `${lang}-${width}-offer.png`) });
           await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-settings")));
-          for (const reason of ["delivered", "noCandidates", "noMatches", "candidateTimeout", "timeout", "failed", "prepared", "capped", "unprovenOrigin", "ledgerPending", "unconfirmed"] as const) {
+          for (const reason of ["delivered", "noCandidates", "noMatches", "candidateTimeout", "timeout", "failed", "prepared", "capped", "unprovenOrigin", "late", "ledgerPending", "unconfirmed"] as const) {
             memoryIndex().recordLastTurn(project, receipt.conversationId, "fixture-operator", Date.now(), reason);
             await page.evaluate(() => window.dispatchEvent(new Event("delegatus:provider-key-changed")));
             const last = page.locator("[data-memory-last-turn]");
@@ -11645,6 +11645,78 @@ describe("older history on the phone", () => {
   }, 300_000);
 });
 
+describe("the first request of a long history", () => {
+  /*
+   * A conversation several tail windows long, standing at its end. The first
+   * request is not on the page; ⋯ and «First request» show it whole after one
+   * read of the transcript's start, and closing the sheet leaves the feed
+   * where it stood. The desktop at 1440 keeps its window as it was. Frames go
+   * to `$LLV_EVIDENCE_DIR/first-request/`.
+   */
+  browserTest("two taps from the end of the chat show the whole first request, en and uk, light and dark", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR?.trim() || ".artifacts", "first-request");
+    fs.mkdirSync(out, { recursive: true });
+    const bundle = fs.mkdtempSync(path.join(os.tmpdir(), "first-request-bundle-"));
+    const { base, stop } = await serveEvidenceFixture(bundle, "src/components/mobile/issue1671Evidence.fixture.tsx");
+    const browser = await launchChromium();
+    const readings: Array<Record<string, unknown>> = [];
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [390, 1440] as const) {
+        const phone = width === 390;
+        const opening = lang === "uk" ? "Перебудуй проєкцію статусів дошки." : "Rebuild the board status projection.";
+        const closing = lang === "uk" ? "Наприкінці коротко напиши, що змінилося." : "At the end, say briefly what changed.";
+        const lastAnswer = lang === "uk" ? "Смуга 420 відтворилася" : "Lane 420 replayed";
+        const { context, page, pageErrors } = await openFixture(browser, `${base}?long-history&runtime=structured#c=conversation_running`, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, phone ? 2 : 1);
+        const key = `${lang}-${theme}-${width}`;
+        try {
+          await page.waitForFunction((words) => document.querySelector("[data-log-feed-scroller]")?.textContent?.includes(words), lastAnswer);
+          await page.waitForTimeout(500);
+          const atEnd = await page.evaluate((words) => {
+            const feed = document.querySelector<HTMLElement>("[data-log-feed-scroller]")!;
+            return { fromEnd: Math.round(feed.scrollHeight - feed.scrollTop - feed.clientHeight), top: Math.round(feed.scrollTop), holdsRequest: feed.textContent!.includes(words) };
+          }, closing);
+          expect(atEnd.holdsRequest).toBe(false);
+          await page.screenshot({ path: path.join(out, `chat-end-${key}.png`) });
+          if (!phone) { readings.push({ key, ...atEnd }); expect(pageErrors).toEqual([]); continue; }
+          expect(atEnd.fromEnd).toBeLessThanOrEqual(2);
+          const reads = () => page.evaluate(() => (window as unknown as { evidence: { historyReads: unknown[] } }).evidence.historyReads.length);
+          const before = await reads();
+          await page.locator('[data-mobile2-bar] [data-mobile2-open="menu"]').first().tap();
+          const row = page.locator('[data-mobile2-sheet="menu"] [data-mobile2-menu-row="first-request"]');
+          await row.waitFor();
+          expect((await row.textContent())?.trim()).toBe(translate(lang, "mobile2.chat.firstRequest"));
+          await page.waitForTimeout(250);
+          await page.screenshot({ path: path.join(out, `menu-${key}.png`) });
+          await row.tap();
+          await page.locator('[data-mobile2-first-request="ready"]').waitFor();
+          await page.waitForTimeout(250);
+          const sheet = await page.evaluate(() => {
+            const body = document.querySelector<HTMLElement>("[data-mobile2-first-request]")!;
+            const box = body.closest<HTMLElement>("[data-mobile2-sheet]")!.getBoundingClientRect();
+            const text = body.querySelector("p")!;
+            const lines = text.getBoundingClientRect();
+            return { text: text.textContent!, overflowX: body.scrollWidth - body.clientWidth, pageOverflowX: document.documentElement.scrollWidth - innerWidth,
+              inside: box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight + 1, wholeShown: lines.top >= box.top && lines.bottom <= innerHeight };
+          });
+          await page.screenshot({ path: path.join(out, `sheet-${key}.png`) });
+          expect(sheet.text.startsWith(opening) && sheet.text.endsWith(closing)).toBe(true);
+          expect(sheet.text.split("\n")).toHaveLength(8);
+          expect({ ...sheet, text: "" }).toEqual({ text: "", overflowX: 0, pageOverflowX: 0, inside: true, wholeShown: true });
+          expect(await reads() - before).toBe(1);
+          await page.keyboard.press("Escape");
+          await page.locator('[data-mobile2-sheet="first-request"]').waitFor({ state: "detached" });
+          expect(await page.evaluate(() => Math.round(document.querySelector<HTMLElement>("[data-log-feed-scroller]")!.scrollTop))).toBe(atEnd.top);
+          expect(pageErrors).toEqual([]);
+          readings.push({ key, taps: 2, ...atEnd, ...sheet });
+        } finally { await context.close(); }
+      }
+    } finally {
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2));
+      await browser.close(); stop(); fs.rmSync(bundle, { recursive: true, force: true });
+    }
+  }, 240_000);
+});
+
 describe("long conversation scroll", () => {
   /*
    * A reader partway up a long conversation while an older page arrives. The
@@ -16156,6 +16228,96 @@ describe("openai key services", () => {
  *     src/components/mobile/issue1671Evidence.browser.test.tsx -t "memory source settings"
  */
 describe("memory source settings", () => {
+  /*
+   * What the memory page says beside the installation's own memory, and why the
+   * last message went without memories: one statement per state, two lines at
+   * most on the phone. Frames go to `$LLV_EVIDENCE_DIR/memory-page/`.
+   */
+  browserTest("the memory page agrees with the source switch, and says plainly why a message went without memory", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR?.trim() || ".artifacts", "memory-page");
+    fs.mkdirSync(out, { recursive: true });
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-memory-page-browser-"));
+    const previous = process.env.LLV_STATE_DIR;
+    process.env.LLV_STATE_DIR = path.join(root, "state");
+    fs.mkdirSync(process.env.LLV_STATE_DIR, { recursive: true, mode: 0o700 });
+    const { GET } = await import("@/app/api/memory/source/route");
+    const { engineMemoryOff } = await import("@/lib/memory/source");
+    const { seedMemorySourceState } = await import("@/lib/memory/fixtures/sourceStates");
+    let lastTurn: string = "unprovenOrigin", available = true;
+    const server = await serveEvidenceFixture(path.join(root, "bundle"), undefined, {
+      /* The real reading, of an installation that has an orchestrator: without one the row offers no choice. */
+      "/api/memory/source": async () => Response.json({ ...await (await GET()).json(), orchestrator: true }),
+      "/api/memory/settings": () => Response.json(!available ? { enabled: true, status: "unavailable" } : { enabled: true, reasons: engineMemoryOff() ? ["memorySource"] : [], lastTurn, keySource: "file", capUsd: 5, spentUsd: 1.214, month: "2026-10",
+        counts: { decisions: 214, delivered: 61, prepared: 69, noCandidates: 48, noMatches: 97, skipped: 12, failed: 5 } }),
+      "/api/keys": { staging: false, owner: true, keys: [] },
+      "/api/telemetry": { enabled: false, locked: false, noticeDismissed: true },
+      "/api/team": { mode: "solo" },
+    });
+    const browser = await launchChromium();
+    const readings: Record<string, unknown>[] = [];
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [390, 1440] as const) {
+        const phone = width === 390;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=memory-settings&header=1`, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, phone ? 2 : 1);
+        try {
+          for (const [state, stored, turn] of [["paused", "active", "unprovenOrigin"], ["paused-draining", "draining", "memorySource"], ["unproven", "engines", "unprovenOrigin"], ["late", "engines", "late"],
+            /* The import ends with Settings already open: only the source's row sees it. */
+            ["import-finished", "active", "late"], ["paused-unavailable", "active", "late"], ["unavailable", "engines", "late"]] as const) {
+            const key = `${state}-${lang}-${theme}-${width}`;
+            await seedMemorySourceState(state === "import-finished" ? "importing" : stored);
+            lastTurn = turn;
+            available = !state.endsWith("unavailable");
+            const paused = stored !== "engines";
+            await page.goto(`${server.base}?scenario=memory-settings&header=1`);
+            await page.locator(phone ? '[data-mobile2-open="menu"]' : "[data-rail-menu]").first().click();
+            const settled = page.waitForResponse((response) => response.url().includes("/api/memory/settings"));
+            await page.locator(phone ? '[data-mobile2-menu-row="settings"]' : "[data-rail-menu-settings]").first().click();
+            const container = phone ? "[data-mobile2-sheet='settings']" : "[data-settings-window]";
+            const entry = page.locator(phone ? `${container} [data-mobile2-menu-row="memory"]` : "[data-rail-menu-memory]").first();
+            await settled;
+            if (state === "import-finished") await seedMemorySourceState(stored);
+            await entry.click();
+            await page.locator(`[data-memory-page][data-memory-tone="${paused ? "paused" : available ? "working" : "unknown"}"]`).waitFor({ timeout: 5_000 });
+            /* The installation's switch below, through its real route: on exactly while the page says it pauses picking. */
+            const source = page.locator(`${container} [data-header-menu-memory-source]`);
+            await source.waitFor();
+            await page.waitForFunction(([selector, state]) => document.querySelector(`${selector} [data-memory-source-state]`)?.getAttribute("data-memory-source-state") === state, [container, stored] as const);
+            expect({ key, on: await source.getByRole("switch").getAttribute("aria-checked") }).toEqual({ key, on: String(paused) });
+            await page.waitForTimeout(250);
+            const read = await page.locator(container).evaluate((node) => {
+              const lines = (element: Element | null) => {
+                if (!element) return 0;
+                const range = document.createRange(); range.selectNodeContents(element);
+                return new Set([...range.getClientRects()].filter((rect) => rect.width && rect.height).map((rect) => Math.round(rect.top))).size;
+              };
+              const box = node.getBoundingClientRect();
+              const page = node.querySelector<HTMLElement>("[data-memory-page]")!;
+              const hint = page.querySelector("[data-memory-paused]"), last = page.querySelector("[data-memory-last-turn]");
+              return { words: [...node.querySelectorAll("[data-memory-state]")].map((word) => word.textContent), page: page.textContent!, hint: hint?.textContent ?? null, hintLines: lines(hint),
+                last: last?.textContent ?? null, lastLines: lines(last), overflow: page.scrollWidth - page.clientWidth, inside: box.left >= 0 && box.right <= innerWidth && box.bottom <= innerHeight + 1 };
+            });
+            await page.screenshot({ path: path.join(out, `${key}.png`) });
+            readings.push({ key, ...read });
+            expect({ key, overflow: read.overflow > 1, inside: read.inside }).toEqual({ key, overflow: false, inside: true });
+            if (paused) {
+              expect({ key, hint: read.hint, last: read.last }).toEqual({ key, hint: translate(lang, "memoryPage.paused"), last: null });
+              for (const word of read.words) expect(word?.toLowerCase()).toContain(translate(lang, "memoryState.short.paused"));
+            } else if (!available) expect({ key, hint: read.hint, last: read.last }).toEqual({ key, hint: null, last: null });
+            else expect({ key, hint: read.hint, last: read.last?.trim() }).toEqual({ key, hint: null, last: translate(lang, `memory.last.${turn as "unprovenOrigin" | "late"}`) });
+            if (paused || !available) for (const claim of ["memoryPage.explains", "memoryPage.openai.explains"] as const) expect(read.page).not.toContain(translate(lang, claim));
+            if (phone) expect({ key, hint: read.hintLines <= 2, last: read.lastLines <= 2 }).toEqual({ key, hint: true, last: true });
+          }
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally {
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2));
+      await browser.close(); server.stop();
+      if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 420_000);
+
   browserTest("«Delegatus memory»: every state at 360, 375 and 390, light and dark, en and uk", async () => {
     const FRAMES = path.resolve(process.env.LLV_MEMORY_SOURCE_FRAMES ?? ".artifacts/memory-source");
     fs.mkdirSync(FRAMES, { recursive: true });

@@ -1,7 +1,7 @@
 "use client";
 
 import { RoleAvatar } from "@/components/brand/RoleAvatar";
-import { ArrowRightLeft, AudioLines, Bot, Boxes, ChevronRight, CornerDownRight, Crown, ExternalLink, FoldVertical, GitFork, Info, Layers, ListTree, PencilLine, Phone, RotateCw, Search, ScrollText, Square, SquareTerminal, StickyNote, TriangleAlert, X } from "lucide-react";
+import { ArrowRightLeft, AudioLines, Bot, Boxes, ChevronRight, CornerDownRight, Crown, ExternalLink, FoldVertical, GitFork, Info, Layers, ListTree, MessageSquareText, PencilLine, Phone, RotateCw, Search, ScrollText, Square, SquareTerminal, StickyNote, TriangleAlert, X } from "lucide-react";
 
 import { useState } from "react";
 
@@ -38,7 +38,8 @@ import { chatState, chatStateBits, type StagePosition } from "./mobileChatState"
  * than this conversation, when it applies (§4.2): what needs the operator,
  * the pipeline row on a stage (P2-9: a stage conversation could not reach its
  * own pipeline at all), «Orchestrator seat» on the seat's own conversation,
- * the pinned message and the background tasks. Interrupt is there only while
+ * the pinned message, the background tasks and the first request, which a long
+ * history puts out of reach. Interrupt is there only while
  * the field does not show Stop beside Send. The rest sits
  * behind named rows that open in place, one at a time
  * (docs/design/compact-card-menu.md, variant 1): «This turn» (Compact,
@@ -68,6 +69,7 @@ export function MobileConversationMenu({
   backgroundCount = 0,
   onOpenPinned,
   onOpenBackground,
+  onOpenFirstRequest,
   onReports,
   onAttention,
   attentionCount = 0,
@@ -110,6 +112,8 @@ export function MobileConversationMenu({
   backgroundCount?: number;
   onOpenPinned?: () => void;
   onOpenBackground?: () => void;
+  /** Opens the text the conversation started with. Absent while it has no transcript of its own on this machine. */
+  onOpenFirstRequest?: () => void;
   onReports?: () => void;
   onAttention?: () => void;
   attentionCount?: number;
@@ -274,6 +278,17 @@ export function MobileConversationMenu({
               onSelect={act(onOpenPipeline)}
               testId="mobile-menu-pipeline"
               attrs={{ "data-mobile2-menu-row": "pipeline" }}
+            />
+          ) : null}
+          {/* The way back to what was asked, from any depth of a long history:
+              the sheet reads it from the start of the transcript. */}
+          {onOpenFirstRequest ? (
+            <MobileSheetRow
+              icon={<MessageSquareText className="h-[18px] w-[18px]" aria-hidden />}
+              label={t("mobile2.chat.firstRequest")}
+              trailing={<ChevronRight className="h-4 w-4" aria-hidden />}
+              onSelect={onOpenFirstRequest}
+              attrs={{ "data-mobile2-menu-row": "first-request" }}
             />
           ) : null}
           {onAttention ? <MobileSheetRow icon={<TriangleAlert className="h-[18px] w-[18px]" aria-hidden />} label={t("mobile2.bar.attention", { count: attentionCount })} onSelect={act(onAttention)} attrs={{ "data-mobile2-menu-row": "attention" }} /> : null}

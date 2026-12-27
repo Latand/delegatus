@@ -5,7 +5,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from
 import { SettingSwitch } from "@/components/ProjectSettingRow";
 import { relativeTime } from "@/components/team/ui";
 import { useLocale, type Locale, type TFunction } from "@/lib/i18n";
-import type { MemorySourceView } from "@/lib/memory/viewTypes";
+import { memorySourcePausesPicking, type MemorySourceView } from "@/lib/memory/viewTypes";
 
 /* The installation's one memory (docs/design/memory-source-switch.md §3.4): a
    row of the Settings page beside Shared memory, drawn like the worker limit
@@ -71,6 +71,13 @@ function syncLine(sync: MemorySourceView["sync"], t: TFunction, locale: Locale, 
 }
 
 const READ_MS = 15_000;
+/** What this row last read or wrote, for Shared memory's reading beside it: an import can finish with no press here. */
+export const MEMORY_SOURCE_SEEN_EVENT = "delegatus:memory-source-seen";
+/** Whether the installation's own memory pauses picking; null when the source could not be read. */
+export interface MemorySourceSeen { paused: boolean | null }
+function tellSource(view: MemorySourceView | null): void {
+  window.dispatchEvent(new CustomEvent<MemorySourceSeen>(MEMORY_SOURCE_SEEN_EVENT, { detail: { paused: view && memorySourcePausesPicking(view) } }));
+}
 
 export function MemorySourceRow({ phone = false, inset = false, readEveryMs = READ_MS, onState }: {
   phone?: boolean;
@@ -98,8 +105,8 @@ export function MemorySourceRow({ phone = false, inset = false, readEveryMs = RE
         const response = await fetch("/api/memory/source", { signal: abort.signal, cache: "no-store" });
         if (!response.ok) throw Error("read refused");
         const value = await response.json() as MemorySourceView;
-        if (current === revision.current && !abort.signal.aborted) { setView(value); setReadFailed(false); setSaveFailed(false); }
-      } catch { if (current === revision.current && !abort.signal.aborted) setReadFailed(true); }
+        if (current === revision.current && !abort.signal.aborted) { setView(value); setReadFailed(false); setSaveFailed(false); tellSource(value); }
+      } catch { if (current === revision.current && !abort.signal.aborted) { setReadFailed(true); tellSource(null); } }
     };
     void read();
     /* While the page is open; the import moves in passes of minutes, so the read stays one small file. */
@@ -122,6 +129,7 @@ export function MemorySourceRow({ phone = false, inset = false, readEveryMs = RE
       if (!response.ok) throw Error("write refused");
       const value = await response.json() as MemorySourceView;
       if (current === revision.current) { setView(value); setReadFailed(false); }
+      tellSource(value);
     } catch { if (current === revision.current) { setView(before); setSaveFailed(true); } }
     finally { writing.current = false; }
   }, [view]);

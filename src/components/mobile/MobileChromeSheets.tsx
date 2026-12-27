@@ -1,7 +1,7 @@
 "use client";
 
 import { ChevronRight, Copy, Ellipsis, FileText, Square } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { useLocale } from "@/lib/i18n";
 import { cleanTitle } from "@/lib/title";
@@ -9,6 +9,7 @@ import type { FileEntry } from "@/lib/types";
 import { taskBoardStatus } from "@/lib/tasks/boardStatus";
 import type { BoardTask } from "@/lib/tasks/types";
 
+import { readFirstRequest } from "../conversation/firstRequest";
 import { copyText } from "../feed/CopyButton";
 import { LogFeed } from "../onDemand/conversation";
 import { TASK_TONES, taskTitle } from "../tasks/taskModel";
@@ -58,6 +59,32 @@ export function MobilePinnedSheet({ relations, onOpenTask, onClose }: {
             />
           </div>
         ))}
+      </div>
+    </MobileSheet>
+  );
+}
+
+/** The conversation's first message in full, wherever the feed stands and however much of it is loaded. */
+export function MobileFirstRequestSheet({ file, onClose }: { file: FileEntry; onClose: () => void }) {
+  const { t } = useLocale();
+  const { path, engine, fmt } = file;
+  const [read, setRead] = useState<{ state: "loading" | "failed" } | { state: "ready"; text: string | null }>({ state: "loading" });
+  useEffect(() => {
+    const abort = new AbortController();
+    readFirstRequest({ path, engine, fmt }, abort.signal).then(
+      (text) => { if (!abort.signal.aborted) setRead({ state: "ready", text }); },
+      () => { if (!abort.signal.aborted) setRead({ state: "failed" }); },
+    );
+    return () => abort.abort();
+  }, [path, engine, fmt]);
+  return (
+    <MobileSheet name="first-request" title={t("mobile2.chat.firstRequest")} onClose={onClose}>
+      <div data-mobile2-first-request={read.state} aria-busy={read.state === "loading"} className="px-4 pb-4 pt-1">
+        {read.state === "ready" && read.text !== null
+          ? <p dir="auto" className="select-text whitespace-pre-wrap break-words text-body leading-[1.45] text-primary">{read.text}</p>
+          : <p role="status" className={`text-body leading-[1.45] ${read.state === "failed" ? "text-danger" : "text-muted"}`}>
+            {t(read.state === "loading" ? "common.loading" : read.state === "failed" ? "mobile2.chat.firstRequestFailed" : "mobile2.chat.firstRequestEmpty")}
+          </p>}
       </div>
     </MobileSheet>
   );

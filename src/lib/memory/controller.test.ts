@@ -436,6 +436,8 @@ for (const mode of ["unproven authorship", "expired deadline", "agent delivery",
   globalThis.fetch = (() => { throw Error("No provider call expected"); }) as unknown as typeof fetch;
   expect(await prepareForHook(request, input)).toBe("");
   expect(memoryIndex().injectionActivity().skipped).toBe(mode === "agent delivery" || mode === "no capability" ? 0 : 1);
+  // A request that reached the Viewer after the hook's own window has a reason of its own: no memory work had started.
+  if (mode === "expired deadline") expect(memoryIndex().lastTurn(projectInfoFromCwd(root)!.project)).toBe("late");
 });
 
 for (const oldKey of ["directory", "local repository", "path", "alias", "unlinked deleted directory", "unlinked deleted path", "aliased deleted directory", "aliased deleted path"] as const) for (const sourceEngine of ["claude", "codex"] as const) test(`Claude seat operator hook selects ${sourceEngine} (${oldKey}) memories after a relay with old folder keys and no asks store`, async () => {

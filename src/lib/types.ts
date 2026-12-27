@@ -642,6 +642,14 @@ export interface WaitingInput {
   menu: WaitingMenu | null;
 }
 
+/** `GET /api/log?lineage=1`: the transcripts one conversation is written in. */
+export interface TranscriptLineage {
+  /** Oldest first; the last one is the transcript asked about. */
+  paths: string[];
+  /** False when an older file of this conversation is gone and those here do not carry its turns. */
+  complete: boolean;
+}
+
 /** Response of GET /api/log (forward tail polling and `before` history reads). */
 export interface LogChunk {
   /** Tail mode: next offset to poll from. History mode: start of this chunk. */

@@ -531,6 +531,8 @@ if (new URLSearchParams(location.search).get("reopen") === "manual") {
 
 const evidence = {
   presenceReplies: 0,
+  /* `?long-history`: every page of the running conversation's history that was read. */
+  historyReads: [] as Array<{ before: number; bytes: number }>,
   /* `?launch=1`: the spawn bodies the phone sent, and the switch that makes the scan carry the transcript. */
   spawns: [] as Array<Record<string, unknown>>,
   launchMaterialized: false,
@@ -691,6 +693,43 @@ const linkPath = `src/${"unbroken".repeat(10)}.tsx`;
 const MARKDOWN_LINKS_FEED = record(0, "assistant", [{ type: "text", text:
   `[${linkLabel}](https://example.invalid/review)\n\n${linkUrl}\n\n[${linkUrl}](${linkUrl})\n\n[${linkPath}](~/project/${linkPath}:42)`,
 }]) + "\n";
+/* `?long-history`: the running conversation has more transcript than several
+   tail windows hold. It opens on a request of its own, and its reads answer in
+   bytes the way the routes do: the poll gives the last window, `before` the
+   page that ends there. */
+const LONG_HISTORY = new URLSearchParams(location.search).has("long-history") ? (() => {
+  const uk = localStorage.getItem("llv_lang") === "uk";
+  const line = (index: number, role: "user" | "assistant", content: unknown) => JSON.stringify({
+    type: role, uuid: `long-${index}`, timestamp: iso(90_000 - index * 60), sessionId: "conversation_running",
+    message: role === "assistant" ? { role, model: "claude-fable-5-1", content } : { role, content },
+  });
+  const rows = [line(0, "user", uk
+    ? "Перебудуй проєкцію статусів дошки.\n\nЩо має вийти:\n1. Картка показує той самий стан, що й конвеєр, без перезавантаження сторінки.\n2. Порядок смуг після оновлення не змінюється.\n3. Застаріла ревізія отримує поточну дошку замість помилки.\n\nСтару проєкцію залиш поруч, доки нова не пройде три тести дошки. Наприкінці коротко напиши, що змінилося."
+    : "Rebuild the board status projection.\n\nWhat it has to do:\n1. A card shows the same state as its pipeline without a page reload.\n2. The lanes keep their order after an update.\n3. A stale revision gets the current board in place of an error.\n\nKeep the old projection beside the new one until the three board tests pass. At the end, say briefly what changed.")];
+  for (let turn = 1; turn <= 420; turn += 1) {
+    const at = turn * 3;
+    rows.push(
+      line(at, "user", uk ? `Перевір смугу ${turn} і скажи, що зрушилося.` : `Check lane ${turn} and say what moved.`),
+      line(at + 1, "assistant", [{ type: "tool_use", id: `toolu_long_${turn}`, name: "Bash", input: { command: `bun run board:replay --lane ${turn}`, description: "Replay the lane" } }]),
+      line(at + 2, "user", [{ type: "tool_result", tool_use_id: `toolu_long_${turn}`, content: `lane ${turn}: snapshot row matches\n`.repeat(220) }]),
+      line(at + 3, "assistant", [{ type: "text", text: uk ? `Смуга ${turn} відтворилася зі знімка: стан збігається, порядок той самий.` : `Lane ${turn} replayed from the snapshot: the state matches and the order held.` }]),
+    );
+  }
+  const bytes = new TextEncoder().encode(`${rows.join("\n")}\n`);
+  const edge = (index: number) => { let at = Math.min(Math.max(index, 0), bytes.length); while (at > 0 && at < bytes.length && (bytes[at]! & 0xc0) === 0x80) at -= 1; return at; };
+  return {
+    page(from: number, to: number) {
+      const start = edge(from), end = edge(to);
+      return { start, offset: end, size: bytes.length, data: new TextDecoder().decode(bytes.subarray(start, end)) };
+    },
+    /** The poll: the whole records of the last window to a first read, what follows `offset` to a later one. */
+    tail(offset: number) {
+      if (offset > 0) return this.page(offset, bytes.length);
+      const window = bytes.indexOf(0x0a, bytes.length - 768 * 1024) + 1;
+      return this.page(window, bytes.length);
+    },
+  };
+})() : null;
 const FEED = MARKDOWN_LINKS ? MARKDOWN_LINKS_FEED : FAST_TTS ? FAST_TTS_FEED : TOOLCARD ? `${BANDS}${TOOL_RUN}\n` : BANDS;
 const CHROME_PINNED_TASK = {
   id: "task-pinned", project: PROJECT, status: "assigned", placement: "unplaced", board: "shown",
@@ -2054,6 +2093,14 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       text: body.text, at: new Date().toISOString(), revision: 1,
     } });
   }
+  if (LONG_HISTORY && url.pathname === "/api/log" && url.searchParams.get("path") === RUNNING_PATH) {
+    if (url.searchParams.has("lineage")) return json({ paths: [RUNNING_PATH], complete: true });
+    const before = Number(url.searchParams.get("before"));
+    const bytes = Math.min(4 * 1024 * 1024, Math.max(768 * 1024, Number(url.searchParams.get("bytes") ?? 0)));
+    evidence.historyReads.push({ before, bytes });
+    const page = LONG_HISTORY.page(Math.min(before, LONG_HISTORY.page(0, 0).size) - bytes, before);
+    return json({ ...page, offset: page.start });
+  }
   /* The feed's poll transport (the fixture has no log stream). */
   if (url.pathname === "/api/logs" && method === "POST") {
     const baseFeed = CONTEXT_MODE !== null ? contextModeFeed() : AGENT_LABEL ? (await deliveredAgentEvidence()).feed : FEED;
@@ -2063,6 +2110,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const asked = JSON.parse(String(init?.body ?? "{}")) as { reqs?: Array<{ id: string; path: string; offset: number }> };
     const chunks: Record<string, { offset: number; start: number; size: number; data: string }> = {};
     (asked.reqs ?? []).forEach((request, index) => {
+      if (LONG_HISTORY && request.path === RUNNING_PATH) { chunks[String(index)] = LONG_HISTORY.tail(request.offset); return; }
       const body = shapePaths.has(request.path) ? shapeFeed() : request.path.startsWith(RELAY_CHAT_ROOT) ? RELAY_CHAT_FEED : FAST_TTS ? FAST_TTS_FEED : FIRST_MESSAGE !== null ? (fmTarget && request.path === (fmTarget as { path: string }).path && !request.path.startsWith("spawn:") ? fmTranscript() : "") : SEAT_NOISE !== null ? (request.path === files[0]!.path && !files[0]!.spawn ? (files[0]!.engine === "codex" ? SEAT_CODEX_FEED : voiceFeed(SEAT_FEED)) : "") : request.path === RUNNING_PATH ? evidenceFeed : "";
       const from = Math.min(Math.max(request.offset, 0), body.length);
       chunks[String(index)] = { offset: body.length, start: from, size: body.length, data: body.slice(from) };

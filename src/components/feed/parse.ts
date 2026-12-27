@@ -304,6 +304,16 @@ export function assistantEchoText(item: Item): string | null {
 const nativeUserRefs = new WeakMap<Item, string>();
 /** Exact journal record identity survives Codex echo reconciliation. */
 export function nativeUserRefFor(item: Item): string | undefined { return nativeUserRefs.get(item); }
+/* Part of a sent message can render as a card or a cut blob: dense text, a quoted review, a citation. */
+const sentCards = new WeakSet<Item>();
+/** The complete text behind such a row of a message somebody sent; null for any other row. */
+export function sentCardText(item: Item): string | null {
+  return sentCards.has(item) ? assistantEchoText(item) : null;
+}
+/* A Codex user row shaped like a harness envelope: later records of its turn echo it or move it to the system lane. */
+const provisionalUsers = new WeakSet<Item>();
+/** True while nothing in the transcript has said whether somebody sent this row. */
+export function isProvisionalUser(item: Item): boolean { return provisionalUsers.has(item); }
 export function rawUserTextFor(item: Item): string | undefined {
   return rawUserTexts.get(item);
 }
@@ -2092,7 +2102,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     frontier.turnOpen = true;
   };
 
-  const pushBlobIfHuge = (text: string, sourceId?: string, measured: string = text): boolean => {
+  const pushBlobIfHuge = (text: string, sourceId?: string, measured: string = text, sent = false): boolean => {
     if (!looksLikeBlob(measured)) return false;
     const item: Item = {
       kind: "blob",
@@ -2103,6 +2113,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     // Private matching metadata never becomes the blob's displayed payload.
     if (item.text !== text) assistantEchoTexts.set(item, text);
     push(item);
+    if (sent) sentCards.add(item);
     return true;
   };
   const pushImage = (block: Record<string, unknown>, fileWrap: Record<string, unknown>, own = false) => {
@@ -3029,6 +3040,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
   const addUserText = (ts: unknown, text: string, isHarness = false, deliveredMessage?: { engineMessageId: string | null; ts: unknown; partIndex?: number }) => {
     if (CLAUDE_INTERRUPTED_RE.test(text)) return addNote("", "interrupted", ts);
     if (isHarness) return void addSysMsg(text, tr("render.system"), deliveredMessage);
+    const pushSent = (item: Item) => { push(item); sentCards.add(item); };
     const rest = text.replace(TMSG_RE, (_whole, _tag: string, attrs: string, body: string) => {
       const peer = tmsgAttr(attrs, "teammate_id") || tmsgAttr(attrs, "from") || tr("render.teammate");
       const summary = tmsgAttr(attrs, "summary");
@@ -3051,14 +3063,14 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
          briefs that merely mention APPROVE/REQUEST_CHANGES as plain text. */
       const review = VERDICT_LINE_RE.test(cleaned) ? parseReview(cleaned, ts) : null;
       push({ kind: "tmsg", ts, peer, summary, text: review ? "" : cleaned });
-      if (review) push(review);
-      for (const cite of cites) push(cite);
+      if (review) pushSent(review);
+      for (const cite of cites) pushSent(cite);
       return "";
     });
     const leftover = rest.replace(/Another Claude session sent a message:\s*/g, "").trim();
-    if (!leftover || pushBlobIfHuge(leftover)) return;
+    if (!leftover || pushBlobIfHuge(leftover, undefined, leftover, true)) return;
     const { cleaned, images } = extractInboxImages(leftover);
-    if (cleaned && !pushStructured(ts, cleaned, (segment) => push({ kind: "user", ts, text: segment }))) {
+    if (cleaned && !pushStructured(ts, cleaned, (segment) => push({ kind: "user", ts, text: segment }), pushSent)) {
       push({ kind: "user", ts, text: cleaned });
     }
     for (const image of images) push({ kind: "inbox-image", name: image.name, path: image.path });
@@ -3093,6 +3105,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       if ((row.kind === "user" || row.kind === "tmsg") && content.rawText !== row.text) {
         rawUserTexts.set(row, content.rawText);
       }
+      if (row.kind === "user" && !content.structured && isCodexHarnessUserText(content.text)) provisionalUsers.add(row);
       entrySeqs.push(push(row, content.deliveryDedup));
     };
     const { cleaned, images } = extractInboxImages(content.text);
