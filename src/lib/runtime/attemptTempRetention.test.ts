@@ -2244,16 +2244,19 @@ test.each(["pin", "partial"] as const)("bound quarantine replay preserves the in
     f.store.queueTrashIntent(f.directory, f.identity);
     fs.renameSync(f.directory, f.trash);
     if (kind === "pin") plantKeepMarker(path.join(f.trash, ".delegatus-keep"), "pinned");
-    const report = await f.run({ remove: async (_: string, _guard: unknown, _dispatch: unknown, started: () => void) => {
+    // A scheduled replay only visits the root after the paged manifest
+    // observer establishes its binding. Leave it off the unrelated due page.
+    const report = await f.run({ scheduledOnly: true, remove: async (_: string, _guard: unknown, _dispatch: unknown, started: () => void) => {
       started();
       throw new Error("interrupted during removal");
     } });
     expect(report.removed).toBe(0);
     if (kind === "partial") {
-      expect(report.errors).toBe(1);
+      expect(report.errors, JSON.stringify(report.outcomes)).toBe(1);
       f.retained();
       return;
     }
+    expect(fs.existsSync(f.directory), JSON.stringify(report.outcomes)).toBeTrue();
     const restored = fs.statSync(f.directory);
     expect(restored.dev + ":" + restored.ino).toBe(f.identity);
     expect(fs.readFileSync(path.join(f.directory, ".delegatus-keep"), "utf8")).toBe("pinned");
