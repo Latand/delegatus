@@ -34,6 +34,9 @@ export interface MessageOrigin {
   linkedSeat?: LinkedSeatOrigin;
   /** Server-stamped surface of the operator's confirmed instruction. */
   channel?: MessageChannel;
+  /** A signed-in person other than the installation owner wrote it, or an
+      agent working for one. */
+  teammate?: true;
 }
 
 /** Compare durable authorship without depending on object property order. */
@@ -205,5 +208,5 @@ export function parseMessageOrigin(value: unknown): MessageOrigin | null {
   const linkedSeat = role === "orchestrator" ? parseLinkedSeatOrigin(body.linkedSeat) : undefined;
   const localConversationId = conversationId && !linkedSeat ? conversationId : undefined;
   return { kind: body.kind, ...(localConversationId && body.urgent === true ? { urgent: true } : {}), ...(role ? { role } : {}), ...(project ? { project } : {}),
-    ...(localConversationId ? { conversationId: localConversationId } : {}), ...(channel ? { channel } : {}), ...(linkedSeat ? { linkedSeat } : {}) };
+    ...(localConversationId ? { conversationId: localConversationId } : {}), ...(channel ? { channel } : {}), ...(body.teammate === true ? { teammate: true as const } : {}), ...(linkedSeat ? { linkedSeat } : {}) };
 }

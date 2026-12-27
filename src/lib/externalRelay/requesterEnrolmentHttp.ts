@@ -7,12 +7,13 @@ import { agentRegistry, readOnlyConversationLookupFromSnapshot } from "@/lib/age
 import { registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
 import { OPERATOR_COOKIE, verifySoloBrowserSession } from "@/lib/agent/operatorSession";
 import { storedOperatorRoot } from "@/lib/memory/operatorMemory";
+import { turnWorkspacePrincipal } from "@/lib/runtime/telegramAuthority";
 import { authenticatedOwner, teamActor } from "@/lib/team/actor";
 import { requestSession } from "@/lib/team/sessions";
 import { existingTeamStore } from "@/lib/team/store";
 import { ExternalRelayError } from "./errors";
 import { selectOwnerDestination } from "./ownerDestination";
-import { hasRequesterRelayCustody, liveOwnerRelayConversation } from "./ownerAuthority";
+import { hasRequesterRelayCustody, ownerRelayTurnOpen } from "./ownerAuthority";
 import type { RelayStore } from "./store";
 
 const ownerRequired = () => new ExternalRelayError("owner_required", 403);
@@ -38,7 +39,7 @@ export function requesterMcpAuthority(req: NextRequest) {
   const conversation = callerConversationId(req);
   if (!conversation) throw ownerRequired();
   const authorize = (store?: RelayStore) => {
-    if (req.signal.aborted || callerConversationId(req) !== conversation || liveOwnerRelayConversation(conversation)
+    if (req.signal.aborted || callerConversationId(req) !== conversation || ownerRelayTurnOpen(conversation)
       || hasRequesterRelayCustody(conversation)) throw ownerRequired();
     const registry = agentRegistry();
     const snapshot = registry.readOnlySnapshot();
@@ -55,7 +56,8 @@ export function requesterMcpAuthority(req: NextRequest) {
       const launch = started[0]?.actor;
       const lastAuthor = team.latestConversationMember(entry.id);
       if (owner.status !== "active" || started.length !== 1 || launch?.kind !== "member"
-        || launch.memberId !== owner.id || (lastAuthor && lastAuthor !== owner.id)) throw ownerRequired();
+        || launch.memberId !== owner.id || (lastAuthor && lastAuthor !== owner.id)
+        || turnWorkspacePrincipal(id => readOnlyConversationLookupFromSnapshot(snapshot).conversation(id as `conversation_${string}`), entry.id, team)) throw ownerRequired();
     } else {
       // The root stamp also covers local API launches. The solo request
       // ledger records the authenticated operator admission for its birth.

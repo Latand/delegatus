@@ -1,6 +1,6 @@
 "use client";
 
-import { primeAudio, sharedAudioContext } from "@/lib/chime";
+import { primeAudio, resetSharedAudioForTests, sharedAudioContext } from "@/lib/chime";
 import { documentHidden, phoneClassDevice } from "@/lib/client/hiddenTraffic";
 
 import { clearSoundCaptions, pushSoundCaption } from "./captions";
@@ -13,6 +13,7 @@ import { createLockScreenBed, watchLockScreenBed, type LockScreenBed } from "./l
 import { AMBIENT_LOOP_ASSET, ambientLoopConfigured } from "./loopAsset";
 import { createMediaElementLoopTransport, type MediaElementClock, type MediaElementLike, type MediaElementLoopTransport } from "./mediaElementLoop";
 import { audioPrefs, subscribeAudioPrefs } from "./prefs";
+import { browserAudioSession, holdAudioSession, lockScreenAudioDevice } from "./session";
 import { encodeWav, type PcmSource } from "./wavEncode";
 import { createWebAudioTransports, type AudioContextLike } from "./webAudioTransport";
 
@@ -43,7 +44,9 @@ let player: CuePlayer | null = null;
 let loop: AmbientLoop | null = null;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let retries = 0;
-let prefsWatched = false;
+let stopWatchingPrefs: (() => void) | null = null;
+let releaseMusic: (() => void) | null = null;
+let releaseCall: (() => void) | null = null;
 let loopTransport: LoopTransport | null = null;
 let cueTransport: CueTransport | null = null;
 let cueTimers: LaneTimers | undefined;
@@ -68,18 +71,18 @@ function defer(settle: () => void): void {
 }
 
 function watchPrefs(): void {
-  if (prefsWatched) return;
-  prefsWatched = true;
+  if (stopWatchingPrefs) return;
   /* Turning the master (or either music switch) off has to stop a sounding bed
      now, not at the next call — and turning one on is a fresh intent, so it gets
      a fresh retry budget rather than the remains of an earlier one. */
-  subscribeAudioPrefs(() => {
+  stopWatchingPrefs = subscribeAudioPrefs(() => {
     retries = 0;
     /* A mute empties the event lane's queue: nothing waits to sound after it. */
     if (!audioPrefs().cuesEnabled) {
       player?.clearQueue();
       clearSoundCaptions();
     }
+    if (voiceOwners.size) primeLockScreen();
     ensureAmbientLoop();
   });
 }
@@ -89,20 +92,21 @@ export function ambientLoop(): AmbientLoop {
     asset: AMBIENT_LOOP_ASSET,
     transport: loopTransport ?? transports.loop,
     prefs: audioPrefs,
+    onWanted: musicWanted,
   });
   watchPrefs();
   return loop;
 }
 
-/**
- * Whether this is a device that silences Web Audio under the lock screen while
- * a media element plays on: iPhone, iPod and iPad, including an iPad that
- * reports itself as a Mac. Everywhere else the bed stays on Web Audio alone.
- */
-export function lockScreenAudioDevice(): boolean {
-  if (typeof navigator === "undefined") return false;
-  if (/iP(hone|od|ad)/.test(navigator.userAgent ?? "")) return true;
-  return navigator.platform === "MacIntel" && (navigator.maxTouchPoints ?? 0) > 1;
+export { lockScreenAudioDevice };
+
+/** The bed can start on a preference change, a call edge or a duck release. */
+function musicWanted(wanted: boolean): void {
+  if (wanted) releaseMusic ??= holdAudioSession("playback");
+  else {
+    releaseMusic?.();
+    releaseMusic = null;
+  }
 }
 
 /** What a test may replace under the lock screen; everything else is the real thing. */
@@ -250,6 +254,7 @@ export function ambientLifecycle(): void {
 export function configureAmbientTransportForTests(transport: LoopTransport | null): void {
   loopTransport = transport;
   loop = null;
+  if (transport) watchPrefs();
 }
 
 /** This tab's claim on the device's event sounds (§8 of docs/design/sound-redesign.md). */
@@ -322,6 +327,8 @@ export function prepareCallAudio(): void {
 
 /** Prime the lock-screen element; a refusal is tried again on the next gesture. */
 function primeLockScreen(): void {
+  const { cuesEnabled, loopEnabled } = audioPrefs();
+  if (!cuesEnabled || !loopEnabled) return;
   try {
     void lockScreenBed()?.prime().catch(() => undefined);
   } catch { /* the next gesture primes it */ }
@@ -418,10 +425,15 @@ function currentSpeaker(): Speaker | null {
 }
 
 function settleVoiceConnection(): void {
+  if (voiceOwners.size) releaseCall ??= holdAudioSession("play-and-record");
   const bed = ambientLoop();
   bed.setVoiceConnected(voiceOwners.size > 0);
   bed.setSpeaking(voiceOwners.size > 0 ? currentSpeaker() : null);
   ensureAmbientLoop();
+  if (!voiceOwners.size) {
+    releaseCall?.();
+    releaseCall = null;
+  }
 }
 
 /**
@@ -453,7 +465,7 @@ export function unlockAudioOnGesture(): () => void {
   if (typeof window === "undefined") return stopPriming;
   const unlock = () => {
     transports.warm(typingAssetAll());
-    primeLockScreen();
+    if (voiceOwners.size) primeLockScreen();
     /* A device that has already opted in gets its bed the moment it is allowed
        one — the gesture is the last thing standing between the two. Music in the
        Viewer is wanted from the first paint, so the retry budget may well have
@@ -477,9 +489,8 @@ export function unlockAudioOnGesture(): () => void {
 
 /** Safari's `navigator.audioSession`, which reports interruptions; absent elsewhere. */
 function audioSessionTarget(): EventTarget | null {
-  if (typeof navigator === "undefined") return null;
-  const session = (navigator as Navigator & { audioSession?: unknown }).audioSession;
-  return session && typeof (session as EventTarget).addEventListener === "function" ? (session as EventTarget) : null;
+  const session = browserAudioSession();
+  return typeof session?.addEventListener === "function" ? session : null;
 }
 
 /** Whether the loop controls belong on screen at all. */
@@ -497,6 +508,7 @@ export function configureCueTransportForTests(transport: CueTransport | null, ti
 
 /** Test/teardown seam. */
 export function resetAppAudioForTests(): void {
+  resetSharedAudioForTests();
   player?.reset();
   player = null;
   eventTab = null;
@@ -513,7 +525,11 @@ export function resetAppAudioForTests(): void {
   elementTransport = null;
   cueTransport = null;
   cueTimers = undefined;
-  prefsWatched = false;
+  stopWatchingPrefs?.();
+  stopWatchingPrefs = null;
+  musicWanted(false);
+  releaseCall?.();
+  releaseCall = null;
   voiceSettlePending = false;
   voiceOwners.clear();
   speakingOwners.clear();

@@ -4,10 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { leaveLessons, projectView, recordLessonRequest, roleScope, roleMemoryCollection, learnedRulesBlock, lessonKnownValuesFile } from "./roleStore";
 import { codePoints, ruleLine } from "./roleConsolidate";
-import { CURATION_INTERVAL_MS, ROLE_MEMORY_BOUND } from "./roleTypes";
+import { CURATION_INTERVAL_MS, ROLE_MEMORY_BOUNDS } from "./roleTypes";
 import type { StageRuleSource as RuleSource } from "./roleTypes";
 import { applyCuration, revertCuratorPass } from "./curation/apply";
 import { claimPass, patchPass } from "./curation/store";
+const ROLE_MEMORY_BOUND = ROLE_MEMORY_BOUNDS.roleHere;
 
 const PROJECT = "review-lessons";
 const RULE = "For rendered changes, check every supported width, theme and language before the first review.";

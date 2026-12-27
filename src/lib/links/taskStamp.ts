@@ -26,12 +26,17 @@ export interface TaskSyncWrite {
   projectWatermark(project: string, admittedDb?: Database): string | null;
 }
 
+/** A change of this fact alone must reach the peer. All other hold edits stay private. */
+export function declaresOperatorWait(task: BoardTask): boolean {
+  return task.status === "blocked" && task.hold?.kind === "operator";
+}
+
 /** Local digest of a group. `chosen` belongs to the text group: naming a task
     is a change of its text even when the words stay. */
 export function groupDigest(task: BoardTask, group: TaskSyncGroup): string {
   switch (group) {
     case "text": return JSON.stringify([task.text, task.details ?? null, task.chosen === true, prototypeReviewReplica(task) ?? null]);
-    case "status": return JSON.stringify(task.status);
+    case "status": return JSON.stringify([task.status, declaresOperatorWait(task)]);
     case "look": return JSON.stringify([task.color ?? null, task.icon ?? null, task.priority ?? null]);
     case "place": return JSON.stringify([task.placement, task.pos ?? null]);
     case "links": return JSON.stringify(task.workLinks ?? null);
@@ -100,6 +105,7 @@ export function stampLinkedRows(tasks: BoardTask[], before: ReadonlyMap<string, 
     const prior = before.get(task.id);
     if (prior && prior.fingerprint === fingerprint(task)) continue;
     if (!task.machine) task.machine = write.self.id;
+    if (task.status !== "blocked" || task.machine === write.self.id) delete task.operatorWait;
     const stamps: Partial<Record<TaskSyncGroup, string>> = { ...(task.sync?.s ?? {}) };
     let local = false;
     for (const group of TASK_SYNC_GROUPS) {

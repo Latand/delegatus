@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -76,3 +76,29 @@ for (const archived of [false, true]) {
     }
   });
 }
+
+test("the live list refuses an alias change between a warm read and project registration", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-freeze-alias-"));
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = root;
+  try {
+    const { persistProjectAliases } = await import("@/lib/projects/aliases");
+    const index = await import("@/lib/projects/projectKeyIndex");
+    savePipelines([lane("moved", false)]);
+    expect((await loadPipelinesForListAsync())[0]!.project).toBe("freeze-fixture");
+    const pending = loadPipelinesForListAsync();
+    expect(persistProjectAliases([{ source: "freeze-fixture", target: "renamed", displayName: "Renamed" }])).toBe(true);
+    const register = spyOn(index, "replaceProjectKeySource");
+    try {
+      await expect(pending).rejects.toThrow("snapshot changed");
+      expect(register).not.toHaveBeenCalled();
+      const [current] = await loadPipelinesForListAsync();
+      expect(current!.project).toBe("renamed");
+      expect(Object.isFrozen(current)).toBe(true);
+      expect(register).toHaveBeenCalledWith("pipelines", new Set(["renamed"]));
+    } finally { register.mockRestore(); }
+  } finally {
+    if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

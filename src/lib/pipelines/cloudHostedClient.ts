@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { gunzipSync } from "node:zlib";
 import { createHash, randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
-import WebSocket from "ws";
+import type WebSocket from "ws";
 import { HostedCloudError, HostedHeadChanged, HostedSessionTimeout, HostedRpcRefusal, HostedEnvironmentOffline, HostedLoginChanged, HostedRateLimit, HostedRegistryConnectRefusal, HostedReplyTooLarge, hostedHttpFailure, hostedNetworkFailure, hostedPreparationFailure, hostedRpcFailure, scrubCloudText, cloudDiagnosticText, withoutSecrets,
   type HostedCloudFailure } from "./cloudHostedErrors";
 import { codexAccountBinary } from "@/lib/accounts/codexAppServer";
@@ -15,6 +15,11 @@ import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { demandCloudEnvironment } from "@/lib/projects/cloudEnvironmentDemand";
 import { CLOUD_SAVE_COMMAND_MS, CLOUD_SAVE_STEP_MS, CLOUD_STAGE_TIMEOUT_MS, validCloudThreadReference, type CloudStageClient, type CloudTaskAccess, type CloudTranscriptPage } from "./cloudStage";
+
+// Bun hoists static imports of ws in the runtime-host bundle. Load it when
+// this module initializes, after the entry point has dispatched vacuum mode.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const HostedWebSocket = require("ws") as typeof WebSocket;
 
 // Desktop app protocol, verified against the hosted service; not a public API.
 const ENDPOINT = "https://codex-cloud-backend.chatgpt.com";
@@ -234,7 +239,7 @@ export class HostedConnection {
   }
   async open() {
     await new Promise<void>((resolve, reject) => {
-      if (this.ws.readyState === WebSocket.OPEN) return resolve();
+      if (this.ws.readyState === HostedWebSocket.OPEN) return resolve();
       const clean = () => {
         this.ws.off("open", opened); this.ws.off("error", failed); this.ws.off("close", closed);
         this.ws.off("unexpected-response", refused); this.input.signal.removeEventListener("abort", stopped);
@@ -281,7 +286,7 @@ export class HostedConnection {
 
 export const hostedCloudDependencies: HostedCloudDependencies = {
   authenticate,
-  socket: auth => new WebSocket(ENDPOINT.replace("https:", "wss:") + "/", ["codex-app-server", "codex-client.desktop", `openai-bearer.${auth.token}`], {
+  socket: auth => new HostedWebSocket(ENDPOINT.replace("https:", "wss:") + "/", ["codex-app-server", "codex-client.desktop", `openai-bearer.${auth.token}`], {
     headers: { "X-OpenAI-Product-Sku": "codex", ...(auth.account ? { "ChatGPT-Account-Id": auth.account } : {}) },
     handshakeTimeout: 15_000, perMessageDeflate: false, maxPayload: MAX_FRAME,
   }),

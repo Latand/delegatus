@@ -103,6 +103,16 @@ test("an unacknowledged request expires on the clock and reports which ones did"
   expect(sweepExpiredAttention({ now: later(OFFER_TTL_MS * 2) })).toEqual([]);
 });
 
+test("a late acceptance settles the deadline before the event and keeps the expiry for the device", () => {
+  createAttentionRequest(input(), { now: T0, id: "offer" });
+  transitionAttentionRequest("offer", { kind: "offer", deviceId: "first" }, { now: T0 });
+  const now = later(OFFER_TTL_MS);
+  expect(transitionAttentionRequest("offer", { kind: "accept", deviceId: "first" }, { now }))
+    .toEqual({ ok: false, state: "expired", reason: "invalid-transition" });
+  expect(readAttentionFile().requests[0]).toMatchObject({ state: "expired", expiredCause: "ttl" });
+  expect(sweepExpiredAttention({ now })).toEqual([]);
+});
+
 test("a device that agreed and then vanished mid-handoff is recovered by the sweep, as lost", () => {
   createAttentionRequest(input(), { now: T0, id: "attention_1" });
   transitionAttentionRequest("attention_1", { kind: "offer", deviceId: "device-a" }, { now: T0 });

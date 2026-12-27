@@ -16,6 +16,7 @@
         "highlight.js": "^11.11.1",
         "lucide-react": "^1.23.0",
         "mermaid": "12.4.0",
+        "mime-db": "1.54.0",
         "next": "16.4.6",
         "pdfjs-dist": "^6.2.108",
         "qrcode": "^1.5.4",

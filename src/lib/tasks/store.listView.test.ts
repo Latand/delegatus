@@ -4,7 +4,8 @@ import path from "node:path";
 
 import { afterEach, expect, spyOn, test } from "bun:test";
 
-import { loadTasks, loadTasksForList, mutateTasks, saveTasks } from "./store";
+import { SqliteStateCollection } from "@/lib/state/sqliteStateStore";
+import { loadTasks, loadTasksForList, loadTasksForListAsync, mutateTasks, saveTasks } from "./store";
 import type { BoardTask } from "./types";
 
 /* The shared task list (viewer-hot-path-clones): the board, the task route and
@@ -145,4 +146,14 @@ test("warm list reads reuse project membership instead of resolving aliases per 
     if (previous === undefined) delete process.env.LLV_STATE_DIR;
     else process.env.LLV_STATE_DIR = previous;
   }
+});
+
+test("an async task list projects the rows it already read", async () => {
+  const file = store();
+  const expected = loadTasksForList(file);
+  const read = spyOn(SqliteStateCollection.prototype, "loadReadonly");
+  try {
+    expect(await loadTasksForListAsync(file)).toBe(expected);
+    expect(read).not.toHaveBeenCalled();
+  } finally { read.mockRestore(); }
 });

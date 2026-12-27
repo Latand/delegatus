@@ -1,5 +1,5 @@
 import { isIssueDelivery } from "@/lib/forge/issueDelivery";
-import { isHostTerminationProgress } from "./hostTerminationProof";
+import { isHostTerminationProgress, isTerminationCursor } from "./hostTerminationProof";
 import { attemptAccountingSchema, laneClassSchema, repeatReasonSchema } from "./accounting";
 import { isTaskSummaryContent } from "@/lib/tasks/summary";
 import { isStagePromptContext } from "./prompts";
@@ -357,6 +357,7 @@ function isAttempt(value: unknown, index: number): boolean {
       && typeof (attempt.providerRecoveryBudget as Record<string, unknown>).startedAt === "string"
       && Number.isFinite(Date.parse((attempt.providerRecoveryBudget as Record<string, unknown>).startedAt as string))
     )) &&
+    (attempt.refusalExitProgress === undefined || isTerminationCursor(attempt.refusalExitProgress)) &&
     isProviderWait(attempt.providerWait) &&
     isRestoreContinuation(attempt.restoreContinuation) &&
     isRefusedStageReport(attempt.refusedReport) &&

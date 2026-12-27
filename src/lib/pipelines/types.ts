@@ -549,6 +549,8 @@ export type PipelineStageAttempt = {
   };
   /** Unknown-reset fallback is spent across automatic stage replacements. Manual retry starts anew. */
   providerFallbackRetries?: number;
+  /** Bounded traversal of the refused launch, carried into successor admission. */
+  refusalExitProgress?: import("./hostTerminationProof").HostTerminationProgress;
   providerWait?: {
     condition: import("./providerConditions").ProviderCondition;
     text: string;
