@@ -134,12 +134,12 @@ test("a cancelled body cannot overwrite the saved board or its replacement", asy
     await started;
     abort.abort();
     await expect(request).rejects.toMatchObject({ name: "AbortError" });
-    expect(cache.readScope().files).toEqual(BODY.files);
+    expect(cache.readScope().files).toEqual<unknown>(BODY.files);
     expect(cache.readScope().catalogFailures).toBe(0);
     await cache.revalidate();
     release(JSON.stringify({ files: [] }));
     await body;
-    expect(cache.readScope().files).toEqual(fresh.files);
+    expect(cache.readScope().files).toEqual<unknown>(fresh.files);
   } finally { release(""); cache.dispose(); }
 });
 
