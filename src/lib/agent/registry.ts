@@ -42,6 +42,7 @@ import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import {
   bootEpochProvesExit,
   captureProcessIdentity,
+  kernelBootedAfter,
   processIdentityMayOwn,
   processIdentityStatus,
   sameRecordedProcessIdentity,
@@ -2691,30 +2692,37 @@ function unprovenSetupRoots(receipt: Pick<SpawnReceipt, "key">,
 
 /** A host shutdown can stop a launch after its exec permit and before the
     engine's identity is recorded. No process outlives its kernel, so an
-    unverified setup recorded wholly on an earlier boot needs no engine record. */
-function setupFromEarlierBoot(setup: NonNullable<SpawnReceipt["hostSetup"]>): boolean {
+    unverified setup recorded wholly on an earlier boot needs no engine record.
+    A container can show its own boot ID on the same kernel, so the running
+    kernel must also have started after this setup did. */
+function setupFromEarlierBoot(receipt: Pick<SpawnReceipt, "hostSetupStartedAt">,
+  setup: NonNullable<SpawnReceipt["hostSetup"]>): boolean {
   const boot = systemBootEpoch();
   return (setup.cleanupTreeUnverified === true || setup.cleanupConfirmed === true)
     && setup.adoptionClaimEpoch === undefined && setup.processes.length > 0
-    && setup.processes.every(root => !!root.bootEpoch && differentKernelBoot(root.bootEpoch, boot));
+    && setup.processes.every(root => !!root.bootEpoch && differentKernelBoot(root.bootEpoch, boot))
+    && kernelBootedAfter(receipt.hostSetupStartedAt);
 }
 
-function setupProcessesGone(setup: NonNullable<SpawnReceipt["hostSetup"]>, withheldExec = false): boolean {
-  return (!missingSetupProcess(setup) || withheldExec || setupFromEarlierBoot(setup))
+function setupProcessesGone(receipt: Pick<SpawnReceipt, "hostSetupStartedAt">,
+  setup: NonNullable<SpawnReceipt["hostSetup"]>, withheldExec = false): boolean {
+  return (!missingSetupProcess(setup) || withheldExec || setupFromEarlierBoot(receipt, setup))
     && !setup.processes.some(setupProcessMayOwn)
     && !setup.cleanupSurvivors?.some(setupProcessMayOwn)
-    && !setup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid));
+    && !setup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid)
+      // This boot can reuse the number of a root the earlier kernel ran.
+      && !(setup.processes.some(root => root.pid === pid) && setupFromEarlierBoot(receipt, setup)));
 }
 
 /** Reconciliation supplies proof only for the unchanged setup it inspected.
     Subsequent readers, including older Viewers, rely on persisted coverage. */
-export function setupTreeProvenGone(receipt: Pick<SpawnReceipt, "key">,
+export function setupTreeProvenGone(receipt: Pick<SpawnReceipt, "key" | "hostSetupStartedAt">,
   setup: NonNullable<SpawnReceipt["hostSetup"]>, proof?: SetupExitProof): boolean {
   // The fallback launcher may have stopped before native exec. Accept that
   // proof only for the exact unstaged roots the launcher observed and reaped.
   const withheldExec = !receipt.key && setup.adoptionClaimEpoch === undefined && setup.processes.length > 0
     && setup.processes.every(root => setupExecAckWithheld(setup, root));
-  if (!setupProcessesGone(setup, withheldExec)) return false;
+  if (!setupProcessesGone(receipt, setup, withheldExec)) return false;
   if (!setup.cleanupTreeUnverified) return unprovenSetupRoots(receipt, setup).length === 0;
   return proof === "previous boot" || !!proof && !!setup.cleanupScope && setup.cleanupScope.uid === process.getuid?.();
 }
@@ -2782,7 +2790,7 @@ function abandonedStartingSetup(receipt: SpawnReceipt): boolean {
   const setup = receipt.hostSetup;
   return receipt.state === "starting" && !receipt.queuedPinnedSpawn && unstagedStructuredSetup(receipt)
     && !!setup && setup.processes.length > 0 && !setup.cleanupConfirmed
-    && setupProcessesGone(setup);
+    && setupProcessesGone(receipt, setup);
 }
 
 function failedUnstagedStructuredSetup(receipt: SpawnReceipt): boolean {
@@ -2867,7 +2875,7 @@ function resumeSetupFencedUntilReboot(receipt: SpawnReceipt, entry: AgentRegistr
     && admitted.pid === holder.pid && admitted.startIdentity === holder.startIdentity && admitted.bootEpoch === holder.bootEpoch
     && !setup.cleanupConfirmed && setup.cleanupTreeUnverified === true && !setup.cleanupScope
     && setup.processes.length > 0 && setup.processes.every(root => root.bootEpoch === boot)
-    && setupProcessesGone(setup);
+    && setupProcessesGone(receipt, setup);
 }
 
 interface LaunchSetupVerdict {
@@ -9229,7 +9237,7 @@ export class AgentRegistry {
         const admission = launchSetupAdmissionOwner(receipt);
         // Keep the fence through writer contention. Only a committed proof
         // removes the unverified flag and retires this row from the index.
-        if ((setup && (setup.cleanupTreeUnverified || setup.execAckWithheld?.length || !setupProcessesGone(setup)))
+        if ((setup && (setup.cleanupTreeUnverified || setup.execAckWithheld?.length || !setupProcessesGone(receipt, setup)))
           || (admission && processIdentityMayOwn(admission))) {
           return receipt.launchId;
         }
@@ -9327,7 +9335,7 @@ export class AgentRegistry {
         if (!receipt || (receipt.state !== "failed" && !abandoned) || !receipt.hostSetup) return [];
         const unstaged = abandoned || failedUnstagedStructuredSetup(receipt);
         const unverified = unconfirmedLaunchSetup(receipt)?.cleanupTreeUnverified;
-        const rootsGone = unverified && setupProcessesGone(receipt.hostSetup);
+        const rootsGone = unverified && setupProcessesGone(receipt, receipt.hostSetup);
         // An abandoned setup is inspected; only a whole-tree proof changes it.
         if (!abandoned && unverified) {
           if (mode === "deploy" && (!unstaged || !receipt.hostSetup.processes.length
@@ -9356,7 +9364,7 @@ export class AgentRegistry {
     const candidates = inspected.filter(row => {
       if (!row.setup.cleanupTreeUnverified && !row.abandoned) return true;
       const reason = !row.unstaged ? "setup already staged or adopted"
-        : !row.setup.processes.length || missingSetupProcess(row.setup) && !setupFromEarlierBoot(row.setup) ? "missing process evidence"
+        : !row.setup.processes.length || missingSetupProcess(row.setup) && !setupFromEarlierBoot(row, row.setup) ? "missing process evidence"
         : row.setup.cleanupTreeUnverified && !row.rootsGone ? "live or unresolved process"
         : Date.now() >= waitDeadlineAt ? "deadline expired"
         : !setupTreeProvenGone(row, row.setup, row.proof) ? "whole-tree exit unverified" : undefined;
