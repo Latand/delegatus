@@ -94,7 +94,7 @@ import type { ExecPort } from "@/lib/workflows/provision";
 import { projectTaskPipelineIds } from "@/lib/pipelines/taskBinding";
 import { PIPELINE_MERGE_LIVE_STATES, type Pipeline, type PipelineStageAttempt } from "@/lib/pipelines/types";
 import { forgeCacheView } from "@/lib/forge/cache";
-import { canonicalRepository, lanePullRequest, pipelineWorkLinks } from "@/lib/forge/resolve";
+import { canonicalRepository, indexMergeHolds, lanePullRequest, pipelineWorkLinks } from "@/lib/forge/resolve";
 import type { ForgeCacheView } from "@/lib/forge/workLinks";
 import { runtimeHostClient, type RuntimeHostClient } from "@/lib/runtime/client";
 import type { RuntimeReceiptStatus, ViewerDeploymentStatus } from "@/lib/runtime/contracts";
@@ -2414,11 +2414,13 @@ async function unmergedPullRequests(context: {
     return failed("lanes-unreadable");
   }
   canonicalProject = seatProjectResolver();
-  const projectLanes = [...context.sources.pipelines(), ...archived]
-    .filter((pipeline) => canonicalProject(pipeline.project) === context.project && !pipeline.hiddenAt);
+  const allLanes = [...context.sources.pipelines(), ...archived]
+    .filter((pipeline) => canonicalProject(pipeline.project) === context.project);
+  const heldBy = indexMergeHolds(allLanes);
+  const projectLanes = allLanes.filter(pipeline => !pipeline.hiddenAt);
   const finished = projectLanes.filter(isFinished);
   if (finished.length === 0) return unasked;
-  const localScan = await localFinishedLaneSignals(context.project, projectLanes, localScanCursor);
+  const localScan = await localFinishedLaneSignals(context.project, projectLanes.filter(lane => !heldBy(lane)), localScanCursor);
   const localPending = localScan.signals;
   localScanCursor = localScan.cursor;
   const cwd = repoDirForProject(context.project, context.sources, archived);
@@ -2482,7 +2484,7 @@ async function unmergedPullRequests(context: {
       return Number.isFinite(bornAt) && openedAt >= bornAt;
     });
     const lane = lanes.find(named) ?? owner;
-    if (!lane || !isFinished(lane)) continue;
+    if (!lane || !isFinished(lane) || heldBy(lane)) continue;
     /* #2187 §4.6: a pull request the merge runner is working on is the
        runner's, not the seat's; one it stopped on comes back with its reason. */
     if (lane.merge && (PIPELINE_MERGE_LIVE_STATES.has(lane.merge.state) || lane.merge.state === "refreshing")) continue;
@@ -3515,9 +3517,10 @@ export async function refreshSeatTickEvidence(input: SeatTickCheckInput, sources
     const canonicalProject = seatProjectResolver();
     const cache = forgeCacheView();
     const currentLanes = [...sources.archivedPipelines(), ...sources.pipelines()]
-      .filter(lane => ids.has(lane.id) && canonicalProject(lane.project) === fresh.project);
-    return new Map(currentLanes.map(lane => {
-      const delivery = lane.hiddenAt ? "none"
+      .filter(lane => (ids.has(lane.id) || lane.mergeHeldBy) && canonicalProject(lane.project) === fresh.project);
+    const heldBy = indexMergeHolds(currentLanes);
+    return new Map(currentLanes.filter(lane => ids.has(lane.id)).map(lane => {
+      const delivery = heldBy(lane) ? "owned" : lane.hiddenAt ? "none"
         : lane.merge && (PIPELINE_MERGE_LIVE_STATES.has(lane.merge.state) || lane.merge.state === "refreshing")
           ? "owned" : localLaneDelivery(lane, cache);
       return [lane.id, { delivery, local: delivery === "pending" && showsLocalFinishedWork(lane) }] as const;
@@ -3721,13 +3724,6 @@ async function gatherSeatTickInputWork(
   try { endedMaintenance = sources.maintenanceRuns?.(canonical) ?? []; }
   catch { /* The maintenance controller journals its own store failure; unrelated seat work still wakes. */ }
   const settledMaintenance = endedMaintenance.filter(run => !maintenanceRunIsLive(run) && run.endedAt && now - Date.parse(run.endedAt) <= policy.backlogAfterMs && !(state.announcedMaintenance ?? []).includes(run.runId)).slice(catchUp ? 0 : -3);
-  const releaseAlerts: NonNullable<SeatTickCheckInput["releaseAlerts"]> = [];
-  try {
-    const release = readReleaseProject(canonical);
-    for (const run of release.history) if (now - run.at <= policy.backlogAfterMs) releaseAlerts.push({ kind: "release-settled", id: `release-settled:${run.key}:${run.at}`, label: `Release ${run.outcome}; task ${run.taskId}, lane ${run.pipelineId}. Read its stage summaries for any product defect seen in the README pictures.` });
-    if (settings.release?.enabled && release.blocked && now - release.blocked.since >= 24 * 3_600_000) releaseAlerts.push({ kind: "release-blocked", id: `release-blocked:${release.blocked.episode}`, label: `A due release has waited 24 hours: ${release.observation?.reason ?? "unreadable blocker"}. Read seat_tick_settings release status.` });
-  } catch { /* The release controller journals store failures; other seat work still wakes. */ }
-
 
   /* An unreadable board costs this check its routed asks, never the check:
      the waits stay routed and the next check reads them again. Routed asks are
@@ -3807,6 +3803,33 @@ async function gatherSeatTickInputWork(
   let scratch: ReturnType<typeof attemptTempSweepStatus> = null;
   try { scratch = sources.attemptTempSweep?.() ?? null; } catch { /* The other observations still go in the wake. */ }
   const machine = seatTickMachineLine(memory, sweep, scratch);
+  const persisted = state.accounting ? guardedSeatTickPort(new SeatTickAccounting(state.accounting.filename, canonical), "accounting.sources").readState() : undefined;
+  const releaseAlerts: NonNullable<SeatTickCheckInput["releaseAlerts"]> = [];
+  try {
+    const release = readReleaseProject(canonical);
+    const retained = new Set<string>();
+    const shown = new Set(state.itemsShown);
+    // Previous releases used the ordinary signal digest. A first rotation
+    // can already have filtered it from this tick's view of the stored row.
+    const prior = persisted?.itemsShown ?? state.itemsShown;
+    const digest = (value: unknown) => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
+    for (const run of release.history) {
+      const id = `release-settled:${run.key}:${run.at}`;
+      const label = `Release ${run.outcome}; task ${run.taskId}, lane ${run.pipelineId}. Read its stage summaries for any product defect seen in the README pictures.`;
+      retained.add(id);
+      if (!shown.has(id) && prior?.length) {
+        const legacy = `${digest(["signal", id])}@${digest([label, null])}`;
+        if (prior.includes(legacy)) {
+          shown.delete(legacy);
+          shown.add(id);
+        }
+      }
+      if (now - run.at <= policy.backlogAfterMs) releaseAlerts.push({ kind: "release-settled", id, label });
+    }
+    if (shown.size) state = { ...state, itemsShown: [...shown].filter(item => !item.startsWith("release-settled:") || retained.has(item)) };
+    if (settings.release?.enabled && release.blocked && now - release.blocked.since >= 24 * 3_600_000) releaseAlerts.push({ kind: "release-blocked", id: `release-blocked:${release.blocked.episode}`, label: `A due release has waited 24 hours: ${release.observation?.reason ?? "unreadable blocker"}. Read seat_tick_settings release status.` });
+  } catch { /* The release controller journals store failures; other seat work still wakes. */ }
+
   const gathered: SeatTickCheckInput = {
     project: canonical,
     now,
@@ -3847,7 +3870,7 @@ async function gatherSeatTickInputWork(
        is what attempted the read, so the gather is what records what became of
        it, and the decision reads that row to know whether this is the outage
        worth putting on the board. */
-    state: { ...state, announcedLanes, eventsThrough: cursor, pullRequestGap, localFinishedLaneCursor: localScanCursor, childrenGap, harvestedChildren, accounting: state.accounting ? guardedSeatTickPort(new SeatTickAccounting(state.accounting.filename, canonical), "accounting.sources").readState().accounting : undefined },
+    state: { ...state, announcedLanes, eventsThrough: cursor, pullRequestGap, localFinishedLaneCursor: localScanCursor, childrenGap, harvestedChildren, accounting: persisted?.accounting },
     policy,
     settings,
     ...await (async () => {

@@ -29,3 +29,10 @@ test("voice identifies a gateway timeout without inventing an outage or hidden c
     expect(answer.speech).not.toMatch(/unavailable|hidden|unreachable/i);
   } finally { await double.close(); }
 });
+
+test("voice keeps the chat cursor out of the spoken count", async () => {
+  const answer = await ownerHistoryRead({ action: "chats" }, async () => ({
+    available: true, chats: [], nextCursor: "next-page", privacy: OWNER_HISTORY_PRIVACY,
+  }));
+  expect(answer).toMatchObject({ status: "done", chats: [], nextCursor: "next-page", speech: "0 chats listed." });
+});

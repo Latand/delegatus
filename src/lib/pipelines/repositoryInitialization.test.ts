@@ -17,6 +17,9 @@ import { clearPipelinePreflightCache } from "./preflight";
 import { realProvisionExec } from "./git";
 import { realExec } from "@/lib/workflows/provision";
 import { POST as preflight } from "@/app/api/pipelines/preflight/route";
+import {
+  preparePipelineRepository, recoverProjectRepository, type RepositoryInitializationOperation,
+} from "./initializeRepository";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-init-"));
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -37,6 +40,160 @@ function ports() {
   h.ports.provisionExec = realProvisionExec;
   return h;
 }
+
+test.each(["prepared", "installed"] as const)("project start recovers its prepared repository after %s", async stopAfter => {
+  const dir = folder();
+  const nested = path.join(dir, "nested");
+  const original = "ignored-output/\n";
+  fs.mkdirSync(nested);
+  fs.writeFileSync(path.join(dir, ".gitignore"), original);
+  fs.writeFileSync(path.join(nested, ".gitignore"), original);
+  fs.writeFileSync(path.join(nested, ".env"), "private fixture\n");
+  fs.mkdirSync(path.join(nested, "ignored-output"));
+  fs.writeFileSync(path.join(nested, "ignored-output", "data.txt"), "ignored fixture\n");
+  fs.mkdirSync(path.join(dir, "inner"));
+  git(path.join(dir, "inner"), "init", "--initial-branch=main");
+  fs.writeFileSync(path.join(dir, "inner", "file.txt"), "nested fixture\n");
+  let recorded: RepositoryInitializationOperation["prepared"] = null;
+  let interrupted = false;
+  let resume = false;
+  const operation: RepositoryInitializationOperation = {
+    id: ({ prepared: "a", installed: "c" })[stopAfter].repeat(64), prepared: null,
+    assertCurrent: () => {
+      if (resume) return;
+      if (stopAfter === "installed" && fs.existsSync(path.join(dir, ".git"))) {
+        interrupted = true;
+        throw new Error("fixture authority replaced");
+      }
+    },
+    recordScratch: async value => { operation.scratch = value; },
+    recordPrepared: async value => {
+      recorded = value;
+      if (stopAfter === "prepared") {
+        interrupted = true;
+        throw new Error("fixture driver stopped after recording preparation");
+      }
+    },
+  };
+  expect((await preparePipelineRepository(dir, true, {}, operation)).ok).toBe(false);
+  expect(interrupted).toBe(true);
+  expect(recorded).not.toBeNull();
+  expect(fs.existsSync(path.join(dir, ".git"))).toBe(stopAfter === "installed");
+  expect(fs.readFileSync(path.join(dir, ".gitignore"), "utf8")).toBe(original);
+  resume = true;
+  const peerFile = path.join(path.dirname(dir), "peer-owned.txt");
+  fs.writeFileSync(peerFile, "keep peer data\n");
+  const recovered = await recoverProjectRepository(dir, { ...operation, prepared: recorded });
+  expect(recovered).toMatchObject({ ok: true, repoDir: dir });
+  expect(fs.existsSync(path.join(path.dirname(dir), operation.scratch!.name))).toBe(false);
+  expect(fs.readFileSync(peerFile, "utf8")).toBe("keep peer data\n");
+  for (const filename of [path.join(dir, ".gitignore"), path.join(nested, ".gitignore")]) {
+    const actual = fs.readFileSync(filename, "utf8");
+    expect(actual).toBe(original);
+  }
+  expect(git(dir, "rev-list", "--count", "HEAD")).toBe("1");
+  expect(git(dir, "ls-tree", "-r", "--name-only", "HEAD").split("\n")).toEqual([".gitignore", "nested/.gitignore", "readme.txt"]);
+  expect(fs.readFileSync(path.join(dir, "inner", "file.txt"), "utf8")).toBe("nested fixture\n");
+});
+
+test.each(["root", "ancestor"] as const)("prepared recovery preserves foreign Git and ignore files when a repository appears at the %s", async location => {
+  const container = path.join(root, `conflict-${++serial}`);
+  fs.mkdirSync(container);
+  const dir = path.join(container, "project");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "readme.txt"), "Project baseline\n");
+  const ignore = path.join(dir, ".gitignore");
+  fs.writeFileSync(ignore, "keep-this-rule/\n");
+  const foreignRoot = location === "root" ? dir : container;
+  const gitPath = path.join(foreignRoot, ".git");
+  let recorded: RepositoryInitializationOperation["prepared"] = null;
+  const operation: RepositoryInitializationOperation = {
+    id: (location === "root" ? "d" : "e").repeat(64), prepared: null,
+    assertCurrent: () => undefined,
+    recordScratch: async value => { operation.scratch = value; },
+    recordPrepared: async value => {
+      recorded = value;
+      fs.mkdirSync(gitPath, { recursive: true });
+      fs.writeFileSync(path.join(gitPath, "foreign-marker"), "owned elsewhere\n");
+    },
+  };
+  expect((await preparePipelineRepository(dir, true, {}, operation)).ok).toBe(false);
+  const beforeGit = fs.readFileSync(path.join(gitPath, "foreign-marker"));
+  const beforeIgnore = fs.readFileSync(ignore);
+  expect(recorded).not.toBeNull();
+  await expect(recoverProjectRepository(dir, { ...operation, prepared: recorded })).rejects.toThrow();
+  expect(fs.readFileSync(path.join(gitPath, "foreign-marker"))).toEqual(beforeGit);
+  expect(fs.readFileSync(ignore)).toEqual(beforeIgnore);
+  expect(fs.existsSync(path.join(dir, ".git", "HEAD"))).toBe(false);
+});
+
+test("prepared recovery refuses a nested repository created after preparation", async () => {
+  const dir = folder();
+  const nested = path.join(dir, "nested");
+  fs.mkdirSync(nested);
+  const nestedIgnore = path.join(nested, ".gitignore");
+  fs.writeFileSync(nestedIgnore, "keep nested rules\n");
+  const rootIgnore = path.join(dir, ".gitignore");
+  fs.writeFileSync(rootIgnore, "keep root rules\n");
+  let recorded: RepositoryInitializationOperation["prepared"] = null;
+  const operation: RepositoryInitializationOperation = {
+    id: "f".repeat(64), prepared: null, assertCurrent: () => undefined,
+    recordScratch: async value => { operation.scratch = value; },
+    recordPrepared: async value => { recorded = value; throw new Error("fixture interrupted after preparation"); },
+  };
+  expect((await preparePipelineRepository(dir, true, {}, operation)).ok).toBe(false);
+  const originalRootIgnore = fs.readFileSync(rootIgnore);
+  const originalNestedIgnore = fs.readFileSync(nestedIgnore);
+  git(nested, "init", "--initial-branch=main");
+  git(nested, "config", "user.name", "Fixture");
+  git(nested, "config", "user.email", "noreply");
+  git(nested, "add", ".gitignore");
+  git(nested, "commit", "-m", "Keep nested repository");
+  const nestedHead = git(nested, "rev-parse", "HEAD");
+  await expect(recoverProjectRepository(dir, { ...operation, prepared: recorded })).rejects.toThrow();
+  expect(git(nested, "rev-parse", "HEAD")).toBe(nestedHead);
+  expect(fs.readFileSync(rootIgnore)).toEqual(originalRootIgnore);
+  expect(fs.readFileSync(nestedIgnore)).toEqual(originalNestedIgnore);
+  expect(fs.existsSync(path.join(dir, ".git"))).toBe(false);
+});
+
+test("a metadata replacement at scratch admission survives refusal and retry", async () => {
+  const dir = folder();
+  let replacement = "";
+  const operation: RepositoryInitializationOperation = {
+    id: "8".repeat(64), prepared: null, assertCurrent: () => undefined,
+    recordScratch: async value => {
+      operation.scratch = value;
+      replacement = path.join(path.dirname(dir), value.name, ".git");
+      fs.renameSync(replacement, replacement + "-original");
+      fs.mkdirSync(replacement);
+      fs.writeFileSync(path.join(replacement, "peer"), "keep");
+    },
+    recordPrepared: async () => { throw new Error("unexpected publication"); },
+  };
+  expect((await preparePipelineRepository(dir, true, {}, operation)).ok).toBe(false);
+  expect((await preparePipelineRepository(dir, true, {}, operation)).ok).toBe(false);
+  expect(fs.readFileSync(path.join(replacement, "peer"), "utf8")).toBe("keep");
+  expect(fs.readdirSync(replacement)).toEqual(["peer"]);
+  expect(fs.existsSync(path.join(dir, ".git"))).toBe(false);
+});
+
+test("recovery leaves replaced Git staging untouched", async () => {
+  const dir = folder();
+  const operation: RepositoryInitializationOperation = {
+    id: "9".repeat(64), prepared: null, assertCurrent: () => undefined,
+    recordScratch: async value => { operation.scratch = value; },
+    recordPrepared: async value => { operation.prepared = value; throw new Error("fixture interruption"); },
+  };
+  expect((await preparePipelineRepository(dir, true, {}, operation)).ok).toBe(false);
+  const prepared = path.join(path.dirname(dir), operation.scratch!.name);
+  fs.renameSync(prepared, prepared + "-old");
+  fs.mkdirSync(prepared);
+  fs.writeFileSync(path.join(prepared, "peer-data"), "peer staging data");
+  await expect(recoverProjectRepository(dir, operation)).rejects.toThrow();
+  expect(fs.readFileSync(path.join(prepared, "peer-data"), "utf8")).toBe("peer staging data");
+  expect(fs.existsSync(path.join(dir, ".git"))).toBe(false);
+});
 
 test("A: board eligibility is read-only; creation initializes main and reports its safe baseline", async () => {
   const dir = folder();

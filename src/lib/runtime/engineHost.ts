@@ -248,6 +248,8 @@ export class RuntimeReplayGapError extends Error {
 
 /** Shared structured-host boundary from the issue 25 spike. */
 export interface EngineHost {
+  /** The engine process was started with the owner's Telegram connector. */
+  readonly telegramConnector?: boolean;
   /** Active context placement is rejected when the native write cannot bind
       the message to the live turn; context-or-queue sends then wait for idle. */
   readonly supportsActiveTurnInject?: boolean;
@@ -258,6 +260,9 @@ export interface EngineHost {
   /** send() accepts input into the engine's own queue while a turn is active
       or awaiting attention, preserving that turn until it finishes. */
   readonly supportsQueuedSend?: boolean;
+  /** A full native window keeps new sends in the journal until a vacancy. */
+  readonly inputWindowFull?: boolean;
+  onStateChange?(listener: (state: HostState) => void): () => void;
   /** The broker persists per-input native identity even with admission off.
       Queue attempts must keep observed turn fences out of payload identity. */
   readonly usesNativeInputIdentity?: boolean;

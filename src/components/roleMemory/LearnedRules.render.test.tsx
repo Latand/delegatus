@@ -8,7 +8,7 @@ import { installActEnv } from "@/test-helpers/actEnv";
 import { setLocale, translate } from "@/lib/i18n";
 import { profileView } from "@/lib/memory/profile";
 import type { MemoryProfileView } from "@/lib/memory/profileTypes";
-import { ROLE_MEMORY_BOUND, type RoleMemoryProjectView, type RuleView, type ScopeView } from "@/lib/memory/roleTypes";
+import { ROLE_MEMORY_BOUNDS, type RoleMemoryProjectView, type RuleView, type ScopeView } from "@/lib/memory/roleTypes";
 
 import { RuleSection, RulesWindow } from "./LearnedRules";
 import { predictedRules } from "./projectRules";
@@ -17,7 +17,7 @@ import { earlierTexts, levelReading, panelRuleOf, pressedView, rolePanelAnswer, 
 /* The operator asked for little text in the rules window, so a scope's size
    against its bound is shown only once the scope nears it. */
 
-const scope = (chars: number): ScopeView => ({ scope: "project:atlas", kind: "project", roleId: null, revision: 1, chars, bound: ROLE_MEMORY_BOUND, addedToday: 0, active: [], left: [] });
+const scope = (chars: number): ScopeView => ({ scope: "project:atlas", kind: "project", roleId: null, revision: 1, chars, bound: ROLE_MEMORY_BOUNDS.project, addedToday: 0, active: [], left: [] });
 const rule = (id: string, text = `Rule ${id} keeps its own words.`, roleId: string | null = "builder"): RuleView => ({ id, rule: text, why: `Why ${id} was left.`, state: "active", hints: [], roleId, fixRound: false, stageId: "build", fresh: false, createdAt: "2026-10-08T00:00:00.000Z", changedAt: "2026-10-08T00:00:00.000Z" });
 const levelScope = (name: string, kind: ScopeView["kind"], roleId: string | null, active: RuleView[], left: RuleView[] = []): ScopeView => ({ ...scope(100), scope: name, kind, roleId, active, left });
 
@@ -98,13 +98,13 @@ const section = (chars: number) => renderToStaticMarkup(
 
 test("a scope far from its bound shows no size", () => {
   setLocale("en");
-  for (const chars of [0, 630, ROLE_MEMORY_BOUND * 0.8 - 1]) expect(section(chars)).not.toContain("data-rules-size");
+  for (const chars of [0, 630, ROLE_MEMORY_BOUNDS.project * 0.8 - 1]) expect(section(chars)).not.toContain("data-rules-size");
 });
 
 test("a scope near its bound shows its fill", () => {
   setLocale("en");
-  expect(section(ROLE_MEMORY_BOUND * 0.8)).toContain("data-rules-size");
-  expect(section(ROLE_MEMORY_BOUND)).toContain(`${ROLE_MEMORY_BOUND.toLocaleString("en-US")} / ${ROLE_MEMORY_BOUND.toLocaleString("en-US")}`);
+  expect(section(ROLE_MEMORY_BOUNDS.project * 0.8)).toContain("data-rules-size");
+  expect(section(ROLE_MEMORY_BOUNDS.project)).toContain(`${ROLE_MEMORY_BOUNDS.project.toLocaleString("en-US")} / ${ROLE_MEMORY_BOUNDS.project.toLocaleString("en-US")}`);
 });
 
 test("an empty kind says it is empty once; a kind with rules shows its count once", () => {

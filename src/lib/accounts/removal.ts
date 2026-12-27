@@ -6,7 +6,7 @@ import { withAccountMutationLock } from "./accountMutation";
 import { stateDir } from "@/lib/configDir";
 import { accountLiveSessionKind, accountLiveWork, liveAccountConversationIds, type AccountLiveWorkItem, type AccountLivenessOptions, type ManagedAccountEngine } from "@/lib/agent/accountLiveness";
 import type { AgentEngine } from "@/lib/agent/cli";
-import { agentRegistry, RegistryWriterBusyError, type AccountPathRewrite, type AccountRetirementReport } from "@/lib/agent/registry";
+import { agentRegistry, isRegistryWriterBusyError, type AccountPathRewrite, type AccountRetirementReport } from "@/lib/agent/registry";
 
 export type { ManagedAccountEngine };
 export type AccountRemovalBlocker = "live_sessions" | "queued_pin" | "current_conversations" | "login_pending";
@@ -566,7 +566,7 @@ export function retireAccountInPlace(spec: {
   try {
     retirement = registry.retireAccountNow(spec.engine, spec.accountId, spec.fallbackAccountId);
   } catch (error) {
-    if (error instanceof RegistryWriterBusyError) throw new Error("the agent registry is busy; nothing was removed, try the removal again");
+    if (isRegistryWriterBusyError(error)) throw new Error("the agent registry is busy; nothing was removed, try the removal again");
     if (error instanceof Error && error.message === "account has live sessions") throw new AccountRemovalBlockedError(["live_sessions"]);
     if (error instanceof Error && error.message === "account has current conversations") throw new AccountRemovalBlockedError(["current_conversations"]);
     throw error;
@@ -871,7 +871,7 @@ export function removeManagedAccountIntoArchive(spec: ManagedAccountArchiveRemov
       } catch (error) {
         putHomeBack();
         spec.registry.journal(null);
-        if (error instanceof RegistryWriterBusyError) throw new Error("the agent registry is busy; nothing was removed, try the removal again");
+        if (isRegistryWriterBusyError(error)) throw new Error("the agent registry is busy; nothing was removed, try the removal again");
         if (error instanceof Error && error.message === "account has live sessions") throw new AccountRemovalBlockedError(["live_sessions"]);
         if (error instanceof Error && error.message === "account has current conversations") throw new AccountRemovalBlockedError(["current_conversations"]);
         throw error;

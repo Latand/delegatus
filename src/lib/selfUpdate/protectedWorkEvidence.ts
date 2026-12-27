@@ -1,12 +1,21 @@
+import { join } from "node:path";
+import { statePath } from "@/lib/configDir";
+import { readStableTailRecords } from "@/lib/scanner/activity";
+import { isAgentWorkRecord } from "@/lib/scanner/turnDuration";
+import { turnRecordTimestamp } from "@/lib/turnRecords";
+import { readRecipientPipelineEvidence } from "@/lib/state/sqliteStateStore";
+import { isPipeline } from "@/lib/pipelines/storedRecord";
 import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { codexSocketPath } from "@/lib/runtime/codexSocketTransport";
 import { agentRegistry } from "@/lib/agent/registry";
 import { loadFlow } from "@/lib/flows/store";
-import { latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection";
+import { recoverableRuntimeSwitch } from "@/lib/pipelines/runtimeSwitch";
+import { latestOperationalStageAttempt, sameActivation } from "@/lib/pipelines/attemptSelection";
 import { findPipelineRecord, loadPipelinesForList } from "@/lib/pipelines/store";
 import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
 import { restartCutEvidenceUnresolved, restartCutRecognized } from "@/lib/runtime/restartCutHold";
 import { structuredStartupAxis } from "@/lib/runtime/startupStatus";
+import { lookupOriginalSend } from "@/lib/runtime/sendSettlement";
 import { readHostTurnRecord } from "@/lib/runtime/eventStore";
 import { interruptionObligationDirectory, recipientInterruptionEvidence, REVIEWER_CUT_RESOLUTION, STAGE_CUT_RESOLUTION,
   type InterruptionObligation } from "@/lib/runtime/interruptionObligations";
@@ -15,11 +24,13 @@ import { dischargeReason, type CutIdentity, type WorkRow } from "./protectedWork
 
 type EvidencePorts = {
   hosts(): CutIdentity[];
+  archived?(sessions: string[]): Pipeline[];
   pipelines(): readonly Pipeline[];
   pipeline(id: string): Pipeline | null;
   flow?: typeof loadFlow;
   cuts(conversation: string): InterruptionObligation[];
-  delivered(conversation: string, key: string): boolean;
+  delivered(conversation: string, key: string, window: DeliveryWindow): boolean;
+  progress?: WorkEvidence["progress"];
   /** Startup finished, adoption included, and nothing holds the row. */
   recognitionComplete(hostKey: string): boolean;
   /** Startup asked the row for a cut and decided it; adoption may still run. */
@@ -39,16 +50,90 @@ export function hostTurnCompleted(row: Readonly<Pick<WorkRow, "hostKey" | "turnR
     && record.turn.closed?.by === "turn-ended" && record.turn.closed.status === "completed";
 }
 
+/** Only dated starts are authoritative. Replayed turn boundaries lack an
+ * accounting clock. A file append or a resume notice alone proves nothing. */
+export async function nativeWorkProgress(row: Readonly<WorkRow>, from: number, until: number,
+  transcriptPath: string, ledgers = statePath("structured-host-events")) {
+  const match = (row.hostKey ?? row.attemptKey)?.match(/^(claude|codex):(.+)$/);
+  if (!match || !row.conversationId || !(from < until)) return;
+  const [, engine, session] = match;
+  const inside = (value: unknown) => {
+    const at = turnRecordTimestamp(value);
+    return at !== null && at >= from && at < until;
+  };
+  const ledger = await readStableTailRecords(join(ledgers, encodeURIComponent(session) + ".jsonl"));
+  const codex = engine === "codex";
+  const starts = new Set<string>();
+  for (const event of ledger.records) {
+    if (!Number.isSafeInteger(event.seq) || typeof event.turnId !== "string" || !event.turnId
+      || event.turnId === row.turnRef || !inside(event.accountingAt)) continue;
+    if (event.kind === "turn-started") {
+      starts.add(event.turnId);
+    } else if (event.kind === "turn-ended") {
+      starts.delete(event.turnId);
+    } else if (event.kind === "item" && starts.has(event.turnId)) {
+      // Manual compaction also starts a native Codex turn. Wait for the
+      // user input item even when a sample falls just after the start.
+      if (codex) {
+        if ((event.item as { type?: unknown } | null)?.type === "userMessage"
+          && (event.phase === "started" || event.phase === "completed")) return recovered("A new turn started after restart");
+        continue;
+      }
+      // Claude announces stdin writes before the child consumes them.
+      if (event.phase !== "completed") continue;
+      const echo = event.deliveryEcho as { operationId?: unknown; at?: unknown } | undefined;
+      if (echo?.operationId === event.turnId && inside(echo.at)) return recovered("A new turn started after restart");
+    }
+  }
+  const tail = await readStableTailRecords(transcriptPath, 262_144, { backfill: row.backfill ?? null });
+  for (const record of tail.records) {
+    if (!inside(record.timestamp) || record.isApiErrorMessage || record.isSidechain || record.isMeta
+      || record.sessionId && record.sessionId !== session) continue;
+    // Ignore replayed input, tool results and engine housekeeping, even if
+    // they advance the scanner's general activity clock.
+    if (codex) {
+      const type = (record.payload as { type?: string } | null)?.type;
+      if (typeof type !== "string" || type.endsWith("_output") || type.endsWith("_end")) continue;
+    } else if (record.type !== "assistant") continue;
+    if (isAgentWorkRecord(record, codex)) return recovered("The agent wrote new work after restart");
+  }
+  if (tail.integrity === "complete" && tail.backfill
+    && (tail.backfill.before !== row.backfill?.before || tail.backfill.size !== row.backfill?.size)) {
+    return { backfill: tail.backfill };
+  }
+}
+
+type DeliveryWindow = { from: number; until: number; session?: string | null; launchId?: string | null };
+
+/** A reservation can outlive the generation or be redirected. Only the
+ * destination's dated receipt for the original key confirms dispatch. */
+export function protectedDelivery(registry: ReturnType<typeof agentRegistry>, conversation: string, key: string,
+  { from, until, session, launchId }: DeliveryWindow) {
+  const snapshot = registry.deliverySnapshotForMessageKey(conversation, key);
+  const found = lookupOriginalSend(snapshot, { conversationId: conversation, clientMessageId: key });
+  if (found.kind !== "found" || found.receipt.redirectedTo || found.receipt.conversationId !== conversation
+    || found.receipt.state !== "delivered" || !found.receipt.settledAt) return false;
+  const at = Date.parse(found.receipt.settledAt);
+  if (!(at >= from && at < until)) return false;
+  if (launchId && found.operationId !== `spawn_message_${launchId}`) return false;
+  const held = found.deliveryId ? snapshot.heldDeliveries[found.deliveryId] : undefined;
+  const target = held?.generationId ?? snapshot.deliveryOperationOwners[found.operationId]?.targetGenerationId;
+  return !!session && target === session;
+}
+
 const durable: EvidencePorts = {
+  archived: sessionIds => readRecipientPipelineEvidence(statePath("state.sqlite"), { ids: [], conversationIds: [], sessionIds })
+    .filter(row => row.collection === "pipelines_archive").map(row => {
+      if (!isPipeline(row.value) || row.value.id !== row.key) throw Error("Invalid archived pipeline");
+      return row.value;
+    }),
   hosts: () => agentRegistry().deploymentHostTurns(),
   pipelines: loadPipelinesForList,
   pipeline: findPipelineRecord,
   flow: loadFlow,
   cuts: conversation => recipientInterruptionEvidence(interruptionObligationDirectory(agentRegistry().filename), [conversation]).records,
-  delivered: (conversation, key) => {
-    const receipt = agentRegistry().deliveryAdmissionForKey(conversation, key);
-    return receipt.outcome === "admitted" && receipt.state === "delivered";
-  },
+  delivered: (conversation, key, window) => protectedDelivery(agentRegistry(), conversation, key, window),
+  progress: conversationProgress,
   completed: hostTurnCompleted,
   retained: row => {
     if (!row.hostKey || !row.process || row.claimEpoch === null) return false;
@@ -78,6 +163,31 @@ function staleStageHost(host: CutIdentity, lane: Pipeline | null): boolean {
   return !!bound && (bound !== latest || bound.verdict != null);
 }
 
+/** Orphan registry entries have lost their conversation membership. Match
+ * native sessions with the owning engine, retaining any ambiguous live use. */
+function staleSessions(hosts: CutIdentity[], lanes: readonly Pipeline[], ports: EvidencePorts) {
+  const keys = new Set(hosts.flatMap(host => !host.stage && !host.conversationId && host.hostKey ? [host.hostKey] : []));
+  const stale = new Set<string>();
+  if (!keys.size) return stale;
+  const current = new Set<string>();
+  const archived = ports.archived?.([...keys].map(key => key.slice(key.indexOf(":") + 1))) ?? [];
+  for (const lane of [...lanes, ...archived]) {
+    for (const run of lane.runs) {
+      const latest = run.attempts.findLast(attempt => !attempt.historical);
+      for (const attempt of run.attempts) {
+        if (!attempt.sessionId) continue;
+        const key = `${attempt.effectiveRole.engine}:${attempt.sessionId}`;
+        if (!keys.has(key)) continue;
+        if (lane.state === "completed" || lane.state === "closed" || attempt.verdict
+          || latest && attempt.n < latest.n) stale.add(key);
+        else current.add(key);
+      }
+    }
+  }
+  for (const key of current) stale.delete(key);
+  return stale;
+}
+
 function capture(ports: EvidencePorts): ReturnType<WorkEvidence["capture"]> {
   let identities: CutIdentity[] = [];
   const errors = new Set<string>();
@@ -86,9 +196,12 @@ function capture(ports: EvidencePorts): ReturnType<WorkEvidence["capture"]> {
   try {
     const pipelines = ports.pipelines();
     const lanes = new Map(pipelines.map(lane => [lane.id, lane]));
+    let stale = new Set<string>();
+    try { stale = staleSessions(identities, pipelines, ports); }
+    catch { errors.add("Stage cut inventory is unreadable"); }
     // Archived lanes are absent from the active list. Resolve only referenced ones.
     identities = identities.filter(host => {
-      if (!host.stage) return true;
+      if (!host.stage) return !!host.conversationId || !host.hostKey || !stale.has(host.hostKey);
       const id = host.stage.pipelineId;
       try {
         return !staleStageHost(host, lanes.get(id) ?? ports.pipeline(id));
@@ -112,7 +225,11 @@ function capture(ports: EvidencePorts): ReturnType<WorkEvidence["capture"]> {
         host.owner = "pipeline controller";
         host.watching = false;
       } else {
+        // Preserve the generation for native reads. A host key would also
+        // require an epoch and break the handoff's stage-only match.
+        const engine = attempt.effectiveRole?.engine;
         identities.push({ conversationId: attempt.conversationId, stage, hostKey: null, claimEpoch: null,
+          ...(engine && attempt.sessionId ? { attemptKey: `${engine}:${attempt.sessionId}` } : {}),
           turnRef: null, watching: false, owner: "pipeline controller" });
       }
     }
@@ -124,40 +241,56 @@ function capture(ports: EvidencePorts): ReturnType<WorkEvidence["capture"]> {
 const recovered = (reason: string) => ({ state: "recovered" as const, reason, watching: false });
 const givenUp = (reason: string) => ({ state: "given_up" as const, reason, watching: false });
 
+function sessionOf(row: Readonly<WorkRow>) {
+  return row.hostKey?.slice(row.hostKey.indexOf(":") + 1);
+}
+
 function stageOutcome(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next: number): WorkObservation | null {
   const stage = row.stage!;
   const lane = ports.pipeline(stage.pipelineId);
   const attempts = lane?.runs.find(run => run.stageId === stage.stageId)?.attempts;
   const attempt = attempts?.find(candidate => candidate.n === stage.attempt);
-  if (!attempt || row.conversationId && attempt.conversationId !== row.conversationId) return null;
+  if (!attempts || !attempt || attempt.historical || row.conversationId && attempt.conversationId !== row.conversationId) return null;
   const inWindow = (at?: string | null) => !!at && Date.parse(at) >= cutAt && Date.parse(at) < next;
   const delivered = (candidate: PipelineStageAttempt, key?: string) =>
-    !!key && !!candidate.conversationId && ports.delivered(candidate.conversationId, key);
+    !!key && !!candidate.conversationId && ports.delivered(candidate.conversationId, key, {
+      from: cutAt, until: next, session: candidate.sessionId ?? (candidate === attempt ? sessionOf(row) : null),
+      launchId: candidate === attempt ? null : candidate.launchId,
+    });
+  if (inWindow(attempt.report?.at)) return recovered("The interrupted attempt reported its outcome");
   const link = attempt.restartRecovery;
-  if (link?.replacementAttempt != null && inWindow(link.requestedAt)) {
-    const successor = attempts?.find(candidate => candidate.n === link.replacementAttempt
-      && candidate.restartRecovery?.replacedAttempt === attempt.n && candidate.restartRecovery.bootId === link.bootId);
-    if (successor?.report || successor?.launchId && delivered(successor, `spawn_${successor.launchId}`)) {
-      return recovered(`Replacement attempt ${successor.n} received its turn`);
+  const replacement = link && inWindow(link.requestedAt) ? link.replacementAttempt : undefined;
+  let successor: PipelineStageAttempt | undefined;
+  let later: PipelineStageAttempt | undefined;
+  // Retry and restart both preserve the incoming edge. A new review round
+  // can revisit this stage with different work. Stop at that boundary.
+  for (const candidate of attempts) {
+    if (candidate.historical || candidate.n <= attempt.n) continue;
+    if (!sameActivation(candidate.activatedBy ?? null, attempt.activatedBy ?? null)) break;
+    if (replacement != null && !successor) {
+      if (candidate.n !== replacement || candidate.restartRecovery?.replacedAttempt !== attempt.n
+        || candidate.restartRecovery.bootId !== link?.bootId) break;
+      successor = candidate;
+    } else later = candidate;
+    const label = candidate === successor ? "Replacement" : "Fresh";
+    if (inWindow(candidate.report?.at)) return recovered(`${label} attempt ${candidate.n} reported its outcome`);
+    if (candidate.launchId && delivered(candidate, `spawn_${candidate.launchId}`)) {
+      return recovered(`${label} attempt ${candidate.n} received its turn`);
     }
+  }
+  if (replacement != null) {
     if (successor && ["failed", "skipped", "needs_decision"].includes(successor.state)) {
       return givenUp(`Replacement attempt ${successor.n} ended ${successor.state} without confirmed delivery`);
     }
     if (lane?.state === "closed") return givenUp("The pipeline closed before the replacement received its turn");
-    return { watching: false, reason: `Replacement attempt ${link.replacementAttempt} has no confirmed delivery` };
+    return { watching: false, reason: `Replacement attempt ${replacement} has no confirmed delivery` };
   }
-  if (inWindow(attempt.report?.at)) return recovered("The interrupted attempt reported its outcome");
-  // A stage can recover without the restart link: its own verdict moved the
-  // lane on, or the controller started another attempt by another path.
-  if (attempt.verdict && inWindow(attempt.completedAt)) return recovered("The interrupted attempt settled its verdict");
-  const later = attempts?.find(candidate => candidate.n > attempt.n);
-  if (later) {
-    if (inWindow(later.report?.at) || later.launchId && delivered(later, `spawn_${later.launchId}`)) {
-      return recovered(`Fresh attempt ${later.n} received its turn`);
-    }
-    if (lane?.state !== "closed" && !["failed", "skipped", "needs_decision"].includes(later.state)) {
-      return { watching: false, reason: `Fresh attempt ${later.n} has no confirmed delivery` };
-    }
+  // A mechanical decision can still receive a lateStageReport.
+  const placeholder = attempt.verdict?.status === "needs_decision" && !attempt.verdict.findings?.length
+    && (attempt.pausedHostExit || recoverableRuntimeSwitch(attempt));
+  if (attempt.verdict && !placeholder && inWindow(attempt.completedAt)) return recovered("The interrupted attempt settled its verdict");
+  if (later && lane?.state !== "closed" && !["failed", "skipped", "needs_decision"].includes(later.state)) {
+    return { watching: false, reason: `Fresh attempt ${later.n} has no confirmed delivery` };
   }
   for (const resume of [attempt.restoreContinuation, attempt.severedTurn]) {
     const at = resume && ("cutAt" in resume ? resume.cutAt : resume.sightedAt);
@@ -218,6 +351,9 @@ function read(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next:
     : row.watching ? "Awaiting restart cut recognition" : "No recovery evidence for the captured turn" };
   const identity = { obligationId: cut.id, watching: false, stage: row.stage ?? cut.stage ?? null,
     owner: cut.stage ? "pipeline controller" as const : row.owner };
+  if (cut.resolvedAt && Date.parse(cut.resolvedAt) >= next) {
+    return { ...identity, reason: "The interruption was resolved outside this deployment" };
+  }
   if (cut.state === "delivered" && !cut.resolution?.includes("compacted")) {
     return { ...identity, ...recovered("The interruption continuation was delivered") };
   }
@@ -235,12 +371,25 @@ function read(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next:
     // Discharge can mean expiration, an explicit stop or a superseded generation.
     return { ...identity, ...givenUp(dischargeReason(cut.resolution)) };
   }
-  if (ports.delivered(row.conversationId, cut.id)) return { ...identity, ...recovered("The interruption continuation was delivered") };
+  if (ports.delivered(row.conversationId, cut.id, { from: cutAt, until: next, session: sessionOf(row) })) {
+    return { ...identity, ...recovered("The interruption continuation was delivered") };
+  }
   if (cut.state === "delivered") return { ...identity, reason: "Delivery evidence was compacted before arrival could be confirmed" };
   return { ...identity, reason: stage?.reason ?? (cut.state === "submitted" ? "Continuation queued without confirmed delivery" : "Continuation still owed") };
 }
 
 export function checkoutWorkEvidence(ports = durable): WorkEvidence {
   return { capture: () => capture(ports), read: (row, cutAt, next, successor) => read(ports, row, cutAt, next, successor),
-    cutsFinal: ports.cutsFinal };
+    cutsFinal: ports.cutsFinal, progress: ports.progress };
+}
+
+async function conversationProgress(row: Readonly<WorkRow>, from: number, until: number) {
+  const key = row.hostKey ?? row.attemptKey;
+  if (!row.conversationId || !key) return;
+  const id = row.conversationId as `conversation_${string}`;
+  const conversation = agentRegistry().conversation(id, { skipColdKeyInitialization: true });
+  if (!conversation || conversation.id !== id || conversation.supersededBy) return;
+  const generation = conversation.generations.find(item => `${conversation.engine}:${item.id}` === key);
+  if (!generation) return;
+  return nativeWorkProgress(row, from, until, generation.path);
 }

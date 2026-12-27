@@ -1,5 +1,5 @@
 import { isIssueDelivery } from "@/lib/forge/issueDelivery";
-import { isHostTerminationProgress } from "./hostTerminationProof";
+import { isHostTerminationProgress, isTerminationCursor } from "./hostTerminationProof";
 import { attemptAccountingSchema, laneClassSchema, repeatReasonSchema } from "./accounting";
 import { isTaskSummaryContent } from "@/lib/tasks/summary";
 import { isStagePromptContext } from "./prompts";
@@ -357,6 +357,7 @@ function isAttempt(value: unknown, index: number): boolean {
       && typeof (attempt.providerRecoveryBudget as Record<string, unknown>).startedAt === "string"
       && Number.isFinite(Date.parse((attempt.providerRecoveryBudget as Record<string, unknown>).startedAt as string))
     )) &&
+    (attempt.refusalExitProgress === undefined || isTerminationCursor(attempt.refusalExitProgress)) &&
     isProviderWait(attempt.providerWait) &&
     isRestoreContinuation(attempt.restoreContinuation) &&
     isRefusedStageReport(attempt.refusedReport) &&
@@ -1205,6 +1206,8 @@ function isPipelineShape(value: unknown): value is Pipeline {
     (pipeline.reviewPending === undefined || isReviewPending(pipeline.reviewPending)) &&
     (pipeline.reviewGrants === undefined || (Array.isArray(pipeline.reviewGrants) && pipeline.reviewGrants.every(isReviewGrant))) &&
     (pipeline.reviewAcceptances === undefined || (Array.isArray(pipeline.reviewAcceptances) && pipeline.reviewAcceptances.every(isReviewAcceptance))) &&
+    (pipeline.mergeHeldBy === undefined || pipeline.mergeHeldBy === "creator" || pipeline.mergeHeldBy === "project seat" || pipeline.mergeHeldBy === "operator") &&
+    (pipeline.mergeReleasedAt === undefined || typeof pipeline.mergeReleasedAt === "string" && Number.isFinite(Date.parse(pipeline.mergeReleasedAt))) &&
     (pipeline.merge === undefined || isPipelineMerge(pipeline.merge)) &&
     (pipeline.issueDelivery === undefined || (Array.isArray(pipeline.issueDelivery) && pipeline.issueDelivery.every(isIssueDelivery))) &&
     (pipeline.finishesTaskIds === undefined || (isStringList(pipeline.finishesTaskIds) && new Set(pipeline.finishesTaskIds).size === pipeline.finishesTaskIds.length)) &&

@@ -57,7 +57,7 @@ export type ProbeResult = { code: ProbeCode; catalog?: Catalog; containmentReaso
 export type VoiceToolServer = Omit<VoiceToolProposal, "name"> & {
   generation: number;
   owner: "installation"; audience: ["voice"]; state: "pending" | "enabled" | "disabled" | "rejected" | "changed";
-  proposedBy: { kind: "conversation" | "operator"; conversationId: string | null; at: string };
+  proposedBy: { kind: "conversation" | "operator"; conversationId: string | null; at: string; scope?: string };
   approval: { by: "operator"; at: string; digest: string; mac?: string } | null;
   tools: Record<string, { enabled: boolean; acts: boolean }>;
   catalog: Catalog | null; lastDryRun: { code: ProbeCode; at: string; digest: string; runId?: string; containmentReason?: ContainmentReason; confirmation?: UncontainedConfirmation } | null;

@@ -1023,6 +1023,30 @@ test("terminal seat launches deny native questions while worker launches stay un
 });
 
 
+test("a terminal worker keeps its message refusal beside the cleanup and memory hooks", async () => {
+  const home = path.join(SANDBOX, "worker-terminal-policy");
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(home, "config.toml"), "[mcp_servers]\n");
+  const binary = path.join(SANDBOX, "codex-worker-mcp-stub");
+  fs.writeFileSync(binary, "#!/bin/sh\nprintf '[{\"name\":\"viewer\"}]'\n", { mode: 0o755 });
+  const previousBinary = process.env.LLV_CODEX_BINARY;
+  process.env.LLV_CODEX_BINARY = binary;
+  try {
+    const options = { codexHome: home, launchedWorker: { launcherConversationId: "conversation_launcher", agentRole: null } };
+    for (const spec of [freshSpecFor("codex", SANDBOX, options), resumeSpecForSession("codex", randomUUID(), SANDBOX, home, options)!]) {
+      const command = withSpawnCapability(spec, "a".repeat(43), { ...process.env, LLV_VIEWER_PORT: "1" }).command;
+      // Codex keeps the last value of a repeated setting, so that one must hold every hook.
+      const last = (setting: string) => command.slice(command.lastIndexOf(`hooks.${setting}=`)).split(" '-c' ")[0]!;
+      expect(last("PreToolUse")).toContain("exec_command");
+      expect(last("PreToolUse")).toContain('matcher="send_message_to_user_async"');
+      for (const key of ["pre_tool_use:0:0", "pre_tool_use:1:0", "user_prompt_submit:0:0"]) expect(last("state")).toContain(key);
+    }
+  } finally {
+    if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY;
+    else process.env.LLV_CODEX_BINARY = previousBinary;
+  }
+});
+
 for (const engine of ["claude", "codex"] as const) test(`${engine} terminal boundaries remove operator credentials and preserve child input`, async () => {
   const { resolveBinary, shellQuote } = await import("./cli");
   const home = path.join(SANDBOX, `operator-credentials-${engine}`);

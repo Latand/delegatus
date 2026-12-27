@@ -9,7 +9,7 @@ import { agentRegistry, DeliveryReservationConflictError, type AgentRegistry, ty
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { claimMessageAuthor, refuseAnonymous, settleMessageAuthor, teamActor } from "@/lib/team";
-import { admitConversationMember } from "@/lib/team/authorship";
+import { admitConversationMember, personMessageOrigin } from "@/lib/team/authorship";
 import type { TeamActor } from "@/lib/team/contract";
 import { limitedImageReach } from "@/lib/team/workspaceRoute";
 import { ATTACHMENT_OUTSIDE_PROJECT } from "@/lib/tasks/attachmentModel";
@@ -21,6 +21,7 @@ import type { RuntimeOperationResult } from "./contracts";
 import { nativeQueueDeliveryKey } from "./deliveryDedup";
 import { API_CLIENT_ORIGIN } from "./messageOrigin";
 import { agentMessageOrigin } from "./agentMessageAuthor";
+import { admitAgentInput } from "./telegramAuthority";
 import { imageWithinProjects, noteConversationImages } from "./imageProjects";
 import { isRuntimeHostTransportFailure, RuntimeHostUnavailableError, runtimeHostClient, type RuntimeHostClient } from "./client";
 import { ownedDeliveryProgressStore, recordDeliveryIngress, type DeliveryProgressRecord } from "./deliveryProgress";
@@ -98,13 +99,14 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
     /* #1117: this route is the operator's own composer surface, exactly as
        `/api/runtime/send` is, so authorship is stamped HERE and never read off
        the body — a queued message keeps the same provenance a sent one has,
-       the operator's only from a Viewer page. */
+       the operator's only from a Viewer page. A signed-in person is named by
+       their session, never by a request header they write. */
     let agentOrigin = API_CLIENT_ORIGIN;
     if (person.kind === "agent") {
       try { agentOrigin = agentMessageOrigin(agentRegistry().readOnlySnapshot(), person.conversationId); }
       catch { agentOrigin = { kind: "agent", role: "agent", conversationId: person.conversationId }; }
     }
-    body = { ...payload, origin: operatorBrowserRequest(request) ? { kind: "operator" } : agentOrigin };
+    body = { ...payload, origin: person.kind === "member" || operatorBrowserRequest(request) ? personMessageOrigin(person) : agentOrigin };
     if (Array.isArray(payload.images) && payload.images.some((image) => image && typeof image === "object" && "base64" in image)) {
       const admitted = dependencies.admitImages(payload.images);
       if (admitted.error) return NextResponse.json({ error: admitted.error.error }, { status: admitted.error.status });
@@ -234,7 +236,10 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
         recordDeliveryIngress(owner.command.operationId, ingressAt, progress);
       }
       if (command.kind === "native-queue" && (command.action === "add" || command.action === "update")) {
-        try { admitConversationMember(person, command.conversationId); }
+        try {
+          admitConversationMember(person, command.conversationId);
+          command = { ...command, origin: admitAgentInput(id => agentRegistry().conversation(id as ViewerConversationId), command.origin, command.conversationId) };
+        }
         catch {
           outcome = "refused";
           if (owner) await endRow(owner.command.operationId, "conversation authority could not be recorded");

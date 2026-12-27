@@ -8,12 +8,18 @@ export const hostTerminationKey = (host: PipelineStageHostRef) => crypto.createH
 
 export function isHostTerminationProgress(value: unknown): value is Record<string, HostTerminationProgress> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
-    && Object.entries(value).every(([key, item]) => /^[a-f0-9]{64}$/.test(key) && item && typeof item === "object"
+    && Object.entries(value).every(([key, item]) => /^[a-f0-9]{64}$/.test(key) && isTerminationCursor(item));
+}
+
+export function isTerminationCursor(value: unknown): value is HostTerminationProgress {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const item = value as HostTerminationProgress;
+  return typeof item.source === "string"
       && /^[a-f0-9]{64}$/.test(item.source) && Number.isSafeInteger(item.next) && item.next >= 0
       && (item.generationNext === undefined || Number.isSafeInteger(item.generationNext) && item.generationNext >= 0)
-      && (item.sequence === undefined || /^[a-f0-9]{64}$/.test(item.sequence))
+      && (item.sequence === undefined || typeof item.sequence === "string" && /^[a-f0-9]{64}$/.test(item.sequence))
       && (item.targetPathMatched === undefined || typeof item.targetPathMatched === "boolean")
-      && (item.identitySeen === undefined || typeof item.identitySeen === "boolean"));
+      && (item.identitySeen === undefined || typeof item.identitySeen === "boolean");
 }
 
 // Scoped to the exact mutable row. Validation runs synchronously inside the

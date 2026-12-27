@@ -1,12 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { statePath } from "@/lib/configDir";
-import { attemptTempJournalPath, readAttemptTempTrash } from "@/lib/tempSweep";
+import { attemptParentBinding, attemptTempJournalPath, readAttemptTempTrash, retireEmptyAttemptJournal } from "@/lib/tempSweep";
 import { writeJsonDurably } from "@/lib/state/durableJson";
-import { processIdentityProvenDead, type ProcessIdentity } from "@/lib/processIdentity";
+import { processIdentityProvenDead, sameRecordedProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
 
-type Claim = { directories: string[]; revision: string; owner: ProcessIdentity };
+// A null admission keeps the recovery fence after the remover has returned.
+type Binding = { admission: string | null; parent: string | null; identity?: string };
+type Claim = { directories: string[]; bindings?: Record<string, Binding>; revision: string; owner: ProcessIdentity };
 
 /** Called only by the serialized sweep after its removal has settled without
  * dispatch or error. Preserve a refused replay's surviving tree, then cancel
@@ -46,16 +48,26 @@ export function hasAttemptRetirementClaim(pipelineId: string) {
   return fs.existsSync(claimPath(pipelineId));
 }
 
+function cleared(claim: Claim, directory: string) {
+  const binding = claim.bindings?.[directory];
+  return retireEmptyAttemptJournal(directory, binding?.identity, binding?.parent);
+}
+
+function ownerProvenDead(owner: ProcessIdentity) {
+  return owner && Number.isSafeInteger(owner.pid) && owner.pid > 0
+    && (owner.startIdentity === null || typeof owner.startIdentity === "string" && owner.startIdentity.length > 0)
+    && processIdentityProvenDead(owner);
+}
+
 /** Called by every pipeline writer under its existing state lease. Claim
  * admission uses that same lease, but no lease survives content removal. */
 export function assertPipelineNotRetiring(pipelineId: string, revision: () => string) {
   const file = claimPath(pipelineId);
   if (!fs.existsSync(file)) return;
   const claim = JSON.parse(fs.readFileSync(file, "utf8")) as Claim;
-  // A crash after forgetting the ledger row has no candidate left to visit.
-  // With no journal and a proven-dead owner, no removal can still dispatch.
-  if (claim.owner && processIdentityProvenDead(claim.owner)
-    && !claim.directories.some(directory => fs.existsSync(attemptTempJournalPath(directory)))) {
+  // The ledger may already have forgotten this root. Recover the gap
+  // between the remover's last unlink and cancellation of its intent.
+  if (ownerProvenDead(claim.owner) && claim.directories.every(directory => cleared(claim, directory))) {
     fs.unlinkSync(file); return;
   }
   if (claim.revision !== revision()) throw new Error("pipeline attempt retirement pending; retry after recovery");
@@ -66,16 +78,58 @@ export function assertPipelineNotRetiring(pipelineId: string, revision: () => st
  * while independent namespaces of this lane can still retire. */
 export function admitAttemptRetirement(pipelineId: string, directory: string, revision: string, owner: ProcessIdentity): () => void {
   const file = claimPath(pipelineId);
-  let directories: string[] = [];
+  const directories: string[] = [];
+  const bindings: Record<string, Binding> = {};
   if (fs.existsSync(file)) {
     const prior = JSON.parse(fs.readFileSync(file, "utf8")) as Claim;
-    directories = prior.directories.filter(item => fs.existsSync(attemptTempJournalPath(item)));
+    const dead = ownerProvenDead(prior.owner);
+    const sameOwner = prior.owner && owner.startIdentity && sameRecordedProcessIdentity(owner, prior.owner);
+    if (!dead && !sameOwner
+      && !prior.directories.every(root => prior.bindings?.[root]?.admission === null))
+      throw new Error("pipeline attempt retirement pending; retry after recovery");
+    for (const root of prior.directories) {
+      const binding = prior.bindings?.[root];
+      // A later sweep may have finished a released quarantine. Only dead
+      // owner recovery may cancel a journal that still exists here.
+      if (dead && binding) binding.admission = null;
+      if (root !== directory && (dead || binding?.admission === null)) {
+        const pending = !dead && fs.lstatSync(attemptTempJournalPath(root), { throwIfNoEntry: false });
+        if (!pending && cleared(prior, root)) continue;
+      }
+      directories.push(root);
+      if (binding) bindings[root] = binding;
+    }
   }
-  directories = [...new Set([...directories, directory])];
-  writeJsonDurably(file, { directories, revision, owner });
+  const parent = attemptParentBinding(directory);
+  const original = fs.lstatSync(directory, { throwIfNoEntry: false });
+  const identity = original && `${original.dev}:${original.ino}`;
+  const prior = bindings[directory];
+  if (prior && (prior.parent !== parent || prior.identity && identity && prior.identity !== identity))
+    throw new Error("pipeline attempt retirement pending; retry after recovery");
+  if (!directories.includes(directory)) directories.push(directory);
+  const admission = randomUUID();
+  bindings[directory] = { admission, parent, identity: prior?.identity ?? identity };
+  const claim = { directories, bindings, revision, owner };
+  writeJsonDurably(file, claim);
   return () => {
-    directories = directories.filter(item => fs.existsSync(attemptTempJournalPath(item)));
-    if (directories.length) writeJsonDurably(file, { directories, revision, owner });
+    // Only this visit can cancel its own settled refusal (original restored
+    // or never moved). A sibling's original still fences the next write.
+    if (attemptParentBinding(directory) !== parent || !fs.existsSync(file)) return;
+    const latest = JSON.parse(fs.readFileSync(file, "utf8")) as Claim;
+    const binding = latest.bindings?.[directory];
+    if (!binding || binding.admission !== admission) return;
+    if (fs.lstatSync(attemptTempJournalPath(directory), { throwIfNoEntry: false })) {
+      binding.admission = null;
+      writeJsonDurably(file, latest);
+      return;
+    }
+    const current = fs.lstatSync(directory, { throwIfNoEntry: false });
+    if (current) {
+      if (binding.identity && binding.identity !== `${current.dev}:${current.ino}`) return;
+    } else if (!cleared(latest, directory)) return;
+    latest.directories = latest.directories.filter(root => root !== directory);
+    delete latest.bindings?.[directory];
+    if (latest.directories.length) writeJsonDurably(file, latest);
     else fs.unlinkSync(file);
   };
 }

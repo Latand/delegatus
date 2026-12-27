@@ -7,64 +7,64 @@
     "light": {
       "railOpen": {
         "state": "open",
-        "footerHeight": 293,
+        "footerHeight": 168,
         "toggle": {
-          "width": 247,
-          "height": 30,
+          "width": 223,
+          "height": 28,
           "text": "System"
         },
-        "railText": "SystemRAM9.0 GiB freeSwap1.0 GiB usedcaptured 32s agoClaudeAccountsno data yetCodexAccountsLoading account limits…TelegramNot connected",
+        "railText": "SystemAccountsno data yetAccounts…TelegramNot connectedRAM23 GiB / 32 GiBSwap1.0 GiB / 8.0 GiB",
         "subtrees": 2,
-        "listHeight": 521
+        "listHeight": 556
       },
       "railFolded": {
         "state": "folded",
-        "footerHeight": 30,
+        "footerHeight": 37,
         "toggle": {
-          "width": 247,
-          "height": 30,
+          "width": 223,
+          "height": 28,
           "text": "System"
         },
         "railText": "System",
         "subtrees": 0,
-        "listHeight": 785
+        "listHeight": 687
       },
       "seatOpen": {
         "collapsed": false,
-        "height": 270,
+        "height": 675,
         "fold": {
-          "width": 68,
+          "width": 69,
           "height": 28,
           "text": "Fold",
           "expanded": "true"
         },
-        "stateWord": "live",
+        "stateWord": "working",
         "conversations": 1,
         "draft": ""
       },
       "seatFolded": {
         "collapsed": true,
-        "height": 48,
+        "height": 42,
         "fold": {
-          "width": 80,
+          "width": 81,
           "height": 28,
           "text": "Unfold",
           "expanded": "false"
         },
-        "stateWord": "live",
+        "stateWord": "working",
         "conversations": 1,
         "draft": "half a thought"
       },
       "seatBack": {
         "collapsed": false,
-        "height": 270,
+        "height": 675,
         "fold": {
-          "width": 68,
+          "width": 69,
           "height": 28,
           "text": "Fold",
           "expanded": "true"
         },
-        "stateWord": "live",
+        "stateWord": "working",
         "conversations": 1,
         "draft": "half a thought"
       }
@@ -72,64 +72,64 @@
     "dark": {
       "railOpen": {
         "state": "open",
-        "footerHeight": 293,
+        "footerHeight": 168,
         "toggle": {
-          "width": 247,
-          "height": 30,
+          "width": 223,
+          "height": 28,
           "text": "System"
         },
-        "railText": "SystemRAM9.0 GiB freeSwap1.0 GiB usedcaptured 32s agoClaudeAccountsno data yetCodexAccountsLoading account limits…TelegramNot connected",
+        "railText": "SystemAccountsno data yetAccounts…TelegramNot connectedRAM23 GiB / 32 GiBSwap1.0 GiB / 8.0 GiB",
         "subtrees": 2,
-        "listHeight": 521
+        "listHeight": 556
       },
       "railFolded": {
         "state": "folded",
-        "footerHeight": 30,
+        "footerHeight": 37,
         "toggle": {
-          "width": 247,
-          "height": 30,
+          "width": 223,
+          "height": 28,
           "text": "System"
         },
         "railText": "System",
         "subtrees": 0,
-        "listHeight": 785
+        "listHeight": 687
       },
       "seatOpen": {
         "collapsed": false,
-        "height": 270,
+        "height": 675,
         "fold": {
-          "width": 68,
+          "width": 69,
           "height": 28,
           "text": "Fold",
           "expanded": "true"
         },
-        "stateWord": "live",
+        "stateWord": "working",
         "conversations": 1,
         "draft": ""
       },
       "seatFolded": {
         "collapsed": true,
-        "height": 48,
+        "height": 42,
         "fold": {
-          "width": 80,
+          "width": 81,
           "height": 28,
           "text": "Unfold",
           "expanded": "false"
         },
-        "stateWord": "live",
+        "stateWord": "working",
         "conversations": 1,
         "draft": "half a thought"
       },
       "seatBack": {
         "collapsed": false,
-        "height": 270,
+        "height": 675,
         "fold": {
-          "width": 68,
+          "width": 69,
           "height": 28,
           "text": "Fold",
           "expanded": "true"
         },
-        "stateWord": "live",
+        "stateWord": "working",
         "conversations": 1,
         "draft": "half a thought"
       }

@@ -37,6 +37,8 @@ import {
   parseRuntimeScope,
   runtimeIdempotencyKeyAdmissible,
   runtimePresentationReceipt,
+  INPUT_WINDOW_RECHECK_MS,
+  pristineJournalAdmission,
   runtimeScopeKey,
   type RuntimeAttention,
   type RuntimeDeliveryAction,
@@ -616,6 +618,8 @@ export class RuntimeJournal {
   private readonly now: () => number;
   private readonly structuredHosts: boolean;
   private readonly secretKey: Buffer;
+  private effectPublished = false;
+  private effectWake: (() => void) | null = null;
   private readonly waiters = new Set<() => void>();
   private fault: string | null = null;
   // Only the full and summary representations are retained. Targeted voice
@@ -1389,8 +1393,7 @@ export class RuntimeJournal {
       const row = this.db.query<{ request_json: string; receipt_json: string }, [string]>("SELECT request_json, receipt_json FROM operations WHERE operation_id = ?").get(operationId);
       if (!row) throw new Error("runtime operation is unknown");
       const previous = JSON.parse(row.receipt_json) as RuntimeOperationReceipt;
-      if (options.requirePristineAdmission && (previous.revision !== 1
-        || previous.deliveryUnverified === true || previous.reason === "delivery-auto-retry")) {
+      if (options.requirePristineAdmission && !pristineJournalAdmission(previous)) {
         throw new Error("runtime operation is no longer a pristine admission");
       }
       const command = JSON.parse(row.request_json) as RuntimeOperationCommand;
@@ -1452,6 +1455,12 @@ export class RuntimeJournal {
       } else if (nativeCommand) {
         throw new Error("native queue operations require their native transition and recovery path");
       }
+      // Annotate a queued send once, under the same CAS as its claim.
+      // Never allow another patch or an old retry to rewrite its evidence.
+      const windowWait = this.structuredHosts && command.kind === "send" && status === "queued"
+        && previous.status === "queued" && previous.reason !== "input-window-full"
+        && details.reason === "input-window-full" && Object.keys(details).length === 1
+        && options.fromStatuses?.includes("queued");
       const discarding = (command.kind === "send" || command.kind === "steer")
         && status === "failed"
         && details.reason === RUNTIME_DELIVERY_DISCARDED_REASON;
@@ -1475,7 +1484,7 @@ export class RuntimeJournal {
         if (options.fromStatuses && !options.fromStatuses.includes(previous.status)) {
           throw new Error("runtime operation moved before its transition");
         }
-        if (previous.status === status && !nativeTransition) {
+        if (previous.status === status && !nativeTransition && !windowWait) {
           this.db.exec("COMMIT");
           return { operationId, receipt: previous, replayed: true };
         }
@@ -1512,7 +1521,7 @@ export class RuntimeJournal {
         throw new Error(MODEL_CHANGE_AWAITS_CONTEXT);
       }
       const queueing = status === "queued"
-        && (previous.status === "delivering" || previous.status === "applying"
+        && (windowWait || previous.status === "delivering" || previous.status === "applying"
           || (this.structuredHosts && previous.status === "pending"));
       const beginning = (previous.status === "pending" || previous.status === "queued")
         && (status === "delivering" || (command.kind === "reconfigure" && status === "applying"));
@@ -1965,6 +1974,8 @@ export class RuntimeJournal {
   /** Older receipts recover kill authorship from their durable command. Audit
       events and their hashes remain intact; reasons never classify an origin. */
   private presentReceipt(receipt: RuntimeOperationReceipt): RuntimeOperationReceipt {
+    if (receipt.status === "queued" && receipt.reason === "input-window-full"
+      && this.now() - Date.parse(receipt.at) >= INPUT_WINDOW_RECHECK_MS) return { ...receipt, inputWindowOverdue: true };
     if (receipt.kind !== "kill" || receipt.origin !== undefined) return receipt;
     const row = this.db.query<{ automatic: number | null }, [string]>(`
       SELECT json_type(request_json, '$.onlyIfIdle') = 'object' AS automatic
@@ -2372,12 +2383,23 @@ export class RuntimeJournal {
   /** Register before accepting publications. This durable prefix hold also
    * protects appends made during restart before the consumer is reconstructed.
    * A new consumer starts at the retained anchor; registration never resets it. */
-  registerConsumer(consumer: string): void {
+  registerConsumer(consumer: string, onEffect?: () => void): void {
     this.assertHealthy();
     if (!consumer.trim()) throw new Error("runtime consumer name is required");
     this.db.query(`INSERT INTO consumer_cursors(consumer, completed_seq)
       VALUES (?, CAST((SELECT value FROM journal_meta WHERE key = 'anchor_seq') AS INTEGER))
       ON CONFLICT(consumer) DO NOTHING`).run(consumer);
+    // Runtime effects can be nested in any publication. Wake only after its
+    // transaction commits, through the same notification as replay readers.
+    if (onEffect) {
+      if (this.effectWake) this.waiters.delete(this.effectWake);
+      this.effectWake = () => {
+        if (!this.effectPublished) return;
+        this.effectPublished = false;
+        onEffect();
+      };
+      this.waiters.add(this.effectWake);
+    }
   }
 
   consumerCompleted(eventId: string, consumer: string, eventSeq?: number): boolean {
@@ -2394,13 +2416,19 @@ export class RuntimeJournal {
   }
 
   markConsumerCompleted(eventId: string, consumer: string): void {
+    this.markConsumerBatch([eventId], consumer);
+  }
+
+  markConsumerBatch(eventIds: readonly string[], consumer: string): void {
     this.assertHealthy();
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.registerConsumer(consumer);
-      this.db.query(`INSERT INTO consumer_checkpoints(event_id, consumer, completed_at)
+      const insert = this.db.query(`INSERT INTO consumer_checkpoints(event_id, consumer, completed_at)
         SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM events WHERE event_id = ?)
-        ON CONFLICT(event_id, consumer) DO NOTHING`).run(eventId, consumer, this.now(), eventId);
+        ON CONFLICT(event_id, consumer) DO NOTHING`);
+      const at = this.now();
+      for (const id of eventIds) insert.run(id, consumer, at, id);
       // Recursive projections may finish before their parent. Only advance over
       // a contiguous completed prefix, preserving every hole for ordered replay.
       const pending = this.db.query<{ seq: number }, [number, string]>(`
@@ -2417,18 +2445,18 @@ export class RuntimeJournal {
     }
   }
 
-  unconsumedEvents(consumer: string, limit = 128): RuntimeEvent[] {
+  unconsumedEvents(consumer: string, limit = 128, through = Number.MAX_SAFE_INTEGER): RuntimeEvent[] {
     this.assertHealthy();
-    return this.db.query<EventRow, [number, string, number]>(`
+    return this.db.query<EventRow, [number, number, string, number]>(`
       SELECT events.* FROM events
-      WHERE events.seq > ? AND NOT EXISTS (
+      WHERE events.seq > ? AND events.seq <= ? AND NOT EXISTS (
         SELECT 1 FROM consumer_checkpoints
         WHERE consumer_checkpoints.event_id = events.event_id
           AND consumer_checkpoints.consumer = ?
       )
       ORDER BY events.seq
       LIMIT ?
-    `).all(this.consumerCursor(consumer), consumer, Math.min(Math.max(limit, 1), 128)).map(toEvent);
+    `).all(this.consumerCursor(consumer), through, consumer, Math.min(Math.max(limit, 1), 128)).map(toEvent);
   }
 
   claimHostEpoch(): number {
@@ -3025,6 +3053,7 @@ export class RuntimeJournal {
     this.metaSet("seq", String(seq));
     this.metaSet("published_seq", String(seq));
     this.metaSet("hash", hash);
+    if (input.producer.kind === "runtime-effect") this.effectPublished = true;
     return toEvent(event);
   }
 

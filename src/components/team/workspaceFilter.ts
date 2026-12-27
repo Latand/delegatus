@@ -11,9 +11,14 @@ import type { MemberColor, Workspace, WorkspacesView } from "@/lib/team/contract
 
 export type TeamWorkspaces = WorkspacesView & { mode: "team" };
 
-/** `"all"`, or a workspace id. */
+/** `"all"`, a workspace id, or, on the desktop, `"unassigned"`. */
 export type CurrentWorkspace = string;
 export const ALL_WORKSPACES = "all";
+/** The projects that stand in no workspace: a choice of the desktop sidebar's menu. The phone has no such row and reads it as All. */
+export const UNASSIGNED_WORKSPACE = "unassigned";
+
+/** Whether the choice shows a project. */
+export interface WorkspaceScope { has: (project: string) => boolean }
 
 function index(view: TeamWorkspaces): Map<string, string> {
   const placed = new Map<string, string>();
@@ -28,14 +33,23 @@ export function effectiveWorkspace(view: TeamWorkspaces | null, stored: string |
   return view.workspaces.some((workspace) => workspace.id === stored) ? stored : ALL_WORKSPACES;
 }
 
+/** The desktop's reading of the stored choice, which can also be Unassigned. */
+export function desktopWorkspace(view: TeamWorkspaces | null, stored: string | null): CurrentWorkspace {
+  return view && stored === UNASSIGNED_WORKSPACE ? UNASSIGNED_WORKSPACE : effectiveWorkspace(view, stored);
+}
+
 export function workspaceOf(view: TeamWorkspaces | null, project: string): string | null {
   if (!view) return null;
   return view.workspaces.find((workspace) => workspace.projects.includes(project))?.id ?? null;
 }
 
 /** The projects the choice shows; null means All, which shows everything. */
-export function workspaceScope(view: TeamWorkspaces | null, current: CurrentWorkspace): ReadonlySet<string> | null {
-  const id = effectiveWorkspace(view, current);
+export function workspaceScope(view: TeamWorkspaces | null, current: CurrentWorkspace): WorkspaceScope | null {
+  const id = desktopWorkspace(view, current);
+  if (id === UNASSIGNED_WORKSPACE) {
+    const placed = index(view!);
+    return { has: (project) => !placed.has(project) };
+  }
   if (id === ALL_WORKSPACES) return null;
   return new Set(view!.workspaces.find((workspace) => workspace.id === id)!.projects);
 }
@@ -45,9 +59,9 @@ export function workspaceScope(view: TeamWorkspaces | null, current: CurrentWork
     to its workspace, or to All when it is Unassigned, so the selected row is
     always in the rail. The Overview moves nothing. */
 export function followSelection(view: TeamWorkspaces | null, current: CurrentWorkspace, selected: string): CurrentWorkspace {
-  const id = effectiveWorkspace(view, current);
+  const id = desktopWorkspace(view, current);
   if (id === ALL_WORKSPACES || selected === OVERVIEW || !selected) return id;
-  return workspaceOf(view, selected) ?? ALL_WORKSPACES;
+  return workspaceOf(view, selected) ?? (id === UNASSIGNED_WORKSPACE ? id : ALL_WORKSPACES);
 }
 
 export interface WorkspaceSection<T> {

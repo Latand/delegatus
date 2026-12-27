@@ -48,6 +48,16 @@ export function parkedCodexRefusal(attempt: PipelineStageAttempt): boolean {
     && Boolean(attempt.error) && recovery.summary === attempt.error;
 }
 
+/** A Codex refusal the controller is still recovering: the attempt runs, its
+ * cut is unanswered, and nothing has settled the stage. */
+export function runningCodexRefusal(attempt: PipelineStageAttempt): boolean {
+  const wait = attempt.providerWait;
+  return attempt.state === "running" && attempt.effectiveRole.engine === "codex" && !attempt.completedAt
+    && !attempt.historical && !attempt.report && !attempt.verdict && !attempt.paneId
+    && !!wait && !wait.actionAt && !wait.stageRetry && !wait.retryCancelled
+    && wait.condition.kind === "other" && wait.condition.label === CODEX_CYBERSECURITY_REFUSAL;
+}
+
 /** A repair may be reserved by a later stage and dispatched to an earlier
  * producer. A decision park keeps its ordinary idle interval until the engine
  * reserves a fresh attempt. Switch custody covers both endpoints until the
@@ -149,8 +159,13 @@ export function providerRecoveryAttempt(
     && retry.detail === pipeline.stateDetail && retry.detail === attempt.error
     && (wait.condition.kind === "usage_limit" || retry.fallback === false);
   if (wait.condition.label === CODEX_CYBERSECURITY_REFUSAL) {
-    return ref.launchId && ref.launchId === attempt.launchId && ref.launchId === target.launchId
-      && pipeline.state === "needs_decision" && attempt.error === pipeline.stateDetail && parkedCodexRefusal(attempt) ? attempt : null;
+    if (!ref.launchId || ref.launchId !== attempt.launchId || ref.launchId !== target.launchId) return null;
+    // The controller relaunches a running refusal only after this exact
+    // launch's idle host is stopped, so the running cut authorizes that stop.
+    if (pipeline.state === "running" && attempt.state === "running") {
+      return runningCodexRefusal(attempt) ? attempt : null;
+    }
+    return pipeline.state === "needs_decision" && attempt.error === pipeline.stateDetail && parkedCodexRefusal(attempt) ? attempt : null;
   }
   if (ref.launchId !== undefined) return null;
   return running || parked || parkedProviderError(pipeline, attempt) ? attempt : null;
@@ -167,7 +182,7 @@ export function providerRecoveryTurnMatches(attempt: PipelineStageAttempt, evide
     && condition.label === CODEX_WORKSPACE_REQUIREMENTS_FAILURE && cut.text === redactBounded(notice.text, 300);
   // Native output closes the requested cut in record order, including output
   // that shares the refusal timestamp or carries no timestamp.
-  if (parkedCodexRefusal(attempt) && (condition.label !== cut.condition.label || cut.text !== redactBounded(notice.text, 300)
+  if ((parkedCodexRefusal(attempt) || runningCodexRefusal(attempt)) && (condition.label !== cut.condition.label || cut.text !== redactBounded(notice.text, 300)
     || evidence.requestedCutOpen !== true
     || (evidence.automaticPromptAfterCut ?? evidence.prompts?.some(prompt => prompt.origin !== "external" && prompt.ts > cut.turnTs)))) return false;
   return (condition.kind === cut.condition.kind || retainedWorkspaceFailure)

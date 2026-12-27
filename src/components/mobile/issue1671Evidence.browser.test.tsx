@@ -292,7 +292,7 @@ describe("projects sheet system line", () => {
   const gib = 2 ** 30;
   const readings = {
     sessions: [],
-    system: { ramTotal: 16 * gib, ramAvailable: 6 * gib, swapTotal: 8 * gib, swapUsed: 1.5 * gib, loadAverage: 3.2, cpuCores: 8, capturedAt: "2026-11-30T10:00:00Z" },
+    system: { ramTotal: 16 * gib, ramAvailable: 6 * gib, swapTotal: 8 * gib, swapUsed: 5.2 * gib, loadAverage: 3.2, cpuCores: 8, capturedAt: "2026-11-30T10:00:00Z" },
     viewer: { rssBytes: 1.4 * gib, swapBytes: 0, procCount: 4, processes: [] },
     servicePriority: { viewer: { cpu: 100, io: 100 }, agents: { cpu: 20, io: 20 }, warning: true },
     memoryPressure: { tmp: { usedBytes: 2 * gib, totalBytes: 8 * gib, tmpfs: true }, at: "2026-11-30T10:00:00Z", episode: null, reasons: [], swapWarnPercent: 80, tmpWarnBytes: 4e9 },
@@ -324,6 +324,19 @@ describe("projects sheet system line", () => {
       const rows = [...body.querySelectorAll<HTMLElement>("[data-mobile2-project-row]")].map((row) => row.getBoundingClientRect());
       const whole = rows.filter((row) => row.top >= edges.top - 0.5 && row.bottom <= Math.min(edges.bottom, box.top, innerHeight) + 0.5).length;
       const cut: string[] = [];
+      const edge = Math.min(edges.bottom, box.top, innerHeight);
+      const projectText = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+      for (let node = projectText.nextNode(); node; node = projectText.nextNode()) {
+        if (!node.textContent?.trim()) continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        for (const rect of range.getClientRects()) {
+          if (rect.top < edge - 0.5 && rect.bottom > edge + 0.5) cut.push(`${node.textContent} at ${rect.top}–${rect.bottom}, edge ${edge}`);
+        }
+      }
+      for (const row of rows) {
+        if (row.top < edge - 0.5 && row.bottom > edge + 0.5) cut.push(`project row at ${row.top}–${row.bottom}, edge ${edge}`);
+      }
       const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
         if (!(node.textContent ?? "").trim() || node.parentElement!.closest("[data-resources-readings], [data-resources-panel]")) continue;
@@ -407,14 +420,14 @@ describe("projects sheet system line", () => {
             if (folded.whole < 5) fail(`${folded.whole} of ${folded.rows} project rows are whole, not 5`);
             if (Object.values(folded.inset).some((off) => Math.abs(off) > 1)) fail(`the line is off the rows' edges: ${JSON.stringify(folded.inset)}`);
             if (!(Math.abs(dotOff) <= 1)) fail(`the dot stands ${dotOff} px off the middle of the text`);
-            if (folded.cut.length) fail(`cut in the block: ${folded.cut.join(" | ")}`);
-            for (const word of [translate(lang, "rail.footerLabel"), "RAM", "63%", "CPU", "40%"]) if (!folded.text.includes(word)) fail(`the line does not say ${word}: ${folded.text}`);
+            if (folded.cut.length) fail(`cut while folded: ${folded.cut.join(" | ")}`);
+            for (const word of [translate(lang, "nav.system"), "RAM", "63%", "CPU", "40%"]) if (!folded.text.includes(word)) fail(`the line does not say ${word}: ${folded.text}`);
             if (folded.text.includes("/tmp")) fail("the folded block shows the full readings");
             const line = sheet.locator("[data-resources-fold]");
             if (await line.count() !== 1) { fail("there is no line to tap"); continue; }
             if (await line.getAttribute("aria-expanded") !== "false") fail("the line does not open folded");
             const dot = line.locator("[data-resources-attention]");
-            if (await dot.getAttribute("data-resources-attention") !== "warning") fail("no amber dot for the priority warning");
+            if (await dot.getAttribute("data-resources-attention") !== "warning") fail("no amber dot for swap past its warning line");
 
             /* The end of the list stands whole above the line. */
             await sheet.locator("[data-mobile2-sheet-body]").evaluate((body) => { body.scrollTop = body.scrollHeight; });
@@ -430,10 +443,16 @@ describe("projects sheet system line", () => {
             await open.waitFor();
             if (await line.getAttribute("aria-expanded") !== "true") fail("the line does not say it is open");
             await page.screenshot({ path: path.join(out, `${tag}-open.png`) });
+            const expanded = await read(page);
+            if (expanded.cut.length) fail(`cut while open: ${expanded.cut.join(" | ")}`);
+            const body = sheet.locator("[data-mobile2-sheet-body]");
+            await body.evaluate((list) => { list.scrollTop = list.scrollHeight; });
+            if (!await body.evaluate((list) => list.scrollTop > 0 && list.lastElementChild!.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom + 0.5)) fail("the open sheet cannot reach the end of the list");
+            await body.evaluate((list) => { list.scrollTop = 0; });
             const text = (await open.textContent() ?? "").replace(/\s+/g, " ");
-            for (const word of ["RAM", "CPU", "Swap", "Delegatus", "/tmp", translate(lang, "resources.priorityViewer"), translate(lang, "resources.priorityAgents"), translate(lang, "resources.priorityWarning")]) {
-              if (!text.includes(word)) fail(`the open readings lack ${word}`);
-            }
+            for (const word of ["RAM", "CPU", "Swap", "Delegatus"]) if (!text.includes(word)) fail(`the open readings lack ${word}`);
+            /* The fixture still sends a wrong service weight and /tmp's size; the block has no reading for either. */
+            for (const word of ["/tmp", "20 ·", "100 ·"]) if (text.includes(word)) fail(`the open readings show ${word}`);
             /* The last words of the block come into view by scrolling the readings alone. */
             await open.evaluate((element) => { element.scrollTop = element.scrollHeight; });
             await page.screenshot({ path: path.join(out, `${tag}-open-end.png`) });
@@ -452,7 +471,7 @@ describe("projects sheet system line", () => {
               const off = [...sheet.querySelectorAll<HTMLElement>("[data-resources-readings] [data-meter-line]")].flatMap((meter) => [
                 meter.firstElementChild!.getBoundingClientRect().left - left,
                 meter.lastElementChild!.getBoundingClientRect().right - right,
-              ]).concat([...sheet.querySelectorAll<HTMLElement>("[data-resources-readings] :is([data-service-priority], [data-meter-note])")].map((text) => text.getBoundingClientRect().left - left));
+              ]).concat([...sheet.querySelectorAll<HTMLElement>("[data-resources-readings] [data-meter-note]")].map((text) => text.getBoundingClientRect().left - left));
               return {
                 edges: off.length ? Math.max(...off.map(Math.abs)) : null,
                 close: hit(sheet.querySelector("[data-mobile2-close]")),
@@ -462,7 +481,7 @@ describe("projects sheet system line", () => {
                 warningEnd: [...sheet.querySelectorAll("[data-resources-readings] [data-memory-pressure]")].every((block) => block.getBoundingClientRect().bottom <= readings.bottom + 0.5),
               };
             });
-            measured.push({ tag, state: "open", ...reach });
+            measured.push({ tag, state: "open", ...reach, whole: expanded.whole, cut: expanded.cut });
             if (reach.edges === null || reach.edges > 1) fail(`the open readings stand ${reach.edges} px off the rows' edges`);
             if (!reach.close || !reach.line || !reach.first) fail(`out of reach with the readings open: ${JSON.stringify(reach)}`);
             if (reach.list < 88) fail(`the open readings leave the list ${reach.list} px`);
@@ -486,9 +505,24 @@ describe("projects sheet system line", () => {
             await open.waitFor();
             await sheet.locator("[data-mobile2-close]").tap();
             await sheet.waitFor({ state: "detached" });
+            /* The server is still reading when the sheet comes back: the line and the block show the last readings. */
+            await page.evaluate(() => { const real = window.fetch; window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => String(input).includes("/api/resources") ? new Promise<Response>(() => {}) : real(input, init)) as typeof fetch; });
             await page.locator('[data-mobile2-open="projects"]').first().click();
             await sheet.locator("[data-resources-fold]").waitFor();
             if (await open.count() !== 0) fail("the sheet reopened with the readings open");
+            const closedAgain = await read(page);
+            if (closedAgain.cut.length) fail(`cut on reopening the sheet: ${closedAgain.cut.join(" | ")}`);
+            const again = (await line.textContent() ?? "").replace(/\s+/g, " ");
+            for (const word of ["63%", "40%"]) if (!again.includes(word)) fail(`the reopened line does not say ${word}: ${again}`);
+            await line.tap();
+            const names = await open.locator("[data-meter-line]").allTextContents();
+            for (const word of ["RAM", "CPU", "Swap"]) if (!names.some((name) => name.includes(word))) fail(`the readings opened again lack ${word}`);
+            await page.screenshot({ path: path.join(out, `${tag}-reopened.png`) });
+            const reopened = await read(page);
+            if (reopened.cut.length) fail(`cut on reopening System: ${reopened.cut.join(" | ")}`);
+            if (reopened.whole !== expanded.whole) fail(`reopening changed the row count from ${expanded.whole} to ${reopened.whole}`);
+            await line.tap();
+            await open.waitFor({ state: "detached" });
             /* The folder picker still comes whole into the taller list. Where it rests on
                opening is recorded; scrolling it there on open is the picker's own case. */
             await sheet.locator("[data-mobile2-project-create]").click();
@@ -4594,7 +4628,7 @@ const readOverviewCards = (page: Page) => page.evaluate(() => {
   return {
     projects: [...column.querySelectorAll<HTMLElement>("[data-phone-card]")].map((card) => card.querySelector("[data-phone-card-project]")?.textContent ?? null),
     keyShown: /repo-[0-9a-f]{8,}/.test(board.textContent ?? ""),
-    desktop: [...document.querySelectorAll("[data-kanban-board], [data-kanban-search], [data-hidden-pill], [data-kanban-reader]")].length,
+    desktop: [...document.querySelectorAll("[data-kanban-board], [data-kanban-search], [data-overview], [data-kanban-reader]")].length,
   };
 });
 
@@ -4884,16 +4918,19 @@ async function openTelegramPanel(page: Page, phone: boolean, lang: "en" | "uk" =
     await page.waitForSelector("[data-mobile2-telegram] button", { timeout: 10_000 });
     await page.locator("[data-mobile2-telegram] button").first().click();
   } else {
-    const footer = page.locator("[data-rail-footer]").first();
-    await footer.waitFor({ timeout: 10_000 });
-    if (await footer.getAttribute("data-rail-footer") === "folded") await page.click("[data-rail-footer-toggle]");
-    await page.locator(`button[aria-label="${lang === "uk" ? "Підключення Telegram" : "Telegram connection"}"]`).click();
+    /* The desktop has no panel of its own: Telegram is a section of the Settings window. */
+    await page.locator("[data-rail-menu]").click({ timeout: 10_000 });
+    await page.locator("[data-rail-menu-settings]").click();
+    await page.locator('[data-settings-section-row="telegram"]').click();
+    await page.waitForSelector("[data-settings-window] [data-telegram-settings]", { timeout: 10_000 });
+    await pause(page, 500);
+    return;
   }
   await page.waitForSelector(`[role="dialog"][aria-label="Telegram"] section[aria-label="${lang === "uk" ? "Бот" : "Bot"}"]`, { timeout: 10_000 });
   await pause(page, 500);
 }
 
-browserTest("telegram bot: the setup panel on the phone and the desktop holds its width, controls and ink", async () => {
+browserTest("telegram bot: the phone's setup panel holds its width, controls and ink", async () => {
   fs.mkdirSync(BOT_OUT, { recursive: true });
   fs.mkdirSync(BOT_EVIDENCE, { recursive: true });
   const { base, stop } = await serveFixture();
@@ -4902,16 +4939,13 @@ browserTest("telegram bot: the setup panel on the phone and the desktop holds it
   const failures: string[] = [];
   const cases = [
     ...VIEWPORTS.flatMap((viewport) => SCHEMES.map((scheme) => ({ viewport, scheme, phone: true }))),
-    { viewport: { width: 1_440, height: 900 }, scheme: "light" as const, phone: false },
-    { viewport: { width: 1_440, height: 900 }, scheme: "dark" as const, phone: false },
   ].map((entry): { viewport: { width: number; height: number }; scheme: "light" | "dark"; phone: boolean; lang: "en" | "uk"; scenes: readonly string[] } => ({ ...entry, lang: "en", scenes: BOT_SCENES }));
   cases.push(
     { viewport: { width: 390, height: 844 }, scheme: "light", phone: true, lang: "uk", scenes: ["chats", "refused"] },
-    { viewport: { width: 1_280, height: 800 }, scheme: "light", phone: false, lang: "uk", scenes: ["chats", "refused"] },
   );
-  for (const viewport of [{ width: 390, height: 844 }, { width: 410, height: 880 }, { width: 430, height: 932 }, { width: 1280, height: 800 }])
+  for (const viewport of [{ width: 390, height: 844 }, { width: 410, height: 880 }, { width: 430, height: 932 }])
     for (const scheme of SCHEMES) for (const lang of ["en", "uk"] as const)
-      cases.push({ viewport, scheme, phone: viewport.width < 600, lang, scenes: ["clone", "pairing"] });
+      cases.push({ viewport, scheme, phone: true, lang, scenes: ["clone", "pairing"] });
   try {
     for (const { viewport, scheme, phone, lang, scenes } of cases) {
       for (const scene of scenes) {
@@ -4985,8 +5019,7 @@ browserTest("telegram bot: the setup panel on the phone and the desktop holds it
  * server names it, whatever its title; and a rename of an allowed chat followed
  * by switching it off is one save. The field's blur between them used to
  * save first, disable the switch, and swallow the tap. Each case must end on
- * the switch's new state after exactly one POST, by touch on the phone and by
- * mouse on the desktop:
+ * the switch's new state after exactly one POST:
  *
  *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
  *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "telegram bot switch"
@@ -5000,7 +5033,6 @@ browserTest("telegram bot switch: one tap allows a chat without an alias", async
   const failures: string[] = [];
   const surfaces = [
     { name: "phone-390", viewport: { width: 390, height: 844 }, phone: true },
-    { name: "desktop-1440", viewport: { width: 1_440, height: 900 }, phone: false },
   ];
   const steps = [
     { scene: "typed", title: "Реліз", fill: null, expect: { chatId: "-1000000000505", alias: "", postAllowed: true } },
@@ -7194,7 +7226,7 @@ browserTest("telegram per orchestrator: the seat's Reports section, a chat added
         await openTelegramPanel(page, phone, lang);
         await page.evaluate(() => document.querySelector("[data-telegram-project-reports]")?.scrollIntoView({ block: "center" }));
         await pause(page, 500);
-        const panelSelector = '[role="dialog"][aria-label="Telegram"]';
+        const panelSelector = phone ? '[role="dialog"][aria-label="Telegram"]' : "[data-settings-window]";
         const overview = await readSurface(page, "[data-telegram-project-reports]");
         const warning = await page.evaluate(() => {
           const node = document.querySelector<HTMLElement>("[data-telegram-project-reports-warning]");
@@ -8862,6 +8894,101 @@ describe("an unused voice head and an agent's request on the phone", () => {
         } finally { await context.close(); }
       }
       fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 300_000);
+});
+
+describe("request_attention on the phone", () => {
+  /*
+   * The phone twin of the request_attention case in `kanbanBoard.browser.test.tsx`, over the same fleet at 390 × 844 in
+   * uk dark and en light. The request lights the notices button and moves nothing. A press on its row opens the agent's
+   * conversation as the whole screen, which presence then names, and ‹ returns to the screen under it: the Overview, or
+   * another conversation. Frames go to `$LLV_EVIDENCE_DIR/navigation-attention/phone/`.
+   */
+  browserTest("a press on the notice opens the agent's conversation, and ‹ returns to the screen it left", async () => {
+    type Ask = { evidence: { presence: Array<{ mode: string; focusedPath: string | null }>; raiseAsk(path: string, reason: string): void } };
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "navigation-attention", "phone");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "llv-attention-phone-")), "src/components/kanban/issue1695Evidence.fixture.tsx");
+    const browser = await launchChromium();
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    const TARGET = "/repo/fleet-stock.jsonl", OTHER = "/repo/fleet-notes.jsonl";
+    try {
+      await Promise.all(([["uk", "dark"], ["en", "light"]] as const).map(async ([lang, theme]) => {
+        const name = `390-${theme}-${lang}`;
+        const fail = (text: string) => failures.push(`${name}: ${text}`);
+        const { page, context, pageErrors } = await openFixture(browser, `${server.base}?scenario=tier-limits&rail=fleet&railview=overview`, { width: 390, height: 844 }, theme, lang, "reduce", true);
+        const where = () => page.evaluate(() => {
+          const posts = (window as unknown as Ask).evidence.presence;
+          const chat = document.querySelector('[data-mobile2-screen="chat"]');
+          return { screen: document.querySelector("[data-mobile2-screen]")?.getAttribute("data-mobile2-screen") ?? null, board: !chat && Boolean(document.querySelector("[data-phone-kanban]")),
+            title: document.querySelector("[data-mobile2-bar]")?.textContent ?? null, focused: posts[posts.length - 1]?.focusedPath ?? null };
+        });
+        type Where = Awaited<ReturnType<typeof where>>;
+        const reach = async (wanted: (now: Where) => boolean, what: string) => {
+          const until = Date.now() + 12_000;
+          for (;;) {
+            const now = await where();
+            if (wanted(now)) return now;
+            if (Date.now() > until) { fail(`${what}: ${JSON.stringify(now)}`); await page.screenshot({ path: path.join(out, `${name}-failed.png`) }); return now; }
+            await page.waitForTimeout(100);
+          }
+        };
+        const same = (one: Where, other: Where) => one.screen === other.screen && one.board === other.board && one.focused === other.focused;
+        try {
+          await page.waitForSelector("[data-phone-kanban]", { timeout: 20_000 });
+          for (const from of ["overview", "conversation"] as const) {
+            if (from === "conversation") {
+              await page.locator('[data-phone-kanban-tab="inbox"]').click();
+              const card = page.locator(`[data-phone-card-agent="${OTHER}"]`).first();
+              await card.scrollIntoViewIfNeeded();
+              await card.click();
+            }
+            const before = await reach((now) => (from === "overview" ? now.board : now.focused === OTHER), `${from}: the screen to leave`);
+            await page.waitForTimeout(500);
+            await page.evaluate(([target, reason]) => (window as unknown as Ask).evidence.raiseAsk(target!, reason!), [TARGET, lang === "uk" ? "Залишки не збігаються, перегляньте таблицю" : "The stock differs, please look at the table"] as const);
+            const button = page.locator('[data-mobile2-bar] [data-mobile2-open="notices"]');
+            await button.waitFor({ timeout: 15_000 });
+            await page.waitForTimeout(400);
+            if (!same(await where(), before)) fail(`${from}: the request moved the screen to ${JSON.stringify(await where())}`);
+            await page.screenshot({ path: path.join(out, `${name}-${from}-1-asked.png`) });
+            await button.click();
+            const row = page.locator('[data-mobile2-notice-open="conversation"]').first();
+            await row.waitFor({ timeout: 5_000 });
+            await page.waitForTimeout(400);
+            await page.screenshot({ path: path.join(out, `${name}-${from}-2-notice.png`) });
+            await row.click();
+            const opened = await reach((now) => now.screen === "chat" && now.focused === TARGET, `${from}: the press did not open the conversation`);
+            await page.waitForTimeout(800);
+            const problem = await page.evaluate(() => {
+              const feed = [...document.querySelectorAll<HTMLElement>("[data-log-feed-scroller]")].find((entry) => entry.getClientRects().length);
+              if (!feed) return "no conversation is drawn";
+              const box = feed.getBoundingClientRect();
+              if (box.width < innerWidth - 24 || box.height < innerHeight / 3) return `the conversation has ${Math.round(box.width)} × ${Math.round(box.height)} px`;
+              const words = [...feed.querySelectorAll<HTMLElement>("*")].filter((entry) => entry.getBoundingClientRect().height > 8 && getComputedStyle(entry).visibility === "visible" && /Перша половина готова|The first half is done/.test(entry.textContent ?? "")).at(-1);
+              if (!words) return "its last answer is not drawn";
+              const line = words.getBoundingClientRect();
+              const hit = document.elementFromPoint(line.left + 20, line.top + line.height / 2);
+              if (!hit || !(words.contains(hit) || hit.contains(words))) return `its last answer is covered by ${hit?.className}`;
+              return line.right > innerWidth ? "its last answer reaches past the screen" : null;
+            });
+            if (problem) fail(`${from}: ${problem}`);
+            await page.screenshot({ path: path.join(out, `${name}-${from}-3-opened.png`) });
+            await page.click("[data-mobile2-back]");
+            const after = await reach((now) => same(now, before), `${from}: ‹ did not return to ${JSON.stringify(before)}`);
+            await page.waitForTimeout(400);
+            await page.screenshot({ path: path.join(out, `${name}-${from}-4-back.png`) });
+            readings[`${name}-${from}`] = { before, opened, after };
+          }
+          if (pageErrors.length) fail(pageErrors.join(" | "));
+        } catch (error) {
+          fail((error as Error).message.split("\n").slice(0, 3).join(" "));
+          await page.screenshot({ path: path.join(out, `${name}-failed.png`) }).catch(() => {});
+        } finally { await context.close(); }
+      }));
+      fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify({ readings, failures }, null, 1)}\n`);
     } finally { await browser.close(); server.stop(); }
     expect(failures).toEqual([]);
   }, 300_000);
@@ -17652,7 +17779,8 @@ describe("account burndown chart on the phone", () => {
           return route.fulfill({ json: { claude: { session, weekly }, codex: null, claudeAccountId: account, codexAccountId: null, historySince: null } });
         });
         if (week === "recorded") await page.clock.setFixedTime(recorded!.now * 1000);
-        const press = page.locator(phone ? '[data-account-chart="backup"]' : '[data-footer-chart="backup"]');
+        /* On the desktop the value of the account's line opens the chart. */
+        const press = page.locator(phone ? '[data-account-chart="backup"]' : '[data-account-chart-open="backup"]');
         await press.waitFor({ timeout: 15_000 });
         await press.scrollIntoViewIfNeeded();
         if (phone) await press.tap(); else await press.click();

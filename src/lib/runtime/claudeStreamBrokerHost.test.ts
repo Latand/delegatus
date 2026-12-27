@@ -2165,15 +2165,17 @@ describe("ClaudeStreamBrokerHost", () => {
     const append = events.append.bind(events);
     const write = fs.writeSync.bind(fs);
     const refused = mode === "write failure" || mode === "sync failure";
-    const sync = fs.fsyncSync.bind(fs);
+    await events.pendingSync(sessionId);
+    const sync = fs.fsync.bind(fs);
     let refuseSync: number | undefined;
-    const syncs = spyOn(fs, "fsyncSync").mockImplementation(fd => {
+    const syncs = spyOn(fs, "fsync").mockImplementation(((fd, done) => {
       if (fd === refuseSync) {
         refuseSync = undefined;
-        throw new Error("fixture sync refused");
+        queueMicrotask(() => done(new Error("fixture sync refused")));
+        return;
       }
-      sync(fd);
-    });
+      sync(fd, done);
+    }) as typeof fs.fsync);
     const writes = spyOn(fs, "writeSync").mockImplementation(((...args: unknown[]) => {
       if (refused && String(args[1]).includes('"task_id":"second"')) {
         if (mode === "write failure") throw new Error("fixture write refused");
@@ -9800,6 +9802,33 @@ describe("native evidence with admission contained", () => {
     return { dispatched, receipt };
   }
 
+  async function cleanupAdmission(host: Pick<ClaudeStreamBrokerHost, "release">, directory: string, spies: { mockRestore(): void }[]) {
+    try { await host.release(); }
+    finally {
+      for (const spy of spies) spy.mockRestore();
+      fs.rmSync(nativeFile(), { force: true });
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }
+
+  test("admission cleanup preserves release rejection and leaves the next fixture clean", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-native-cleanup-"));
+    const failure = new Error("release refused");
+    let restored = false;
+    fs.mkdirSync(path.dirname(nativeFile()), { recursive: true });
+    fs.writeFileSync(nativeFile(), "", { flag: "wx" });
+    try {
+      await expect(cleanupAdmission({ release: async () => { throw failure; } }, directory,
+        [{ mockRestore() { restored = true; } }])).rejects.toBe(failure);
+      expect(restored).toBeTrue();
+      expect(fs.existsSync(nativeFile())).toBeFalse();
+      expect(fs.existsSync(directory)).toBeFalse();
+    } finally {
+      fs.rmSync(nativeFile(), { force: true });
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   // Hold real persistence at each suspension point. The actual 500 ms timer
   // and stdout rejection handler acknowledge expiry; there is no sleep budget.
   for (const seam of ["lookup", "load-open", "load-read", "load-sync", "load-close", "mkdir", "open", "chmod", "stat", "read",
@@ -9933,8 +9962,7 @@ describe("native evidence with admission contained", () => {
         expect(users(child)).toHaveLength(3);
       } finally {
         hold.release(); armed = false;
-        await host.release(); onFailure.mockRestore(); consuming.mockRestore(); append.mockRestore(); open.mockRestore(); mkdir.mockRestore();
-        fs.rmSync(nativeFile(), { force: true }); fs.rmSync(directory, { recursive: true, force: true });
+        await cleanupAdmission(host, directory, [onFailure, consuming, append, open, mkdir]);
       }
     });
   }

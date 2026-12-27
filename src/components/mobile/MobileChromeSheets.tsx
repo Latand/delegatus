@@ -6,6 +6,7 @@ import { useState } from "react";
 import { useLocale } from "@/lib/i18n";
 import { cleanTitle } from "@/lib/title";
 import type { FileEntry } from "@/lib/types";
+import { taskBoardStatus } from "@/lib/tasks/boardStatus";
 import type { BoardTask } from "@/lib/tasks/types";
 
 import { copyText } from "../feed/CopyButton";
@@ -44,7 +45,7 @@ export function MobilePinnedSheet({ relations, onOpenTask, onClose }: {
           <div key={task.id} data-mobile2-pinned-item={task.id} className="flex flex-col">
             {index > 0 ? <MobileSheetDivider /> : null}
             <div className="flex items-start gap-2 px-4 pb-1 pt-2">
-              <span aria-hidden className="mt-[7px] h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: TASK_TONES[task.status].color }} />
+              <span aria-hidden className="mt-[7px] h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: TASK_TONES[taskBoardStatus(task)].color }} />
               <p className="min-w-0 flex-1 whitespace-pre-wrap break-words text-body leading-[1.45] text-primary">{task.text}</p>
             </div>
             <MobileSheetRow
