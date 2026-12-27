@@ -3,6 +3,7 @@ import { act } from "react";
 import type { Root } from "react-dom/client";
 
 import { installActEnv } from "@/test-helpers/actEnv";
+import { fakeAudioSession } from "@/test-helpers/audioSession";
 import { installOnboardingDom, settle } from "@/test-helpers/onboardingDom";
 
 /*
@@ -20,6 +21,8 @@ const { SettingsDensity } = await import("@/components/settings/settingsRows");
 const { translate } = await import("@/lib/i18n/core");
 const { resetLocaleForTests, setLocale } = await import("@/lib/i18n");
 const voice = await import("@/lib/audio/voiceDevices");
+const { primeAudio } = await import("@/lib/chime");
+const { setVoiceConnected } = await import("@/lib/audio/app");
 
 type Info = Pick<MediaDeviceInfo, "deviceId" | "kind" | "label" | "groupId">;
 const mic = (deviceId: string, label: string, groupId = deviceId): Info => ({ deviceId, kind: "audioinput", label, groupId });
@@ -67,6 +70,7 @@ afterEach(async () => {
   voice.configureVoiceDeviceStorage(undefined);
   resetLocaleForTests();
   localStorage.removeItem("llv_lang");
+  localStorage.removeItem("llv_mic_granted");
 });
 
 async function mount(locale: "en" | "uk" = "en", density: "dialog" | "sheet" = "dialog"): Promise<HTMLElement> {
@@ -95,6 +99,60 @@ async function choose(element: HTMLSelectElement, value: string) {
   await act(async () => settle());
 }
 const tr = (locale: "en" | "uk", key: string, params?: Record<string, string | number>) => translate(locale, key as never, params as never);
+
+for (const outcome of ["grant", "refusal", "grant during a call"] as const) {
+  test(`Allow microphone after the first touch holds capture through a ${outcome}`, async () => {
+    world.devices = [mic("m1", "")];
+    world.permission = "prompt";
+    const { session, changes, restore } = fakeAudioSession();
+    const unprime = primeAudio();
+    const call = Symbol();
+    const requested: string[] = [];
+    const stopped: string[] = [];
+    Object.assign(target, {
+      async getUserMedia() {
+        requested.push(session.type);
+        if (session.type !== "auto" && session.type !== "play-and-record") throw new DOMException("", "InvalidStateError");
+        if (outcome === "refusal") {
+          world.permission = "denied";
+          throw new DOMException("", "NotAllowedError");
+        }
+        world.permission = "granted";
+        world.devices = LABELLED;
+        return { getTracks: () => [{ stop() { stopped.push(session.type); } }] };
+      },
+    });
+    try {
+      const host = await mount();
+      const allow = host.querySelector<HTMLButtonElement>("[data-voice-devices-allow]")!;
+      allow.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      expect(session.type).toBe("ambient");
+      await act(async () => {
+        allow.click();
+        // Connect before the permission promise resumes the settings handler.
+        if (outcome === "grant during a call") setVoiceConnected(call, true);
+      });
+      expect(requested).toEqual(["play-and-record"]);
+      expect(stopped).toEqual(outcome === "refusal" ? [] : ["play-and-record"]);
+      if (outcome === "refusal") {
+        expect(select(host, "input").disabled).toBe(true);
+        expect(localStorage.getItem("llv_mic_granted")).toBeNull();
+      } else {
+        expect(options(select(host, "input"))).toContain(LABELLED[1]!.label);
+        expect(localStorage.getItem("llv_mic_granted")).toBe("1");
+      }
+      if (outcome === "grant during a call") expect(changes).toEqual(["auto", "ambient", "play-and-record"]);
+    } finally {
+      if (outcome === "grant during a call") {
+        setVoiceConnected(call, false);
+        await Promise.resolve();
+      }
+      unprime();
+      restore();
+    }
+    expect(changes).toEqual(["auto", "ambient", "play-and-record", "ambient"]);
+  });
+}
 
 for (const locale of ["en", "uk"] as const) {
   test(`${locale}: without permission only System default is listed, speakers are disabled and the button asks`, async () => {

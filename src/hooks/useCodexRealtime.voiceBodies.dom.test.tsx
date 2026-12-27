@@ -1,3 +1,4 @@
+import { fakeAudioSession } from "@/test-helpers/audioSession";
 import { afterEach, expect, test } from "bun:test";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -91,18 +92,23 @@ test("legacy full snapshots keep voice working without another read", async () =
 });
 
 
-test("stopping during body hydration cannot start a call when the read finishes", async () => {
+test("stopping during hydration releases the audio session and cancels the call", async () => {
   const view = harness();
   let resolve!: (response: Response) => void;
   globalThis.fetch = (() => new Promise<Response>(done => { resolve = done; })) as unknown as typeof fetch;
   await view.render([stub], 4);
-  let starting!: Promise<void>;
-  await act(() => { starting = view.api().start(); });
-  expect(view.api().phase).toBe("connecting");
-  await act(async () => { await view.api().stop(); });
-  await act(async () => { resolve(Response.json({ sessions: [{ conversationId: "conversation_example", revision: 4, voiceDeliveries: [delivery] }] })); await starting; });
-  expect(view.starts()).toBe(0);
-  expect(view.api().phase).toBe("idle");
+  const { session, restore } = fakeAudioSession();
+  try {
+    let starting!: Promise<void>;
+    await act(() => { starting = view.api().start(); });
+    expect(view.api().phase).toBe("connecting");
+    expect(session.type).toBe("play-and-record");
+    await act(async () => { await view.api().stop(); });
+    expect(session.type).toBe("ambient");
+    await act(async () => { resolve(Response.json({ sessions: [{ conversationId: "conversation_example", revision: 4, voiceDeliveries: [delivery] }] })); await starting; });
+    expect(view.starts()).toBe(0);
+    expect(view.api().phase).toBe("idle");
+  } finally { restore(); }
 });
 
 

@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { Window } from "happy-dom";
 
+import { fakeAudioSession } from "@/test-helpers/audioSession";
 import { installActEnv } from "@/test-helpers/actEnv";
 
 /**
@@ -199,6 +200,21 @@ describe("music during calls only", () => {
     await view.show(<FocusView card="conversation-b" live={false} />);
     expect(sink.pauses).toEqual([FADE_OUT_SECONDS]);
     expect(ambientLoop().state().playing).toBe(false);
+  });
+
+  test("audio session returns to viewer music only after both composers leave", async () => {
+    const { changes, restore } = fakeAudioSession();
+    const view = screen();
+    try {
+      setAudioPrefs({ viewerLoopEnabled: true });
+      ambientLoop().refresh();
+      await view.show(<><Card key="a" live /><Card key="b" live /></>);
+      await view.show(<Card key="b" live />);
+      await view.show(<Card key="c" live />);
+      await view.close();
+      setAudioPrefs({ viewerLoopEnabled: false });
+      expect(changes).toEqual(["auto", "playback", "play-and-record", "playback", "ambient"]);
+    } finally { restore(); }
   });
 
   test("a card leaving cannot end a call another mounted card is still holding", async () => {

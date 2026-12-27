@@ -150,6 +150,16 @@ export class LegacyDocumentStore<D> {
     };
   }
 
+  /** Like readExisting, but fetch just one committed row without starting an import. */
+  readExistingRow(filePath: string, key: string): DocumentRow | null {
+    return this.guard(() => {
+      const database = this.databasePath(filePath);
+      return this.readMarker(database)
+        ? this.open(database).get(key)
+        : this.options.toRows(this.options.readLegacy(filePath)).find(row => row.key === key) ?? null;
+    });
+  }
+
   /** Narrow reads and writes for stores whose unrelated rows may grow. */
   readRow(filePath: string, key: string): DocumentRow | null {
     return this.guard(() => {

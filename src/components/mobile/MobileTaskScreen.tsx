@@ -1,5 +1,6 @@
 "use client";
 
+import { taskBoardStatus } from "@/lib/tasks/boardStatus";
 import { TaskStatusNote } from "@/components/tasks/TaskStatusNote";
 import { noteShownBesideSummary, TaskSummaryPanel } from "@/components/tasks/TaskSummaryPanel";
 import { ArrowDown, ArrowLeftRight, Bot, ArrowRight, ArrowUp, ArrowUpDown, Ban, Boxes, Check, ChevronDown, CircleCheck, CircleX, Eye, EyeOff, Flag, Inbox, Link2, Minus, Palette, Pause, Pencil, Play, Plus, ScrollText, Timer, UserRoundCheck, Workflow } from "lucide-react";
@@ -573,7 +574,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
   const remoteFeed = useRemoteFeed(props.project);
   const remote = useMemo(() => remoteCardFor(task, remoteFeed), [task, remoteFeed]);
   const card = useMemo(() => cardOfTask(model, taskId), [model, taskId]);
-  const status: TaskStatus = card?.status ?? statuses.get(taskId) ?? task?.status ?? "inbox";
+  const status: TaskStatus = card?.status ?? statuses.get(taskId) ?? (task ? taskBoardStatus(task) : "inbox");
   const nowMs = now * 1000;
   /* The head's status when a lane waits on the operator's answer or launches with it (#5088). */
   const headState = card ? cardState(card, now) : null;
