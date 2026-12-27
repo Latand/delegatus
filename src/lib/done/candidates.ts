@@ -1,3 +1,5 @@
+import { firstLine } from "./title";
+export { firstLine } from "./title";
 import type { BridgeReportV1 } from "@/lib/bridge/types";
 import type { ForgeCacheFile } from "@/lib/forge/cache";
 import { landedPullRequests } from "@/lib/forge/landedPullRequests";
@@ -44,6 +46,8 @@ export interface DoneSources {
   /** The project whose records live in a repository no lane of the PR names. */
   repositoryProject(repository: string): string | null;
   accountLabel?(engine: string, accountId: string): string | null;
+  /** The bounded title from a freshly validated archive list. */
+  pipelineTitle?(pipeline: Pipeline): string | undefined;
   /** A lane as stored now, by id. */
   pipelineRecord?(pipelineId: string): Pipeline | null;
 }
@@ -62,14 +66,8 @@ export interface DoneCandidate {
   subject: { pipeline: Pipeline | null; taskIds: string[] } | null;
 }
 
-const TITLE_MAX = 200;
 const TERMINAL_ATTEMPTS: ReadonlySet<PipelineStageAttempt["state"]> = new Set(["passed", "failed", "skipped"]);
 const TERMINAL_DEPLOY_PHASES: ReadonlySet<string> = new Set(["succeeded", "failed", "rolled-back"]);
-
-export function firstLine(text: string | null | undefined): string {
-  const line = (text ?? "").split(/\r?\n/, 1)[0]?.replace(/\s+/g, " ").trim() ?? "";
-  return line.length <= TITLE_MAX ? line : `${line.slice(0, TITLE_MAX - 1).trimEnd()}…`;
-}
 
 const ms = (iso: string | null | undefined) => (iso ? Date.parse(iso) : Number.NaN);
 const inWindow = (iso: string | null | undefined, sources: DoneSources) => {
@@ -135,9 +133,13 @@ export function doneCandidates(sources: DoneSources): DoneCandidates {
   const covered = new Set<string>();
   for (const lane of sources.pipelines) for (const id of lane.taskIds) covered.add(id);
 
-  const sentence = (taskIds: readonly string[], fallbacks: ReadonlyArray<string | null | undefined>) => {
+  const sentence = (taskIds: readonly string[], lane: Pipeline | null, fallbacks: ReadonlyArray<string | null | undefined> = []) => {
     for (const id of taskIds) {
       const line = firstLine(tasks.get(id)?.text);
+      if (line) return line;
+    }
+    if (lane) {
+      const line = sources.pipelineTitle?.(lane) ?? firstLine(laneTask(lane));
       if (line) return line;
     }
     for (const fallback of fallbacks) {
@@ -168,7 +170,7 @@ export function doneCandidates(sources: DoneSources): DoneCandidates {
       look: "technical",
       project: lane?.project ?? first?.project ?? sources.repositoryProject(landed.repository),
       at: landed.at,
-      title: sentence(taskIds, [laneTask(lane), landed.pr.title, `#${landed.number}`]),
+      title: sentence(taskIds, lane, [landed.pr.title, `#${landed.number}`]),
       icon: first?.icon ?? null,
       refs: {
         ...(lane ? { pipelineId: lane.id } : {}),
@@ -194,7 +196,7 @@ export function doneCandidates(sources: DoneSources): DoneCandidates {
       look: "closed",
       project: lane.project,
       at: lane.closedAt!,
-      title: sentence(taskIds, [laneTask(lane)]),
+      title: sentence(taskIds, lane),
       icon: first?.icon ?? null,
       refs: { pipelineId: lane.id, ...(taskIds.length ? { taskIds } : {}) },
       subject: { pipeline: lane, taskIds },

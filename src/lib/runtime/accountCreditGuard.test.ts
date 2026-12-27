@@ -12,6 +12,8 @@ import { enforceAccountCreditGuard } from "./accountCreditGuard";
 import { registerPipelineTick } from "@/lib/pipelines/controllerSignal";
 import { bindStructuredDeliveryQueue } from "./structuredDeliveryController";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
+import { telegramWithheld } from "./telegramAuthority";
+import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 import { accountGuardObligationStore, interruptionObligationDirectory, interruptionObligationStore } from "./interruptionObligations";
 
 const restorePipelineTick = registerPipelineTick(async () => {});
@@ -328,4 +330,66 @@ test("a guarded stop discharges every older owed cut in bounded pages before its
     expect((failure as AggregateError).errors.map(error => error.message))
       .toEqual(["paid-credit guard could not confirm host termination"]);
   } finally { await f.cleanup(); }
+});
+
+test.each([["the same account", true], ["another account", true], ["the same account", false], ["another account", false]] as const)(
+"a turn the guard cut resumes on %s with the authority it ran under (teammate's turn: %s)", async (resumesOn, teammate) => {
+  const f = migrationDeliveryFixture();
+  const previousState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(f.root, "guard-telegram-state");
+  resetTeamStoreForTests();
+  for (const role of ["owner", "member"] as const) teamStore().insertMember({ id: `m_${role}`, name: role, role, status: "active",
+    color: "teal", telegram: null, createdAt: "2026-01-01T00:00:00.000Z", createdBy: "claim", revokedAt: null });
+  const read = f.registry.conversation.bind(f.registry);
+  const granted = spyOn(f.registry, "conversation").mockImplementation((id, options) => {
+    const row = read(id, options);
+    if (row) row.generations.at(-1)!.launchProfile.mcpServers = ["viewer", "telegram"];
+    return row;
+  });
+  const withheld = () => telegramWithheld(id => f.registry.conversation(id as never), f.conversation.id);
+  observe(f.registry, "account-a", 99);
+  const health = f.host.health.bind(f.host);
+  f.host.health = async () => ({ ...await health(), status: "active", activeTurnRef: "guarded-turn" });
+  // The teammate's turn, then the owner's steer into it.
+  if (teammate) teamStore().admitConversationMember(f.conversation.id, "m_member");
+  teamStore().admitConversationMember(f.conversation.id, "m_owner");
+  expect(withheld()).toBe(false);
+  let target: string | null = null;
+  const select = spyOn(accountManager, "resolveProjectSpawn").mockImplementation((engine, request) => target
+    ? { kind: "available", account: { engine, accountId: request?.requestedId ?? target, kind: "managed", home: f.root, transcriptRoot: f.root, env: { NODE_ENV: "test" } } }
+    : { kind: "unavailable" } as never);
+  const resumed: unknown[] = [];
+  const pass = (hosts: { key: typeof f.key; host: typeof f.host }[] = []) => enforceAccountCreditGuard(f.registry, hosts, async key => {
+    f.registry.upsert({ ...f.registry.readOnlySnapshot().entries[`codex:${key.sessionId}`]!, status: "dead", structuredHost: null });
+    return true;
+  }, async () => false, async request => {
+    resumed.push({ withheld: withheld(), teammate: request.origin?.teammate === true });
+    return { ok: true, structured: true, outcome: "delivered", operationId: request.operationId! } as never;
+  });
+  try {
+    await pass([{ key: f.key, host: f.host }]);
+    expect(resumed).toEqual([]);
+    if (resumesOn === "the same account") {
+      observe(f.registry, "account-a", 1);
+      target = "account-a";
+      await pass();
+    } else {
+      target = "account-b";
+      await pass();
+      expect(withheld()).toBe(teammate);
+      await advanceConversationMigration(f.conversation.id, f.registry, { virtualSource: true, create: async input => {
+        const successor = path.join(f.root, `${input.targetAccountId}.jsonl`);
+        fs.copyFileSync(f.conversation.generations[0]!.path, successor);
+        return { operationId: input.operationId, nativeId: `native-${input.targetAccountId}`, path: successor, continuityPaths: [successor],
+          historyHash: "fixture", host: { kind: "codex-app-server", identity: input.targetAccountId, epoch: 1, verifiedAt: "2026-01-01T00:00:00.000Z" } };
+      }, verify: async () => {} }, { deferBoardRepair: true });
+      await pass();
+      const held = Object.values(f.registry.conversationDeliverySnapshot({ conversationId: f.conversation.id }).heldDeliveries);
+      resumed.push(...held.map(delivery => ({ withheld: withheld(), teammate: delivery.command.origin?.teammate === true })));
+    }
+    expect(resumed).toEqual([{ withheld: teammate, teammate }]);
+  } finally {
+    select.mockRestore(); granted.mockRestore(); await f.cleanup(); resetTeamStoreForTests();
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previousState;
+  }
 });

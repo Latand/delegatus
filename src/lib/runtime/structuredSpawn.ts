@@ -15,6 +15,7 @@ import { BACKUP_DIRECTORY, listBackups } from "@/lib/state/durability";
 import { databaseFileIdentity, databaseSwapInProgress } from "@/lib/state/currentDatabase";
 import { findPipelineLaunchOwner, findPipelineRecord, withPipelineStartupAdmission } from "@/lib/pipelines/store";
 import { runtimeJournalPath } from "./deploymentLedger";
+import { launchedWorkerFromRecords } from "@/lib/agent/launchedWorker";
 import { operatorDecisionFormsRequired } from "@/lib/orchestrator/operatorDecisionForms";
 import { guardedDiskCleanerProfile, type CleanerSandboxObservation } from "@/lib/agent/cleanerLaunchPolicy";
 import { assertCleanerSandboxAvailable } from "./cleanerSandboxProbe";
@@ -90,10 +91,13 @@ import { AntigravityAcpHost, type AntigravityAcpHostOptions } from "./antigravit
 import { CopilotAcpHost, type CopilotAcpHostOptions } from "./copilotAcpHost";
 import { publishStructuredDeliveryHost, releaseStructuredDeliveryHost, settleHostlessSessionProjections, structuredDeliveryLastError, structuredDeliveryHostForConversation, retainUnpublishedStructuredLaunchHost, StructuredDeliveryControllerUnavailableError } from "./structuredDeliveryController";
 import { enqueueStructuredMessage } from "./structuredMessageDelivery";
+import { assertProjectStartLaunch } from "@/lib/projects/startAuthority";
+import { projectStartSeatOperation } from "@/lib/projects/startContract";
 import { runtimeImageCapability } from "./runtimeImageStore";
 import { publishFilesRevision } from "./filesRevision";
 import { parseStructuredImageRefs, structuredContent, type StructuredImageRef } from "./structuredContent";
-import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, TELEGRAM_SEAT_INACTIVE_BEFORE_LAUNCH } from "./telegramConnectorEnv";
+import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, TELEGRAM_SEAT_INACTIVE_BEFORE_LAUNCH, type TelegramGrantCheck } from "./telegramConnectorEnv";
+import { telegramWithheld } from "./telegramAuthority";
 import { STAGED_RECOVERY_PREFIX, stagedLaunchRecovery, type StagedLaunchRecovery } from "./stagedRecovery";
 import type { SeatTickSources } from "@/lib/monitor/seatTickSources";
 import { roleMemoryDeferralReason, RoleMemoryChanged, RoleMemoryPreparationDeferred, withCurrentRoleMemory, withoutStoredLessonsAsync } from "@/lib/memory/privacy";
@@ -986,10 +990,16 @@ export async function reconcileStructuredSpawnReplay(
   let operation = initialOperation;
   let effectHistoryUnavailable = false;
   if (!operation && current.state === "path-pending" && current.artifactPath) {
+    const projectStartCurrent = projectStartSeatOperation(current.clientAttemptId)
+      ? () => { assertActive(); assertProjectStartLaunch(current, registry); } : undefined;
+    if (projectStartCurrent) {
+      try { projectStartCurrent(); }
+      catch { return { ...current, initialMessage: "pending" }; }
+    }
     /* Effect history can be unavailable during the same runtime-journal outage
        this replay is meant to bound. Missing evidence remains unconfirmed so
        the normal deadline path can settle the placeholder retry-safely. */
-    const effect = await evidenceOrNull(structuredSpawnEffectForLaunch(client, launchId, assertActive).catch(error => {
+    const effect = await evidenceOrNull(structuredSpawnEffectForLaunch(client, launchId, projectStartCurrent ?? assertActive).catch(error => {
       assertActive();
       effectHistoryUnavailable = true;
       throw error;
@@ -1013,12 +1023,13 @@ export async function reconcileStructuredSpawnReplay(
         launchId,
         text: prompt,
         imageRefs,
-        admissionGuard: assertActive,
+        admissionGuard: projectStartCurrent ?? assertActive,
         ...(readmittedOrigin ? { origin: readmittedOrigin } : {}),
       }, {
         client: () => client,
         registry: () => registry,
         enabled: () => true,
+        ...(projectStartCurrent ? { authorizeBeforeWrite: projectStartCurrent } : {}),
       });
       assertActive();
       if (readmitted?.ok && readmitted.outcome !== "held") {
@@ -1934,6 +1945,7 @@ function admittedStructuredLaunchInput(input: StructuredSpawnInput): StructuredS
   const receipt = input.registry.spawnReceipt(input.receipt.launchId);
   if (!receipt) throw new Error("structured spawn receipt is unavailable before launch");
   assertMemberLaunchAllowed(receipt);
+  assertProjectStartLaunch(receipt, input.registry);
   if (!receipt.key && input.receipt.admissionOwner && (!receipt.admissionOwner
     || !sameRecordedProcessIdentity(input.receipt.admissionOwner, receipt.admissionOwner))) {
     throw new Error("structured spawn admission ownership changed");
@@ -2465,6 +2477,10 @@ async function recoverPendingStructuredSpawnPass(
     }
     if (prompt.trim() || imageRefs.length) {
       const origin = spawnMessageOrigin(receipt, registry);
+      const projectStartCurrent = projectStartSeatOperation(receipt.clientAttemptId)
+        ? () => { assertActive(); assertProjectStartLaunch(receipt, registry); } : undefined;
+      try { projectStartCurrent?.(); }
+      catch { continue; }
       const delivered = await enqueueStructuredMessage({
         path: receipt.artifactPath,
         conversationId: receipt.conversationId,
@@ -2474,12 +2490,13 @@ async function recoverPendingStructuredSpawnPass(
         text: prompt,
         imageRefs,
         ...(typeof roleMemoryRevision === "string" ? { roleMemoryRevision } : {}),
-        admissionGuard: assertActive,
+        admissionGuard: projectStartCurrent ?? assertActive,
         ...(origin ? { origin } : {}),
       }, {
         client: () => client,
         registry: () => registry,
         enabled: () => true,
+        ...(projectStartCurrent ? { authorizeBeforeWrite: projectStartCurrent } : {}),
       });
       assertActive();
       if (!delivered?.ok) throw new Error(delivered?.error ?? `structured spawn recovery could not admit ${receipt.launchId}`);
@@ -2713,7 +2730,7 @@ export async function claudeStructuredHostOptions(
   input: Pick<StructuredSpawnInput, "spec" | "account"> & Partial<Pick<StructuredSpawnInput, "receipt" | "registry">>,
   access: Pick<StructuredHostAccessMaterialization, "env" | "host">,
   initialEventCursor?: number,
-  validateTelegramGrant?: () => void,
+  validateTelegramGrant?: TelegramGrantCheck,
   agentRole?: string | null,
   onMemoryPrepared?: (receipt: MemoryDeliveryReceipt) => void,
 ) {
@@ -2799,8 +2816,11 @@ export async function defaultStartHost(
     ...(memoryCell ? { memoryCell } : {}),
   }, onMemoryPrepared);
   const profile = input.spec.launchProfile ?? {} as LaunchProfile;
-  const validateTelegramGrant = profile.mcpServers.includes("telegram")
-    ? () => { admittedStructuredLaunchInput(input); }
+  const validateTelegramGrant: TelegramGrantCheck | undefined = profile.mcpServers.includes("telegram")
+    ? () => {
+      const { receipt } = admittedStructuredLaunchInput(input);
+      if (telegramWithheld(id => input.registry.conversation(id as ViewerConversationId), receipt.conversationId)) return "withheld";
+    }
     : undefined;
   const resumeSessionId = structuredResumeSessionId(input);
   const initialEventCursor = resumeSessionId
@@ -2824,6 +2844,7 @@ export async function defaultStartHost(
       effort: profile.effort ?? undefined,
       allowSubagents: profile.allowSubagents,
       operatorDecisionForms: operatorDecisionFormsRequired(input.receipt.agentRole, input.receipt.artifactPath ?? input.spec.transcript),
+      launchedWorker: launchedWorkerFromRecords(input.registry.conversation(input.receipt.conversationId), input.receipt, input.receipt.artifactPath ?? input.spec.transcript),
       cleanMemory: profile.cleanMemory === true,
       nativeMemoryEnabled,
       ...(profile.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
@@ -2938,7 +2959,10 @@ async function defaultDeliverFirst(input: StructuredSpawnInput, artifactPath: st
     ...(input.firstMessageAdmissionGuard ? { admissionGuard: input.firstMessageAdmissionGuard } : {}),
     ...(input.firstMessageAdmissionGuardAsync ? { admissionGuardAsync: input.firstMessageAdmissionGuardAsync } : {}),
     authorizeDispatch: input.authorize,
-    authorizeBeforeWrite: input.firstMessageBeforeWrite,
+    authorizeBeforeWrite: projectStartSeatOperation(input.receipt.clientAttemptId) ? () => {
+      input.firstMessageBeforeWrite?.();
+      assertProjectStartLaunch(input.receipt, input.registry);
+    } : input.firstMessageBeforeWrite,
     admissionDeadline: input.firstMessageAdmissionDeadline,
   });
   if (!delivered?.ok) {
@@ -3343,6 +3367,15 @@ export async function recoverStagedStructuredLaunch(
     if (!options.eligible && pipelineMember) return receipt;
     if (!recovery || receipt.state !== "path-pending" || recovery.stopped || now() < recovery.nextTryAt
       || options.eligible?.() === false) return receipt;
+    if (projectStartSeatOperation(receipt.clientAttemptId)) {
+      try { assertProjectStartLaunch(receipt, registry); }
+      catch { return receipt; }
+      const assertActive = options.assertActive;
+      options = { ...options, assertActive: () => {
+        assertActive?.();
+        assertProjectStartLaunch(receipt, registry);
+      } };
+    }
     const host = continuation?.host ?? structuredDeliveryHostForConversation(receipt.conversationId);
     const writer = receipt.key ? startupHostSnapshot(registry, receipt.key).entries[sessionKeyId(receipt.key)] : null;
     // A successor with no local host still observes the original operations.

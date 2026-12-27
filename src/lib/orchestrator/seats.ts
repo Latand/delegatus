@@ -2,6 +2,7 @@ import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { MEMBER_WORKSPACE_SET, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
 import { existingTeamStore } from "@/lib/team/store";
 import { workspaceScope } from "@/lib/team/workspaceAccess";
+import { projectStartSeatOperation } from "@/lib/projects/startContract";
 import { TeamError } from "@/lib/team/members";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
 import { reportHeaderName } from "@/lib/projects/settings";
@@ -612,6 +613,7 @@ export interface BeginSeatIntentInput {
   mandate: string;
   /** The role table this intent's delivery carries; see `OrchestratorSeat.roleTable`. */
   roleTable?: string | null;
+  linkedRotation?: OrchestratorSeat["linkedRotation"];
   clientRequestId: string;
   mode: "spawn" | "existing";
   conversationId?: string | null;
@@ -710,6 +712,7 @@ export function beginOrchestratorSeatIntent(input: BeginSeatIntentInput): BeginS
       ...(typeof input.telegramGrant === "boolean" ? { telegramGrant: input.telegramGrant } : {}),
       ...(firstRun ? { firstRun: true as const } : {}),
       mandate: input.mandate,
+      ...(input.linkedRotation ? { linkedRotation: input.linkedRotation } : {}),
       ...(typeof input.roleTable === "string" ? { roleTable: input.roleTable } : {}),
       promptVersion: input.promptVersion ?? null,
       predecessorConversationId: null,
@@ -777,6 +780,7 @@ export function completeOrchestratorSeatIntent(input: {
   model?: string | null;
   now?: string;
   preparedAuthCredentialBaseline?: SeatAuthCredentialBaseline | null;
+  assertProjectStart?(project: string): void;
 }): CompleteSeatIntentResult {
   const observed = orchestratorSeatFor(input.project).pending;
   const baseline = observed && !observed.authCredentialBaseline
@@ -791,6 +795,10 @@ export function completeOrchestratorSeatIntent(input: {
     }
     const pending = file.pending[project];
     if (!pending || pending.seatEpoch !== observed?.seatEpoch || pending.intent.clientRequestId !== input.clientRequestId) return { write: false, result: { kind: "missing" } };
+    if (projectStartSeatOperation(input.clientRequestId)) {
+      if (!input.assertProjectStart) return { write: false, result: { kind: "missing" } };
+      input.assertProjectStart(project);
+    }
     const now = input.now ?? new Date().toISOString();
     let revoked: OrchestratorRevocation | null = null;
     if (active && active.conversationId && active.conversationId !== input.conversationId) {

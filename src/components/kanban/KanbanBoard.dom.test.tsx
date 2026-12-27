@@ -656,22 +656,6 @@ test("the mouse resting in a narrow column widens it after the dwell, with the c
   }
 }));
 
-test("the Overview keeps its fixed shares: no width control and no read of a project's pin", () => atDesktopWidth(() => {
-  localStorage.clear();
-  localStorage.setItem("llv:kanban-wide:v1", "blocked");
-  const tasks = [task("a", "assigned", "Repair old links"), task("b", "blocked", "Waiting on a review")];
-  const { host } = mount(tasks, NO_PORTS, { project: "__overview__", overview: { names: { fixture: "fixture" }, onOpenProject: () => {}, keep: () => true } });
-  expect(host.querySelector("[data-board]")?.getAttribute("data-mode")).toBe("wide");
-  expect(host.querySelector("[data-col-width], [data-col-pin]")).toBeNull();
-  expect(host.querySelector('.column[data-wide]')).toBeNull();
-  /* Its shelves keep the 264 px cap a project board gave up on large screens. */
-  expect(host.querySelector<HTMLElement>("[data-board]")!.style.getPropertyValue("--c-blocked")).toBe("minmax(232px, var(--shelf-w))");
-  /* The project board still reads the pin. */
-  const project = mount(tasks, NO_PORTS);
-  expect(wideColumns(project.host)).toEqual(["blocked"]);
-  localStorage.clear();
-}));
-
 /* The board's own column template, as the board writes it in each mode. The
    balanced shelf track is `--shelf-balanced`, a third of 35 % of Assigned's
    old width on top of 264 px; the browser driver measures what it resolves to. */
@@ -681,14 +665,12 @@ const tracks = (host: HTMLElement) => {
 };
 const STATUSES: TaskStatus[] = ["inbox", "assigned", "blocked", "done"];
 const BALANCED = "minmax(232px, var(--shelf-balanced))";
-const CAPPED = "minmax(232px, var(--shelf-w))";
 const WORK = "minmax(var(--work-min), 1fr)";
 
-test("on a large screen a project board balances its columns; narrow, scroll, tabs and the Overview keep theirs", () => {
+test("on a large screen a project board balances its columns; narrow, scroll and tabs keep theirs", () => {
   localStorage.clear();
   /* Every column holds a card: an empty one folds to a strip. */
   const tasks = [task("i", "inbox", "Sort the intake"), task("a", "assigned", "Repair old links"), task("b", "blocked", "Waiting on a review"), task("d", "done", "Ship the adapter")];
-  const overview = { project: "__overview__", overview: { names: { fixture: "fixture" }, onOpenProject: () => {}, keep: () => true } };
   const at = (width: number, extra: Partial<KanbanBoardProps> = {}) => atBoardWidth(width, () => {
     const { host } = mount(tasks, NO_PORTS, extra);
     return { mode: host.querySelector("[data-board]")?.getAttribute("data-mode"), tracks: tracks(host), host };
@@ -698,17 +680,11 @@ test("on a large screen a project board balances its columns; narrow, scroll, ta
     const wide = at(width);
     expect(wide.mode).toBe("wide");
     expect(wide.tracks).toEqual({ inbox: BALANCED, assigned: WORK, blocked: BALANCED, done: BALANCED });
-    /* The Overview keeps the capped shelves it had. */
-    const cross = at(width, overview);
-    expect(cross.mode).toBe("wide");
-    expect(cross.tracks).toEqual({ inbox: CAPPED, assigned: WORK, blocked: CAPPED, done: CAPPED });
   }
-  /* 1200–1399: 220 px shelves and a 440 px floor, on a project board and the Overview alike. */
-  for (const extra of [{}, overview]) {
-    const narrow = at(1300, extra);
-    expect(narrow.mode).toBe("narrow");
-    expect(narrow.tracks).toEqual({ inbox: "220px", assigned: "minmax(440px, 1fr)", blocked: "220px", done: "220px" });
-  }
+  /* 1200–1399: 220 px shelves and a 440 px floor. */
+  const narrow = at(1300);
+  expect(narrow.mode).toBe("narrow");
+  expect(narrow.tracks).toEqual({ inbox: "220px", assigned: "minmax(440px, 1fr)", blocked: "220px", done: "220px" });
   /* The scroller and the tabs are flex rows: no grid tracks at all. */
   for (const [width, mode] of [[1000, "scroll"], [700, "tabs"]] as const) {
     const flex = at(width);
@@ -728,24 +704,20 @@ test("on a large screen a project board balances its columns; narrow, scroll, ta
 test("the column template function holds the reading width and the wide share in every grid mode", () => {
   const none = new Set<TaskStatus>();
   const reading = new Set<TaskStatus>(["blocked"]);
-  expect(kanbanColumnTracks("scroll", { overview: false, wide: null, reading })).toBeNull();
-  expect(kanbanColumnTracks("tabs", { overview: false, wide: "done", reading: none })).toBeNull();
+  expect(kanbanColumnTracks("scroll", { wide: null, reading })).toBeNull();
+  expect(kanbanColumnTracks("tabs", { wide: "done", reading: none })).toBeNull();
   /* Reading: at least 420–460 px, never narrower than a balanced shelf beside it. */
-  expect(kanbanColumnTracks("wide", { overview: false, wide: null, reading })).toEqual({
+  expect(kanbanColumnTracks("wide", { wide: null, reading })).toEqual({
     "--c-inbox": BALANCED, "--c-assigned": "minmax(440px, 1fr)", "--c-blocked": "minmax(420px, max(460px, var(--shelf-balanced)))", "--c-done": BALANCED,
   });
-  /* Narrow and the Overview read exactly as before. */
-  expect(kanbanColumnTracks("narrow", { overview: false, wide: null, reading })).toEqual({
+  expect(kanbanColumnTracks("narrow", { wide: null, reading })).toEqual({
     "--c-inbox": "220px", "--c-assigned": "minmax(440px, 1fr)", "--c-blocked": "minmax(420px, 460px)", "--c-done": "220px",
   });
-  expect(kanbanColumnTracks("wide", { overview: true, wide: null, reading })).toEqual({
-    "--c-inbox": CAPPED, "--c-assigned": "minmax(440px, 1fr)", "--c-blocked": "minmax(420px, 460px)", "--c-done": CAPPED,
-  });
-  expect(kanbanColumnTracks("narrow", { overview: false, wide: "inbox", reading: none })).toEqual({
+  expect(kanbanColumnTracks("narrow", { wide: "inbox", reading: none })).toEqual({
     "--c-inbox": "minmax(440px, 1fr)", "--c-assigned": "220px", "--c-blocked": "220px", "--c-done": "220px",
   });
   /* A widened shelf that also holds reading keeps the wide share. */
-  expect(kanbanColumnTracks("wide", { overview: false, wide: "blocked", reading })).toEqual({
+  expect(kanbanColumnTracks("wide", { wide: "blocked", reading })).toEqual({
     "--c-inbox": BALANCED, "--c-assigned": BALANCED, "--c-blocked": WORK, "--c-done": BALANCED,
   });
 });
@@ -754,25 +726,25 @@ test("an open agent keeps its minimum width and an empty column folds to a strip
   const none = new Set<TaskStatus>();
   const assigned = new Set<TaskStatus>(["assigned"]);
   const blocked = new Set<TaskStatus>(["blocked"]);
-  expect(kanbanColumnTracks("scroll", { overview: false, wide: null, reading: none, agents: assigned, strips: blocked })).toBeNull();
+  expect(kanbanColumnTracks("scroll", { wide: null, reading: none, agents: assigned, strips: blocked })).toBeNull();
   /* An agent open in Assigned: the workspace never goes under the agent minimum. */
-  expect(kanbanColumnTracks("narrow", { overview: false, wide: null, reading: none, agents: assigned })).toEqual({
+  expect(kanbanColumnTracks("narrow", { wide: null, reading: none, agents: assigned })).toEqual({
     "--c-inbox": "220px", "--c-assigned": "minmax(var(--agent-min), 1fr)", "--c-blocked": "220px", "--c-done": "220px",
   });
   /* One open in a shelf holds the same minimum, balanced beside the others. */
-  expect(kanbanColumnTracks("wide", { overview: false, wide: null, reading: blocked, agents: blocked })).toEqual({
+  expect(kanbanColumnTracks("wide", { wide: null, reading: blocked, agents: blocked })).toEqual({
     "--c-inbox": BALANCED, "--c-assigned": "minmax(440px, 1fr)", "--c-blocked": "minmax(var(--agent-min), max(460px, var(--shelf-balanced)))", "--c-done": BALANCED,
   });
   /* An empty shelf is a strip that opens to the track it would have had. */
-  expect(kanbanColumnTracks("narrow", { overview: false, wide: null, reading: none, agents: assigned, strips: blocked })).toEqual({
+  expect(kanbanColumnTracks("narrow", { wide: null, reading: none, agents: assigned, strips: blocked })).toEqual({
     "--c-inbox": "220px", "--c-assigned": "minmax(var(--agent-min), 1fr)", "--c-blocked": "var(--kb-open-blocked, var(--strip-w))", "--c-done": "220px",
     "--kb-track-blocked": "220px",
   });
   /* The wide share and reading are never folded. */
-  expect(kanbanColumnTracks("wide", { overview: false, wide: "blocked", reading: none, strips: blocked })).toEqual({
+  expect(kanbanColumnTracks("wide", { wide: "blocked", reading: none, strips: blocked })).toEqual({
     "--c-inbox": BALANCED, "--c-assigned": BALANCED, "--c-blocked": WORK, "--c-done": BALANCED,
   });
-  expect(kanbanColumnTracks("wide", { overview: false, wide: null, reading: blocked, strips: blocked })?.["--c-blocked"]).toBe("minmax(420px, max(460px, var(--shelf-balanced)))");
+  expect(kanbanColumnTracks("wide", { wide: null, reading: blocked, strips: blocked })?.["--c-blocked"]).toBe("minmax(420px, max(460px, var(--shelf-balanced)))");
 });
 
 test("an empty column draws as a strip and a filled one does not", () => {

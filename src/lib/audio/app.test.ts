@@ -70,16 +70,17 @@ describe("no audio graph", () => {
     expect(playCue({ cue: "typing", eventId: "t1" })).toBe("disabled");
   });
 
-  test("turning sound off takes the captions off the screen with it", () => {
+  test("turning sound off removes ordinary captions and leaves agent notices", () => {
     const store = new Map<string, string>();
     configureAudioPrefsStorage({ getItem: (key) => store.get(key) ?? null, setItem: (key, value) => void store.set(key, value) });
     resetAppAudioForTests();
     /* The first cue creates the player, which is what watches the switches. */
     playCue({ cue: "step", eventId: "watch" });
     pushSoundCaption({ sound: "reply", batch: 1, captions: [] });
-    expect(soundCaptionsSnapshot()).toHaveLength(1);
+    playCue({ cue: "your-move", eventId: "notice", caption: { what: "attention", subject: "Review", target: null, evenSilent: true } });
+    expect(soundCaptionsSnapshot()).toHaveLength(2);
     setAudioPrefs({ cuesEnabled: false });
-    expect(soundCaptionsSnapshot()).toEqual([]);
+    expect(soundCaptionsSnapshot().map(item => item.captions[0]?.subject)).toEqual(["Review"]);
   });
 
   test("connecting and disconnecting a call is safe and leaves nothing playing", () => {

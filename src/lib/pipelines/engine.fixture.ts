@@ -355,7 +355,7 @@ function finishReported(h: ReturnType<typeof harness>, pathname: string, verdict
   return finished;
 }
 
-async function realWorktreeLane(name: string, stages: unknown[], publication?: "remote-branch", legacyReview = false, defaultOwner = false, { launchError, ...brief }: { task?: string; spec?: string; launchError?: string } = {}) {
+async function realWorktreeLane(name: string, stages: unknown[], publication?: "remote-branch", legacyReview = false, defaultOwner = false, { launchError, ...brief }: { task?: string; spec?: string; launchError?: string; mergeHold?: boolean } = {}) {
   savePipelines([]);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `llv-${name}-`));
   const origin = path.join(root, "origin.git");

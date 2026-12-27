@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { startTestRelay } from "./testRelay";
 import { clonePairing, cloneReceipt } from "./clone.fixture";
 import { deliverOwnerLateAnswer, ownerRecoveryRequest } from "./ownerLateDelivery";
@@ -16,6 +16,13 @@ import { endRequesterLease, openRequesterLease, requesterLeaseWriter } from "./r
 const context = { chat_id: -1000000000101, reply_to_message_id: 51, message_thread_id: 12 };
 const body = { lease_id: "fixture", outcome: "answered" as const,
   answer: { action: "reply" as const, text: "Answer <with> & text", reply_to: "opaque_trigger" }, duration_ms: 121000 };
+/** Relay's documented proof that it refused the send without using the key.
+ * Without it a refusal is unproven, and the clone send retries it in-call. */
+const unusedKey = (code: string) => ({ error: { code, key_state: "unused" } });
+
+// A test that times out never reaches its own `finally`; a frozen Date.now
+// left behind would stall every later deadline in this file.
+afterEach(() => { mock.restore(); });
 
 for (const delivery of [undefined, "guest"] as const)
 test(`owner recovery requires the saved claim to identify the same owner trigger (${delivery ?? "ordinary"})`, () => {
@@ -243,13 +250,14 @@ test("null topic omits the thread field and refuses member or revoked custody", 
   finally { await member.close(); }
 });
 
-for (const [status, code] of [[404, "not_found"], [503, "telegram_unavailable"]] as const)
+for (const [status, error] of [[404, { code: "not_found" }],
+  [503, { code: "telegram_unavailable", key_state: "unused" }]] as const)
 test(`${status} keeps the exact answer queued for retry`, async () => {
   let calls = 0, now = Date.parse("2026-10-24T15:00:00Z");
   const clock = spyOn(Date, "now").mockImplementation(() => now);
   const payloads: unknown[] = [];
   const f = await fixture(`retry_${status}`, context, true, (_req, payload) => {
-    payloads.push(payload); return calls++ === 0 ? { status, body: { error: { code } } } : { body: cloneReceipt() };
+    payloads.push(payload); return calls++ === 0 ? { status, body: { error } } : { body: cloneReceipt() };
   });
   try {
     expect(await f.send()).toMatchObject({ delivery: "unconfirmed" });
@@ -259,6 +267,18 @@ test(`${status} keeps the exact answer queued for retry`, async () => {
     expect(await f.send()).toMatchObject({ delivery: "accepted" });
     expect(payloads).toHaveLength(2); expect(payloads[0]).toEqual(payloads[1]);
   } finally { clock.mockRestore(); await f.close(); }
+});
+
+test("503 without Relay's key proof is resolved in the same send under the same payload and key", async () => {
+  const payloads: unknown[] = [];
+  const f = await fixture("unproven_503", context, true, (_req, payload) => {
+    payloads.push(payload);
+    return payloads.length === 1 ? { status: 503, body: { error: { code: "telegram_unavailable" } } } : { body: cloneReceipt() };
+  });
+  try {
+    expect(await f.send()).toMatchObject({ delivery: "accepted" });
+    expect(payloads).toHaveLength(2); expect(payloads[1]).toEqual(payloads[0]);
+  } finally { await f.close(); }
 });
 
 for (const code of ["send_uncertain", "idempotency_conflict"]) test(`${code} fences automatic retries`, async () => {
@@ -296,7 +316,7 @@ test("a later unused-key refusal cannot clear an earlier unresolved delivery fen
   const clock = spyOn(Date, "now").mockImplementation(() => now);
   const f = await fixture("unresolved_then_refused", context, true, () => {
     calls++; return calls === 1 ? { status: 409, body: { error: { code: "unrecognised" } } }
-      : { status: 503, body: { error: { code: "telegram_unavailable" } } };
+      : { status: 503, body: unusedKey("telegram_unavailable") };
   });
   try {
     await f.send(); const firstAttempt = f.pending()?.firstAttemptAt;
@@ -350,7 +370,7 @@ test("attachment omission note remains whole at the part boundary", async () => 
 test("a definite permanent text refusal is retained without automatic redispatch", async () => {
   let calls = 0;
   const f = await fixture("permanent_refusal", context, true, () => {
-    calls++; return { status: 400, body: { error: { code: "text_too_long" } } };
+    calls++; return { status: 400, body: unusedKey("text_too_long") };
   });
   try {
     expect(await f.send()).toMatchObject({ delivery: "unconfirmed" });
@@ -358,6 +378,22 @@ test("a definite permanent text refusal is retained without automatic redispatch
       lateAnswer: { ...row.ownerTurn!.lateAnswer!, nextAttemptAt: 0 } } }));
     expect(await f.send()).toMatchObject({ delivery: "unconfirmed" });
     expect(f.pending()?.status).toBe("refused"); expect(calls).toBe(1);
+  } finally { await f.close(); }
+});
+
+test("a text refusal without Relay's key proof stays retryable under the same payload and key", async () => {
+  const payloads: unknown[] = [];
+  const f = await fixture("unproven_refusal", context, true, (_req, raw) => {
+    payloads.push(raw);
+    return payloads.length === 1 ? { status: 400, body: { error: { code: "text_too_long" } } } : { body: cloneReceipt() };
+  });
+  try {
+    expect(await f.send()).toMatchObject({ delivery: "unconfirmed" });
+    expect(f.pending()?.status).toBe("retry");
+    changeRun("unproven_refusal", row => ({ ...row, ownerTurn: { ...row.ownerTurn!,
+      lateAnswer: { ...row.ownerTurn!.lateAnswer!, nextAttemptAt: 0 } } }));
+    expect(await f.send()).toMatchObject({ delivery: "accepted" });
+    expect(payloads).toHaveLength(2); expect(payloads[1]).toEqual(payloads[0]);
   } finally { await f.close(); }
 });
 
@@ -384,7 +420,7 @@ for (const unresolved of [false, true]) test(`legacy long HTML payload migration
   const payloads: import("./cloneSend").CloneSendInput[] = [];
   const f = await fixture(id, context, true, (_req, raw) => {
     const part = raw as typeof payloads[number]; payloads.push(part);
-    return part.parse_mode === "HTML" ? { status: 400, body: { error: { code: "text_too_long" } } }
+    return part.parse_mode === "HTML" ? { status: 400, body: unusedKey("text_too_long") }
       : { body: cloneReceipt(100 + payloads.length) };
   });
   const longBody = { ...body, answer: { ...body.answer, text: "x".repeat(5000) } };

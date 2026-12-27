@@ -4,7 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
 import { installActEnv } from "@/test-helpers/actEnv";
-import { previewTarget } from "@/components/preview/ArtifactPreviewHost";
+import { previewTarget } from "@/components/preview/previewQueue";
 import { onArtifactPreview } from "@/components/preview/previewBus";
 
 import { MdDocumentContext, MdMessageSourceContext, md } from "./markdown";

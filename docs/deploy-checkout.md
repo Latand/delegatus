@@ -271,7 +271,7 @@ records both as `weight` and `effectiveWeight`. For an installed service it also
 records the configured and kernel CPU and I/O weights of the Viewer and agent
 slice in `placement.priority`. An inactive agent slice has configured weights
 and no kernel readings. An undelegated I/O controller appears as a warning in
-the verdict and the System panel. A delegated controller with a missing or
+the verdict. A delegated controller with a missing or
 wrong effective weight fails the placement check. The baseline is exempt
 in preflight so a switch can repair placement.
 

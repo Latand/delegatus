@@ -76,15 +76,16 @@ function projection(kind: "task", id: string, value: unknown, event: RuntimeEven
   }];
 }
 
-export async function consumeRuntimeEvent(event: RuntimeEvent, ports: RuntimeConsumerPorts): Promise<RuntimeEventInput[]> {
+/** Decide whether a port will be invoked before running it. A write may
+ * have no projections, so its result cannot answer this question. */
+export function runtimeConsumerAction(event: RuntimeEvent, ports: RuntimeConsumerPorts): (() => Promise<RuntimeEventInput[]>) | null {
   if (event.kind === "turn-ended") {
-    const flowId = text(event.payload.flowId);
-    if (flowId) return []; // A stored flow turn: acknowledged, nothing runs.
     const conversationId = text(event.payload.conversationId);
     const turnId = text(event.payload.turnId);
     const outcome = event.payload.outcome as SpawnTurnEnded["outcome"];
     const spawnTurnEnded = ports.spawnTurnEnded;
-    if (spawnTurnEnded && conversationId && turnId && TURN_OUTCOMES.has(outcome)) {
+    if (text(event.payload.flowId) || !spawnTurnEnded || !conversationId || !turnId || !TURN_OUTCOMES.has(outcome)) return null;
+    return async () => {
       await admitted("completion notice", () => spawnTurnEnded({
         conversationId,
         turnId,
@@ -92,14 +93,18 @@ export async function consumeRuntimeEvent(event: RuntimeEvent, ports: RuntimeCon
         startedAt: text(event.payload.turnStartedAt),
         endedAt: event.occurredAt,
       }));
-    }
-    return [];
+      return [];
+    };
   }
-  if (event.kind === "flow.ready" || event.kind === "workflow.stage.completed") return [];
   if (event.kind === "task.delivery.acked") {
     const taskId = text(event.payload.taskId);
     const assignmentId = text(event.payload.assignmentId);
-    if (taskId && assignmentId) return projection("task", taskId, await admitted("task delivery", () => ports.taskDeliveryAcknowledged(taskId, assignmentId)), event);
+    if (taskId && assignmentId) return async () => projection("task", taskId,
+      await admitted("task delivery", () => ports.taskDeliveryAcknowledged(taskId, assignmentId)), event);
   }
-  return [];
+  return null;
+}
+
+export async function consumeRuntimeEvent(event: RuntimeEvent, ports: RuntimeConsumerPorts): Promise<RuntimeEventInput[]> {
+  return runtimeConsumerAction(event, ports)?.() ?? [];
 }

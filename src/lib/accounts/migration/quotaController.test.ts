@@ -1497,7 +1497,7 @@ test("a Codex tick batches only authenticated live observations into forward his
     const controller=new QuotaController(registry,probe,"fixture-boot",()=>now);
     await controller.tick("codex");
     const history=readHistory();
-    expect(history.series[`codex|${ids[0]}|weekly`]).toEqual([{t:now/1000,remaining:75}]);
+    expect(history.series[`codex|${ids[0]}|weekly`]).toEqual([{t:now/1000,remaining:75,resetsAt:now/1000+3600}]);
     // A transcript window is revocable custody evidence; the backfill rereads it.
     expect(history.series[`codex|${ids[1]}|weekly`]).toBeUndefined();
     expect(history.series[`codex|${ids[2]}|weekly`]).toBeUndefined(); expect(history.series[`codex|${ids[3]}|weekly`]).toBeUndefined();

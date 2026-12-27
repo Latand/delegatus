@@ -128,7 +128,7 @@
   :root:not([data-theme="light"]) :is(.group-focus-visible\:ring-accent\/40, .group-focus-visible\:ring-accent\/60):is(.group:focus-visible *) { --tw-ring-color: var(--color-accent); }
   :root:not([data-theme="light"]) :is(.focus-visible\:ring-danger\/30, .focus-visible\:ring-danger\/40, .focus-visible\:ring-danger\/50):focus-visible { --tw-ring-color: var(--color-danger); }
   :root:not([data-theme="light"]) :is(.focus-visible\:ring-warning\/40, .focus-visible\:ring-warning\/50):focus-visible { --tw-ring-color: var(--color-warning); }
-  :root:not([data-theme="light"]) .kb :focus-visible:not(:where(.reader-host *, .seat *, .kb-lead *, .bar-slot *)),
+  :root:not([data-theme="light"]) .kb :focus-visible:not(:where(.reader-host *, .seat *, .bar-slot *)) { --tw-ring-color: transparent; }
   /* A filled accent action draws its solid ring flush around an accent fill,
      which reads as the button growing. A canvas gap, as Send has, separates them. */
   :root:not([data-theme="light"]) :is(.bg-brand, .bg-accent.text-white):is(.focus-visible\:ring-accent\/35, .focus-visible\:ring-accent\/40, .focus-visible\:ring-accent\/45, .focus-visible\:ring-accent\/50, .focus-visible\:ring-accent\/55, .focus-visible\:ring-accent\/60):focus-visible {
@@ -288,7 +288,7 @@
 :root[data-theme="dark"] :is(.group-focus-visible\:ring-accent\/40, .group-focus-visible\:ring-accent\/60):is(.group:focus-visible *) { --tw-ring-color: var(--color-accent); }
 :root[data-theme="dark"] :is(.focus-visible\:ring-danger\/30, .focus-visible\:ring-danger\/40, .focus-visible\:ring-danger\/50):focus-visible { --tw-ring-color: var(--color-danger); }
 :root[data-theme="dark"] :is(.focus-visible\:ring-warning\/40, .focus-visible\:ring-warning\/50):focus-visible { --tw-ring-color: var(--color-warning); }
-:root[data-theme="dark"] .kb :focus-visible:not(:where(.reader-host *, .seat *, .kb-lead *, .bar-slot *)),
+:root[data-theme="dark"] .kb :focus-visible:not(:where(.reader-host *, .seat *, .bar-slot *)) { --tw-ring-color: transparent; }
 /* A filled accent action draws its solid ring flush around an accent fill,
    which reads as the button growing. A canvas gap, as Send has, separates them. */
 :root[data-theme="dark"] :is(.bg-brand, .bg-accent.text-white):is(.focus-visible\:ring-accent\/35, .focus-visible\:ring-accent\/40, .focus-visible\:ring-accent\/45, .focus-visible\:ring-accent\/50, .focus-visible\:ring-accent\/55, .focus-visible\:ring-accent\/60):focus-visible {

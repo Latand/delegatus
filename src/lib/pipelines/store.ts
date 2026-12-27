@@ -1,3 +1,4 @@
+import { retainArchivedTitle } from "@/lib/done/title";
 import { issueDeliveryHoldsArchive } from "@/lib/forge/issueDelivery";
 import { loadTasksByIds } from "@/lib/tasks/store";
 import { withdrawPipelineMerge } from "./mergeSuccessor";
@@ -24,7 +25,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import fs from "node:fs";
 import path from "node:path";
-import { pipelineHasPullRequest } from "@/lib/forge/resolve";
+import { indexMergeHolds, pipelineHasPullRequest } from "@/lib/forge/resolve";
 import { deliveryPullRequestRepository } from "@/lib/forge/workLinks";
 import { statePath } from "@/lib/configDir";
 import { canonicalProject, projectAliasSnapshot, projectAliasResolver } from "@/lib/projects/aliases";
@@ -313,6 +314,11 @@ function evidenceFileIdentity(filename: string): string {
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing"; throw error; }
 }
 class PipelineEvidenceChangedError extends PipelineStoreError {}
+
+/** An earlier-finishing list can change while its sibling is still preparing. */
+export function pipelineListSignature(): string {
+  return JSON.stringify([evidenceSignature(), projectAliasSnapshot()]);
+}
 
 function evidenceSignature(): string {
   return performanceSpans.sync("pipeline.identity", readEvidenceSignature);
@@ -653,6 +659,7 @@ function reviveLoadedPipeline(pipeline: Pipeline, resolveProject: (project: stri
             providerRecoveryBudget: attempt.providerRecoveryBudget ? { ...attempt.providerRecoveryBudget,
               ...(attempt.providerRecoveryBudget.triedAccounts ? { triedAccounts: [...attempt.providerRecoveryBudget.triedAccounts] } : {}),
               ...(attempt.providerRecoveryBudget.failedAccounts ? { failedAccounts: [...attempt.providerRecoveryBudget.failedAccounts] } : {}) } : undefined,
+            ...(attempt.refusalExitProgress ? { refusalExitProgress: { ...attempt.refusalExitProgress } } : {}),
             providerWait: attempt.providerWait ? { ...attempt.providerWait, condition: { ...attempt.providerWait.condition },
               ...(attempt.providerWait.stageRetry ? { stageRetry: { ...attempt.providerWait.stageRetry } } : {}),
               ...(attempt.providerWait.failedAccounts ? { failedAccounts: [...attempt.providerWait.failedAccounts] } : {}) } : undefined,
@@ -903,7 +910,9 @@ function stores(): { active: SqliteStateCollection<Pipeline>; archive: SqliteSta
   const archive = new SqliteStateCollection<Pipeline>(filename, {
     ...common,
     collection: "pipelines_archive",
+    readCacheKey: JSON.stringify(["pipeline-archive-v2", PIPELINE_ROLE_IDS]),
     decode: (value) => decodePipeline(value, "pipelines_archive"),
+    retainProjection: lane => lane.task.length > ARCHIVED_PIPELINE_INLINE_TEXT ? retainArchivedTitle(lane) : 0,
     strictDecode: true,
     deferTextLongerThan: ARCHIVED_PIPELINE_INLINE_TEXT,
   });
@@ -989,11 +998,15 @@ export function withDeliveryPublicationDetail(pipeline: Pipeline): Pipeline {
  */
 const pipelineProjectKeys = new WeakMap<readonly Pipeline[], { aliases: string; projects: ReadonlySet<string> }>();
 export function loadPipelinesForList(): readonly Pipeline[] {
-  const pipelines = cachedPipelines();
-  const aliases = JSON.stringify(projectAliasSnapshot().aliases);
+  return registerPipelineProjects(cachedPipelines());
+}
+
+function registerPipelineProjects(pipelines: readonly Pipeline[], snapshot = projectAliasSnapshot()): readonly Pipeline[] {
+  const aliases = JSON.stringify(snapshot.aliases);
   let membership = pipelineProjectKeys.get(pipelines);
   if (membership?.aliases !== aliases) {
-    membership = { aliases, projects: canonicalProjectKeys(pipelines.map(pipeline => pipeline.project)) };
+    const canonical = projectAliasResolver(snapshot);
+    membership = { aliases, projects: new Set(pipelines.map(pipeline => canonical(pipeline.project))) };
     pipelineProjectKeys.set(pipelines, membership);
   }
   replaceProjectKeySource("pipelines", membership.projects);
@@ -1002,14 +1015,21 @@ export function loadPipelinesForList(): readonly Pipeline[] {
 
 /** Seat startup fills and freezes the shared list with timer opportunities. */
 export async function loadPipelinesForListAsync(): Promise<readonly Pipeline[]> {
-  const rows = await pipelineStore().loadReadonlyAsync();
+  const store = pipelineStore();
+  const authority = JSON.stringify(projectAliasSnapshot());
+  const identity = evidenceFileIdentity(store.filename), revision = store.revision();
+  const rows = await store.loadReadonlyAsync();
   if (!Object.isFrozen(rows)) {
     // Incremental snapshots retain frozen records. Only changed graphs owe
     // work; yielding for every retained row can exhaust a busy seat's budget.
     await forEachCooperatively(rows.filter(row => !Object.isFrozen(row)), row => { deepFreeze(row); }, { batchSize: 1, timeBudgetMs: 8 });
     Object.freeze(rows);
   }
-  return loadPipelinesForList();
+  const snapshot = projectAliasSnapshot();
+  if (JSON.stringify(snapshot) !== authority || store.revision() !== revision || evidenceFileIdentity(store.filename) !== identity) {
+    throw new StateSnapshotChangedError();
+  }
+  return registerPipelineProjects(rows, snapshot);
 }
 
 /** How long a pipeline mutation waits for the registry lease before it refuses
@@ -1525,7 +1545,7 @@ function pipelineSettledForArchive(pipeline: Pipeline, nowMs: number): boolean {
      actionable (running, needs_decision, visible drafts) stays hot. */
   const settledAt = pipeline.closedAt ?? (pipeline.state === "draft" ? pipeline.hiddenAt : null);
   if (!settledAt) return false;
-  const parsed = Date.parse(settledAt);
+  const parsed = Math.max(Date.parse(settledAt), pipeline.mergeReleasedAt ? Date.parse(pipeline.mergeReleasedAt) : 0);
   return Number.isFinite(parsed) && nowMs - parsed > SETTLED_PIPELINE_ARCHIVE_AFTER_MS;
 }
 
@@ -1536,9 +1556,12 @@ export async function archiveSettledPipelines(
   nowMs = Date.now(),
   options: { beforeCommit?: () => void } = {},
 ): Promise<number> {
+  // Retain both the lane that can release the hold and the owner that must resume.
+  const heldBy = indexMergeHolds(await selectForgePipelines("holds"));
   return withViewerOperation("pipelines.controller-read", () => pipelineStore().moveMatchingTo(
     archiveStore(),
-    (pipeline) => pipelineSettledForArchive(pipeline, nowMs),
+    pipeline => pipelineSettledForArchive(pipeline, nowMs)
+      && !((pipeline.state === "completed" || pipeline.delivery?.target.pr || pipeline.merge?.prNumber) && heldBy(pipeline)),
     options,
   ));
 }

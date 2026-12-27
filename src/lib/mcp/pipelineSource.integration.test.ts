@@ -617,3 +617,56 @@ test("SDK stage reports derive execution from the held attempt and refuse anothe
   expect(text).not.toContain(secret.slice(0, 6));
   expect(text).not.toContain("reason-tail".repeat(100));
 });
+
+test("only the creator, project seat and operator control a lane hold across MCP and HTTP", async () => {
+  const { registerPipelineTick } = await import("../pipelines/controllerSignal");
+  cleanups.push(registerPipelineTick(async () => {}));
+  const f = await fixture();
+  const action = "set-merge-hold";
+  const request = (mergeHold: boolean) => ({ action, mergeHold, src: undefined });
+  const denied = { ...request(true), actor: { kind: "operator" }, role: "orchestrator", conversationId: f.source.id };
+  const initial = { ...f.row(), srcPath: f.source.src, srcConversationId: f.source.id };
+  savePipelines([initial]);
+  const send = (body: object, capability?: string) => fetch(new URL(`/api/pipelines/${initial.id}`, f.listener.url), {
+    method: "PATCH", headers: { "content-type": "application/json", ...(capability ? { "x-llv-spawn-capability": capability } : {}) },
+    body: JSON.stringify(body),
+  });
+  expect((await f.call("deny", denied)).isError).toBe(true);
+  expect((await send(denied, f.caller.capability)).status).toBe(403);
+  expect((await send(denied)).status).toBe(403);
+  expect(f.row()).toEqual(initial);
+  expect((await send(request(true), f.source.capability)).status).toBe(200);
+  expect(f.row().mergeHeldBy).toBe("creator");
+  expect((await f.call("release-denied", request(false))).isError).toBe(true);
+  expect(f.row().mergeHeldBy).toBe("creator");
+
+  designate(initial.project, f.caller.id, f.caller.src, "hold-seat");
+  expect((await f.call("release", request(false))).structuredContent).toMatchObject({ ok: true });
+  expect(f.row()).toEqual(initial);
+  for (const [key, mergeHold] of [["missing", undefined], ["wrong", "true"]] as const) {
+    expect((await f.call(key, { action, mergeHold, src: undefined })).isError).toBe(true);
+  }
+  expect((await f.call("hold", request(true))).structuredContent).toMatchObject({ ok: true, mergeHeldBy: "project seat" });
+  const read = await f.client.callTool({ name: "get_pipeline", arguments: { pipelineId: initial.id } });
+  const detail = { stateDetail: "Merge held by project seat" };
+  expect(read.structuredContent).toMatchObject(detail);
+  const full = await f.client.callTool({ name: "get_pipeline", arguments: { pipelineId: initial.id, full: true } });
+  expect(full.structuredContent).toMatchObject({ pipeline: detail });
+  const list = await f.client.callTool({ name: "list_pipelines", arguments: { ids: [initial.id], statusOnly: true } });
+  expect(list.structuredContent).toMatchObject({ pipelines: [detail] });
+  expect(f.row().stateDetail).toBeNull();
+  expect((await patchPipeline(initial.id, { action, mergeHold: false }, undefined, { kind: "operator" })).pipeline).toEqual(initial);
+});
+
+test("losing caller authority during a hold request prevents the write", async () => {
+  const f = await fixture();
+  const initial = { ...f.row(), srcPath: f.caller.src, srcConversationId: f.caller.id };
+  savePipelines([initial]);
+  let live = true;
+  f.before(() => { live = false; });
+  const args = f.args("lost", { action: "set-merge-hold", mergeHold: true, src: undefined });
+  await expect(runAsMcpHttpCaller({ capability: f.caller.capability }, () => f.bindings.pipeline_action(args, {
+    assertCaller: () => { if (!live) throw new Error("caller changed"); },
+  }))).rejects.toThrow("caller changed");
+  expect(f.row()).toEqual(initial);
+});

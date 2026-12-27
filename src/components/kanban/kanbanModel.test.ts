@@ -162,6 +162,21 @@ test("unlinked card reuse follows working and cleared-attention deadlines, repla
   expect(projected.unlinked).toHaveLength(3);
 });
 
+function simpleHeldInput(title: string): KanbanModelInput {
+  const tasks = [{ ...task("held", "assigned", []), text: title }], projection = projectTaskWorkflows(tasks, [], [], []);
+  return { tasks, files: [], pipelines: [], projection, now: NOW, bands: buildTaskBands(layout([]), { tasks, projection, untitled: "Untitled", deferDoneVisibility: true }) };
+}
+
+test("a held model stays as it was whatever changed, and catches up when it is let go", () => {
+  const before = { ...simpleHeldInput("Before"), now: NOW }, after = { ...simpleHeldInput("After"), now: NOW + 3600 };
+  const build = createKanbanModel();
+  /* Nothing was built yet: a hold has nothing to keep. */
+  const first = build(before, true);
+  expect(first).toEqual(buildKanbanModel(before));
+  expect(build(after, true)).toBe(first);
+  expect(build(after)).toEqual(buildKanbanModel(after));
+});
+
 test("member clock reuse preserves attention and activity boundaries in both time directions", () => {
   const files = [file(730),
     file(731, { bridgeAsk: { id: "legacy-ask", at: iso(NOW) } }),

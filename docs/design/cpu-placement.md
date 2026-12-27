@@ -914,11 +914,11 @@ cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/delegatu
 ```
 
 The approved deploy records both units' configured and effective weights.
-System reads the kernel values, so a missing controller or wrong weight raises
-a warning even if the manager accepted the settings. With BFQ, systemd v255
+The resources API reads the kernel values and sets `servicePriority.warning`
+for a missing controller or wrong weight even if the manager accepted the settings. With BFQ, systemd v255
 maps `IOWeight=1000` to `io.bfq.weight=181` and `IOWeight=20` to
-`io.bfq.weight=20`; deploy, launcher and System apply that same mapping when
-checking the policy. System labels the observed BFQ weight in its native units, including when the value differs. The administrator must
+`io.bfq.weight=20`. Deploy, launcher and the API apply that mapping when
+checking the policy. The API reports the observed BFQ weight in its native units. The administrator must
 delegate `io` to the per-user systemd manager and allow it through ancestor
 slices for I/O weights to take effect. The kernel and backing device scheduler
 also determine whether I/O weights control the workload. After the approved
@@ -952,13 +952,13 @@ On a rootful systemd Docker host, the managed Viewer and runtime host run in
 Docker scopes directly under `user.slice`. Each scope competes there with
 `user-<uid>.slice`, which contains the user manager and its transient gate
 services. The test container uses the same parent. The containers use a private
-cgroup namespace, which an in-container portable gate inherits. System reads
+cgroup namespace, which an in-container portable gate inherits. The resources API reads
 the two sibling branches through a short-lived reader in the host mount and
 cgroup namespaces, running with the serving user’s credentials. The
 resources API records each serving controller's membership and the gate
 branch's CPU and I/O readings in `servicePriority.gateComparison`. A missing
-sibling reading, different parent, or equal or higher gate weight raises the
-priority warning. On hybrid hosts each controller uses its own membership and
+sibling reading, different parent, or equal or higher gate weight sets
+`servicePriority.warning`. On hybrid hosts each controller uses its own membership and
 mount. Docker's v2 disk reading uses BFQ when present.
 
 Entering host namespaces preserves the calling process's cgroup. A managed

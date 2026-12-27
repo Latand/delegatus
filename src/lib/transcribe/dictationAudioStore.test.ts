@@ -56,6 +56,22 @@ test("a failed recording keeps its audio and shown words for its own scope only;
   expect((await audio.load("rec-2"))!.pcm.length).toBe(4_000);
 });
 
+test("losing a position during save survives reopening without losing audio or reviving deleted rows", async () => {
+  const audio = store();
+  await audio.begin(meta("rec-1"));
+  audio.append("rec-1", pcm(1600), 0);
+  const saving = audio.fail("rec-1", "Alice", "failed", 5);
+  await audio.forgetPosition("rec-1");
+  expect(await saving).toBe(true);
+  const reopened = store();
+  const loaded = await reopened.load("rec-1");
+  expect(loaded?.meta.shownStart).toBeUndefined();
+  expect(loaded?.pcm).toEqual(pcm(1600));
+  await reopened.remove("rec-1");
+  await audio.forgetPosition("rec-1");
+  expect(await reopened.load("rec-1")).toBeNull();
+});
+
 test("a recording whose page closed mid-recording is adopted exactly once, after it stops being refreshed", async () => {
   const writer = store();
   await writer.begin(meta("rec-1"));
@@ -133,7 +149,24 @@ test("stored audio is transcribed in route-sized segments in order, and any fail
     expect(await transcribeStoredAudio(new Int16Array(16_000 * seconds), 16_000, "uk")).toBe("part 1 part 2 part 3");
     expect(sizes).toEqual([44 + DICTATION_RETRY_SEGMENT_SECONDS * 16_000 * 2, 44 + DICTATION_RETRY_SEGMENT_SECONDS * 16_000 * 2, 44 + 10 * 16_000 * 2]);
     sizes.length = 0; fail = true;
-    expect(await transcribeStoredAudio(new Int16Array(16_000 * seconds), 16_000, "uk")).toBeNull();
-    expect(await transcribeStoredAudio(new Int16Array(0), 16_000, "uk")).toBe("");
+    expect(await transcribeStoredAudio(new Int16Array(16_000 * seconds), 16_000, "uk")).toEqual({ failure: 503 });
+    expect(await transcribeStoredAudio(new Int16Array(0), 16_000, "uk")).toEqual({ failure: "noSpeech" });
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("silent segments can surround words, while silence alone and mixed errors cannot finish a retry", async () => {
+  const realFetch = globalThis.fetch;
+  const pcm = new Int16Array(DICTATION_RETRY_SEGMENT_SECONDS * 2 + 1);
+  let responses: unknown[] = [];
+  globalThis.fetch = (async () => Response.json(responses.shift())) as unknown as typeof fetch;
+  try {
+    responses = [{ text: "" }, { text: "words" }, { text: " " }];
+    expect(await transcribeStoredAudio(pcm, 1, "uk")).toBe("words");
+    responses = [{ text: "" }, { text: " " }, { text: "" }];
+    expect(await transcribeStoredAudio(pcm, 1, "uk")).toEqual({ failure: "noSpeech" });
+    responses = [{ text: "first" }, { text: "private diagnostic", error_code: 500 }];
+    expect(await transcribeStoredAudio(pcm, 1, "uk")).toEqual({ failure: "invalid" });
+    responses = [{ text: "first" }, { text: "private diagnostic", error: "failure" }];
+    expect(await transcribeStoredAudio(pcm, 1, "uk")).toEqual({ failure: "invalid" });
   } finally { globalThis.fetch = realFetch; }
 });

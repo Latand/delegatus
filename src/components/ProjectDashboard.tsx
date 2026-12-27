@@ -10,6 +10,7 @@ import { usePipelineCreationCards } from "@/hooks/useFiles";
 import { Archive, Bot, Check, GitMerge, Users, EyeOff, Info, LayoutGrid, ListTodo, ListTree, MessageSquarePlus, Network, PanelRight, Search, UserRound } from "lucide-react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
+import { SidebarRestore } from "./navigation/SidebarRestore";
 import { queueColumnOpen, useBoardState } from "@/hooks/useBoardState";
 import { FavoritesProvider, type FavoritesApi } from "./favorites/FavoritesContext";
 import { resolveFavoriteRows } from "./favorites/favoriteRows";
@@ -39,7 +40,7 @@ import { onOrchestratorDraftRequest, takePendingBoardView } from "./orchestrator
 import { deriveOrchestratorPanelState, resolveSeatFile, retiredSeatPaths, seatDeputyPaths, seatRefsOf } from "./orchestrator/seatState";
 import { ConversationList } from "./ConversationList";
 import { DesktopConversations } from "./DesktopConversations";
-import { clearDraftStorage, draftBand, draftCwd, draftParentConversationId, draftSrc, resolveSystemDraftCwd, setDraftBand, setDraftCwd, setDraftSrc, setDraftText } from "./DraftAgentPane";
+import { clearDraftStorage, draftBand, draftCwd, draftParentConversationId, draftSrc, newDraftId, resolveSystemDraftCwd, setDraftBand, setDraftCwd, setDraftSrc, setDraftText } from "./DraftAgentPane";
 import { useOrchestratorSeat } from "./orchestrator/useOrchestratorSeat";
 import { useSeatHostClaimed } from "./orchestrator/useSeatSurface";
 import { seatOnlyTask, type SeatRefs } from "@/lib/tasks/groupHide";
@@ -73,6 +74,7 @@ import { MobileFocusView } from "./mobile/MobileFocusView";
 import { cloudConversationFiles } from "./pipelines/cloudConversation";
 import { useOpenedCloudConversations } from "./pipelines/openedCloud";
 import { MobileHostSheet } from "./mobile/MobileHostSheet";
+import { useWalkStop } from "./onboarding/walkStop";
 import { MobileSeatCard } from "./mobile/MobileSeatCard";
 import { HeaderMenuSheet } from "./headerMenu/HeaderMenu";
 import type { MobileMenuEntry } from "./mobile/MobileMenuSheet";
@@ -1398,9 +1400,6 @@ function ProjectDashboardView({
     });
   }, [isMobile, project]);
 
-  /* randomUUID needs a secure context; LAN http access gets the fallback. */
-  const newDraftId = () =>
-    typeof crypto.randomUUID === "function" ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
   /* The «+ Agent» flow: a draft conversation lands on the scheme as a full
      pane and the camera glides to it — engine, directory and the first prompt
      are picked right inside that pane. */
@@ -1412,10 +1411,10 @@ function ProjectDashboardView({
     persistDrafts([...drafts, id]);
     pendingFocusRef.current = "draft::" + id;
   };
-  /* The sidebar's «New agent» lands here as the board's own new draft. */
+  /* The phone sheet's «New agent» lands here as the board's own new draft. */
   const newAgentNonce = useNewAgentRequest();
   useEffect(() => {
-    /* eslint-disable-next-line react-hooks/set-state-in-effect -- the sidebar's press opens one draft here */
+    /* eslint-disable-next-line react-hooks/set-state-in-effect -- the sheet's press opens one draft here */
     if (loaded && takeNewAgentRequest()) addDraft();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- one request opens one draft
   }, [newAgentNonce, loaded]);
@@ -1925,12 +1924,16 @@ function ProjectDashboardView({
     mobileNav.closeSheet();
     mobileNav.push({ kind: "pipeline", id: pipeline.id });
   };
+  const walking = useWalkStop() !== null;
   /* «Tell the orchestrator»: the dock and an empty Assigned column are the
      same door — the seat's conversation, or over a vacancy the create draft,
      which is the seat card's own sheet. */
   const tellOrchestrator = () => {
-    if (seatState.kind === "live" && seatFile) openBoardRow(seatFile);
-    else mobileNav.openSheet(seatState.kind === "draft" ? "rotate" : "seat");
+    if (seatState.kind === "live" && seatFile) {
+      // The final tap still needs the chat when the saved list returns.
+      if (walking && projectView === "list") setOpenedSeatTranscript({ project, file: seatFile });
+      openBoardRow(seatFile);
+    } else mobileNav.openSheet(seatState.kind === "draft" ? "rotate" : "seat");
   };
   /* What a board row no task owns lists on its long-press (#1671; the
      column pager owns the sideways swipe since #2072 slice 4). Closing a card
@@ -1989,10 +1992,9 @@ function ProjectDashboardView({
   const [mobileHiddenCount, setMobileHiddenCount] = useState(0);
   const [archiveError, setArchiveError] = useState<{ project: string; text: string } | null>(null);
   const reportMobileKanbanShown = useCallback((paths: readonly string[]) => setMobileKanbanShown(paths.join("\n")), []);
-  /* The phone's board is the leaf when the scheme is this project's view and no
-     conversation sits on top of the stack; the footer and the presence slice
-     both hang off that one answer. */
-  const mobileBoardLeaf = isMobile && projectView === "scheme" && schemeAvailable && mobileConversationKey === null;
+  /* The walk shows the board dock and tabs even over a saved list view.
+     The footer and presence slice follow the same temporary choice. */
+  const mobileBoardLeaf = isMobile && mobileConversationKey === null && (walking || (projectView === "scheme" && schemeAvailable));
   /* The desktop leaf that is the board itself — the one leaf that owns chrome in
      the top-left corner, so it is handed the view switch instead of having one
      floated over it (#1614). */
@@ -2212,6 +2214,7 @@ function ProjectDashboardView({
      Undo and redo left the header (#1801; a kanban undo is #1856). */
   const barLead = () => (
     <>
+      <SidebarRestore />
       <h1 className="min-w-12 truncate text-[13.5px] font-bold" title={knownProjectName ?? undefined}>{projectTitleNode}</h1>
       <ProjectAccounts project={project} appearance="bar" />
     </>

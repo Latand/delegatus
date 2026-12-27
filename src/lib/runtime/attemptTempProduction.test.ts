@@ -728,7 +728,9 @@ test.skipIf(process.platform !== "linux").each(["completed", "closed"] as const)
     }
   });
 
-async function productionFixtureTick(at: number, args: readonly string[] = [], env?: NodeJS.ProcessEnv) {
+async function productionFixtureTick(at: number, args: readonly string[] = [], env: NodeJS.ProcessEnv = process.env) {
+  // Bun's own default is the environment this process started with, which still
+  // names the state directory from before isolateState moved it.
   const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "attemptTempRetention.fixture.ts"),
     "--production-report", String(at), "--fixture-container-inventory", ...args],
   { stdout: "pipe", stderr: "pipe", env });

@@ -11,7 +11,8 @@ import { contextWindowPolicyFor } from "@/lib/orchestrator/contextPolicy";
 import { scanAutoCompactions, type AutoCompactionScan } from "@/lib/orchestrator/compactionScan";
 import { contextReading, readOrchestratorTranscriptFacts } from "@/lib/orchestrator/health";
 import { AUTO_ROTATE_COMPACTION_MARGIN, AUTO_ROTATE_COOLDOWN_MS, AUTO_ROTATE_NUDGE_AFTER_MS } from "./seatTick";
-import { redactMonitorText } from "./redact";
+import { fallbackAccountIdsForProject } from "@/lib/accounts/projectBindings";
+import { redactBounded, redactMonitorText } from "./redact";
 import { autoRotateMaxAgeHours, type EffectiveSeatTickSettings } from "./seatTickSettings";
 import type { readSeatTickState, writeSeatTickState } from "./seatTickState";
 import type { SeatTickSources } from "./seatTickSources";
@@ -50,12 +51,16 @@ export interface AutoRotationAttempt {
   state: "pending" | "rotated" | "failed" | "superseded";
   successorConversationId?: string;
   error?: string;
-  told: { report: boolean; card: boolean };
+  told: { report: boolean; card: boolean; opened?: true; boardRefused?: true; reportRefused?: true };
 }
 export interface SeatAutoRotationState {
   overSince?: { seatEpoch: number; at: string };
   nudged?: { seatEpoch: number; at: string };
   lastAttempt?: AutoRotationAttempt;
+  /** Undelivered effects survive replacement of the cooldown record. */
+  pendingNotices?: AutoRotationAttempt[];
+  noticeRefusal?: Partial<Record<"board" | "report", string>>;
+  wakeRefusal?: string;
   failureTold?: { seatEpoch: number; id: string; resolved: boolean };
   /** The context size at which Claude last compacted this project's seat on
       its own, kept across rotations so a fresh seat on the same model rotates
@@ -235,13 +240,13 @@ export function autoRotationStep(input: {
   return answer("wait", busy ? "seat is mid-turn" : "turn state is unknown or a wake is in flight");
 }
 
-/** The Claude account the incumbent seat runs on, or null for another engine
-    or an account the registry cannot name. */
-function claudeIncumbentAccount(sources: SeatTickSources, project: string, conversationId: string): string | null {
-  try {
-    if (sources.seatFor(project).active?.engine !== "claude") return null;
-    return sources.registry().conversation(conversationId as `conversation_${string}`)?.generations.at(-1)?.accountId ?? null;
-  } catch { return null; }
+/** Claude stays pinned. Other automatic picks only retain a named fallback
+    when it already holds this seat. */
+function rotationAccount(sources: SeatTickSources, project: string, conversationId: string): string | null {
+  const engine = sources.seatFor(project).active?.engine;
+  if (engine !== "claude" && engine !== "codex") return null;
+  const id = sources.registry().conversation(conversationId as `conversation_${string}`)?.generations.at(-1)?.accountId;
+  return id && (engine === "claude" || fallbackAccountIdsForProject(project, engine).includes(id)) ? id : null;
 }
 
 /** Persist intent before effects. The normal rotation command owns handoff and authority. */
@@ -258,18 +263,40 @@ export async function runSeatAutoRotation(
     writeState(input.project, input.state);
     input.state = { ...input.state, accounting: readState(input.project).accounting };
   };
-  const card = (id: string, notice: AutoRotationCardNotice | null, state: "open" | "resolved") => {
-    try { return ensureCard(input.project, { ref: "seat-auto-rotation", kind: "auto-rotation", instance: id, detail: notice?.text ?? "", record: notice?.record, state }, at); }
-    catch (error) { console.error("[seat auto-rotation] card write failed", error instanceof Error ? error.name : "unknown"); return false; }
+  const refused = (source: "board" | "report", error: unknown, notice?: AutoRotationAttempt) => {
+    const detail = error instanceof Error ? error.message || error.name : String(error);
+    const reason = `${source}: ${redactBounded(detail, 300) || "write refused"}`;
+    // Logs follow the reason across attempts. Each new occurrence still
+    // owes the seat one wake, even when it hits the same outage.
+    const changed = auto?.noticeRefusal?.[source] !== reason;
+    const receipt = source === "board" ? "boardRefused" : "reportRefused";
+    if (!changed && (!notice || notice.told[receipt])) return;
+    if (notice) notice.told[receipt] = true;
+    auto = { ...auto, noticeRefusal: { ...auto?.noticeRefusal, [source]: reason }, wakeRefusal: reason };
+    persist();
+    if (changed) console.error("[seat auto-rotation] rotation notice refused", reason);
+  };
+  const card = (id: string, notice: AutoRotationCardNotice | null, state: "open" | "resolved", occurrence?: AutoRotationAttempt) => {
+    try {
+      if (ensureCard(input.project, { ref: "seat-auto-rotation", kind: "auto-rotation", instance: id,
+        // A provisional success and its rollback share a card, with distinct facts.
+        attempt: occurrence?.state === "failed" ? id + ":failed" : undefined, detail: notice?.text ?? "", record: notice?.record, state }, at)) return true;
+    } catch (error) { refused("board", error, occurrence); return false; }
+    refused("board", "card write refused", occurrence);
+    return false;
   };
   const closeFailure = () => {
     const failure = auto?.failureTold;
-    if (failure && !failure.resolved && card(failure.id, null, "resolved")) { auto = { ...auto, failureTold: { ...failure, resolved: true } }; persist(); }
+    if (!failure || failure.resolved) return;
+    if (auto?.lastAttempt?.id === failure.id && !auto.lastAttempt.told.card
+      || auto?.pendingNotices?.some(a => a.id === failure.id && !a.told.card)) return;
+    if (card(failure.id, null, "resolved")) { auto = { ...auto, failureTold: { ...failure, resolved: true } }; persist(); }
   };
-  if (!input.settings.autoRotate?.enabled) { closeFailure(); return null; }
+  const attempt = auto?.lastAttempt;
+  const owed = attempt && (attempt.state === "rotated" || attempt.state === "failed") && (!attempt.told.report || !attempt.told.card);
+  if (!input.settings.autoRotate?.enabled && !auto?.pendingNotices?.length && !owed) { closeFailure(); return null; }
   let current = sources.seatFor(input.project).active;
   if (auto?.failureTold && auto.failureTold.seatEpoch !== current?.seatEpoch) closeFailure();
-  const attempt = auto?.lastAttempt;
   const terminal = attempt?.state === "pending" && sources.seatFor(input.project).history?.find(row => row.seat.intent.clientRequestId === seatAutoRotationKey(attempt.id));
   // A restored predecessor proves the accepted successor failed even when
   // bounded seat history no longer contains that launch's diagnostic.
@@ -290,10 +317,10 @@ export async function runSeatAutoRotation(
   } else if (attempt?.state === "pending" && current?.seatEpoch !== attempt.seatEpoch) {
     attempt.state = "superseded"; persist();
   }
-  const tell = async (): Promise<boolean> => {
-    const a = auto?.lastAttempt;
+  const tell = async (a: AutoRotationAttempt | undefined): Promise<boolean> => {
     if (!a || (a.state !== "rotated" && a.state !== "failed")) return true;
     if (a.state === "failed" && auto?.failureTold?.seatEpoch === a.seatEpoch && auto.failureTold.id !== a.id) return true;
+    if (a.told.card && a.told.report) return true;
     const locale = operatorLocale() === "en" ? "en" : "uk";
     const name = reportHeaderName(input.project, locale);
     const usage = a.tokens !== null && a.windowTokens
@@ -328,21 +355,39 @@ export async function runSeatAutoRotation(
             // report renderer drops context figures and conversation ids;
             // its header precedes the operator's required local audit sentence.
             body: `${renderPlain(rendered.cut)}\n${detail}` }) ?? findBridgeReport(scopedReportId(input.project, reportKey));
-          if (!recorded) return false;
+          if (!recorded) throw new Error("report write refused");
         }
         a.told.report = true; persist();
-      } catch (error) { console.error("[seat auto-rotation] report write failed", error instanceof Error ? error.name : "unknown"); }
+      } catch (error) { refused("report", error, a); }
     }
     const notice = autoRotationCardNotice(a, locale, operatorTimeZone());
-    if (!a.told.card && card(a.id, notice, "open") && (a.state === "failed" || card(a.id, notice, "resolved"))) { a.told.card = true; persist(); }
-    if (a.state === "failed" && a.told.report && a.told.card && auto?.failureTold?.id !== a.id) {
+    const resolved = !input.settings.autoRotate?.enabled || a.state === "rotated" || current?.conversationId !== a.conversationId;
+    if (!a.told.card && (a.told.opened || card(a.id, notice, "open", a))) {
+      if (resolved && !card(a.id, notice, "resolved", a)) {
+        if (!a.told.opened) { a.told.opened = true; persist(); }
+      } else {
+        a.told.card = true;
+        if (resolved && auto?.failureTold?.id === a.id) auto.failureTold.resolved = true;
+        delete a.told.opened;
+        persist();
+      }
+    }
+    if (!resolved && a.state === "failed" && auto?.failureTold?.id !== a.id) {
       auto = { ...auto, failureTold: { seatEpoch: current?.conversationId === a.conversationId ? current.seatEpoch : a.seatEpoch, id: a.id, resolved: false } }; persist();
     }
-    if (a.state === "rotated") closeFailure();
     return a.told.report && a.told.card;
   };
-  // Complete unfinished notices before replacing their attempt with a retry.
-  if (!await tell()) return "auto-rotation: operator notice write is pending";
+  // Retry one older obligation per tick. Its receipt and the current
+  // attempt's receipts are independent of admission and of each other.
+  const older = auto?.pendingNotices?.[0];
+  if (older && auto?.pendingNotices) {
+    const delivered = await tell(older);
+    const rest = auto.pendingNotices.slice(1);
+    if (!delivered) rest.push(older);
+    if (delivered || rest.length > 1) { auto = { ...auto, pendingNotices: rest }; persist(); }
+  }
+  const told = await tell(attempt);
+  if (!input.settings.autoRotate?.enabled) { closeFailure(); return null; }
   const usage = input.seat ? sources.seatContextUsage?.(input.seat.conversationId) ?? null : null;
   const decision = autoRotationStep({ settings: input.settings, seat: input.seat,
     pendingSeat: !!sources.seatFor(input.project).pending, state: input.state, usage, now: input.now,
@@ -380,7 +425,9 @@ export async function runSeatAutoRotation(
     };
     a.startedAt = new Date(sources.now()).toISOString();
     advanceCooldown(a, a.startedAt);
-    auto = { ...auto, lastAttempt: a }; persist();
+    auto = { ...auto, lastAttempt: a,
+      ...(!told && attempt ? { pendingNotices: [...auto?.pendingNotices ?? [], attempt] } : {}) };
+    persist();
     try {
       // This fence travels through the normal command. Idle registry evidence
       // is synchronous; only a stale busy row needs a fresh liveness reading.
@@ -391,9 +438,9 @@ export async function runSeatAutoRotation(
       /* A context rotation renews the seat's context only. A Claude successor
          keeps the incumbent's account (operator decision, 2026-12-19); the
          capacity pick never moves the seat to another Claude account. */
-      const claudeAccountId = claudeIncumbentAccount(sources, input.project, a.conversationId);
+      const accountId = rotationAccount(sources, input.project, a.conversationId);
       const result = await rotate({ project: input.project, clientRequestId: seatAutoRotationKey(a.id), expectedIncumbentSeatEpoch: a.seatEpoch,
-        ...(claudeAccountId ? { accountId: claudeAccountId } : {}),
+        ...(accountId ? { accountId } : {}),
         handoffNotes: `Automatic rotation because ${attemptCause(a)}: context ${attemptUsage(a)}; threshold ${a.thresholdPercent}%.` }, undefined, null,
       { autonomous: true, seatRecovery: true, replacementHold, automaticReplacement: { conversationId: a.conversationId, seatEpoch: a.seatEpoch,
         recheckCapacity: true, capacityPolicy: "headroom" } });
@@ -412,7 +459,8 @@ export async function runSeatAutoRotation(
       }
     } catch (error) { a.state = "failed"; a.error = redactMonitorText(error instanceof Error ? error.message : "rotation failed").slice(0, 500); }
     advanceCooldown(a, new Date(sources.now()).toISOString());
-    persist(); await tell();
+    persist(); await tell(a);
+    if (a.state === "rotated") closeFailure();
     return `auto-rotation: ${a.state} ${a.id}${a.error ? `: ${a.error}` : ""}${a.successorConversationId ? ` → ${a.successorConversationId}` : ""}`;
   }
   return decision.detail ? `auto-rotation: ${decision.detail}` : null;

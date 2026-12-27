@@ -1,6 +1,6 @@
 "use client";
 
-import { Check, ChevronDown, ChevronRight, Folders, Plus, SlidersHorizontal, Users } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Folders, Plus, SlidersHorizontal } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 
@@ -14,9 +14,10 @@ import { ALL_WORKSPACES, type CurrentWorkspace, type TeamWorkspaces } from "./wo
 import type { WriteResult } from "./workspacesClient";
 
 /*
- * The workspace switcher (docs/design/workspaces.md §13.5 D1, D2, D3, P2, P3):
- * the chip in the rail header and its menu, the phone's sheet rows, and the
- * one «Move to…» menu the rail, the Team page and the workspace page share.
+ * The workspace switcher (docs/design/workspaces.md §13.5 D3, P2, P3): the
+ * phone's sheet rows and the one «Move to…» menu the Team page and the
+ * workspace page share. The desktop sidebar chooses a workspace at the head of
+ * its project list (`navigation/ProjectList.tsx`).
  * Switching only filters; nothing here restricts what anyone sees.
  */
 
@@ -38,9 +39,6 @@ export const WORKSPACE_PATHS = {
   page: (id: string) => `/team/workspaces/${encodeURIComponent(id)}`,
 };
 
-const FOCUS = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40";
-/* The engine chip's trigger (`EngineAccountSwitch.tsx`), which fits the rail header's 40 px. */
-const CHIP = `flex h-8 w-full min-w-0 items-center gap-1 rounded-[7px] border border-border bg-canvas px-2 text-[11px] font-semibold hover:bg-sunken ${FOCUS}`;
 const MENU_LABEL = "px-2 pb-1 pt-1.5 text-[11px] font-bold text-muted";
 
 export function WorkspaceDot({ color, size = 8 }: { color: MemberColor; size?: number }) {
@@ -93,98 +91,6 @@ function useDismiss(open: boolean, refs: ReadonlyArray<RefObject<HTMLElement | n
 export interface WorkspaceCounts {
   all: number;
   byWorkspace: ReadonlyMap<string, number>;
-}
-
-/**
- * D1 and D2: the chip that stands where the product name stood, naming the
- * current workspace, and its menu. Everyone can switch; only the owner gets
- * the settings and New workspace rows.
- */
-export function WorkspaceChip({ state, counts }: { state: WorkspaceRailState; counts: WorkspaceCounts }) {
-  const { t } = useLocale();
-  const [open, setOpen] = useState(false);
-  const box = useRef<HTMLDivElement | null>(null);
-  const trigger = useRef<HTMLButtonElement | null>(null);
-  const menu = useRef<HTMLDivElement | null>(null);
-  const refs = useMemo(() => [box] as const, []);
-  useDismiss(open, refs, trigger, () => setOpen(false));
-  useEffect(() => {
-    if (open) menu.current?.querySelector<HTMLElement>("[aria-checked='true']")?.focus();
-  }, [open]);
-  const current = currentWorkspace(state);
-  const label = current ? current.name : t("workspaces.all");
-  const owner = state.view.canManage;
-  const choose = (next: CurrentWorkspace) => {
-    setOpen(false);
-    state.choose(next);
-    trigger.current?.focus();
-  };
-  const row = (key: string, lead: ReactNode, name: string, count: number, checked: boolean, next: CurrentWorkspace) => (
-    <button
-      key={key}
-      type="button"
-      role="menuitemradio"
-      aria-checked={checked}
-      data-workspace-option={next}
-      className={BAR_MENU_ROW}
-      onClick={() => choose(next)}
-    >
-      {lead}
-      <span className="min-w-0 flex-1 truncate">{name}</span>
-      <span className="shrink-0 text-[11px] font-normal tabular-nums text-muted">{t("mobile2.projects.count", { count })}</span>
-      <span className="flex w-3.5 shrink-0 justify-center">{checked ? <Check className="h-3.5 w-3.5 text-accent" aria-hidden /> : null}</span>
-    </button>
-  );
-  const link = (key: string, icon: ReactNode, text: string, href: string) => (
-    <a key={key} role="menuitem" href={href} data-workspace-link={key} className={BAR_MENU_ROW} onClick={() => setOpen(false)}>
-      {icon}
-      <span className="min-w-0 flex-1 truncate">{text}</span>
-    </a>
-  );
-  return (
-    /* The chip takes the header's whole width, so its edge stays put whatever the name (prototype `.wsw`). */
-    <div ref={box} className="relative flex min-w-0 flex-1">
-      <button
-        ref={trigger}
-        type="button"
-        data-workspace-chip=""
-        aria-haspopup="menu"
-        aria-expanded={open}
-        aria-label={t("workspaces.current", { name: label })}
-        title={label}
-        className={CHIP}
-        onClick={() => setOpen((value) => !value)}
-      >
-        {current ? <WorkspaceDot color={current.color} /> : <Folders className="h-3 w-3 shrink-0 text-muted" aria-hidden />}
-        <span data-workspace-chip-label="" className="min-w-0 flex-1 truncate text-left">{label}</span>
-        <ChevronDown className="h-3 w-3 shrink-0 text-muted" aria-hidden />
-      </button>
-      {open ? (
-        <div
-          ref={menu}
-          role="menu"
-          aria-label={t("workspaces.heading")}
-          data-workspace-menu=""
-          className={`absolute left-0 top-9 ${Z.popover} w-[272px] max-w-[calc(100vw-16px)] rounded-[10px] border border-border bg-card p-1 shadow-2`}
-        >
-          <div className={MENU_LABEL}>{t("workspaces.heading")}</div>
-          {row("all", <Folders className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />, t("workspaces.all"), counts.all, !current, ALL_WORKSPACES)}
-          {state.view.workspaces.map((workspace) => row(
-            workspace.id,
-            <span className="flex w-3.5 shrink-0 justify-center"><WorkspaceDot color={workspace.color} /></span>,
-            workspace.name,
-            counts.byWorkspace.get(workspace.id) ?? 0,
-            current?.id === workspace.id,
-            workspace.id,
-          ))}
-          <div className="my-1 h-px bg-border" aria-hidden />
-          {owner && current ? link("settings", <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />, t("workspaces.settings"), WORKSPACE_PATHS.page(current.id)) : null}
-          {owner ? link("create", <Plus className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />, t("workspaces.new"), WORKSPACE_PATHS.create) : null}
-          {link("manage", <Users className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />, t("workspaces.manage"), WORKSPACE_PATHS.manage)}
-        </div>
-      ) : null}
-    </div>
-  );
 }
 
 /**

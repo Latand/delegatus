@@ -26,7 +26,7 @@ import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { ResourcesFooter } from "../ResourcesFooter";
 import type { RailSystemRows } from "../legatus/railSystem";
 import { SeatTickDot } from "../orchestrator/SeatTickBody";
-import { NeedsMark } from "../ProjectRail";
+import { NeedsMark } from "../NeedsMark";
 import { BoardRowsSkeleton } from "../skeletons";
 import { fmtAge } from "../utils";
 import { MobileSheet, MobileSheetDivider, MobileSheetRow, MobileSheetSection } from "./MobileSheet";
@@ -108,6 +108,52 @@ function hintSeen(): boolean {
 }
 
 const EMPTY_CROWNS: ReadonlySet<string> = new Set();
+
+/** Let the sheet give up the fraction of a project row left above System.
+ * Measure the uncapped list each time, so folding the footer returns all its
+ * space. Observe the content and footer, whose heights the cap cannot change. */
+function ProjectRows({ children }: { children: ReactNode }) {
+  const content = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const list = content.current;
+    const body = list?.closest<HTMLElement>("[data-mobile2-sheet-body]");
+    const footer = body?.closest("[data-mobile2-sheet]")?.querySelector("[data-project-footer]");
+    if (!list || !body || !footer || typeof ResizeObserver === "undefined") return;
+    const fit = () => {
+      body.style.maxHeight = "";
+      const bounds = body.getBoundingClientRect();
+      if (body.scrollHeight <= body.clientHeight) return;
+      const heading = "[data-mobile2-workspace-section] > :first-child";
+      for (const row of list.querySelectorAll(`:scope > button, [data-mobile2-project-row], ${heading}`)) {
+        const box = row.getBoundingClientRect();
+        if (box.top <= bounds.top) continue;
+        // Keep a workspace heading with its first project, including when
+        // translation changes which workspace reaches the bottom edge.
+        const first = row.matches(heading) ? row.nextElementSibling : null;
+        const end = first?.getBoundingClientRect().bottom ?? box.bottom;
+        if (end <= bounds.bottom + 0.5) continue;
+        if (box.top < bounds.bottom) {
+          body.style.maxHeight = `${box.top - bounds.top}px`;
+        }
+        break;
+      }
+    };
+    // A cached footer is already there on remount. Size it before first paint.
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(footer);
+    observer.observe(list);
+    window.addEventListener("resize", fit);
+    body.addEventListener("scrollend", fit);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", fit);
+      body.removeEventListener("scrollend", fit);
+      body.style.maxHeight = "";
+    };
+  }, []);
+  return <div ref={content}>{children}</div>;
+}
 
 export function MobileProjectSheet({
   files,
@@ -325,121 +371,123 @@ export function MobileProjectSheet({
       title={t("mobile2.projects.title")}
       onClose={onClose}
       tall
-      footer={<div className="-mx-4 -mb-1.5 -mt-2.5 min-w-0 flex-1"><ResourcesFooter fold /></div>}
+      footer={<div data-project-footer="" className="-mx-4 -mb-1.5 -mt-2.5 min-w-0 flex-1"><ResourcesFooter /></div>}
     >
-      {workspace && counts ? (
-        <>
-          <MobileWorkspaceSwitch
-            state={{ ...workspace, choose: (next) => { setSwitchOpen(false); workspace.choose(next); } }}
-            counts={counts}
-            expanded={switchOpen}
-            onToggle={() => setSwitchOpen((value) => !value)}
-          />
-          <MobileSheetDivider dense />
-        </>
-      ) : null}
-      <MobileSheetRow
-        icon={<Layers className="h-[18px] w-[18px]" aria-hidden />}
-        label={t("mobile2.projects.overview")}
-        selected={overviewShown}
-        attrs={{ "data-mobile2-project": OVERVIEW }}
-        trailing={
+      <ProjectRows>
+        {workspace && counts ? (
           <>
-            <span>{t("mobile2.projects.count", { count: active.length })}</span>
-            {overviewShown ? <Check className="h-[18px] w-[18px] text-accent" aria-hidden /> : null}
+            <MobileWorkspaceSwitch
+              state={{ ...workspace, choose: (next) => { setSwitchOpen(false); workspace.choose(next); } }}
+              counts={counts}
+              expanded={switchOpen}
+              onToggle={() => setSwitchOpen((value) => !value)}
+            />
+            <MobileSheetDivider dense />
           </>
-        }
-        onSelect={() => onSelect(OVERVIEW)}
-      />
-      {system ? (
-        <>
-          <MobileSheetRow
-            icon={<span data-legatus-mark="" className="inline-flex shrink-0"><RoleAvatar role="legatus" size={18} /></span>}
-            label={t("legatus.rail.row")}
-            selected={system.legatusSelected}
-            attrs={{ "data-mobile2-legatus": "" }}
-            trailing={
-              <>
-                {system.tickTone ? <SeatTickDot tone={system.tickTone} className="h-2 w-2" /> : null}
-                <NeedsMark count={system.needs} label={t("legatus.grid.needsAria", { count: system.needs })} />
-                {system.legatusSelected ? <Check className="h-[18px] w-[18px] text-accent" aria-hidden /> : null}
-              </>
-            }
-            onSelect={() => { system.onOpenLegatus(); onClose(); }}
-          />
-          <MobileSheetRow
-            icon={<MessageSquarePlus className="h-[18px] w-[18px] text-accent" aria-hidden />}
-            label={<span className="text-secondary">{t("legatus.rail.newAgent")}</span>}
-            attrs={{ "data-mobile2-new-agent": "" }}
-            onSelect={() => { system.onNewAgent(); onClose(); }}
-          />
-        </>
-      ) : null}
-      <MobileSheetDivider dense />
-      {hint ? (
-        <div data-mobile2-project-hint="" className="flex items-center gap-3 pl-4">
-          <Hand className="h-[18px] w-[18px] shrink-0 text-secondary" aria-hidden />
-          <span className="min-w-0 flex-1 text-label font-medium text-secondary">{t("rail.row.hint")}</span>
-          <button
-            type="button"
-            data-mobile2-project-hint-dismiss=""
-            aria-label={t("rail.row.hintDismiss")}
-            title={t("rail.row.hintDismiss")}
-            onClick={() => setHint(false)}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[8px] text-secondary active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
-          >
-            <X className="h-4 w-4" aria-hidden />
-          </button>
-        </div>
-      ) : null}
-      {listHidden || sections ? null : crowned.map((summary) => row(summary))}
-      {listHidden ? null : sections ? sections.map((section) => (
-        <div key={section.workspace?.id ?? "unassigned"} data-mobile2-workspace-section={section.workspace?.id ?? "unassigned"}>
-          <MobileSheetSection dense count={section.rows.length}>
-            {section.workspace ? <WorkspaceDot color={section.workspace.color} size={8} /> : null}
-            <span className="min-w-0 truncate">{section.workspace ? section.workspace.name : t("workspaces.unassigned")}</span>
-          </MobileSheetSection>
-          {section.rows.map((summary) => row(summary))}
-        </div>
-      )) : rest.map((summary) => row(summary))}
-      {scope && !listHidden && loaded && !active.length && !archived.length ? (
-        <div data-mobile2-workspace-empty="" className="px-4 py-3 text-ui text-muted">{t("workspaces.page.empty")}</div>
-      ) : null}
-      {!loaded && !summaries.length ? <BoardRowsSkeleton variant="list" rows={4} className="flex-none" /> : null}
-      {catalogFailures > 0 && !summaries.length ? <div className="px-4 py-3 text-ui font-semibold text-danger">{t("catalog.unreachable")}</div> : null}
-      <MobileSheetDivider dense />
-      {archived.length ? (
+        ) : null}
         <MobileSheetRow
-          icon={<Archive className="h-[18px] w-[18px]" aria-hidden />}
-          label={t("mobile2.projects.archive")}
-          attrs={{ "data-mobile2-project-archive": archiveOpen ? "open" : "closed" }}
+          icon={<Layers className="h-[18px] w-[18px]" aria-hidden />}
+          label={t("mobile2.projects.overview")}
+          selected={overviewShown}
+          attrs={{ "data-mobile2-project": OVERVIEW }}
           trailing={
             <>
-              <span>{t("mobile2.projects.count", { count: archived.length })}</span>
-              <ChevronRight className={`h-4 w-4 transition-transform motion-reduce:transition-none ${archiveOpen ? "rotate-90" : ""}`} aria-hidden />
+              <span>{t("mobile2.projects.count", { count: active.length })}</span>
+              {overviewShown ? <Check className="h-[18px] w-[18px] text-accent" aria-hidden /> : null}
             </>
           }
-          onSelect={() => setArchiveOpen((value) => !value)}
+          onSelect={() => onSelect(OVERVIEW)}
         />
-      ) : null}
-      {archiveOpen ? archived.map((summary) => row(summary, true)) : null}
-      {onCreateProject ? (
-        <MobileSheetRow
-          icon={<FolderPlus className="h-[18px] w-[18px]" aria-hidden />}
-          label={t("mobile2.projects.create")}
-          attrs={{ "data-mobile2-project-create": createOpen ? "open" : "closed" }}
-          onSelect={() => setCreateOpen((value) => !value)}
-        />
-      ) : null}
-      {createOpen && onCreateProject ? (
-        <CreateProjectRows
-          onCreate={onCreateProject}
-          onCreated={(project) => {
-            setCreateOpen(false);
-            onSelect(project);
-          }}
-        />
-      ) : null}
+        {system ? (
+          <>
+            <MobileSheetRow
+              icon={<span data-legatus-mark="" className="inline-flex shrink-0"><RoleAvatar role="legatus" size={18} /></span>}
+              label={t("legatus.rail.row")}
+              selected={system.legatusSelected}
+              attrs={{ "data-mobile2-legatus": "" }}
+              trailing={
+                <>
+                  {system.tickTone ? <SeatTickDot tone={system.tickTone} className="h-2 w-2" /> : null}
+                  <NeedsMark count={system.needs} label={t("legatus.grid.needsAria", { count: system.needs })} />
+                  {system.legatusSelected ? <Check className="h-[18px] w-[18px] text-accent" aria-hidden /> : null}
+                </>
+              }
+              onSelect={() => { system.onOpenLegatus(); onClose(); }}
+            />
+            <MobileSheetRow
+              icon={<MessageSquarePlus className="h-[18px] w-[18px] text-accent" aria-hidden />}
+              label={<span className="text-secondary">{t("legatus.rail.newAgent")}</span>}
+              attrs={{ "data-mobile2-new-agent": "" }}
+              onSelect={() => { system.onNewAgent(); onClose(); }}
+            />
+          </>
+        ) : null}
+        <MobileSheetDivider dense />
+        {hint ? (
+          <div data-mobile2-project-hint="" className="flex items-center gap-3 pl-4">
+            <Hand className="h-[18px] w-[18px] shrink-0 text-secondary" aria-hidden />
+            <span className="min-w-0 flex-1 text-label font-medium text-secondary">{t("rail.row.hint")}</span>
+            <button
+              type="button"
+              data-mobile2-project-hint-dismiss=""
+              aria-label={t("rail.row.hintDismiss")}
+              title={t("rail.row.hintDismiss")}
+              onClick={() => setHint(false)}
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[8px] text-secondary active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+            >
+              <X className="h-4 w-4" aria-hidden />
+            </button>
+          </div>
+        ) : null}
+        {listHidden || sections ? null : crowned.map((summary) => row(summary))}
+        {listHidden ? null : sections ? sections.map((section) => (
+          <div key={section.workspace?.id ?? "unassigned"} data-mobile2-workspace-section={section.workspace?.id ?? "unassigned"}>
+            <MobileSheetSection dense count={section.rows.length}>
+              {section.workspace ? <WorkspaceDot color={section.workspace.color} size={8} /> : null}
+              <span className="min-w-0 truncate">{section.workspace ? section.workspace.name : t("workspaces.unassigned")}</span>
+            </MobileSheetSection>
+            {section.rows.map((summary) => row(summary))}
+          </div>
+        )) : rest.map((summary) => row(summary))}
+        {scope && !listHidden && loaded && !active.length && !archived.length ? (
+          <div data-mobile2-workspace-empty="" className="px-4 py-3 text-ui text-muted">{t("workspaces.page.empty")}</div>
+        ) : null}
+        {!loaded && !summaries.length ? <BoardRowsSkeleton variant="list" rows={4} className="flex-none" /> : null}
+        {catalogFailures > 0 && !summaries.length ? <div className="px-4 py-3 text-ui font-semibold text-danger">{t("catalog.unreachable")}</div> : null}
+        <MobileSheetDivider dense />
+        {archived.length ? (
+          <MobileSheetRow
+            icon={<Archive className="h-[18px] w-[18px]" aria-hidden />}
+            label={t("mobile2.projects.archive")}
+            attrs={{ "data-mobile2-project-archive": archiveOpen ? "open" : "closed" }}
+            trailing={
+              <>
+                <span>{t("mobile2.projects.count", { count: archived.length })}</span>
+                <ChevronRight className={`h-4 w-4 transition-transform motion-reduce:transition-none ${archiveOpen ? "rotate-90" : ""}`} aria-hidden />
+              </>
+            }
+            onSelect={() => setArchiveOpen((value) => !value)}
+          />
+        ) : null}
+        {archiveOpen ? archived.map((summary) => row(summary, true)) : null}
+        {onCreateProject ? (
+          <MobileSheetRow
+            icon={<FolderPlus className="h-[18px] w-[18px]" aria-hidden />}
+            label={t("mobile2.projects.create")}
+            attrs={{ "data-mobile2-project-create": createOpen ? "open" : "closed" }}
+            onSelect={() => setCreateOpen((value) => !value)}
+          />
+        ) : null}
+        {createOpen && onCreateProject ? (
+          <CreateProjectRows
+            onCreate={onCreateProject}
+            onCreated={(project) => {
+              setCreateOpen(false);
+              onSelect(project);
+            }}
+          />
+        ) : null}
+      </ProjectRows>
     </MobileSheet>
   );
 }

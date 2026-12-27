@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { report, git, MergeBatch, commandRunner, type CommandRunner, type LaneSnapshot } from "./merge-batch";
 
+import { loadPipelines } from "../src/lib/pipelines/store";
 import type { TestRun, TestSite } from "./local-gate-tests";
 
 export const site = (name: string, file = "example.test.ts"): TestSite => ({ file, suite: "suite", name, kind: "test", occurrence: 0 });
@@ -102,6 +103,7 @@ export const isBatchMerge = (args: string[]) => args[0] === "api" && args[1]?.en
 
 export function landingFixture(mode: "green" | "attributed" | "unknown" | "privacy-file" | "behind" | "lost-response" = "green", runOverride?: CommandRunner,
   setupRun?: (data: ReturnType<typeof fixture>) => CommandRunner) {
+  loadPipelines(); // Initialize the isolated registry the live hold reader requires.
   const f = fixture();
   const stateFile = join(f.root, "merge-batch.json");
   const calls: string[][] = [];
@@ -118,7 +120,7 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
   const evidence = () => {
     for (const [number, view] of f.views) {
       view.statusCheckRollup ??= [{ name: "privacy", status: "COMPLETED", conclusion: "SUCCESS" }];
-      lanes.pulls[number] = { held: false, owner: { id: "lane-" + number, ownerId: "lane-" + number,
+      lanes.pulls[number] = { held: false, mergeHeldBy: null, owner: { id: "lane-" + number, ownerId: "lane-" + number,
         repository: lanes.repository, number, branch: "refs/heads/" + view.headRefName,
         review: { state: "passed", verdict: "pass", provenance: String(view.headRefOid) } } };
     }

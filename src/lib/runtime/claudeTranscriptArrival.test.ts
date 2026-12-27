@@ -240,3 +240,201 @@ test("a check of a large growing transcript reads only what was written since", 
     expect(long.arrivals).toMatchObject([{ uuid: uuid(701) }]);
   } finally { counted.mockRestore(); }
 });
+
+async function fullWindow(session: number, peer?: Awaited<ReturnType<typeof working>>) {
+  let now = Date.parse("2026-01-01T00:00:00Z");
+  const f = await working(session);
+  const first = await f.handOver("first", "fixture first");
+  const second = await f.handOver("second", "fixture second");
+  await f.until(() => f.rows().filter(row => row.nativeConsumed).length === 3);
+  const conversationId = "window-fixture";
+  const journal = new RuntimeJournal(path.join(f.directory, "runtime.sqlite"), { structuredHosts: true, now: () => now });
+  cleanups.push(() => journal.close());
+  const register = (conversationId: string, sessionId: string) => journal.append({ scope: `session:${conversationId}`, kind: "session-status", payload: {
+    conversationId, sessionKey: { engine: "claude", sessionId }, hostKind: "claude-broker",
+    host: "hosted", turn: "running", activeTurnId: "running", capabilities: { steer: false, structuredAttention: true },
+  } });
+
+  register(conversationId, f.sessionId);
+  if (peer) register("peer", peer.sessionId);
+  const queue = new StructuredDeliveryQueue({
+    effects: async (kinds, after) => journal.effectBatch(100, kinds, after),
+    status: async id => journal.operationResult(id)?.receipt ?? null,
+    hostClaim: async () => "fixture-owner",
+    transition: async (...args) => { journal.transitionOperation(...args); },
+  }, id => id === "peer" && peer ? peer.host : f.host, undefined, undefined, undefined, undefined, undefined, undefined, { now: () => now });
+  cleanups.push(() => { queue.retire(); });
+  const admit = (id: string, recipient = conversationId) => journal.executeOperation({ kind: "send", operationId: id, idempotencyKey: id, conversationId: recipient,
+    text: id, images: [], policy: "interrupt-active", origin: { kind: "operator" } });
+  const receipt = (id: string) => journal.operationResult(id)?.receipt;
+  return { ...f, journal, queue, first, second, admit, receipt, conversationId, advance(ms: number) { now += ms; } };
+}
+
+test("a full window keeps a queued reason without writes over twenty three-second retries", async () => {
+  const f = await fullWindow(31);
+  f.admit("waiting");
+  const pass = async () => {
+    await f.queue.drain();
+    await f.until(() => f.receipt("waiting")?.status === "queued");
+  };
+  await pass();
+  const initial = f.receipt("waiting");
+  const start = f.journal.publishedSeq();
+  for (let i = 0; i < 20; i++) { f.advance(3000); await pass(); }
+  const writes = f.journal.publishedSeq() - start;
+  console.info("waiting-send", JSON.stringify({ seconds: 60, writes }));
+  expect(initial).toMatchObject({ status: "queued", reason: "input-window-full" });
+  expect(initial?.inputWindowOverdue).toBeUndefined();
+  expect(writes).toBe(0);
+  expect(f.receipt("waiting")).toMatchObject({ status: "queued", reason: "input-window-full", inputWindowOverdue: true });
+  expect(f.wire).toHaveLength(3);
+});
+
+test.each([{ compact: false }, { compact: true }])("native replay frees only proven mid-turn inputs (compaction $compact)", async ({ compact }) => {
+  const f = await fullWindow(compact ? 32 : 33);
+  f.admit("third");
+  f.admit("fourth");
+  await f.queue.drain();
+  expect(f.wire).toHaveLength(3);
+  if (compact) {
+    const observed = spyOn(f.host as unknown as { settlePendingCompactions(value: unknown): void }, "settlePendingCompactions");
+    try {
+      f.compact();
+      f.write({ type: "system", subtype: "compact_boundary" });
+      await f.until(() => observed.mock.calls.length === 1);
+    } finally { observed.mockRestore(); }
+    expect(f.wire).toHaveLength(3);
+  }
+  f.write(removal(f.first.uuid, "fixture first"), attachment(f.first.uuid, "fixture first"));
+  expect(await settled(f.first.receipt, 5000)).toEqual({ outcome: "steered", turnId: "running" });
+  await f.until(() => f.wire.length >= 4);
+  expect(f.wire).toHaveLength(4);
+  expect(f.rows().at(-1)?.entry.id).toBe("third");
+  expect(await settled(f.second.receipt)).toBe("waiting");
+  const dropped = spyOn(f.queue, "wakeConversation").mockResolvedValue(undefined);
+  f.write(attachment(f.second.uuid, "fixture second"), removal(f.second.uuid, "fixture second"));
+  expect(await settled(f.second.receipt, 5000)).toMatchObject({ turnId: "running" });
+  expect(dropped).toHaveBeenCalledWith(f.conversationId);
+  dropped.mockRestore();
+  expect(f.wire).toHaveLength(4);
+  // Drop the event wake. The periodic pass must notice the vacancy.
+  f.advance(30_000);
+  await f.queue.tick();
+  await f.until(() => f.wire.length === 5);
+  expect(f.rows().map(row => row.entry.id)).toEqual(["running", "first", "second", "third", "fourth"]);
+  await f.finish(f.host, ["running", "first", "second", "third", "fourth"]);
+  await f.until(() => f.receipt("fourth")?.status === "delivered");
+  expect(f.rows().every(row => row.nativeResult?.turnId === "running")).toBe(true);
+}, 20_000);
+
+test("four waiting sends refill a new turn in order after interruption", async () => {
+  const f = await fullWindow(34);
+  const waiting = ["next", "join-one", "join-two", "last"];
+  for (const id of waiting) f.admit(id);
+  await f.queue.drain();
+  f.advance(30_001);
+  for (const id of waiting) {
+    expect(f.receipt(id)).toMatchObject({ status: "queued", reason: "input-window-full", inputWindowOverdue: true });
+  }
+  await f.finish(f.host, ["running", "first", "second"], false, "interrupted");
+  expect(await settled(f.first.receipt)).toMatchObject({ error: expect.stringContaining("uncertain") });
+  expect(await settled(f.second.receipt)).toMatchObject({ error: expect.stringContaining("uncertain") });
+  await f.until(() => f.receipt("next")?.status === "delivered");
+  await f.until(() => f.wire.length >= 6);
+  expect(f.rows().slice(3).map(row => row.entry.id)).toEqual(waiting.slice(0, 3));
+  expect(f.receipt("last")?.status).toBe("queued");
+  f.write(removal(String(f.wire[4]!.uuid), "join-one"));
+  await f.until(() => f.receipt("join-one")?.status === "delivered");
+  await f.until(() => f.wire.length === 7);
+  expect(f.rows().slice(3).map(row => row.entry.id)).toEqual(waiting);
+  await f.finish(f.host, waiting);
+  await f.until(() => waiting.every(id => f.receipt(id)?.status === "delivered"));
+}, 20_000);
+
+test("a full window lets a peer proceed and wakes on normal turn completion", async () => {
+  const peer = await working(35);
+  const f = await fullWindow(36, peer);
+  f.admit("blocked");
+  f.admit("independent", "peer");
+  await f.queue.drain();
+  await peer.until(() => peer.wire.length === 2);
+  peer.write(removal(String(peer.wire[1]!.uuid), "independent"));
+  await f.until(() => f.receipt("independent")?.status === "delivered");
+  expect(f.wire).toHaveLength(3);
+  await f.finish(f.host, ["running", "first", "second"], false);
+  await f.until(() => f.receipt("blocked")?.status === "delivered");
+  expect(f.wire).toHaveLength(4);
+  expect(f.rows().at(-1)?.entry.id).toBe("blocked");
+}, 20_000);
+
+test.each(["restored", "replaced"])("a failed writer check leaves the read retryable with ownership %s", async owner => {
+  const f = await fullWindow(owner === "restored" ? 37 : 38);
+  f.admit("waiting");
+  await f.queue.drain();
+  let checks = 0;
+  f.host.setWriterFence(() => {
+    if (++checks === 1) throw new Error("writer check busy");
+    return owner === "restored";
+  });
+  f.write(removal(f.first.uuid, "fixture first"));
+  await f.until(() => checks >= 1);
+  f.write(assistant("continued work"));
+  if (owner === "replaced") {
+    expect(await settled(f.first.receipt)).toBe("waiting");
+    expect(f.host.inputWindowFull).toBe(true);
+    expect(f.receipt("waiting")?.status).toBe("queued");
+    expect(f.wire).toHaveLength(3);
+    return;
+  }
+  expect(await settled(f.first.receipt, 5000)).toEqual({ outcome: "steered", turnId: "running" });
+  await f.until(() => f.wire.length >= 4);
+  await f.queue.drain();
+  expect(f.wire).toHaveLength(4);
+  expect(f.rows().at(-1)?.entry.id).toBe("waiting");
+  await f.finish(f.host, ["running", "first", "second", "waiting"]);
+}, 15_000);
+
+test.each([{ merged: true }, { merged: false }])("an opening prompt frees only a proven follower (merged $merged)", async ({ merged }) => {
+  const f = await fullWindow(merged ? 39 : 40);
+  f.admit("third");
+  f.admit("fourth");
+  await f.queue.drain();
+  await f.finish(f.host, ["running"], false);
+  f.write(merged
+    ? userRecord(f.second.uuid, "fixture first\nfixture second", { mergedSendUuids: [f.first.uuid] })
+    : userRecord(f.first.uuid, "fixture first"));
+  expect(await settled(f.first.receipt, 5000)).toMatchObject({ turnId: "first" });
+  expect(await settled(f.second.receipt, merged ? 5000 : undefined)).toEqual(
+    merged ? { outcome: "steered", turnId: "first" } : "waiting");
+  await f.until(() => f.wire.length >= (merged ? 5 : 4));
+  await f.queue.drain();
+  expect(f.host.inputWindowFull).toBe(true);
+  expect(f.rows().slice(3).map(row => row.entry.id)).toEqual(merged ? ["third", "fourth"] : ["third"]);
+  if (!merged) {
+    expect(f.receipt("fourth")?.status).toBe("queued");
+    return;
+  }
+  await f.finish(f.host, ["first", "second", "third", "fourth"]);
+  await f.until(() => f.receipt("fourth")?.status === "delivered");
+  expect(f.rows().slice(1).every(row => row.nativeResult?.turnId === "first")).toBe(true);
+  expect(f.wire).toHaveLength(5);
+}, 20_000);
+
+test("the full window annotates the head and followers without claiming them", async () => {
+  const f = await fullWindow(41);
+  for (const id of ["head", "follower", "raced"]) f.admit(id);
+  await f.queue.drain();
+  expect(f.wire).toHaveLength(3);
+  const fence = (id: string) => f.journal.transitionOperation(id, "failed", { reason: "recipient gone" },
+    { fromStatuses: ["pending", "queued"], requirePristineAdmission: true });
+  for (const id of ["head", "follower", "raced"]) {
+    expect(f.receipt(id)).toMatchObject({ revision: 2, status: "queued", reason: "input-window-full" });
+  }
+  for (const id of ["head", "follower"]) {
+    expect(fence(id).receipt.status).toBe("failed");
+    expect(() => f.journal.transitionOperation(id, "delivering")).toThrow();
+  }
+  f.journal.transitionOperation("raced", "delivering");
+  f.journal.transitionOperation("raced", "queued", { reason: "input-window-full" });
+  expect(() => fence("raced")).toThrow("no longer a pristine admission");
+});
