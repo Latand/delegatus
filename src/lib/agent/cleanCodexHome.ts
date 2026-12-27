@@ -37,12 +37,17 @@ export async function openCleanCodexHome(account: string) {
     const stat = fs.lstatSync(local, { throwIfNoEntry: false });
     if (stat?.isSymbolicLink() && fs.readlinkSync(local) === source) return;
     withFileTransactionAttempt(local, "Clean Codex sign-in is busy", () => {
-      const current = fs.lstatSync(local, { throwIfNoEntry: false });
-      if (current?.isFile() && current.nlink === 1) {
+      const current = fs.lstatSync(local, { bigint: true, throwIfNoEntry: false });
+      if (current?.isFile() && current.nlink === BigInt(1)) {
         const target = fs.lstatSync(source, { throwIfNoEntry: false })?.isSymbolicLink()
           ? fs.realpathSync(source) : source;
-        fs.chmodSync(local, 0o600);
-        fs.renameSync(local, target);
+        // A later account sign-in wins, including ties on coarse filesystems.
+        const accountFile = fs.statSync(target, { bigint: true, throwIfNoEntry: false });
+        if (accountFile && current.mtimeNs <= accountFile.mtimeNs) fs.unlinkSync(local);
+        else {
+          fs.chmodSync(local, 0o600);
+          fs.renameSync(local, target);
+        }
       } else if (current && !current.isSymbolicLink()) throw Error("Invalid clean Codex sign-in");
       link(source, local);
     });

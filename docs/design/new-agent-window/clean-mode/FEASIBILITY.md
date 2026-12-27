@@ -148,7 +148,8 @@ What the clean home has to hold:
 A rename over a file symlink replaces the link. The persistent clean home
 therefore watches its directory. When a regular file replaces the link,
 `src/lib/agent/cleanCodexHome.ts` moves the replacement into the account
-and restores the link under a per-account lock. It also checks on open
+only if the replacement has a later modification time or the account file
+is missing. The comparison and link restoration share a per-account lock. It also checks on open
 and close to recover a missed event or an interrupted host. Reconciliation
 is asynchronous after a rename. Ordinary in-place writes follow the link
 directly. The account and replacement must share a filesystem.

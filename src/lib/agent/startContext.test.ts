@@ -24,8 +24,11 @@ test("in-place and atomic sign-in updates converge on the account file, includin
   fs.writeFileSync(auth, "first");
   const home = await openCleanCodexHome(account);
   const local = path.join(home.home, "auth.json");
+  let modified = 1_900_000_000;
   const replace = (value: string) => {
     fs.writeFileSync(local + ".next", value);
+    modified += 10;
+    fs.utimesSync(local + ".next", modified, modified);
     fs.renameSync(local + ".next", local);
   };
   const shared = (value: string) => {
@@ -35,12 +38,14 @@ test("in-place and atomic sign-in updates converge on the account file, includin
   };
   try {
     fs.writeFileSync(local, "second");
+    fs.utimesSync(auth, modified, modified);
     shared("second");
     replace("third");
     const deadline = performance.now() + 3000;
     while (!fs.lstatSync(local).isSymbolicLink() && performance.now() < deadline) await Bun.sleep(10);
     shared("third");
     fs.writeFileSync(auth, "fourth");
+    fs.utimesSync(auth, modified, modified);
     expect(fs.readFileSync(local, "utf8")).toBe("fourth");
     replace("fifth");
   } finally { home.close(); }
@@ -58,6 +63,13 @@ test("in-place and atomic sign-in updates converge on the account file, includin
     const other = await openCleanCodexHome(directory());
     try { expect(other.home).not.toBe(home.home); } finally { other.close(); }
   } finally { resumed.close(); }
+  for (const delta of [10, 0]) {
+    replace("stale replacement");
+    fs.writeFileSync(auth, "signed in again");
+    fs.utimesSync(auth, modified + delta, modified + delta);
+    const recovered = await openCleanCodexHome(account);
+    try { shared("signed in again"); } finally { recovered.close(); }
+  }
   fs.unlinkSync(local);
   fs.symlinkSync(path.join(account, "other"), local);
   await expect(openCleanCodexHome(account)).rejects.toThrow("Unexpected entry");
