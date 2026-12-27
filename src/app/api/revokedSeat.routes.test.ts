@@ -218,9 +218,11 @@ test("a retired replay only returns its recorded rotation", async () => {
 test("a dropped revocation row defers HTTP writes until repaired", async () => {
   const before = world();
   const repair = damageStoredRevocation(retired.id, value => { delete value.revokedAt; return value; });
-  for (const capability of [retired.capability, active.capability]) for (const proxied of [true, false])
-    expect(await send(newTask("one-key"), capability, { proxied })).toMatchObject({ status: 503, body: { code: "orchestrator_seat_authority_unavailable", retryable: true, admission: "refused" } });
+  for (const proxied of [true, false])
+    expect(await send(newTask("one-key"), retired.capability, { proxied })).toMatchObject({ status: 503, body: { code: "orchestrator_seat_authority_unavailable", retryable: true, admission: "refused" } });
   expect(world()).toEqual(before);
+  for (const proxied of [true, false])
+    expect(await send(newTask(`active-${proxied}`), active.capability, { proxied })).toMatchObject({ status: 200, by: "route" });
   repair();
   expect(await send(newTask("one-key"), retired.capability)).toMatchObject({ status: 403, body: { code: "orchestrator_seat_revoked" } });
   expect(await send(newTask("one-key"), active.capability)).toMatchObject({ status: 200, by: "route" });
@@ -236,7 +238,7 @@ test("the operator's own registered session writes through an outage, and an age
   try {
     damageStoredRevocation(retired.id, () => null);
     expect(await send(newTask("root-in-outage"), operator)).toMatchObject({ status: 200, by: "route" });
-    expect(await send(newTask("agent-in-outage"), active.capability)).toMatchObject({ status: 503 });
+    expect(await send(newTask("agent-in-outage"), retired.capability)).toMatchObject({ status: 503 });
   } finally { delete process.env.LLV_ROOT_CONVERSATION_ID; }
 });
 

@@ -38,6 +38,7 @@ import {
   readOrchestratorSeatStore,
   readOrchestratorSeatStoreStrict,
   type SeatPart,
+  type SeatRowDamage,
   type SeatStoreCommit,
   type SeatStoreMutation,
 } from "./seatStore";
@@ -1312,25 +1313,67 @@ interface SeatWriteIndex {
   seated: Map<string, number>;
   /** Its newest revocation. */
   revoked: Map<string, OrchestratorRevocation>;
+  uncertain: Map<string, string>;
+  unscoped: string[];
+  alerts: { key: string; project: string | null }[];
 }
 /* Keyed by the shared record itself: the store hands out another one the
    moment the seats or the project aliases change, so an index is never stale
    and an unchanged record is indexed once. */
 const seatWriteIndexes = new WeakMap<OrchestratorSeatFile, SeatWriteIndex>();
 
-function seatWriteIndex(file: OrchestratorSeatFile): SeatWriteIndex {
-  let index = seatWriteIndexes.get(file);
-  if (!index) {
-    index = { seated: new Map(), revoked: new Map() };
-    for (const seat of Object.values(file.seats)) {
-      if (seat.conversationId) index.seated.set(seat.conversationId, Math.max(index.seated.get(seat.conversationId) ?? 0, seat.seatEpoch));
-    }
-    for (const revocation of file.revocations) {
-      if (revocation.seatEpoch > (index.revoked.get(revocation.conversationId)?.seatEpoch ?? 0)) index.revoked.set(revocation.conversationId, revocation);
-    }
-    seatWriteIndexes.set(file, index);
+function seatWriteIndex(file: OrchestratorSeatFile, damage: readonly SeatRowDamage[]): SeatWriteIndex {
+  const cached = seatWriteIndexes.get(file);
+  if (cached) return cached;
+  const index: SeatWriteIndex = { seated: new Map(), revoked: new Map(), uncertain: new Map(), unscoped: [], alerts: [] };
+  for (const seat of Object.values(file.seats)) {
+    if (seat.conversationId) index.seated.set(seat.conversationId, Math.max(index.seated.get(seat.conversationId) ?? 0, seat.seatEpoch));
   }
+  for (const revocation of file.revocations) {
+    if (revocation.seatEpoch > (index.revoked.get(revocation.conversationId)?.seatEpoch ?? 0)) index.revoked.set(revocation.conversationId, revocation);
+  }
+  for (const row of damage) {
+    let project = row.project;
+    if (row.conversationId) {
+      index.uncertain.set(row.conversationId, row.key);
+    } else if (row.key === "seats" || row.key === "revocations") {
+      // A whole missing section has no individual identities to check.
+      index.unscoped.push(row.key);
+    } else {
+      // A lost id can still be recovered from the independent designation
+      // lineage or the successor's predecessor link. Never accept a caller's
+      // requested project as evidence of which seat it held.
+      const projects = new Set<string>();
+      const suspect = (owner: string, id: string | null, epoch?: number) => {
+        if (!id || row.project && owner !== row.project || row.seatEpoch && epoch && row.seatEpoch !== epoch) return;
+        projects.add(owner);
+        if (row.key.startsWith("revocation:") && (index.seated.has(id) || index.revoked.has(id))) return;
+        index.uncertain.set(id, row.key);
+      };
+      for (const seat of file.seatLineage ?? []) suspect(seat.project, seat.conversationId, seat.seatEpoch);
+      if (row.key.startsWith("revocation:")) {
+        for (const seat of Object.values(file.seats)) suspect(seat.project, seat.predecessorConversationId);
+        for (const revocation of file.revocations) suspect(revocation.project, revocation.successorConversationId ?? null);
+        // No surviving evidence can narrow an entirely lost revocation.
+        if (!projects.size) index.unscoped.push(row.key);
+      }
+      if (!project && projects.size === 1) project = [...projects][0]!;
+    }
+    index.alerts.push({ key: row.key, project });
+  }
+  seatWriteIndexes.set(file, index);
   return index;
+}
+
+function readWriteStanding() {
+  const record = readOrchestratorSeatStore(["slots", "revocations"]);
+  return record.damage.length ? readOrchestratorSeatStore(["slots", "revocations", "lineage"]) : record;
+}
+
+/** The sweep also visits damage on projects whose active row disappeared. */
+export function seatRowAlerts() {
+  const { file, damage } = readWriteStanding();
+  return file && damage.length ? seatWriteIndex(file, damage).alerts : [];
 }
 
 /** Whether a conversation may write as far as the seats are concerned:
@@ -1348,16 +1391,19 @@ export type SeatWriteStanding =
  * rule: a pending designation keeps a replaced seat's host alive, because
  * retiring it would kill the seat being created, but it has given that
  * conversation nothing yet, so here it stays revoked until the commit. A
- * record that cannot be read, or that lacks a row nobody can read, proves no
- * standing at all.
+ * store outage holds every write. Individual rows hold the identities they
+ * could revoke, including aliases.
  */
 export function orchestratorSeatWriteStanding(conversationIds: readonly string[]): SeatWriteStanding {
-  const { file, unreadable } = readOrchestratorSeatStore(["slots", "revocations"]);
-  if (!file || unreadable.length) return { kind: "unknown", unreadable };
-  const index = seatWriteIndex(file);
+  const { file, unreadable, damage } = readWriteStanding();
+  if (!file) return { kind: "unknown", unreadable };
+  const index = seatWriteIndex(file, damage);
+  if (index.unscoped.length) return { kind: "unknown", unreadable: index.unscoped };
   let seated = 0;
   let revocation: OrchestratorRevocation | undefined;
   for (const id of conversationIds) {
+    const damaged = index.uncertain.get(id);
+    if (damaged) return { kind: "unknown", unreadable: [damaged] };
     seated = Math.max(seated, index.seated.get(id) ?? 0);
     const candidate = index.revoked.get(id);
     if (candidate && candidate.seatEpoch > (revocation?.seatEpoch ?? 0)) revocation = candidate;

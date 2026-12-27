@@ -89,11 +89,13 @@ change. Refusals and finished rotations stay cached.
 **The replaced seat writes nothing.** `src/lib/orchestrator/seatAuthority.ts`
 decides it once for MCP and HTTP: the MCP tool policy asks per call, the proxy
 and `workspaceRoute` ask per HTTP mutation. A pending designation gives a
-replaced conversation nothing back until it commits. A record that cannot be
-read, or that holds a seat or revocation row nobody can read, establishes no
-agent's authority: the write is refused as retryable
-(`orchestrator_seat_authority_unavailable`) and the row is kept until somebody
-repairs it. The log and the refusal name the rows. The operator's own session
+replaced conversation nothing back until it commits. A store outage makes agent writes
+retryable (`orchestrator_seat_authority_unavailable`). For a damaged row the
+gate checks its conversation and every registry alias. If the ID is gone,
+the gate uses retained seat epochs and predecessor links to identify possible
+former holders. A completely lost revocation with no surviving identity evidence
+still requires repair before authority can be established. The sweep posts a
+repair card naming the stored row, even when the project lost its active seat. The operator's own session
 is not asked about. What a replaced seat keeps: reads, lessons, its stage
 report, the handoff to the seat that holds its own project now, and the answer
 to the rotation that replaced it, read from the seat record or from its own

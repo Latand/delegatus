@@ -53,7 +53,7 @@ import { operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { deliverConversationMessage, type DeliveryOutcome } from "@/lib/delivery";
-import { canonicalOrchestratorProject, DESIGNATION_WAIT_MS, orchestratorSeatFor, type StillbornSeatRollback } from "@/lib/orchestrator/seats";
+import { canonicalOrchestratorProject, DESIGNATION_WAIT_MS, orchestratorSeatFor, seatRowAlerts, type StillbornSeatRollback } from "@/lib/orchestrator/seats";
 import { recordSeatProjectSuccessions, resolveSeatProject } from "@/lib/orchestrator/seatProjectIdentity";
 import { RUNTIME_IDEMPOTENCY_KEY_LIMIT, runtimeIdempotencyKeyAdmissible } from "@/lib/runtime/contracts";
 import { delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
@@ -3655,6 +3655,19 @@ export async function reconcileSeatTick(dependencies: SeatTickControllerDependen
   followProjectSuccessions(dependencies.recordSuccessions);
   const records: SeatTickRunRecord[] = [];
   const projects = new Set(requestedProjects?.map(canonicalOrchestratorProject) ?? seatTickProjects(sources));
+  // The damaged row may itself be the only reason to visit this project.
+  // Leave one repair notice on the board, including across restarts.
+  if (!requestedProjects) for (const { key, project } of seatRowAlerts()) {
+    try {
+      const owner = project && !isLegatusProject(project) ? project : "Delegatus";
+      (dependencies.ensureCard ?? ensureSeatTickCard)(owner, {
+        kind: "host-recovery", ref: "seat-row-repair", instance: key, state: "open",
+        detail: `Orchestrator record ${key} cannot be read. Repair this row to restore verified write access for affected agents.`,
+      }, new Date(sources.now()).toISOString());
+    } catch (error) {
+      console.error("[seat tick] seat repair notice deferred", error instanceof Error ? error.name : "unknown");
+    }
+  }
   // Recovery must settle a curator whose project no longer has a seat or open work.
   const incumbent = machinePass();
   if (incumbent && !requestedProjects) projects.add(canonicalOrchestratorProject(incumbent.project));

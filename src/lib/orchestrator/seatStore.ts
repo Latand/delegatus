@@ -367,6 +367,7 @@ interface CanonicalView {
   unestablished: "gap" | "meta" | null;
   /** Stored seat and revocation rows the read had to drop. */
   unreadable: readonly string[];
+  damage: readonly SeatRowDamage[];
 }
 
 function databaseIdentity(database: string): string | null {
@@ -573,14 +574,15 @@ function buildView(snapshot: StoreSnapshot, resolve: ProjectResolver): Canonical
   const shaped = snapshotDocument(snapshot);
   let file: OrchestratorSeatFile | null = null;
   let unestablished: CanonicalView["unestablished"] = null;
-  const unreadable: string[] = [];
+  const damage: SeatRowDamage[] = [];
   if (shaped === "gap" || shaped === "meta") {
     unestablished = shaped;
   } else {
     file = performanceSpans.sync("orchestrator.seat-parse", () => normalizeOrchestratorSeatDocument(shaped.document, recorder.resolve, (section, element, index) => {
       keys.set(element, shaped.sources[section][index]!);
-    }, (section, source) => {
-      unreadable.push(section === "seats" ? `${SLOT_PREFIX.seats}${source}` : shaped.sources.revocations[Number(source)]!);
+    }, (section, source, candidate) => {
+      const key = section === "seats" ? `${SLOT_PREFIX.seats}${source}` : shaped.sources.revocations[Number(source)]!;
+      damage.push(damagedRow(key, candidate, recorder.resolve));
     }), snapshot.parts.size);
     for (const [key, { slot, project }] of shaped.slotRows) {
       const label = `${SLOT_PREFIX[slot]}${recorder.resolve(project)}`;
@@ -592,13 +594,29 @@ function buildView(snapshot: StoreSnapshot, resolve: ProjectResolver): Canonical
     parts: new Set(snapshot.parts.keys()),
     projects: [...recorder.seen.keys()],
     resolved: [...recorder.seen.values()],
-    file, keys, slotKeys, unestablished, unreadable: reportUnreadable(unreadable),
+    file, keys, slotKeys, unestablished, damage, unreadable: reportUnreadable(damage),
   };
 }
 
-/** Said once per view, so the log names the rows a person has to repair. */
-function reportUnreadable(rows: string[]): readonly string[] {
-  if (rows.length) console.error(`[orchestrator seats] ${rows.length} stored seat rows cannot be read; agent writes wait until they are repaired: ${rows.join(", ")}`);
+/** Hints can restrict a write. They never confer a designation. */
+export interface SeatRowDamage {
+  key: string;
+  project: string | null;
+  conversationId: string | null;
+  seatEpoch: number | null;
+}
+
+function damagedRow(key: string, value: unknown, resolve: ProjectResolver): SeatRowDamage {
+  const row = value as Partial<OrchestratorSeat> | null;
+  const project = key.startsWith(SLOT_PREFIX.seats) ? key.slice(SLOT_PREFIX.seats.length) : row?.project;
+  return { key, project: typeof project === "string" && project ? resolve(project) : null,
+    conversationId: typeof row?.conversationId === "string" && row.conversationId.trim() ? row.conversationId : null,
+    seatEpoch: Number.isSafeInteger(row?.seatEpoch) ? row!.seatEpoch! : null };
+}
+
+function reportUnreadable(damage: SeatRowDamage[]): readonly string[] {
+  const rows = damage.map(row => row.key);
+  if (rows.length) console.error(`[orchestrator seats] stored seat rows need repair: ${rows.join(", ")}`);
   return rows;
 }
 
@@ -651,17 +669,20 @@ function legacySnapshot(filePath: string): LegacySnapshot {
 
 function legacyView(snapshot: LegacySnapshot, resolve: ProjectResolver): CanonicalView {
   const recorder = resolverRecorder(resolve);
-  const unreadable: string[] = [];
+  const damage: SeatRowDamage[] = [];
   const file = snapshot.parsed === undefined
     ? emptyOrchestratorSeatFile()
     : snapshot.parsed === null ? null
       : performanceSpans.sync("orchestrator.seat-parse", () => normalizeOrchestratorSeatDocument(snapshot.parsed, recorder.resolve, undefined,
-        (section, source) => { unreadable.push(source === null ? section : `${section === "seats" ? SLOT_PREFIX.seats : SEQUENCE_PREFIX.revocations}${source}`); }), 1);
+        (section, source, candidate) => {
+          const key = source === null ? section : `${section === "seats" ? SLOT_PREFIX.seats : SEQUENCE_PREFIX.revocations}${source}`;
+          damage.push(damagedRow(key, candidate, recorder.resolve));
+        }), 1);
   return {
     parts: new Set(ALL_SEAT_PARTS),
     projects: [...recorder.seen.keys()],
     resolved: [...recorder.seen.values()],
-    file, keys: new WeakMap(), slotKeys: new Map(), unestablished: file === null ? "meta" : null, unreadable: reportUnreadable(unreadable),
+    file, keys: new WeakMap(), slotKeys: new Map(), unestablished: file === null ? "meta" : null, damage, unreadable: reportUnreadable(damage),
   };
 }
 
@@ -675,8 +696,9 @@ export interface SeatStoreRead {
   /** Null: the record could not be established. */
   file: OrchestratorSeatFile | null;
   /** Seat and revocation rows of the parts asked for that could not be read.
-      `file` lacks them, so it proves nobody's standing while any is here. */
+      The write gate checks their surviving identity evidence separately. */
   unreadable: readonly string[];
+  damage: readonly SeatRowDamage[];
 }
 
 /** Whether the SQLite collection exists, i.e. the legacy file was imported. */
@@ -709,17 +731,17 @@ export function readOrchestratorSeatStore(parts: readonly SeatPart[]): SeatStore
         }
         snapshot.view = buildView(snapshot, resolve);
       }
-      return { signature: `sqlite:${database}:${snapshot.identity}:${snapshot.revision}`, file: snapshot.view!.file, unreadable: snapshot.view!.unreadable };
+      return { signature: `sqlite:${database}:${snapshot.identity}:${snapshot.revision}`, file: snapshot.view!.file, unreadable: snapshot.view!.unreadable, damage: snapshot.view!.damage };
     }
     // Three reads in a row moved past their own snapshot: answer unknown.
-    if (!absent) return { signature: null, file: null, unreadable: [] };
+    if (!absent) return { signature: null, file: null, unreadable: [], damage: [] };
   } catch (error) {
     console.error("[orchestrator seats] the seat store could not be read", error instanceof Error ? error.message : String(error));
-    return { signature: null, file: null, unreadable: [] };
+    return { signature: null, file: null, unreadable: [], damage: [] };
   }
   const legacy = legacySnapshot(filePath);
   if (!viewCurrent(legacy.view, parts, resolve)) legacy.view = legacyView(legacy, resolve);
-  return { signature: legacy.parsed === null ? null : `legacy:${filePath}:${legacy.signature}`, file: legacy.view.file, unreadable: legacy.view.unreadable };
+  return { signature: legacy.parsed === null ? null : `legacy:${filePath}:${legacy.signature}`, file: legacy.view.file, unreadable: legacy.view.unreadable, damage: legacy.view.damage };
 }
 
 /** The committed state's identity without reading any row, for cache keys:

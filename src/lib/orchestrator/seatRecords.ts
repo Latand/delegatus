@@ -335,7 +335,7 @@ export type SeatDocumentTracker = (section: "revocations" | "seatLineage" | "his
     project key or the index it stood at; null names the whole section. A
     dropped row denies the authority it would have granted, and it may just as
     well have been the revocation that denies someone else theirs (#5490). */
-export type SeatDocumentDropped = (section: "seats" | "revocations", source: string | number | null) => void;
+export type SeatDocumentDropped = (section: "seats" | "revocations", source: string | number | null, candidate?: unknown) => void;
 
 /**
  * The tolerant read, with one distinction the authority callers do not need
@@ -366,7 +366,7 @@ export function normalizeOrchestratorSeatDocument(value: unknown, resolve: Proje
         const canonical = resolve(project);
         seatLineage.push({ project: canonical, conversationId: seat.conversationId, seatEpoch: seat.seatEpoch });
         retainNewestSeat(file.seats, { ...seat, project: canonical });
-      } else dropped?.("seats", project);
+      } else dropped?.("seats", project, candidate);
     }
     for (const [index, candidate] of (Array.isArray(parsed.seatLineage) ? parsed.seatLineage : []).entries()) {
       if (candidate && typeof candidate === "object") {
@@ -407,7 +407,7 @@ export function normalizeOrchestratorSeatDocument(value: unknown, resolve: Proje
         };
         track?.("revocations", entry, index);
         file.revocations.push(entry);
-      } else dropped?.("revocations", index);
+      } else dropped?.("revocations", index, candidate);
     }
     for (const [index, candidate] of (Array.isArray(parsed.history) ? parsed.history : []).entries()) {
       const entry = candidate as Partial<OrchestratorSeatTerminalization> | null;

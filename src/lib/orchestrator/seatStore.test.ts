@@ -208,7 +208,7 @@ test("an unreadable revocation of a legacy file is carried into the store and ou
     expect(orchestratorSeatWriteStanding(["conversation_a"]).kind).toBe("unknown");
     importLegacyOrchestratorSeats();
     expect(orchestratorSeatWriteStanding(["conversation_a"])).toEqual({ kind: "unknown", unreadable: [expect.stringMatching(/^revocation:/)] });
-    expect(orchestratorSeatWriteStanding(["conversation_a2"]).kind).toBe("unknown");
+    expect(orchestratorSeatWriteStanding(["conversation_a2"]).kind).toBe("clear");
     designate("proj-b", "third", "conversation_b");
     resetOrchestratorSeatStoreForTests();
     expect(orchestratorSeatWriteStanding(["conversation_a"]).kind).toBe("unknown");

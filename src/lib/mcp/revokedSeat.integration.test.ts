@@ -276,10 +276,15 @@ test.each([
   const repair = damageStoredRevocation(RETIRED, damage);
   const create = (agent: ReturnType<typeof service>) => agent.call("create_task", { project: PROJECT, clientRequestId: "one-key" });
   const deferred = { ok: false, code: "orchestrator_seat_authority_unavailable", retryable: true };
-  for (const agent of Object.values(agents)) expect(await create(agent)).toMatchObject(deferred);
-  // A designation written meanwhile, in any project, does not wash the row out.
-  seat(OTHER, `${WORKER}-second`, "seat-elsewhere-again");
-  for (const agent of Object.values(agents)) { expect(await create(agent)).toMatchObject(deferred); expect(agent.calls).toEqual([]); }
+  for (const phase of ["before", "after"]) {
+    if (phase === "after") seat(OTHER, WORKER + "-second", "seat-elsewhere-again");
+    expect(await create(agents.retired)).toMatchObject(deferred);
+    expect(agents.retired.calls).toEqual([]);
+    expect(await create(agents.incumbent)).toMatchObject({ ok: true });
+    expect(await create(agents.worker)).toMatchObject({ ok: true });
+    expect(await service(WORKER + "-elsewhere").call("create_task", { project: OTHER })).toMatchObject(
+      phase === "before" ? { ok: true } : { ok: false, code: "orchestrator_seat_revoked" });
+  }
   expect(await service(null).call("create_task", { project: PROJECT })).toMatchObject({ ok: true });
   repair();
   expect(await create(agents.retired)).toMatchObject({ ok: false, code: "orchestrator_seat_revoked", retryable: false });
@@ -287,9 +292,10 @@ test.each([
   expect(await create(agents.worker)).toMatchObject({ ok: true });
 });
 
-test("a dropped seat row defers writes until its project gets a seat again", async () => {
+test("a dropped seat row cannot stop a different project or release its retired seat", async () => {
   addStoredSeatRows([{ key: `seat:${OTHER}`, value: { project: OTHER, state: "active" } }]);
-  expect(await service(SUCCESSOR).call("create_task", { project: PROJECT })).toMatchObject({ ok: false, code: "orchestrator_seat_authority_unavailable", retryable: true });
+  expect(await service(SUCCESSOR).call("create_task", { project: PROJECT })).toMatchObject({ ok: true });
+  expect(await service(RETIRED).call("create_task", { project: PROJECT })).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
   seat(OTHER, `${WORKER}-second`, "seat-elsewhere-again");
   expect(await service(SUCCESSOR).call("create_task", { project: PROJECT })).toMatchObject({ ok: true });
   expect(await service(RETIRED).call("create_task", { project: PROJECT })).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
@@ -314,7 +320,8 @@ test("a verified root conversation can create a task during a seat-store outage"
   expect(await deputy.create("readable-deputy")).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
   damageStoredRevocation(RETIRED, () => null);
   expect(await operator.create("outage-root")).toMatchObject({ ok: true });
-  for (const agent of [worker, behalf, deputy]) {
+  expect(await worker.create("outage-worker")).toMatchObject({ ok: true });
+  for (const agent of [behalf, deputy]) {
     expect(await agent.create("outage-agent")).toMatchObject({ ok: false, code: "orchestrator_seat_authority_unavailable", retryable: true });
     expect(agent.calls).toEqual([]);
   }

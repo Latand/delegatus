@@ -761,7 +761,7 @@ test("an outage between MCP and rotation admission leaves the same key retryable
   const receipts = new MemoryMcpReceiptStore();
   const args = { clientRequestId: "rotate-through-outage", project: "proj-a" };
   let repair: (() => void) | null = null;
-  outage = () => { repair ??= damageStoredRevocation(BYSTANDER_ID, () => null); };
+  outage = () => { repair ??= damageStoredRevocation(BYSTANDER_ID, row => ({ ...row, conversationId: SEAT_ID, revokedAt: null })); };
   try {
     const during = await toolRotation(args, "rotate_orchestrator", receipts);
     expect(repair).not.toBeNull();
