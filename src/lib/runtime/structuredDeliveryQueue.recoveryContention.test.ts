@@ -110,7 +110,7 @@ function recoveryFixture(engine: "codex" | "claude", spawnOutcome: "publish" | "
     artifactPath,
     cwd,
     accountId: "default",
-    launchProfile: emptyLaunchProfile({ cwd }),
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }),
     status: "dead",
     host: null,
     structuredHost: {
