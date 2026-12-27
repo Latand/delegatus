@@ -1,7 +1,9 @@
 import { conversationWorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { agentRegistry, readConversationEntry } from "@/lib/agent/registry";
 import { teamActor } from "@/lib/team/actor";
-import { workspaceRoute, requestWorkspaceScope } from "@/lib/team/workspaceRoute";
+import { requestProjectReader, requestWorkspaceScope, workspaceDenied, workspaceRoute } from "@/lib/team/workspaceRoute";
+import { conversationProjectKey } from "@/lib/accounts/conversationProject";
+import { discoverSeat, sameSeatDiscovery } from "@/lib/orchestrator/seatDiscovery";
 import { resolveSeatProject } from "@/lib/orchestrator/seatProjectIdentity";
 import { ProjectNameRefusal } from "@/lib/projects/nameResolution";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -20,7 +22,7 @@ import { executeOrchestratorSeatRequest, productionSeatCommandDependencies, reco
 import type { SeatTransitionBlocker } from "@/lib/orchestrator/seatRecords";
 import { deputiesForSeatIn, deputyConversationRefsIn, readDeputyFileOrNull, type OrchestratorDeputy, type RetiredDeputyRef } from "@/lib/orchestrator/deputies";
 import { seatDeputyView, type SeatDeputyView } from "@/lib/orchestrator/deputyView";
-import { allSeatConversationsIn, orchestratorSeatIn, orchestratorSeatSlotFor, previousOrchestratorSeatsIn, seatTaskLookup, type OrchestratorSeat, type PreviousOrchestratorSeat, type SeatConversations, type SeatNotesTask } from "@/lib/orchestrator/seats";
+import { allSeatConversationsIn, orchestratorSeatIn, previousOrchestratorSeatsIn, seatTaskLookup, type OrchestratorSeat, type PreviousOrchestratorSeat, type SeatConversations, type SeatNotesTask } from "@/lib/orchestrator/seats";
 import { currentSeatFailure, type SeatHostObservation } from "@/lib/orchestrator/seatFailure";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { loadTasksForList } from "@/lib/tasks/store";
@@ -55,6 +57,9 @@ interface SeatStatus {
   hostObservation: SeatHostObservation | null;
   /** The standing block on the active seat's recovery, as the operator reads it. Owners only. */
   recoveryAlarm: SeatRecoveryAlarmView | null;
+  /** What the stored designation still grants, by the rule the identity view
+      answers with. Absent when it stands or cannot be read. */
+  grant?: "revoked";
   /** Whether the active seat's transcript is still on disk; false invites a
       resume or a replacement from the same draft surface. */
   exists: boolean;
@@ -141,6 +146,8 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<SeatStatus |
   const deputyFile = readDeputyFileOrNull();
   const deputies = deputyFile?.deputies ?? null;
   const { active, pending, history } = orchestratorSeatIn(record, project);
+  const readable = readableSeatConversations(req);
+  if (!readable(active) || !readable(pending)) return workspaceDenied("seat-status");
   const failed = [...history].reverse().find((entry) => entry.seat.intent.error !== null);
   const failure: SeatFailure | null = failed ? {
     error: failed.seat.intent.error ?? "",
@@ -162,7 +169,7 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<SeatStatus |
       if (liveness) hostObservation = { conversationId: active.conversationId, seatEpoch: active.seatEpoch, hostState: liveness.hostState, observedAt };
     } catch { /* Unknown liveness cannot clear a failure. The next poll retries. */ }
   }
-  const retired = previousOrchestratorSeatsIn(record, project);
+  const retired = previousOrchestratorSeatsIn(record, project).filter(readable);
   /* The task store is read only when there is a seat to find notes for. A
      failed read leaves the rows without notes; the seat answer still stands. */
   let tasks: ReturnType<typeof loadTasksForList> = [];
@@ -196,7 +203,7 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<SeatStatus |
     seat: active,
     pending,
     pendingBlocker,
-    lastFailure: currentSeatFailure(failure, active, hostObservation) ? failure : null,
+    lastFailure: currentSeatFailure(failure, active, hostObservation) && readable(failure) ? failure : null,
     settledFailureRequestId: failure?.clientRequestId ?? null,
     hostObservation,
     recoveryAlarm,
@@ -208,7 +215,10 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<SeatStatus |
     /* docs/design/ghost-seat.md §5: the seat's feed draws each deputy's block
        from these, and the seat head and card point at the live one. */
     ...(seatDeputies.length ? { deputies: seatDeputies } : {}),
+    ...(active && seatRevoked(project) ? { grant: "revoked" as const } : {}),
   };
+  const stillReadable = readableSeatConversations(req);
+  if (!stillReadable(active) || !stillReadable(pending)) return workspaceDenied("seat-status");
   const freshTick = tick ? { tick } : {};
   const base = req.headers.get("x-delegatus-seat-base");
   if (base !== null && requestWorkspaceScope(req)?.owner !== false) {
@@ -219,6 +229,11 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<SeatStatus |
   }
   return NextResponse.json({ ...status, ...freshTick });
   });
+}
+
+function seatRevoked(project: string): boolean {
+  try { return discoverSeat(project).grant === "revoked"; }
+  catch { return false; }
 }
 
 /** The tick's summary without its journal: settings and the persisted row only,
@@ -295,11 +310,18 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<Record<stri
   return NextResponse.json(result.body, { status: result.status });
 }
 
+const DISCOVERY_DEADLINE_MS = 2_000;
+
 /** Which conversation holds the seat, and nothing else. A cold screen can open
     the chat on this answer while the full status is still being read: it takes
-    one seat slot and one registry record, resolves no names, reconciles no
-    launch and starts no scan. `path` is the conversation's current transcript,
-    which outlives the path recorded when the seat was taken. */
+    one seat slot, that conversation's claims and one registry record, resolves
+    no names, reconciles no launch and starts no scan. `path` is the
+    conversation's current transcript, which outlives the path recorded when the
+    seat was taken.
+
+    `state` says what the slot grants now. Only `ready` opens a conversation;
+    `pending` is a launch still on its way. A seat ended by a revocation or a
+    successor answers `revoked` and names no conversation. */
 async function seatIdentityGET(req: NextRequest): Promise<NextResponse> {
   return withViewerOperation("seat.identity", async () => {
     const headers = { "cache-control": "private, no-store" };
@@ -308,20 +330,63 @@ async function seatIdentityGET(req: NextRequest): Promise<NextResponse> {
     if (searchParams.size !== 2 || searchParams.get("view") !== "identity" || !isCanonicalProjectId(project)) {
       return NextResponse.json({ error: "a durable project key is required" }, { status: 400, headers });
     }
-    const compact = (seat: OrchestratorSeat | null) => seat && {
-      project, conversationId: seat.conversationId, path: seat.path, seatEpoch: seat.seatEpoch, state: seat.state,
-      mandate: "", intent: { mode: seat.intent.mode, clientRequestId: seat.intent.clientRequestId },
+    const refused = () => {
+      const response = workspaceDenied("seat-identity");
+      response.headers.set("cache-control", headers["cache-control"]);
+      return response;
     };
-    const { active, pending } = orchestratorSeatSlotFor(project);
-    const seat = compact(active);
-    if (seat?.conversationId) {
-      try {
-        const target = await readConversationEntry({ conversationId: seat.conversationId }, AbortSignal.any([req.signal, AbortSignal.timeout(2_000)]));
-        if (target.kind === "ready") Object.assign(seat, { conversationId: target.id, path: target.path });
-      } catch { /* The recorded identity still names the seat; the entry read answers for itself. */ }
-    }
-    return NextResponse.json({ project, seat, pending: compact(pending), exists: seat !== null, state: pending ? "pending" : seat ? "ready" : "vacant" }, { headers });
+    const signal = AbortSignal.any([req.signal, AbortSignal.timeout(DISCOVERY_DEADLINE_MS)]);
+    try {
+      // A designation can change while its conversation is read. Take the new
+      // one once; a slot that keeps moving is answered on the next request.
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const found = discoverSeat(project);
+        const readRecord = (seat: OrchestratorSeat | null) => seat?.conversationId ? readConversationEntry({ conversationId: seat.conversationId }, signal) : null;
+        const [target, launching] = await Promise.all([readRecord(found.active), readRecord(found.pending)]);
+        if (!sameSeatDiscovery(found, discoverSeat(project))) continue;
+        /* The slot lies in this project; its conversation may have moved to
+           another one since. A reader needs both, and a refusal says neither
+           which conversation it was nor where it went. */
+        for (const record of [target, launching]) {
+          if (record && "ownership" in record && !mayReadSeatConversation(req, conversationProjectKey(record.ownership, record.profile))) return refused();
+        }
+        const compact = (seat: OrchestratorSeat, record: typeof target) => ({
+          project, conversationId: record && "id" in record ? record.id : seat.conversationId, path: record?.kind === "ready" ? record.path : seat.path,
+          seatEpoch: seat.seatEpoch, state: seat.state,
+          mandate: "", intent: { mode: seat.intent.mode, clientRequestId: seat.intent.clientRequestId },
+        });
+        if (found.grant === "conflicting") break;
+        const state = found.grant === "current" ? target?.kind === "ready" ? "ready" : target?.kind === "pending" ? "pending" : "missing"
+          : found.grant === "launching" ? "pending"
+            : found.grant === "unrecorded" ? target?.kind === "pending" ? "pending" : "missing"
+              : found.grant === "revoked" ? "revoked" : found.pending ? "pending" : "vacant";
+        const seat = found.active && state !== "revoked" && found.grant !== "vacant" ? compact(found.active, target) : null;
+        return NextResponse.json({ project, seat, pending: found.pending && compact(found.pending, launching), exists: state === "ready", state }, { headers });
+      }
+    } catch { /* Whatever could not be read proves nothing about the seat. */ }
+    return NextResponse.json({ error: "seat unavailable" }, { status: 503, headers });
   });
+}
+
+/** Whether the reader may be told about a seat's conversation, by the project
+    the conversation itself belongs to. */
+function mayReadSeatConversation(request: NextRequest, project: string | null): boolean {
+  const reader = requestProjectReader(request);
+  return !reader || reader.owner || reader.decide(project, project !== null).access !== "none";
+}
+
+/** Full status names the seat, its predecessors and their transcripts. A
+    member is told only about conversations whose own project they read. */
+function readableSeatConversations(request: NextRequest): (seat: { conversationId: string | null } | null) => boolean {
+  const reader = requestProjectReader(request);
+  if (!reader || reader.owner) return () => true;
+  const registry = agentRegistry();
+  return seat => {
+    const conversation = seat?.conversationId ? registry.conversation(seat.conversationId as ViewerConversationId) : null;
+    if (!conversation) return true;
+    const project = conversationProjectKey(conversation.projectOwnership, conversation.generations.at(-1)?.launchProfile);
+    return reader.decide(project, project !== null).access !== "none";
+  };
 }
 
 export const GET = workspaceRoute("/api/orchestrator/seat", (request: NextRequest) =>

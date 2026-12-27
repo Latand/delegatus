@@ -35,6 +35,7 @@ import {
   ALL_SEAT_PARTS,
   mutateOrchestratorSeatStore,
   orchestratorSeatStoreSignature,
+  readOrchestratorSeatClaims,
   readOrchestratorSeatStore,
   readOrchestratorSeatStoreStrict,
   type SeatPart,
@@ -1152,6 +1153,22 @@ export function orchestratorWorkspacePrincipalsOrUnknown(): ReadonlyMap<string |
     { workspace: seat.workspace ? { ...seat.workspace } : undefined, fromMessage: seatWorkspaceFromMessage(seat), authority }]));
   workspacePrincipalsCache = principals === null || read.signature === null ? undefined : { signature: read.signature, principals };
   return principals;
+}
+
+/**
+ * {@link orchestratorWorkspacePrincipalsOrUnknown} for one conversation: what
+ * the current slot naming this exact id recorded, with the claims and
+ * revocations of every id in `aliases` as its authority. Undefined is no
+ * binding; null is a store that could not be established.
+ */
+export function orchestratorWorkspaceBindingOrUnknown(conversationId: string, aliases: readonly string[]): SeatWorkspaceBinding | undefined | null {
+  const { file } = readOrchestratorSeatClaims({ conversations: () => [conversationId, ...aliases] });
+  if (!file) return null;
+  const records = Object.values(file.seats);
+  // One conversation holding two slots answers with the later one, as the map does.
+  const seat = records.findLast(record => record.conversationId === conversationId);
+  return seat && { workspace: seat.workspace ? { ...seat.workspace } : undefined, fromMessage: seatWorkspaceFromMessage(seat),
+    authority: { activeSeats: () => records, revocations: () => file.revocations } };
 }
 
 /**

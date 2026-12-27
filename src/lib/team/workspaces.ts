@@ -1,7 +1,7 @@
 import { projectDisplayName } from "@/lib/displayNames";
 import { operatorLocale } from "@/lib/operator/settings";
-import { projectAliasResolver } from "@/lib/projects/aliases";
-import { projectCurationSnapshot } from "@/lib/projects/curation";
+import { pinnedProjectAliases, projectAliasKeys, projectAliasResolver, type ProjectAliasSnapshot } from "@/lib/projects/aliases";
+import { manualProjectRegistered, projectCurationSnapshot } from "@/lib/projects/curation";
 import { conversationCatalogProjectsSnapshot, conversationCatalogReady, conversationCatalogSnapshot } from "@/lib/scanner/conversationCatalog";
 
 import {
@@ -77,6 +77,15 @@ function winningRow(canonical: string, rows: readonly StoredWorkspaceProject[]):
     || compareCodeUnits(a.addedAt, b.addedAt)
     || compareCodeUnits(a.project, b.project)
   ))[0]!;
+}
+
+/** The placement of one project, read by its own raw keys. It settles former
+    and current keys, and ignores a deleted workspace, exactly as the whole
+    directory does. */
+export function placedWorkspaceOf(store: TeamStore, project: string, aliases: ProjectAliasSnapshot = pinnedProjectAliases()): { workspaceId: string | null; rows: StoredWorkspaceProject[] } {
+  const keys = projectAliasKeys(project, aliases);
+  const rows = store.workspaceProjectRowsFor(keys).filter((row) => store.workspaceExists(row.workspaceId));
+  return { workspaceId: rows.length ? winningRow(keys[0]!, rows).workspaceId : null, rows };
 }
 
 function rowsByProject(store: TeamStore, resolve: ProjectResolver, known: ReadonlySet<string>): Map<string, StoredWorkspaceProject[]> {
@@ -329,6 +338,14 @@ export function workspaceCatalog(options: { resolve?: ProjectResolver } = {}): {
   }));
   projects.sort((a, b) => b.smt - a.smt || compareCodeUnits(a.project, b.project));
   return { ready: conversationCatalogReady(), projects };
+}
+
+/** The raw key that makes one project known to the installation, or null: the
+    same two sources {@link knownWorkspaceProjects} joins, asked by key. */
+export function knownProjectKey(project: string, aliases: ProjectAliasSnapshot = pinnedProjectAliases()): string | null {
+  const catalogued = conversationCatalogProjectsSnapshot();
+  const keys = projectAliasKeys(project, aliases);
+  return keys.find((key) => catalogued.has(key)) ?? keys.find(manualProjectRegistered) ?? null;
 }
 
 /** Catalog membership is affirmative authority; deriving a key from a path is not. */

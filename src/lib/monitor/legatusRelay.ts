@@ -237,7 +237,7 @@ export async function markLegacyDirectMessages(ids: readonly string[]) {
 export function pendingLegatusRoutes(projects?: ReadonlySet<string>) {
   const db = reader();
   if (!db?.query("SELECT 1 FROM sqlite_master WHERE name='legatus_direct_agenda'").get()) return [];
-  const scope = projects ? JSON.stringify([...projects].flatMap(projectAliasKeys)) : null;
+  const scope = projects ? JSON.stringify([...projects].flatMap(project => projectAliasKeys(project))) : null;
   return db.query<{ sender: string; project: string }, [string | null]>(`SELECT sender, target AS project FROM seat_agenda
     WHERE kind = 'legatus-message' AND ${legacyRelayEligible} AND pending IN (1, 2)
       AND (?1 IS NULL OR target IN (SELECT value FROM json_each(?1)))

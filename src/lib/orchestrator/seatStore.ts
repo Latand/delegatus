@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
 import { statePath } from "@/lib/configDir";
 import { performanceSpans } from "@/lib/performanceSpans";
-import { projectAliasResolver } from "@/lib/projects/aliases";
+import { pinnedProjectAliases, projectAliasKeys, projectAliasResolver } from "@/lib/projects/aliases";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import {
   importLegacyCollection,
@@ -700,6 +700,127 @@ export function readOrchestratorSeatStore(parts: readonly SeatPart[]): SeatStore
   const legacy = legacySnapshot(filePath);
   if (!viewCurrent(legacy.view, parts, resolve)) legacy.view = legacyView(legacy, resolve);
   return { signature: legacy.parsed === null ? null : `legacy:${filePath}:${legacy.signature}`, file: legacy.view.file };
+}
+
+/** The seat rows one question needs, read by key.
+ *
+ * `project` names the slot asked about. `conversations` names the identities
+ * whose claims and revocations decide a grant; it is called with the winner of
+ * that slot (or null) and must answer synchronously. */
+export interface SeatClaimQuery {
+  project?: string;
+  conversations: (winner: OrchestratorSeat | null) => readonly string[];
+}
+
+/* The partial index on the stored envelope's conversation id. Its predicate is
+   repeated so the planner may use it, and `INDEXED BY` refuses the statement
+   when the index is missing: a damaged store answers unavailable. */
+const CLAIM_ROWS_SQL = `SELECT row_key, value_json, row_revision, row_order FROM state_rows INDEXED BY capacity_worker_seat
+  WHERE collection='orchestrator_seats' AND (row_key GLOB 'seat:*' OR row_key GLOB 'revocation:*')
+    AND json_extract(value_json,'$.value.conversationId') = ?`;
+const EXACT_ROW_SQL = "SELECT row_key, value_json, row_revision, row_order FROM state_rows WHERE collection='orchestrator_seats' AND row_key = ?";
+
+/**
+ * The part of the normalized record that decides one seat: its slot, its
+ * pending intent, every slot that names the same conversation, and the
+ * revocations of that conversation.
+ *
+ * The answer equals {@link readOrchestratorSeatStore}`(["slots", "revocations"])`
+ * restricted to those rows, and it visits no unrelated seat, revocation, text
+ * or history row. A displaced slot stays displaced because every raw key of a
+ * claimed project competes for it here too. Before the import, the legacy file
+ * is the record and its revision-cached whole answers instead.
+ */
+export function readOrchestratorSeatClaims(query: SeatClaimQuery): SeatStoreRead {
+  const filePath = orchestratorSeatsLegacyPath();
+  const database = storeDatabase(filePath);
+  let begun = false;
+  let db: ReturnType<typeof sharedStateReadonlyDatabase> | undefined;
+  try {
+    if (!fs.existsSync(database)) return readOrchestratorSeatStore(["slots", "revocations"]);
+    // The alias read shares this connection, so it ends before the read begins.
+    const aliases = pinnedProjectAliases();
+    const resolve = projectAliasResolver(aliases);
+    db = sharedStateReadonlyDatabase(database);
+    db.exec("BEGIN");
+    begun = true;
+    const established = readSeatCollectionState(db);
+    if (!established) {
+      db.exec("COMMIT");
+      begun = false;
+      return readOrchestratorSeatStore(["slots", "revocations"]);
+    }
+    type ClaimRow = { row_key: string; value_json: string; row_revision: number; row_order: number };
+    const exact = db.query<ClaimRow, [string]>(EXACT_ROW_SQL);
+    const claims = db.query<ClaimRow, [string]>(CLAIM_ROWS_SQL);
+    const read = new Map<string, { row: StoredRow; order: number } | null>();
+    const keep = (row: ClaimRow | null, key: string): StoredRow | null => {
+      const stored = row ? decodeStored({ key: row.row_key, valueJson: row.value_json, rowRevision: row.row_revision }) : null;
+      read.set(key, stored && row ? { row: stored, order: row.row_order } : null);
+      if (stored && partOf(key) === "slots") {
+        const digests = new Set<string>();
+        seatTextDigests(stored.value, digests);
+        for (const digest of digests) {
+          if (caches().texts.has(digest)) continue;
+          const text = exact.get(`${TEXT_PREFIX}${digest}`);
+          const value = text ? decodeStored({ key: text.row_key, valueJson: text.value_json, rowRevision: text.row_revision }).value : undefined;
+          if (typeof value === "string") rememberText(digest, value);
+        }
+      }
+      return stored;
+    };
+    const take = (key: string): void => { if (!read.has(key)) keep(exact.get(key), key); };
+    const takeSlot = (project: string, slots: readonly Slot[]): void => {
+      for (const raw of projectAliasKeys(project, aliases)) for (const slot of slots) take(`${SLOT_PREFIX[slot]}${raw}`);
+    };
+    take(META_KEY);
+    const view = (): OrchestratorSeatFile | null => {
+      const rows = [...read.values()].flatMap((held) => held ? [held] : [])
+        .sort((left, right) => left.order - right.order || (left.row.key < right.row.key ? -1 : 1)).map((held) => held.row);
+      const shaped = snapshotDocument({
+        database, identity: "", revision: established.revision, importGap: established.importGap, textKeys: null, bytes: 0, view: null,
+        meta: rows.find((row) => row.key === META_KEY) ?? null,
+        parts: new Map([["slots", rows.filter((row) => partOf(row.key) === "slots")], ["revocations", rows.filter((row) => partOf(row.key) === "revocations")]]),
+      });
+      return typeof shaped === "string" ? null : normalizeOrchestratorSeatDocument(shaped.document, resolve);
+    };
+    const project = query.project === undefined ? null : resolve(query.project);
+    if (project !== null) takeSlot(project, ["seats", "pending"]);
+    const winner = project === null ? null : view()?.seats[project] ?? null;
+    for (const id of new Set(query.conversations(winner))) {
+      for (const row of claims.all(id)) {
+        if (read.has(row.row_key)) continue;
+        keep(row, row.row_key);
+        // The current slot of that project decides whether this row still counts.
+        if (row.row_key.startsWith(SLOT_PREFIX.seats)) takeSlot(row.row_key.slice(SLOT_PREFIX.seats.length), ["seats"]);
+      }
+    }
+    const file = view();
+    db.exec("COMMIT");
+    begun = false;
+    return { signature: `sqlite:${database}:claims:${established.revision}`, file };
+  } catch (error) {
+    if (begun) { try { db?.exec("ROLLBACK"); } catch { /* The connection already ended the read. */ } }
+    console.error("[orchestrator seats] the seat claims could not be read", error instanceof Error ? error.message : String(error));
+    return { signature: null, file: null };
+  }
+}
+
+function readSeatCollectionState(db: ReturnType<typeof sharedStateReadonlyDatabase>): { revision: number; importGap: string | null } | null {
+  const missingTable = (error: unknown) => /no such table/i.test(error instanceof Error ? error.message : String(error));
+  let revision: number | undefined;
+  try {
+    revision = db.query<{ revision: number }, [string]>("SELECT revision FROM state_collections WHERE collection = ?").get(ORCHESTRATOR_SEAT_COLLECTION)?.revision;
+  } catch (error) {
+    if (!missingTable(error)) throw error;
+  }
+  if (revision === undefined) return null;
+  try {
+    return { revision, importGap: db.query<{ gap: string | null }, [string]>("SELECT gap FROM state_imports WHERE collection = ?").get(ORCHESTRATOR_SEAT_COLLECTION)?.gap ?? null };
+  } catch (error) {
+    if (!missingTable(error)) throw error;
+    return { revision, importGap: null };
+  }
 }
 
 /** The committed state's identity without reading any row, for cache keys:

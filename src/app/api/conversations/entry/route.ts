@@ -2,8 +2,7 @@ import path from "node:path";
 
 import { readConversationEntry } from "@/lib/agent/registry";
 import { describeEntry } from "@/lib/scanner/entry";
-import { memberTranscriptProject } from "@/lib/team/workspaceAccess";
-import { requestWorkspaceScope, workspaceDenied, workspaceRoute } from "@/lib/team/workspaceRoute";
+import { mayReadConversationProject, workspaceDenied, workspaceRoute } from "@/lib/team/workspaceRoute";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 
 export const runtime = "nodejs";
@@ -45,10 +44,7 @@ async function readEntry(request: Request, signal: AbortSignal): Promise<Respons
   if (!entry) return missing();
   // The gate admitted the reference; the answer names a file, so it is the
   // file's own project that has to be readable, now and after the last read.
-  const allowed = () => {
-    const scope = requestWorkspaceScope(request);
-    return !scope || scope.owner || memberTranscriptProject(entry.project) && scope.access(entry.project) !== "none";
-  };
+  const allowed = () => mayReadConversationProject(request, entry.project, target.kind === "ready");
   if (!allowed()) return denied();
   const current = await readConversationEntry(asked, signal);
   const moved = current.kind !== target.kind || current.path !== target.path

@@ -58,5 +58,5 @@ export function legatusReachableProjects(seat: NonNullable<ReturnType<typeof cur
     const allowed: string[] = projects.filter(project => scope.canAct(project) && (!reachable || reachable.has(project)));
     reachable = new Set(allowed);
   }
-  return reachable ? [...new Set([...reachable].flatMap(projectAliasKeys))] : null;
+  return reachable ? [...new Set([...reachable].flatMap(project => projectAliasKeys(project)))] : null;
 }

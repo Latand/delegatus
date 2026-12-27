@@ -1,25 +1,45 @@
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { NextRequest } from "next/server";
 
+import { POST as logsPOST } from "@/app/api/logs/route";
+import { GET as logStreamGET } from "@/app/api/logs/stream/route";
 import { GET as seatGET } from "@/app/api/orchestrator/seat/route";
+import { GET as sessionGET } from "@/app/api/session/route";
 import { AgentRegistry, normalizeRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
-import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
+import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, readOrchestratorSeatFile } from "@/lib/orchestrator/seats";
+import { mutateOrchestratorSeatStore } from "@/lib/orchestrator/seatStore";
 import { filesProjectionQueueDiagnostics } from "@/app/api/files/operatorProjection";
 import { persistProjectAliases } from "@/lib/projects/aliases";
-import { replaceConversationCatalog, type ConversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
+import { overlayAttentionDismissals, dismissAttention } from "@/lib/attention/dismissals";
+import { captureProcessIdentity } from "@/lib/processIdentity";
+import { replaceConversationCatalog } from "@/lib/scanner/conversationCatalog";
+import { projectForCwd } from "@/lib/scanner/describe";
+import { hydrateTranscriptFacts } from "@/lib/scanner/transcriptFacts";
+import { pendingQuestionFor } from "@/lib/scanner/questions";
+import { projectCatalogSnapshotFromRaw } from "@/lib/scanner/projectCatalog";
+import type { FileEntry } from "@/lib/types";
 import type { Member } from "@/lib/team/contract";
 import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
 import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 import { createWorkspace } from "@/lib/team/workspaces";
 
+import { installStatementRecorder } from "@/lib/state/statementRecorder.fixture";
+import { teamGate } from "@/lib/team/gate";
+
 import { GET } from "./route";
+
+const recorder = installStatementRecorder();
+afterAll(() => recorder.restore());
 
 const project = "repo-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const formerProject = "repo-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const otherProject = "repo-cccccccccccccccccccccccccccccccc";
 const timestamp = "2026-01-01T00:00:00.000Z";
 const previousState = process.env.LLV_STATE_DIR;
 const previousClaude = process.env.LLV_CLAUDE_HOME;
@@ -64,6 +84,107 @@ function transcript(name: string, records: object[]): string {
 }
 
 const seatRecords = [user("Run the project"), assistant([{ type: "text", text: "Ready." }])];
+
+/** Edits the stored registry the way a peer process would. */
+function peerEdit(edit: (file: ReturnType<typeof normalizeRegistry>) => void) {
+  const peer = new SqliteAgentRegistryStore(path.join(sandbox, "state", "registry.sqlite"), {
+    initialSnapshot: normalizeRegistry({ version: 2, entries: {}, receipts: {} }), normalize: normalizeRegistry,
+  });
+  peer.mutate(edit, false);
+  peer.close();
+}
+
+function conversationMovesTo(id: string, target: string) {
+  peerEdit(file => {
+    const conversation = file.conversations[id as `conversation_${string}`]!;
+    conversation.projectOwnership = { ...conversation.projectOwnership, project: target } as typeof conversation.projectOwnership;
+    for (const generation of conversation.generations) if (generation.launchProfile) generation.launchProfile.project = target;
+  });
+}
+
+const tails = (paths: string[], headers?: HeadersInit) => logsPOST(new NextRequest("http://localhost/api/logs", { method: "POST",
+  headers: { ...headers as Record<string, string>, "content-type": "application/json" },
+  body: JSON.stringify({ reqs: paths.map((pathname, index) => ({ id: `pane-${index}`, path: pathname, offset: 0 })) }) })) as Promise<Response>;
+const session = (pathname: string, headers?: HeadersInit) =>
+  sessionGET(new NextRequest(`http://localhost/api/session?${new URLSearchParams({ path: pathname })}`, { headers })) as Promise<Response>;
+const seatStatus = (key: string, headers?: HeadersInit) =>
+  seatGET(new NextRequest(`http://localhost/api/orchestrator/seat?project=${key}`, { headers })) as Promise<Response>;
+
+/** Runs `change` once, in the instant this file is opened for reading. */
+function whenOpened(pathname: string, change: () => void) {
+  const open = fs.promises.open.bind(fs.promises);
+  let done = false;
+  const spy = spyOn(fs.promises, "open").mockImplementation(((...args: Parameters<typeof fs.promises.open>) => {
+    if (args[0] === pathname && !done) { done = true; change(); }
+    return open(...args);
+  }) as typeof fs.promises.open);
+  return { spy, happened: () => done };
+}
+
+/** One ordinary scan's catalog pass over these files. */
+const catalogPass = (paths: string[]) => projectCatalogSnapshotFromRaw(paths.map(pathname => (
+  { rootName: "claude-projects" as const, root: path.dirname(transcriptRoot), path: pathname, st: fs.statSync(pathname) })));
+
+/** The stored catalog, as another release would find and rewrite it. */
+function catalogRows<T>(visit: (db: Database) => T): T {
+  const db = new Database(path.join(sandbox, "state", "state.sqlite"));
+  try { return visit(db); } finally { db.close(); }
+}
+const catalogRevision = () => catalogRows(db => db.query<{ revision: number }, []>("SELECT revision FROM state_collections WHERE collection = 'project_catalog'").get()!.revision);
+
+/** Puts this test's own process behind a conversation, as its live agent. */
+function hosted(id: string) {
+  peerEdit(file => {
+    const generation = file.conversations[id as `conversation_${string}`]!.generations.at(-1)!;
+    const [recorded, entry] = Object.entries(file.entries).find(([, item]) => item.artifactPath === generation.path)!;
+    delete file.entries[recorded];
+    file.entries[`claude:${generation.id}`] = { ...entry, key: { engine: "claude", sessionId: generation.id }, status: "live", paneAgent: captureProcessIdentity(process.pid) };
+  });
+}
+
+const ask = (id: string, question = "Ship it?") => ({
+  ...assistant([{ type: "tool_use", id, name: "AskUserQuestion", input: { questions: [{ question, header: "Release", multiSelect: false, options: [{ label: "Yes" }, { label: "No" }] }] } }], "tool_use"),
+  timestamp: "2026-01-01T00:01:00.000Z",
+});
+/** Complete records that say nothing about turns, models or questions. */
+const inert = (bytes: number) => Array.from({ length: Math.ceil(bytes / 1_024) }, (_, index) => ({ type: "progress", index, detail: "x".repeat(960) }));
+
+/** The board's own reading of the same file at the same moment. */
+function boardReading(opened: FileEntry): FileEntry {
+  const row: FileEntry = { ...opened };
+  hydrateTranscriptFacts(row);
+  row.pendingQuestion = pendingQuestionFor(row);
+  delete row.attentionDismissal;
+  overlayAttentionDismissals([row]);
+  return row;
+}
+
+/** Every byte this process reads out of one file, by how it was read. */
+function fileReads(pathname: string) {
+  const { ino } = fs.statSync(pathname);
+  const read = { async: 0, sync: 0 };
+  const sync = fs.readSync.bind(fs);
+  const open = fs.promises.open.bind(fs.promises);
+  const spies = [
+    spyOn(fs, "readSync").mockImplementation(((fd: number, ...rest: unknown[]) => {
+      const bytes = (sync as (...args: unknown[]) => number)(fd, ...rest);
+      if (fs.fstatSync(fd).ino === ino) read.sync += bytes;
+      return bytes;
+    }) as typeof fs.readSync),
+    spyOn(fs.promises, "open").mockImplementation((async (...args: Parameters<typeof fs.promises.open>) => {
+      const handle = await open(...args);
+      if (args[0] !== pathname) return handle;
+      const bytes = handle.read.bind(handle) as (...rest: unknown[]) => Promise<{ bytesRead: number }>;
+      handle.read = (async (...rest: unknown[]) => {
+        const result = await bytes(...rest);
+        read.async += result.bytesRead;
+        return result;
+      }) as typeof handle.read;
+      return handle;
+    }) as typeof fs.promises.open),
+  ];
+  return { read, restore: () => spies.forEach(spy => spy.mockRestore()) };
+}
 
 /** A seat recorded long ago: its project was renamed since, and the path kept
     with the designation no longer exists. */
@@ -131,16 +252,12 @@ test("an alias and a former path reach the current transcript after a rename", a
   const renamed = path.join(transcriptRoot, "renamed.jsonl");
   fs.renameSync(seat.path, renamed);
   const alias = "conversation_retired_alias";
-  const peer = new SqliteAgentRegistryStore(path.join(sandbox, "state", "registry.sqlite"), {
-    initialSnapshot: normalizeRegistry({ version: 2, entries: {}, receipts: {} }), normalize: normalizeRegistry,
-  });
-  peer.mutate(file => {
+  peerEdit(file => {
     const conversation = file.conversations[seat.id]!;
     conversation.generations.at(-1)!.path = renamed;
     conversation.continuityPaths.push(seat.path);
     file.conversationAliases[alias] = seat.id;
-  }, false);
-  peer.close();
+  });
   for (const query of <Record<string, string>[]>[{ conversationId: seat.id }, { conversationId: alias }, { path: seat.path }, { path: renamed }]) {
     const response = await lookup(query);
     expect({ query, status: response.status, ...await response.json() }).toMatchObject({ query, status: 200, file: { conversationId: seat.id, path: renamed } });
@@ -177,12 +294,16 @@ test("a launch without a transcript is pending", async () => {
 
 test("a transcript the registry never recorded opens by its own path", async () => {
   const pathname = transcript("legacy.jsonl", seatRecords);
-  const row: ConversationCatalogEntry = { path: pathname, root: "claude-projects", name: "legacy.jsonl", project, title: "Legacy",
-    firstPrompt: "Catalog-only text", engine: "claude", kind: "session", fmt: "claude", mtime: 0, size: 0 };
-  replaceConversationCatalog([row]);
-  const body = await (await lookup({ path: pathname })).text();
-  expect(JSON.parse(body)).toMatchObject({ file: { path: pathname, project, title: "Legacy", size: fs.statSync(pathname).size } });
-  expect(body).not.toContain("Catalog-only text");
+  const opened = await (await lookup({ path: pathname })).json();
+  expect(opened).toMatchObject({ attention: { complete: true }, file: { path: pathname, title: "Run the project", size: fs.statSync(pathname).size, model: "opus-5-6" } });
+
+  // Its working directory names its project, before and after a catalog pass.
+  const placed = transcript("placed.jsonl", seatRecords.map(record => ({ ...record, cwd: sandbox })));
+  const before = await (await lookup({ path: placed })).json();
+  await catalogPass([placed]);
+  const after = await (await lookup({ path: placed })).json();
+  expect(before.file.project).toBe(projectForCwd(sandbox));
+  expect(after.file).toEqual(before.file);
 });
 
 test("facts come from the end of a long transcript, and unreadable content leaves only them out", async () => {
@@ -194,7 +315,10 @@ test("facts come from the end of a long transcript, and unreadable content leave
   expect(read.file).not.toHaveProperty("pid");
   expect(read.file).not.toHaveProperty("pendingQuestion");
 
+  // A record the agent is still writing leaves the ones before it readable.
   fs.appendFileSync(seat.path, '{"type":"assistant","mess');
+  expect(await (await lookup({ conversationId: seat.id })).json()).toMatchObject({ attention: { complete: true }, file: { model: "opus-5-6" } });
+  fs.utimesSync(seat.path, new Date(timestamp), new Date(timestamp));
   const torn = await lookup({ conversationId: seat.id });
   expect(torn.status).toBe(200);
   const partial = await torn.json();
@@ -255,4 +379,325 @@ test("access removed while the file is being read withholds the answer", async (
 test("the identity view answers a vacant seat and refuses anything but one durable key", async () => {
   expect(await (await identity(project)).json()).toEqual({ project, seat: null, pending: null, exists: false, state: "vacant" });
   for (const key of ["Fixture", "", `${project}&scope=all`]) expect((await identity(key)).status).toBe(400);
+});
+
+test("a transcript that moves to another workspace while it is read gives its first chunk to nobody", async () => {
+  const seat = oldSeat();
+  const kept = transcript("kept.jsonl", [user("Still readable")]);
+  replaceConversationCatalog([{ path: kept, root: "claude-projects", name: "kept.jsonl", project, title: "Kept",
+    firstPrompt: "", engine: "claude", kind: "session", fmt: "claude", mtime: 0, size: 0 }]);
+  const { store, owner, member, headers } = team();
+  const { workspace } = createWorkspace(store, owner, { id: `w_${"a".repeat(32)}`, name: "Fixture", projects: [project] });
+  createWorkspace(store, owner, { id: `w_${"b".repeat(32)}`, name: "Other", projects: [otherProject] });
+  store.putWorkspaceMember(workspace.id, member.id, "member", owner.id, timestamp);
+  expect(await (await tails([seat.path, kept], headers)).json()).toMatchObject({ chunks: { "pane-0": { data: expect.stringContaining("Ready.") }, "pane-1": { data: expect.stringContaining("Still readable") } } });
+
+  const moving = whenOpened(seat.path, () => conversationMovesTo(seat.id, otherProject));
+  try {
+    const response = await tails([seat.path, kept], headers);
+    expect(moving.happened()).toBe(true);
+    const body = await response.text();
+    expect(body).not.toContain("Ready.");
+    expect(body).not.toContain("Run the project");
+    // The other pane of the same request keeps its feed.
+    expect(JSON.parse(body)).toEqual({ chunks: { "pane-0": { error: "path not allowed" }, "pane-1": expect.objectContaining({ data: expect.stringContaining("Still readable") }) } });
+  } finally { moving.spy.mockRestore(); }
+  expect((await session(seat.path, headers)).status).toBe(403);
+});
+
+test("the stream refuses a transcript that moved after its subscription and keeps the others", async () => {
+  const seat = oldSeat();
+  const { store, owner, member, headers } = team();
+  const { workspace } = createWorkspace(store, owner, { id: `w_${"a".repeat(32)}`, name: "Fixture", projects: [project] });
+  createWorkspace(store, owner, { id: `w_${"b".repeat(32)}`, name: "Other", projects: [otherProject] });
+  store.putWorkspaceMember(workspace.id, member.id, "member", owner.id, timestamp);
+  const moving = whenOpened(seat.path, () => conversationMovesTo(seat.id, otherProject));
+  const stop = new AbortController();
+  try {
+    const subs = JSON.stringify([{ id: "seat", path: seat.path, offset: 0 }]);
+    const response = await logStreamGET(new NextRequest(`http://localhost/api/logs/stream?${new URLSearchParams({ subs })}`, { headers, signal: stop.signal })) as Response;
+    expect(response.status).toBe(200);
+    const reader = response.body!.getReader();
+    let heard = "";
+    while (!heard.includes("chunk") && !heard.includes("error")) heard += new TextDecoder().decode((await reader.read()).value);
+    expect(moving.happened()).toBe(true);
+    expect(heard).toContain("path not allowed");
+    expect(heard).not.toContain("Ready.");
+    await reader.cancel();
+  } finally { stop.abort(); moving.spy.mockRestore(); }
+});
+
+test("a seat whose conversation belongs to another workspace names it to nobody but its readers", async () => {
+  const seat = oldSeat();
+  const { store, owner, member, headers } = team();
+  const { workspace } = createWorkspace(store, owner, { id: `w_${"a".repeat(32)}`, name: "Fixture", projects: [project] });
+  createWorkspace(store, owner, { id: `w_${"b".repeat(32)}`, name: "Other", projects: [otherProject] });
+  store.putWorkspaceMember(workspace.id, member.id, "member", owner.id, timestamp);
+  conversationMovesTo(seat.id, otherProject);
+  for (const key of [project, formerProject]) {
+    for (const read of [identity, seatStatus]) {
+      const response = await read(key, headers);
+      const body = await response.text();
+      expect(response.status).toBe(403);
+      expect(body).not.toContain(seat.id);
+      expect(body).not.toContain(seat.path);
+      expect(body).not.toContain(otherProject);
+    }
+  }
+});
+
+test("discovery opens only a designation that still stands", async () => {
+  const seat = oldSeat();
+  const successor = registry.beginSpawn("claude", sandbox, { project, title: "Next seat" }).conversationId;
+  const answer = async (key = project) => {
+    const response = await identity(key);
+    return { status: response.status, ...await response.json() };
+  };
+  expect(await answer()).toMatchObject({ status: 200, state: "ready", exists: true, seat: { conversationId: seat.id } });
+
+  peerEdit(file => { file.conversations[seat.id]!.supersededBy = { conversationId: successor, at: timestamp, reason: "manual" }; });
+  expect(await answer()).toMatchObject({ status: 200, state: "revoked", exists: false, seat: null });
+  expect(await (await seatStatus(project)).json()).toMatchObject({ grant: "revoked" });
+  peerEdit(file => { file.conversations[seat.id]!.supersededBy = null; });
+  expect(await answer()).toMatchObject({ state: "ready" });
+
+  // A revocation written under a former id of the conversation, at the very epoch the seat holds.
+  const retired = "conversation_retired_alias";
+  peerEdit(file => { file.conversationAliases[retired] = seat.id; });
+  const epoch = readOrchestratorSeatFile().seats[project]!.seatEpoch;
+  const revoke = (seatEpoch: number) => mutateOrchestratorSeatStore(file => {
+    file.revocations.push({ project, conversationId: retired, seatEpoch, revokedAt: timestamp, successorConversationId: null, triggeredBy: null });
+    return { write: true, result: null };
+  }, () => {});
+  if (epoch > 1) revoke(epoch - 1);
+  expect(await answer()).toMatchObject({ state: "ready" });
+  revoke(epoch);
+  for (const key of [project, formerProject]) expect(await answer(key)).toMatchObject({ status: 200, state: "revoked", seat: null });
+});
+
+test("unreadable seat or registry evidence is unavailable", async () => {
+  const seat = oldSeat();
+  const database = path.join(process.env.LLV_STATE_DIR!, "state.sqlite");
+  const db = new Database(database);
+  db.exec("DROP INDEX capacity_worker_seat");
+  db.close();
+  const response = await identity(project);
+  expect(response.status).toBe(503);
+  expect(await response.text()).not.toContain(seat.id);
+});
+
+test("a slot replaced while its conversation is read is never answered", async () => {
+  const seat = oldSeat();
+  const next = registry.beginSpawn("claude", sandbox, { project, title: "Next seat" });
+  const nextPath = transcript("next.jsonl", seatRecords);
+  registry.completeSpawn(next.launchId, { key: { engine: "claude", sessionId: "fixture-next" }, artifactPath: nextPath, cwd: sandbox,
+    accountId: null, status: "idle", host: null, claimEpoch: 0, claimOwner: null, pendingAction: "spawn" });
+  const read = registry.conversationEntry.bind(registry);
+  let rotated = false;
+  const reading = spyOn(registry, "conversationEntry").mockImplementation(reference => {
+    const answer = read(reference);
+    if (!rotated) {
+      rotated = true;
+      const designation = { project, clientRequestId: "designate-next", conversationId: next.conversationId, now: timestamp };
+      beginOrchestratorSeatIntent({ ...designation, mandate: "Run the project", mode: "existing" });
+      completeOrchestratorSeatIntent({ ...designation, path: nextPath, preparedAuthCredentialBaseline: null });
+    }
+    return answer;
+  });
+  try {
+    const body = await (await identity(project)).json();
+    expect(rotated).toBe(true);
+    expect(body).toMatchObject({ state: "ready", seat: { conversationId: next.conversationId, path: nextPath } });
+    expect(JSON.stringify(body)).not.toContain(seat.id);
+  } finally { reading.mockRestore(); }
+});
+
+test("a manager opens an unplaced seat before any catalog exists, until the manager role is gone", async () => {
+  const seat = oldSeat();
+  const { store, owner, member, headers } = team();
+  const { workspace: led } = createWorkspace(store, owner, { id: `w_${"a".repeat(32)}`, name: "Led", projects: [] });
+  const { workspace: joined } = createWorkspace(store, owner, { id: `w_${"b".repeat(32)}`, name: "Joined", projects: [] });
+  store.putWorkspaceMember(led.id, member.id, "manager", owner.id, timestamp);
+  store.putWorkspaceMember(joined.id, member.id, "member", owner.id, timestamp);
+  const reads = [() => identity(project, headers), () => identity(formerProject, headers), () => seatStatus(project, headers),
+    () => lookup({ conversationId: seat.id }, headers), () => tails([seat.path], headers), () => session(seat.path, headers)];
+  const statuses = async () => {
+    const codes: number[] = [];
+    for (const read of reads) codes.push((await read()).status);
+    return codes;
+  };
+  expect(await statuses()).toEqual([200, 200, 200, 200, 200, 200]);
+  expect(await (await tails([seat.path], headers)).json()).toMatchObject({ chunks: { "pane-0": { data: expect.stringContaining("Ready.") } } });
+  store.putWorkspaceMember(led.id, member.id, "member", owner.id, timestamp);
+  expect(await statuses()).toEqual([403, 403, 403, 403, 403, 403]);
+});
+
+/** Fills the stores with rows that have nothing to do with the fixture seat. */
+function addUnrelated(from: number, to: number) {
+  const state = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
+  const members = new Database(path.join(process.env.LLV_STATE_DIR!, "team", "team.sqlite"));
+  const mandate = "m".repeat(200);
+  const digest = createHash("sha256").update(mandate).digest("hex");
+  const row = state.prepare(`INSERT OR IGNORE INTO state_rows(collection, row_key, value_json, row_order, row_revision, controller_active)
+    VALUES ('orchestrator_seats', ?, ?, ?, 1, 1)`);
+  const put = (key: string, value: unknown, order: number) => row.run(key, JSON.stringify({ key, value }), order);
+  state.transaction(() => {
+    put(`text:${digest}`, mandate, 1_000);
+    for (let index = from; index < to; index += 1) {
+      const name = `repo-${index.toString(16).padStart(32, "0")}`;
+      const seat = { project: name, conversationId: `conversation_unrelated_${index}`, path: null, seatEpoch: 1_000 + index, state: "active",
+        mandateText: digest, designatedAt: timestamp, activatedAt: timestamp, intent: { clientRequestId: `unrelated-${index}`, mode: "existing" } };
+      put(`seat:${name}`, seat, 2_000 + index);
+      put(`revocation:${String(1_000_000 + index).padStart(12, "0")}`, { project: name, conversationId: `conversation_former_${index}`, seatEpoch: index + 1, revokedAt: timestamp }, 100_000 + index);
+    }
+  })();
+  members.transaction(() => {
+    const space = members.prepare("INSERT INTO workspaces(id, name, name_key, color, created_at, created_by, updated_at) VALUES (?, ?, ?, 'teal', ?, 'fixture-owner', ?)");
+    const placed = members.prepare("INSERT INTO workspace_projects(project, workspace_id, added_at, added_by) VALUES (?, ?, ?, 'fixture-owner')");
+    for (let index = from; index < to; index += 1) {
+      const id = `w_${index.toString(16).padStart(32, "0")}`;
+      space.run(id, `Unrelated ${index}`, `unrelated ${index}`, timestamp, timestamp);
+      placed.run(`repo-${index.toString(16).padStart(32, "0")}`, id, timestamp);
+    }
+  })();
+  state.close();
+  members.close();
+}
+
+test("opening one seat reads the same rows however much else the installation holds", async () => {
+  const seat = oldSeat();
+  const { store, owner, member, headers } = team();
+  const { workspace } = createWorkspace(store, owner, { id: `w_${"a".repeat(32)}`, name: "Fixture", projects: [formerProject] });
+  store.putWorkspaceMember(workspace.id, member.id, "member", owner.id, timestamp);
+  const gated = async (url: string, read: () => Promise<Response>) => {
+    expect(teamGate(new NextRequest(`http://localhost${url}`, { headers }), { bearerAuthenticated: false })).toBeNull();
+    const response = await read();
+    expect(response.status).toBe(200);
+    return response.text();
+  };
+  const open = async () => {
+    const found = JSON.parse(await gated("/api/orchestrator/seat", () => identity(project, headers)));
+    expect(found.seat.conversationId).toBe(seat.id);
+    await gated("/api/conversations/entry", () => lookup({ conversationId: seat.id }, headers));
+    expect(await gated("/api/logs", () => tails([seat.path], headers))).toContain("Ready.");
+    await gated("/api/session", () => session(seat.path, headers));
+  };
+  // The first open of a process also builds each store's one-time state.
+  await open();
+  const seen: { statements: number; rows: number }[] = [];
+  let held = 0;
+  for (const size of [10, 1_000, 20_000]) {
+    addUnrelated(held, size);
+    held = size;
+    const { statements } = await recorder.measure(open);
+    const work = statements.filter(statement => ["state.sqlite", "team.sqlite", "registry.sqlite"].includes(statement.database));
+    /* The team's own members, one conversation's generations, and the registry
+       view's already selected row are the only things read end to end. */
+    const walked = work.flatMap(statement => statement.scans.filter(scan => !/^SCAN (members|sqlite_master|r|g VIRTUAL TABLE .*)$/.test(scan)).map(scan => [scan, statement.sql]));
+    expect(walked).toEqual([]);
+    expect(work.filter(statement => /unrelated|"tasks/.test(statement.args))).toEqual([]);
+    seen.push({ statements: work.length, rows: work.reduce((sum, statement) => sum + statement.rows, 0) });
+  }
+  expect(seen[1]).toEqual(seen[0]!);
+  expect(seen[2]).toEqual(seen[0]!);
+}, 60_000);
+
+test("a transcript replaced by one of the same size and time is read again", async () => {
+  const records = (model: string, question: string) => {
+    const asked = ask("toolu_1", question);
+    return [seatRecords[0]!, { ...asked, message: { ...asked.message, model } }];
+  };
+  const seat = oldSeat(transcript("current.jsonl", records("claude-opus-5-6", "Ship it?")));
+  hosted(seat.id);
+  const read = async () => (await (await lookup({ conversationId: seat.id })).json()).file as FileEntry;
+  const board = async () => {
+    await catalogPass([seat.path]);
+    return boardReading(await read());
+  };
+  const before = fs.statSync(seat.path);
+  for (const reading of [await read(), await board(), await read()]) {
+    expect(reading).toMatchObject({ model: "opus-5-6", pendingQuestion: { questions: [{ question: "Ship it?" }] } });
+  }
+  fs.renameSync(transcript("replacement.jsonl", records("claude-opus-9-9", "Stop it?")), seat.path);
+  const after = fs.statSync(seat.path);
+  expect([after.size, after.mtimeMs]).toEqual([before.size, before.mtimeMs]);
+  for (const reading of [await read(), await board(), await read()]) {
+    expect(reading).toMatchObject({ model: "opus-9-9", pendingQuestion: { questions: [{ question: "Stop it?" }] } });
+  }
+});
+
+test("a cold open reads at most 64 KiB of the head and of the tail, and nothing while the server waits", async () => {
+  const seat = oldSeat(transcript("long.jsonl", [user("Run the project"), ...inert(400_000), ...seatRecords]));
+  const cold = fileReads(seat.path);
+  try {
+    expect((await lookup({ conversationId: seat.id })).status).toBe(200);
+    expect(cold.read.sync).toBe(0);
+    expect(cold.read.async).toBeGreaterThan(0);
+    expect(cold.read.async).toBeLessThanOrEqual(2 * 65_536);
+  } finally { cold.restore(); }
+
+  await catalogPass([seat.path]);
+  const warm = fileReads(seat.path);
+  try {
+    expect(await (await lookup({ conversationId: seat.id })).json()).toMatchObject({ attention: { complete: true }, file: { model: "opus-5-6", title: "Current seat" } });
+    expect(warm.read).toEqual({ async: 0, sync: 0 });
+  } finally { warm.restore(); }
+});
+
+test("a question beyond the open's own window waits for the catalog, and an older release's row is a miss", async () => {
+  // 96 KiB from the end: inside the board's 128 KiB tail and outside the 64 KiB one.
+  const seat = oldSeat(transcript("current.jsonl", [...seatRecords, ask("toolu_far"), ...inert(96 * 1_024)]));
+  hosted(seat.id);
+  const opened = async () => await (await lookup({ conversationId: seat.id })).json() as { attention: { complete: boolean }; file: FileEntry };
+  const unresolved = await opened();
+  expect(unresolved.attention).toEqual({ complete: false });
+  expect(unresolved.file.pendingQuestion ?? null).toBeNull();
+  expect(unresolved.file).toMatchObject({ conversationId: seat.id, path: seat.path, title: "Current seat", generation: 1, engine: "claude" });
+
+  const described = async () => {
+    await catalogPass([seat.path]);
+    const { attention, file } = await opened();
+    expect(attention).toEqual({ complete: true });
+    expect(file.pendingQuestion).toMatchObject({ kind: "question", toolUseId: "toolu_far" });
+    const board = boardReading(file);
+    for (const field of ["pendingQuestion", "authoritativeTurn", "model", "launchModel", "effort", "activity", "activityReason", "lastTurn", "ctx"] as const) {
+      expect({ [field]: file[field] ?? null }).toEqual({ [field]: board[field] ?? null });
+    }
+  };
+  await described();
+  const written = catalogRevision();
+  await catalogPass([seat.path]);
+  expect(catalogRevision()).toBe(written);
+
+  // A release from before this change takes the inventory over with its own fields.
+  catalogRows(db => db.run(`UPDATE state_rows SET value_json = json_set(json_remove(value_json, '$.value.facts', '$.value.binding'), '$.value.summaryVersion', 4)
+    WHERE collection = 'project_catalog' AND row_key LIKE 'f:%'`));
+  catalogRows(db => db.run("UPDATE state_collections SET revision = revision + 1 WHERE collection = 'project_catalog'"));
+  expect((await opened()).attention).toEqual({ complete: false });
+  await described();
+});
+
+test("a question the operator dismissed stays withheld while its dismissal cannot be read", async () => {
+  const seat = oldSeat(transcript("current.jsonl", [...seatRecords, ask("toolu_dismissed")]));
+  hosted(seat.id);
+  const opened = async () => await (await lookup({ conversationId: seat.id })).json() as { attention: { complete: boolean }; file: FileEntry };
+  const target = { kind: "conversation" as const, conversationId: seat.id, reasonId: "question:toolu_dismissed" };
+  const asked = await opened();
+  expect(asked).toMatchObject({ attention: { complete: true }, file: { pendingQuestion: { toolUseId: "toolu_dismissed" } } });
+  expect(asked.file.attentionDismissal ?? null).toBeNull();
+  await dismissAttention(target, { kind: "operator" });
+  const dismissed = await opened();
+  expect(dismissed.attention).toEqual({ complete: true });
+  expect(dismissed.file.attentionDismissal).toEqual(boardReading(dismissed.file).attentionDismissal!);
+
+  // The stored dismissals are rewritten by a writer this build cannot read.
+  const broken = (value: string) => catalogRows(db => {
+    db.run("UPDATE state_collections SET schema_version = ? WHERE collection = 'attention_dismissals'", [value]);
+  });
+  broken("99");
+  const unresolved = await opened();
+  expect(unresolved.attention).toEqual({ complete: false });
+  expect(unresolved.file).not.toHaveProperty("attentionDismissal");
+  broken("1");
+  expect((await opened()).file.attentionDismissal).toEqual(dismissed.file.attentionDismissal!);
 });

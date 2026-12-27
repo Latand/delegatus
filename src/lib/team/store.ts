@@ -186,6 +186,15 @@ function parseJson<T>(value: unknown, db: Db): T | null {
   }
 }
 
+function storedWorkspaceProject(row: Row): StoredWorkspaceProject {
+  return {
+    project: String(row.project),
+    workspaceId: String(row.workspace_id),
+    addedAt: String(row.added_at),
+    addedBy: String(row.added_by),
+  };
+}
+
 function memberFrom(row: Row): Member {
   const color = isMemberColor(row.color) ? row.color : "slate";
   const telegramUserId = str(row.telegram_user_id);
@@ -900,13 +909,25 @@ export class TeamStore {
     }));
   }
 
+  hasWorkspaces(): boolean {
+    return this.db.query<{ present: number }, []>("SELECT 1 AS present FROM workspaces LIMIT 1").get() !== null;
+  }
+
+  workspaceExists(id: string): boolean {
+    return this.db.query<{ present: number }, [string]>("SELECT 1 AS present FROM workspaces WHERE id = ?").get(id) !== null;
+  }
+
   workspaceProjectRows(): StoredWorkspaceProject[] {
-    return this.db.query<Row, []>("SELECT * FROM workspace_projects ORDER BY added_at, project").all().map((row) => ({
-      project: String(row.project),
-      workspaceId: String(row.workspace_id),
-      addedAt: String(row.added_at),
-      addedBy: String(row.added_by),
-    }));
+    return this.db.query<Row, []>("SELECT * FROM workspace_projects ORDER BY added_at, project").all().map(storedWorkspaceProject);
+  }
+
+  /** The placements stored under exactly these raw keys. */
+  workspaceProjectRowsFor(rawKeys: readonly string[]): StoredWorkspaceProject[] {
+    const placement = this.db.query<Row, [string]>("SELECT * FROM workspace_projects WHERE project = ?");
+    return [...new Set(rawKeys)].flatMap((key) => {
+      const row = placement.get(key);
+      return row ? [storedWorkspaceProject(row)] : [];
+    });
   }
 
   insertWorkspace(row: StoredWorkspace): void {

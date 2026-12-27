@@ -8585,6 +8585,11 @@ export class AgentRegistry {
     }, { skipColdKeyInitialization: true });
   }
 
+  /** Every id that resolves to this conversation, its canonical id included. */
+  conversationIdsOf(id: string): string[] {
+    return [...this.workerConversationAliases([id]).keys()];
+  }
+
   /** Latest launch directories for worker counting, without registry inventory. */
   workerSeatContexts(ids: readonly string[]): Map<string, { conversationId: string; directories: string[] }> {
     if (this.sqliteStore && (this.sqliteMode === "sqlite" || this.sqliteMode === "read")) return this.sqliteStore.workerSeatContexts(ids);
