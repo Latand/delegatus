@@ -81,9 +81,11 @@ export interface LaunchProfile {
   /** Legacy launches use this as their engine restriction. Pipeline launches
       with an explicit sandbox use it as durable repository-policy metadata. */
   readOnly: boolean | null;
-  /** Explicit tool/network boundary. Null/absent preserves legacy readOnly
-      interpretation for durable generations created before the axis split. */
-  sandbox?: "full" | "restricted" | null;
+  /** Explicit tool/network boundary. "read-only" is a read-only role held by
+      its engine (src/lib/agent/readOnlyRole.ts). Null/absent preserves legacy
+      readOnly interpretation for durable generations created before the axis
+      split. */
+  sandbox?: "full" | "restricted" | "read-only" | null;
   /** A verified owner relay may use only its request-bound seat handoff. */
   ownerRelayHandoffOnly?: boolean;
   allowSubagents: boolean;
@@ -113,14 +115,15 @@ export interface LaunchProfile {
 
 type DurableLaunchAccess = Partial<Pick<LaunchProfile, "readOnly" | "sandbox" | "ownerRelayHandoffOnly">> | null | undefined;
 
-export function explicitLaunchProfileSandbox(profile: DurableLaunchAccess): "full" | "restricted" | null {
-  return profile?.sandbox === "full" || profile?.sandbox === "restricted"
+export function explicitLaunchProfileSandbox(profile: DurableLaunchAccess): NonNullable<LaunchProfile["sandbox"]> | null {
+  return profile?.sandbox === "full" || profile?.sandbox === "restricted" || profile?.sandbox === "read-only"
     ? profile.sandbox
     : null;
 }
 
 export function launchProfileEngineReadOnly(profile: DurableLaunchAccess): boolean {
-  return profile?.ownerRelayHandoffOnly === true || explicitLaunchProfileSandbox(profile) === null && profile?.readOnly === true;
+  const sandbox = explicitLaunchProfileSandbox(profile);
+  return profile?.ownerRelayHandoffOnly === true || sandbox === "read-only" || sandbox === null && profile?.readOnly === true;
 }
 
 export function launchProfileCodexSandbox(profile: DurableLaunchAccess): string | null {
@@ -128,6 +131,7 @@ export function launchProfileCodexSandbox(profile: DurableLaunchAccess): string 
   const sandbox = explicitLaunchProfileSandbox(profile);
   if (sandbox === "full") return "danger-full-access";
   if (sandbox === "restricted") return "workspace-write";
+  if (sandbox === "read-only") return "read-only";
   return profile?.readOnly === true ? "read-only" : null;
 }
 
