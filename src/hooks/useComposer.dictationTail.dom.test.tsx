@@ -116,12 +116,12 @@ function BarHarness({ initial = "" }: { initial?: string }) {
       leftSlot={null} sendLabelIdle="Send" sendLabelRecording="Stop" />
   );
 }
-function mount(which: string, bar = false, keepScope = false) {
+function mount(which: string, bar = false, keepScope = false, initial = "") {
   if (!keepScope) scope = undefined;
   provider = which; batchAnswer = () => new Response(null, { status: 503 }); uploads.length = 0; uploadSizes.length = 0;
   invalidateLiveToken(); AudioFixture.processors = []; Socket.latest = undefined; submitted.length = 0;
   const host = dom.document.createElement("div"); dom.document.body.append(host);
-  root = createRoot(host as unknown as HTMLElement); flushSync(() => root!.render(bar ? <BarHarness /> : <Harness />));
+  root = createRoot(host as unknown as HTMLElement); flushSync(() => root!.render(bar ? <BarHarness initial={initial} /> : <Harness />));
 }
 const field = () => dom.document.querySelector("textarea") as unknown as HTMLTextAreaElement;
 /* Types into the field through React's own change handler, the way the other
@@ -645,31 +645,66 @@ async function reloadDraft(duringRead?: () => void) {
   await settleAll();
 }
 
+test.each(["answered", "pending"])("Send includes the mounted draft and final words with the recording list %s", async state => {
+  storage = installComposerStorageForTests(); scope = "draft-mounted";
+  const store = dictationAudioStore()!;
+  const id = "previous";
+  await store.begin({ id, scope, sampleRate: 16_000, language: "en", startedAt: now });
+  store.append(id, new Int16Array(1600), 0);
+  expect(await store.fail(id, "back", "failed", 5)).toBe(true);
+  const pending = store.pending;
+  if (state === "pending") store.pending = () => new Promise(() => {});
+  try {
+    mount("soniox", true, true, "Call back"); await settleAll();
+    expect(field().value).toBe("Call back");
+    expect(Boolean(notice())).toBe(state === "answered");
+    await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
+    audio(); audio(); await settleReact();
+    flushSync(() => dom.document.querySelector<HTMLButtonElement>("button[data-composer-send=recording]")!.click());
+    await tick();
+    expect(submitted).toEqual([]);
+    final(ws, "tomorrow.", 200); ws.emit({ finished: true }); await settleAll();
+    expect(submitted).toEqual(["Call back tomorrow."]);
+    expect((await store.load(id))?.pcm.length).toBeGreaterThan(0);
+    if (state === "answered") {
+      expect(retryButton()?.disabled).toBe(false);
+      expect(notice()?.querySelector<HTMLButtonElement>("button[aria-label]")?.disabled).toBe(false);
+      type(""); type("Call back later.");
+      batchAnswer = () => Response.json({ text: "again" });
+      flushSync(() => retryButton()!.click()); await settleAll();
+      expect(field().value).toBe("Call back later. again");
+      expect(submitted).toEqual(["Call back tomorrow."]);
+    }
+  } finally { store.pending = pending; }
+});
+
 test.each([false, true])("a later confirmation survives retry after deleting the original partial (reload %s)", async reload => {
   await failPartial();
   type("Call");
   await confirmAndSend("Alice tomorrow.");
   expect(draft()).toBe("Call Alice tomorrow.");
+  const sent = draft();
   if (reload) await reloadDraft();
   batchAnswer = () => Response.json({ text: "Robert" });
   flushSync(() => retryButton()!.click()); await settleAll();
   expect(field().value).toBe("Call Alice tomorrow. Robert");
   expect(notice()).toBeNull();
-  expect(submitted).toEqual([]);
+  expect(submitted).toEqual([sent]);
 });
 
-test.each([false, true])("voice send keeps later words for review until the partial is resolved (reload %s)", async reload => {
+test.each([false, true])("voice send includes the partial and retry only edits the draft (reload %s)", async reload => {
   await failPartial();
   if (reload) await reloadDraft();
   await confirmAndSend("tomorrow.");
   expect(field().value).toBe("Call Alice tomorrow.");
-  expect(submitted).toEqual([]);
+  const sent = draft();
+  expect(submitted).toEqual([sent]);
   batchAnswer = () => Response.json({ text: "Robert" });
   flushSync(() => retryButton()!.click()); await settleAll();
   expect(draft()).toBe("Call Robert tomorrow.");
   expect(notice()).toBeNull();
   await advance(1000); await confirmAndSend("Please.");
-  expect(submitted).toEqual(["Call Robert tomorrow. Please."]);
+  expect(submitted).toEqual([sent, draft()]);
 });
 
 test("edits during the initial recording read cannot give new words to a saved retry", async () => {

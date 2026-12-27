@@ -51,9 +51,9 @@ How the recognised text reaches the draft depends on the active backend:
   text and reports missing words.
 
 While recording, pressing **Enter** (or clicking send) does "stop and send":
-it stops the recording, waits for the final transcript, and sends the message
-in one step. An incomplete Soniox or OpenAI drain, or a failed batch recovery, aborts that send and
-leaves the confirmed text in the draft. The `X` button discards the recording.
+it stops the recording, waits for the final words and sends the whole field
+once. If this recording cannot be fully transcribed, the composer keeps the
+displayed words in the draft and explains why it did not send. The `X` button discards the recording.
 
 Capture begins when microphone permission is granted, while the token and
 connection are pending. Soniox and OpenAI receive that early audio once their
@@ -463,9 +463,11 @@ shows a localized reason or HTTP status, keeps the displayed words in the draft
 and cancels voice send. The newest saved recording is offered first. Retry
 replaces an unchanged partial at its original position. If the position is
 unknown or an edit disturbed the original span, it appends the recovered text.
-While a partial still awaits review, a later voice send adds the new words to
-the draft and leaves it for manual sending. If the browser cannot read saved
-audio, the notice explains the read failure and keeps retry and delete available.
+A later voice send works even while the browser is reading older recordings.
+Saved audio and its notice remain available for retry or deletion after sending.
+Retry puts recovered words in the field and never sends them. If the browser
+cannot read saved audio, the notice explains the read failure and keeps retry
+and delete available.
 
 The server's bounded
 [diagnostic records](design/dictation-recovery.md) distinguish token, connection,

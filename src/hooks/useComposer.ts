@@ -184,6 +184,8 @@ export function useComposer({ initialText, persistText, submit, disabled = false
 
   const [busy, setBusy] = useState(false);
   const [voiceSending, setVoiceSending] = useState(false);
+  // A second press can reach the same render before React disables the field.
+  const voiceInFlight = useRef(false);
   const [status, setStatus] = useState<ComposerStatus | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -390,15 +392,16 @@ export function useComposer({ initialText, persistText, submit, disabled = false
      draft is read live through the ref: realtime commits and typing may have
      grown it while this closure's render was in flight. */
   const stopAndSend = () => performVoiceSend({
-    busy,
-    voiceSending,
-    setVoiceSending,
+    busy: holdInputWhileBusy && busy,
+    voiceSending: voiceInFlight.current,
+    setVoiceSending: value => {
+      voiceInFlight.current = value;
+      setVoiceSending(value);
+    },
     stop: dictation.stop,
     currentText: () => textRef.current,
     setText,
-    // performVoiceSend already put the new tail in the field. An earlier
-    // incomplete recording still needs review, even if this Stop succeeded.
-    submit: text => { if (!readingPartials.current && !pendingWords.current.size) return submitDraft(text); },
+    submit: submitDraft,
   });
 
   const dictationRecording = dictation.phase === "rec";
