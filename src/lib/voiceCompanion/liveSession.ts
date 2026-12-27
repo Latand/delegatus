@@ -419,6 +419,7 @@ export class CompanionLiveSessions {
         const previous = document.sessions[input.resume];
         if (!previous || previous.resumedBy) throw new Error("PROVIDER_ERROR");
         previous.resumedBy = id;
+        document.sessions[id].callProject = resumed!.callProject;
         const carried = recoverReportSpeech([...(previous.reportSpeech ?? []), ...(previous.speechInFlight ?? [])], this.admission.transcriptRecord(previous.id).entries).filter(entry => !entry.resumeOf || !resumeWasSaid(resumed!.segments, entry.resumeOf)
           && (entry.kind !== "resume" || !position?.point || entry.resumeOf?.part === position.point.resumeOf.part && entry.resumeOf.item === position.point.resumeOf.item));
         const queue = carried.map(entry => entry.resumeOf || previous.backend !== (codex ? "codex" : undefined)
@@ -596,8 +597,9 @@ export class CompanionLiveSessions {
     return typeof at === "number" ? at : this.storage.read().sessions[id]?.createdAt ?? 0;
   }
   /** The parts a reconnect continues, refused unless the call is this starter's, dropped and recent, and holds speech. */
-  private continued(id: string, starter: SessionStarter | undefined): { segments: CallSegment[]; droppedAt: number | null } {
-    const session = this.storage.read().sessions[id];
+  private continued(id: string, starter: SessionStarter | undefined): { segments: CallSegment[]; droppedAt: number | null; callProject: string } {
+    const { sessions } = this.storage.read();
+    const session = sessions[id];
     const read = this.journals();
     const journal = read(id);
     const end = journal?.entries.find(row => row.kind === "session_end")?.data;
@@ -609,7 +611,15 @@ export class CompanionLiveSessions {
       return { id: part, entries, createdAt: this.createdAt(part, entries) };
     });
     if (!segments.some(row => spoke(row.entries))) throw new Error("SESSION_UNAVAILABLE");
-    return { segments, droppedAt: endedAt };
+    // Older parts lack the inherited scope. Only a complete chain can identify
+    // its original session. Never grant local reads from a clipped history.
+    const first = segments[0]!;
+    const start = first.entries.find(row => row.kind === "session_start");
+    const origin = sessions[first.id];
+    const callProject = session.callProject ?? (start && start.data.resumes === undefined && origin
+      && sameCallOwner(starter, origin.startedBy) ? origin.project : undefined);
+    if (!callProject) throw new Error("SESSION_UNAVAILABLE");
+    return { segments, droppedAt: endedAt, callProject };
   }
   /** The starter's newest call when it dropped within the window and holds speech: closed by a drop, or still open with
    * no browser reading it (a reload, a lost network, a Viewer that restarted). A healthy open call is never offered. */
@@ -909,7 +919,9 @@ export class CompanionLiveSessions {
         directoryCursor = null;
         if (!asked.length || final) {
           const text = output.filter(item => item.type === "message" && Array.isArray(item.content)).flatMap(item => (item.content as unknown[]).map(jsonObject))
-            .filter(part => part?.type === "output_text" && typeof part.text === "string").map(part => part!.text as string).join(" ");
+            .filter(part => part?.type === "output_text" && typeof part.text === "string").map(part => part!.text as string).join(" ").trim();
+          // With the cursor cleared, the next request must answer from prior pages.
+          if (directoryOnly && !text) continue;
           const answer = text || (final ? spentRoundSpeech(tried, viewed) : "Done.");
           const unsupportedDelivery = facts.length === 0 && (explicitlyAsked || (deliveryLanguage && !timerDone) || UNSUPPORTED_DELIVERY_CLAIM.test(answer))
             ? stored.locale === "uk" ? "Нічого не надіслано: у цьому дзвінку немає підтвердження доставки."

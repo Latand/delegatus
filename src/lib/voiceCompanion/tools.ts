@@ -234,6 +234,6 @@ export async function runCompanionTool(context: CompanionToolContext, name: stri
   const values = entry.class === "board-read" ? withoutUnlistedNulls(properties, args as Record<string, unknown>) : args as Record<string, unknown>;
   if (Object.keys(values).some(key => !Object.hasOwn(properties, key))
     || entry.parameters.required.some(key => !validToolValue(properties[key],values[key]))) throw new Error("INVALID_TOOL_ARGUMENTS");
-  const result = await entry.handler(context, values, session.project);
+  const result = await entry.handler(context, values, session.callProject ?? session.project);
   return entry.class === "delegation" ? nothingSent(result as { status?: unknown; speech?: unknown }) : result;
 }
