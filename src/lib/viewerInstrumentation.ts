@@ -1157,6 +1157,19 @@ export async function checkStateDatabasesBeforeStores(
   }
 }
 
+/** The cleanup needs every archived lane. When those cannot be read it changes
+    nothing and leaves its marker unset, so the next startup runs it again;
+    the server still serves. A retired release still stops here. */
+export async function cleanupFinishedWorkWithoutBlockingStartup(signal: AbortSignal, assertActive: () => void): Promise<void> {
+  try {
+    const { cleanupFinishedWorkAtStartup } = await import("@/lib/attention/finishedWorkCleanup");
+    await cleanupFinishedWorkAtStartup(undefined, assertActive);
+  } catch (error) {
+    signal.throwIfAborted();
+    console.error("[finished work] startup cleanup skipped until the next startup", error instanceof Error ? error.message : String(error));
+  }
+}
+
 /** Retirement waits for startup mutations already admitted, and a late result
     cannot advance activation after its controller has aborted. */
 export function createViewerStartupBarrier(controller: AbortController) {
@@ -1402,8 +1415,7 @@ export async function registerViewerRuntime(): Promise<void> {
     startup.begin("activation");
     let activationSteps = 0;
     const activationStep = () => startup.progress(++activationSteps, 0);
-    const { cleanupFinishedWorkAtStartup } = await import("@/lib/attention/finishedWorkCleanup");
-    await startupBarrier.run(() => cleanupFinishedWorkAtStartup(undefined, assertStartupActive));
+    await startupBarrier.run(() => cleanupFinishedWorkWithoutBlockingStartup(startupAbort.signal, assertStartupActive));
     assertStartupActive();
     activationStep();
     let activatedAuthority: HotStateAuthority | null = null;

@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import fs from "node:fs";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { statePath } from "./configDir";
@@ -40,7 +41,13 @@ async function project({ keys, request }: { keys: string[] | null; request: Arch
           }
         }
       };
-      const line = JSON.stringify({ key: row.row_key, order: row.row_order, ...payload() });
+      let line: string;
+      try { line = JSON.stringify({ key: row.row_key, order: row.row_order, ...payload() }); }
+      catch (error) {
+        // A row the projection refuses is an answer about data; this process is sound.
+        process.stdout.write(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }) + "\n");
+        return;
+      }
       if (!process.stdout.write(line + "\n")) await once(process.stdout, "drain");
       count++;
     }
@@ -57,4 +64,8 @@ async function serve() {
   }
 }
 
-serve().catch(() => process.exit(1));
+serve().catch(error => {
+  // The Viewer keeps the end of this with the exit code. Write it before exit.
+  fs.writeSync(2, `${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+  process.exit(1);
+});

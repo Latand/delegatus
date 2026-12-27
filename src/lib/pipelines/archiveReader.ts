@@ -6,6 +6,7 @@ import { deepFreeze } from "@/lib/deepFreeze";
 import { endLeasedHelper, leasedHelperInput, spawnLeasedHelper, unrefLeasedHelper } from "@/lib/helperLease";
 import { collectionReadCache, rememberCollectionReadCache } from "@/lib/state/collectionReadCache";
 import { StateSnapshotChangedError, type ReadVersion, type SqliteStateCollection } from "@/lib/state/sqliteStateStore";
+import { redactBounded } from "@/lib/monitor/redact";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import type { ArchivedLane } from "./archiveList";
 import type { Pipeline } from "./types";
@@ -17,29 +18,64 @@ type Helper = ReturnType<typeof launch>;
 const host = globalThis as typeof globalThis & {
   __archiveListReads?: Map<string, Promise<Projection>>;
   __idleArchiveHelper?: Helper;
+  __archiveWorkerFailure?: ArchiveWorkerFailure;
 };
 const pending = host.__archiveListReads ??= new Map();
 const root = process.cwd();
+const STDERR_TAIL = 2_000;
+const WORKER_LIMIT_MS = 60_000;
+
+export type ArchiveWorkerFailure = { since: string; detail: string };
+
+/** The worker process failed to answer. The archive rows are unread, which
+ * says nothing about whether they are sound. */
+export class ArchiveWorkerError extends Error {
+  constructor(detail: string) {
+    super(`archive worker failed: ${detail}`);
+    this.name = "ArchiveWorkerError";
+  }
+}
+
+/** The failure that still stands: the next complete answer clears it. */
+export function archiveWorkerFailure(): ArchiveWorkerFailure | null {
+  return host.__archiveWorkerFailure ?? null;
+}
+
+function workerFailed(detail: string): ArchiveWorkerError {
+  const error = new ArchiveWorkerError(detail);
+  // Pollers repeat the same refusal; log each distinct one once.
+  if (host.__archiveWorkerFailure?.detail !== detail) {
+    console.error(`[pipelines archive] ${error.message}`);
+    host.__archiveWorkerFailure = { since: new Date().toISOString(), detail };
+  }
+  return error;
+}
+
+/** The build output traces a copy of the worker's source without the modules
+ * it imports, so the bundle wins wherever a build exists. */
+export function archiveWorkerEntry(cwd = root): string {
+  const bundle = path.join(cwd, ".next/server/archive-list-worker.js");
+  return fs.existsSync(bundle) ? bundle : path.join(cwd, "src/lib/archiveList.worker.ts");
+}
 
 export type ArchiveRequest = { kind: "list" | "ownership" | "branch" } | { kind: "retirement"; now: number; idleMs: number };
 type Budget = { signal?: AbortSignal; deadline?: number };
 
 function launch(filename: string) {
-  const source = path.join(root, "src/lib/archiveList.worker.ts");
-  const bundle = path.join(root, ".next/server/archive-list-worker.js");
-  const entry = fs.existsSync(source) ? source : bundle;
   const child = spawnLeasedHelper("pipelines.archive-list", {
-    command: process.execPath, args: [entry], cwd: root,
+    command: process.execPath, args: [archiveWorkerEntry()], cwd: root,
     env: { ...process.env, LLV_STATE_DIR: path.dirname(filename), LLV_STATE_OWNER: "tool" },
-  }, undefined, { input: true, stdout: "pipe" });
-  child.stdio[3]?.on("error", () => endLeasedHelper(child));
+  }, undefined, { input: true, stdout: "pipe", stderr: "pipe" });
+  // The exit reports a broken input pipe with the worker's own status.
+  child.stdio[3]?.on("error", () => {});
   const lines = createInterface({ input: child.stdout!, crlfDelay: Infinity })[Symbol.asyncIterator]();
-  const closed = new Promise<void>(resolve => {
-    child.once("error", () => resolve());
+  const helper = { filename, child, lines, closed: Promise.resolve(), stderr: "", timer: undefined as ReturnType<typeof setTimeout> | undefined };
+  child.stderr!.setEncoding("utf8").on("data", (chunk: string) => { helper.stderr = (helper.stderr + chunk).slice(-STDERR_TAIL); });
+  helper.closed = new Promise<void>(resolve => {
+    child.once("error", error => { helper.stderr += error.message; resolve(); });
     child.once("close", () => resolve());
   });
-  const helper = { filename, child, lines, closed, timer: undefined as ReturnType<typeof setTimeout> | undefined };
-  void closed.then(() => {
+  void helper.closed.then(() => {
     clearTimeout(helper.timer);
     if (host.__idleArchiveHelper === helper) delete host.__idleArchiveHelper;
   });
@@ -77,24 +113,34 @@ async function project(filename: string, keys: Set<string> | null, request: Arch
   const { child, lines, closed } = helper;
   let reusable = false;
   let timedOut = false;
+  helper.stderr = "";
   const stop = () => endLeasedHelper(child);
   budget?.signal?.addEventListener("abort", stop, { once: true });
-  const timer = setTimeout(() => { timedOut = true; stop(); },
-    Math.min(60_000, (budget?.deadline ?? Infinity) - performance.now()));
+  const limit = Math.min(WORKER_LIMIT_MS, (budget?.deadline ?? Infinity) - performance.now());
+  const timer = setTimeout(() => { timedOut = true; stop(); }, limit);
   try {
     const input = leasedHelperInput(child);
     input.write(JSON.stringify({ request, keys: keys ? [...keys] : null }) + "\n");
     let count = 0, start = performance.now();
     for (;;) {
       const { done, value: line } = await lines.next();
+      if (done) await closed;
       budget?.signal?.throwIfAborted();
-      if (timedOut) throw new Error("archive worker exceeded its deadline");
-      if (done) throw new Error("archive worker failed");
+      if (timedOut) {
+        // A caller's own shorter deadline says nothing about the worker.
+        if (limit < WORKER_LIMIT_MS) throw new ArchiveWorkerError("caller deadline reached");
+        throw workerFailed(`no complete answer in ${WORKER_LIMIT_MS / 1000} s`);
+      }
+      if (done) {
+        const stderr = redactBounded(helper.stderr, STDERR_TAIL);
+        throw workerFailed(`exited with ${child.signalCode ?? child.exitCode ?? "no status"}${stderr ? `: ${stderr}` : ""}`);
+      }
       const row = JSON.parse(line) as Row | { count: number } | { error: string };
       if ("error" in row) throw new Error(row.error);
       if ("count" in row) {
         if (row.count !== count) throw new Error("incomplete archive list");
         reusable = true;
+        delete host.__archiveWorkerFailure;
         return;
       }
       if (typeof row.key !== "string" || !Number.isSafeInteger(row.order)
