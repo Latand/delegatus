@@ -1,5 +1,6 @@
 "use client";
 
+import { holdAudioSession } from "@/lib/audio/session";
 import { Loader2, RotateCw, Square, Volume2 } from "lucide-react";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
@@ -213,9 +214,7 @@ export function SpeakButton({ text: suppliedText = "", scope: explicitScope, hea
    * of the voice, highlights the chunk (PCM) or word (legacy audio) in rendered markdown and
    * lets a click in that text jump the audio there.
    */
-  const begin = (elements: HTMLAudioElement[], playbackUnlock: Promise<unknown>, context?: AudioContext, fromChar = 0) => {
-    if (!chunks.length) return;
-    stopActive();
+  const begin = (release: () => void, elements: HTMLAudioElement[], playbackUnlock: Promise<unknown>, context?: AudioContext, fromChar = 0) => {
     frozenText.current = text;
     const currentGeneration = speech ? speech.nextGeneration() : ++generation.current;
     const alive = () => speech ? speech.isGeneration(currentGeneration) : mounted.current && generation.current === currentGeneration;
@@ -249,6 +248,7 @@ export function SpeakButton({ text: suppliedText = "", scope: explicitScope, hea
       if (stopped) return;
       stopped = true;
       session.stop();
+      release();
       speech?.releaseStop(stop);
       karaoke?.destroy();
       for (const root of roots) {
@@ -385,17 +385,22 @@ export function SpeakButton({ text: suppliedText = "", scope: explicitScope, hea
     const soldAsFree = replayable && !freeReplay();
     /* The user gesture is spent here, synchronously: the elements have to be
        unlocked in the click itself, before anything awaits. */
-    if (fast) {
+    if (!chunks.length) return;
+    const release = holdAudioSession("playback");
+    try {
       stopActive();
-      try {
+      if (fast) {
         const context = new AudioContext({ sampleRate: 24000 });
         const playbackUnlock = context.resume().then(() => { if (context.state !== "running") throw new TtsPlaybackError(); });
-        begin([], playbackUnlock, context);
-      } catch { refuse(t("tts.playError")); }
-    } else {
-      const { elements, playbackUnlock } = unlockedElements();
-      setError(null);
-      begin(elements, playbackUnlock);
+        begin(release, [], playbackUnlock, context);
+      } else {
+        const { elements, playbackUnlock } = unlockedElements();
+        setError(null);
+        begin(release, elements, playbackUnlock);
+      }
+    } catch {
+      release();
+      refuse(t("tts.playError"));
     }
     if (soldAsFree) setError(t("tts.replayExpired"));
   };

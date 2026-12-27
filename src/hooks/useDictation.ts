@@ -1,5 +1,6 @@
 "use client";
 
+import { holdAudioSession } from "@/lib/audio/session";
 import { useEffect, useRef, useState } from "react";
 import { KEYS_CHANGED_EVENT } from "@/components/keys/openKeys";
 
@@ -315,6 +316,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const meterRef = useRef<{ ctx: AudioContext; raf: number } | null>(null);
   const pendingRef = useRef<((text: string | null) => void) | null>(null);
+  const releaseAudio = useRef<(() => void) | null>(null);
   const startingRef = useRef(false);
   const startGenerationRef = useRef(0);
   const mountedRef = useRef(true);
@@ -418,7 +420,10 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
     } catch {
       /* already closed */
     }
-    if (stopTracks) live.stream.getTracks().forEach((track) => track.stop());
+    if (stopTracks) {
+      live.stream.getTracks().forEach((track) => track.stop());
+      releaseAudio.current?.();
+    }
     void live.ctx.close().catch(() => undefined);
   };
 
@@ -465,6 +470,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
       else if (kept) void dictationAudioStore()?.remove(kept);
       captureRef.current?.discard();
       captureRef.current = null;
+      releaseAudio.current?.();
       finishTrace("discarded");
 
     };
@@ -685,6 +691,8 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
     if (startingRef.current || liveRef.current || captureRef.current) return;
     startingRef.current = true;
     const generation = ++startGenerationRef.current;
+    const release = holdAudioSession("play-and-record");
+    releaseAudio.current = release;
     setPhase("starting");
     discardRef.current = false;
     let stream: MediaStream | null = null;
@@ -747,6 +755,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
           setOffline(active);
           if (active) setSrMessage(t("dictation.offline"));
         },
+        inputStopped: release,
         busy: () => { stopTimer(); stopMeter(); if (mountedRef.current) setPhase("busy"); },
         recognizing: active => {
           if (!mountedRef.current || captureRef.current !== capture) return;
@@ -871,7 +880,10 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
       if (mountedRef.current) onError(stream ? t("dictation.unsupported") : t("dictation.noMic"));
     } finally {
       if (prepared) void prepared.ctx.close().catch(() => undefined);
-      if (streamOwned) stopStream(stream);
+      if (streamOwned) {
+        stopStream(stream);
+        release();
+      }
       // An earlier token waiter cannot unlock or reset a newer microphone press.
       if (startGenerationRef.current === generation) {
         startingRef.current = false;
@@ -906,6 +918,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
     discardRef.current = true;
     shownRef.current = ""; holdRef.current = null;
     captureRef.current?.discard();
+    releaseAudio.current?.();
     finishTrace("discarded");
     if (liveRef.current) finishLive(liveRef.current);
   };
