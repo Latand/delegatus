@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { initializeStateCollections, readStateProjectKeys, readStateRowProjections, ROW_PROJECT_SQL,
+import { initializeStateCollections, readStateRowProjections, ROW_PROJECT_SQL,
   SqliteStateCollection, type StateRowProjection } from "./sqliteStateStore";
 
 type Row = { id: string; tag?: string; project?: unknown };
@@ -115,6 +115,7 @@ test("project membership keeps only text projects and refuses no malformed row",
     finally { db.close(); }
     const [projection] = readStateRowProjections(filename, [{ collection: "fixture", expression: ROW_PROJECT_SQL }]);
     expect(entries(projection!)).toEqual({ a: "repo-a", d: "repo-a", e: "repo-e" });
-    expect(readStateProjectKeys(filename, ["fixture"]).sort()).toEqual(["repo-a", "repo-e"]);
+    const overflow = project(filename, null, { expression: ROW_PROJECT_SQL, maxRows: 2 });
+    expect(overflow.overflowProjects).toEqual(new Set(["repo-a", "repo-e"]));
   },
 ));

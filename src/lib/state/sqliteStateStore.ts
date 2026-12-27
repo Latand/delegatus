@@ -1996,8 +1996,13 @@ export function readStateCollectionRows(filename: string, collection: string): u
 
 /** One SQL value per selected row of a collection, as of `revision`. `rows`
  * is null when the selection holds more than {@link MAX_STATE_ROW_PROJECTION}
- * rows; the caller then answers from its own bounded query. */
-export type StateRowProjection = { revision: number; rows: ReadonlyMap<string, string | number> | null };
+ * rows. Project lookups retain just the distinct names in that case. */
+export type StateRowProjection = {
+  identity: string;
+  revision: number;
+  rows: ReadonlyMap<string, string | number> | null;
+  overflowProjects?: ReadonlySet<string>;
+};
 
 export type StateRowProjectionRequest = {
   collection: string;
@@ -2029,6 +2034,17 @@ function prefixRange(prefix: string): [string, string] { return [prefix, `${pref
  * projection itself; an absent collection answers null.
  */
 export function readStateRowProjections(filename: string, requests: readonly StateRowProjectionRequest[]): (StateRowProjection | null)[] {
+  try {
+    return projectStateRows(filename, requests);
+  } catch (error) {
+    // A restore after BEGIN rolls the guarded transaction back at COMMIT.
+    // Retry once against the replacement, discarding the entire snapshot.
+    if (!(error instanceof DatabaseReplacedError)) throw error;
+    return projectStateRows(filename, requests);
+  }
+}
+
+function projectStateRows(filename: string, requests: readonly StateRowProjectionRequest[]): (StateRowProjection | null)[] {
   const result: (StateRowProjection | null)[] = requests.map(() => null);
   if (requests.length === 0 || !fs.existsSync(filename)) return result;
   const db = sharedStateReadonlyDatabase(filename);
@@ -2036,12 +2052,16 @@ export function readStateRowProjections(filename: string, requests: readonly Sta
   try {
     db.exec("BEGIN");
     begun = true;
+    // The guarded connection may reopen on BEGIN. Its COMMIT verifies
+    // this file is still current before any projections escape.
+    const identity = databaseFileIdentity(filename);
+    if (!identity) throw new DatabaseReplacedError("state database disappeared during projection");
     const metaOf = db.query<{ revision: number; change_floor: number }, [string]>(
       "SELECT revision, change_floor FROM state_collections WHERE collection = ?");
     requests.forEach((request, index) => {
       const meta = metaOf.get(request.collection);
       if (!meta) return;
-      const held = request.prior ?? null;
+      const held = request.prior?.identity === identity ? request.prior : null;
       const maxRows = request.maxRows ?? MAX_STATE_ROW_PROJECTION;
       if (held?.revision === meta.revision) { result[index] = held; return; }
       // The same key ranges a prefix scan uses: above the prefix, below prefix + U+FFFF.
@@ -2056,7 +2076,17 @@ export function readStateRowProjections(filename: string, requests: readonly Sta
           SELECT row_key, value FROM (SELECT row_key, ${request.expression} AS value FROM state_rows
             WHERE collection = ? AND ${inRanges} LIMIT -1) WHERE value IS NOT NULL LIMIT ?
         `).all(request.collection, ...ranges, maxRows + 1);
-        return { revision: meta.revision, rows: selected.length > maxRows ? null : new Map(selected.map((row) => [row.row_key, row.value])) };
+        if (selected.length <= maxRows) {
+          return { identity, revision: meta.revision, rows: new Map(selected.map((row) => [row.row_key, row.value])) };
+        }
+        // A lane can move between hot and archive in one peer commit.
+        // Keep even the overflow query inside this same read transaction.
+        const overflowProjects = request.expression === ROW_PROJECT_SQL
+          ? new Set(db.query<{ project: string | null }, SQLQueryBindings[]>(`
+              SELECT DISTINCT ${ROW_PROJECT_SQL} AS project FROM state_rows WHERE collection = ? AND ${inRanges}
+            `).all(request.collection, ...ranges).flatMap(row => row.project === null ? [] : [row.project]))
+          : undefined;
+        return { identity, revision: meta.revision, rows: null, overflowProjects };
       };
       if (!held?.rows || held.revision > meta.revision || held.revision < meta.change_floor) { result[index] = full(); return; }
       const changed = db.query<{ row_key: string }, [string, number, number]>(`
@@ -2072,7 +2102,7 @@ export function readStateRowProjections(filename: string, requests: readonly Sta
           WHERE collection = ? AND row_key IN (${chunk.map(() => "?").join(", ")}) AND ${inRanges}
         `).all(request.collection, ...chunk, ...ranges)) if (row.value !== null) rows.set(row.row_key, row.value);
       }
-      result[index] = rows.size > maxRows ? full() : { revision: meta.revision, rows };
+      result[index] = rows.size > maxRows ? full() : { identity, revision: meta.revision, rows };
     });
     db.exec("COMMIT");
     return result;
@@ -2086,20 +2116,6 @@ export function readStateRowProjections(filename: string, requests: readonly Sta
 // CASE, unlike AND, guarantees json_type never sees a row json_valid refused.
 export const ROW_PROJECT_SQL = `CASE WHEN json_valid(value_json) THEN CASE WHEN json_type(value_json, '$.project') = 'text'
   THEN json_extract(value_json, '$.project') END END`;
-
-/** Return project membership without decoding or materializing persisted
- * rows: the bounded fallback for a projection above its row bound. */
-export function readStateProjectKeys(filename: string, collections: readonly string[]): string[] {
-  if (!fs.existsSync(filename) || collections.length === 0) return [];
-  try {
-    return sharedStateReadonlyDatabase(filename).query<{ project: string | null }, SQLQueryBindings[]>(`
-      SELECT DISTINCT ${ROW_PROJECT_SQL} AS project FROM state_rows WHERE collection IN (${collections.map(() => "?").join(", ")})
-    `).all(...collections).flatMap((row) => row.project ? [row.project] : []);
-  } catch (error) {
-    if (/no such table/i.test(error instanceof Error ? error.message : String(error))) return [];
-    throw error;
-  }
-}
 
 /** Read several authoritative collections through one snapshot connection. */
 export function readStateCollectionsRows(

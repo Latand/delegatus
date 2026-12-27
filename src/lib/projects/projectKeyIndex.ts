@@ -1,7 +1,7 @@
-import fs from "node:fs";
+import path from "node:path";
 import { statePath } from "@/lib/configDir";
 import { projectAliasResolver } from "./aliases";
-import { readStateProjectKeys, readStateRowProjections, ROW_PROJECT_SQL, type StateRowProjection } from "@/lib/state/sqliteStateStore";
+import { readStateRowProjections, ROW_PROJECT_SQL, type StateRowProjection } from "@/lib/state/sqliteStateStore";
 
 const PROJECT_COLLECTIONS = ["tasks", "pipelines", "flows", "pipelines_archive"] as const;
 
@@ -13,7 +13,6 @@ const store = globalThis as typeof globalThis & {
    * row keys; above that only the distinct names. A new database file
    * replaces it whole. */
   __llvProjectKeyDatabase?: {
-    identity: string;
     collections: readonly CollectionProjects[];
     projects: ReadonlySet<string>;
   };
@@ -31,15 +30,8 @@ export function replaceProjectKeySource(owner: string, projects: Iterable<string
  * membership is carried forward per row from the state change log, so a
  * task or lane write costs a read of the rows it changed. */
 export function projectKeyIndexSnapshot(): ReadonlySet<string> {
-  const keys = new Set<string>();
-  for (const projects of sources().values()) for (const project of projects) keys.add(project);
   const filename = statePath("state.sqlite");
-  let identity = "absent";
-  try {
-    const stat = fs.statSync(filename);
-    identity = `${filename}:${stat.dev}:${stat.ino}`;
-  } catch { /* an uninitialized installation has no durable project rows */ }
-  const prior = store.__llvProjectKeyDatabase?.identity === identity ? store.__llvProjectKeyDatabase : undefined;
+  const prior = store.__llvProjectKeyDatabase;
   const projections = readStateRowProjections(filename, PROJECT_COLLECTIONS.map((collection, index) => ({
     collection, expression: ROW_PROJECT_SQL, prior: prior?.collections[index]?.projection })));
   let cached = prior;
@@ -47,14 +39,22 @@ export function projectKeyIndexSnapshot(): ReadonlySet<string> {
     const collections = projections.map((projection, index): CollectionProjects => {
       const held = prior?.collections[index];
       if (held && held.projection === projection) return held;
-      const projects = !projection ? new Set<string>()
-        : projection.rows ? new Set([...projection.rows.values()].map(String))
-          : new Set(readStateProjectKeys(filename, [PROJECT_COLLECTIONS[index]]));
+      const projects = projection?.overflowProjects ?? new Set(Array.from(projection?.rows?.values() ?? [], String));
       return { projection, projects };
     });
     const projects = new Set<string>();
     for (const entry of collections) for (const project of entry.projects) projects.add(project);
-    cached = store.__llvProjectKeyDatabase = { identity, collections, projects };
+    cached = store.__llvProjectKeyDatabase = { collections, projects };
+  }
+  // Once a collection is present, its projection supersedes list snapshots
+  // from this store. Other task directories and pre-import lists stand alone.
+  const keys = new Set<string>();
+  const directory = path.dirname(path.resolve(filename));
+  for (const [owner, projects] of sources()) {
+    const localTasks = owner.startsWith("tasks:") && path.dirname(path.resolve(owner.slice("tasks:".length))) === directory;
+    const collection = localTasks ? "tasks" : owner;
+    if (PROJECT_COLLECTIONS.some((name, index) => name === collection && projections[index])) continue;
+    for (const project of projects) keys.add(project);
   }
   const canonical = projectAliasResolver();
   for (const project of cached.projects) keys.add(canonical(project));

@@ -21,7 +21,7 @@ import * as startupStatus from "./startupStatus";
 import { structuredStartupStatus } from "./startupStatus";
 import { STRUCTURED_STARTUP_PASS_DEADLINE_MS } from "./startupWork";
 import { runtimeScope, type RuntimePendingEffect } from "./contracts";
-import type { RuntimeHostClient } from "./client";
+import { RuntimeHostUnavailableError, type RuntimeHostClient } from "./client";
 import { runStructuredHostStartup } from "@/lib/viewerInstrumentation";
 
 const NOW = Date.parse("2026-10-16T00:00:00Z");
@@ -1843,4 +1843,156 @@ test("startup adopts stable candidates while unrelated sessions stream and retri
     await bindStructuredDeliveryQueue([], { registry, client: null });
     journal.close(); registry.close(); fs.rmSync(root, { recursive: true, force: true });
   }
+}, 60_000);
+
+async function startupRetries(
+  prepare: (context: {
+    registry: AgentRegistry;
+    journal: import("@/runtime-host/journal").RuntimeJournal;
+    client: RuntimeHostClient;
+    root: string;
+    spend(ms: number): void;
+  }) => (pass: number) => void,
+) {
+  const { RuntimeJournal } = await import("@/runtime-host/journal");
+  const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-retry-"));
+  const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  const journal = new RuntimeJournal(path.join(root, "runtime.sqlite"), { structuredHosts: true });
+  const client = runtimeJournalClient(journal);
+  const abort = new AbortController();
+  const delays: number[] = [];
+  let clock = 0, pass = 0;
+  const time = spyOn(performance, "now").mockImplementation(() => clock);
+  setSystemTime(NOW);
+  let completion: Promise<void> | undefined;
+  try {
+    const start = prepare({ registry, journal, client, root, spend: ms => { clock += ms; } });
+    let retry = Promise.withResolvers<() => void>();
+    completion = runStructuredHostStartup(() => adoptStructuredHostsAtStartup({
+      registry, client, signal: abort.signal, orchestratorSeats: () => [],
+      refreshTranscriptState: async () => { start(++pass); },
+      pipelineEvidence: () => ({ settled: new Set(), deferred: new Set() }),
+      adopt: async () => [], adoptClaude: async () => [], schedule: () => ({}),
+    }), () => {}, {
+      signal: abort.signal, waitUntilReady: true, jitterRatio: 0,
+      schedule: (callback, delay) => { delays.push(delay); retry.resolve(callback); return {}; },
+    });
+    for (;;) {
+      const resume = await Promise.race([retry.promise, completion.then(() => null)]);
+      if (!resume) break;
+      if (delays.length > 6) throw new Error("startup repeatedly exhausted its pass budget");
+      retry = Promise.withResolvers<() => void>();
+      resume();
+    }
+    expect(structuredStartupStatus()?.state).toBe("ready");
+    return delays;
+  } finally {
+    abort.abort();
+    await completion?.catch(() => {});
+    setSystemTime();
+    time.mockRestore();
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    journal.close();
+    registry.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test.each(["stable", "changed"])("hostless pending sends resume at the unread session (stamp %s)", async stamp => {
+  const changed = stamp === "changed";
+  const visits: number[][] = [];
+  const delays = await startupRetries(({ client, registry, journal, root, spend }) => {
+    const ids = Array.from({ length: 193 }, (_, i) =>
+      registry.ensureConversation("codex", path.join(root, retirementSession(i) + ".jsonl"), null).id);
+    client.effectBatch = async (kinds, after = 0) => kinds?.includes("runtime.spawn")
+      ? ids.slice(after, after + 100).map((conversationId, i) => ({
+        kind: "runtime.send", id: `pending-${after + i}`, eventSeq: after + i + 1, payload: { conversationId },
+      })) : [];
+    client.startupSessionEvidence = async (keys, options) => {
+      if (options?.includeEvidence) {
+        const batch = visits.at(-1)!;
+        const count = batch.push(ids.findIndex(id => id === keys[0]));
+        await Promise.resolve();
+        if (count % 16 === 0) spend(25_000);
+      }
+      return journal.startupSessionEvidence(keys, options?.includeEvidence, options?.pendingOperationsAfter);
+    };
+    return pass => {
+      visits.push([]);
+      if (changed && pass === 2) journal.append({ scope: runtimeScope("session", ids[0]!), kind: "session-status", payload: { turn: "idle" } });
+    };
+  });
+  expect(delays).toEqual([5_000]);
+  expect(visits).toEqual([Array.from({ length: 192 }, (_, i) => i), changed ? [0, 192] : [192]]);
+}, 60_000);
+
+test.each(["stable", "between passes", "during page"])("pending receipts resume under a verified revision (%s)", async change => {
+  const pages: number[][] = [];
+  const reads: number[] = [];
+  const delays = await startupRetries(({ client, registry, journal, root, spend }) => {
+    const ids = Array.from({ length: 3 }, (_, i) =>
+      registry.ensureConversation("codex", path.join(root, retirementSession(i) + ".jsonl"), null).id);
+    let revised = false;
+    client.startupSessionEvidence = async (keys, options) => {
+      const start = options?.pendingOperationsAfter?.eventSeq;
+      if (change === "during page" && start === 1200) revised = true;
+      const witness = { ...journal.startupSessionEvidence(keys, options?.includeEvidence), effectsVersion: revised ? "changed" : "initial" };
+      if (options?.includeEvidence) reads.push(ids.findIndex(id => id === keys[0]));
+      if (start === undefined) return witness;
+      pages.at(-1)!.push(start);
+      spend(25_000);
+      return {
+        ...witness,
+        pendingOperations: Array.from({ length: 100 }, (_, i) => ({
+          operationId: `send-${start + i}`, idempotencyKey: `key-${start + i}`, kind: "send" as const, status: "queued" as const,
+          conversationId: ids[start === 0 ? (revised ? 1 : 0) : 2]!, revision: 1, at: CREATED,
+        })),
+        pendingOperationsNext: start < 1200 ? { eventSeq: start + 100, rowId: start + 100 } : undefined,
+      };
+    };
+    return pass => {
+      pages.push([]);
+      if (pass === 2 && change === "between passes") revised = true;
+    };
+  });
+  const prefix = Array.from({ length: 12 }, (_, i) => i * 100);
+  if (change === "stable") expect(pages).toEqual([prefix, [1200]]);
+  if (change === "between passes") expect(pages).toEqual([prefix, prefix, [1200]]);
+  if (change === "during page") expect(pages).toEqual([prefix, [1200, ...prefix.slice(0, 11)], [1100, 1200]]);
+  expect(delays).toEqual(change === "stable" ? [5_000] : [5_000, 5_000]);
+  expect(reads).toEqual([change === "stable" ? 0 : 1, 2]);
+}, 30_000);
+
+test("RPCs at the pass deadline retry promptly while reads advance and back off when stalled", async () => {
+  const saved = new Set<string>();
+  const progress: number[] = [];
+  const deadlines: number[] = [];
+  const delays = await startupRetries(({ client, registry, journal, root, spend }) => {
+    for (let i = 0; i < 50; i++) addStructuredRestartConversation(registry, root, {
+      sessionId: retirementSession(i), status: "idle", turn: "idle",
+    });
+    let count = 0, stalled = false;
+    client.startupSessionEvidence = async (keys, options) => {
+      if (options?.includeEvidence) {
+        if (stalled || ++count === 16) {
+          progress.push(saved.size);
+          deadlines.push(options.timeoutMs!);
+          spend(options.timeoutMs!);
+          throw new RuntimeHostUnavailableError("runtime host request timed out");
+        }
+        saved.add(keys[0]!);
+      }
+      return journal.startupSessionEvidence(keys, options?.includeEvidence, options?.pendingOperationsAfter);
+    };
+    return pass => {
+      count = 0;
+      stalled = pass >= 4 && pass <= 6;
+      spend(STRUCTURED_STARTUP_PASS_DEADLINE_MS - 10_000);
+    };
+  });
+  expect(progress).toEqual([15, 30, 45, 45, 45, 45]);
+  expect(deadlines).toEqual(Array(6).fill(10_000));
+  expect(delays).toEqual([5_000, 5_000, 5_000, 5_000, 10_000, 20_000]);
+  expect(saved.size).toBe(50);
 }, 60_000);
