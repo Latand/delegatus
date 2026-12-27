@@ -432,6 +432,7 @@ export interface StructuredHostTerminationDependencies {
   authorize?(): { status: 403 | 409; error: string } | null;
   /** Durable authority, read before the synchronous signal/identity fences. */
   authorizeAsync?(): Promise<{ status: 403 | 409; error: string } | null>;
+  now?(): number;
   sleep?(ms: number): Promise<void>;
   graceMs?: number;
   deadlineMs?: number;
@@ -623,6 +624,7 @@ async function terminateStructuredHostTreeFenced(
   const retire = (target: SessionKey, expected: ProcessIdentity, confirmed: readonly ProcessIdentity[], custody: StructuredHostCustody | null) =>
     scope ? retireRegistry(target, expected, confirmed, custody, scope) : retireRegistry(target, expected, confirmed, custody);
   const terminateOwned = dependencies.terminateOwnedHost ?? terminateStructuredDeliveryHost;
+  const now = dependencies.now ?? Date.now;
   const sleep = dependencies.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const graceMs = dependencies.graceMs ?? TERMINATION_GRACE_MS;
   const deadlineMs = dependencies.deadlineMs ?? TERMINATION_DEADLINE_MS;
@@ -1045,10 +1047,10 @@ async function terminateStructuredHostTreeFenced(
 
     const changedBeforeTerm = await sweep("SIGTERM");
     if (changedBeforeTerm) return changedBeforeTerm;
-    const startedAt = Date.now();
+    const startedAt = now();
     let escalated = false;
     while (survivors().length > 0) {
-      const elapsed = Date.now() - startedAt;
+      const elapsed = now() - startedAt;
       if (elapsed >= deadlineMs) break;
       if (!escalated && elapsed >= graceMs) {
         escalated = true;
