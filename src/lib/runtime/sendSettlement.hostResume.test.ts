@@ -496,14 +496,18 @@ test("upgrading and restarting with a weeks-old operator loss never reenqueues i
       let dispatched = 0;
       const deliver = async () => { dispatched++; return "delivered"; };
       await drainHeldDeliveries(${JSON.stringify(recipient.conversationId)}, { deliver, reconcileUncertain: deliver }, registry);
-      console.log("OUTCOME", dispatched, journal.effectBatch().length, Object.values(registry.snapshot().heldDeliveries).map(r => r.state).join(","));
+      // Retention can compact the old reservations. The journal must
+      // still hold both failures and neither store may have work to run.
+      const states = ["legacy-loss", "legacy-unknown"].map(id => journal.operationResult(id)?.receipt.status);
+      const open = Object.values(registry.snapshot().heldDeliveries).filter(r => r.state !== "failed");
+      console.log("OUTCOME", dispatched, journal.effectBatch().length, open.length, states.join(","));
       journal.close();
       registry.close();
     `;
     for (let restart = 0; restart < 2; restart++) {
       const child = spawnSync(process.execPath, ["--eval", script], { encoding: "utf8", timeout: 30_000 });
       expect(child.status, child.stderr).toBe(0);
-      expect(child.stdout).toContain("OUTCOME 0 0 failed,failed");
+      expect(child.stdout).toContain("OUTCOME 0 0 0 failed,failed");
     }
   } finally { active.close(); }
 });

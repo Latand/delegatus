@@ -70,11 +70,13 @@ export function OperatorMessageRow({ conversationId, submissionId, menuScope, ..
         } finally { setInterrupting(false); check(); }
       })();
     } });
-  const provenOperation = provenLoss && delivery.proof !== "reservation-fence" ? expected : undefined;
+  const proof = provenLoss && expected ? { operationId: expected, unclaimed: delivery.proof === "reservation-fence" } : undefined;
   if (!readOnly && entry && delivery.state === "lost" && actions) {
-    if ((provenOperation || row?.failure?.action === "retry-operation") && actions.onRetryOperation) actionsList.push({ id: "retry", label: t("outbox.action.retry"),
+    if ((proof || row?.failure?.action === "retry-operation") && actions.onRetryOperation
+      && (!proof?.unclaimed || (entry.deliveryReceipt?.resend === "safe" && !entry.deliveryUncertain
+        && !entry.images && !entry.files && !entry.selectedContext && entry.state === "failed"))) actionsList.push({ id: "retry", label: t("outbox.action.retry"),
       icon: RotateCcw, disabled: !!actions.sendBlockedReason, attrs: { "data-outbox-operation-retry": key },
-      onSelect: () => actions.onRetryOperation?.(entry, provenOperation) });
+      onSelect: () => actions.onRetryOperation?.(entry, proof) });
     else if (row?.failure?.action === "retry") actionsList.push({ id: "retry", label: t("outbox.action.retry"), icon: RotateCcw,
       disabled: !!actions.sendBlockedReason, attrs: { "data-outbox-retry": key }, onSelect: () => actions.onRetry(entry.id) });
     else if (row?.failure?.action === "edit" && actions.onEdit) actionsList.push({ id: "edit", label: t("outbox.action.edit"),

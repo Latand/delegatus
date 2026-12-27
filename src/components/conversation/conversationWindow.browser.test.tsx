@@ -7700,13 +7700,14 @@ describe("operator delivery across a restart", () => {
     const browser = await chromium.launch(LAUNCH);
     try {
       for (const width of [390, 1440]) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
-        for (const state of ["waiting", "delivered", "lost", "later"]) {
+        for (const state of ["waiting", "delivered", "lost", "later", "unclaimed"]) {
+          if (state === "unclaimed" && (width !== 390 || lang !== "en" || theme !== "light")) continue;
           const { page, context, pageErrors } = await openFixture(browser,
             `${served.base}?case=restart-delivery&frame=bounded&state=${state}&lang=${lang}`,
             { width, height: width === 390 ? 844 : 900 }, theme, lang, "reduce", width === 390, 1,
             new Date(state === "waiting" ? "2026-12-25T08:20:00Z" : "2026-12-25T08:22:35Z"));
           try {
-            const lost = state === "lost" || state === "later";
+            const lost = state === "lost" || state === "later" || state === "unclaimed";
             const marker = page.locator(`[data-operator-delivery=${lost ? "lost" : state === "waiting" ? "accepted" : "confirmed"}]`).first();
             const retry = page.locator("[data-send-again]");
             for (const reload of [false, true]) {
@@ -7729,7 +7730,7 @@ describe("operator delivery across a restart", () => {
               }
               expect(pageErrors).toEqual([]);
             }
-            await page.screenshot({ path: path.join(out, `${state}-${lang}-${theme}-${width}.png`) });
+            if (state !== "unclaimed") await page.screenshot({ path: path.join(out, `${state}-${lang}-${theme}-${width}.png`) });
             if (lost) {
               await retry.click({ timeout: 3000 });
               await page.locator('[data-retried="1"]').waitFor({ state: "attached", timeout: 3000 });

@@ -140,7 +140,7 @@ test.each(["en", "uk"] as const)("the state stands in words beside the time, wit
 test("a restored receipt with a proven journal loss offers one explicit terminal retry", async () => {
   const prior = globalThis.fetch;
   const receipt = unknown("fenced", 4);
-  globalThis.fetch = (async () => Response.json({ operatorMessages: [{
+  globalThis.fetch = (async (_input: RequestInfo | URL) => Response.json({ operatorMessages: [{
     operationId: receipt.operationId, conversationId: CONVERSATION, submissionId: receipt.idempotencyKey,
     state: "lost", proof: "journal-fence",
   }] })) as typeof fetch;

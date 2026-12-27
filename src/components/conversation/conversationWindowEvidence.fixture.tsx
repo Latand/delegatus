@@ -2754,8 +2754,9 @@ else if (root && requested === "restart-delivery") {
   if (!sessionStorage.getItem("restart-seeded")) {
     sessionStorage.setItem("restart-seeded", "1");
     enqueueOutbox(LIFE_CARD, { id: key, text, at, images: 0 });
-    const status = waiting ? "queued" : delivered ? "delivered" : "rejected";
-    const receipt = lifecycleReceipt(key, status, { admittedAt: new Date(at).toISOString(), at: new Date(at + 4000).toISOString() });
+    const status = waiting ? "queued" : delivered ? "delivered" : state === "unclaimed" ? "failed" : "rejected";
+    const receipt = lifecycleReceipt(key, status, { admittedAt: new Date(at).toISOString(), at: new Date(at + 4000).toISOString(),
+      ...(state === "unclaimed" ? { resend: "safe" } : {}) });
     updateOutbox(LIFE_CARD, key, { operationId, deliveryReceipt: receipt, state: waiting ? "delivering" : delivered ? "delivered" : "failed" });
   }
   if (delivered) fakeHost.lines.push(line(0, structuredUserText(key, text), "user_message"),
@@ -2765,13 +2766,18 @@ else if (root && requested === "restart-delivery") {
   const transport = window.fetch;
   window.fetch = (async (input, init) => {
     const url = new URL(String(input), location.origin);
-    if (url.pathname === "/api/runtime/operations/" + operationId && init?.method === "POST") {
+    if (state === "unclaimed" && url.pathname === "/api/runtime/send" && init?.method === "POST") {
+      const body = JSON.parse(String(init.body));
+      if (body.idempotencyKey !== key && body.text === text) root.dataset.retried = String(Number(root.dataset.retried ?? 0) + 1);
+      return Response.json({ error: "fixture" }, { status: 409 });
+    }
+    if (state !== "unclaimed" && url.pathname === "/api/runtime/operations/" + operationId && init?.method === "POST") {
       root.dataset.retried = String(Number(root.dataset.retried ?? 0) + 1);
       return Response.json({ error: "fixture" }, { status: 409 });
     }
     if (url.pathname !== "/api/runtime/delivery-progress") return transport(input, init);
     const delivery = waiting ? { state: "accepted", wait: "recovering-host" }
-      : delivered ? { state: "confirmed", proof: "codex-rollout" } : { state: "lost", proof: "rejected" };
+      : delivered ? { state: "confirmed", proof: "codex-rollout" } : { state: "lost", proof: state === "unclaimed" ? "reservation-fence" : "rejected" };
     return Response.json({ operatorMessages: url.searchParams.getAll("submissionId").map((submissionId, i) => ({
       conversationId: LIFE_CARD, submissionId, operationId: url.searchParams.getAll("operationId")[i], ...delivery,
     })) });

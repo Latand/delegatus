@@ -106,7 +106,7 @@ import {
   type OutboxState,
 } from "./conversation/outbox";
 import { failureReasonKey, UNCONFIRMED_RECEIPT_PREFIX } from "./conversation/messageRow";
-import { publishMessageRowRecovery } from "./conversation/rowRecovery";
+import { publishMessageRowRecovery, type RetryProof } from "./conversation/rowRecovery";
 import { useRenderedMessageRows } from "./conversation/renderedRows";
 import { publishUnconfirmedDeliveries, useUnconfirmedDeliveriesPainted, type UnconfirmedDelivery } from "./conversation/unconfirmedDeliveries";
 import { UnconfirmedCounter } from "./conversation/UnconfirmedCounter";
@@ -2712,7 +2712,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   const rowRecovery = useRef<{
     check?: (key: string) => void;
     interruptQueue?: (turn: string) => Promise<void>;
-    retryOperation?: (key: string, provenOperation?: string) => void;
+    retryOperation?: (key: string, proof?: RetryProof) => void;
     discard?: (key: string) => void;
     editContext?: (key: string) => void;
     takeBack?: (key: string) => void;
@@ -2720,7 +2720,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   useEffect(() => publishMessageRowRecovery(cardId, {
     check: (key) => rowRecovery.current.check?.(key),
     interruptQueue: interruptibleTurn ? async () => rowRecovery.current.interruptQueue?.(interruptibleTurn) : undefined,
-    retryOperation: (key, operation) => rowRecovery.current.retryOperation?.(key, operation),
+    retryOperation: (key, proof) => rowRecovery.current.retryOperation?.(key, proof),
     discard: (key) => rowRecovery.current.discard?.(key),
     editContext: (key) => rowRecovery.current.editContext?.(key),
     takeBack: (key) => rowRecovery.current.takeBack?.(key),
@@ -3798,7 +3798,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     return Boolean(sameImages && (entry.state !== "failed" || entry.deliveryUncertain || !draftText.trim()));
   });
 
-  const queueSubmit = (overrideText?: string, options?: { preserveDraft?: boolean; policy?: "steer-if-active"; idleParallelFallback?: { images: PendingImage[]; chips: ReturnType<typeof readTaskChips> } }) => {
+  const queueSubmit = (overrideText?: string, options?: { replaceUnclaimed?: string; preserveDraft?: boolean; policy?: "steer-if-active"; idleParallelFallback?: { images: PendingImage[]; chips: ReturnType<typeof readTaskChips> } }) => {
     if (parallelRequests.has(cardId) || composerSubmissionSaving(cardId)) return;
     const preserveDraft = options?.preserveDraft ?? false;
     /* The tray is read before a retained fallback may be retried: that retry is
@@ -3942,6 +3942,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
        it, and a preparation that fails must leave the operator whole. */
     const releaseComposer = () => {
       if (payloadOwner.current !== cardId) return;
+      if (options?.replaceUnclaimed) clearParkedOutbox(cardId, options.replaceUnclaimed);
       if (!preserveDraft && !options?.idleParallelFallback) {
         if (composer.draftRevision.current === draftRevision) setText("");
         attachments.settleDelivered(requestedImages, requestedFiles);
@@ -5178,7 +5179,17 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         readOperationBack({ operationId, idempotencyKey: original.idempotencyKey, original }, true);
       }
     },
-    retryOperation: (key, provenOperation) => {
+    retryOperation: (key, proof) => {
+      const provenOperation = proof?.operationId;
+      if (proof?.unclaimed) {
+        // The reservation expired before a journal operation existed. Only
+        // a person can submit the intact text as a new message.
+        const entry = readOutbox(cardId).find(candidate => candidate.id === key);
+        if (entry?.state === "failed" && !entry.deliveryUncertain && entry.deliveryReceipt?.resend === "safe"
+          && entry.deliveryReceipt.operationId === provenOperation && !entry.images && !entry.files && !entry.selectedContext)
+          queueSubmit(entry.text, { replaceUnclaimed: key, preserveDraft: true, policy: entry.policy });
+        return;
+      }
       const row = payloadRows.find((candidate) => candidate.ref.key === key);
       if (row && (!provenOperation || row.retry === "operation" && row.operationId === provenOperation)) {
         void retryAdmittedPayload(row, key);
