@@ -7,7 +7,7 @@ import type { AgentProjection, AgentStateJournal, AgentStateMetrics, AgentStateM
 import { agentStateMetricsForStorage, emptyAgentStateMetrics, validNativePromptAnchor } from "@/lib/agentState/model";
 import { copyAgentStateRow, normalizeAgentStateMetrics, normalizeAgentStateRows } from "@/lib/agentState/store";
 import { normalizeViewerMcpObservation, type ViewerMcpObservation } from "@/lib/runtime/engineHost";
-import { recordedAgentScope, recordedScopeProcess, normalizeAgentScope, sameAgentScope, type AgentScopeIdentity } from "@/lib/runtime/agentScope";
+import { differentKernelBoot, recordedAgentScope, recordedScopeProcess, normalizeAgentScope, sameAgentScope, type AgentScopeIdentity } from "@/lib/runtime/agentScope";
 import { registryWriterDetail } from "./registryWriter";
 import { STRUCTURED_CLAIM_PREFIX, structuredClaimIdentity } from "./structuredClaimIdentity";
 import { normalizeCleanerSandboxObservation, type CleanerSandboxObservation } from "./cleanerLaunchPolicy";
@@ -2689,8 +2689,18 @@ function unprovenSetupRoots(receipt: Pick<SpawnReceipt, "key">,
     && !setupExecAckWithheld(setup, root));
 }
 
+/** A host shutdown can stop a launch after its exec permit and before the
+    engine's identity is recorded. No process outlives its kernel, so an
+    unverified setup recorded wholly on an earlier boot needs no engine record. */
+function setupFromEarlierBoot(setup: NonNullable<SpawnReceipt["hostSetup"]>): boolean {
+  const boot = systemBootEpoch();
+  return (setup.cleanupTreeUnverified === true || setup.cleanupConfirmed === true)
+    && setup.adoptionClaimEpoch === undefined && setup.processes.length > 0
+    && setup.processes.every(root => !!root.bootEpoch && differentKernelBoot(root.bootEpoch, boot));
+}
+
 function setupProcessesGone(setup: NonNullable<SpawnReceipt["hostSetup"]>, withheldExec = false): boolean {
-  return (!missingSetupProcess(setup) || withheldExec)
+  return (!missingSetupProcess(setup) || withheldExec || setupFromEarlierBoot(setup))
     && !setup.processes.some(setupProcessMayOwn)
     && !setup.cleanupSurvivors?.some(setupProcessMayOwn)
     && !setup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid));
@@ -9346,7 +9356,7 @@ export class AgentRegistry {
     const candidates = inspected.filter(row => {
       if (!row.setup.cleanupTreeUnverified && !row.abandoned) return true;
       const reason = !row.unstaged ? "setup already staged or adopted"
-        : !row.setup.processes.length || missingSetupProcess(row.setup) ? "missing process evidence"
+        : !row.setup.processes.length || missingSetupProcess(row.setup) && !setupFromEarlierBoot(row.setup) ? "missing process evidence"
         : row.setup.cleanupTreeUnverified && !row.rootsGone ? "live or unresolved process"
         : Date.now() >= waitDeadlineAt ? "deadline expired"
         : !setupTreeProvenGone(row, row.setup, row.proof) ? "whole-tree exit unverified" : undefined;

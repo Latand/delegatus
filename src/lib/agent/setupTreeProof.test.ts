@@ -2,10 +2,11 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { antigravityChildEnv } from "@/lib/runtime/antigravityAcpHost";
 import { AgentRegistry, failedUnstagedLaunchSetup } from "./registry";
-import { beginLegacySpawnFixture } from "./registryTestFixtures";
+import { beginLegacySpawnFixture, structuredHostFixture } from "./registryTestFixtures";
 import { captureSetupScope, type SetupScope } from "./setupTreeProof";
 
 const linux = test.skipIf(process.platform !== "linux");
@@ -374,5 +375,100 @@ for (const kind of ["live root", "live descendant", "unreadable scope", "live su
       expect(registry.spawnReceipt(launchId)).toMatchObject({ state: "failed", hostSetup: { cleanupConfirmed: true } });
       expect(registry.launchSetupBlocker()).toBeNull();
     }
+  });
+}
+
+const priorBoot = native.bootEpoch?.replace(/^linux:[^:]+:/, `linux:${["aaaaaaaa", "bbbb", "cccc", "dddd", "eeeeeeeeeeee"].join("-")}:`);
+
+/** A host shutdown refused the engine's scope after the exec permit: the
+    launch owner recorded the waiter alone and could not verify its tree. */
+function cutByShutdown(bootEpoch: string | null | undefined) {
+  const launch = begin();
+  const { launchId, admissionOwner } = launch;
+  registry.failStructuredSpawn(launchId, "setup failed", {
+    announce: false, releaseSetupOwner: admissionOwner, setupCleanupEvidence: { cleanupIncomplete: true },
+  });
+  registry.agentStateWrite(file => { file.receipts[launchId]!.hostSetup!.processes[0]!.bootEpoch = bootEpoch; });
+  const setup = registry.spawnReceipt(launchId)!.hostSetup!;
+  expect(setup).toMatchObject({ phase: "executing", execPermitGranted: true, cleanupTreeUnverified: true,
+    cleanupUnresolvedPids: [waiter.pid] });
+  expect(setup.processes).toHaveLength(1);
+  expect(setup.execProcessRecorded).toBeUndefined();
+  expect(setup.cleanupScope).toBeUndefined();
+  expect(registry.launchSetupBlocker()).toBe(launchId);
+  return launch;
+}
+
+for (const mode of ["deploy", "script"] as const) {
+  linux(`a waiter-only setup of an earlier boot is confirmed by ${mode}`, async () => {
+    const { launchId } = cutByShutdown(priorBoot);
+    const before = registry.spawnReceipt(launchId);
+    const proof = { launchId, proof: "previous boot", roots: [{ pid: waiter.pid, status: "dead" }] };
+    expect(JSON.parse(script(["--dry-run"]))).toEqual({ ...proof, verdict: "would-confirm" });
+    expect(registry.spawnReceipt(launchId)).toEqual(before);
+    expect(registry.launchSetupBlocker()).toBe(launchId);
+    if (mode === "deploy") await registry.reconcileFailedLaunchSetup(Date.now() + 5_000);
+    else expect(JSON.parse(script(["--apply"]))).toEqual({ ...proof, verdict: "confirmed" });
+    registry.close();
+    registry = open();
+    const saved = registry.spawnReceipt(launchId)!;
+    expect(saved).toMatchObject({ state: "failed", admissionOwner: null, hostSetup: { cleanupConfirmed: true } });
+    expect(failedUnstagedLaunchSetup(saved)).toBeTrue();
+    expect(registry.launchSetupBlocker()).toBeNull();
+    expect(script(["--apply"])).toBe("");
+  });
+}
+
+for (const kind of ["current boot", "no process", "null boot identity", "absent boot identity", "unreadable boot identity",
+  "mixed boots", "adopted", "live survivor"] as const) {
+  linux(`a waiter-only setup with ${kind} keeps holding deploy`, async () => {
+    const { launchId } = cutByShutdown(kind === "current boot" ? waiter.bootEpoch : kind === "null boot identity" ? null
+      : kind === "absent boot identity" ? undefined : kind === "unreadable boot identity" ? "unknown" : priorBoot);
+    registry.agentStateWrite(file => {
+      const setup = file.receipts[launchId]!.hostSetup!;
+      if (kind === "no process") setup.processes = [];
+      // The same waiter seen again on this boot is still one process record.
+      if (kind === "mixed boots") setup.processes.push(waiter);
+      if (kind === "adopted") setup.adoptionClaimEpoch = 1;
+      if (kind === "live survivor") setup.cleanupSurvivors = [captureProcessIdentity(process.pid)];
+    });
+    await expectFenced(launchId);
+  });
+}
+
+for (const holder of ["same", "successor"] as const) {
+  linux(`a resume cut by an earlier boot releases only its own writer claim (${holder})`, async () => {
+    const key = { engine: "claude" as const, sessionId: ["11111111", "1111", "4111", "8111", "111111111111"].join("-") };
+    const transcript = path.join(directory, key.sessionId + ".jsonl");
+    fs.writeFileSync(transcript, "");
+    const owner = captureProcessIdentity(process.pid);
+    const conversation = registry.ensureConversation("claude", transcript, "default");
+    registry.upsert({ key, artifactPath: transcript, cwd: directory, accountId: "default", host: null,
+      structuredHost: structuredHostFixture(null), launchProfile: emptyLaunchProfile({ cwd: directory, title: "Restore the seat" }),
+      status: "dead", claimOwner: null, claimEpoch: 1, pendingAction: null });
+    const begun = registry.beginSpawnRequest({ engine: "claude", cwd: directory, transport: "structured",
+      purpose: "resume-successor", expectedArtifactPath: transcript, conversationId: conversation.id,
+      accountId: "default", launchProfile: emptyLaunchProfile({ cwd: directory, title: "Restore the seat" }) });
+    if (begun.kind !== "created") throw new Error("expected a resume");
+    const { launchId } = begun.receipt;
+    const claim = registry.claimStructuredHost(key, owner, { allowUnhosted: true })!;
+    registry.beginStructuredHostSetup(launchId, owner, at);
+    registry.recordStructuredHostSetupWaiter(launchId, owner, waiter);
+    registry.recordStructuredHostSetup(launchId, owner);
+    registry.failStructuredSpawn(launchId, "setup failed", { announce: false, releaseSetupOwner: owner,
+      resumeClaimEpoch: claim.claimEpoch, setupCleanupEvidence: { cleanupIncomplete: true } });
+    // On its own boot the resume keeps the claim, so nobody else can write.
+    await expectFenced(launchId);
+    expect(registry.hostEntry(key)?.claimOwner).toBe(claim.claimOwner);
+    if (holder === "successor") {
+      expect(registry.releaseStructuredHostClaim(key, claim.claimOwner!, claim.claimEpoch)).toBeTrue();
+      expect(registry.claimStructuredHost(key, owner)?.claimEpoch).toBe(claim.claimEpoch + 1);
+    }
+    registry.agentStateWrite(file => { file.receipts[launchId]!.hostSetup!.processes[0]!.bootEpoch = priorBoot; });
+    expect(await repair(false)).toMatchObject([{ launchId, verdict: "would-confirm", proof: "previous boot" }]);
+    expect(await repair(true)).toMatchObject([{ launchId, verdict: "confirmed", proof: "previous boot" }]);
+    expect(registry.spawnReceipt(launchId)).toMatchObject({ admissionOwner: null, hostSetup: { cleanupConfirmed: true } });
+    expect(registry.hostEntry(key)?.claimOwner).toBe(holder === "same" ? null : claim.claimOwner);
+    expect(registry.launchSetupBlocker()).toBeNull();
   });
 }
