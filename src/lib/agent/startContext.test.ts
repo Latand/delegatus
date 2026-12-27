@@ -114,3 +114,26 @@ test.each([false, true])("clean options retain tool guards and isolate instructi
     profile.cleanMemory, profile.omitSkillsInstructions);
   expect(config).toMatchObject({ features: { memories: false }, skills: { include_instructions: false }, mcp_servers: { viewer: { enabled: true } } });
 });
+
+test("Claude anchors file rules at each disabled source and preserves literal directory grants", () => {
+  const home = directory();
+  const cwd = directory();
+  const base = directory();
+  const accountPath = path.join(base, "settings.json");
+  const fixed = ["Read(./relative)", "Read(~/personal)", "Read(//absolute)", "Read(bare)", "Bash(/bin/tool:*)"];
+  const permissions = { allow: ["Edit(/editable/**)", ...fixed], ask: ["Write(/output)"], deny: ["Read(/private)"],
+    additionalDirectories: ["/shared", "./local"] };
+  fs.writeFileSync(accountPath, JSON.stringify({ permissions }));
+  fs.mkdirSync(path.join(cwd, ".claude"));
+  fs.writeFileSync(path.join(cwd, ".claude", "settings.local.json"), JSON.stringify({ permissions }));
+  const installed = applyClaudeSpawnPolicy(home, { cleanRepository: false, cwd, baseSettingsPath: accountPath });
+  const result = JSON.parse(fs.readFileSync(installed.settingsPath, "utf8")).permissions;
+  for (const dir of [base, fs.realpathSync(cwd)]) {
+    const prefix = "//" + dir.split(path.sep).join("/").replace(/^\//, "");
+    expect(result.allow).toContain("Edit(" + prefix + "/editable/**)");
+    expect(result.ask).toContain("Write(" + prefix + "/output)");
+    expect(result.deny).toContain("Read(" + prefix + "/private)");
+  }
+  for (const rule of fixed) expect(result.allow).toContain(rule);
+  expect(result.additionalDirectories).toEqual(permissions.additionalDirectories);
+});

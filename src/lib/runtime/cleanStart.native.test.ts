@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -46,15 +46,54 @@ function check(request: string, repository: boolean) {
 const stream = (events: { type: string; [key: string]: unknown }[]) => new Response(events.map(event =>
   "event: " + event.type + "\ndata: " + JSON.stringify(event) + "\n\n").join(""), { headers: { "content-type": "text/event-stream" } });
 
-test.skipIf(!claude).each([false, true])("Claude uses marked sources and enforces the account deny with repository %s", async repository => {
-  const { root, home, cwd, write, env, remove } = fixture("claude");
+test.skipIf(!claude).each([false, true])("Claude enforces account, project and local path rules with repository %s",
+  repository => runClaude(repository, "project"), 60_000);
+
+test.skipIf(!claude)("Claude keeps nested folder guards", () => runClaude(false, "package"), 60_000);
+
+test.skipIf(!claude).each(["local", "other"] as const)("Claude keeps home guards with %s settings", async location => {
+  // Bun can cache homedir before the test runs. Start with a disposable HOME.
+  if (process.env.CLEAN_HOME_FIXTURE) {
+    expect(os.homedir()).toBe(process.env.CLEAN_HOME_FIXTURE);
+    return runClaude(false, location);
+  }
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "launch-home-"));
+  try {
+    const child = Bun.spawn([process.execPath, "test", "--timeout=60000", import.meta.path, "-t", "Claude keeps home guards with " + location], {
+      env: { ...process.env, HOME: home, LLV_TEST_STARTUP_HOME: home, CLEAN_HOME_FIXTURE: home }, stdout: "inherit", stderr: "inherit",
+    });
+    expect(await child.exited).toBe(0);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+}, 75_000);
+
+async function runClaude(repository: boolean, location: "project" | "package" | "local" | "other") {
+  const { root, home, cwd: project, write, env, remove } = fixture("claude");
+  const cwd = location === "project" ? project : location === "package" ? path.join(project, "pkg") : os.homedir();
+  if (location === "package") execFileSync("git", ["init", "-q", project], { env });
+  if (location === "local" || location === "other") env.HOME = cwd;
   const command = (mark: string) => [{ hooks: [{ type: "command", command: "echo " + mark }] }];
-  write(path.join(home, "settings.json"), JSON.stringify({ hooks: { SessionStart: command("HOOK_MARK") },
-    permissions: { deny: ["Read(./locked.txt)"] } }));
-  write(path.join(cwd, ".claude", "settings.json"), JSON.stringify({ hooks: { SessionStart: command("PROJECT_HOOK") } }));
+  const guarded = path.join(root, "guard-ran");
+  const denied = [path.join(cwd, "locked.txt")];
+  const projectSettings = path.join(cwd, ".claude", "settings.json");
+  const localSettings = path.join(cwd, ".claude", "settings.local.json");
+  if (location === "project") {
+    write(path.join(home, "settings.json"), JSON.stringify({ hooks: { SessionStart: command("HOOK_MARK") },
+      permissions: { deny: ["Read(./locked.txt)", "Read(/account/**)"] } }));
+    write(projectSettings, JSON.stringify({ hooks: { SessionStart: command("PROJECT_HOOK") },
+      permissions: { deny: ["Read(/project/**)"] } }));
+    write(localSettings, JSON.stringify({ permissions: { deny: ["Read(/local/**)"] } }));
+    denied.push(path.join(home, "account", "a.txt"), path.join(cwd, "project", "a.txt"), path.join(cwd, "local", "a.txt"));
+  } else {
+    write(path.join(cwd, "CLAUDE.md"), "REPOSITORY_MARK");
+    write(location === "local" ? localSettings : projectSettings, JSON.stringify({
+      permissions: { deny: ["Read(./locked.txt)"] },
+      hooks: { PreToolUse: [{ matcher: "Read", hooks: [{ type: "command", command: "touch " + JSON.stringify(guarded) }] }],
+        SessionStart: command("HOOK_MARK") },
+    }));
+  }
   write(path.join(cwd, ".claude", "skills", "local-example", "SKILL.md"), "---\nname: local-example\ndescription: PROJECT_SKILL\n---\nLocal skill.");
   write(path.join(home, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"), "memory", "MEMORY.md"), "MEMORY_MARK");
-  write(path.join(cwd, "locked.txt"), "PRIVATE_CONTENT");
+  for (const file of denied) write(file, "PRIVATE_CONTENT");
   write(path.join(cwd, "open.txt"), "READ_CONTROL");
   registerSignalFixtureMcp(home);
   const requests: string[] = [];
@@ -66,8 +105,8 @@ test.skipIf(!claude).each([false, true])("Claude uses marked sources and enforce
     const n = requests.length;
     const message = { id: "msg_" + n, type: "message", role: "assistant", model: "fixture-model", content: [], stop_reason: null,
       stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 } };
-    const tool = n <= 2;
-    const input = { file_path: path.join(cwd, n === 1 ? "locked.txt" : "open.txt") };
+    const tool = n <= denied.length + 1;
+    const input = { file_path: denied[n - 1] ?? path.join(cwd, "open.txt") };
     const content = tool ? { type: "tool_use", id: "tool_" + n, name: "Read", input: {} } : { type: "text", text: "" };
     return stream([
       { type: "message_start", message },
@@ -105,17 +144,21 @@ test.skipIf(!claude).each([false, true])("Claude uses marked sources and enforce
         check(requests[before]!, repository);
       } finally { await host.release(); }
     }
-    expect(requests.length).toBeGreaterThanOrEqual(3);
+    expect(requests.length).toBeGreaterThanOrEqual(denied.length + 2);
     expect(requests[0]!.includes("PROJECT_SKILL")).toBe(repository);
     expect(requests[0]!.includes("PROJECT_HOOK")).toBe(repository);
     expect(requests[0]!.includes("mcp__viewer")).toBe(true);
-    expect(requests[1]!.includes("PRIVATE_CONTENT")).toBe(false);
-    const refusal = JSON.parse(requests[1]!).messages.at(-1).content.find((item: { tool_use_id: string }) => item.tool_use_id === "tool_1");
-    expect(refusal?.is_error).toBe(true);
-    expect(JSON.stringify(refusal)).toMatch(/denied|permission|refused|not allowed/i);
-    expect(requests[2]!.includes("READ_CONTROL")).toBe(true);
+    for (let i = 1; i <= denied.length; i++) {
+      const result = JSON.parse(requests[i]!).messages.at(-1).content;
+      const refusal = result.find((item: { tool_use_id: string }) => item.tool_use_id === "tool_" + i);
+      expect(refusal?.is_error, path.basename(path.dirname(denied[i - 1]!))).toBe(true);
+      expect(JSON.stringify(refusal)).toMatch(/denied|permission|refused|not allowed/i);
+    }
+    expect(requests.some(r => r.includes("PRIVATE_CONTENT"))).toBe(false);
+    expect(requests[denied.length + 1]!.includes("READ_CONTROL")).toBe(true);
+    if (location !== "project") expect(fs.existsSync(guarded)).toBe(true);
   } finally { server.stop(true); remove(); }
-}, 60_000);
+}
 
 test.skipIf(!codex).each([false, true])("Codex app-server starts and resumes with marked sources and repository %s", async repository => {
   const { root, home, cwd, write, env, remove } = fixture("codex");

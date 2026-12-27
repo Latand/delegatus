@@ -450,9 +450,18 @@ function withoutManagedHandlers(value: unknown): unknown[] {
   });
 }
 
+// A single slash in a file rule belongs to its settings source. Claude
+// interprets // as the filesystem root. Directory grants are ordinary paths.
+function anchorClaudeRule(rule: string, directory: string): string {
+  return rule.replace(/^(Read|Edit|Write|MultiEdit|NotebookEdit|Glob|Grep|LS)\(\/(?!\/)/, (_, tool) => {
+    const base = directory.split(path.sep).join("/").replace(/^\/|\/$/g, "");
+    return tool + "(//" + (base ? base + "/" : "");
+  });
+}
+
 /** Only read permissions and tool guards from disabled project sources.
  * Keep account defaults, except settings that select additional prompt sources. */
-function cleanClaudeSettings(account: JsonObject, cwd: string, repository: boolean): JsonObject {
+function cleanClaudeSettings(account: JsonObject, accountPath: string, cwd: string, repository: boolean): JsonObject {
   const canonical = fs.realpathSync(cwd);
   const root = repositoryRootForPath(canonical) ?? canonical;
   const settings = { ...account };
@@ -466,20 +475,26 @@ function cleanClaudeSettings(account: JsonObject, cwd: string, repository: boole
       if (parent === path.dirname(parent)) break;
     }
   }
-  const sources = [account];
-  if (root !== fs.realpathSync(os.homedir())) {
-    if (!repository) sources.push(readSettings(path.join(root, ".claude", "settings.json")));
-    sources.push(readSettings(path.join(root, ".claude", "settings.local.json")));
+  const sources = [{ source: account, directory: path.dirname(accountPath) }];
+  // Claude's project source follows the launch directory, even at HOME
+  // or inside a repository. The local source is disabled in both modes.
+  for (const directory of new Set([root, canonical])) {
+    for (const name of ["settings.json", "settings.local.json"]) {
+      if (repository && directory === canonical && name === "settings.json") continue;
+      const file = path.join(directory, ".claude", name);
+      if (file !== accountPath) sources.push({ source: readSettings(file), directory });
+    }
   }
   const permissions: JsonObject = {};
   const guards: Record<string, unknown[]> = {};
-  for (const source of sources) {
+  for (const { source, directory } of sources) {
     const rules = record(source.permissions);
     if (source.permissions !== undefined && !rules) throw Error("Invalid Claude permissions");
     for (const [key, value] of Object.entries(rules ?? {})) {
       if (["allow", "deny", "ask", "additionalDirectories"].includes(key)) {
         if (!Array.isArray(value) || value.some(entry => typeof entry !== "string")) throw Error("Invalid Claude permission list");
-        permissions[key] = [...new Set([...stringArray(permissions[key]), ...value])];
+        const entries = key === "additionalDirectories" ? value : value.map(rule => anchorClaudeRule(rule, directory));
+        permissions[key] = [...new Set([...stringArray(permissions[key]), ...entries])];
       } else permissions[key] = value;
     }
     const hooks = record(source.hooks);
@@ -527,12 +542,11 @@ export function applyClaudeSpawnPolicy(
   const profileId = options.profileId ?? crypto.randomUUID();
   const result = claudeSpawnPolicyPaths(home, profileId);
   const sourceExists = fs.existsSync(sourceSettingsPath);
-  const accountSettings = sourceExists
-    ? readSettings(sourceSettingsPath)
-    : options.baseSettingsPath ? readSettings(options.baseSettingsPath) : {};
+  const accountPath = sourceExists ? sourceSettingsPath : options.baseSettingsPath ?? sourceSettingsPath;
+  const accountSettings = readSettings(accountPath);
   const clean = options.cleanRepository !== undefined;
   if (clean && !options.cwd) throw Error("A clean Claude launch requires a working directory");
-  const sourceSettings = clean ? cleanClaudeSettings(accountSettings, options.cwd!, options.cleanRepository!) : accountSettings;
+  const sourceSettings = clean ? cleanClaudeSettings(accountSettings, path.resolve(accountPath), options.cwd!, options.cleanRepository!) : accountSettings;
   const settings = sourceExists && !clean ? {} : { ...sourceSettings };
   if (options.providerAccount) {
     // --settings outranks process env. Keep the owner's hooks and UI settings,
