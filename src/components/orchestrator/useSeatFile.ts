@@ -2,49 +2,49 @@
 
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 
+import { forgetLogTail } from "@/hooks/useLogTail";
 import { documentHidden } from "@/lib/client/hiddenTraffic";
 import type { FileEntry } from "@/lib/types";
 import { readTeamAuthority, subscribeTeamAuthority } from "../team/teamClient";
+import { readConfirmedWorkspaces, subscribeConfirmedWorkspaces } from "../team/workspacesClient";
+import type { OrchestratorSeatStatus } from "./seatState";
 import { SEAT_POLL_MS } from "./useOrchestratorSeat";
 
 /** How long one read may take before the seat says it could not be opened. */
 export const SEAT_TRANSCRIPT_TIMEOUT_MS = 1_800;
 
-type EntryState = "opening" | "ready" | "missing" | "pending" | "unavailable" | "denied";
-interface Snapshot { file: FileEntry | null; state: EntryState }
+/** `starting`: the conversation exists and has written no transcript yet. */
+type EntryState = "opening" | "starting" | "ready" | "missing" | "unavailable" | "denied";
+interface Snapshot { file: FileEntry | null; state: EntryState; attentionKnown: boolean }
 interface EntryAnswer { file?: Partial<FileEntry> & { path?: string }; attention?: { complete?: boolean } }
-interface Selection { conversationId: string; recordedPath: string | null }
 
-const OPENING: Snapshot = { file: null, state: "opening" };
+const OPENING: Snapshot = { file: null, state: "opening", attentionKnown: true };
 /** What the entry leaves out when the server cannot establish it. */
 const UNKNOWN = { parent: null, proc: null, pid: null, model: null, pendingQuestion: null, waitingInput: null };
 
-const REFUSED: Record<number, EntryState> = { 401: "denied", 403: "denied", 404: "missing", 409: "pending" };
+const REFUSED: Record<number, EntryState> = { 401: "denied", 403: "denied", 404: "missing", 409: "starting" };
 
-/** One read by durable id. A seat recorded before its conversation was
-    registered is known by the path kept with it, so that is asked on a miss. */
-async function readEntry(selection: Selection, signal: AbortSignal): Promise<{ state: EntryState } | { state: "ready"; answer: EntryAnswer }> {
-  const ask = (query: Record<string, string>) =>
-    fetch(`/api/conversations/entry?${new URLSearchParams(query)}`, { signal, cache: "no-store" });
-  let response = await ask({ conversationId: selection.conversationId });
-  const byPath = response.status === 404 && selection.recordedPath !== null;
-  if (byPath) response = await ask({ path: selection.recordedPath! });
+/** One read by durable id. The server resolves aliases, renames and older
+    generations, and a conversation it does not record is missing: no path kept
+    with the seat can stand in for it. */
+async function readEntry(conversationId: string, signal: AbortSignal): Promise<{ state: EntryState } | { state: "ready"; answer: EntryAnswer }> {
+  const response = await fetch(`/api/conversations/entry?${new URLSearchParams({ conversationId })}`, { signal, cache: "no-store" });
   if (!response.ok) return { state: REFUSED[response.status] ?? "unavailable" };
   const answer = await response.json() as EntryAnswer;
-  if (!answer.file?.path) return { state: "unavailable" };
-  if (byPath) {
-    if ((answer.file.conversationId ?? selection.conversationId) !== selection.conversationId) return { state: "missing" };
-    answer.file.conversationId = selection.conversationId;
-  }
-  return { state: "ready", answer };
+  return answer.file?.path ? { state: "ready", answer } : { state: "unavailable" };
 }
+
+/** What may be asking the operator something. Without proof that it still does,
+    none of it is shown and none of it can be answered. */
+const ASKS = ["pendingQuestion", "pendingPermission", "waitingInput", "attentionDismissal"] as const;
 
 /** The answer over what is already on screen, by reference when nothing moved,
     so an unchanged poll re-renders nothing. Facts the server could not read this
-    time keep their last reading. */
+    time keep their last reading; what waits on the operator does not. */
 function settled(previous: FileEntry | null, answer: EntryAnswer): FileEntry {
-  const known = answer.attention?.complete === false && previous?.path === answer.file!.path ? previous : null;
-  const next = { ...known, ...answer.file } as FileEntry;
+  const incomplete = answer.attention?.complete === false;
+  const next = { ...(incomplete && previous?.path === answer.file!.path ? previous : null), ...answer.file } as FileEntry;
+  if (incomplete) for (const key of ASKS) delete next[key];
   return previous && JSON.stringify(previous) === JSON.stringify(next) ? previous : next;
 }
 
@@ -52,31 +52,43 @@ function settled(previous: FileEntry | null, answer: EntryAnswer): FileEntry {
    focused conversation of one seat share it, and a hand-off between them within
    a commit keeps the request already running. */
 const selections = new Map<string, ReturnType<typeof openSelection>>();
-/* The last answer of a selection this tab left. Coming back paints it in the
-   first commit and asks again at once; a refusal takes it off the screen. */
+/* The last answer of a selection this tab left, on an installation without a
+   team. Coming back paints it in the first commit and asks again at once. A
+   member's grant can end while they are away, so they wait for a fresh answer. */
 const remembered = new Map<string, Snapshot>();
 const REMEMBERED_SEATS = 16;
+const solo = () => {
+  const { view, signInRequired } = readTeamAuthority();
+  return !signInRequired && view?.mode === "solo";
+};
 
 export function resetConversationEntriesForTests(): void {
   selections.clear();
   remembered.clear();
+  member = { mark: null, epoch: 0 };
+  grants.clear();
 }
 
-function openSelection(key: string, selection: Selection) {
+function openSelection(key: string, conversationId: string, recordedPath: string | null, permitted: () => boolean) {
   const listeners = new Set<() => void>();
-  let snapshot = remembered.get(key) ?? OPENING;
+  let snapshot = (solo() ? remembered.get(key) : undefined) ?? OPENING;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let flight: AbortController | undefined;
   let lastStart = -Infinity;
 
+  /** The feed's own copy of the transcript goes with the entry that opened it. */
+  const forget = () => {
+    for (const path of new Set([snapshot.file?.path, recordedPath])) if (path) forgetLogTail(path);
+  };
   const publish = (next: Snapshot) => {
-    if (next.file === snapshot.file && next.state === snapshot.state) return;
+    if (next.file === snapshot.file && next.state === snapshot.state && next.attentionKnown === snapshot.attentionKnown) return;
     snapshot = next;
     listeners.forEach((listener) => listener());
   };
   const schedule = () => {
     clearTimeout(timer);
-    if (!listeners.size || flight || documentHidden()) return;
+    // A confirmed absence stays settled until Re-bind or another designation.
+    if (!listeners.size || flight || snapshot.state === "missing" || documentHidden()) return;
     const wait = lastStart + SEAT_POLL_MS - performance.now();
     if (wait > 0) timer = setTimeout(schedule, Math.ceil(wait));
     else start();
@@ -96,16 +108,18 @@ function openSelection(key: string, selection: Selection) {
     };
     /* A read that failed says nothing about the conversation: an open chat stays
        open on it. A refusal or a confirmed absence closes it. */
-    const settle = (state: EntryState) => finish(state === "denied" || state === "missing" || !snapshot.file
-      ? { file: null, state } : snapshot);
+    const settle = (state: EntryState) => {
+      if (state === "denied") forget();
+      finish(state === "denied" || state === "missing" || !snapshot.file ? { file: null, state, attentionKnown: true } : snapshot);
+    };
     const deadline = setTimeout(() => { settle("unavailable"); controller.abort(); }, SEAT_TRANSCRIPT_TIMEOUT_MS);
     controller.signal.addEventListener("abort", () => clearTimeout(deadline), { once: true });
-    readEntry(selection, controller.signal).then((read) => {
+    readEntry(conversationId, controller.signal).then((read) => {
       if (!("answer" in read)) return settle(read.state);
       const file = settled(snapshot.file, read.answer);
       // An older generation than the one on screen is a late answer.
       if ((file.generation ?? 0) < (snapshot.file?.generation ?? 0)) return settle("unavailable");
-      finish({ file, state: "ready" });
+      finish({ file, state: "ready", attentionKnown: read.answer.attention?.complete !== false });
     }).catch(() => settle("unavailable"));
   };
 
@@ -125,7 +139,8 @@ function openSelection(key: string, selection: Selection) {
           if (listeners.size) return;
           if (selections.get(key) === shared) selections.delete(key);
           remembered.delete(key);
-          if (snapshot.file) remembered.set(key, snapshot);
+          if (!permitted()) forget();
+          else if (snapshot.file && solo()) remembered.set(key, snapshot);
           if (remembered.size > REMEMBERED_SEATS) remembered.delete(remembered.keys().next().value!);
           document.removeEventListener("visibilitychange", schedule);
           clearTimeout(timer);
@@ -138,33 +153,80 @@ function openSelection(key: string, selection: Selection) {
   return shared;
 }
 
-/** Whose answer this is: a change of member never shows the previous one's. */
-function reader(): string | null {
-  const { view, signInRequired } = readTeamAuthority();
-  return signInRequired ? null : view?.me?.id ?? "";
-}
+/* Whose answers these are. The team and workspace views arrive after the page
+   does, and learning who the reader is changes nothing about an answer the
+   server already gave them. A different member, role or grant over the project
+   does: everything opened before it is closed and asked for again. */
+let member: { mark: string | null; epoch: number } = { mark: null, epoch: 0 };
+const grants = new Map<string, { mark: string; epoch: number }>();
 
-/** A board row adds what only the whole board knows — a parent, a flow's
-    question, a wait for input — to the conversation the entry already opened.
-    It never opens one, and the newer reading of a shared fact wins. */
-function decorated(entry: FileEntry, row: FileEntry | undefined): FileEntry {
+function reader(project: string): string | null {
+  const { view, signInRequired } = readTeamAuthority();
+  if (signInRequired) {
+    if (member.mark !== "") member = { mark: "", epoch: member.epoch + 1 };
+    return null;
+  }
+  if (view) {
+    const mark = JSON.stringify([view.mode, view.me?.id, view.me?.role]);
+    if (member.mark !== mark) member = { mark, epoch: member.epoch + (member.mark ? 1 : 0) };
+  }
+  const workspaces = readConfirmedWorkspaces();
+  const held = grants.get(project);
+  if (workspaces?.mode === "team" && workspaces.reader && (!view || workspaces.reader.id === view.me?.id)) {
+    const mark = JSON.stringify([workspaces.reader.id, workspaces.reader.role, workspaces.canManage, [...workspaces.managedWorkspaceIds ?? []].sort(),
+      workspaces.workspaces.filter(({ projects }) => projects.includes(project)).map(({ id }) => id).sort()]);
+    if (held?.mark !== mark) grants.set(project, { mark, epoch: held ? held.epoch + 1 : 0 });
+  }
+  return `${member.epoch}.${grants.get(project)?.epoch ?? 0}`;
+}
+const subscribeReader = (listener: () => void) => {
+  const left = [subscribeTeamAuthority(listener), subscribeConfirmedWorkspaces(listener)];
+  return () => left.forEach((leave) => leave());
+};
+
+/** What only the whole board knows about a conversation, or knows when the
+    entry does not say. The entry's own reading always wins. */
+const DECORATION = [
+  "parent", "parentRemoved", "projectName", "projectOwnership", "worktree", "sessionStartedAt", "spawnOrigin", "telegramReport", "handoff",
+  "userAuthored", "authorshipUnverified", "autoTitle", "titleRevision", "renamable", "model", "launchModel", "effort", "fast", "serviceTier",
+  "controlHost", "pid", "proc", "plan", "goal", "ctx", "pendingWakeup", "lastTurn", "lastAssistantMessageAt", "lastAgentWorkAt", "memoryCap", "rateLimit",
+  "flow", "review", "durableLineage", "predecessorPath", "predecessorLabel", "migratedTo", "supersededBy", "continues", "migration", "switchHold",
+  "switchApplying", "stuckDelivery", "operatorAsk", "attentionRoute", "bridgeAsk", "bridgeAsks", "spawn", "launch",
+] as const satisfies readonly (keyof FileEntry)[];
+
+/** A board row adds what only the whole board knows to the conversation the
+    entry already opened. It never opens one, and a row about another generation
+    of it says nothing. */
+function decorated({ file: entry, attentionKnown }: Snapshot, row: FileEntry | undefined): FileEntry | null {
+  if (!entry) return null;
   if (!row) return { ...UNKNOWN, ...entry };
-  if (row.mtime > entry.mtime) return { ...entry, ...row };
-  return {
-    ...row, ...entry,
-    attentionDismissal: entry.attentionDismissal ?? (row.attentionDismissal?.by.kind === "system" ? row.attentionDismissal : undefined),
+  const added: Partial<FileEntry> = {};
+  const add = (key: keyof FileEntry) => { if (row[key] !== undefined) Object.assign(added, { [key]: row[key] }); };
+  for (const key of DECORATION) add(key);
+  /* A question belongs to the bytes it was read from: the row's stands until the
+     entry has read further, and only while the entry could tell what waits. */
+  if (attentionKnown && row.mtime >= entry.mtime) {
+    add("pendingQuestion");
+    add("waitingInput");
+    if (row.attentionDismissal?.by.kind === "system") add("attentionDismissal");
     // The board also counts a running agent's background work.
-    ...(row.mtime === entry.mtime && row.agentActivity ? { agentActivity: row.agentActivity } : {}),
-  };
+    if (row.mtime === entry.mtime) add("agentActivity");
+  }
+  return { ...UNKNOWN, ...added, ...entry, ...(added.agentActivity ? { agentActivity: added.agentActivity } : {}) };
 }
 
 export interface ConversationEntryRead {
   file: FileEntry | null;
   transcriptMissing: boolean;
+  /** Still opening, or the conversation has written nothing yet. */
   transcriptPending: boolean;
-  /** The read failed, the conversation is still starting, or this member may not read it. */
+  /** The read failed, or this member may not read it. */
   transcriptUnavailable: boolean;
   transcriptDenied: boolean;
+  /** The conversation is open and nobody can say whether it waits on the
+      operator: its last records did not settle it, or the record of what they
+      dismissed could not be read. */
+  attentionUnavailable: boolean;
   retryTranscript: () => void;
 }
 
@@ -175,33 +237,35 @@ export interface ConversationEntryRead {
  */
 export function useConversationEntry(
   project: string,
-  seat: { conversationId: string | null; seatEpoch: number; path?: string | null } | null | undefined,
+  seat: Pick<NonNullable<OrchestratorSeatStatus["seat"]>, "conversationId" | "seatEpoch" | "revoked"> & { path?: string | null } | null | undefined,
   files: readonly FileEntry[],
 ): ConversationEntryRead {
-  const principal = useSyncExternalStore(subscribeTeamAuthority, reader, () => null);
+  const readReader = useCallback(() => reader(project), [project]);
+  const principal = useSyncExternalStore(subscribeReader, readReader, () => null);
   const id = seat?.conversationId ?? null;
   const recordedPath = seat?.path ?? null;
-  const key = principal !== null && id ? JSON.stringify([principal, project, id, seat?.seatEpoch]) : null;
+  const key = principal !== null && id && !seat?.revoked ? JSON.stringify([principal, project, id, seat?.seatEpoch]) : null;
   const subscribe = useCallback((listener: () => void) => {
     if (!key || !id) return () => {};
     let shared = selections.get(key);
-    if (!shared) selections.set(key, shared = openSelection(key, { conversationId: id, recordedPath }));
+    if (!shared) selections.set(key, shared = openSelection(key, id, recordedPath, () => reader(project) === principal));
     return shared.join(listener);
   // The recorded path may follow the seat's current file; the selection is its id.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, id]);
-  const answer = useSyncExternalStore(subscribe, () => (key ? selections.get(key)?.read() ?? remembered.get(key) : undefined) ?? OPENING, () => OPENING);
+  const answer = useSyncExternalStore(subscribe, () => (key ? selections.get(key)?.read() ?? (solo() ? remembered.get(key) : undefined) : undefined) ?? OPENING, () => OPENING);
   const entry = answer.file;
-  const row = useMemo(() => (entry ? files.find((file) => file.path === entry.path && file.conversationId === entry.conversationId) : undefined),
-    [entry, files]);
-  const file = useMemo(() => entry && decorated(entry, row), [entry, row]);
+  const row = useMemo(() => (entry ? files.find((file) => file.path === entry.path && file.conversationId === entry.conversationId
+    && file.generation === entry.generation) : undefined), [entry, files]);
+  const file = useMemo(() => decorated(answer, row), [answer, row]);
   const retryTranscript = useCallback(() => { if (key) selections.get(key)?.retry(); }, [key]);
   return {
     file,
     transcriptMissing: answer.state === "missing",
-    transcriptPending: key !== null && answer.state === "opening",
-    transcriptUnavailable: id !== null && (principal === null || ["unavailable", "denied", "pending"].includes(answer.state)),
+    transcriptPending: key !== null && (answer.state === "opening" || answer.state === "starting"),
+    transcriptUnavailable: id !== null && (key === null || answer.state === "unavailable" || answer.state === "denied"),
     transcriptDenied: answer.state === "denied",
+    attentionUnavailable: file !== null && !answer.attentionKnown,
     retryTranscript,
   };
 }

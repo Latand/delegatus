@@ -108,6 +108,7 @@ const { OrchestratorPanel, REPORT_LOG_CHAT_MIN_WIDTH, REPORT_LOG_MIN_WIDTH, REPO
 const { requestLegatusNeeds, resetDecisionSurfacesForTests } = await import("@/components/decisions/decisionSurface");
 const { requestSeatTickPanel, resetPendingSeatTickPanel } = await import("./openSeatTick");
 const { SEAT_TRANSCRIPT_TIMEOUT_MS, resetConversationEntriesForTests } = await import("./useSeatFile");
+const { setTeamViewForTests } = await import("../team/teamClient");
 const { SEAT_CONFIRM_TTL_MS, requestOrchestratorDraft } = await import("./draftPrefill");
 const { SEAT_BIND_TIMEOUT_MS } = await import("./seatState");
 const { resetMessageProvenanceCacheForTests } = await import("../feed/messageProvenance");
@@ -325,6 +326,7 @@ beforeEach(() => {
   incumbentReads = 0;
   incumbentReadDown = false;
   seatReadGate = null;
+  setTeamViewForTests(null);
   resetConversationEntriesForTests();
   serverFiles = [orchestratorFile];
   transcriptRead = async (_signal, url) => {
@@ -2168,6 +2170,7 @@ test("the same row without that evidence stays the message it was", async () => 
 });
 
 test("coming back to a project paints its conversation in the first commit, transcript and all", async () => {
+  setTeamViewForTests({ mode: "solo" } as never);
   seatStatus = { seat: activeSeat(), pending: null, exists: true };
   incumbentStatus = incumbent();
   tailLines.set(orchestratorFile.path, [

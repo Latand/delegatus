@@ -12,7 +12,7 @@ import type { FileEntry } from "@/lib/types";
 const dom = new HappyWindow();
 Object.assign(globalThis, {
   window: dom, document: dom.document, navigator: dom.navigator, Node: dom.Node,
-  HTMLElement: dom.HTMLElement, Event: dom.Event,
+  HTMLElement: dom.HTMLElement, Event: dom.Event, localStorage: dom.localStorage,
 });
 let visibility: "visible" | "hidden" = "visible";
 Object.defineProperty(dom.document, "visibilityState", { configurable: true, get: () => visibility });
@@ -20,6 +20,8 @@ Object.defineProperty(dom.document, "visibilityState", { configurable: true, get
 const { SEAT_TRANSCRIPT_TIMEOUT_MS, resetConversationEntriesForTests, useConversationEntry } = await import("./useSeatFile");
 const { SEAT_POLL_MS } = await import("./useOrchestratorSeat");
 const { setTeamViewForTests } = await import("../team/teamClient");
+const { setWorkspacesForTests } = await import("../team/workspacesClient");
+const { resetTailStoreForTests } = await import("@/hooks/logTailStore");
 
 type Entry = ReturnType<typeof useConversationEntry>;
 type Seat = NonNullable<Parameters<typeof useConversationEntry>[1]>;
@@ -36,6 +38,11 @@ let root: Root;
 const ok = (file: Record<string, unknown> = conversation, complete = true) => Response.json({ file, attention: { complete } });
 const refused = (status: number) => new Response(null, { status });
 const latest = () => seen.at(-1)!;
+const member = (id: string) => ({ mode: "team", me: { id, role: "member" } }) as unknown as TeamView;
+const leave = async () => { flushSync(() => root.render(null)); await flush(); };
+/** What the browser would show again for this transcript. */
+const keepTail = (path: string) => localStorage.setItem(`llvTail:v1:${path}`, JSON.stringify({ v: 1, lines: ["private line"], start: 0, size: 13, offset: 13,
+  historyStart: 0, hasMore: false, tickTime: null, savedAt: Date.now() }));
 
 function Reader({ onRead }: { onRead: (entry: Entry) => void }) {
   onRead(useConversationEntry("atlas", seat, files));
@@ -59,6 +66,8 @@ beforeEach(() => {
   jest.useFakeTimers();
   resetConversationEntriesForTests();
   setTeamViewForTests(null);
+  setWorkspacesForTests(null);
+  resetTailStoreForTests();
   visibility = "visible";
   seat = { conversationId: "conversation_seat", seatEpoch: 4, path: "/transcripts/activation.jsonl" };
   files = [];
@@ -149,23 +158,39 @@ test("missing, starting, unavailable and refused are different answers", async (
     seat = { ...seat, seatEpoch: seat.seatEpoch + 1 };
     render();
     await flush();
-    const { file, transcriptMissing, transcriptUnavailable, transcriptDenied } = latest();
-    states.push({ status, file, transcriptMissing, transcriptUnavailable, transcriptDenied });
+    const { file, transcriptPending, transcriptMissing, transcriptUnavailable, transcriptDenied } = latest();
+    states.push({ status, file, transcriptPending, transcriptMissing, transcriptUnavailable, transcriptDenied });
   }
+  const none = { file: null, transcriptPending: false, transcriptMissing: false, transcriptUnavailable: false, transcriptDenied: false };
   expect(states).toEqual([
-    { status: 404, file: null, transcriptMissing: true, transcriptUnavailable: false, transcriptDenied: false },
-    { status: 409, file: null, transcriptMissing: false, transcriptUnavailable: true, transcriptDenied: false },
-    { status: 503, file: null, transcriptMissing: false, transcriptUnavailable: true, transcriptDenied: false },
-    { status: 403, file: null, transcriptMissing: false, transcriptUnavailable: true, transcriptDenied: true },
+    { status: 404, ...none, transcriptMissing: true },
+    { status: 409, ...none, transcriptPending: true },
+    { status: 503, ...none, transcriptUnavailable: true },
+    { status: 403, ...none, transcriptUnavailable: true, transcriptDenied: true },
   ]);
 });
 
-test("a confirmed absence closes the chat, and the file's return or Re-bind opens it again", async () => {
+test("a conversation that is still starting opens by itself once it has written", async () => {
+  answer = () => refused(409);
+  render();
+  await flush();
+  expect(latest().transcriptPending).toBe(true);
+  answer = () => ok();
+  await pass(SEAT_POLL_MS);
+  expect(latest()).toMatchObject({ file: conversation, transcriptPending: false });
+});
+
+test("a confirmed absence closes the chat and is asked about once, until Re-bind", async () => {
   render();
   await flush();
   answer = () => refused(404);
   await pass(SEAT_POLL_MS);
   expect(latest()).toMatchObject({ file: null, transcriptMissing: true });
+  await pass(60_000);
+  document.dispatchEvent(new Event("visibilitychange"));
+  await flush();
+  // By id each time: the path kept with the seat proves nothing about it.
+  expect(asked.map(({ url }) => url.search)).toEqual(["?conversationId=conversation_seat", "?conversationId=conversation_seat"]);
   answer = () => ok();
   latest().retryTranscript();
   await flush();
@@ -185,17 +210,126 @@ test("revoked access closes the chat at the next poll and leaves nothing behind 
   expect(latest().file).toBeNull();
 });
 
-test("another member never sees the previous one's answer", async () => {
-  const member = (id: string) => ({ mode: "team", me: { id, role: "member" } }) as unknown as TeamView;
+test("a member comes back to nothing until the server has answered again", async () => {
   setTeamViewForTests(member("member-a"));
   render();
   await flush();
   expect(latest().file).toMatchObject(conversation);
+  await leave();
+  for (const answered of [() => new Promise<Response>(() => undefined), () => refused(503), () => refused(403)]) {
+    answer = answered;
+    seen = [];
+    render();
+    await pass(SEAT_TRANSCRIPT_TIMEOUT_MS + 100);
+    expect(seen.map((entry) => entry.file)).toEqual(seen.map(() => null));
+    await leave();
+  }
+});
+
+test("without a team the last answer paints at once on return", async () => {
+  setTeamViewForTests({ mode: "solo" } as TeamView);
+  render();
+  await flush();
+  await leave();
+  seen = [];
   answer = () => new Promise<Response>(() => undefined);
-  flushSync(() => setTeamViewForTests(member("member-b")));
+  render();
+  expect(latest().file).toMatchObject(conversation);
+});
+
+test("a refusal takes the kept transcript with the chat, also after a leave", async () => {
+  setTeamViewForTests(member("member-a"));
+  render();
+  await flush();
+  keepTail(conversation.path);
+  answer = () => refused(403);
+  await pass(SEAT_POLL_MS);
+  expect(localStorage.getItem(`llvTail:v1:${conversation.path}`)).toBeNull();
+  await leave();
+  keepTail(seat.path!);
+  render();
+  await flush();
+  expect(localStorage.getItem(`llvTail:v1:${seat.path}`)).toBeNull();
+});
+
+test("another member, role or grant never sees the previous one's answer", async () => {
+  const workspaces = (projects: string[]) => ({ mode: "team", reader: { id: "member-b", role: "member" }, canManage: false, managedWorkspaceIds: [],
+    workspaces: [{ id: "workspace-1", projects }] }) as unknown as Parameters<typeof setWorkspacesForTests>[0];
+  setTeamViewForTests(member("member-a"));
+  render();
+  await flush();
+  expect(latest().file).toMatchObject(conversation);
+  keepTail(conversation.path);
+  const stalled = () => new Promise<Response>(() => undefined);
+  const changes = [() => setTeamViewForTests(member("member-b")), () => setTeamViewForTests({ mode: "team", me: { id: "member-b", role: "admin" } } as unknown as TeamView)];
+  for (const change of changes) {
+    answer = stalled;
+    flushSync(change);
+    expect(latest().file).toBeNull();
+    answer = () => ok();
+    latest().retryTranscript();
+    await flush();
+    expect(latest().file).toMatchObject(conversation);
+  }
+  expect(localStorage.getItem(`llvTail:v1:${conversation.path}`)).toBeNull();
+  setTeamViewForTests(member("member-b"));
+  // Learning the grant changes nothing; a project taken out of it does.
+  flushSync(() => setWorkspacesForTests(workspaces(["atlas", "borealis"])));
+  answer = () => ok();
+  latest().retryTranscript();
+  await flush();
+  const before = asked.length;
+  flushSync(() => setWorkspacesForTests(workspaces(["atlas"])));
+  expect(latest().file).toMatchObject(conversation);
+  expect(asked.length).toBe(before);
+  answer = stalled;
+  flushSync(() => setWorkspacesForTests(workspaces([])));
   expect(latest().file).toBeNull();
   flushSync(() => setTeamViewForTests(member("member-b"), true));
   expect(latest()).toMatchObject({ file: null, transcriptUnavailable: true });
+});
+
+test("learning who the reader is keeps the answer the server already gave them", async () => {
+  render();
+  await flush();
+  flushSync(() => setTeamViewForTests(member("member-a")));
+  expect(latest().file).toMatchObject(conversation);
+  expect(asked.length).toBe(1);
+});
+
+test("a seat whose designation was revoked asks for nothing and opens nothing", async () => {
+  seat = { ...seat, revoked: true };
+  files = [conversation as unknown as FileEntry];
+  render();
+  await flush();
+  expect(asked).toEqual([]);
+  expect(latest()).toMatchObject({ file: null, transcriptPending: false, transcriptUnavailable: true });
+});
+
+test("what waits on the operator is withheld while nobody can prove it, and comes back in place", async () => {
+  const question = { toolUseId: "tool-1", questions: [] };
+  const asking = { ...conversation, pid: 7, proc: "running", pendingQuestion: question, pendingPermission: { requestId: "permission-1" } };
+  answer = () => ok(asking);
+  files = [{ ...asking, waitingInput: { reason: "prompt" }, parent: "/transcripts/parent.jsonl" } as unknown as FileEntry];
+  render();
+  await flush();
+  expect(latest()).toMatchObject({ attentionUnavailable: false, file: { pendingQuestion: question, waitingInput: { reason: "prompt" } } });
+  // The dismissal could not be read, so the question may already be settled.
+  answer = () => ok(asking, false);
+  await pass(SEAT_POLL_MS);
+  expect(latest().attentionUnavailable).toBe(true);
+  expect(latest().file).toMatchObject({ pendingQuestion: null, waitingInput: null, pid: 7, parent: "/transcripts/parent.jsonl" });
+  expect(latest().file!.pendingPermission).toBeUndefined();
+  const dismissal = { reasonId: "question-1", by: { kind: "operator" } };
+  answer = () => ok({ ...asking, attentionDismissal: dismissal });
+  latest().retryTranscript();
+  await flush();
+  expect(latest()).toMatchObject({ attentionUnavailable: false, file: { pendingQuestion: question, attentionDismissal: dismissal } });
+  // Undo.
+  answer = () => ok(asking);
+  await pass(SEAT_POLL_MS);
+  expect(latest().file!.attentionDismissal).toBeUndefined();
+  expect(latest().file).toMatchObject({ pendingQuestion: question });
 });
 
 test("a reply for the previous seat, or from an older generation, never replaces the current one", async () => {
@@ -216,21 +350,6 @@ test("a reply for the previous seat, or from an older generation, never replaces
   expect(latest().file).toMatchObject(successor);
 });
 
-test("a seat older than the registry's record of it opens at the path kept with it", async () => {
-  const legacy: Partial<typeof conversation> = { ...conversation, path: "/transcripts/activation.jsonl" };
-  delete legacy.conversationId;
-  delete legacy.generation;
-  answer = (url) => url.searchParams.has("path") ? ok(legacy) : refused(404);
-  render();
-  await flush();
-  expect(asked.map(({ url }) => [...url.searchParams][0])).toEqual([["conversationId", "conversation_seat"], ["path", "/transcripts/activation.jsonl"]]);
-  expect(latest().file).toMatchObject({ path: legacy.path, conversationId: "conversation_seat" });
-  // The same path held by somebody else is not this seat.
-  answer = (url) => url.searchParams.has("path") ? ok({ ...legacy, conversationId: "conversation_other" }) : refused(404);
-  await pass(SEAT_POLL_MS);
-  expect(latest()).toMatchObject({ file: null, transcriptMissing: true });
-});
-
 test("a board row adds to the open conversation and never opens or replaces it", async () => {
   const row = (over: Partial<FileEntry>) => ({ ...conversation, parent: "/transcripts/parent.jsonl", model: "sonnet", pid: 42, proc: "running", ...over }) as unknown as FileEntry;
   answer = () => new Promise<Response>(() => undefined);
@@ -242,10 +361,15 @@ test("a board row adds to the open conversation and never opens or replaces it",
   latest().retryTranscript();
   await flush();
   expect(latest().file).toMatchObject({ parent: "/transcripts/parent.jsonl", pid: 42, model: "opus" });
-  files = [row({ mtime: 200 })];
+  // The entry's own reading stands whichever of the two was read later.
+  files = [row({ mtime: 200, title: "Row", activity: "live" })];
   render();
-  expect(latest().file).toMatchObject({ mtime: 200, model: "sonnet" });
-  files = [row({ path: "/transcripts/activation.jsonl" }), row({ conversationId: "conversation_other" })];
-  render();
-  expect(latest().file).toMatchObject({ path: conversation.path, model: "opus", pid: null, parent: null });
+  expect(latest().file).toMatchObject({ mtime: 100, model: "opus", title: "Seat", parent: "/transcripts/parent.jsonl" });
+  // Another path, conversation or generation is another file, even when newer.
+  for (const other of [row({ path: "/transcripts/activation.jsonl" }), row({ conversationId: "conversation_other" }),
+    row({ generation: 1, mtime: 300, pid: 13 }), row({ generation: undefined, mtime: 300, pid: 13 })]) {
+    files = [other];
+    render();
+    expect(latest().file).toMatchObject({ path: conversation.path, generation: 2, model: "opus", pid: null, parent: null });
+  }
 });

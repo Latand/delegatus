@@ -40,7 +40,9 @@ export type { SeatFailureRecord } from "@/lib/orchestrator/seatFailure";
 
 /** `GET /api/orchestrator/seat?project=…`, as the client reads it. */
 export interface OrchestratorSeatStatus {
-  seat: OrchestratorSeat | null;
+  /** `revoked`: the record still stands and no longer grants the project, so
+      its conversation does not open from here. */
+  seat: (OrchestratorSeat & { revoked?: true }) | null;
   pending: OrchestratorSeat | null;
   /** What the pending intent waits on and whether it may be closed. */
   pendingBlocker?: SeatTransitionBlocker | null;
@@ -103,6 +105,7 @@ export interface PreviousSeat {
 export function parseSeatStatus(body: unknown): OrchestratorSeatStatus {
   const raw = body as {
     seat?: unknown;
+    grant?: unknown;
     pending?: unknown;
     pendingBlocker?: unknown;
     lastFailure?: unknown;
@@ -116,8 +119,9 @@ export function parseSeatStatus(body: unknown): OrchestratorSeatStatus {
     all?: unknown;
     deputies?: unknown;
   } | null;
+  const seat = seatOf(raw?.seat);
   return {
-    seat: seatOf(raw?.seat),
+    seat: seat && raw?.grant === "revoked" ? { ...seat, revoked: true } : seat,
     pending: seatOf(raw?.pending),
     ...(seatTransitionBlockerOf(raw?.pendingBlocker) ? { pendingBlocker: seatTransitionBlockerOf(raw?.pendingBlocker) } : {}),
     lastFailure: failureOf(raw?.lastFailure),
@@ -781,7 +785,9 @@ export function deriveOrchestratorPanelState(input: {
       bindFailure: input.transcriptUnavailable ? "surface" : !input.file && input.transcriptMissing ? "catalog" : bindFailureOf({
         liveness,
         hostLive: input.hostLive === true,
-        file: input.file,
+        /* Only a confirmed miss is «not found». A conversation that is still
+           starting past the bound has not been denied to exist. */
+        transcriptKnown: input.file !== null || input.transcriptPending === true,
         unboundForMs: input.unboundForMs ?? null,
       }),
       rotation: rotationHintOf(input.file, liveness, input.incumbent ?? null),
@@ -1011,14 +1017,14 @@ export function seatBindPending(file: FileEntry | null, surface: StripSurface | 
 function bindFailureOf(input: {
   liveness: SeatLiveness;
   hostLive: boolean;
-  file: FileEntry | null;
+  transcriptKnown: boolean;
   unboundForMs: number | null;
 }): SeatBindFailure | null {
   if (input.liveness !== "resolving" || !input.hostLive) return null;
   if (input.unboundForMs === null || input.unboundForMs < SEAT_BIND_TIMEOUT_MS) return null;
   /* A transcript in hand means resolution got that far and the runtime plane is
      the one still silent; nothing in hand means the catalog never answered. */
-  return input.file ? "surface" : "catalog";
+  return input.transcriptKnown ? "surface" : "catalog";
 }
 
 /**

@@ -89,13 +89,15 @@ beforeEach(() => {
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = new URL(String(input), "http://localhost");
     const project = url.searchParams.get("project") ?? "";
+    // The server answers with what holds when it gets to the request.
+    await null;
     if (url.pathname === "/api/orchestrator/seat/status") {
       statusReads.push(project);
-      if (statusDown) return { ok: false, status: 503, json: async () => ({}) } as Response;
-      return { ok: true, status: 200, json: async () => statusBody(project) } as Response;
+      if (statusDown) return new Response(null, { status: 503 });
+      return Response.json(statusBody(project));
     }
     seatReads.push(project);
-    return { ok: true, status: 200, json: async () => seatBody(project, url.searchParams.get("cwd") ?? "") } as Response;
+    return Response.json(seatBody(project, url.searchParams.get("cwd") ?? ""));
   }) as typeof fetch;
 });
 

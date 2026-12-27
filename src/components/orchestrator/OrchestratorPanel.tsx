@@ -74,6 +74,7 @@ import {
 import { useOrchestratorIncumbent } from "./useOrchestratorIncumbent";
 import { useOrchestratorSeat, type OrchestratorSeatRead } from "./useOrchestratorSeat";
 import { useSeatConfirm, type SeatConfirmFlow } from "./useSeatConfirm";
+import { AttentionUnavailable } from "./SeatNotices";
 import { useConversationEntry } from "./useSeatFile";
 import { useSeatSurface } from "./useSeatSurface";
 import { DecisionColumn, DecisionStripLine, defaultDecisionTab, useOpenDecisionCount, type DecisionTab } from "@/components/decisions/DecisionColumn";
@@ -297,7 +298,7 @@ export function OrchestratorPanel({
      retired orchestrator's model and context in the successor's header. */
   const incumbent = read && read.conversationId === seatConversationId ? read : null;
   const telegramLine = telegramActionLine(t, incumbent?.telegram);
-  const { file, transcriptMissing, transcriptPending, transcriptUnavailable, retryTranscript } =
+  const { file, transcriptMissing, transcriptPending, transcriptUnavailable, attentionUnavailable, retryTranscript } =
     useConversationEntry(project, status?.seat, files);
   const surface = useSeatSurface(file);
 
@@ -875,6 +876,7 @@ export function OrchestratorPanel({
                   {t("orchPanel.stalled")}
                 </p>
               ) : null}
+              {attentionUnavailable ? <AttentionUnavailable onRecheck={retryTranscript} /> : null}
               {/* Finished, and resumable IN PLACE: the composer below picks this
                   same conversation back up (§4 `resume`), so the operator is told
                   to type rather than left reading a green «live» badge on a

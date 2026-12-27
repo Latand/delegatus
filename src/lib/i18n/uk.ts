@@ -4800,6 +4800,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "orchPanel.bindStalled": "Досі не вдається відкрити цю розмову",
   "orchPanel.transcriptNotFound": "Транскрипт не знайдено",
   "orchPanel.bindStalledSurface": "Транскрипт видно, але рантайм ще не визначив для нього хост.",
+  "orchPanel.attentionUnavailable": "Зараз не вдається перевірити, чи чекає тут питання до вас.",
   "orchPanel.rebind": "Прив'язати знову",
   "orchPanel.rebindTitle": "Знайти розмову цього місця знову за її власним id. Нічого не призначається, не ротується і не запускається.",
   "orchPanel.rotation": "Рекомендовано ротацію",

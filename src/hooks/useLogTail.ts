@@ -89,6 +89,13 @@ function writeTailCache(path: string, snapshot: TailSnapshot): void {
   }
 }
 
+/** Drops what this browser kept of one transcript, for a reader who may no
+    longer read it. */
+export function forgetLogTail(path: string): void {
+  tailCache.delete(path);
+  forgetTailSnapshot(path);
+}
+
 export interface LogTailState {
   lines: string[];
   /** Absolute index of `lines[0]` in the tail stream: grows as the cap trims
@@ -248,8 +255,7 @@ export function useLogTail(file: FileEntry | null, pausedInput = false, cap = 25
   const discardRestored = (target: string) => {
     const end = winRef.current.start + winRef.current.lines.length;
     anchorRef.current = "";
-    tailCache.delete(target);
-    forgetTailSnapshot(target);
+    forgetLogTail(target);
     rebaseRef.current = end;
     updateWin(target, { lines: [], start: end });
     offsetRef.current = 0;
@@ -260,10 +266,7 @@ export function useLogTail(file: FileEntry | null, pausedInput = false, cap = 25
   };
 
   const clear = useCallback(() => {
-    if (path) {
-      tailCache.delete(path);
-      forgetTailSnapshot(path);
-    }
+    if (path) forgetLogTail(path);
     updateWin(path, { lines: [], start: 0 });
     resetWindow(path);
   }, [path]);

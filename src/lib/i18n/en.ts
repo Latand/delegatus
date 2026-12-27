@@ -4832,6 +4832,7 @@ export const en = {
   "orchPanel.bindStalled": "Still can't open this conversation",
   "orchPanel.transcriptNotFound": "Transcript not found",
   "orchPanel.bindStalledSurface": "This transcript is in view, but the runtime plane hasn't resolved a host for it yet.",
+  "orchPanel.attentionUnavailable": "Can't tell right now whether a question is waiting for you here.",
   "orchPanel.rebind": "Re-bind",
   "orchPanel.rebindTitle": "Look this seat's conversation up again by its own id. Nothing is designated, rotated or spawned.",
   "orchPanel.rotation": "Rotation recommended",
