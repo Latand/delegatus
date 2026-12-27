@@ -415,7 +415,7 @@ test("a 3000-character ordinary message survives agenda delivery and acknowledge
   expect(pendingSeatAgenda(DESTINATION, 10)).toHaveLength(0);
   const reader = createMcpToolService(viewerMcpBindings(undefined, undefined, { ...productionDomainDependencies,
     workspaceProject: () => DESTINATION,
-    callerAttribution: () => ({ kind: "agent", conversationId: destinationWorker, role: "orchestrator" }),
+    callerAttribution: () => ({ kind: "manager", conversationId: destinationWorker, role: "orchestrator" }),
   }), new MemoryMcpReceiptStore());
   expect(await reader.callTool("get_orchestrator", { project: DESTINATION, seatTextPath: file }))
     .toMatchObject({ ok: true, text: longMessage, nextByteOffset: null });
@@ -468,7 +468,7 @@ test("only the current seat can page its project’s linked text, including acro
   let caller = destinationWorker;
   const reader = createMcpToolService(viewerMcpBindings(undefined, undefined, { ...productionDomainDependencies,
     workspaceProject: () => DESTINATION,
-    callerAttribution: () => ({ kind: "agent", conversationId: caller, role: "orchestrator" }),
+    callerAttribution: () => ({ kind: "manager", conversationId: caller, role: "orchestrator" }),
   }), new MemoryMcpReceiptStore());
   const read = (seatTextPath: string, byteOffset = 0) => reader.callTool("get_orchestrator",
     { project: DESTINATION, seatTextPath, byteOffset, clientRequestId: "seat-text-page" });
