@@ -36,7 +36,7 @@ import { DEMO_IDS, demoAnswer, demoInstruction, SCENARIOS, scenarioText } from "
 import { DELEGATION_LINGER_MS, REPORT_CAP } from "@/components/voiceCompanion/VoiceCompanion";
 import { roleAvatarDarkCss } from "@/components/brand/roleAvatarDarkCss";
 import { costumeSvg } from "@/components/brand/roleCostumes";
-import { captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeAlignment, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, serveEvidenceFixture, waitForSectionOpen, captureLaneReviewFrames, captureTaskFilesFrames, captureTaskTimelinePrototype, readTimerFoldedRows } from "./issue1695BrowserHarness";
+import { captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeAlignment, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, openSettingsDialog, serveEvidenceFixture, waitForSectionOpen, captureLaneReviewFrames, captureTaskFilesFrames, captureTaskTimelinePrototype, readTimerFoldedRows } from "./issue1695BrowserHarness";
 import { LEGATUS_MOVEMENT } from "@/components/onboarding/explainers/legatusShow";
 import { ORCHESTRATOR_MOVEMENT } from "@/components/onboarding/explainers/orchestratorShow";
 import { kanbanLayoutMode } from "./KanbanBoard";
@@ -8398,7 +8398,7 @@ describe("linked boards M1 settings", () => {
           if (route.request().method() === "DELETE") return route.fulfill(failDelete ? { status: 503, json: { error: "unavailable" } } : { json: { removed: true } });
           return route.fulfill({ json: { codes: [{ id: "ABCDEF", expiresAt: Date.now() + 600_000, wrongAttempts: 0, used: false, burned: false }] } });
         });
-        await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-linked-settings")));
+        await openSettingsDialog(page, "linked");
         await page.locator('details[data-linked-code="accept"] > summary').click();
         await page.getByRole("button", { name: "Allow a connection" }).click();
         const code = page.locator('[data-pair-code]');
@@ -8446,7 +8446,7 @@ describe("linked boards M1 settings", () => {
           codeReads++;
           return route.fulfill({ json: { codes: [{ id: "ABCDEF", expiresAt: Date.now() + 600_000, wrongAttempts: 0, used: paired, burned: false }] } });
         });
-        await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-linked-settings")));
+        await openSettingsDialog(page, "linked");
         await page.locator('[data-linked-settings] input[type="checkbox"]').waitFor();
         expect(await page.getByRole("button", { name: "Revoke" }).count()).toBe(0);
         expect(await page.locator(`[data-shared-project="${key}"]`).count()).toBe(0);
@@ -8491,7 +8491,7 @@ describe("linked boards M1 settings", () => {
           codeReads++;
           return route.fulfill({ json: { codes: [{ id: "ABCDEF", expiresAt: Date.now() + 600_000, wrongAttempts: burned ? 20 : 2, used: burned, burned }] } });
         });
-        await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-linked-settings")));
+        await openSettingsDialog(page, "linked");
         const remote = page.locator(`[data-shared-project="${key}"]`);
         await remote.waitFor();
         expect(await remote.locator('[data-share-state="only-there"]').textContent()).toContain("Only on Machine A");
@@ -8534,7 +8534,7 @@ describe("linked boards M1 settings", () => {
       for (const [tag, width] of [["desktop", 1280], ["phone", 390]] as const) {
         const { context, page, pageErrors } = await openFixture(browser, server.base, { width, height: 844 }, "light", "en", "reduce", width === 390);
         try {
-          await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-linked-settings")));
+          await openSettingsDialog(page, "linked");
           await page.waitForSelector('[data-share-state="linked"]');
           const reading = await page.evaluate(() => {
             const dialog = document.querySelector('[data-linked-settings]') as HTMLElement;
@@ -8606,8 +8606,7 @@ describe("one-click linking", () => {
           const name = `${surface.name}-${width}-${theme}-${lang}`;
           try {
             if (surface.dialog) {
-              await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-linked-settings")));
-              await page.locator("[data-linked-settings]").waitFor();
+              await openSettingsDialog(page, "linked");
             }
             for (const selector of surface.defining) await page.locator(selector).waitFor();
             const first = Object.fromEntries(await Promise.all(surface.defining.map(async (selector) => [selector, await cut(page, selector)] as const)));
@@ -27556,7 +27555,7 @@ describe("linked board sync health", () => {
           const status = () => ({ lastCall: phase === "waiting" ? null : Date.now() - (phase === "stale" ? 20 * 60_000 : 10_000), state: phase === "failing" ? "failing" : "active", error: phase === "failing" ? "malformed" : null });
           await page.route("**/api/links/peers", (route) => route.fulfill({ json: { peers: [{ id: "peer", label: "Machine A", url: "https://peer.example.test", ...status(), ...(phase === "revoked" ? { state: "revoked", error: "revoked", lastCall: Date.now() - 60_000 } : {}) }] } }));
           await page.route("**/api/links/grants", (route) => route.fulfill({ json: { grants: [{ id: "grant", label: "Machine A", today: 3, sevenDays: 12, ...status() }] } }));
-          await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-linked-settings")));
+          await openSettingsDialog(page, "linked");
           await page.locator('[data-linked-sync="waiting"]').first().waitFor();
           expect(await page.locator('[data-linked-sync="waiting"]').count()).toBe(2);
           // An operator who opens the dialog to check sync sees a sync line without scrolling.
@@ -43905,7 +43904,7 @@ describe("Celestia clone creation in the relay card", () => {
           }, { lang, portrait });
           await page.goto(server.base);
           await page.waitForSelector(phone ? "[data-phone-card], [data-mobile2-shell], [data-mobile-shell]" : "[data-kanban-board]", { timeout: 15_000 }).catch(() => {});
-          await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-external-relay-settings")));
+          await openSettingsDialog(page, "external-relay");
           const card = page.locator("[data-external-relay-settings] [data-external-relay='celestia']");
           type Fake = { cloneFake: { set(state: State): void; writes(): string[] } };
           const show = async (state: State, ready: string) => {
@@ -54652,7 +54651,7 @@ describe("Relay targets answered by another install", () => {
           await page.route("**/*", route => new URL(route.request().url()).hostname === "127.0.0.1" ? route.continue() : route.abort());
           await page.goto(server.base);
           await page.waitForSelector(phone ? "[data-mobile2-shell], [data-mobile-shell], [data-phone-card]" : "[data-kanban-board]");
-          await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-external-relay-settings")));
+          await openSettingsDialog(page, "external-relay");
           const rows = page.locator("[data-external-relay-target]");
           await rows.first().waitFor();
           expect(await page.locator("[data-external-relay-release-elsewhere]").textContent()).toBe(lang === "en"
@@ -54818,7 +54817,7 @@ describe("relay requester enrolment on the board", () => {
           const page = await context.newPage();
           await page.goto(server.base);
           await page.locator(phone ? "[data-mobile2-shell], [data-mobile-shell], [data-phone-card]" : "[data-kanban-board]").first().waitFor();
-          await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-external-relay-settings")));
+          await openSettingsDialog(page, "external-relay");
           const row = page.locator(`[data-external-relay-target="${target.id}"]`);
           await row.locator("[data-external-relay-target-fold]").click();
           const panel = row.locator("[data-trusted-requesters]");
@@ -54979,7 +54978,7 @@ describe("relay owner-tools switch in the pairing row", () => {
           const page = await context.newPage();
           await page.goto(server.base);
           await page.locator(phone ? "[data-mobile2-shell], [data-mobile-shell], [data-phone-card]" : "[data-kanban-board]").first().waitFor();
-          await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-external-relay-settings")));
+          await openSettingsDialog(page, "external-relay");
           const card = page.locator(`[data-external-relay="${relay.id}"]`);
           const frame = async (name: string, shown = card) => {
             const filename = `${width}-${lang}-${scheme}-${name}.png`;
@@ -56631,7 +56630,7 @@ describe("relay target project choice in the relay card", () => {
           }, { lang, words: names[lang] });
           await page.goto(server.base);
           await page.waitForSelector(phone ? "[data-phone-card], [data-mobile2-shell], [data-mobile-shell]" : "[data-kanban-board]", { timeout: 15_000 }).catch(() => {});
-          await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-external-relay-settings")));
+          await openSettingsDialog(page, "external-relay");
           const card = page.locator("[data-external-relay-settings] [data-external-relay='relay']");
           await card.locator("[data-external-relay-target='unset']").waitFor({ timeout: 15_000 });
           const open = async (id: string) => {

@@ -976,6 +976,18 @@ export async function openFixture(
   return { context, page, pageErrors };
 }
 
+/** Opens a Settings dialog by the window event its button sends. The page may
+    still be on its first paint when a case gets here, before the dialog's host
+    listens, so the event is repeated until the dialog is drawn. The hosts only
+    set their open state, so a repeat changes nothing. */
+export async function openSettingsDialog(page: Page, name: "linked" | "external-relay") {
+  await page.waitForFunction(({ event, dialog }) => {
+    if (document.querySelector(dialog)) return true;
+    window.dispatchEvent(new Event(event));
+    return false;
+  }, { event: `delegatus:open-${name}-settings`, dialog: `[data-${name}-settings]` }, { polling: 50 });
+}
+
 export async function captureSecretRequestCards(browser: Browser, out: string, phone: boolean) {
   fs.mkdirSync(out, { recursive: true });
   const bundle = fs.mkdtempSync(path.join(process.cwd(), ".secret-request-fixture-"));

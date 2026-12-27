@@ -23,7 +23,7 @@ import { messageTextDigest } from "@/lib/runtime/messageTextDigest";
 import { deliveredMessageOccurrences } from "@/lib/runtime/deliveredMessageOccurrences";
 import type { TranscriptEntry } from "@/lib/voiceCompanion/transcriptRecord";
 import { firedSentence } from "@/lib/voiceCompanion/timerWords";
-import { caseChromium as chromium, captureProjectSetupHosts, captureAttentionRing, captureWorkerLimitFrames, capturePrototypeQuestions, captureSeatMandateHandover, openFixture, serveEvidenceFixture, captureLaneReviewFrames, captureTaskTimelinePrototype, readOneLine, readTimerFoldedRows } from "@/components/kanban/issue1695BrowserHarness";
+import { caseChromium as chromium, captureProjectSetupHosts, captureAttentionRing, captureWorkerLimitFrames, capturePrototypeQuestions, captureSeatMandateHandover, openFixture, openSettingsDialog, serveEvidenceFixture, captureLaneReviewFrames, captureTaskTimelinePrototype, readOneLine, readTimerFoldedRows } from "@/components/kanban/issue1695BrowserHarness";
 import { playPath, recordDrag } from "@/components/kanban/dragFrameMeter";
 import { measureStageChain, stageChainFailures, type StageChainLane } from "@/components/pipelines/stageChainMeasure";
 import { stubVoiceDevices } from "@/test-helpers/voiceDevicesStub";
@@ -1326,7 +1326,7 @@ browserTest("linked installs: this install renders at 390 and desktop widths in 
         await context.addInitScript((lang) => localStorage.setItem("llv_lang", lang), locale);
         const page = await context.newPage();
         await page.goto(`${base}/?linked=${mode}`);
-        await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-linked-settings")));
+        await openSettingsDialog(page, "linked");
         const expected = mode === "unsafe" ? "needs-remote-entry" : mode === "keyoff" ? "needs-access-key" : "ok";
         await page.locator(`[data-linked-state="${expected}"]`).waitFor();
         const dialog = page.locator("[data-linked-settings]");
@@ -1360,7 +1360,7 @@ browserTest("linked installs: a failed Settings read keeps the dialog usable", a
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
     await page.goto(`${base}/?linked=error`);
-    await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-linked-settings")));
+    await openSettingsDialog(page, "linked");
     await page.locator('[data-linked-state="unavailable"]').waitFor();
     expect(await page.locator("[data-linked-settings]").count()).toBe(1);
     expect(await page.locator('[data-linked-settings] button').count()).toBeGreaterThan(0);
