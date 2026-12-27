@@ -4762,6 +4762,10 @@ async function settleOnRecordedReport(
     && (durable.lastRecordAt ?? durable.message?.ts ?? 0) >= unixMs(attemptEvidenceFloor(attempt))) attempt.agentPath = pathname;
   attempt.completedAt = null;
   attempt.error = null;
+  if (attempt.suspension?.resumeRequestedAt) {
+    delete attempt.suspension.resumeRequestedAt;
+    pipeline.pausedState = null;
+  }
   pipeline.state = "running";
   pipeline.stateDetail = null;
   markVerdictRecoverySucceeded(attempt, ports.now(), durable?.message?.ts ?? unixMs(attempt.report.at));
@@ -12275,6 +12279,14 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
     await stopSuspendedStage(pipeline, stage, attempt, ports, persist);
     return true;
   }
+  // A refused report can become durable one checkpoint before its verdict.
+  // A resumed suspension must finish that checkpoint even across a restart.
+  if (pipeline.state === "paused" && stage.kind === "run" && attempt.suspension?.resumeRequestedAt
+    && attempt.report && !attempt.verdict) {
+    if (await stopSuspendedStage(pipeline, stage, attempt, ports, persist)
+      && await settleOnRecordedReport(pipeline, stage, attempt, ports, persist)) await persist();
+    return true;
+  }
   if (stage.kind !== "run" || attempt.report || attempt.verdict || terminalCloudResultRejected(attempt) || openRuntimeSwitch(attempt)
     || !["running", "needs_decision"].includes(attempt.state)) return false;
   // Cloud custody is reconciled through its original subscription receipt.
@@ -12345,8 +12357,11 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
   const settleStoppedReport = async (): Promise<boolean> => {
     const durable = attempt.agentPath ? await ports.durableTurnEvidence(attempt.effectiveRole.engine, attempt.agentPath,
       undefined, attemptEvidenceFloor(attempt)) : null;
-    if (await settleOnRecordedReport(pipeline, stage, attempt, ports, persist, durable)) return true;
-    if (await settleOnRefusedReport(pipeline, stage, attempt, ports, persist)) return true;
+    if (await settleOnRecordedReport(pipeline, stage, attempt, ports, persist, durable)
+      || await settleOnRefusedReport(pipeline, stage, attempt, ports, persist)) {
+      await persist();
+      return true;
+    }
     const { running } = await stageBackgroundWork(attempt, durable?.backgroundTasks, ports);
     if (running.length) {
       pipeline.stateDetail = `${attempt.suspension!.detail}; host stopped, but its ${survivingCommandsText(running)} still runs in the worktree; the stage goes on once that process ends or is stopped`;
@@ -21978,7 +21993,7 @@ async function applyPipelinePatch(
         const timeout = pipeline.state === "needs_decision" && stage && attempt ? restoreDeliveryTimeoutError(stage.id, attempt) : null;
         pipeline.stateDetail = timeout ?? attempt?.pausedHostExit ?? pauseResumeDetail("resumed", actor);
       }
-      if (pipeline.state === "running" && attempt?.suspension?.reason === "pause" && !attempt.report && !attempt.verdict) {
+      if (pipeline.state === "running" && attempt?.suspension?.reason === "pause" && !attempt.verdict) {
         attempt.suspension.resumeRequestedAt ??= pipeline.resumedAt;
         pipeline.pausedState = "running";
         pipeline.state = "paused";

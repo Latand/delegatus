@@ -1,5 +1,5 @@
 import { AgentRegistry, create, defaultPipelinePorts, engineModule, expect, fs, harness, loadPipelines, patchPipeline,
-  path, savePipelines, setAgentRegistryForTests, spawn, stopFixtureProcess, test, tickPipelines } from "./engine.fixture";
+  path, recoveryReport, savePipelines, setAgentRegistryForTests, spawn, stopFixtureProcess, test, tickPipelines } from "./engine.fixture";
 import { beginLegacySpawnFixture, structuredHostFixture } from "@/lib/agent/registryTestFixtures";
 import { captureProcessIdentity, processIdentityMayRun, type ProcessIdentity } from "@/lib/processIdentity";
 import { ownFixtureTree, stopFixtureIdentity, stopFixtureTree } from "@/lib/testing/fixtureProcess";
@@ -254,6 +254,26 @@ for (const engine of ["codex", "claude"] as const) test(`pause lets a running ${
   for (let n = 0; n < 4; n++) await tickPipelines([], h.ports);
   expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.verdict?.status).toBe("pass");
   expect(h.spawnInputs).toHaveLength(2);
+});
+
+test("resume settles a report checkpointed during withdrawal without starting a replacement", async () => {
+  const { h, lane, attempt } = await running("codex");
+  savePipelines([lane]);
+  h.ports.stageHostResident = async () => false;
+  h.ports.conversationAgentActive = async () => true;
+  await patchPipeline(lane.id, { action: "pause", stopNow: true }, h.ports);
+  const saved = loadPipelines()[0]!;
+  saved.runs[0]!.attempts[0]!.report = { ...recoveryReport(h.ports.now()),
+    actor: { kind: "agent", role: "builder", conversationId: attempt.conversationId! } };
+  savePipelines([saved]);
+  h.ports.conversationAgentActive = async () => false;
+  expect((await patchPipeline(lane.id, { action: "resume" }, h.ports)).pipeline?.state).toBe("paused");
+  await tickPipelines([], h.ports);
+  const current = loadPipelines()[0]!;
+  expect(current.runs[0]!.attempts[0]!.verdict?.status).toBe("pass");
+  expect(current.runs[0]!.attempts).toHaveLength(1);
+  expect(current.pausedState).toBeNull();
+  expect(h.spawnInputs).toHaveLength(1);
 });
 
 test.each(["late", "missing", "pending"] as const)("resume reconciles a %s withdrawal without showing a running agent", async mode => {
