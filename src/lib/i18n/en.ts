@@ -4687,6 +4687,7 @@ export const en = {
   "dictation.capWarn": "less than a minute of recording left",
   "dictation.capStopped": "Recording stopped at the {minutes}-minute limit; the text will appear in the field.",
   "dictation.failed": "couldn't transcribe",
+  "dictation.recoveredUnsent": "The recording needed a retry. The recovered text is in the draft. Nothing was sent.",
   "dictation.silence": "silence — nothing recognized",
   "dictation.unsupported": "recording is not supported in this browser",
   "dictation.liveError": "live transcription error",

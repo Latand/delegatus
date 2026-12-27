@@ -407,7 +407,8 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     currentText: () => textRef.current,
     setText,
     submit: text => {
-      if (!text?.trim()) {
+      // A completed live recording can be silent. Check the draft as it stands after the drain.
+      if (!text?.trim() && !attachments.imagesRef.current.length && !attachments.filesRef.current.length) {
         setStatus({ kind: "err", text: translate(getLocale(), "dictation.batch.noSpeech") });
         return;
       }

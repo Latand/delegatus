@@ -52,8 +52,13 @@ How the recognised text reaches the draft depends on the active backend:
 
 While recording, pressing **Enter** (or clicking send) does "stop and send":
 it stops the recording, waits for the final words and sends the whole field
-once. If this recording cannot be fully transcribed, the composer keeps the
-displayed words in the draft and explains why it did not send. The `X` button discards the recording.
+once. If live transcription finishes with no speech, Send still delivers any
+typed text or ready attachments. If this recording cannot be fully transcribed,
+the composer keeps the displayed words in the draft and explains why it did
+not send. If you pressed Send after a long outage and the composer recovers
+the words from browser storage, it leaves them in the draft and shows that
+nothing was sent.
+The `X` button discards the recording.
 
 Capture begins when microphone permission is granted, while the token and
 connection are pending. Soniox and OpenAI receive that early audio once their

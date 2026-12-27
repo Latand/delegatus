@@ -463,9 +463,10 @@ test("the operator's own discard deletes the stored audio and offers no retry", 
   expect(draft()).toBe("");
 });
 
-test("a long outage fills the buffer: recording continues into IndexedDB, and Stop transcribes everything from there", async () => {
-  storage = installComposerStorageForTests(); scope = "llvDraft:seat-telegram-posts";
+async function recordThroughOutage() {
+  storage = installComposerStorageForTests(); scope = "draft-outage";
   mount("soniox", true, true);
+  type("Typed");
   await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
   const second = () => AudioFixture.processors.at(-1)!.onaudioprocess?.({ inputBuffer: { getChannelData: () => new Float32Array(16000).fill(0.25) } });
   second(); ws.drop(); await settleReact();
@@ -476,13 +477,46 @@ test("a long outage fills the buffer: recording continues into IndexedDB, and St
   expect(composer.dictation.reconnecting).toBe(false);
   expect(dom.document.querySelector("[data-mic-offline]")?.textContent).toContain(en["mic.offline"]);
   expect(uploads).toHaveLength(0); expect(composer.status).toBeNull();
+}
+
+test.each(["Stop", "Send"])("after a long outage %s recovers the full recording into the draft without sending", async action => {
+  await recordThroughOutage();
   batchAnswer = () => Response.json({ text: "every word of the outage" });
-  expect(await composer.dictation.stop()).toBeNull(); await settleAll(); await settleAll();
+  if (action === "Send") flushSync(() => sendButton().click());
+  else expect(await composer.dictation.stop()).toBeNull();
+  await settleAll(); await settleAll();
   // Stop transcribed the stored audio at once: all of it, in one route-sized upload, and nothing waits any more.
   expect(uploads).toHaveLength(1); expect(uploadSizes[0]).toBe(44 + (DICTATION_BUFFER_SAMPLES + 20 * 16000) * 2);
-  expect(draft()).toBe("every word of the outage");
+  expect(submitted).toEqual([]);
+  expect(field().value).toBe("Typed every word of the outage");
   expect(notice()).toBeNull(); expect(composer.dictation.offline).toBe(false);
-  expect(await dictationAudioStore()!.pending(scope)).toEqual([]);
+  expect(await dictationAudioStore()!.pending(scope!)).toEqual([]);
+  const status = dom.document.querySelector("[data-testid=composer-status]");
+  if (action === "Send") expect(status?.textContent).toBe(en["dictation.recoveredUnsent"]);
+  else expect(status).toBeNull();
+});
+
+test("a failed automatic recovery after Send leaves the refusal and the audio available", async () => {
+  await recordThroughOutage();
+  await composer.stopAndSend(); await settleAll();
+  expect(submitted).toEqual([]);
+  expect(field().value).toBe("Typed");
+  expect(notice()?.textContent).toContain("HTTP 503");
+  expect(retryButton()?.disabled).toBe(false);
+});
+
+test("Send still explains the refusal if the stored recording disappears before recovery", async () => {
+  await recordThroughOutage();
+  const store = dictationAudioStore()!;
+  const load = store.load;
+  store.load = async id => { await store.remove(id); return load.call(store, id); };
+  try {
+    await composer.stopAndSend(); await settleAll();
+    expect(submitted).toEqual([]);
+    expect(field().value).toBe("Typed");
+    expect(notice()).toBeNull();
+    expect(dom.document.querySelector("[data-testid=composer-status]")?.textContent).toBe(en["dictation.failed"]);
+  } finally { store.load = load; }
 });
 
 test("a recording transcribed in full leaves nothing in the store", async () => {
@@ -733,15 +767,47 @@ test.each(["board", "sheet"])("the %s task composer accepts its own voice send a
   expect(dom.document.querySelector("[data-testid=composer-status]")?.textContent).toBe("Task refused");
 });
 
-test("Send explains a live stop with no speech and keeps the typed draft", async () => {
+test.each(["text", "image", "file", "empty"])("Send after a silent live drain with %s", async content => {
+  mount("soniox", true);
+  if (content === "text") type("Typed");
+  if (content === "image") flushSync(() => composer.attachments.replace([{ id: "image", base64: "YQ==", mime: "image/png", preview: "data:image/png;base64,YQ==" }]));
+  if (content === "file") flushSync(() => composer.attachments.replace([], [{ id: "file", name: "note.txt", mime: "text/plain", base64: "YQ==" }]));
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open(); audio(0);
+  const sending = composer.stopAndSend(); await tick();
+  expect(submitted).toEqual([]);
+  ws.emit({ finished: true }); await sending; await settleAll();
+  const status = dom.document.querySelector("[data-testid=composer-status]");
+  if (content === "empty") {
+    expect(submitted).toEqual([]);
+    expect(status?.textContent).toBe(en["dictation.batch.noSpeech"]);
+  } else {
+    expect(submitted).toEqual([content === "text" ? "Typed" : ""]);
+    expect(status).toBeNull();
+  }
+});
+
+test("a file that fails during a silent live drain blocks Send and explains why", async () => {
   mount("soniox", true);
   type("Typed");
   await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open(); audio(0);
+  const sending = composer.stopAndSend(); await tick();
+  flushSync(() => composer.attachments.replace([], [{ id: "file", name: "note.txt" }]));
+  ws.emit({ finished: true }); await sending; await settleAll();
+  expect(submitted).toEqual([]);
+  expect(field().value).toBe("Typed");
+  expect(dom.document.body.textContent).toContain(en["attach.blockedFailed"]);
+});
+
+test("a live drain with unconfirmed words keeps them in the draft and refuses Send", async () => {
+  mount("soniox", true);
+  type("Typed");
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open(); audio();
+  soniox(ws, "tentative"); await settleReact();
   const sending = composer.stopAndSend(); await tick(); ws.emit({ finished: true });
   await sending; await settleAll();
   expect(submitted).toEqual([]);
-  expect(field().value).toBe("Typed");
-  expect(dom.document.querySelector("[data-testid=composer-status]")?.textContent).toBe(en["dictation.batch.noSpeech"]);
+  expect(field().value).toBe("Typed tentative");
+  expect(dom.document.querySelector("[data-testid=composer-status]")?.textContent).toContain(en["dictation.batch.noSpeech"]);
 });
 
 test("a failed transcription explains the refusal even while its storage write is pending", async () => {

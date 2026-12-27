@@ -4656,6 +4656,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "dictation.capWarn": "залишилось менше хвилини запису",
   "dictation.capStopped": "Запис зупинено на межі {minutes} хв; текст зʼявиться в полі.",
   "dictation.failed": "не вдалося розпізнати",
+  "dictation.recoveredUnsent": "Запис вдалося розпізнати з другої спроби. Відновлений текст у чернетці. Нічого не надіслано.",
   "dictation.silence": "тиша — нічого не розпізналось",
   "dictation.unsupported": "запис не підтримується в цьому браузері",
   "dictation.liveError": "помилка live-транскрипції",
