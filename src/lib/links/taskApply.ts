@@ -54,6 +54,9 @@ function assignGroup(target: BoardTask, row: WireTask, group: TaskSyncGroup): vo
 function equalsSent(merged: BoardTask, row: WireTask, self: { id: string; prefix: string }): boolean {
   const mine = encodeTask(merged, self, { includePrototypeReview: row.prototypeReviewReplica !== undefined }).row;
   if (isWireStub(mine)) return false;
+  // Only the owner can answer a peer's status edit with the current wait.
+  // A replica omits the signal by design and must not echo it back.
+  if (mine.machine === self.id && mine.operatorWait !== row.operatorWait) return false;
   return TASK_SYNC_GROUPS.every((group) => mine.s[group] === row.s[group] && wireGroup(mine, group) === wireGroup(row, group));
 }
 
