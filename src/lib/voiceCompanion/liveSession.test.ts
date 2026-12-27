@@ -3968,3 +3968,150 @@ test("a concurrent policy denial stays sticky and fences the slower and next Voi
     if (oldClient === undefined) delete process.env.LLV_CHATGPT_PLAN_CLIENT_ID; else process.env.LLV_CHATGPT_PLAN_CLIENT_ID = oldClient;
   }
 });
+
+for (const backend of ["api", "codex"] as const) for (const count of [65, 320]) {
+  test(`${backend} walks ${count} visible projects in one question up to eight pages`, async () => {
+    const { CompanionBoardReads } = await import("./boardReads");
+    const { codexVoiceToolResult } = await import("./codexProvider");
+    const now = () => Date.UTC(2026, 11, 1);
+    const f = fixture(undefined, undefined, now);
+    if (backend === "codex") { f.storage.updateSettings({ backend }); Object.defineProperty(f.provider, "backend", { value: backend }); }
+    const projects = Array.from({ length: count }, (_, i) => ({ project: "key-" + i, displayName: "Board " + String(i).padStart(3, "0") + " Ї".repeat(12),
+      liveSeat: i % 2 === 0, openTaskCount: i }));
+    const reads = new CompanionBoardReads({
+      projects: () => projects, recipient: () => null, resolveProject: () => "unused",
+      call: async () => ({}), projectFor: async () => null, review: () => { throw Error(); }, frame: async () => { throw Error(); },
+    });
+    const service = new CompanionLiveSessions(f.storage, f.admission, reads, f.provider, { key: () => "synthetic-credential", now, timers: false });
+    const s = await service.start({ project: "key-60", locale: "en", sdp: "v=0" });
+    type Page = { rows: { name: string; orchestrator: boolean; openTasks: number }[]; next_cursor: string | null; more: boolean; speech: string };
+    const pages: Page[] = [];
+    const args = () => ({ all: true, cursor: pages.at(-1)?.next_cursor ?? null, refresh: null });
+    try {
+      if (backend === "api") {
+        f.provider.responder = (request, index) => {
+          const output = request.input.filter(item => item.type === "function_call_output").at(-1);
+          if (output) pages.push(JSON.parse(String(output.output)));
+          const done = output && (!pages.at(-1)?.more || request.tool_choice === "none");
+          return backendResponse("resp_" + index, [done ? message("Done.") : functionCall("page-" + index, "list_projects", args())]);
+        };
+        f.provider.replay(s.providerId, delegationCreated("directory", 100));
+        await service.drain(s.sessionId);
+      } else {
+        do {
+          const raw = await f.provider.callTool(s.providerId, "list_projects", args(), "page-" + pages.length, "directory");
+          const item = codexVoiceToolResult(raw).contentItems[0];
+          if (!("text" in item)) throw Error("missing page");
+          pages.push(JSON.parse(item.text));
+        } while (pages.at(-1)?.more && pages.length <= 8);
+      }
+      if (count === 320 && backend === "api") {
+        expect(f.provider.requests.slice(4, 8).map(request => request.tools.map(tool => tool.name)))
+          .toEqual(Array.from({ length: 4 }, () => ["list_projects"]));
+        expect(f.provider.requests.at(-1)?.tool_choice).toBe("none");
+      }
+      if (count === 320 && backend === "codex") {
+        expect(await f.provider.callTool(s.providerId, "list_projects", { all: true }, "restart", "directory"))
+          .toMatchObject({ status: "refused", code: "PAGE_LIMIT" });
+      }
+      expect(pages.length).toBeGreaterThan(1);
+      const seen: Page["rows"] = [];
+      for (const page of pages) {
+        expect(page.rows.length).toBeGreaterThan(0);
+        expect(Buffer.byteLength(JSON.stringify(page.rows))).toBeLessThanOrEqual(3200);
+        expect(page.more).toBe(!!page.next_cursor);
+        seen.push(...page.rows);
+        expect(page.speech).toContain(`${seen.length} of ${count}`);
+      }
+      expect(seen.map(row => [row.name, row.orchestrator, row.openTasks])).toEqual(projects.slice(0, seen.length).map(row => [row.displayName, row.liveSeat, row.openTaskCount]));
+      expect(pages.at(-1)).toMatchObject({ more: false, next_cursor: null, truncated: count === 320 });
+      if (count === 65) expect(seen.length).toBe(count);
+      else { expect(pages).toHaveLength(8); expect(seen.length).toBeLessThan(count); }
+    } finally { await service.close(s.sessionId); }
+  });
+}
+
+test("a view switch cannot expose cached workers and rotation fences settled and pending seat reads", async () => {
+  const { CompanionBoardReads } = await import("./boardReads");
+  const now = () => Date.UTC(2026, 11, 1);
+  const f = fixture(undefined, undefined, now);
+  f.storage.updateSettings({ backend: "codex" }); Object.defineProperty(f.provider, "backend", { value: "codex" });
+  const held = deferred(), reached = deferred();
+  let seat = "first", reads = 0;
+  const board = new CompanionBoardReads({
+    resolveProject: (current, requested) => requested ?? current!, recipient: () => seat,
+    projectFor: async () => { reads++; return "home"; },
+    call: async (_name, args) => { reads++; return { records: [], conversations: [], items: [], projectScope: { resolved: args.project } }; },
+    seatMessages: async () => {
+      const speech = seat;
+      if (seat === "held") { reached.resolve(); await held.promise; }
+      return { shown: 1, speech, more: true, before: "previous", truncated: true };
+    },
+    review: () => { throw Error(); }, frame: async () => { throw Error(); },
+  });
+  const service = new CompanionLiveSessions(f.storage, f.admission, board, f.provider, { now, timers: false });
+  const s = await service.start({ project: "home", locale: "en", sdp: "v=0" });
+  let n = 0;
+  const call = (name: string, args = {}) => f.provider.callTool(s.providerId, name, args, "read-" + ++n, "question");
+  const state = service["active"].get(s.sessionId)!;
+  const settled = spyOn(state.reads, "get"), pending = spyOn(state.reading, "get");
+  try {
+    await service.context(s.sessionId, "away");
+    f.provider.replay(s.providerId, delegationCreated("question", 100));
+    await service.drain(s.sessionId);
+    for (const [name, args] of [["agent_activity", {}], ["search_transcripts", { query: "board" }], ["conversation_messages", { conversationId: "worker" }]] as const) {
+      const normalized = board.normalize("away", name, args);
+      if (Array.isArray(normalized.roles)) normalized.roles.sort();
+      const key = name + ":" + JSON.stringify(normalized, Object.keys(normalized).sort());
+      const result = { speech: "cached worker", truncated: false };
+      state.reads.set(key, { name, arguments: normalized, result, atMs: now(), delegationId: "question" });
+      state.reading.set(key, Promise.resolve(result));
+      for (const input of [args, { ...args, project: "away", refresh: true }]) {
+        expect(await call(name, input)).toMatchObject({ status: "refused", code: "ORCHESTRATOR_ONLY", speech: expect.stringContaining("orchestrator_messages") });
+      }
+    }
+    expect(settled).not.toHaveBeenCalled(); expect(pending).not.toHaveBeenCalled(); expect(reads).toBe(0);
+    expect(await call("conversation_messages", { project: "home", conversationId: "worker" })).toMatchObject({ rows: [] });
+    expect(reads).toBe(2);
+    const first = await call("orchestrator_messages") as { before: string };
+    expect(first).toMatchObject({ speech: "first" });
+    seat = "second";
+    expect(await call("orchestrator_messages")).toMatchObject({ speech: "second" });
+    expect(await call("orchestrator_messages", { before: first.before })).toMatchObject({ status: "refused", code: "INVALID_CURSOR" });
+    seat = "held";
+    const waiting = call("orchestrator_messages", { refresh: true });
+    await reached.promise;
+    seat = "successor";
+    expect(await call("orchestrator_messages")).toMatchObject({ speech: "successor" });
+    held.resolve();
+    expect(await waiting).toMatchObject({ status: "refused", code: "STALE_SEAT" });
+    expect(await call("orchestrator_messages")).toMatchObject({ speech: "successor", repeated: true });
+  } finally { held.resolve(); settled.mockRestore(); pending.mockRestore(); await service.close(s.sessionId); }
+});
+
+test("the API never replays a predecessor from either the ledger or earlier read summaries", async () => {
+  const { CompanionBoardReads } = await import("./boardReads");
+  const now = () => Date.UTC(2026, 11, 1);
+  const f = fixture(undefined, undefined, now);
+  let seat = "predecessor";
+  const board = new CompanionBoardReads({
+    resolveProject: () => "away", recipient: () => seat,
+    call: async () => ({}), projectFor: async () => null,
+    seatMessages: async () => ({ shown: 1, speech: seat, more: true, before: "previous", truncated: true }),
+    review: () => { throw Error(); }, frame: async () => { throw Error(); },
+  });
+  const service = new CompanionLiveSessions(f.storage, f.admission, board, f.provider, { now, timers: false, key: () => "synthetic-credential" });
+  const s = await service.start({ project: "home", locale: "en", sdp: "v=0" });
+  const read = async (id: string, offset: number) => {
+    f.provider.responder = calling(functionCall(id, "orchestrator_messages", { project: "away" }));
+    f.provider.replay(s.providerId, delegationCreated(id, offset));
+    await service.drain(s.sessionId);
+    return JSON.parse(String(f.provider.requests.at(-1)!.input.find(item => item.type === "function_call_output")!.output));
+  };
+  try {
+    expect(await read("first", 100)).toMatchObject({ speech: "predecessor" });
+    seat = "successor";
+    expect(await read("second", 200)).toMatchObject({ speech: "successor" });
+    expect(JSON.stringify(f.provider.requests.at(-2)!.input)).not.toContain("predecessor");
+  } finally { await service.close(s.sessionId); }
+});
