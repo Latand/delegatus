@@ -8,7 +8,8 @@
    A request's time runs from the page issuing it to its last byte, so a wait
    for a free browser connection counts: the operator waits through it too.
    A request that failed counts the time until it did, and one still open
-   after the window's bounded drain counts its age so far; only the declared event
+   after the window's bounded drain counts its age so far. A non-2xx answer
+   left unread counts the wait to receive its status. Only the declared event
    streams (`CANDIDATE_BROWSER_STREAM_ROUTES`) stay open by design.
    Main-thread delay is bounded apart for the boot (navigation to a drawn
    board) and for operation after it. The server's own event loop is read
@@ -117,13 +118,15 @@ export interface BrowserWriters {
 /** Chromium's own ends of a request that say nothing about the server. */
 const BROWSER_NOT_A_FAILURE: ReadonlySet<string> = new Set(["net::ERR_ABORTED", "net::ERR_NETWORK_CHANGED"]);
 
-/** One ordinary API request: answered with `status`, or failed with `error` and status 0. */
+/** A body can fail after the server has already sent an HTTP status. */
 interface Request { route: string; files: boolean; status: number; ms: number; queuedMs: number; firstByteMs: number; at: number; error?: string }
 
 /** What the board driver keeps beside each view's reading. */
 export interface BrowserViewDiagnostics {
   view: number;
   hash: string;
+  inputs: Array<{ atUtcMs: number; wheelMs: number; totalMs: number }>;
+  nonSuccess: Array<{ route: string; status: number; count: number }>;
   slowest: Request[];
   opening: Request[];
   unfinished: Array<{ route: string; at: number; ageMs: number }>;
@@ -247,45 +250,55 @@ export async function measureBoardInBrowser(options: {
       });
       const page = await context.newPage();
       const requests: Request[] = [];
-      const failed: { route: string; error: string }[] = [];
       let navigatedAt = 0;
       /* Ordinary requests the page started and has not finished: what can
          hold a connection, and what an operator is still waiting for. */
-      const open = new Map<object, { route: string; at: number; startedAt: number }>();
+      const open = new Map<object, { route: string; at: number; startedAt: number; refusal?: Request }>();
       const tracking = { accepting: true };
       const ordinary = (url: URL) => url.pathname.startsWith("/api/") && !CANDIDATE_BROWSER_STREAM_ROUTES.has(url.pathname);
       page.on("request", (request) => {
         const url = new URL(request.url());
         if (tracking.accepting && ordinary(url)) open.set(request, { route: url.pathname, at: Date.now() - navigatedAt, startedAt: Date.now() });
       });
+      // Chromium may never emit requestfinished for an unread refusal. Keep
+      // the headers as a fallback. A successful body still has to finish.
+      page.on("response", (response) => {
+        if (response.ok()) return;
+        const request = response.request();
+        const started = open.get(request);
+        if (!started) return;
+        const timing = request.timing();
+        started.refusal = {
+          route: started.route, files: started.route === "/api/files", status: response.status(),
+          at: started.at, ms: Date.now() - started.startedAt,
+          queuedMs: Math.round(Math.max(0, timing.requestStart)),
+          firstByteMs: Math.round(Math.max(0, timing.responseStart)),
+        };
+      });
       page.on("requestfinished", async (request) => {
-        if (!open.has(request)) return;
-        const url = new URL(request.url());
-        if (!ordinary(url)) return;
+        const started = open.get(request);
+        if (!started) return;
         const timing = request.timing();
         const response = await request.response().catch(() => null);
+        if (!open.delete(request)) return;
         requests.push({
-          route: url.pathname,
-          files: url.pathname === "/api/files",
-          status: response?.status() ?? 0,
+          route: started.route,
+          files: started.route === "/api/files",
+          status: response?.status() ?? started.refusal?.status ?? 0,
           ms: Math.round(Math.max(0, timing.responseEnd)),
           queuedMs: Math.round(Math.max(0, timing.requestStart)),
           firstByteMs: Math.round(Math.max(0, timing.responseStart)),
           at: Math.round(timing.startTime - navigatedAt),
         });
-        open.delete(request);
       });
       page.on("requestfailed", (request) => {
         const started = open.get(request);
         if (!started) return;
         open.delete(request);
-        const url = new URL(request.url());
-        if (!ordinary(url)) return;
         const error = request.failure()?.errorText ?? "failed";
-        failed.push({ route: url.pathname, error });
-        /* However it ended, the page waited this long for it. */
-        const ms = started ? Date.now() - started.startedAt : 0;
-        requests.push({ route: url.pathname, files: url.pathname === "/api/files", status: 0, ms, queuedMs: 0, firstByteMs: 0, at: started?.at ?? 0, error });
+        const ms = Date.now() - started.startedAt;
+        requests.push({ route: started.route, files: started.route === "/api/files", status: started.refusal?.status ?? 0,
+          ms, queuedMs: 0, firstByteMs: 0, at: started.at, error });
       });
       navigatedAt = Date.now();
       const started = performance.now();
@@ -293,7 +306,7 @@ export async function measureBoardInBrowser(options: {
       const drawn = await page.waitForSelector("[data-kanban-board]", { timeout: 60_000 }).then(() => true, () => false);
       const readyMs = drawn ? Math.round(performance.now() - started) : Number.POSITIVE_INFINITY;
       const { drawnAt, timeOrigin } = await page.evaluate(() => ({ drawnAt: performance.now(), timeOrigin: performance.timeOrigin }));
-      return { index, context, page, pin, requests, failed, open, tracking, readyMs, drawnAt, timeOrigin, staleSeen: 0, lostSeen: 0, inputs: [] as number[] };
+      return { index, context, page, pin, requests, open, tracking, readyMs, drawnAt, timeOrigin, staleSeen: 0, lostSeen: 0, inputs: [] as BrowserViewDiagnostics["inputs"] };
     }));
     writers = startWriters(options.writers, process.pid);
     /* The server's operation is read from here on; its opening until here. */
@@ -304,10 +317,12 @@ export async function measureBoardInBrowser(options: {
       options.onOperating?.(windowMs - settleMs);
     }, settleMs);
     const input = async (view: (typeof views)[number]) => {
+      const atUtcMs = Date.now();
       const inputStarted = performance.now();
       await view.page.mouse.wheel(0, 240);
+      const wheelMs = Math.round(performance.now() - inputStarted);
       await view.page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => resolve(null))));
-      view.inputs.push(Math.round(performance.now() - inputStarted));
+      view.inputs.push({ atUtcMs, wheelMs, totalMs: Math.round(performance.now() - inputStarted) });
     };
     /* The page opens the pin and then names it canonically, `#c=<id>`. */
     const holdsSelection = async (view: (typeof views)[number]) => {
@@ -337,7 +352,7 @@ export async function measureBoardInBrowser(options: {
     writers = null;
     /* The server's own account of the two spans, asked once the load is over. */
     const closedLoopAt = Date.now();
-    while (views.some(view => view.open.size > 0) && performance.now() < drainDeadline) {
+    while (views.some(view => [...view.open.values()].some(request => !request.refusal)) && performance.now() < drainDeadline) {
       await Bun.sleep(25);
     }
     const opened = await options.server?.read(openedAt, operatingAt) ?? null;
@@ -375,7 +390,23 @@ export async function measureBoardInBrowser(options: {
       });
       const stillSelected = await holdsSelection(view);
       if (await view.page.locator("[data-stale-focus-notice]").count()) view.staleSeen += 1;
-      const answered = view.requests.filter((request) => request.files && request.status >= 200 && request.status < 400);
+      const cards = await view.page.locator("[data-kanban-card]").count();
+      const answered = view.requests.filter((request) => request.files && !request.error && request.status >= 200 && request.status < 400);
+      // Count only completed file responses above. Settle each remaining
+      // refusal once, even if a late browser event follows the drain.
+      for (const [request, started] of view.open) {
+        if (!started.refusal) continue;
+        view.requests.push(started.refusal);
+        view.open.delete(request);
+      }
+      const statuses = new Map<string, BrowserViewDiagnostics["nonSuccess"][number]>();
+      for (const { route, status } of view.requests) {
+        if (!status || (status >= 200 && status < 300)) continue;
+        const key = `${route} ${status}`;
+        const group = statuses.get(key) ?? { route, status, count: 0 };
+        group.count++;
+        statuses.set(key, group);
+      }
       /* Boundary requests still open after the drain retain their elapsed age. */
       const closedAt = Date.now();
       const unfinished = [...view.open.values()].map((request) => ({ route: request.route, at: request.at, ageMs: closedAt - request.startedAt }));
@@ -387,14 +418,15 @@ export async function measureBoardInBrowser(options: {
          choice, and a request Chromium drops because the machine's network
          interfaces changed is the host's; the time of either is still
          counted above. A 5xx or any other failure is an error. */
-      const failedRequest = (request: Request) => request.status >= 500
-        || (request.status === 0 && !BROWSER_NOT_A_FAILURE.has(request.error ?? ""));
-      const errors = view.requests.filter((request) => request.files && failedRequest(request)).length;
-      const otherErrors = view.requests.filter((request) => !request.files && failedRequest(request));
+      const failures = view.requests.filter(request => request.status >= 500
+        || (request.error !== undefined ? !BROWSER_NOT_A_FAILURE.has(request.error) : request.status === 0));
+      const failureReason = (request: Request) => request.status >= 500 ? `HTTP ${request.status}` : request.error ?? "failed";
+      const errors = failures.filter(request => request.files).length;
+      const otherErrors = failures.filter(request => !request.files);
       readings.push({
         view: view.index,
         readyMs: view.readyMs,
-        cards: await view.page.locator("[data-kanban-card]").count(),
+        cards,
         selection: { stillSelected, checksLost: view.lostSeen, staleNoticeSeen: view.staleSeen },
         files: {
           answered: answered.length,
@@ -409,26 +441,25 @@ export async function measureBoardInBrowser(options: {
           maxMs: Math.round(Math.max(0, ...timed.map((request) => request.ms))),
           slowestRoute: slowestTimed?.route ?? null,
           errors: otherErrors.length,
-          firstError: otherErrors[0] ? `${otherErrors[0].route} ${otherErrors[0].status ? `HTTP ${otherErrors[0].status}` : otherErrors[0].error}` : null,
+          firstError: otherErrors[0] ? `${otherErrors[0].route} ${failureReason(otherErrors[0])}` : null,
           unfinished: unfinished.length,
         },
         lag: {
           bootMaxMs: Math.round(Math.max(0, ...bootLags)),
           samples: operatingLags.length, p95Ms: percentile(operatingLags, 0.95), maxMs: Math.round(Math.max(0, ...operatingLags)),
         },
-        inputMs: view.inputs,
+        inputMs: view.inputs.map(input => input.totalMs),
       });
       diagnostics.push({
         view: view.index,
         hash: hash.replace(view.pin.conversationId, "<selected>").replace(view.pin.path, "<selected>"),
+        inputs: view.inputs,
+        nonSuccess: [...statuses.values()],
         slowest: slowest.slice(0, 5),
         opening: [...view.requests].sort((a, b) => a.at - b.at).slice(0, 60),
         unfinished: [...unfinished].sort((a, b) => a.at - b.at).slice(0, 10),
         /* A failed request, and an answer the server refused, with its status. */
-        failures: [
-          ...view.failed.filter((failure) => !BROWSER_NOT_A_FAILURE.has(failure.error)),
-          ...view.requests.filter((request) => request.status >= 500).map((request) => ({ route: request.route, error: `HTTP ${request.status}` })),
-        ].slice(0, 5),
+        failures: failures.slice(0, 5).map(request => ({ route: request.route, error: failureReason(request) })),
         document: documentTiming,
         assets,
       });
