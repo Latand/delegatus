@@ -151,6 +151,7 @@ beforeEach(() => {
     if (url.startsWith("/api/orchestrator/seat/status")) {
       return new Response(JSON.stringify({ project: PROJECT, designated: true, conversationId: SEAT, engine: "claude", model: "opus", accountId: "spare", rotation: null, context: null }));
     }
+    if (url.startsWith("/api/conversations/entry?")) return Response.json({ file: seatFile, attention: { complete: true } });
     return new Response(JSON.stringify({}), { status: 200, headers: { "content-type": "application/json" } });
   }) as unknown as typeof fetch;
 });

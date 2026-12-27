@@ -68,6 +68,8 @@ mock.module("@/hooks/useRuntime", () => ({
   useRuntimeFlow: () => null,
   refreshRuntime: () => Promise.resolve(false),
 }));
+/* The seat's own conversation as the server describes it on each read. */
+let entryFile: FileEntry;
 /* The transcript lines the seat's feed reads; empty unless a case writes one. */
 let tailLines: string[] = [];
 mock.module("@/hooks/useLogTail", () => ({
@@ -137,11 +139,13 @@ const realFetch = globalThis.fetch;
 beforeEach(() => {
   dom.localStorage.clear();
   dom.sessionStorage.clear();
+  entryFile = seatFile;
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url.startsWith("/api/orchestrator/seat/status")) {
       return { ok: true, status: 200, json: async () => ({ project: PROJECT, designated: true, conversationId: CONVERSATION, engine: "claude", model: "opus", accountId: "spare", rotation: null, context: null }) } as Response;
     }
+    if (url.startsWith("/api/conversations/entry?")) return Response.json({ file: entryFile, attention: { complete: true } });
     return { ok: true, status: 200, json: async () => ({}), text: async () => "" } as Response;
   }) as typeof fetch;
 });
@@ -155,6 +159,12 @@ afterEach(() => {
   tailLines = [];
   setLocale("en");
 });
+
+/** An open seat reads its conversation again within six seconds. */
+async function nextEntryRead(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 6_100));
+  await settle();
+}
 
 async function settle(): Promise<void> {
   for (let round = 0; round < 4; round += 1) await Promise.resolve();
@@ -213,18 +223,8 @@ test("the folded bar keeps the seat's state and the marker for a reply that land
   expect(marker()).toBeNull();
 
   /* A reply lands while the panel is away. */
-  const roots2 = [...roots];
-  flushSync(() => roots2[0]!.render(
-    <KanbanSeat
-      project={PROJECT}
-      projectName="Atlas"
-      projectCwd="/repos/atlas"
-      files={[{ ...seatFile, lastAssistantMessageAt: LAST_REPLY + 60, mtime: LAST_REPLY + 60 } as FileEntry]}
-      boardId="board"
-      seatRead={seatRead}
-    />,
-  ));
-  await settle();
+  entryFile = { ...seatFile, lastAssistantMessageAt: LAST_REPLY + 60, mtime: LAST_REPLY + 60 };
+  await nextEntryRead();
   expect(marker()?.textContent).toContain(translate("en", "orchPanel.seatUnreadReply"));
 
   /* Unfolding reads it, so the marker is gone when it folds again. */
@@ -232,7 +232,7 @@ test("the folded bar keeps the seat's state and the marker for a reply that land
   await settle();
   click(foldButton(host));
   expect(marker()).toBeNull();
-});
+}, 20_000);
 
 test("a draft typed into the seat's composer survives a fold and an unfold", async () => {
   const host = mountSeat();
@@ -286,10 +286,10 @@ test("a folded seat whose read lands after the first render marks nothing until 
   expect(marker()).toBeNull();
 
   /* Only now does a reply land — that one is unread. */
-  render(seatRead, [{ ...seatFile, lastAssistantMessageAt: LAST_REPLY + 60, mtime: LAST_REPLY + 60 } as FileEntry]);
-  await settle();
+  entryFile = { ...seatFile, lastAssistantMessageAt: LAST_REPLY + 60, mtime: LAST_REPLY + 60 };
+  await nextEntryRead();
   expect(marker()?.textContent).toContain(translate("en", "orchPanel.seatUnreadReply"));
-});
+}, 20_000);
 
 /* ── #1841: placement, the collapsed shapes, and Previous seats ─────────── */
 
@@ -877,6 +877,7 @@ const ORCHESTRATOR_WORD = /orchestrator|оркестр/i;
 
 function mountRotated(project: string, projectName: string): HTMLElement {
   const file = { ...seatFile, project, proc: "done", pid: null, activity: "idle", title: "Watch every seat" } as unknown as FileEntry;
+  entryFile = file;
   const rotated = withPrevious([{ ...PREVIOUS[0], title: null, taskId: null, hasNotes: false }], null) as unknown as { status: { seat: object } };
   const read = { ...(seatRead as unknown as object), status: { ...rotated.status, seat: { ...rotated.status.seat, project, predecessorConversationId: "conversation_prev_new" } } } as never;
   const host = dom.document.createElement("div");
