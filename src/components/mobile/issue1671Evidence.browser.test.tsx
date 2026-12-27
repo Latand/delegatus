@@ -15779,13 +15779,12 @@ describe("memory source settings", () => {
             const paused = stored !== "engines";
             await page.goto(`${server.base}?scenario=memory-settings&header=1`);
             await page.locator(phone ? '[data-mobile2-open="menu"]' : "[data-rail-menu]").first().click();
+            const settled = page.waitForResponse((response) => response.url().includes("/api/memory/settings"));
             await page.locator(phone ? '[data-mobile2-menu-row="settings"]' : "[data-rail-menu-settings]").first().click();
             const container = phone ? "[data-mobile2-sheet='settings']" : "[data-settings-window]";
             const entry = page.locator(phone ? `${container} [data-mobile2-menu-row="memory"]` : "[data-rail-menu-memory]").first();
-            if (state === "import-finished") {
-              await page.locator(`${container} [data-memory-state="working"]`).first().waitFor();
-              await seedMemorySourceState(stored);
-            }
+            await settled;
+            if (state === "import-finished") await seedMemorySourceState(stored);
             await entry.click();
             await page.locator(`[data-memory-page][data-memory-tone="${paused ? "paused" : available ? "working" : "unknown"}"]`).waitFor({ timeout: 5_000 });
             /* The installation's switch below, through its real route: on exactly while the page says it pauses picking. */
