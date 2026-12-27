@@ -51,19 +51,19 @@ export function firstPhoneCards(board: Pick<FilesResponse, "files" | "tasks" | "
   const attention = overview ? overviewAttention(files, pipelines, now, [])
     : buildMobileBoard({ files, pipelines: surface, project, now }).needsYou
       .map(item => item.kind === "conversation" ? attentionKey.conversation(item.path) : attentionKey.pipeline(item.id));
-  const column = buildPhoneKanban({ model, attention, now }).columns[status];
+  const column = buildPhoneKanban({ model, attention }).columns[status];
   const cards = [];
   const firstUnlinked = column.unlinked[0]?.key;
   for (const row of [...column.pinned, ...column.cards, ...column.unlinked].slice(0, 12)) {
     const { key, card, kind } = row;
     const item = row.resolve();
     const target = kind === "task" ? ["task", card.task?.id]
-      : kind === "pipeline" && item.shown ? ["pipeline", item.shown.pipeline.id]
+      : kind === "pipeline" && item.card.pipelines[0] ? ["pipeline", item.card.pipelines[0].pipeline.id]
       : ["c", item.firstAgent?.conversationId];
     if (!target[1] || !card.title || card.titlePending) break;
     const { title, ...rows } = firstPhoneCardRows(t, locale, item, now, board.workLinks);
     cards.push({ key, href: `#${target[0]}=${encodeURIComponent(target[1])}`, title: title.slice(0, 600), ...rows,
-      color: item.edge ? null : card.color, projectName: overview ? board.projectDisplayNames?.[card.project] : undefined,
+      color: card.color, projectName: overview ? board.projectDisplayNames?.[card.project] : undefined,
       heading: key === firstUnlinked ? t("kanban.notOnTask", { count: column.unlinked.length }) : undefined });
   }
   return { project, status, cards };

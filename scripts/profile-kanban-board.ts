@@ -23,11 +23,19 @@
  *             (`PROFILE_CPU`, default 4). Frames per second, long tasks and React
  *             commits per event are kept.
  *
+ * - `open`  — cards of the board opened and closed one at a time, each to the
+ *             second frame after the press: twelve on the desktop; on the
+ *             phone the Assigned cards, three rounds of them, with the CPU
+ *             throttled (`PROFILE_CPU`). A phone tree
+ *             whose card leads to a screen of its own is timed to that screen.
+ *
  * Diagnostics, all opt-in so a timing run stays a timing run:
  * `PROFILE_RENDERS=1` names the components that re-rendered per event and the
  * props that changed on them; `PROFILE_TRACE=1` adds a browser trace (layout,
  * style, paint, compositing) of the stream window; `PROFILE_CSS` injects rules
  * after load to switch a suspect off and read what that gives back.
+ * The desktop's cards start closed, as in the product; `PROFILE_CARDS=open`
+ * starts every one of them opened, the board's worst case.
  * `PROFILE_WIDTH=390` measures the phone viewport. `PROFILE_LATENCY=1` adds
  * three streaming rename/move rounds after a 40 s warm stream (override with
  * `PROFILE_WARM_SECONDS`) and one quiet round. `PROFILE_FIXTURE` lets a pair
@@ -79,7 +87,8 @@ fixture = fixture.replace("Object.assign(window, { evidence });", `Object.assign
 const stage = path.join(repo, ".artifacts/profile-kanban");
 fs.mkdirSync(stage, { recursive: true });
 const fixturePath = path.join(stage, "fixture.tsx");
-fs.writeFileSync(fixturePath, fixture);
+/* The staged copy lives outside the component directory, so what the fixture imports beside itself is named in full. */
+fs.writeFileSync(fixturePath, fixture.replaceAll(' from "./', ' from "@/components/kanban/'));
 /* The evidence builder stubs server actions the way Next does for the client
    bundle (#2009); a plain browser build fails on the first Node import. */
 const build = Bun.spawnSync([
@@ -211,7 +220,7 @@ try {
       onCommitFiberUnmount: () => {}, onPostCommitFiberRoot: () => {},
     };
   });
-  await page.goto(`http://127.0.0.1:${server.port}/?scenario=pipelines&streaming=1${process.env.PROFILE_RENDERS ? "&renders=1" : ""}`);
+  await page.goto(`http://127.0.0.1:${server.port}/?scenario=pipelines&streaming=1${process.env.PROFILE_CARDS === "open" ? "" : "&cards=closed"}${process.env.PROFILE_RENDERS ? "&renders=1" : ""}`);
   try {
     await page.waitForSelector(cardSelector, { state: "attached", timeout: 60_000 });
   } catch (error) {
@@ -391,7 +400,7 @@ try {
   const presence = await page.evaluate(() => {
     const posts = (window as unknown as { evidence: { presence: Array<{ visiblePaths: string[] }> } }).evidence.presence;
     const last = posts[posts.length - 1] ?? null;
-    const tiles = [...document.querySelectorAll<HTMLElement>("[data-kanban-board] .tile[data-member]")].map((tile) => {
+    const tiles = [...document.querySelectorAll<HTMLElement>("[data-kanban-board] .card [data-member]")].map((tile) => {
       const card = tile.closest<HTMLElement>(".card")!;
       const body = card.closest<HTMLElement>(".col-body")!.getBoundingClientRect();
       const rect = card.getBoundingClientRect();
@@ -406,6 +415,50 @@ try {
     getBoundingClientRectSelfMs: Math.round(selfMs(scrollProfile as never, "getBoundingClientRect")),
     presence,
   };
+  /* ── open: one card at a time, each measured from the press to the second
+     frame after it, so its render, layout and paint are inside. ─────────── */
+  {
+    if (phone) await cdp.send("Emulation.setCPUThrottlingRate", { rate: cpuRate });
+    await start();
+    const opened = await page.evaluate(async (phone) => {
+      const column = '[data-phone-kanban-column="assigned"] [data-phone-card^="task:"]';
+      const inPlace = !phone || Boolean(document.querySelector(`${column} [data-phone-card-title][aria-expanded]`));
+      const keys = phone && !inPlace ? [...document.querySelectorAll<HTMLElement>(column)].map((card) => card.dataset.phoneCard!) : [];
+      const rounds = <T,>(cards: T[]) => (phone ? [...cards, ...cards, ...cards] : cards);
+      const buttons = phone
+        ? [...document.querySelectorAll<HTMLElement>(`${column} [data-phone-card-title]`)]
+        : [...document.querySelectorAll<HTMLElement>("[data-kanban-board] .card :is(.fold, .title-trigger)[aria-expanded]")].slice(0, 12);
+      const press = async (button: HTMLElement, arrived: () => boolean = () => true) => {
+        const begin = performance.now();
+        button.click();
+        for (let frame = 0; frame < 120 && !arrived(); frame++) await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
+        if (!arrived()) throw new Error("a press opened nothing");
+        for (let frame = 0; frame < 2; frame++) await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
+        const ms = performance.now() - begin;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        return ms;
+      };
+      const openMs: number[] = [];
+      const closeMs: number[] = [];
+      if (inPlace) for (const button of rounds(buttons)) {
+        openMs.push(await press(button));
+        closeMs.push(await press(button));
+      } else for (const key of rounds(keys)) {
+        const screen = () => document.querySelector(`[data-phone-task-body="${key.slice(5)}"]`);
+        openMs.push(await press(document.querySelector<HTMLElement>(`[data-phone-card="${key}"]`)!, () => Boolean(screen())));
+        closeMs.push(await press(document.querySelector<HTMLElement>("[data-mobile2-back]")!, () => !screen()));
+      }
+      return { openMs, closeMs, inPlace };
+    }, phone);
+    const pressed = await stop();
+    if (phone) await cdp.send("Emulation.setCPUThrottlingRate", { rate: 1 });
+    const median = (values: number[]) => Math.round([...values].sort((a, b) => a - b)[Math.floor(values.length / 2)] ?? -1);
+    results.open = {
+      inPlace: opened.inPlace, samples: opened.openMs.map(Math.round), cards: opened.openMs.length, openMedianMs: median(opened.openMs), openMaxMs: Math.round(Math.max(...opened.openMs)),
+      closeMedianMs: median(opened.closeMs), closeMaxMs: Math.round(Math.max(...opened.closeMs)),
+      longTasks: pressed.longTasks.length, longTaskMaxMs: Math.round(Math.max(0, ...pressed.longTasks.map((entry) => entry.ms))), commits: pressed.commits,
+    };
+  }
   /* ── switch (#2218): to a board with no cards and back to the full one, the
      CPU throttled. `paintMs` is the first frame that shows a card, `settleMs`
      the last React commit before the board has been quiet for 400 ms. ───── */
@@ -481,7 +534,7 @@ try {
             w.evidence.setTaskStatus("t-pending", status);
           }
           if (sentAt >= 0) {
-            const renamed = document.querySelector(phone ? '[data-phone-card="task:t-export"] [data-phone-card-title]' : '.card[data-id="task:t-export"] .title');
+            const renamed = document.querySelector(phone ? '[data-phone-card="task:t-export"] [data-phone-card-title]' : '.card[data-id="task:t-export"] :is(.title, .bc-title)');
             const moved = document.querySelector(phone ? '[data-phone-card="task:t-pending"]' : '.card[data-id="task:t-pending"]');
             const column = moved?.closest<HTMLElement>(phone ? "[data-phone-kanban-column]" : ".column");
             if (renameMs < 0 && renamed?.textContent?.includes(title)) renameMs = at - sentAt;

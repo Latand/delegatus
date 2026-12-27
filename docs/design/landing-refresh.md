@@ -271,7 +271,7 @@ omissions, to be listed in the landing README:
   readable messages (the builder measures; the phone keeps it);
 - the draft's intro paragraph and «Its instructions» row on the desktop stage
   (the title, the Runs on box and the button stay);
-- the column jump strip and the column widen controls' hover states.
+- the column widen controls' hover states.
 
 The product's exact strings for the drawn words, en / uk:
 

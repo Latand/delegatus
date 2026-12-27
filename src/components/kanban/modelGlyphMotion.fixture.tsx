@@ -331,7 +331,7 @@ function useBoard() {
    fold it again. */
 const OPEN_CARD = "t-rework";
 const OPEN_PRESSES = [
-  `[data-kanban-card="task:${OPEN_CARD}"] button.icon-btn.fold[aria-expanded="false"]`,
+  `[data-kanban-card="task:${OPEN_CARD}"] .title-trigger[aria-expanded="false"]`,
 ];
 function useOpenCard() {
   useEffect(() => {

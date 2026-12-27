@@ -479,6 +479,11 @@ local lanes as today and the remote ones after them.
 
 ## 8. The phone at 390 px
 
+> Today a peer's card, on the desktop and the phone alike, is the board's own
+> card with the pinstripe, the chain of the lane that machine sent
+> (`remoteFace` in `cardFace.ts`) and a "Managed on {host}" line,
+> `[data-remote-line]` (`board-rewrite/README.md`, "The phone").
+
 - **Board card** (`MobileKanban.tsx:363-481`, about 358 px wide): the
   `.remote-surface` stripe and the inset tinted line; the card-density lane
   line (`:425`) from the remote summary; then a passive host line

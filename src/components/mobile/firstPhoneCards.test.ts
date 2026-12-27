@@ -38,18 +38,15 @@ function open(status: TaskStatus, board: { tasks?: BoardTask[]; pipelines?: Pipe
 const words = (boxes: readonly FirstBox[]): string => boxes.map((box) => box.t ?? words(box.b ?? [])).filter(Boolean).join(" ");
 const has = (boxes: readonly FirstBox[], name: string): boolean => boxes.some((box) => box.c?.split(" ").includes(name) || has(box.b ?? [], name));
 
-test("a running task's card carries its state, its stage chain and its pull request", () => {
+test("a running task reserves its current stage, age and next stage", () => {
   const [card] = open("assigned", {
     tasks: [task("one", "assigned", { icon: "wrench", note: { text: "Wait for the export", updatedAt: ago(120), by: "agent" } as unknown as BoardTask["note"] })],
     pipelines: [lane("lane-one", "one")],
     workLinks: { tasks: {}, pipelines: { "lane-one": { noPr: false, links: [{ repository: "example/repo", number: 71, kind: "pr" }, { repository: "example/repo", number: 9, kind: "issue" }] } } } as unknown as Parameters<typeof firstPhoneCards>[0]["workLinks"],
   });
-  expect(card).toMatchObject({ title: "Task one", href: "#task=one", icon: true, frame: null, foot: [], heading: undefined });
-  expect(has(card!.rows, "card-state")).toBe(true);
-  expect(has(card!.rows, "pb-pills")).toBe(true);
-  expect(words(card!.rows)).toContain("Implement → +1");
-  expect(words(card!.rows)).toContain("Wait for the export");
-  expect(words(card!.rows)).toContain("#71 +1");
+  expect(card).toMatchObject({ title: "Task one", href: "#task=one", icon: true, heading: undefined });
+  expect(has(card!.rows, "bc-chain")).toBe(true);
+  expect(words(card!.rows)).toMatch(/implement.*5.*review/i);
 });
 
 test("the rows and their ages are written in the reader's language", () => {
@@ -62,26 +59,25 @@ test("the rows and their ages are written in the reader's language", () => {
 
 test("a finished lane takes one quiet line", () => {
   const [card] = open("done", { tasks: [task("one", "done", { doneAt: ago(60) })], pipelines: [lane("lane-one", "one", { state: "completed", cursor: null, closedAt: ago(60) } as Partial<Pipeline>)] });
-  expect(has(card!.rows, "pb-ended")).toBe(true);
-  expect(has(card!.rows, "pb-pills")).toBe(false);
+  expect(words(card!.rows)).toMatch(/finished|done|completed/i);
+  expect(has(card!.rows, "bc-head")).toBe(false);
 });
 
 test("a task nobody started draws no state line, and a task without an icon keeps no place for one", () => {
   const [card] = open("inbox", { tasks: [task("one", "inbox", { text: "Zzyzx" })] });
-  expect(has(card!.rows, "card-state")).toBe(false);
+  expect(has(card!.rows, "bc-plain")).toBe(false);
   expect(card!.icon).toBe(false);
 });
 
-test("a conversation that asks keeps the room of its Dismiss, and one on no task stands under its heading", () => {
+test("a conversation that asks keeps the room of its answer, and one on no task stands under its heading", () => {
   const question = { kind: "question", toolUseId: "tool-one", transcriptPath: "/fixture/loose.jsonl", pid: 1, askedAt: ago(300), questions: [{ question: "Which ledger?", header: "Ledger", multiSelect: false, options: [] }] };
   const cards = open("inbox", { tasks: [task("one", "inbox")], files: [
     loose({ pendingQuestion: question as unknown as FileEntry["pendingQuestion"] }), loose({ path: "/fixture/quiet.jsonl", conversationId: "conversation_quiet", title: "Read the ledger", name: "quiet" }),
   ] });
   const asking = cards.find((card) => card.href === "#c=conversation_loose")!;
-  expect(asking.dismiss).toBe(true);
-  expect(asking.frame).not.toBeNull();
+  expect(has(asking.rows, "bc-answer")).toBe(true);
   expect(words(asking.rows)).toContain("Which ledger?");
-  expect(asking.badges).toHaveLength(1);
+  expect(has(asking.rows, "bc-plain")).toBe(true);
   expect(cards.filter((card) => card.heading).map((card) => card.href)).toEqual(["#c=conversation_quiet"]);
 });
 

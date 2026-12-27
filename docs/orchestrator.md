@@ -216,7 +216,7 @@ the rotation was recorded under, whoever sends the retry.
 | --- | --- | --- |
 | Orchestrator panel | Above the board by default, or at the side, per project | The seat's conversation: who holds it, its context reading, **Rotate**, the **Decisions** tab, the **Reports** log and the composer you talk to it in. |
 | Board | The project's canvas | Four columns of task cards, with the agents and pipelines working each one. |
-| Pipelines | A row on the task card | A declared chain of stages in one worktree, opened as the stage graph; skip, retry and close are in the card's ⋯ ([docs/pipelines.md](pipelines.md)). |
+| Pipelines | A chain on the task card | A declared chain of stages in one worktree, opened as the stage graph; skip, retry and close are in the card's ⋯ ([docs/pipelines.md](pipelines.md)). |
 | Needs you | The board header, toasts and the panel's badge | One queue of everything waiting on you, across every project. |
 | Telegram | The sidebar's system block | Connect a bot or your own account; independent of the orchestrator's own channels ([Telegram](guide/telegram.md)). |
 | Phone | The **Orchestrator** card on the phone board | The same seat, the same composer, the same queue ([From your phone](guide/phone.md)). |

@@ -346,6 +346,11 @@ above where the critique of the prototypes (lane 23485fd0, attempt 2) asked:
   carries a count of its own, and the board opens the agent on every one.
 - **‹ › only with two or more agents,** at the right end of the list's head at
   every width.
+- **Over a task's conversation the column is the task's own list** (2026-12,
+  `docs/design/board-rewrite/README.md`, "Beside the conversation"): 272 px wide,
+  240 px in a narrow window. ‹ › walk that list and stop at its ends. Alt+J and
+  Alt+K still go round the open agents, those of other tasks too, which stand
+  under the task's list.
 - **The margins hold no board text.** The board region under the window is a
   flat field in the canvas colour, and the scrim over the whole page dims it,
   the header and the sidebar the same.

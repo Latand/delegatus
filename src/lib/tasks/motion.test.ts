@@ -36,6 +36,17 @@ test("an open operator-held step carries its note and age into shared motion", (
   expect(taskMotion({ ...facts, steps: [{ ...steps[0]!, open: false }] }, NOW).key).toBe("stopped");
 });
 
+test("a publication or a CPU queue yields to live work and an ask, and outranks a declared reason", () => {
+  const laneWait = { reason: "publishing" as const, since: "2026-10-02T09:50:00.000Z" };
+  expect(taskMotion({ ...facts, laneWait, pipelines: [{ state: "running" }] }, NOW)).toMatchObject({ key: "waiting", reason: "publishing", since: laneWait.since, holdStillSet: false });
+  expect(taskMotion({ ...facts, laneWait: { reason: "cpu-queue", since: null }, hold: hold("worker") }, NOW)).toMatchObject({ key: "waiting", reason: "cpu-queue", holdStillSet: true });
+  expect(taskMotion({ ...facts, laneWait, working: 1 }, NOW).key).toBe("working");
+  expect(taskMotion({ ...facts, laneWait, needsYou: true }, NOW).key).toBe("needs-you");
+  /* A task moved to Done keeps that word, unless a step of it is still open. */
+  expect(taskMotion({ ...facts, status: "done", laneWait }, NOW).key).toBe("done");
+  expect(taskMotion({ ...facts, status: "done", laneWait, steps: [{ open: true, motion: "waiting" }] }, NOW)).toMatchObject({ key: "waiting", reason: "publishing" });
+});
+
 test("working step evidence must still be open", () => {
   const step = { open: false, motion: "working" as const };
   expect(taskMotion({ ...facts, status: "done", steps: [step] }, NOW).key).toBe("done");

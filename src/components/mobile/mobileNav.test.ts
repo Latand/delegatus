@@ -614,6 +614,21 @@ describe("traversals", () => {
     expect(nav.land(b.state(), event)).toBe(landing);
   });
 
+  test("another conversation opened from a sheet over this one: the sheet's pop brings nothing back on screen", async () => {
+    const { nav, b } = phone();
+    nav.push({ kind: "chat", id: "/repo/c1.jsonl" });
+    nav.openSheet("talks");
+    const landings: ReturnType<typeof nav.land>[] = [];
+    const land = nav.land;
+    nav.land = (state, event) => { const landing = land.call(nav, state, event); landings.push(landing); return landing; };
+    nav.closeSheet();
+    nav.replace({ kind: "chat", id: "/repo/c2.jsonl" });
+    await settle();
+    expect(landings.map((landing) => landing.kind === "phone" && landing.topChanged)).toEqual([false]);
+    expect(topScreen(nav.getState())).toEqual({ kind: "chat", id: "/repo/c2.jsonl" });
+    expect(readMobileNavEntry(b.state())?.stack.at(-1)).toEqual({ kind: "chat", id: "/repo/c2.jsonl" });
+  });
+
   test("a link the store did not write, from a task: the conversation it opens takes its entry, and Back returns to the task", () => {
     const { nav, b } = phone();
     nav.push({ kind: "task", id: "t1" });

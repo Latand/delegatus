@@ -205,7 +205,7 @@ test("Start's accessible name begins with the words it shows, on the board and t
     ["Starting…", "Starting… · CSV export fails on large projects"],
     ["Запустити", "Запустити · CSV export fails on large projects"],
     ["Запускаю…", "Запускаю… · CSV export fails on large projects"],
-    ["Запустити пайплайн", "Запустити пайплайн · CSV export fails on large projects"],
+    ["Запустити конвеєр", "Запустити конвеєр · CSV export fails on large projects"],
     ["Запускаю…", "Запускаю… · CSV export fails on large projects"],
   ]);
 });

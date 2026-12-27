@@ -11,7 +11,7 @@ import { agentRegistry } from "@/lib/agent/registry";
 import { SEAT_DECISIONS_COLLECTION } from "@/lib/prototypeReview/seatRounds";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { ArchiveWorkerError, archiveWorkerFailure } from "@/lib/pipelines/archiveReader";
-import { pipelineRegistryHealthAsync } from "@/lib/pipelines/store";
+import { pipelineRegistryHealthAsync, pipelineStandingDigest } from "@/lib/pipelines/store";
 import { bridgeReportLogSignature } from "@/lib/bridge/store";
 import { stateDir, statePath } from "@/lib/configDir";
 import { isDiskFullError, noteStateCommit, noteStateDiskFull, stateWriteHealth, STATE_DISK_FULL_FLOOR_BYTES, type StateWriteHealth } from "@/lib/state/diskFull";
@@ -911,7 +911,8 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
     const registryIssues = await withViewerOperation("files.health", pipelineRegistryHealthAsync)
       .catch(error => { if (error instanceof ArchiveWorkerError) return null; throw error; });
     const archiveWorker = archiveWorkerFailure();
-    return Response.json({ ...currentWriteHealth(), registryIssues, ...(archiveWorker ? { archiveWorker } : {}) }, { headers: { "Cache-Control": "no-store" } });
+    const laneStanding = registryIssues === null ? null : await withViewerOperation("files.lane-standing", pipelineStandingDigest).catch(() => null);
+    return Response.json({ ...currentWriteHealth(), registryIssues, ...(laneStanding ? { laneStanding } : {}), ...(archiveWorker ? { archiveWorker } : {}) }, { headers: { "Cache-Control": "no-store" } });
   }
   const browser = request instanceof NextRequest ? request : new NextRequest(request.url, { headers: request.headers });
   const notices = skipBootstrap || keysOwnerGate(browser) ? undefined : await secretRequestNotices();

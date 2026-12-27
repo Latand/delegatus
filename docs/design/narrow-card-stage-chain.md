@@ -1,5 +1,9 @@
 # Narrow card: the pipeline stages as one vertical chain
 
+> **On the desktop this card is replaced** by the stage chain
+> ([board-rewrite](board-rewrite/README.md)). The vertical chain below is still
+> what the phone's task screen draws.
+
 ## Originating requirement
 
 Operator, 2026-09-30, in Russian, verbatim, with a screenshot:

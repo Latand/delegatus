@@ -70,8 +70,8 @@ export interface KanbanWideState {
   widen(status: TaskStatus): void;
   /** Back to the default layout, unpinning. */
   narrow(): void;
-  /** Pin or unpin the wide shelf. */
-  togglePin(): void;
+  /** Widen a shelf and keep it wide, or let go of one already kept: it stays wide until the next work in Assigned. */
+  keepWide(status: TaskStatus): void;
   /** Work in Assigned narrows an unpinned wide shelf. */
   workInAssigned(): void;
   /** Widen a narrow column on the board's own initiative (an agent focused
@@ -98,15 +98,10 @@ export function useKanbanWide(): KanbanWideState {
     setTransient(null);
     if (readPinned()) writePinned(null);
   }, []);
-  const togglePin = useCallback(() => {
-    const current = readPinned();
-    if (current) {
-      /* Unpinning keeps the column wide until the next work in Assigned. */
-      setTransient(current);
-      writePinned(null);
-    } else if (transientRef.current) {
-      writePinned(transientRef.current);
-    }
+  const keepWide = useCallback((status: TaskStatus) => {
+    if (status === "assigned") return;
+    setTransient(status);
+    writePinned(readPinned() === status ? null : status);
   }, []);
   const workInAssigned = useCallback(() => {
     if (!readPinned()) setTransient(null);
@@ -117,5 +112,5 @@ export function useKanbanWide(): KanbanWideState {
     if (current ? current === status : status === "assigned") return;
     widen(status);
   }, [widen]);
-  return { wide, pinned, widen, narrow, togglePin, workInAssigned, widenIfNarrow };
+  return { wide, pinned, widen, narrow, keepWide, workInAssigned, widenIfNarrow };
 }

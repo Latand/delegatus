@@ -40,7 +40,7 @@ export function motionParts(t: TFunction, locale: Locale, { finding, motion, wor
   const ageSince = (at: string) => fmtAgeWith(t, Math.max(0, (nowMs - Date.parse(at)) / 1000));
   const date = hold?.until ? dateText(hold.until) : "";
   const label = quiet || motion.key === "not-started" || motion.key === "done" ? null : hold ? t(`kanban.hold.${hold.kind}`, { note: hold.note, ref: taskTitle ?? hold.ref?.match(/\/(?:pull|issues)\/(\d+)/)?.[1] ?? hold.ref ?? "?", date })
-    : motion.reason === "paused" ? t("kanban.motion.paused")
+    : typeof motion.reason === "string" ? t(`kanban.motion.${motion.reason}`)
       : motion.key === "working" && working ? t("kanban.motion.workingN", { count: working }) : t(`kanban.motion.${motion.key}`);
   const note = hold && !["operator", "external", "postponed", "unstated"].includes(hold.kind) ? hold.note : "";
   const recurrence = recurred ? { count: t("kanban.finding.count", { count: recurred.count }), lastSeen: ageSince(recurred.lastSeenAt), lastSeenAt: recurred.lastSeenAt, lastSeenDate: dateText(recurred.lastSeenAt) } : null;

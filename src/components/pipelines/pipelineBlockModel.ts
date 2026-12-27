@@ -1,3 +1,4 @@
+import { laneCpuWait, stageHeld } from "@/lib/pipelines/laneStanding";
 import type { Locale, TFunction } from "@/lib/i18n";
 import { failEdgeBudgetSpent, failEdgeExhaustion, failEdgeRoundsUsed, pipelineReviewSummary, terminalReviewPark } from "@/lib/pipelines/failEdgeBudget";
 import { draftDetail, LEGACY_MERGE_REASONS, MERGE_REASON_PATTERNS, MERGE_REASONS, timedOutChecks, type MergeReasonKey } from "@/lib/forge/mergeReasons";
@@ -7,7 +8,7 @@ import type { KanbanPipeline, KanbanStageChip } from "@/components/kanban/kanban
 import { pipelineActionOptions } from "@/components/kanban/stagesModel";
 import { attemptStateLabel, pipelineReviewHeads, pipelineStateLabel, stageAccess, type StageChipState } from "./pipelineModel";
 import { humanizeDuration } from "@/components/turnDuration";
-import { ordinal, parseCpuQueueDetail } from "@/lib/runtime/cpuQueueText";
+import { ordinal } from "@/lib/runtime/cpuQueueText";
 import { currentProviderWait, latestAttempt, stageAttempts } from "@/lib/pipelines/stageChip";
 import { pipelineMovedAtMs, stageFindings } from "@/lib/pipelines/laneReads";
 
@@ -485,7 +486,7 @@ function mergeReasonDetail(t: TFunction, reason: string): string {
 /** Keep real agent work visible when only another lane is queued. */
 export function cardWaitsForCpu(pipelines: readonly KanbanPipeline[], working: number): boolean {
   const active = pipelines.filter(({ pipeline }) => pipeline.state === "running" || pipeline.state === "provisioning");
-  return working === 0 && active.length > 0 && active.every(({ pipeline }) => !!parseCpuQueueDetail(pipeline.stateDetail));
+  return working === 0 && active.length > 0 && active.every(({ pipeline }) => !!laneCpuWait(pipeline));
 }
 
 /** The title a pipeline carries on a card: the first line of the task it was
@@ -504,7 +505,7 @@ export function pipelineProgress(t: TFunction, summary: KanbanPipeline, nameOf: 
 function stageProgress(t: TFunction, summary: KanbanPipeline, nameOf: (stage: PipelineStage) => string): string {
   const { pipeline, chips } = summary;
   if (currentProviderWait(pipeline)) return pipelineReason(t, pipeline, nameOf) ?? t("pipelinePresentation.waiting");
-  const cpuWait = parseCpuQueueDetail(pipeline.stateDetail);
+  const cpuWait = laneCpuWait(pipeline);
   if (cpuWait) return t(cpuWait.stalled ? "kanban.progress.cpuQueueStalled" : cpuWait.heldBy === "pressure" ? "kanban.progress.cpuPressure" : "kanban.progress.cpuQueue", { position: cpuWait.position, ordinal: ordinal(cpuWait.position), minutes: cpuWait.minutes, priority: t(`kanban.priority.${cpuWait.priority ?? "normal"}`) });
   if (pipeline.state === "provisioning") return t("kanban.progress.provisioning");
   /* #1938: the spent review budget, with its verdict and both heads. */
@@ -513,7 +514,7 @@ function stageProgress(t: TFunction, summary: KanbanPipeline, nameOf: (stage: Pi
   const needs = chips.find((chip) => chip.state === "needs_decision");
   if (needs) return t("kanban.progress.needs", { stage: nameOf(needs.stage) });
   const live = chips.find((chip) => LIVE_CHIP_STATES.has(chip.state));
-  if (live) {
+  if (live && !stageHeld(pipeline, live.state)) {
     /* One attempt caption (#1892): «Review · 2 running». */
     const attempts = summary.views.get(live.stage.id)?.attempts ?? 0;
     const stage = attempts > 1 ? t("kanban.stageAttempt", { stage: nameOf(live.stage), n: attempts }) : nameOf(live.stage);

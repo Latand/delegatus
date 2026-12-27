@@ -58,39 +58,6 @@ export function CardPrototypeButton({ task, title }: { task: BoardTask; title: s
   );
 }
 
-export interface PrototypeButtonView { summary: PrototypeReviewSummary; state: PrototypeButtonState }
-
-/** What a task's review button draws, or null while the task has none. */
-export function usePrototypeButton(task: BoardTask | null): PrototypeButtonView | null {
-  const summary = usePrototypeReviewSummary(task);
-  const state = prototypeButtonState(summary, usePrototypeReviewsSeen());
-  return summary && state ? { summary, state } : null;
-}
-
-/** The same button on a phone board's card, beside the card's own face: the
-    state's mark and the word, in a full touch target that opens the review
-    over the board. */
-export function PhoneCardPrototypeButton({ task, title, review }: { task: BoardTask; title: string; review: PrototypeButtonView }) {
-  const { t } = useLocale();
-  const { summary, state } = review;
-  const waiting = state === "ready" || state === "opened";
-  return (
-    <button
-      type="button"
-      data-phone-card-prototype-button={task.id}
-      data-prototype-state={state}
-      aria-label={buttonAria(t, state, summary, title)}
-      className="flex h-11 min-w-11 shrink-0 items-center justify-center rounded-[12px] px-1 active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40"
-      onClick={() => openPrototypeReview(target(task, summary))}
-    >
-      <span className={`inline-flex h-8 items-center gap-1.5 rounded-control px-2.5 text-ui font-semibold ${state === "ready" ? "bg-accent-soft text-accent" : waiting ? "text-accent" : "text-secondary"}`}>
-        <StateMark state={state} questions={summary.asks === "questions"} className="h-4 w-4 shrink-0" />
-        {t(summary.asks === "questions" ? "proto.questions" : "proto.button.word")}
-      </span>
-    </button>
-  );
-}
-
 /** The same entry on the phone's task screen, as one of its rows. */
 export function PhonePrototypeRow({ task, title, rowClass }: { task: BoardTask; title: string; rowClass: string }) {
   const { t } = useLocale();
