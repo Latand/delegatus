@@ -51864,7 +51864,9 @@ describe("first-run guide: variant 1 on the real components", () => {
                 popovers.push({ dot: index + 1, program: owner.program, account: owner.account, words: owner.words, text: popover.text, lines: popover.lines, inline: popover.inline, sideways: popover.sideways });
                 /* Design §3.2: an installed, signed-out program's popover holds its version and path, a signed-in one's its
                    version. Copilot's signed-in popover keeps saying what Copilot runs. */
-                const install = FIRST_RUN_INSTALLED[owner.program];
+                const install = spec.token === "engines-signed-out" && owner.program === "codex"
+                  ? { ...FIRST_RUN_INSTALLED.codex, version: "99.0.0" }
+                  : FIRST_RUN_INSTALLED[owner.program];
                 owner.words = owner.words.replaceAll("\u00a0", " ");
                 if (!owner.account && install) {
                   if (owner.words === signedOutWords && !(popover.text.includes(install.version) && popover.text.includes(install.path))) failures.push(`${where} of a signed-out ${owner.program} reads «${popover.text}» without version ${install.version} and path ${install.path}`);

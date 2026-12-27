@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
@@ -12,6 +12,7 @@ import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } f
 import { stopFixtureIdentity, stopFixtureProcess } from "../src/lib/testing/fixtureProcess";
 import { createTailscaleStub, hermeticTailscaleEnvironment, STUB_DNS_NAME } from "../src/test-helpers/tailscaleStub";
 import { agentStartupMessage } from "./agent-binaries.mjs";
+import { assertLauncherAvailable } from "./launcher-adoption.mjs";
 import { telemetryNotice } from "./telemetry-notice.mjs";
 
 const fixtures = new Set<string>();
@@ -381,6 +382,35 @@ test("the checkout next start path keeps the default listener on loopback", asyn
   expect(child.signalCode).toBeNull();
   expect(await probe(nonLoopbackIpv4Address(), port)).toBe(0);
 });
+
+test("a second start shows the healthy local address without trusting stale or malformed records", async () => {
+  const fixture = await checkoutFixture();
+  await mkdir(fixture.env.TMPDIR!, { recursive: true });
+  const port = await availablePort();
+  const args = ["--bun", fixture.cli, "--no-open", "--port", String(port)];
+  const cwd = path.dirname(path.dirname(fixture.cli));
+  const child = spawn(process.execPath, args, { cwd, env: fixture.env, stdio: ["ignore", "pipe", "pipe"] });
+  children.add(child);
+  await captureOutput(child).waitFor("Open http://", 10_000);
+  const second = spawnSync(process.execPath, args, {
+    cwd, env: { ...fixture.env, LLV_LANG: "uk" }, encoding: "utf8", timeout: 10_000,
+  });
+  expect(second.status).toBe(1);
+  expect(second.stderr).toContain(`Delegatus уже працює. Відкрийте http://127.0.0.1:${port}/`);
+  const dir = path.join(fixture.env.LLV_STATE_DIR!, "self-update");
+  const file = (await readdir(dir)).find(name => /^launcher-.*\.json$/.test(name))!;
+  const saved = JSON.parse(await readFile(path.join(dir, file), "utf8"));
+  const record = path.join(fixture.env.TMPDIR!, "copy.json");
+  for (const patch of [
+    { port: "1234/extra" }, { port: 65536 },
+    { launcher: { ...saved.launcher, defaultBind: false } },
+    { web: { ...saved.web, state: "starting" } },
+    { web: { ...saved.web, startIdentity: "stale" } },
+  ]) {
+    await writeFile(record, JSON.stringify({ ...saved, ...patch }));
+    expect(() => assertLauncherAvailable({ record }, "en")).toThrow("A live launcher already supervises this installation.");
+  }
+}, 25_000);
 
 test("the first start keeps a cold Viewer alive beyond fifteen seconds", async () => {
   const fixture = await checkoutFixture({ readinessDelayMs: 17_000 });

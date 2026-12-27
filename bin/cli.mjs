@@ -1179,7 +1179,7 @@ async function main() {
   // A rejected competing startup must never load or roll back the owner's
   // shared trial. Claim startup custody before creating its controller.
   const startupLock = lockLauncherStartup(selfUpdate.record);
-  assertLauncherAvailable(selfUpdate);
+  assertLauncherAvailable(selfUpdate, LANG);
   if (process.stdout.isTTY) console.log(m.starting());
   const refreshPriority = async () => {
     const managedFixture = process.env.NODE_ENV === "test" && Boolean(process.env.LLV_TEST_CPU_PLACEMENT_MEMBERSHIPS);
@@ -1267,7 +1267,7 @@ async function main() {
     throw error;
   }
 
-  assertLauncherAvailable(selfUpdate);
+  assertLauncherAvailable(selfUpdate, LANG);
   relaunch.assertStarting();
   if (!await ensureWebPortFree(selfUpdate, options.port, runtimeHostConfig.socketPath, options.hostname, packageRoot)) {
     fail(m.portBusy(options.port));
@@ -1300,7 +1300,7 @@ async function main() {
   relaunch.assertStarting();
   const launcherRevision = headRevision(dirname(cliDir)) ?? releaseNow().sha;
   // Adoption and bind checks yielded: verify custody once more before writing.
-  assertLauncherAvailable(selfUpdate);
+  assertLauncherAvailable(selfUpdate, LANG);
   record = createLauncherRecord(selfUpdate.record, {
     checkout: checkout ? packageRoot : null,
     installRoot: packageRoot,
@@ -1310,7 +1310,7 @@ async function main() {
     port: options.port,
     socket: runtimeHostConfig.socketPath,
   });
-  record.set("launcher", { revision: launcherRevision, protocol: LAUNCHER_RELAUNCH_PROTOCOL });
+  record.set("launcher", { revision: launcherRevision, protocol: LAUNCHER_RELAUNCH_PROTOCOL, defaultBind: options.hostname === DEFAULT_HOSTNAME });
 
   runtimeHostSupervisor = createRuntimeHostSupervisor(
     runtimeHostConfig,

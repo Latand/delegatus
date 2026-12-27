@@ -77,9 +77,9 @@ import { stopFixtureIdentity } from "@/lib/testing/fixtureProcess";
 test.skipIf(process.platform === "win32")("Claude starts from the detected home install outside PATH and respects explicit overrides", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-home-"));
   const installed = path.join(home, ".local", "bin", "claude");
-  const original = { HOME: process.env.HOME, LLV_CLAUDE_BINARY: process.env.LLV_CLAUDE_BINARY, LLV_DOCKER_NSENTER_SHIMS: process.env.LLV_DOCKER_NSENTER_SHIMS };
+  const original = { LLV_CLAUDE_BINARY: process.env.LLV_CLAUDE_BINARY, LLV_DOCKER_NSENTER_SHIMS: process.env.LLV_DOCKER_NSENTER_SHIMS };
+  const homedir = spyOn(os, "homedir").mockReturnValue(home);
   try {
-    process.env.HOME = home;
     delete process.env.LLV_CLAUDE_BINARY;
     delete process.env.LLV_DOCKER_NSENTER_SHIMS;
     fs.mkdirSync(path.dirname(installed), { recursive: true });
@@ -96,6 +96,7 @@ test.skipIf(process.platform === "win32")("Claude starts from the detected home 
       finally { await host.release(); }
     }
   } finally {
+    homedir.mockRestore();
     for (const [key, value] of Object.entries(original)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
