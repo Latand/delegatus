@@ -327,6 +327,8 @@ test("the first saved screen keeps its scroll and card through expansion and a f
   expect(q(page, `[data-phone-card="${key}"]`)).toBe(card);
   expect(page.scrollTop).toBe(120);
   expect(opened.tasks).toEqual([key.slice("task:".length)]);
+  // A column that was empty leaves no mark while it waits for its step, so its first card can still be owed one.
+  await wholeBoard(host);
   for (const status of ["assigned", "inbox", "blocked", "done"] as const) {
     expect(cardsIn(host, status).sort()).toEqual(fresh.filter(entry => entry.status === status).map(entry => `task:${entry.id}`).sort());
   }
