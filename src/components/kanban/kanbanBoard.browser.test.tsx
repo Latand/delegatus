@@ -27,6 +27,7 @@ import { parkedTaskNote } from "@/lib/pipelines/taskStatusNote";
 
 import { REPORT_LOG_CHAT_MIN_WIDTH, REPORT_LOG_MAX_WIDTH, REPORT_LOG_MIN_WIDTH, REPORT_LOG_SPLIT_WIDTH } from "@/components/orchestrator/OrchestratorPanel";
 
+import { BOARD_LIMITS, boardFailures, idleTraceEvent, idleWindow, spendReading, spread, type TraceEvent } from "./boardMainThreadReading";
 import { percentile, playPath, pointerPath, recordDrag } from "./dragFrameMeter";
 import { READ_TOOL_NAMES } from "@/lib/voiceCompanion/boardReads";
 import { companionErrorMessage, limitResetText } from "@/lib/voiceCompanion/errors";
@@ -4578,29 +4579,35 @@ describe("ProjectDashboard derivation", () => {
  * docs/design/board-main-thread.md: how soon the large board answers the operator while its orchestrator streams and the catalog
  * keeps changing. MT_BASE_BUNDLE points at the same fixture built from the merge base, and both sides then run in one browser,
  * the order swapped every pair. MT_HIDDEN is how many hidden tasks the catalog also carries, MT_EDITS how many title edits arrive
- * a second, MT_CPU how many times slower the browser's processor is made. MT_PROFILE=1 records the resting window alone, with a trace and a CPU profile; its timings are not compared.
+ * a second, MT_CPU how many times slower the browser's processor is made. A run is held to the limits with idle windows of a
+ * minute (MT_REST_MS, MT_REST_WINDOWS of them) and MT_GESTURES of 30 or more; a shorter one is named “-diagnostic” and judges no
+ * timing. A pair takes about five minutes, so three need LLV_OWNED_RUN_TIMEOUT_MS above the runner's fifteen. MT_PROFILE=1 records one resting window alone, with a trace and a CPU profile; its timings are not compared.
  */
 type MainThreadPhase = "rest" | "hover" | "click" | "type" | "spend" | "idle";
 type MainThreadWindow = ProjectPerformanceWindow & {
   boardEdit(): void;
+  boardEditDrop(title: string | null): void;
   boardEditState(): { reads: { full: number; delta: number; same: number }; bytes: number; title: string } | null;
   mainThread: {
     phase(name: MainThreadPhase): void;
     start(id: string, editsPerSecond: number): void;
+    stopEdits(): void;
     stop(): MainThreadReading & { head: number };
-    spendOpened(id: string): boolean;
+    spendAnswered(): boolean;
   };
 };
 type MainThreadReading = {
   phases: Array<{ name: MainThreadPhase; start: number }>;
   longTasks: Array<{ start: number; duration: number }>;
   answers: Array<{ phase: MainThreadPhase; type: string; at: number; ms: number }>;
+  /** One entry for every opening asked for; `ms` stays null when no bubble came. */
+  openings: Array<{ at: number | null; ms: number | null }>;
   events: number; edits: number; end: number;
 };
 
 function installMainThreadProbe() {
   const w = window as unknown as MainThreadWindow;
-  const reading: MainThreadReading = { phases: [], longTasks: [], answers: [], events: 0, edits: 0, end: 0 };
+  const reading: MainThreadReading = { phases: [], longTasks: [], answers: [], openings: [], events: 0, edits: 0, end: 0 };
   let phase: MainThreadPhase = "idle";
   let timers: Array<ReturnType<typeof setInterval>> = [];
   let head = 0;
@@ -4614,20 +4621,20 @@ function installMainThreadProbe() {
     channel.port1.onmessage = () => { channel.port1.close(); then(); };
     channel.port2.postMessage(null);
   });
-  const spendAt = new Map<string, number>();
   const listened: Partial<Record<MainThreadPhase, string[]>> = { hover: ["pointerover"], click: ["pointerdown", "click"], type: ["keydown"] };
   for (const type of ["pointerover", "pointerdown", "click", "keydown"]) document.addEventListener(type, event => {
     const target = event.target as Element | null;
     const at = event.timeStamp;
     if (phase === "spend" && type === "pointerover") {
       const id = target?.closest<HTMLElement>("[data-spend]")?.dataset.spend;
-      if (!id || spendAt.has(id)) return;
-      spendAt.set(id, at);
+      const opening = reading.openings.at(-1)!;
+      if (!id || opening.at !== null) return;
+      opening.at = at;
       /* The bubble is hidden by its own inline style until it has a place, so reading it forces no layout. */
       const look = () => painted(() => {
         const bubble = document.querySelector(`[data-spend-pop="${id}"]`)?.closest<HTMLElement>("[role=tooltip]");
-        if (bubble && bubble.style.visibility !== "hidden") reading.answers.push({ phase: "spend", type, at, ms: performance.now() - at });
-        else if (performance.now() - at < 5000) look();
+        if (bubble && bubble.style.visibility !== "hidden") opening.ms = performance.now() - at;
+        else if (performance.now() - at < 5000 && opening === reading.openings.at(-1)) look();
       });
       return look();
     }
@@ -4641,7 +4648,7 @@ function installMainThreadProbe() {
     painted(() => reading.answers.push({ phase: during, type, at, ms: performance.now() - at }));
   }, { capture: true, passive: true });
   w.mainThread = {
-    phase(name) { phase = name; spendAt.clear(); reading.phases.push({ name, start: performance.now() }); },
+    phase(name) { phase = name; if (name === "spend") reading.openings.push({ at: null, ms: null }); reading.phases.push({ name, start: performance.now() }); },
     start(id, editsPerSecond) {
       const started = performance.now();
       head = w.projectSessions().find(session => session.id === id)?.revision ?? 1;
@@ -4656,29 +4663,65 @@ function installMainThreadProbe() {
         }
       }, 100), setInterval(() => { w.boardEdit(); reading.edits++; }, 1000 / editsPerSecond)];
     },
-    spendOpened: id => { const bubble = document.querySelector(`[data-spend-pop="${id}"]`)?.closest<HTMLElement>("[role=tooltip]"); return Boolean(bubble && bubble.style.visibility !== "hidden"); },
+    stopEdits: () => clearInterval(timers[1]),
+    spendAnswered: () => reading.openings.at(-1)!.ms !== null,
     stop() { timers.forEach(clearInterval); reading.end = performance.now(); return { ...reading, head }; },
   };
 }
 
-function mainThreadSummary(reading: MainThreadReading) {
-  const round = (ms: number) => Math.round(ms * 10) / 10;
-  const spread = (values: number[]) => ({ count: values.length, p50: round(percentile(values, 0.5)), p95: round(percentile(values, 0.95)), max: round(Math.max(0, ...values)) });
-  const at = (name: MainThreadPhase) => {
-    const index = reading.phases.findIndex(entry => entry.name === name);
-    return index < 0 ? [0, 0] as const : [reading.phases[index]!.start, reading.phases[index + 1]?.start ?? reading.end] as const;
-  };
-  const [from, until] = at("rest");
-  const rest = reading.longTasks.filter(task => task.start >= from && task.start < until);
-  const answers = (phase: MainThreadPhase, type: string) => reading.answers.filter(answer => answer.phase === phase && answer.type === type).map(answer => answer.ms);
+function mainThreadSummary(reading: MainThreadReading, idle: ReturnType<typeof idleWindow>[]) {
+  const answers = (phase: MainThreadPhase, type: string) => spread(reading.answers.filter(answer => answer.phase === phase && answer.type === type).map(answer => answer.ms));
   return {
-    restSeconds: round((until - from) / 1000), restLongTasks: rest.length, restLongMs: round(rest.reduce((sum, task) => sum + task.duration, 0)),
-    restLongest: round(Math.max(0, ...rest.map(task => task.duration))),
-    restPeak3s: Math.max(0, ...rest.map(task => rest.filter(other => other.start >= task.start && other.start < task.start + 3000).length)),
-    hover: spread(answers("hover", "pointerover")), press: spread(answers("click", "pointerdown")), click: spread(answers("click", "click")),
-    type: spread(answers("type", "keydown")), spend: spread(answers("spend", "pointerover")),
+    idle,
+    /* The browser's own long-task observer, which leaves collections out: a second reading, and never the verdict. */
+    observed: reading.phases.flatMap((phase, index) => phase.name === "rest"
+      ? [reading.longTasks.filter(task => task.start >= phase.start && task.start < (reading.phases[index + 1]?.start ?? reading.end)).length] : []),
+    hover: answers("hover", "pointerover"), press: answers("click", "pointerdown"), click: answers("click", "click"), type: answers("type", "keydown"),
+    spend: spendReading(reading.openings.map(opening => opening.ms)),
   };
 }
+
+const MAIN_THREAD_SEAT = "conversation_orchestrator";
+const MAIN_THREAD_TITLE = '[data-kanban-board] .card[data-id="task:load-task-0"] h3.title .clamp';
+
+/** The large board on screen with the orchestrator panel open; `bundle` serves another build of the same fixture. `now` fixes what
+    the page's clock says and leaves its timers and its performance clock running. */
+async function openMainThreadBoard(browser: Browser, server: string, { hidden = 0, bundle, now }: { hidden?: number; bundle?: string; now?: Date } = {}) {
+  const opened = await openFixture(browser, "about:blank", VIEWPORT, "dark", "en", "no-preference", false, 1, now);
+  const { context, page } = opened;
+  try {
+    if (bundle) {
+      await page.route("**/app.js", route => route.fulfill({ path: bundle, contentType: "text/javascript" }));
+      await page.route("**/style.css", route => route.fulfill({ path: path.join(path.dirname(bundle), "style.css"), contentType: "text/css" }));
+    }
+    await page.goto(`${server}?scenario=project-derivation&streaming=1&spend=1&mainthread=${hidden}`);
+    await page.waitForFunction(() => (window as unknown as MainThreadWindow).projectConnection?.() === "live", undefined, { timeout: 60_000 });
+    const seat = page.locator("[data-kanban-seat]");
+    await seat.waitFor();
+    for (const dismiss of await page.locator("[data-attention-toast-dismiss]").all()) await dismiss.click({ timeout: 2000 }).catch(() => {});
+    if (await seat.getAttribute("data-collapsed") === "1") await seat.locator("[data-seat-collapse]").click();
+    const field = seat.locator("textarea[data-composer-field]:visible");
+    await field.waitFor();
+    await page.locator('[data-spend="t-search"]').waitFor({ state: "attached" });
+    return { ...opened, field };
+  } catch (error) { await context.close(); throw error; }
+}
+
+/** The card's title is exactly the one the catalog holds, and it follows the next edit and the one that takes it back. The two
+    titles share their first words, and a card that stopped at either of them would be right half the time. */
+async function expectTitleFollows(page: Page, timeout = 10_000) {
+  for (const edit of [false, true, true]) {
+    const title = await page.evaluate(edit => {
+      const w = window as unknown as MainThreadWindow;
+      if (edit) w.boardEdit();
+      return w.boardEditState()!.title;
+    }, edit);
+    await page.waitForFunction(({ selector, title }) => document.querySelector(selector)?.textContent === title, { selector: MAIN_THREAD_TITLE, title }, { timeout })
+      .catch(async () => { throw new Error(`the catalog says “${title}” and the card says “${await page.locator(MAIN_THREAD_TITLE).textContent()}”`); });
+  }
+}
+const seatRevisionReached = (page: Page, head: number) => page.waitForFunction(({ id, head }) =>
+  (window as unknown as MainThreadWindow).projectSessions().find(session => session.id === id)?.revision === head, { id: MAIN_THREAD_SEAT, head }, { timeout: 10_000 });
 
 /** Where the page, the seat, the board and everything it draws stand, in every arrangement of the columns and in the timeline. */
 async function mainThreadShapes(page: Page): Promise<Record<string, string[]>> {
@@ -4686,9 +4729,7 @@ async function mainThreadShapes(page: Page): Promise<Record<string, string[]>> {
     for (let frame = 0; frame < 30; frame++) await new Promise(resolve => requestAnimationFrame(resolve));
     return [...document.querySelectorAll<HTMLElement>(".kb-page, [data-kanban-seat], .board-frame, .board, .column, .col-body, .card[data-id], .board-timeline, .board-timeline *")].map(element => {
       const box = element.getBoundingClientRect();
-      /* The timeline's marks stand where the clock puts them, and the two sides are read at different times. */
-      const timed = element.closest(".board-timeline") && getComputedStyle(element).position === "absolute";
-      return `${element.dataset.id ?? element.dataset.status ?? element.getAttribute("class")} ${(timed ? [box.y, box.height] : [box.x, box.y, box.width, box.height]).map(value => Math.round(value * 10) / 10).join(" ")} ${element.scrollHeight}`;
+      return `${element.dataset.id ?? element.dataset.status ?? element.getAttribute("class")} ${[box.x, box.y, box.width, box.height].map(value => Math.round(value * 10) / 10).join(" ")} ${element.scrollHeight}`;
     });
   });
   const shapes: Record<string, string[]> = {};
@@ -4701,6 +4742,18 @@ async function mainThreadShapes(page: Page): Promise<Record<string, string[]>> {
   await page.locator(".board-frame > .board-timeline").waitFor({ state: "detached" });
   return shapes;
 }
+/* The timeline prints times and places its marks by the clock, so every reading of it is taken at this one moment. */
+const GEOMETRY_NOW = new Date("2026-12-27T12:34:56Z");
+async function mainThreadGeometry(browser: Browser, server: string, { bundle, now = GEOMETRY_NOW, css }: { bundle?: string; now?: Date; css?: string } = {}) {
+  const { context, page, pageErrors } = await openMainThreadBoard(browser, server, { bundle, now });
+  try {
+    if (css) await page.addStyleTag({ content: css });
+    const shapes = await mainThreadShapes(page);
+    expect(pageErrors).toEqual([]);
+    expect(Object.values(shapes).every(boxes => boxes.length > 1)).toBe(true);
+    return shapes;
+  } finally { await context.close(); }
+}
 
 describe("the large board's main thread under live updates", () => {
   browserTest("hover, click, typing and the cost bubble answer while the orchestrator streams and the catalog changes", async () => {
@@ -4709,8 +4762,9 @@ describe("the large board's main thread under live updates", () => {
     const base = process.env.MT_BASE_BUNDLE;
     const profile = process.env.MT_PROFILE === "1";
     const hidden = Number(process.env.MT_HIDDEN ?? 0), edits = Number(process.env.MT_EDITS ?? 1);
-    const restMs = Number(process.env.MT_REST_MS ?? 32_000), gestures = Number(process.env.MT_GESTURES ?? 32);
+    const restMs = Number(process.env.MT_REST_MS ?? BOARD_LIMITS.idleWindowMs), windows = profile ? 1 : Number(process.env.MT_REST_WINDOWS ?? 2), gestures = Number(process.env.MT_GESTURES ?? 32);
     const cpu = Number(process.env.MT_CPU ?? 1);
+    const diagnostic = profile || restMs < BOARD_LIMITS.idleWindowMs || gestures < BOARD_LIMITS.responses;
     const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
     const server = await serveEvidenceFixture(out);
     const sockets = ownedBrowserSocketEnvironment();
@@ -4719,30 +4773,17 @@ describe("the large board's main thread under live updates", () => {
     const results: unknown[] = [];
     const shapes: Partial<Record<"before" | "after", Record<string, string[]>>> = {};
     try {
+      if (base && !profile) for (const side of ["before", "after"] as const) shapes[side] = await mainThreadGeometry(browser, server.base, { bundle: side === "before" ? base : undefined });
       for (let pair = 1; pair <= Number(process.env.MT_PAIRS ?? 1); pair++) for (const side of base ? (pair % 2 ? ["before", "after"] : ["after", "before"]) : ["after"]) {
-        const tag = `${hidden}-${edits}-cpu${cpu}-${pair}-${side}${profile ? "-profile" : ""}`;
-        const { context, page, pageErrors } = await openFixture(browser, "about:blank", VIEWPORT, "dark", "en", "no-preference");
+        const tag = `${hidden}-${edits}-cpu${cpu}-${pair}-${side}${profile ? "-profile" : diagnostic ? "-diagnostic" : ""}`;
+        const { context, page, pageErrors, field } = await openMainThreadBoard(browser, server.base, { hidden, bundle: side === "before" ? base : undefined });
         try {
-          if (side === "before") {
-            await page.route("**/app.js", route => route.fulfill({ path: base!, contentType: "text/javascript" }));
-            await page.route("**/style.css", route => route.fulfill({ path: path.join(path.dirname(base!), "style.css"), contentType: "text/css" }));
-          }
-          await page.goto(`${server.base}?scenario=project-derivation&streaming=1&spend=1&mainthread=${hidden}`);
-          await page.waitForFunction(() => (window as unknown as MainThreadWindow).projectConnection?.() === "live", undefined, { timeout: 60_000 });
-          const seat = page.locator("[data-kanban-seat]");
-          await seat.waitFor();
-          for (const dismiss of await page.locator("[data-attention-toast-dismiss]").all()) await dismiss.click({ timeout: 2000 }).catch(() => {});
-          if (await seat.getAttribute("data-collapsed") === "1") await seat.locator("[data-seat-collapse]").click();
-          const field = seat.locator("textarea[data-composer-field]:visible");
-          await field.waitFor();
-          await page.locator('[data-spend="t-search"]').waitFor({ state: "attached" });
-          if (base && pair === 1 && !profile) shapes[side as "before" | "after"] = await mainThreadShapes(page);
           await page.evaluate(installMainThreadProbe);
           /* The page's first press also opens its sound output, once per page. */
           await field.click();
           await page.evaluate(() => (document.activeElement as HTMLElement).blur());
           await page.mouse.move(2, 2);
-          const seatId = "conversation_orchestrator";
+          const seatId = MAIN_THREAD_SEAT;
           const ready = await page.evaluate(() => ({ cards: document.querySelectorAll("[data-kanban-board] .card[data-id]").length, elements: document.querySelectorAll("*").length,
             corpus: (window as unknown as MainThreadWindow).projectCorpus, sessions: (window as unknown as MainThreadWindow).projectSessions().map(session => session.id) }));
           expect(ready.cards).toBeGreaterThanOrEqual(400);
@@ -4753,23 +4794,29 @@ describe("the large board's main thread under live updates", () => {
           const hostBefore = derivationHostSample();
           const cdp = await context.newCDPSession(page);
           if (cpu > 1) { await cdp.send("Emulation.setCPUThrottlingRate", { rate: cpu }); await page.waitForTimeout(2000); }
-          const trace: DerivationTrace[] = [];
-          if (profile) {
-            cdp.on("Tracing.dataCollected", event => trace.push(...event.value as unknown as DerivationTrace[]));
-            await cdp.send("Profiler.enable"); await cdp.send("Profiler.setSamplingInterval", { interval: 500 }); await cdp.send("Profiler.start");
-            await cdp.send("Tracing.start", { categories: "toplevel,devtools.timeline,disabled-by-default-devtools.timeline.stack,blink.user_timing,v8", transferMode: "ReportEvents" });
+          let trace: TraceEvent[] = [];
+          cdp.on("Tracing.dataCollected", event => { for (const entry of event.value as unknown as TraceEvent[]) if (profile || idleTraceEvent(entry)) trace.push(entry); });
+          if (profile) { await cdp.send("Profiler.enable"); await cdp.send("Profiler.setSamplingInterval", { interval: 500 }); await cdp.send("Profiler.start"); }
+          const idle: ReturnType<typeof idleWindow>[] = [];
+          for (let n = 0; n < windows; n++) {
+            trace = [];
+            await cdp.send("Tracing.start", { categories: `toplevel,blink.user_timing,v8${profile ? ",devtools.timeline,disabled-by-default-devtools.timeline.stack" : ""}`, transferMode: "ReportEvents" });
+            await phase("rest");
+            await page.evaluate(() => performance.mark("mt-start"));
+            await page.waitForTimeout(restMs);
+            await page.evaluate(() => performance.mark("mt-end"));
+            await phase("idle");
+            const samples = profile ? (await cdp.send("Profiler.stop")).profile : null;
+            const done = new Promise<{ dataLossOccurred: boolean }>(resolve => cdp.once("Tracing.tracingComplete", resolve));
+            await cdp.send("Tracing.end");
+            expect((await done).dataLossOccurred).toBe(false);
+            idle.push(idleWindow(trace, "mt"));
+            if (samples) {
+              fs.writeFileSync(path.join(out, `${tag}-trace.json`), JSON.stringify(trace));
+              fs.writeFileSync(path.join(out, `${tag}.cpuprofile`), JSON.stringify(samples));
+            }
           }
-          await phase("rest");
-          await page.evaluate(() => performance.mark("mt-start"));
-          await page.waitForTimeout(restMs);
-          await page.evaluate(() => performance.mark("mt-end"));
-          await phase("idle");
-          if (profile) {
-            const { profile: samples } = await cdp.send("Profiler.stop");
-            const done = new Promise<void>(resolve => cdp.once("Tracing.tracingComplete", () => resolve())); await cdp.send("Tracing.end"); await done;
-            fs.writeFileSync(path.join(out, `${tag}-trace.json`), JSON.stringify(trace));
-            fs.writeFileSync(path.join(out, `${tag}.cpuprofile`), JSON.stringify(samples));
-          } else {
+          if (!profile) {
             /* Two cards whole on screen, clear of the seat and of the strips over the board. */
             const spots = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-kanban-board] .card[data-id]")].flatMap(card => {
               const box = card.getBoundingClientRect();
@@ -4807,34 +4854,28 @@ describe("the large board's main thread under live updates", () => {
               const box = (await mark.boundingBox())!;
               await phase("spend");
               await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-              await page.waitForFunction(() => (window as unknown as MainThreadWindow).mainThread.spendOpened("t-search"), undefined, { timeout: 5000, polling: 50 });
+              /* An opening that shows nothing in five seconds stays in the reading as a miss, and the next one is still asked for. */
+              await page.waitForFunction(() => (window as unknown as MainThreadWindow).mainThread.spendAnswered(), undefined, { timeout: 5000, polling: 50 }).catch(() => {});
               await page.waitForTimeout(80);
               if (n === 0) await page.screenshot({ path: path.join(out, `${tag}-spend.png`) });
             }
             await phase("idle");
           }
-          const reading = await page.evaluate(() => (window as unknown as MainThreadWindow).mainThread.stop());
           /* Nothing a faster board shows may be older than what the server and the stream last said. */
-          await page.waitForFunction(({ id, head }) => {
-            const w = window as unknown as MainThreadWindow;
-            return w.projectSessions().find(session => session.id === id)?.revision === head
-              && document.querySelector('[data-kanban-board] .card[data-id="task:load-task-0"]')?.textContent?.includes(w.boardEditState()!.title);
-          }, { id: seatId, head: reading.head }, { timeout: 10_000 });
-          const summary = mainThreadSummary(reading);
+          await page.evaluate(() => (window as unknown as MainThreadWindow).mainThread.stopEdits());
+          await expectTitleFollows(page);
+          const reading = await page.evaluate(() => (window as unknown as MainThreadWindow).mainThread.stop());
+          await seatRevisionReached(page, reading.head);
+          const summary = mainThreadSummary(reading, idle);
           const state = await page.evaluate(() => (window as unknown as MainThreadWindow).boardEditState());
           const hostAfter = derivationHostSample();
-          const result = { tag, side, pair, hidden, edits, cpu, browser: browser.version(), utc: new Date().toISOString(), ready, state, events: reading.events, editsSent: reading.edits, summary, hostBefore, hostAfter, pageErrors, reading };
+          const result = { tag, diagnostic, side, pair, hidden, edits, cpu, browser: browser.version(), utc: new Date().toISOString(), ready, state, events: reading.events, editsSent: reading.edits, summary, hostBefore, hostAfter, pageErrors, reading };
           fs.writeFileSync(path.join(out, `${tag}.json`), JSON.stringify(result, null, 2));
           results.push({ ...result, reading: undefined });
-          console.log("MT_RESULT", JSON.stringify({ tag, cards: ready.cards, elements: ready.elements, state, events: reading.events, edits: reading.edits, load: [hostBefore.load[0], hostAfter.load[0]], ...summary }));
+          console.log("MT_RESULT", JSON.stringify({ tag, diagnostic, cards: ready.cards, elements: ready.elements, state, events: reading.events, edits: reading.edits, load: [hostBefore.load[0], hostAfter.load[0]], ...summary }));
           expect(pageErrors).toEqual([]);
-          if (profile || side === "before") continue;
-          for (const kind of ["hover", "press", "click", "type"] as const) {
-            if (summary[kind].count < Math.min(30, gestures)) failures.push(`${tag}: ${kind} answered ${summary[kind].count} times`);
-            if (summary[kind].p95 > 100) failures.push(`${tag}: ${kind} p95 ${summary[kind].p95} ms`);
-          }
-          if (summary.spend.count < Math.min(30, gestures) || summary.spend.p95 > 150) failures.push(`${tag}: cost bubble ${JSON.stringify(summary.spend)}`);
-          if (summary.restPeak3s > 1) failures.push(`${tag}: ${summary.restPeak3s} long tasks in three seconds at rest`);
+          if (diagnostic || side === "before") continue;
+          failures.push(...boardFailures(summary).map(failure => `${tag}: ${failure}`));
         } catch (error) {
           await page.screenshot({ path: path.join(out, `${tag}-failure.png`) }).catch(() => {});
           throw error;
@@ -4844,12 +4885,55 @@ describe("the large board's main thread under live updates", () => {
     } finally { await browser.close(); server.stop(); sockets.close(); }
     /* A faster board that stands anywhere else is another board. */
     if (shapes.before) {
-      expect(Object.values(shapes.before).every(boxes => boxes.length > 1)).toBe(true);
       console.log("MT_SHAPES", JSON.stringify(Object.fromEntries(Object.entries(shapes.before).map(([name, boxes]) => [name, boxes.length]))));
       expect(shapes.after).toEqual(shapes.before);
     }
     expect(failures).toEqual([]);
-  }, 1_800_000);
+  }, 3_600_000);
+
+  browserTest("a dropped catalog update is caught whichever title it leaves on the card, while the stream reaches its end", async () => {
+    const out = path.resolve(process.env.MT_OUT ?? ".artifacts/board-main-thread");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const dropped of [null, "Board task 0, edited", "Board task 0"]) {
+        const { context, page, pageErrors } = await openMainThreadBoard(browser, server.base);
+        try {
+          await page.evaluate(installMainThreadProbe);
+          await page.evaluate(({ id, dropped }) => {
+            const w = window as unknown as MainThreadWindow;
+            w.boardEditDrop(dropped);
+            w.mainThread.start(id, 4);
+          }, { id: MAIN_THREAD_SEAT, dropped });
+          await page.waitForFunction(() => (window as unknown as MainThreadWindow).projectSessions().some(session => session.revision > 20));
+          await page.evaluate(() => (window as unknown as MainThreadWindow).mainThread.stopEdits());
+          if (dropped) await expect(expectTitleFollows(page, 3000)).rejects.toThrow(`the catalog says “${dropped}”`);
+          else await expectTitleFollows(page);
+          const { head } = await page.evaluate(() => (window as unknown as MainThreadWindow).mainThread.stop());
+          await seatRevisionReached(page, head);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 300_000);
+
+  browserTest("the same build stands the same on both sides of a minute, and a row that moved one pixel does not", async () => {
+    const out = path.resolve(process.env.MT_OUT ?? ".artifacts/board-main-thread");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const first = await mainThreadGeometry(browser, server.base);
+      await Bun.sleep(60_000 - Date.now() % 60_000);
+      expect(await mainThreadGeometry(browser, server.base)).toEqual(first);
+      /* What the fixed moment is for: a page a minute and a half later prints other times and stands elsewhere. */
+      const later = await mainThreadGeometry(browser, server.base, { now: new Date(GEOMETRY_NOW.getTime() + 90_000) });
+      expect(later.timeline).not.toEqual(first.timeline);
+      const moved = await mainThreadGeometry(browser, server.base, { css: ".board-timeline .bt-task ~ .bt-task { position: relative; top: 1px; }" });
+      expect(Object.keys(first).filter(name => JSON.stringify(moved[name]) !== JSON.stringify(first[name]))).toEqual(["timeline"]);
+    } finally { await browser.close(); server.stop(); }
+  }, 600_000);
 });
 
 describe("board poll delta equivalence", () => {

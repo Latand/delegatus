@@ -3827,11 +3827,13 @@ function pollResponse(body: string, init?: RequestInit): Response {
 
 /* One card's title alternating between two values, as the server answers it: both bodies and both deltas are encoded once, before
    the measured window, so an update costs the page what the client does with it and nothing of the fixture's own. */
+const EDIT_TITLES = ["Board task 0", "Board task 0, edited"] as const;
+let droppedEdit: string | null = null;
 type BoardEdit = { etag: string; body: string; delta: string };
 let boardEdits: { rows: [BoardEdit, BoardEdit]; at: 0 | 1; reads: { full: number; delta: number; same: number } } | null = null;
 function encodeBoardEdits(body: string): void {
   const raw = { ...JSON.parse(body), boardProtocol: 2, boardScope: "fixture.global" };
-  const edited = { ...raw, tasks: raw.tasks.map((row: BoardTask) => row.id === "load-task-0" ? { ...row, text: row.text.replace("Board task 0", "Board task 0, edited") } : row) };
+  const edited = { ...raw, tasks: raw.tasks.map((row: BoardTask) => row.id === "load-task-0" ? { ...row, text: row.text.replace(EDIT_TITLES[0], EDIT_TITLES[1]) } : row) };
   const row = (value: typeof raw, etag: string, from: typeof raw, base: string): BoardEdit =>
     ({ etag, body: JSON.stringify(value), delta: JSON.stringify({ deltas: [diffBoard(from, value, base, etag)] }) });
   boardEdits = { rows: [row(raw, '"edit-0"', edited, '"edit-1"'), row(edited, '"edit-1"', raw, '"edit-0"')], at: 0, reads: { full: 0, delta: 0, same: 0 } };
@@ -3842,13 +3844,16 @@ function boardEditResponse(init?: RequestInit): Response {
   const headers = { ETag: rows[at].etag, "content-type": "application/json", "x-llv-board-protocol": "2" };
   if (held === rows[at].etag) { reads.same++; return new Response(null, { status: 304, headers }); }
   const other = rows[1 - at]!;
+  /* The update the control lost: the page is told that what it holds is current. */
+  if (held === other.etag && droppedEdit === EDIT_TITLES[at]) return new Response(null, { status: 304, headers: { ...headers, ETag: other.etag } });
   if (held === other.etag) { reads.delta++; return new Response(rows[at].delta, { headers: { ...headers, "x-llv-files-delta-base": other.etag } }); }
   reads.full++;
   return new Response(rows[at].body, { headers });
 }
 if (MAIN_THREAD !== null) Object.assign(window, {
   boardEdit: () => { if (boardEdits) { boardEdits.at = boardEdits.at ? 0 : 1; window.dispatchEvent(new Event("llv:files-changed")); } },
-  boardEditState: () => boardEdits && { reads: { ...boardEdits.reads }, bytes: boardEdits.rows[0].body.length, title: boardEdits.at ? "Board task 0, edited" : "Board task 0" },
+  boardEditDrop: (title: string | null) => { droppedEdit = title; },
+  boardEditState: () => boardEdits && { reads: { ...boardEdits.reads }, bytes: boardEdits.rows[0].body.length, title: EDIT_TITLES[boardEdits.at] },
 });
 
 /* A production-shaped, invented catalog for the landing board's poll cost.
