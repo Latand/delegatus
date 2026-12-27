@@ -4822,10 +4822,11 @@ describe("the large board's main thread under live updates", () => {
           }, { id: seatId, head: reading.head }, { timeout: 10_000 });
           const summary = mainThreadSummary(reading);
           const state = await page.evaluate(() => (window as unknown as MainThreadWindow).boardEditState());
-          const result = { tag, side, pair, hidden, edits, cpu, browser: browser.version(), utc: new Date().toISOString(), ready, state, events: reading.events, editsSent: reading.edits, summary, hostBefore, hostAfter: derivationHostSample(), pageErrors, reading };
+          const hostAfter = derivationHostSample();
+          const result = { tag, side, pair, hidden, edits, cpu, browser: browser.version(), utc: new Date().toISOString(), ready, state, events: reading.events, editsSent: reading.edits, summary, hostBefore, hostAfter, pageErrors, reading };
           fs.writeFileSync(path.join(out, `${tag}.json`), JSON.stringify(result, null, 2));
           results.push({ ...result, reading: undefined });
-          console.log("MT_RESULT", JSON.stringify({ tag, cards: ready.cards, elements: ready.elements, state, events: reading.events, edits: reading.edits, ...summary }));
+          console.log("MT_RESULT", JSON.stringify({ tag, cards: ready.cards, elements: ready.elements, state, events: reading.events, edits: reading.edits, load: [hostBefore.load[0], hostAfter.load[0]], ...summary }));
           expect(pageErrors).toEqual([]);
           if (profile || side === "before") continue;
           for (const kind of ["hover", "press", "click", "type"] as const) {

@@ -239,6 +239,33 @@ The base missed two of nine streaming openings and two of three stopped openings
 
 The base missed the 150 ms proxy on all nine streaming hovers in this repeat. A change to first placement has to be tested alongside a reduction in queued page work. Neither full rehearsal exercised real speech.
 
+### Step 0 on main, 27 December
+
+Measured on main at `377a6e53fe`, after #2447, #3714, #4545 and #4692, with the kanban driver's case “the large board's main thread under live updates”. The board drew 457 cards (19,298 elements) at 1440×900 with the orchestrator panel open, from a 1.19 MB catalog. One card's title changed every second as a catalog delta, and the orchestrator streamed 40 text events a second. Each reading takes 32 hovers, 32 clicks, 40 keys and 32 bubble openings. Both builds ran in one browser on one shared test server, in swapped order. “×2” and “×4” are the browser's own processor throttle, which stands in for a busy work machine. Each cell gives the runs in order.
+
+| p95, ms | Main ×1 | Candidate ×1 | Main ×2 | Candidate ×2 |
+| --- | --- | --- | --- | --- |
+| Hover | 53, 124, 94 | 29, 29, 33 | 160, 215, 178 | 64, 40, 36 |
+| Click | 93, 128, 83 | 46, 38, 53 | 192, 149, 204 | 106, 84, 72 |
+| Key | 39, 40, 39 | 20, 21, 21 | 102, 166, 122 | 29, 29, 42 |
+| Cost bubble | 148, 244, 96 | 80, 68, 68 | 432, 344, 235 | 137, 186, 134 |
+| Long tasks in 32 s at rest | 0, 1, 1 | 0, 0, 1 | 51, 141, 65 | 2, 1, 1 |
+| Most in any three seconds | 0, 1, 1 | 0, 0, 1 | 9, 21, 12 | 1, 1, 1 |
+
+Main met every limit when the server was idle (hover 33, click 41, bubble 56, no long tasks in 64 s) and missed them once other work shared it. At ×4 main showed 26 and 27 long tasks of up to 174 ms in three seconds, the count the operator reported. The candidate meets every limit at ×1. At ×2 one click reading of three (106 ms) and one bubble reading of three (186 ms) stay over. At ×4, and at ×2 with a load of 34–51 on the server's 16 cores, neither build meets them. In the two pairs at that load and ×2 the candidate's hover p95 was 180 and 181 ms against 532 and 376, and its bubble 578 and 571 ms against 800 and 1,000. Two further pairs are left out: the server's load rose from 7 to 47 during the candidate's turn, and its clicks and bubbles read slower than main's there.
+
+**Largest cause.** In a 15 s profile at ×4, layout took 5.8 s of the 11.1 s that main spent in long tasks (52%). The page is a column of the seat and `.board-frame`, and every layout that began in the seat's feed also asked the frame for its content's height, which reached every card. The frame has a height of its own, so it now declares `contain: size`. Containing the seat, its feed or the board inside the frame changed nothing. Layout, paint or style containment on the frame changed nothing either. The timeline sizes the frame by its rows and opts out.
+
+| ×4, 15 s at rest | Main | `contain: size` | and the seat subscription |
+| --- | --- | --- | --- |
+| Main thread busy | 99% | 96% | 77% |
+| Long tasks, total | 98, 11.1 s | 39, 2.8 s | 17, 1.4 s |
+| Layout | 5.8 s | 1.5 s | 1.3 s |
+
+**Second cause.** The board subscribed to the orchestrator's whole session record and rendered for every piece of text. `useSeatSurface` now subscribes to the one word the board and the panel head read from it.
+
+**Where it stopped.** Caching the viewport size, checking the scroll target before gathering the columns' scrollers, and ignoring unrelated scrolls in the bubble's placement were built and measured on top. None moved busy time or the bubble beyond the spread between runs, so they were left out. What remains is one board render per catalog edit, about 80 ms at ×4. Dictation and the real board on the work machine were not measured.
+
 ## Decision and implementation order
 
 **Step 0 is the base recording in the incident tab.** Keep the existing authorized catalog, ordered board model and per-session runtime store. The reported stall is still unattributed. On the work machine, record two idle minutes across clock crossings, then gestures and dictation while data flows. Start before reloading the long-lived tab. Take the fresh-profile control below on the same release. Record file, flow and task counts, decoded summary size, mounted/visible cards, feed length, session age, text batches/s by recipient, catalog revisions/s, full/conditional/delta reads and competing load. Classify the long tasks in the worst three seconds and the work between input and presentation. Historical catalog size alone cannot predict derivation time.
