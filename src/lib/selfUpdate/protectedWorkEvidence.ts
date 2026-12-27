@@ -20,7 +20,7 @@ import { readHostTurnRecord } from "@/lib/runtime/eventStore";
 import { interruptionObligationDirectory, recipientInterruptionEvidence, REVIEWER_CUT_RESOLUTION, STAGE_CUT_RESOLUTION,
   type InterruptionObligation } from "@/lib/runtime/interruptionObligations";
 import type { WorkEvidence, WorkObservation } from "./protectedWork";
-import { dischargeReason, type CutIdentity, type WorkRow } from "./protectedWorkInventory";
+import { deadUnboundHost, dischargeReason, type CutIdentity, type WorkRow } from "./protectedWorkInventory";
 
 type EvidencePorts = {
   hosts(): CutIdentity[];
@@ -389,7 +389,7 @@ function read(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next:
       return recovered("The review flow recorded the interrupted round's verdict");
     }
   }
-  if (!row.conversationId) return stage ?? { reason: "No conversation binding for the captured work" };
+  if (!row.conversationId) return stage ?? deadUnboundHost(row) ?? { reason: "No conversation binding for the captured work" };
   const sameTurn = ports.cuts(row.conversationId).filter(cut => cut.reason !== "account-guard"
     && cut.conversationId === row.conversationId
     && (row.hostKey ? cut.hostKey === row.hostKey && cut.claimEpoch === row.claimEpoch

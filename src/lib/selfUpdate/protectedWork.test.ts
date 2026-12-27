@@ -13,10 +13,11 @@ import { initializeRecipientInterruptionIndex, interruptionObligationStore, reci
 import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
 import { ApplyController } from "./apply";
 import { checkoutDeploymentByIdempotencyKey, checkoutDeployments, saveCheckoutDeployment } from "./deployments";
+import * as deploymentActions from "./deployments";
 import type { LauncherRecord } from "./launcher";
 import { CheckoutWorkObserver, deploymentHandoff, type WorkEvidence } from "./protectedWork";
 import { PROTECTED_WORK_BUDGET_MS, type CutIdentity, type WorkInventory } from "./protectedWorkInventory";
-import { compactFile, handoffDirectory, pendingDirectory, pendingFile } from "./protectedWorkStore";
+import { compactFile, handoffDirectory, pendingDirectory, pendingFile, saveObservation } from "./protectedWorkStore";
 import { checkoutWorkEvidence, hostTurnCompleted, nativeWorkProgress, protectedDelivery } from "./protectedWorkEvidence";
 
 const start = Date.parse("2026-12-01T10:00:00Z");
@@ -1422,4 +1423,102 @@ test("replacing or refusing a prepared census removes both private copies", () =
   f.writer.prepare("refused");
   f.writer.capture("refused", "no-restart");
   expect(readdirSync(join(f.dir, "protected-work")).filter(name => name.startsWith(".prepare-"))).toEqual([]);
+});
+
+const { closeDeploymentWork } = deploymentActions;
+const exited = () => ({ ...captureProcessIdentity(process.pid), startIdentity: "previous-process" });
+const writer = { kind: "seat" as const, conversationId: "conversation_seat" };
+
+test.each(["sample", "deadline", "late"] as const)("a dead unbound host closes with historical ownership at %s", async path => {
+  const f = fixture([]);
+  const { registry, sessionId, conversation } = structuredRestartFixture(f.root, "claude");
+  const id = "checkout-orphan";
+  try {
+    const next = registry.ensureConversation("claude", join(f.root, "cccccccc-cccc-0ccc-0ccc-cccccccccccc.jsonl"), null);
+    registry.recordSupersedence(conversation.id, next.id);
+    const entry = registry.hostEntry(`claude:${sessionId}`)!;
+    registry.upsert({ ...entry, status: "idle", structuredHost: { ...entry.structuredHost!, process: exited() } });
+    f.hosts.push(...registry.deploymentHostTurns());
+    f.deploy(id);
+    expect(f.inventory(id).rows).toMatchObject([{ conversationId: null, historicalConversationId: conversation.id }]);
+    if (path === "late") {
+      // A receipt written by a predecessor which did not recognize dead hosts.
+      const report = f.inventory(id);
+      report.settledAt = report.deadlineAt;
+      report.discoveryOpen = false;
+      saveObservation(f.dir, id, report);
+      f.clock.now = Date.parse(report.deadlineAt) + 1;
+      expect(f.status(id).protectedWork?.owed).toBe(1);
+    }
+    if (path === "deadline") f.clock.now += PROTECTED_WORK_BUDGET_MS;
+    else {
+      f.writer.start();
+      await f.writer.sample();
+    }
+    expect(f.status(id)).toMatchObject({ phase: "succeeded", protectedWork: { state: "closed", closed: 1, recovered: 0,
+      owed: 0, givenUp: 0, items: [{ state: "closed", reason: "The captured host process exited without a conversation binding" }] } });
+    expect(f.inventory(id).rows[0].reason).toBe(f.status(id).protectedWork!.items[0].reason);
+    expect(existsSync(pendingFile(f.dir, id))).toBe(false);
+  } finally { registry.close(); }
+});
+
+test("automatic and manual closure both refuse live, uncertain and malformed host identities", async () => {
+  const live = captureProcessIdentity(process.pid);
+  const hosts = [live, { ...live, startIdentity: null }, null, { ...live, pid: 0 }, { ...live, startIdentity: "" }]
+    .map((process, i) => ({ ...host(i), process, conversationId: null }));
+  const f = fixture(hosts);
+  const id = "checkout-live";
+  f.deploy(id);
+  f.writer.start();
+  await f.writer.sample();
+  f.clock.now += PROTECTED_WORK_BUDGET_MS;
+  const before = f.status(id).protectedWork!;
+  expect(before.owed).toBe(hosts.length);
+  for (const [i, item] of before.items.entries()) {
+    expect(closeDeploymentWork(f.dir, { deploymentId: id, rowId: item.rowId!, writer, clientRequestId: `live-${i}`, reason: "Reviewed" }))
+      .toEqual({ error: "The recorded process may still be alive" });
+  }
+  expect(f.status(id).protectedWork).toEqual(before);
+});
+
+test("a reasoned closure fences late evidence, survives reload and leaves independent errors open", async () => {
+  const f = fixture([{ ...host(1), process: exited() }]);
+  const id = "checkout-close";
+  f.dispatch(id);
+  const request = { deploymentId: id, rowId: f.status(id).protectedWork!.items[0].rowId!, writer,
+    clientRequestId: "review", reason: "Replaced manually" };
+  expect(closeDeploymentWork(f.dir, request)).toHaveProperty("error");
+  const status = f.status(id);
+  saveCheckoutDeployment(f.dir, { ...status, terminal: true, phase: "succeeded" });
+  expect(closeDeploymentWork(f.dir, request)).toHaveProperty("error");
+  mkdirSync(handoffDirectory(f.dir, id), { recursive: true });
+  writeFileSync(join(handoffDirectory(f.dir, id), "successor"), JSON.stringify({ generation: "next", startedAt: start }));
+  f.clock.now += PROTECTED_WORK_BUDGET_MS + 1;
+  const before = f.status(id).protectedWork!;
+  expect(before).toMatchObject({ state: "needs_decision", owed: 1, inventoryError: expect.any(String) });
+  request.rowId = before.items[0].rowId!;
+  expect(closeDeploymentWork(f.dir, { ...request, reason: "  " })).toHaveProperty("error");
+  expect(closeDeploymentWork(f.dir, { ...request, rowId: "work_" + "0".repeat(32) })).toHaveProperty("error");
+  await initializeRecipientInterruptionIndex(f.cuts);
+  let result: ReturnType<typeof closeDeploymentWork> | undefined;
+  const observer = f.reader({ ...f.evidence, progress: async () => {
+    result = closeDeploymentWork(f.dir, request);
+    return { state: "recovered", reason: "The agent wrote new work after restart" };
+  } });
+  observer.start();
+  await observer.sample();
+  observer.stop();
+  expect(result).toMatchObject({ state: "closed", reason: request.reason });
+  expect(closeDeploymentWork(f.dir, request)).toEqual(result);
+  expect(closeDeploymentWork(f.dir, { ...request, reason: "Override" })).toHaveProperty("error");
+  expect(closeDeploymentWork(f.dir, { ...request, clientRequestId: "again" })).toHaveProperty("error");
+  const reloaded = f.reader();
+  reloaded.start();
+  await reloaded.sample();
+  const after = f.status(id).protectedWork!;
+  expect(after).toMatchObject({ state: "needs_decision", inventoryError: before.inventoryError, settledAt: before.settledAt,
+    closed: 1, owed: 0, recovered: 0, items: [{ state: "closed", reason: request.reason }] });
+  expect(f.inventory(id).rows[0].closure).toMatchObject({ writer, previous: { state: "owed", reason: before.items[0].reason } });
+  rmSync(compactFile(f.dir, id));
+  expect(f.status(id).protectedWork).toEqual(after);
 });

@@ -8615,7 +8615,8 @@ export class AgentRegistry {
       ["codex-app-server", "claude-broker", "copilot-acp", "antigravity-acp"]).flatMap(hostKey => {
         const entry = file.entries[hostKey];
         if (!entry?.structuredHost) return [];
-        const conversation = registryConversationsForEntryKey(file, hostKey).find(row =>
+        const owners = registryConversationsForEntryKey(file, hostKey);
+        const conversation = owners.find(row =>
           !row.supersededBy && row.engine === entry.key.engine && row.generations.at(-1)?.id === entry.key.sessionId);
         const releasedBusy = (entry.status === "dead" || entry.status === "unhosted") && entry.host === null
           && conversation?.turn.state === "busy" && (entry.key.engine === "claude" || entry.key.engine === "codex");
@@ -8625,6 +8626,8 @@ export class AgentRegistry {
         const reviewer = membership?.find(row => row.kind === "flow" && row.role === "reviewer");
         const stage = pipeline ? { pipelineId: pipeline.containerId, stageId: pipeline.stageId, attempt: pipeline.round } : null;
         return [{ conversationId: conversation?.id ?? null, hostKey, claimEpoch: entry.claimEpoch,
+          // A superseded or older generation can explain a host without owning recovery.
+          ...(!conversation && owners.length === 1 && { historicalConversationId: owners[0].id }),
           process: entry.structuredHost!.process ? { ...entry.structuredHost!.process } : null,
           turnRef: entry.structuredHost!.activeTurnRef, stage,
           ...(reviewer ? { reviewer: { flowId: reviewer.containerId, round: reviewer.round } } : {}),

@@ -367,7 +367,7 @@ export class CheckoutWorkObserver {
       if (!this.active || binding !== fileToken(marker)) return true;
       // Preserve a definitive failure when its journal entry expires or a
       // read is unavailable. A bound cut can still acquire an owner or fail.
-      if (evidence.state === "recovered" || evidence.state === "given_up"
+      if (evidence.state === "closed" || evidence.state === "recovered" || evidence.state === "given_up"
         || row.state === "owed" && evidence.obligationId) Object.assign(row, evidence);
       else if (evidence.backfill) row.backfill = evidence.backfill;
     }

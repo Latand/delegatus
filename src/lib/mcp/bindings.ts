@@ -228,7 +228,7 @@ import { deputiesForSeatIn, productionDeputyPrincipal, readDeputies, spawnParent
 import { beginSeatDeployment, forgetSeatDeploymentRequest, recordSeatDeployment, seatDeploymentForRequestKey, type SeatDeploymentRecord } from "@/lib/orchestrator/seatDeployments";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { launchHoldRefusal } from "@/lib/selfUpdate/launchHold";
-import { checkoutDeploymentByIdempotencyKey } from "@/lib/selfUpdate/deployments";
+import { checkoutDeploymentByIdempotencyKey, closeDeploymentWork } from "@/lib/selfUpdate/deployments";
 import { statePath } from "@/lib/configDir";
 import { readStateCollectionRevisions } from "@/lib/state/sqliteStateStore";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
@@ -6374,6 +6374,15 @@ function plannedStagesAnswer(rows: ReadonlySet<string>, project: string | null, 
   }
 }
 
+function deploymentWorkWriter(dependencies: ViewerMcpDomainDependencies) {
+  const caller = attributionOf(dependencies);
+  if (caller.kind === "gateway") return { kind: "operator" as const, conversationId: caller.conversationId };
+  const authority = viewerSeatAuthority(dependencies);
+  if (!authority.ok) throw new McpToolRefusal("Only the Delegatus project seat or operator can close deployment work",
+    { code: "deployment_work_refused", reason: authority.reason, retryable: false });
+  return { kind: "seat" as const, conversationId: authority.seat.conversationId };
+}
+
 /**
  * auto_updates: read, and switch, automatic updates of this Delegatus install.
  *
@@ -10587,6 +10596,30 @@ export function viewerMcpBindings(
     ),
     conversation_deliverability: (args) => Promise.resolve(conversationDeliverability(args, domainDependencies)),
     conversation_messages: reads.conversation_messages,
+    close_deployment_work: Object.assign(
+      async (args: McpToolArgs, context?: McpToolCallContext) => {
+        context?.assertCaller?.();
+        const writer = deploymentWorkWriter(domainDependencies);
+        const result = closeDeploymentWork(statePath("self-update"), {
+          deploymentId: required(args, "deploymentId"), rowId: required(args, "rowId"),
+          reason: hardenedRedact(required(args, "reason")), clientRequestId: requestId(args), writer,
+        });
+        if ("error" in result) throw new McpToolRefusal(result.error, { code: "deployment_work_refused", retryable: false });
+        return result;
+      },
+      {
+        authorizeReceipt: () => {
+          const writer = deploymentWorkWriter(domainDependencies);
+          return () => {
+            const current = deploymentWorkWriter(domainDependencies);
+            if (current.kind !== writer.kind || current.conversationId !== writer.conversationId) {
+              throw new McpToolRefusal("Deployment work caller changed", { code: "deployment_work_refused", retryable: false });
+            }
+          };
+        },
+        receiptScope: async () => JSON.stringify(deploymentWorkWriter(domainDependencies)),
+      },
+    ),
     deploy_exact_sha: Object.assign(
       (args: McpToolArgs, context?: McpToolCallContext) => deployExactSha(args, viewerControlForCall(controlDependencies, context), domainDependencies, context),
       {

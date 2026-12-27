@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { DeploymentWorkVerdict } from "@/lib/runtime/contracts";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { FileTransactionAdmissionError, withFileTransactionAttempt } from "@/lib/state/fileTransaction";
-import { SAMPLE_MS, inventoryName, readInventory, summarizeInventory, validWorkItems, type CutIdentity, type WorkInventory } from "./protectedWorkInventory";
+import { SAMPLE_MS, deadUnboundHost, inventoryName, readInventory, summarizeInventory, validWorkItems, type CutIdentity, type WorkInventory } from "./protectedWorkInventory";
 
 export const pendingDirectory = (dir: string) => join(dir, "protected-work", "pending");
 export const pendingFile = (dir: string, id: string) => join(pendingDirectory(dir), encodeURIComponent(id) + ".json");
@@ -35,7 +35,7 @@ export function readCompact(dir: string, id: string): DeploymentWorkVerdict | un
   try {
     const receipt = JSON.parse(readFileSync(compactFile(dir, id), "utf8"));
     if (receipt.inventory === `self-update/${inventoryName(id)}` && validWorkItems(receipt)
-      && ["observing", "recovered", "needs_decision"].includes(receipt.state)
+      && ["observing", "recovered", "needs_decision", "closed"].includes(receipt.state)
       && Number.isFinite(Date.parse(receipt.deadlineAt))) return receipt;
   } catch { /* The individual inventory can repair a damaged compact copy. */ }
 }
@@ -76,6 +76,8 @@ export function workAtDeadline(dir: string, id: string, last: DeploymentWorkVerd
         for (const row of report.rows) if (row.state === "owed" && (row.workingAt ?? 0) >= Date.parse(report.deadlineAt) - 2 * SAMPLE_MS) {
           Object.assign(row, { state: "recovered", reason: "The restored stage was still at work when the window ended" });
         }
+        // A status read may reach the deadline before the sampler runs.
+        for (const row of report.rows) Object.assign(row, deadUnboundHost(row));
         report.settledAt = report.deadlineAt;
         if (report.discoveryOpen) report.inventoryError ??= "The release handoff was not confirmed before the deadline";
       }
