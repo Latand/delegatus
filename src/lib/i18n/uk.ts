@@ -7351,6 +7351,8 @@ export const uk: Record<keyof typeof en, Message> = {
   "onboarding.engines.connected": "Підключено · {plan}",
   "onboarding.engines.connectedNoPlan": "Підключено",
   "onboarding.engines.codexUnreviewed": "Цю версію Delegatus ще не перевіряли з Codex {version}. Якщо запуск не вдасться, скористайтеся Codex {tested}.",
+  "onboarding.engines.codexNeedsChatGPT": "Потрібен вхід через ChatGPT",
+  "onboarding.engines.codexApiKey": "Codex використовує ключ API. Щоб запускати агентів у Delegatus, увійдіть в акаунт ChatGPT із підпискою.",
   "onboarding.engines.deviceCode": "Відкрийте посилання для входу й введіть цей код на сторінці, що відкриється.",
   "onboarding.engines.signedOut": "Встановлено, вхід не виконано",
   "onboarding.engines.signedOutRow": "Вхід не виконано",

@@ -350,9 +350,7 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
           markDone("project");
           goTo(GUIDE[Math.min(GUIDE.length - 1, guideIndex + 1)]!);
         });
-        return;
       }
-      goTo("orchestrator");
       return;
     }
     if (current === "agents") {
@@ -569,6 +567,8 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
   );
   /* On Accounts the footer's button is filled once an agent account is signed in; until then it says what continuing means. */
   const withoutAgent = current === "engines" && noAgent;
+  const continueDisabled = (current === "agents" && (!rolesReady || rolesSaving))
+    || (current === "project" && !chosen && projectDraft === "none");
   const footerButtons = view !== "guide" || cover ? null : !guideStep ? (
     <button type="button" data-onboarding-primary="" onClick={leaveLater} className={`${footerButton} ${stepOwnsPrimary ? bordered : filled}`}>
       {t("onboarding.laterReturn")}
@@ -589,7 +589,7 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
           ) : null}
         </>
       ) : (
-        <button type="button" data-onboarding-primary="" onClick={next} disabled={current === "agents" && (!rolesReady || rolesSaving)} className={`${footerButton} disabled:opacity-50 ${stepOwnsPrimary || (current === "engines" && !anyAgent) ? bordered : filled}`}>
+        <button type="button" data-onboarding-primary="" onClick={next} disabled={continueDisabled} className={`${footerButton} disabled:opacity-50 ${stepOwnsPrimary || (current === "engines" && !anyAgent) ? bordered : filled}`}>
           {t(withoutAgent ? "onboarding.continueNoAgent" : "onboarding.continue")}
         </button>
       )}

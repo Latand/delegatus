@@ -4688,7 +4688,7 @@ if (COLD_LINK) (window as unknown as { __coldLink: typeof coldLink }).__coldLink
    form states the seat's transcript, its decision with one question that cannot be skipped, and its "Needs you" notice.
    States: engines-both|claude-only|codex-only|signed-out|no-cli, orchestrator-one-press|claude-only|codex-only|no-engine,
    later-memory-before|memory-after|telegram-later, telegram-numbered, form-greeting|decisions|needs-you,
-   settings-memory-before|memory-after, first-visit*, welcome-found|signed-out|nothing,
+   settings-memory-before|memory-after, first-visit*, welcome-found|signed-out|nothing|codex-key,
    accounts-signing-in|several|terminal|windows.
    `first-visit*` is a first visit (docs/design/onboarding-v2.md §12.2): no agent tool, and the install notice not yet
    dismissed. `orchestrator-no-engine` has both tools installed and signed out.
@@ -4715,8 +4715,9 @@ const firstVisitTelemetry = { enabled: true, locked: false, noticeDismissed: fal
 /* The Roles step's states: Claude alone unless the state names who else is signed in. */
 const FIRST_RUN_ROLES = FIRST_RUN.startsWith("roles-");
 const FR_ROLES_CLAUDE_ONLY = FIRST_RUN_ROLES && !["roles-both", "roles-codex-only", "roles-antigravity-only", "roles-nothing"].includes(FIRST_RUN);
-const FIRST_RUN_ENGINES: "both" | "claude-only" | "codex-only" | "signed-out" | "no-cli" | "signing-in" | "several" =
-  FIRST_RUN === "engines-claude-only" || FIRST_RUN === "orchestrator-claude-only" || FIRST_RUN === "welcome-found" || FR_ROLES_CLAUDE_ONLY ? "claude-only"
+const FIRST_RUN_ENGINES: "both" | "claude-only" | "codex-only" | "signed-out" | "no-cli" | "signing-in" | "several" | "codex-key" =
+  FIRST_RUN === "welcome-codex-key" ? "codex-key"
+  : FIRST_RUN === "engines-claude-only" || FIRST_RUN === "orchestrator-claude-only" || FIRST_RUN === "welcome-found" || FR_ROLES_CLAUDE_ONLY ? "claude-only"
   : FIRST_RUN === "engines-codex-only" || FIRST_RUN === "orchestrator-codex-only" || FIRST_RUN === "roles-codex-only" ? "codex-only"
   : FIRST_RUN === "engines-signed-out" || FIRST_RUN === "orchestrator-no-engine" || FIRST_RUN === "welcome-signed-out" || FIRST_RUN === "roles-antigravity-only" || FIRST_RUN === "roles-nothing" ? "signed-out"
   : FIRST_RUN === "engines-no-cli" || FIRST_VISIT || FIRST_RUN === "welcome-nothing" || FIRST_RUN === "accounts-windows" || FIRST_RUN.startsWith("accounts-install") ? "no-cli"
@@ -4727,7 +4728,7 @@ const FIRST_RUN_PROGRAMS = FIRST_VISIT || FIRST_RUN_WELCOME || FIRST_RUN_ROLES |
 /* Antigravity beside them: not installed where nothing is, signed out where the state is about its terminal or about
    sign-ins under way, and signed in elsewhere. */
 const FIRST_RUN_AGY: { cli: "found" | "missing"; accounts: { auth: string; plan: string | null }[] } =
-  FIRST_RUN_ENGINES === "no-cli" ? { cli: "missing", accounts: [] }
+  FIRST_RUN_ENGINES === "no-cli" || FIRST_RUN_ENGINES === "codex-key" ? { cli: "missing", accounts: [] }
   : ["orchestrator-no-engine", "welcome-signed-out", "accounts-terminal", "engines-signed-out", "accounts-signing-in", "roles-codex-only", "roles-nothing"].includes(FIRST_RUN) ? { cli: "found", accounts: [{ auth: "signed_out", plan: null }] }
   : FIRST_RUN === "welcome-found" || FIRST_RUN === "engines-claude-only" || FR_ROLES_CLAUDE_ONLY ? { cli: "missing", accounts: [] }
   : { cli: "found", accounts: [{ auth: "signed_in", plan: "Google AI Pro" }] };
@@ -4759,6 +4760,9 @@ const frDeviceCode = (label: string) => ({ ...frSignedOut(label), loginPending: 
 const frSpare = L("Spare", "Запасний");
 const frStudio = L("Studio", "Студія");
 const FIRST_RUN_ACCOUNTS = {
+  "codex-key": { claude: frEngine("missing", []), codex: frEngine("found", [
+    { ...frSignedOut(frPersonal), kind: "legacy", authPresent: true, codexApiKey: true, auth: { state: "unknown" } },
+  ]) },
   "both": { claude: frEngine("found", [frSignedIn(frWork, "Max", 18)]), codex: frEngine("found", [frSignedIn(frPersonal, "Pro", 9)]) },
   "claude-only": { claude: frEngine("found", [frSignedIn(frWork, "Max", 18)]), codex: frEngine("missing", []) },
   "codex-only": { claude: frEngine("found", [frSignedOut(frWork)]), codex: frEngine("found", [frSignedIn(frPersonal, "Pro", 9)]) },

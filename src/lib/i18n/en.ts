@@ -7431,6 +7431,8 @@ export const en = {
   "onboarding.engines.connected": "Connected · {plan}",
   "onboarding.engines.connectedNoPlan": "Connected",
   "onboarding.engines.codexUnreviewed": "Codex {version} hasn’t been tested with this release. If it fails to start, use Codex {tested}.",
+  "onboarding.engines.codexNeedsChatGPT": "ChatGPT sign-in required",
+  "onboarding.engines.codexApiKey": "Codex is using an API key. To run agents in Delegatus, sign in with a ChatGPT subscription.",
   "onboarding.engines.deviceCode": "Open the sign-in link and enter this code on the page that opens.",
   "onboarding.engines.signedOut": "Installed, signed out",
   "onboarding.engines.signedOutRow": "Signed out",
