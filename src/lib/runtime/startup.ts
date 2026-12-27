@@ -100,7 +100,7 @@ import { requestAccountMigrationTick } from "@/lib/accounts/migration/controller
 import { delegatusOriginForRecipient } from "./agentMessageAuthor";
 import { claudeHostLaunchPaths, materializeOwnedStructuredHostAccess, tempOwnerForConversation, recoverPendingStructuredSpawns, structuredHostAccessPolicy, structuredHostCell, prepareDiskCleanerHost } from "./structuredSpawn";
 import { backgroundWorkAwaitedAtCut, conversationTurnLiveness, engineRecordSince, hostTurnReading, readTranscriptEvidence, restartCutDecision, transcriptCutEvidenceFromRecords, transcriptEvidenceFromRecords, type EngineRecordState, type TranscriptCutEvidence, type TranscriptEventKind, type TurnLivenessDependencies } from "./liveness";
-import { hostTurnRecordIdentity, hostTurnRecordModifiedAt, readHostTurnRecord } from "./eventStore";
+import { drainRuntimeEventSyncs, hostTurnRecordIdentity, hostTurnRecordModifiedAt, readHostTurnRecord } from "./eventStore";
 import type { CutIdentity } from "@/lib/selfUpdate/protectedWorkInventory";
 import { holdRestartCutRow, recordRestartCutRecognition, releaseRestartCutRow, restartCutEvidenceHolds, setRestartCutHeldRows } from "./restartCutHold";
 import { markStructuredHostStartupProgress, type StructuredHostStartupPhase } from "./startupStatus";
@@ -5429,6 +5429,7 @@ export async function releaseStructuredHostsForViewerDemotion(
       failures.push(error);
     }
   }
+  try { await drainRuntimeEventSyncs(); } catch (error) { failures.push(error); }
   if (failures.length) throw new AggregateError(failures, "structured hosts did not all cross the release boundary");
   startupPasses.delete(agentRegistry());
 }
