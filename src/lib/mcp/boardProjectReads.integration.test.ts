@@ -12,7 +12,15 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { AgentRegistry, type RegistryConversation, type RegistryFile } from "@/lib/agent/registry";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { projectAliasStore } from "@/lib/projects/persistence";
-import { archiveSettledPipelines, buildPipeline, loadArchivedPipelines, PIPELINES_SCHEMA_VERSION, savePipelines } from "@/lib/pipelines/store";
+import { archiveSettledPipelines, buildPipeline, loadArchivedPipelines, loadPipelinesForProjection, PIPELINES_SCHEMA_VERSION, savePipelines } from "@/lib/pipelines/store";
+import { filterPipelinesForFileScan } from "@/lib/pipelines/visibility";
+import { stampAttentionRoutes } from "@/lib/attention/routing";
+import { seatAgendaAsks } from "@/lib/attention/seatAgenda";
+import { seatTickDecision } from "@/lib/monitor/seatTick";
+import { defaultSeatTickSources } from "@/lib/monitor/seatTickSources";
+import { input as tickInput } from "@/lib/boardMaintenance/testFixture";
+import { triageStuckLanes } from "@/lib/boardMaintenance/triage";
+import { projectWorkerCounts } from "@/lib/orchestrator/workerCount";
 import { loadTasks, saveTasks } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
@@ -957,27 +965,97 @@ test.each(["bootstrap", "journal replay"] as const)(
   },
 );
 
-/** Model a retained upsert of one active pipeline row, with its row and
+/** Model a retained upsert of one pipeline row, with its row and
  * journal revisions, the way an older writer left it on disk. */
-function writeRetainedActiveRow(filename: string, record: object & { id: string }) {
+function writeRetainedRow<T extends { id: string }>(filename: string, record: T, collection: "pipelines" | "pipelines_archive" = "pipelines") {
   const writer = new Database(filename);
   try {
     writer.transaction(() => {
-      const revision = writer.query<{ revision: number }, []>(
-        "SELECT revision FROM state_collections WHERE collection='pipelines'",
-      ).get()!.revision + 1;
-      const order = writer.query<{ next: number }, []>(
-        "SELECT COALESCE(MAX(row_order),-1)+1 AS next FROM state_rows WHERE collection='pipelines'",
-      ).get()!.next;
+      const revision = writer.query<{ revision: number }, [string]>(
+        "SELECT revision FROM state_collections WHERE collection=?",
+      ).get(collection)!.revision + 1;
+      const order = writer.query<{ next: number }, [string]>(
+        "SELECT COALESCE(MAX(row_order),-1)+1 AS next FROM state_rows WHERE collection=?",
+      ).get(collection)!.next;
       writer.query(`INSERT INTO state_rows(collection,row_key,value_json,row_order,row_revision,controller_active)
-        VALUES ('pipelines',?,?,?,?,0) ON CONFLICT(collection,row_key) DO UPDATE SET value_json=excluded.value_json,row_revision=excluded.row_revision`)
-        .run(record.id, JSON.stringify(record), order, revision);
-      writer.query("UPDATE state_collections SET revision=? WHERE collection='pipelines'").run(revision);
-      writer.query("INSERT INTO state_changes(collection,revision,row_key,operation) VALUES ('pipelines',?,?,'upsert')")
-        .run(revision, record.id);
+        VALUES (?,?,?,?,?,0) ON CONFLICT(collection,row_key) DO UPDATE SET value_json=excluded.value_json,row_revision=excluded.row_revision`)
+        .run(collection, record.id, JSON.stringify(record), order, revision);
+      writer.query("UPDATE state_collections SET revision=? WHERE collection=?").run(revision, collection);
+      writer.query("INSERT INTO state_changes(collection,revision,row_key,operation) VALUES (?,?,?,'upsert')")
+        .run(collection, revision, record.id);
     })();
   } finally { writer.close(); }
 }
+
+test("open lists, seat waiting rows and maintenance agree on one unchanged hot and archive snapshot", async () => {
+  const h = await harness(); h.indexed();
+  const lane = (id: string, project = OWN) => ({
+    ...activeBoardLane(h.folder, { id, project, offset: -86400 }), state: "needs_decision" as const,
+  });
+  savePipelines([lane("hot"), { ...lane("hidden"), hiddenAt: AT }]);
+  const source = h.domain.pipelineSelectionSource!(true)!;
+  for (const row of [lane("archived"), lane("other", FOREIGN), { ...lane("hidden-archive"), hiddenAt: AT },
+    { ...lane("finished"), state: "completed", closedAt: AT }, { ...lane("closed"), state: "closed", closedAt: AT }]) {
+    writeRetainedRow(source.filename, row, "pipelines_archive");
+  }
+  expect(source.read("archived")?.state).toBe("needs_decision");
+  const now = Date.parse(AT);
+  const pipelines = filterPipelinesForFileScan(loadPipelinesForProjection(), []);
+  stampAttentionRoutes([], pipelines, now / 1000, {
+    canonicalProject: key => key, seatFor: key => key === OWN ? CALLER : null,
+    isSeatConversation: id => id === CALLER, escalation: () => null, formWaiting: () => false,
+  });
+  const workerAsks = seatAgendaAsks({ files: [], pipelines }, now / 1000, OWN);
+  const { verdict } = seatTickDecision({ ...tickInput(), project: OWN, now, workerAsks });
+  const { pipelines: readLanes } = defaultSeatTickSources();
+  const triage = await triageStuckLanes(OWN, {
+    sources: { now: () => now, pipelines: readLanes, tasks: () => [], liveness: async () => [] },
+    exists: () => false, save: () => {}, closeLane: async () => { throw new Error("unexpected close"); },
+  });
+  const open = await h.call("list_pipelines", { project: OWN, state: "open", full: false });
+  if (!open.ok) throw new Error(open.error);
+  const expected = ["archived", "hot"];
+  expect({
+    listed: (open.pipelines as { id: string }[]).map(row => row.id).sort(), total: open.total,
+    waiting: verdict.kind === "wake" ? verdict.seatOwnedLanes?.map(row => row.id).sort() : verdict.kind,
+    maintenance: triage.seat.map(row => row.pipelineId).sort(), omitted: triage.seatOmitted,
+  }).toEqual({ listed: expected, total: 2, waiting: expected, maintenance: expected, omitted: 0 });
+});
+
+test("each unfinished state pages across both stores and only active workers count", async () => {
+  const h = await harness(); h.indexed();
+  const states = ["draft", "provisioning", "running", "paused", "needs_decision", "needs_review"] as const;
+  const lanes = (prefix: string) => states.map((state, offset) => ({
+    ...activeBoardLane(h.folder, { id: prefix + state, project: OWN, offset, task: `Lane ${state} PR #2800` }), state,
+  }));
+  savePipelines(lanes(""));
+  const filename = h.domain.pipelineSelectionSource!()!.filename;
+  const list = (state: string, cursor?: string) => h.call("list_pipelines", { project: OWN, state, full: false, limit: 1, cursor });
+  expect(await list("open")).toMatchObject({ total: states.length });
+  const archived = lanes("archive-");
+  for (const lane of archived) writeRetainedRow(filename, lane, "pipelines_archive");
+  expect(await list("open")).toMatchObject({ total: states.length * 2 });
+  for (const state of states) {
+    const first = await list(state);
+    expect(first).toMatchObject({ total: 2, pipelines: [{ id: state }], hasMore: true });
+    if (!first.ok) throw new Error(first.error);
+    expect(await list(state, first.nextCursor as string)).toMatchObject({
+      total: 2, pipelines: [{ id: "archive-" + state }], hasMore: false,
+    });
+  }
+  const workers = () => projectWorkerCounts({ children: () => [] }).byProject.get(OWN);
+  expect(workers()).toBe(4);
+  const running = archived.find(lane => lane.state === "running")!;
+  const byPr = () => h.call("list_pipelines", { project: OWN, state: "running", query: "PR 2800", full: false });
+  expect(await byPr()).toMatchObject({ total: 2 });
+  writeRetainedRow(filename, { ...running, state: "completed", closedAt: AT }, "pipelines_archive");
+  expect(await byPr()).toMatchObject({ total: 1, pipelines: [{ id: "running" }] });
+  expect(workers()).toBe(3);
+  // A hot copy takes precedence even if its archive predecessor is still open.
+  writeRetainedRow(filename, { ...archived.find(lane => lane.state === "provisioning")!, state: "paused" });
+  expect(await list("provisioning")).toMatchObject({ total: 1 });
+  expect(workers()).toBe(2);
+});
 
 test.each(["bootstrap", "journal replay"] as const)(
   "includeClosed lists keep an archived lane whose same-id active row has duplicate taskIds during %s",
@@ -999,13 +1077,13 @@ test.each(["bootstrap", "journal replay"] as const)(
     const index = boardSelection(source.filename, "pipelines", true);
     const listed = { project: OWN, includeClosed: true, full: false };
     if (phase === "bootstrap") {
-      writeRetainedActiveRow(source.filename, rejected);
-      writeRetainedActiveRow(source.filename, rejectedOrphan);
+      writeRetainedRow(source.filename, rejected);
+      writeRetainedRow(source.filename, rejectedOrphan);
     } else {
       expect(await h.call("list_pipelines", listed)).toMatchObject({ ok: true, total: 2,
         pipelines: [{ id: shadowed.id, state: "completed" }, { id: healthy.id }] });
-      writeRetainedActiveRow(source.filename, rejected);
-      writeRetainedActiveRow(source.filename, rejectedOrphan);
+      writeRetainedRow(source.filename, rejected);
+      writeRetainedRow(source.filename, rejectedOrphan);
     }
     // The by-id reader falls back to the archive for the rejected active row.
     expect(source.read(shadowed.id)).toMatchObject({ id: shadowed.id, state: "completed" });
@@ -1028,7 +1106,7 @@ test.each(["bootstrap", "journal replay"] as const)(
     expect(await h.call("list_pipelines", listed)).toMatchObject(expected);
     const rebuilds = index.work.rebuilds;
     const repaired = { ...shadowed, state: "running" as const, closedAt: null };
-    writeRetainedActiveRow(source.filename, repaired);
+    writeRetainedRow(source.filename, repaired);
     expect(await h.call("list_pipelines", listed)).toMatchObject({ ok: true, total: 2, count: 2,
       pipelines: [{ id: shadowed.id, state: "running" }, { id: healthy.id }] });
     expect(index.work.rebuilds).toBe(rebuilds);

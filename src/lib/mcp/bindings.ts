@@ -7575,7 +7575,8 @@ async function listPipelines(
     ids, query: normalizedBoardQuery(text(args.query)), updatedSince: sinceTime(args.updatedSince),
     queryIds: undefined as string[] | undefined };
   const includeArchived = scope.includeClosed && !scope.ids.length;
-  const selection = dependencies.pipelineSelectionSource?.(includeArchived || ids.length > 0);
+  // Even the default index can select an unfinished lane from the archive.
+  const selection = dependencies.pipelineSelectionSource?.(true);
   const read = dependencies.readPipelineRecord ?? selection?.read;
   // Resolve explicit ids once so PR matching and paging share the same
   // hot-or-archive records without traversing either collection.

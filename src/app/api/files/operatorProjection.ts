@@ -315,6 +315,7 @@ function projectionBaseKey(
       hotStateSignature("tasks", "tasks.json"),
       hotStateSignature("flows", "flows.json"),
       hotStateSignature("pipelines", "pipelines.json"),
+      hotStateSignature("pipelines_archive", "pipelines-archive.json"),
       hotStateSignature("workflows", "workflows.json"),
       /* A needs-you dismissal (or its undo) moves no scan and no other store,
          and the projection carries it onto its conversation's entries. */

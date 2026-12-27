@@ -27,7 +27,14 @@ const forgePredicates = {
 };
 export type ForgeSelection = keyof typeof forgePredicates;
 const forgeWhere = (kind: ForgeSelection) => `collection='pipelines' AND json_valid(value_json) AND ${forgePredicates[kind]}`;
+// A retained archive can contain unfinished lanes. Keep their keys available
+// without decoding the settled history on board reads or seat ticks.
+export const openArchivePredicate = `collection='pipelines_archive' AND json_valid(value_json)
+  AND json_extract(value_json,'$.state') NOT IN ('completed','closed')
+  AND json_extract(value_json,'$.hiddenAt') IS NULL`;
+
 export const pipelineObservationIndexes = declaredIndexes([
+  `CREATE INDEX IF NOT EXISTS pipeline_archive_open ON state_rows(collection,row_key) WHERE ${openArchivePredicate}`,
   "CREATE INDEX IF NOT EXISTS pipeline_tick_fair ON pipeline_tick_work(row_order, row_key) WHERE parked=0 OR dirty=1",
   `CREATE INDEX IF NOT EXISTS pipeline_forge_pr ON state_rows(
     json_extract(value_json,'$.delivery.target.repository'), json_extract(value_json,'$.delivery.target.pr'),
