@@ -7,6 +7,7 @@ import { statePath } from "@/lib/configDir";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { waitForStateLock } from "@/lib/state/lockWait";
+import { memorySourcePausesPicking } from "./viewTypes";
 
 export type MemorySource = "delegatus" | "engines";
 export type MemoryPhase = "importing" | "draining" | "active";
@@ -80,8 +81,7 @@ export function memorySource(): { choice: MemorySource | null; phase: MemoryPhas
 
 export function engineMemoryOff({ cleanMemory = false }: { cleanMemory?: boolean } = {}): boolean {
   if (cleanMemory) return true;
-  const { choice, phase } = memorySource();
-  return choice === "delegatus" && (phase === "draining" || phase === "active");
+  return memorySourcePausesPicking(memorySource());
 }
 
 /** The route supplies async state admission; this bounded write never reads an engine home. */

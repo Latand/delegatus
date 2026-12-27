@@ -211,7 +211,10 @@ every other stage read.
    reports the same reason (`memorySource` in `reasons`, `view.ts`), and the
    Memory page says it once: the header word reads "Paused", the project
    switch's hint names the «Delegatus memory» switch that pauses picking, and
-   the last-message line stays away. No new control appears. Recall over curated rules stays
+   the last-message line stays away. The source's row tells the page what each
+   of its reads saw, so an import that finishes with no press pauses the page
+   at once, and a settings reading that fails or answers "unavailable" neither
+   drops a known pause nor names a model. No new control appears. Recall over curated rules stays
    deferred.
 9. **Budgets stay as they are through the trial.** The orchestrator's
    target rises only if the import shows a seat candidate dropped for room

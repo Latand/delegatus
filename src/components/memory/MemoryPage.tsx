@@ -4,7 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 
 import { memoryBlocked, memoryTone, money, monthName, monthResets, type MemoryTone, type MemoryView } from "@/components/headerMenu/headerMenuModel";
 import { onServiceSettled, openKeys } from "@/components/keys/openKeys";
-import { MEMORY_SOURCE_CHANGED_EVENT } from "@/components/memory/MemorySourceRow";
+import { MEMORY_SOURCE_SEEN_EVENT, type MemorySourceSeen } from "@/components/memory/MemorySourceRow";
 import { SwitchRow } from "@/components/settings/settingsRows";
 import { useLocale } from "@/lib/i18n";
 
@@ -23,6 +23,8 @@ interface Reading {
   project: string | null;
   memory: MemoryView | null;
   memoryError: "read" | "save" | null;
+  /** The installation's own memory pauses picking, by the newest word of this reading or of the source's row; null while neither has said. */
+  paused: boolean | null;
   busy: boolean;
   setEnabled: (enabled: boolean) => void;
 }
@@ -34,6 +36,14 @@ export function MemoryReadingProvider({ project, children }: { project: string |
   const [memory, setMemory] = useState<(MemoryView & { project: string }) | null>(null);
   const [memoryError, setMemoryError] = useState<"read" | "save" | null>(null);
   const [busy, setBusy] = useState(false);
+  const [paused, setPaused] = useState<boolean | null>(null);
+  /* The same answer for the callbacks, and how many times the source's row has spoken: a settings answer asked for before its last word is older than it. */
+  const source = useRef<{ paused: boolean | null; seen: number }>({ paused: null, seen: 0 });
+  const learnPause = useCallback((next: boolean | null) => { source.current.paused = next; setPaused(next); }, []);
+  /* An answer without reasons (an unavailable reading) says nothing of the source. */
+  const learnFrom = useCallback((view: MemoryView, seen: number) => {
+    if (view.reasons && source.current.seen === seen) learnPause(view.reasons.includes("memorySource"));
+  }, [learnPause]);
   /* A read that started before a write, or before the project changed, never lands over what came after it. */
   const revision = useRef(0);
   const writing = useRef(false);
@@ -49,33 +59,42 @@ export function MemoryReadingProvider({ project, children }: { project: string |
       if (!project) return;
       if (writing.current) { missed.current = true; return; }
       const current = ++revision.current;
+      const seen = source.current.seen;
       reading.current++;
       try {
         const response = await fetch(`/api/memory/settings?project=${encodeURIComponent(project)}`, { signal: abort.signal, cache: "no-store" });
         if (!response.ok) throw Error();
         const value = await response.json() as MemoryView;
         /* The read after a refused write keeps the refusal on the switch. */
-        if (current === revision.current && !abort.signal.aborted) { setMemory({ ...value, project }); setMemoryError((error) => keepSave && error === "save" ? error : null); }
+        if (current === revision.current && !abort.signal.aborted) { setMemory({ ...value, project }); learnFrom(value, seen); setMemoryError((error) => keepSave && error === "save" ? error : null); }
       } catch { if (current === revision.current && !abort.signal.aborted) setMemoryError("read"); }
       finally { reading.current--; }
     };
     reread.current = (keepSave) => { void readMemory(keepSave); };
-    /* A key saved in «Keys» lifts memory's «no key» at once; a provider chosen there names the one now serving memory;
-       the installation's own memory, switched on this same page, pauses or resumes picking. */
+    /* A key saved in «Keys» lifts memory's «no key» at once; a provider chosen there names the one now serving memory. */
     const refresh = () => { void readMemory(); };
+    /* The installation's own memory, seen by its row on this page: the pause shows at once, and the rest is read again when it changed. */
+    const seeSource = (event: Event) => {
+      const next = (event as CustomEvent<MemorySourceSeen>).detail.paused;
+      const changed = next !== source.current.paused;
+      source.current.seen++;
+      learnPause(next);
+      if (changed && next !== null) refresh();
+    };
     refresh();
     window.addEventListener("delegatus:provider-key-changed", refresh);
-    window.addEventListener(MEMORY_SOURCE_CHANGED_EVENT, refresh);
+    window.addEventListener(MEMORY_SOURCE_SEEN_EVENT, seeSource);
     const offService = onServiceSettled("memory", refresh);
     const timer = setInterval(refresh, 15_000);
-    return () => { revision.current++; abort.abort(); clearInterval(timer); offService(); window.removeEventListener("delegatus:provider-key-changed", refresh); window.removeEventListener(MEMORY_SOURCE_CHANGED_EVENT, refresh); };
-  }, [project]);
+    return () => { revision.current++; abort.abort(); clearInterval(timer); offService(); window.removeEventListener("delegatus:provider-key-changed", refresh); window.removeEventListener(MEMORY_SOURCE_SEEN_EVENT, seeSource); };
+  }, [project, learnFrom, learnPause]);
   const setEnabled = useCallback(async (enabled: boolean) => {
     if (!project || writing.current) return;
     writing.current = true;
     /* The write drops a read already on its way, which may name a provider chosen since. */
     if (reading.current > 0) missed.current = true;
     const current = ++revision.current;
+    const seen = source.current.seen;
     /* The switch flips at once (audit B19); a refusal flips it back and the row says so. */
     let before: (MemoryView & { project: string }) | null = null;
     setMemory((held) => { before = held; return held && held.project === project ? { ...held, enabled } : held; });
@@ -85,17 +104,18 @@ export function MemoryReadingProvider({ project, children }: { project: string |
       const response = await fetch("/api/memory/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project, enabled }) });
       if (!response.ok) throw Error();
       const value = await response.json() as MemoryView;
-      if (current === revision.current) setMemory({ ...value, project });
+      if (current === revision.current) { setMemory({ ...value, project }); learnFrom(value, seen); }
     } catch { refused = true; if (current === revision.current) { setMemory(before); setMemoryError("save"); } }
     finally {
       writing.current = false; setBusy(false);
       if (missed.current && current === revision.current) { missed.current = false; reread.current(refused); }
     }
-  }, [project]);
+  }, [project, learnFrom]);
   const value: Reading = {
     project,
     memory: memory && memory.project === project ? memory : null,
     memoryError,
+    paused,
     busy,
     setEnabled: (enabled) => void setEnabled(enabled),
   };
@@ -108,8 +128,10 @@ export function useMemoryReading(): Reading {
   return reading;
 }
 
-/** The tone the rows show: a failed read is a state nobody can vouch for, even with an earlier reading in hand. */
+/** The tone the rows and the page show. A pause the source confirmed holds whatever the settings read answered; otherwise
+    a failed read is a state nobody can vouch for, even with an earlier reading in hand. */
 function toneOf(reading: Reading): MemoryTone | "loading" {
+  if (reading.paused) return "paused";
   if (reading.memoryError === "read") return "unknown";
   if (!reading.memory) return "loading";
   return memoryTone(reading.memory);
@@ -160,18 +182,18 @@ export function MemoryPanel({ size = "menu" }: { size?: MemorySize }) {
   const [details, setDetails] = useState(false);
   /* The switch keeps the last setting read; what blocks it and the month are not vouched for after a failed read. */
   const readFailed = memoryError === "read";
-  const tone = readFailed ? "unknown" : memoryTone(memory);
-  const blocked = memoryBlocked(tone);
+  const tone = toneOf(reading);
+  const blocked = tone !== "loading" && memoryBlocked(tone);
   const staging = Boolean(memory?.staging);
   const reason = tone === "noKey" ? t(staging ? "memoryPage.reason.noKeyStaging" : "memoryPage.reason.noKey")
     : tone === "capped" ? t("memoryPage.reason.capped", { cap: money(memory?.capUsd ?? 0), date: monthResets(memory?.month, lang) })
     : tone === "notOwner" ? t("memoryPage.reason.notOwner")
-    : tone === "unknown" && (memory || readFailed) ? t("memoryPage.reason.unknown") : null;
+    : tone === "unknown" ? t("memoryPage.reason.unknown") : null;
   /* While picking is paused the hint has said why a message goes without memory; once it is back, that pause is old news. */
   const lastTurn = !readFailed && tone !== "paused" && memory?.lastTurn !== "memorySource" ? memory?.lastTurn : null;
   const counts = memory?.counts;
   /* While memory is blocked, a month of zeros says nothing. */
-  const numbers = tone !== "unknown" && counts && memory?.spentUsd !== undefined && memory.capUsd !== undefined
+  const numbers = !readFailed && tone !== "unknown" && counts && memory?.spentUsd !== undefined && memory.capUsd !== undefined
     && !(blocked && counts.decisions === 0 && counts.delivered === 0);
   const sheet = size === "sheet";
   const detailsToggle = (
@@ -186,7 +208,9 @@ export function MemoryPanel({ size = "menu" }: { size?: MemorySize }) {
         label={t("memoryPage.forProject")}
         hint={memoryError === "save" ? <span role="status" className="text-danger">{t("memory.save.failed")}</span>
           : tone === "paused" ? <span role="status" data-memory-paused="">{t("memoryPage.paused")}</span>
-          : blocked ? undefined : <span role="status">{t(memory?.provider === "openai" ? "memoryPage.openai.explains" : "memoryPage.explains")}</span>}
+          : tone === "loading" ? <span role="status">{t("common.loading")}</span>
+          /* Only a confirmed reading says who picks memories. */
+          : tone !== "working" && tone !== "off" ? undefined : <span role="status">{t(memory?.provider === "openai" ? "memoryPage.openai.explains" : "memoryPage.explains")}</span>}
         enabled={Boolean(memory?.enabled)}
         disabled={!memory}
         blocked={Boolean(memory?.enabled) && blocked}

@@ -15,6 +15,11 @@ export interface MemorySettingView {
   counts: { decisions: number; delivered: number; skipped: number; failed: number; noCandidates: number; noMatches: number; prepared: number };
 }
 
+/** While the installation's own memory is what agents remember through, nothing is picked for a message. */
+export function memorySourcePausesPicking({ choice, phase }: { choice: "delegatus" | "engines" | null; phase: "importing" | "draining" | "active" | null }): boolean {
+  return choice === "delegatus" && (phase === "draining" || phase === "active");
+}
+
 export type MemoryImportReason = "integrity" | "backup_refused" | "source_changed" | "interrupted" | "failed";
 /** `GET /api/memory/source` (memory-source-switch.md §3.1, §4.9): the
     installation's choice and counts only, never a path or a note's text. */

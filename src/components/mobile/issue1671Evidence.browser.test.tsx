@@ -15752,11 +15752,11 @@ describe("memory source settings", () => {
     const { GET } = await import("@/app/api/memory/source/route");
     const { engineMemoryOff } = await import("@/lib/memory/source");
     const { seedMemorySourceState } = await import("@/lib/memory/fixtures/sourceStates");
-    let lastTurn: string = "unprovenOrigin";
+    let lastTurn: string = "unprovenOrigin", available = true;
     const server = await serveEvidenceFixture(path.join(root, "bundle"), undefined, {
       /* The real reading, of an installation that has an orchestrator: without one the row offers no choice. */
       "/api/memory/source": async () => Response.json({ ...await (await GET()).json(), orchestrator: true }),
-      "/api/memory/settings": () => Response.json({ enabled: true, reasons: engineMemoryOff() ? ["memorySource"] : [], lastTurn, keySource: "file", capUsd: 5, spentUsd: 1.214, month: "2026-10",
+      "/api/memory/settings": () => Response.json(!available ? { enabled: true, status: "unavailable" } : { enabled: true, reasons: engineMemoryOff() ? ["memorySource"] : [], lastTurn, keySource: "file", capUsd: 5, spentUsd: 1.214, month: "2026-10",
         counts: { decisions: 214, delivered: 61, prepared: 69, noCandidates: 48, noMatches: 97, skipped: 12, failed: 5 } }),
       "/api/keys": { staging: false, owner: true, keys: [] },
       "/api/telemetry": { enabled: false, locked: false, noticeDismissed: true },
@@ -15769,17 +15769,25 @@ describe("memory source settings", () => {
         const phone = width === 390;
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=memory-settings&header=1`, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, phone ? 2 : 1);
         try {
-          for (const [state, stored, turn] of [["paused", "active", "unprovenOrigin"], ["paused-draining", "draining", "memorySource"], ["unproven", "engines", "unprovenOrigin"], ["late", "engines", "late"]] as const) {
+          for (const [state, stored, turn] of [["paused", "active", "unprovenOrigin"], ["paused-draining", "draining", "memorySource"], ["unproven", "engines", "unprovenOrigin"], ["late", "engines", "late"],
+            /* The import ends with Settings already open: only the source's row sees it. */
+            ["import-finished", "active", "late"], ["paused-unavailable", "active", "late"], ["unavailable", "engines", "late"]] as const) {
             const key = `${state}-${lang}-${theme}-${width}`;
-            await seedMemorySourceState(stored);
+            await seedMemorySourceState(state === "import-finished" ? "importing" : stored);
             lastTurn = turn;
+            available = !state.endsWith("unavailable");
             const paused = stored !== "engines";
             await page.goto(`${server.base}?scenario=memory-settings&header=1`);
             await page.locator(phone ? '[data-mobile2-open="menu"]' : "[data-rail-menu]").first().click();
             await page.locator(phone ? '[data-mobile2-menu-row="settings"]' : "[data-rail-menu-settings]").first().click();
             const container = phone ? "[data-mobile2-sheet='settings']" : "[data-settings-window]";
-            await page.locator(phone ? `${container} [data-mobile2-menu-row="memory"]` : "[data-rail-menu-memory]").first().click();
-            await page.locator(`[data-memory-page][data-memory-tone="${paused ? "paused" : "working"}"]`).waitFor();
+            const entry = page.locator(phone ? `${container} [data-mobile2-menu-row="memory"]` : "[data-rail-menu-memory]").first();
+            if (state === "import-finished") {
+              await page.locator(`${container} [data-memory-state="working"]`).first().waitFor();
+              await seedMemorySourceState(stored);
+            }
+            await entry.click();
+            await page.locator(`[data-memory-page][data-memory-tone="${paused ? "paused" : available ? "working" : "unknown"}"]`).waitFor({ timeout: 5_000 });
             /* The installation's switch below, through its real route: on exactly while the page says it pauses picking. */
             const source = page.locator(`${container} [data-header-menu-memory-source]`);
             await source.waitFor();
@@ -15804,8 +15812,9 @@ describe("memory source settings", () => {
             if (paused) {
               expect({ key, hint: read.hint, last: read.last }).toEqual({ key, hint: translate(lang, "memoryPage.paused"), last: null });
               for (const word of read.words) expect(word?.toLowerCase()).toContain(translate(lang, "memoryState.short.paused"));
-              for (const claim of ["memoryPage.explains", "memoryPage.openai.explains"] as const) expect(read.page).not.toContain(translate(lang, claim));
-            } else expect({ key, hint: read.hint, last: read.last?.trim() }).toEqual({ key, hint: null, last: translate(lang, `memory.last.${turn as "unprovenOrigin" | "late"}`) });
+            } else if (!available) expect({ key, hint: read.hint, last: read.last }).toEqual({ key, hint: null, last: null });
+            else expect({ key, hint: read.hint, last: read.last?.trim() }).toEqual({ key, hint: null, last: translate(lang, `memory.last.${turn as "unprovenOrigin" | "late"}`) });
+            if (paused || !available) for (const claim of ["memoryPage.explains", "memoryPage.openai.explains"] as const) expect(read.page).not.toContain(translate(lang, claim));
             if (phone) expect({ key, hint: read.hintLines <= 2, last: read.lastLines <= 2 }).toEqual({ key, hint: true, last: true });
           }
           expect(pageErrors).toEqual([]);
@@ -15817,7 +15826,7 @@ describe("memory source settings", () => {
       if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
       fs.rmSync(root, { recursive: true, force: true });
     }
-  }, 240_000);
+  }, 420_000);
 
   browserTest("«Delegatus memory»: every state at 360, 375 and 390, light and dark, en and uk", async () => {
     const FRAMES = path.resolve(process.env.LLV_MEMORY_SOURCE_FRAMES ?? ".artifacts/memory-source");

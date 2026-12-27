@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { installActEnv } from "@/test-helpers/actEnv";
 import { setLocale, translate } from "@/lib/i18n";
 import type { MemorySourceView } from "@/lib/memory/viewTypes";
-import { MEMORY_SOURCE_CHANGED_EVENT, MemorySourceRow, memorySourceLine } from "./MemorySourceRow";
+import { MEMORY_SOURCE_SEEN_EVENT, MemorySourceRow, memorySourceLine, type MemorySourceSeen } from "./MemorySourceRow";
 
 /* The Settings row of the memory source switch (memory-source-switch.md §3.4)
    over a stub of `/api/memory/source`: every state's words in both
@@ -189,9 +189,9 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: counts, parts, agents l
 
 test("a press moves the switch and the line at once; the server's counts arrive with its answer", async () => {
   const write = deferred<unknown>();
-  let told = 0;
-  const changed = () => { told += 1; };
-  window.addEventListener(MEMORY_SOURCE_CHANGED_EVENT, changed);
+  const told: unknown[] = [];
+  const seen = (event: Event) => { told.push((event as CustomEvent<MemorySourceSeen>).detail.paused); };
+  window.addEventListener(MEMORY_SOURCE_SEEN_EVENT, seen);
   serve(() => VIEWS.unchosen, () => write.promise);
   const host = await render();
   await act(async () => { switchOf(host).click(); });
@@ -203,12 +203,12 @@ test("a press moves the switch and the line at once; the server's counts arrive 
   /* A second press while the write is out sends nothing. */
   await act(async () => { switchOf(host).click(); });
   expect(puts).toHaveLength(1);
-  /* Shared memory's reading beside the row is asked again once the choice is written, never before. */
-  expect(told).toBe(0);
+  /* Shared memory's reading beside the row hears the choice once it is written, never before. */
+  expect(told).toEqual([false]);
   write.resolve(VIEWS.importing);
   await settle();
-  window.removeEventListener(MEMORY_SOURCE_CHANGED_EVENT, changed);
-  expect(told).toBe(1);
+  window.removeEventListener(MEMORY_SOURCE_SEEN_EVENT, seen);
+  expect(told).toEqual([false, false]);
   expect(stateOf(host)).toBe("importing");
   expect(lineOf(host)).toBe(DESIGN.en.importing);
   expect(host.querySelector("[data-memory-source-failed]")).toBeNull();
