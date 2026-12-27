@@ -143,6 +143,11 @@ async function workspacePATCH(
     if (!authority.ok) return NextResponse.json({ error: authority.error }, { status: authority.status });
   }
   try {
+    // A replacement summary needs a verified operator or an attributed agent.
+    if (body.action === "publish" && body.prSummary !== undefined && admission.actor.kind === "operator") {
+      const authority = directOperatorActivityAuthority(req);
+      if (!authority.ok) return NextResponse.json({ error: authority.error }, { status: authority.status });
+    }
     // publish passes the admitted caller; the engine decides what it may accept.
     // Admission alone names a capability-free local caller the operator, so the
     // engine also learns whether that is proven: a held publication retry needs it.
