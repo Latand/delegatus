@@ -109,7 +109,7 @@ async function launchMemory(profile: Parameters<typeof learnedRulesForLaunchProf
     return snapshot && selectedSnapshot(snapshot, { selector: "whole", scores: [], shadowIds: [] }, marker?.reader, maxBytes);
   };
   const record = async (selection: Parameters<typeof recordMemoryDelivery>[2]) => {
-    const { block, receipt } = await recordMemoryDelivery(start!, clean, selection);
+    const { block, receipt } = await recordMemoryDelivery(profile?.startContext ? { ...start!, captureContext: true } : start!, clean, selection);
     onPrepared?.(receipt);
     return block;
   };

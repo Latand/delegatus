@@ -4063,7 +4063,7 @@ export async function spawnStructuredConversation(
       claimEpoch: stagedClaimEpoch,
       claimOwner: stagedClaimOwner,
       pendingAction: "spawn",
-    })));
+    }, memoryDelivery?.contextDelivery ?? (input.engine === "copilot" ? { rules: [], engineMemory: true } : undefined))));
     if (staged.kind === "conflict") throw new Error(`structured spawn registry conflict: ${staged.code}`);
     const stagedPath = identityMaterializationFence().allowsReceipt(staged.receipt, { structured: true })
       ? identity.path

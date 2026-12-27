@@ -36,3 +36,9 @@ export function contextForStart(body: {
   }
   return context;
 }
+
+/** Stored on the launch alone. Keep private role text in its existing store. */
+export interface ContextDelivery {
+  rules: Array<{ id: string; hash: string }>;
+  engineMemory: boolean;
+}

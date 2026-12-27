@@ -353,6 +353,7 @@ export interface QueuedPinnedSpawn {
 }
 
 export interface SpawnReceipt {
+  contextDelivery?: import("./startContext").ContextDelivery;
   /** A reservation becomes wakeable when its structured launch payload commits. */
   operatorLaunchWake?: { project: string; state: "reserved" | "pending" | "recorded" };
   /** Immutable invented-task custody, independent from editable membership. */
@@ -11132,7 +11133,7 @@ export class AgentRegistry {
     return { kind: "settled", receipt: clone(receipt), entry: clone(full), conversation: clone(conversation) };
   }
 
-  stageStructuredSpawn(launchId: string, entry: Omit<AgentRegistryEntry, "updatedAt">): SpawnSettlement {
+  stageStructuredSpawn(launchId: string, entry: Omit<AgentRegistryEntry, "updatedAt">, delivery?: SpawnReceipt["contextDelivery"]): SpawnSettlement {
     return this.mutateHostExit(entry.key, (file) => {
       const paths = new Set([entry.artifactPath]);
       const signature = migrationReadinessSignature(file, entry.key.engine, paths);
@@ -11140,6 +11141,10 @@ export class AgentRegistry {
         ...entry,
         structuredHostOperationId: launchId,
       }, "route-completed", false);
+      if (staged.kind !== "conflict" && staged.receipt.launchProfile.startContext && delivery) {
+        file.receipts[launchId]!.contextDelivery = clone(delivery);
+        staged.receipt.contextDelivery = clone(delivery);
+      }
       advanceMigrationScopeRevision(file, entry.key.engine, signature, paths);
       return staged;
     });
