@@ -768,7 +768,7 @@ test("a call whose chosen microphone is gone names the microphone it uses in the
     /* The block cuts a long name, so the line itself carries the whole one for a hover. */
     expect(line?.getAttribute("title")).toBe("Headset Mic");
     expect(document.querySelector("[data-companion-phase]")?.hasAttribute("aria-hidden")).toBe(true);
-    const mute = document.querySelector<HTMLElement>(".vc-btn[aria-pressed]")!;
+    const mute = document.querySelector<HTMLElement>("[data-companion-mute]")!;
     expect(mute.getAttribute("aria-label")).toBe(`${translate("en", "voiceCompanion.mute")} · ${translate("en", "voiceCompanion.micInUse", { name: "Headset Mic" })}`);
     const notice = document.querySelector('[data-companion-notice][data-code="MICROPHONE_FALLBACK"]');
     expect(notice?.querySelector(".vc-notice-text")?.textContent).toBe(companionErrorMessage("MICROPHONE_FALLBACK", "en"));
@@ -983,7 +983,7 @@ test("collapsed during a muted conversation, the shape keeps a hang-up that ends
     await mount(<VoiceCompanionHost project="project-a" mobile={false} />);
     await click(document.querySelector("[data-companion-talk]"));
     await pause();
-    await click(document.querySelector('[data-voice-companion] .vc-controls [aria-pressed]'));
+    await click(document.querySelector('[data-companion-mute]'));
     expect(live.provider.commands.some((row) => row.type === "session.input_audio.mute")).toBe(true);
     await click(document.querySelector("[data-companion-collapse]"));
     const companion = document.querySelector<HTMLElement>("[data-voice-companion]")!;

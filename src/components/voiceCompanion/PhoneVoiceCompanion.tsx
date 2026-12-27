@@ -344,8 +344,8 @@ function useCovered(slot: HTMLElement | null, watch: boolean): boolean {
 const tied = (text: string) => (text.trim().split(/\s+/u).length > 2 ? text.replace(/\s+(\S+)$/u, " $1") : text);
 
 /** What a press of the head offers: rows of the round head's popover, or of the sheet in a conversation. */
-function VoiceActions({ inSheet, hands, handsFree, live, connected, muted, resumable, readable, onMute, onEnd, onResume, onTalk, onSettings, onRead, onHide }: {
-  hands: ReturnType<typeof useHandsFree>; handsFree: boolean;
+function VoiceActions({ inSheet, hands, live, connected, muted, resumable, readable, onMute, onEnd, onResume, onTalk, onSettings, onRead, onHide }: {
+  hands: ReturnType<typeof useHandsFree>;
   inSheet: boolean; live: boolean; connected: boolean; muted: boolean; resumable: boolean; readable: boolean;
   onMute: () => void; onEnd: () => void; onResume: () => void; onTalk: () => void; onSettings?: () => void; onRead: () => void; onHide: () => void;
 }) {
@@ -367,7 +367,7 @@ function VoiceActions({ inSheet, hands, handsFree, live, connected, muted, resum
       </>}
       {onSettings ? row("settings", AudioLines, t("voiceCompanion.settings.label"), onSettings) : null}
       {readable ? row("transcript", MessageSquare, transcriptLabels(locale).title, onRead) : null}
-      {connected ? row("hands-free", Headphones, t(hands.failed ? "voiceCompanion.handsFree.retry" : handsFree ? "voiceCompanion.handsFree.disable" : "voiceCompanion.handsFree.enable"), hands.toggle, { disabled: hands.pending }) : null}
+      {connected ? row("hands-free", Headphones, hands.label, hands.toggle, { disabled: hands.pending }) : null}
       {row("hide", EyeOff, t("voiceCompanion.hide"), onHide)}
     </>
   );
@@ -626,11 +626,11 @@ export function PhoneVoiceCompanion({ adapter, project, locale: sessionLocale, s
   const sheetState = shell.footer !== null ? "full" : sheetOpen ? "open" : undefined;
   const closeConversation = () => { setReading(false); frameOf(() => document.querySelector<HTMLElement>("[data-phone-voice-head]")?.focus()); };
   const status = <p className="pvc-status" data-phone-voice-status><span className="vc-dot" aria-hidden /><b>{phaseLabel}</b>{connected ? <span data-phone-voice-clock>· {clock}</span> : null}
-    {connected && state.handsFree ? <b data-hands-free-badge="on">{t("voiceCompanion.handsFree")}</b> : null}</p>;
+    {connected && state.handsFree ? <span data-hands-free-badge="on">{t("voiceCompanion.handsFree")}</span> : null}</p>;
   const mic = connected && micInUse?.label ? <p className="pvc-mic" data-phone-voice-mic><Mic size={12} aria-hidden /><span className="pvc-mic-name">{t("voiceCompanion.micInUse", { name: micInUse.label })}</span></p> : null;
   const readAloud = docked ? slot.dataset.speechScope : undefined;
   const actions = (
-    <VoiceActions inSheet={docked} hands={hands} handsFree={state.handsFree} live={live} connected={connected} muted={muted} resumable={state.resumable !== null} readable={readable}
+    <VoiceActions inSheet={docked} hands={hands} live={live} connected={connected} muted={muted} resumable={state.resumable !== null} readable={readable}
       onMute={toggleMute} onEnd={end} onResume={resume} onTalk={talk} onHide={hide}
       onSettings={settingsFailure ? () => { setMenu(false); onOpenSettings(); } : undefined}
       onRead={() => { setMenu(false); setReading(true); }} />
