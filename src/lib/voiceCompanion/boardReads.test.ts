@@ -76,7 +76,7 @@ test("every speech read tool stays on its board, bounds output, and refuses the 
   }
   await expect(reads.call("project-a", "create_task", withTaskDue({}))).rejects.toThrow("TOOL_NOT_ALLOWED");
   await expect(reads.call("project-a", "list_tasks", { project: "project-b" })).rejects.toThrow("PROJECT_REFUSED");
-  await expect(reads.call("project-a", "get_task", { taskId: "task-b" })).rejects.toThrow("PROJECT_REFUSED");
+  expect(await reads.call("project-a", "get_task", { taskId: "task-b" })).toEqual(await reads.call("project-a", "get_task", { taskId: "missing-card" }));
   await expect(reads.call("project-a", "conversation_messages", { conversationId: "conversation_b" })).rejects.toThrow("PROJECT_REFUSED");
 });
 
@@ -105,7 +105,7 @@ test("no read field carries a machine path to the model, the card or speech, and
   expect(task.item).toMatchObject({ hold: expect.stringContaining("Hold see [path]"), steps: [{ text: expect.stringContaining("Step see [path]") }] });
   expect(task.speech).toContain("src/lib/x.ts");
   expect(task.speech).toContain("https://example.test/a/b");
-  await expect(reads.call("project-b", "get_task", { taskId: "task-a" })).rejects.toThrow("PROJECT_REFUSED");
+  expect(await reads.call("project-b", "get_task", { taskId: "task-a" })).toEqual(await reads.call("project-b", "get_task", { taskId: "missing-card" }));
 });
 
 test("an absolute path whose first segment is a number is a machine path in every read", async () => {

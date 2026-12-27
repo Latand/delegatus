@@ -1729,7 +1729,7 @@ test("the session record survives 800 fragments, keeps each segment once, and st
   expect(speech[0].data.fragments).toHaveLength(10);
   const tool = open.entries.find(entry => entry.kind === "tool")!;
   expect(tool.data.arguments).toContain("[redacted]");
-  expect(tool.data.result).toContain("PROJECT_REFUSED");
+  expect(tool.data.result).toContain("TASK_NOT_FOUND");
   expect(tool.data.status).toBe("failed");
   const read = open.entries.find(entry => entry.id === "tool-record-read")!;
   expect(read.data.status).toBe("done");

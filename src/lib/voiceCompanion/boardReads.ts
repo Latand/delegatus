@@ -120,7 +120,14 @@ export class CompanionBoardReads {
     project = canonicalProject(project);
     const kind = (name === "agent_fleet" && args.pipelineId) || name === "get_pipeline" ? "pipeline" : name === "get_task" || name.includes("prototype") ? "task" : name === "conversation_messages" || (["agent_activity", "agent_fleet"].includes(name) && args.conversationId) ? "conversation" : null;
     const id = String(args[kind === "pipeline" ? "pipelineId" : kind === "task" ? "taskId" : "conversationId"] ?? "");
-    if (kind && (id || !name.includes("prototype")) && canonicalProject(await this.paths.projectFor(kind,id) ?? "") !== project) throw new Error("PROJECT_REFUSED");
+    if (kind && (id || !name.includes("prototype")) && canonicalProject(await this.paths.projectFor(kind,id) ?? "") !== project) {
+      // A lookup must not disclose whether a handle belongs to another board.
+      if (name === "get_task") return {
+        status: "refused", code: "TASK_NOT_FOUND", truncated: false,
+        speech: "No such card in this project. Search now with list_tasks using the title or PR number as query. Use the returned handle for get_task.",
+      };
+      throw new Error("PROJECT_REFUSED");
+    }
     if (name === "read_prototype_review" || name === "view_prototype_frame") {
       if (!this.paths.prototypeTasks) throw new Error("TOOL_NOT_ALLOWED");
       const tasks = this.paths.prototypeTasks(project, id || undefined);

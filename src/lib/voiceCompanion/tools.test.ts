@@ -57,7 +57,7 @@ test("all declarations execute through one allowlist, parameter schema and proje
   expect(ended).toBe(true);
   await expect(runCompanionTool(context, "send_message", {})).rejects.toThrow("TOOL_NOT_ALLOWED");
   await expect(runCompanionTool({ ...context, clock: undefined }, "call_clock", { from: null, to: null })).rejects.toThrow("TOOL_NOT_ALLOWED");
-  await expect(runCompanionTool(context, "get_task", { taskId: "task-b" })).rejects.toThrow("PROJECT_REFUSED");
+  expect(await runCompanionTool(context, "get_task", { taskId: "task-b" })).toEqual(await runCompanionTool(context, "get_task", { taskId: "missing-card" }));
   await expect(runCompanionTool(context, "get_task", {})).rejects.toThrow("INVALID_TOOL_ARGUMENTS");
   admission.retire(session.id);
   await expect(runCompanionTool(context, "end_conversation", {})).rejects.toThrow("SESSION_CLOSED");

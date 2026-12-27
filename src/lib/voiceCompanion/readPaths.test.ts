@@ -47,9 +47,14 @@ test("the incident PR query returns both completed lanes and their done task thr
   })));
   const reads = new CompanionBoardReads(createCompanionBoardReadPaths({ domain: catalogDomain }));
   try {
+    const miss = await reads.call("incident-board", "get_task", { taskId: "2800" });
+    expect(miss).toMatchObject({ status: "refused", code: "TASK_NOT_FOUND" });
+    expect(miss.speech).toMatch(/no such card.*list_tasks.*title.*PR number/i);
     const common = { project: "Incident", query: "PR 2800", ids: null, cursor: null, limit: 10, refresh: null };
     const pipelines = await reads.call("incident-board", "list_pipelines", { ...common, state: null, includeClosed: true });
     const tasks = await reads.call("incident-board", "list_tasks", { ...common, statuses: null, openOnly: null });
+    const taskId = (tasks.rows![0] as { handle: string }).handle;
+    expect(await reads.call("incident-board", "get_task", { taskId })).toMatchObject({ item: { state: "done" } });
     expect({ pipelines, tasks }).toMatchObject({ pipelines: { total: 2, shown: 2, more: 0 }, tasks: { total: 1, rows: [{ handle: "incident-task", state: "done" }] } });
     expect(await reads.call("incident-board", "list_tasks", { ...common, statuses: null, openOnly: false })).toMatchObject({ total: 1, rows: [{ handle: "incident-task", state: "done" }] });
   } finally { replaceConversationCatalog([]); }
@@ -145,7 +150,7 @@ test("the six voice reads use task/pipeline persistence, liveness projection, an
   expect(JSON.stringify(tail)).not.toContain("Reply 0");
   expect(tail.speech.length).toBeLessThanOrEqual(1_600);
   expect(opened).toBe(1);
-  await expect(reads.call("project-a", "get_task", { taskId: "task-project-b" })).rejects.toThrow("PROJECT_REFUSED");
+  expect(await reads.call("project-a", "get_task", { taskId: "task-project-b" })).toEqual(await reads.call("project-a", "get_task", { taskId: "missing-card" }));
   await expect(reads.call("project-a", "get_pipeline", { pipelineId: "pipeline-project-b" })).rejects.toThrow("PROJECT_REFUSED");
   await expect(reads.call("project-a", "conversation_messages", { conversationId: "conversation_foreign" })).rejects.toThrow("PROJECT_REFUSED");
   await expect(reads.call("project-a", "send_message", {})).rejects.toThrow("TOOL_NOT_ALLOWED");
