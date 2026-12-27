@@ -7207,16 +7207,21 @@ describe("dictation recovery status", () => {
     const recovered = { en: "and these words came back from the saved audio.", uk: "а ці слова повернулись зі збереженого аудіо." };
     try {
       browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
-      const issues = ["stored", "retried", "unsaved", "buffer", "reconnecting", "recognizing", "offline"] as const;
+      const issues = ["batch", "silent", "read", "stored", "retried", "unsaved", "buffer", "reconnecting", "recognizing", "offline"] as const;
       const lost = (lang: "en" | "uk", saved: boolean) => [translate(lang, "dictation.notRecognized", { seconds: 14 }), translate(lang, "dictation.shownKept"),
         translate(lang, saved ? "dictation.audioSaved" : "dictation.audioNotSaved")].join(" ");
       const text = (lang: "en" | "uk", issue: typeof issues[number]) => issue === "stored" || issue === "retried" ? lost(lang, true)
+        : issue === "batch" ? [translate(lang, "dictation.retryFailed", { status: 500 }), translate(lang, "dictation.audioSaved")].join(" ")
+        : issue === "read" ? translate(lang, "dictation.readFailed")
+        : issue === "silent" ? [translate(lang, "dictation.batch.noSpeech"), translate(lang, "dictation.audioSaved")].join(" ")
         : issue === "unsaved" ? lost(lang, false) : issue === "buffer" ? translate(lang, "dictation.bufferLimit")
           : issue === "recognizing" ? translate(lang, "mic.recognizing")
           : issue === "offline" ? translate(lang, "mic.offline") : translate(lang, "mic.reconnecting");
-      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [320, 390, 800, 1280]) for (const issue of issues) {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const issue of issues) for (const width of issue === "batch" || issue === "silent" || issue === "read" ? [390, 1440] : [320, 390, 800, 1280]) {
         const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=dictation-status&lang=${lang}&issue=${issue}`, { width, height: 844 }, theme, lang);
         try {
+          const retry = page.getByRole("button", { name: translate(lang, "dictation.retry"), exact: true });
+          if (issue === "batch" || issue === "silent" || issue === "read") await retry.click();
           const message = page.getByText(text(lang, issue), { exact: true });
           await message.waitFor();
           const field = page.locator("textarea");
@@ -7229,10 +7234,9 @@ describe("dictation recovery status", () => {
             const row = await chip.boundingBox(); expect(row).not.toBeNull();
             expect(row!.x).toBeGreaterThanOrEqual(0); expect(row!.x + row!.width).toBeLessThanOrEqual(width);
           }
-          const retry = page.getByRole("button", { name: translate(lang, "dictation.retry"), exact: true });
           // A notice that says the shown words stay in the field is true: they are there.
           if (issue === "unsaved") expect(await field.inputValue()).toBe(`${draft} ${shown[lang]}`);
-          if (issue === "stored" || issue === "retried") {
+          if (issue === "stored" || issue === "retried" || issue === "batch" || issue === "silent" || issue === "read") {
             // The words that were on screen are in the field, and the retry sits beside the notice.
             expect(await field.inputValue()).toBe(`${draft} ${shown[lang]}`);
             const box = await retry.boundingBox(); expect(box).not.toBeNull();

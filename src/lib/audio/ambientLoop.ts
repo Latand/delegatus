@@ -106,6 +106,7 @@ export interface AmbientLoopOptions {
   transport: LoopTransport;
   /** Device-local settings, read at every decision. */
   prefs: () => AudioPrefs;
+  onWanted?: (wanted: boolean) => void;
   /** Injectable timer for the priority-cue duck release. */
   schedule?: (run: () => void, ms: number) => number;
   cancel?: (handle: number) => void;
@@ -198,7 +199,9 @@ export function createAmbientLoop(options: AmbientLoopOptions): AmbientLoop {
 
   /** Bring the voice into line with the current inputs. */
   const apply = (rampSeconds: number): void => {
-    if (!audible()) {
+    const wanted = audible();
+    options.onWanted?.(wanted);
+    if (!wanted) {
       if (voice) {
         /* Parked, not destroyed, while the other switch still wants this track:
            the position is what makes the return leg a continuation. */

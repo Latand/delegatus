@@ -2036,3 +2036,31 @@ test("the chart's group is the kanban's own working count, then the operator's q
   expect(timelineGroup(card(0, "stopped", null, nowMs - span - 1), nowMs)).toBe("still-long");
   expect(timelineGroup(card(0, "waiting", null, 0), nowMs)).toBe("still-long");
 });
+
+test("linked Waiting counts only operator requests on desktop, phone and Overview", () => {
+  const local = task("local", "blocked", [], { machine: "here", hold: {
+    kind: "operator", note: "Choose a release", since: "2026-10-02T09:00:00.000Z", by: "agent",
+  } });
+  const remote = { ...task("remote", "blocked"), machine: "away", runsHere: false };
+  const request = { ...remote, id: "request", operatorWait: true as const };
+  const tasks = [local, remote, request];
+  const board = model(tasks, []);
+  const ids = (cards: readonly KanbanCard[]) => cards.map(card => card.task!.id).sort();
+  expect(ids(board.columns.blocked.cards)).toEqual(["local", "request"]);
+  expect(board.columns.blocked.needsYou).toBe(2);
+  expect(board.columns.blocked.noReason).toBe(0);
+  expect(board.totals.needsYou).toBe(2);
+  expect(board.columns.inbox.cards[0]?.task).toBe(remote);
+  expect(remote.status).toBe("blocked");
+  const assigned = { ...remote, cloudStarts: [{ key: "attempt", from: "inbox" as const }] };
+  expect(model([assigned], []).columns.assigned.cards[0]?.task).toBe(assigned);
+  expect(model([{ ...remote, hold: local.hold }], []).totals.needsYou).toBe(0);
+  const overview = model(tasks, [], { cardFilter: cardHasLiveWork });
+  expect(ids(overview.columns.blocked.shown)).toEqual(["local", "request"]);
+  expect(overview.columns.inbox.shown).toHaveLength(0);
+  const phone = buildPhoneKanban({ model: board, now: NOW });
+  expect(phone.columns.blocked.count).toBe(2);
+  expect(phone.columns.blocked.needsYou).toBe(2);
+  expect(phone.columns.inbox.count).toBe(1);
+  expect(phone.columns.inbox.cards[0]?.card.task?.machine).toBe("away");
+});

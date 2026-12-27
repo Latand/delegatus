@@ -125,12 +125,23 @@ test.each(["en", "uk"] as const)("%s: attribution defaults on, persists off, and
   expect(document.querySelector('[data-commit-attribution] [role="alert"]')?.textContent).toBe(translate(locale, "settings.privacy.commitAttributionError"));
 });
 
-test("Privacy shows how to enable commits when the GitHub account is unresolved", async () => {
+test.each(["en", "uk"] as const)("%s: retry distinguishes a failed account lookup from a confirmed sign-out", async locale => {
+  setLocale(locale);
+  let signedOut = false;
   globalThis.fetch = (async (url: unknown) => String(url).startsWith("/api/operator/settings")
-    ? Response.json({ commitAttribution: null, commitAccount: { state: "unresolved" } })
+    ? Response.json({ commitAttribution: null, commitAccount: { state: "unresolved", signedOut } })
     : Response.json({ enabled: false })) as unknown as typeof fetch;
   const host = document.createElement("div"); document.body.append(host); root = createRoot(host);
   await act(async () => { root!.render(<PrivacySection />); });
-  expect(document.querySelector("[data-commit-account=unresolved]")?.textContent).toContain("gh auth login --hostname github.com");
+  const message = () => document.querySelector("[data-commit-account=unresolved]")!.textContent!;
+  expect(message()).toBe(translate(locale, "settings.privacy.commitAccountUnresolved"));
+  expect(message()).not.toContain("user.email");
+  signedOut = true;
+  const retry = document.querySelector<HTMLButtonElement>('[data-commit-attribution] button:not([role="switch"])')!;
+  await act(async () => { retry.click(); });
+  const line = message();
+  expect(line).toBe(translate(locale, "settings.privacy.commitAccountSignedOut"));
+  for (const part of ["user.name", "user.email", "gh auth login --hostname github.com"]) expect(line).toContain(part);
+  expect(document.querySelector("[data-commit-attribution] [role=alert]")).toBeNull();
   expect(document.querySelector('[data-commit-attribution] [role="switch"]')?.getAttribute("aria-checked")).toBe("true");
 });

@@ -760,3 +760,20 @@ test("thumbnail tiers yield to native peers before the next lane's checks", asyn
   expect(reads).toBe(12);
   expect(peers).toBe(12);
 });
+
+test("linked task titles avoid reading deferred lane text for both PRs and internal completions", async () => {
+  await activate();
+  let reads = 0;
+  const lanes = ["direct", "internal"].map(id => {
+    const pipeline = lane(id, { taskIds: [id] });
+    Object.defineProperty(pipeline, "task", { get() { reads++; return "fallback"; } });
+    return pipeline;
+  });
+  const state = world({
+    pipelines: lanes, tasks: [task("direct", "Direct result"), task("internal", "Internal result")],
+    forge: forge([{ number: 10, head: "pipeline/direct", state: "merged", mergedAt: iso(T0 + HOUR) }]),
+  });
+  await projectDoneItems(ports(state), { force: true });
+  expect(unacknowledgedDoneItems().map(item => item.title).sort()).toEqual(["Direct result", "Internal result"]);
+  expect(reads).toBe(0);
+});

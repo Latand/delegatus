@@ -37,11 +37,21 @@ function service(identity: "gateway" | "worker" | "manager") {
   return { calls, service: createMcpToolService(bindings, new MemoryMcpReceiptStore(), policy) };
 }
 
+function requestFor(toolName: McpToolName) {
+  if (toolName === "start_project") return {
+    clientRequestId: `r-${toolName}`,
+    operatorRequest: "Start the existing project and its first task.",
+    target: { kind: "existing_project", project: "repo-fixture" },
+    task: { text: "Prepare the first plan", dueAt: "2030-01-15T12:00:00Z" },
+  };
+  return { clientRequestId: `r-${toolName}` };
+}
+
 test("every session classification reaches every tool through the service (B+ item 1)", async () => {
   for (const identity of ["gateway", "worker", "manager"] as const) {
     const { calls, service: tools } = service(identity);
     for (const toolName of MCP_TOOL_NAMES) {
-      expect((await tools.callTool(toolName, { clientRequestId: `r-${toolName}` })).ok).toBe(true);
+      expect((await tools.callTool(toolName, requestFor(toolName))).ok).toBe(true);
     }
     expect(calls).toEqual([...MCP_TOOL_NAMES]);
   }

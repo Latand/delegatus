@@ -3,6 +3,8 @@ import { Window } from "happy-dom";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 
+import type { DeviceAttentionView } from "@/lib/attention/service";
+import type { AttentionRequestV1 } from "@/lib/attention/types";
 import type { CueRequest } from "@/lib/audio/cues";
 import { MOBILE_LAYOUT_QUERY } from "@/lib/attention/eligibility";
 import { stampAttentionRoutes } from "@/lib/attention/routing";
@@ -60,6 +62,11 @@ Object.assign(globalThis, {
   window: dom,
   document: dom.document,
   navigator: dom.navigator,
+  getComputedStyle: dom.getComputedStyle.bind(dom),
+  innerWidth: dom.innerWidth,
+  innerHeight: dom.innerHeight,
+  HTMLTextAreaElement: dom.HTMLTextAreaElement,
+  HTMLInputElement: dom.HTMLInputElement,
   location: dom.location,
   history: dom.history,
   localStorage: dom.localStorage,
@@ -309,14 +316,14 @@ async function click(element: Element | null | undefined): Promise<void> {
 }
 
 /** The real Viewer on `project`'s board, once the board draws its cards. */
-async function mountOn(project: string): Promise<HTMLElement> {
+async function mountOn(project: string, waitForBoard = true): Promise<HTMLElement> {
   dom.localStorage.setItem("llvProject", project);
   const host = dom.document.createElement("div");
   dom.document.body.append(host);
   const root = createRoot(host as unknown as HTMLElement);
   mounted = root;
   await act(async () => { root.render(<Viewer />); });
-  await until(() => Boolean(host.querySelector(phone ? "[data-phone-kanban] [data-phone-card]" : "[data-kanban-board] .card")));
+  if (waitForBoard) await until(() => Boolean(host.querySelector(phone ? "[data-phone-kanban] [data-phone-card]" : "[data-kanban-board] .card")));
   return host as unknown as HTMLElement;
 }
 
@@ -718,4 +725,228 @@ test("phone: the ⚠ badge and the Legatus sheet behind it read the same nine fo
   } finally {
     restoreAtlasWorker();
   }
+});
+
+/* The Viewer publishes the same empty project for Legatus and the Overview.
+   Exercise both screens and a response that has already left the server when
+   the operator changes screens. The browser case exercises the live recorder. */
+for (const screen of ["another project", "Legatus", "Overview", "switch to Legatus", "same project", "switch from Overview", "return to visible tab"] as const) {
+  test(`an agent notice leaves the editor in place on ${screen}`, async () => {
+    const { viewBus } = await import("@/hooks/viewPresenceBus");
+    const start = screen === "same project" || screen === "switch to Legatus" ? LEDGER : ATLAS;
+    const request: AttentionRequestV1 = {
+      id: "attention_writing", requestedBy: { rootId: "root-fixture" }, origin: "root-agent",
+      target: { kind: "conversation", path: LEDGER_BUILDER },
+      frameAtCreation: { project: LEDGER, rect: { x: 0, y: 0, w: 0, h: 0 }, boardRevision: null },
+      intent: "open", zoom: "inspect", reason: "The export is ready", state: "pending", delivery: "notice",
+      createdAt: iso(0), stateChangedAt: iso(0), expiresAt: iso(-600), offeredTo: [], returnPoints: [], revision: 1,
+    };
+    const serve = globalThis.fetch;
+    const release = Promise.withResolvers<void>();
+    let raised = false;
+    let waiting = false;
+    const answers: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).startsWith("/api/attention/attention_writing")) answers.push(String(init?.body));
+      if (!raised || !String(input).startsWith("/api/attention?deviceId=")) return serve(input, init);
+      const response = Response.json({
+        rootId: request.requestedBy.rootId, offer: null, live: [{ request, status: "none", returnAvailable: false }], records: null, expired: [],
+      } satisfies DeviceAttentionView);
+      waiting = true;
+      await release.promise;
+      return response;
+    }) as typeof fetch;
+
+    const host = await mountOn(start);
+    if (screen === "Overview" || screen === "switch from Overview") {
+      await click(host.querySelector("[data-rail-overview]"));
+      await until(() => !!host.querySelector('[data-testid="overview-body"]'));
+    }
+    if (screen === "Legatus") await openNeedsYou(host);
+    const raise = async () => {
+      raised = true;
+      dom.document.dispatchEvent(new dom.Event("visibilitychange"));
+      await until(() => waiting);
+    };
+    if (screen.startsWith("switch")) {
+      await raise();
+      if (screen === "switch to Legatus") await openNeedsYou(host);
+      else {
+        await click(host.querySelector(`[data-rail-project="${ATLAS}"]`));
+        await until(() => viewBus.getContext().project === ATLAS);
+      }
+    }
+
+    const legatus = screen.endsWith("Legatus");
+    const page = host.querySelector(legatus ? "[data-legatus-screen]" : screen === "Overview" ? '[data-testid="overview-body"]' : "[data-kanban-board]")!;
+    expect(viewBus.getContext().project).toBe(legatus || screen === "Overview" ? null : start);
+    const url = location.href;
+    const editor = document.createElement("textarea");
+    page.append(editor);
+    editor.value = "Writing an answer";
+    editor.focus();
+    editor.setSelectionRange(3, 3);
+    if (!waiting) await raise();
+    expect(played.some(cue => cue.eventId === "attention:attention_writing")).toBe(false);
+    const notice = () => played.find(cue => cue.eventId === "attention:attention_writing");
+    if (screen === "return to visible tab") {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      try {
+        await act(async () => { release.resolve(); });
+        expect(notice()).toBeUndefined();
+      } finally { Reflect.deleteProperty(document, "visibilityState"); }
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    } else await act(async () => { release.resolve(); });
+    await until(() => !!notice());
+    expect(notice()?.caption).toMatchObject({ what: "attention", evenSilent: true, target: request.target });
+    expect(answers).toEqual([]);
+    expect(location.href).toBe(url);
+    expect(page.isConnected).toBe(true);
+    expect(document.activeElement).toBe(editor);
+    expect([editor.value, editor.selectionStart, editor.selectionEnd]).toEqual(["Writing an answer", 3, 3]);
+  });
+}
+
+test("clicking an agent caption opens the named conversation in another project", async () => {
+  const { pushSoundCaption, resetSoundCaptionsForTests } = await import("@/lib/audio/captions");
+  // happy-dom fires hashchange for pushState. A real caption click gets no
+  // second chance from the deep-link resolver after it writes its history entry.
+  const ignoreSyntheticHash = (event: Event) => event.stopImmediatePropagation();
+  window.addEventListener("hashchange", ignoreSyntheticHash);
+  try {
+    const host = await mountOn(ATLAS);
+    const path = "/sessions/export-question.jsonl";
+    laterFiles = [conversation(path, LEDGER, "Export formats", { ...idleTurn, pendingQuestion: workerQuestion(path, "Pick a format") })];
+    await rescan();
+    await until(() => !!host.querySelector("[data-attention-toast]"));
+    await act(async () => pushSoundCaption({
+      sound: "your-move", batch: 1,
+      captions: [{ what: "attention", subject: "The export is ready", target: { kind: "conversation", path } }],
+    }));
+    expect(host.querySelector("[data-attention-toast]")?.textContent).toContain("Export formats");
+    expect(host.querySelector("button[data-caption-what=attention]")?.textContent).toContain("The export is ready");
+    await click(document.querySelector('button[data-sound-caption="your-move"]'));
+    await until(() => !!host.querySelector(`[data-agent-window] [data-reader-path="${path}"]`));
+  } finally {
+    window.removeEventListener("hashchange", ignoreSyntheticHash);
+    await act(async () => resetSoundCaptionsForTests());
+  }
+});
+
+test("on the phone the notices button opens the agent's row and the row opens its conversation", async () => {
+  phone = true;
+  const { publishNotices, resetPhoneNoticesForTests } = await import("./attention/phoneNotices");
+  const host = await mountOn(ATLAS);
+  try {
+    await act(async () => publishNotices([{
+      id: "attention_writing", createdAt: iso(0), reason: "The export is ready",
+      target: { kind: "conversation", path: LEDGER_BUILDER }, raisedBy: null, contextLabel: null,
+    }]));
+    await click(host.querySelector("[data-mobile2-open=notices]"));
+    expect(document.querySelector("[data-mobile2-notice-row=attention_writing]")).not.toBeNull();
+    await click(document.querySelector("[data-mobile2-notice-open=conversation]"));
+    const id = FILES.find(file => file.path === LEDGER_BUILDER)!.conversationId;
+    await until(() => !!host.querySelector(`[data-mobile2-screen="chat"][data-mobile2-conversation="${id}"]`));
+  } finally { await act(async () => resetPhoneNoticesForTests()); }
+});
+
+for (const mobile of [false, true]) for (const scenario of ["loading", "pinned", "cancel", "retry"] as const) {
+  test(`an explicit notice click resolves a missing row on ${mobile ? "phone" : "desktop"}: ${scenario}`, async () => {
+    phone = mobile;
+    const { pushSoundCaption, resetSoundCaptionsForTests } = await import("@/lib/audio/captions");
+    const { publishNotices, resetPhoneNoticesForTests } = await import("./attention/phoneNotices");
+    const serve = globalThis.fetch;
+    const gate = Promise.withResolvers<void>();
+    let pins = 0;
+    let available = scenario === "loading";
+    const target = { kind: "conversation", path: LEDGER_BUILDER } as const;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).startsWith("/api/files")) return serve(input, init);
+      const pinned = new URL(String(input), location.href).searchParams.get("path") === target.path;
+      if (pinned) pins++;
+      if (scenario === "loading" || (pinned && scenario === "cancel")) await gate.promise;
+      const response = await serve(input, init);
+      if (available || (pinned && scenario !== "retry")) return response;
+      const body = await response.json();
+      return Response.json({ ...body, files: FILES.filter(file => file.path !== target.path) });
+    }) as typeof fetch;
+    const ignoreSyntheticHash = (event: Event) => event.stopImmediatePropagation();
+    window.addEventListener("hashchange", ignoreSyntheticHash);
+    const schedule = window.setTimeout;
+    const deadlines: Array<() => void> = [];
+    try {
+      const host = await mountOn(ATLAS, scenario !== "loading");
+      if (scenario === "retry") window.setTimeout = ((fn: TimerHandler, delay?: number, ...args: unknown[]) => {
+        if (typeof fn === "function" && delay === 8_000) {
+          deadlines.push(() => fn(...args));
+          return 0;
+        }
+        return Reflect.apply(schedule, window, [fn, delay, ...args]);
+      }) as typeof window.setTimeout;
+      const reason = "The export is ready";
+      if (mobile) {
+        await act(async () => publishNotices([{ id: "request", reason, target, createdAt: iso(0), raisedBy: null, contextLabel: null }]));
+        await click(host.querySelector("[data-mobile2-open=notices]"));
+        await click(document.querySelector("[data-mobile2-notice-open=conversation]"));
+      } else {
+        await act(async () => pushSoundCaption({ sound: "your-move", batch: 1, captions: [{ what: "attention", subject: reason, target }] }));
+        await click(host.querySelector("button[data-caption-what=attention]"));
+      }
+      const id = FILES.find(file => file.path === target.path)!.conversationId;
+      const destination = () => host.querySelector(mobile
+        ? `[data-mobile2-screen=chat][data-mobile2-conversation="${id}"]`
+        : `[data-agent-window] [data-reader-path="${target.path}"]`);
+      if (scenario !== "loading") await until(() => pins > 0);
+      if (scenario === "cancel") {
+        if (mobile) {
+          await click(host.querySelector("[data-mobile2-open=projects]"));
+          await click(document.querySelector('[data-mobile2-project="__overview__"]'));
+        } else await click(host.querySelector("[data-rail-overview]"));
+        await until(() => !!host.querySelector('[data-testid="overview-body"]'));
+        available = true;
+        await act(async () => { gate.resolve(); });
+        await rescan();
+        expect(destination()).toBeNull();
+        expect(host.querySelector('[data-testid="overview-body"]')).not.toBeNull();
+        return;
+      }
+      if (scenario === "retry") {
+        await until(() => deadlines.length > 0);
+        await act(async () => { deadlines.at(-1)!(); });
+        expect(host.querySelector("[data-stale-focus-notice]")?.textContent).toContain(en("viewer.staleFocusEntry"));
+        available = true;
+        await click(host.querySelector("[data-stale-focus-retry]"));
+      }
+      await act(async () => { gate.resolve(); });
+      await until(() => !!destination());
+      expect(host.querySelector("[data-stale-focus-notice]")).toBeNull();
+    } finally {
+      gate.resolve();
+      window.setTimeout = schedule;
+      window.removeEventListener("hashchange", ignoreSyntheticHash);
+      await act(async () => { resetPhoneNoticesForTests(); resetSoundCaptionsForTests(); });
+    }
+  });
+}
+
+for (const target of [
+  { kind: "point", project: LEDGER, x: 30, y: 40 },
+  { kind: "region", project: LEDGER, rect: { x: 30, y: 40, w: 200, h: 150 } },
+  { kind: "draft", draftId: "draft-1" },
+  { kind: "flowRound", flowId: "flow-1", round: 1 },
+] as const) test(`a board ${target.kind} on the phone selects its project only on tap`, async () => {
+  phone = true;
+  const { publishNotices, resetPhoneNoticesForTests } = await import("./attention/phoneNotices");
+  const host = await mountOn(ATLAS);
+  try {
+    await act(async () => publishNotices([{
+      id: "point", reason: "Look at this group", createdAt: iso(0), raisedBy: null, contextLabel: null,
+      target, ...("project" in target ? {} : { project: LEDGER }),
+    }]));
+    await click(host.querySelector("[data-mobile2-open=notices]"));
+    expect(localStorage.getItem("llvProject")).toBe(ATLAS);
+    await click(document.querySelector(`[data-mobile2-notice-open=${target.kind}]`));
+    expect(localStorage.getItem("llvProject")).toBe(LEDGER);
+    await until(() => !!host.querySelector(`[data-phone-card="${LEDGER_CARD}"]`));
+  } finally { await act(async () => resetPhoneNoticesForTests()); }
 });

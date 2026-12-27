@@ -8,7 +8,7 @@ import { cpuWaitBudget } from "../src/lib/runtime/cpuAdmissionBudget";
 import { processIdentityStatus, type ProcessIdentity } from "../src/lib/processIdentity";
 import { stopFixtureIdentity } from "../src/lib/testing/fixtureProcess";
 import { publicationHookDeadline, publicationPushBudgetMs } from "../src/lib/pipelines/gateBudget";
-import { publicationDeadlineOnly } from "../src/lib/pipelines/publication";
+import { publicationDeadlineKind, publicationDeadlineOnly } from "../src/lib/pipelines/publication";
 import { createGateTestFixtures } from "./gateTest.fixture";
 import { effectiveTestRunnerCap } from "./gate-test-slots";
 const hasNestedRunner = effectiveTestRunnerCap(process.env) > 0;
@@ -49,6 +49,32 @@ test("a phase child receives its current allowance instead of a stale inherited 
     expect(readFileSync(record, "utf8")).toBe("31000");
   } finally { Date.now = now; }
 });
+
+const waiting = "gate-runner: waiting for the privacy publication slot";
+const unavailable = "privacy publication slot unavailable";
+test.each([
+  ["immediate", "privacy", unavailable, 75, 75],
+  ["after waiting", "privacy", `${waiting}\n${unavailable}`, 75, 75],
+  ["refusal", "privacy", `${waiting}\n${unavailable}`, 1, 1],
+  ["other diagnostic", "privacy", `privacy refused\n${unavailable}`, 75, 1],
+  ["cleanup failed", "privacy", `${waiting}\n${unavailable}\nowned runner: budget cleanup failed: fixture refusal`, 75, 1],
+  ["other step", "types", unavailable, 75, 1],
+] as const)("privacy admission through the pre-push hook (%s)", (_case, name, output, code, expected) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "gate-privacy-")); roots.push(dir);
+  const harness = path.join(dir, "hook.ts");
+  writeFileSync(harness, `
+    import { endHook, runSteps } from ${JSON.stringify(path.join(root, "scripts/local-gate.ts"))};
+    await runSteps("pre-push", [{ name: ${JSON.stringify(name)}, command: [] }], {
+      root: process.cwd(), logDir: process.cwd(), deadline: null,
+      prepare: () => ({ env: process.env, command: [process.execPath, "-e", "console.error(process.argv[1]); process.exit(${code})", ${JSON.stringify(output)}] }),
+    }).catch(error => endHook("pre-push", error));`);
+  const result = spawnSync(process.execPath, [harness], { cwd: dir, encoding: "utf8", timeout: 15_000 });
+  expect(result.error).toBeUndefined();
+  expect(result.status, result.stderr).toBe(expected);
+  expect(result.stderr).toContain(output);
+  expect(result.stderr.includes("pre-push: no verdict from privacy admission")).toBe(expected === 75);
+  expect(publicationDeadlineKind(result.stderr)).toBe(expected === 75 ? "execution" : null);
+}, 20_000);
 
 test.each([0, 1, 124])("a fresh admitted runner preserves success, refusal and deadline outcomes (%s)", async code => {
   const deadline = soon(10_000);

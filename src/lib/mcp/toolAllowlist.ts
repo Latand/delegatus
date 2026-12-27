@@ -311,6 +311,17 @@ export function permitCuratorTool(tool: McpToolName, args: McpToolArgs): McpTool
   return { allowed: false, code: "curator_write_refused", error: `A curator changes memory only through curate_rules; ${tool} would change something else.` };
 }
 
+/** The roles whose writes Delegatus bounds, in the order the boundary asks
+    them. `report` is where such a role puts what it would otherwise send. */
+export const ROLE_WRITE_BOUNDARIES: ReadonlyMap<string, {
+  permit: (tool: McpToolName, args: McpToolArgs) => McpToolVerdict;
+  report: string;
+}> = new Map([
+  ["curator", { permit: permitCuratorTool, report: "Put it in your final message." }],
+  ["issue-reporter", { permit: permitIssueReporterTool, report: "Put the evidence in your issue_report preview (action preview) and everything else in your final message." }],
+  ["maintainer", { permit: permitMaintainerTool, report: "Put what you wanted done on the attention list in your final message." }],
+]);
+
 /** The operator permits every agent to propose; execution still needs their click. */
 function voiceToolsProposalOrRead(tool: McpToolName, args: McpToolArgs): boolean {
   return tool === "voice_tools" && ["list", "status", "propose"].includes(String(args.action));

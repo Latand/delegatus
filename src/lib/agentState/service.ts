@@ -24,7 +24,7 @@ import { acknowledgeAgentProjection, artifactRevision, commitAgentObservation, c
 
 const digest = (v: unknown) => crypto.createHash("sha256").update(JSON.stringify(v)).digest("hex");
 export const AGENT_STATE_INTERVAL_MS = AGENT_STATE_POLICY.reconcileMs;
-type Memory = { activeTurnRef: string | null; pendingAttention: string[]; eventCursor: number; nativeTurnId?: string | null; promptOrdinal?: number | null; startedAt?: number | null; attentionUnverified?: boolean };
+type Memory = { terminalPending?: boolean; activeTurnRef: string | null; pendingAttention: string[]; eventCursor: number; nativeTurnId?: string | null; promptOrdinal?: number | null; startedAt?: number | null; attentionUnverified?: boolean };
 export interface AgentStatePorts {
   registry: AgentRegistry;
   now: () => number;
@@ -293,6 +293,7 @@ export class AgentStateService {
     const claimIdentity = entry.claimOwner ? structuredClaimIdentity(entry.claimOwner) : null;
     const claimStatus = claimIdentity ? this.ports.process(claimIdentity) : "unverified";
     const candidateMemory = source.conversationCurrent ? this.ports.memory(entry, source.conversationId) : null;
+    if (candidateMemory?.terminalPending) return null;
     const memory = claimIdentity && claimStatus === "alive" && entry.structuredHost!.writerClaimEpoch === entry.claimEpoch
       && candidateMemory && candidateMemory.eventCursor >= entry.structuredHost!.eventCursor ? candidateMemory : null;
     let owner: AgentFacts["owner"];

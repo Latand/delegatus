@@ -1,10 +1,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { expect, spyOn, test } from "bun:test";
+import { expect, jest, spyOn, test } from "bun:test";
 
 import type { RuntimeEvent } from "./engineHost";
-import { durableRuntimeEventTailSeq, FileRuntimeEventStore, readCodexRetirementTurnLedger, readHostTurnRecord, reconcileRuntimeEventCursor } from "./eventStore";
+import { drainRuntimeEventSyncs, durableRuntimeEventTailSeq, FileRuntimeEventStore, readCodexRetirementTurnLedger, readHostTurnRecord, reconcileRuntimeEventCursor } from "./eventStore";
 import { streamingVoiceDelivery } from "./voiceDelivery";
 
 test("runtime event store durably replays ordered events and ignores a partial tail", () => {
@@ -949,16 +949,11 @@ test("a pinned ledger with no append in the quiet period is proven from its stat
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
-test("only streamed text and usage snapshots are appended without their own disk sync", () => {
+test("only text and usage can wait for the next evidence sync", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-runtime-sync-"));
   const store = new FileRuntimeEventStore(directory);
-  const synced = spyOn(fs, "fsyncSync");
+  const synced = spyOn(fs, "fsync");
   try {
-    const appended = (event: RuntimeEvent) => {
-      const before = synced.mock.calls.length;
-      store.append("thread", event);
-      return synced.mock.calls.length - before;
-    };
     const receipt = { wallAt: 1, elapsedAt: 1, bootEpoch: null };
     const events: RuntimeEvent[] = [
       { kind: "session-status", status: "active", seq: 1 },
@@ -975,7 +970,13 @@ test("only streamed text and usage snapshots are appended without their own disk
       { kind: "voice-transcript", segmentId: "segment", role: "user", text: "said", final: true, realtimeSessionId: "voice", seq: 12 } as RuntimeEvent,
       { kind: "turn-ended", turnId: "turn", status: "completed", seq: 13 },
     ];
-    expect(events.map(appended)).toEqual([1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
+    for (const event of events) {
+      const before = synced.mock.calls.length;
+      store.append("thread", event);
+      const deferred = event.seq === 3 || event.seq === 4;
+      expect(synced.mock.calls.length - before).toBe(deferred ? 0 : 1);
+      if (!deferred) await store.pendingSync("thread");
+    }
     expect(new FileRuntimeEventStore(directory).load("thread")).toEqual(events);
   } finally { synced.mockRestore(); }
 });
@@ -997,3 +998,165 @@ test("a power loss that drops unsynced text resumes from the last synced record"
   restarted.append("thread", { kind: "session-status", status: "dead", seq: cursor + 1 });
   expect(restarted.load("thread").map(event => event.kind)).toEqual(["turn-started", "session-status"]);
 });
+
+test("an event reaches the kernel without waiting for a main-thread sync", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "event-sync-"));
+  const store = new FileRuntimeEventStore(directory);
+  const blocking = spyOn(fs, "fsyncSync");
+  const dataBlocking = spyOn(fs, "fdatasyncSync");
+  try {
+    const event = { kind: "turn-started", turnId: "turn", seq: 1 } as const;
+    store.append("thread", event);
+    expect(new FileRuntimeEventStore(directory).load("thread")).toEqual([event]);
+    expect(blocking).not.toHaveBeenCalled();
+    expect(dataBlocking).not.toHaveBeenCalled();
+    await store.pendingSync("thread");
+  } finally {
+    blocking.mockRestore();
+    dataBlocking.mockRestore();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test.each(["success", "first failure", "second failure"])("one in-flight sync and one successor cover the ledger in order (%s)", async mode => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "event-batches-"));
+  const store = new FileRuntimeEventStore(directory);
+  const peer = new FileRuntimeEventStore(directory);
+  const calls: { fd: number; done: (error: Error | null) => void }[] = [];
+  const sync = spyOn(fs, "fsync").mockImplementation(((fd, done) => { calls.push({ fd, done }); }) as typeof fs.fsync);
+  const result = (sync?: Promise<void>) => sync?.then(() => "saved", (error: Error) => error.message);
+  try {
+    store.append("thread", idle(1));
+    const first = result(store.pendingSync("thread"));
+    store.append("thread", idle(2));
+    const second = peer.pendingSync("thread");
+    for (let seq = 3; seq <= 64; seq++) store.append("thread", idle(seq));
+    expect(store.pendingSync("thread")).toBe(second);
+    expect(peer.load("thread")).toHaveLength(64);
+    expect(calls).toHaveLength(1);
+    let stopped = false;
+    const drain = result(drainRuntimeEventSyncs().then(() => { stopped = true; }));
+    calls[0]!.done(mode === "first failure" ? new Error(mode) : null);
+    expect(() => fs.fstatSync(calls[0]!.fd)).toThrow();
+    expect(await first).toBe(mode === "first failure" ? mode : "saved");
+    expect(stopped).toBe(false);
+    if (mode === "first failure") expect(calls).toHaveLength(1);
+    else {
+      expect(calls).toHaveLength(2);
+      expect(peer.pendingSync("thread", 1)).toBeUndefined();
+      expect(peer.pendingSync("thread", 2)).toBe(second);
+      calls[1]!.done(mode === "second failure" ? new Error(mode) : null);
+      expect(() => fs.fstatSync(calls[1]!.fd)).toThrow();
+    }
+    const expected = mode === "success" ? "saved" : mode;
+    expect(await result(second)).toBe(expected);
+    expect(await drain).toBe(expected);
+    expect(stopped).toBe(mode === "success");
+    if (!stopped) expect(await result(store.pendingSync("thread"))).toBe(mode);
+  } finally {
+    sync.mockRestore();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("streamed events flush on a fixed timer and a stalled sync cannot overlap or grant late credit", async () => {
+  await drainRuntimeEventSyncs();
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "event-deadline-"));
+  const store = new FileRuntimeEventStore(directory);
+  const calls: ((error: Error | null) => void)[] = [];
+  const sync = spyOn(fs, "fsync").mockImplementation(((_fd, done) => { calls.push(done); }) as typeof fs.fsync);
+  jest.useFakeTimers();
+  try {
+    store.append("stream", { kind: "delta", seq: 1, turnId: "turn", text: "hello" });
+    jest.advanceTimersByTime(99);
+    store.append("stream", { kind: "limits", seq: 2, snapshot: {} });
+    expect(calls).toHaveLength(0);
+    jest.advanceTimersByTime(1);
+    expect(calls).toHaveLength(1);
+    store.append("stream", idle(3));
+    const sync = store.pendingSync("stream")!;
+    jest.advanceTimersByTime(250);
+    let saved = false;
+    void sync.then(() => { saved = true; }, () => {});
+    expect(calls).toHaveLength(1);
+    calls[0]!(null);
+    expect(calls).toHaveLength(2);
+    expect(saved).toBeFalse();
+    calls[1]!(null);
+    await sync;
+    expect(saved).toBeTrue();
+    store.append("other", idle(1));
+    jest.advanceTimersByTime(30_000);
+    await expect(store.pendingSync("other")!).rejects.toThrow("timed out");
+    calls[2]!(null);
+    await expect(store.pendingSync("other")!).rejects.toThrow("timed out");
+  } finally {
+    jest.useRealTimers();
+    sync.mockRestore();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a replacement cannot receive sync credit for a displaced pending file", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "event-replacement-"));
+  const store = new FileRuntimeEventStore(directory);
+  const replacement = new FileRuntimeEventStore(directory);
+  try {
+    store.append("stream", { kind: "delta", seq: 1, turnId: "turn", text: "hello" });
+    const displaced = store.pendingSync("stream")!;
+    fs.renameSync(store.ledgerPath("stream"), path.join(directory, "old"));
+    replacement.append("stream", idle(1));
+    await expect(displaced).rejects.toThrow("changed before sync");
+    await replacement.pendingSync("stream");
+    expect(replacement.load("stream")).toEqual([idle(1)]);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("continuous input submits text within budget without a timer tick", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "event-burst-"));
+  const store = new FileRuntimeEventStore(directory);
+  let now = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => now);
+  const started: number[] = [];
+  const submit = fs.fsync.bind(fs);
+  const sync = spyOn(fs, "fsync").mockImplementation(((fd, done) => {
+    started.push(now);
+    submit(fd, done);
+  }) as typeof fs.fsync);
+  try {
+    for (let seq = 1; seq <= 301; seq++, now++) store.append("stream", { kind: "delta", seq, turnId: "turn", text: "a" });
+    store.append("stream", idle(302));
+    expect(started[0]).toBeLessThanOrEqual(250);
+  } finally {
+    clock.mockRestore();
+    sync.mockRestore();
+    await store.pendingSync("stream");
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+for (const queued of [true, false]) test.each(["replace", "unlink", "truncate"])(
+  `refuses %s of a ${queued ? "queued" : "submitted"} prefix without a later append`, async damage => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "event-prefix-"));
+    const store = new FileRuntimeEventStore(directory);
+    const file = store.ledgerPath("stream");
+    const calls: Array<() => void> = [];
+    const sync = spyOn(fs, "fsync").mockImplementation(((_fd, done) => { calls.push(() => done(null)); }) as typeof fs.fsync);
+    try {
+      store.append("stream", idle(1));
+      if (queued) store.append("stream", idle(2));
+      const pending = store.pendingSync("stream")!;
+      if (damage === "replace") {
+        fs.renameSync(file, file + ".old");
+        fs.copyFileSync(file + ".old", file);
+      } else if (damage === "unlink") fs.unlinkSync(file);
+      else fs.truncateSync(file, fs.statSync(file).size - 1);
+      while (calls.length) calls.shift()!();
+      await expect(pending).rejects.toThrow();
+    } finally {
+      sync.mockRestore();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });

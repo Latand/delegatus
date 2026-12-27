@@ -248,7 +248,12 @@ export function removeSoundCaption(id: number): void {
   soundCaptionStore().remove(id);
 }
 export function clearSoundCaptions(): void {
-  soundCaptionStore().clear();
+  /* Muting retires ordinary sound captions. An agent request has its
+     own lifetime even when sound is switched off mid-message. */
+  const stack = soundCaptionStore();
+  for (const item of stack.snapshot()) {
+    if (!item.captions.some(caption => caption.evenSilent)) stack.remove(item.id);
+  }
 }
 export function subscribeSoundCaptions(listener: () => void): () => void {
   return soundCaptionStore().subscribe(listener);
