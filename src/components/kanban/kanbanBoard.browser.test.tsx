@@ -27724,6 +27724,44 @@ describe("synced task card", () => {
   const OUT = process.env.SYNCED_TASK_OUT ?? path.join(os.homedir(), "Pictures/delegatus-review/synced-task");
   const REMOTE_IDS = ["t-rem-run", "t-rem-wait", "t-rem-old", "t-rem-done"];
 
+  browserTest("linked Waiting shows only operator requests on desktop and phone", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "linked-waiting");
+    fs.mkdirSync(out, { recursive: true });
+    const scratch = path.resolve(".artifacts/linked-waiting-fixture");
+    fs.mkdirSync(scratch, { recursive: true });
+    const server = await serveEvidenceFixture(scratch, undefined, { "/api/links/agents": feed("Stage", false) });
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const [width, lang, theme] of [[1440, "uk", "light"], [1440, "en", "dark"], [390, "uk", "dark"], [390, "en", "light"]] as const) {
+        const phone = width === 390;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=linked-waiting`,
+          { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
+        try {
+          if (!phone) await foldSeat(page);
+          for (const status of ["inbox", "blocked"] as const) {
+            if (phone) await page.locator(`[data-phone-kanban-tab="${status}"]`).click();
+            const column = page.locator(phone ? `[data-phone-kanban-column="${status}"]` : `.column[data-status="${status}"]`);
+            const row = (id: string) => column.locator(phone ? `[data-phone-card="task:${id}"]` : `.card[data-id="task:${id}"]`);
+            const peer = row(status === "inbox" ? "peer-open" : "peer-request");
+            const host = peer.locator(phone ? "[data-phone-card-host]" : "[data-remote-host]");
+            await host.waitFor({ timeout: 10000 });
+            expect(await host.innerText()).toContain("Stage");
+            if (status === "blocked") {
+              await row("local-request").waitFor();
+              if (!phone) expect(await peer.getAttribute("aria-label")).not.toContain(translate(lang, "proto.notice.ready"));
+              expect(await row("peer-open").count()).toBe(0);
+            }
+            if (phone || status === "blocked") {
+              await peer.scrollIntoViewIfNeeded();
+              await page.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-${phone ? status : "board"}.png`) });
+            }
+          }
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 180_000);
+
   /** What a local card draws, so the two phases can be compared: its size, its surface and its words. */
   const readLocal = (page: Page) => page.locator(card("t-search")).evaluate((node) => {
     const style = getComputedStyle(node);

@@ -1,6 +1,8 @@
 import { ensureLegatusProject, legatusSeatForProject, localLegatusProject } from "./legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { conversationWorkspaceReach, memberWorkspacePrincipal, type WorkspacePrincipal, type WorkspaceReach } from "@/lib/team/workspacePrincipal";
+import { teamActor } from "@/lib/team/actor";
+import type { TeamActor } from "@/lib/team/contract";
 import { existingTeamStore } from "@/lib/team/store";
 import { resolveSeatProject } from "./seatProjectIdentity";
 import { ProjectNameRefusal } from "@/lib/projects/nameResolution";
@@ -184,6 +186,21 @@ export interface SeatLaunchAdmission {
   /** Automatic rotation's fresh turn fence. Checked before handoff work and
    * after reconciliation, immediately before admitting a replacement. */
   replacementHold?(phase?: "activation"): SeatCommandResult | null | Promise<SeatCommandResult | null>;
+}
+
+/** Keep the member admitted before the body read. A revoked cookie must
+ * never fall through to an installation-wide seat change. */
+export function seatRequestAdmission(request: NextRequest, caller: Exclude<TeamActor, { kind: "agent" }>): SeatLaunchAdmission | undefined {
+  if (caller.kind === "operator" || caller.kind === "service") return undefined;
+  return {
+    workspaceMemberId: caller.kind === "member" ? caller.memberId : undefined,
+    assertOwner() {
+      const current = teamActor(request);
+      if (caller.kind !== "member" || current.kind !== "member" || current.memberId !== caller.memberId) {
+        throw new SeatOwnerRequired("sign in required");
+      }
+    },
+  };
 }
 
 export interface SeatCommandDependencies {
@@ -780,6 +797,7 @@ async function reconcileAuthorityProjections(
   seat: OrchestratorSeat,
   dependencies: SeatCommandDependencies,
   waitMs = SEAT_STORE_WAIT_MS,
+  assertOwner?: () => void,
 ): Promise<OrchestratorSeat> {
   if (!seat.conversationId) throw new Error("active orchestrator seat is missing its conversation identity");
   const registry = agentRegistry();
@@ -800,11 +818,13 @@ async function reconcileAuthorityProjections(
       }
       if (registry.storageDiagnostics().revision !== revision) return null;
       const repaired = repairOrchestratorSeatRuntimeIdentity({
+        assertOwner,
         project: seat.project,
         conversationId: seat.conversationId!,
         engine: durableRuntime.engine,
         model: durableRuntime.model,
       }) ?? current;
+      assertOwner?.();
       dependencies.stampRegistryIdentity(repaired);
       return repaired;
     }, undefined, { releaseBeforeWrite: true, waitMs: Math.max(0, deadline - performance.now()) });
@@ -818,10 +838,11 @@ async function reconcileCompletedSeatReplay(
   project: string,
   clientRequestId: string,
   dependencies: SeatCommandDependencies,
+  assertOwner: SeatLaunchAdmission["assertOwner"],
 ): Promise<OrchestratorSeat | null> {
   const seat = orchestratorSeatFor(project).active;
   if (!seat || seat.intent.clientRequestId !== clientRequestId) return null;
-  return reconcileAuthorityProjections(seat, dependencies);
+  return reconcileAuthorityProjections(seat, dependencies, undefined, assertOwner);
 }
 
 /**
@@ -1323,7 +1344,9 @@ function legatusMandate(): string {
 /** Explicit start uses the local service identity and the regular durable intent. */
 export function executeLegatusSeatRequest(rawBody: Record<string, unknown>, ownerCurrent: () => boolean,
   dependencies: SeatCommandDependencies = productionSeatCommandDependencies): Promise<SeatCommandResult> {
-  const assertOwner = () => { if (!ownerCurrent()) throw new SeatOwnerRequired("only the owner starts Legatus"); };
+  const error = "only the owner starts Legatus";
+  if (!ownerCurrent()) return Promise.resolve({ status: 403, body: { error, admission: "refused" } });
+  const assertOwner = () => { if (!ownerCurrent()) throw new SeatOwnerRequired(error); };
   return executeOrchestratorSeatRequest({ ...rawBody, project: ensureLegatusProject(),
     mandate: text(rawBody.mandate) || legatusMandate() }, dependencies, null, { assertOwner });
 }
@@ -1412,7 +1435,7 @@ async function runOrchestratorSeatRequest(
     const launch = dependencies.launchSettlement({ launchId: seat.intent.launchId, clientRequestId });
     return launch.kind === "settled" && launch.stranded && launch.conversationId === seat.conversationId;
   };
-  const completedReplay = await reconcileCompletedSeatReplay(project, clientRequestId, dependencies);
+  const completedReplay = await reconcileCompletedSeatReplay(project, clientRequestId, dependencies, admission?.assertOwner);
   if (completedReplay && !resumeDispatch(completedReplay)) {
     admission?.assertOwner?.();
     return replayedSeatResponse(completedReplay);
@@ -1501,7 +1524,7 @@ async function runOrchestratorSeatRequest(
     });
     if (begun.kind === "not_replayed") return tooLarge!;
     if (begun.kind === "completed") {
-      const repaired = await reconcileCompletedSeatReplay(project, clientRequestId, dependencies);
+      const repaired = await reconcileCompletedSeatReplay(project, clientRequestId, dependencies, admission?.assertOwner);
       if (!repaired) return { status: 409, body: { error: "seat intent was superseded by a newer designation" } };
       return replayedSeatResponse(repaired);
     }
@@ -1636,7 +1659,7 @@ async function runOrchestratorSeatRequest(
   const begun = intent.kind === "completed" && resumeDispatch(intent.seat) ? { kind: "replay" as const, seat: intent.seat } : intent;
   if (begun.kind === "not_replayed") return tooLarge!;
   if (begun.kind === "completed") {
-    const repaired = await reconcileCompletedSeatReplay(project, clientRequestId, dependencies);
+    const repaired = await reconcileCompletedSeatReplay(project, clientRequestId, dependencies, admission?.assertOwner);
     if (!repaired) return { status: 409, body: { error: "seat intent was superseded by a newer designation" } };
     return replayedSeatResponse(repaired);
   }
@@ -2064,6 +2087,7 @@ async function runOrchestratorRotation(
   admission?: SeatLaunchAdmission,
   retryingSqliteRequestId?: string,
 ): Promise<SeatCommandResult> {
+  admission?.assertOwner?.();
   const triggeredBy = actor ? rotationTrigger(actor) : null;
   const namedProject = typeof rawBody.project === "string" ? validExplicitProject(rawBody.project) : null;
   if (!namedProject) return { status: 400, body: { error: "project must be a valid project key", admission: "refused" } };

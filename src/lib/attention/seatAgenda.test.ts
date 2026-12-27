@@ -180,11 +180,14 @@ test("Waiting tasks travel by their task ask, lane ask or pause reminder", () =>
     hold: { kind, since: at, by: "agent", note: "Fixture wait" },
   });
   const includes = [
+    ...["remote", "remote-wait", "remote-merge", "remote-pause"].map(id => ({
+      ...held(id, "external"), machine: "other", hold: undefined, operatorWait: id === "remote-wait" ? true as const : undefined,
+    })),
     held("unowned", "external"), held("operator", "operator"), held("dated", "postponed"),
     held("with-merge", "external"), held("with-pause", "external"), held("elsewhere", "external", "project-b"),
   ];
-  const merge = { ...mergeLane("merge", "checks did not finish in 90 min"), taskIds: ["with-merge"], closedAt: at };
-  const pause = { ...mergeLane("pause", ""), taskIds: ["with-pause"], attentionRoute: undefined, merge: undefined,
+  const merge = { ...mergeLane("merge", "checks did not finish in 90 min"), taskIds: ["with-merge", "remote-merge"], closedAt: at };
+  const pause = { ...mergeLane("pause", ""), taskIds: ["with-pause", "remote-pause"], attentionRoute: undefined, merge: undefined,
     state: "paused" as const, pausedAt: new Date(now * 1000 - 86_400_000).toISOString() };
   const waits = new Map<string, string[]>();
   const asks = seatAgendaAsks({ files: [], pipelines: [merge, pause], tasks: includes }, now, "project-a", waits);
@@ -194,6 +197,7 @@ test("Waiting tasks travel by their task ask, lane ask or pause reminder", () =>
     label: expect.stringContaining("«Check unowned» (task unowned)"),
   });
   const mergeAsk = asks.find(ask => ask.id === "merge")!;
+  expect(mergeAsk.waitingTaskIds).toEqual(["with-merge"]);
   expect(mergeAsk.label).toContain("with-merge");
   expect(mergeAsk.label).toContain("pipeline_action retry-merge");
   expect(mergeAsk.key).not.toBe(seatAgendaAsks({ files: [], pipelines: [merge] }, now, "project-a")[0]!.key);

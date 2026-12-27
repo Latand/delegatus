@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 
-import { agentRegistry, RegistryWriterBusyError } from "@/lib/agent/registry";
+import { agentRegistry, isRegistryWriterBusyError } from "@/lib/agent/registry";
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { AttentionRequestError, readBoundedJson } from "@/lib/attention/validation";
@@ -86,7 +86,7 @@ async function workspacePOST(req: NextRequest) {
     return NextResponse.json(result, { headers });
   } catch (error) {
     if (error instanceof AttentionRequestError) return NextResponse.json({ error: error.message, code: error.code }, { status: error.status, headers });
-    if (error instanceof RegistryWriterBusyError) return NextResponse.json({ error: error.message }, { status: 503, headers });
+    if (isRegistryWriterBusyError(error)) return NextResponse.json({ error: error.message }, { status: 503, headers });
     throw error;
   }
 }
