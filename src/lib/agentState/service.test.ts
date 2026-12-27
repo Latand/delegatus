@@ -62,6 +62,28 @@ test.each([false, true])("the successor records the orphaned Claude turn end onc
       },
     } satisfies Pick<RuntimeHostClient, "readSession" | "producerCursor" | "appendSessionFenced">;
     f.service.ports.runtimeClient = () => client;
+    await events.pendingSync(key.sessionId);
+    const file = events.ledgerPath(key.sessionId);
+    const prior = fs.readFileSync(file);
+    const syncing = Promise.withResolvers<(error: Error | null) => void>();
+    const realSync = fs.fsync.bind(fs);
+    const held = spyOn(fs, "fsync").mockImplementation(((fd, done) => {
+      if (fs.fstatSync(fd).ino !== fs.statSync(file).ino) return realSync(fd, done);
+      syncing.resolve(done);
+    }) as typeof fs.fsync);
+    try {
+      const recovery = f.service.reconcile(f.entry());
+      const finish = await Promise.race([syncing.promise, recovery.then(() => { throw new Error("recovery skipped sync"); })]);
+      expect(events.load(key.sessionId)).toHaveLength(2);
+      expect(f.entry().structuredHost!.activeTurnRef).toBe(turnId);
+      expect(journal.replay(0).events.some(event => event.kind === "turn-ended")).toBe(false);
+      finish(new Error("recovery sync failed"));
+      await expect(recovery).rejects.toThrow("recovery sync failed");
+    } finally { held.mockRestore(); }
+    expect(journal.replay(0).events.some(event => event.kind === "turn-ended")).toBe(false);
+    // A power cut loses the suffix. A process crash leaves it in the page
+    // cache. In either case the retry owes a sync before journal publication.
+    if (!committed) fs.writeFileSync(file, prior);
     await f.service.reconcile(f.entry());
     expect(events.load(key.sessionId).map(event => event.kind)).toEqual(["turn-started", "turn-ended"]);
     expect(f.entry().structuredHost!.activeTurnRef).toBe(turnId);

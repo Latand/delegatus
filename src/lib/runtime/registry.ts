@@ -274,6 +274,7 @@ export interface StructuredHostPersistenceOptions {
 }
 
 interface ObservableStructuredHost {
+  pendingEventSync?(): Promise<void> | undefined;
   health(): Promise<HostState>;
   release(): Promise<void>;
   setWriterFence(check: () => boolean): void;
@@ -600,6 +601,8 @@ async function bindStructuredHostPersistence(
       });
   };
   const stop = () => withoutOperationLease(() => enqueue(async () => {
+    const sync = host.pendingEventSync?.();
+    if (sync) await sync;
     if (stopped) return;
     /* The held terminal write releases the claim once the tree is gone. */
     if (heldTerminal !== null) {
@@ -630,8 +633,8 @@ async function bindStructuredHostPersistence(
     stopped = true;
   }));
 
-  // Queue the initial write before subscribing; subscription emits synchronously,
-  // and later states must stay behind it while admission waits.
+  // Queue the initial write before subscribing. The first snapshot may
+  // arrive synchronously, and later states must stay behind it during admission.
   checkpointQueued = true;
   const initialWrite = enqueue(async () => {
     try {
@@ -682,7 +685,12 @@ async function bindStructuredHostPersistence(
   if (stopped) unsubscribe();
   const { endpoint, process } = columnsFromState(initialState, writerClaimEpoch);
   const binding = Object.assign(stop, {
-    flush: () => withoutOperationLease(() => enqueue(() => withoutOperationLease(persistPending))),
+    flush: () => withoutOperationLease(() => enqueue(async () => {
+      // The corresponding state notification runs when the prefix settles.
+      const sync = host.pendingEventSync?.();
+      if (sync) await sync;
+      await withoutOperationLease(persistPending);
+    })),
     custody: { claimOwner, claimEpoch: writerClaimEpoch, writerEpoch: writerClaimEpoch, endpoint, process },
   });
   hostPersistence.set(host, binding);
@@ -2054,7 +2062,7 @@ export async function detachCodexHostForViewerRestart(registry: AgentRegistry, k
     || state.pid !== entry.structuredHost.process.pid
     || state.processStartIdentity !== entry.structuredHost.process.startIdentity
     || state.endpoint !== entry.structuredHost.endpoint) return false;
-  if (!host.detachForViewerRestart()) return false;
+  if (!await host.detachForViewerRestart()) return false;
   (await registry.deliveryWriteOrBusy({ label: "registry.releaseStructuredHostClaim" }, registry.releaseStructuredHostClaim.bind(registry, key, entry.claimOwner, entry.claimEpoch)));
   return true;
 }
