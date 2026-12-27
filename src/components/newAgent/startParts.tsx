@@ -138,7 +138,7 @@ function AddRule({ phone, onAdd }: { phone: boolean; onAdd: (rule: string) => vo
   if (!writing) {
     return (
       <button ref={opener} type="button" data-add-rule="" onClick={() => { done.current = false; setWriting(true); }}
-        className={`flex items-center gap-2 rounded-control text-ui font-semibold text-secondary hover:text-primary ${phone ? "min-h-11" : "min-h-8"} ${FOCUS_ROW}`}>
+        className={`-mx-1.5 flex items-center gap-2 rounded-control px-1.5 text-ui font-semibold text-secondary hover:text-primary ${phone ? "min-h-11" : "min-h-8"} ${FOCUS_ROW}`}>
         <span className="grid w-3.5 shrink-0 place-items-center"><Plus className="h-3.5 w-3.5" aria-hidden /></span>
         {t("nav.start.addRule")}
       </button>
@@ -194,7 +194,7 @@ export function PartRows({ contents, reading, phone, withRepository = true, disa
     /* Opened, the line's own first word is the first row, so nothing is said twice. */
     if (part.id === "tools" && onFold) {
       return (
-        <button type="button" autoFocus data-start-contents="" aria-expanded aria-label={t("nav.start.agentGets")} onClick={onFold} className={`flex items-center gap-2 rounded-control text-left text-ui ${height} ${FOCUS_ROW}`}>
+        <button type="button" autoFocus data-start-contents="" aria-expanded aria-label={t("nav.start.agentGets")} onClick={onFold} className={`-mx-1.5 flex items-center gap-2 rounded-control px-1.5 text-left text-ui ${height} ${FOCUS_ROW}`}>
           <Glyph icon={part.icon} />
           <span className="min-w-0 flex-1 leading-4">{part.label}</span>
           <ChevronDown className="h-3.5 w-3.5 shrink-0 rotate-180 text-muted" aria-hidden />
