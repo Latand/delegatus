@@ -507,7 +507,10 @@ export async function measureSeatInBrowser(baseUrl: string, project: string, mes
     const latch = new Promise<void>(resolve => { release = resolve; });
     const concurrent = process.argv.includes("--concurrent-board");
     if (!concurrent) await page.route(/\/api\/files(?:\?|$)/, async route => { await latch; await route.continue().catch(() => {}); });
-    const counters = () => JSON.parse(fs.readFileSync(prefix + ".board", "utf8")) as Record<string, number>;
+    const counters = () => {
+      const { askedBy, ...queue } = JSON.parse(fs.readFileSync(prefix + ".board", "utf8")) as Record<string, number> & { askedBy: Record<string, number> };
+      return { queue, askedBy };
+    };
     const before = counters();
     const start = performance.now();
     const elapsed = () => Math.round(performance.now() - start);
@@ -551,7 +554,9 @@ export async function measureSeatInBrowser(baseUrl: string, project: string, mes
     const observed = starts.slice();
     const reading = Promise.all(readings);
     const after = counters();
-    const delta = Object.fromEntries(Object.keys(after).map(key => [key, after[key]! - before[key]!]));
+    const since = (now: Record<string, number>, then: Record<string, number>) =>
+      Object.fromEntries(Object.keys(now).map(key => [key, now[key]! - (then[key] ?? 0)]));
+    const builds = { ...since(after.queue, before.queue), askedBy: since(after.askedBy, before.askedBy) };
     const state = await page.locator("[data-orchestrator-state], [data-mobile2-seat-card], [data-kanban-seat]").first()
       .evaluate(el => el.getAttribute("data-orchestrator-state") ?? el.getAttribute("data-mobile2-seat-state") ?? el.getAttribute("data-collapsed"), undefined, { timeout: 500 }).catch(() => null);
     await reading;
@@ -559,6 +564,6 @@ export async function measureSeatInBrowser(baseUrl: string, project: string, mes
     return { client: phone ? "phone" : "desktop", outcome, state, ms, tapToMessage: tap === null ? null : ms - tap,
       boardRequests: observed.filter(r => r.route === "/api/files").length,
       pins: observed.filter(r => r.route === "/api/files" && r.pinned).length,
-      delta, metadata, traffic: traffic.filter(r => r.ms <= ms), starts: observed };
+      builds, metadata, traffic: traffic.filter(r => r.ms <= ms), starts: observed };
   } finally { await browser.close(); }
 }

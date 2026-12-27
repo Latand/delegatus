@@ -1732,7 +1732,8 @@ async function seatOpenMain() {
   let runtimeHost: CandidateRuntimeHost | undefined;
   try {
     for (const dir of [env.HOME!, env.XDG_CONFIG_HOME!, env.LLV_STATE_DIR!, env.CLAUDE_CODE_TMPDIR!]) fs.mkdirSync(dir, { recursive: true });
-    const project = "repo-" + "a".repeat(32);
+    const cwd = path.join(root, "atlas");
+    fs.mkdirSync(cwd);
     const former = "repo-" + "b".repeat(32);
     const message = "Synthetic seat opening message";
     const dir = path.join(env.HOME!, ".claude", "projects", "seat");
@@ -1741,7 +1742,7 @@ async function seatOpenMain() {
     const now = "2026-01-01T00:00:00.000Z";
     // The answer, unlike the first request, is never anybody's title.
     const content = [["user", "Synthetic request"], ["assistant", message]]
-      .map(([role, text]) => JSON.stringify({ timestamp: now, type: role, message: { role, content: [{ type: "text", text }] } }) + "\n").join("");
+      .map(([role, text]) => JSON.stringify({ timestamp: now, cwd, type: role, message: { role, content: [{ type: "text", text }] } }) + "\n").join("");
     fs.writeFileSync(file, content);
     fs.utimesSync(file, new Date(now), new Date(now));
     const count = Number(option("--records") ?? 522);
@@ -1750,10 +1751,12 @@ async function seatOpenMain() {
     const { agentRegistry } = await import("@/lib/agent/registry");
     const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
     const { persistProjectAliases } = await import("@/lib/projects/aliases");
+    const { projectInfoFromCwd } = await import("@/lib/scanner/describe");
+    const project = projectInfoFromCwd(cwd)!.project;
     const registry = agentRegistry();
-    const receipt = registry.beginSpawn("claude", root, { project: former, title: "Synthetic seat" });
+    const receipt = registry.beginSpawn("claude", cwd, { project: former, title: "Synthetic seat" });
     registry.completeSpawn(receipt.launchId, {
-      key: { engine: "claude", sessionId: "seat-fixture" }, artifactPath: file, cwd: root, accountId: null,
+      key: { engine: "claude", sessionId: "seat-fixture" }, artifactPath: file, cwd, accountId: null,
       status: "idle", host: null, claimEpoch: 0, claimOwner: null, pendingAction: "spawn",
     });
     const designation = { project: former, conversationId: receipt.conversationId, clientRequestId: "fixture-designation", now };

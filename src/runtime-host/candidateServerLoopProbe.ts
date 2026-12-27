@@ -100,9 +100,20 @@ if (prefix && isMainThread) {
 
 /* The seat-open case counts every board build this server is asked for. All of
    them, in the worker or inline, enter one queue, so the count is taken at its
-   door and an attempt that is refused, expires or throws is still counted. With
-   "hold" a first job keeps the queue busy, and no board can be built at all. */
+   door and an attempt that is refused, expires or throws is still counted. Each
+   is booked to the request that asked for it, or to the server's own schedule.
+   With "hold" a first job keeps the queue busy, and no board can be built. */
 if (prefix && isMainThread && process.env.LLV_CANDIDATE_SEAT_OPEN) {
+  const { AsyncLocalStorage } = await import("node:async_hooks");
+  const http = await import("node:http");
+  const asking = new AsyncLocalStorage<string>();
+  const emit = http.Server.prototype.emit;
+  http.Server.prototype.emit = function (this: import("node:http").Server, event: string | symbol, ...args: unknown[]) {
+    const url = event === "request" ? (args[0] as { url?: string }).url ?? "" : null;
+    const send = () => Reflect.apply(emit, this, [event, ...args]) as boolean;
+    return url === null ? send() : asking.run(url.split("?")[0]!, send);
+  } as typeof emit;
+  const askedBy: Record<string, number> = {};
   const { createFilesProjectionQueue } = await import("../app/api/files/projectionQueue");
   const shared = globalThis as typeof globalThis & {
     __llvFilesProjectionQueue?: ReturnType<typeof createFilesProjectionQueue>;
@@ -115,12 +126,14 @@ if (prefix && isMainThread && process.env.LLV_CANDIDATE_SEAT_OPEN) {
   });
   const flush = () => {
     const { waiting, started, refused, expired } = queue.diagnostics();
-    fs.writeFileSync(prefix + ".board.tmp", JSON.stringify({ attempts, waiting, started, refused, expired }));
+    fs.writeFileSync(prefix + ".board.tmp", JSON.stringify({ attempts, waiting, started, refused, expired, askedBy }));
     fs.renameSync(prefix + ".board.tmp", prefix + ".board");
   };
   const run = queue.run.bind(queue);
   queue.run = build => {
     attempts += 1;
+    const origin = asking.getStore() ?? "schedule";
+    askedBy[origin] = (askedBy[origin] ?? 0) + 1;
     const pending = run(build);
     flush();
     return pending.finally(flush);

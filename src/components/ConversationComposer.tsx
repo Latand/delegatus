@@ -1917,6 +1917,22 @@ interface ComposerFocusClaim {
 }
 const composerFocusClaims = new Map<string, ComposerFocusClaim>();
 
+/** Keeps the caret of a composer about to leave the document, if it holds focus. */
+function recordComposerFocus(outgoing: HTMLTextAreaElement | null, keys: readonly string[]): void {
+  if (!outgoing || document.activeElement !== outgoing) return;
+  const at = nowMs();
+  for (const [key, stale] of composerFocusClaims) {
+    if (at - stale.at >= FOCUS_CLAIM_TTL_MS) composerFocusClaims.delete(key);
+  }
+  const claim: ComposerFocusClaim = {
+    start: outgoing.selectionStart ?? outgoing.value.length,
+    end: outgoing.selectionEnd ?? outgoing.value.length,
+    scrollTop: outgoing.scrollTop,
+    at,
+  };
+  for (const key of keys) composerFocusClaims.set(key, claim);
+}
+
 function ComposerFocusContinuity({ claimKeys }: {
   /** Both identity axes of one conversation (stable id and transcript path):
       a migration keeps the id while the path rotates, an adoption keeps the
@@ -1935,7 +1951,9 @@ function ComposerFocusContinuity({ claimKeys }: {
     const composerField = () => anchorRef.current?.closest("form")?.querySelector("textarea") ?? null;
     const el = composerField();
     const claim = keys.map((key) => composerFocusClaims.get(key)).find(Boolean);
-    if (el && claim) {
+    /* A hoisted composer changing places can mount out of sight in between; the
+       claim waits for the mount that can take focus. */
+    if (el?.isConnected && claim && !el.closest("[hidden]")) {
       for (const key of keys) composerFocusClaims.delete(key);
       const active = document.activeElement;
       const focusIsOrphaned = !active || active === document.body || !active.isConnected;
@@ -1950,19 +1968,7 @@ function ComposerFocusContinuity({ claimKeys }: {
        document — a plain re-render never reaches it, so polls that only update
        data cannot trigger any focus side effect. */
     return () => {
-      const outgoing = composerField();
-      if (!outgoing || document.activeElement !== outgoing) return;
-      const at = nowMs();
-      for (const [key, stale] of composerFocusClaims) {
-        if (at - stale.at >= FOCUS_CLAIM_TTL_MS) composerFocusClaims.delete(key);
-      }
-      const claim: ComposerFocusClaim = {
-        start: outgoing.selectionStart ?? outgoing.value.length,
-        end: outgoing.selectionEnd ?? outgoing.value.length,
-        scrollTop: outgoing.scrollTop,
-        at,
-      };
-      for (const key of keys) composerFocusClaims.set(key, claim);
+      recordComposerFocus(composerField(), keys);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keys is re-derived per render; keysSignature is its value identity
   }, [keysSignature]);
@@ -2148,7 +2154,13 @@ function VoiceComposerCardSlot({ cardId, composerProps, primary }: { cardId: str
   const publishNode = useCallback(
     (node: HTMLDivElement | null) => {
       if (!node) return undefined;
-      return publishVoiceComposerCardNode(cardId, node, primary, placeId);
+      const retract = publishVoiceComposerCardNode(cardId, node, primary, placeId);
+      return () => {
+        /* The host moves the form after this place has left the document, too
+           late to see that it held focus. */
+        recordComposerFocus(node.querySelector("textarea"), [cardId]);
+        retract();
+      };
     },
     [cardId, placeId, primary],
   );

@@ -159,7 +159,7 @@ afterEach(async () => {
 
 /** The Viewer, as far as this seam is concerned: the two Viewer-level owners, plus
     a board that may or may not currently be rendering the conversation's card. */
-function Viewer({ card }: { card: boolean }) {
+function Viewer({ card, place }: { card: boolean; place: string }) {
   return (
     <>
       <VoiceComposerHost />
@@ -167,19 +167,19 @@ function Viewer({ card }: { card: boolean }) {
         relayResolutions.push(conversationId);
         return relayClient;
       }} />
-      {card ? <ConversationComposer file={file} /> : null}
+      {card ? <section key={place}><ConversationComposer file={file} /></section> : null}
     </>
   );
 }
 
-async function mountViewer(): Promise<(card: boolean) => Promise<void>> {
+async function mountViewer(): Promise<(card: boolean, place?: string) => Promise<void>> {
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
   roots.push(root);
-  const render = async (card: boolean) => {
+  const render = async (card: boolean, place = "board") => {
     await act(async () => {
-      root.render(<Viewer card={card} />);
+      root.render(<Viewer card={card} place={place} />);
       for (let tick = 0; tick < 6; tick += 1) await new Promise((r) => setTimeout(r, 0));
     });
   };
@@ -217,6 +217,21 @@ test("with the card on screen there is exactly one composer, and it renders in t
      invisible until the card leaves. */
   expect(cardSlot()!.querySelector("textarea")).not.toBeNull();
   expect(parked()).toHaveLength(0);
+});
+
+test("a card drawn again in another place keeps the draft and the focus of someone typing in it", async () => {
+  const render = await mountViewer();
+  await act(async () => { appendComposerDraft(CONVERSATION, "start with the upload lane"); });
+  const before = cardSlot()!.querySelector("textarea")!;
+  before.focus();
+  expect(document.activeElement).toBe(before);
+
+  await render(true, "beside the board");
+
+  const after = cardSlot()!.querySelector("textarea")!;
+  expect(after).not.toBe(before);
+  expect(after.value).toContain("start with the upload lane");
+  expect(document.activeElement).toBe(after);
 });
 
 test("the card leaving MID-CALL keeps exactly one composer, one outbox and one dictation owner", async () => {

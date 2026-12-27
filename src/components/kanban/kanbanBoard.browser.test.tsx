@@ -190,7 +190,7 @@ describe("#4273 seat transcript recovery rendering", () => {
         ? Response.json({ conversationId, file: openedFile })
         : mode === "loading"
           ? new Response(new ReadableStream({ start() {} }), { headers: { "content-type": "application/json" } })
-          : Response.json({ conversationId, file: null }),
+          : Response.json({}, { status: 404 }),
     });
     const browser = await chromium.launch(LAUNCH);
     const readings: Array<Record<string, unknown>> = [];
@@ -222,6 +222,8 @@ describe("#4273 seat transcript recovery rendering", () => {
               }
             };
             if (phone) await page.locator("[data-mobile2-open=seat]").first().click();
+            /* The desktop's seat opens beside the loading board and is drawn again on the ready one. */
+            else await page.locator("[data-kanban-board]").waitFor();
             const surface = page.locator(phone ? "[data-mobile2-sheet='seat']" : "[data-kanban-seat] [data-orchestrator-panel]");
             await surface.waitFor();
             if (state === "loading") await read("status", surface.getByText(translate(lang, "orchPanel.resolving"), { exact: true }));
@@ -262,6 +264,80 @@ describe("#4273 seat transcript recovery rendering", () => {
     expect(failures).toEqual([]);
     expect(readings).toHaveLength(48);
   }, 600_000);
+
+  /* The board's read is held for as long as the case likes: the chat is on screen without it, and
+     what was typed there is still in the composer once the board arrives. Frames: board-held/. */
+  browserTest("the conversation opens while the board has not answered, and keeps a draft through its arrival", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "seat-transcript-recovery", "board-held");
+    fs.mkdirSync(out, { recursive: true });
+    const conversationId = "conversation_orchestrator";
+    const seatPath = "/transcripts/quiet-seat.jsonl";
+    const reply = "The board is moving; two lanes wait for review.";
+    const draft = "Start with the upload lane";
+    const transcript = `${JSON.stringify({ timestamp: "2026-11-01T10:00:00.000Z", type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text: reply }] } })}\n`;
+    const file = { path: seatPath, project: "atlas", title: "Keep the board moving.", mtime: 1793527200, conversationId, root: "claude-projects",
+      name: "quiet-seat.jsonl", engine: "claude", kind: "session", fmt: "claude", parent: null, size: Buffer.byteLength(transcript), activity: "idle" };
+    let release = () => {};
+    let held = Promise.resolve();
+    const server = await serveEvidenceFixture(out, "src/components/kanban/issue1695Evidence.fixture.tsx", {
+      "/api/files": async () => {
+        await held;
+        return Response.json({ files: [{ ...file, path: "/transcripts/recent.jsonl", title: "Recent work", conversationId: "conversation_recent" }],
+          projectCatalog: [{ project: "atlas", conversations: 2, smt: file.mtime }], projectCwds: { atlas: "/repo/atlas" },
+          flows: [], pipelines: [], tasks: [], workflows: [], systemHealth: {} });
+      },
+      "/api/logs": async (request: Request) => {
+        const { reqs } = await request.json() as { reqs: Array<{ id: string; path: string; offset: number }> };
+        const size = Buffer.byteLength(transcript);
+        return Response.json({ chunks: Object.fromEntries(reqs.map((read) => [read.id, read.path === seatPath
+          ? { data: read.offset >= size ? "" : transcript, start: 0, offset: size, size } : { data: "", start: 0, offset: 0, size: 0 }])) });
+      },
+      "/api/orchestrator/seat": () => Response.json({ seat: { project: "atlas", seatEpoch: 3, conversationId, path: seatPath, mandate: "Keep the board moving.",
+        promptVersion: null, predecessorConversationId: null, state: "active", designatedAt: "2026-11-01T10:00:00.000Z", activatedAt: "2026-11-01T10:00:01.000Z",
+        intent: { clientRequestId: "fixture-seat-designation", mode: "existing", launchId: null, error: null } },
+      pending: null, exists: true, lastFailure: null, previous: [], currentTask: null, all: null }),
+      "/api/orchestrator/seat/status": () => Response.json({ project: "atlas", designated: true, conversationId, transcriptPath: seatPath,
+        engine: "claude", model: "opus", liveness: { lifecycle: "idle", hostState: "alive", silentForMs: 0 } }),
+      "/api/conversations/entry": () => Response.json({ file }),
+    });
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const { phone, width, height, lang, theme } of [
+        { phone: false, width: 1440, height: 900, lang: "en", theme: "light" }, { phone: false, width: 1440, height: 900, lang: "uk", theme: "dark" },
+        { phone: true, width: 390, height: 844, lang: "en", theme: "light" }, { phone: true, width: 390, height: 844, lang: "uk", theme: "dark" },
+      ] as const) {
+        const label = `${phone ? "phone" : "desktop"}-${lang}-${theme}`;
+        held = new Promise((resolve) => { release = resolve; });
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=seat-head&seat=gone&seat-driver=1#p=atlas`,
+          { width, height }, theme, lang, "reduce", phone);
+        try {
+          if (phone) {
+            const card = page.locator("[data-mobile2-seat-open]").first();
+            await card.waitFor();
+            await page.locator("[data-mobile2-seat-tap=conversation]").first().waitFor();
+            await page.screenshot({ path: path.join(out, `${label}-1-card.png`) });
+            await card.click();
+          }
+          const chat = page.locator(phone ? '[data-testid="mobile-focused-pane"]' : `[data-orchestrator-conversation="${conversationId}"]`);
+          await chat.getByText(reply, { exact: true }).waitFor();
+          expect(await page.locator("[data-kanban-board]").count(), label).toBe(0);
+          const composer = page.locator("textarea").first();
+          await composer.fill(draft);
+          await page.screenshot({ path: path.join(out, `${label}-2-board-held.png`) });
+          release();
+          if (phone) await page.waitForResponse((response) => response.url().includes("/api/files"));
+          else await page.locator("[data-kanban-board]").waitFor();
+          await page.waitForTimeout(500);
+          await chat.getByText(reply, { exact: true }).waitFor();
+          expect(await composer.inputValue(), label).toBe(draft);
+          expect(await page.evaluate(() => document.activeElement?.tagName), `${label} focus`).toBe("TEXTAREA");
+          await page.screenshot({ path: path.join(out, `${label}-3-board-here.png`) });
+          expect(pageErrors, label).toEqual([]);
+        } finally { release(); await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 300_000);
 });
 
 describe("a designated seat whose host is gone is replaced only by an explicit rotation", () => {
@@ -419,7 +495,7 @@ describe("a designated seat whose host is gone is replaced only by an explicit r
             check(await card.locator("[data-mobile2-seat-invitation]").count() === 0, "the card invites a create");
             await frame("card");
             await card.locator("[data-mobile2-open=seat]").first().click();
-          }
+          } else await page.locator("[data-kanban-board]").waitFor({ timeout: 30_000 });
           await surface.waitFor({ timeout: 30_000 });
           const badge = surface.locator(phone ? "[data-orchestrator-incumbent] [data-mobile2-seat-badge]" : '[data-orchestrator-badge="dead"]')
             .filter({ hasText: tr("orchPanel.badgeDead") }).first();
