@@ -72,18 +72,29 @@ function watchField(el: HTMLTextAreaElement) {
   const state = followOf(el);
   const cancel = () => { state.interaction++; };
   const scroll = () => { cancel(); state.manual = true; };
+  // A gesture at the limit can finish without a scroll event. Check it
+  // against the current bottom, before a picture changes the field's height.
+  const finish = () => readScroll(el, state);
   const on: [string, (event: Event) => void][] = [
     ["blur", cancel],
     ["touchstart", cancel],
     ["touchmove", scroll],
+    ["touchend", finish],
+    ["touchcancel", finish],
     ["pointerdown", e => (e as PointerEvent).pointerType === "mouse" ? scroll() : cancel()],
     ["wheel", scroll],
-    ["keydown", e => { if (/^(PageUp|PageDown|Home|End|ArrowUp|ArrowDown)$/.test((e as KeyboardEvent).key)) scroll(); }],
+    ["keydown", e => {
+      const { key } = e as KeyboardEvent;
+      // End on the last character can arrive before WebKit reveals a new edit.
+      if (key === "End" && caretAtEnd(el.selectionStart, el.selectionEnd, el.value.length)) return;
+      if (/^(PageUp|PageDown|Home|End|ArrowUp|ArrowDown)$/.test(key)) scroll();
+    }],
+    ["keyup", finish],
     ["compositionstart", () => { cancel(); state.composing = true; }],
     ["compositionend", () => { cancel(); state.composing = false; }],
     ["input", () => { cancel(); state.manual = false; state.top = null; }],
     // Momentum continues after touchend without another gesture.
-    ["scroll", () => readScroll(el, state)],
+    ["scroll", finish],
   ];
   for (const [type, listener] of on) el.addEventListener(type, listener, { passive: true });
   return () => {
@@ -148,6 +159,10 @@ export function useAutosizePinned(
     style.height = "auto";
     style.minHeight = `${minPx}px`;
     style.maxHeight = `${maxPx}px`;
+    // Removing the old cap during cleanup can briefly fit the whole draft
+    // and clamp its scroll offset to zero before the new cap takes effect.
+    const top = fields.get(el)?.top;
+    if (top != null) el.scrollTop = top;
     native.current = { element: el };
     return () => {
       native.current = null;

@@ -18706,21 +18706,41 @@ describe("phone composer keeps its end in view and leaves no gap", () => {
             const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
             const add = async (names: string[]) => page.setInputFiles('input[type="file"]', names.map(name => ({ name: name + ".png", mimeType: "image/png", buffer: png })));
             const initial = await note("running");
-            const same = (r: Reading) => r.form === initial.form && r.field === initial.field && r.status === initial.status
-              && r.fieldBottom === initial.fieldBottom && r.strip === 0 && r.tiles === 0 && r.gapBelow === initial.gapBelow && r.hidden <= 1;
-            for (const order of ["clear-first", "end-first"]) {
+            for (const gesture of ["drag", "End", "read-back"]) {
+              const clearFirst = gesture !== "End";
               await turn("running");
+              if (gesture === "End") {
+                await field.fill(DRAFT[lang].repeat(6).trim());
+                await page.keyboard.press("End");
+              } else {
+                if (gesture === "drag") await page.keyboard.type(" and more");
+                await frames(page);
+                check((await read(page)).hidden === 0, gesture + " starts at end");
+                await field.evaluate((el, move) => {
+                  const touch = (type: string) => el.dispatchEvent(new Event(type, { bubbles: true }));
+                  touch("touchstart"); touch("touchmove");
+                  if (move) el.scrollTop = 44;
+                  touch("touchend");
+                }, gesture === "read-back");
+              }
+              const position = (r: Reading) => r.caret.every(n => n === r.caret[2])
+                && (gesture === "read-back" ? r.scrollTop === 44 : r.hidden === 0);
+              const same = (r: Reading) => r.form === initial.form && r.field === initial.field && r.status === initial.status
+                && r.fieldBottom === initial.fieldBottom && r.strip === 0 && r.tiles === 0 && r.gapBelow === initial.gapBelow
+                && (gesture === "read-back" || r.hidden === 0);
+              check(position(await note(gesture)), gesture + " before pictures");
               await add(["one"]);
               await setKeyboard(page, phone.visible, phone.pan);
-              const one = await note(order + "-one");
+              const one = await note(gesture + "-one", true);
               await add(["two", "three"]);
-              const three = await note(order + "-three", order === "clear-first");
+              const three = await note(gesture + "-three", true);
               check(one.tiles === 1 && three.tiles === 3 && one.strip > 0 && one.strip === three.strip && one.form === three.form, "one picture row");
               for (const r of [one, three]) {
                 // With pictures the top padding drops from 8 to 2px.
-                check(r.running && r.hidden <= 1 && r.form - r.field === initial.form - initial.field + r.strip - 6, "picture reserve");
+                check(position(r), `${gesture} ${r.tiles} pictures: ${r.hidden}px hidden at ${r.scrollTop}`);
+                check(r.running && r.form - r.field === initial.form - initial.field + r.strip - 6, "picture reserve");
               }
-              if (order === "end-first") {
+              if (!clearFirst) {
                 await turn("idle");
                 const ended = await note("ended-with-pictures");
                 check(!ended.running && ended.strip === three.strip && ended.form === three.form, "turn ends with pictures");
@@ -18728,10 +18748,10 @@ describe("phone composer keeps its end in view and leaves no gap", () => {
               await page.locator("[data-picture-line]").click();
               for (let i = 0; i < 3; i++) await page.locator("[data-viewer-remove]").click();
               await field.focus();
-              check(same(await note(order + "-clear")), order + " clear");
-              if (order === "clear-first") await turn("idle");
-              const end = await note(order + "-ended", true);
-              check(!end.running && same(end), order);
+              check(same(await note(gesture + "-clear")), gesture + " clear");
+              if (clearFirst) await turn("idle");
+              const end = await note(gesture + "-ended", gesture !== "read-back");
+              check(!end.running && same(end), gesture);
               await setKeyboard(page, phone.visible);
             }
             check(!pageErrors.length, pageErrors.join(", "));

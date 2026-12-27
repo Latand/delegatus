@@ -312,6 +312,19 @@ describe.each(["native", "measured"] as const)("a long draft in a field sized by
     expect(field.scrollTop).toBe(100);
   });
 
+  test.each(["drag", "End"])("%s without scrolling keeps following the end when the form shrinks", async gesture => {
+    const { field, send, drag, squeeze, notify, settle } = await open();
+    if (gesture === "drag") await drag(field.scrollTop);
+    else {
+      send("keydown", { key: "End" });
+      send("keyup", { key: "End" });
+    }
+    squeeze(42);
+    notify();
+    await settle();
+    expect([field.scrollTop, readingBack(field)]).toEqual([228, false]);
+  });
+
   test("a replacement restores the end or the manual position through its first resize", async () => {
     const { field, squeeze, notify, settle } = await open();
     squeeze(42);
