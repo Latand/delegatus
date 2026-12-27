@@ -6,6 +6,8 @@ import path from "node:path";
 import { saveFlows } from "@/lib/flows/store";
 import { savePipelines } from "@/lib/pipelines/store";
 import { saveTasks } from "@/lib/tasks/store";
+import { SqliteStateCollection } from "@/lib/state/sqliteStateStore";
+import { PIPELINES_SCHEMA_VERSION } from "@/lib/pipelines/storedRecord";
 import { projectKeyIndexSnapshot } from "./projectKeyIndex";
 
 const cacheKey = "__llvProjectKeyDatabase";
@@ -79,4 +81,44 @@ test("a pipeline save re-reads pipeline rows and leaves the other collections al
     advance("flows");
     expect(projectKeyIndexSnapshot().has("flow-project")).toBe(true);
   } finally { db.close(); }
+});
+
+test("a peer's archive write refreshes only the rows it logged; moves and deletes drop the old project", () => {
+  previousState = process.env.LLV_STATE_DIR;
+  root = fs.mkdtempSync(path.join(os.tmpdir(), "project-key-index-"));
+  process.env.LLV_STATE_DIR = root;
+  delete cacheOwner[cacheKey];
+  saveTasks([]);
+  savePipelines([]);
+
+  const filename = path.join(root, "state.sqlite");
+  // Another process's writer: the real collection class, outside every
+  // in-memory project source of this process.
+  const peer = new SqliteStateCollection<{ id: string; project: string }>(filename, { collection: "pipelines_archive",
+    schemaVersion: PIPELINES_SCHEMA_VERSION,
+    busyMessage: "busy", key: row => row.id,
+    decode: value => value as { id: string; project: string }, clone: row => structuredClone(row) });
+  peer.boundedPatch(2, tx => { tx.put({ id: "lane-a", project: "peer-project-a" }); tx.put({ id: "lane-b", project: "peer-project-b" }); });
+  const first = projectKeyIndexSnapshot();
+  expect(first.has("peer-project-a")).toBe(true);
+  expect(first.has("peer-project-b")).toBe(true);
+
+  const db = new Database(filename);
+  try {
+    // Unlogged: a refresh that read every row would see it.
+    db.query("UPDATE state_rows SET value_json=? WHERE collection='pipelines_archive' AND row_key='lane-b'").run('{"id":"lane-b","project":"unlogged"}');
+  } finally { db.close(); }
+  peer.boundedPatch(2, tx => { tx.put({ id: "lane-a", project: "peer-project-moved" }); tx.put({ id: "lane-c", project: "peer-project-c" }); });
+  const moved = projectKeyIndexSnapshot();
+  expect(moved.has("peer-project-a")).toBe(false);
+  expect(moved.has("peer-project-moved")).toBe(true);
+  expect(moved.has("peer-project-c")).toBe(true);
+  expect(moved.has("peer-project-b")).toBe(true);
+  expect(moved.has("unlogged")).toBe(false);
+
+  peer.boundedPatch(1, tx => tx.delete("lane-c"));
+  const deleted = projectKeyIndexSnapshot();
+  expect(deleted.has("peer-project-c")).toBe(false);
+  expect(deleted.has("peer-project-moved")).toBe(true);
+  peer.close();
 });
