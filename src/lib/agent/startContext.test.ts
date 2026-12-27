@@ -137,3 +137,32 @@ test("Claude anchors file rules at each disabled source and preserves literal di
   for (const rule of fixed) expect(result.allow).toContain(rule);
   expect(result.additionalDirectories).toEqual(permissions.additionalDirectories);
 });
+
+test("Codex keeps only tool guard trust for this account and rereads it on the next open", async () => {
+  const account = fs.realpathSync(directory());
+  const config = path.join(account, "config.toml");
+  const hooks = path.join(account, "hooks.json");
+  const group = [{ matcher: "Bash", hooks: [{ type: "command", command: "exit 2" }] }];
+  fs.writeFileSync(hooks, JSON.stringify({ hooks: { PermissionRequest: group, UserPromptSubmit: group } }));
+  const key = (file: string) => file + ":permission_request:0:0";
+  const state = (file: string) => "[hooks.state." + JSON.stringify(key(file)) + "]\nenabled=false\n";
+  fs.writeFileSync(config, 'developer_instructions="discard"\n[shell_environment_policy]\nexclude=["PRIVATE"]\n'
+    + '[shell_environment_policy.set]\nCUSTOM="discard"\n' + state(hooks) + state(path.join(directory(), "hooks.json")));
+  const first = await openCleanCodexHome(account);
+  const localHooks = path.join(first.home, "hooks.json");
+  const read = () => Bun.TOML.parse(fs.readFileSync(path.join(first.home, "config.toml"), "utf8"));
+  try {
+    expect(JSON.parse(fs.readFileSync(localHooks, "utf8"))).toEqual({ hooks: { PermissionRequest: group } });
+    expect(read()).toEqual({ hooks: { state: { [key(localHooks)]: { enabled: false } } },
+      shell_environment_policy: { exclude: ["PRIVATE"] } });
+  } finally { first.close(); }
+  fs.unlinkSync(hooks);
+  fs.unlinkSync(config);
+  const next = await openCleanCodexHome(account);
+  try {
+    expect(read()).toEqual({ hooks: { state: {} } });
+    expect(JSON.parse(fs.readFileSync(localHooks, "utf8"))).toEqual({ hooks: {} });
+  } finally { next.close(); }
+  fs.writeFileSync(hooks, "{");
+  await expect(openCleanCodexHome(account)).rejects.toThrow("Cannot read Codex account guard settings");
+});

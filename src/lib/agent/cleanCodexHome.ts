@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { atomicWriteText } from "./artifacts";
 import { withFileTransactionAttempt } from "@/lib/state/fileTransaction";
 import { waitForStateLock } from "@/lib/state/lockWait";
 
@@ -15,6 +16,52 @@ function link(target: string, name: string, directory = false) {
       throw Error("Unexpected entry in the clean Codex home");
     }
   }
+}
+
+type HookSettings = {
+  PreToolUse?: unknown[];
+  PermissionRequest?: unknown[];
+  state?: Record<string, { enabled?: boolean; trusted_hash?: string }>;
+};
+
+function toolGuards(hooks?: HookSettings) {
+  return {
+    ...(hooks?.PreToolUse && { PreToolUse: hooks.PreToolUse }),
+    ...(hooks?.PermissionRequest && { PermissionRequest: hooks.PermissionRequest }),
+  };
+}
+
+// Preserve discovery order within each source and event. Codex checks the
+// original hash and enabled flag against the handler at that exact index.
+function installAccountGuards(root: string, home: string) {
+  const configFile = path.join(root, "config.toml");
+  const hooksFile = path.join(root, "hooks.json");
+  let config: { hooks?: HookSettings; shell_environment_policy?: Record<string, unknown> };
+  let json: { hooks?: HookSettings };
+  try {
+    config = fs.existsSync(configFile) ? Bun.TOML.parse(fs.readFileSync(configFile, "utf8")) : {};
+    json = fs.existsSync(hooksFile) ? JSON.parse(fs.readFileSync(hooksFile, "utf8")) : {};
+  } catch {
+    throw Error("Cannot read Codex account guard settings");
+  }
+  const state: NonNullable<HookSettings["state"]> = {};
+  for (const [key, value] of Object.entries(config.hooks?.state ?? {})) {
+    const suffix = /:(pre_tool_use|permission_request):\d+:\d+$/.exec(key);
+    if (!suffix) continue;
+    const source = key.slice(0, suffix.index);
+    if (source !== configFile && source !== hooksFile) continue;
+    state[path.join(home, path.basename(source)) + suffix[0]] = value;
+  }
+  const shell = config.shell_environment_policy;
+  const settings = {
+    hooks: { ...toolGuards(config.hooks), state },
+    ...(shell && { shell_environment_policy: Object.fromEntries(
+      Object.entries(shell).filter(([key]) => key !== "set"),
+    ) }),
+  };
+  const toml = (Bun.TOML as typeof Bun.TOML & { stringify(value: object): string }).stringify(settings);
+  atomicWriteText(path.join(home, "hooks.json"), JSON.stringify({ hooks: toolGuards(json.hooks) }));
+  atomicWriteText(path.join(home, "config.toml"), toml);
 }
 
 /** A file symlink follows truncation, but rename replaces the link itself.
@@ -59,7 +106,10 @@ export async function openCleanCodexHome(account: string) {
     if (!closed && (!file || file === "auth.json")) void settle().catch(report);
   });
   watcher.on("error", report);
-  try { await settle(); }
+  try {
+    await settle();
+    installAccountGuards(root, home);
+  }
   catch (error) { watcher.close(); throw error; }
   return {
     home,

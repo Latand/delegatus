@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { spawn, execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -160,23 +161,46 @@ async function runClaude(repository: boolean, location: "project" | "package" | 
   } finally { server.stop(true); remove(); }
 }
 
-test.skipIf(!codex).each([false, true])("Codex app-server starts and resumes with marked sources and repository %s", async repository => {
+test.skipIf(!codex).each([false, true])("Codex keeps account guards on start and resume with repository %s", async repository => {
   const { root, home, cwd, write, env, remove } = fixture("codex");
-  write(path.join(home, "config.toml"), 'developer_instructions="ACCOUNT_MARK"');
+  const source = repository ? "config.toml" : "hooks.json";
+  const marker = path.join(cwd, "ran");
+  const guard = path.join(root, "refuse");
+  write(guard, "#!/bin/sh\ngrep -q touch || exit 0\necho GUARD_REFUSED >&2\nexit 2\n");
+  fs.chmodSync(guard, 0o700);
+  const group = { hooks: [{ async: false, command: guard, timeout: 10, type: "command" }], matcher: "Bash" };
+  const intro = { hooks: [{ async: false, command: "echo HOOK_MARK", timeout: 10, type: "command" }], matcher: ".*" };
+  const disabled = { ...group, hooks: [{ ...group.hooks[0], command: "exit 2" }] };
+  const hooks = { PreToolUse: [disabled, group], SessionStart: [intro] };
+  const trust = (event_name: string, entry: typeof group, index = 0, enabled = true) => {
+    const hash = crypto.createHash("sha256").update(JSON.stringify({ event_name, ...entry })).digest("hex");
+    const key = path.join(fs.realpathSync(home), source) + ":" + event_name + ":" + index + ":0";
+    return "\n[hooks.state." + JSON.stringify(key) + ']\nenabled=' + enabled + '\ntrusted_hash="sha256:' + hash + '"\n';
+  };
+  let config = 'developer_instructions="ACCOUNT_MARK"\n[shell_environment_policy]\nexclude=["FIXTURE_PRIVATE"]\n';
+  if (source === "hooks.json") write(path.join(home, source), JSON.stringify({ hooks }));
+  else config += (Bun.TOML as typeof Bun.TOML & { stringify(value: object): string }).stringify({ hooks });
+  write(path.join(home, "config.toml"), config
+    + trust("pre_tool_use", disabled, 0, false) + trust("pre_tool_use", group, 1) + trust("session_start", intro));
   write(path.join(home, "memories", "memory_summary.md"), "MEMORY_MARK");
   const requests: string[] = [];
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     const data = new Uint8Array(await req.arrayBuffer());
     requests.push(new TextDecoder().decode(req.headers.get("content-encoding") === "zstd" ? Bun.zstdDecompressSync(data) : data));
     const id = "resp_" + requests.length;
-    const item = { type: "message", id: "msg_" + requests.length, role: "assistant", content: [{ type: "output_text", text: "done" }] };
+    const command = requests.length % 3 === 1 ? "touch " + JSON.stringify(marker)
+      : 'printf "%s/%s" "$FIXTURE_PUBLIC" "$FIXTURE_PRIVATE"';
+    const item = requests.length % 3 !== 0
+      ? { type: "function_call", id: "fc_" + requests.length, call_id: "call_" + requests.length,
+        name: "exec_command", arguments: JSON.stringify({ cmd: command, login: false }) }
+      : { type: "message", id: "msg_" + requests.length, role: "assistant", content: [{ type: "output_text", text: "done" }] };
     return stream([{ type: "response.created", response: { id } },
       { type: "response.output_item.done", output_index: 0, item },
       { type: "response.completed", response: { id, status: "completed", output: [item], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } }]);
   } });
   const restore = setCodexFeatureReaderForTest(undefined);
   const options: CodexAppServerHostOptions = {
-    binary: codex!, cwd, codexHome: home, env, model: "fixture-model", developerInstructions: own,
+    binary: codex!, cwd, codexHome: home, env, sandbox: "danger-full-access", approvalPolicy: "never", model: "fixture-model", developerInstructions: own,
     startContext: parseStartContext({ clean: true, repository, rules: [own] }),
     eventStore: new FileRuntimeEventStore(path.join(root, "events")),
     spawnProcess(command, args, settings) {
@@ -185,7 +209,7 @@ test.skipIf(!codex).each([false, true])("Codex app-server starts and resumes wit
       const overrides = ['model_provider="fixture"', 'web_search="disabled"', "analytics.enabled=false",
         'model_providers.fixture={name="fixture",base_url="http://127.0.0.1:' + server.port + '/v1",wire_api="responses",requires_openai_auth=false,supports_websockets=false}'];
       const child = spawn(command, [...overrides.flatMap(value => ["-c", value]), ...args], { ...settings, env: { ...settings.env,
-        NODE_ENV: "test", HOME: root, HTTPS_PROXY: env.HTTPS_PROXY, HTTP_PROXY: env.HTTP_PROXY, NO_PROXY: env.NO_PROXY } });
+        NODE_ENV: "test", HOME: root, FIXTURE_PUBLIC: "visible", FIXTURE_PRIVATE: "hidden", HTTPS_PROXY: env.HTTPS_PROXY, HTTP_PROXY: env.HTTP_PROXY, NO_PROXY: env.NO_PROXY } });
       const output = new PassThrough();
       let buffer = "";
       child.stdout!.on("data", chunk => {
@@ -217,8 +241,16 @@ test.skipIf(!codex).each([false, true])("Codex app-server starts and resumes wit
         await host.send({ id, text: question + " " + id });
         const deadline = performance.now() + 15_000;
         while (performance.now() < deadline && (requests.length === before || (await host.health()).activeTurnRef)) await Bun.sleep(25);
-        expect(requests.length).toBeGreaterThan(before);
-        check(requests.at(-1)!, repository);
+        expect(requests.length).toBe(before + 3);
+        check(requests[before]!, repository);
+        const result = JSON.parse(requests[before + 1]!).input.at(-1);
+        expect(result.call_id).toBe("call_" + (before + 1));
+        expect(result.output).toContain("GUARD_REFUSED");
+        expect(fs.existsSync(marker)).toBe(false);
+        const control = JSON.parse(requests.at(-1)!).input.at(-1);
+        expect(control.call_id).toBe("call_" + (before + 2));
+        expect(control.output).toContain("visible/");
+        expect(control.output).not.toContain("hidden");
         expect(fs.realpathSync(transcript!)).toBe(transcript!);
       } finally { await host.release(); }
     }

@@ -100,12 +100,14 @@ repository. The start request has no field for it
 | `--setting-sources ""`, the rule copied into `--settings` | refused |
 | `--setting-sources project`, the rule copied into `--settings` | refused |
 
-So a clean start copies `permissions` of the account, and those of the
-repository's `.claude/settings.json` when its files stay out. The rest of the
-account's file, its environment and defaults, goes the same way. Hooks need the
-opposite care: Delegatus copies the account's hooks into the launch file, so a
-clean start keeps the ones that guard a tool call and leaves out the ones that
-add text (`SessionStart`, `UserPromptSubmit`).
+A clean start collects permissions and tool guards from the account and
+the disabled settings files at the repository root and in the launch folder,
+including the home folder. A file rule with one leading slash is relative to
+the source. Delegatus anchors it there with Claude’s absolute `//` syntax
+before writing the launch file. Directory grants stay literal. Claude reads
+the launch folder’s project settings itself when project sources are on.
+The copied hooks keep `PreToolUse` and `PermissionRequest` and leave out
+`SessionStart` and `UserPromptSubmit`.
 
 ## What leaves them out: Codex
 
@@ -140,6 +142,11 @@ What the clean home has to hold:
 - **Command rules.** The account's `rules/` says which commands may run, so it
   is linked too. This follows from the CLI's own names for the folder and from
   `src/lib/accounts/codex.ts:22`; it was not run.
+- **Tool guards.** Each open refreshes the account's `PreToolUse` and
+  `PermissionRequest` groups from `hooks.json` and `config.toml`. Trust keys
+  follow the two files into the clean home with the original indexes, hashes
+  and enabled flags. Codex checks trust. The clean configuration keeps shell
+  environment filters and omits account variable assignments and instructions.
 - Codex writes its own state files into the home, so there is one per account,
   kept between starts.
 
