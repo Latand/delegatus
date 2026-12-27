@@ -283,7 +283,7 @@ privacy hints still run on every new rule.
   word then the Landmark mark, bold when selected; columns: waiting forms
   across projects and orchestrators working on all machines; Legatus's tick
   dot in the age slot; no menu, pin, rename or drag) and **New agent** (an
-  action with the accent `MessageSquarePlus`, no columns; it opens the
+  action, drawn as the rows beside it, no columns; it opens the
   window of `docs/design/new-agent-window/clean-mode`).
 - The Legatus screen: the board's header bar with only the needs-you island;
   `KanbanSeat` of the Legatus seat titled «Legatus», its header at most two
