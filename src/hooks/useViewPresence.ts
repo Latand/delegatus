@@ -317,11 +317,11 @@ function windowViewport(): PresenceViewport {
  * visibility / online / resize / pagehide, and drives the publisher. It renders
  * nothing and adds no visible pixels — presence is invisible plumbing.
  */
-export function useViewPresence(): string | null {
+export function useViewPresence(enabled = true): string | null {
   const [reloadTo, setReloadTo] = useState<string | null>(null);
   const initialServing = useRef<string | null>(null);
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    if (!enabled || typeof window === "undefined") return;
     let storage: Storage | null = null;
     try {
       storage = window.localStorage;
@@ -389,6 +389,6 @@ export function useViewPresence(): string | null {
       window.removeEventListener("pagehide", onHide);
       publisher.stop();
     };
-  }, []);
+  }, [enabled]);
   return reloadTo;
 }

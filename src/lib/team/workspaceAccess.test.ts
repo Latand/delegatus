@@ -50,6 +50,7 @@ import * as scanner from "@/lib/scanner";
 import * as sourceCwd from "@/app/api/spawn/sourceCwd";
 import { GET as spawnGET } from "@/app/api/spawn/route";
 import { spawnSuggestions } from "@/lib/agent/spawnCommand";
+import { GET as seatStatusGET } from "@/app/api/orchestrator/seat/status/route";
 import { GET as seatGET } from "@/app/api/orchestrator/seat/route";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { defaultSeatTickSettings, writeSeatTickSettings } from "@/lib/monitor/seatTickSettings";
@@ -61,6 +62,10 @@ import { POST as pipelinesPOST } from "@/app/api/pipelines/route";
 import { POST as preflightPOST } from "@/app/api/pipelines/preflight/route";
 import * as scanCache from "@/lib/scanner/scanCache";
 import { GET as conversationsGET } from "@/app/api/conversations/route";
+import { installSpawnCapabilityResolver } from "@/lib/agent/callerClaims";
+import { setCallerConversationResolverForTests } from "@/lib/agent/operatorAuthority";
+import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
+import { createFilesClientCache } from "@/hooks/useFiles";
 import { GET as filesGET } from "@/app/api/files/route";
 import { createFilesProjectionQueue, type FilesProjectionQueue } from "@/app/api/files/projectionQueue";
 import { setFilesResponseWorkerRuntimeForTests, shutdownFilesResponseWorker } from "@/lib/scanner/filesResponseWorker";
@@ -126,6 +131,42 @@ afterEach(() => {
   else process.env.LLV_STATE_DIR = previous;
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+test("the browser summary opens each member's own board and refuses foreign targets", async () => {
+  store.putWorkspaceMember(W2, outsider.id, "member", owner.id, new Date(now).toISOString());
+  // The worker opens the per-test directory after the parent imported the task store.
+  saveTasks(structuredClone([...loadTasksForList()]), path.join(root, "tasks.json"));
+  scanCache.resetFilesRouteCacheForTests();
+  scanCache.setFileScanRunnerForTests(async () => ({
+    files: [], complete: true,
+    projectCatalog: [{ project: "repo-alpha", conversations: 1, smt: 100 }],
+  }));
+  setFilesResponseWorkerRuntimeForTests({ launch: { executable: process.execPath, workerPath: path.join(process.cwd(), "src/lib/filesResponse.worker.ts") }, timeoutMs: 30_000 });
+  try {
+    for (const [actor, own, foreign] of [[member, "repo-alpha", "repo-beta"], [outsider, "repo-beta", "repo-alpha"]] as const) {
+      const cache = createFilesClientCache(async (url, init) => {
+        const req = request(url, actor);
+        new Headers(init?.headers).forEach((value, key) => req.headers.set(key, value));
+        expect(teamGate(req, { bearerAuthenticated: false })).toBeNull();
+        return filesGET(req);
+      });
+      try {
+        const board = await cache.revalidate();
+        expect(board.loaded).toBe(true);
+        expect(board.projectCatalog.map(row => row.project)).toEqual([own]);
+        expect(board.tasks.map(row => row.project)).toEqual([own]);
+      } finally { cache.dispose(); }
+      for (const query of [`project=${foreign}`, `project=${own}&project=${foreign}`, "view=storage-health"]) {
+        expect((await filesGET(request(`/api/files?${query}`, actor))).status).toBe(403);
+      }
+    }
+  } finally {
+    scanCache.setFileScanRunnerForTests(null);
+    scanCache.resetFilesRouteCacheForTests();
+    setFilesResponseWorkerRuntimeForTests(null);
+    shutdownFilesResponseWorker("test");
+  }
+}, 30_000);
 
 describe("workspace authority", () => {
   test("raw session, log and search reads keep the Legatus transcript private after workspace placement", async () => {
@@ -254,6 +295,8 @@ describe("workspace authority", () => {
   test("queue readback accepts the non-empty task identifiers the producer stores", async () => {
     const pipeline = queued("legacy-task-ids");
     pipeline.taskIds = ["legacy:task/one", "task with spaces"];
+    const at = new Date(now).toISOString();
+    saveTasks([...structuredClone(loadTasksForList()), ...pipeline.taskIds.map(id => ({ id, project: pipeline.project, text: id, status: "inbox" as const, placement: "unplaced" as const, assignments: [], createdAt: at, updatedAt: at }))]);
     queuePipelineCreation(pipeline, { repository: pipeline.project, remote: "https://example.invalid/project.git", branch: "refs/heads/fixture" }, false, "store busy");
     const response = await pipelineGET(request(`/api/pipelines/${pipeline.id}`, member), { params: Promise.resolve({ id: pipeline.id }) });
     expect(response.status).toBe(404);
@@ -612,7 +655,8 @@ describe("workspace authority", () => {
     try {
       seed();
       const before = await settings(owner);
-      expect(await settings(member)).toEqual(before);
+      // The project has no account list, so a member reads no account's readiness.
+      expect(await settings(member)).toEqual({ ...before, claudeCloudReadiness: [] });
       for (const actor of [member, outsider]) {
         for (const change of [{ mergeOnReview: true }, { bridgeReports: false }, { reportTelegram: null }, { mergeOnReview: true, bridgeReports: false, reportTelegram: null }]) {
           const denied = await settingsPUT(request("/api/projects/settings", actor, "PUT", { project: "repo-alpha", ...change }));
@@ -729,14 +773,69 @@ describe("workspace authority", () => {
     expect(await ownRead.json()).toEqual({ askId: "deputy-own", lines: [], missing: true });
   });
 
+  test("members see their project's worker count without machine totals or access to operator limits", async () => {
+    const status = (actor: Member, query: string) => seatStatusGET(request(`/api/orchestrator/seat/status?${query}`, actor));
+    for (const method of ["GET", "PUT"]) {
+      const url = "/api/operator/worker-limit?project=repo-alpha";
+      expect(teamGate(request(url, member, method), { bearerAuthenticated: true })?.status).toBe(403);
+      expect(teamGate(request(url, owner, method), { bearerAuthenticated: false })).toBeNull();
+    }
+    const own = await status(member, "project=repo-alpha");
+    expect(own.status).toBe(200);
+    const { workers } = await own.json();
+    expect(workers.running).toBe(0);
+    expect(workers).not.toHaveProperty("runningMachine");
+    expect((await (await status(owner, "project=repo-alpha")).json()).workers.runningMachine).toBe(0);
+    for (const query of ["project=repo-beta", "project=repo-alpha&project=repo-beta", ""]) {
+      expect((await status(member, query)).status).toBe(403);
+    }
+  });
+
   test("pipeline ids are resolved independently of a forged project hint", async () => {
     const rows = ["alpha", "beta"].map(name => buildPipeline({ id: `pipeline-${name}`, project: `repo-${name}`, task: name, repoDir: root, taskIds: [], srcPath: null, srcConversationId: null, now: new Date(now).toISOString(), stages: [{ id: "run", kind: "run", prompt: "work", next: null, effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } }] }));
+    for (const row of rows) {
+      const limit = row.project === "repo-alpha" ? 2 : 7;
+      row.runs[0]!.attempts.push({
+        n: 1, state: "pending", effectiveRole: row.stages[0]!.effectiveRole,
+        launchId: null, conversationId: null, sessionId: null, agentPath: null, paneId: null, flowId: null,
+        startedAt: null, completedAt: null, input: null, activatedBy: null, output: null, verdict: null, error: null,
+        workerHold: { kind: "worker", reason: "capacity", running: limit, limit,
+          since: "2026-01-01T00:00:00Z", retryAfter: "2026-01-01T00:01:00Z" },
+      });
+    }
     savePipelines(rows);
     const response = await pipelinesGET(request("/api/pipelines", member));
-    expect((await response.json()).pipelines.map((row: { id: string }) => row.id)).toEqual(["pipeline-alpha"]);
+    const { pipelines } = await response.json();
+    expect(pipelines.map((row: { id: string }) => row.id)).toEqual(["pipeline-alpha"]);
+    expect(pipelines[0].runs[0].attempts[0].workerHold).toMatchObject({ running: 2, limit: 2 });
+    const foreign = await pipelineGET(request("/api/pipelines/pipeline-beta?project=repo-alpha", member), { params: Promise.resolve({ id: "pipeline-beta" }) });
+    expect(foreign.status).toBe(403);
+    expect(await foreign.text()).not.toContain("workerHold");
     const denied = await pipelinePATCH(request("/api/pipelines/pipeline-beta", member, "PATCH", { action: "hide", project: "repo-alpha" }), { params: Promise.resolve({ id: "pipeline-beta" }) });
     expect(denied.status).toBe(403);
     expect(await denied.json()).toEqual(routeTargetDenied);
+  });
+
+  test("an open pipeline list stops at a workspace change and the owner keeps reading", async () => {
+    savePipelines(["alpha", "beta"].map(name => buildPipeline({
+      id: `lane-${name}`, project: `repo-${name}`, task: name, repoDir: root, taskIds: [],
+      srcPath: null, srcConversationId: null, now: "2026-11-02T00:00:00.000Z", stages: [], state: "draft",
+    })));
+    const open = async (actor: Member) => {
+      const response = await pipelinesGET(request("/api/pipelines", actor));
+      const reader = response.body!.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe('{"pipelines":[');
+      return reader;
+    };
+    const limited = await open(member);
+    const whole = await open(owner);
+    try {
+      store.removeWorkspaceMember(W1, member.id);
+      expect(new TextDecoder().decode((await limited.read()).value)).toBe("]}");
+      expect((await limited.read()).done).toBe(true);
+      expect(new TextDecoder().decode((await whole.read()).value)).toContain("lane-");
+      expect((await (await tasksGET(request("/api/tasks?id=task-alpha&limit=1", member))).json()).tasks).toEqual([]);
+    } finally { await limited.cancel(); await whole.cancel(); }
   });
 
   test("conversation ids and transcript paths cannot be authorized by a different project's hint", async () => {
@@ -1293,16 +1392,53 @@ describe("a cold pinned board scope the projection queue refuses", () => {
     expect(queue.diagnostics()).toEqual(before);
   });
 
-  test("membership removed during the queue wait gives 403", async () => {
+  test("denied board reads report verified callers and only the final response size", async () => {
     const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+    const lines: string[] = [];
+    const write = spyOn(process.stderr, "write").mockImplementation(((line: string, done?: () => void) => {
+      if (String(line).startsWith("[files timing] ")) lines.push(String(line));
+      if (typeof done === "function") done();
+      return true;
+    }) as typeof process.stderr.write);
+    const at = performance.now();
+    const time = spyOn(performance, "now").mockImplementation(() => at + clock);
+    store.admitConversationMember(ownId, member.id);
+    const check = async (reply: Response, caller: string, bytes: number) => {
+      expect(reply.status).toBe(403);
+      expect(reply.bodyUsed).toBe(false);
+      expect((await reply.arrayBuffer()).byteLength).toBe(bytes);
+      for (let i = 0; i < 3; i++) await new Promise<void>(resolve => setImmediate(resolve));
+      expect(lines).toHaveLength(1);
+      const line = lines.shift()!;
+      for (const marker of [member.id, ownId, foreignId, "repo-beta", "invalid", "a".repeat(43)]) expect(line).not.toContain(marker);
+      expect(JSON.parse(line.slice("[files timing] ".length))).toMatchObject({ status: 403, caller, bytes });
+    };
     try {
+      clock += 2000;
+      const foreign = request("/api/files?project=repo-beta", member);
+      foreign.headers.set(VIEWER_SPAWN_CAPABILITY_HEADER, "invalid");
+      await check(await filesGET(foreign), "member", 102);
+      clock += 2000;
+      installSpawnCapabilityResolver(() => ownId);
+      setCallerConversationResolverForTests(() => ownId);
+      const agent = pinned(foreignId);
+      agent.headers.set(VIEWER_SPAWN_CAPABILITY_HEADER, "a".repeat(43));
+      await check(await filesGET(agent), "agent", 102);
+      expect(queue.diagnostics().waiting).toBe(0);
+      clock += 2000;
       const pending = filesGET(pinned(ownId, member));
       await queued(2);
       expect(queue.diagnostics().waiting).toBe(1);
       store.removeWorkspaceMember(W1, member.id);
       expireWaiting();
-      expect((await pending).status).toBe(403);
-    } finally { warn.mockRestore(); }
+      await check(await pending, "member", 126);
+    } finally {
+      installSpawnCapabilityResolver(null);
+      setCallerConversationResolverForTests(null);
+      time.mockRestore();
+      write.mockRestore();
+      warn.mockRestore();
+    }
   });
 
   test("no session gets the sign-in refusal before the queue", async () => {

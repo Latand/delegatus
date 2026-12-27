@@ -5,7 +5,7 @@ import path from "node:path";
 import net from "node:net";
 import { spawn } from "node:child_process";
 
-import { afterAll, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 
 import type { AccountContext } from "@/lib/accounts/contracts";
@@ -46,6 +46,11 @@ const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-structured-recovery-"
    this suite pins that dir inside its own sandbox: no test here may read or
    write the state directory the running viewer owns. */
 process.env.LLV_STATE_DIR = path.join(sandbox, "state");
+afterEach(async () => {
+  if (process.env.LLV_STATE_DIR !== path.join(sandbox, "state")) throw new Error("recovery fixture lost its state directory");
+  const { activeWorkers, releaseWorker } = await import("@/lib/state/workerSlots");
+  for (const worker of activeWorkers()) await releaseWorker(worker.grant_id, "verified-exit");
+});
 afterAll(() => fs.rmSync(sandbox, { recursive: true, force: true }));
 
 for (const mode of ["startup", "foreground"] as const)
@@ -1823,7 +1828,7 @@ test("a registered legacy Claude transcript bridges into the structured broker",
   let spawnCalls = 0;
   let drainRequests = 0;
 
-  const result = await recoverDeadStructuredConversation({
+  const recover = () => recoverDeadStructuredConversation({
     path: artifactPath,
     conversationId: conversation.id,
   }, {
@@ -1868,6 +1873,13 @@ test("a registered legacy Claude transcript bridges into the structured broker",
     requestDeliveryDrain: () => { drainRequests += 1; },
   });
 
+  await expect(recover()).rejects.toThrow("waiting for a worker slot");
+  expect(spawnCalls).toBe(0);
+  // Inventory supplies the project without creating a host entry.
+  registry.reconcileConversations([{ engine: "claude", path: artifactPath, accountId: "default",
+    launchProfile: emptyLaunchProfile({ cwd }), turn: conversation.turn, observedAt: conversation.createdAt }]);
+  expect(registry.snapshot().entries[`claude:${sessionId}`]).toBeUndefined();
+  const result = await recover();
   expect(result).toMatchObject({
     conversationId: conversation.id,
     path: artifactPath,

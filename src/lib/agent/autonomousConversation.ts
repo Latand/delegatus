@@ -24,7 +24,7 @@ export async function launchAutonomousConversation(body: Record<string, unknown>
     }
   }
   const response = await executeSpawnRequest(request, { ...productionSpawnCommandDependencies,
-    autonomousAdmissionHeld: () => !!activeDrain(), authorizeAutonomousLaunch: authorize, autonomousStructured: options.structured, defer: startDeferredSpawnWork });
+    projectWorker: true, autonomousAdmissionHeld: () => !!activeDrain(), authorizeAutonomousLaunch: authorize, autonomousStructured: options.structured, defer: startDeferredSpawnWork });
   return { status: response.status, body: await response.json() as Record<string, unknown> };
 }
 export type SpawnedTurn = { clientAttemptId: string; conversationId?: string | null; claimedAt: string; launchedAt?: string | null };
@@ -49,6 +49,7 @@ export async function observeSpawnedTurn(
   const registry = sources.registry();
   const receipt = registry.spawnReceiptForClientAttempt(run.clientAttemptId);
   const bound = receipt ? { conversationId: receipt.conversationId, launchId: receipt.launchId, path: receipt.artifactPath } : {};
+  if (receipt?.state === "starting" && receipt.workerHold && receipt.queuedPinnedSpawn) return { ...bound, state: "running" };
   const id = receipt?.conversationId ?? run.conversationId;
   const record = id ? (await sources.liveness({ conversationId: id, stallAfterMs: 30 * 60_000, limit: 1 }))[0] : null;
   if (receipt && (receipt.rejection || receipt.state === "failed" || receipt.state === "conflicted")) return {
@@ -56,7 +57,12 @@ export async function observeSpawnedTurn(
     failure: { kind: "launch-failed", detail: receipt.error ?? "launch refused" },
   };
   if (record?.reason === "host_gone_turn_open") return { ...bound, state: "failed", failure: { kind: "host-died", detail: "host exited over an open turn" } };
-  if (record?.reason === "launch_unproven_expired" || (!record || record.reason === "launch_unproven") && sources.now() - Date.parse(run.claimedAt) > launchGraceMs) return { ...bound, state: "failed", failure: { kind: "launch-failed", detail: "no host proved the launch" } };
+  const admittedAt = receipt?.workerGrant?.at;
+  const launchExpired = sources.now() - Date.parse(admittedAt ?? run.claimedAt) > launchGraceMs;
+  if (record?.reason === "launch_unproven_expired" && (!admittedAt || launchExpired)
+    || (!record || record.reason === "launch_unproven") && launchExpired) {
+    return { ...bound, state: "failed", failure: { kind: "launch-failed", detail: "no host proved the launch" } };
+  }
   if (receipt?.state === "completed" && record && ["host_alive_turn_idle", "host_gone_turn_settled"].includes(record.reason) && record.lastRecordAt && Date.parse(record.lastRecordAt) >= Date.parse(run.launchedAt ?? run.claimedAt)) {
     const final = finalMessage(id!);
     return { ...bound, state: "ended", finalText: final.text, turnError: final.error,

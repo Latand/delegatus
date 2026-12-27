@@ -8,7 +8,7 @@ import { PIPELINES_CHANGED_EVENT, PIPELINES_PATCHED_EVENT } from "@/components/p
 import { SESSION_TITLES_CHANGED_EVENT } from "@/components/session/sessionTitleApi";
 import { TASKS_CHANGED_EVENT } from "@/components/tasks/taskApi";
 import { canonicalClientProject } from "@/lib/projects/clientAliases";
-import { readTeamAuthority, refreshTeamView, sameReader, subscribeTeamAuthority } from "@/components/team/teamClient";
+import { readTeamAuthority, refreshTeamView, sameReader, subscribeTeamAuthority, useOwnerReadsWithheld } from "@/components/team/teamClient";
 import { readConfirmedWorkspaces, readWorkspacesAsked, refreshWorkspaces, subscribeConfirmedWorkspaces, workspacesOvertaken } from "@/components/team/workspacesClient";
 import { noteServedReader } from "@/lib/client/readerEvidence";
 import { FILES_BUILT_HEADER, filesBuiltBefore, filesBuiltSuperseded, parseFilesBuilt, type FilesBuilt } from "@/lib/filesBuilt";
@@ -133,6 +133,8 @@ export interface FilesData {
       and only a certified payload may make scope-specific claims such as
       "the pinned transcript is not in the feed". */
   scopeCertified: boolean;
+  /** The pinned transcript is out of this reader's reach; asking again cannot change it. */
+  workspaceDenied?: boolean;
   /** Consecutive `/api/files` failures since the last success (issue #696).
       Non-zero means everything above is unconfirmed: an empty catalog is a
       failed fetch, and the UI must say so instead of presenting the affirmative
@@ -562,6 +564,31 @@ export function createFilesClientCache(
     return Promise.race([write, new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 1500); })])
       .finally(() => clearTimeout(timer));
   };
+  const discardReaderDetails = () => {
+    authorityGeneration++;
+    for (const controller of reservationControllers) controller.abort();
+    reserved = 0;
+    for (const controller of creationControllers) controller.abort();
+    pipelineOverlays.clear();
+    taskOverlays.clear();
+    clearHydrated();
+    spawnedOverlays.clear();
+    cards = EMPTY_CREATIONS;
+    materializedIds = EMPTY_CREATION_IDS;
+    for (const entry of creations.values()) {
+      entry.stored = undefined;
+      entry.card = { id: entry.locator.id, status: "restoring" };
+    }
+  };
+  const discardCatalog = () => {
+    serverPipelines = [];
+    serverTasks = [];
+    serverWorkLinks = EMPTY.workLinks;
+    snapshot = { ...EMPTY };
+    representations.clear();
+    shownBuilt = undefined;
+    shownServed = undefined;
+  };
   const refreshCreationAuthority = () => {
     const next = hooks.authority?.() ?? null;
     if (authority?.signature === next?.signature) return;
@@ -570,11 +597,8 @@ export function createFilesClientCache(
     if (!next && hooks.unsettled?.()) return;
     const old = authority;
     authority = next;
-    authorityGeneration++;
+    discardReaderDetails();
     for (const controller of catalogReads) controller.abort();
-    for (const controller of reservationControllers) controller.abort();
-    reserved = 0;
-    for (const controller of creationControllers) controller.abort();
     if (old && old.owner !== next?.owner) {
       accessNotice = creations.size > 0;
       creations.clear();
@@ -582,28 +606,14 @@ export function createFilesClientCache(
       // The store checks ownership before putting and serializes transactions.
       // An owner-scoped clear cannot delete a replacement's snapshot.
       void hooks.creationStore?.()?.clear(old.owner).catch(() => {});
-    } else {
-      for (const entry of creations.values()) { entry.stored = undefined; entry.card = { id: entry.locator.id, status: "restoring" }; }
     }
     if (old && old.owner === next?.owner) void hooks.creationStore?.()?.clear(old.owner, old.signature).catch(() => {});
-    if (old || next) {
-      pipelineOverlays.clear();
-      taskOverlays.clear();
-      clearHydrated();
-      spawnedOverlays.clear();
-      if (next && shownServed === filesAuthorityStamp(next.owner, next.signature)) {
-        /* The server served this very reader these rows already. */
-        for (const [url, held] of representations) if (held.served !== shownServed) representations.delete(url);
-        composeTasks();
-      } else {
-        serverPipelines = [];
-        serverTasks = [];
-        serverWorkLinks = EMPTY.workLinks;
-        snapshot = { ...EMPTY };
-        representations.clear();
-        shownBuilt = undefined;
-        shownServed = undefined;
-      }
+    if (next && shownServed === filesAuthorityStamp(next.owner, next.signature)) {
+      /* The server served this very reader these rows already. */
+      for (const [url, held] of representations) if (held.served !== shownServed) representations.delete(url);
+      composeTasks();
+    } else {
+      discardCatalog();
     }
     if (restoration && next) {
       if (restoration.owner === next.owner) for (const locator of restoration.entries) {
@@ -1358,7 +1368,7 @@ export function createFilesClientCache(
     completionRetry: CompletionRetry | undefined,
   ): Promise<FilesData> => {
     if (disposed) return snapshot;
-    const accessGeneration = authorityGeneration;
+    let accessGeneration = authorityGeneration;
     const url = filesApiUrl(undefined, pinnedPath);
     if (completionRetry) {
       if (!ownsCompletionRetry(url, completionRetry)) return snapshot;
@@ -1369,7 +1379,7 @@ export function createFilesClientCache(
     }
     const generation = ++requestedGeneration;
     const healthRequest = ++requestedWriteHealth;
-    const representation = representations.get(url);
+    let representation = representations.get(url);
     /* Only a tab holding the server's exact representation can apply a delta
        to it; otherwise the conditional request asks for the whole body. */
     const headers = filesRequestHeaders(representation?.etag ?? "", revision, requiredGeneration, Boolean(representation?.raw));
@@ -1417,7 +1427,20 @@ export function createFilesClientCache(
     const protocol = response.headers.get(BOARD_PROTOCOL_HEADER);
     if (protocol !== null && protocol !== "2") throw new FilesDeltaMismatch("unsupported board protocol");
     const served = response.headers.get(FILES_AUTHORITY_HEADER) ?? undefined;
-    if (served && (response.ok || response.status === 304)) hooks.served?.(served);
+    if (served && (response.ok || response.status === 304)) {
+      const previous = shownServed ?? (snapshot.cached && authority ? filesAuthorityStamp(authority.owner, authority.signature) : undefined);
+      if (previous && served !== previous) {
+        // A row can keep its revision while a member loses access to linked
+        // records. Fence full reads at headers, even if the body or the
+        // workspace confirmation takes a long time to arrive.
+        discardReaderDetails();
+        accessGeneration = authorityGeneration;
+        discardCatalog();
+        if (response.status !== 304) representation = undefined;
+        publish(undefined, "urgent");
+      }
+      hooks.served?.(served);
+    }
     if (response.status === 304) {
       if (!representation) throw new Error("files request returned 304 without a cached representation");
       if (generation < appliedGeneration) return snapshot;
@@ -1468,26 +1491,28 @@ export function createFilesClientCache(
        document was served: the stored snapshot is cleared (`accessDenied`),
        and a restored answer this document never certified leaves the screen. */
     if (response.status === 401 || response.status === 403) {
-      authorityGeneration++;
-      for (const controller of reservationControllers) controller.abort();
-      reserved = 0;
       creations.clear();
-      cards = EMPTY_CREATIONS;
-      materializedIds = EMPTY_CREATION_IDS;
-      for (const controller of creationControllers) controller.abort();
+      discardReaderDetails();
+      accessGeneration = authorityGeneration;
+      discardCatalog();
       hooks.accessDenied?.(authority?.owner);
-      pipelineOverlays.clear();
-      taskOverlays.clear();
-      clearHydrated();
-      spawnedOverlays.clear();
-      serverPipelines = [];
-      serverTasks = [];
-      serverWorkLinks = EMPTY.workLinks;
-      snapshot = { ...EMPTY };
-      shownBuilt = undefined;
-      shownServed = undefined;
-      representations.clear();
+      // Discard all prior rows before switching back from an inaccessible
+      // deep link. The unpinned collection must earn its own fresh answer.
+      // The refusal is final for a pinned transcript only. The board's own
+      // read is also refused when a placement lands while it is answered, so
+      // it drops its rows and keeps asking at its ordinary cadence.
+      cancelCompletionRetry(url);
       publish(undefined, "urgent");
+      if (pinnedPath && response.status === 403) {
+        const refusal = await settledOrAborted(response.json(), read.signal).catch(() => null);
+        if (superseded()) return snapshot;
+        if (refusal?.code === "workspace_forbidden") {
+          snapshot = { ...EMPTY, requestScope: url, workspaceDenied: true };
+          publish(undefined, "urgent");
+        }
+      } else {
+        release(response);
+      }
     }
     if (!response.ok) throw new Error(`files request failed: ${response.status}`);
     const etag = response.headers.get("ETag");
@@ -2614,10 +2639,11 @@ export function boardPresenceUrl(project: string): string {
 }
 
 export function useFiles(project?: string | null, pinnedPath?: string | null): FilesData {
+  const member = useOwnerReadsWithheld();
   // Catalog requests remain global. Presence has its own cheap HEAD heartbeat
   // because a quiet live runtime stream performs no recurring catalog GET.
   useEffect(() => {
-    if (!project) return;
+    if (!project || member) return;
     const controller = new AbortController();
     const heartbeat = () => {
       if (documentHidden()) return;
@@ -2631,7 +2657,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
       clearInterval(timer);
       document.removeEventListener("visibilitychange", heartbeat);
     };
-  }, [project]);
+  }, [project, member]);
   const [data, setData] = useState<FilesData>(() => filesClientCache.readScope(pinnedPath));
   const requestScope = filesApiUrl(undefined, pinnedPath);
   // A pin changes the subscription scope, while runtime turn settlements
@@ -2699,7 +2725,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
     /* Work that came due while hidden and must run when the tab returns. */
     let owedWhileHidden = false;
     const performLoad = async (revision?: number): Promise<boolean> => {
-      if (!alive) return true;
+      if (!alive || cache.readScope(pinnedPath).workspaceDenied) return true;
       if (hiddenTrafficSuspended()) {
         owedWhileHidden = true;
         return false;
@@ -2713,6 +2739,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
         persistAfterFirstLoad();
         return true;
       } catch {
+        if (cache.readScope(pinnedPath).workspaceDenied) return true;
         /* keep previous list; a read the hiding tab cancelled is owed */
         if (hiddenTrafficSuspended()) owedWhileHidden = true;
         return false;
@@ -2851,7 +2878,9 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
     if (bus) {
       const applyConnection = (frame?: RuntimeFrame) => {
         const runtime = bus.getState();
-        setCadence(filesPollCadence(runtime.connection));
+        // The member stream carries session events only. Poll the scoped
+        // summary for board revisions and skip installation storage health.
+        setCadence(member ? "poll" : filesPollCadence(runtime.connection));
         // Session turn events carry status independently of files.revision and
         // its coalesced inventory scan. Every useFiles surface sees this frame.
         if (projectStatus.updateRuntime(runtime, frame)) publishBackgroundData(cache.readScope(pinnedPath));
@@ -2924,7 +2953,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
       window.removeEventListener(SESSION_TITLES_CHANGED_EVENT, onChanged);
       window.removeEventListener(FILES_CHANGED_EVENT, onChanged);
     };
-  }, [pinnedPath, projectStatus]);
+  }, [member, pinnedPath, projectStatus]);
   if (data.requestScope === requestScope) return data;
   const scopedFallback = filesClientCache.readScope(pinnedPath);
   const bus = isRuntimeUiEnabled() && typeof window !== "undefined" ? getRuntimeBus() : null;

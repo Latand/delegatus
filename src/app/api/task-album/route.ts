@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { taskAlbumSummaries, type AlbumSummary } from "@/lib/taskAlbum/album";
-import { productionAlbumDeps } from "@/lib/taskAlbum/world";
+import { productionAlbumDeps, requestAlbumDeps } from "@/lib/taskAlbum/world";
 import type { ApiError } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -22,7 +22,7 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<{ tasks: Rec
   const rejection = rejectCrossOrigin(req);
   if (rejection) return rejection;
   const ids = [...new Set((req.nextUrl.searchParams.get("ids") ?? "").split(",").map((id) => id.trim()).filter(Boolean))].slice(0, MAX_TASKS);
-  const deps = productionAlbumDeps();
+  const deps = requestAlbumDeps(req, productionAlbumDeps());
   const known = ids.filter((id) => deps.world.task(id));
   const tasks = await taskAlbumSummaries(known, deps);
   return NextResponse.json({ tasks }, { headers: { "cache-control": "private, no-store" } });

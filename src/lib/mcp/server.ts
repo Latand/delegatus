@@ -137,6 +137,7 @@ export const MCP_TOOL_NAMES = [
   "grant_agent_browser_access",
   "voice_tools",
   "spawn_agent",
+  "list_unknown_launch_claims",
   "send_message",
   "message_receipt",
   "create_task",
@@ -319,7 +320,7 @@ export const MUTATING_MCP_TOOL_NAMES = new Set<McpToolName>([
 ]);
 
 /** Private request data is never receipted. Service actions use the relay call id for idempotency. */
-export const RECEIPT_FREE_READ_TOOLS = new Set<McpToolName>(["relay_owner_history", "relay_answer", "relay_service_tools", "relay_trusted_requesters", SHOW_VISUAL]);
+export const RECEIPT_FREE_READ_TOOLS = new Set<McpToolName>(["list_unknown_launch_claims", "relay_owner_history", "relay_answer", "relay_service_tools", "relay_trusted_requesters", SHOW_VISUAL]);
 
 /** Explicit allowlist: read-like tools with durable effects still need keys. */
 export const OPTIONAL_READ_KEY_TOOLS = new Set<McpToolName>([
@@ -329,7 +330,7 @@ export const OPTIONAL_READ_KEY_TOOLS = new Set<McpToolName>([
   "relay_service_tools",
   "read_prototype_review",
   "read_secret_request",
-  "message_receipt", "list_conversations", "search_transcripts", "get_conversation",
+  "list_unknown_launch_claims", "message_receipt", "list_conversations", "search_transcripts", "get_conversation",
   "conversation_deliverability", "conversation_messages", "get_pipeline", "board_snapshot",
   "list_pipelines", "list_tasks", "get_task",
   "deployment_status", "resources", "get_orchestrator", "account_limits", "agent_fleet",
@@ -868,9 +869,8 @@ function isOriginalKeyLookupResult(result: McpToolResult): boolean {
  * `claimed` — the receipt row exists and NOTHING has been sent: the process
  * that owns it has not yet marked the dispatch. `dispatching` — the owner wrote
  * this marker before its one and only POST, so the server may hold the request
- * from this moment on and nothing can prove otherwise. `not-executed` — the
- * attempt was permanently closed while still `claimed`, so it can never be
- * dispatched: the one state that proves zero effect. `settled` — a result was
+ * from this moment on. `not-executed` means the claim was permanently
+ * closed before dispatch or downstream admission was atomically fenced. `settled` — a result was
  * written. Rows written before this field existed carry null and are treated
  * as legacy: their fate is whatever downstream evidence says, never assumed.
  */
@@ -884,6 +884,8 @@ export interface McpRequestCaller {
   project: string | null;
   /** Server-derived predecessor seats that the current caller may recover. */
   predecessors?: string[];
+  /** A verified designation at the time of this launch. */
+  seatEpoch?: number;
   /** Refusal diagnostics only; unidentified callers never persist a binding. */
   admission?: NativeCallerRefusal;
   /** This call's approved generation; older receipts retain conversation ownership. */
@@ -907,6 +909,7 @@ export interface McpRequestBindingInput {
       spawn, clientMessageId for a send). Persisted so recovery reads the same
       key the dispatch used, never a recomputed one. */
   downstreamKey: string;
+  spawnRegistry?: string;
   /** Relay admission's server-derived text and author, captured before dispatch
       so recovery verifies the actual durable payload after rotation/restart. */
   sendPayload?: { text: string; origin: MessageOrigin; requesterRequestId?: string };
@@ -1332,6 +1335,9 @@ export function validRequestBinding(value: unknown, toolName?: McpToolName, requ
       && (!Array.isArray(caller.predecessors)
         || caller.predecessors.length > 32
         || caller.predecessors.some((predecessor) => typeof predecessor !== "string" || !/^conversation_[A-Za-z0-9_-]{1,128}$/.test(predecessor))))) return false;
+  if (caller.seatEpoch !== undefined && (!Number.isSafeInteger(caller.seatEpoch) || Number(caller.seatEpoch) < 1)) return false;
+  if (value.spawnRegistry !== undefined && (value.toolName !== "spawn_agent" || typeof value.spawnRegistry !== "string"
+    || !/^\d+:\d+$/.test(value.spawnRegistry) || !Number.isFinite(Date.parse(value.claimedAt)))) return false;
   if (!isRecord(target) || !nullableString(target.project) || !nullableString(target.identity)) return false;
   if (!isRecord(owner) || typeof owner.pid !== "number" || !nullableString(owner.startIdentity)
     || (owner.bootEpoch !== undefined && !nullableString(owner.bootEpoch))) return false;
@@ -2146,6 +2152,8 @@ type StoredSqliteReceipt = {
 };
 
 export interface SqliteMcpReceiptStoreOptions {
+  /** Open a prepared database without running startup maintenance. */
+  preparedOnly?: boolean;
   /** Async callers use zero-timeout attempts and yield between retries. */
   busyTimeoutMs?: number;
   legacyFilePath?: string;
@@ -2155,7 +2163,11 @@ export interface SqliteMcpReceiptStoreOptions {
   now?: () => number;
 }
 
+const openSeatSpawns = `receipt_key GLOB 'spawn_agent:*' AND stage IN ('claimed','dispatching')
+  AND result_json IS NULL AND binding_json IS NOT NULL`;
+const spawnProject = "CASE WHEN json_valid(binding_json) THEN json_extract(binding_json,'$.caller.project') END";
 const receiptIndexes = declaredIndexes([
+  `CREATE INDEX IF NOT EXISTS mcp_open_project_spawns ON mcp_receipts(${spawnProject},sequence) WHERE ${openSeatSpawns}`,
   `CREATE INDEX IF NOT EXISTS mcp_receipts_retention_sequence
         ON mcp_receipts(retention, sequence)`,
 ]);
@@ -2237,7 +2249,7 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
   }
 
   constructor(readonly filename: string, options: SqliteMcpReceiptStoreOptions = {}) {
-    const prepare = mayRunStateStartupMutation(path.dirname(filename));
+    const prepare = !options.preparedOnly && mayRunStateStartupMutation(path.dirname(filename));
     this.prepared = prepare;
     if (prepare) fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
     const sqlite = process.getBuiltinModule?.("bun:sqlite") as typeof import("bun:sqlite") | undefined;
@@ -2487,6 +2499,17 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
     }
   }
 
+  openSeatSpawns(project: string, after: number, limit: number) {
+    return this.db.query<{ sequence: number; receipt_key: string; binding_json: string; stage: string }, [string, number, number]>(
+      `SELECT sequence,receipt_key,binding_json,stage FROM mcp_receipts
+       WHERE ${openSeatSpawns} AND ${spawnProject}=? AND sequence>? ORDER BY sequence LIMIT ?`
+    ).all(project, after, limit).map(row => {
+      const binding: unknown = parseSqliteJson(row.binding_json, this.db);
+      if (!validRequestBinding(binding, "spawn_agent", row.receipt_key.slice("spawn_agent:".length))) throw new Error("invalid spawn claim");
+      return { sequence: row.sequence, binding, stage: row.stage };
+    });
+  }
+
   private selectRow(key: string): StoredSqliteReceipt | null {
     return this.db.query<StoredSqliteReceipt, [string]>(`
       SELECT digest, result_json, recovery_result_json, claimed_at, binding_json, stage
@@ -2655,7 +2678,6 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
           claimed_at INTEGER NOT NULL
         );
       `);
-      receiptIndexes.install(this.db, path.dirname(this.filename));
       /* #1490: the bound identity and dispatch stage of a recoverable mutation.
          Added in place so an existing database keeps every row it holds; rows
          from before carry NULL in both and are read as legacy. */
@@ -2664,6 +2686,7 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
       if (!columns.has("stage")) this.db.exec("ALTER TABLE mcp_receipts ADD COLUMN stage TEXT");
       if (!columns.has("recovery_result_json")) this.db.exec("ALTER TABLE mcp_receipts ADD COLUMN recovery_result_json TEXT");
       projectStartReceiptIndexes.install(this.db, path.dirname(this.filename));
+      receiptIndexes.install(this.db, path.dirname(this.filename));
       this.db.exec("COMMIT");
     } catch (error) {
       try { this.db.exec("ROLLBACK"); } catch { /* transaction already closed */ }
@@ -3060,9 +3083,11 @@ export interface McpRecoverableTool {
   bindForRecovery?(args: McpToolArgs): McpRequestBindingInput | Promise<McpRequestBindingInput>;
   /** Synchronous native session fence before claim, dispatch or disclosure. */
   currentCaller?(): McpRequestCaller;
+  canonicalSpawnProject?(project: string): string;
+  mayRecoverSpawn?(recorded: McpRequestBinding, caller: McpRequestCaller): boolean;
   /** Read downstream evidence, optionally fencing an unadmitted attempt.
       Must never dispatch, enqueue, retry, withdraw or spawn. */
-  recover(binding: McpRequestBinding, options: { legacy: boolean; context?: McpToolCallContext; args?: McpToolArgs; fenceAdmission?: boolean }): Promise<McpRecoveryEvidence>;
+  recover(binding: McpRequestBinding, options: { legacy: boolean; context?: McpToolCallContext; args?: McpToolArgs; fenceAdmission?: boolean; inheritedSpawn?: boolean; spawnClaim?: "held" | "abandoned" }): Promise<McpRecoveryEvidence>;
 }
 
 /**
@@ -3607,12 +3632,23 @@ export function createMcpToolService(
           return failure(typedTool, requestId, "caller_unidentified", `${CALLER_UNIDENTIFIED}. ${nativeAdmissionMessage(binding.caller.admission)}`, binding.caller.admission?.retryable ?? false, false);
         }
         const invocationProof = binding.caller.nativeProof;
+        let inherited: McpRequestBinding | undefined;
+        const sameOwner = (recorded: McpRequestCaller, current: McpRequestCaller) =>
+          sameCaller(recorded, current) || !!(tool.canonicalSpawnProject && recorded.project
+            && recorded.kind === current.kind && recorded.conversationId === current.conversationId
+            && tool.canonicalSpawnProject(recorded.project) === current.project);
+        const authorizedSuccessor = (previous: McpRequestBinding, caller: McpRequestCaller) =>
+          previous.caller.kind === caller.kind && previous.caller.project !== null && (previous.caller.project === caller.project
+            || tool.canonicalSpawnProject?.(previous.caller.project) === caller.project)
+          && !!previous.caller.conversationId && (tool.mayRecoverSpawn?.(previous, caller)
+            ?? caller.predecessors?.includes(previous.caller.conversationId) === true);
         const sessionRefusal = (): McpToolResult | null => {
-          if (!invocationProof) return null;
+          if (!invocationProof && !inherited && !binding.caller.seatEpoch) return null;
           let current: McpRequestCaller | undefined;
           try { current = tool.currentCaller?.(); } catch { /* Unavailable evidence grants no identity. */ }
           if (current && identifiedCaller(current) && sameCaller(current, binding.caller)
-            && current.nativeProof === invocationProof) return null;
+            && current.nativeProof === invocationProof && current.seatEpoch === binding.caller.seatEpoch
+            && (!inherited || authorizedSuccessor(inherited, current))) return null;
           return failure(typedTool, requestId, "caller_unidentified", nativeAdmissionMessage(current?.admission ?? { reason: "session-changed", retryable: false }), false, false);
         };
         const assertSession = () => {
@@ -3642,8 +3678,15 @@ export function createMcpToolService(
         };
         /* Downstream evidence that has failed to be read is unknown too, with
            the cause on the answer, and never a thrown error. */
-        const readEvidence = (bound: McpRequestBinding, legacy: boolean, fenceAdmission = true): Promise<McpRecoveryEvidence> =>
-          tool.recover(bound, { legacy, context, args: digestArgs, ...(fenceAdmission ? {} : { fenceAdmission: false }) }).catch((cause: unknown): McpRecoveryEvidence => ({
+        const readEvidence = (bound: McpRequestBinding, legacy: boolean, fenceAdmission = true, spawnClaim?: "held" | "abandoned"): Promise<McpRecoveryEvidence> =>
+          tool.recover(bound, {
+            legacy,
+            context: typedTool === "spawn_agent" ? { ...context, assertCaller: assertSession } : context,
+            args: digestArgs,
+            ...(inherited ? { inheritedSpawn: true } : {}),
+            ...(spawnClaim ? { spawnClaim } : {}),
+            ...(fenceAdmission ? {} : { fenceAdmission: false }),
+          }).catch((cause: unknown): McpRecoveryEvidence => ({
             outcome: "unknown",
             evidence: "none",
             reason: cause instanceof Error ? cause.message : String(cause),
@@ -3653,7 +3696,7 @@ export function createMcpToolService(
         const readableStoredResult = async (): Promise<McpToolResult | null> => {
           const current = await store.lookup(key);
           if (!current?.result || current.digest !== digest || !current.binding
-            || !sameCaller(current.binding.caller, binding.caller)) return null;
+            || !sameOwner(current.binding.caller, binding.caller)) return null;
           return current.recoveryResult ?? current.result;
         };
         /* Terminal downstream evidence becomes the row's answer, written
@@ -3677,7 +3720,8 @@ export function createMcpToolService(
           } catch (cause) {
             return unreadableReceipt(cause, replayed);
           }
-          if (current && (!current.binding || !sameCaller(current.binding.caller, binding.caller) || current.digest !== digest)) return notPermitted();
+          if (current && (!current.binding || !sameCaller(current.binding.caller, evidenceBinding.caller) || current.digest !== digest)) return notPermitted();
+          if (typedTool === "spawn_agent" && (JSON.stringify(current?.binding) !== JSON.stringify(evidenceBinding) || sessionRefusal())) return notPermitted();
           // Contradictory ownership never licenses disclosure of cached IDs.
           if (evidence.ownership === "unknown") return recoveryAnswer(typedTool, requestId, evidence, replayed);
           const previous = current?.recoveryResult ?? current?.result ?? original;
@@ -3710,7 +3754,7 @@ export function createMcpToolService(
               answer,
               evidence.outcome === "not-executed" ? "not-executed" : "settled",
               true,
-              evidenceBinding.target.identity?.startsWith("machine:") ? evidenceBinding : undefined,
+              typedTool === "spawn_agent" || evidenceBinding.target.identity?.startsWith("machine:") ? evidenceBinding : undefined,
             );
           } catch {
             // A failed write can race a successful terminal recovery.
@@ -3750,19 +3794,31 @@ export function createMcpToolService(
             outcome = evidence.outcome === "unknown" ? "failure" : "replay";
             return recoveryAnswer(typedTool, requestId, evidence, true);
           }
-          if (!sameCaller(recorded.caller, binding.caller)) {
-            // An explicit successor recovery can consult downstream evidence
-            // in its own project. Only the original caller can replay the row.
-            if (!recoveryOnly || typedTool === "send_message_to_orchestrator" || recorded.caller.kind !== binding.caller.kind
-              || recorded.caller.project === null || recorded.caller.project !== binding.caller.project
-              || !recorded.caller.conversationId || !binding.caller.predecessors?.includes(recorded.caller.conversationId)
-              || record.digest !== digest) return notPermitted();
-            outcome = "replay";
-            return recoveryAnswer(typedTool, requestId, await readEvidence(recorded, false, false), true);
+          if (!sameOwner(recorded.caller, binding.caller)) {
+            if (!recoveryOnly || typedTool === "send_message_to_orchestrator" || record.digest !== digest
+              || !authorizedSuccessor(recorded, binding.caller)) return notPermitted();
+            if (typedTool !== "spawn_agent") {
+              outcome = "replay";
+              return recoveryAnswer(typedTool, requestId, await readEvidence(recorded, false, false), true);
+            }
+            // Only explicit recovery inherits the original seat's binding.
+            // Revalidate the current designation across waits and at disclosure.
+            inherited = recorded;
+            if (sessionRefusal()) return notPermitted();
+            retainResponseAuthority(context, assertSession);
           }
           if (record.digest !== digest) {
             outcome = "conflict";
             return failure(typedTool, requestId, "idempotency_conflict", "clientRequestId was already used with different arguments", false, true);
+          }
+          // A conflicting persisted key is readable evidence of a mismatch.
+          // Refuse it before replaying a result or closing anyone's admission.
+          if (typedTool === "spawn_agent" && recorded.downstreamKey !== binding.downstreamKey) {
+            outcome = "failure";
+            return recoveryAnswer(typedTool, requestId, {
+              outcome: "unknown", evidence: "mcp-receipt", reason: "the stored launch key contradicts this request",
+              ids: {}, ownership: "unknown", facts: { nextAction: "correct-request" },
+            }, true);
           }
           // Older relay bindings omitted gateway authorship. Their cached
           // results may name another author's send and cannot license replay.
@@ -3787,12 +3843,13 @@ export function createMcpToolService(
             return answerFromEvidence(await readEvidence(recorded, false), true, record.result, recorded);
           }
           if (record.stage === "claimed") {
-            /* Claimed and never marked dispatching. While its owner lives the
-               dispatch may be a moment away; once the owner is gone the row
-               can be closed for good, and only THEN does absence prove zero
-               effect. Closing it is the permanent pre-dispatch fence: the
-               owner's own markDispatching fails against it. */
             const alive = processOwnerAlive({ ...recorded.owner, token: "" });
+            if (typedTool === "spawn_agent") {
+              // An independent restore can roll dispatching back to claimed.
+              // Only the registry writer can exclude a delayed reservation.
+              const evidence = await readEvidence(recorded, false, true, alive ? "held" : "abandoned");
+              return answerFromEvidence(evidence, true, record.result, recorded);
+            }
             if (!alive) {
               const closed = recoveryAnswer(typedTool, requestId, {
                 outcome: "not-executed",
@@ -3802,7 +3859,7 @@ export function createMcpToolService(
               }, false);
               let fenced: boolean;
               try {
-                fenced = await store.fenceUndispatched(key, digest, closed);
+                fenced = await store.fenceUndispatched(key, digest, closed, recorded);
               } catch (cause) {
                 return unreadableReceipt(cause, true);
               }
@@ -3827,7 +3884,7 @@ export function createMcpToolService(
             }, true);
           }
           const admitted = recorded.target.identity?.startsWith("machine:") && record.result?.ok === true && typeof record.result.operationId === "string";
-          const evidence = await readEvidence(recorded, false, !admitted);
+          const evidence = await readEvidence(recorded, false, !admitted && !(typedTool === "spawn_agent" && record.result));
           outcome = evidence.outcome === "unknown" ? "failure" : "replay";
           return answerFromEvidence(evidence, true, record.result, recorded);
         };
@@ -3904,7 +3961,8 @@ export function createMcpToolService(
         const beforeClaim = sessionRefusal(); if (beforeClaim) return beforeClaim;
         let claim: ReceiptClaim;
         try {
-          claim = await store.claim(key, digest, retention, binding, invocationProof ? assertSession : undefined);
+          if (typedTool === "spawn_agent") binding.claimedAt = new Date().toISOString();
+          claim = await store.claim(key, digest, retention, binding, invocationProof || binding.caller.seatEpoch ? assertSession : undefined);
         } catch (cause) {
           const refusal = sessionRefusal(); if (refusal) return refusal;
           return unreadableReceipt(cause, false);
@@ -3926,7 +3984,15 @@ export function createMcpToolService(
         const beforeDispatch = sessionRefusal();
         if (beforeDispatch) {
           try {
-            if (binding.target.identity?.startsWith("machine:")) await store.fenceUndispatched(key, digest, beforeDispatch, binding);
+            if (typedTool === "spawn_agent") {
+              // Only this fresh claimant knows it never sent the request.
+              // Session failure belongs to this invocation, not the launch.
+              const closed = recoveryAnswer(typedTool, requestId, {
+                outcome: "not-executed", evidence: "mcp-receipt", ids: {},
+                reason: "the caller changed before dispatch and the claim was closed",
+              }, false);
+              await store.fenceUndispatched(key, digest, closed, binding);
+            } else if (binding.target.identity?.startsWith("machine:")) await store.fenceUndispatched(key, digest, beforeDispatch, binding);
             else await store.fenceUndispatched(key, digest, beforeDispatch);
           } catch { /* No dispatch; the live session is still refused. */ }
           return beforeDispatch;
@@ -3935,7 +4001,7 @@ export function createMcpToolService(
            process closed the attempt between the claim and now. */
         let dispatching: boolean;
         try {
-          dispatching = binding.target.identity?.startsWith("machine:")
+          dispatching = typedTool === "spawn_agent" || binding.target.identity?.startsWith("machine:")
             ? await store.markDispatching(key, digest, binding)
             : await store.markDispatching(key, digest);
         } catch (cause) {
@@ -4048,7 +4114,7 @@ export function createMcpToolService(
             settled,
             settled.ok || settled.details?.outcome === "settled" ? "settled" : "not-executed",
             false,
-            binding.target.identity?.startsWith("machine:") ? binding : undefined,
+            typedTool === "spawn_agent" || binding.target.identity?.startsWith("machine:") ? binding : undefined,
           );
         } catch {
           /* The answer is real whether or not the row took it: the row stays
@@ -4593,7 +4659,9 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   link_share_project: "Share a project with the linked machines. Only the designated seat itself or the operator's own session may ask; a seat shares only its own project. Pass project as a repository key or name, default this project, and machine to report one linked machine. Sharing is per project and reaches every linked machine; the other side shares it too before boards and seat messages cross. On a team install sharing is the owner's and this tool refuses. Answers each machine's state: linked, only-here or only-there.",
   github_app_connect: "Ask once to connect a GitHub repository or grant missing App permissions. Only the designated seat itself or the operator's own session may ask. Pass repository as owner/name or a GitHub URL, optionally owner for a bare name, and permissions as a map of GitHub permission keys to read or write (default contents/write, pull_requests/write, metadata/read). Delegatus sends one decision form with the required GitHub links, then checks for up to 24 hours, proves the credential and declares the repository. It never changes App settings or installs the App itself. When the repository belongs to the calling project, follow the GitHub steps; Delegatus verifies the grant and completes without another answer. For a different project's repository, follow the links and choose Connect in the form. The same clientRequestId replays its first answer; a fresh id reads an open request's current state without a second form. Completion goes to the project's current seat. Running agents retain their launch environment. No wait parameter.",
   pipeline_checks: "Choose Cloud or local checks for a pipeline stage, lane or its project default. Stage scope requires stageId. Cloud is the default. A null execution restores inheritance. The voice companion can ask its project orchestrator to change this setting.",
+  list_unknown_launch_claims: "List unresolved spawn keys for the current project seat and its predecessors. Pass nextCursor as cursor to continue. Recover each with the original arguments and recoveryOnly: true.",
   spawn_agent: [
+    "New launch reservations close after two minutes. Recover under the original key to find the launch or confirm that admission was fenced. A successor seat can use recoveryOnly: true.",
     "Create a Delegatus-managed agent conversation and return its durable conversation and launch ids.",
     'For role: "deployer", pass top-level confirm: "deploy" and quote the operator\'s approval in the brief. Only the target project\'s designated orchestrator seat or the operator\'s own session may launch a deployer; other callers are refused before any request is claimed. Other roles ignore confirm.',
     "Pass `taskId` to admit the agent onto an existing board task (#1720), reviewers included. A launch that names none joins the tasks held by the parent it names (`parentConversationId`, `src` or `parent`) and by the conversation it `reviews`; naming neither, or when neither holds a task, it is given a named task of its own — a duplicate card.",
@@ -5141,6 +5209,12 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     state: z.enum(["pending", "writing", "entered", "cancelled", "expired"]).optional(),
     limit: z.number().int().min(1).max(20).optional(),
   }).strict().refine(args => args.requestId === undefined || (args.state === undefined && args.limit === undefined), "requestId reads one request; omit state and limit"),
+  list_unknown_launch_claims: z.object({
+    clientRequestId: clientRequestIdSchema.optional(),
+    project: z.string().optional(),
+    cursor: z.string().max(128).optional(),
+    limit: z.number().int().min(1).max(25).optional(),
+  }),
   spawn_agent: z.object({
     clientRequestId: clientRequestIdSchema,
     cwd: z.string().min(1).describe("Existing working directory for the new agent."),

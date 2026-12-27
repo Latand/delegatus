@@ -490,7 +490,8 @@ function readFile(filePath: string): SeatTickStateFile {
 export function seatTickStateForEpoch(row: SeatTickProjectState, seatEpoch: number | null): SeatTickProjectState {
   if (row.seatEpoch === seatEpoch) return row;
   const itemsShown = row.itemsShown?.filter(version => isReminderVersion(version)
-    || version.startsWith(SEAT_AGENDA_VERSION_PREFIX) || version.startsWith("release-settled:"));
+    || version.startsWith(SEAT_AGENDA_VERSION_PREFIX)
+    || version.startsWith("release-settled:") || version.startsWith("child-ledger:missing:"));
   return {
     ...emptySeatTickState(),
     seatEpoch,

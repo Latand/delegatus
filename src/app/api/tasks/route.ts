@@ -1,6 +1,7 @@
 import { keepReportPicturesSoon } from "@/lib/reportMedia/paths";
 import { operatorTimeZone } from "@/lib/operator/settings";
-import { requestWorkspaceScope, filterWorkspaceRows, workspaceRoute, assertWorkspaceProject, limitedImageReach } from "@/lib/team/workspaceRoute";
+import { workspaceRoute, assertWorkspaceProject, limitedImageReach } from "@/lib/team/workspaceRoute";
+import { workspaceRecords } from "@/lib/team/workspaceRecords";
 import fs from "node:fs";
 
 import { NextRequest, NextResponse } from "next/server";
@@ -85,8 +86,8 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<ListAnswer |
        pipelines. */
     const rows = ids.size ? loadTasksByIds(ids) : loadTasksForList();
     const before = doneBefore === null ? null : Date.parse(doneBefore);
-    const scope = requestWorkspaceScope(req);
-    let tasks = filterWorkspaceRows(scope, rows).filter((task) => (projects.size === 0 || projects.has(task.project))
+    const records = workspaceRecords(req);
+    let tasks = records.tasks(rows).filter((task) => (projects.size === 0 || projects.has(task.project))
       && (statuses.size === 0 || statuses.has(task.status))
       && (before === null || (task.status === "done" && Date.parse(task.doneAt ?? task.updatedAt) < before)));
     let nextCursor: string | null | undefined;
@@ -103,7 +104,7 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<ListAnswer |
        the task's move to another project. Only the lanes this caller could
        read themselves therefore answer here, once for both projections: the
        lane ids a task names and the links a lane carries to it. */
-    const pipelines = filterWorkspaceRows(scope, loadPipelinesForList());
+    const pipelines = records.lanes(loadPipelinesForList());
     const projected = withPrototypeReviewSummaries(projectTaskPipelineIds(tasks, pipelines));
     /* A keyed or paged read opens tasks the board summary left out: their
        resolved PR and issue links travel with them, for exactly the tasks this
@@ -111,7 +112,7 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<ListAnswer |
     const workLinks = ids.size || paged ? workLinksForBoard(pipelines, tasks).tasks : undefined;
     // Agents read prototype contents through the project-scoped review tool.
     if (req.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)) for (const task of projected) delete task.prototypeReview;
-    return NextResponse.json({ tasks: projected, ...(nextCursor !== undefined ? { nextCursor } : {}), ...(workLinks && Object.keys(workLinks).length ? { workLinks } : {}) });
+    return NextResponse.json({ tasks: records.taskRows(projected), ...(nextCursor !== undefined ? { nextCursor } : {}), ...(workLinks && Object.keys(workLinks).length ? { workLinks } : {}) });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "task read model unavailable" }, { status: 500 });
   }

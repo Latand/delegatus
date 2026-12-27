@@ -49,10 +49,10 @@ export function LaunchChipsView({
   t: TFunction;
   onRetry?: () => void;
 }) {
-  const Icon = STATE_ICON[launch.state];
+  const Icon = launch.workerHold ? Clock3 : STATE_ICON[launch.state];
   /* Every chip's full sentence stays available as its tooltip and to screen
      readers, so compacting the face never removes the explanation. */
-  const detail = t(`spawnCard.${launch.state}` as MessageKey);
+  const detail = launch.workerHold ? t("kanban.progress.worker") : t(`spawnCard.${launch.state}` as MessageKey);
   const initialDetail = t(`spawnCard.initial.${launch.initialMessage}` as MessageKey);
   return (
     <div
@@ -70,14 +70,14 @@ export function LaunchChipsView({
         <span
           data-launch-chip="state"
           title={detail}
-          className={`inline-flex min-w-0 shrink items-center gap-1 rounded-full border px-2 py-0.5 text-caption font-semibold ${tone(launch.state)}`}
+          className={`inline-flex min-w-0 ${launch.workerHold ? "shrink-0 max-w-full" : "shrink"} items-center gap-1 rounded-full border px-2 py-0.5 text-caption font-semibold ${tone(launch.workerHold ? "queued" : launch.state)}`}
         >
           <Icon
-            className={`h-3 w-3 shrink-0 ${spinning(launch.state) ? "animate-spin motion-reduce:animate-none" : ""}`}
+            className={`h-3 w-3 shrink-0 ${!launch.workerHold && spinning(launch.state) ? "animate-spin motion-reduce:animate-none" : ""}`}
             aria-hidden
           />
-          <span className="truncate">{t(`spawnChip.${launch.state}` as MessageKey)}</span>
-          <span className="sr-only">{detail}</span>
+          <span className="truncate">{launch.workerHold ? t("kanban.progress.worker") : t(`spawnChip.${launch.state}` as MessageKey)}</span>
+          {!launch.workerHold && <span className="sr-only">{detail}</span>}
         </span>
         <span
           data-launch-chip="initial"

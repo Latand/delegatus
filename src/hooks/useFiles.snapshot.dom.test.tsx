@@ -7,7 +7,7 @@
  * costs a bodyless `304`. `loaded` keeps meaning "certified by the network in
  * this document", so nothing that acts on data runs on the snapshot.
  */
-import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, mock, setSystemTime, test } from "bun:test";
 import { Window } from "happy-dom";
 import { useEffect } from "react";
 import { flushSync } from "react-dom";
@@ -640,47 +640,57 @@ test("what a document certified is stored for the next one, and an unchanged ans
 });
 
 
-test("a visible board heartbeats through files HEAD even with live streaming, and stops on hiding or closing", async () => {
+for (const [reader, project] of [
+  ["solo", "repo-open"], ["solo", "__overview__"], ["owner", "__overview__"],
+  ["member", "__overview__"], ["member", "repo-open"],
+] as const) test(`visible ${project} HEAD presence with live streaming for ${reader}`, async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  if (reader !== "solo") {
+    const view = memberView("reader");
+    setTeamViewForTests({ ...view, me: { ...view.me!, role: reader } });
+  }
+  jest.useFakeTimers();
+  setSystemTime(new Date("2026-12-25T12:00:00Z"));
   runtimeEnabled = true;
-  const originalInterval = globalThis.setInterval;
-  let heartbeat: (() => void) | undefined;
   let hidden = false;
   Object.defineProperty(document, "visibilityState", { configurable: true, get: () => hidden ? "hidden" : "visible" });
-  const calls: { url: string; method: string }[] = [];
-  globalThis.setInterval = ((callback: () => void, ms: number) => {
-    if (ms === 15_000) heartbeat = callback;
-    return originalInterval(callback, ms === 15_000 ? 100_000 : ms);
-  }) as typeof setInterval;
+  const heads: string[] = [];
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-    calls.push({ url: String(input), method: init?.method ?? "GET" });
-    return init?.method === "HEAD" ? new Response(null, { status: 204 }) : Response.json(BODY);
+    if (init?.method !== "HEAD") return Response.json(BODY);
+    heads.push(String(input));
+    return new Response(null, { status: 204 });
   }) as typeof fetch;
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host as unknown as Element);
   function Board({ project }: { project?: string }) { useFiles(project); return null; }
+  const check = (count: number) => expect(heads).toEqual(reader === "member" ? [] : Array(count).fill(`/api/files?project=${project}`));
   try {
-    flushSync(() => root.render(<Board project="repo-open" />));
-    expect(calls.filter((call) => call.method === "HEAD")).toEqual([{ url: "/api/files?project=repo-open", method: "HEAD" }]);
-    heartbeat!();
-    expect(calls.filter((call) => call.method === "HEAD")).toHaveLength(2);
+    flushSync(() => root.render(<Board project={project} />));
+    check(1);
+    jest.advanceTimersByTime(14_999);
+    check(1);
+    jest.advanceTimersByTime(1);
+    check(2);
     hidden = true;
-    heartbeat!();
-    expect(calls.filter((call) => call.method === "HEAD")).toHaveLength(2);
+    document.dispatchEvent(new dom.Event("visibilitychange") as unknown as Event);
+    jest.advanceTimersByTime(15_000);
+    check(2);
     hidden = false;
     document.dispatchEvent(new dom.Event("visibilitychange") as unknown as Event);
-    expect(calls.filter((call) => call.method === "HEAD")).toHaveLength(3);
+    check(3);
     flushSync(() => root.render(<Board />));
     document.dispatchEvent(new dom.Event("visibilitychange") as unknown as Event);
-    expect(calls.filter((call) => call.method === "HEAD")).toHaveLength(3);
+    jest.advanceTimersByTime(15_000);
+    check(3);
   } finally {
     flushSync(() => root.unmount());
-    globalThis.setInterval = originalInterval;
     runtimeEnabled = false;
     delete (document as unknown as { visibilityState?: string }).visibilityState;
+    jest.useRealTimers();
+    setSystemTime();
   }
 });
-
 
 test("quiet live boards read accepted IDs on the existing health cadence without another catalog or POST", async () => {
   const { setTeamViewForTests } = await import("@/components/team/teamClient");

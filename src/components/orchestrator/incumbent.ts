@@ -94,7 +94,7 @@ function parseWorkers(value: unknown): OrchestratorIncumbent["workers"] {
   if (!value || typeof value !== "object") return null;
   const row = value as Record<string, unknown>;
   if (!["default", "machine", "project"].includes(String(row.source))) return null;
-  for (const key of ["running", "runningMachine", "limit", "machine"]) {
+  for (const key of ["running", "limit", "machine", ...(row.runningMachine === undefined ? [] : ["runningMachine"])]) {
     if (typeof row[key] !== "number" || !Number.isInteger(row[key]) || row[key] < 0) return null;
   }
   if ((row.limit as number) < 1 || (row.limit as number) > 64 || (row.machine as number) < 1 || (row.machine as number) > 64) return null;

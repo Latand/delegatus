@@ -2,7 +2,9 @@ import { expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { RUNNING_PAGE, RUNNING_ROTATE, SeatTickAccounting } from "./seatTickAccounting";
+import { injectStateWriteFaultForTests } from "@/lib/state/sqliteStateStore";
+import { RUNNING_PAGE, RUNNING_ROTATE, SeatTickAccounting, SeatTickPassConflictError, type AccountingRow } from "./seatTickAccounting";
+import { peer, peerEnvironment } from "./seatTickPeer.fixture";
 import { emptySeatTickState, SEAT_TICK_RETIRED_WAKE_LIMIT, type SeatTickChildInput } from "./types";
 
 const CONVERSATION = ["conversation", "seat"].join("_");
@@ -379,6 +381,9 @@ test("head tickets sort before the tail, a promotion moves a child's one ticket,
     /* A ticket its child does not claim is dropped, and the claimed one stays. */
     const stale = accounting.page("poll", 1)[0]!;
     accounting.drop(stale);
+    expect(order()).toEqual(["fresh", "cold-4", "cold-0", "cold-1", "cold-2", "cold-3", "found"]);
+    accounting.collection.boundedPatch(1, tx => tx.put({ ...accounting.get(fresh.key) as typeof fresh, pollKey: null }));
+    accounting.drop(stale);
     expect(order()).toEqual(["cold-4", "cold-0", "cold-1", "cold-2", "cold-3", "found"]);
     /* An ingest of a child whose ticket another controller already took is a
        no-op: no second ticket, no outcome rows. */
@@ -693,4 +698,299 @@ test("an invalid persisted form plan raises a decode error and leaves another pr
     const other = new SeatTickAccounting(filename, "other"); other.initialize(emptySeatTickState(), null);
     expect(other.readState().outstandingWake).toBeNull();
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+/** A project with `count` children waiting in the poll queue. */
+function passFixture(name: string, count: number, state = emptySeatTickState(), status: SeatTickChildInput["status"] = "terminal") {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `${name}-`));
+  const filename = path.join(dir, "state.sqlite");
+  const accounting = new SeatTickAccounting(filename, "project");
+  accounting.initialize(state, null);
+  const owner = accounting.owner(CONVERSATION, 1);
+  const children = Array.from({ length: count }, (_, index) => accounting.child(`child-${index}`, CONVERSATION, `launch-${index}`,
+    childInput(`conversation_child_${index}`, status)));
+  accounting.discovery(owner, children.map(child => ({ child })));
+  return { dir, filename, accounting, keys: children.map(child => child.key) };
+}
+type Child = Extract<AccountingRow, { kind: "child" }>;
+function pollOnce(accounting: SeatTickAccounting, childKey: string, turnId: string, offset = 100): void {
+  const child = accounting.get(childKey) as Child;
+  const source = accounting.source(child, "claude", `generation-of-${child.rowKey}`);
+  source.cursor = { ...source.cursor, identity: `${source.generation}:1`, offset, initialSize: offset, atEnd: true };
+  accounting.ingest(child, source, [{ turnId, status: "completed", seq: 2, endOffset: offset }]);
+}
+/** Rows without the counters a commit count moves. */
+const rowsOf = (accounting: SeatTickAccounting) => accounting.collection.snapshot()
+  .map(row => row.kind === "project" ? { ...row, revision: 0 } : row).sort((a, b) => a.key < b.key ? -1 : 1);
+/** Every child holds exactly one poll ticket and every ticket has its child. */
+function expectQueuesWhole(accounting: SeatTickAccounting, count: number): void {
+  const rows = accounting.collection.snapshot();
+  const tickets = rows.filter(row => row.kind === "poll");
+  const children = rows.filter((row): row is Child => row.kind === "child");
+  expect(children).toHaveLength(count);
+  expect(tickets.map(row => row.key).sort()).toEqual(children.map(row => row.pollKey!).sort());
+}
+
+test("a pass writes many polls in one commit and leaves the rows separate commits would", () => {
+  const passed = passFixture("seat-pass-one", 12);
+  const single = passFixture("seat-pass-each", 12);
+  try {
+    const before = passed.accounting.collection.revision();
+    const observer = new SeatTickAccounting(passed.filename, "project");
+    passed.accounting.openPass();
+    for (const f of [passed, single]) {
+      const targets = (limit: number) => f.accounting.page("poll", limit).map(row => row.kind === "poll" && row.target);
+      for (const id of f.keys.slice(0, 3)) pollOnce(f.accounting, id, "turn-one");
+      // The three moved tickets leave room for the ones stored behind them.
+      expect(targets(4)).toEqual(f.keys.slice(3, 7));
+      for (const id of f.keys.slice(3)) pollOnce(f.accounting, id, "turn-one");
+      // The next reads of the same check follow its own held moves.
+      expect(f.accounting.ready(100)).toHaveLength(12);
+      expect(targets(4)).toEqual(f.keys.slice(0, 4));
+      f.accounting.promote(f.accounting.get(f.keys[7]!) as Child);
+      expect(f.accounting.pollPage(1)).toHaveLength(1);
+      expect((f.accounting.page("poll", 1)[0] as { target: string }).target).toBe(f.keys[7]!);
+    }
+    expect(passed.accounting.collection.revision()).toBe(before);
+    expect(observer.ready(100)).toHaveLength(0);
+    passed.accounting.commitPass();
+    expect(passed.accounting.collection.revision()).toBe(before + 1);
+    expect(observer.ready(100)).toHaveLength(12);
+    expect(rowsOf(passed.accounting)).toEqual(rowsOf(single.accounting));
+    expectQueuesWhole(observer, 12);
+    // Nothing waits, so nothing more is written.
+    passed.accounting.commitPass();
+    expect(passed.accounting.collection.revision()).toBe(before + 1);
+  } finally { for (const f of [passed, single]) fs.rmSync(f.dir, { recursive: true, force: true }); }
+}, 15_000);
+
+test("a queue page reads through a pass that holds more tickets than one page may ask for", () => {
+  const f = passFixture("seat-pass-page", 2);
+  try {
+    f.accounting.openPass();
+    for (const id of f.keys) {
+      const child = f.accounting.get(id) as Child;
+      const source = f.accounting.source(child, "claude", `generation-of-${child.rowKey}`);
+      f.accounting.ingest(child, source, Array.from({ length: 256 }, (_, index) => ({ turnId: `turn-${index}`, status: "completed" as const, seq: index + 1, endOffset: index + 1 })));
+    }
+    expect(f.accounting.passDue()).toBe(true);
+    const held = f.accounting.page("ready", 20).map(row => row.key);
+    f.accounting.commitPass();
+    expect(held).toHaveLength(20);
+    expect(f.accounting.page("ready", 20).map(row => row.key)).toEqual(held);
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test("a process killed between two commits of a pass leaves whole queues and the lost polls are read again", async () => {
+  const f = passFixture("seat-pass-killed", 6);
+  const child = Bun.spawn([process.execPath, "-e", `
+    const { SeatTickAccounting } = await import(${JSON.stringify(path.join(import.meta.dir, "seatTickAccounting.ts"))});
+    const accounting = new SeatTickAccounting(${JSON.stringify(f.filename)}, "project");
+    const poll = ${pollOnce.toString()};
+    const keys = ${JSON.stringify(f.keys)};
+    accounting.openPass();
+    for (const id of keys.slice(0, 3)) poll(accounting, id, "turn-one");
+    accounting.commitPass();
+    for (const id of keys.slice(3)) poll(accounting, id, "turn-one");
+    if (accounting.passAge() === null) throw new Error("nothing was held");
+    process.kill(process.pid, "SIGKILL");
+  `], { env: peerEnvironment(f.dir), stdout: "pipe", stderr: "pipe" });
+  try {
+    // A slow disk may log a lock wait here; an error of the script exits by itself, unkilled.
+    const [error] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+    expect(child.signalCode, error).toBe("SIGKILL");
+    const reopened = new SeatTickAccounting(f.filename, "project");
+    expectQueuesWhole(reopened, 6);
+    expect(reopened.ready(100).map(row => row.child)).toEqual(f.keys.slice(0, 3));
+    for (const id of f.keys.slice(3)) expect(reopened.source(reopened.get(id) as Child, "claude", `generation-of-${(reopened.get(id) as Child).rowKey}`).cursor.offset).toBe(0);
+    // The next check polls everyone; the kept outcomes are not owed twice.
+    reopened.openPass();
+    for (const id of f.keys) pollOnce(reopened, id, "turn-one");
+    reopened.commitPass();
+    expect(new SeatTickAccounting(f.filename, "project").ready(100).map(row => row.child)).toEqual(f.keys);
+    expectQueuesWhole(reopened, 6);
+  } finally { if (child.exitCode === null && child.signalCode === null) { child.kill(); await child.exited; } fs.rmSync(f.dir, { recursive: true, force: true }); }
+}, 15_000);
+
+test("a pass another controller overtook is refused whole, and that controller's rows stand", () => {
+  const f = passFixture("seat-pass-overtaken", 3);
+  try {
+    const other = new SeatTickAccounting(f.filename, "project");
+    const overtake = (hold: () => void, move: () => void) => {
+      f.accounting.openPass();
+      hold();
+      move();
+      const stands = JSON.stringify(rowsOf(other));
+      expect(() => f.accounting.commitPass()).toThrow(SeatTickPassConflictError);
+      expect(JSON.stringify(rowsOf(other))).toBe(stands);
+      expect(f.accounting.passAge()).toBeNull();
+    };
+    // A poll takes a sequence number.
+    overtake(() => pollOnce(f.accounting, f.keys[0]!, "turn-mine"), () => pollOnce(other, f.keys[1]!, "turn-theirs"));
+    // A promotion takes one too, at the head of the queue, where it meets no row of this pass.
+    overtake(() => pollOnce(f.accounting, f.keys[0]!, "turn-mine"), () => other.promote(other.get(f.keys[1]!) as Child));
+    // The project's own state takes none; the moved revision is what refuses.
+    overtake(() => pollOnce(f.accounting, f.keys[2]!, "turn-mine"), () => other.writeState({ ...other.readState(), quietSince: "2026-09-05T10:00:00.000Z" }));
+    expect(other.ready(10).map(row => row.tuple.at(-1))).toEqual(["turn-theirs"]);
+    // The instance works on from what the other one left.
+    pollOnce(f.accounting, f.keys[0]!, "turn-again");
+    f.accounting.commitPass();
+    expect(other.ready(10).map(row => row.tuple.at(-1))).toEqual(["turn-theirs", "turn-again"]);
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
+}, 15_000);
+
+test("a pass keeps the wake another process prepared while it was open", () => {
+  const f = passFixture("seat-pass-wake", 1);
+  try {
+    const other = new SeatTickAccounting(f.filename, "project");
+    f.accounting.openPass();
+    pollOnce(f.accounting, f.keys[0]!, "turn-one");
+    const wake = { clientMessageId: "while-open", conversationId: CONVERSATION, seatEpoch: 1, operationId: null,
+      commit: { proposal: false, reasons: [], fingerprint: "one", eventsThrough: 0, children: [] } };
+    expect(other.prepare(other.readState(), wake)).toBe(true);
+    // The pass is still held, so a wake write on the same instance is refused.
+    expect(() => f.accounting.cancelUndispatched(wake)).toThrow("open queue pass");
+    expect(() => f.accounting.commitPass()).toThrow(SeatTickPassConflictError);
+    expect(other.readState().outstandingWake).toEqual(wake);
+    expect(other.ready(10)).toHaveLength(0);
+    // The next pass opens on the row that carries the wake, and leaves it there.
+    pollOnce(f.accounting, f.keys[0]!, "turn-one");
+    f.accounting.commitPass();
+    expect(other.readState().outstandingWake).toEqual(wake);
+    expect(other.ready(10)).toHaveLength(1);
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+const wakeFor = (children: string[]) => ({ clientMessageId: "named-wake", conversationId: CONVERSATION, seatEpoch: 1, operationId: null,
+  commit: { proposal: false, reasons: [], fingerprint: "one", eventsThrough: 0, children } });
+const LAND = `return accounting.settle("named-wake", { ...accounting.readState(), lastWakeAt: "2026-09-05T12:00:00.000Z" }, "landed");`;
+/** Run `move` once, right after this instance's stored read of `id` returned. */
+function afterStoredRead(accounting: SeatTickAccounting, id: string, move: () => void): () => void {
+  const store = accounting.collection;
+  const read = store.get.bind(store);
+  let moved = false;
+  store.get = (wanted) => {
+    const row = read(wanted);
+    if (wanted === id && !moved) { moved = true; move(); }
+    return row;
+  };
+  return () => { store.get = read; expect(moved).toBe(true); };
+}
+
+test("a wake another process lands after a pass read its outcome stays landed", () => {
+  const f = passFixture("seat-pass-landed", 1);
+  try {
+    pollOnce(f.accounting, f.keys[0]!, "turn-one");
+    const outcome = f.accounting.ready(1)[0]!;
+    expect(f.accounting.prepare(f.accounting.readState(), wakeFor([outcome.identity]))).toBe(true);
+    f.accounting.openPass();
+    // The other process acknowledges between this pass's read of the owed row and its move of it.
+    const restore = afterStoredRead(f.accounting, outcome.key, () => expect(peer<boolean>(f.dir, f.filename, "project", LAND)).toBe(true));
+    try { f.accounting.defer(outcome); } finally { restore(); }
+    expect(() => f.accounting.commitPass()).toThrow(SeatTickPassConflictError);
+    const left = peer<{ status: string; landingKey: string; tickets: number; outstanding: unknown }>(f.dir, f.filename, "project", `
+      const { status, landingKey } = accounting.get(${JSON.stringify(outcome.key)});
+      return { status, landingKey, tickets: accounting.page("ready", 10).length, outstanding: accounting.readState().outstandingWake };`);
+    expect(left).toEqual({ status: "acknowledged", landingKey: "named-wake", tickets: 0, outstanding: null });
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
+}, 30_000);
+
+test("a child read before the first move of a pass keeps what another writer stamped on it since", () => {
+  const f = passFixture("seat-pass-read-first", 1);
+  try {
+    pollOnce(f.accounting, f.keys[0]!, "turn-one");
+    const outcome = f.accounting.ready(1)[0]!;
+    expect(f.accounting.prepare(f.accounting.readState(), wakeFor([outcome.identity]))).toBe(true);
+    const other = new SeatTickAccounting(f.filename, "project");
+    f.accounting.openPass();
+    const child = f.accounting.get(f.keys[0]!) as Child;
+    expect(other.settle("named-wake", { ...other.readState(), lastWakeAt: "2026-09-05T12:00:00.000Z" }, "landed")).toBe(true);
+    f.accounting.ingest(child, null, []);
+    expect(() => f.accounting.commitPass()).toThrow(SeatTickPassConflictError);
+    expect((other.get(f.keys[0]!) as Child).harvestedEpoch).toBe(1);
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
+}, 15_000);
+
+test("a row a pass found absent and another process then wrote refuses the pass", () => {
+  // A wake from before outcomes were rows names the conversation; its landing writes the legacy row.
+  const f = passFixture("seat-pass-absent", 1, { ...emptySeatTickState(), outstandingWake: wakeFor(["conversation_child_0"]) });
+  try {
+    const legacy = ["legacy", "project", "conversation_child_0"].join("/");
+    f.accounting.openPass();
+    const fail = () => f.accounting.ingest(f.accounting.get(f.keys[0]!) as Child, null, [], true);
+    const restore = afterStoredRead(f.accounting, legacy, () => expect(peer<boolean>(f.dir, f.filename, "project", LAND)).toBe(true));
+    try { fail(); } finally { restore(); }
+    expect(() => f.accounting.commitPass()).toThrow(SeatTickPassConflictError);
+    expect(f.accounting.collection.get(legacy)).toMatchObject({ kind: "legacy", reconciled: true });
+    // Read again, the outcome carries the doubt that landing left.
+    fail();
+    f.accounting.commitPass();
+    expect(f.accounting.collection.snapshot().flatMap(row => row.kind === "outcome" ? [row.gap] : [])).toEqual(["legacy-delivery-ambiguous"]);
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
+}, 30_000);
+
+test("a ticket from a refused pass moves nothing once its key belongs to another child", () => {
+  const f = passFixture("seat-pass-stale", 2, emptySeatTickState(), "running");
+  try {
+    const other = new SeatTickAccounting(f.filename, "project");
+    const [mine, theirs] = f.keys as [string, string];
+    const kept = () => {
+      const child = other.get(theirs) as Child;
+      return [other.get(child.pollKey!), other.get(child.runningKey!)].map(row => row && "target" in row ? row.target : null);
+    };
+    f.accounting.openPass();
+    // Both sides take the same next numbers for different children.
+    f.accounting.rotateRunning([f.accounting.get((f.accounting.get(mine) as Child).runningKey!)!]);
+    f.accounting.promote(f.accounting.get(mine) as Child);
+    const stale = f.accounting.get(mine) as Child;
+    const tickets = [f.accounting.get(stale.pollKey!)!, f.accounting.get(stale.runningKey!)!] as const;
+    other.rotateRunning([other.get((other.get(theirs) as Child).runningKey!)!]);
+    other.promote(other.get(theirs) as Child);
+    const claimed = other.get(theirs) as Child;
+    expect([claimed.pollKey, claimed.runningKey]).toEqual([stale.pollKey, stale.runningKey]);
+    expect(() => f.accounting.commitPass()).toThrow(SeatTickPassConflictError);
+    const before = JSON.stringify(rowsOf(other));
+    f.accounting.drop(tickets[0]);
+    f.accounting.rotateRunning([tickets[1]]);
+    f.accounting.ingest(stale, null, [], true);
+    f.accounting.rotateCold([stale]);
+    f.accounting.commitPass();
+    expect(kept()).toEqual([theirs, theirs]);
+    expect(JSON.stringify(rowsOf(other))).toBe(before);
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
+}, 15_000);
+
+test("a commit the database refuses leaves the pass for the retry", () => {
+  const f = passFixture("seat-pass-refused", 2);
+  try {
+    f.accounting.openPass();
+    for (const id of f.keys) pollOnce(f.accounting, id, "turn-one");
+    injectStateWriteFaultForTests({ site: "commit", collection: "seat-tick-v3", times: 1, error: new Error("commit refused") });
+    expect(() => f.accounting.commitPass()).toThrow("commit refused");
+    expect(new SeatTickAccounting(f.filename, "project").ready(10)).toHaveLength(0);
+    f.accounting.commitPass();
+    expect(new SeatTickAccounting(f.filename, "project").ready(10)).toHaveLength(2);
+    expectQueuesWhole(f.accounting, 2);
+  } finally { injectStateWriteFaultForTests(null); fs.rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test("a state write that changes nothing is skipped, and never against another process's change", () => {
+  const f = passFixture("seat-state-unchanged", 1);
+  try {
+    const other = new SeatTickAccounting(f.filename, "project");
+    f.accounting.writeState({ ...f.accounting.readState(), quietSince: "2026-09-05T10:00:00.000Z" });
+    const revision = f.accounting.collection.revision();
+    const mine = f.accounting.readState();
+    f.accounting.writeState(mine);
+    f.accounting.rotateCold([{ ...(f.accounting.get(f.keys[0]!) as Child), pollKey: "poll/project/gone" }]);
+    expect(f.accounting.collection.revision()).toBe(revision);
+    expect(f.accounting.readState()).toEqual(mine);
+    // The same rows as before, but another process has moved on: refused, not skipped.
+    other.writeState({ ...other.readState(), quietSince: "2026-09-05T11:00:00.000Z" });
+    expect(() => f.accounting.writeState(mine)).toThrow("stale");
+    // And writing the older value back over the newer one is a change.
+    f.accounting.writeState({ ...f.accounting.readState(), quietSince: "2026-09-05T10:00:00.000Z" });
+    expect(other.readState().quietSince).toBe("2026-09-05T10:00:00.000Z");
+    expect(other.collection.revision()).toBe(revision + 2);
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
 });

@@ -216,6 +216,7 @@ function stubFetch(): void {
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     const method = (init?.method ?? "GET").toUpperCase();
+    if (url === "/api/team") return Response.json({ mode: "solo", me: null, members: [], methods: {} });
     if (url.startsWith("/api/files")) {
       return Response.json({
         files: [...FILES, ...laterFiles],

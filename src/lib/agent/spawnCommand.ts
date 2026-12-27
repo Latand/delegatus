@@ -1,3 +1,4 @@
+import { admitQueuedWorker, workerAuthority } from "./workerAdmission";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { notifyLegatus } from "@/lib/monitor/seatAgenda";
@@ -107,7 +108,7 @@ import { launchRuntimeLabel, variantForParams } from "@/lib/roles/paramConfig";
 import { conversationRuntime } from "./conversationRuntime";
 import { AGENT_SPAWN_LINEAGE_ERROR, agentSpawnLineageError, authenticatedAgentSpawnCaller, isAgentInitiatedSpawn, mandatoryReviewsError, spawnLineageSelectorForCaller, type AuthenticatedSpawnCaller } from "@/app/api/spawn/admission";
 import { internalServiceClaim } from "@/lib/agent/callerClaims";
-import { CONTROL_REQUEST_HEADER, requestTime } from "@/lib/mcp/controlRequest";
+import { CONTROL_REQUEST_HEADER, SPAWN_ADMISSION_MS, requestTime } from "@/lib/mcp/controlRequest";
 import { spawnAccountErrorResponse } from "@/app/api/spawn/accountError";
 import { NoHealthyClaudeAccountError } from "@/lib/accounts/spawnHealth";
 import { attributeNamedAccountChoice } from "@/lib/accounts/accountOverrides";
@@ -241,6 +242,8 @@ export interface SpawnCommandDependencies {
   /** In-process autonomous callers recheck their admission hold under the
       account lock. Direct operator requests omit this callback. */
   autonomousAdmissionHeld?(): boolean;
+  /** Trusted in-process project work. Seat rotation also has a drain guard. */
+  projectWorker?: boolean;
   /** Trusted caller authorization, including replays and first-prompt delivery. */
   authorizeAutonomousLaunch?(): void;
   /** Trusted autonomous custody requires the interruptible structured host. */
@@ -618,6 +621,9 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   const requesterService = clientAttemptId && controlRequest && requestTime(controlRequest) !== null
     ? internalServiceClaim(req, { readOnly: true }) : null;
   const mcpDispatchId = requesterService?.claim === "valid" && requesterService.service === "mcp" ? controlRequest : null;
+  if (existingAttempt?.mcpDispatchId && existingAttempt.mcpDispatchId !== mcpDispatchId) {
+    return NextResponse.json({ error: "spawn attempt belongs to another request" }, { status: 409 });
+  }
   if (!explicitTitle && !derivedTitle && !existingAttempt) {
     return NextResponse.json({ error: SPAWN_TITLE_REQUIRED_ERROR }, { status: 400 });
   }
@@ -991,6 +997,14 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     if (dependencies.deployerGrant && !updatePanelGrant) {
       return NextResponse.json({ error: "The Update panel deploy grant does not match this launch" }, { status: 409 });
     }
+    const service = internalServiceClaim(req, { readOnly: true });
+    const delegated = Boolean(launcher.value || dependencies.projectWorker
+      || service.claim === "valid" && service.service === "mcp" && req.headers.get(VIEWER_AUTONOMOUS_SPAWN_HEADER) === "1");
+    const destination = delegated ? projectForCwd(fs.realpathSync.native(cwd)) : null;
+    if (delegated && (!destination || explicitProject && canonicalProject(explicitProject) !== canonicalProject(destination))) {
+      return NextResponse.json({ error: "delegated project must match its working directory" }, { status: 403 });
+    }
+    const authority = destination ? workerAuthority(launcher.value?.conversationId) : undefined;
     const canonicalSpawnRequest = (
       accountId: string,
       launchProfile: ReturnType<typeof emptyLaunchProfile>,
@@ -1022,6 +1036,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         ? { kind: "agent", conversationId: authenticatedCaller.conversationId }
         : { kind: "operator" },
       launcher: launcher.value,
+      ...(destination ? { workerProject: destination, workerAuthority: authority } : {}),
       launchProfile,
       clientAttemptId,
       ...(mcpDispatchId ? { mcpDispatchId } : {}),
@@ -1067,6 +1082,13 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     });
     const beginAccountSpawnRequest = async (request: SpawnRequest, guard?: () => void) => {
       try { return await registry.beginSpawnRequestAsync(request, () => {
+        // Both normal and pinned-account preflight reservations enter here.
+        // Rechecks after reservation must still admit membership and replay.
+        if (mcpDispatchId && clientAttemptId?.startsWith("mcp_spawn_")
+          && (Date.now() >= requestTime(mcpDispatchId)! + SPAWN_ADMISSION_MS || registry.spawnAdmissionDecision(clientAttemptId))
+          && !registry.spawnReceiptForClientAttempt(clientAttemptId)) {
+          throw new SpawnAdmissionFenceConflictError();
+        }
         dependencies.assertLaunchReservation?.();
         guard?.();
       }); }
@@ -1637,7 +1659,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       });
     };
     const persistStructuredPayload = async (receipt: SpawnReceipt): Promise<SpawnReceipt> => {
-      if (receipt.queuedPinnedSpawn) return receipt;
+      if (receipt.queuedPinnedSpawn) return admitQueuedWorker(registry, receipt, Date.now());
       let imageRefs: StructuredImageRef[];
       try { imageRefs = dependencies.storeImages(images); }
       catch (error) { throw new RuntimeImageStorageError(error instanceof Error ? error.message : String(error)); }
@@ -1655,7 +1677,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         }, receipt.launchProfile.title ?? launchTitle);
       });
       signalOperatorLaunch(queued);
-      return queued;
+      return admitQueuedWorker(registry, queued, now);
     };
     if (begun.kind === "replay") {
       const structured = identityMaterializationFence(registry.readOnlySnapshot()).isStructured(queuedReceipt);
@@ -1712,6 +1734,9 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
             }
             throw new RuntimeImageStorageError(error instanceof Error ? error.message : String(error));
           }
+          if (receipt.workerHold || receipt.workerProject && !receipt.admissionOwner) {
+            return NextResponse.json(withAccountOverride(spawnResponseForReceipt(receipt)), { status: 202 });
+          }
           deferStructuredSpawn({ ...receipt, admissionOwner: admission.receipt.admissionOwner }, runtimeClient, receipt.queuedPinnedSpawn!.imageRefs);
         }
       }
@@ -1758,9 +1783,12 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     const runtimeClient = dependencies.runtimeHostClient();
     if (!runtimeClient) throw new Error("structured spawn runtime host is unavailable");
     const receipt = await persistStructuredPayload(begun.receipt);
+    if (receipt.workerHold || receipt.workerProject && !receipt.admissionOwner) {
+      return NextResponse.json(withAccountOverride(spawnResponseForReceipt(receipt)), { status: 202 });
+    }
     deferStructuredSpawn({ ...receipt, admissionOwner: begun.receipt.admissionOwner }, runtimeClient, receipt.queuedPinnedSpawn!.imageRefs);
     return NextResponse.json(
-      withAccountOverride(spawnResponseForReceipt(begun.receipt, begun.receipt.artifactPath, {
+      withAccountOverride(spawnResponseForReceipt(receipt, receipt.artifactPath, {
         structured: true,
       })),
       { status: 202 },

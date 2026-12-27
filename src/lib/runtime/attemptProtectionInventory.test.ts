@@ -58,3 +58,29 @@ test("inventory writers reject paths their recovery reader cannot admit", () => 
     expect(writer.pending()).toBe(f.original);
   } finally { writer.close(); }
 });
+
+test("partial listing pages commit their cursor with children and marker bytes", () => {
+  const f = fixture(), marker = path.join(f.original, ".git");
+  fs.writeFileSync(marker, "pointer");
+  const generation = version(f.original);
+  const writer = new AttemptProtectionInventory(f.original, generation);
+  writer.record(f.original, generation, true, [f.child], new Map([[marker, {
+    version: version(marker), content: fs.readFileSync(marker),
+  }]]), "first");
+  writer.close();
+  const reader = new AttemptProtectionInventory(f.original, generation);
+  try {
+    expect(reader.pending()).toBe(f.original);
+    expect(reader.listing(f.original, generation)).toBe("first");
+    expect(() => reader.listing(f.original, "changed")).toThrow("listing changed");
+    expect(() => reader.record(f.original, generation, true, [f.trash], new Map(), "second")).toThrow("escaped its root");
+    expect(reader.listing(f.original, generation)).toBe("first");
+    reader.record(f.original, generation, true, [], new Map());
+    expect(reader.listing(f.original, generation)).toBeUndefined();
+    expect(reader.pending()).toBe(f.child);
+    reader.record(f.child, version(f.child), true, [], new Map());
+    const markers = new Map<string, ProtectionMarker>();
+    reader.load(new Map(), [], markers, () => {});
+    expect(markers.get(marker)?.content).toEqual(fs.readFileSync(marker));
+  } finally { reader.close(); }
+});

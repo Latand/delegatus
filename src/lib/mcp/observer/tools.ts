@@ -1,6 +1,7 @@
 import type { LifecycleEvent } from "@/lib/lifecycle/journal";
 import type { CachedPullRequest } from "@/lib/forge/workLinks";
 import type { BoardTask } from "@/lib/tasks/types";
+import type { WorkspaceRecords } from "@/lib/team/workspaceRecords";
 
 /*
  * The observer tools (docs/design/observer-mcp-oauth.md §5): ten reads for a
@@ -29,6 +30,8 @@ export const OBSERVER_WRAPPED_MCP_TOOLS = ["list_tasks", "get_task", "get_orches
 export interface ObserverPrincipal {
   memberId: string;
   owner: boolean;
+  /** What of a task, a lane or an account the member reads; the owner reads all of it. */
+  records: WorkspaceRecords;
   /** Whether the member may read this project: `workspaceScope(member).access()`. */
   allows(project: string | null | undefined): boolean;
   /** Whether the member may read this project's orchestrator transcript. */
@@ -46,7 +49,9 @@ export interface ObserverSources {
   projects(): Promise<ObserverProjectRow[]>;
   listTasks(args: Record<string, unknown>): Promise<Record<string, unknown>>;
   getTask(args: Record<string, unknown>): Promise<Record<string, unknown>>;
-  needsYou(project: string, cursor: string | undefined): Promise<Record<string, unknown>>;
+  /** The links of a card, from the lanes the reader sees. */
+  workLinks(task: BoardTask, records: WorkspaceRecords): Promise<unknown>;
+  needsYou(project: string, cursor: string | undefined, records: WorkspaceRecords): Promise<Record<string, unknown>>;
   tasks(): Promise<readonly BoardTask[]>;
   legatusDecisions(limit: number, before?: { at: string; reviewId: string }): Promise<{ decisions: Array<Record<string, unknown> & { at: string; reviewId: string; project: string | null }>; nextBefore: string | null }>;
   legatusScreen(allows: (project: string) => boolean, owner: boolean): Promise<unknown>;
@@ -93,8 +98,16 @@ function requireProject(principal: ObserverPrincipal, args: Args): string {
 
 const firstLine = (value: string, max = 160) => value.split("\n", 1)[0]!.slice(0, max);
 
+type JoinedTask = BoardTask & { pipelineIds?: string[] };
+
+/** A card as this reader sees it. The Viewer's own reads join it from every
+    lane that carries it, whatever project the lane belongs to. */
+function readable(task: JoinedTask, { records }: ObserverPrincipal): JoinedTask {
+  return { ...records.task(task), ...(task.pipelineIds ? { pipelineIds: records.laneIds(task.pipelineIds) } : {}) };
+}
+
 /** The compact card row: list_tasks' row plus what a person asks about a card. */
-export function cardRow(task: BoardTask & { pipelineIds?: string[] }) {
+export function cardRow(task: JoinedTask) {
   return {
     id: task.id,
     project: task.project,
@@ -139,10 +152,10 @@ export async function callObserverTool(name: ObserverToolName, args: Args, princ
         ...(text(args.cursor, "cursor", 4096) ? { cursor: args.cursor } : {}),
         limit: limit(args.limit, 50, 200), full: true,
       });
-      const tasks = Array.isArray(payload.tasks) ? payload.tasks as Array<BoardTask & { pipelineIds?: string[] }> : [];
+      const tasks = Array.isArray(payload.tasks) ? payload.tasks as JoinedTask[] : [];
       /* The full rows are read so the card row can carry hold, dueAt and
          statusBy; a member never sees a row outside their workspaces. */
-      const cards = tasks.filter((task) => principal.allows(task.project)).map(cardRow);
+      const cards = tasks.filter((task) => principal.allows(task.project)).map((task) => cardRow(readable(task, principal)));
       return { cards, count: cards.length, ...pageFields(payload) };
     }
 
@@ -152,17 +165,18 @@ export async function callObserverTool(name: ObserverToolName, args: Args, princ
       let payload: Record<string, unknown>;
       try { payload = await sources.getTask({ taskId }); }
       catch { throw new ObserverRefusal("no such card, or it is outside your workspaces"); }
-      const task = payload.task as BoardTask | undefined;
+      const task = payload.task as JoinedTask | undefined;
       if (!task || !principal.allows(task.project)) throw new ObserverRefusal("no such card, or it is outside your workspaces");
-      return { taskId, task, ...(payload.workLinks ? { workLinks: payload.workLinks } : {}) };
+      const workLinks = principal.owner ? payload.workLinks : await sources.workLinks(task, principal.records);
+      return { taskId, task: readable(task, principal), ...(workLinks ? { workLinks } : {}) };
     }
 
     case "list_waiting_on_owner": {
       const project = requireProject(principal, args);
-      const needsYou = await sources.needsYou(project, text(args.cursor, "cursor", 512));
+      const needsYou = await sources.needsYou(project, text(args.cursor, "cursor", 512), principal.records);
       const heldByOwner = (await sources.tasks())
         .filter((task) => task.project === project && task.status !== "done" && task.hold?.kind === "operator")
-        .map(cardRow);
+        .map((task) => cardRow(readable(task, principal)));
       return { project, needsYou, heldByOwner, heldByOwnerCount: heldByOwner.length };
     }
 
@@ -184,7 +198,7 @@ export async function callObserverTool(name: ObserverToolName, args: Args, princ
         for (const row of page.decisions) {
           if (since && row.at < since) { exhausted = true; break; }
           before = { at: row.at, reviewId: row.reviewId };
-          if (principal.owner || (row.project && principal.allows(row.project))) decisions.push(row);
+          if (principal.owner || (row.project && principal.allows(row.project))) decisions.push(principal.records.answer(row.project, row, { id: row.taskId as string | null }));
           if (decisions.length >= pageSize) break;
         }
         if (!page.nextBefore) exhausted = true;
@@ -205,7 +219,7 @@ export async function callObserverTool(name: ObserverToolName, args: Args, princ
       const full = args.full === true;
       const payload = await sources.conversationMessages({ conversationId, limit: limit(args.limit, 20, 100), maxChars: full ? 16_000 : 600,
         kinds: ["message"], roles: ["user", "assistant"], ...(text(args.cursor, "cursor", 4096) ? { cursor: args.cursor } : {}) });
-      return { project, conversationId, truncatedAt: full ? null : 600, ...payload };
+      return { project, conversationId, truncatedAt: full ? null : 600, ...principal.records.answer(project, payload, { own: [conversationId] }) };
     }
 
     case "events_since": {
@@ -221,7 +235,7 @@ export async function callObserverTool(name: ObserverToolName, args: Args, princ
       const matched = journal.events.filter((event) => event.seq > afterSeq && (!since || event.at >= since)
         && (!project || event.project === project) && (!pipelineId || event.pipelineId === pipelineId) && (!type || event.type === type)
         && (principal.owner || (event.project !== null && principal.allows(event.project))));
-      const events = matched.slice(0, pageSize);
+      const events = matched.slice(0, pageSize).map((event) => principal.records.answer(event.project, event, { id: event.pipelineId }));
       return { events, count: events.length, remaining: matched.length - events.length,
         nextAfterSeq: events.at(-1)?.seq ?? afterSeq, journalSeq: journal.lastSeq };
     }

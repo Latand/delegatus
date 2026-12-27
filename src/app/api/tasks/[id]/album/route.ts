@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { clampAlbumLimit, markTaskAlbumSeen, parseAlbumSince, readTaskAlbum, type AlbumPage } from "@/lib/taskAlbum/album";
-import { productionAlbumDeps } from "@/lib/taskAlbum/world";
+import { productionAlbumDeps, requestAlbumDeps } from "@/lib/taskAlbum/world";
 import type { ApiError } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -24,7 +24,7 @@ async function workspaceGET(req: NextRequest, context: TaskRouteContext): Promis
   const rejection = rejectCrossOrigin(req);
   if (rejection) return rejection;
   const { id } = await context.params;
-  const deps = productionAlbumDeps();
+  const deps = requestAlbumDeps(req, productionAlbumDeps());
   if (!deps.world.task(id)) return NextResponse.json({ error: "task not found" }, { status: 404 });
   const page = await readTaskAlbum(id, {
     cursor: req.nextUrl.searchParams.get("cursor"),
@@ -40,7 +40,7 @@ async function workspacePOST(req: NextRequest, context: TaskRouteContext): Promi
   const rejection = rejectCrossOrigin(req);
   if (rejection) return rejection;
   const { id } = await context.params;
-  const deps = productionAlbumDeps();
+  const deps = requestAlbumDeps(req, productionAlbumDeps());
   if (!deps.world.task(id)) return NextResponse.json({ error: "task not found" }, { status: 404 });
   const body = (await req.json().catch(() => null)) as { through?: unknown } | null;
   const lastOpenedAt = markTaskAlbumSeen(id, body?.through, deps);

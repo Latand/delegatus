@@ -23,7 +23,7 @@ export interface NeedsYouReadSources {
   decision(signal: AbortSignal): Promise<AutoView["decision"]>;
   locale(signal: AbortSignal): Promise<Locale>;
 }
-const productionSources: NeedsYouReadSources = {
+export const productionSources: NeedsYouReadSources = {
   seat: async project => orchestratorSeatFor(project).active?.conversationId ?? null,
   board: async signal => (await import("@/app/api/files/operatorProjection")).operatorBoardRepresentation(signal),
   tasks: async signal => { const store = await import("@/lib/tasks/store"); signal.throwIfAborted(); return store.loadTasksForList(); },

@@ -6091,6 +6091,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "kanban.progress.needs": "{stage} чекає на вас",
   "kanban.progress.live": "{stage} {state}",
   "kanban.progress.cpuQueue": "Чекає черги CPU · {position}-й · чекає {minutes} хв · {priority}",
+  "kanban.progress.worker": "Чекає на вільне місце для агента",
   "kanban.progress.cpuPressure": "Стримує навантаження CPU · {position}-й у черзі CPU · чекає {minutes} хв · {priority}",
   "kanban.progress.cpuQueueStalled": "Черга CPU стоїть · {position}-й · нічого не стартувало {minutes} хв · {priority}",
   "kanban.progress.failed": "{stage} не пройшов · зупинено",

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 
+import { sizedJson } from "@/lib/http/gzipResponse";
 import { tokensMatch } from "@/lib/authToken";
 import { agentCapabilityClaim, internalServiceClaim } from "@/lib/agent/callerClaims";
 import { composerUploadOwner } from "@/lib/composerUploads";
@@ -11,28 +12,32 @@ import { MEMBER_COOKIE, verifySessionValue } from "./sessions";
 import { existingTeamStore } from "./store";
 import { memberTranscriptProject, workspaceScope } from "./workspaceAccess";
 import type { ImageReach } from "./workspaceExecution";
+import { MEMBER_ANSWER_ROUTES, MEMBER_REFUSAL_ROUTES } from "./workspaceRoutes";
 import { conversationWorkspacePrincipal, MEMBER_WORKSPACE_SET, workspacePrincipalAccess } from "./workspacePrincipal";
 import { agentRegistry } from "@/lib/agent/registry";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { currentLegatusSeat, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
-import { openCodeSessionId } from "@/lib/scanner/opencodeNative";
 
 type Scope = ReturnType<typeof workspaceScope>;
 type Context = { params?: Promise<Record<string, string>> };
 
 export function workspaceDenied(check = "route-target"): NextResponse<never> {
-  return NextResponse.json({ error: `workspace access denied (${check})`, code: "workspace_forbidden", check }, { status: 403 }) as NextResponse<never>;
+  const body = { error: `workspace access denied (${check})`, code: "workspace_forbidden", check };
+  return sizedJson(NextResponse.json(body, { status: 403 }), body) as NextResponse<never>;
 }
 
 /** Read the cookie directly: a member's bearer header never upgrades their role. */
-export function requestWorkspaceScope(request: Request): Scope | null {
+export function requestWorkspaceScope(request: Request, onAgent?: () => void): Scope | null {
   const store = existingTeamStore();
   if (!store?.hasActiveOwner()) {
-    if (agentCapabilityClaim(request) === "valid" && conversationWorkspacePrincipal((id: string) => agentRegistry().conversation(id as `conversation_${string}`), callerConversationId(request), store))
+    const agent = agentCapabilityClaim(request) === "valid";
+    if (agent) onAgent?.();
+    if (agent && conversationWorkspacePrincipal((id: string) => agentRegistry().conversation(id as `conversation_${string}`), callerConversationId(request), store))
       throw new WorkspaceRefusal("workspace authority is unavailable");
     return null;
   }
   if (agentCapabilityClaim(request) === "valid") {
+    onAgent?.();
     const principal = conversationWorkspacePrincipal((id: string) => agentRegistry().conversation(id as `conversation_${string}`), callerConversationId(request), store);
     if (!principal) return null;
     const scope = workspaceScope(store, principal.memberId);
@@ -57,27 +62,8 @@ export function requestWorkspaceScope(request: Request): Scope | null {
 
 /** Resolve authority from persisted ownership before accepting a caller's hint. */
 export async function workspaceConversationResolver(options?: { skipColdKeyInitialization?: boolean }): Promise<(identity: string) => string | null> {
-  const [{ agentRegistry }, { conversationProjectKey }, { conversationCatalogEntry }] = await Promise.all([
-    import("@/lib/agent/registry"), import("@/lib/accounts/conversationProject"), import("@/lib/scanner/conversationCatalog"),
-  ]);
-  return identity => {
-    if (openCodeSessionId(identity)) {
-      const entry = conversationCatalogEntry(identity);
-      return entry?.engine === "opencode" ? entry.project : null;
-    }
-    const registry = agentRegistry();
-    if (identity.startsWith("spawn:")) {
-      const receipt = registry.spawnReceipt(identity.slice(6));
-      const owner = receipt ? registry.conversation(receipt.conversationId, options) : null;
-      return receipt ? conversationProjectKey(owner?.projectOwnership, receipt.launchProfile) : null;
-    }
-    const conversation = identity.startsWith("conversation_")
-      ? registry.conversation(identity as `conversation_${string}`, options)
-      : registry.conversationForPath(identity, options);
-    const profile = conversation?.generations.at(-1)?.launchProfile ?? registry.launchProfileForPath(identity, options);
-    const entry = conversationCatalogEntry(identity);
-    return conversationProjectKey(conversation?.projectOwnership, profile, entry ? { project: entry.project } : {});
-  };
+  const { conversationProjectOf } = await import("./conversationProjects");
+  return identity => conversationProjectOf(identity, options);
 }
 
 export async function workspaceConversationProject(identity: string): Promise<string | null> {
@@ -162,8 +148,9 @@ const ATTACHMENT_JSON_ROUTES = new Set([
   "/api/runtime/inject", "/api/runtime/queue", "/api/orchestrator/ghost", "/api/spawn",
 ]);
 
-/** Every supplied resource is checked, including copied parents and nested targets. */
-async function targetProjects(route: string, request: Request, ctx?: Context): Promise<(string | null)[]> {
+/** Every supplied resource is checked, including copied parents and nested
+ * targets. `named` collects the conversations the request names. */
+async function targetProjects(route: string, request: Request, ctx?: Context, named: string[] = []): Promise<(string | null)[]> {
   const url = new URL(request.url);
   if (route === "/api/files" && url.searchParams.get("view") === "storage-health") return [null];
   const projects: (string | null)[] = [];
@@ -222,7 +209,12 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     }
     if ((key === "keys" && route === "/api/attention/done") || (key === "done" && route === "/api/image")) {
       const { readDoneRows } = await import("@/lib/done/store");
-      projects.push(readDoneRows().find(row => row.key === value)?.project ?? null);
+      const row = readDoneRows().find(row => row.key === value) ?? null;
+      if (key === "done" && row) {
+        // The picture is served where the caller's own copy of the row shows it.
+        const [{ readableDoneItem }, { workspaceRecords }] = await Promise.all([import("./workspaceDone"), import("./workspaceRecords")]);
+        projects.push(readableDoneItem(workspaceRecords(request), row)?.frame ? row.project : null);
+      } else projects.push(row?.project ?? null);
     }
     if (key === "path" && ["/api/artifact", "/api/image"].includes(route)) {
       const { realpath } = await import("node:fs/promises");
@@ -254,7 +246,10 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
       projects.push(scope ? await taskInboxProject(scope, url.searchParams.get("taskId"), value) : null);
       return;
     }
-    if (["conversationId", "sourceConversationId", "seatConversationId", "parentConversationId", "parent", "supersedes", "reviews", "launcherConversationId", "path", "paths", "src", "srcPath", "transcriptPath", "voiceFor"].includes(key)) projects.push(await workspaceConversationProject(value));
+    if (["conversationId", "sourceConversationId", "seatConversationId", "parentConversationId", "parent", "supersedes", "reviews", "launcherConversationId", "path", "paths", "src", "srcPath", "transcriptPath", "voiceFor"].includes(key)) {
+      named.push(value);
+      projects.push(await workspaceConversationProject(value));
+    }
   };
   for (const [key, value] of url.searchParams) await check(key, value);
   if (!["GET", "HEAD"].includes(request.method) && !UPLOAD_ROUTES.has(route)) {
@@ -339,8 +334,32 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
   if (params?.id && route.startsWith("/api/pipelines/")) projects.push(await (
     ["/api/pipelines/[id]", "/api/pipelines/[id]/transcript"].includes(route) && ["GET", "HEAD"].includes(request.method)
       ? pipelineReadProject(params.id) : pipelineProject(params.id)));
+  if (params?.conversationId) named.push(params.conversationId);
   if (params?.conversationId) projects.push(await workspaceConversationProject(params.conversationId));
   return projects;
+}
+
+/** Whether the gate reads this response for the member, or the handler has. */
+const answersThroughGate = (route: string, response: Response): boolean =>
+  MEMBER_ANSWER_ROUTES.has(route) || (!response.ok && MEMBER_REFUSAL_ROUTES.has(route));
+
+/** A member's JSON answer without the accounts their project's list does not
+ * hold and without what it says of projects they do not read. One place for
+ * every route in `MEMBER_ANSWER_ROUTES`, whichever of its branches answered, and
+ * for every refusal of `MEMBER_REFUSAL_ROUTES`; an answer about several projects
+ * keeps the accounts that all of them list. `own` are the conversations the
+ * request named and `ctx` holds its lane or task, each of them admitted. */
+async function memberAnswer(response: Response, scope: Scope, projects: readonly (string | null)[], own: readonly string[], ctx?: Context): Promise<Response> {
+  if (!response.headers.get("content-type")?.includes("application/json")) return response;
+  const { workspaceRecordsFor } = await import("./workspaceRecords");
+  const records = workspaceRecordsFor(scope);
+  const id = (await ctx?.params)?.id ?? null;
+  let body: unknown = await response.json();
+  // A read across projects names none; its rows are filtered by the handler.
+  for (const project of new Set(projects.length ? projects : [null])) body = records.answer(project, body, { own, id });
+  const headers = new Headers(response.headers);
+  headers.delete("content-length");
+  return NextResponse.json(body, { status: response.status, headers });
 }
 
 /** Collections with a project field are filtered before encoding, never by client selection. */
@@ -350,24 +369,31 @@ export function filterWorkspaceRows<T extends { project?: string | null }>(scope
 
 /** Preserve the handler's signature and its existing test seams. The solo
  * fast path stays synchronous for synchronous handlers. */
-export function workspaceRoute<F extends (...args: never[]) => unknown>(route: string, handler: F, collection = false): F {
+export function workspaceRoute<F extends (...args: never[]) => unknown>(route: string, handler: F, collection = false,
+  onCaller?: (caller: "agent" | "member" | "owner", context: Parameters<F>[1]) => void,
+): F {
   const invoke = handler as unknown as (...args: unknown[]) => Response | Promise<Response>;
   const wrapped = (request: Request, ...args: unknown[]): Response | Promise<Response> => {
     let scope: Scope | null;
-    try { scope = requestWorkspaceScope(request); }
+    let agent = false;
+    try { scope = requestWorkspaceScope(request, onCaller && (() => { agent = true; })); }
     catch { return unavailable(); }
+    if (agent || !scope || scope.memberId) onCaller?.(agent ? "agent" : scope && !scope.owner ? "member" : "owner", args[0] as Parameters<F>[1]);
     // Only this exact read includes the owner/solo fast paths in the fence.
     // Capture before params, module loading or queue IO can yield authority.
     if (route === "/api/pipelines/[id]" && ["GET", "HEAD"].includes(request.method)) {
       const before = scopeSignature(scope);
       return (async () => {
         try {
-          if (scope && !scope.memberId) return NextResponse.json({ error: "sign in required", code: MEMBER_REQUIRED_CODE }, { status: 401 });
+          if (scope && !scope.memberId) return signInRequired();
           const projects = await targetProjects(route, request, args[0] as Context | undefined);
           const current = requestWorkspaceScope(request);
           if (before !== scopeSignature(current) || (current && !current.owner
             && (!projects.length || projects.some(project => current.access(project) === "none")))) return workspaceDenied("route-authority");
-          const response = await invoke(request, ...args);
+          let response = await invoke(request, ...args);
+          if (scope && !scope.owner && answersThroughGate(route, response)) {
+            response = await memberAnswer(response, requestWorkspaceScope(request) ?? scope, projects, [], args[0] as Context | undefined);
+          }
           if (before !== scopeSignature(requestWorkspaceScope(request))) {
             await response.body?.cancel();
             return workspaceDenied("route-response-authority");
@@ -379,9 +405,10 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
     }
     if (!scope || scope.owner) return invoke(request, ...args);
     // A request without a live session gets the team gate's sign-in refusal.
-    if (!scope.memberId) return NextResponse.json({ error: "sign in required", code: MEMBER_REQUIRED_CODE }, { status: 401 });
+    if (!scope.memberId) return signInRequired();
     return (async () => {
       let projects: (string | null)[];
+      const named: string[] = [];
       const read = ["GET", "HEAD"].includes(request.method) || ["/api/logs", "/api/attention/needs-you", "/api/prototype-reviews/read", "/api/secret-requests/read", "/api/spawn/validate", "/api/recorded-check"].includes(route);
       const managerWrite = route === "/api/projects/settings" && request.method === "PUT"
         || ["/api/projects/cloud-environments", "/api/projects/claude-cloud-tasks"].includes(route) && request.method === "POST";
@@ -393,7 +420,7 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
           && !!legatusProject && project === legatusProject && scope!.workspaces.length > 0 && scope!.projectFilter.allowed.length > 0)
           && (!managerWrite || ["owner", "manager"].includes(scope!.access(project)));
       try {
-        projects = await targetProjects(route, request, args[0] as Context | undefined);
+        projects = await targetProjects(route, request, args[0] as Context | undefined, named);
         if (projects.some(project => !permitted(project)) || (!projects.length && !collection)) return workspaceDenied();
         scope = requestWorkspaceScope(request);
         if (!scope || projects.some(project => !permitted(project))) return workspaceDenied();
@@ -405,7 +432,10 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
       }
       try {
         const before = read ? scopeSignature(scope) : null;
-        const response = await invoke(request, ...args);
+        let response = await invoke(request, ...args);
+        if (answersThroughGate(route, response)) {
+          response = await memberAnswer(response, requestWorkspaceScope(request) ?? scope, projects, named, args[0] as Context | undefined);
+        }
         if (read && before !== scopeSignature(requestWorkspaceScope(request))) {
           await response.body?.cancel();
           return workspaceDenied("route-response-authority");
@@ -418,12 +448,18 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
   return Object.assign(wrapped, handler) as unknown as F;
 }
 
-function scopeSignature(scope: Scope | null): string {
+export function scopeSignature(scope: Scope | null): string {
   return JSON.stringify(scope ? [scope.memberId, scope.owner, scope.workspaces.map(workspace => workspace.id), scope.projectFilter] : null);
 }
 
+function signInRequired() {
+  const body = { error: "sign in required", code: MEMBER_REQUIRED_CODE };
+  return sizedJson(NextResponse.json(body, { status: 401 }), body);
+}
+
 function unavailable(): NextResponse {
-  return NextResponse.json({ error: "workspace authorization unavailable", code: "team_store_unavailable" }, { status: 503 });
+  const body = { error: "workspace authorization unavailable", code: "team_store_unavailable" };
+  return sizedJson(NextResponse.json(body, { status: 503 }), body);
 }
 
 export class WorkspaceRefusal extends Error {}

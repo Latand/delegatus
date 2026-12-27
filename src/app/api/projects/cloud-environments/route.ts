@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { workspaceRoute } from "@/lib/team/workspaceRoute";
+import { requestAccounts } from "@/lib/team/workspaceRecords";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { cloudEnvironmentActor } from "@/lib/projects/cloudEnvironmentAuthority";
@@ -23,7 +24,10 @@ async function workspaceGET(request: NextRequest) {
     .safeParse(Object.fromEntries(params));
   if (!parsed.success) return NextResponse.json({ error: "invalid Cloud environment request" }, { status: 400, headers });
   try {
-    return NextResponse.json({ ok: true, project: canonicalProject(parsed.data.project), ...readCloudEnvironmentBindings(parsed.data.project, parsed.data) }, { headers });
+    const seen = requestAccounts(request, parsed.data.project);
+    const page = readCloudEnvironmentBindings(parsed.data.project, parsed.data);
+    return NextResponse.json({ ok: true, project: canonicalProject(parsed.data.project), ...page,
+      bindings: page.bindings.filter(row => !seen || seen.shows("codex", row.accountId)) }, { headers });
   } catch { return NextResponse.json({ error: "Cloud environment bindings are unreadable" }, { status: 503, headers }); }
 }
 async function workspacePOST(request: NextRequest) {

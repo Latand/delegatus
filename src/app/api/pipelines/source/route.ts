@@ -14,6 +14,7 @@ import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { loadTasks } from "@/lib/tasks/store";
 import { workspaceRoute } from "@/lib/team/workspaceRoute";
+import { workspaceRecords } from "@/lib/team/workspaceRecords";
 import { realExec } from "@/lib/workflows/provision";
 
 export const runtime = "nodejs";
@@ -24,18 +25,19 @@ const GH_TIMEOUT_MS = 20_000;
 
 type Dependencies = {
   preflight: (repoDir: string) => PipelineRepoPreflight | Promise<PipelineRepoPreflight>;
-  ports: () => PipelineLinkPorts;
+  ports: (req: NextRequest) => PipelineLinkPorts;
 };
 
 const defaults: Dependencies = {
   preflight: (repoDir) => preparePipelineRepository(repoDir, false, { cache: true }),
-  ports: () => {
+  ports: (req) => {
     const cache = forgeCacheView();
+    const records = workspaceRecords(req);
     return {
       gh: githubRunner(os.tmpdir(), GH_TIMEOUT_MS),
       exec: realExec,
-      tasks: () => loadTasks(),
-      pipelines: () => loadPipelinesForList(),
+      tasks: () => records.tasks(loadTasks()),
+      pipelines: () => records.lanes(loadPipelinesForList()),
       projectForCwd,
       taskLinks: (task, pipelines) => taskWorkLinks(task, pipelines, cache).links,
       cache,
@@ -68,7 +70,7 @@ async function postSource(req: NextRequest, dependencies: Dependencies = default
   if (!admission.ok) {
     return NextResponse.json({ ok: false, code: "repository", error: pipelineRepoPreflightError(admission), repositoryCode: admission.code, path: admission.path }, { status: 409 });
   }
-  const result: PipelineLinkResolution = await resolvePipelineLink(link, admission.repoDir, dependencies.ports());
+  const result: PipelineLinkResolution = await resolvePipelineLink(link, admission.repoDir, dependencies.ports(req));
   if (result.ok) return NextResponse.json({ ok: true, repoDir: admission.repoDir, source: result.source });
   const status = result.code === "invalid" ? 400 : result.code === "not_found" ? 404 : result.code === "forge_unavailable" ? 502 : 409;
   return NextResponse.json(result, { status });

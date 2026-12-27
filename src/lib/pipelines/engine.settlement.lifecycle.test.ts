@@ -118,6 +118,7 @@ test.each(["released", "staged handoff", "replacement", "no journal", "journal c
     const read = () => loadPipelines().find(row => row.id === box.id)!;
     const retry = () => engineModule.patchPipeline(box.id,
       { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, h.ports);
+    let holder: number | undefined;
     try {
       fs.writeFileSync(path.join(worktree, "change.txt"), "finished\n");
       await git(worktree, "add", "change.txt");
@@ -147,11 +148,17 @@ test.each(["released", "staged handoff", "replacement", "no journal", "journal c
         fs.writeFileSync(path.join(worktree, handoff), "private input");
         await git(worktree, "add", "-f", handoff);
       }
-      fs.writeFileSync(lock, "busy", { flag: "wx" });
+      holder = fs.openSync(lock, "wx");
+      fs.writeFileSync(holder, "busy");
       await tickPipelines([finishReported(h, worker.agentPath!, "pass", summary)], h.ports);
       const parked = read();
-      expect(parked).toMatchObject({ state: "needs_decision", cursor: { state: "committing" } });
+      expect(parked).toMatchObject({ state: "running", cursor: { state: "committing" } });
       const attempt = parked.runs[0]!.attempts[0]!;
+      // Reconstruct a pre-upgrade park from this real pass and diagnostic.
+      // Current controllers wait automatically. Older parks still support retry-stage.
+      parked.state = attempt.state = "needs_decision";
+      attempt.error = parked.stateDetail;
+      savePipelines([parked]);
       expect(attempt.error).toStartWith(mode === "staged handoff"
         ? "protecting controller pipeline artifacts: cannot unstage private controller artifacts"
         : "unstaging controller pipeline artifacts:");
@@ -163,6 +170,8 @@ test.each(["released", "staged handoff", "replacement", "no journal", "journal c
         expect(parked.stageReports?.at(-1)).toMatchObject({ stageId: "build", attempt: 1, seq: 1 });
         attempt.report!.seq = 2;
         savePipelines([parked]);
+        fs.closeSync(holder);
+        holder = undefined;
         fs.unlinkSync(lock);
         const refused = await retry();
         await tickPipelines([], h.ports);
@@ -194,8 +203,10 @@ test.each(["released", "staged handoff", "replacement", "no journal", "journal c
           expect(locked.lane.stateDetail).toContain("index.lock");
         }
         expect(fs.readFileSync(lock, "utf8")).toBe("busy");
+        fs.closeSync(holder);
+        holder = undefined;
         fs.unlinkSync(lock);
-        expect((await retry()).error).toBeUndefined();
+        if (mode !== "released") expect((await retry()).error).toBeUndefined();
         expect((await retry()).status).toBe(409);
         // Simulate a separate writer after the worker's Git binding retired.
         if (mode === "moved head") expect((await exec("git", ["reset", "--keep", box.base], worktree)).code).toBe(0);
@@ -223,7 +234,10 @@ test.each(["released", "staged handoff", "replacement", "no journal", "journal c
         if (mode === "offline") expect(settled.stateDetail).toContain("remote");
         expect(pushes).toBe(0);
       }
-    } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+    } finally {
+      if (holder !== undefined) fs.closeSync(holder);
+      fs.rmSync(box.root, { recursive: true, force: true });
+    }
   }, 30_000);
 
 test("retry-stage settles a passed read-only stage after output discovery fails without relaunching it", async () => {

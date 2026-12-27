@@ -215,6 +215,7 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
     return delayed(new Response(null, { status: 200 }));
   }
   requests.push(url);
+  if (url === "/api/team") return delayed(Response.json({ mode: "solo", me: null, members: [], methods: {} }));
   if (url === "/api/projects/settings" && method === "PUT" && presentationWrite) return presentationWrite();
   if (url.startsWith("/api/files")) {
     const pin = new URL(url, "http://localhost").searchParams.get("path") ?? "";

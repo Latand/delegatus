@@ -105,7 +105,7 @@ import { SidebarRestoreContext } from "./navigation/SidebarRestore";
 import { SIDEBAR_HIDDEN_STORAGE_KEY, useStoredChoice } from "./navigation/storedChoice";
 import { writeProjectPresentation } from "./projectActions/presentationClient";
 import type { ProjectRowActions } from "./projectActions/rights";
-import { useTeamView } from "./team/teamClient";
+import { holdOwnerReads, lastReadByMember, useOwnerReadsWithheld, useTeamLoaded, useTeamView, workspaceMember } from "./team/teamClient";
 import { WorkspaceDot, type WorkspaceRailState } from "./team/WorkspaceSwitch";
 import { ALL_WORKSPACES, desktopWorkspace, effectiveWorkspace, followSelection, workspaceScope } from "./team/workspaceFilter";
 import { placeProject, useStoredWorkspace, useWorkspaces } from "./team/workspacesClient";
@@ -276,6 +276,8 @@ function readStored(key: string): string | null {
 
 
 export function Viewer() {
+  useState(holdOwnerReads);
+  useTeamLoaded();
   return useMounted() ? <ViewerApp /> : <BootShell />;
 }
 
@@ -291,15 +293,29 @@ function ViewerApp() {
   /* The one presence publisher for the whole app: it reads the shared view bus
      that the board/scheme/mobile components report into and ships an ephemeral
      per-tab snapshot to the server. Renders nothing. */
-  const reloadTo = useViewPresence();
+  const teamView = useTeamView({ load: false });
+  const member = useOwnerReadsWithheld();
+  const reloadTo = useViewPresence(!member);
   /* The interface language is the operator's, and agents write reports and
      board task text in it, so the server learns it from here once per load
      (docs/design/orchestrator-reports.md §4.2). */
-  useEffect(() => { void syncOperatorLocale(); }, []);
+  useEffect(() => { if (!member) void syncOperatorLocale(); }, [member]);
   /* This tree only ever renders in the browser (the server draws the boot
      shell), so the first frame already stands on the hash or the stored
      project: no Overview frame before the project, no restore effect. */
-  const [project, setProject] = useState<string>(() => initialProjectFromState(location.hash, readStored(PROJECT_KEY)));
+  const [project, setProject] = useState<string>(() => initialProjectFromState(location.hash, lastReadByMember() ? null : readStored(PROJECT_KEY)));
+  /* A stored project may be one another reader of this browser left behind.
+     A member starts on the Overview, also when the page learns only now that
+     a member is reading it. */
+  const restoredProject = useRef(project);
+  useEffect(() => {
+    if (!teamView) return;
+    const restored = restoredProject.current;
+    restoredProject.current = OVERVIEW;
+    if (workspaceMember(teamView) && restored !== OVERVIEW && parseConversationHash(location.hash).project !== restored) {
+      setProject(current => current === restored ? OVERVIEW : current);
+    }
+  }, [teamView]);
   /* The Legatus screen (docs/design/legatus/build-plan.md, slice 4) stands
      where the Overview is drawn: opening it puts the page on the Overview's
      key, so a phone conversation opened from it stacks over it as one opened
@@ -328,7 +344,8 @@ function ViewerApp() {
   /* The link that has waited long enough to be announced, held by identity: a
      new link starts its own wait. */
   const [pendingNoticeFor, setPendingNoticeFor] = useState<ConversationHash | null>(null);
-  const { systemHealth, files: polledFiles, pinOverlayPaths, requestScope, projectCatalog: polledProjectCatalog, projectAliases, projectDisplayNames: polledProjectDisplayNames, crownedProjects: serverCrownedProjects, archivedProjects: serverArchivedProjects, projectCwds, flows: polledFlows, pipelines: polledPipelines, pipelinesError, workflows, tasks: polledTasks, boardWindow, seatDecisions, secretRequestNotices, conversationAliases, launchRoutes, workLinks, loaded, cached = false, restored = false, scopeCertified, catalogFailures, failingSince, lastSuccessAt } = useFiles(project, filesRequestPin(pendingHash, retainedCatalogPin(catalogPin), wantsHashPin));
+  const requestedPin = filesRequestPin(pendingHash, retainedCatalogPin(catalogPin), wantsHashPin);
+  const { systemHealth, files: polledFiles, pinOverlayPaths, requestScope, projectCatalog: polledProjectCatalog, projectAliases, projectDisplayNames: polledProjectDisplayNames, crownedProjects: serverCrownedProjects, archivedProjects: serverArchivedProjects, projectCwds, flows: polledFlows, pipelines: polledPipelines, pipelinesError, workflows, tasks: polledTasks, boardWindow, seatDecisions, secretRequestNotices, conversationAliases, launchRoutes, workLinks, loaded, cached = false, restored = false, scopeCertified, catalogFailures, failingSince, lastSuccessAt, workspaceDenied } = useFiles(project, requestedPin);
   /* A dismissal is drawn the moment a card's Dismiss is clicked: layered over
      the polled rows here, the one place they are read, so the cards, the
      phone's ⚠ count and the queue stop flagging it in the same frame
@@ -350,7 +367,8 @@ function ViewerApp() {
   /* The relay's chats (relay-slice3.md §4) are listed with the other
      conversations: each paired service whose chats hold one is an entry of the
      sidebar under its name, and its leaf lists them (RelayChats.tsx). */
-  const relayChats = useRelayChats();
+  const relayFeed = useRelayChats(!member);
+  const relayChats = member ? null : relayFeed;
   const railCatalog = useMemo(() => {
     const relays = relayChatsCatalog(relayChats);
     return relays.length ? [...projectCatalog, ...relays] : projectCatalog;
@@ -598,7 +616,7 @@ function ViewerApp() {
   /* A Back/Forward replay whose target never resolved (issue #866): the entry
      is stale — deleted, purged, or beyond this machine. Fails visibly, then the
      rest of the history stays usable. */
-  const [staleFocusNotice, setStaleFocusNotice] = useState<false | ConversationIntent>(false);
+  const [staleFocusNotice, setStaleFocusNotice] = useState<false | "denied" | ConversationIntent>(false);
   /* A pasted URL whose fragment the app cannot interpret (issue #884): name
      the failure instead of quietly showing the default view. */
   const [unknownFragmentNotice, setUnknownFragmentNotice] = useState(() => !recognizedFragment(location.hash, { phone: isMobile }));
@@ -906,10 +924,9 @@ function ViewerApp() {
      least one, the rail, the phone's project sheet and the Overview show the
      chosen workspace's projects. Nothing else is filtered. Without one, none
      of them receives anything and each draws what it always drew. */
-  const teamView = useTeamView({ load: false });
   const workspacesView = useWorkspaces({ enabled: teamView?.mode === "team" });
   const teamWorkspaces = workspacesView?.mode === "team" && workspacesView.workspaces.length ? workspacesView : null;
-  const [storedWorkspace, setStoredWorkspace] = useStoredWorkspace();
+  const [storedWorkspace, setStoredWorkspace] = useStoredWorkspace(workspaceMember(teamView) ? teamWorkspaces : null);
   const currentWorkspace = (isMobile ? effectiveWorkspace : desktopWorkspace)(teamWorkspaces, storedWorkspace);
   const workspaceState = useMemo<WorkspaceRailState | undefined>(() => (teamWorkspaces ? {
     view: teamWorkspaces,
@@ -1144,6 +1161,13 @@ function ViewerApp() {
   }, []);
 
   /* eslint-disable react-hooks/set-state-in-effect */
+  useEffect(() => {
+    if (!workspaceDenied || !requestedPin) return;
+    setPendingHash(null);
+    dispatchCatalogPin({ kind: "release" });
+    setFocusRequest(null);
+    setStaleFocusNotice("denied");
+  }, [workspaceDenied, requestedPin]);
   useEffect(() => {
     if (!pendingHash || allFiles.length === 0) return;
     /* Resolves against the UNFILTERED payload (finding 6): a legacy `#f=` path
@@ -2210,11 +2234,11 @@ function ViewerApp() {
           disabled, so on the landing page it is inert. Docked bottom-left, clear
           of the bottom-right CornerStatus and the top-right attention anchor. */}
       {isMobile ? null : <ConnectionPill />}
-      <DeploymentStatusPill />
+      {!member && <DeploymentStatusPill />}
       {/* #688: polls the attention record for this device and renders the
           root agent's focus handoff when there is one to answer. Renders
           nothing at all the rest of the time. */}
-      <AttentionHost mobile={isMobile} />
+      {!member && <AttentionHost mobile={isMobile} />}
       <ReviewHistoryHost files={allFiles} />
       {/* A short toast for each event sound that plays, beside the needs-you
           chip. Fixed at the toast layer so an opened task does not cover it;
@@ -2242,13 +2266,13 @@ function ViewerApp() {
       <ArtifactPreviewHost mobile={isMobile} />
       {/* #1876: the setup guide. Opens by itself on a first run and from the
           menus' "Setup guide" and "Agent mapping" rows. */}
-      <OnboardingHost projects={guideProjects} currentProject={project === OVERVIEW ? null : project} onCreateProject={createProject} />
+      {!member && <OnboardingHost projects={guideProjects} currentProject={project === OVERVIEW ? null : project} onCreateProject={createProject} />}
       {/* #2166 §3.8: the interface walk, once when the first seat turns live and from the menu's "Interface walk", which names what it lacks instead of opening the guide. */}
-      <OnboardingWalk project={project === OVERVIEW ? null : project} projectCwd={project === OVERVIEW ? undefined : projectCwds[project]} mobile={isMobile} projects={guideProjects} onSelectProject={selectProject} />
+      {!member && <OnboardingWalk project={project === OVERVIEW ? null : project} projectCwd={project === OVERVIEW ? undefined : projectCwds[project]} mobile={isMobile} projects={guideProjects} onSelectProject={selectProject} />}
       {/* #2007: the Update surface, opened from the menus' "Update" row. */}
-      <SelfUpdateHost />
+      {!member && <SelfUpdateHost />}
       <LinkedSettingsHost />
-      <TelemetrySettingsHost />
+      {!member && <TelemetrySettingsHost />}
       {isMobile ? null : (
         <NewAgentHost
           open={newAgentOpen}
@@ -2293,7 +2317,7 @@ function ViewerApp() {
       {!liftedProject && (project === OVERVIEW || relayIdOfChatsProject(project)) ? <TaskToastHost floating /> : null}
       {/* Staging instances (#659) announce themselves on every device; prod
           renders nothing. Top-center, clear of both corner anchors. */}
-      <StagingBadge />
+      {!member && <StagingBadge />}
       {/* A Back/Forward entry or pasted deep link whose conversation never
           resolves (issues #866, P1 #c= bounce): says so and STAYS — the notice
           survives until a navigation, a successful resolution, or its dismiss
@@ -2304,7 +2328,7 @@ function ViewerApp() {
         <div className="pointer-events-none fixed left-1/2 top-10 z-40 -translate-x-1/2" role="status" data-stale-focus-notice>
           <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-warning/45 bg-warning-soft py-1.5 pl-3.5 pr-2 text-[12px] font-semibold text-warning shadow-1 backdrop-blur">
             {t("viewer.staleFocusEntry")}
-            {staleFocusNotice.fromNotice ? (
+            {staleFocusNotice !== "denied" && staleFocusNotice.fromNotice ? (
               <button type="button" className="underline" data-stale-focus-retry onClick={() => openConversationIntent({ ...staleFocusNotice })}>
                 {t("list.retry")}
               </button>

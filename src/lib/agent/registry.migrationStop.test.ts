@@ -1077,8 +1077,10 @@ for (const during of ["create", "verify", "publish"] as const) {
     const fixture = fixtureCopy();
     const registry = open(fixture);
     try {
-      enrollEngine(registry, fixture);
       const id = fixture.sourceConversationIds.at(-1)! as ConversationId;
+      // A real provider launch requires a project for worker admission.
+      registry.reconcileConversations([observed(currentPath(registry, id), MIGRATION_STOP_SOURCE)], { snapshot: false });
+      enrollEngine(registry, fixture);
       const calls: string[] = [];
       const cleaned: string[] = [];
       /* The stop lands inside the named await: the coordinator's next check is its first after it. */
