@@ -259,7 +259,7 @@ export async function recordMemoryDelivery(start: MemoryEngineStart, clean: bool
             db.exec("COMMIT");
             return { block: selection?.block, receipt: { sequence, token,
               ...(start.captureContext ? { contextDelivery: { rules: row.rules,
-                engineMemory: !engineMemoryOff({ cleanMemory: clean }) && start.nativeMemoryEnabled !== false } } : {}) } };
+                engineMemory: start.engine !== "antigravity" && !engineMemoryOff({ cleanMemory: clean }) && start.nativeMemoryEnabled !== false } } : {}) } };
           } catch (error) { db.exec("ROLLBACK"); throw error; }
         } finally { db.close(); }
       });

@@ -986,7 +986,7 @@ test("migration forks and resumes in the clean account home and returns canonica
   child.onWrite = message => {
     if (typeof message.id !== "number") return;
     if (String(message.method).startsWith("thread/")) commands.push(message);
-    child.respond(message.id, { config: {}, thread: { id: "fixture", path: path.join(home, "sessions", "example.jsonl") } });
+    child.respond(message.id, { config: { mcp_servers: {} }, thread: { id: "fixture", path: path.join(home, "sessions", "example.jsonl") } });
   };
   try {
     const client = await CodexAppServerClient.start({

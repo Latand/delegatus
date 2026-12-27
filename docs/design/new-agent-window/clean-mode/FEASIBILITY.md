@@ -143,6 +143,22 @@ What the clean home has to hold:
 - Codex writes its own state files into the home, so there is one per account,
   kept between starts.
 
+### Implementation check (2026-12-27)
+
+A rename over a file symlink replaces the link. The persistent clean home
+therefore watches its directory. When a regular file replaces the link,
+`src/lib/agent/cleanCodexHome.ts` moves the replacement into the account
+and restores the link under a per-account lock. It also checks on open
+and close to recover a missed event or an interrupted host. Reconciliation
+is asynchronous after a rename. Ordinary in-place writes follow the link
+directly. The account and replacement must share a filesystem.
+
+`src/lib/agent/startContext.test.ts` exercises both writes with stand-ins,
+an account-side change and recovery at the next open. No live sign-in was
+refreshed. `src/lib/runtime/cleanStart.native.test.ts` drives both CLIs
+through the structured hosts against loopback models on start and resume.
+The account migration client also maps paths back to the sessions directory.
+
 ## A role in a clean start
 
 The costume brings the role's memory: its own rules in this project and its own
@@ -161,7 +177,9 @@ merger, visual critic. Reviewer, verifier, issue reporter and curator read no
 memory by rule (`src/lib/memory/eligibility.ts:11`), and orchestrator,
 maintainer and Legatus belong to seats.
 
-## Showing what goes in
+## Showing what goes in (prototype)
+
+The implementation uses the [Faces server contract](README.md#server-contract-for-faces).
 
 - **Before the start** the rules are read from `/api/role-memory`
   (`src/app/api/role-memory/route.ts:21`). With many rules a selector may leave

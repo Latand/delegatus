@@ -81,8 +81,8 @@ test("a direct start binds the choices to the request and preserves the message 
   });
   try {
     expect((await submit(body, false)).status).toBe(403);
-    expect((await submit({ ...body, prompt: "x".repeat(32_001) })).status).toBe(413);
-    expect((await submit({ ...body, cwd: "~", startContext: { ...context, repository: true } })).status).toBe(400);
+    expect((await submit({ ...body, clientAttemptId: "oversized-question", prompt: "x".repeat(32_001) })).status).toBe(413);
+    expect((await submit({ ...body, clientAttemptId: "home-repository", cwd: "~", startContext: { ...context, repository: true } })).status).toBe(400);
     const response = await submit(body);
     expect(response.status, await response.text()).toBe(202);
     const receipt = store.spawnReceiptForClientAttempt(body.clientAttemptId)!;

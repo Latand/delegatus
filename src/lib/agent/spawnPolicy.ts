@@ -453,7 +453,8 @@ function withoutManagedHandlers(value: unknown): unknown[] {
 /** Only read permissions and tool guards from disabled project sources.
  * Keep account defaults, except settings that select additional prompt sources. */
 function cleanClaudeSettings(account: JsonObject, cwd: string, repository: boolean): JsonObject {
-  const root = repositoryRootForPath(cwd) ?? cwd;
+  const canonical = fs.realpathSync(cwd);
+  const root = repositoryRootForPath(canonical) ?? canonical;
   const settings = { ...account };
   for (const key of ["agent", "outputStyle", "enabledPlugins", "extraKnownMarketplaces", "autoMemoryDirectory", "userInstructions"]) delete settings[key];
   const excludes = new Set(stringArray(account.claudeMdExcludes));
@@ -466,8 +467,10 @@ function cleanClaudeSettings(account: JsonObject, cwd: string, repository: boole
     }
   }
   const sources = [account];
-  if (!repository) sources.push(readSettings(path.join(root, ".claude", "settings.json")));
-  sources.push(readSettings(path.join(root, ".claude", "settings.local.json")));
+  if (root !== fs.realpathSync(os.homedir())) {
+    if (!repository) sources.push(readSettings(path.join(root, ".claude", "settings.json")));
+    sources.push(readSettings(path.join(root, ".claude", "settings.local.json")));
+  }
   const permissions: JsonObject = {};
   const guards: Record<string, unknown[]> = {};
   for (const source of sources) {

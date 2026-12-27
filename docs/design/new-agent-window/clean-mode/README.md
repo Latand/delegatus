@@ -110,6 +110,53 @@ Two things differ from the product today, in every look:
 Slices 1 to 3 are the same for every look. Each can ship alone behind the start
 request, and the window comes last.
 
+## Server contract for Faces
+
+Send the same `startContext` in the preview and in the existing
+`POST /api/spawn` body. Keep the question in `prompt`. Start with
+`{"clean":false}`. Omitting the field preserves the existing launch behaviour.
+The optional keys default to `repository: false`, `role: null` and `rules: []`.
+Only clean Claude and Codex starts accept a costume or repository opt-in.
+The seven costume keys are exported as `MEMORY_ROLES` in
+`src/lib/agent/startContext.ts`. Leave the top-level role and parent fields
+unset. Each mode accepts up to ten nonblank personal rules, each at most
+1,000 UTF-16 code units. Use a fresh attempt ID after changing the choices.
+
+The owner can preview with a same-origin JSON `POST /api/spawn/context`.
+Supply the selected directory and optional project key as for spawn.
+At home send `cwd: "~"`, omit the project and hide the repository switch.
+
+```json
+{"engine":"codex","cwd":"~","startContext":{"clean":true,"rules":["Use short paragraphs."]}}
+```
+
+Example response for this request
+
+```json
+{
+  "engine": "codex",
+  "startContext": {"clean":true,"repository":false,"role":null,"rules":["Use short paragraphs."]},
+  "engineMemory": false,
+  "accountInstructions": false,
+  "repositoryInstructions": false,
+  "delegatusTools": true,
+  "rules": [],
+  "ceiling": 1
+}
+```
+
+The flags describe enabled sources. The outer `rules` holds learned entries
+with `id` and `text`. Personal rules live in `startContext.rules`. The total
+includes both lists. A preview is an upper bound at the time of the request.
+Refresh when choices change and discard stale responses.
+
+After submission send just `{launchId}` from the spawn response to the same
+read endpoint. A 202 with `pending: true` means the launch is still settling.
+On success `count` replaces `ceiling`, using the actual selection recorded for
+that launch. An unavailable historical wording yields `text: null` and still
+counts. A failed launch returns 409. Keep the draft and show the start error.
+The owner check also applies to reading a costume through a start.
+
 ## Opening the prototype
 
 `prototype.fixture.tsx` lists its address: `?look=1|2|3`, `&state=…`,

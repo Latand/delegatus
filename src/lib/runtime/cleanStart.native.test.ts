@@ -142,10 +142,10 @@ test.skipIf(!codex).each([false, true])("Codex app-server starts and resumes wit
       const overrides = ['model_provider="fixture"', 'web_search="disabled"', "analytics.enabled=false",
         'model_providers.fixture={name="fixture",base_url="http://127.0.0.1:' + server.port + '/v1",wire_api="responses",requires_openai_auth=false,supports_websockets=false}'];
       const child = spawn(command, [...overrides.flatMap(value => ["-c", value]), ...args], { ...settings, env: { ...settings.env,
-        HOME: root, HTTPS_PROXY: env.HTTPS_PROXY, HTTP_PROXY: env.HTTP_PROXY, NO_PROXY: env.NO_PROXY } });
+        NODE_ENV: "test", HOME: root, HTTPS_PROXY: env.HTTPS_PROXY, HTTP_PROXY: env.HTTP_PROXY, NO_PROXY: env.NO_PROXY } });
       const output = new PassThrough();
       let buffer = "";
-      child.stdout.on("data", chunk => {
+      child.stdout!.on("data", chunk => {
         buffer += String(chunk);
         while (buffer.includes("\n")) {
           const index = buffer.indexOf("\n");
@@ -155,7 +155,7 @@ test.skipIf(!codex).each([false, true])("Codex app-server starts and resumes wit
           output.write(JSON.stringify(frame) + "\n");
         }
       });
-      child.stdout.on("end", () => output.end());
+      child.stdout!.on("end", () => output.end());
       Object.defineProperty(child, "stdout", { value: output, configurable: true });
       return child;
     },
