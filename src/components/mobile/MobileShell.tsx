@@ -115,7 +115,7 @@ function ViewerSheet({ name, close }: { name: Parameters<SheetRenderer>[0]; clos
 
 /** Only the open sheet consumes global catalog changes. The board keeps the same shell host. */
 export const renderViewerSheet: SheetRenderer = (name, close) =>
-  name === "projects" || name === "attention" ? <ViewerSheet name={name} close={close} /> : null;
+  name === "projects" || name === "attention" || name === "notices" ? <ViewerSheet name={name} close={close} /> : null;
 
 
 /** What an enclosing shell offers a screen mounted inside it: the Viewer's

@@ -14,7 +14,8 @@ const { deleteRule, learnedRulesBlock, leaveLessons: writeLesson, projectView, r
 const { roleMemoryEnabled } = await import("./settings");
 const { canonicalProject, persistProjectAliases } = await import("@/lib/projects/aliases");
 const { renderLearnedRules } = await import("./roleRender");
-const { ROLE_MEMORY_BOUND } = await import("./roleTypes");
+const { ROLE_MEMORY_BOUNDS } = await import("./roleTypes");
+const ROLE_MEMORY_BOUND = ROLE_MEMORY_BOUNDS.roleHere;
 const ROLE_MEMORY_HISTORY_LIMIT = 10_000;
 type RoleMemoryRule = import("./roleTypes").RoleMemoryRule;
 
@@ -75,15 +76,15 @@ test("only a repeat of the same rule deduplicates: two obligations and a contrad
   const atomic = rule("r_atomic", "When a change writes to the database, put every write of one operation into a single atomic commit.");
   const retry = rule("r_retry", "When a change writes to the database, make every write of one operation safe to retry idempotently.");
   expect(sameRule(atomic.rule, retry.rule)).toBe(false);
-  const two = appendRule([atomic], retry, "2026-10-07T12:00:00.000Z");
+  const two = appendRule([atomic], retry, "2026-10-07T12:00:00.000Z", ROLE_MEMORY_BOUND);
   expect(two.active.map((entry) => entry.id)).toEqual(["r_atomic", "r_retry"]);
   expect(two.merged).toEqual([]);
   const always = rule("r_always", "Run the full test suite of the project before every push to the remote branch.");
   const never = rule("r_never", "Never run the full test suite of the project before every push to the remote branch.");
-  expect(appendRule([always], never, "2026-10-07T12:00:00.000Z").active.map((entry) => entry.id)).toEqual(["r_always", "r_never"]);
+  expect(appendRule([always], never, "2026-10-07T12:00:00.000Z", ROLE_MEMORY_BOUND).active.map((entry) => entry.id)).toEqual(["r_always", "r_never"]);
   /* The same words, cased, spaced and punctuated differently, are one rule: the one already injected stays. */
   const repeat = rule("r_repeat", "  when a change writes to the DATABASE, put every write of one operation into a single atomic commit ");
-  const deduped = appendRule([atomic, retry], repeat, "2026-10-07T12:00:00.000Z");
+  const deduped = appendRule([atomic, retry], repeat, "2026-10-07T12:00:00.000Z", ROLE_MEMORY_BOUND);
   expect(deduped.active.map((entry) => entry.id)).toEqual(["r_retry", "r_atomic"]);
   expect(deduped.merged).toEqual([{ from: "r_repeat", into: "r_atomic" }]);
   expect(deduped.changed).toContainEqual(expect.objectContaining({ id: "r_repeat", state: "merged", reason: "duplicate", mergedInto: "r_atomic" }));

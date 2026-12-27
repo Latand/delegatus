@@ -1,4 +1,4 @@
-import type { ScopeKind } from "./roleTypes";
+import { ROLE_MEMORY_BOUNDS, type ScopeKind } from "./roleTypes";
 
 /* Scope keys as text, with nothing that touches the disk, so the renderer and
    a browser fixture can read them: `role:<project>:<roleId>`, `role:*:<roleId>`, `project:<project>`
@@ -16,6 +16,21 @@ export function scopeKind(scope: string): ScopeKind {
 
 export function scopeRole(scope: string): string | null {
   return scope.startsWith("role:") || scope.startsWith("swarm:") ? scope.slice(scope.lastIndexOf(":") + 1) : null;
+}
+
+/** The scope's own store target in code points. */
+export function scopeBound(scope: string): number {
+  return isCrossProjectRoleScope(scope) ? ROLE_MEMORY_BOUNDS.roleEverywhere
+    : scopeKind(scope) === "role" ? ROLE_MEMORY_BOUNDS.roleHere
+    : scopeKind(scope) === "machine" ? ROLE_MEMORY_BOUNDS.machine : ROLE_MEMORY_BOUNDS.project;
+}
+
+/** Only these scopes hold principles: a principle belongs to no project. */
+export const holdsPrinciples = (scope: string) => scope === MACHINE_SCOPE || isCrossProjectRoleScope(scope);
+
+/** Whether everyone who reads `child` also reads `parent`, for a parent in a scope that holds principles. */
+export function parentReadableFrom(parent: string, child: string): boolean {
+  return parent === MACHINE_SCOPE || isCrossProjectRoleScope(parent) && scopeKind(child) === "role" && scopeRole(parent) === scopeRole(child);
 }
 
 /** The project part; null for machine, swarm and a role on every project. */

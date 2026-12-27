@@ -10,6 +10,7 @@ import {
   agentRegistry,
   conversationRegistryEntries,
   registryReceiptsForConversation,
+  isRegistryWriterBusyError,
   RegistryWriterBusyError,
   type AgentRegistry,
   type ConversationObservation,
@@ -98,8 +99,8 @@ export type HeldDeliveryAttemptOutcome = "delivered" | "failed" | "delivery-unce
 export interface HeldDeliveryPort {
   /* `lease` is the drain's hold on the conversation's actuation section: a delivery that must claim again inside it
      passes the lease on rather than waiting for a section it already holds. */
-  deliver(input: { delivery: HeldDelivery; path: string; clientMessageId: string; lease?: ActuationLease }): Promise<HeldDeliveryAttemptOutcome>;
-  reconcileUncertain?(input: { delivery: HeldDelivery; path: string; clientMessageId: string }): Promise<HeldDeliveryAttemptOutcome>;
+  deliver(input: { delivery: HeldDelivery; path: string; clientMessageId: string; lease?: ActuationLease; onJournalAdmission?: () => void }): Promise<HeldDeliveryAttemptOutcome>;
+  reconcileUncertain?(input: { delivery: HeldDelivery; path: string; clientMessageId: string; onJournalAdmission?: () => void }): Promise<HeldDeliveryAttemptOutcome>;
   /** Records a wait the drain decided itself on the send's progress record. An
       observer's note leaves the acting operation's record alone. */
   wait?(input: { delivery: HeldDelivery; registry: AgentRegistry; reason: DeliveryWaitReason; detail?: string | null; observer?: boolean }): void;
@@ -1141,7 +1142,7 @@ export async function advanceConversationMigration(
       conversation = await advance("migration.transition",
         () => registry.transitionConversationMigration(waiting.id, migration.revision, ["waiting-turn"], { phase: "requested" }));
     } catch (error) {
-      if (error instanceof RegistryWriterBusyError) return waiting;
+      if (isRegistryWriterBusyError(error)) return waiting;
       throw error;
     }
     migration = conversation.migration!;
@@ -1386,7 +1387,7 @@ export async function advanceConversationMigration(
       return registry.conversation(latest.id) ?? latest;
     }
     if (error instanceof SuccessorPendingError) return latest ?? conversation;
-    if (error instanceof RegistryWriterBusyError) return latest ?? conversation;
+    if (isRegistryWriterBusyError(error)) return latest ?? conversation;
     if (isStructuredDeliveryControllerUnavailable(error)) return latest ?? conversation;
     const durableReceipt = latest?.migration?.providerReceipt;
     const fencedByDurableReceipt = receipt !== null && durableReceipt !== null && durableReceipt !== undefined
@@ -1428,7 +1429,7 @@ export async function advanceConversationMigration(
     } catch (transitionError) {
       /* The lock refused the failure: a pass with no change, and the next one
          meets the provider failure again. */
-      if (transitionError instanceof RegistryWriterBusyError) return latest ?? conversation;
+      if (isRegistryWriterBusyError(transitionError)) return latest ?? conversation;
       throw transitionError;
     }
     await cleanupDiscardedSuccessor(successorProvider, receipt, failed, registry);
@@ -1444,7 +1445,7 @@ export async function drainHeldDeliveries(
 ): Promise<void> {
   const conversation = registry.conversation(conversationId);
   const current = conversation?.generations.at(-1);
-  if (!current) return;
+  if (!conversation || !current) return;
   const candidates = registry.openDeliveries(conversationId, ["assigned", "delivery-uncertain"], { advance: true });
   if (options.orphanedDeliveryReason) {
     // Preflight exactly the page that can act, before even reconciling an
@@ -1455,6 +1456,9 @@ export async function drainHeldDeliveries(
         () => registry.terminalizeOrphanedHeldDelivery(item, options.orphanedDeliveryReason!(item)))) return;
     }
   }
+  // Only a matching runtime receipt frees a still-uncertain predecessor.
+  // This page's proof is discarded on exit and re-read after a restart.
+  const admitted = conversation.migration?.phase === "rolled-back" ? new Set<string>() : undefined;
   await forEachCooperatively(candidates, async (item) => {
     const reconciling = item.state === "delivery-uncertain";
     if (reconciling && !delivery.reconcileUncertain) return;
@@ -1480,7 +1484,7 @@ export async function drainHeldDeliveries(
         /* Waited for off the loop (rule c). A claim the lock refused claimed
            nothing: the reservation stays assigned for the next pass. */
         const claim = await offLoop(registry, "delivery.claim", operationId, () => registry.beginDeliveryAttempt(item.id, current.id,
-          options.orphanedDeliveryReason ? { expected: item, reason: options.orphanedDeliveryReason(item) } : undefined));
+          options.orphanedDeliveryReason ? { expected: item, reason: options.orphanedDeliveryReason(item) } : undefined, admitted));
         if (!claim) {
           delivery.wait?.({ delivery: item, registry, reason: "checking", detail: "the writer claim waited past its lock deadline" });
           return;
@@ -1491,7 +1495,8 @@ export async function drainHeldDeliveries(
       const settled = claimed;
       const clientMessageId = settled.clientMessageId ?? `migration:${settled.id}`;
       try {
-        const input = { delivery: settled, path: current.path, clientMessageId, lease };
+        const input = { delivery: settled, path: current.path, clientMessageId, lease,
+          ...(admitted ? { onJournalAdmission: () => admitted.add(operationId) } : {}) };
         const outcome = reconciling
           ? await delivery.reconcileUncertain!(input)
           : await delivery.deliver(input);
@@ -1764,7 +1769,7 @@ export async function reconcileMigrations(
       try {
         await run();
       } catch (error) {
-        if (!(error instanceof RegistryWriterBusyError)) {
+        if (!isRegistryWriterBusyError(error)) {
           console.error("[account-migration] conversation lane failed", { conversationId, error: safeProviderDiagnostic(error) });
         }
       }
@@ -1859,7 +1864,7 @@ export async function reconcileMigrations(
     const ending = offLoop(registry, "migration.intent", null,
       () => registry.completeSettledMigrationIntent(intent.id, new Date(Date.now() + AUTO_BALANCE_COOLDOWN_MS).toISOString()))
       .then(() => undefined).catch(error => {
-        if (!(error instanceof RegistryWriterBusyError)) console.error("[account-migration] intent completion failed", safeProviderDiagnostic(error));
+        if (!isRegistryWriterBusyError(error)) console.error("[account-migration] intent completion failed", safeProviderDiagnostic(error));
       }).finally(() => {
         cursor.intents.delete(intent.id);
         if (!remaining()) requestAccountMigrationTick();

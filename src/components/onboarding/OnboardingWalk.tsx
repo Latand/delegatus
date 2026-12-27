@@ -4,10 +4,13 @@ import { MessageSquare, Route } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 
 import { Z } from "@/components/layers";
+import { topScreen, useMobileNavStore } from "@/components/mobile/mobileNav";
 import { requestOrchestratorDraft } from "@/components/orchestrator/draftPrefill";
-import { useOrchestratorSeat } from "@/components/orchestrator/useOrchestratorSeat";
+import { useValidatedOrchestratorSeat } from "@/components/orchestrator/useOrchestratorSeat";
 import { useLocale, type MessageKey, type TFunction } from "@/lib/i18n";
 
+import type { GuideProject } from "./ProjectStep";
+import { TourEntry, type TourEntryKind } from "./TourEntry";
 import { openOnboarding, publishOnboarding, putOnboarding, useOnboardingSnapshot } from "./useOnboarding";
 import { onInterfaceWalkRequest, publishWalkStop, type WalkStop } from "./walkStop";
 
@@ -20,7 +23,9 @@ import { onInterfaceWalkRequest, publishWalkStop, type WalkStop } from "./walkSt
  * on an install whose marker is not `existing-install` and whose `walk` is
  * still null. Skip, Escape, or the last button writes `walk` and it never
  * starts by itself again. The menu row "Interface walk" starts it on the
- * current project when its seat is live, and opens the setup guide otherwise.
+ * current project when its seat is live. Otherwise TourEntry offers project
+ * selection, creation of an orchestrator or a retry of the seat read. The
+ * setup guide opens only when the user explicitly chooses it.
  *
  * The anchors, one per stop, named the same on both layouts:
  * - `seat`: the desktop seat (the walk points at its composer inside it), the phone's board dock;
@@ -136,6 +141,11 @@ function paneOf(anchor: HTMLElement, viewport: WalkRect): WalkRect {
   return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
 }
 
+/** The menu's own button, where focus goes when the entry dialog is left: the rail's ⋯ on the desktop, the bar's ⋯ on the phone. */
+function menuTrigger(mobile: boolean): HTMLElement | null {
+  return document.querySelector<HTMLElement>(mobile ? '[data-mobile2-open="menu"]' : "[data-rail-menu]");
+}
+
 /** The seat's composer on the desktop, the dock that opens the seat's conversation on the phone. */
 function giveFirstTask(mobile: boolean): void {
   const seat = document.querySelector<HTMLElement>('[data-walk-anchor="seat"]');
@@ -147,50 +157,77 @@ function giveFirstTask(mobile: boolean): void {
   seat.querySelector<HTMLElement>("[data-orchestrator-conversation] textarea")?.focus({ preventScroll: false });
 }
 
-export function OnboardingWalk({ project, projectCwd, mobile }: {
+export function OnboardingWalk({ project, projectCwd, mobile, projects, onSelectProject }: {
   /** The project the Viewer shows; null on the Overview. */
   project: string | null;
   projectCwd?: string;
   mobile: boolean;
+  /** The projects the Overview's entry offers to open (the guide's own list). */
+  projects: readonly GuideProject[];
+  onSelectProject: (project: string) => void;
 }) {
   const { t } = useLocale();
   const { loaded, marker, guideOpen } = useOnboardingSnapshot();
   const [stop, setStop] = useState<WalkStop | null>(null);
-  const [requested, setRequested] = useState(false);
+  /* Only the project the user chose can continue this request. Leaving it
+     cancels the wait, even if a seat read finishes after the switch. */
+  const [request, setRequest] = useState<{ project: string | null; creating?: boolean; retry?: boolean } | null>(null);
+  if (request && request.project !== project) setRequest(null);
+  const nav = useMobileNavStore();
+  const opener = useRef<HTMLElement | null>(null);
   /* Once per page: a walk that ended is not started again by the same seat read. */
   const ranRef = useRef(false);
   const auto = loaded && !ranRef.current && marker?.reason !== "existing-install" && (marker?.walk ?? null) === null;
+  const requested = request?.project === project;
   const watching = project !== null && (auto || requested);
-  const seat = useOrchestratorSeat(watching ? project : null, projectCwd);
-  const live = Boolean(seat.status?.exists && seat.status.seat?.conversationId);
+  const seat = useValidatedOrchestratorSeat(watching ? project : null, projectCwd, request);
+  const live = !seat?.failed && Boolean(seat?.status?.exists && seat.status.seat?.conversationId);
 
   const begin = useCallback((target: string) => {
     ranRef.current = true;
     /* The desktop shows the project's Board with its seat expanded, which is
        what the guide's "Open it" asks for; the phone's board is its screen. */
     if (!mobile) requestOrchestratorDraft({ project: target, launch: null });
+    else if (requested && topScreen(nav.getState()).kind !== "board") onSelectProject(target);
+    else if (request?.creating && nav.getState().sheet === "rotate") nav.closeSheet();
+    setRequest(null);
     setStop(1);
-  }, [mobile]);
+  }, [mobile, nav, onSelectProject, request, requested]);
 
   useEffect(() => {
-    if (!auto || guideOpen || stop !== null || !live || project === null) return;
+    if (!live || project === null || stop !== null) return;
+    if (!requested && (!auto || guideOpen)) return;
     begin(project);
-  }, [auto, begin, guideOpen, live, project, stop]);
+  }, [auto, begin, guideOpen, live, project, requested, stop]);
 
   useEffect(() => {
     return onInterfaceWalkRequest(() => {
-      if (project === null) openOnboarding("guide");
-      else setRequested(true);
+      if (stop !== null) return;
+      if (document.activeElement instanceof HTMLElement) opener.current = document.activeElement;
+      setRequest({ project });
     });
-  }, [project]);
+  }, [project, stop]);
 
-  useEffect(() => {
-    if (!requested || project === null) return;
-    if (!seat.status && !seat.failed) return;
-    setRequested(false);
-    if (live) begin(project);
-    else openOnboarding("guide");
-  }, [begin, live, project, requested, seat.failed, seat.status]);
+  /* A failed poll retains the last known seat. Offer retry before trusting a cached vacancy. */
+  const entry: TourEntryKind | null = !requested || request?.creating ? null
+    : project === null ? "project"
+    : live ? null
+    : seat?.failed || (!seat && request?.retry) ? "unreadable"
+    : seat?.status ? "seat"
+    : null;
+
+  const leaveEntry = useCallback(() => {
+    ranRef.current = true;
+    setRequest(null);
+    const target = menuTrigger(mobile) ?? (opener.current?.isConnected ? opener.current : null);
+    target?.focus({ preventScroll: true });
+  }, [mobile]);
+
+  const createOrchestrator = useCallback(() => {
+    if (project === null) return;
+    setRequest({ project, creating: true });
+    requestOrchestratorDraft({ project, launch: null, create: true });
+  }, [project]);
 
   useEffect(() => { publishWalkStop(stop); }, [stop]);
   useEffect(() => () => publishWalkStop(null), []);
@@ -204,6 +241,21 @@ export function OnboardingWalk({ project, projectCwd, mobile }: {
     returnFocus.current = null;
   }, [mobile]);
 
+  if (entry) return (
+    <TourEntry
+      kind={entry}
+      projects={projects}
+      retrying={!seat && Boolean(request?.retry)}
+      onClose={leaveEntry}
+      onOpenProject={(target) => {
+        setRequest({ project: target.project });
+        onSelectProject(target.project);
+      }}
+      onCreateOrchestrator={createOrchestrator}
+      onRetry={() => setRequest({ project, retry: true })}
+      onOpenGuide={() => { setRequest(null); openOnboarding("guide"); }}
+    />
+  );
   if (stop === null) return null;
   return <WalkStopView key={stop} stop={stop} mobile={mobile} t={t} returnFocus={returnFocus} onNext={() => setStop((stop + 1) as WalkStop)} onFinish={finish} />;
 }

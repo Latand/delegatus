@@ -10,6 +10,7 @@ import path from "node:path";
 
 import { expect, setSystemTime, spyOn, test } from "bun:test";
 
+import { claudeAccountsRoot, sharedClaudeProjectsRoot } from "@/lib/accounts/claude";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { AgentRegistry, normalizeRegistry, type AgentRegistryEntry } from "@/lib/agent/registry";
 import { SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
@@ -1159,13 +1160,28 @@ test.each(["before sweep", "during backoff", "replacement", "mid-page", "lost re
 test.each(["retire", "release", "replace"] as const)("a shared legacy Claude scan checks authority before allocation (%s)", checkClaudeScan);
 test("an interrupted Claude scan retries the unconfirmed operation", () => checkClaudeScan("append"));
 
-async function checkClaudeScan(scenario: "retire" | "release" | "replace" | "append") {
+const nativeScans = ["missing", "moved", "unreadable", "moving", "shared", "stale", "restored",
+  "journal", "journal retry", "no write", "foreign", "unreadable first", "contended"] as const;
+const legacyScans = ["legacy missing", "legacy moved", "legacy unreadable", "legacy ambiguous", "legacy empty", "legacy foreign"] as const;
+test.each([...nativeScans])("native Claude receipt with a %s transcript", checkClaudeScan);
+test.each([...legacyScans])("Claude receipt recovery with a %s transcript", checkClaudeScan);
+
+async function checkClaudeScan(scenario: "retire" | "release" | "replace" | "append"
+  | typeof nativeScans[number] | typeof legacyScans[number]) {
   const now = Date.parse("2026-12-25T10:00:00Z");
   setSystemTime(now - 2 * 86_400_000);
   const f = migrationDeliveryFixture();
   const fixtureUuid = (index: number) => "00000000-0000-4000-8000-" + String(index).padStart(12, "0");
-  const sessionId = fixtureUuid({ retire: 33, release: 34, replace: 35, append: 36 }[scenario]);
-  const transcript = path.join(f.root, sessionId + ".jsonl");
+  const sessionId = fixtureUuid({
+    retire: 33, release: 34, replace: 35, append: 36, missing: 37, moved: 38, unreadable: 39, moving: 40, shared: 41,
+    stale: 42, restored: 43, journal: 44, "journal retry": 45, "no write": 46, foreign: 47, "unreadable first": 48,
+    contended: 49, "legacy missing": 71, "legacy moved": 72, "legacy unreadable": 73, "legacy ambiguous": 74,
+    "legacy empty": 75, "legacy foreign": 76,
+  }[scenario]);
+  const slug = path.basename(f.root);
+  const transcript = scenario === "shared"
+    ? path.join(claudeAccountsRoot(), "fixture", "projects", slug, sessionId + ".jsonl")
+    : path.join(f.root, sessionId + ".jsonl");
   const ledger = new FileClaudeDeliveryLedger();
   try {
     const id = f.registry.ensureConversation("claude", transcript, null).id;
@@ -1175,6 +1191,9 @@ async function checkClaudeScan(scenario: "retire" | "release" | "replace" | "app
         provenance: "structured", accountId: null, parentConversationId: null, cwd: f.root,
         artifactPath: transcript, capabilities: { steer: true, structuredAttention: true }, activeTurnId: null,
       } });
+    const native = nativeScans.some(name => name === scenario);
+    const noWrite = scenario === "no write";
+    const journalProof = scenario === "journal" || scenario === "journal retry";
     const count = scenario === "replace" ? 16 : 1;
     const turns: string[] = [];
     for (let i = 0; i < count; i++) {
@@ -1183,9 +1202,21 @@ async function checkClaudeScan(scenario: "retire" | "release" | "replace" | "app
       const row = f.registry.holdDelivery(id, input.content.text, "key-" + i, "text", [], input.contentDigest,
         { operationId, kind: "send", policy: "queue", origin: { kind: "operator" } });
       f.registry.beginDeliveryAttempt(row.id, sessionId);
-      f.registry.recordDeliveryOutcome(row.id, "failed", "unverified", "unverified");
+      f.registry.recordDeliveryOutcome(row.id, "failed", noWrite ? "not dispatched" : "unverified", noWrite ? "lost" : "unverified");
       f.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
         conversationId: id, text: input.content.text, policy: "queue" });
+      if (native) {
+        f.journal.transitionOperation(operationId, "delivering");
+        f.journal.transitionOperation(operationId, journalProof ? "delivered" : noWrite ? "failed" : "uncertain");
+        await ledger.recordNativeIntent(sessionId, { id: operationId, ...input }, "turn-started", {
+          version: 1, sessionId, writerId: fixtureUuid(50), process: { pid: 4100, startIdentity: "4100:fixture" },
+          inputUuid: fixtureUuid(51), intent: "may-have-written",
+        });
+        if (noWrite) await ledger.recordNativeNoWrite(sessionId, operationId, fixtureUuid(51));
+        turns.push(JSON.stringify({ type: "queue-operation", operation: "remove", reason: "absorbed_mid_turn",
+          sessionId, commandUuid: fixtureUuid(51), content: input.content.text, timestamp: new Date(now).toISOString() }));
+        continue;
+      }
       f.journal.transitionOperation(operationId, "failed", { reason: "unverified" });
       ledger.recordQueued(sessionId, { id: operationId, origin: { kind: "operator" }, ...input }, "turn-started");
       turns.push(JSON.stringify({ type: "user", sessionId, uuid: fixtureUuid(i),
@@ -1193,9 +1224,114 @@ async function checkClaudeScan(scenario: "retire" | "release" | "replace" | "app
     }
     setSystemTime(now);
     const padding = JSON.stringify({ type: "assistant", message: { role: "assistant", content: "x".repeat(8192) } }) + "\n";
-    fs.writeFileSync(transcript, padding.repeat(count === 16 ? 2048 : 1) + turns.join("\n") + "\n");
+    if (scenario !== "shared") fs.writeFileSync(transcript, padding.repeat(count === 16 ? 2048 : 1) + turns.join("\n") + "\n");
     const bind = (client: RuntimeHostClient) => bindStructuredDeliveryQueue([], { registry: f.registry, client,
       deferStartupWork: true, hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
+    if (native || scenario.startsWith("legacy ")) {
+      const moved = path.join(scenario === "shared" ? path.join(sharedClaudeProjectsRoot(), slug) : path.join(f.root, "moved"), path.basename(transcript));
+      fs.mkdirSync(path.dirname(moved), { recursive: true });
+      if (scenario === "shared") fs.writeFileSync(moved, turns.join("\n") + "\n");
+      else fs.renameSync(transcript, moved);
+      const missing = scenario === "missing" || scenario === "legacy missing";
+      const unreadable = scenario === "unreadable" || scenario === "legacy unreadable";
+      const foreign = scenario === "foreign" || scenario === "legacy foreign";
+      if (missing) {
+        const unrelated = path.join(f.root, fixtureUuid(60) + ".jsonl");
+        fs.renameSync(moved, unrelated);
+        f.registry.recordConversationContinuityPath(id, unrelated);
+      }
+      if (unreadable || scenario === "unreadable first") fs.mkdirSync(transcript);
+      if (scenario === "stale") fs.writeFileSync(transcript, padding);
+      if (scenario === "legacy empty") fs.writeFileSync(transcript, "");
+      if (foreign) fs.writeFileSync(moved, turns[0]!.replace(sessionId, fixtureUuid(60)) + "\n");
+      if (scenario === "legacy ambiguous") fs.writeFileSync(transcript, turns[0]!.replace(fixtureUuid(0), fixtureUuid(61)) + "\n");
+      if (foreign || ["moved", "stale", "unreadable first", "legacy moved", "legacy ambiguous"].includes(scenario)) {
+        f.registry.recordConversationContinuityPath(id, moved);
+      }
+      const start = async () => {
+        await bind(f.client);
+        await completeStructuredDeliveryQueueStartup([]);
+      };
+      await start();
+      if (scenario === "moving" || scenario === "restored") {
+        const write = f.registry.deliveryWrite.bind(f.registry);
+        f.registry.deliveryWrite = (correlation, callback, correlate) => {
+          if (correlation.label === "delivery.missing-transcript") {
+            if (scenario === "moving") f.registry.recordConversationContinuityPath(id, moved);
+            else fs.renameSync(moved, transcript);
+          }
+          return write(correlation, callback, correlate);
+        };
+      }
+      if (scenario === "contended") {
+        const write = f.registry.deliveryWriteNow.bind(f.registry);
+        f.registry.deliveryWriteNow = (correlation, callback, options) => {
+          if (correlation.label === "delivery.missing-transcript") {
+            fs.renameSync(moved, transcript);
+            return { acquired: false };
+          }
+          return write(correlation, callback, options);
+        };
+      }
+      const receipt = () => sendReceiptFor(f.registry.deliverySnapshotForOperation("op0"), "op0");
+      const status = spyOn(f.client, "operationStatus");
+      const opens = spyOn(fs.promises, "open");
+      try {
+        if (scenario === "journal retry") status.mockRejectedValueOnce(new Error("journal unavailable"));
+        await reconcileOlderFailedDeliveries(() => {});
+        if (noWrite) expect(opens.mock.calls.some(([name]) => name === transcript)).toBe(false);
+      } finally { status.mockRestore(); opens.mockRestore(); }
+      if (unreadable || ["moving", "restored", "contended", "journal retry"].includes(scenario)) {
+        expect(receipt()).toMatchObject({ state: "failed", reason: "unverified" });
+        if (unreadable) {
+          fs.rmdirSync(transcript);
+          fs.renameSync(moved, transcript);
+        }
+        await reconcileOlderFailedDeliveries(() => {});
+      }
+      const failed = { state: "failed", duplicateRisk: true, resend: "verify-first" };
+      if (missing) {
+        expect(receipt()).toMatchObject(failed);
+        expect(receipt()?.reason).toContain("transcript is missing");
+        expect(f.registry.rearmUncertainDeliveryForOperation("op0")?.rearmed).toBe(false);
+        const roundTrip = normalizeRegistry(JSON.parse(JSON.stringify(f.registry.readOnlySnapshot())));
+        expect(sendReceiptFor(roundTrip, "op0")).toEqual(receipt());
+      } else if (noWrite) {
+        expect(receipt()).toMatchObject({ state: "failed", duplicateRisk: false, resend: "safe", reason: "not dispatched" });
+        const owner = f.registry.deliverySnapshotForOperation("op0").deliveryOperationOwners.op0!;
+        expect(f.registry.closeMissingDeliveryTranscript(owner, [transcript])).toBe(false);
+      } else if (foreign || scenario === "legacy ambiguous" || scenario === "legacy empty") {
+        expect(receipt()).toMatchObject({ ...failed, reason: "unverified" });
+        expect(ledger.load(sessionId)[0]?.delivered).toBeFalsy();
+      } else {
+        expect(receipt()?.state).toBe("delivered");
+        expect(f.journal.operationResult("op0")?.receipt.status).toBe("delivered");
+        if (!native) expect(ledger.load(sessionId)[0]?.engineMessageId).toBe(fixtureUuid(0));
+      }
+      const before = receipt();
+      await bindStructuredDeliveryQueue([], { client: null });
+      f.registry.close();
+      f.registry = new AgentRegistry(path.join(f.root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+      const reads = spyOn(FileClaudeDeliveryLedger.prototype, "load");
+      const journal = spyOn(f.client, "operationStatus");
+      try {
+        await start();
+        await reconcileOlderFailedDeliveries(() => {});
+        if (missing) {
+          expect(reads.mock.calls.some(([key]) => key === sessionId)).toBe(false);
+          expect(journal.mock.calls.some(([op]) => op === "op0")).toBe(false);
+          expect(f.journal.operationResult("op0")?.receipt.status).toBe(native ? "uncertain" : "failed");
+        }
+        expect(receipt()).toEqual(before);
+        expect(f.host.ledger.writes).toEqual([]);
+      } finally {
+        journal.mockRestore();
+        reads.mockRestore();
+        await bindStructuredDeliveryQueue([], { client: null });
+        f.registry.close();
+      }
+      return;
+    }
     if (scenario === "append") {
       const { runStructuredHostStartup } = await import("@/lib/viewerInstrumentation");
       const { structuredStartupStatus } = await import("./startupStatus");
@@ -1265,7 +1401,11 @@ async function checkClaudeScan(scenario: "retire" | "release" | "replace" | "app
       } finally { clearInterval(timer); allocations.mockRestore(); streams.mockRestore(); }
     }
     expect(f.host.ledger.writes).toEqual([]);
-  } finally { setSystemTime(); await f.cleanup(); }
+  } finally {
+    setSystemTime();
+    if (scenario === "shared") fs.rmSync(path.join(sharedClaudeProjectsRoot(), slug), { recursive: true, force: true });
+    await f.cleanup();
+  }
 }
 
 test.each(["reserved", "compacted", "taken meanwhile"] as const)(

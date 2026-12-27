@@ -4,7 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import fixture from "./fixtures/relay_v1/avatar_seed.json";
+import { prepareInboundMedia } from "./mediaInput";
 import { admittedSeedMedia } from "./mediaInputValidation";
+import { requestSchema } from "./protocol";
 import { createToolResultMedia } from "./toolResultMedia";
 import { createToolLoop } from "./toolLoop";
 import { toolRoundPrompt } from "./prompt";
@@ -54,6 +56,58 @@ test("seed admission preserves optional arguments, feature, type, readiness and 
     expect(admittedSeedMedia(input, { seed_media_refs: [ref(4)] }, returned)).toBe(false);
     expect(admittedSeedMedia(input, {})).toBe(true);
   }
+});
+
+test("ten declared photos leave room for two avatar downloads and generate_image seeds", async () => {
+  const input = request();
+  const example = fixture.examples.edit_image;
+  input.input.tools = [
+    { name: "get_profile_photo", summary: "Read an avatar", mode: "direct", effect: "read", parameters: { type: "object" } },
+    { name: "generate_image", summary: "Generate an image", mode: "direct", effect: "action", parameters: example.parameters },
+  ];
+  const png = await (await import("sharp")).default({ create: { width: 640, height: 640, channels: 3, background: "red" } }).png().toBuffer();
+  const image = (index: number) => ({ ref: ref(index), kind: "photo" as const, availability: "ready" as const,
+    mime_type: "image/png", byte_size: png.length, expires_at: "2026-10-19T12:10:00Z" });
+  const album = Array.from({ length: 10 }, (_, i) => image(i + 1));
+  input.input.conversation[0]!.media = [...album, image(11)];
+  expect(requestSchema.safeParse(input).success).toBe(false);
+  input.input.conversation[0]!.media = album;
+  expect(requestSchema.safeParse(input).success).toBe(true);
+  const avatars = [11, 12].map(index => ({ ...image(index), width: 640, height: 640 }));
+  const downloads: string[] = [], actions: unknown[] = [];
+  const server = await startTestRelay((req, body) => {
+    if (req.url?.includes("/media/")) {
+      downloads.push(req.url.split("/").at(-1)!);
+      return { raw: png, headers: { "content-type": "image/png", "content-length": String(png.length) } };
+    }
+    const call = body as { call_id: string; tool: string; arguments: { index: number } };
+    if (call.tool === "get_profile_photo") return { body: {
+      call_id: call.call_id, tool: call.tool, status: "ok", effect: "read", truncated: false,
+      replayed: false, delivered: false, calls_remaining: 14,
+      output: JSON.stringify({ media: [avatars[call.arguments.index]] }),
+    } };
+    actions.push(body);
+    return { body: { ...example.result, call_id: call.call_id } };
+  });
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "relay-avatar-album-"));
+  const relay = { api_base: `${server.origin}/v1`, credential: "fixture-credential" } as PairedRelay;
+  const signal = new AbortController().signal;
+  const now = () => Date.parse("2026-10-19T12:00:00Z");
+  const options = { signal, now, deadlineAt: now() + 600_000, authorize: () => {} };
+  let media: ReturnType<typeof createToolResultMedia> | undefined;
+  try {
+    const inbound = await prepareInboundMedia(relay, input, directory, options);
+    media = createToolResultMedia(relay, input, directory, options, inbound);
+    const loop = createToolLoop(relay, input, { signal, ack: async () => true, lose: () => {} }, { now, seedMediaRefs: media.seedRefs });
+    await loop.runCalls(avatars.map((_, index) => ({ tool: "get_profile_photo", arguments: JSON.stringify({ index }), cursor: null })), 1);
+    await media.collect(loop.results);
+    const args = { prompt: "Combine both avatars", seed_media_refs: avatars.map(item => item.ref) };
+    expect(downloads.slice(10)).toEqual(args.seed_media_refs);
+    for (const avatar of avatars) expect(media.seedRefs.has(avatar.ref)).toBe(true);
+    expect(admittedSeedMedia(input, args, media.seedRefs, now())).toBe(true);
+    await loop.runCalls([{ tool: "generate_image", arguments: JSON.stringify(args), cursor: null }], 2);
+    expect(actions).toEqual([expect.objectContaining({ tool: "generate_image", arguments: args })]);
+  } finally { await media?.dispose(); await server.close(); await fs.rm(directory, { recursive: true, force: true }); }
 });
 
 for (const [name, example] of Object.entries(fixture.examples)) test(`service avatar seed example reaches the real loop: ${name}`, async () => {

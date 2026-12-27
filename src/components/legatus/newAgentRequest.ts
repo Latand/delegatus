@@ -3,10 +3,10 @@
 import { useSyncExternalStore } from "react";
 
 /*
- * The sidebar's «New agent» (docs/design/legatus/build-plan.md, slice 4): it
- * opens today's board launch, a new agent draft on the board it moves to,
- * until the launch window of its own lane lands. The press leaves one request
- * here; the board takes it once, when its catalog has loaded.
+ * «New agent» of the phone's project sheet (docs/design/legatus/build-plan.md,
+ * slice 4): it opens a new agent draft on the board it moves to. The press
+ * leaves one request here; the board takes it once, when its catalog has
+ * loaded. The desktop's own window is `navigation/NewAgentWindow.tsx`.
  */
 let requested = 0;
 let taken = 0;

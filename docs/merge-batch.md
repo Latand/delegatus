@@ -32,10 +32,25 @@ building and landing. Use project-scoped `list_pipelines` for each PR with
 `includeClosed:true` and all pages, then `get_pipeline(full:true)`. The file
 is a projection of these trusted reads, never input from a PR.
 
+The batch also reads current holds from the installation's indexed pipeline
+registry before marking a draft ready, publishing or merging. A stage inherits
+the database binding with its task priority. For a separate merger launch
+without that binding, set `LLV_GATE_STATE_DIR` to the serving installation's
+state directory for the batch command. Leave the shell's sandbox intact.
+A missing or unreadable registry stops the write. After release, refresh the
+evidence and resume the run if the selected heads and approvals still match.
+
 * Set `repository` to the forge's nameWithOwner and `pulls` to an object
   keyed by decimal PR number. Include every in-scope open PR
   except batch branches, including drafts. Missing lookups stop the run.
-* Each value has `held` and `owner`. Set held for live merge work (queued,
+* Each value has `held`, `mergeHeldBy` and `owner`. Check all delivery owners
+  of that repository and PR, including earlier claims and takeovers. Copy an
+  active `mergeHeldBy` role from any of them, or set it to null only after
+  checking all of them. Follow verified repository renames. A manual work
+  link alone gives no delivery authority. Copy the current owner's role on `owner` too when
+  present. Refresh the snapshot on any hold change during the run. A held
+  PR stays out of selection, build and landing even after manual readiness.
+* Set held for live merge work (queued,
   checking, waiting-checks, updating, refreshing, merging) or a live refresh
   on this branch. Reuse an existing refresh. Stop on ambiguous ownership.
 * Use null for no owner. Otherwise match the delivery remote, PR, branch

@@ -24,7 +24,7 @@ import { MemoryStep } from "./MemoryStep";
 import { OrchestratorStep } from "./OrchestratorStep";
 import { PhoneStep, type PhoneStepOutcome } from "./PhoneStep";
 import { useCliPresence, useNow } from "./programPresence";
-import type { CreateDraft } from "@/components/ProjectRail";
+import type { CreateDraft } from "@/components/CreateProjectForm";
 import { ProjectStep, type GuideProject } from "./ProjectStep";
 import { RelayStep } from "./RelayStep";
 import { EMPTY_ROLES_SESSION, RolesStep, type RolesSession } from "./RolesStep";

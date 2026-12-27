@@ -5,7 +5,8 @@ import { preflightCodexProtocol } from "@/lib/accounts/codexPinnedProtocol";
 import { hardenedRedact } from "@/lib/view/compactText";
 import { assertProactiveTaskExecution, proactiveConversationTaskIds } from "@/lib/tasks/proactiveExecution";
 import type { SpawnReceipt } from "./registry";
-import { RegistryWriterBusyError } from "./registry";
+import { projectStartSeatOperation } from "@/lib/projects/startContract";
+import { isRegistryWriterBusyError } from "./registry";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { recordActualSpawnAccountOffLoop } from "./spawnAccountSettlement";
 import { withSpawnDiagnostics, bindSpawnDiagnostics, spawnDiagnosticError } from "./spawnDiagnostics";
@@ -79,10 +80,10 @@ import { structuredSpawnGap, spawnTransport, type SpawnTransport } from "@/lib/r
 import { adoptPipelineAttemptFromSource, pipelineAttemptTargetForSource } from "@/lib/pipelines/engine";
 import { loadPipelines } from "@/lib/pipelines/store";
 import { listFiles } from "@/lib/scanner";
-import { projectForCwd } from "@/lib/scanner/describe";
+import { projectForCwd, projectInfoFromCwd } from "@/lib/scanner/describe";
 import { AccountProjectBindingsUnreadableError, accountProjectBindings, accountsHiddenFromMember, allowedAccountIdsForProject, hiddenAccountsSelectionRefusal, MemberAccountRefusedError } from "@/lib/accounts/projectBindings";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
-import { conversationWorkspacePrincipal, memberWorkspacePrincipal, workspacePrincipalAccess, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
+import { memberWorkspacePrincipal, workspacePrincipalAccess, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { existingTeamStore } from "@/lib/team/store";
 import { TeamError } from "@/lib/team/members";
 import { projectDirectoryCandidates } from "@/lib/scanner/projectDirectories";
@@ -92,6 +93,7 @@ import { en } from "@/lib/i18n/en";
 import { uk } from "@/lib/i18n/uk";
 import type { ApiError } from "@/lib/types";
 import { telegramSetUp } from "@/lib/telegram/launchReadiness";
+import { turnWorkspacePrincipal } from "@/lib/runtime/telegramAuthority";
 import { TELEGRAM_SEAT_INACTIVE_BEFORE_LAUNCH } from "@/lib/runtime/telegramConnectorEnv";
 import { isCurrentOperatorSeat } from "@/lib/orchestrator/managerAuthoritySources";
 import { VIEWER_AUTONOMOUS_SPAWN_HEADER } from "./capabilityHeader";
@@ -180,6 +182,7 @@ function pinFallbackTitle(req: Pick<NextRequest, "headers">): string {
 export type AccountAdmissionCommit = (pass?: { guardOnly: boolean }) => void;
 
 export interface SpawnCommandDependencies {
+  projectStartAdmission?(): void;
   /** Trusted in-process service authority; never read from the request body.
       `null` launches unbound, and absent leaves the launch to inherit its
       actor's or its parent's reach. */
@@ -247,6 +250,10 @@ export interface SpawnCommandDependencies {
   assertAccountAdmission?(accountId: string): void;
   /** Trusted context rotation uses subscription capacity and rechecks it at reservation. */
   seatRecovery?: boolean;
+  /** The seat command supplies this identity outside the request body. */
+  rotationIncumbent?: string;
+  /** Only the seat intent can attest that a file carries the complete role. */
+  seatRulesInFile?: boolean;
   /** Collect trusted caller evidence outside the account lease, then return a
       short guard commit. Catalog and credential identity are rechecked first. */
   assertLaunchReservation?(): void;
@@ -313,6 +320,9 @@ interface SuggestResponse {
   cwd: string | null;
   /** Whether the recorded source directory currently exists. */
   cwdExists: boolean;
+  /** The project of the home folder, where an agent with no project picked
+      starts (`cwd: "~"`); null for a caller who may not start one there. */
+  home: { project: string; displayName: string } | null;
   spawnTransport: "structured";
   imageInput: {
     claude: ReturnType<typeof runtimeImageCapability>;
@@ -326,6 +336,11 @@ function addDir(dirs: string[], cwd: string | null, project: string): void {
   if (!cwd || dirs.includes(cwd)) return;
   if (project && projectForCwd(cwd) !== project) return;
   dirs.push(cwd);
+}
+
+function homeFolderProject(): SuggestResponse["home"] {
+  const info = projectInfoFromCwd(admittedSpawnCwd("~"));
+  return info ? { project: info.project, displayName: info.displayName } : null;
 }
 
 /** Recent real working directories to prefill the spawn dialog; the current
@@ -362,6 +377,7 @@ export async function spawnSuggestions(req: NextRequest): Promise<NextResponse<S
     dirs,
     cwd: srcCwd,
     cwdExists,
+    home: !scope || scope.owner ? homeFolderProject() : null,
     spawnTransport: transport,
     imageInput: {
       claude: runtimeImageCapability("claude", true),
@@ -551,7 +567,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   let launchTier = tierResolution.tier;
 
   const userPrompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
-  let prompt = roleSpawnPrompt(role.value, userPrompt);
+  let prompt = roleSpawnPrompt(role.value, userPrompt, dependencies.seatRulesInFile);
   const { images, error: imageError } = collectImagePayloads(body);
   if (imageError) {
     return NextResponse.json({ error: imageError.error }, { status: imageError.status });
@@ -588,6 +604,14 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
 
   const registry = registryForCaller ?? await prepareAgentRegistry(req.signal, () => dependencies.registry());
   const clientAttemptId = typeof body.clientAttemptId === "string" ? body.clientAttemptId : null;
+  if (projectStartSeatOperation(clientAttemptId)) {
+    try {
+      if (!dependencies.projectStartAdmission) throw new Error("project start requires serving Viewer admission");
+      dependencies.projectStartAdmission();
+    } catch {
+      return NextResponse.json({ error: "project start admission unavailable", code: "project_start_admission", admission: "refused" }, { status: 403 });
+    }
+  }
   const existingAttempt = clientAttemptId ? registry.spawnReceiptForClientAttempt(clientAttemptId) : null;
   const controlRequest = req.headers.get(CONTROL_REQUEST_HEADER);
   // Only the MCP service can attest which durable claim dispatched this launch.
@@ -676,7 +700,14 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   let relatedAuthority: (string | null)[] = [];
   let workspacePrincipal: WorkspacePrincipal | null = null;
   let workspaceAccountId: string | null = null;
+  let grantsTelegram = false;
   const authorizeLaunch = (receipt: SpawnReceipt | null = existingAttempt) => {
+    dependencies.projectStartAdmission?.();
+    if (grantsTelegram && spawnActor.kind === "member") {
+      const member = existingTeamStore()?.member(spawnActor.memberId);
+      if (member?.role !== "owner" || member.status !== "active")
+        throw new TeamError("telegram_owner_required", "telegram MCP requires the installation owner's grant", 403);
+    }
     if (workspacePrincipal) {
       const allows = workspacePrincipalAccess(workspacePrincipal);
       const cwdProject = projectForCwd(cwd);
@@ -797,16 +828,24 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     workspacePrincipal = existingAttempt?.launchProfile.workspace ?? (dependencies.workspacePrincipal !== undefined ? dependencies.workspacePrincipal
       : spawnActor.kind === "member" && team
         ? memberWorkspacePrincipal(team, spawnActor.memberId, explicitProject ?? projectForCwd(cwd))
-        : conversationWorkspacePrincipal((id: string) => registry.conversation(id as `conversation_${string}`), authenticatedCaller?.kind === "agent"
+        : turnWorkspacePrincipal((id: string) => registry.conversation(id as `conversation_${string}`), authenticatedCaller?.kind === "agent"
           ? authenticatedCaller.conversationId : launcher.value?.conversationId ?? pipelineSourceConversationId ?? parentConversationId));
     authorizeLaunch();
     // A replay must retain the guarded workspace and its disk-mode identity.
     if (diskCleaner && existingAttempt && (existingAttempt.agentRole !== "cleaner" || !guardedDiskCleanerProfile(existingAttempt.launchProfile))) {
       return NextResponse.json({ error: "disk cleaner cannot reuse a writable launch" }, { status: 409 });
     }
+    const member = spawnActor.kind === "member" ? team?.member(spawnActor.memberId) : null;
+    // Browser origin and project access do not confer an installation connector.
+    const telegramRestricted = Boolean(workspacePrincipal)
+      || (spawnActor.kind === "member" && (member?.role !== "owner" || member.status !== "active"))
+      || (spawnActor.kind === "agent" && authenticatedCaller?.kind !== "agent");
+    if (requestedTelegram && telegramRestricted)
+      return refuse("telegram MCP requires the installation owner's grant");
     const seatParent = parentRecord?.agentRole === "orchestrator"
       && parentRecord.delegationDepth === 0
       && parentProfile?.parentConversationId == null
+      && !parentProfile?.workspace
       && parentProfile?.mcpServers.includes("telegram") === true;
     const seatLaunch = role.value?.role === "orchestrator" && !parentConversationId
       && authenticatedCaller?.kind !== "agent";
@@ -815,7 +854,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       parentConversationId,
       agentRole: role.value?.role ?? null,
     });
-    const implicitRootTelegram = requestedMcpServers === null && sessionOrigin === "operator-root";
+    const implicitRootTelegram = !telegramRestricted && requestedMcpServers === null && sessionOrigin === "operator-root";
     /* Whether Telegram is set up on this installation decides the grant. A
        connection that is down this minute changes nothing here: the launch
        repairs it, or the host starts without the tool and gets it back on a
@@ -831,12 +870,8 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     if (telegramWanted && (engine === "copilot" || engine === "antigravity")) {
       return refuse(`telegram MCP is unsupported by the ${engine === "antigravity" ? "Antigravity" : "Copilot"} engine`);
     }
-    if (telegramWanted) {
-      if (!existingAttempt && !seatLaunch && !seatParent && sessionOriginFor({
-        origin: { kind: authenticatedCaller?.kind === "agent" ? "agent" : "operator" },
-        parentConversationId, agentRole: role.value?.role ?? null,
-      }) === "delegated") return refuse("telegram MCP requires an operator-owned orchestrator seat parent");
-    }
+    if (telegramWanted && !existingAttempt && !seatLaunch && !seatParent && sessionOrigin === "delegated")
+      return refuse("telegram MCP requires an operator-owned orchestrator seat parent");
     const requestedSeatGrant = requestedTelegram && seatParent;
     const telegramSeatGrant = requestedSeatGrant && !telegramLeftOut;
     if (telegramSeatGrant && authenticatedCaller?.kind === "agent"
@@ -875,7 +910,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
        keep the Viewer baseline. This is the request as it was asked, which is
        what an attempt is matched by when it is replayed; the launch itself
        takes {@link grantedServers}. */
-    const requestedServers = ownerRelayHandoffOnly ? ["viewer"]
+    const requestedServers = ownerRelayHandoffOnly || telegramRestricted ? ["viewer"]
       : requestedTelegram && (existingAttempt || (telegramLeftOut && !reportClassGrant))
       ? grantedMcpServers(requestedMcpServers ?? [])
       : existingAttempt && implicitRootTelegram && !reportClassGrant
@@ -887,8 +922,8 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       : (seatLaunch || requestedSeatGrant) && requestedTelegram
         ? grantedMcpServers(requestedMcpServers)
       : mcpServersForSession({ origin: sessionOrigin, requested: requestedMcpServers });
-    const grantedServers = ownerRelayHandoffOnly ? ["viewer"]
-      : telegramLeftOut ? requestedServers.filter((name) => name !== "telegram") : requestedServers;
+    const grantedServers = telegramLeftOut ? requestedServers.filter((name) => name !== "telegram") : requestedServers;
+    grantsTelegram = grantedServers.includes("telegram");
     const requestDigestForAccount = (accountId: string, preserveOperationalTitleReplay = false) => {
       const digests = spawnRequestDigests({
         engine,
@@ -1038,7 +1073,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       catch (error) {
         // Reservation and deferred task membership share the same retryable
         // admission response. Later launch failures keep their own handling.
-        if (error instanceof RegistryWriterBusyError || error instanceof FileTransactionBusyError) throw new AccountMutationBusyError();
+        if (isRegistryWriterBusyError(error) || error instanceof FileTransactionBusyError) throw new AccountMutationBusyError();
         throw error;
       }
     };
@@ -1095,6 +1130,11 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     };
     let account: HealthySpawnAccountResolution;
     const ranking = dependencies.seatRecovery ? "seat-recovery" : undefined;
+    const incumbentId = () => {
+      if (!ranking || !dependencies.rotationIncumbent || !requestedAccountId) return null;
+      const incumbent = registry.conversation(dependencies.rotationIncumbent as `conversation_${string}`);
+      return incumbent?.engine === engine ? incumbent.generations.at(-1)?.accountId : null;
+    };
     /* Operator decision, 2026-12-19: a launch that names a Claude account which
        cannot start is refused, never started on another Claude account, and
        the operator is asked in a decision form (one per project and account
@@ -1112,7 +1152,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       account = existingAttempt && existingAttempt.accountId !== null && !(existingAttempt.accountPin && requestedAccountId)
         ? dependencies.resolveSpawnAccount(existingAttempt.engine, existingAttempt.accountId)
         : await dependencies.resolveHealthySpawnAccount(engine, requestedAccount, spawnProject, selectedModel.model,
-          launchTier ? { id: launchTier, model: selectedModel.model!, required: tierResolution.required } : undefined, ranking);
+          launchTier ? { id: launchTier, model: selectedModel.model!, required: tierResolution.required } : undefined, ranking, incumbentId());
     } catch (error) {
       if (isAccountAdmissionRetryable(error)) throw error;
       /* The record needs the operator, and until it gets them this launch
@@ -1317,7 +1357,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         if (ranking && (engine === "claude" || engine === "codex")) {
           const selection = selectProjectAccount({ project: spawnProject, engine, model: selectedModel.model,
             accounts: [{ id: account.accountId, authPresent: true }], observations: registry.quotaObservations(engine),
-            bindings: accountProjectBindings(), requestedId: account.accountId, requireCapacity: true, ranking });
+            bindings: accountProjectBindings(), requestedId: account.accountId, incumbentId: incumbentId(), requireCapacity: true, ranking });
           if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
         }
         dependencies.assertAccountAdmission?.(account.accountId);
@@ -1651,7 +1691,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           if (ranking && (engine === "claude" || engine === "codex")) {
             const selection = selectProjectAccount({ project: spawnProject, engine, model: selectedModel.model,
               accounts: [{ id: account.accountId, authPresent: true }], observations: registry.quotaObservations(engine),
-              bindings: accountProjectBindings(), requestedId: account.accountId, requireCapacity: true, ranking });
+              bindings: accountProjectBindings(), requestedId: account.accountId, incumbentId: incumbentId(), requireCapacity: true, ranking });
             if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
           }
           dependencies.assertAccountAdmission?.(account.accountId);

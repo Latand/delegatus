@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { Worker } from "node:worker_threads";
-import type { McpToolBindings } from "./server";
+import type { McpToolBindings, McpToolName } from "./server";
 import type { Pipeline } from "@/lib/pipelines/types";
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-call-cost-"));
@@ -75,6 +75,12 @@ async function protocol(bindings: McpToolBindings) {
   return { client, close: async () => { await client.close(); await server.close(); } };
 }
 
+const ACTION_KEYED_TOOLS: ReadonlyArray<readonly [McpToolName, Record<string, unknown>, Record<string, unknown>]> = [
+  ["relay_clones", { action: "list" }, { action: "cancel", requestId: "fixture" }],
+  ["codex_cloud_environment", { action: "read", project: "fixture" }, { action: "set", project: "fixture", accountId: "fixture", environmentId: null, expectedRevision: 0 }],
+  ["claude_cloud_task", { action: "read", project: "fixture" }, { action: "prepare", project: "fixture" }],
+];
+
 test("only allowlisted pure reads may omit keys; explicit keys still replay after restart", async () => {
   let version = 0;
   const bindings = Object.fromEntries(MCP_TOOL_NAMES.map(name => [name, async () => ({ version: ++version })])) as unknown as McpToolBindings;
@@ -103,6 +109,14 @@ test("only allowlisted pure reads may omit keys; explicit keys still replay afte
     expect(await service.callTool("get_pipeline", { clientRequestId: "stable", pipelineId: "changed" }))
       .toMatchObject({ ok: false, code: "idempotency_conflict" });
     expect(await service.callTool("get_pipeline", { clientRequestId: " " })).toMatchObject({ ok: false, code: "invalid_request" });
+    // The read runs without a key. The write must fail before dispatch.
+    for (const [name, read, write] of ACTION_KEYED_TOOLS) {
+      const before = version;
+      expect(await service.callTool(name, read)).toMatchObject({ ok: true, clientRequestId: null, replayed: false });
+      expect(version).toBe(before + 1);
+      expect(await service.callTool(name, write)).toMatchObject({ ok: false, code: "invalid_request", error: "clientRequestId is required" });
+      expect(version).toBe(before + 1);
+    }
   } finally { receipts.close(); }
   const mcp = await protocol(bindings);
   try {
@@ -112,7 +126,10 @@ test("only allowlisted pure reads may omit keys; explicit keys still replay afte
       const required = tools.tools.find(tool => tool.name === name)!.inputSchema.required ?? [];
       // Backfill defaults to a keyless preview; its write path above requires a key.
       if (name === "backfill_worktree_projects") expect(required).not.toContain("clientRequestId");
-      else expect(required).toContain("clientRequestId");
+      else if (ACTION_KEYED_TOOLS.some(([tool]) => tool === name)) {
+        expect(required).toContain("action");
+        expect(required).not.toContain("clientRequestId");
+      } else expect(required).toContain("clientRequestId");
     }
     expect((await mcp.client.callTool({ name: "get_pipeline", arguments: { pipelineId: "fixture" } })).isError).toBeUndefined();
   } finally { await mcp.close(); }
@@ -144,11 +161,17 @@ test("pipeline defaults keep graph guards and full views; status-only pages pres
     const call = async (args: Record<string, unknown>) => (await mcp.client.callTool({ name: "get_pipeline", arguments: { pipelineId: id, ...args } })).structuredContent as Record<string, unknown>;
     const compact = await call({});
     expect(compact).not.toHaveProperty("pipeline");
-    expect(compact).toMatchObject({ revision: expect.stringMatching(/^[a-f0-9]{64}$/), graphDigest: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    expect(compact).toMatchObject({ revision: expect.stringMatching(/^[a-f0-9]{8}$/), graphDigest: expect.stringMatching(/^[a-f0-9]{8}$/) });
     const full = await call({ full: true });
     const legacy = await call({ compact: false });
     expect(full.pipeline).toEqual(legacy.pipeline);
-    expect(full.stageDigests).toEqual(compact.stageDigests);
+    // Each compact digest must match the prefix of its full counterpart.
+    const fullDigests = full.stageDigests as Record<string, string>;
+    expect(Object.keys(fullDigests).sort()).toEqual(Object.keys(compact.stageDigests as object).sort());
+    for (const [stage, digest] of Object.entries(compact.stageDigests as Record<string, string>)) {
+      expect(fullDigests[stage]).toMatch(/^[a-f0-9]{64}$/);
+      expect(digest).toBe(fullDigests[stage]!.slice(0, 8));
+    }
     expect(JSON.stringify(compact).length).toBeLessThan(JSON.stringify(full).length / 10);
     const first = await bindings.list_pipelines({ limit: 2, statusOnly: true, includeClosed: true });
     expect(first).not.toHaveProperty("readMore");
@@ -158,7 +181,8 @@ test("pipeline defaults keep graph guards and full views; status-only pages pres
     expect((next.pipelines as Array<{ id: string }>)[0]!.id).not.toBe((first.pipelines as Array<{ id: string }>)[0]!.id);
     const hints = await bindings.list_pipelines({ limit: 2, includeHints: true });
     expect(hints.readMore).toBeString();
-    const reset = await bindings.list_pipelines({ cursor: first.nextCursor, project: "changed" });
+    // Change just the filter to reach the scope check with a valid query.
+    const reset = await bindings.list_pipelines({ limit: 2, statusOnly: true, includeClosed: false, cursor: first.nextCursor });
     expect(reset.cursorReset).toBe(true);
   } finally { await mcp.close(); }
 });
@@ -329,8 +353,9 @@ test("a cold agent_activity over slow hosted tails answers inside a second and t
     }), refreshLifecycleJournal: () => ({ appended: 0 }),
   } as never);
 
+  // Live host reads keep the 800 ms answer budget even with full evidence.
   const startedAt = performance.now();
-  const first = await bindings.agent_activity({ clientRequestId: "slow-tail-first", full: true }) as { conversations: Array<{ evidenceSource: string; transcriptPath: string }> };
+  const first = await bindings.agent_activity({ clientRequestId: "slow-tail-first", full: true, liveOnly: true }) as { conversations: Array<{ evidenceSource: string; transcriptPath: string }> };
   expect(performance.now() - startedAt).toBeLessThan(1_000);
   /* Every hosted row is there; none of them claims a tail it has not read. */
   expect(first).toMatchObject({ catalog: "pending", count: 6, evidence: "pending", unverifiedCount: 6, selection: { recovered: 6, hydrated: 0, projected: 6, budget: "deadline" } });
@@ -345,10 +370,10 @@ test("a cold agent_activity over slow hosted tails answers inside a second and t
      tails at a time; every answer in between keeps all six rows. */
   scan.complete();
   let settled = compact as { conversations: Array<{ evidenceSource?: string; turnState: string }> };
-  for (let call = 0; call < 6 && (settled as { evidence?: string }).evidence !== undefined || call === 0; call += 1) {
+  for (let call = 0; call < 6 && (call === 0 || (settled as { evidence?: string }).evidence !== undefined); call += 1) {
     await new Promise((resolve) => setTimeout(resolve, 400));
     const callStartedAt = performance.now();
-    settled = await bindings.agent_activity({ clientRequestId: `slow-tail-follow-${call}`, full: true }) as typeof settled;
+    settled = await bindings.agent_activity({ clientRequestId: `slow-tail-follow-${call}`, full: true, liveOnly: true }) as typeof settled;
     expect(performance.now() - callStartedAt).toBeLessThan(1_000);
     expect(settled).toMatchObject({ count: 6 });
     expect(settled).not.toHaveProperty("catalog");
@@ -382,7 +407,7 @@ test("a tail read left behind is not evidence once the transcript has changed", 
       },
     }), refreshLifecycleJournal: () => ({ appended: 0 }),
   } as never);
-  const read = (key: string) => bindings.agent_activity({ clientRequestId: key, full: true }) as Promise<{ evidence?: string; conversations: Array<{ turnState: string; evidenceSource: string }> }>;
+  const read = (key: string) => bindings.agent_activity({ clientRequestId: key, full: true, liveOnly: true }) as Promise<{ evidence?: string; conversations: Array<{ turnState: string; evidenceSource: string }> }>;
 
   expect(await read("append-first")).toMatchObject({ evidence: "pending", unverifiedCount: 1 });
   await new Promise((resolve) => setTimeout(resolve, 400));
@@ -413,21 +438,25 @@ test("repeated agent_activity calls over slow tails reach every row and read eac
     }), refreshLifecycleJournal: () => ({ appended: 0 }),
   } as never);
 
-  type Answer = { evidence?: string; unverifiedCount?: number; count: number; selection: { hydrated: number } };
-  let answer: Answer = { evidence: "pending", count: 0, selection: { hydrated: 0 } };
+  // The compact inventory has an 800 ms budget. A full inventory can take eight seconds.
+  type Answer = { evidence?: string; unverifiedCount?: number; count: number; conversations: Array<{ verified: boolean }> };
+  let answer: Answer = { evidence: "pending", count: 0, conversations: [] };
   let verified = 0;
   for (let call = 0; call < 40 && answer.evidence !== undefined; call += 1) {
     const startedAt = performance.now();
-    answer = await bindings.agent_activity({ clientRequestId: `progress-${call}`, limit: 24, full: true }) as Answer;
+    answer = await bindings.agent_activity({ clientRequestId: `progress-${call}`, limit: 24 }) as Answer;
     expect(performance.now() - startedAt).toBeLessThan(1_000);
     expect(answer.count).toBe(24);
     /* Every answer names the rest as pending, and no call loses ground. */
-    expect(answer.selection.hydrated + (answer.unverifiedCount ?? 0)).toBe(24);
-    expect(answer.selection.hydrated).toBeGreaterThanOrEqual(verified);
-    verified = answer.selection.hydrated;
+    const read = answer.conversations.filter((row) => row.verified).length;
+    expect(read + (answer.unverifiedCount ?? 0)).toBe(24);
+    expect(read).toBeGreaterThanOrEqual(verified);
+    verified = read;
   }
   expect(answer).not.toHaveProperty("evidence");
-  expect(answer).toMatchObject({ selection: { hydrated: 24, projected: 0, budget: "complete" } });
+  expect(verified).toBe(24);
+  const full = await bindings.agent_activity({ clientRequestId: "progress-full", limit: 24, full: true });
+  expect(full).toMatchObject({ selection: { hydrated: 24, projected: 0, budget: "complete" } });
   expect([...reads.values()]).toEqual(Array.from({ length: 24 }, () => 1));
 }, 60_000);
 
@@ -649,7 +678,8 @@ test("create sources pin the authenticated generation and reject ambiguous or st
   if (settled.kind !== "settled") throw new Error("fixture settlement failed");
   const cid = settled.conversation.id;
   const capability = store.rotateSpawnCapabilityForReceipt(begun.receipt.launchId);
-  let snapshot = structuredClone(store.readOnlySnapshot());
+  // The read-only registry can expose lazy proxies. Mutate a detached fixture snapshot.
+  let snapshot = store.snapshot();
   const domain = { ...productionDomainDependencies, registrySnapshot: () => snapshot,
     attentionAuthority: () => ({ kind: "worker" as const, conversationId: cid, role: "builder" }),
     callerAttribution: () => ({ kind: "agent" as const, conversationId: cid, role: "builder" }) };

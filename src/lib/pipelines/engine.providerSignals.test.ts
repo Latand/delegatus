@@ -1,5 +1,5 @@
 import {
-  expect, test, tickPipelines, loadPipelines, savePipelines, LIMITED_ACCOUNT, SPARE_ACCOUNT, stageTranscript, readFixtures,
+  expect, spyOn, test, tickPipelines, loadPipelines, savePipelines, LIMITED_ACCOUNT, SPARE_ACCOUNT, stageTranscript, readFixtures,
   stampPipelinePrompt, providerRecoveryHarness, cutChainKit, CHAIN_RESET, otherKindCut, largeToolResult, engineModule,
   patchPipeline, ProjectAccountRefusedError, AgentRegistry, setAgentRegistryForTests, fs, path, realExec,
 } from "./engine.fixture";
@@ -9,6 +9,7 @@ import { captureProcessIdentity } from "@/lib/processIdentity";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { classifyProviderCondition } from "./providerConditions";
 import { providerRecoveryAttempt } from "./hostRetirement";
+import { parseRuntimeProviderRecoveryRef } from "@/lib/runtime/commands";
 import { claimIdleStop, readIdleStop, terminalIdleStopKey } from "./stageControlCustody";
 
 type RefusalHarness = Awaited<ReturnType<typeof providerRecoveryHarness>>;
@@ -559,6 +560,345 @@ test.each([
   expect({ wait: opus.providerWait, budget: opus.providerRecoveryBudget }).toEqual({ wait: undefined, budget: undefined });
   expect(f.sends).toEqual([]);
   expect(moved.state).toBe("running");
+});
+
+/** The stop the runtime would perform: it signals the refused host only when
+    the running lane's own recovery admission names this launch. */
+function runtimeAdmittedRefusalStops(f: RefusalHarness, hosts: ReturnType<typeof refusalHosts>, exitAfterChecks: number) {
+  const calls: string[] = [];
+  f.h.ports.conversationDeliveryOutstanding = () => false;
+  f.h.ports.stopStageAgent = async (target, options) => {
+    const saved = loadPipelines()[0]!;
+    const attempt = saved.runs[0]!.attempts.at(-1)!;
+    expect(attempt.n).toBe(target.attempt);
+    expect(options).toMatchObject({ onlyIfIdle: true, requireIdleEvidence: true, expectedSessionId: attempt.sessionId,
+      operationId: terminalIdleStopKey(target), providerRecovery: { pipelineId: saved.id, stageId: target.stageId,
+        attempt: target.attempt, launchId: attempt.launchId, sessionId: attempt.sessionId, transcriptPath: attempt.agentPath } });
+    const recovery = parseRuntimeProviderRecoveryRef(options!.providerRecovery);
+    const admitted = providerRecoveryAttempt([saved], recovery, { engine: "codex", launchId: target.launchId!,
+      conversationId: target.conversationId!, agentPath: target.agentPath, sessionId: attempt.sessionId! });
+    if (!admitted || !await options!.admissionGuard!()) return { outcome: "deferred", detail: "provider recovery admission refused" };
+    calls.push(options!.operationId!);
+    if (calls.length === 1) hosts.stops.push(target.attempt);
+    if (calls.length < exitAfterChecks) {
+      return { outcome: "unconfirmed", operationId: options!.operationId!, detail: "kill accepted as queued but termination was not confirmed" };
+    }
+    hosts.resident.delete(target.conversationId!);
+    return { outcome: exitAfterChecks === 2 ? "not-running" : "stopped" };
+  };
+  return calls;
+}
+
+test.each([1, 2])("a returning refusal host fences the last transcript read and pending launch after refusal %i", async n => {
+  const f = await providerRecoveryHarness("codex", "other", REFUSAL_NOTICE);
+  const hosts = refusalHosts(f);
+  const id = loadPipelines()[0]!.id;
+  if (n === 2) {
+    hosts.refuse(latest(), "other", REFUSAL_NOTICE);
+    await hosts.settle(id);
+  }
+  const prior = latest();
+  hosts.refuse(prior, "other", REFUSAL_NOTICE);
+  const ports = f.h.ports, read = ports.durableTurnEvidence;
+  let delivery = false, restored = false;
+  ports.conversationDeliveryOutstanding = () => delivery;
+  ports.durableTurnEvidence = async (...args) => {
+    const evidence = await read(...args);
+    if (!restored && hosts.stops.includes(n)) {
+      restored = true;
+      hosts.resident.add(prior.conversationId!);
+      f.h.setConversationActive(true);
+      delivery = true;
+    }
+    return evidence;
+  };
+  await engineModule.recoverPipelineProviderTurn(id, ports);
+  expect(restored).toBeTrue();
+  expect(latest()).toMatchObject({ n, state: "running" });
+  expect(f.h.spawnInputs).toHaveLength(n);
+  f.h.setConversationActive(false);
+  delivery = false;
+  f.advance(61_000);
+  await engineModule.recoverPipelineProviderTurn(id, ports);
+  expect(latest()).toMatchObject({ n: n + 1, state: "pending" });
+  hosts.resident.add(prior.conversationId!);
+  ports.stageHostTreeStillRunning = () => null;
+  ports.stopStageAgent = async () => ({ outcome: "deferred" });
+  for (const held of ["resident", "delivery", "turn", "clear"]) {
+    if (held !== "resident") hosts.resident.clear();
+    delivery = held === "delivery";
+    f.h.setConversationActive(held === "turn");
+    f.advance(61_000);
+    await tickPipelines([], ports);
+    expect(f.h.spawnInputs, held).toHaveLength(held === "clear" ? n + 1 : n);
+  }
+  expect(latest()).toMatchObject({ state: "running", effectiveRole: { engine: n === 1 ? "codex" : "claude" } });
+});
+
+async function registryRefusal(name: string, alive: boolean) {
+  const { f, lane, attempt, stageId, refusal, turnTs } = await parkedRefusalFixture();
+  const registryFile = path.join(process.env.LLV_STATE_DIR!, name + ".json");
+  const registry = new AgentRegistry(registryFile, undefined, undefined, { sqliteMode: "off" });
+  const cwd = process.env.LLV_STATE_DIR!;
+  const launch = beginLegacySpawnFixture(registry, { engine: "codex", cwd, transport: "structured" });
+  if (launch.kind !== "created") throw new Error("fixture launch was unavailable");
+  const { launchId, conversationId } = launch.receipt;
+  const key = { engine: "codex" as const, sessionId: "00000000-0000-0000-0000-000000009003" };
+  fs.mkdirSync(path.join(cwd, name));
+  const agentPath = stageTranscript(name + "/" + key.sessionId, [refusal]);
+  const dead = { pid: 2_000_000_000, startIdentity: "exited" };
+  expect(registry.settleSpawn(launchId, {
+    key, artifactPath: agentPath, structuredHostOperationId: launchId, cwd, accountId: null,
+    status: alive ? "idle" : "dead", host: null, structuredHost: structuredHostFixture(alive ? captureProcessIdentity(process.pid) : dead, "codex-app-server"),
+    claimEpoch: 1, claimOwner: alive ? "fixture-writer" : null, pendingAction: null,
+  }).kind).toBe("settled");
+  Object.assign(attempt, { launchId, conversationId, sessionId: key.sessionId, agentPath, state: "running", completedAt: null, error: null });
+  attempt.providerRecoveries!.pop();
+  lane.state = "running";
+  lane.stateDetail = null;
+  savePipelines([lane]);
+  refusalHosts(f);
+  const ports = f.h.ports;
+  const target = { stageId, attempt: attempt.n, launchId, conversationId, agentPath, paneId: null };
+  const recovery = { pipelineId: lane.id, stageId, attempt: attempt.n, turnTs, controlGeneration: lane.controlGeneration ?? null,
+    launchId, sessionId: key.sessionId, transcriptPath: agentPath };
+  setAgentRegistryForTests(registry);
+  const real = engineModule.defaultPipelinePorts();
+  ports.stageHostResident = real.stageHostResident;
+  ports.stageHostTermination = real.stageHostTermination;
+  ports.stopStageAgent = real.stopStageAgent;
+  ports.conversationDeliveryOutstanding = () => false;
+  ports.sourcePathAllowed = () => true;
+  readFixtures(f.h, { [agentPath]: agentPath });
+  const pass = async () => {
+    f.advance(61_000);
+    await engineModule.recoverPipelineProviderTurn(lane.id, ports);
+  };
+  return { f, registry, registryFile, target, key, recovery, pass, ports, cwd, dead };
+}
+
+test("the pending checkpoint rejects a registry change after the final refusal read", async () => {
+  const { registry, key, pass, f } = await registryRefusal("checkpoint", false);
+  const { SqliteStateCollection, StateSnapshotChangedError } = await import("@/lib/state/sqliteStateStore");
+  type Lane = ReturnType<typeof loadPipelines>[number];
+  const reconcile = SqliteStateCollection.prototype.reconcileSnapshot;
+  let restored = false;
+  const hook = spyOn(SqliteStateCollection.prototype, "reconcileSnapshot").mockImplementation(function (this: unknown, operation, ...args) {
+    return Reflect.apply(reconcile, this, [(rows: Lane[], persist: (records?: readonly Lane[]) => Promise<void>, current: (row: Lane) => void) =>
+      operation(rows, async selected => {
+        if (!restored && selected?.some(row => row.runs[0]?.attempts.at(-1)?.n === 2)) {
+          restored = true;
+          registry.setStructuredHost(key, structuredHostFixture(captureProcessIdentity(process.pid), "codex-app-server"), "idle");
+        }
+        await persist(selected);
+      }, current), ...args]);
+  });
+  try {
+    await expect(pass()).rejects.toBeInstanceOf(StateSnapshotChangedError);
+    expect(restored).toBeTrue();
+    expect(latest()).toMatchObject({ n: 1, state: "running" });
+    expect(f.h.spawnInputs).toHaveLength(1);
+  } finally { hook.mockRestore(); setAgentRegistryForTests(null); }
+});
+
+test("restart before dispatch reuses the refusal intent and a lost acknowledgement observes the same stop", async () => {
+  const { registry, registryFile, target, key, recovery, pass, ports, f, dead } = await registryRefusal("intent", true);
+  try {
+    const owner = terminalIdleStopKey(target);
+    const idle = { conversationId: target.conversationId, sessionKey: key, artifactPath: target.agentPath, host: "hosted",
+      turn: "idle", attentionIds: [], activeTurnId: null, retirementBlocked: false, writerClaim: "fixture-writer", revision: 7 };
+    const probes = { operationId: owner, providerRecovery: recovery, expectedSessionId: key.sessionId, refusalExit: {},
+      client: { readSession: async () => idle } as unknown as RuntimeHostClient };
+    let actions = 0;
+    const before = await engineModule.retirePipelineStageAgent(target, { ...probes,
+      observationGuard: () => ({ status: 409, error: "interrupted before dispatch" }),
+      action: async () => { actions++; throw new Error("unexpected dispatch"); } });
+    expect(before.outcome).toBe("deferred");
+    expect(actions).toBe(0);
+    const binding = await readIdleStop(owner);
+    expect(binding).toMatchObject({ recovery, revision: 7, writerClaim: idle.writerClaim });
+    const restarted = await realExec(process.execPath, ["-e", `
+      import assert from "node:assert/strict";
+      import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
+      import { retirePipelineStageAgent } from "@/lib/pipelines/engine";
+      import { readIdleStop, terminalIdleStopKey } from "@/lib/pipelines/stageControlCustody";
+      const { registryFile, target, idle, recovery, binding } = JSON.parse(process.env.LLV_STOP_INTENT);
+      setAgentRegistryForTests(new AgentRegistry(registryFile, undefined, undefined, { sqliteMode: "off" }));
+      const owner = terminalIdleStopKey(target);
+      assert.deepEqual(await readIdleStop(owner), binding);
+      let journal = null, calls = 0, clock = 0;
+      const run = (session = idle, ref = recovery) => retirePipelineStageAgent(target, {
+        operationId: owner, providerRecovery: ref, expectedSessionId: idle.sessionKey.sessionId, refusalExit: {},
+        budgetMs: 20, now: () => clock, sleep: async ms => { clock += ms; },
+        client: { readSession: async () => session, operationStatus: async () => journal },
+        action: async request => {
+          calls++;
+          assert.equal(request.operationId, binding.operationId);
+          assert.deepEqual(request.providerRecovery, recovery);
+          assert.deepEqual(request.onlyIfIdle, { revision: 7, writerClaim: idle.writerClaim });
+          journal = { operationId: request.operationId, receipt: { operationId: request.operationId,
+            idempotencyKey: request.operationId, conversationId: target.conversationId, kind: "kill",
+            origin: "system", originAuthenticated: true, status: "queued" } };
+          throw new Error("lost acknowledgement");
+        },
+      });
+      await run({ ...idle, revision: 8 });
+      await run({ ...idle, writerClaim: "replacement" });
+      await run(idle, { ...recovery, turnTs: recovery.turnTs + 1 });
+      await run(idle, { ...recovery, controlGeneration: "replacement" });
+      assert.equal(calls, 0);
+      await Promise.all([run(), run()]);
+      assert.equal(calls, 1);
+      assert.ok(journal);
+      assert.equal((await run()).outcome, "unconfirmed");
+      assert.equal(calls, 1);
+      assert.deepEqual(await readIdleStop(owner), binding);
+    `], process.cwd(), { LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", LLV_STRUCTURED_HOSTS: "0",
+      LLV_STOP_INTENT: JSON.stringify({ registryFile, target, idle, recovery, binding }) }, { timeoutMs: 20_000 });
+    expect(restarted.code, restarted.stderr).toBe(0);
+    // Simulate exit of the exact host recorded by the sender.
+    const { procBackend } = await import("@/lib/proc");
+    const identity = procBackend.processIdentity;
+    registry.setStructuredHost(key, structuredHostFixture(dead, "codex-app-server"), "dead");
+    registry.terminateStructuredHost(key);
+    try {
+      procBackend.processIdentity = pid => pid === process.pid ? "reused" : identity.call(procBackend, pid);
+      await pass();
+    } finally { procBackend.processIdentity = identity; }
+    expect(latest()).toMatchObject({ n: 2, state: "pending" });
+    f.advance(61_000);
+    await tickPipelines([], ports);
+    expect(f.h.spawnInputs).toHaveLength(2);
+  } finally { setAgentRegistryForTests(null); }
+}, 30_000);
+
+test.each([false, true])("a running refusal resumes the exit cursor after restart (live last waiter %s)", async live => {
+  const { registry, registryFile, key, target, pass, ports, f, cwd, dead } = await registryRefusal("paged-" + live, false);
+  try {
+    const exits = Array.from({ length: 67 }, (_, i) => ({ launchId: target.launchId,
+      process: { ...dead, pid: dead.pid + i + 1 } }));
+    const original = registry.snapshot();
+    const write = () => {
+      original.entries["codex:" + key.sessionId]!.pendingHostExits = exits;
+      fs.writeFileSync(registryFile, JSON.stringify(original));
+    };
+    if (live) exits[66]!.process = { pid: process.pid, startIdentity: captureProcessIdentity(process.pid).startIdentity! };
+    write();
+    await pass();
+    expect(latest()).toMatchObject({ n: 1, refusalExitProgress: { next: 62 } });
+    const restarted = await realExec(process.execPath, ["-e", `
+      import assert from "node:assert/strict";
+      import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
+      import { defaultPipelinePorts, recoverPipelineProviderTurn } from "@/lib/pipelines/engine";
+      import { loadPipelines } from "@/lib/pipelines/store";
+      const { registryFile, live, now } = JSON.parse(process.env.LLV_RUNNING_REFUSAL);
+      setAgentRegistryForTests(new AgentRegistry(registryFile, undefined, undefined, { sqliteMode: "off" }));
+      const ports = { ...defaultPipelinePorts(), now: () => now, sourcePathAllowed: () => true,
+        conversationOperatorStopped: async () => false, conversationAgentActive: async () => false,
+        conversationDeliveryOutstanding: () => false, scheduleTick: () => {} };
+      await recoverPipelineProviderTurn(loadPipelines()[0].id, ports);
+      const attempt = loadPipelines()[0].runs[0].attempts.at(-1);
+      assert.equal(attempt.n, live ? 1 : 2);
+      assert.ok(attempt.refusalExitProgress.next >= 67);
+    `], process.cwd(), { LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", LLV_STRUCTURED_HOSTS: "0",
+      LLV_RUNNING_REFUSAL: JSON.stringify({ registryFile, live, now: new Date(f.now() + 61_000).toISOString() }) }, { timeoutMs: 20_000 });
+    expect(restarted.code, restarted.stderr).toBe(0);
+    if (live) {
+      f.advance(61_000);
+      exits[66]!.process = { ...dead, pid: dead.pid + 67 };
+      write();
+      await pass();
+      expect(latest()).toMatchObject({ n: 1, refusalExitProgress: { next: 62 } });
+      await pass();
+    }
+    expect(latest()).toMatchObject({ n: 2, state: "pending" });
+    const returned = structuredHostFixture(captureProcessIdentity(process.pid), "codex-app-server");
+    registry.setStructuredHost(key, returned, "idle");
+    expect(await ports.stageHostResident(target)).toBeTrue();
+    await tickPipelines([], ports);
+    expect(f.h.spawnInputs).toHaveLength(1);
+    write();
+    for (let i = 0; i < 3 && latest().state === "pending"; i++) {
+      f.advance(61_000);
+      await tickPipelines([], ports);
+    }
+    expect(f.h.spawnInputs).toHaveLength(2);
+    const writer = f.h.spawnInputs.at(-1)!.refusedWriter!;
+    const request = { engine: "codex" as const, cwd, transport: "structured" as const,
+      supersedes: target.conversationId, supersedesReason: "stage-retry" as const,
+      retireStageWriter: { ...writer, assertCurrent: () => { throw new Error("stale proof"); } } };
+    expect(() => beginLegacySpawnFixture(registry, request)).toThrow("stale proof");
+    expect(registry.hostEntry(key)?.structuredWriterRetired).toBeUndefined();
+    const begun = beginLegacySpawnFixture(registry, { ...request, retireStageWriter: { ...writer, assertCurrent: () => {
+      expect(writer.launchId).toBe(target.launchId);
+    } } });
+    expect(begun.kind).toBe("created");
+    expect(registry.hostEntry(key)?.structuredWriterRetired).toBeTrue();
+    const reloaded = new AgentRegistry(registryFile, undefined, undefined, { sqliteMode: "off" });
+    expect(reloaded.claimStructuredHost(key, captureProcessIdentity(process.pid), { allowUnhosted: true })).toBeNull();
+  } finally { setAgentRegistryForTests(null); }
+}, 30_000);
+
+test.each([2, 3])("a slow refusal host confirmed on check %i reaches Opus without overlapping attempts", async checks => {
+  const f = await providerRecoveryHarness("codex", "other", REFUSAL_NOTICE);
+  const hosts = refusalHosts(f);
+  const { id, cursor } = loadPipelines()[0]!;
+  const operations = new Set<string>();
+  for (const n of [1, 2]) {
+    const refused = latest();
+    expect(refused).toMatchObject({ n, state: "running", effectiveRole: { engine: "codex" } });
+    const calls = runtimeAdmittedRefusalStops(f, hosts, checks);
+    hosts.refuse(refused, "other", REFUSAL_NOTICE);
+    await engineModule.recoverPipelineProviderTurn(id, f.h.ports);
+    for (let pass = 0; pass < 6 && latest().n === n; pass++) {
+      await tickPipelines([], f.h.ports);
+      const lane = loadPipelines()[0]!;
+      expect(lane.state).toBe("running");
+      if (hosts.resident.size) {
+        expect(latest().n).toBe(n);
+        expect(f.h.spawnInputs).toHaveLength(n);
+        expect(lane.stateDetail).toContain("unconfirmed (kill accepted as queued but termination was not confirmed)");
+      }
+      f.advance(61_000);
+    }
+    expect(hosts.resident.size).toBe(0);
+    expect(calls).toHaveLength(checks);
+    expect(new Set(calls).size).toBe(1);
+    operations.add(calls[0]!);
+    for (let tick = 0; tick < 3; tick++) await tickPipelines([], f.h.ports);
+    const lane = loadPipelines()[0]!;
+    expect(lane.state).toBe("running");
+    const read = pipelineStageRead(lane, cursor!.stageId, n).attempt!;
+    expect(read).toMatchObject({ state: "failed", error: "stage cut by Codex cybersecurity refusal" });
+    expect(read.providerRecoveries!.map(item => item.action)).toEqual(n === 1 ? ["wait", "relaunch"] : ["wait", "switch", "relaunch"]);
+    expect(f.h.spawnInputs).toHaveLength(n + 1);
+  }
+  expect(operations.size).toBe(2);
+  expect(hosts.stops).toEqual([1, 2]);
+  expect(latest()).toMatchObject({ n: 3, state: "running", effectiveRole: { engine: "claude", model: "opus" } });
+  expect(f.h.spawnInputs.at(-1)!.role).toMatchObject({ engine: "claude", model: "opus" });
+  expect(f.sends).toEqual([]);
+});
+
+test("a refused host that never exits parks at the host-wait deadline with the stop's cause", async () => {
+  const f = await providerRecoveryHarness("codex", "other", REFUSAL_NOTICE);
+  const hosts = refusalHosts(f);
+  const calls = runtimeAdmittedRefusalStops(f, hosts, Number.POSITIVE_INFINITY);
+  const id = loadPipelines()[0]!.id;
+  const refused = latest();
+  hosts.refuse(refused, "other", REFUSAL_NOTICE);
+  await engineModule.recoverPipelineProviderTurn(id, f.h.ports);
+  for (let pass = 0; pass < 20 && loadPipelines()[0]!.state === "running"; pass++) {
+    await tickPipelines([], f.h.ports);
+    f.advance(61_000);
+  }
+  const detail = `stage recovery after Codex cybersecurity refusal could not terminate its recorded host for stage ${loadPipelines()[0]!.cursor!.stageId} attempt ${refused.n}: `
+    + "unconfirmed (kill accepted as queued but termination was not confirmed)";
+  expect(loadPipelines()[0]).toMatchObject({ state: "needs_decision", stateDetail: detail });
+  expect(latest()).toMatchObject({ n: refused.n, state: "needs_decision", error: detail });
+  expect(calls.length).toBeGreaterThan(1);
+  expect(new Set(calls).size).toBe(1);
+  expect(f.h.spawnInputs).toHaveLength(1);
 });
 
 test.each(["launch", "provider"] as const)("an Opus attempt that cannot run after two Codex refusals parks with the reason (%s failure)", async failure => {

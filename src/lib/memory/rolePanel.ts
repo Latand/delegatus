@@ -7,11 +7,11 @@ import { databaseFileIdentity, databaseSwapInProgress, openCurrentDatabase } fro
 import { observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { leftRules, leftScope, passClaimedAt, passProject, passRows, ruleChangedAt } from "./rolePanelSchema";
-import { isCrossProjectRoleScope, MACHINE_SCOPE, scopeKind, scopeProject, scopeRole } from "./roleScopes";
+import { isCrossProjectRoleScope, MACHINE_SCOPE, scopeBound, scopeKind, scopeProject, scopeRole } from "./roleScopes";
 import { pendingCorrection, scopeChars } from "./roleConsolidate";
 import { ruleVersionView, ruleViewDetails } from "./roleStore";
 import { ruleWordingHash } from "./roleViewSource";
-import { ROLE_MEMORY_BOUND, ROLE_READ_WAIT_MS, type CuratorPassView, type RoleMemoryRule, type RuleView } from "./roleTypes";
+import { ROLE_READ_WAIT_MS, type CuratorPassView, type RoleMemoryRule, type RuleView } from "./roleTypes";
 import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from "./settings";
 import { SWARM_ROLE_BOUND, SWARM_ROLE_IDS, swarmRulesForRole, swarmScope } from "./swarmPack";
 
@@ -440,7 +440,7 @@ function overview(db: Database | null, family: string[], basis: unknown, input: 
   const leftCount = db && leftCounter(db);
   const scopes: PanelScope[] = wanted.map(scope => {
     const stored = scopeFamily(scope, family), held = byKey?.filter(row => stored.includes(row.row_key.slice(2))) ?? [];
-    return { scope, kind: scopeKind(scope), roleId: scopeRole(scope), bound: ROLE_MEMORY_BOUND,
+    return { scope, kind: scopeKind(scope), roleId: scopeRole(scope), bound: scopeBound(scope),
       revision: Math.max(0, ...held.map(row => row.revision)),
       activeCount: held.reduce((sum, row) => sum + row.active_count, 0), leftCount: leftCount?.(stored) ?? 0 };
   });

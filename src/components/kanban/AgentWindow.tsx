@@ -6,6 +6,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type 
 import { useLocale } from "@/lib/i18n";
 import { RoleEmblem, frameRoleName } from "@/components/RoleFrameMark";
 
+import { returnSlotRef } from "../attention/returnSlot";
 import { hostedSheetEdge, setHostedColumnLeft, useHostedSheetEdge } from "../shellLayout";
 import { ChevronRight, CloseGlyph, MaximizeGlyph } from "./kanbanGlyphs";
 import type { OpenAgent } from "./openAgents";
@@ -159,6 +160,7 @@ export function AgentWindow({ agents, current, pending, onJump, onStep, onClose,
             ) : null}
           </div>
           <OpenAgentsList agents={agents} current={current} onJump={onJump} onClose={onClose} onCloseAll={onCloseAll} />
+          <div ref={returnSlotRef} className="aw-return" />
         </nav>
         <div
           ref={readerRef}

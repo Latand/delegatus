@@ -452,6 +452,24 @@ test("the Back control is a real button with an accessible name and keyboard foc
   expect(back.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
 });
 
+test("while an agent window is open the one way back stands in it, and returns over the board when it closes", async () => {
+  const { returnSlotRef } = await import("@/components/attention/returnSlot");
+  raise();
+  const { bus } = board({ [ANCHOR]: LIVE_RECT });
+  mount(bus);
+  await settle();
+  const windowList = document.body.appendChild(document.createElement("div"));
+  let leave: (() => void) | undefined;
+  flushSync(() => { leave = returnSlotRef(windowList); });
+  expect(document.querySelectorAll("[data-testid='attention-return']")).toHaveLength(1);
+  const back = windowList.querySelector("[data-testid='attention-return']")!;
+  expect(back.textContent).toBe("Back to where you were");
+  flushSync(() => leave!());
+  expect(windowList.childElementCount).toBe(0);
+  expect(one("[data-testid='attention-return']")).not.toBeNull();
+  windowList.remove();
+});
+
 test("Back restores the exact viewport the operator was at before the automatic move", async () => {
   raise();
   const { bus, log } = board({ [ANCHOR]: LIVE_RECT });

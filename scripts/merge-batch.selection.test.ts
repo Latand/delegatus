@@ -48,6 +48,47 @@ test("pairs merge main-clean results against the pinned main, so a branch from b
   expect(git(built.work, ["show", `${built.tip}:story.txt`])).toBe(original.replace("first", "A").trimEnd());
 });
 
+test("explicit owner and predecessor holds exclude drafts and ready PRs until release", async () => {
+  const f = landingFixture();
+  for (const n of [1, 2, 3]) f.addPr(n, n + ".txt", "data");
+  const { pulls } = f.evidence();
+  f.views.get(1)!.isDraft = true;
+  pulls[1]!.owner!.mergeHeldBy = "creator";
+  pulls[2]!.mergeHeldBy = "project seat";
+  f.saveLanes();
+  expect((await f.batch.select()).chosen.map(row => row.number)).toEqual([3]);
+  expect(f.calls.some(args => args[1] === "ready")).toBeFalse();
+  delete pulls[1]!.owner!.mergeHeldBy;
+  pulls[2]!.mergeHeldBy = null;
+  f.saveLanes();
+  expect((await f.batch.select()).chosen.map(row => row.number)).toEqual([1, 2, 3]);
+  expect(f.calls.filter(args => args[1] === "ready")).toHaveLength(1);
+  pulls[1]!.mergeHeldBy = "operator";
+  f.saveLanes();
+  await expect(f.batch.build("--selected")).rejects.toThrow("reselect");
+  pulls[1]!.mergeHeldBy = null;
+  f.saveLanes();
+  expect((await f.batch.build("--selected")).rows.map(row => row.status)).toEqual(["clean", "clean", "clean"]);
+});
+
+test("explicit pairs respect a hold in the supplied lane snapshot", async () => {
+  const f = landingFixture();
+  const head = f.addPr(1, "one.txt", "data");
+  f.evidence().pulls[1]!.mergeHeldBy = "operator";
+  f.saveLanes();
+  await expect(f.batch.build(`1@${head}`)).rejects.toThrow("Eligibility changed");
+});
+
+test("a snapshot missing the explicit hold lookup cannot authorize readiness", async () => {
+  const f = landingFixture();
+  f.addPr(1, "one.txt", "data");
+  f.views.get(1)!.isDraft = true;
+  Reflect.deleteProperty(f.evidence().pulls[1]!, "mergeHeldBy");
+  f.saveLanes();
+  await expect(f.batch.select()).rejects.toThrow("Missing merge hold lookup");
+  expect(f.calls.some(args => args[1] === "ready")).toBeFalse();
+});
+
 test("approval on the current head, explicit review precedence, veto, dismissals and held work", async () => {
   const f = landingFixture();
   for (let n = 1; n <= 10; n++) f.addPr(n, n + ".txt", "data");

@@ -5210,11 +5210,12 @@ describe("image viewers: pinch, pan and the right click", () => {
   const inView = ({ x, y, w, h, frame }: Reading) => ({ w: overlap(x, w, frame.x, frame.w), h: overlap(y, h, frame.y, frame.h) });
   const sameBox = (a: Reading, b: Reading) => Math.abs(a.x - b.x) <= 1 && Math.abs(a.y - b.y) <= 1 && Math.abs(a.w - b.w) <= 1 && Math.abs(a.h - b.h) <= 1;
   const settle = (page: Page, ms = 180) => page.waitForTimeout(ms);
-  /** The file preview has buttons to zoom and fit; the full-screen viewer draws none and takes the keys. */
+  /** The file preview's buttons to zoom and fit show themselves to a moving mouse or on a zoomed picture, so they are
+      pressed where they stand; the full-screen viewer draws none and takes the keys. */
   const press = async (page: Page, viewer: ViewerName, what: "zoomIn" | "fit") => {
     if (viewer === "fullscreen") return page.keyboard.press(what === "fit" ? "0" : "+");
-    const button = page.locator(`button[aria-label="${translate("en", what === "fit" ? "preview.fitImage" : "lightbox.zoomIn")}"]`);
-    return await page.evaluate(() => navigator.maxTouchPoints > 0) ? button.tap() : button.click();
+    const button = page.locator(`button[aria-label="${translate("en", what === "fit" ? "preview.fitAgain" : "lightbox.zoomIn")}"]`);
+    return button.evaluate((element) => (element as HTMLElement).click());
   };
 
   async function open(browser: Browser, base: string, viewer: ViewerName, phone: boolean) {
@@ -5421,6 +5422,15 @@ describe("image viewers: pinch, pan and the right click", () => {
       out.fit = fit;
       await page.screenshot({ path: path.join(OUT, `${STAMP}-phone-390-${viewer}-1-fit.png`) });
       const mid = { x: centre(fit).x + 30, y: centre(fit).y - 20 };
+      const tapTwice = async () => {
+        for (let tap = 0; tap < 2; tap += 1) {
+          await touch("touchStart", [{ ...mid, id: 0 }]);
+          await touch("touchEnd", []);
+          await page.waitForTimeout(90);
+        }
+        await settle(page, 450);
+        return now();
+      };
 
       /* At fit one finger belongs to the viewer's own navigation. */
       if (viewer === "fullscreen") {
@@ -5448,7 +5458,8 @@ describe("image viewers: pinch, pan and the right click", () => {
          a second of the last finger lifting, in either viewer and before this
          change too, so a button is tapped a second after the gesture. */
       await settle(page, 1200);
-      await press(page, viewer, "zoomIn");
+      /* On the phone the pane shows its buttons once the picture is zoomed; at fit a double tap zooms it. */
+      if (viewer === "pane") await tapTwice(); else await press(page, viewer, "zoomIn");
       await press(page, viewer, "zoomIn");
       await settle(page);
       const byButton = await now();
@@ -5526,15 +5537,6 @@ describe("image viewers: pinch, pan and the right click", () => {
       if (!sameBox(shrunk.done, fit)) fail(`closing the fingers past fit left the picture at ${JSON.stringify(out.pinchedIn)}`);
 
       /* A double tap goes to zoomed and back. */
-      const tapTwice = async () => {
-        for (let tap = 0; tap < 2; tap += 1) {
-          await touch("touchStart", [{ ...mid, id: 0 }]);
-          await touch("touchEnd", []);
-          await page.waitForTimeout(90);
-        }
-        await settle(page, 450);
-        return now();
-      };
       const doubled = await tapTwice();
       const back = await tapTwice();
       out.doubleTap = { fit: fit.scale, zoomed: doubled.scale, back: back.scale };
@@ -6825,8 +6827,10 @@ describe("message document links", () => {
             try { return { origin: window.origin, cookie: document.cookie }; }
             catch (error) { return { origin: window.origin, cookie: (error as DOMException).name }; }
           })).toEqual({ origin: "null", cookie: "SecurityError" });
-          expect(await pane.getByText(translate(lang, "preview.denied")).count()).toBe(0);
-          expect(await pane.getByRole("link", { name: translate(lang, "preview.download") }).count()).toBe(0);
+          expect(await pane.getByText(translate(lang, "preview.why.denied")).count()).toBe(0);
+          await pane.locator("[data-preview-about]").click();
+          expect(await pane.locator("[data-preview-download]").count()).toBe(0);
+          await pane.locator("[data-preview-about]").click();
           expect(await pane.locator('[data-preview-mode="source"]').count()).toBe(0);
           expect(metadataReads).toBe(beforeOpen + 1);
           expect(frameReads).toBe(frameReadsBeforeOpen + 2);
@@ -7063,7 +7067,8 @@ describe("message document links", () => {
           const target = pane.locator("[data-preview-target]");
           await target.waitFor();
           expect(await target.innerText()).toContain("EXACT UNCOMMITTED SOURCE OUTPUT");
-          expect(await pane.locator('[data-preview-mode="source"]').getAttribute("aria-pressed")).toBe("true");
+          /* The line is in the source, so that is what is shown, with the document one press away. */
+          expect(await pane.locator('[data-preview-mode="rendered"]').count()).toBe(1);
           expect(reads.slice(start).some(read => read.path === report && read.mode === "meta" && read.status === 200)).toBe(true);
           expect(reads.slice(start).some(read => read.path === report && read.hash === sha256(bytes))).toBe(true);
           expect(page.url()).toBe(initial); expect(context.pages()).toHaveLength(1);
@@ -7088,6 +7093,8 @@ describe("message document links", () => {
           await page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}-source.png`) });
           const rawStart = reads.length;
           const rawPromise = context.waitForEvent("page");
+          const about = pane.locator("[data-preview-about]");
+          if (phone) await about.tap(); else await about.click();
           const openExternal = pane.locator("[data-preview-open-external]");
           if (phone) await openExternal.tap(); else await openExternal.click();
           const raw = await rawPromise;
@@ -7110,12 +7117,13 @@ describe("message document links", () => {
           expect(await pane.innerText()).toContain("EXACT UNCOMMITTED SOURCE OUTPUT");
           await page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}-invisible.png`) });
           if (phone) await close.tap(); else await close.click();
-          for (const [label, key] of [["Missing", "preview.missing"], ["Denied", "preview.denied"], ["Changed", "preview.changed"]] as const) {
+          for (const [label, key] of [["Missing", "preview.why.missing"], ["Denied", "preview.why.denied"], ["Changed", "preview.why.changed"]] as const) {
             const link = page.getByRole("link", { name: label, exact: true });
             if (phone) await link.tap(); else await link.click();
             await pane.getByText(translate(lang, key), { exact: true }).waitFor();
-            const actions = pane.locator('a[download], [data-preview-open-external]');
-            expect(await actions.count()).toBe(label === "Changed" ? 2 : 0);
+            if (phone) await about.tap(); else await about.click();
+            expect(await pane.locator("[data-preview-download], [data-preview-open-external]").count()).toBe(label === "Changed" ? 2 : 0);
+            if (phone) await about.tap(); else await about.click();
             expect(page.url()).toBe(initial);
             expect(context.pages()).toHaveLength(1);
             const failureFits = await pane.getByRole("alert").evaluate(element => {
@@ -7199,16 +7207,21 @@ describe("dictation recovery status", () => {
     const recovered = { en: "and these words came back from the saved audio.", uk: "а ці слова повернулись зі збереженого аудіо." };
     try {
       browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
-      const issues = ["stored", "retried", "unsaved", "buffer", "reconnecting", "recognizing", "offline"] as const;
+      const issues = ["batch", "silent", "read", "stored", "retried", "unsaved", "buffer", "reconnecting", "recognizing", "offline"] as const;
       const lost = (lang: "en" | "uk", saved: boolean) => [translate(lang, "dictation.notRecognized", { seconds: 14 }), translate(lang, "dictation.shownKept"),
         translate(lang, saved ? "dictation.audioSaved" : "dictation.audioNotSaved")].join(" ");
       const text = (lang: "en" | "uk", issue: typeof issues[number]) => issue === "stored" || issue === "retried" ? lost(lang, true)
+        : issue === "batch" ? [translate(lang, "dictation.retryFailed", { status: 500 }), translate(lang, "dictation.audioSaved")].join(" ")
+        : issue === "read" ? translate(lang, "dictation.readFailed")
+        : issue === "silent" ? [translate(lang, "dictation.batch.noSpeech"), translate(lang, "dictation.audioSaved")].join(" ")
         : issue === "unsaved" ? lost(lang, false) : issue === "buffer" ? translate(lang, "dictation.bufferLimit")
           : issue === "recognizing" ? translate(lang, "mic.recognizing")
           : issue === "offline" ? translate(lang, "mic.offline") : translate(lang, "mic.reconnecting");
-      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [320, 390, 800, 1280]) for (const issue of issues) {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const issue of issues) for (const width of issue === "batch" || issue === "silent" || issue === "read" ? [390, 1440] : [320, 390, 800, 1280]) {
         const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=dictation-status&lang=${lang}&issue=${issue}`, { width, height: 844 }, theme, lang);
         try {
+          const retry = page.getByRole("button", { name: translate(lang, "dictation.retry"), exact: true });
+          if (issue === "batch" || issue === "silent" || issue === "read") await retry.click();
           const message = page.getByText(text(lang, issue), { exact: true });
           await message.waitFor();
           const field = page.locator("textarea");
@@ -7221,10 +7234,9 @@ describe("dictation recovery status", () => {
             const row = await chip.boundingBox(); expect(row).not.toBeNull();
             expect(row!.x).toBeGreaterThanOrEqual(0); expect(row!.x + row!.width).toBeLessThanOrEqual(width);
           }
-          const retry = page.getByRole("button", { name: translate(lang, "dictation.retry"), exact: true });
           // A notice that says the shown words stay in the field is true: they are there.
           if (issue === "unsaved") expect(await field.inputValue()).toBe(`${draft} ${shown[lang]}`);
-          if (issue === "stored" || issue === "retried") {
+          if (issue === "stored" || issue === "retried" || issue === "batch" || issue === "silent" || issue === "read") {
             // The words that were on screen are in the field, and the retry sits beside the notice.
             expect(await field.inputValue()).toBe(`${draft} ${shown[lang]}`);
             const box = await retry.boundingBox(); expect(box).not.toBeNull();

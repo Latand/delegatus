@@ -8,7 +8,7 @@ import { validateLaunchModel } from "@/lib/agent/models";
 
 import { ORCHESTRATOR_TASK_OWNERSHIP_HEADING } from "@/lib/orchestrator/prompt";
 
-import { BUILDER_FINISH_LINE, BUILDER_WORK_RULES, EARLIER_ANSWERS_MECHANICS, FIX_ROUND_FINISH_LINE, OPERATOR_CORRECTION_RULE, ORCHESTRATOR_WITHOUT_MANDATE_RULES, RENDERED_RULES } from "./defaults";
+import { BUILDER_FINISH_LINE, BUILDER_WORK_RULES, EARLIER_ANSWERS_MECHANICS, FIX_ROUND_FINISH_LINE, OPERATOR_CORRECTION_RULE, ORCHESTRATOR_WITHOUT_MANDATE_RULES, RENDERED_RULES, ROLE_DEFAULTS } from "./defaults";
 import { roleEngineRefusal } from "./locks";
 import { configForVariant } from "./paramConfig";
 import { defaultRoleParameterValue } from "./parameters";
@@ -177,8 +177,13 @@ function carriesSeatMandate(text: string): boolean {
 /** The first message of a role spawn: the scaffold, the caller's brief and the
     worker completion line. A spawn without a role is the brief alone. Only an
     orchestrator launched without its mandate needs the fallback rules. */
-export function roleSpawnPrompt(role: { role: RoleId; scaffold: string } | null, userPrompt: string): string {
+export function roleSpawnPrompt(role: { role: RoleId; scaffold: string } | null, userPrompt: string, seatRulesInFile = false): string {
   if (!role) return userPrompt;
+  if (seatRulesInFile && (role.role === "orchestrator" || role.role === "legatus")) {
+    // Fences are shipped with the role and cannot be overridden by a scaffold.
+    const definition = ROLE_DEFAULTS.find(candidate => candidate.id === role.role)!;
+    return [roleFenceBlock(definition).trimStart(), userPrompt].filter(Boolean).join("\n\n");
+  }
   let ending = "";
   if (role.role === "orchestrator") {
     if (!carriesSeatMandate(userPrompt)) ending = `${ORCHESTRATOR_WITHOUT_MANDATE_RULES} ${EARLIER_ANSWERS_MECHANICS}`;

@@ -24,6 +24,10 @@ const untracked: NativeQueueStep = (_detail, wait) => wait();
     no permission to actuate. */
 export type NativeQueueSettlementFence = () => Promise<Evidence<boolean>>;
 
+/** `false` leaves the operation queued for the next wake. `host-gone` leaves it
+    queued too, and asks the caller to bring the conversation's host back. */
+export type NativeQueueExecution = void | false | "host-gone";
+
 export interface NativeQueueHost {
   queue: NativeCodexQueue;
   prepare(entry: NativeQueueRecord, version: NativeQueueVersion): Promise<NativeQueueInput[]>;
@@ -42,9 +46,12 @@ export interface NativeQueueExecutorPort {
   authorizeDispatch?(conversationId: string, operationId: string, origin?: NativeQueueCommand["origin"]): void;
   dispatchRefused?(conversationId: string, operationId: string, reason: string): Promise<void>;
   /** Revocable work must stay in our journal until an idle, guarded turn start. */
-  requiresDispatchGuard?(conversationId: string, origin?: NativeQueueCommand["origin"]): boolean;
+  requiresDispatchGuard?(conversationId: string, origin?: NativeQueueCommand["origin"], operationId?: string): boolean;
+  /** Whether this add waits here for the end of a turn, however long that is.
+      Codex never holds it, so a missing host is recovered and not a refusal. */
+  holdsAdd?(origin?: NativeQueueCommand["origin"]): boolean;
   /** Registry evidence of a succession from this predecessor's generation chain. */
-  succession?(conversationId: string, binding: NativeQueueBinding, admittedAt?: string):
+  succession?(conversationId: string, binding: NativeQueueBinding, admittedAt: string | undefined, unsubmittedAdd: boolean):
     | { status: "pending" }
     | { status: "committed"; binding: NativeQueueBinding }
     | { status: "refused"; reason: string }
@@ -60,14 +67,13 @@ export const NATIVE_ADD_FENCED_BY_SETTLEMENT =
 export class NativeQueueExecutor {
   constructor(private readonly port: NativeQueueExecutorPort) {}
 
-  /** false leaves the original operation queued for the controller's next wake. */
   async execute(
     command: NativeQueueCommand & { operationId: string; eventSeq?: number },
     refusalReason?: string,
     note: NativeQueueWaitNote = () => {},
     step: NativeQueueStep = untracked,
     settled?: NativeQueueSettlementFence,
-  ): Promise<void | false> {
+  ): Promise<NativeQueueExecution> {
     const { client } = this.port;
     if (!client.nativeQueueRead || !client.nativeQueueTransition) throw new Error("native queue journal is unavailable");
     /* Remember the authority that admitted this attempt before any journal
@@ -98,7 +104,9 @@ export class NativeQueueExecutor {
     if (entryTargeted && (!entry || entry.mutationOperationId !== command.operationId)) throw new Error("native queue mutation identity is unavailable");
     const version = entry?.versions.find(v => v.revision === entry.revision);
     let binding = command.action === "add" && entry ? entry.binding : command.binding;
-    const succession = this.port.succession?.(command.conversationId, binding, prior.receipt.admittedAt);
+    const unsubmittedAdd = command.action === "add" && entry?.state === "admitted"
+      && !entry.nativeSubmissionId && !entry.proof;
+    const succession = this.port.succession?.(command.conversationId, binding, prior.receipt.admittedAt, unsubmittedAdd);
     if (succession?.status === "refused") {
       await transition({ phase: "refused", reason: succession.reason });
       return;
@@ -114,7 +122,7 @@ export class NativeQueueExecutor {
       return;
     }
     if (rebinding) {
-      if (command.action !== "add" || entry?.state !== "admitted" || version?.input || entry.nativeSubmissionId || entry.proof) {
+      if (!unsubmittedAdd || version?.input) {
         await transition({ phase: "refused", reason: "native queue submitted input belongs to the previous runtime" });
         return;
       }
@@ -128,6 +136,8 @@ export class NativeQueueExecutor {
       return host === this.port.resolveHost(command.conversationId) && current && sameNativeQueueBinding(current, binding)
         && (!this.port.writerClaim || writer === this.port.writerClaim(command.conversationId));
     };
+    const held = command.action === "add" && this.port.holdsAdd?.(version?.origin ?? command.origin) === true;
+    if (!host && held && owns()) return "host-gone";
     if ((!host || !native) && rebinding && sameNativeQueueBinding(this.port.binding(command.conversationId) ?? command.binding, binding)) {
       note("awaiting-host", "the account switch's successor has no host yet");
       return false;
@@ -150,6 +160,7 @@ export class NativeQueueExecutor {
         note("evidence-unreadable", "the host's health cannot be read");
         return false;
       }
+      if (held && owns() && (health.status === "dead" || health.status === "unhosted")) return "host-gone";
       if (rebinding && owns() && (health.status === "dead" || health.status === "unhosted")) {
         note("awaiting-host", "the account switch's successor has no live host yet");
         return false;
@@ -174,7 +185,7 @@ export class NativeQueueExecutor {
         return current;
       };
       const currentHealth = assertCurrent();
-      if (command.action === "add" && this.port.requiresDispatchGuard?.(command.conversationId, version?.origin ?? command.origin) && !currentHealth.idle) {
+      if (command.action === "add" && this.port.requiresDispatchGuard?.(command.conversationId, version?.origin ?? command.origin, command.operationId) && !currentHealth.idle) {
         this.port.authorizeDispatch?.(command.conversationId, entry?.entryId ?? command.operationId, version?.origin ?? command.origin);
         note("awaiting-turn", "waiting for the current turn to finish");
         return false;
@@ -200,7 +211,7 @@ export class NativeQueueExecutor {
       prepared = true;
       const dispatchHealth = assertCurrent();
       if (command.action !== "delete" && command.action !== "reorder") this.port.authorizeDispatch?.(command.conversationId, entry?.entryId ?? command.operationId, version?.origin ?? command.origin);
-      const guardedAdd = command.action === "add" && this.port.requiresDispatchGuard?.(command.conversationId, version?.origin ?? command.origin);
+      const guardedAdd = command.action === "add" && this.port.requiresDispatchGuard?.(command.conversationId, version?.origin ?? command.origin, command.operationId);
       if (guardedAdd && !dispatchHealth.idle) {
         await transition({ phase: "deferred", reason: "waiting for guarded idle dispatch" });
         return false;
@@ -210,7 +221,7 @@ export class NativeQueueExecutor {
         try {
           const current = assertCurrent();
           if (command.action !== "delete" && command.action !== "reorder") this.port.authorizeDispatch?.(command.conversationId, entry?.entryId ?? command.operationId, version?.origin ?? command.origin);
-          if (command.action === "add" && (guardedAdd ? !current.idle : this.port.requiresDispatchGuard?.(command.conversationId, version?.origin ?? command.origin))) {
+          if (command.action === "add" && (guardedAdd ? !current.idle : this.port.requiresDispatchGuard?.(command.conversationId, version?.origin ?? command.origin, command.operationId))) {
             throw new StructuredDispatchDeferredError("native queue requires guarded idle dispatch");
           }
         } catch (error) {

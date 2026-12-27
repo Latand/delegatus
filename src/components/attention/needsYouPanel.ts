@@ -113,7 +113,7 @@ export function needsYouEntryRole(entry: MobileAttentionEntry, pipelines: readon
 
 /** A stage's role as the role frames read it: the one it was declared with,
     else the registry resolution captured when the pipeline was created. */
-function stageRole(stage: PipelineStage | null): { kind?: string; role?: { roleId?: string | null } | null } | null {
+export function stageRole(stage: PipelineStage | null): { kind?: string; role?: { roleId?: string | null } | null } | null {
   if (!stage) return null;
   return { kind: stage.kind, role: { roleId: stage.role?.roleId ?? stage.effectiveRole?.roleId ?? null } };
 }

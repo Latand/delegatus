@@ -1,3 +1,5 @@
+import { fakeAudioSession } from "@/test-helpers/audioSession";
+import { setVoiceConnected } from "@/lib/audio/app";
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { useLayoutEffect } from "react";
@@ -133,11 +135,54 @@ function audio(samples = 1600, value = 0.25) {
 function phrase(value = 0.25) { for (let i = 0; i < 4; i++) audio(1600, value); for (let i = 0; i < 7; i++) audio(1600, 0); }
 /* The exact words of a lost transcription; the hook speaks the active UI locale, so either shipped language. */
 const lostText = (seconds: number, shown: boolean, saved: boolean) => (["en", "uk"] as const).map(locale => [
+  translate(locale, "dictation.batchFailed", { status: 503 }),
   translate(locale, "dictation.notRecognized", { seconds }), translate(locale, shown ? "dictation.shownKept" : "dictation.nothingShown"),
   translate(locale, saved ? "dictation.audioSaved" : "dictation.audioNotSaved")].join(" "));
 const resampled = (samples: number) => Math.floor((samples - 1) * 1.5) + 1;
 afterEach(() => { flushSync(() => root?.unmount()); root = undefined; timers.clear(); dom.document.body.replaceChildren(); });
 afterAll(async () => { await new Promise(resolve => setTimeout(resolve, 20)); Date.now = originalNow; dom.setTimeout = originalWindowTimeout; dom.clearTimeout = originalWindowClear; for (const [key, d] of saved) { if (d) Object.defineProperty(globalThis, key, d); else Reflect.deleteProperty(globalThis, key); } });
+
+test("audio session covers dictation through microphone stop and survives a call ending", async () => {
+  mount();
+  const { session, changes, restore } = fakeAudioSession();
+  try {
+    const started = current.start();
+    expect(session.type).toBe("play-and-record");
+    await started;
+    setVoiceConnected("card", true);
+    setVoiceConnected("card", false);
+    await tick();
+    expect(session.type).toBe("play-and-record");
+    Socket.latest!.open();
+    const stopped = current.stop();
+    expect(session.type).toBe("ambient");
+    await stopped;
+    await current.start();
+    current.discard();
+    expect(changes).toEqual(["auto", "play-and-record", "ambient", "play-and-record", "ambient"]);
+  } finally { restore(); }
+});
+
+test("audio session is released on microphone refusal and discard during permission", async () => {
+  mount();
+  const { session, changes, restore } = fakeAudioSession();
+  const devices = navigator.mediaDevices;
+  const original = devices.getUserMedia;
+  try {
+    devices.getUserMedia = async () => { throw new Error("refused"); };
+    await current.start();
+    expect(session.type).toBe("ambient");
+    let grant!: (stream: MediaStream) => void;
+    devices.getUserMedia = () => new Promise(resolve => { grant = resolve; });
+    const pending = current.start();
+    await tick();
+    current.discard();
+    expect(session.type).toBe("ambient");
+    grant(stream as unknown as MediaStream);
+    await pending;
+    expect(changes).toEqual(["auto", "play-and-record", "ambient", "play-and-record", "ambient"]);
+  } finally { devices.getUserMedia = original; restore(); }
+});
 
 test("pre-connect audio: speech captured before the secret arrives is sent once, in order, at 24 kHz, before the live audio", async () => {
   mount(); let resolve!: (r: Response) => void; tokenAnswer = () => new Promise(r => { resolve = r; });

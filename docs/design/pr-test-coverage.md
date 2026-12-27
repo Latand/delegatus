@@ -8,8 +8,16 @@ On 2026-12-04 the GitHub branch protection API returned strict protection for `m
 | --- | --- |
 | Touched tests | The current pre-push plan supplies changed tests, module test families such as `engine.*` and shared-input rules. The comparator runs full files on the PR head and samples the same files at the merge base when needed. A known complete baseline failure is reported separately from new failures. Unfinished coverage fails the PR job. |
 | Linux | The current platform scope and file list apply on Ubuntu. The first shard verifies the Linux backend. The selected files go through the same comparator. Each file belongs to one selection. |
-| Shards | Six `pull-request-tests` jobs derive the same selection and each runs its part. Files that run nested comparators execute one at a time on a hosted runner, so they are spread across shards first, largest file first; ordinary files follow the same packing. |
+| Shards | `pull-request-plan` selects the union of touched and Linux tests at the event head and merge base without a build or dependency install. The matrix gives every `pull-request-tests` job its index and the same total. Each job repeats that selection and deterministic packing. The gate requires a successful plan, consecutive shard IDs from 1, and a successful matrix. |
 | Browser | Not part of any pull request run. Each driver frames every state in both languages and themes. On a hosted runner a driver took 25 to 56 minutes, single cases up to ten, and none finished inside 55 minutes. On every UI pull request it would hold shared runners that required jobs queue behind. `gh workflow run browser-drivers.yml --ref <branch> -f driver=<file> [-f tests=<name pattern>]` runs one driver with its opt-in flag and Google Chrome against the branch's merge base with `main`. That base is the conversation driver's parser baseline. Paired composer timings need a locally built base bundle, so a hosted run checks the isolation smoke cell. Its TMPDIR is a short `prc-*` directory directly under the OS temp root, apart from the isolated home and state, because Chrome places its singleton socket under TMPDIR and Linux limits a socket path to 107 bytes. The owned budget defaults to 170 minutes, inside the job's 180-minute limit. |
+
+Start with one job per unique file up to six, with one job even for an empty selection. Increase the count until the longest estimated head phase fits 540 seconds (60% of the minimum 15 minutes), up to 26 parallel jobs. A pull request changing over 150 files always gets 26. At the cap the comparator still enforces all its deadlines and refuses incomplete coverage.
+
+Weights in `scripts/ci-pr-tests.ts` use the slowest complete `touched-tests: head file` wall time per file from #5629 and #5630, rounded up to seconds. The 112 measured engine files reached 269.145 seconds, with a 90th percentile near 172 seconds. Allow 180 seconds for unseen engine files, 120 for other unlisted nested fixtures and 20 for remaining unlisted files.
+
+Pack nested fixtures first, then ordinary files, longest first onto the lightest shard in each pass. The packing weight counts nested files and the longest ordinary file in full. Divide the remaining work by four, or by two if the selection includes any `src/lib/pipelines/engine.*` file.
+
+For each candidate count, replay the comparator's path order over each shard's combined touched and Linux files. A shard with engine files has two slots and other shards have four. A nested file reserves up to three slots in one request. On a two-slot shard it waits for both workers to finish, so idle time can accumulate before every nested file. Only one nested file can be pending or running at a time. Other workers can queue ordinary files behind it, ahead of the next nested file. The 540-second test and the printed plan use the larger of the packing weight and the replay time, with displayed seconds rounded up.
 
 The selector reproduced the following file counts from the three design samples on 2026-12-04. Exact denotes the proposed future changed-file and direct-sibling profile.
 
@@ -21,7 +29,7 @@ The selector reproduced the following file counts from the three design samples 
 
 ## Required critical path
 
-The operator's target is 300 seconds from the first required job's start to the last required verdict. The runtime jobs start together and nothing waits on another job except `runtime-gate`:
+The operator's target is 300 seconds from the first required job's start to the last required verdict. The build and controls start alongside PR planning. The PR shards wait for the plan and the required verdict waits for all applicable jobs.
 
 | Job | Work |
 | --- | --- |

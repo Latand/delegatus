@@ -235,6 +235,7 @@ async function answerNativeQuestion(
         requestId,
         resolution: answer.resolution,
         ...(request.actor ? { actor: request.actor } : {}),
+        ...(request.controlOrigin ? { controlOrigin: request.controlOrigin } : {}),
       })
     : null;
   if (!structured) {

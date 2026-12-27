@@ -399,8 +399,11 @@ shows the Back chip. The phone gets a notice and never a move:
   TTL (`OFFER_TTL_MS`, 10 min) ends a notice like any unanswered request.
 - **Read.** The rows-only read the phone already makes every 4 s
   (`/api/attention?records=only`) also answers `notices`. These are the
-  root-agent requests of the last `OFFER_TTL_MS` that are not `declined` or
-  `superseded`, each as `{ id, reason, target, raisedBy.role, createdAt }`.
+  root-agent requests of the last `OFFER_TTL_MS`, excluding declined,
+  superseded and expired requests. A missed deadline ends the notice even
+  while another writer delays recording the expiry. A desktop that abandons
+  an accepted request also ends its notice. Each notice carries
+  `{ id, reason, target, raisedBy.role, createdAt }`.
   That includes ones a desktop followed, because presence cannot tell which
   screen the operator is looking at. No new poll is added.
 - **Phone UI.** There is no banner and nothing in flow. «Needs you» holds open

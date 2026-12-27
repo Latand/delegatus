@@ -131,7 +131,8 @@ export const ORCHESTRATOR_SPAWN_CONFIG = {
 // v80 delegates authorized batch discovery to the merger.
 // v81 drops the duty to point the operator's view: an agent's request never moves it.
 // v82 records decisions given in chat with record_operator_decision.
-export const ORCHESTRATOR_PROMPT_VERSION = 82;
+// v83 keeps tasks with open PRs pending under either merge setting.
+export const ORCHESTRATOR_PROMPT_VERSION = 83;
 
 /** Whether a seat's recorded mandate version is behind the current default —
     the one question rotation, the seat card and `rotate_orchestrator` ask
@@ -630,6 +631,9 @@ const SHIPPED_TASK_CURRENT_BULLETS = [
 ] as const;
 const ORCHESTRATOR_TASK_CURRENT_BULLET = "- Keep each task current: on change, a brief update_task note and progress (0-100) in plain operator language. Give every promise a dueAt: a task due then, or an open task step due no later.";
 
+const TASK_FINISH_RULE = "Done waits for lane completion, any linked PR to merge even with automatic merging off, and every other started lane on the task to end. A task the operator reopens stays open.";
+const SHIPPED_TASK_FINISH_RULE = "With the merge setting on, a marked lane's task moves to Done when its PR merges; with it off, when the lane completes. Either way it waits for every other started lane on the task to end, and a task the operator reopens stays open.";
+
 /** Review and merge policy shared by fresh mandates and exact shipped-text upgrades. */
 const SHIPPED_TERMINAL_REVIEW_POLICY = `Review: read-only reviewer, onFail:{to:"<fix stage id>",maxRounds}; fix next: review. advance (default): up to N reviews and fixes. Terminal (next:null): re-check last fix once; pass completes, fail parks with budget-spent findings. Nonterminal: pass edge with findings after fixing. No follow-up task. continue-review adds no rounds; traversed budgets cannot grow. Another gate's fail loop allows fresh handoff; rounds stay cumulative. stop-after-fix: needs_review after fix; use only when asked to look before merge. park stops before fix.`;
 const ORCHESTRATOR_REVIEW_POLICY = `Review: read-only reviewer with onFail:{to,maxRounds}; fix next: review. advance: one final fix when the budget is spent, then follow the pass edge. Merge per setting and file residual findings as board tasks. No further review rounds in forms, questions or successor lanes. Legacy re-check: accept-head. stop-after-fix: wait on a new head. park: stop before the fix.`;
@@ -715,7 +719,7 @@ ${ORCHESTRATOR_REVIEW_POLICY}
 Choose review rounds from risk = consequences × probability: low risk 1; normal risk 2; high risk (data loss, security, production, the project's critical runtime, migrations) 3. The default is 3. More than 3 only when the operator asks; state the reason in the brief.
 The kind "review-loop" is a legacy form kept for stored lanes; do not compose it.
 src is your transcript path; a draft that pins baseBranch must also pass baseRef, a SHA you resolve.
-Finishing a task: set finishesTask: true on create_pipeline (or pipeline_action link-task with finishes: true) when this lane's PR delivers the whole task. For a task split into slices, mark only the lane of the last slice, or mark none and move the task yourself. With the merge setting on, a marked lane's task moves to Done when its PR merges; with it off, when the lane completes. Either way it waits for every other started lane on the task to end, and a task the operator reopens stays open.
+Finishing a task: set finishesTask: true on create_pipeline (or pipeline_action link-task with finishes: true) when this lane's PR delivers the whole task. For a task split into slices, mark only the lane of the last slice, or mark none and move the task yourself. ${TASK_FINISH_RULE}
 
 ${ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE}
 
@@ -724,10 +728,19 @@ ${ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE}
 - Coordinate the operator's manual agents without taking them over.
 - Derive board state from bounded snapshots each turn; retain none.`;
 
-/** Identifies the generated role table inside a delivered mandate. The table
-    runs from this heading to the first blank line, and delivery replaces it
-    whole, so it always shows the registry as it is at delivery. */
+/** Identifies the generated role table inside a delivered mandate. */
 export const ORCHESTRATOR_ROLE_TABLE_HEADING = "## Role table — what a stage runs when you name no runtime";
+
+const ROLE_TABLE_INTRO = "Omitting engine, model and effort runs the role's row, read when the stage starts.";
+const ROLE_TABLE_COLUMNS = "| role | engine | model | effort | access | for |";
+const ROLE_TABLE_DIVIDER = "| --- | --- | --- | --- | --- | --- |";
+
+const ROLE_TABLE_ORDER = "- Write an operator's order about engine, model or effort into this table in the same turn: role_presets with overrides, project for an order about this project, until for one that ends.";
+const ROLE_TABLE_FOOTER = [
+  "- override-stage sets the runtime on the stage from the NEXT attempt, or now with applyNow:true.",
+  "- Sonnet 5.5: scoped build, fix, docs, verification, repeated work. Opus 5.5: design, orchestration, hard or high-risk work (runtime, deploys, accounts, migrations, security, cross-cutting refactors). Backend review: Codex; frontend: Opus.",
+  "- create_pipeline returns runtimeLine (spawn_agent: runtime): check before attempt 1; quote runtime, size and reason.",
+];
 
 function runtimeLabel(config: RoleConfig): string {
   return `${config.engine}/${config.model}/${config.effort}`;
@@ -783,28 +796,54 @@ export function orchestratorRoleTable(roles: readonly RoleDefinition[]): string 
   const overriddenNote = overriddenScaffoldNote(roles);
   return [
     ORCHESTRATOR_ROLE_TABLE_HEADING,
-    "Omitting engine, model and effort runs the role's row, read when the stage starts.",
-    "| role | engine | model | effort | access | for |",
-    "| --- | --- | --- | --- | --- | --- |",
+    ROLE_TABLE_INTRO,
+    ROLE_TABLE_COLUMNS,
+    ROLE_TABLE_DIVIDER,
     ...roles.map(roleTableRow),
     ...projectRowsNote(registry?.projectRows),
-    "- Write an operator's order about engine, model or effort into this table in the same turn: role_presets with overrides, project for an order about this project, until for one that ends.",
+    ROLE_TABLE_ORDER,
     `- ${registryStatus}`,
-    "- override-stage sets the runtime on the stage from the NEXT attempt, or now with applyNow:true.",
-    "- Sonnet 5.5: scoped build, fix, docs, verification, repeated work. Opus 5.5: design, orchestration, hard or high-risk work (runtime, deploys, accounts, migrations, security, cross-cutting refactors). Backend review: Codex; frontend: Opus.",
-    "- create_pipeline returns runtimeLine (spawn_agent: runtime): check before attempt 1; quote runtime, size and reason.",
+    ...ROLE_TABLE_FOOTER,
     ...(overriddenNote ? [overriddenNote] : []),
   ].join("\n");
 }
 
-/** Removes every role table a mandate carries, with the blank line before it. */
-function withoutRoleTable(text: string): string {
-  const start = text.indexOf(ORCHESTRATOR_ROLE_TABLE_HEADING);
-  if (start < 0) return text;
-  const end = text.indexOf("\n\n", start);
-  const before = text.slice(0, start).replace(/\n\n$/, "");
-  const after = end < 0 ? "" : text.slice(end);
-  return withoutRoleTable(before ? before + after : after.replace(/^\n\n/, ""));
+/** First line after the generated table or link, including older tables
+    from before project rows. Leave unrecognized text with the operator. */
+function roleTableEnd(lines: string[], start: number): number {
+  const intro = lines[start + 1];
+  if (intro?.startsWith("full text: ") && lines[start + 2] === "Sandbox read via get_orchestrator(project, seatTextPath).") {
+    return start + 3;
+  }
+  if ((intro !== ROLE_TABLE_INTRO && intro !== "Omitting engine, model and effort runs the role's row.")
+    || lines[start + 2] !== ROLE_TABLE_COLUMNS || lines[start + 3] !== ROLE_TABLE_DIVIDER) return start;
+
+  let end = start + 4;
+  while (lines[end]?.startsWith("| ") && lines[end]?.endsWith(" |")) end++;
+  if (lines[end]?.startsWith("- This project's own rows: ")) end++;
+  if (lines[end] === ROLE_TABLE_ORDER) end++;
+  if (lines[end]?.startsWith("- Registry revision: ") || lines[end] === "- Registry health: unknown (no snapshot).") end++;
+  for (const rule of ROLE_TABLE_FOOTER) {
+    if (lines[end] === rule) end++;
+  }
+  if (lines[end]?.startsWith("- Prompt text overridden by this install: ") && lines[end]?.endsWith("in the agent mapping.")) end++;
+  return end;
+}
+
+/** A quotation can precede a stale table, and an operator order can follow
+    its last line without a blank line. Preserve both on delivery and replay. */
+export function withoutRoleTable(text: string): string {
+  if (!text.includes(ORCHESTRATOR_ROLE_TABLE_HEADING)) return text;
+  return text.split("\n\n").flatMap(section => {
+    const lines = section.split("\n");
+    const kept: string[] = [];
+    for (let i = 0; i < lines.length;) {
+      const end = lines[i] === ORCHESTRATOR_ROLE_TABLE_HEADING ? roleTableEnd(lines, i) : i;
+      if (end > i) i = end;
+      else kept.push(lines[i++]!);
+    }
+    return kept.length ? [kept.join("\n")] : [];
+  }).join("\n\n");
 }
 
 /** What delivery appends, in order, and the text each is recognized by: a
@@ -912,7 +951,8 @@ export function orchestratorMandateUpgraded(mandate: string): string {
     .split("Setting on: Delegatus merges a completed lane whose reviews passed, or spent their budget with the last fix passed, once its checks settle green").join(ORCHESTRATOR_AUTOMATIC_MERGE_BAR)
     .split(SHIPPED_AUTOMATIC_MERGE_BAR).join(ORCHESTRATOR_AUTOMATIC_MERGE_BAR)
     .split(SHIPPED_RED_CHECK_STOP).join(ORCHESTRATOR_RED_CHECK_STOP)
-    .split(SHIPPED_BATCH_POLICY).join(BATCH_POLICY);
+    .split(SHIPPED_BATCH_POLICY).join(BATCH_POLICY)
+    .split(SHIPPED_TASK_FINISH_RULE).join(TASK_FINISH_RULE);
   for (const previous of SHIPPED_REVIEW_WORKING_RULES) {
     const prefix = previous.slice(0, previous.indexOf(" ") + 1);
     const current = WORKING_RULES_SHORT.split("\n").find(line => line.startsWith(prefix))!;

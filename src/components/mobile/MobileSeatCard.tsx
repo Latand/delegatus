@@ -233,7 +233,8 @@ export function MobileSeatCard({
     /* A prefill opens the create draft, as the board's invitation does; a
        project that already has a seat opens the seat. */
     const open = (opens: ReturnType<typeof takePendingSeatOpen>) => {
-      if (opens === "draft") openSheet("rotate", { handoff: true, from: null });
+      // The walk closes its own draft when it starts on the board.
+      if (opens === "tour" || opens === "draft") openSheet("rotate", { handoff: opens === "draft", from: null });
       else if (opens === "seat") openSheet("seat", { handoff: false, from: null });
     };
     open(takePendingSeatOpen(project));

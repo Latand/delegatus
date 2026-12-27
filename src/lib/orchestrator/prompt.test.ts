@@ -7,6 +7,7 @@ import os from "node:os";
 import { expect, test } from "bun:test";
 
 import { OPERATOR_CORRECTION_RULE, ROLE_DEFAULTS, WORKING_RULES, WORKING_RULES_SHORT } from "@/lib/roles/defaults";
+import { seatTextLink } from "./seatText";
 import { launchOverheadBytes } from "./handoffDigest";
 import { loadRoleDefinitionsOrDefaults, loadRoleRegistrySnapshot, saveRoleMapping } from "@/lib/roles/store";
 import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
@@ -47,7 +48,7 @@ test("the manager draft defaults to the Claude Opus alias on low effort through 
 /* Seats record the mandate version they were spawned on; `get_orchestrator` reports
    this constant as defaultPromptVersion, so an older seat reads as stale without a diff. */
 test("the default mandate advances and marks the previous seat stale", () => {
-  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(82);
+  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(83);
   /* #1720, and again #1760 — a seat already running keeps the mandate it was
      delivered, so the version bump is the only thing that surfaces a changed
      section until its next spawn, adoption or rotation. #1749 is the change
@@ -148,7 +149,8 @@ test("the default mandate advances and marks the previous seat stale", () => {
   expect(orchestratorMandateStale(79)).toBe(true);
   expect(orchestratorMandateStale(80)).toBe(true);
   expect(orchestratorMandateStale(81)).toBe(true);
-  expect(orchestratorMandateStale(82)).toBe(false);
+  expect(orchestratorMandateStale(82)).toBe(true);
+  expect(orchestratorMandateStale(83)).toBe(false);
 });
 
 test("Legatus mandates distinguish a passed final fix from a failed fixer", () => {
@@ -273,6 +275,7 @@ const PROMPT_FINGERPRINTS: Readonly<Record<number, string>> = {
   // 784ba8a9cf6f0ebfb9b1a364b9bd7be9e46a1e3fc42e8a24b800001d7f9cd88c.
   // v82 adds its line to main's mandate.
   82: "c7b63f0f002649b1cf7fdc2194b0a25e0ad480fcc326ac592c2422d53a6dfe1b",
+  83: "fd09075a4411fca34d209ea1bd94e7859790931889d381a22f2ae7eea5da10f1",
 };
 
 /* v30: a proactive seat keeps accepted work moving, so the greeting says what
@@ -657,6 +660,29 @@ test("delivery replaces a role table the mandate already carries, so it is alway
   expect(fresh).not.toContain("| max |");
   expect(fresh).toBe(orchestratorMandateForDelivery("Bespoke mandate"));
   expect(orchestratorMandateForDelivery(fresh)).toBe(fresh);
+});
+
+test("delivery preserves quoted and standalone headings while replacing generated tables and links", () => {
+  const order = `Quote "${ORCHESTRATOR_ROLE_TABLE_HEADING}" verbatim.\n\n${ORCHESTRATOR_ROLE_TABLE_HEADING}\nKeep these instructions.`;
+  const stale = orchestratorRoleTable([]);
+  const linked = ORCHESTRATOR_ROLE_TABLE_HEADING + seatTextLink("previous-table");
+  const fresh = orchestratorMandateForDelivery([order, stale, linked, "Continue."].join("\n\n"));
+  expect(fresh).toStartWith(order);
+  expect(fresh).toBe(orchestratorMandateForDelivery(order + "\n\nContinue."));
+});
+
+test("delivery preserves orders adjacent to table rows, override notes and table links", () => {
+  const overridden = ROLE_DEFAULTS.map(role => ({ ...role, promptScaffold: "custom" }));
+  const stale = orchestratorRoleTable(overridden);
+  const linked = ORCHESTRATOR_ROLE_TABLE_HEADING + seatTextLink("previous-table");
+  const before = "Check the queue.";
+  const after = "- Hold the release.";
+  const expected = orchestratorMandateForDelivery(before + "\n" + after);
+  for (const section of [stale, linked, stale + "\n" + linked]) {
+    const fresh = orchestratorMandateForDelivery([before, section, after].join("\n"));
+    expect(fresh).toBe(expected);
+    expect(orchestratorMandateForDelivery(fresh)).toBe(fresh);
+  }
 });
 
 test("the role table keeps the delivered default inside the structured envelope", () => {
