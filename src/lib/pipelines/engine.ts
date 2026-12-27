@@ -488,7 +488,7 @@ export interface PipelinePorts {
   >;
   /** Residency read with no side effects: `false` means the host is
       demonstrably gone. Used to retire an unconfirmed kill without re-killing. */
-  stageHostResident(target: PipelineStageHostRef): Promise<boolean>;
+  stageHostResident(target: PipelineStageHostRef, includeScope?: boolean): Promise<boolean>;
   /** Bounded physical identity proof, with durable progress for a retained
       tree. A zero budget validates its source at the write checkpoint. */
   stageHostTermination?(target: PipelineStageHostRef, input: HostTerminationInput): HostTerminationProbe | Promise<HostTerminationProbe>;
@@ -1528,14 +1528,20 @@ async function unverifiedFirstMessageNeverStarted(
   if (!candidates) return false;
   const hostGone = () => {
     const entry = registry.hostEntry(key);
-    if (!entry) return true;
+    // A terminal delivery and an empty process list say nothing about a
+    // detached recipient. Failure settlement retains its native identity.
+    if (!entry || entry.structuredHostOperationId !== launchId || entry.artifactPath !== before.artifactPath
+      || entry.key.engine !== key.engine || entry.key.sessionId !== key.sessionId) return false;
     const host = entry.structuredHost;
+    const native = host?.exitProcess ?? host?.process ?? entry.hostExitProcess;
+    if (!native) return false;
     const domain = host?.signalDomain;
-    const processes = [host?.process, host?.exitProcess, entry.hostExitProcess, entry.paneAgent,
+    const processes = [host?.process, host?.exitProcess, entry.hostExitProcess, entry.paneAgent, ...(host?.supportProcesses ?? []),
       domain?.monitor, domain?.bubblewrap, domain?.init, domain?.native,
       ...(entry.pendingHostExits ?? []).map(exit => exit.process), ...(entry.structuredTerminationSurvivors ?? [])];
     return entry.claimOwner === null && entry.pendingAction === null && !exitedEngineScope(entry)
-      && !processes.some(identity => identity && processIdentityMayRun(identity));
+      && processes.every(identity => !identity || (Number.isSafeInteger(identity.pid) && identity.pid > 1
+        && !!identity.startIdentity && !!identity.bootEpoch && !processIdentityMayRun(identity)));
   };
   const journalSilent = async () => {
     const [operation, evidence] = await Promise.all([
@@ -3162,10 +3168,10 @@ export function defaultPipelinePorts(
       return null;
     },
     stageHostTermination: probePipelineStageHostTermination,
-    stageHostResident: async (target) => {
+    stageHostResident: async (target, includeScope) => {
       try {
         const probe = await stageHostProbe(target);
-        return probe ? probe.resident() : false;
+        return probe ? probe.resident(includeScope) : false;
       } catch {
         /* An unreadable probe is not evidence of death; keep the record. */
         return true;
@@ -12260,7 +12266,7 @@ async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, atte
   const stop = async (): Promise<boolean> => {
     // A host can resume while awaiting a receipt. An unreadable probe
     // reports resident and still requires a fresh stop.
-    if (suspension.stoppedAt && (await ports.stageHostResident(target)
+    if (suspension.stoppedAt && (await ports.stageHostResident(target, suspension.reason === "pause")
       || target.paneId && await ports.paneAgentAlive(target.paneId))) {
       suspension.stopRevision = (suspension.stopRevision ?? 0) + 1;
       delete suspension.stoppedAt;
@@ -21937,7 +21943,7 @@ async function applyPipelinePatch(
         let resident = false;
         try {
           resident = await ports.stageHostResident({ stageId: stage.id, attempt: attempt.n,
-            launchId: attempt.launchId, conversationId: attempt.conversationId, agentPath: attempt.agentPath, paneId: attempt.paneId });
+            launchId: attempt.launchId, conversationId: attempt.conversationId, agentPath: attempt.agentPath, paneId: attempt.paneId }, true);
           working = !!attempt.suspension || resident
             || (attempt.paneId ? await ports.paneAgentAlive(attempt.paneId)
               : attempt.conversationId ? await ports.conversationAgentActive(attempt.conversationId) : null) !== false;

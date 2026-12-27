@@ -22,7 +22,7 @@ beforeEach(() => setSystemTime(new Date(NOW)));
 afterEach(() => setSystemTime());
 
 type Evidence = "never-started" | "prompted-transcript" | "prompted-other-root" | "journal-turn"
-  | "live-host" | "still-delivering" | "acknowledged" | "codex";
+  | "missing-process" | "incomplete" | "missing-entry" | "wrong-launch" | "live-host" | "still-delivering" | "acknowledged" | "codex";
 
 let sessionSequence = 0;
 const sessionIdFor = (n: number) => ["70000000", "0000", "4000", "8000", String(n).padStart(12, "0")].join("-");
@@ -82,7 +82,7 @@ async function failUnverified(launch: Launch, receipt: SpawnReceipt, cwd: string
   const artifactPath = engine === "claude" ? claudeTranscriptPath(cwd, sessionId, path.join(launch.claudeHome, "projects"))
     : path.join(launch.root, "codex-home", "sessions", "2026", "12", "18", `rollout-2026-12-18T08-31-30-${sessionId}.jsonl`);
   let hostProcess = await exitedProcess();
-  if (evidence === "live-host") {
+  if (evidence === "live-host" || evidence === "missing-process") {
     launch.live = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdout: "ignore", stderr: "ignore" });
     hostProcess = captureProcessIdentity(launch.live.pid);
   }
@@ -91,7 +91,8 @@ async function failUnverified(launch: Launch, receipt: SpawnReceipt, cwd: string
     status: "idle", host: null, pendingAction: "spawn", claimEpoch: 1, structuredHostOperationId: receipt.launchId,
     claimOwner: `structured-host:${JSON.stringify(captureProcessIdentity(process.pid))}`,
     structuredHost: { kind: engine === "claude" ? "claude-broker" : "codex-app-server", endpoint: "stdio:fixture",
-      process: hostProcess, eventCursor: 0, protocolVersion: null, writerClaimEpoch: 1, activeTurnRef: null,
+      process: evidence === "missing-process" ? null : evidence === "incomplete" ? { ...hostProcess, startIdentity: null } : hostProcess,
+      eventCursor: 0, protocolVersion: null, writerClaimEpoch: 1, activeTurnRef: null,
       pendingAttention: [], activeFlags: [] },
   }).kind).toBe("settled");
   const { launchId, conversationId } = receipt;
@@ -122,6 +123,13 @@ async function failUnverified(launch: Launch, receipt: SpawnReceipt, cwd: string
     evidence === "live-host" ? { retainRegisteredHost: true } : {}).claimed).toBe(true);
   // The launch call returns and releases its admission, as the production adapter does.
   expect(registry.releaseStructuredSpawnAdmissionOwner(launchId, receipt.admissionOwner!).released).toBe(true);
+  if (evidence === "wrong-launch" || evidence === "missing-entry") {
+    const file = path.join(launch.root, "registry.json");
+    const data = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (evidence === "missing-entry") data.entries = {};
+    else data.entries[Object.keys(data.entries)[0]!].structuredHostOperationId = "different-launch";
+    fs.writeFileSync(file, JSON.stringify(data));
+  }
   return { artifactPath, messageId, sessionId };
 }
 
@@ -176,8 +184,8 @@ test("a turn starting during the read or a cancelled read never proves an unveri
   } finally { await launch.close(); }
 });
 
-for (const evidence of ["never-started", "prompted-transcript"] as const) {
-  test(`retry-stage after an unverified first message that ${evidence === "never-started" ? "never started launches a fresh attempt" : "started a turn keeps the original launch"}`, async () => {
+for (const evidence of ["never-started", "prompted-transcript", "missing-process", "missing-entry", "wrong-launch", "incomplete"] as const) {
+  test(`retry-stage after an unverified first message requires positive recipient exit proof (${evidence})`, async () => {
     const launch = environment();
     const h = harness();
     h.ports.now = () => NOW;

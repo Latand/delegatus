@@ -28,7 +28,7 @@ async function running(engine: "codex" | "claude") {
 }
 
 for (const engine of ["codex", "claude"] as const) {
-  test.skipIf(process.platform !== "linux")(`pause bypasses a blocked ${engine} queue and reaps a detached flock waiter before resume`, async () => {
+  for (const exited of [false, true]) test.skipIf(process.platform !== "linux")(`pause (host exited: ${exited}) bypasses a blocked ${engine} queue and reaps a detached flock waiter before resume`, async () => {
     const { h, lane, attempt } = await running(engine);
     const directory = fs.mkdtempSync(path.join(root, "pause-"));
     const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
@@ -65,16 +65,20 @@ for (const engine of ["codex", "claude"] as const) {
       const blocked = () => fs.readFileSync(`/proc/${waiter.pid}/stat`, "utf8").includes("(flock) S");
       for (let i = 0; i < 100 && !blocked(); i++) await Bun.sleep(10);
       expect(blocked()).toBeTrue();
+      if (exited) {
+        await stopFixtureIdentity(identity);
+        expect(processIdentityMayRun(waiter)).toBeTrue();
+      }
       const begun = beginLegacySpawnFixture(registry, { engine, cwd: directory, transport: "structured", accountId: "account-a" });
       if (begun.kind !== "created") throw new Error("stage launch unavailable");
       const { launchId, conversationId } = begun.receipt;
       if (!conversationId) throw new Error("stage has no conversation");
       const scope = { unit: "delegatus-agent-pause-fixture.scope", bootEpoch: identity.bootEpoch! };
       expect(registry.settleSpawn(launchId, {
-        key, artifactPath, cwd: directory, accountId: "account-a", structuredHostOperationId: launchId, status: "live", host: null,
+        key, artifactPath, cwd: directory, accountId: "account-a", structuredHostOperationId: launchId, status: exited ? "dead" : "live", host: null,
         structuredHost: { ...structuredHostFixture(identity, engine === "claude" ? "claude-broker" : "codex-app-server"),
-          activeTurnRef: "active", scope },
-        claimEpoch: 1, claimOwner: "structured-host:fixture", pendingAction: null,
+          activeTurnRef: exited ? null : "active", scope, ...(exited ? { process: null, exitProcess: identity } : {}) },
+        claimEpoch: 1, claimOwner: exited ? null : "structured-host:fixture", pendingAction: null,
       }).kind).toBe("settled");
       registry.rememberMembership(conversationId, { kind: "pipeline", containerId: lane.id, role: "builder", slot: "build:1",
         stageId: "build", stageOrder: 0, round: 1, parentConversationId: null });
@@ -91,13 +95,14 @@ for (const engine of ["codex", "claude"] as const) {
           options.authorize();
           expect(target).toEqual(scope);
           sequence.push("scope");
+          if (exited) await stopFixtureIdentity(waiter);
         },
       } });
       h.ports.stageHostResident = ports.stageHostResident;
       h.ports.stopStageAgent = ports.stopStageAgent;
       // The registry proves the exit of the host this pause ends.
       h.ports.pausedStageHostExit = () => ({ detail: "stage host exit confirmed on resume; signal SIGKILL", custodyClear: true });
-      h.ports.conversationAgentActive = async () => { sequence.push("runtime-read"); return true; };
+      h.ports.conversationAgentActive = async () => { sequence.push("runtime-read"); return !exited; };
       h.ports.invalidateProviderContinuation = async () => { sequence.push("withdraw"); };
       const target = { stageId: "build", attempt: 1, launchId, conversationId, agentPath: artifactPath, paneId: null };
       let authorized = true;
@@ -107,7 +112,7 @@ for (const engine of ["codex", "claude"] as const) {
       });
       expect(refused.outcome).toBe("failed");
       expect(authorized).toBeFalse();
-      expect(processIdentityMayRun(identity)).toBeTrue();
+      expect(processIdentityMayRun(identity)).toBe(!exited);
       expect(processIdentityMayRun(tool)).toBeTrue();
       const paused = await patchPipeline(lane.id, { action: "pause" }, h.ports);
       expect(paused.pipeline?.stateDetail).toContain("host stopped");
