@@ -674,7 +674,7 @@ export function RuntimeComposerReceipts({
      key comes first), Re-check where it offers Re-check, Discard held while
      a hand-over runs. The feed calls forwarders that read the latest
      handlers, so a published row never acts on a stale receipt. */
-  const feedHandlers = useRef(new Map<string, { retry: () => void; discard: () => void }>());
+  const feedHandlers = useRef(new Map<string, { retry: () => void; retryLost: () => void; discard: () => void }>());
   const feedItems: UnconfirmedDelivery[] = feedCandidates.map((receipt) => {
     const id = receipt.operationId;
     const offered = uncertainControlsOffered(receipt);
@@ -692,6 +692,8 @@ export function RuntimeComposerReceipts({
         disabled: actionsDisabled,
         run: () => feedHandlers.current.get(id)?.retry(),
       } : null,
+      retryLost: offered && !id.startsWith(UNCONFIRMED_RECEIPT_PREFIX)
+        ? () => feedHandlers.current.get(id)?.retryLost() : undefined,
       discard: offered && onDiscard ? {
         disabled: actionsDisabled || handover,
         reason: handover ? t("composer.deliveryDiscardHandover") : null,
@@ -703,6 +705,7 @@ export function RuntimeComposerReceipts({
   useLayoutEffect(() => {
     feedHandlers.current = new Map(feedCandidates.map((receipt) => [receipt.operationId, {
       retry: () => (alternateRetry(receipt) ? onRetry(receipt, "uncertain") : onRecheck?.(receipt)),
+      retryLost: () => onRetry(receipt),
       discard: () => onDiscard?.(receipt),
     }]));
   });
@@ -2709,7 +2712,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   const rowRecovery = useRef<{
     check?: (key: string) => void;
     interruptQueue?: (turn: string) => Promise<void>;
-    retryOperation?: (key: string) => void;
+    retryOperation?: (key: string, provenOperation?: string) => void;
     discard?: (key: string) => void;
     editContext?: (key: string) => void;
     takeBack?: (key: string) => void;
@@ -2717,7 +2720,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   useEffect(() => publishMessageRowRecovery(cardId, {
     check: (key) => rowRecovery.current.check?.(key),
     interruptQueue: interruptibleTurn ? async () => rowRecovery.current.interruptQueue?.(interruptibleTurn) : undefined,
-    retryOperation: (key) => rowRecovery.current.retryOperation?.(key),
+    retryOperation: (key, operation) => rowRecovery.current.retryOperation?.(key, operation),
     discard: (key) => rowRecovery.current.discard?.(key),
     editContext: (key) => rowRecovery.current.editContext?.(key),
     takeBack: (key) => rowRecovery.current.takeBack?.(key),
@@ -5175,9 +5178,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         readOperationBack({ operationId, idempotencyKey: original.idempotencyKey, original }, true);
       }
     },
-    retryOperation: (key) => {
+    retryOperation: (key, provenOperation) => {
       const row = payloadRows.find((candidate) => candidate.ref.key === key);
-      if (row) {
+      if (row && (!provenOperation || row.retry === "operation" && row.operationId === provenOperation)) {
         void retryAdmittedPayload(row, key);
         return;
       }
@@ -5186,6 +5189,16 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         candidate.operationId === entry?.deliveryReceipt?.operationId)
         ?? entry?.deliveryReceipt
         ?? displayedRuntimeReceipts.find((candidate) => candidate.idempotencyKey === key);
+      // The keyed proof can be newer than the browser's last receipt.
+      // Retry the journal's own payload only while the row still owns it.
+      if (provenOperation) {
+        if (!entry || (entry.operationId ?? entry.deliveryReceipt?.operationId) !== provenOperation) return;
+        void retryRuntimeReceipt(receipt?.operationId === provenOperation ? receipt : {
+          conversationId: cardId, operationId: provenOperation, idempotencyKey: key,
+          kind: "send", status: "failed", revision: 0, at: new Date(entry.at).toISOString(),
+        });
+        return;
+      }
       if (receipt && entry?.state === "failed" && receipt.status === "failed") {
         void retryRuntimeReceipt(receipt, receiptHasUnknownFate(receipt) ? "uncertain" : undefined);
       }

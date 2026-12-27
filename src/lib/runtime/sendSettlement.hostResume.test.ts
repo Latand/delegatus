@@ -22,12 +22,13 @@ const { AgentRegistry } = await import("@/lib/agent/registry");
 const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
 const { RuntimeJournal } = await import("@/runtime-host/journal");
 const { StructuredDeliveryQueue } = await import("./structuredDeliveryQueue");
-const { enqueueStructuredMessage } = await import("./structuredMessageDelivery");
+const { deliverHeldStructuredMessage, enqueueStructuredMessage } = await import("./structuredMessageDelivery");
 const { recoverDeadStructuredConversation } = await import("./structuredRecovery");
-const { deliveryProgressStore } = await import("./deliveryProgress");
+const { DELIVERY_PHASE_HISTORY_LIMIT, deliveryProgressStore } = await import("./deliveryProgress");
 const { FileClaudeDeliveryLedger } = await import("./claudeStreamBrokerHost");
 const { cancelSendFailureNotice, pendingSendFailureNotices, readSendFailureNotice, recordSendFailureNotice, sweepSendFailureNotices } = await import("./sendFailureNotice");
 const {
+  OPERATOR_RESUME_LIMIT_MS,
   SEND_LOST_REASON,
   resolveSendReceipt,
   sendIsSettled,
@@ -115,21 +116,23 @@ function fixture(engine: "claude" | "codex" = "claude") {
       eventCursor: 0, protocolVersion: "fixture", activeTurnRef: null, pendingAttention: [], activeFlags: [], account: null }),
   } as unknown as EngineHost;
   /** One pass of the production queue over whatever the journal holds. */
-  const drain = async () => {
+  const drain = async (published = true) => {
     const queue = new StructuredDeliveryQueue({
+      progress: deliveryProgressStore(),
       effects: async (kinds, cursor) => journal.effectBatch(100, kinds, cursor),
       status: async id => journal.operationResult(id)?.receipt ?? null,
       transition: async (id, status, details, options) => { journal.transitionOperation(id, status, details, options); },
       settled: id => sendIsSettled(registry.readOnlySnapshot(), id),
-    }, id => id === recipient.conversationId ? host : null);
+    }, id => published && id === recipient.conversationId ? host : null);
     try { await queue.drain(); } finally { queue.retire(); }
   };
 
   const text = "carry on from the last commit";
   /** The real send path and the real recovery; only the process start is the test's. */
-  const send = (key: string, spawn: ResumeSpawn) => enqueueStructuredMessage({
+  const send = (key: string, spawn: ResumeSpawn, operator = false) => enqueueStructuredMessage({
     path: recipient.transcriptPath, conversationId: recipient.conversationId, clientMessageId: key, text, hasImages: false,
-    origin: { kind: "agent", role: "worker", conversationId: sender.conversationId },
+    ...(operator ? { operationId: key, origin: { kind: "operator" as const }, policy: "interrupt-active" as const }
+      : { origin: { kind: "agent" as const, role: "worker" as const, conversationId: sender.conversationId } }),
   }, {
     enabled: () => true, registry: () => registry, client: () => client,
     republish: async () => false, kick: () => {}, requestMigrationTick: () => {},
@@ -154,7 +157,7 @@ function fixture(engine: "claude" | "codex" = "claude") {
   const sweepNotices = (receipt = (id: string) => resolveSendReceipt(id, ports)) => sweepSendFailureNotices({ registry, assertActive: () => {}, receipt,
     recipient: () => ({ kind: "deliver", conversationId: sender.conversationId, path: sender.transcriptPath }),
     deliver: async request => { notices.push(request.text); return { ok: true }; } });
-  return { registry, registryPath, journal, client, recipient, sender, received, drain, text, send, published, progress, ports,
+  return { registry, registryPath, journal, client, recipient, sender, received, host, drain, text, send, published, progress, ports,
     operationFor, notices, sweepNotices, receipt: (id: string) => sendReceiptFor(registry.readOnlySnapshot(), id),
     // The notice store is the state directory's, so no case may leave its own behind.
     close: () => { for (const row of pendingSendFailureNotices()) cancelSendFailureNotice(row.operationId); journal.close(); registry.close(); } };
@@ -173,6 +176,173 @@ function heldResume(active: ReturnType<typeof fixture>) {
   };
   return { started: started.promise, finish: gate.resolve, spawn };
 }
+
+test("an operator send survives the held drain during registration and reaches the resumed host once", async () => {
+  const active = fixture("codex");
+  const { registry, recipient, client, progress, journal } = active;
+  const { conversationId, generationId, transcriptPath } = recipient;
+  const clock = (time: string) => setSystemTime(Date.parse(`2026-12-25T${time}Z`));
+  const operationId = "restart-registration";
+  const resume = heldResume(active);
+  try {
+    clock("08:19:55.884");
+    const sending = active.send(operationId, resume.spawn, true);
+    await resume.started;
+    expect(progress.get(operationId)?.waitReason).toBe("recovering-host");
+    clock("08:19:58.910");
+    journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+      conversationId, sessionKey: { engine: "codex", sessionId: generationId }, hostKind: "codex-app-server",
+      host: "registering", turn: "idle", provenance: "structured", artifactPath: transcriptPath } });
+    const row = registry.openDeliveries(conversationId, ["assigned"])[0]!;
+    const claimed = registry.beginDeliveryAttempt(row.id, generationId)!;
+    let phase: string | undefined;
+    const dispatch = client.command.bind(client);
+    client.command = (...args) => {
+      phase = progress.get(operationId)?.waitReason;
+      return dispatch(...args);
+    };
+    const outcome = await deliverHeldStructuredMessage({
+      conversationId, path: transcriptPath, deliveryId: row.id, clientMessageId: operationId,
+      text: row.text, command: claimed.command,
+    }, { enabled: () => true, registry: () => registry, client: () => client, kick: () => {}, progress });
+    const first = journal.operationResult(operationId)?.receipt.status;
+    await active.drain(false);
+    expect(active.received).toEqual([]);
+    clock("08:20:00.340");
+    const receipt = await resolveSendReceipt(operationId, active.ports);
+    clock("08:20:13.593");
+    resume.finish("publish");
+    const result = await sending;
+    await active.drain();
+    await active.drain();
+    expect(result).toMatchObject({ ok: true, operationId });
+    expect({ phase, first, outcome, state: receipt?.state,
+      attempts: registry.heldDeliveryById(row.id)?.attempts, received: active.received })
+      .toMatchObject({ phase: "dispatching", first: "queued", outcome: "delivery-uncertain", state: "in-flight", attempts: 1, received: [active.text] });
+    expect(await resolveSendReceipt(operationId, active.ports)).toMatchObject({ state: "delivered" });
+  } finally { resume.finish("publish"); active.close(); }
+});
+
+test("registration only queues an untargeted operator send", () => {
+  const active = fixture("codex");
+  const { conversationId, generationId } = active.recipient;
+  try {
+    setSystemTime(ADMITTED);
+    active.journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+      conversationId, sessionKey: { engine: "codex", sessionId: generationId }, hostKind: "codex-app-server",
+      host: "recovering", turn: "idle", provenance: "structured" } });
+    for (const id of ["agent", "targeted", "operator"]) {
+      const result = active.journal.executeOperation({ conversationId, kind: "send", text: active.text,
+        operationId: id, idempotencyKey: id, policy: "interrupt-active", ...(id === "targeted" ? { turnId: "previous" } : {}),
+        origin: id === "agent" ? { kind: "agent", role: "worker", conversationId: active.sender.conversationId }
+          : { kind: "operator" } });
+      expect(result.receipt).toMatchObject(id === "operator" ? { status: "queued" } : { status: "rejected", reason: "no-claim" });
+    }
+  } finally { active.close(); }
+});
+
+test("a recent resume survives a change of progress phase before the launch is visible", async () => {
+  const active = fixture();
+  try {
+    setSystemTime(ADMITTED);
+    const { conversationId } = active.recipient;
+    const { operationId } = active.registry.holdDelivery(conversationId, active.text, "publication-gap", "text", [], null,
+      { operationId: "publication-gap", origin: { kind: "operator" }, policy: "interrupt-active" }).command;
+    active.progress.note(operationId, conversationId, { waitReason: "recovering-host" });
+    setSystemTime(ADMITTED + 2660);
+    active.progress.note(operationId, conversationId, { waitReason: "dispatching" });
+    setSystemTime(ADMITTED + 4090);
+    expect(await resolveSendReceipt(operationId, active.ports)).toMatchObject({ state: "in-flight" });
+  } finally { active.close(); }
+});
+
+for (const skew of [-1, 1]) {
+  test(`the resumed operator send is checked at handover, ${skew} ms from the age limit`, async () => {
+    const active = fixture("codex");
+    const id = `handover-${skew}`;
+    try {
+      setSystemTime(ADMITTED);
+      const resume = heldResume(active);
+      const sending = active.send(id, resume.spawn, true);
+      await resume.started;
+      for (let turn = 0; turn <= DELIVERY_PHASE_HISTORY_LIMIT; turn++) {
+        setSystemTime(ADMITTED + 1000 + turn);
+        active.progress.note(id, active.recipient.conversationId, { waitReason: turn % 2 ? "checking" : "dispatching" });
+      }
+      setSystemTime(ADMITTED + OPERATOR_RESUME_LIMIT_MS - 2);
+      expect(await resolveSendReceipt(id, active.ports)).toMatchObject({ state: "in-flight" });
+      resume.finish("publish");
+      expect(await sending).toMatchObject({ ok: true });
+      setSystemTime(ADMITTED + OPERATOR_RESUME_LIMIT_MS + skew);
+      await active.drain();
+      await active.drain();
+      expect(active.received).toEqual(skew < 0 ? [active.text] : []);
+      expect(await resolveSendReceipt(id, active.ports)).toMatchObject(skew < 0
+        ? { state: "delivered" } : { state: "failed", resend: "safe" });
+    } finally { active.close(); }
+  });
+}
+
+test("losing the confirmation read after a resumed host took the message cannot cause a second send", async () => {
+  const active = fixture("codex");
+  try {
+    setSystemTime(ADMITTED);
+    const resume = heldResume(active);
+    const sending = active.send("lost-confirmation", resume.spawn, true);
+    await resume.started;
+    resume.finish("publish");
+    expect(await sending).toMatchObject({ ok: true });
+    const send = active.host.send.bind(active.host);
+    active.host.send = async (...args) => {
+      await send(...args);
+      throw new Error("Codex app-server request timed out: thread/read");
+    };
+    await active.drain();
+    await active.drain();
+    expect(active.received).toEqual([active.text]);
+    expect(active.journal.operationResult("lost-confirmation")?.receipt.status).toBe("uncertain");
+  } finally { active.close(); }
+});
+
+test("a polling drain cannot exhaust delivery claims while the original request resumes the host", async () => {
+  const { drainHeldDeliveries } = await import("@/lib/accounts/migration/coordinator");
+  const { DELIVERY_ATTEMPT_LIMIT } = await import("@/lib/accounts/migration/contracts");
+  const active = fixture();
+  try {
+    setSystemTime(ADMITTED);
+    const resume = heldResume(active);
+    const sending = active.send("poll-resume", resume.spawn, true);
+    await resume.started;
+    let attempts = 0;
+    for (let i = 0; i <= DELIVERY_ATTEMPT_LIMIT; i++) {
+      await drainHeldDeliveries(active.recipient.conversationId, {
+        deliver: async () => { attempts++; return "held"; },
+      }, active.registry);
+    }
+    resume.finish("publish");
+    expect(await sending).toMatchObject({ ok: true });
+    await active.drain();
+    expect(attempts).toBe(0);
+    expect(active.received).toEqual([active.text]);
+  } finally { active.close(); }
+});
+
+test("expiry while a resume is still running cannot be undone by publication", async () => {
+  const active = fixture();
+  try {
+    setSystemTime(ADMITTED);
+    const resume = heldResume(active);
+    const sending = active.send("slow-restart", resume.spawn, true);
+    await resume.started;
+    setSystemTime(ADMITTED + OPERATOR_RESUME_LIMIT_MS + 1);
+    expect(await resolveSendReceipt("slow-restart", active.ports)).toMatchObject({ state: "failed", resend: "safe" });
+    resume.finish("publish");
+    expect(await sending).toMatchObject({ ok: false });
+    await active.drain();
+    expect(active.journal.operationResult("slow-restart")).toBeNull();
+    expect(active.received).toEqual([]);
+  } finally { active.close(); }
+});
 
 for (const incident of INCIDENTS) {
   test(`the ${incident.accepted} incident: a send whose host is being resumed is never called failed, and arrives once`, async () => {
@@ -298,6 +468,45 @@ test("a resume note left behind by a crash holds the answer for a minute, not fo
 });
 
 const moduleUrl = (file: string) => JSON.stringify(new URL(file, import.meta.url).href);
+
+test("upgrading and restarting with a weeks-old operator loss never reenqueues it or an uncertain send", () => {
+  const active = fixture();
+  try {
+    setSystemTime(ADMITTED);
+    const { registry, recipient, journal } = active;
+    recipient.publish("hosted");
+    for (const id of ["legacy-loss", "legacy-unknown"]) {
+      const command = { operationId: id, origin: { kind: "operator" as const }, kind: "send" as const, policy: "interrupt-active" as const };
+      const row = registry.holdDelivery(recipient.conversationId, active.text, id, "text", [], null, command);
+      registry.beginDeliveryAttempt(row.id, recipient.generationId);
+      journal.executeOperation({ ...command, conversationId: recipient.conversationId, idempotencyKey: id, text: active.text });
+      if (id === "legacy-unknown") journal.transitionOperation(id, "delivering");
+      journal.transitionOperation(id, "failed", { reason: SEND_LOST_REASON });
+      registry.recordDeliveryOutcome(row.id, "failed", SEND_LOST_REASON, id === "legacy-loss" ? "lost" : "unverified");
+    }
+    const script = `
+      Date.now = () => ${ADMITTED + 28 * 86400_000};
+      const { AgentRegistry } = await import(${moduleUrl("../agent/registry.ts")});
+      const { RuntimeJournal } = await import(${moduleUrl("../../runtime-host/journal.ts")});
+      const { settleDueSends } = await import(${moduleUrl("./sendSettlement.ts")});
+      const { drainHeldDeliveries } = await import(${moduleUrl("../accounts/migration/coordinator.ts")});
+      const registry = new AgentRegistry(${JSON.stringify(active.registryPath)}, undefined, undefined, { sqliteMode: "off" });
+      const journal = new RuntimeJournal(${JSON.stringify(path.join(path.dirname(active.registryPath), "runtime.sqlite"))}, { structuredHosts: true });
+      await settleDueSends({ registry, client: null, now: () => ${ADMITTED + 28 * 86400_000} });
+      let dispatched = 0;
+      const deliver = async () => { dispatched++; return "delivered"; };
+      await drainHeldDeliveries(${JSON.stringify(recipient.conversationId)}, { deliver, reconcileUncertain: deliver }, registry);
+      console.log("OUTCOME", dispatched, journal.effectBatch().length, Object.values(registry.snapshot().heldDeliveries).map(r => r.state).join(","));
+      journal.close();
+      registry.close();
+    `;
+    for (let restart = 0; restart < 2; restart++) {
+      const child = spawnSync(process.execPath, ["--eval", script], { encoding: "utf8", timeout: 30_000 });
+      expect(child.status, child.stderr).toBe(0);
+      expect(child.stdout).toContain("OUTCOME 0 0 failed,failed");
+    }
+  } finally { active.close(); }
+});
 
 test("a resume another process is running holds the answer, and that process dying releases it", async () => {
   const active = fixture();

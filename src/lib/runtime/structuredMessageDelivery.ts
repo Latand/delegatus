@@ -1,6 +1,6 @@
 import { LEGATUS_ACCESS_CHANGED, legatusDispatchAllowed, refuseTickLegatusAgenda } from "@/lib/monitor/legatusRelay";
 import { withClaudeVideoDigests } from "./videoAttachmentIntake";
-import { settlementDeadlineForRow } from "./sendSettlement";
+import { OPERATOR_RESUME_LIMIT_MS, resolveSendReceipt, settlementDeadlineForRow } from "./sendSettlement";
 import { assertProactiveTaskExecution, proactiveConversationTaskIds, proactiveConversationContext } from "@/lib/tasks/proactiveExecution";
 import { seatRecipientVerdict, seatRecipientVerdictAsync, SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
 import { spawnDiagnosticError, spawnDiagnosticErrorFor } from "@/lib/agent/spawnDiagnostics";
@@ -1430,6 +1430,8 @@ async function deliverHeldAttempt(
       kind: "send" as const,
       policy: "interrupt-active" as const,
     };
+    if (command.origin?.kind === "operator" && (session.host === "registering" || session.host === "recovering"))
+      progress.wait("recovering-host");
     progress.wait("dispatching");
     if (legatusHandoff ? !ownerRelayOperationAuthorized(operationId, request.conversationId, request.clientMessageId)
       : !ownerFirstPromptAllowed(registry, operationId))
@@ -2244,14 +2246,23 @@ export async function enqueueStructuredMessage(
      send whose fate is unknown, and it answers with this handle. */
   let claimedOperationId: string | null = null;
   try {
-    /* The same admission the recovery branch already ran. Re-entering it is
-       how the reservation's CURRENT state is read: a hold the drain assigned
-       to the host that just came back comes back `assigned`, and the command
-       below delivers it in this request. */
-    let reservation = await admitDurably();
+    // A competing drain may have claimed or even ended this send during
+    // recovery. Re-admission can re-arm a loss and reset its assignment clock.
+    // Continue only the existing reservation, never a terminal attempt.
+    const resumed = recoveryRequired && recoveryReservation?.command.origin?.kind === "operator"
+      && recoveryReservation.command.kind === "send" ? recoveryReservation : null;
+    if (resumed && Date.now() >= Date.parse(resumed.createdAt) + OPERATOR_RESUME_LIMIT_MS) {
+      await resolveSendReceipt(resumed.command.operationId, { registry, client });
+    }
+    let reservation = resumed ? reservationFor(registry, resumed.command.operationId) : await admitDurably();
+    if (!reservation) return ownershipUnavailable("reclaimed");
     const replay = reservation.attempts > 0 ? await liveReplay(reservation) : null;
     if (replay) return replay;
     let claimedReservationId: string | null = null;
+    if (resumed && (reservation.state === "delivery-uncertain"
+      || reservation.state === "assigned" && Date.now() >= Date.parse(resumed.createdAt) + OPERATOR_RESUME_LIMIT_MS)) {
+      return acceptedHeld(resumed.command.operationId, conversation.id);
+    }
     if (reservation.state === "delivery-uncertain") {
       /* The same-key resend re-arms its reservation (P16), off the loop; one
          the lock refused stays uncertain and answers so. */
@@ -2317,6 +2328,7 @@ export async function enqueueStructuredMessage(
         structured: true,
         outcome: "failed",
         error: reservation.error || "delivery target is unavailable",
+        operationId: reservation.command.operationId,
         status: 409,
       };
     }
@@ -2327,7 +2339,8 @@ export async function enqueueStructuredMessage(
        wake: the request itself is in them, and every one is bounded (the
        lock 5 s, the socket call 3 s, the section by its holder's bounds). */
     let written = recordWait(progress, registry, accepted, {
-      reason: "checking",
+      reason: accepted.command.origin?.kind === "operator" && (activeSession.host === "registering" || activeSession.host === "recovering")
+        ? "recovering-host" : "checking",
       detail: "claiming the delivery record",
       nextWakeMs: null,
     });

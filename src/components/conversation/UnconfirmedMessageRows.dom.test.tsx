@@ -137,6 +137,28 @@ test.each(["en", "uk"] as const)("the state stands in words beside the time, wit
   } finally { await act(async () => root.unmount()); }
 });
 
+test("a restored receipt with a proven journal loss offers one explicit terminal retry", async () => {
+  const prior = globalThis.fetch;
+  const receipt = unknown("fenced", 4);
+  globalThis.fetch = (async () => Response.json({ operatorMessages: [{
+    operationId: receipt.operationId, conversationId: CONVERSATION, submissionId: receipt.idempotencyKey,
+    state: "lost", proof: "journal-fence",
+  }] })) as typeof fetch;
+  const retried: unknown[] = [];
+  const { host, root } = await render(<Surface receipts={[receipt]} onRetry={(r, mode) => retried.push([r.operationId, mode])} />);
+  try {
+    expect(host.querySelector("[data-delivery-line]")?.textContent).toContain("Not delivered");
+    expect(host.querySelector("[data-unconfirmed-counter]")).toBeNull();
+    expect(host.querySelector("[data-lost-counter]")?.textContent).toContain("Not delivered");
+    expect(retried).toEqual([]);
+    await press(host.querySelector("[data-send-again]"));
+    expect(retried).toEqual([["fenced", undefined]]);
+  } finally {
+    await act(async () => root.unmount());
+    globalThis.fetch = prior;
+  }
+});
+
 test("a message longer than its receipt's summary is read in full; until then the cut is marked", async () => {
   const words = `${"One sentence of a long report. ".repeat(30)}The last word is here.`;
   const summary = words.slice(0, 240);
@@ -148,6 +170,7 @@ test("a message longer than its receipt's summary is read in full; until then th
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = new URL(String(input), "http://localhost");
     const operationId = url.searchParams.get("operationId")!;
+    if (url.searchParams.has("submissionId")) return Response.json({ operatorMessages: [] });
     asked.push(`${url.pathname} ${operationId} ${url.searchParams.get("text")}`);
     await opened;
     return Response.json({ texts: [{ operationId, text: answers[operationId] }] });

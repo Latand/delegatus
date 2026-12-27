@@ -129,7 +129,14 @@ export function withOperatorJournal<T>(filename: string, read: (facts: (owner: D
         if (!["failed", "rejected", "delivered", "uncertain"].includes(receipt.status)) return {};
         const send = kind === "send" || kind === "steer";
         if (!receipt.admittedAt || !(Date.parse(receipt.admittedAt) >= Date.parse(owner.createdAt))
-          || receipt.deliveryUnverified || (held && held.attempts > 1)) return { closed: true };
+          || receipt.deliveryUnverified) return { closed: true };
+        // A second registry claim can replay the *first* rejection. Require
+        // that immutable refusal to predate reassignment under this same key.
+        if (held && held.attempts > 1 && !(held.attempts === 2 && held.state === "failed"
+          && receipt.status === "rejected" && receipt.reason === "no-claim"
+          && owner.terminalDisposition === "lost" && owner.primaryFailure?.status === "rejected"
+          && owner.primaryFailure.reason === receipt.reason && held.assignedAt
+          && Date.parse(receipt.admittedAt) < Date.parse(held.assignedAt))) return { closed: true };
         if (receipt.status === "rejected" && receipt.revision === 1 && row.effect === null
           && (!send || receipt.deliveryUnverified === false))
           return { refusal: "rejected" };

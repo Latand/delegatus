@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { hostControlFactsFromHealth, sameHostControlRoute, type HostControlFacts } from "@/lib/agentState/control";
 import { DELIVERY_ATTEMPT_LIMIT } from "@/lib/accounts/migration/contracts";
 import type { ConfirmedSendEvidence } from "./confirmedSend";
-import { SEND_SETTLEMENT_WINDOW_MS } from "./sendSettlement";
+import { operatorResumeDeadline, resumingHere, SEND_LOST_REASON, SEND_SETTLEMENT_WINDOW_MS } from "./sendSettlement";
 import { DELIVERY_NEVER_HANDED_OVER, DELIVERY_UNVERIFIED_AFTER_ACTUATION, INJECTION_UNVERIFIED_AFTER_ACTUATION } from "./unverifiedDeliveryReasons";
 import { withHostStopOrigin } from "./hostExit";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -931,7 +931,8 @@ async function sendWithReadRetry(host: EngineHost, entry: QueueEntry, firstDispa
         // This authorization refusal proves only that the retry did not write.
         throw new Error(`${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: ${ROLE_MEMORY_CHANGED_MESSAGE}`);
       }
-      if (attempt === THREAD_READ_ATTEMPTS || !isThreadReadTimeout(error)) throw error;
+      // A failed confirmation read can follow a successful write.
+      if (entry.origin?.kind === "operator" || attempt === THREAD_READ_ATTEMPTS || !isThreadReadTimeout(error)) throw error;
     }
   }
   throw new Error("structured delivery retry budget exhausted");
@@ -2295,7 +2296,10 @@ export class StructuredDeliveryQueue {
         const retired = this.port.conversationRetired?.(first.effect.conversationId);
         if (retired) throw new StructuredSendRefusedError(retired);
         for (const p of selected) {
-          p.assertCurrent();
+          try { p.assertCurrent(); } catch (error) {
+            if (error instanceof StructuredSendRefusedError && error.message === SEND_LOST_REASON) memberRefused = p;
+            throw error;
+          }
           if (p.effect.roleMemoryRevision && roleMemoryRevisionToken() !== p.effect.roleMemoryRevision) {
             memberRefused = p;
             throw new RoleMemoryRefusal("LESSON_PRIVACY_UNAVAILABLE", ROLE_MEMORY_CHANGED_MESSAGE);
@@ -2706,7 +2710,25 @@ export class StructuredDeliveryQueue {
         await this.fenceSettled(effect.operationId, durableStatuses.get(effect.operationId));
         continue;
       }
+      if (isOperatorSend(effect) && durable?.reason === "delivery-auto-retry") {
+        await this.terminalizeUnverified(effect.operationId, DELIVERY_UNVERIFIED_AFTER_ACTUATION);
+        continue;
+      }
+      const resumeDeadline = isOperatorSend(effect) ? operatorResumeDeadline(progress, progress?.admittedAt ?? durable?.admittedAt) : null;
+      const expired = () => resumeDeadline !== null && this.timing.now() >= resumeDeadline;
+      const checkAge = () => {
+        if (expired()) throw new StructuredSendRefusedError(SEND_LOST_REASON);
+      };
+      if (expired()) {
+        await this.fenceSettled(effect.operationId, durable, SEND_LOST_REASON);
+        continue;
+      }
       const host = this.resolveHost(effect.conversationId);
+      if (!host && resumeDeadline !== null && resumingHere(effect.conversationId)) {
+        this.noteWait(effect, "recovering-host", { wake: "retry" });
+        this.retrySoon();
+        return true;
+      }
       const watch = this.windows.get(effect.conversationId);
       if (watch && (watch.host !== host || !host?.inputWindowFull)) watch.cancel();
       const heldForUpdate = () => (effect.kind === "send" || effect.kind === "steer") && effect.origin?.kind === "agent"
@@ -2723,7 +2745,7 @@ export class StructuredDeliveryQueue {
           blockRest("awaiting-host");
           return true;
         }
-        if (!await this.transitionUnlessSettled(effect.operationId, "queued", { reason: "dead-host" })) continue;
+        if (resumeDeadline === null && !await this.transitionUnlessSettled(effect.operationId, "queued", { reason: "dead-host" })) continue;
         this.noteWait(effect, "recovering-host", { lane });
         blockRest("awaiting-host");
         await this.recoverUnavailableHost(effect, durableStatuses.get(effect.operationId));
@@ -2753,7 +2775,7 @@ export class StructuredDeliveryQueue {
           blockRest("awaiting-host");
           return true;
         }
-        if (!await this.transitionUnlessSettled(effect.operationId, "queued", { reason: "dead-host" })) continue;
+        if (resumeDeadline === null && !await this.transitionUnlessSettled(effect.operationId, "queued", { reason: "dead-host" })) continue;
         this.noteWait(effect, "recovering-host", { lane });
         blockRest("awaiting-host");
         await this.recoverUnavailableHost(effect, durableStatuses.get(effect.operationId));
@@ -3006,6 +3028,7 @@ export class StructuredDeliveryQueue {
           return true;
         }
       }
+      if (expired()) { this.retrySoon(); return true; }
       if (!this.holdsUnansweredFence(effect.operationId, durable)
         && !await this.checking(lane, effect, "writing the delivering fence to the journal", () => this.writeDeliveringFence(
         effect.operationId,
@@ -3060,6 +3083,7 @@ export class StructuredDeliveryQueue {
       if (shouldInterrupt) {
         if (lane?.released) return true;
         try {
+          checkAge();
           assertOwner();
           this.assertHostRoute(host, health, { retryTurnChange });
         } catch (error) {
@@ -3161,6 +3185,7 @@ export class StructuredDeliveryQueue {
       const deferOnAttentionChange = effect.kind === "send" && !effect.onlyIfIdle
         && (effect.policy === "queue" || steerOrQueue || waitsForTurn);
       const assertCurrent = () => {
+        checkAge();
         assertOwner();
         this.assertHostRoute(host, health, { retryTurnChange, deferOnAttentionChange });
       };
@@ -3335,7 +3360,7 @@ export class StructuredDeliveryQueue {
       const hostIsGone = !afterFailure.readable
         || afterFailure.value.status === "dead"
         || afterFailure.value.status === "unhosted";
-      if (!hostIsGone && isThreadReadTimeout(error)) {
+      if (effect.origin?.kind !== "operator" && !hostIsGone && isThreadReadTimeout(error)) {
         /* The one resend this path issues, and the host dedupes it by
            queue-entry id: it reads the thread back and returns the confirmed
            receipt rather than writing a second message. Its own operation is
@@ -4145,10 +4170,10 @@ export class StructuredDeliveryQueue {
    * keeps the unverified ending: it is reported under the send it replaces,
    * and that one may have arrived.
    */
-  private async fenceSettled(operationId: string, durable: StructuredOperationStatus | null | undefined): Promise<void> {
+  private async fenceSettled(operationId: string, durable: StructuredOperationStatus | null | undefined, reason = DELIVERY_NEVER_HANDED_OVER): Promise<void> {
     if (pristineJournalAdmission(durable) && !durable?.presentationOperationId) {
       try {
-        await this.transitionUnlessSettled(operationId, "failed", { reason: DELIVERY_NEVER_HANDED_OVER },
+        await this.transitionUnlessSettled(operationId, "failed", { reason },
           { fromStatuses: ["pending", "queued"], requirePristineAdmission: true });
         return;
       } catch { /* The journal could not prove it, so nothing here may claim it. */ }

@@ -115,7 +115,7 @@ export interface MessageRowActions {
   onCheck?: (entry: OutboxEntry) => void;
   onInterruptQueue?: () => Promise<void>;
   /** Replay the ADMITTED operation from the journal's own recorded request. */
-  onRetryOperation?: (entry: OutboxEntry) => void;
+  onRetryOperation?: (entry: OutboxEntry, provenOperation?: string) => void;
   /** End the admitted operation: the operator decides it must not arrive. */
   onDiscard?: (entry: OutboxEntry) => void;
 }
@@ -592,7 +592,7 @@ export function useOutboxRowActions(cardId: string, entries: readonly OutboxEntr
       if (recovery) recovery.check(entry.id);
       else void refreshRuntime();
     },
-    ...(recovery?.retryOperation ? { onRetryOperation: (entry: OutboxEntry) => { if (!sendBlockedReason) recovery.retryOperation!(entry.id); } } : {}),
+    ...(recovery?.retryOperation ? { onRetryOperation: (entry: OutboxEntry, provenOperation?: string) => { if (!sendBlockedReason) recovery.retryOperation!(entry.id, provenOperation); } } : {}),
     ...(recovery?.discard ? { onDiscard: (entry: OutboxEntry) => recovery.discard!(entry.id) } : {}),
   };
 }

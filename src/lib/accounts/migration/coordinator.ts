@@ -39,7 +39,7 @@ import type { FileEntry } from "@/lib/types";
 import { durableSemanticTitle } from "@/lib/title";
 import type { BoardProjectStateV1 } from "@/lib/view/types";
 import { isStructuredDeliveryControllerUnavailable } from "@/lib/runtime/structuredDeliveryController";
-import { SEND_LOST_REASON, SEND_SETTLEMENT_WINDOW_MS } from "@/lib/runtime/sendSettlement";
+import { resumingHere, SEND_LOST_REASON, SEND_SETTLEMENT_WINDOW_MS } from "@/lib/runtime/sendSettlement";
 
 export { INVENTORY_PAGE_SIZE } from "@/lib/scanner/inventoryCatalog";
 // SQLite delivery writers probe every 5 ms. An immediate yield alone can
@@ -1472,6 +1472,10 @@ export async function drainHeldDeliveries(
     /* Nothing claimed and nothing read: the Viewer's pass, woken by the
        send's record, delivers or reconciles it. */
     if (delivery.actuates && !delivery.actuates()) return;
+    // Do not spend the attempt budget polling a resume already in progress.
+    // The original request or the next drain will claim it after publication.
+    if (!reconciling && item.command.origin?.kind === "operator" && item.command.kind === "send"
+      && resumingHere(conversationId)) return;
     /* #1709: a claim and its delivery run in the conversation's actuation section, like every other actuator's.
        A send holding the section is not waited for here, so one slow send never delays this pass for other
        conversations: this delivery is left for the tick requested when the section frees. A later delivery of the

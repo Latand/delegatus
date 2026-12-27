@@ -7692,6 +7692,55 @@ describe("attached pictures on the phone", () => {
   }, 900_000);
 });
 
+describe("operator delivery across a restart", () => {
+  browserTest("a restart preserves message order and exposes only proven retries after reload", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "restart-delivery");
+    fs.mkdirSync(out, { recursive: true });
+    const served = await serveEvidenceFixture(path.join(process.env.TMPDIR!, "restart-browser"), FIXTURE);
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const width of [390, 1440]) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        for (const state of ["waiting", "delivered", "lost", "later"]) {
+          const { page, context, pageErrors } = await openFixture(browser,
+            `${served.base}?case=restart-delivery&frame=bounded&state=${state}&lang=${lang}`,
+            { width, height: width === 390 ? 844 : 900 }, theme, lang, "reduce", width === 390, 1,
+            new Date(state === "waiting" ? "2026-12-25T08:20:00Z" : "2026-12-25T08:22:35Z"));
+          try {
+            const lost = state === "lost" || state === "later";
+            const marker = page.locator(`[data-operator-delivery=${lost ? "lost" : state === "waiting" ? "accepted" : "confirmed"}]`).first();
+            const retry = page.locator("[data-send-again]");
+            for (const reload of [false, true]) {
+              if (reload) await page.reload();
+              await marker.waitFor({ state: "attached", timeout: 5000 });
+              const line = marker.locator("[data-delivery-line]");
+              if (state === "waiting") expect(await line.innerText()).toContain(lang === "uk" ? "Очікує перезапуску" : "Waiting for the agent");
+              if (lost) {
+                expect(await line.innerText()).toContain(lang === "uk" ? "Не доставлено" : "Not delivered");
+                expect(await retry.innerText({ timeout: 3000 })).toBe(translate(lang, "outbox.action.retry"));
+                expect(await page.locator("[data-lost-counter]").innerText({ timeout: 3000 }))
+                  .toBe(translate(lang, "runtime.receipt.chip", { count: 1 }));
+                const box = await retry.boundingBox();
+                expect(box && box.x >= 0 && box.x + box.width <= width && box.y > 0 && box.y + box.height <= page.viewportSize()!.height).toBe(true);
+              } else expect(await retry.count()).toBe(0);
+              if (state === "later") {
+                const messages = await page.locator("[data-user-bubble]").allTextContents();
+                expect(messages).toHaveLength(2);
+                expect(messages[1]).toContain(lang === "uk" ? "Де лежить" : "Where is");
+              }
+              expect(pageErrors).toEqual([]);
+            }
+            await page.screenshot({ path: path.join(out, `${state}-${lang}-${theme}-${width}.png`) });
+            if (lost) {
+              await retry.click({ timeout: 3000 });
+              await page.locator('[data-retried="1"]').waitFor({ state: "attached", timeout: 3000 });
+            }
+          } finally { await context.close(); }
+        }
+      }
+    } finally { await browser.close(); served.stop(); }
+  }, 240_000);
+});
+
 describe("operator delivery evidence", () => {
   for (const engineName of ENGINES) browserTest(`each message shows its own evidence across reload and an explicit late check in ${engineName}`, async () => {
     const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", engineName === "webkit" ? "operator-delivery-webkit" : "operator-delivery");

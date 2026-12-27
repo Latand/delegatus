@@ -40,7 +40,7 @@ export interface MessageRowRecovery {
   takeBack?: (key: string) => void;
   /** Replay the admitted operation itself, when the journal can start its next
       attempt from the recorded request. Absent for a row with no operation. */
-  retryOperation?: (key: string) => void;
+  retryOperation?: (key: string, provenOperation?: string) => void;
   /** End the admitted operation: the operator decides it must not arrive. */
   discard?: (key: string) => void;
 }

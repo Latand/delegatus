@@ -156,6 +156,15 @@ export const SEND_UNSETTLEABLE_REASON =
  * drain, host recovery or reconnection finishes well inside it.
  */
 export const SEND_SETTLEMENT_WINDOW_MS = 10 * 60_000;
+export const OPERATOR_RESUME_LIMIT_MS = 15 * 60_000;
+
+/** Only an open send can wait for a resume. A later assignment or a
+    progress update cannot extend the age of the operator's instruction. */
+export function operatorResumeDeadline(note: DeliveryProgressRecord | null | undefined, admittedAt?: string): number | null {
+  if (!note || (note.waitReason !== "recovering-host" && !note.phaseHistory?.some(step => step.phase === "recovering-host"))) return null;
+  const start = parseTime(admittedAt ?? note.admittedAt);
+  return start === null ? null : start + OPERATOR_RESUME_LIMIT_MS;
+}
 
 /**
  * A retained registry turn without fresh host evidence has a finite ceiling.
@@ -722,7 +731,7 @@ async function recipientStillWorking(
   client: RuntimeHostClient | null, ports: SendSettlementPorts,
 ): Promise<boolean> {
   const now = (ports.now ?? Date.now)();
-  if (ports.absoluteDeadline !== undefined && now >= ports.absoluteDeadline) return false;
+  if (subject.resumeDeadline !== null || (ports.absoluteDeadline !== undefined && now >= ports.absoluteDeadline)) return false;
   const accepted = parseTime(subject.acceptedAt);
   if (accepted !== null && now < accepted + (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS)) return false;
   const conversation = registry.conversation(subject.conversationId);
@@ -842,6 +851,7 @@ interface SettlementSubject {
   kind: "send" | "steer" | "inject";
   conversationId: ViewerConversationId;
   acceptedAt: string;
+  resumeDeadline: number | null;
   settleable: boolean;
   failedSwitch: boolean;
 }
@@ -875,6 +885,8 @@ function settlementSubjectForRow(
     conversationId: row.conversationId,
     acceptedAt: failedSwitch ? reservation?.createdAt ?? row.createdAt
       : "state" in row ? acceptedAtOf(row) : row.createdAt,
+    resumeDeadline: !failedSwitch && row.command.kind === "send" && row.command.origin?.kind === "operator"
+      ? operatorResumeDeadline(retainedProgress, row.createdAt) : null,
     settleable: "state" in row ? SETTLEABLE_DELIVERY_STATES.has(row.state) : row.terminalState === null,
     failedSwitch,
   };
@@ -901,7 +913,7 @@ const FIRST_NOTE_MS = 5_000;
 /** Whether this process is resuming the conversation's host. Reads the map
     `structuredRecovery.ts` keeps, keyed `registry:conversation:operation`,
     without loading that module into every receipt reader. */
-function resumingHere(conversationId: string): boolean {
+export function resumingHere(conversationId: string): boolean {
   const recoveries = (globalThis as { __llvStructuredRecovery?: Map<string, unknown> }).__llvStructuredRecovery;
   return [...recoveries?.keys() ?? []].some(key => key.includes(`:${conversationId}:`));
 }
@@ -972,9 +984,10 @@ function pastSettlementDeadline(
   /* The model-only replacement barrier owns pristine context until the new
      writer publishes (or the switch is cancelled), even after admission age. */
   if (subject.kind === "inject" && conversation?.reconfigure?.status === "applying") return false;
-  if (recipientProvenDead(registry, file, subject, ports)) return true;
   const now = (ports.now ?? Date.now)();
   if (ports.absoluteDeadline !== undefined && now >= ports.absoluteDeadline) return true;
+  if (subject.resumeDeadline !== null) return now >= subject.resumeDeadline;
+  if (recipientProvenDead(registry, file, subject, ports)) return true;
   const acceptedAt = parseTime(subject.acceptedAt);
   if (subject.failedSwitch) return acceptedAt === null || now >= failedSwitchDeadlineAt(acceptedAt, ports);
   const boundary = settlementProgress(ports, subject.operationId);
@@ -1006,6 +1019,10 @@ function settlementDeadline(
   if (!subject.settleable) return null;
   const acceptedAt = parseTime(subject.acceptedAt);
   if (acceptedAt === null) return null;
+  if (subject.resumeDeadline !== null) return {
+    deadlineAt: new Date(Math.min(subject.resumeDeadline, ports.absoluteDeadline ?? Infinity)).toISOString(),
+    policy: "settlement-window",
+  };
   const dead = recipientProvenDead(registry, file, subject, ports);
   if (subject.failedSwitch) {
     const deadline = failedSwitchDeadlineAt(acceptedAt, ports);
@@ -1177,6 +1194,8 @@ export function settlementDeadlineForRow(
   if (subject.failedSwitch) {
     return { deadlineAt: new Date(failedSwitchDeadlineAt(acceptedAt, ports)).toISOString(), policy: "failed-switch" };
   }
+  if (subject.resumeDeadline !== null)
+    return { deadlineAt: new Date(subject.resumeDeadline).toISOString(), policy: "settlement-window" };
   const recipient = registry.conversationDeliverySnapshot({ conversationId: subject.conversationId });
   const inTurn = awaitingRecipientTurn(registry, recipient, subject.conversationId);
   const span = inTurn
@@ -1568,10 +1587,10 @@ async function settleSendReceipt(
         || !pristineReservation(row)) return false;
       // A matching live-turn observation can defer ordinary expiry, but a kill
       // or proven death fences the selected reservation immediately.
-      /* The request resuming this host admits its reservation again when the
-         resume ends, and that re-arms a proven loss. While one is under way
-         only an unverified ending is a fence, so nothing calls a resend safe. */
-      if (hostResumeUnderWay(registry, current, subject, ports)) {
+      // Operator recovery reads its existing reservation after publication.
+      // Other requests can re-admit a proven loss, so only an unverified
+      // ending keeps those requests fenced while a resume is underway.
+      if (subject.resumeDeadline === null && hostResumeUnderWay(registry, current, subject, ports)) {
         registry.recordDeliveryOutcome(row.id, "failed", SEND_UNSETTLEABLE_REASON, "unverified");
         return true;
       }
