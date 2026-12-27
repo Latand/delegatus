@@ -8,6 +8,7 @@ import {
   parseAutoBalance,
   parseEngineMigration,
 } from "@/lib/accounts/migration";
+import type { ManagedLoginSnapshot } from "@/lib/accounts/codexRuntime";
 import type { TFunction } from "@/lib/i18n";
 import type { LimitWindowSource } from "@/lib/types";
 
@@ -155,6 +156,7 @@ export type AccountOption = {
   loginPending: boolean;
   loginState: ManagedAttemptState | "idle" | "authenticated";
   attemptState?: ManagedAttemptState | null;
+  loginReason?: ManagedLoginSnapshot["reason"] | null;
   deviceAuth: DeviceAuth | null;
   /** Typed Claude login operation for this account, when one exists (issue #61). */
   login?: ClaudeLoginView | null;

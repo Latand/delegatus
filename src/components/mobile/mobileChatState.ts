@@ -7,7 +7,7 @@ import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
 
 import { heldStuckDelivery } from "../attention";
-import { mobileRowState } from "./mobileBoardModel";
+import { mobileRowState, quietStatePhrase } from "./mobileBoardModel";
 import { latestAttempt, stageChipState, type StageChipState } from "../pipelines/pipelineModel";
 import { clockDuration } from "../turnDuration";
 import { fmtAge } from "../utils";
@@ -180,7 +180,7 @@ export function chatStateBits(t: TFunction, file: FileEntry, options: ChatStateO
   const tone = TONES[key];
   const age = fmtAge(file.mtime);
   /* With no age to tell, the phrase ends at its word: no separator before nothing. */
-  const aged = (message: "mobile2.chat.stateKilledAge" | "mobile2.chat.stateStalled" | "mobile2.chat.stateWaiting" | "mobile2.chat.stateQuestion" | "mobile2.chat.stateReturned" | "mobile2.chat.stateDone") => {
+  const aged = (message: "mobile2.chat.stateKilledAge" | "mobile2.chat.stateStalled" | "mobile2.chat.stateWaiting" | "mobile2.chat.stateQuestion" | "mobile2.chat.stateReturned") => {
     const phrase = t(message, { age });
     return age ? phrase : phrase.replace(/\s*·\s*$/u, "");
   };
@@ -213,7 +213,7 @@ export function chatStateBits(t: TFunction, file: FileEntry, options: ChatStateO
       /* An idle seat with no form open asks nothing: its word is «waiting»,
          with no «needs you» chip beside it. */
       if (mobileRowState(file, nowMs / 1000, { decisionWaiting: options.decisionWaiting, seatWaiting: options.seatWaiting }).badge === null) {
-        return { key, tone: "neutral", phrase: aged("mobile2.chat.stateWaiting"), badge: null };
+        return { key, tone: "neutral", phrase: quietStatePhrase(t, key, age), badge: null };
       }
       return {
         key,
@@ -232,7 +232,7 @@ export function chatStateBits(t: TFunction, file: FileEntry, options: ChatStateO
     case "returned":
       return { key, tone, phrase: aged("mobile2.chat.stateReturned"), badge: null };
     default:
-      return { key, tone, phrase: aged("mobile2.chat.stateDone"), badge: null };
+      return { key, tone, phrase: quietStatePhrase(t, key, age), badge: null };
   }
 }
 

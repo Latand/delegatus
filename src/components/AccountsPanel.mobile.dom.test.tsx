@@ -894,3 +894,18 @@ test("an open phone row offers Hide everywhere except on the default account", a
   await click(host.querySelector(`[data-account-hide="${claudeLab.id}"]`));
   expect(hidden).toEqual([claudeLab.id]);
 });
+
+test.each(["en", "uk"] as const)("a hidden Codex account explains the interrupted sign-in until retry in %s", async locale => {
+  const previous = getLocale();
+  setLocale(locale);
+  try {
+    const state = engineState("codex", [codexMain], codexMain.id);
+    const failed = { ...codexSpare, loginState: "stale" as const, loginReason: "viewer-restarted" as const };
+    const view = await mount([{ ...state, inactive: [failed] }]);
+    await click(view.host.querySelector('[data-accounts-inactive-toggle="codex"]'));
+    const reason = () => view.host.querySelector("[data-account-inactive] [role=status]");
+    expect(text(reason())).toBe(translate(locale, "accounts.claudeLogin.err.interrupted"));
+    await view.rerender([{ ...state, inactive: [{ ...failed, loginPending: true, loginState: "pending" }] }]);
+    expect(reason()).toBeNull();
+  } finally { setLocale(previous); }
+});

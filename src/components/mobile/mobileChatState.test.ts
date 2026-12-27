@@ -4,6 +4,7 @@ import type { Pipeline } from "@/lib/pipelines/types";
 import { translate } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
 
+import { mobileRowState, rowStateWord } from "./mobileBoardModel";
 import { CHAT_STATE_PRECEDENCE, chatState, chatStateBits, stagePosition, type ChatStateKey } from "./mobileChatState";
 
 /*
@@ -178,7 +179,7 @@ test("a host stopped after its turn settled is the finished conversation it is, 
   expect(chatState(settled, { nowMs: NOW_MS })).toBe("done");
   const bits = chatStateBits(t, settled, { nowMs: NOW_MS });
   expect(bits.tone).toBe("neutral");
-  expect(bits.phrase).toContain("stateDone");
+  expect(bits.phrase).toContain(rowStateWord(t, mobileRowState(settled, NOW_S)));
   /* A child that returned to its parent keeps the accent reading. */
   expect(chatState({ ...settled, parent: "/root.jsonl", activity: "recent" } as FileEntry, { nowMs: NOW_MS })).toBe("returned");
   /* No evidence of an open turn reads settled: the alarming word is earned. */
@@ -248,8 +249,7 @@ test("an open decision turns a finished turn into «waiting», and leaves every 
 
 /* ── one mapping with the desktop (the same agent reads the same word) ──── */
 
-test("a finished top-level conversation reads like its board row: done when quiet, finished the turn when recent", async () => {
-  const { mobileRowState } = await import("./mobileBoardModel");
+test("a finished top-level conversation reads like its board row: done when quiet, finished the turn when recent", () => {
   const quiet = base();
   const recent = { ...base(), activity: "recent" } as FileEntry;
   for (const file of [quiet, recent]) {
@@ -274,7 +274,7 @@ test("a host that stopped over an open turn is killed on every process word the 
 test("an idle seat reads «waiting» with no chip; a form or a question keeps its chip", () => {
   const quiet = chatStateBits(t, base(), { nowMs: NOW_MS, seatWaiting: true });
   expect(quiet).toMatchObject({ key: "waiting", tone: "neutral", badge: null });
-  expect(quiet.phrase).toContain("stateWaiting");
+  expect(quiet.phrase).toContain(rowStateWord(t, mobileRowState(base(), NOW_S, { seatWaiting: true })));
   const form = chatStateBits(t, base(), { nowMs: NOW_MS, seatWaiting: true, decisionWaiting: true });
   expect(form).toMatchObject({ key: "waiting", tone: "warning" });
   expect(form.badge).not.toBeNull();

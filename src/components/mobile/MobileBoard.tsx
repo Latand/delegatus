@@ -22,6 +22,7 @@ import { fileModelLabel, fmtAgeWith } from "../utils";
 import {
   buildMobileBoard,
   catalogContinuation,
+  quietStatePhrase,
   type MobileBoardConversation,
   type MobileBoardModel,
   type MobileBoardPipelineRow,
@@ -143,13 +144,15 @@ export function statePhrase(t: TFunction, state: MobileRowState, now: number): s
       return t("mobile2.board.heldQueued", { count: state.held });
     case "waiting":
       /* The chat bar's phrase and age, whole: a quiet state's seconds are noise (the bar reads «waiting · 17m ago»). */
-      return t("mobile2.chat.stateWaiting", { age: fmtAgeWith(t, seconds) });
+      return state.badge === null
+        ? quietStatePhrase(t, state.key, fmtAgeWith(t, seconds))
+        : t("mobile2.chat.stateWaiting", { age: fmtAgeWith(t, seconds) });
     case "working":
       return state.seconds === null ? t("mobile2.board.workingNow") : t("mobile2.board.workingFor", { elapsed: clockDuration(seconds) });
     case "returned":
       return t("mobile2.board.returned", { age: fmtAgeWith(t, seconds) });
     case "done":
-      return t("mobile2.board.done", { age: fmtAgeWith(t, seconds) });
+      return quietStatePhrase(t, state.key, fmtAgeWith(t, seconds));
   }
 }
 

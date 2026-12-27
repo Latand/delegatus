@@ -581,3 +581,15 @@ test("uk-locale smoke: the new card strings resolve and interpolate", () => {
   expect(translate("uk", "accounts.refreshLimitsAria", { label: "Робочий" })).not.toContain("{label}");
   expect(translate("uk", "limits.tierWeek", { tier: "Opus" })).toBe("Opus · Тиждень");
 });
+
+test("Codex sign-in reasons belong only to the failed or stale attempt", () => {
+  const account = { ...base().accounts[1]!, authPresent: false, loginState: "failed" as const, loginReason: "child-died" as const };
+  const message = translate("en", "accounts.codexLogin.stopped");
+  expect(render(base({ accounts: [account] })).split(message)).toHaveLength(2);
+  for (const loginState of ["idle", "pending", "completed", "authenticated", "cancelled"] as const) {
+    expect(render(base({ accounts: [{ ...account, loginState }] }))).not.toContain(message);
+  }
+  expect(render(base({ engine: "claude", accounts: [account] }))).not.toContain(message);
+  const unknown = { ...account, loginReason: "unrecognized-provider-output" } as unknown as typeof account;
+  expect(render(base({ accounts: [unknown] }))).not.toContain(unknown.loginReason);
+});

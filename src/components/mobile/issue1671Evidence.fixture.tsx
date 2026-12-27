@@ -841,7 +841,19 @@ if (KANBAN && new URLSearchParams(location.search).has("stageshapes")) {
     kanbanTasks.push(kanbanTask(`t-shape-${entry.slug}`, "assigned", entry.pipeline.task));
   }
 }
-if (KANBAN) {
+if (KANBAN && new URLSearchParams(location.search).has("agent-age")) {
+  kanbanConversation("Orchestrator", "settled", 1044);
+  const uk = shapeLang === "uk";
+  for (const [id, title] of [
+    ["one", uk ? "Перевірити завантаження вкладень" : "Test attachment uploads"],
+    ["mixed", uk ? "Оновити пошук на дошці" : "Update board search"],
+  ] as const) {
+    const worker = kanbanConversation(title, "working", 420, { lastAgentWorkAt: (now - 60) * 1000 });
+    const assignments = [kanbanAssign(worker)];
+    if (id === "mixed") assignments.push(kanbanAssign(kanbanConversation(title, "settled", 900)));
+    kanbanTasks.push(kanbanTask(id, "assigned", title, { assignments }));
+  }
+} else if (KANBAN) {
   /* Assigned */
   kanbanPipelines.push(kanbanLane("lane-decision", "Mobile data: stop repeated full-board downloads", ["t-data"], "needs_decision", [
     { id: "implement", state: "needs_decision", ago: 2_460 }, { id: "review", role: "reviewer" },

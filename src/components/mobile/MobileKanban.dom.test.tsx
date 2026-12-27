@@ -250,9 +250,7 @@ test("column tabs retain their counts and marks beside Timeline, opening on Assi
   /* Working appears once in the motion line; one agent that is working adds no second count word. */
   const workingCard = q(host, '[data-phone-card="task:a1"]')!;
   expect(q(workingCard, '[data-motion="working"]')!.textContent).toContain(en("kanban.motion.workingN", { count: 1 }));
-  const agentsLine = q(workingCard, "[data-phone-card-agents]")!;
-  expect(agentsLine.textContent).not.toContain(en("mobile2.kanban.agents", { count: 1 }));
-  expect(agentsLine.textContent).not.toContain(en("mobile2.kanban.working", { count: 1 }));
+  expect(q(workingCard, "[data-phone-card-agents]")).toBeNull();
   expect(q(workingCard, "[data-foot-working]")).toBeNull();
   expect(q(host, '[data-phone-card="task:i2"] [data-phone-card-agents]')!.textContent).toContain(en("mobile2.kanban.noAgents"));
   /* The loose working conversation is under Not on a task. */

@@ -57642,3 +57642,53 @@ describe("agent attention while writing", () => {
     } finally { await browser.close(); server.stop(); }
   }, 120_000);
 });
+
+describe("Codex sign-in reasons", () => {
+  browserTest("failed and interrupted sign-ins explain themselves in the account row", async () => {
+    const { accountRowRoutes } = await import("@/components/accountRowFrames");
+    const rows = accountRowRoutes();
+    const reasons = [
+      ["start-failed", "accounts.claudeLogin.err.generic"],
+      ["child-died", "accounts.codexLogin.stopped"],
+      ["login-unsuccessful", "accounts.codexLogin.unsuccessful"],
+      ["viewer-restarted", "accounts.claudeLogin.err.interrupted"],
+      ["account-read-failed", "accounts.codexLogin.readFailed"],
+    ] as const;
+    const signedOut = rows.control.model.codex.accounts.find(row => row.id === "old-laptop")!;
+    rows.control.model.claude.accounts = [];
+    rows.control.model.codex.accounts = reasons.map(([loginReason], index) => ({
+      ...signedOut, id: `row-${index}`, label: `Workspace ${index + 1}`,
+      loginState: index < 3 ? "failed" : "stale", loginReason,
+    }));
+    rows.control.model.codex.active = "row-0";
+    const out = process.env.LLV_EVIDENCE_DIR ?? ".artifacts";
+    const server = await serveEvidenceFixture(path.resolve(".artifacts/sign-in"), undefined, rows.routes);
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      for (const width of [390, 900, 1440]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const phone = width === 390;
+        const key = `login-${width}-${lang}-${theme}`;
+        const url = `${server.base}?scenario=account-row&surface=${phone ? "phone" : "dialog"}&engine=codex`;
+        const { page, context, pageErrors } = await openFixture(browser, url, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
+        try {
+          await page.locator('[data-account-row="row-4"]').waitFor();
+          await page.evaluate(() => document.fonts.ready);
+          await page.screenshot({ path: path.join(out, `${key}.png`) });
+          for (const [index, [code, message]] of reasons.entries()) {
+            const row = page.locator(`[data-account-row="row-${index}"]`);
+            const words = translate(lang, message);
+            const reason = row.getByRole("status");
+            if (await reason.count() !== 1) { failures.push(`${key} ${code}`); continue; }
+            const lines = await ink(reason);
+            expect(await reason.innerText()).toBe(words);
+            expect(await row.innerText()).not.toContain(code);
+            if (!lines.length || lines.some(line => line.clipped || line.covered)) failures.push(`${key} ${code}`);
+          }
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); }
+  }, 180_000);
+});

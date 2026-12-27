@@ -220,6 +220,12 @@ export function rowStateWord(t: TFunction, row: { key: string; activity?: Mobile
   return t(`kanban.memberState.${row.key as MobileRowStateKey}`);
 }
 
+/** The quiet conversation and the hosted seat use the reader's word, followed by the phone's age. */
+export function quietStatePhrase(t: TFunction, key: "done" | "waiting", age: string): string {
+  const word = rowStateWord(t, { key, badge: null });
+  return age ? `${word} · ${age}` : word;
+}
+
 /**
  * What the agent is doing right now, for the meta line of a working row: its
  * own plan step, else the goal it declared. Both are the agent's words about
