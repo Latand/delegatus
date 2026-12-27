@@ -1,3 +1,5 @@
+import { TASK_COLOR_RULE } from "./colorRule";
+import type { TaskColor } from "./types";
 /**
  * The icon a task without one is drawn with (#2102): a small keyword map over
  * its title, read in order, so the same title always gets the same icon. The
@@ -85,4 +87,11 @@ export function displayTaskIcon(stored: string | null | undefined, title: string
   if (typeof stored === "string" && stored) return { icon: stored, source: "stored" };
   const suggested = suggestTaskIcon(title);
   return suggested ? { icon: suggested, source: "suggested" } : { icon: DEFAULT_TASK_ICON, source: "default" };
+}
+
+/** Presentation only. The picker still edits the explicit label. */
+export function displayTaskColor(color: TaskColor | null | undefined, icon: string | null | undefined, title: string): TaskColor | null {
+  if (color && TASK_COLOR_RULE.some(rule => rule.color === color)) return color;
+  const shown = displayTaskIcon(icon, title).icon;
+  return TASK_COLOR_RULE.find(rule => rule.icons.includes(shown))?.color ?? null;
 }

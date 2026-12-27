@@ -8,6 +8,7 @@ import type { Pipeline } from "@/lib/pipelines/types";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
+import { cardMenuDom } from "./cardMenuDom.fixture";
 import type { TaskMutationPorts } from "./useTaskMutations";
 import { setKanbanCardsOpenByDefault } from "@/components/kanban/cardOpenDefault";
 
@@ -140,7 +141,8 @@ async function mount(pipeline: Pipeline = lane()) {
 }
 
 const q = <T extends Element = HTMLElement>(selector: string, from: ParentNode = document) => from.querySelector<T>(selector as never) as unknown as T | null;
-const click = (target: Element | null) => { flushSync(() => { target!.dispatchEvent(new dom.MouseEvent("click", { bubbles: true, cancelable: true }) as unknown as Event); }); };
+const click = (target: Element | null | undefined) => { flushSync(() => { target!.dispatchEvent(new dom.MouseEvent("click", { bubbles: true, cancelable: true }) as unknown as Event); }); };
+const { openStages } = cardMenuDom(click);
 const press = (target: Element, key: string) => flushSync(() => { target.dispatchEvent(new dom.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }) as unknown as Event); });
 const card = (host: HTMLElement) => q(`.card[data-id="task:t-search"]`, host)!;
 const windowReader = () => q(".agent-window [data-kanban-reader]");
@@ -161,8 +163,8 @@ test("a click on the stage's node opens the cloud conversation in the agent wind
   expect(q(".ch-effort", head)!.textContent).toBe("high");
   expect(q("[data-account-static]", head)).not.toBeNull();
   /* The card marks the stage whose conversation is open, as for a local one. */
-  expect(q('.pb-pill[data-stage="verify"]', card(host))!.classList.contains("selected")).toBe(true);
-  expect(q('.pb-pill[data-stage="implement"]', card(host))!.classList.contains("selected")).toBe(false);
+  expect(q('.wk-row[data-stage="verify"]', card(host))!.getAttribute("aria-current") === "true").toBe(true);
+  expect(q('.wk-row[data-stage="implement"]', card(host))!.getAttribute("aria-current") === "true").toBe(false);
   expect(q(".ch-state", head)!.textContent).toStartWith(translate("en", "kanban.memberState.working"));
   expect(q("textarea, [contenteditable='true']", reader)).toBeNull();
   expect(reader.textContent).toContain("Reading the brief.");
@@ -200,7 +202,7 @@ test("Escape closes the window, focus goes to the pill, and the rail brings the 
 
 test("the Stages pane holds the cloud conversation itself, the earlier attempt included, and «Open agent» takes it to the window", async () => {
   const host = await mount();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await pass();
   const pane = () => q('.gsheet .pane[data-stage="verify"]', host)!;
   click(q('[data-tab-stage="verify"]', host));
@@ -285,7 +287,7 @@ for (const place of ["agent window", "Stages pane"] as const) test(`«Retry» st
   if (place === "agent window") {
     click(card(host).querySelector('[data-stage="verify"]'));
   } else {
-    click(card(host).querySelector("[data-open-stages]"));
+    openStages(host, card(host));
     await pass();
     click(q('[data-tab-stage="verify"]', host));
   }

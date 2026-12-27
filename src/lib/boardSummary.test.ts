@@ -271,6 +271,8 @@ test("lanes keep attempt skeletons, the latest report per stage and their stored
   }
   expect(running.boardRevision).toBe("revision-running");
   expect(running.omitted).toEqual({ texts: true });
+  expect(running.stageProgress).toEqual({ passed: 0, total: 2 });
+  expect(pipelines[0]!.stageProgress).toBeUndefined();
   expect(running.cursor!.input).toBeNull();
   expect(running.stages[0]!.effectiveRole!.promptScaffold).toBeNull();
   const [older, , latest] = running.runs[0]!.attempts;

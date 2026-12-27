@@ -38,6 +38,12 @@ function open(status: TaskStatus, board: { tasks?: BoardTask[]; pipelines?: Pipe
 const words = (boxes: readonly FirstBox[]): string => boxes.map((box) => box.t ?? words(box.b ?? [])).filter(Boolean).join(" ");
 const has = (boxes: readonly FirstBox[], name: string): boolean => boxes.some((box) => box.c?.split(" ").includes(name) || has(box.b ?? [], name));
 
+test("the first links use a supplied name and preserve an older client's title", () => {
+  const cards = open("inbox", { tasks: [task("short", "inbox", { name: "Links", text: "Repair all links" }),
+    task("old", "inbox", { text: "Check the translations" })] });
+  expect(cards.map(card => card.title).sort()).toEqual(["Check the translations", "Links"]);
+});
+
 test("a running task reserves its current stage, age and next stage", () => {
   const [card] = open("assigned", {
     tasks: [task("one", "assigned", { icon: "wrench", note: { text: "Wait for the export", updatedAt: ago(120), by: "agent" } as unknown as BoardTask["note"] })],
@@ -52,7 +58,7 @@ test("a running task reserves its current stage, age and next stage", () => {
 test("the rows and their ages are written in the reader's language", () => {
   const board = { tasks: [task("one", "assigned")], pipelines: [lane("lane-one", "one", { state: "paused", pausedAt: ago(720) } as Partial<Pipeline>)] };
   const [en] = open("assigned", board), [uk] = open("assigned", board, "uk");
-  expect(words(uk!.rows)).toContain(" хв");
+  expect(words(uk!.rows)).toMatch(/12\sхв/);
   expect(words(en!.rows)).not.toMatch(/[а-яіїє]/i);
   expect(words(uk!.rows)).not.toMatch(/\d(?:m|h)\b/);
 });
@@ -63,9 +69,10 @@ test("a finished lane takes one quiet line", () => {
   expect(has(card!.rows, "bc-head")).toBe(false);
 });
 
-test("a task nobody started draws no state line, and a task without an icon keeps no place for one", () => {
+test("the first link reserves the full card’s not-started line and no absent icon", () => {
   const [card] = open("inbox", { tasks: [task("one", "inbox", { text: "Zzyzx" })] });
-  expect(has(card!.rows, "bc-plain")).toBe(false);
+  expect(has(card!.rows, "bc-plain")).toBe(true);
+  expect(words(card!.rows)).toBe("Not started");
   expect(card!.icon).toBe(false);
 });
 

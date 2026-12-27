@@ -225,6 +225,8 @@ export const WORKSPACE_ROUTES = {
   "/api/tasks": "collection",
   "/api/tasks/[id]": "project",
   "/api/tasks/[id]/album": "project",
+  "/api/tasks/[id]/decisions": "project",
+  "/api/tasks/[id]/picture": "project",
   "/api/tasks/[id]/album/image": "project",
   "/api/tasks/[id]/assignment": "project",
   "/api/tasks/[id]/files": "project",

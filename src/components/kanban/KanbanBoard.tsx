@@ -1535,7 +1535,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
       type: "swatches",
       id: "colour",
       label: t("kanban.colour"),
-      value: card.color,
+      value: card.task?.color ?? null,
       names: (color) => t(`kanban.color.${color ?? "none"}`),
       hex: TASK_COLOR_HEX,
       onPick: (color) => setColor(card, color),
@@ -3106,6 +3106,8 @@ export function KanbanBoard(props: KanbanBoardProps) {
       newTask={status === "inbox" && composingTask ? <KanbanTaskComposer project={project} onCreated={taskCreated} onCancel={closeNewTask} /> : null}
       heldLaunches={heldLaunches}
       onColumnMenu={(anchor) => menu.setOpen({ anchor, value: { kind: "column", status } })}
+      windowCardId={windowCard?.id}
+      windowAgent={windowAgent}
       cardProps={{
         onToggleCollapsed: toggleCollapsed,
         onCardMenu: openCardMenu,
@@ -3509,7 +3511,7 @@ type CardHandlers = Omit<
   "card" | "status" | "pending" | "collapsed" | "nowMs" | "remoteAgents" | "remote" | "editing" | "failedEdit" | "incomingEdit" | "holdEditing"
 > & { holdEditingId?: string | null };
 
-function KanbanColumnView({ status, model, mode, activeTab, filtering, emptyFiltered, collapsed, nowMs, remoteAgents, remoteAgentsByTask, remoteCards, pendingIds, editing, failedEdits, incomingEdits, reading, agent, strip, menuOpen, wide, newTask, heldLaunches, onColumnMenu, cardProps }: {
+function KanbanColumnView({ windowCardId, windowAgent, status, model, mode, activeTab, filtering, emptyFiltered, collapsed, nowMs, remoteAgents, remoteAgentsByTask, remoteCards, pendingIds, editing, failedEdits, incomingEdits, reading, agent, strip, menuOpen, wide, newTask, heldLaunches, onColumnMenu, cardProps }: {
   status: TaskStatus;
   /** The shelf holding the wide share (#1841), null while Assigned has it;
       undefined where every column is already full width. */
@@ -3541,6 +3543,8 @@ function KanbanColumnView({ status, model, mode, activeTab, filtering, emptyFilt
   remoteCards: ReadonlyMap<string, RemoteCard>;
   pendingIds: { pending(id: string): boolean };
   onColumnMenu: (anchor: HTMLElement) => void;
+  windowCardId?: string;
+  windowAgent: string | null;
   cardProps: CardHandlers;
 }) {
   const { t } = useLocale();
@@ -3598,6 +3602,7 @@ function KanbanColumnView({ status, model, mode, activeTab, filtering, emptyFilt
           {onNone.length && index === onTasks.length ? <h3 className="col-group" data-no-task={onNone.length}>{t("kanban.notOnTask", { count: onNone.length })}</h3> : null}
           <KanbanCard
             card={card}
+            currentTalk={windowCardId === card.id ? windowAgent : null}
             grouped={index >= onTasks.length}
             status={card.status}
             pending={card.task ? pendingIds.pending(card.task.id) : false}

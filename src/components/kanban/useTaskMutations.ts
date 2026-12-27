@@ -219,6 +219,7 @@ export function drawnTasks(tasks: readonly BoardTask[], edits: FieldEdits, stamp
       if (edit.board === "shown") delete next.boardAutoHidden;
     }
     if (typeof edit.text === "string") {
+      if (next.text.split("\n", 1)[0] !== edit.text.split("\n", 1)[0]) delete next.name;
       next.text = edit.text;
       if (next.origin?.refinement === "pending") next.origin = { ...next.origin, refinement: "titled" };
     }

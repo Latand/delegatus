@@ -19,6 +19,7 @@ export function archiveListRow(lane: Pipeline) {
     id, project, repoDir, branch, baseBranch, lastPassedCommit, state, createdAt, closedAt,
     hiddenAt, taskIds, finishesTaskIds, workLinks, publication, mergeHeldBy,
     task: firstLine(lane.task),
+    ...(lane.name ? { name: lane.name } : {}),
     archiveFacts: {
       seatTitle: redactBounded(lane.task.split("\n", 1)[0] ?? "", PR_TITLE_LIMIT),
       unreviewed: !!pipelineCompletedUnreviewed(lane),
@@ -30,6 +31,7 @@ export function archiveListRow(lane: Pipeline) {
     merge: merge && { state: merge.state, mergedAt: merge.mergedAt, repository: merge.repository,
       prNumber: merge.prNumber, reason: merge.reason },
     stages: lane.stages.map(stage => ({ id: stage.id, access: stage.access,
+      ...(stage.doing ? { doing: stage.doing } : {}),
       effectiveRole: { access: stage.effectiveRole?.access, roleId: stage.effectiveRole?.roleId ?? stage.role?.roleId } })),
     runs: lane.runs.map(run => ({ stageId: run.stageId, attempts: run.attempts.map(attempt => {
       const number = attempt.report?.provenance?.pullRequest?.number;

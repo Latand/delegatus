@@ -80,3 +80,40 @@ export function laneChain(summary: KanbanPipeline): ChainPlace[] {
     ...row.slice(split).map((chip) => stage(chip, "ahead")),
   ];
 }
+
+/** The attempt a fail edge of this one activated: where its work went back to. */
+export function sentBackTo(pipeline: Pipeline, stageId: string, n: number): string | null {
+  const edge = pipeline.cursor?.activatedBy;
+  if (edge?.edge === "fail" && edge.stageId === stageId && edge.attempt === n) return pipeline.cursor!.stageId;
+  for (const run of pipeline.runs) {
+    if (run.attempts.some((attempt) => !attempt.historical && attempt.activatedBy?.edge === "fail" && attempt.activatedBy.stageId === stageId && attempt.activatedBy.attempt === n)) return run.stageId;
+  }
+  return null;
+}
+
+/** Count only the pass path. A repair can put the cursor past its
+    reviewer even though the review still has to run again. */
+export function laneStageProgress(summary: KanbanPipeline): { passed: number; total: number } {
+  const { pipeline } = summary;
+  const way = laneChain(summary).filter(place => place.chip && !place.chip.branch);
+  let passed = 0;
+  for (const { chip, end } of way) {
+    if (!chip || (end !== "passed" && end !== "skipped") || chip.state === "pending") continue;
+    const last = summary.views.get(chip.stage.id)?.attempt;
+    if (last && chip.stage.onFail && sentBackTo(pipeline, chip.stage.id, last.n)) continue;
+    passed++;
+  }
+  if (pipeline.state === "closed" && passed !== way.length) return { passed: 0, total: 0 };
+  return { passed, total: way.length };
+}
+
+export function taskStageProgress(lanes: readonly KanbanPipeline[]): { passed: number; total: number } {
+  let passed = 0, total = 0;
+  for (const lane of lanes) {
+    const compact = lane.pipeline.omitted?.texts ? lane.pipeline.stageProgress : undefined;
+    const count = compact ?? laneStageProgress(lane);
+    passed += count.passed;
+    total += count.total;
+  }
+  return { passed, total };
+}

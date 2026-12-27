@@ -19,7 +19,7 @@ export interface FirstBox {
 
 export function firstPhoneCardRows(t: TFunction, locale: Locale, item: PhoneItem, now: number, workLinks: FilesWorkLinks | undefined) {
   const { card, kind } = item;
-  const title = kind === "pipeline" && card.pipelines[0] ? pipelineTitle(t, card.pipelines[0].pipeline) : card.title;
+  const title = kind === "pipeline" && card.pipelines[0] ? pipelineTitle(t, card.pipelines[0].pipeline) : card.task?.name ?? card.title;
   const words: FaceWords = { t, locale, nowMs: now * 1000, prOf: id => workLinks?.pipelines[id]?.links.find(link => link.kind === "pr")?.number ?? null };
   const state = cardState(card, now);
   const face = cardFace(words, card, state);

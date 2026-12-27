@@ -2110,3 +2110,34 @@ test("linked Waiting counts only operator requests on desktop, phone and Overvie
   expect(phone.columns.inbox.count).toBe(1);
   expect(phone.columns.inbox.cards[0]?.card.task?.machine).toBe("away");
 });
+
+test("a known live open turn stops at ten minutes, with the time of its last record", () => {
+  const read = (extra: Partial<FileEntry>) => {
+    const member = file(1, { proc: "running", activity: "live", mtime: NOW - 600,
+      lastTurn: { startedAt: (NOW - 900) * 1000, endedAt: null }, ...extra });
+    return model([task("one", "assigned", [member.path])], [member]).columns.assigned.cards[0]!.motion;
+  };
+  expect(read({})).toMatchObject({ key: "stopped", reason: "silent", since: new Date((NOW - 600) * 1000).toISOString() });
+  expect(read({ mtime: NOW - 599 }).key).toBe("working");
+  expect(read({ proc: null }).reason).not.toBe("silent");
+  expect(read({ proc: "done" }).reason).not.toBe("silent");
+  expect(read({ lastTurn: { startedAt: (NOW - 900) * 1000, endedAt: (NOW - 650) * 1000 } }).reason).not.toBe("silent");
+});
+
+test("the clock stops a folded stage and a transcript write wakes the cached card", () => {
+  const agent = file(807, { proc: "running", activity: "live", mtime: NOW - 599,
+    lastTurn: { startedAt: (NOW - 900) * 1000, endedAt: null } });
+  const tasks = [task("one", "assigned")];
+  const lane = buildingLane("lane", "one", { conversationId: agent.conversationId, agentPath: agent.path, startedAt: iso(NOW - 900) });
+  const pipelines = [lane], files = [agent];
+  const projection = projectTaskWorkflows(tasks, pipelines, [], files);
+  const bands = buildTaskBands(layout([]), { tasks, projection, untitled: "Untitled", deferDoneVisibility: true });
+  const build = createKanbanModel();
+  const view = { tasks, files, pipelines, projection, bands, now: NOW };
+  const read = (now: number, rows = files) => build({ ...view, files: rows, now }).columns.assigned.cards[0]!;
+  expect(read(NOW).motion.key).toBe("working");
+  expect(read(NOW + 1).motion.reason).toBe("silent");
+  expect(read(NOW + 1).stageProgress).toEqual({ passed: 0, total: 2 });
+  expect(read(NOW + 1, [{ ...agent, mtime: NOW }]).motion.key).toBe("working");
+  expect(model(tasks, [{ ...agent, mtime: NOW - 720 }], { pipelines: [{ ...lane, state: "paused" }] }).columns.assigned.cards[0]!.motion.reason).not.toBe("silent");
+});

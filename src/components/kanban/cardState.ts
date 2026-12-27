@@ -162,6 +162,7 @@ export function cardState(card: CardInput, nowSeconds: number): CardState | null
     const reason = attentionReason(seatMember.file, nowSeconds);
     return { owner: "seat", subject: { kind: "seat-conversation", file: seatMember.file }, lanes, sinceMs: reason ? reason.since * 1000 : null };
   }
+  if (card.motion.reason === "silent") return { owner: "waiting", subject: { kind: "motion" }, lanes, sinceMs: motionSince };
   if (card.motion.key === "working" || lead?.owner === "working") {
     return { owner: "working", subject: lead?.owner === "working" && card.motion.key !== "working" ? { kind: "lane", lane: lead } : { kind: "motion" }, lanes, sinceMs: motionSince ?? lead?.sinceMs ?? null };
   }

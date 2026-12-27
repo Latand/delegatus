@@ -5955,6 +5955,7 @@ export const en = {
   "kanban.motion.needs-you": "Needs you",
   "kanban.motion.working": "Working",
   "kanban.motion.workingN": "Working · {count}",
+  "kanban.motion.silent": "Silent",
   "kanban.motion.stopped": "Stopped, no reason given",
   "kanban.motion.waiting": "Waiting",
   "kanban.motion.paused": "Waiting: paused",

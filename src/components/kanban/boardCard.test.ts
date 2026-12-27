@@ -15,7 +15,7 @@ import { cardState } from "./cardState";
 import { columnShares } from "./ColumnHeader";
 import { menuBeside, menuUnder } from "./GroupMenu";
 import type { KanbanCard } from "./kanbanModel";
-import { laneChain } from "./laneChain";
+import { laneChain, taskStageProgress } from "./laneChain";
 import { summarizePipeline } from "./pipelineSummary";
 import { chainRoom } from "./StageChain";
 import { popoverPlace } from "./statePopover";
@@ -374,4 +374,20 @@ test("a conversation no task holds says how its last turn ended, never that it h
   expect([talk("done").doing, plain(talk("done").line)]).toEqual(["done", "Done · 37m ago"]);
   expect(talk("returned").doing).toBe("done");
   expect(talk("killed").doing).toBe("fail");
+});
+
+test("stage progress omits early closure and repair branches and reopens a returned review", () => {
+  const work = lane("running", "running", "running");
+  const early = lane("closed", "running", "passed", { cursor: null });
+  const progress = (...rows: Pipeline[]) => taskStageProgress(rows.map(row => summarizePipeline(row)));
+  expect(progress(work, early)).toEqual({ passed: 1, total: 3 });
+  work.runs[0]!.attempts[0]!.state = "skipped";
+  expect(progress(work, work)).toEqual({ passed: 2, total: 6 });
+  const back = lane("running", "running", "passed");
+  back.stages = [...back.stages.map(stage => stage.id === "build" ? { ...stage, onFail: { to: "repair", maxRounds: 2 } } : stage),
+    { ...back.stages[0]!, id: "repair", next: "build" }];
+  const activatedBy = { edge: "fail" as const, stageId: "build", attempt: 1 };
+  back.cursor = { stageId: "repair", state: "running", input: null, activatedBy };
+  back.runs.push({ stageId: "repair", attempts: [{ ...back.runs[1]!.attempts[0]!, activatedBy, state: "running", completedAt: null }] });
+  expect(progress(back)).toEqual({ passed: 1, total: 3 });
 });

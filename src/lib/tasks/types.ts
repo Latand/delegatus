@@ -258,6 +258,7 @@ export interface BoardTask {
       title everywhere a compact label is needed. Written for the HUMAN who
       reviews the board: a short title, then a few sentences about the outcome.
       Agent-facing context belongs in `details`. */
+  name?: string;
   text: string;
   /** Agent-facing context (#1834): the prompt, the working notes, the ids, the
       rules and the state an agent needs and the operator does not. Plain text

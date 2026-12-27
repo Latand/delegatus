@@ -3,7 +3,7 @@ import type { TaskHold, TaskStatus } from "./types";
 export type TaskMotionKey = "needs-you" | "working" | "waiting" | "stopped" | "not-started" | "done";
 export interface TaskMotion {
   key: TaskMotionKey;
-  reason: TaskHold | "paused" | "publishing" | "cpu-queue" | null;
+  reason: TaskHold | "silent" | "paused" | "publishing" | "cpu-queue" | null;
   since: string | null;
   /** Work resumed while its declared hold remains set. */
   holdStillSet: boolean;
@@ -13,6 +13,7 @@ export interface TaskMotionFacts {
   status: TaskStatus;
   hold?: TaskHold;
   needsYou: boolean;
+  silentSince?: string | null;
   working: number;
   inFlight: boolean;
   pipelines: readonly { state: string; pausedAt?: string | null }[];
@@ -32,6 +33,7 @@ export function taskMotion(facts: TaskMotionFacts, nowMs: number): TaskMotion {
   const needsYouSteps = facts.steps?.filter(step => step.open && step.motion === "needs-you") ?? [];
   const stepOperatorHold = needsYouSteps.find(step => step.hold?.kind === "operator")?.hold;
   if (facts.needsYou || hold?.kind === "operator" || needsYouSteps.length) return result("needs-you", hold?.kind === "operator" ? hold : stepOperatorHold ?? null);
+  if (facts.silentSince) return { ...result("stopped", "silent"), since: facts.silentSince };
   if (facts.working > 0 || facts.inFlight || facts.pipelines.some(p => p.state === "provisioning") || facts.steps?.some(step => step.open && step.motion === "working")) return result("working");
   /* A lane that publishes or queues moves by itself, so it is named before any declared reason.
      A task already done stays done, unless a step of it is still open. */

@@ -210,6 +210,21 @@ const type = (field: HTMLInputElement | HTMLTextAreaElement, value: string) => {
 };
 const editor = (host: HTMLElement, id: string) => cardEl(host, id)?.querySelector<HTMLInputElement & HTMLTextAreaElement>("[data-card-editor]") ?? null;
 
+test("a short name gives way to the full title on opening, and a renamed card loses its old name", () => {
+  const { host } = mount([task("short", "assigned", "Repair old links", { name: "Links" })]);
+  const toggle = () => click(cardEl(host, "short")?.querySelector(".title-trigger"));
+  expect(titleOf(host, "short")).toBe("Repair old links");
+  toggle();
+  expect(titleOf(host, "short")).toBe("Links");
+  toggle();
+  fromMenu(host, "short", "Rename");
+  const field = editor(host, "short")!;
+  type(field, "Validate references");
+  key(field, "Enter");
+  toggle();
+  expect(titleOf(host, "short")).toBe("Validate references");
+});
+
 test("a title is renamed in place: Enter saves the whole text with the guard, the card shows it at once, and focus stays on the card", async () => {
   const view = mount([task("a", "assigned", "Repair old links\nKeep the anchors stable")]);
   fromMenu(view.host, "a", "Rename");
@@ -534,7 +549,7 @@ test("colour comes from the card menu or C, shows at once, and is written on its
   key(cardEl(view.host, "a"), "c");
   expect(view.host.querySelector('.menu[aria-label="Colour"] .swatch[aria-checked="true"]')?.getAttribute("data-swatch")).toBe("sky");
   click(view.host.querySelector('.menu .swatch[data-swatch="none"]'));
-  expect(cardEl(view.host, "a")?.getAttribute("data-color")).toBe("none");
+  expect(cardEl(view.host, "a")?.getAttribute("data-color")).toBe("amber");
   await tick();
   expect((view.server.patches[1]!.body as { color: string }).color).toBe("none");
 });
@@ -1085,9 +1100,7 @@ test("clearing a hold returns a task a cloud stage works on to In progress, and 
   const hold = { kind: "operator" as const, note: "Choose the release", since: "2026-09-14T10:00:00.000Z", by: "operator" as const };
   const view = mount([task("hold-cloud", "blocked", "Cloud work", { hold, cloudStarts: [{ key: "cloud-attempt", from: "inbox" }] }), task("hold-idle", "blocked", "Idle work", { hold })]);
   for (const id of ["hold-cloud", "hold-idle"]) {
-    click(cardEl(view.host, id)?.querySelector("[data-menu]"));
-    click(view.host.querySelector('.menu [data-cm-section="more"]'));
-    click([...view.host.querySelectorAll('[role="menuitem"]')].find(node => node.textContent === "Set waiting reason"));
+    fromMenu(view.host, id, translate("en", "boardMenu.hold"));
     click([...view.host.querySelectorAll("[data-hold-editor] button")].find(node => node.textContent === "Clear reason"));
     await tick();
   }

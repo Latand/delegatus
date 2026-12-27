@@ -5880,6 +5880,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "kanban.motion.needs-you": "Потрібні ви",
   "kanban.motion.working": "Працює",
   "kanban.motion.workingN": "Працюють · {count}",
+  "kanban.motion.silent": "Мовчить",
   "kanban.motion.stopped": "Без руху, причину не вказано",
   "kanban.motion.waiting": "Очікує",
   "kanban.motion.paused": "Очікує: призупинено",

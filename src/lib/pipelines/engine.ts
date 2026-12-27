@@ -1,3 +1,5 @@
+import { settlePicture } from "@/lib/done/taskPicture";
+import { validShortLabel } from "@/lib/tasks/shortLabel";
 import { isDeepStrictEqual } from "node:util";
 import { restoreRejectedPublicationRepair, retainPublicationRepairHead } from "./publicationRepairRollback";
 import { briefTextSnapshot, withBriefWarnings, type BriefTextSnapshot, type BriefWarning } from "./briefWarnings";
@@ -6115,6 +6117,7 @@ async function advancePipeline(
   accepted = false,
 ): Promise<void> {
   await retireAttemptGitBinding(pipeline, attempt?.launchId);
+  settlePicture(pipeline);
   const legacyPark = accepted && pipeline.reviewPending?.terminalRecheck ? pipeline.reviewPending : null;
   const acceptedReview = legacyPark ? pipeline.stages.find(candidate => candidate.id === legacyPark.stageId) : null;
   const successor: ReturnType<typeof passSuccessor> = acceptedReview
@@ -7194,6 +7197,7 @@ async function routeFailedAttempt(
       input,
       activatedBy: { stageId: stage.id, attempt: attempt.n, edge: "fail" },
     };
+    settlePicture(pipeline);
     pipeline.state = "running";
     pipeline.stateDetail = null;
     pipeline.pausedState = null;
@@ -7217,6 +7221,7 @@ async function routeFailedAttempt(
       input,
       activatedBy: { stageId: stage.id, attempt: attempt.n, edge: "fail", budgetSpent: true },
     };
+    settlePicture(pipeline);
     pipeline.state = "running";
     pipeline.stateDetail = null;
     pipeline.pausedState = null;
@@ -18354,6 +18359,7 @@ export function normalizeStages(
     }
     const before = violations.length;
     const stage = raw as Partial<PipelineStageInput>;
+    if (stage.doing !== undefined && !validShortLabel(stage.doing, 32)) violations.push({ field: at("doing"), message: "doing must be one non-empty line up to 32 characters", expected: "short stage activity" });
     const id = typeof stage.id === "string" ? stage.id.trim() : "";
     const idValid = /^[A-Za-z0-9_-]{1,64}$/.test(id) && !ids.has(id);
     if (!idValid) {
@@ -18512,6 +18518,7 @@ export function normalizeStages(
     const onFailEdge = rawOnFail ? normalizedFailEdge(rawOnFail) : null;
     const input: PipelineStageInput = {
       id,
+      ...(stage.doing ? { doing: stage.doing.trim() } : {}),
       kind: stage.kind as PipelineStage["kind"],
       ...(roleId ? { role: { roleId: roleId as PipelineRoleId, ...(roleParams && Object.keys(roleParams).length ? { params: roleParams as Record<string, string | number> } : {}) } } : {}),
       ...(stage.runtime !== undefined ? { runtime: stage.runtime } : {}),
@@ -18617,6 +18624,7 @@ function draftStageInputs(stages: PipelineStage[]): PipelineStageInput[] {
   return stages.map((stage) => ({
     id: stage.id,
     kind: stage.kind,
+    ...(stage.doing ? { doing: stage.doing } : {}),
     ...(stage.role ? { role: structuredClone(stage.role) } : {}),
     ...(stage.runtime !== undefined ? { runtime: stage.runtime } : {}),
     ...(stage.engine !== undefined ? { engine: stage.engine } : {}),
@@ -19140,6 +19148,7 @@ async function admitPipelineFromRequest(
      because each carries its own code, field and status. */
   const violations: PipelineValidationViolation[] = [];
   const task = typeof req.task === "string" ? req.task.trim() : "";
+  if (req.name !== undefined && !validShortLabel(req.name, 28)) violations.push({ field: "name", message: "name must be one non-empty line up to 28 characters", expected: "short pipeline name" });
   if (!task) violations.push({ field: "task", message: "task is required", expected: `non-empty string up to ${MAX_TASK_LENGTH} characters` });
   else if (task.length > MAX_TASK_LENGTH) violations.push({ field: "task", message: `task exceeds ${MAX_TASK_LENGTH} characters`, expected: `non-empty string up to ${MAX_TASK_LENGTH} characters` });
   if (req.mergeHold !== undefined && typeof req.mergeHold !== "boolean") {
@@ -19319,7 +19328,7 @@ async function admitPipelineFromRequest(
   const inventedTasks = declaredTasks.filter(task => task.proactive && !proactiveCandidateDecision(task).adopted);
   if (inventedTasks.length && !options.creationRequest) {
     const key = `proactive:${inventedTasks.map(task => task.id).sort().join(":")}`;
-    const intent = { task, spec, stages: normalized.stages, taskIds, ...(req.mergeHold ? { mergeHold: true } : {}) };
+    const intent = { task, name: req.name, spec, stages: normalized.stages, taskIds, ...(req.mergeHold ? { mergeHold: true } : {}) };
     options = { ...options, creationRequest: { key, digest: crypto.createHash("sha256").update(JSON.stringify(intent)).digest("hex") } };
   }
   const pipeline = buildPipeline({
@@ -19332,6 +19341,7 @@ async function admitPipelineFromRequest(
     })(),
     id: inventedTasks.length && options.creationRequest ? crypto.createHash("sha256").update(options.creationRequest.key).digest("hex").slice(0, 16) : crypto.randomUUID().slice(0, 8),
     task,
+    ...(req.name ? { name: req.name.trim() } : {}),
     ...(req.prTitle ? { prTitle: req.prTitle.trim() } : {}),
     taskIds,
     ...(taskSpawn ? { creationIntent: { kind: "task-spawn" as const, taskId: taskSpawn.task.id, launchId: taskSpawn.params.launchId } } : {}),
@@ -21522,6 +21532,7 @@ async function applyPipelinePatch(
         const movedAccountRefusal = stageAccountRefusal(pipeline.stages, project, ports, memberBoundEdit(pipeline));
         if (movedAccountRefusal) return movedAccountRefusal;
       }
+      if (pipeline.task !== task) delete pipeline.name;
       pipeline.task = task;
       if (spec) pipeline.spec = spec;
       else delete pipeline.spec;

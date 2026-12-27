@@ -493,7 +493,7 @@ export function cardWaitsForCpu(pipelines: readonly KanbanPipeline[], working: n
     created with. An empty one falls back to the generic word. */
 export function pipelineTitle(t: TFunction, pipeline: Pipeline): string {
   const first = (pipeline.task ?? "").split("\n").map((line) => line.trim()).find(Boolean);
-  return first || t("kanban.pipeline");
+  return pipeline.name || first || t("kanban.pipeline");
 }
 
 export function pipelineProgress(t: TFunction, summary: KanbanPipeline, nameOf: (stage: PipelineStage) => string): string {

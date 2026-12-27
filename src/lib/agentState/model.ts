@@ -87,14 +87,18 @@ export interface AgentVerdict {
   stuck: boolean;
   missing: string[];
 }
+export function silentOpenTurn(alive: boolean, open: boolean, mtimeMs: number, now: number, policy = AGENT_STATE_POLICY): boolean {
+  return alive && open && now - mtimeMs >= policy.stuckMs;
+}
+
 export function evaluateAgentState(facts: AgentFacts, now: number, policy = AGENT_STATE_POLICY): AgentVerdict {
   const missing = (["process", "owner", "turn", "attention", "transcript", "obligations", "activity"] as const).flatMap(key => {
     const value = facts[key];
     return !value || !value.determined || (value.evidence.validUntil !== undefined && value.evidence.validUntil < now) ? [key] : [];
   });
   const available = (key: (typeof missing)[number]) => !missing.includes(key);
-  const stuck = available("process") && facts.process.determined && facts.process.value.status === "alive" && available("turn") && available("transcript") && facts.turn.determined && facts.transcript.determined
-    && facts.turn.value.state === "open" && now - facts.transcript.value.mtimeMs >= policy.stuckMs;
+  const stuck = available("process") && facts.process.determined && available("turn") && available("transcript") && facts.turn.determined && facts.transcript.determined
+    && silentOpenTurn(facts.process.value.status === "alive", facts.turn.value.state === "open", facts.transcript.value.mtimeMs, now, policy);
   let state: AgentState | null = null;
   let reason = missing.length ? `unverified ${missing.join(", ")}` : "boundary-unresolved";
   if (available("process") && facts.process.determined) {

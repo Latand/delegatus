@@ -1759,6 +1759,7 @@ export function buildPipeline(input: {
   taskClass?: import("./accounting").DeclaredClass;
   id: string;
   task: string;
+  name?: string;
   prTitle?: string;
   taskIds?: string[];
   creationIntent?: PipelineCreationIntent;
@@ -1778,6 +1779,7 @@ export function buildPipeline(input: {
   return {
     id: input.id,
     task: input.task,
+    ...(input.name ? { name: input.name } : {}),
     ...(input.prTitle ? { prTitle: input.prTitle } : {}),
     taskIds: [...new Set(input.taskIds ?? [])],
     ...(input.creationIntent ? { creationIntent: { ...input.creationIntent } } : {}),

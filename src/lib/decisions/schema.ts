@@ -287,6 +287,7 @@ export const operatorDecisionSchema = [
   `CREATE INDEX IF NOT EXISTS operator_decision_revisions_by_time
     ON operator_decision_revisions(answered_at)`,
   `CREATE INDEX IF NOT EXISTS operator_decisions_by_project ON operator_decisions(project, asked_at)`,
+  `CREATE INDEX IF NOT EXISTS operator_decisions_by_task ON operator_decisions(task_id, project) WHERE task_id IS NOT NULL`,
   `CREATE TRIGGER IF NOT EXISTS operator_decision_revisions_append_only
     BEFORE UPDATE ON operator_decision_revisions
     BEGIN SELECT RAISE(ABORT, 'operator decision revisions are append-only'); END`,

@@ -1,3 +1,6 @@
+import { laneStageProgress } from "@/components/kanban/laneChain";
+import { summarizePipeline } from "@/components/kanban/pipelineSummary";
+import { lanePicture } from "@/lib/done/taskPicture";
 import type { Flow } from "./flows/types";
 import type { FilesWorkLinks } from "./forge/workLinks";
 import type { Pipeline, PipelineStageAttempt, PipelineStageReport, StageVerdict } from "./pipelines/types";
@@ -180,7 +183,7 @@ export function recordedOnlyIn(removed: readonly TaskAssignment[], kept: readonl
   return count;
 }
 
-/* `frames` names the screenshots a pull request shows; no card draws them. */
+/* Only the chosen frame travels with a lane. */
 function verdictSkeleton({ frames: _frames, ...verdict }: StageVerdict): StageVerdict {
   return {
     ...verdict,
@@ -245,8 +248,9 @@ function attemptSkeleton(attempt: PipelineStageAttempt, latest: boolean, stop = 
 export function laneSummary(pipeline: Pipeline, boardRevision?: string, linked?: Record<string, string[]>): Pipeline {
   const {
     spec: _spec, publicationRecovery: _recovery, terminalReap: _reap, creationRequest: _creation,
-    graphEdits, decisionAnswers, stageReports, delivery, ...kept
+    graphEdits, decisionAnswers, stageReports, delivery, picture: _picture, ...kept
   } = pipeline;
+  const picture = pipeline.omitted?.texts ? pipeline.picture : lanePicture(pipeline);
   const stop = laneStopKind(pipeline);
   const stopStage = stop && stop.kind !== "merge" ? stop.stageId : null;
   const latestReports = new Map<string, NonNullable<Pipeline["stageReports"]>[number]>();
@@ -268,6 +272,8 @@ export function laneSummary(pipeline: Pipeline, boardRevision?: string, linked?:
   })() : delivery;
   return {
     ...kept,
+    stageProgress: laneStageProgress(summarizePipeline(pipeline)),
+    ...(picture ? { picture } : {}),
     cursor: pipeline.cursor ? { ...pipeline.cursor, input: null } : null,
     stages: pipeline.stages.map(stage => ({
       ...stage,

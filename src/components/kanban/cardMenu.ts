@@ -139,7 +139,7 @@ export function cardMenuGroups(input: CardMenuInput): MenuGroup[] {
       { id: "rename", icon: Pencil, label: t("kanban.rename"), keepFocus: true, onSelect: ports.rename },
       { id: "describe", icon: Text, label: t(card.description ? "kanban.editDescription" : "kanban.addDescription"), keepFocus: true, onSelect: ports.describe },
       { id: "look", icon: Palette, label: t("boardMenu.look"), inside: [
-        ...[null, ...TASK_COLORS].map((color): MenuRow => ({ id: `colour:${color ?? "none"}`, ...(color ? {} : { icon: Tag }), swatch: color ? TASK_COLOR_HEX[color] : null, label: t(`kanban.color.${color ?? "none"}`), checked: card.color === color, onSelect: () => ports.colour(color) })),
+        ...[null, ...TASK_COLORS].map((color): MenuRow => ({ id: `colour:${color ?? "none"}`, ...(color ? {} : { icon: Tag }), swatch: color ? TASK_COLOR_HEX[color] : null, label: t(`kanban.color.${color ?? "none"}`), checked: (card.task?.color ?? null) === color, onSelect: () => ports.colour(color) })),
         { id: "icon", icon: Shapes, label: t("boardMenu.icon"), keepFocus: true, onSelect: ports.icon },
       ] },
       { id: "move", icon: ArrowRightLeft, label: t("boardMenu.move"), inside: [

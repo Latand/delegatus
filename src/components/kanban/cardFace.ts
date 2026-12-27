@@ -356,7 +356,13 @@ export function cardFace(words: FaceWords, card: FaceInput, state: CardState | n
   const lane = lead && summary ? laneFace(words, summary, lead) : null;
   const stopped = stopNote(card.task, lead);
   if (lane && stopped) lane.line = sentence(stopped, locale);
-  const own = (): string => (state ? cardStateText(t, state, (ms) => clockText(ms, locale, browserZone())) : null) ?? motionWords(words, card);
+  const own = (): string => {
+    if (state?.subject.kind === "conversation" && state.subject.need.kind === "question") {
+      const question = state.subject.need.file.pendingQuestion?.questions?.[0]?.question;
+      if (question?.trim()) return t("cardState.you.conversation", { need: questionLine(question) });
+    }
+    return (state ? cardStateText(t, state, (ms) => clockText(ms, locale, browserZone())) : null) ?? motionWords(words, card);
+  };
   const doing = speaks ? lane!.doing : ownDoing(card, state);
   const overdue = overdueText(words, card.task);
   const line = sentence([speaks ? lane!.line : own(), overdue].filter(Boolean).join(", "), locale);

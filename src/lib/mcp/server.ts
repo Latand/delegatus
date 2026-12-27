@@ -1,3 +1,4 @@
+import { validShortLabel } from "@/lib/tasks/shortLabel";
 import { relayImages, relayImageGuard, relayImageNote, withRelayImages, MAX_RELAY_IMAGE_CONTENT_BYTES, RELAY_IMAGE_LIMIT_NOTE } from "@/lib/externalRelay/ownerToolContent";
 import { declaredClassSchema, repeatReasonSchema } from "@/lib/pipelines/accounting";
 import { LEGATUS_ROUTE, LINKED_SEAT_RECEIPT_SCOPE } from "@/lib/links/seatMessageContract";
@@ -4929,6 +4930,7 @@ const cloudLimitMinutesSchema = z.number().int().min(CLOUD_LIMIT_MIN_MINUTES).ma
   .describe(`How long a submitted Codex Cloud or Claude Cloud turn of this stage is observed, in minutes from its task receipt, ${CLOUD_LIMIT_MIN_MINUTES} through ${CLOUD_LIMIT_MAX_MINUTES}; null or omitted takes the default of ${CLOUD_TURN_LIMIT_MS / 3_600_000} hours. Preparation and submission keep their own 30 minutes. Local runs ignore it.`);
 
 const pipelineStageSchema = z.object({
+  doing: z.string().refine(value => validShortLabel(value, 32), "One non-empty line up to 32 characters").optional().describe("Short activity in the interface language, up to 32 characters"),
   runtime: z.enum(["local", "codex-cloud", "claude-cloud"]).optional()
     .describe("Stage execution location. Omitted inherits the project default. codex-cloud runs Codex reviewer, verifier and builder/fix stages and claude-cloud runs Claude reviewer, verifier, architect and builder/fix stages, each on the published lane branch. A Codex Cloud failure stops the stage with its reason; local execution requires an explicit override. Claude Cloud retains a visible local fallback with its cause."),
   agentMemoryMaxBytes: agentMemoryMaxSchema,
@@ -5205,6 +5207,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     operationId: z.string().min(1).describe("The exact operationId returned by the send. Linked seatmsg_ operations end at the remote project seat."),
   }).passthrough(),
   create_task: z.object({
+    name: z.string().refine(value => validShortLabel(value, 28), "One non-empty line up to 28 characters").optional().describe("Short name in the interface language, up to 28 characters"),
     accounting: taskDeclarationSchema.optional().describe("Freeze acceptance criteria, task class, original-task membership and defect correction link at creation. Unknown fields stay null."),
     progress: z.number().int().min(0).max(100).nullable().optional()
       .describe("Task progress estimate from 0 to 100; omitted or null leaves it absent on creation. On a finding match, omitted preserves it and null clears it. Time and reporter are server-derived. Maintain it whenever you update the task."),
@@ -5307,6 +5310,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     }
   }).meta({ dependentRequired: { expectedProject: ["expectedRevision"], expectedRevision: ["expectedProject"], hide: ["expectedProject", "expectedRevision"], restoreHold: ["expectedProject", "expectedRevision"], pos: ["expectedProject", "expectedRevision"], placement: ["expectedProject", "expectedRevision"] } }),
   create_pipeline: z.object({
+    name: z.string().refine(value => validShortLabel(value, 28), "One non-empty line up to 28 characters").optional().describe("Short name in the interface language, up to 28 characters"),
     taskClass: declaredClassSchema.optional().describe("Class declared at creation: size and money/access/dataMigration flags. Unknown stays null; project is controller-derived."),
     clientRequestId: clientRequestIdSchema,
     recoveryOnly: recoveryOnlySchema,

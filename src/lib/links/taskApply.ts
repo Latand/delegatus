@@ -38,6 +38,7 @@ function assignGroup(target: BoardTask, row: WireTask, group: TaskSyncGroup): vo
   };
   switch (group) {
     case "text":
+      if (target.text !== row.text) delete target.name;
       target.text = row.text; set("details", row.details); target.chosen = true;
       if (row.prototypeReviewReplica !== undefined) set("prototypeReviewReplica", row.prototypeReviewReplica ?? undefined);
       break;
@@ -104,6 +105,7 @@ function mergeRow(local: BoardTask | null, row: WireTask, link: ApplyLink, write
       continue;
     }
     if (restoresTitle) {
+      if (merged.text !== row.text) delete merged.name;
       merged.text = row.text;
       merged.chosen = true;
       write.preserveStamp(row.id, group);

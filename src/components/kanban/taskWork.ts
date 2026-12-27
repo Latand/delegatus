@@ -1,3 +1,5 @@
+import { sentBackTo } from "./laneChain";
+export { sentBackTo } from "./laneChain";
 import { needLabel } from "@/components/attention/decision";
 import { rowStateWord } from "@/components/mobile/mobileBoardModel";
 import { attemptConversation, attemptStateLabel, stageNames } from "@/components/pipelines/pipelineModel";
@@ -98,14 +100,6 @@ function newestFirst(talks: Talk[]): Talk[] {
     .map(({ talk }) => talk);
 }
 
-/** The attempt a fail edge of this one activated: where its work went back to. */
-export function sentBackTo(pipeline: Pipeline, stageId: string, n: number): string | null {
-  for (const run of pipeline.runs) {
-    if (run.attempts.some((attempt) => attempt.activatedBy?.edge === "fail" && attempt.activatedBy.stageId === stageId && attempt.activatedBy.attempt === n)) return run.stageId;
-  }
-  return null;
-}
-
 function runState(face: LaneFace, attempt: PipelineStageAttempt, current: boolean, member: Known | undefined, back: string | null): TalkState {
   const { pipeline } = face.summary;
   const held = pipeline.state === "paused";
@@ -189,7 +183,7 @@ export function laneNow({ t, locale }: Pick<FaceWords, "t" | "locale">, face: La
   if (!here) return { head: face.line, rest: null };
   if (!here.chip) return { head: face.stand ?? "", rest: goingOn(face.line, locale) || null };
   const stage = stageNames(t, face.summary.pipeline).get(here.chip.stage.id) ?? here.chip.stage.id;
-  return face.doing === "run" ? { head: t("taskWork.workingOn", { stage }), rest: null } : { head: stage, rest: face.line || null };
+  return face.doing === "run" ? { head: here.chip.stage.doing ?? t("taskWork.workingOn", { stage }), rest: null } : { head: stage, rest: face.line || null };
 }
 
 /** The same on one line, after a pipeline's own name: a stage and a line without a colon of its own are joined by one. */

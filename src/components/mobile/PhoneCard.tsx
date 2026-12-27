@@ -155,7 +155,7 @@ export const PhoneCard = memo(function PhoneCard({ card, kind, open, nowMs, wait
       <div className="bc-face">
         <h3 className={`bc-title${card.titlePending ? " pending" : ""}`}>
           {card.icon ? <TaskIcon icon={card.icon} title={title} size={14} /> : null}
-          <button type="button" className="title-trigger" data-phone-card-title="" aria-expanded={opens ? open : undefined} onClick={press}>{title}</button>
+          <button type="button" className="title-trigger" data-phone-card-title="" aria-expanded={opens ? open : undefined} onClick={press}>{open ? title : card.task?.name ?? title}</button>
         </h3>
         {open ? null : <>
           {tokens}

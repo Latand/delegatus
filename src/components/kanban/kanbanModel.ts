@@ -1,3 +1,7 @@
+import { taskPicture, type StagePicture } from "@/lib/done/taskPicture";
+import { silentOpenTurn } from "@/lib/agentState/model";
+import { displayTaskColor } from "@/lib/tasks/taskIconSuggest";
+import { taskStageProgress } from "./laneChain";
 import { linkedWaiting, taskBoardStatus } from "@/lib/tasks/boardStatus";
 import { withFinishedAttention } from "@/lib/attention/finishedAttention";
 import { finishedWorkIndex } from "@/lib/attention/finishedWork";
@@ -7,7 +11,7 @@ import { conversationIdentity } from "@/lib/accounts/identity";
 import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import { groupHideState, isSeatConversation, seatAssignment, seatOnlyTask, type GroupHideState, type GroupResurfaceReason, type SeatRefs } from "@/lib/tasks/groupHide";
-import { LAUNCH_NOT_STARTED_ERROR, TASK_COLORS, taskPriority, type BoardTask, type TaskColor, type TaskPriority, type TaskStatus } from "@/lib/tasks/types";
+import { LAUNCH_NOT_STARTED_ERROR, taskPriority, type BoardTask, type TaskColor, type TaskPriority, type TaskStatus } from "@/lib/tasks/types";
 import { taskMotion, type TaskMotion } from "@/lib/tasks/motion";
 import { lanesWait, laneWait } from "@/lib/pipelines/laneStanding";
 import { deriveTaskSteps, type TaskStepsSummary } from "@/lib/tasks/steps";
@@ -137,6 +141,8 @@ export interface KanbanCard {
   /** Agent drafts the card holds, in the band's order: its own «+ Agent», a handoff, a retried launch. */
   drafts: string[];
   pipelines: KanbanPipeline[];
+  picture?: StagePicture | null;
+  stageProgress?: { passed: number; total: number };
   creations?: readonly import("@/hooks/useFiles").CreationCard[];
   holdTarget?: { title: string; done: boolean };
   motion: TaskMotion;
@@ -400,6 +406,15 @@ export function workingStageConversations(pipelines: readonly Pipeline[], files:
   return workingStageConversationsOf(stagePaths, files, now);
 }
 
+export function silentRecord(file: FileEntry, nowSeconds: number): number | null {
+  // A new native turn can arrive before the scanner observes its first write.
+  // Never attribute the previous turn's quiet time to this one.
+  const transcript = file.mtime * 1000;
+  if (!Number.isFinite(transcript) || transcript <= 0) return null;
+  const ms = Math.max(transcript, file.lastTurn?.endedAt === null ? file.lastTurn.startedAt : 0);
+  return silentOpenTurn(file.proc === "running", turnLeftOpen(file), ms, nowSeconds * 1000) ? ms : null;
+}
+
 function memberOf(key: string, file: FileEntry, stageByPath: ReadonlyMap<string, { pipeline: Pipeline; stage: PipelineStage }>, now: number): KanbanMember {
   const row = mobileRowState(file, now);
   const stage = stageByPath.get(file.path);
@@ -615,7 +630,8 @@ export function createKanbanModel(): (input: KanbanModelInput, hold?: boolean) =
       if (sameFields(before, current) && taskWorkflowMembershipKey(beforeProjection) === taskWorkflowMembershipKey(projection)
         && beforeFiles && files && beforeFiles.length === files.length
         && files.every((file, i) => file === beforeFiles[i] || (!file.spawn && !file.path.startsWith("spawn:")
-          && sameFileExceptSizeAndMtime(beforeFiles[i], file) && isWorkingAgent(beforeFiles[i], input.now) === isWorkingAgent(file, input.now)))) {
+          && sameFileExceptSizeAndMtime(beforeFiles[i], file) && isWorkingAgent(beforeFiles[i], input.now) === isWorkingAgent(file, input.now)
+          && (!indexed?.value.stageByPath.has(file.path) || silentRecord(beforeFiles[i]!, input.now) === silentRecord(file, input.now))))) {
         last = { input, model: last.model };
         return last.model;
       }
@@ -771,6 +787,14 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
     pipelineWorkAt, stageByPath, bandTitle, workingCandidates, finished } = cache?.indexes ?? modelIndexes(input);
   const workingFiles = workingCandidates.map(index => input.files![index]);
   const workingStageConversations = workingStageConversationsOf(stageByPath, workingFiles, now);
+  // Index only open turns. Folded stages can have no independent member node.
+  const silent = new Map<string, number>();
+  for (const file of workingFiles) {
+    const since = silentRecord(file, now);
+    if (since === null) continue;
+    silent.set(file.path, since);
+    if (file.conversationId) silent.set(file.conversationId, since);
+  }
   const pipelineSummary = (pipeline: Pipeline) => {
     const previous = cache?.summaries.get(pipeline);
     const summary = previous && previous.flows === input.flows && structurallyEqual(previous.working, workingStageConversations) ? previous
@@ -828,7 +852,18 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
     const cacheable = Boolean(task) || memberClock;
     /* The group hide the operator's Show of this older task stands over. */
     const shownOverHide = task?.groupHidden && input.opened instanceof Map && input.opened.get(task.id) === task.groupHidden.at;
-    const dependencies: unknown[] = [task, workflow, clockKey, status, input.seat, task ? statusOverrides?.get(task.id) : undefined, holdTarget, shownOverHide];
+    let silentAt = Infinity;
+    if (silent.size) for (const pipeline of cardPipelines.values()) {
+      if (pipeline.state !== "running" || !pipeline.cursor || laneWait(pipeline)) continue;
+      const attempt = latestAttempt(pipeline, pipeline.cursor.stageId);
+      if (attempt && !attempt.completedAt && !attempt.suspension?.stoppedAt) {
+        silentAt = Math.min(silentAt, silent.get(attempt.conversationId ?? "") ?? silent.get(attempt.agentPath ?? "") ?? Infinity);
+      }
+    }
+    for (const { file } of memberNodes) {
+      if (file && !stageByPath.has(file.path)) silentAt = Math.min(silentAt, silentRecord(file, now) ?? Infinity);
+    }
+    const dependencies: unknown[] = [task, workflow, clockKey, silentAt, status, input.seat, task ? statusOverrides?.get(task.id) : undefined, holdTarget, shownOverHide];
     if (cache && cacheable) {
       // Resolve the external facts the card reads, including work by historical
       // reviewers outside its visible members and a competing stage owner.
@@ -1038,11 +1073,11 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       : { hidden: false, resurfaced: null };
     const stepProjection = deriveTaskSteps(task?.steps, summaries.map(summary => summary.pipeline), now * 1000);
     const waitingLanes = new Set(summaries.flatMap((summary) => (laneWait(summary.pipeline) ? [summary.pipeline.id] : [])));
-    const color = task?.color && (TASK_COLORS as readonly string[]).includes(task.color) ? task.color : null;
     /* A placeholder no agent will name any more borrows its conversation's
        title rather than staying «Untitled task» for good. */
     const naming = task ? placeholderTitle({ task, members, mirrors, failedLaunches: unstarted.flatMap((launch) => (launch.failed ? [launch.failed.file] : [])), nowMs: now * 1000 }) : null;
     const title = naming?.derived ?? band.title;
+    const color = displayTaskColor(task?.color, task?.icon, title);
     const description = task ? descriptionOf(task.text) : "";
     /* Retain modification metadata separately from agent-work ordering. A
        band without a task has only its conversations to date it. */
@@ -1095,6 +1130,8 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       otherSurfaces,
       drafts,
       pipelines: summaries,
+      stageProgress: taskStageProgress(summaries),
+      picture: taskPicture(summaries.map(summary => summary.pipeline)),
       ...(band.creations ? { creations: band.creations } : {}),
       stepSummary: stepProjection.summary,
       ...(holdTarget ? { holdTarget: { title: holdTarget.text.split("\n")[0]!, done: holdTarget.status === "done" } } : {}),
@@ -1102,6 +1139,7 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       motion: taskMotion({ status: !task && !members.length && !mirrors.length && drafts.length > 0 ? "inbox" : status,
         hold: task?.runsHere === false || (overridden && overridden !== "blocked") ? undefined : task?.hold,
         needsYou: linkedWait || needsYou, working,
+        silentSince: Number.isFinite(silentAt) ? new Date(silentAt).toISOString() : null,
         inFlight: inFlight.length > 0, pipelines: summaries.map(summary => summary.pipeline),
         laneWait: lanesWait(summaries.map(summary => summary.pipeline)),
         /* A step carried by such a lane is open work, and no evidence that an agent works on it. */

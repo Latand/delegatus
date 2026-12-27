@@ -176,7 +176,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
         ) : (
           <h3 className={`bc-title${card.titlePending ? " pending" : ""}`}>
             {card.icon ? <TaskIcon icon={card.icon} title={title} size={14} /> : null}
-            <button type="button" className="title-trigger" aria-expanded={!collapsed} title={title.length > 80 ? title : undefined} onClick={toggle}>{title}</button>
+            <button type="button" className="title-trigger" aria-expanded={!collapsed} title={task?.name || title.length > 80 ? title : undefined} onClick={toggle}>{collapsed && task?.name ? task.name : title}</button>
           </h3>
         )}
         {spend && task ? <SpendTokens taskId={task.id} summary={spend} flap={flap} place={collapsed && !closed.several && (tokensRoom(t, face, spend, locale) ?? Infinity) <= NARROW_PX ? "chain" : "foot"} /> : null}

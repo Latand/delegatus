@@ -67,6 +67,7 @@ export interface CardEditing {
 
 /** Where the opened card's rows lead. */
 export interface OpenedCardPorts {
+  currentTalk?: string | null;
   onOpenMember: (file: FileEntry) => void;
   onOpenStage: (pipeline: Pipeline, stage: PipelineStage, cardId: string) => void;
   onFocusCard: (cardId: string) => void;
@@ -167,7 +168,7 @@ export function OpenedCard({ title, face, words, plain, answer, asked, remote, a
         task ? <button type="button" className="bc-text" data-describe={card.id} aria-label={t("kanban.editDescription")} onClick={() => props.onStartEdit(card, "description")}>{card.description}</button> : <p className="bc-text">{card.description}</p>
       ) : null}
       {task && isSeatTickNotice(task.text) ? <SeatTickNoticeButton project={card.project} /> : null}
-      <TaskWorkList work={work} words={words} layout="card" title={title} lead={lead?.summary.pipeline.id ?? null} wholeNext={wholeNext} under={under}
+      <TaskWorkList work={work} words={words} layout="card" current={props.currentTalk} title={title} lead={lead?.summary.pipeline.id ?? null} wholeNext={wholeNext} under={under}
         onOpenTalk={(talk) => openTalk(talk, card.id, props)}
         onOpenStage={(pipeline, stage) => props.onOpenStage(pipeline, stage, card.id)} />
       {remote ? <><RemoteLanes remote={remote} title={title} nowMs={nowMs} /><HostChip remote={remote} /></> : null}

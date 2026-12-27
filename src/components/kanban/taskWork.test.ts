@@ -157,3 +157,13 @@ test("a closed card draws a chain for each unfinished pipeline, then who works o
   const quiet = closedWork(words, over, face(over), { answers: false, remote: false });
   expect([quiet.chains.length, quiet.finished]).toEqual([1, { pipelines: 0, talks: 0, failed: 0 }]);
 });
+
+test("the current stage can name its activity without changing its role", () => {
+  const running = structuredClone(PLAN);
+  running.name = "Setup";
+  running.stages.find(stage => stage.id === "build")!.doing = "Drawing menus";
+  const { lanes: [plan] } = taskWork(words, workCard([running]));
+  expect(plan!.name).toBe("Setup");
+  expect(plan!.now.head).toBe("Drawing menus");
+  expect(plan!.runs[0]!.role).toBe("Build");
+});

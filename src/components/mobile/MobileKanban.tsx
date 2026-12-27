@@ -367,7 +367,7 @@ const noDone = () => undefined;
 
 /** A card's whole title, as its sheet carries it. */
 const cardTitle = (t: TFunction, item: PhoneItem): string =>
-  item.kind === "pipeline" && item.card.pipelines[0] ? pipelineTitle(t, item.card.pipelines[0].pipeline) : item.card.titlePending ? t("kanban.untitled") : item.card.title;
+  item.kind === "pipeline" && item.card.pipelines[0] ? pipelineTitle(t, item.card.pipelines[0].pipeline) : item.card.task?.name ?? (item.card.titlePending ? t("kanban.untitled") : item.card.title);
 
 /* ── The board ──────────────────────────────────────────────────────────── */
 
