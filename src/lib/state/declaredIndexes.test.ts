@@ -7,6 +7,7 @@ import { OWNERSHIP_PRELOAD, ownershipSandbox } from "./fixtures/ownershipSandbox
 import { initializeStateCollections } from "./sqliteStateStore";
 import { SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
 import { normalizeRegistry } from "@/lib/agent/registry";
+import { ATTEMPT_PROTECTION_INDEXES, TEMPORARY_DATA_INDEXES } from "@/lib/runtime/retentionSchema";
 import { StateStartupMutationRefused } from "@/lib/stateOwnership";
 
 type Index = { name: string; sql: string };
@@ -518,8 +519,8 @@ const fixtureSources: Record<string, string[]> = {
   "delivery-ledger": ["lib/memory/deliveryLedger.ts"],
   "native-queue": ["runtime-host/nativeQueueJournal.ts"],
   "attempt-temp": ["lib/runtime/attemptTempRetention.ts", "lib/runtime/attemptRetentionReporting.ts"],
-  "attempt-protection": ["lib/runtime/attemptProtectionInventory.ts"],
-  "temporary-data": ["lib/runtime/temporaryDataStore.ts"],
+  "attempt-protection": ["lib/runtime/retentionSchema.ts"],
+  "temporary-data": ["lib/runtime/retentionSchema.ts"],
   "conversation-search": ["lib/scanner/conversationSearchProjection.ts"],
   "delivery-index-worker": ["lib/roleMemoryDeliveryIndex.worker.ts"],
   "control-evidence": ["lib/mcp/controlEvidence.ts"],
@@ -535,7 +536,12 @@ const schemaSource = (file: string) => fs.readFileSync(path.join(sourceRoot, fil
 function checkFixture(store: string, declared: Index[]) {
   const names = new Set(declared.map(index => index.name));
   for (const file of fixtureSources[store]!) {
-    for (const [, name] of schemaSource(file).matchAll(/CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF NOT EXISTS\s+)?(\w+)\s+ON\b/gi)) {
+    // Both stores declare indexes in one module. Exclude only the other
+    // store's SQL so any unassigned declaration still fails coverage.
+    let source = schemaSource(file);
+    if (store === "attempt-protection") source = source.replace(TEMPORARY_DATA_INDEXES, "");
+    if (store === "temporary-data") source = source.replace(ATTEMPT_PROTECTION_INDEXES, "");
+    for (const [, name] of source.matchAll(/CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF NOT EXISTS\s+)?(\w+)\s+ON\b/gi)) {
       expect(names.has(name!), file + " " + name).toBe(true);
     }
   }
@@ -544,7 +550,7 @@ function checkFixture(store: string, declared: Index[]) {
 test("every persistent index declaration has a reopen fixture", () => {
   // Board selection is an in-memory projection with no persistent database.
   const fixtures = ["state", "registry", "cpu", "relay", ...otherStores.map(store => store.name)];
-  const covered = [...fixtures.flatMap(store => fixtureSources[store]!), "lib/mcp/boardSelection.ts"];
+  const covered = [...new Set(fixtures.flatMap(store => fixtureSources[store]!)), "lib/mcp/boardSelection.ts"];
   const declarations = [...new Bun.Glob("**/*.ts").scanSync(sourceRoot)].filter(file =>
     !/\.(?:test|fixture|seedChild|sqliteChild)\./.test(file)
     && /CREATE\s+(?:UNIQUE\s+)?INDEX\s+/i.test(schemaSource(file)));

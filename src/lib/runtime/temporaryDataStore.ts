@@ -6,7 +6,6 @@ import { assertNotOperatorStateUnderTest } from "@/lib/stateOwnership";
 import { assertRetentionTestPath } from "@/lib/retentionTestSafety";
 import { TEMPORARY_DATA_INDEXES, initializeRetentionSchema } from "./retentionSchema";
 
-
 export type TemporaryDataKind = "lane-evidence" | "agent-evidence" | "journal" | "ownerless-copy" | "legacy-attempt-copy";
 export type TemporaryDataCandidate = {
   directory: string; scope: string; kind: TemporaryDataKind; owner: string;
