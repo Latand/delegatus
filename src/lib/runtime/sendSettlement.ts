@@ -1,5 +1,5 @@
 import { relayBinding, relayPayload } from "@/lib/monitor/legatusRelay";
-import { protectsSeatRecipient } from "./orphanedHost";
+import { protectsSeatRecipient, structuredHostOrphaned } from "./orphanedHost";
 import { relaySeatRevocation } from "@/lib/orchestrator/seatStore";
 import fs from "node:fs";
 import { checkpointControlFacts, hostControlFactsFromHealth, matchesControlTransport, runtimeControlFacts } from "@/lib/agentState/control";
@@ -161,11 +161,29 @@ export const OPERATOR_RESUME_LIMIT_MS = 15 * 60_000;
 /** Startup may have seated the host before the first drain. A reservation
     predating this process crossed that boundary even without a wait note.
     Sends accepted during startup or a later recovery retain their marker. */
-export function operatorResumeDeadline(note: DeliveryProgressRecord | null | undefined, admittedAt?: string): number | null {
+export function operatorResumeDeadline(note: DeliveryProgressRecord | null | undefined, admittedAt?: string,
+  registry?: AgentRegistry, now = Date.now()): number | null {
   const start = parseTime(admittedAt ?? note?.admittedAt);
   if (start === null) return null;
   const resumed = start < performance.timeOrigin
     || (note && (isHostResumePhase(note.waitReason) || note.phaseHistory?.some(step => isHostResumePhase(step.phase))));
+  // Leave the ordinary handover window after a proven orphan wait. A
+  // registration alone still expires fifteen minutes from acceptance.
+  const observed = parseTime(note?.orchestratorWaitAt);
+  if (note && observed !== null && observed >= start && !note.terminal) {
+    const deadline = Math.max(start + OPERATOR_RESUME_LIMIT_MS, observed + SEND_SETTLEMENT_WINDOW_MS);
+    // A restart can also interrupt polling. After a missed window require
+    // fresh evidence from this operation's current recipient before retrying.
+    if (now >= deadline) {
+      const file = (registry ?? agentRegistry()).deliverySnapshotForOperation(note.operationId, { recipientEvidence: true });
+      const recipient = file.conversations[resolveConversationAlias(file, note.conversationId as ViewerConversationId)];
+      const current = recipient?.generations.at(-1);
+      const entry = recipient && current && file.entries[sessionKeyId({ engine: recipient.engine, sessionId: current.id })];
+      if (entry?.structuredHost?.activeTurnRef && entry.artifactPath === current?.path
+        && structuredHostOrphaned(entry) && protectsSeatRecipient(file)) return now + SEND_SETTLEMENT_WINDOW_MS;
+    }
+    return deadline;
+  }
   return resumed ? start + OPERATOR_RESUME_LIMIT_MS : null;
 }
 
@@ -885,14 +903,19 @@ function settlementSubjectForRow(
     && (Boolean(conversation?.switchHold)
       || ("state" in row && row.state === "held" && conversation?.migration?.phase === "failed-recoverable")
       || retainedFailedSwitch);
+  // A later send cannot claim ahead of the head, so its assignment time
+  // does not move when the whole queue waits on the same seat.
+  const assigned = "state" in row ? acceptedAtOf(row) : row.createdAt;
+  const observed = retainedProgress?.operationId === row.command.operationId && !retainedProgress.terminal
+    ? retainedProgress.orchestratorWaitAt : undefined;
   return {
     operationId: row.command.operationId,
     kind: row.command.kind,
     conversationId: row.conversationId,
     acceptedAt: failedSwitch ? reservation?.createdAt ?? row.createdAt
-      : "state" in row ? acceptedAtOf(row) : row.createdAt,
+      : observed && Date.parse(observed) > Date.parse(assigned) ? observed : assigned,
     resumeDeadline: !failedSwitch && row.command.kind === "send" && row.command.origin?.kind === "operator"
-      ? operatorResumeDeadline(retainedProgress, row.createdAt) : null,
+      ? operatorResumeDeadline(retainedProgress, row.createdAt, ports.registry, ports.now?.()) : null,
     settleable: "state" in row ? SETTLEABLE_DELIVERY_STATES.has(row.state) : row.terminalState === null,
     failedSwitch,
   };
@@ -1198,7 +1221,7 @@ export function settlementDeadlineForRow(
   const source = "owner" in row ? row.owner : row.delivery;
   const conversation = registry.conversation(source.conversationId);
   const file = registry.deliverySnapshotForOperation(source.command.operationId);
-  const subject = settlementSubjectForRow(source, conversation, file);
+  const subject = settlementSubjectForRow(source, conversation, file, { registry });
   if (!subject.settleable) return null;
   const acceptedAt = parseTime(subject.acceptedAt);
   if (acceptedAt === null) return null;

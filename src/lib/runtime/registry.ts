@@ -1302,11 +1302,11 @@ export type OrphanedStructuredHostStop =
   /** The row is no orphan any more (claimed again, ended, or retired) by the
       time the stop looked; the caller reads it again. */
   | { state: "not-orphaned" }
-  | { state: "grace"; detail: string; until: number }
+  | { state: "grace"; protectedSeat: boolean; detail: string; until: number }
   /** The stop cannot proceed now. `until` bounds how long a send stays held
       behind it; `firstObserved` is true for the call that recorded the first
       refusal of this orphan, which raises the alarm. */
-  | { state: "refused"; detail: string; until: number; firstObserved: boolean };
+  | { state: "refused"; protectedSeat: boolean; detail: string; until: number; firstObserved: boolean };
 
 /** Work an orphan may still finish on its own: an open turn, pending
     attention, or Claude background shells. Unreadable background evidence
@@ -1365,6 +1365,7 @@ export async function stopOrphanedStructuredHost(
   }
   const rowKey = sessionKeyId(key);
   const admitted = Date.parse(options.admittedAt ?? "");
+  const seat = orphanSeatEvidence(snapshot);
   const refused = async (detail: string): Promise<OrphanedStructuredHostStop> => {
     const now = options.now();
     const observed = await orphanedHostFirstObservedAt(registry.filename, rowKey, engine, now, "stop-refused");
@@ -1372,7 +1373,7 @@ export async function stopOrphanedStructuredHost(
     console.error("[structured hosts] orphaned host whose owner process is gone could not be stopped", {
       key: rowKey, pid: engine.pid, detail, firstRefusedAt: new Date(observed).toISOString(), holdUntil: new Date(until).toISOString(),
     });
-    return { state: "refused", detail, until, firstObserved: observed === now };
+    return { state: "refused", protectedSeat: seat.protectedSeat, detail, until, firstObserved: observed === now };
   };
   if (entry.pendingAction !== null) return refused(`a pending ${entry.pendingAction} owns the row`);
   if (!engine.startIdentity || !engine.bootEpoch) {
@@ -1380,11 +1381,10 @@ export async function stopOrphanedStructuredHost(
   }
   const custody = structuredCustodyIdentity(entry);
   const now = options.now();
-  const seat = orphanSeatEvidence(snapshot);
   const seatIdle = await seatStopGuard(entry, seat);
   const work = typeof seatIdle === "string" ? null : await orphanedHostInFlightWork(entry, now, seat.protectedSeat);
   if (typeof seatIdle === "string" || work && !work.background.length && seat.protectedSeat) {
-    return { state: "grace", until: now + options.graceMs,
+    return { state: "grace", protectedSeat: true, until: now + options.graceMs,
       detail: `the orchestrator engine still holds ${typeof seatIdle === "string" ? seatIdle : work!.detail}; waiting for settlement or exit` };
   }
   const inFlight = work?.detail ?? null;
@@ -1399,7 +1399,7 @@ export async function stopOrphanedStructuredHost(
       if (observed === now) console.error("[structured hosts] orphaned host whose owner process is gone held for its grace", {
         key: rowKey, pid: engine.pid, inFlight, firstObservedAt: new Date(observed).toISOString(), until: new Date(until).toISOString(),
       });
-      return { state: "grace", detail, until };
+      return { state: "grace", protectedSeat: seat.protectedSeat, detail, until };
     }
   }
   options.recheck?.();
@@ -1409,7 +1409,7 @@ export async function stopOrphanedStructuredHost(
     catch (error) {
       // A held journal is released in moments; anything else must not keep the messages waiting.
       if (error instanceof InterruptionJournalBusyError) {
-        return { state: "grace", until: now + 1_000, detail: "the notice of the background work its stop ends is waiting to be written" };
+        return { state: "grace", protectedSeat: true, until: now + 1_000, detail: "the notice of the background work its stop ends is waiting to be written" };
       }
       console.error("[structured hosts] a seat's cut background work could not be recorded", { key: rowKey, error: String(error) });
     }

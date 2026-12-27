@@ -246,7 +246,10 @@ async function structuredHostNotice(entry: Pick<AgentRegistryEntry, "key" | "cwd
       if (!updated.ok) throw new Error(updated.error);
       return { tasks: updated.tasks, result: undefined };
     }
-    const created = createTask(tasks, { project, text, placement: "unplaced" }, [], { id: () => taskId });
+    const input = { project, text, placement: "unplaced" as const };
+    let created = createTask(tasks, input, [], { id: () => taskId });
+    if (!created.ok && created.code === "TASK_BOARD_FULL" && status === "assigned")
+      created = createTask(tasks, { ...input, board: "hidden" }, [], { id: () => taskId });
     if (!created.ok) throw new Error(created.error);
     if (status === "inbox") return { tasks: created.tasks, result: undefined };
     const assigned = patchTask(created.tasks, taskId, { status });

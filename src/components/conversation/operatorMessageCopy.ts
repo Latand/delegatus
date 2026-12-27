@@ -1,4 +1,4 @@
-import type { Locale } from "@/lib/i18n";
+import { translate, type Locale } from "@/lib/i18n/core";
 import type { OperatorMessageState } from "@/lib/runtime/operatorMessageState";
 
 const copy = {
@@ -30,6 +30,9 @@ const copy = {
 
 export function operatorMessageCopy(locale: Locale, status: OperatorMessageState) {
   const labels = copy[locale];
-  const detail = "proof" in status ? labels[status.proof] : status.state === "accepted" && status.wait ? labels[status.wait] : "";
+  const wait = status.state === "accepted" ? status.wait : undefined;
+  const detail = "proof" in status ? labels[status.proof]
+    : wait === "awaiting-orchestrator" ? translate(locale, "delivery.wait.awaiting-orchestrator")
+    : wait ? labels[wait] : "";
   return { label: labels[status.state], detail };
 }

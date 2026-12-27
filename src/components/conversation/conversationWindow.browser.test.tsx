@@ -7700,7 +7700,7 @@ describe("operator delivery across a restart", () => {
     const browser = await chromium.launch(LAUNCH);
     try {
       for (const width of [390, 1440]) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
-        for (const state of ["waiting", "delivered", "lost", "later", "unclaimed"]) {
+        for (const state of ["waiting", "orphan", "delivered", "lost", "later", "unclaimed"]) {
           if (state === "unclaimed" && (width !== 390 || lang !== "en" || theme !== "light")) continue;
           const { page, context, pageErrors } = await openFixture(browser,
             `${served.base}?case=restart-delivery&frame=bounded&state=${state}&lang=${lang}`,
@@ -7708,12 +7708,13 @@ describe("operator delivery across a restart", () => {
             new Date(state === "waiting" ? "2026-12-25T08:20:00Z" : "2026-12-25T08:22:35Z"));
           try {
             const lost = state === "lost" || state === "later" || state === "unclaimed";
-            const marker = page.locator(`[data-operator-delivery=${lost ? "lost" : state === "waiting" ? "accepted" : "confirmed"}]`).first();
+            const marker = page.locator(`[data-operator-delivery=${lost ? "lost" : state === "waiting" || state === "orphan" ? "accepted" : "confirmed"}]`).first();
             const retry = page.locator("[data-send-again]");
             for (const reload of [false, true]) {
               if (reload) await page.reload();
               await marker.waitFor({ state: "attached", timeout: 5000 });
               const line = marker.locator("[data-delivery-line]");
+              if (state === "orphan") expect(await line.innerText()).toContain(translate(lang, "delivery.wait.awaiting-orchestrator"));
               if (state === "waiting") expect(await line.innerText()).toContain(lang === "uk" ? "Очікує перезапуску" : "Waiting for the agent");
               if (lost) {
                 expect(await line.innerText()).toContain(lang === "uk" ? "Не доставлено" : "Not delivered");

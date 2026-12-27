@@ -37,7 +37,7 @@ import {
 } from "./structuredContent";
 import { StructuredRecoveryContendedError } from "./structuredRecoveryContention";
 import { withLiveReconfigureHost } from "./structuredReconfigure";
-import { StructuredOrphanGraceError, StructuredOrphanStopRefusedError, StructuredStageHostGoneError, StructuredRecoveryHeldForUpdateError, StructuredRecoverySynchronizingError, type StructuredRecoveryRequest } from "./structuredRecovery";
+import { waitingForOrchestrator, StructuredOrphanGraceError, StructuredOrphanStopRefusedError, StructuredStageHostGoneError, StructuredRecoveryHeldForUpdateError, StructuredRecoverySynchronizingError, type StructuredRecoveryRequest } from "./structuredRecovery";
 import { StageAttemptSettledError } from "./stageGitEnvironment";
 import type { DeliveryProgressNote, DeliveryProgressRecord, DeliveryProgressSink } from "./deliveryProgress";
 import { ACTIVE_DELIVERY_PHASES, type DeliveryWaitReason } from "./deliveryWaitReason";
@@ -2748,8 +2748,9 @@ export class StructuredDeliveryQueue {
         if (resumeDeadline === null && !await this.transitionUnlessSettled(effect.operationId, "queued", { reason: "dead-host" })) continue;
         this.noteWait(effect, "recovering-host", { lane });
         blockRest("awaiting-host");
-        await this.recoverUnavailableHost(effect, durableStatuses.get(effect.operationId));
-        this.noteWait(effect, "awaiting-host", { lane });
+        const wait = await this.recoverUnavailableHost(effect, durableStatuses.get(effect.operationId));
+        if (wait) blockRest(wait, "retry");
+        else this.noteWait(effect, "awaiting-host", { lane });
         return true;
       }
       /* The live host's state, and the fence that decides whether this message
@@ -2778,8 +2779,9 @@ export class StructuredDeliveryQueue {
         if (resumeDeadline === null && !await this.transitionUnlessSettled(effect.operationId, "queued", { reason: "dead-host" })) continue;
         this.noteWait(effect, "recovering-host", { lane });
         blockRest("awaiting-host");
-        await this.recoverUnavailableHost(effect, durableStatuses.get(effect.operationId));
-        this.noteWait(effect, "awaiting-host", { lane });
+        const wait = await this.recoverUnavailableHost(effect, durableStatuses.get(effect.operationId));
+        if (wait) blockRest(wait, "retry");
+        else this.noteWait(effect, "awaiting-host", { lane });
         return true;
       }
       /* #1560: injection leaves the group here, before a single line of the
@@ -4360,7 +4362,7 @@ export class StructuredDeliveryQueue {
    * in recovery arrives unmarked and settles failed with every other failure,
    * since trying again there could reserve a second successor.
    */
-  private async recoverUnavailableHost(effect: DeliveryEffect & { origin?: MessageOrigin }, status?: StructuredOperationStatus | null): Promise<void> {
+  private async recoverUnavailableHost(effect: DeliveryEffect & { origin?: MessageOrigin }, status?: StructuredOperationStatus | null): Promise<"awaiting-orchestrator" | void> {
     if (!this.recoverHost) return;
     // A native entry ends through its own journal, or it would stay open there.
     const fail = (reason: string, options?: Parameters<StructuredDeliveryQueue["transitionUnlessSettled"]>[3]) => effect.kind === "native-queue"
@@ -4428,6 +4430,12 @@ export class StructuredDeliveryQueue {
         releaseAdmissionWait();
         this.retrySoon();
         return;
+      }
+      if (waitingForOrchestrator(error)) {
+        releaseAdmissionWait();
+        this.noteWait(effect, "awaiting-orchestrator", { wake: "retry" });
+        this.retrySoon();
+        return "awaiting-orchestrator";
       }
       /* An orphan with work in flight is stopped once its grace ends; the
          operation stays queued and names the wait. */
