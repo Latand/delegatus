@@ -2170,6 +2170,17 @@ function prefixUpperBound(prefix: string): string {
 }
 
 /**
+ * Rows read in key order, put into collection order. SQLite answers a key range
+ * from the primary key; asked for `row_order` it sorts the range with every
+ * payload in the sorter and writes a large collection to two temporary files.
+ * Sorting the numbers here moves references only. The sort is stable, so rows
+ * that share a position stay in key order, as `ORDER BY row_order, row_key`.
+ */
+export function inRowOrder<T extends { row_order: number }>(rows: T[]): T[] {
+  return rows.sort((left, right) => left.row_order - right.row_order);
+}
+
+/**
  * Selected rows of one collection in one read snapshot of the shared
  * read-only connection: every row whose key starts with one of `prefixes`,
  * every row named in `keys`, and the bare keys under each `keysOnly` prefix.
@@ -2201,12 +2212,12 @@ export function readStateCollectionSelection(filename: string, collection: strin
       if (!/no such table/i.test(error instanceof Error ? error.message : String(error))) throw error;
     }
     const rows: StateCollectionSelection["rows"] = [];
-    const range = db.query<{ row_key: string; value_json: string; row_revision: number }, [string, string, string]>(`
-      SELECT row_key, value_json, row_revision FROM state_rows
-      WHERE collection = ? AND row_key >= ? AND row_key < ? ORDER BY row_order, row_key
+    const range = db.query<{ row_key: string; value_json: string; row_revision: number; row_order: number }, [string, string, string]>(`
+      SELECT row_key, value_json, row_revision, row_order FROM state_rows
+      WHERE collection = ? AND row_key >= ? AND row_key < ? ORDER BY row_key
     `);
     for (const prefix of selection.prefixes ?? []) {
-      for (const row of range.all(collection, prefix, prefixUpperBound(prefix))) rows.push({ key: row.row_key, valueJson: row.value_json, rowRevision: row.row_revision });
+      for (const row of inRowOrder(range.all(collection, prefix, prefixUpperBound(prefix)))) rows.push({ key: row.row_key, valueJson: row.value_json, rowRevision: row.row_revision });
     }
     const named = [...new Set(selection.keys ?? [])];
     for (let start = 0; start < named.length; start += CHANGE_READ_CHUNK) {
@@ -2323,10 +2334,10 @@ export function readStateCollectionFields(filename: string, collection: string, 
       return null;
     }
     const columns = fields.map((_, index) => `CASE WHEN json_valid(value_json) THEN json_extract(value_json, ?${index + 4}) END AS f${index}`).join(", ");
-    const rows = db.query<Record<string, string | number | null>, SQLQueryBindings[]>(`
-      SELECT row_key, ${columns} FROM state_rows
-      WHERE collection = ?1 AND row_key >= ?2 AND row_key < ?3 ORDER BY row_order, row_key
-    `).all(collection, prefix, prefixUpperBound(prefix), ...fields)
+    const rows = inRowOrder(db.query<Record<string, string | number | null> & { row_order: number }, SQLQueryBindings[]>(`
+      SELECT row_key, row_order, ${columns} FROM state_rows
+      WHERE collection = ?1 AND row_key >= ?2 AND row_key < ?3 ORDER BY row_key
+    `).all(collection, prefix, prefixUpperBound(prefix), ...fields))
       .map((row) => ({ key: String(row.row_key), values: fields.map((_, index) => row[`f${index}`] ?? null) }));
     db.exec("COMMIT");
     return { revision: meta.revision, rows };
