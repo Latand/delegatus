@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { domainToASCII } from "node:url";
 import { inflateSync } from "node:zlib";
 import { readSafeRegularFile } from "./privacy-safe-path";
+import { approvedIdentity } from "./privacy-approved-identity";
 
 import { compilePrivacyLiterals } from "./privacy-literal-matcher";
 import { preparedPrivacyText } from "./privacy-text-preparation";
@@ -23,6 +24,7 @@ import {
   compactSensitiveText,
   fingerprintKey,
   fingerprintOfNormalizedValue,
+  knownValueFingerprint,
   parseKnownValues,
   type KnownValue,
   type KnownValueFingerprint,
@@ -1098,9 +1100,10 @@ function loadKnownValues(): { error: boolean; fingerprints: KnownValueFingerprin
   };
 }
 
-function compileKnownValues() {
-  const known = loadKnownValues();
+function compileKnownValues(known = loadKnownValues()) {
   return {
+    input: known,
+    matches: new WeakMap<object, boolean>(),
     error: known.error,
     hasFingerprints: known.fingerprints.length > 0,
     compactFingerprints: compileFingerprintPlan(known, false),
@@ -1111,10 +1114,6 @@ function compileKnownValues() {
 }
 
 let knownValues: ReturnType<typeof compileKnownValues>;
-// A file finding is checked once during inspection and again while producing
-// per-line notices. The prepared text is shared across those views; cache the
-// config-specific match so fingerprint windows are not hashed twice.
-const knownValueMatches = new WeakMap<object, boolean>();
 
 function extensionMediaKind(path: string): MediaKind | undefined {
   const extension = extname(path).toLowerCase();
@@ -2022,7 +2021,7 @@ export function sensitiveClasses(text: string): Set<FindingClass> {
   return inspectSensitiveText(text, true);
 }
 
-function inspectSensitiveText(text: string, checkKnownValue: boolean): Set<FindingClass> {
+function inspectSensitiveText(text: string, checkKnownValue: boolean, policy = knownValues): Set<FindingClass> {
   const prepared = preparedPrivacyText(text, () => {
     const normalized = normalizedSensitiveText(text);
     const masked = maskApprovedPublicValues(text);
@@ -2040,14 +2039,15 @@ function inspectSensitiveText(text: string, checkKnownValue: boolean): Set<Findi
     prepared.staticFindings = [...findings];
   }
   if (!checkKnownValue) return findings;
-  let matchesKnownValue = knownValueMatches.get(prepared);
+  // Reuse a verdict only within the same policy, even for identical text.
+  let matchesKnownValue = policy.matches.get(prepared);
   if (matchesKnownValue === undefined) {
     const normalizedText = known.searchable.toLocaleLowerCase("en-US");
-    matchesKnownValue = knownValues.primary(normalizedText) || knownValues.exact(known.exactSearchable)
-      || matchesKnownFingerprint(known.compact, knownValues.compactFingerprints)
-      || matchesKnownFingerprint(known.exactSearchable, knownValues.exactFingerprints)
+    matchesKnownValue = policy.primary(normalizedText) || policy.exact(known.exactSearchable)
+      || matchesKnownFingerprint(known.compact, policy.compactFingerprints)
+      || matchesKnownFingerprint(known.exactSearchable, policy.exactFingerprints)
       || matchesContextualIdentity(known.searchable, known.exactSearchable);
-    knownValueMatches.set(prepared, matchesKnownValue);
+    policy.matches.set(prepared, matchesKnownValue);
   }
   if (matchesKnownValue) {
     findings.add("known_value");
@@ -2491,10 +2491,11 @@ export function inspectPaths(
     }
     const vendorExemptions = trustedVendorExemptions(path, inspectionRoot);
     for (const finding of vendorExemptions) pathFindings.delete(finding);
-    for (const finding of pathFindings) addFinding(findings, finding);
-    if (!attributionNotices || !pathFindings.size) continue;
     const repositoryPath = relative(inspectionRoot ?? resolve("."), path).split(sep).join("/");
-    if (!repositoryPath || repositoryPath.startsWith("../") || isAbsolute(repositoryPath)) continue;
+    const publishedPath = repositoryPath !== "" && !repositoryPath.startsWith("../") && !isAbsolute(repositoryPath);
+    if (publishedPath && sensitiveClasses(repositoryPath).has("known_value")) pathFindings.add("known_value");
+    for (const finding of pathFindings) addFinding(findings, finding);
+    if (!attributionNotices || !pathFindings.size || !publishedPath) continue;
     const linesByClass = new Map<FindingClass, number[]>();
     if (!kind) {
       try {
@@ -2557,6 +2558,9 @@ function inspectCommitAdditions(repository: string, base: string, requireKnownVa
         addFinding(findings, "unsafe_path"); notices.push(`${location} unsafe_path`); continue;
       }
       if (input.kind === "text") {
+        if (sensitiveClasses(input.path).has("known_value")) {
+          addFinding(findings, "known_value"); notices.push(`${location} known_value`);
+        }
         for (const hunk of input.hunks) {
           const detected = sensitiveClasses(hunk.text);
           if (detected.size && input.path.startsWith(`${trustedTelegramVendor.relativeRoot}/`)) {
@@ -3011,7 +3015,7 @@ function isForgeComposerAddress(address: string, identity: CommitIdentity, signe
 /** Each distinct identity git recorded on the commits the merge will squash. */
 function branchIdentities(repository: string, base: string): CommitIdentity[] | undefined {
   const result = Bun.spawnSync({
-    cmd: ["git", "-C", repository, "log", "--format=%H%x00%P%x00%an%x00%ae%x00%cn%x00%ce", `${base}..HEAD`],
+    cmd: ["git", "-C", repository, "log", "--encoding=none", "--format=%H%x00%P%x00%an%x00%ae%x00%cn%x00%ce", `${base}..HEAD`],
     env: withoutUnsupportedApiCredentials(process.env),
     stderr: "pipe",
     stdout: "pipe",
@@ -3044,6 +3048,33 @@ function branchIdentities(repository: string, base: string): CommitIdentity[] | 
    address as an HTML tag in the rendered-text inspection. */
 function composedAttributionMessage(identity: CommitIdentity): string {
   return `squash merge\n\n${COMPOSED_ATTRIBUTION_TRAILER}: ${identity.name} ${identity.address}\n`;
+}
+
+let approvedPolicy: typeof knownValues | undefined;
+
+function identityPolicy({ name, address }: CommitIdentity) {
+  const pair = `${name}\0${address}`;
+  if (pair.length !== approvedIdentity.length || fingerprintWindowDigest(pair) !== approvedIdentity.sha256) return knownValues;
+  if (approvedPolicy) return approvedPolicy;
+
+  // The raw pair fixes the entire composed text, including the repeated login.
+  // Remove only its whole labels and the pinned compact collision from this
+  // scan. Every other needle still sees the full text, including overlaps.
+  const labels = [name, address].map(value => value.toLocaleLowerCase("en-US"));
+  const exempt = new Set([fingerprintKey(approvedIdentity.collision)]);
+  for (const value of labels) {
+    for (const exactOnly of [false, true]) {
+      const fingerprint = knownValueFingerprint({ value, exactOnly });
+      if (fingerprint) exempt.add(fingerprintKey(fingerprint));
+    }
+  }
+  const input = knownValues.input;
+  approvedPolicy = compileKnownValues({
+    error: input.error,
+    values: input.values.filter(entry => !labels.includes(entry.primary)),
+    fingerprints: input.fingerprints.filter(entry => !exempt.has(fingerprintKey(entry))),
+  });
+  return approvedPolicy;
 }
 
 /**
@@ -3083,9 +3114,7 @@ export function mergeBoundaryReview(repository: string, base: string, signedLand
   }
   for (const identity of identities) {
     const attribution = composedAttributionMessage(identity);
-    // Names are publication text too. A safe mailbox cannot exempt a private
-    // value in the recorded name when the forge composes its trailer.
-    for (const finding of sensitiveClasses(attribution)) {
+    for (const finding of inspectSensitiveText(attribution, true, identityPolicy(identity))) {
       if (finding === "email_address" || !commitMessageFindingClasses.has(finding)) continue;
       addFinding(findings, finding);
       notices.push(`merge_boundary: ${identity.commit.slice(0, 12)} ${identity.field} identity contains ${finding} (value withheld)`);

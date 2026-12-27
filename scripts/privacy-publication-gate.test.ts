@@ -4969,6 +4969,82 @@ describe("mergeBoundaryReview", () => {
     return result.stdout.toString().trim();
   }
 
+  test("only the approved raw pair passes in author and committer fields", async () => {
+    const name = "Fixture-Lantern";
+    const approved = { name, email: [`4242+${name}`, forgeAccountDomain].join("@") };
+    const other = { ...approved, email: approved.email.replace("4242", "4243") };
+    const quiet = { name: "Fixture Tool", email: ["noreply", "example.invalid"].join("@") };
+    const pair = `${name}\0${approved.email}`;
+    const collision = knownValueFingerprint({ value: name + "4" });
+    // Install invented approval data beside a private scanner. The candidate
+    // repository and its environment have no way to supply that module.
+    const root = mkdtempSync(join(tmpdir(), "llv-privacy-pair-"));
+    temporaryDirectories.push(root);
+    const scripts = join(root, "scripts");
+    cpSync(import.meta.dir, scripts, { recursive: true, filter: path =>
+      path === import.meta.dir || /[/\\](?:generate-)?privacy-.*\.ts$/.test(path) });
+    symlinkSync(join(import.meta.dir, "../src"), join(root, "src"), "dir");
+    symlinkSync(join(import.meta.dir, "../node_modules"), join(root, "node_modules"), "dir");
+    const approval = { length: pair.length, sha256: createHash("sha256").update(pair).digest("hex"), collision };
+    writeFileSync(join(scripts, "privacy-approved-identity.ts"), `export const approvedIdentity = ${JSON.stringify(approval)};`);
+    const catalog = join(root, "catalog.json");
+    const scan = async (repo: string, count: number, extra: string[] = [], raw = "", flags: string[] = []) => {
+      writeFileSync(catalog, JSON.stringify({
+        schemaVersion: 1, normalization: "nfkc-lower-alnum-v1",
+        fingerprints: [collision, ...[name, approved.email, ...extra].flatMap(value =>
+          [false, true].map(exactOnly => knownValueFingerprint({ value, exactOnly })))],
+      }));
+      const result = await runPrivacyTestProcess({
+        cmd: [process.execPath, join(scripts, "privacy-publication-gate.ts"), "--require-known-values",
+          "--check-commits", "--base", "main", ...flags], cwd: repo, stdout: "pipe", stderr: "pipe",
+        env: { ...process.env, LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: catalog, LLV_PRIVACY_KNOWN_VALUES_FILE: "",
+          LLV_PRIVACY_KNOWN_VALUES: raw, LLV_PRIVACY_KNOWN_VALUES_FORMAT: "plain",
+          LLV_REPOSITORY_PUBLICATION_IDENTITY: JSON.stringify({ policy: "repository", env: {
+            GIT_AUTHOR_NAME: other.name, GIT_AUTHOR_EMAIL: other.email,
+            GIT_COMMITTER_NAME: other.name, GIT_COMMITTER_EMAIL: other.email,
+          } }) },
+      });
+      const output = result.stdout.toString();
+      expect(result.stderr.toString()).toBe("");
+      expect(output).not.toContain(name);
+      expect(result.exitCode, output).toBe(count ? 1 : 0);
+      if (count) expect(output).toContain(`known_value: ${count}\n`);
+      else expect(output).toBe("PRIVACY GATE: PASS\n");
+      return output;
+    };
+    const repo = await gitRepo();
+    await commitWithIdentities(repo, "First", approved, quiet);
+    await commitWithIdentities(repo, "Second", quiet, approved);
+    await scan(repo, 0);
+    await scan(repo, 0, [], name);
+    for (const extra of ["Lantern", "4242", name + "42", "by: " + name]) {
+      await scan(repo, 2, [extra]);
+    }
+    await scan(repo, 2, [], name + " 42");
+    for (const changed of [other, { ...approved, name: "Different" }, { ...approved, name: name.toLowerCase() },
+      { ...approved, email: approved.email.toLowerCase() }, { ...approved, name: name.replace("F", "%46") }]) {
+      await commitWithIdentities(repo, "Different pair", approved, changed);
+    }
+    const refused = await scan(repo, 5);
+    expect(refused).not.toContain(" author identity");
+
+    const text = await gitRepo();
+    const attribution = `${name} <${approved.email}>`;
+    writeFileSync(join(text, "sample.txt"), attribution);
+    // Prime the ordinary policy's cache with the exact synthetic message.
+    writeFileSync(join(text, "same.txt"), `squash merge\n\nCo-authored-by: ${name} ${approved.email}\n`);
+    await commit(text, `Body\n\n${attribution}`, approved);
+    await commit(text, `Trailer\n\nCo-authored-by: ${attribution}`, approved);
+    expect(await scan(text, 4)).not.toContain("merge_boundary:");
+    const paths = await gitRepo();
+    writeFileSync(join(paths, name + ".txt"), "harmless");
+    writeFileSync(join(paths, approved.email + ".txt"), "harmless");
+    await commit(paths, "Named file", approved);
+    for (const flags of [[], ["--added-lines"]]) {
+      await scan(paths, 2, [], "", flags);
+    }
+  }, 15000);
+
   test.concurrent.each(escapedVersionSourceLines)("escaped version source lines pass files and commit messages (%#)", async (line) => {
     const repo = await gitRepo();
     writeFileSync(join(repo, "source.ts"), line + "\n");
