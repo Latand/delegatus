@@ -33,6 +33,7 @@ import {
   beginOrchestratorSeatIntent,
   completeOrchestratorSeatIntent,
   designationStanding,
+  orchestratorRevocations,
   orchestratorSeatFor,
   readOrchestratorSeatFile,
   revokedOrchestratorSeatConversationsOrUnknown,
@@ -310,11 +311,11 @@ function tickSources(): SeatTickSources {
 }
 
 /** One sweep of the production tick over this project, journaling in memory. */
-async function tick(): Promise<SeatTickRunRecord[]> {
+async function tick(now = Date.parse(AT)): Promise<SeatTickRunRecord[]> {
   const journal: SeatTickRunRecord[] = [];
   const records = await reconcileSeatTick({
     policy: DEFAULT_SEAT_TICK_POLICY,
-    sources: tickSources(),
+    sources: { ...tickSources(), now: () => now },
     ownsTraffic: () => true,
     appendRecord: (record) => { journal.push(record); },
     ensureCard: () => true,
@@ -614,6 +615,9 @@ test("a designation nobody can read is worth asking about again, and one overtak
   record.seats[PROJECT] = { ...record.seats[PROJECT]!, seatEpoch: 9, intent: { ...record.seats[PROJECT]!.intent, clientRequestId: "req_newer_000001" } };
   writeStoredSeatRecord(record);
   expect(await confirmation({ project: PROJECT, designation: "req_overtaken_01" })).toEqual({ state: "abandoned", reason: "superseded", error: null });
+  settlement = { kind: "settled", conversationId: SUCCESSOR_ID, path: materialize(SUCCESSOR_ID), launchId: "late-launch" };
+  await tick();
+  expect(orchestratorSeatFor(PROJECT).active).toMatchObject({ conversationId: INCUMBENT_ID, seatEpoch: 9 });
   writeStoredSeatRecord({ schemaVersion: 99 });
   expect(designationStanding(PROJECT, "req_overtaken_01", Date.parse(AT))).toEqual({ state: "unknown", recheckAfterSeconds: 60 });
 });
@@ -845,6 +849,30 @@ test("a rotation from an incumbent that holds turns still names the incumbent â€
   expect(rotated.status).toBe(200);
   const mandate = lastSpawnPrompt();
   expect(mandate).toContain(`"conversationId":"${INCUMBENT_ID}"`);
+});
+
+test.each(["manual", "automatic"])("a late %s launch takes the seat once after the incumbent finishes", async mode => {
+  seatSeeded(INCUMBENT_ID, "req_seed_00000001");
+  const incumbent = orchestratorSeatFor(PROJECT).active!;
+  const key = "late-successor";
+  beginOrchestratorSeatIntent({ project: PROJECT, mandate: "Coordinate the board.", clientRequestId: key, mode: "spawn",
+    automaticReplacement: mode === "automatic" ? { conversationId: INCUMBENT_ID, seatEpoch: incumbent.seatEpoch } : undefined,
+    now: AT });
+  const late = Date.parse(AT) + 15 * 60_000;
+  let busy = true;
+  setSeatCommandDependenciesForTests({ ...dependencies(), now: () => new Date(late).toISOString(),
+    automaticReplacementHold: () => busy ? { status: 409, body: { code: "rotation_turn_unsettled" } } : null });
+  settlement = { kind: "settled", conversationId: SUCCESSOR_ID, path: materialize(SUCCESSOR_ID), launchId: "late-launch" };
+  await tick(late);
+  expect(designationStanding(PROJECT, key, late)).toEqual({ state: "late" });
+  expect(orchestratorSeatFor(PROJECT).active?.conversationId).toBe(INCUMBENT_ID);
+  busy = false;
+  await tick(late);
+  await tick(late);
+  expect(designationStanding(PROJECT, key, late)).toEqual({ state: "committed" });
+  expect(orchestratorSeatFor(PROJECT)).toMatchObject({ active: { conversationId: SUCCESSOR_ID, seatEpoch: incumbent.seatEpoch + 1 }, pending: null });
+  expect(orchestratorRevocations().filter(row => row.conversationId === INCUMBENT_ID)).toHaveLength(1);
+  expect(spawns).toHaveLength(0);
 });
 
 test("REGRESSION (#1757): the SEAT TICK rolls back a stillborn seat, with no route call in between", async () => {

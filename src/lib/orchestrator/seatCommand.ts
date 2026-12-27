@@ -90,6 +90,7 @@ import {
   canonicalOrchestratorProject,
   DESIGNATION_RECHECK_SECONDS,
   DESIGNATION_WAIT_MS,
+  designationDeadline,
   orchestratorRevocations,
   orchestratorSeatFor,
   orchestratorSeatProjectForKey,
@@ -700,12 +701,17 @@ async function activate(
   const incumbent = observed.active;
   const quotaTurn = quotaPorts && incumbent?.conversationId
     ? await quotaPorts.observe(input.project, { ...incumbent, conversationId: incumbent.conversationId }) : null;
-  const turnEvidence = observedFence ? JSON.stringify(agentRegistry().conversationDeliverySnapshot({ conversationId: observedFence.conversationId })) : null;
+  // Once wakes can resume, even a manual spawn may overlap a new turn.
+  // Crossing the boundary during activation requires a fresh observation.
+  const lateReplacement = () => observedPending?.intent.mode === "spawn" && incumbent?.conversationId
+    && incumbent.conversationId !== input.conversationId && !(Date.parse(dependencies.now()) < designationDeadline(observedPending));
+  const guardId = observedFence?.conversationId ?? (lateReplacement() ? incumbent?.conversationId : null);
+  const turnEvidence = guardId ? JSON.stringify(agentRegistry().conversationDeliverySnapshot({ conversationId: guardId })) : null;
   const preparedAuthCredentialBaseline = observedPending && !observedPending.authCredentialBaseline
     ? await captureSeatAuthCredentialBaselineAsync(observedPending.engine ?? input.engine, input.path, `seat-auth-baseline:${input.project}:${observedPending.seatEpoch}`) ?? null : null;
   const hold = observedPending
     ? await (admission?.replacementHold ? admission.replacementHold("activation")
-      : observedFence ? (dependencies.automaticReplacementHold ?? productionSeatCommandDependencies.automaticReplacementHold!)(observedFence.conversationId) : null)
+      : guardId ? (dependencies.automaticReplacementHold ?? productionSeatCommandDependencies.automaticReplacementHold!)(guardId) : null)
     : null;
   if (!hold && observedPending && observed.active?.conversationId && observed.active.path
     && observed.active.conversationId !== input.conversationId) {
@@ -750,11 +756,12 @@ async function activate(
     }
     if (hold || quotaPorts && (!quotaTurn || quotaTurn.transcriptVerified === false || quotaTurn.evidence.turn === "busy"
       || !quotaPorts.current(quotaTurn) || quotaTurn.structuredTurn?.() === "busy")
-      || observedFence && turnEvidence !== JSON.stringify(agentRegistry().conversationDeliverySnapshot({ conversationId: observedFence.conversationId }))) {
+      || (!guardId && lateReplacement())
+      || guardId && turnEvidence !== JSON.stringify(agentRegistry().conversationDeliverySnapshot({ conversationId: guardId }))) {
       // A receipt already owns this launch, including deferred actuation.
       // Keep the intent pending until activation at a safe boundary or a
       // terminal launch verdict from its owner.
-      const error = "automatic replacement is waiting for the incumbent turn after successor launch";
+      const error = "replacement is waiting for the incumbent turn after successor launch";
       refused = { status: 409, body: { code: "rotation_turn_changed_after_launch", error } };
       return { kind: "missing" } as const;
     }

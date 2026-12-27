@@ -53,7 +53,7 @@ import { operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { deliverConversationMessage, type DeliveryOutcome } from "@/lib/delivery";
-import { canonicalOrchestratorProject, DESIGNATION_WAIT_MS, orchestratorSeatFor, seatRowAlerts, type StillbornSeatRollback } from "@/lib/orchestrator/seats";
+import { canonicalOrchestratorProject, designationDeadline, orchestratorSeatFor, seatRowAlerts, type StillbornSeatRollback } from "@/lib/orchestrator/seats";
 import { recordSeatProjectSuccessions, resolveSeatProject } from "@/lib/orchestrator/seatProjectIdentity";
 import { RUNTIME_IDEMPOTENCY_KEY_LIMIT, runtimeIdempotencyKeyAdmissible } from "@/lib/runtime/contracts";
 import { delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
@@ -2448,7 +2448,7 @@ async function check(
   const successorLaunch = () => {
     const { active, pending } = sources.seatFor(canonical);
     if (!pending || pending.intent.error !== null || (active && pending.seatEpoch <= active.seatEpoch)) return null;
-    const deadline = Date.parse(pending.designatedAt) + DESIGNATION_WAIT_MS;
+    const deadline = designationDeadline(pending);
     return { epoch: pending.seatEpoch, late: !Number.isFinite(deadline) || sources.now() >= deadline };
   };
   const successorLaunching = () => successorLaunch()?.late === false;

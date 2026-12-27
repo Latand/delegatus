@@ -111,6 +111,24 @@ A pending rotation recorded before this text existed is composed again when no
 launch was ever admitted under its key, with a role table and link format of
 its own. An admitted launch keeps the text its request digest was taken from.
 
+### Late launches (#5500 and #5594)
+
+Keep the admitted launch under its original key. Each tick reconciles its
+receipt before choosing a recipient, even with automatic rotation disabled.
+After 15 minutes from designation the incumbent can receive wakes again and
+the board shows one warning until settlement. A successor dispatched after
+a delay gets its own bounded polling time from admission. It must see
+`committed` before acting.
+
+Draft #5594 fails an automatic launch when its originating tick runs out of
+time. That clock can expire while a host is already starting. Treating the
+timeout as failure could leave a live successor behind and admit another
+launch. Use #5500's receipt-based settlement for both drafts. After wakes
+resume, both manual and automatic replacements wait for an idle predecessor.
+A changed turn or designation defers activation. A superseded epoch cannot
+take the seat. A definitive launch failure leaves the incumbent in charge.
+The original tick retains its work deadline. A later check owns recovery.
+
 **Bounds of automatic rotation.** The hour of cooldown follows a failed
 attempt only. After three automatic replacements in a row of seats that did no
 work, context pressure and compaction stop asking for the next one and the

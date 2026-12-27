@@ -810,7 +810,8 @@ export function completeOrchestratorSeatIntent(input: {
       return { write: false, result: { kind: "replay", seat: active } };
     }
     const pending = file.pending[project];
-    if (!pending || pending.seatEpoch !== observed?.seatEpoch || pending.intent.clientRequestId !== input.clientRequestId) return { write: false, result: { kind: "missing" } };
+    if (!pending || pending.seatEpoch !== observed?.seatEpoch || pending.intent.clientRequestId !== input.clientRequestId
+      || (active && active.seatEpoch >= pending.seatEpoch)) return { write: false, result: { kind: "missing" } };
     if (projectStartSeatOperation(input.clientRequestId)) {
       if (!input.assertProjectStart) return { write: false, result: { kind: "missing" } };
       input.assertProjectStart(project);
@@ -1195,6 +1196,11 @@ export function orchestratorSeatForOrUnknown(project: string): { active: Orchest
 export const DESIGNATION_RECHECK_SECONDS = 60;
 export const DESIGNATION_WAIT_MS = 15 * 60_000;
 
+/** The wait bounds silence. Only settlement decides ownership. */
+export function designationDeadline(seat: Pick<OrchestratorSeat, "designatedAt">, launchedAt?: string | null): number {
+  return Math.max(Date.parse(seat.designatedAt), Date.parse(launchedAt ?? seat.designatedAt)) + DESIGNATION_WAIT_MS;
+}
+
 /** Where the designation behind one request key stands, for the conversation
     it launched. Only `committed` gives it the seat, and only `pending` is worth
     asking about again. */
@@ -1219,7 +1225,7 @@ export function designationStanding(project: string, clientRequestId: string, no
   if (pending?.intent.clientRequestId === clientRequestId) {
     if (pending.intent.error !== null) return { state: "abandoned", reason: "failed", error: pending.intent.error };
     if (active && pending.seatEpoch < active.seatEpoch) return { state: "abandoned", reason: "superseded", error: null };
-    const giveUpAt = Math.max(Date.parse(pending.designatedAt), Date.parse(launchedAt ?? pending.designatedAt)) + DESIGNATION_WAIT_MS;
+    const giveUpAt = designationDeadline(pending, launchedAt);
     return now < giveUpAt ? { state: "pending", recheckAfterSeconds: DESIGNATION_RECHECK_SECONDS, giveUpAt: new Date(giveUpAt).toISOString() } : { state: "late" };
   }
   const ended = file.history.findLast((entry) => entry.seat.project === canonical && entry.seat.intent.clientRequestId === clientRequestId);
