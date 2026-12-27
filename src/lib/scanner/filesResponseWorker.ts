@@ -70,7 +70,7 @@ export type FilesResponseWorkerRequest = {
 };
 
 export type SeatSourceWorkerRequest =
-  | { type: "phone-cards"; boardScope: string; project: string; status: import("@/lib/tasks/types").TaskStatus }
+  | { type: "phone-cards"; boardScope: string; project: string; status: import("@/lib/tasks/types").TaskStatus; lang: import("@/lib/i18n").Locale }
   | { type: "seat-liveness"; query: Parameters<import("@/lib/monitor/seatTickSources").SeatTickSources["liveness"]>[0]; scan: import("./scanCache").PersistedFileScanGeneration & { snapshotFile: string } }
   /** The board is the one this worker built last for `boardScope`, or the body in `bodyFile`.
       A worker that holds no such board refuses with DELTA_BASE_MISSING. */

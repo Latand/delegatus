@@ -4581,6 +4581,35 @@ describe("cold board", () => {
       expect(await read()).toEqual({ shown: saved, kept: saved });
     }, saved);
   }, 120_000);
+  /** Where each card of the open column stands, and how its title wraps:
+      the offset each drawn line starts at, so an equal list means the same cut. */
+  const cardPlaces = (page: Page, cards: string) => page.locator(cards).evaluateAll(rows => rows.map(row => {
+    const face = row.getBoundingClientRect();
+    const title = row.querySelector<HTMLElement>("[data-phone-card-title]")!;
+    const box = title.getBoundingClientRect();
+    const text = title.firstChild as Text;
+    const range = document.createRange();
+    const lines: number[] = [];
+    for (let at = 0, last = -Infinity; at < text.length; at++) {
+      range.setStart(text, at);
+      range.setEnd(text, at + 1);
+      const rect = range.getBoundingClientRect();
+      if (!rect.width || rect.top < last + 4) continue;
+      if (rect.top >= box.bottom - 2) break;
+      last = rect.top;
+      lines.push(at);
+    }
+    return { key: row.getAttribute("data-phone-card")!, top: face.top, height: face.height, title: { x: box.x, width: box.width, lines } };
+  }));
+  type CardPlace = Awaited<ReturnType<typeof cardPlaces>>[number];
+  /** Every card of the opening keeps its place within a pixel, and its title whole. */
+  const movedCards = (first: readonly CardPlace[], full: readonly CardPlace[]) => first.flatMap((card, index) => {
+    const next = full[index];
+    const same = next?.key === card.key && Math.abs(next.top - card.top) <= 1 && Math.abs(next.height - card.height) <= 1
+      && Math.abs(next.title.x - card.title.x) <= 0.5 && Math.abs(next.title.width - card.title.width) <= 0.5
+      && JSON.stringify(next.title.lines) === JSON.stringify(card.title.lines);
+    return same ? [] : [{ first: card, full: next }];
+  });
   browserTest("cold board links open before the catalog and an unavailable first read leaves the board usable", async () => {
     const { base, stop } = await serveFixture();
     const browser = await launchChromium();
@@ -4618,8 +4647,46 @@ describe("cold board", () => {
         }
         await page.close();
       }
+      /* A title is tappable before its card is whole, so the full card lands exactly on it:
+         on a first open, on a board this phone saved, and on boards whose cards carry
+         merges, questions and long stage chains. */
+      const readings: unknown[] = [], moved: unknown[] = [];
+      const every = (["en", "uk"] as const).flatMap(lang => (["light", "dark"] as const).map(theme => ({ lang, theme })));
+      const openings = [
+        ...every.map(look => ({ ...look, name: "open", query: "first-links=open" })),
+        ...every.map(look => ({ ...look, name: "reopen", query: "plain=10&first-links=saved" })),
+        ...every.filter(look => look.theme === "light").flatMap(look => ["merge-states=1", "asks=1", "stageshapes=1", "cards=12"]
+          .map(scene => ({ ...look, name: scene.split("=")[0]!, query: `${scene}&first-links=open` }))),
+      ];
+      const read = async ({ lang, theme, name, query }: (typeof openings)[number]) => {
+        const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: lang, colorScheme: theme });
+        await page.addInitScript(language => localStorage.setItem("llv_lang", language), lang);
+        const shot = async (stage: string) => {
+          if (process.env.LLV_EVIDENCE_DIR) await page.screenshot({ path: path.join(process.env.LLV_EVIDENCE_DIR, "cold-board", `${name}-${stage}-390-${lang}-${theme}.png`) });
+        };
+        const release = (gate: "releaseDashboard" | "releaseSaved") => page.evaluate(key => (window as unknown as Record<string, () => void>)[key]!(), gate);
+        await page.goto(`${base}/?kanban=1&${query}#p=atlas`);
+        await page.locator("[data-first-link]").first().waitFor();
+        await page.locator("[data-mobile2-bar]").first().waitFor();
+        await page.evaluate(() => document.fonts.ready);
+        const first = await cardPlaces(page, "[data-first-link]");
+        expect(first.length).toBeGreaterThan(1);
+        await shot("1-title");
+        await release(name === "reopen" ? "releaseSaved" : "releaseDashboard");
+        const cards = "[data-phone-kanban-column=assigned] [data-phone-card]";
+        await page.locator(cards).nth(first.length - 1).waitFor();
+        await page.waitForTimeout(400);
+        const full = await cardPlaces(page, cards);
+        await shot("2-full");
+        readings.push({ name, lang, theme, first, full: full.slice(0, first.length) });
+        moved.push(...movedCards(first, full).map(card => ({ name, lang, theme, ...card })));
+        await page.close();
+      };
+      for (let at = 0; at < openings.length; at += 4) await Promise.all(openings.slice(at, at + 4).map(read));
+      if (process.env.LLV_EVIDENCE_DIR) fs.writeFileSync(path.join(process.env.LLV_EVIDENCE_DIR, "cold-board", "title-to-full.json"), JSON.stringify(readings, null, 1));
+      expect(moved).toEqual([]);
     } finally { await browser.close(); stop(); }
-  }, 150_000);
+  }, 420_000);
 
   browserTest("cold board voice shows its pending frame on Show and Retry", async () => {
     const { base, stop } = await serveFixture();

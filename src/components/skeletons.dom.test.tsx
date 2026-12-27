@@ -208,14 +208,27 @@ test("a phone screen change slides without starting from a blank frame, and a pr
   expect(shell).toContain("motion-reduce:transition-none");
 });
 
-test("the first links belong only to the opening board and carry the selected task's id and progress", () => {
-  const first = { project: "fixture", status: "blocked" as const, cards: [
-    { key: "task:one", title: "Check invoice", href: "#task=one", color: "teal" as const, progress: 45, projectName: undefined },
-  ] };
-  const host = render(<FirstCardsContext.Provider value={first}>
+test("the first links belong only to the opening board, and a card's coming rows are bars no reader is told about", () => {
+  const card = { key: "task:one", title: "Check invoice", href: "#task=one", color: "teal" as const, projectName: undefined, heading: undefined, icon: true,
+    badges: [], rows: [{ c: "card-state phone", b: [{ c: "card-state-dot" }, { c: "card-state-words", t: "Working 5m" }] }], face: "face-of-the-card", frame: null, dismiss: false, foot: [] };
+  const framed = { ...card, key: "task:two", href: "#task=two", icon: false, frame: "frame-of-the-card", dismiss: true, foot: [{ c: "answer-row", t: "Answer" }], heading: "Not on a task" };
+  const host = render(<FirstCardsContext.Provider value={{ project: "fixture", status: "blocked", cards: [card, framed] }}>
     <PhoneKanbanSkeleton project="elsewhere" /><PhoneKanbanSkeleton project="fixture" />
   </FirstCardsContext.Provider>);
-  expect(host.querySelectorAll("[data-phone-card]")).toHaveLength(1);
-  expect(host.querySelector("a")?.getAttribute("href")).toBe("#task=one");
-  expect(host.querySelector("a")?.textContent).toBe("Check invoice45%");
+  const links = [...host.querySelectorAll<HTMLAnchorElement>("[data-phone-card]")];
+  expect(links.map((link) => link.getAttribute("href"))).toEqual(["#task=one", "#task=two"]);
+  expect(links[0]!.className).toBe("face-of-the-card");
+  expect(links.map((link) => link.querySelector("[data-first-icon]") !== null)).toEqual([true, false]);
+  /* The only words a reader hears or sees are the title's. */
+  for (const link of links) {
+    const spoken = link.cloneNode(true) as HTMLElement;
+    spoken.querySelectorAll('[aria-hidden="true"]').forEach((node) => node.remove());
+    expect(spoken.textContent).toBe("Check invoice");
+  }
+  /* The answer row sits under the link, as it does under the full card. */
+  expect(host.querySelector(".frame-of-the-card > .answer-row")).not.toBeNull();
+  expect(links[1]!.querySelector(".answer-row")).toBeNull();
+  /* The coming cards are known, so no guessed placeholder stands under them. */
+  const board = links[0]!.closest('[data-skeleton="phone-kanban"]')!;
+  expect(board.querySelectorAll("[data-skeleton-card]")).toHaveLength(0);
 });

@@ -20,7 +20,7 @@ async function memberFiles(request: Request): Promise<Response> {
     // to the scoped responder, including on an authority change mid-read.
     const empty = () => new Response(null, { status: 204, headers: { "cache-control": "private, no-store" } });
     if (request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER) || (scope && !scope.owner)) return empty();
-    const body = await operatorPhoneCards(params.get("project") ?? "", params.get("status") ?? "");
+    const body = await operatorPhoneCards(params.get("project") ?? "", params.get("status") ?? "", params.get("lang") === "uk" ? "uk" : "en");
     const current = requestWorkspaceScope(request);
     if (!body || current?.memberId !== scope?.memberId || (current && !current.owner)) return empty();
     return new Response(body, { headers: { "content-type": "application/json", "cache-control": "private, no-store" } });

@@ -3,6 +3,7 @@
 import { useLayoutEffect, useState } from "react";
 import { MOBILE_LAYOUT_QUERY } from "@/lib/attention/eligibility";
 import { OVERVIEW } from "@/lib/client/projectNameCache";
+import { getLocale } from "@/lib/i18n";
 import type { FirstPhoneCards } from "./mobile/firstPhoneCards";
 import { parseTimelinePreference, timelineStorageKey } from "./kanban/boardTimelineStore";
 import { useSignInRequired } from "./team/teamClient";
@@ -48,7 +49,7 @@ export function ViewerStart() {
     const events = ["pagehide", "hashchange", "popstate", "visibilitychange"];
     for (const event of events) window.addEventListener(event, clear);
     const timer = setTimeout(clear, 30_000);
-    const params = new URLSearchParams({ view: "phone-cards", project, status });
+    const params = new URLSearchParams({ view: "phone-cards", project, status, lang: getLocale() });
     void fetch("/api/files?" + params, { cache: "no-store", redirect: "error", priority: "high", signal: controller.signal })
       .then(async response => {
         if (response.status !== 200) return;

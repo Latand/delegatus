@@ -29,6 +29,7 @@ import { linkedContextSignature } from "@/lib/links/linked";
 import { freshness, listPresence } from "@/lib/view/presenceStore";
 import { keysOwnerGate } from "@/lib/keys/access";
 import { secretRequestNotices } from "@/lib/secretRequests/operatorRead";
+import type { Locale } from "@/lib/i18n";
 import type { SecretRequestNotice } from "@/lib/secretRequests/view";
 import { buildFilesResponse } from "./response";
 import { cachedFileScan, fileScanBootstrapEpoch } from "@/lib/scanner/scanCache";
@@ -1081,13 +1082,13 @@ export async function operatorSeatAgenda(project: string, seatConversationId?: s
 
 /** Only a prepared global operator board can answer this optional read.
     No scan, new catalog build or per-project cache on the request path. */
-export async function operatorPhoneCards(project: string, status: string): Promise<string | null> {
+export async function operatorPhoneCards(project: string, status: string, lang: Locale): Promise<string | null> {
   if (!project || project.length > 1024 || (status !== "inbox" && status !== "assigned" && status !== "blocked" && status !== "done")) return null;
   const scope = projectionScopeKey(undefined, true, false);
   if (!projectionCache().has(scope)) return null;
   const boardScope = createHash("sha1").update(scope).digest("hex");
   try {
-    const response = await performanceSpans.wait("files.phone-cards", () => runSeatSourceInWorker({ type: "phone-cards", boardScope, project, status }));
+    const response = await performanceSpans.wait("files.phone-cards", () => runSeatSourceInWorker({ type: "phone-cards", boardScope, project, status, lang }));
     return response.body === "null" ? null : response.body;
   } catch { return null; }
 }

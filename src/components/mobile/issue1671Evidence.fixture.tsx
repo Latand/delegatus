@@ -1852,7 +1852,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.pathname === "/api/files" && KANBAN) {
     if (dashboardRead && url.searchParams.get("view") === "phone-cards") {
       if (firstLinks === "unavailable") return new Response(null, { status: 204 });
-      return Response.json(firstPhoneCards(savedBoard ?? { files: kanbanFiles, tasks: kanbanTasks as import("@/lib/tasks/types").BoardTask[], pipelines: kanbanPipelines, flows: [] }, PROJECT, "assigned", null, now));
+      return Response.json(firstPhoneCards(savedBoard ?? { files: kanbanFiles, tasks: kanbanTasks as import("@/lib/tasks/types").BoardTask[], pipelines: kanbanPipelines, flows: [], workLinks: kanbanLinks as import("@/lib/forge/workLinks").FilesWorkLinks }, PROJECT, "assigned", null, now, url.searchParams.get("lang") === "uk" ? "uk" : "en"));
     }
     if (dashboardRead) await dashboardRead;
     return json({

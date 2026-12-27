@@ -1,6 +1,7 @@
 "use client";
 
 import type { FirstPhoneCards } from "./mobile/firstPhoneCards";
+import type { FirstBox } from "./mobile/firstPhoneCardRows";
 import { TASK_COLOR_HEX } from "./tasks/taskColorHex";
 import { createContext, useContext, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 
@@ -172,6 +173,46 @@ export function PhoneCardSkeleton({ index }: { index: number }) {
  */
 export const FirstCardsContext = createContext<FirstPhoneCards | null>(null);
 
+/** A card's rows before the card is drawn: its own classes, its words as bars. */
+function FirstBoxes({ boxes }: { boxes: readonly FirstBox[] }) {
+  return boxes.map((box, index) => (
+    <span key={index} aria-hidden className={`${box.c ?? ""}${box.w ? " inline-block flex-none rounded-[4px] bg-sunken" : ""}`} style={box.w ? { width: box.w, height: box.h } : undefined} {...box.d}>
+      {box.t !== undefined ? <span className={`${SKELETON_BAR} text-transparent [box-decoration-break:clone] select-none`}>{box.t}</span> : box.b ? <FirstBoxes boxes={box.b} /> : null}
+    </span>
+  ));
+}
+
+/** The card the phone draws first. Its title is a link at once, so nothing
+    under a finger may move when `MobileKanban` draws the same card over it:
+    the face, the icon's place, the badges and every row keep their size. */
+function FirstCard({ card }: { card: FirstPhoneCards["cards"][number] }) {
+  const colour = card.color ? { boxShadow: `inset 3px 0 0 ${TASK_COLOR_HEX[card.color]}, var(--shadow-1)` } : undefined;
+  const face = (
+    <a data-phone-card={card.key} data-first-link="" href={card.href} className={card.face} style={card.frame === null ? colour : undefined}>
+      {card.projectName ? <span className="-mb-0.5 min-w-0 truncate text-label font-semibold leading-tight text-muted">{card.projectName}</span> : null}
+      <span className="flex min-w-0 items-start gap-2">
+        {card.icon ? <span aria-hidden data-first-icon="" className="mt-[calc((1.25em-16px)/2)] h-4 w-4 shrink-0 rounded-[4px] bg-sunken text-body" /> : null}
+        <span data-phone-card-title="" className="min-w-0 flex-1 line-clamp-2 text-body font-semibold leading-[1.25] text-primary [overflow-wrap:anywhere]">{card.title}</span>
+        <FirstBoxes boxes={card.badges} />
+      </span>
+      <FirstBoxes boxes={card.rows} />
+    </a>
+  );
+  return (
+    <>
+      {card.heading ? <div className="flex min-h-[34px] shrink-0 items-center px-1 pt-1.5 text-label font-semibold text-secondary">{card.heading}</div> : null}
+      <div className="shrink-0">
+        {card.frame === null ? face : (
+          <div className={card.frame} style={colour}>
+            {card.dismiss ? <div className="flex w-full min-w-0 items-stretch">{face}<span aria-hidden className="h-11 w-11 shrink-0" /></div> : face}
+            <FirstBoxes boxes={card.foot} />
+          </div>
+        )}
+      </div>
+    </>
+  );
+}
+
 export function PhoneKanbanSkeleton({ project, seat = true, active = "assigned", className = "" }: { project?: string; seat?: boolean; active?: (typeof KANBAN_COLUMNS)[number]; className?: string }) {
   const { t } = useLocale();
   const first = useContext(FirstCardsContext);
@@ -190,16 +231,8 @@ export function PhoneKanbanSkeleton({ project, seat = true, active = "assigned",
         ))}
       </div>
       <div className="flex min-h-0 flex-col gap-2 overflow-y-auto px-3 pb-3 pt-2">
-        {cards?.cards.map(card => (
-          <a key={card.key} data-phone-card={card.key} data-first-link="" href={card.href}
-            className="flex min-h-14 shrink-0 flex-col gap-1.5 rounded-[12px] bg-card px-3 py-2.5 text-left shadow-1 active:bg-sunken focus-visible:ring-2 focus-visible:ring-accent"
-            style={card.color ? { boxShadow: `inset 3px 0 0 ${TASK_COLOR_HEX[card.color]}, var(--shadow-1)` } : undefined}>
-            {card.projectName ? <span className="truncate text-label text-muted">{card.projectName}</span> : null}
-            <span data-phone-card-title="" className="line-clamp-2 text-body font-semibold leading-[1.25] text-primary [overflow-wrap:anywhere]">{card.title}</span>
-            {card.progress !== undefined ? <span className="text-label text-secondary">{card.progress}%</span> : <Bar width="38%" height={10} />}
-          </a>
-        ))}
-        {Array.from({ length: Math.max(0, 6 - (cards?.cards.length ?? 0)) }, (_, index) => <PhoneCardSkeleton key={index} index={index} />)}
+        {cards ? cards.cards.map((card) => <FirstCard key={card.key} card={card} />)
+          : Array.from({ length: 6 }, (_, index) => <PhoneCardSkeleton key={index} index={index} />)}
       </div>
     </Status>
   );

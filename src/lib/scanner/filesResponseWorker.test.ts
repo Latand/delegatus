@@ -763,9 +763,12 @@ test("a seat agenda that names the board the worker built needs no body, and any
   const agenda = (body: string, board?: { scope: string; etag: string }) => seatAgendaInWorker(body, "fixture", now, runtime, "conversation_fixture", undefined, board);
   try {
     const first = await build(1);
-    const phone = async (project = "fixture", boardScope = scope) =>
-      JSON.parse((await runSeatSourceInWorker({ type: "phone-cards", project, status: "blocked", boardScope }, runtime)).body);
+    const phone = async (project = "fixture", boardScope = scope, lang: "en" | "uk" = "en") =>
+      JSON.parse((await runSeatSourceInWorker({ type: "phone-cards", project, status: "blocked", boardScope, lang }, runtime)).body);
     expect((await phone()).cards.map((row: { href: string }) => row.href).sort()).toEqual(["#task=task_first", "#task=task_second"]);
+    // The rows are written in the reader's language, whatever the worker's own is.
+    expect(JSON.stringify((await phone()).cards)).toContain("Wait for memory");
+    expect((await phone("fixture", scope, "uk")).cards[0].rows).not.toEqual((await phone()).cards[0].rows);
     expect((await phone("foreign")).cards).toEqual([]);
     expect(await phone("fixture", "e".repeat(40))).toBeNull();
     const expected = await agenda(first.body);

@@ -26,7 +26,7 @@ import { KANBAN_STATUSES, type KanbanCard as KanbanCardModel } from "@/component
 import { subjectOf } from "@/components/kanban/cardDismissal";
 import { SeatActionWires } from "@/components/kanban/SeatActionWires";
 import { TaskMotionLine } from "@/components/kanban/TaskMotionLine";
-import { cardAnswers, cardState, formAnswerTarget, type CardState } from "@/components/kanban/cardState";
+import { cardState, formAnswerTarget, type CardState } from "@/components/kanban/cardState";
 import { CardStateLine } from "@/components/kanban/CardStateLine";
 import { progressLine } from "@/components/kanban/TaskProgressBar";
 import { TaskSpendMarks, useTaskSpendLabel } from "@/components/kanban/TaskSpend";
@@ -59,14 +59,15 @@ import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import type { BoardTask, TaskHold, TaskStatus } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
-import { BADGE_LABEL, statePhrase } from "./MobileBoard";
+import { statePhrase } from "./MobileBoard";
 import { showReceipt } from "./MobileReceipt";
 import type { MobileRowActionTarget } from "./MobileRowActions";
 import { MobileSheet, MobileSheetCell, MobileSheetCells } from "./MobileSheet";
 import { ROW_ACTION_TONE, type MobileRowAction } from "./MobileSwipeRow";
 import { useMobileNav, useMobileNavStore, useSheetSelection } from "./mobileNav";
-import { mobileRowState } from "./mobileBoardModel";
+import { BADGE_LABEL, mobileRowState } from "./mobileBoardModel";
 import { buildPhoneKanban, columnEmpty, nearestWithWork, type PhoneCard, type PhoneRow, type PhoneColumn } from "./phoneKanbanModel";
+import { ageText, agentsWords, answerState, askAge, askDetail, BADGE_TONE, CARD, cardAge, cardShell, othersText, QUIET } from "./phoneCardParts";
 import { firstScreenCards, PhoneColumnCards, usePhoneColumnFill } from "./phoneColumnFill";
 import { readPlace, usePhoneKanbanColumn, usePhoneKanbanDoneShown, writePlace } from "./phoneKanbanPlace";
 import { PhoneCardSkeleton } from "../skeletons";
@@ -98,21 +99,6 @@ import { useOlderFinished, useOlderFinishedPages, useWhenVisible, type OlderFini
  * that gesture (§3.8).
  */
 
-const CARD = "flex w-full min-h-14 flex-col gap-1.5 rounded-[12px] bg-card px-3 py-2.5 text-left shadow-1 active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40";
-/* A card with a Dismiss beside its body, or an Undo or review button under it:
-   the frame holds both, so the card's own button and the control never overlap
-   (#699). */
-const FRAME = "flex w-full min-w-0 items-stretch rounded-[12px] bg-card shadow-1";
-const BODY = "flex min-h-14 min-w-0 flex-1 flex-col gap-1.5 rounded-[12px] py-2.5 pl-3 text-left active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40";
-const QUIET = "bg-quiet shadow-none ring-1 ring-inset ring-border";
-const EDGE: Record<"warning" | "danger", string> = {
-  warning: "shadow-[inset_3px_0_0_var(--color-warning),var(--shadow-1)]",
-  danger: "shadow-[inset_3px_0_0_var(--color-danger),var(--shadow-1)]",
-};
-const BADGE_TONE: Record<"warning" | "danger", string> = {
-  warning: "bg-warning-soft text-warning",
-  danger: "bg-danger-soft text-danger",
-};
 const STATUS_LABEL: Record<TaskStatus, MessageKey> = {
   inbox: "kanban.status.inbox",
   assigned: "kanban.status.assigned",
@@ -163,18 +149,6 @@ export interface MobileKanbanProps extends PhoneBoardInput {
 function shortTitle(t: TFunction, item: PhoneCard): string {
   const title = item.kind === "pipeline" && item.shown ? pipelineTitle(t, item.shown.pipeline) : item.card.titlePending ? t("kanban.untitled") : item.card.title;
   return title.length > 48 ? `${title.slice(0, 46).trimEnd()}…` : title;
-}
-
-/** An age on a card, with a unit (§3.4: "4m", "1h 5m"); a day or more reads
-    in days, as a task that has waited since yesterday does. */
-function cardAge(t: TFunction, seconds: number): string {
-  const total = Math.max(0, seconds);
-  if (total >= 86_400) return t("mobile2.kanban.ageDays", { count: Math.floor(total / 86_400) });
-  return humanizeDuration(blockAgeSeconds(total));
-}
-
-function ageText(t: TFunction, ms: number, nowMs: number): string {
-  return cardAge(t, (nowMs - ms) / 1000);
 }
 
 /* ── Long-press ─────────────────────────────────────────────────────────── */
@@ -373,17 +347,6 @@ function Agent({ file, working = false }: { file: FileEntry; working?: boolean }
 
 const Sep = () => <span aria-hidden className="shrink-0 opacity-60">·</span>;
 
-/** What a conversation that asks says besides its badge: its question when
-    it wrote one, else nothing — the badge already says the reason, once
-    (P2-8). */
-function askDetail(item: PhoneCard): string | null {
-  if (item.need?.kind !== "conversation") return null;
-  const file = item.need.member.file;
-  /* An agent that asked in prose ("Asks you"): the sentence that asks. */
-  const asked = item.need.state.badge === "ask" ? file.operatorAsk?.gist?.trim() : null;
-  return file.pendingQuestion?.questions?.[0]?.question?.trim() || asked || null;
-}
-
 /** What a conversation that asks nothing still has to say about itself: a
     stalled turn and a wall keep their words, in their tone, without the edge or
     the badge a reason gets (docs/design/needs-attention.md §3, reasons 4, 7). */
@@ -393,12 +356,6 @@ function quietState(t: TFunction, file: FileEntry | null, now: number): { text: 
   if (state.key === "stalled") return { text: statePhrase(t, state, now), tone: "font-semibold text-danger", stalled: true };
   if (state.key === "limit") return { text: statePhrase(t, state, now), tone: "font-semibold text-warning", stalled: false };
   return null;
-}
-
-/** How long the conversation has asked, with a unit. */
-function askAge(t: TFunction, item: PhoneCard): string | null {
-  if (item.need?.kind !== "conversation" || item.need.state.seconds === null) return null;
-  return cardAge(t, item.need.state.seconds);
 }
 
 /** A conversation that asks, on a task's card: who, what, and how long. */
@@ -440,45 +397,24 @@ function LooseLine({ item, now }: { item: PhoneCard; now: number }) {
 /** What agents do that the pipeline line does not already say (§3.4). */
 function AgentsLine({ item, nowMs, remote }: { item: PhoneCard; nowMs: number; remote: boolean }) {
   const { t } = useLocale();
-  const agents = item.agents;
-  if (!agents) return null;
-  /* A synced task has no local agents by design: the peer runs them, and its
-     lane above says so. The word "no agents yet" would contradict that lane,
-     so a remote card keeps the working count and the age and drops the word
-     (the desktop card does the same). */
-  /* The motion line already says "Working · N" for these agents, so the
-     count word would repeat the same fact; it stays when some agents idle. */
-  const loose = item.kind === "conversation" || item.kind === "flow";
-  const motionCountsAgents = !(loose && item.firstAgent?.agentActivity) && item.card.motion.key === "working"
-    && item.card.working > 0 && !cardWaitsForCpu(item.card.pipelines, item.card.working) && agents.conversations <= item.card.working;
-  const word = agents.conversations ? (motionCountsAgents ? null : t("mobile2.kanban.agents", { count: agents.conversations })) : remote ? null : t("mobile2.kanban.noAgents");
-  const showWorking = agents.working > 0 && item.card.motion.key !== "working";
-  const lead = Boolean(showWorking || word);
-  if (!lead && agents.atMs <= 0) return null;
+  const words = agentsWords(t, item, nowMs, remote);
+  if (!words) return null;
+  const { working, word, age } = words;
   return (
     <span data-phone-card-agents="" className="flex min-w-0 items-center gap-[5px] text-label tabular-nums text-muted">
-      {showWorking ? (
+      {working ? (
         <>
-          <span data-foot-working={agents.working} className="inline-flex shrink-0 items-center gap-1 font-semibold text-success">
+          <span data-foot-working={working} className="inline-flex shrink-0 items-center gap-1 font-semibold text-success">
             <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-success motion-safe:animate-pulse" />
-            {t("mobile2.kanban.working", { count: agents.working })}
+            {t("mobile2.kanban.working", { count: working })}
           </span>
-          {word || agents.atMs > 0 ? <Sep /> : null}
+          {word || age ? <Sep /> : null}
         </>
       ) : null}
       {word ? <span className="shrink-0">{word}</span> : null}
-      {agents.atMs > 0 ? <>{word ? <Sep /> : null}<span className="shrink-0">{agents.worked ? ageText(t, agents.atMs, nowMs) : t("kanban.editedAge", { age: ageText(t, agents.atMs, nowMs) })}</span></> : null}
+      {age ? <>{word ? <Sep /> : null}<span className="shrink-0">{age}</span></> : null}
     </span>
   );
-}
-
-function othersText(t: TFunction, item: PhoneCard): string | null {
-  const parts = [
-    item.others.needs ? t("mobile2.kanban.othersNeeds", { count: item.others.needs }) : null,
-    item.others.running ? t("mobile2.kanban.othersRunning", { count: item.others.running }) : null,
-    item.others.paused ? t("mobile2.kanban.othersPaused", { count: item.others.paused }) : null,
-  ].filter(Boolean);
-  return parts.length ? parts.join(" · ") : null;
 }
 
 /** Who cleared a card and how long ago: the muted line a cleared card keeps
@@ -564,7 +500,7 @@ function CardView({ item, now, project, remoteAgents, remote, onOpen, onOpenStag
   /* Under a state line the motion line is its sentence, so a lane row never quiets it. */
   const motion = loose && item.firstAgent?.agentActivity ? null : <TaskMotionLine finding={card.task?.finding} motion={card.motion} working={card.working} nowMs={nowMs} plain laneShown={Boolean(!state && item.shown && !loose)} taskTitle={card.holdTarget?.title} cpuWaiting={cardWaitsForCpu(card.pipelines, card.working)} />;
   /* The task's review row is already where a waiting round is answered. */
-  const answerRow = onAnswer && state && cardAnswers(state) && !(state.subject.kind === "form" && item.waitsOnPrototype) ? state : null;
+  const answerRow = onAnswer ? answerState(item, state) : null;
   /* The task's limit spend: passive marks on the state line, read into the face's one label. */
   const spendTask = item.kind === "task" && card.task && !remote ? card.task.id : null;
   const spendLabel = useTaskSpendLabel(spendTask);
@@ -626,7 +562,6 @@ function CardView({ item, now, project, remoteAgents, remote, onOpen, onOpenStag
     </>
   );
   const quiet = item.kind === "task" && item.finished && !item.need;
-  const tone = `${quiet ? QUIET : ""} ${item.edge ? EDGE[item.edge] : ""}${remote ? " remote-surface" : ""}`;
   /* Dismiss is a narrow icon column beside the face. Undo is a word, so it
      takes its own row under the face and never reserves width from the lines
      above it. */
@@ -634,11 +569,10 @@ function CardView({ item, now, project, remoteAgents, remote, onOpen, onOpenStag
   /* The task's prototype review has its own button under the face, so the
      card's one tap still opens the task and the review is one tap away. */
   const review = usePrototypeButton(item.kind === "task" ? card.task ?? null : null);
-  const framed = Boolean(onDismiss || undoRow || review || answerRow);
-  const className = framed ? `${BODY}${onDismiss ? "" : " pr-3"}${review || undoRow ? " pb-1" : ""}` : `${CARD} ${tone}`;
+  const { face: className, frame } = cardShell({ item, dismiss: Boolean(onDismiss), undo: Boolean(undoRow), review: Boolean(review), answer: Boolean(answerRow), remote: remote !== null });
   /* The phone draws no borders, so the remote card's tinted line joins the
      shadows its colour edge and its lift already write. */
-  const faceStyle = framed ? undefined : remote
+  const faceStyle = frame !== null ? undefined : remote
     ? { boxShadow: [colour ? colour.boxShadow : quiet ? null : "var(--shadow-1)", "inset 0 0 0 1px var(--remote-edge)"].filter(Boolean).join(", ") }
     : colour;
   const data = {
@@ -663,8 +597,8 @@ function CardView({ item, now, project, remoteAgents, remote, onOpen, onOpenStag
   return (
     <>
     <Pressable onLongPress={onLongPress} lift={lift} waits={item.reasons.length > 0 || item.waitsOnPrototype}>
-      {framed ? (
-        <div data-phone-card-frame={item.key} className={`${FRAME} ${review || answerRow || undoRow ? "flex-col" : ""} ${tone}`} style={colour}>
+      {frame !== null ? (
+        <div data-phone-card-frame={item.key} className={frame} style={colour}>
           {onDismiss ? <div className="flex w-full min-w-0 items-stretch">{face}
             <button
               type="button"

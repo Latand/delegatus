@@ -537,3 +537,15 @@ export function catalogContinuation(
   }
   return rows;
 }
+
+/** The word on a conversation's badge, by the reason it asks. */
+export const BADGE_LABEL = {
+  question: "mobile2.board.badgeQuestion",
+  plan: "mobile2.board.badgePlan",
+  decision: "mobile2.board.badgeDecision",
+  permission: "attention.decisionPermission",
+  delivery: "needs.delivery",
+  launch: "needs.launch",
+  memory: "needs.memory",
+  ask: "needs.ask",
+} as const;
