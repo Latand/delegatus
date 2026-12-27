@@ -398,6 +398,102 @@ test.each(otherStores)("$name fences every missing index in operator-shaped stat
   }
 });
 
+test("the sweep tool creates complete retention stores and leaves repair to Viewer activation", () => {
+  const sandbox = ownershipSandbox();
+  const directory = path.join(sandbox.home, ".config", "delegatus", "state");
+  const run = (owner: "tool" | "viewer", source: string) => {
+    const child = Bun.spawnSync({
+      cmd: [process.execPath, "--preload", OWNERSHIP_PRELOAD, "-e", source],
+      cwd: path.resolve(import.meta.dir, "../../.."),
+      env: { ...sandbox.environment(), LLV_STATE_DIR: directory, LLV_STATE_OWNER: owner },
+      stdout: "pipe", stderr: "pipe",
+    });
+    expect(child.exitCode, child.stderr.toString()).toBe(0);
+  };
+  const open = `
+    import path from "node:path";
+    import { TemporaryDataStore } from "./src/lib/runtime/temporaryDataStore";
+    import { AttemptProtectionInventory } from "./src/lib/runtime/attemptProtectionInventory";
+    const original = path.join(process.env.LLV_STATE_DIR, "attempt");
+    const temporary = new TemporaryDataStore();
+    const inventories = [original, original + "-moved"].map(dir => new AttemptProtectionInventory(dir, "v1", original));
+  `;
+  const close = "temporary.close(); for (const inventory of inventories) inventory.close();";
+  try {
+    run("tool", open + `
+      temporary.register({ directory: original, scope: process.env.LLV_STATE_DIR, kind: "journal",
+        owner: "fixture", identity: "v1", adoptedAt: 1, checkedAt: 2, bytes: 42, reason: "pending" });
+      temporary.namespace(original, "journals");
+      for (const [i, inventory] of inventories.entries()) {
+        const dir = i ? original + "-moved" : original;
+        inventory.record(dir, "v1", true, [path.join(dir, "child")],
+          new Map([[path.join(dir, "marker"), { version: "v1", content: Buffer.from("keep") }]]));
+      }
+    ` + close);
+    const root = path.join(directory, "attempt-protection");
+    const bindings = fs.readdirSync(root);
+    expect(bindings).toHaveLength(1);
+    const binding = path.join(root, bindings[0]!);
+    const stores = [
+      { file: path.join(directory, "temporary-data.sqlite"), names: ["candidates_due", "namespaces_due"] },
+      { file: path.join(binding, "root.sqlite"), names: ["pending"] },
+      { file: path.join(binding, "quarantine.sqlite"), names: ["pending"] },
+    ].map(({ file, names }) => {
+      const declared = indexes(file);
+      expect(declared.map(index => index.name)).toEqual(names);
+      const before = data(file);
+      const db = new Database(file);
+      try { for (const { name } of declared) db.exec(`DROP INDEX "${name}"`); } finally { db.close(); }
+      return { file, before, declared };
+    });
+
+    run("tool", open + close);
+    run("tool", `
+      import { checkStateDatabasesAtActivation } from "./src/lib/state/durability";
+      try { checkStateDatabasesAtActivation(process.env.LLV_STATE_DIR); throw new Error("unexpected activation"); }
+      catch (error) { if (error.name !== "StateStartupMutationRefused") throw error; }
+    `);
+    for (const { file, before } of stores) {
+      expect(indexes(file)).toEqual([]);
+      expect(data(file)).toBe(before);
+    }
+    run("viewer", `
+      import { checkStateDatabasesBeforeStores } from "./src/lib/viewerInstrumentation";
+      await checkStateDatabasesBeforeStores(process.env.LLV_STATE_DIR);
+    `);
+    for (const { file, before, declared } of stores) {
+      expect(indexes(file)).toEqual(declared);
+      expect(data(file)).toBe(before);
+    }
+  } finally { sandbox.release(); }
+});
+
+test("activation isolates a damaged inventory and leaves absent or linked retention files alone", async () => {
+  const { checkStateDatabasesAtActivation } = await import("./durability");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "retention-activation-"));
+  const root = path.join(directory, "attempt-protection", "a".repeat(64));
+  const damaged = path.join(root, "root.sqlite");
+  const quarantine = path.join(root, "quarantine.sqlite");
+  const sibling = path.join(directory, "attempt-protection", "b".repeat(64));
+  try {
+    fs.mkdirSync(root, { recursive: true });
+    fs.mkdirSync(sibling);
+    fs.writeFileSync(damaged, "damaged");
+    const db = new Database(quarantine, { create: true });
+    try { db.exec("CREATE TABLE directories(file TEXT PRIMARY KEY, version TEXT, readable INTEGER)"); }
+    finally { db.close(); }
+    const outside = path.join(directory, "unrelated.sqlite");
+    fs.copyFileSync(quarantine, outside);
+    fs.linkSync(outside, path.join(sibling, "root.sqlite"));
+    checkStateDatabasesAtActivation(directory);
+    expect(fs.readFileSync(damaged, "utf8")).toBe("damaged");
+    expect(indexes(quarantine).map(row => row.name)).toEqual(["pending"]);
+    expect(indexes(outside)).toEqual([]);
+    expect(fs.existsSync(path.join(sibling, "quarantine.sqlite"))).toBe(false);
+    expect(fs.existsSync(path.join(directory, "temporary-data.sqlite"))).toBe(false);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
 const fixtureSources: Record<string, string[]> = {
   state: [
     "lib/state/sqliteStateStore.ts", "lib/state/pipelineControllerIndex.ts", "lib/state/capacityQueue.ts",

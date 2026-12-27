@@ -2,9 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import type { Database } from "bun:sqlite";
-import { mayRunStateStartupMutation } from "../stateOwnership";
+import { initializeRetentionSchema } from "./retentionSchema";
 import { statePath } from "../configDir";
 
+export const ATTEMPT_PROTECTION_INDEXES = "CREATE INDEX IF NOT EXISTS pending ON directories(file) WHERE version IS NULL";
 export type ProtectionMarker = { version: string; content?: Buffer };
 const inventoryRoot = (original: string) => statePath("attempt-protection", createHash("sha256").update(original).digest("hex"));
 const filename = (directory: string, original = directory) => path.join(inventoryRoot(original), directory === original ? "root.sqlite" : "quarantine.sqlite");
@@ -31,10 +32,10 @@ export class AttemptProtectionInventory {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     this.db = openInventory(file);
     fs.chmodSync(file, 0o600);
-    this.db.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-2048; CREATE TABLE IF NOT EXISTS binding(version TEXT); CREATE TABLE IF NOT EXISTS directories(file TEXT PRIMARY KEY, version TEXT, readable INTEGER); CREATE TABLE IF NOT EXISTS markers(file TEXT PRIMARY KEY, version TEXT NOT NULL, content BLOB)");
-    if (mayRunStateStartupMutation(path.dirname(file))) {
-      this.db.exec("CREATE INDEX IF NOT EXISTS pending ON directories(file) WHERE version IS NULL");
-    }
+    this.db.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-2048");
+    initializeRetentionSchema(this.db, `CREATE TABLE IF NOT EXISTS binding(version TEXT);
+      CREATE TABLE IF NOT EXISTS directories(file TEXT PRIMARY KEY, version TEXT, readable INTEGER);
+      CREATE TABLE IF NOT EXISTS markers(file TEXT PRIMARY KEY, version TEXT NOT NULL, content BLOB)`, ATTEMPT_PROTECTION_INDEXES);
     const old = this.db.query<{ version: string }, []>("SELECT version FROM binding").get();
     if (old?.version !== binding) this.db.transaction(() => {
       this.db.exec("DELETE FROM directories; DELETE FROM markers; DELETE FROM binding");

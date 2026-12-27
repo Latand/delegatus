@@ -2,8 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Database } from "bun:sqlite";
 import { statePath } from "@/lib/configDir";
-import { assertNotOperatorStateUnderTest, mayRunStateStartupMutation } from "@/lib/stateOwnership";
+import { assertNotOperatorStateUnderTest } from "@/lib/stateOwnership";
 import { assertRetentionTestPath } from "@/lib/retentionTestSafety";
+import { initializeRetentionSchema } from "./retentionSchema";
+
+export const TEMPORARY_DATA_INDEXES = `CREATE INDEX IF NOT EXISTS candidates_due ON candidates(checkedAt,directory);
+  CREATE INDEX IF NOT EXISTS namespaces_due ON namespaces(checkedAt,directory)`;
 
 export type TemporaryDataKind = "lane-evidence" | "agent-evidence" | "journal" | "ownerless-copy" | "legacy-attempt-copy";
 export type TemporaryDataCandidate = {
@@ -23,16 +27,12 @@ export class TemporaryDataStore {
     const sqlite = process.getBuiltinModule("bun:sqlite") as typeof import("bun:sqlite");
     this.db = new sqlite.Database(filename, { create: true });
     this.db.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL");
-    this.db.exec(`CREATE TABLE IF NOT EXISTS candidates (
+    initializeRetentionSchema(this.db, `CREATE TABLE IF NOT EXISTS candidates (
       directory TEXT PRIMARY KEY, scope TEXT NOT NULL, kind TEXT NOT NULL, owner TEXT NOT NULL,
       identity TEXT NOT NULL, adoptedAt REAL NOT NULL, checkedAt REAL NOT NULL, bytes REAL NOT NULL, reason TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS namespaces(directory TEXT PRIMARY KEY,kind TEXT NOT NULL,owner TEXT NOT NULL,cursor TEXT NOT NULL,checkedAt REAL NOT NULL);
       CREATE TABLE IF NOT EXISTS agent_bindings(hash TEXT PRIMARY KEY,launchId TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)`);
-    if (mayRunStateStartupMutation(path.dirname(filename))) {
-      this.db.exec(`CREATE INDEX IF NOT EXISTS candidates_due ON candidates(checkedAt,directory);
-        CREATE INDEX IF NOT EXISTS namespaces_due ON namespaces(checkedAt,directory)`);
-    }
+      CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)`, TEMPORARY_DATA_INDEXES);
     fs.chmodSync(filename, 0o600);
   }
   close() { this.db.close(); }

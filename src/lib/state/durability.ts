@@ -5,6 +5,8 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
+import { ATTEMPT_PROTECTION_INDEXES } from "@/lib/runtime/attemptProtectionInventory";
+import { TEMPORARY_DATA_INDEXES } from "@/lib/runtime/temporaryDataStore";
 
 import { databaseFileIdentity, databaseSwapMarker } from "./currentDatabase";
 import { legacyRollbackMirrorBudget, type RollbackMirrorStep } from "./checkpointRollbackMirrors";
@@ -832,6 +834,31 @@ export function recoverSchemaSetAside(
 
 type DatabaseCheckProgress = (done: number, total: number) => void;
 
+// Only the sweep helper opens these stores in normal operation. Repair them
+// in the activation worker without creating absent files or rebinding a walk
+// to a guessed directory/version, which would erase its saved progress.
+function repairRetentionIndexes(stateDirectory: string) {
+  function repair(file: string, indexes: string) {
+    try {
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.nlink !== 1) return;
+      const db = observeSqlite(new (sqliteDatabase())(file, { readwrite: true }), "state-durability");
+      try { db.exec(indexes); } finally { db.close(); }
+    } catch (error) {
+      console.error(`[state durability] ${path.basename(file)} index repair failed: ${errorText(error)}`);
+    }
+  }
+  repair(path.join(stateDirectory, "temporary-data.sqlite"), TEMPORARY_DATA_INDEXES);
+  const root = path.join(stateDirectory, "attempt-protection");
+  if (!fs.lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return;
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !/^[a-f0-9]{64}$/.test(entry.name)) continue;
+    for (const file of ["root.sqlite", "quarantine.sqlite"]) {
+      repair(path.join(root, entry.name, file), ATTEMPT_PROTECTION_INDEXES);
+    }
+  }
+}
+
 /** Check every state database before any store opens one. Returns the
     fallbacks taken; each is already recorded durably. */
 export function checkStateDatabasesAtActivation(
@@ -859,6 +886,8 @@ export function checkStateDatabasesAtActivation(
     }
     onDatabaseChecked?.(index + 1, databases.length);
   }
+  try { repairRetentionIndexes(stateDirectory); }
+  catch (error) { console.error(`[state durability] inventory discovery failed: ${errorText(error)}`); }
   return incidents;
 }
 
