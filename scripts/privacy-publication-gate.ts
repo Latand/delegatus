@@ -1167,12 +1167,7 @@ function argumentValue(arguments_: string[], flag: string): string | undefined {
 }
 
 function gitPaths(repository: string, arguments_: string[]): { error: boolean; paths: string[] } {
-  const result = Bun.spawnSync({
-    cmd: ["git", "-C", repository, ...arguments_],
-    env: withoutUnsupportedApiCredentials(process.env),
-    stderr: "pipe",
-    stdout: "pipe",
-  });
+  const result = spawnCommitInputGit(repository, arguments_);
   if (result.exitCode !== 0) return { error: true, paths: [] };
   return {
     error: false,
@@ -1185,7 +1180,7 @@ type PublicationRange = { base: string; error: boolean; notices: string[] };
 /** Resolve in the inspection repository, which may lag the trusted checkout. */
 function publicationRange(repository: string, requestedBase: string): PublicationRange {
   const git = (args: string[], fetching = false) => Bun.spawnSync({
-    cmd: ["git", "-C", repository, ...args],
+    cmd: ["git", "--no-replace-objects", "-C", repository, ...args],
     env: { ...withoutUnsupportedApiCredentials(process.env), GIT_TERMINAL_PROMPT: "0" },
     stdout: "pipe", stderr: "pipe", timeout: fetching ? 30_000 : 10_000,
   });
@@ -2253,12 +2248,7 @@ function assetExistsInTrustedBase(
   if (relativeManifest === "" || relativeManifest === ".." || relativeManifest.startsWith(`..${sep}`) || isAbsolute(relativeManifest)) {
     return false;
   }
-  const result = Bun.spawnSync({
-    cmd: ["git", "-C", inspectionRoot, "show", `${trustedBase}:${relativeManifest.split(sep).join("/")}`],
-    env: withoutUnsupportedApiCredentials(process.env),
-    stderr: "pipe",
-    stdout: "pipe",
-  });
+  const result = spawnCommitInputGit(inspectionRoot, ["show", `${trustedBase}:${relativeManifest.split(sep).join("/")}`]);
   if (result.exitCode !== 0) return false;
   try {
     const manifest = JSON.parse(result.stdout.toString()) as { assets?: unknown; schemaVersion?: unknown };
@@ -2833,58 +2823,47 @@ export function commitMessageAddressReview(message: string, squashAddresses?: re
   return { attributable: [...attributable], exempt: [...exempt] };
 }
 
-/* The commits the branch adds, newest first, one full hash per line. A hash
-   holds no newline, so this read has no boundary to guess at — which is why
-   the messages are fetched one at a time below rather than packed into this
-   same stream. `--no-abbrev-commit` neutralises a checkout that configured
-   `log.abbrevCommit`, and the shape check is what makes each hash safe to
-   hand back to git as an argument. */
-function branchCommitHashes(repository: string, base: string): string[] | undefined {
-  const result = Bun.spawnSync({
-    cmd: ["git", "-C", repository, "log", "--no-abbrev-commit", "--format=%H", `${base}..HEAD`],
-    env: withoutUnsupportedApiCredentials(process.env),
-    stderr: "pipe",
-    stdout: "pipe",
-  });
-  if (result.exitCode !== 0) return undefined;
-  const hashes = result.stdout.toString().split("\n").filter((line) => line !== "");
-  return hashes.every((hash) => COMMIT_HASH.test(hash)) ? hashes : undefined;
-}
+type BranchCommit = { commit: string; headers: Buffer; message: string };
+type BranchCommits = BranchCommit[] | "range unreadable" | "framed messages unreadable";
 
-/* cat-file frames each raw commit with its byte length. Message contents can
-   contain any delimiter or resemble a hash without becoming a new record. */
-function branchCommitMessages(repository: string, commits: string[]): Map<string, string> | undefined {
-  if (commits.length === 0) return new Map();
-  const result = Bun.spawnSync({
-    cmd: ["git", "--no-replace-objects", "-C", repository, "cat-file", "--batch"],
-    stdin: Buffer.from(commits.join("\n") + "\n"),
-    env: withoutUnsupportedApiCredentials(process.env), stderr: "pipe", stdout: "pipe",
-  });
-  if (result.exitCode !== 0) return undefined;
-  const messages = new Map<string, string>();
+// Read the original objects once for both reviews. Formatted Git identities
+// discard whitespace before the mailbox, even with transcoding disabled.
+function branchCommits(repository: string, base: string): BranchCommits {
+  const range = spawnCommitInputGit(repository, ["rev-list", `${base}..HEAD`]);
+  if (range.exitCode !== 0) return "range unreadable";
+  const commits = range.stdout.toString().split("\n").filter(Boolean);
+  if (!commits.every(hash => COMMIT_HASH.test(hash))) return "range unreadable";
+  if (!commits.length) return [];
+
+  // cat-file frames each raw commit with its byte length. Message contents can
+  // contain any delimiter or resemble a hash without becoming a new record.
+  const result = spawnCommitInputGit(repository, ["cat-file", "--batch"], undefined, Buffer.from(commits.join("\n") + "\n"));
+  if (result.exitCode !== 0) return "framed messages unreadable";
+  const records: BranchCommit[] = [];
   const bytes = result.stdout;
   let cursor = 0;
   for (const commit of commits) {
     const headerEnd = bytes.indexOf(10, cursor);
-    if (headerEnd < 0) return undefined;
+    if (headerEnd < 0) return "framed messages unreadable";
     const header = bytes.subarray(cursor, headerEnd).toString("ascii");
     const match = /^([0-9a-f]{40,64}) commit (0|[1-9][0-9]*)$/.exec(header);
-    if (!match || match[1] !== commit) return undefined;
+    if (!match || match[1] !== commit) return "framed messages unreadable";
     const size = Number(match[2]);
     cursor = headerEnd + 1;
-    if (!Number.isSafeInteger(size) || size > bytes.length - cursor - 1 || bytes[cursor + size] !== 10) return undefined;
+    if (!Number.isSafeInteger(size) || size > bytes.length - cursor - 1 || bytes[cursor + size] !== 10) return "framed messages unreadable";
     const body = bytes.subarray(cursor, cursor + size);
     const messageStart = body.indexOf("\n\n");
-    if (messageStart < 0) return undefined;
+    if (messageStart < 0) return "framed messages unreadable";
     // git log transcodes declared legacy encodings. Raw object bytes must
     // never silently replace their characters and hide a known value.
-    const encoding = /^encoding (.+)$/m.exec(body.subarray(0, messageStart).toString("ascii"))?.[1];
-    if (encoding && !/^utf-?8$/i.test(encoding)) return undefined;
+    const headers = body.subarray(0, messageStart + 1);
+    const encoding = /^encoding (.+)$/m.exec(headers.toString("ascii"))?.[1];
+    if (encoding && !/^utf-?8$/i.test(encoding)) return "framed messages unreadable";
     // git log --format=%B appended a newline; preserve that inspection input.
-    messages.set(commit, body.subarray(messageStart + 2).toString("utf8") + "\n");
+    records.push({ commit, headers, message: body.subarray(messageStart + 2).toString("utf8") + "\n" });
     cursor += size + 1;
   }
-  return cursor === bytes.length ? messages : undefined;
+  return cursor === bytes.length ? records : "framed messages unreadable";
 }
 
 /**
@@ -2914,21 +2893,17 @@ export function commitMessageFindings(
   notices?: string[],
   landed?: LandedPushEvidence,
 ): Map<FindingClass, number> {
+  return reviewMessages(branchCommits(repository, base), notices, landed);
+}
+
+function reviewMessages(commits: BranchCommits, notices?: string[], landed?: LandedPushEvidence) {
   const findings = new Map<FindingClass, number>();
-  const commits = branchCommitHashes(repository, base);
-  if (commits === undefined) {
+  if (typeof commits === "string") {
     addFinding(findings, "inspection_error");
-    notices?.push("commit_message: range unreadable");
+    notices?.push(`commit_message: ${commits}`);
     return findings;
   }
-  const messages = branchCommitMessages(repository, commits);
-  if (messages === undefined) {
-    addFinding(findings, "inspection_error");
-    notices?.push("commit_message: framed messages unreadable");
-    return findings;
-  }
-  for (const commit of commits) {
-    const message = messages.get(commit)!;
+  for (const { commit, message } of commits) {
     const messageFindings = sensitiveClasses(message);
     if (messageFindings.has("email_address")) {
       const { attributable, exempt } = commitMessageAddressReview(message, landedSquashAddresses(landed, commit));
@@ -2955,6 +2930,7 @@ export function commitMessageFindings(
 export type MergeBoundaryReview = { findings: Map<FindingClass, number>; notices: string[] };
 
 type CommitIdentity = {
+  approved: boolean;
   address: string;
   commit: string;
   field: "author" | "committer";
@@ -3012,33 +2988,55 @@ function isForgeComposerAddress(address: string, identity: CommitIdentity, signe
   return composed && isForgeComposerIdentityAddress(address, identity);
 }
 
-/** Each distinct identity git recorded on the commits the merge will squash. */
-function branchIdentities(repository: string, base: string): CommitIdentity[] | undefined {
-  const result = Bun.spawnSync({
-    cmd: ["git", "-C", repository, "log", "--encoding=none", "--format=%H%x00%P%x00%an%x00%ae%x00%cn%x00%ce", `${base}..HEAD`],
-    env: withoutUnsupportedApiCredentials(process.env),
-    stderr: "pipe",
-    stdout: "pipe",
-  });
-  if (result.exitCode !== 0) return undefined;
+function recordedIdentity(line: Buffer, field: CommitIdentity["field"], commit: string, parentCount: number): CommitIdentity | undefined {
+  const start = field.length + 1;
+  const open = line.indexOf("<", start);
+  if (open <= start || line[open - 1] !== 32) return undefined;
+  const close = line.indexOf(">", open + 1);
+  if (close < 0 || line[close + 1] !== 32 || line.includes(0)) return undefined;
+
+  // Remove exactly the one space belonging to " <". Any additional space
+  // belongs to the recorded name and changes the digest before UTF-8 decoding.
+  const name = line.subarray(start, open - 1);
+  const address = line.subarray(open + 1, close);
+  const approved = name.length + 1 + address.length === approvedIdentity.length
+    && createHash("sha256").update(name).update("\0").update(address).digest("hex") === approvedIdentity.sha256;
+  return { approved, commit, field, parentCount, name: name.toString("utf8"), address: address.toString("utf8") };
+}
+
+/** Each distinct identity Git recorded on the commits the merge will squash. */
+function branchIdentities(commits: BranchCommits): CommitIdentity[] | undefined {
+  if (typeof commits === "string") return undefined;
   const identities: CommitIdentity[] = [];
-  /* An identity carries no newline — git refuses to record one — so a commit
-     is a line and its six fields are NUL-separated within it. */
-  for (const line of result.stdout.toString().split("\n")) {
-    if (line === "") continue;
-    const [commit, parents, authorName, authorAddress, committerName, committerAddress] = line.split("\0");
-    if (committerAddress === undefined) return undefined;
-    const parentCount = parents === "" ? 0 : parents.split(" ").length;
-    const sameIdentity = committerName === authorName && committerAddress === authorAddress;
-    /* Equal identities compose one finding. The forge mailbox is
-       field-sensitive, so represent that pair as its committer record. */
-    if (sameIdentity && isForgeComposerMailbox(committerAddress)) {
-      identities.push({ address: committerAddress, commit, field: "committer", name: committerName, parentCount });
-      continue;
+  for (const { commit, headers } of commits) {
+    let parentCount = 0;
+    let author: CommitIdentity | undefined;
+    let committer: CommitIdentity | undefined;
+    for (let start = 0; start < headers.length;) {
+      const end = headers.indexOf(10, start);
+      if (end < 0) return undefined;
+      const line = headers.subarray(start, end);
+      start = end + 1;
+      if (line.indexOf("parent ") === 0) parentCount++;
+      if (line.indexOf("author ") === 0) {
+        if (author) return undefined;
+        author = recordedIdentity(line, "author", commit, parentCount);
+        if (!author) return undefined;
+      }
+      if (line.indexOf("committer ") === 0) {
+        if (committer) return undefined;
+        committer = recordedIdentity(line, "committer", commit, parentCount);
+        if (!committer) return undefined;
+      }
     }
-    identities.push({ address: authorAddress, commit, field: "author", name: authorName, parentCount });
-    if (sameIdentity) continue;
-    identities.push({ address: committerAddress, commit, field: "committer", name: committerName, parentCount });
+    if (!author || !committer) return undefined;
+    // Equal identities compose one finding. Only the forge mailbox needs
+    // the committer record for its field-sensitive signature check.
+    if (author.name === committer.name && author.address === committer.address) {
+      identities.push(isForgeComposerMailbox(committer.address) ? committer : author);
+    } else {
+      identities.push(author, committer);
+    }
   }
   return identities;
 }
@@ -3052,9 +3050,8 @@ function composedAttributionMessage(identity: CommitIdentity): string {
 
 let approvedPolicy: typeof knownValues | undefined;
 
-function identityPolicy({ name, address }: CommitIdentity) {
-  const pair = `${name}\0${address}`;
-  if (pair.length !== approvedIdentity.length || fingerprintWindowDigest(pair) !== approvedIdentity.sha256) return knownValues;
+function identityPolicy({ name, address, approved }: CommitIdentity) {
+  if (!approved) return knownValues;
   if (approvedPolicy) return approvedPolicy;
 
   // The raw pair fixes the entire composed text, including the repeated login.
@@ -3101,9 +3098,13 @@ function identityPolicy({ name, address }: CommitIdentity) {
  * merge-boundary identity path, and it widens nothing else.
  */
 export function mergeBoundaryReview(repository: string, base: string, signedLanded?: readonly string[]): MergeBoundaryReview {
+  return reviewIdentities(branchCommits(repository, base), signedLanded);
+}
+
+function reviewIdentities(commits: BranchCommits, signedLanded?: readonly string[]): MergeBoundaryReview {
   const findings = new Map<FindingClass, number>();
   const notices: string[] = [];
-  const identities = branchIdentities(repository, base);
+  const identities = branchIdentities(commits);
   if (identities === undefined) {
     addFinding(findings, "inspection_error");
     /* A failure of this check names itself too. It is one of two reads behind
@@ -3186,13 +3187,14 @@ export function runPublicationGate(arguments_: string[], landed?: LandedPushEvid
     pathFindings.set("inspection_error", (pathFindings.get("inspection_error") ?? 0) + 1);
   }
   if (arguments_.includes("--check-commits")) {
-    for (const [finding, count] of commitMessageFindings(inspectionRoot, trustedBase, notices, landed)) {
+    const commits = branchCommits(inspectionRoot, trustedBase);
+    for (const [finding, count] of reviewMessages(commits, notices, landed)) {
       pathFindings.set(finding, (pathFindings.get(finding) ?? 0) + count);
     }
     /* The branch commits publish their messages when they are pushed; the merge
        publishes a commit composed from their identities. Both are the commit
        surface, so one flag reads both. */
-    const boundary = mergeBoundaryReview(inspectionRoot, trustedBase, landed?.signedCommits);
+    const boundary = reviewIdentities(commits, landed?.signedCommits);
     for (const [finding, count] of boundary.findings) {
       pathFindings.set(finding, (pathFindings.get(finding) ?? 0) + count);
     }
