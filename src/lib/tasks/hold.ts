@@ -41,12 +41,15 @@ export function readTaskHold(value: unknown, now: string, by: TaskHold["by"], pr
   const kind: TaskHoldKind = known ? normalized as TaskHoldKind : "unstated";
   if (!known && raw.kind !== undefined) notes?.push(`Unknown hold kind ${JSON.stringify(raw.kind)} normalized to unstated.`);
   const ref = typeof raw.ref === "number" && Number.isSafeInteger(raw.ref) && raw.ref > 0 ? String(raw.ref) : (typeof raw.ref === "string" ? raw.ref : "");
-  const until = (kind === "limit" || kind === "postponed") ? iso(raw.until) : undefined;
-  if (raw.until !== undefined && kind !== "limit" && kind !== "postponed") {
+  const until = HOLD_UNTIL_KINDS.includes(kind) ? iso(raw.until) : undefined;
+  if (raw.until !== undefined && !HOLD_UNTIL_KINDS.includes(kind)) {
     notes?.push(`hold.until ignored for hold kind "${kind}"; only limit and postponed store until. Use dueAt for the task deadline.`);
   }
+  if (ref && !HOLD_REF_KINDS.includes(kind)) {
+    notes?.push(`hold.ref ignored for hold kind "${kind}". Use operator, task, pr, issue or external to store a reference.`);
+  }
   return { kind, note: sentence(raw.note), since: previous?.since ?? now, by,
-    ...(["operator", "task", "pr", "issue", "external"].includes(kind) && ref ? { ref } : {}),
+    ...(HOLD_REF_KINDS.includes(kind) && ref ? { ref } : {}),
     ...(until ? { until } : {}), ...(by === "agent" && conversationId ? { conversationId } : {}) };
 }
 
@@ -59,8 +62,8 @@ export function storedTaskHold(value: unknown, notes?: string[]): TaskHold | und
   return readTaskHold(raw, since, raw.by, undefined, sentence(raw.conversationId) || undefined, notes);
 }
 
-const HOLD_REF_KINDS: readonly TaskHoldKind[] = ["operator", "task", "pr", "issue", "external"];
-const HOLD_UNTIL_KINDS: readonly TaskHoldKind[] = ["limit", "postponed"];
+export const HOLD_REF_KINDS: readonly TaskHoldKind[] = ["operator", "task", "pr", "issue", "external"];
+export const HOLD_UNTIL_KINDS: readonly TaskHoldKind[] = ["limit", "postponed"];
 
 /** The ref and date a hold editor shows for a kind: the stored hold's own while
     its kind is unchanged, nothing once the kind moves, so a PR number never

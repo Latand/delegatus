@@ -35,17 +35,18 @@ completeOrchestratorSeatIntent({ project: PROJECT, clientRequestId: "due-seat", 
 
 for (const kind of ["external", "resource", "limit", "postponed", "banana"] as const) {
   for (const supplied of [true, false]) {
-    test(`MCP and HTTP report ignored hold dates for ${kind}, until supplied: ${supplied}`, async () => {
+    test(`MCP and HTTP report ignored hold fields for ${kind}, both fields supplied: ${supplied}`, async () => {
       const now = "2026-10-23T12:00:00.000Z";
       const until = "2026-10-24T12:00:00.000Z";
       const dueAt = "2026-10-25T12:00:00.000Z";
       const key = `hold-date-${kind}-${supplied}`;
       const supported = kind === "limit" || kind === "postponed";
       const normalized = kind === "banana" ? "unstated" : kind;
-      const hold = { kind, note: "Wait for dependency", ...(supplied ? { until } : {}) };
+      const hold = { kind, note: "Wait for dependency", ...(supplied ? { until, ref: "dependency" } : {}) };
       const notes = [
         ...(kind === "banana" ? ['Unknown hold kind "banana" normalized to unstated.'] : []),
         ...(supplied && !supported ? [`hold.until ignored for hold kind "${normalized}"; only limit and postponed store until. Use dueAt for the task deadline.`] : []),
+        ...(supplied && kind !== "external" ? [`hold.ref ignored for hold kind "${normalized}". Use operator, task, pr, issue or external to store a reference.`] : []),
       ];
       const receipts = new SqliteMcpReceiptStore(path.join(sandbox, `${key}.sqlite`));
       const server = createViewerMcpServer(createMcpToolService(viewerMcpBindings(), receipts));
@@ -65,6 +66,7 @@ for (const kind of ["external", "resource", "limit", "postponed", "banana"] as c
         expect(created.ok).toBe(true);
         const createdHold = created.task.hold;
         if (!createdHold) throw new Error("create_task omitted the requested hold");
+        expect(createdHold.ref).toBe(supplied && kind === "external" ? "dependency" : undefined);
         expect(createdHold.kind).toBe(normalized);
         expect(createdHold.until).toBe(supplied && supported ? until : undefined);
         expect(created.task.dueAt).toBe(dueAt);
