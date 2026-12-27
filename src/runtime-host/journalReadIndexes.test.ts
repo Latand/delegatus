@@ -9,7 +9,7 @@ import { SESSION_HOST_EXPIRY, SESSION_HOST_EXPIRY_BY_EDGE } from "./journalSessi
 
 const NOW = 2_000_000_000;
 const READ_INDEXES = ["outbox_state_sequence", "operations_event_sequence", "operations_projection_pending",
-  "entities_kind_stamp", "entities_edge_child"];
+  "operations_stop_requests", "entities_kind_stamp", "entities_edge_child"];
 
 function sandbox(name: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `llv-journal-read-${name}-`));
@@ -41,12 +41,16 @@ test("compaction after every append retires operations and outbox rows by index,
     const db = dbOf(journal);
     const captured: string[] = [];
     const query = db.query.bind(db);
+    const exec = db.exec.bind(db);
     db.query = ((sql: string) => { captured.push(sql); return query(sql); }) as typeof db.query;
+    db.exec = ((sql: string) => { captured.push(sql); return exec(sql); }) as typeof db.exec;
     try {
       for (let i = 0; i < 6; i++) journal.append({ scope: runtimeScope("flow", `flow-${i}`), kind: "flow.ready", payload: {} });
-    } finally { db.query = query; }
-    const compaction = [...new Set(captured)].filter(sql => /^\s*(DELETE FROM (operations|outbox)|SELECT COUNT\(\*\) AS count FROM operations)/.test(sql));
-    expect(compaction.length).toBe(3);
+    } finally { db.query = query; db.exec = exec; }
+    // The last one is the search for stops admitted without a boundary.
+    const compaction = [...new Set(captured)].filter(sql =>
+      /^\s*(DELETE FROM (operations|outbox)|SELECT COUNT\(\*\) AS count FROM operations|INSERT INTO outbox[^]*FROM operations)/.test(sql));
+    expect(compaction.length).toBe(4);
     for (const sql of compaction) {
       const steps = plan(db, sql);
       expect(steps.filter(step => /^SCAN (operations|outbox)$/.test(step)), sql).toEqual([]);

@@ -618,12 +618,16 @@ const operationRetryIndexes = declaredIndexes([
    its receipt count walked the whole outbox and every operation row; an
    operation's event_seq is stored after its request and receipt JSON, so the
    walk also followed each row's overflow chain. That was 46 MB of page-cache
-   reads per appended event. */
+   reads per appended event. The search for stops admitted without an intent
+   boundary parsed every operation's request as well. */
 const compactionIndexes = declaredIndexes([
   `CREATE INDEX IF NOT EXISTS outbox_state_sequence ON outbox(state, event_seq)`,
   `CREATE INDEX IF NOT EXISTS operations_event_sequence ON operations(event_seq)`,
   `CREATE INDEX IF NOT EXISTS operations_projection_pending
         ON operations(event_seq) WHERE projection_pending IS NOT NULL`,
+  // The predicate is spelled as retainLegacyStopAdmissions spells it.
+  `CREATE INDEX IF NOT EXISTS operations_stop_requests
+        ON operations(event_seq) WHERE json_extract(request_json, '$.kind') IN ('kill', 'interrupt')`,
 ]);
 
 /** Positive native-turn evidence for a session entity: a recorded sighting, an
