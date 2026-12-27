@@ -22,6 +22,8 @@ import { ReceiptChip } from "@/components/runtime/ReceiptChip";
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
 import { Viewer } from "@/components/Viewer";
 import { ViewerStart } from "@/components/ViewerStart";
+import { resetFilesClientCacheForTests } from "@/hooks/useFiles";
+import { FILES_SNAPSHOT_VERSION, memoryFilesSnapshotStore } from "@/lib/client/filesSnapshotStore";
 import { firstPhoneCards } from "./firstPhoneCards";
 import { refreshTeamView, setTeamViewForTests } from "@/components/team/teamClient";
 import { TeamPage } from "@/components/team/TeamPage";
@@ -1552,6 +1554,17 @@ if (WORKSPACES) {
 const serverFetch = window.fetch.bind(window);
 const firstLinks = new URLSearchParams(location.search).get("first-links");
 const dashboardRead = firstLinks && new Promise<void>(resolve => Object.assign(window, { releaseDashboard: resolve }));
+const savedList = WORKSPACE_PARAMS.has("saved-list");
+const savedBoard = firstLinks === "saved" ? {
+  files: savedList ? kanbanFiles.slice(0, 1) : [], flows: [], pipelines: [],
+  ...(savedList ? { projectCatalog: [{ project: PROJECT, conversations: 1, smt: now }] } : {}),
+  tasks: (kanbanTasks as import("@/lib/tasks/types").BoardTask[]).filter(task => task.id.startsWith("t-plain-")),
+} : null;
+if (savedBoard && savedList) {
+  board.prefs.viewMode = "list";
+  kanbanTasks.splice(0, kanbanTasks.length, ...savedBoard.tasks.map(task =>
+    task.id === "t-plain-inbox-0" ? kanbanTask("t-new", "inbox", "Review the latest ledger") : task));
+}
 let agentEvidence: Promise<{ feed: string; provenance: unknown }> | null = null;
 const deliveredAgentEvidence = () => agentEvidence ??= serverFetch("/evidence/agent-message-label")
   .then((response) => response.json() as Promise<{ feed: string; provenance: unknown }>);
@@ -1839,7 +1852,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.pathname === "/api/files" && KANBAN) {
     if (dashboardRead && url.searchParams.get("view") === "phone-cards") {
       if (firstLinks === "unavailable") return new Response(null, { status: 204 });
-      return Response.json(firstPhoneCards({ files: kanbanFiles, tasks: kanbanTasks as import("@/lib/tasks/types").BoardTask[], pipelines: kanbanPipelines, flows: [] }, PROJECT, "assigned", null, now));
+      return Response.json(firstPhoneCards(savedBoard ?? { files: kanbanFiles, tasks: kanbanTasks as import("@/lib/tasks/types").BoardTask[], pipelines: kanbanPipelines, flows: [] }, PROJECT, "assigned", null, now));
     }
     if (dashboardRead) await dashboardRead;
     return json({
@@ -2283,6 +2296,13 @@ function VoiceFullSheet() {
   );
 }
 /* The team view is read once the fetch double above answers it. */
+if (savedBoard) {
+  setTeamViewForTests(COLD_SOLO_VIEW);
+  const store = memoryFilesSnapshotStore({ version: FILES_SNAPSHOT_VERSION, savedAt: Date.now(),
+    authority: { owner: "solo", signature: "solo" }, etag: '"saved"', text: JSON.stringify(savedBoard) });
+  const held = new Promise<void>(resolve => Object.assign(window, { releaseSaved: resolve }));
+  resetFilesClientCacheForTests({ ...store, read: async () => { await held; return store.read(); } });
+}
 if (WORKSPACES || WALK_MARKER) void refreshTeamView();
 if (WORKSPACE_PARAMS.get("scenario") === "cold-summary") setTeamViewForTests(COLD_TEAM_LATE ? null : COLD_SOLO_VIEW);
 createRoot(document.getElementById("root")!).render(WORKSPACE_PARAMS.get("scenario") === "workspaces-team" ? <TeamPage initialTab="workspaces" initialCreate={WORKSPACE_PARAMS.has("create")} />

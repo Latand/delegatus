@@ -113,6 +113,36 @@ test("the first request is conditional on the stored ETag, and a 304 certifies t
   expect(cache.certifiedGlobal()?.etag).toBe(ETAG);
 });
 
+test("a cancelled body cannot overwrite the saved board or its replacement", async () => {
+  const abort = new AbortController();
+  let release!: (text: string) => void;
+  const body = new Promise<string>(resolve => { release = resolve; });
+  let reading!: () => void;
+  const started = new Promise<void>(resolve => { reading = resolve; });
+  const late = new Response(null);
+  late.text = () => { reading(); return body; };
+  const fresh = { files: [BODY.files[1]] };
+  let first = true;
+  const cache = createFilesClientCache(async () => {
+    if (!first) return Response.json(fresh);
+    first = false;
+    return late;
+  });
+  try {
+    cache.hydrate(record());
+    const request = cache.revalidate(null, undefined, abort.signal);
+    await started;
+    abort.abort();
+    await expect(request).rejects.toMatchObject({ name: "AbortError" });
+    expect(cache.readScope().files).toEqual(BODY.files);
+    expect(cache.readScope().catalogFailures).toBe(0);
+    await cache.revalidate();
+    release(JSON.stringify({ files: [] }));
+    await body;
+    expect(cache.readScope().files).toEqual(fresh.files);
+  } finally { release(""); cache.dispose(); }
+});
+
 test("a changed catalog replaces the snapshot with the full answer", async () => {
   const next = { ...BODY, files: [BODY.files[0]] };
   const { fetcher } = recordingFetcher(() => new Response(JSON.stringify(next), { status: 200, headers: { ETag: '"files-v1-def"' } }));

@@ -1,7 +1,7 @@
 "use client";
 
 import { Folders, X } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
+import { startTransition, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
 
 import { catalogPositions, firstFileAtPath, formatConversationHash, isArchivedPredecessor, parseConversationHash, resolveConversationTarget, withoutArchivedPredecessors, type ConversationHash } from "@/lib/accounts/identity";
 import { navigateToFragment, NOTIFICATION_OPEN_MESSAGE, setFragmentNavigator } from "@/lib/navigation/fragmentNavigation";
@@ -40,6 +40,9 @@ import { useDismissalOverlay, usePrototypeDismissalOverlay } from "./attention/d
 import { useDoneItems, useDoneItemsLoaded } from "./attention/doneItems";
 import { clearNotice, markNoticesSeen, usePhoneNotices } from "./attention/phoneNotices";
 import { openConversationView } from "./onDemand/conversation";
+import { readPlace } from "./mobile/phoneKanbanPlace";
+import { parseTimelinePreference, timelineStorageKey } from "./kanban/boardTimelineStore";
+import { openingColumn } from "./mobile/openingColumn";
 import { BootShell } from "./BootShell";
 import { AttentionIsland } from "./attention/AttentionIsland";
 import { AttentionToast } from "./attention/AttentionToast";
@@ -270,7 +273,11 @@ function readStored(key: string): string | null {
    the client mounts the app once the reader's language is here, and its state
    then starts from the hash and storage instead of from a guess. */
 export function Viewer() {
-  return useLanguage().ready ? <ViewerApp /> : <BootShell />;
+  const { ready } = useLanguage();
+  const mobile = useIsMobile();
+  // Give React a chance to yield between the shell, dashboard and columns.
+  const mounted = useDeferredValue(ready, mobile ? false : ready);
+  return ready && (!mobile || mounted) ? <ViewerApp /> : <BootShell />;
 }
 
 type ConversationIntent = ConversationHash & { fromNotice?: boolean };
@@ -329,8 +336,6 @@ function ViewerApp() {
      (docs/design/needs-attention.md §5). */
   const { files: allFiles, pipelines } = useDismissalOverlay(polledFiles, polledPipelines);
   const tasks = usePrototypeDismissalOverlay(polledTasks);
-  /* Which task holds each conversation: a feed reads its files for it. */
-  const conversationTasks = useConversationTaskIndex(tasks, pipelines);
   /* Whether the server answers (#2071 D7): one reading for every surface, from
      the files streak above and the runtime stream; no request of its own. */
   const reach = useDerivedServerReach({ catalogFailures, failingSince, lastSuccessAt });
@@ -491,6 +496,20 @@ function ViewerApp() {
     const selected = selectDashboard(files);
     return selected;
   }, [files, dashboardProject, selectDashboard]);
+  // The saved board can open before the early links arrive, or offline.
+  // Never wait for those links or apply a later answer to a drawn column.
+  const [whole, setWhole] = useState(!isMobile);
+  const opening = useMemo(() => {
+    if (whole || !isMobile || !restored || !cached || loaded || phoneTopKey !== "board" || dashboardProject === OVERVIEW) return null;
+    if (location.hash && !/^#p=[^&]+$/.test(location.hash)) return null;
+    if (parseTimelinePreference(readStored(timelineStorageKey(dashboardProject))).view === "timeline") return null;
+    return openingColumn(dashboardProject, readPlace(dashboardProject), tasks, pipelines, dashboardFiles);
+  }, [whole, isMobile, restored, cached, loaded, phoneTopKey, dashboardProject, tasks, pipelines, dashboardFiles]);
+  if (!whole && restored && cached && !opening) setWhole(true);
+  const finishOpening = useCallback(() => startTransition(() => setWhole(true)), []);
+  // No conversation is on screen yet. Build the feed's file grants with
+  // the full board, or immediately if a tap opens a conversation.
+  const conversationTasks = useConversationTaskIndex(opening ? [] : tasks, opening ? [] : pipelines);
   /* Every certified answer refreshes the names this browser remembers, so
      the next cold start names the project before its first answer (#2071). */
   useEffect(() => {
@@ -2146,6 +2165,8 @@ function ViewerApp() {
           />
         ) : (
           <ProjectDashboard
+            onFirstScreen={opening ? finishOpening : undefined}
+            opening={opening}
             files={dashboardFiles}
             flows={flows}
             pipelines={pipelines}

@@ -9,6 +9,7 @@ import type { SchemeLayout } from "@/components/scheme/layout";
 import { buildTaskBands } from "@/components/scheme/taskBands";
 import { projectTaskWorkflows } from "@/components/tasks/taskWorkflowModel";
 
+import { openingColumn } from "./openingColumn";
 import { attentionKey, buildPhoneKanban, columnEmpty, DONE_WINDOW, nearestWithWork, shownPipeline, type PhoneRow } from "./phoneKanbanModel";
 
 /* Pure projection tests: invented tasks, transcripts and pipelines, the real
@@ -81,6 +82,20 @@ function lane(id: string, state: Pipeline["state"], taskIds: readonly string[], 
     createdAt: "2026-09-14T10:00:00.000Z",
   } as unknown as Pipeline;
 }
+
+test("the opening column takes only matching saved tasks and their conversations and lanes", () => {
+  const files = [file(1), file(2), file(3)];
+  const saved = task("focus", "assigned", [files[0]!.path]);
+  const tasks = [saved, task("other", "blocked")];
+  const pipelines = [lane("linked", "running", [saved.id], { agentPath: files[1]!.path }), lane("other", "running", ["other"])];
+  const place = { column: "assigned" as const, offsets: {}, doneShown: 20 };
+  const elsewhere = task("separate", "assigned", [], { project: "elsewhere" });
+  expect(openingColumn("fixture", place, [...tasks, elsewhere], pipelines, files)).toEqual({ tasks: [saved], pipelines: [pipelines[0]], files: files.slice(0, 2) });
+  expect(openingColumn("fixture", place, [], pipelines, files)).toBeNull();
+  expect(openingColumn("fixture", place, [saved], pipelines, files)).toBeNull();
+  expect(openingColumn("fixture", { ...place, column: "inbox" }, tasks, pipelines, files)).toBeNull();
+  expect(openingColumn("fixture", { ...place, offsets: { assigned: 400 } }, tasks, pipelines, files)).toBeNull();
+});
 
 function layout(files: readonly FileEntry[]): SchemeLayout {
   const nodes = files.map((entry, index) => ({ file: entry, x: index * 648, y: 100, w: 600, h: 680, isRoot: true, tasks: [], under: [], lineageOrderKey: String(index).padStart(5, "0") }));

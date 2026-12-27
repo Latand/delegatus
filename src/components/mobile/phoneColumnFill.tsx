@@ -16,7 +16,7 @@ import { readPlace, writePlace } from "./phoneKanbanPlace";
  * its own column alone. The order of the cards is final from the first frame
  * and every step only adds under what is drawn, so nothing on screen moves.
  * That holds for a column left behind too: what it has drawn stays drawn.
- * The tabs' counts come from the model and are whole from the start. A board
+ * The tabs show counts once the complete model is available. A board
  * whose cards all fit one screen is drawn whole at once.
  */
 
@@ -47,16 +47,17 @@ export interface PhoneColumnFill {
   pages: RefObject<Map<TaskStatus, HTMLElement>>;
   /** The whole board is no more than one screen of cards: nothing to spread. */
   small: boolean;
+  opening: boolean;
   /** A column not drawn whole hands over how to make it so, and takes it back once it is. */
   join: (status: TaskStatus, fill: (() => void) | null) => void;
   /** Draws the next waiting column: the open one first, then left to right. */
   advance: () => void;
-  /** A column scrolled. Its offset is kept only once it is whole: before that
-      the browser cuts the offset down to the cards there are. */
+  /** Keep gestures on the opening cards. Ignore scrolls clamped by a closed
+      column until it has enough cards to restore its saved position. */
   scrolled: (status: TaskStatus, offset: number) => void;
 }
 
-export function usePhoneColumnFill(project: string, active: TaskStatus, pages: RefObject<Map<TaskStatus, HTMLElement>>, small: boolean): PhoneColumnFill {
+export function usePhoneColumnFill(project: string, active: TaskStatus, pages: RefObject<Map<TaskStatus, HTMLElement>>, small: boolean, onFirstScreen?: () => void): PhoneColumnFill {
   const waiting = useRef(new Map<TaskStatus, () => void>());
   const open = useRef(active);
   useLayoutEffect(() => { open.current = active; }, [active]);
@@ -70,24 +71,26 @@ export function usePhoneColumnFill(project: string, active: TaskStatus, pages: R
     else startTransition(waiting.current.get(next)!);
   }, [project]);
   const scrolled = useCallback((status: TaskStatus, offset: number) => {
-    if (!waiting.current.has(status)) writePlace(project, { offsets: { [status]: offset } });
+    if (!waiting.current.has(status) || status === open.current) writePlace(project, { offsets: { [status]: offset } });
   }, [project]);
   /* The first step follows the first frame; each column's own effect asks for the one after it. */
   useEffect(() => {
-    let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(advance); });
+    let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(onFirstScreen ?? advance); });
     return () => cancelAnimationFrame(frame);
-  }, [advance]);
-  return { project, active, pages, small, join, advance, scrolled };
+  }, [advance, onFirstScreen]);
+  return { project, active, pages, small, opening: !!onFirstScreen, join, advance, scrolled };
 }
 
 /** One column's cards, drawn as far as the board has got. Keyed by project. */
-export function PhoneColumnCards({ status, fill: { project, active, pages, small, join, advance }, children, onFilled }: { onFilled: () => void; status: TaskStatus; fill: PhoneColumnFill; children: (fill: ColumnFill) => ReactNode }) {
+export function PhoneColumnCards({ status, fill: { project, active, pages, small, opening, join, advance }, children, onFilled }: { onFilled: () => void; status: TaskStatus; fill: PhoneColumnFill; children: (fill: ColumnFill) => ReactNode }) {
   const [drawnTo, setDrawnTo] = useState<ColumnFill>(() => small || drawn.has(project) ? "whole" : "waiting");
   /* The open column draws its first screen, and keeps it when another opens.
      A kept offset needs the cards above it, so that column opens whole. */
   const opened: ColumnFill = drawnTo !== "waiting" || status !== active ? drawnTo : (readPlace(project).offsets[status] ?? 0) > 0 ? "whole" : "first";
   if (opened !== drawnTo) setDrawnTo(opened);
-  const whole = opened === "whole";
+  // A tab can be selected before the saved model includes its rows. Wait
+  // for those rows (or a fresh catalog) before restoring a remembered offset.
+  const whole = opened === "whole" && !opening;
   const filled = useRef(false);
   useLayoutEffect(() => {
     if (!whole) {
