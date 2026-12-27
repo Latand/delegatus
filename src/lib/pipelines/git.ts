@@ -1443,6 +1443,29 @@ export async function verifyPassedHeadIntegration(pipeline: Pipeline, passed: st
   return { ok: true, passedSha: passed, acceptedSha: accepted, mainSha };
 }
 
+/** The delivery repository's current main tip for an integration proof a
+    running stage asks for. It is read from the remote and fetched by exact
+    SHA, never taken from a tracking ref the stage could have moved. */
+export async function fetchDeliveryBaseTip(pipeline: Pipeline, exec: ExecPort): Promise<{ ok: true; sha: string } | { ok: false; error: string }> {
+  const base = pipeline.baseBranch || DEFAULT_PIPELINE_BASE_BRANCH;
+  if (!validBaseBranch(base)) return { ok: false, error: INVALID_BASE_BRANCH };
+  const target = pipeline.delivery?.target;
+  if (!target?.remote) return { ok: false, error: "the lane has no delivery remote" };
+  const fork = !!target.prRepository && target.prRepository.toLowerCase() !== target.repository.toLowerCase();
+  if (fork && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(target.prRepository!)) {
+    return { ok: false, error: "the verified pull request base repository is invalid" };
+  }
+  const remote = fork ? `https://github.com/${target.prRepository}.git` : target.remote;
+  const ref = `refs/heads/${base}`;
+  const read = await readRemotePipelineBranch(pipeline, withLiteralGitObjects(exec), `reading origin/${base}`, ref, remote);
+  if (!read.ok) return read;
+  const sha = read.baseSha;
+  if (!sha) return { ok: false, error: `the delivery remote returned no exact origin/${base} tip` };
+  const fetched = await exec("git", ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", remote, sha], pipeline.worktreeDir, pipelineLiteralGitEnv(), { timeoutMs: 30_000 });
+  if (fetched.code !== 0) return failure(`fetching origin/${base} at ${shortId(sha)}`, fetched);
+  return { ok: true, sha };
+}
+
 /** `git cherry` strips whitespace before comparing patch IDs. Keep its fast
     history scan, then require the changed file paths, modes, hunk section and
     exact added / removed lines and context to agree before treating a

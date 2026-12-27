@@ -168,7 +168,7 @@ import { BACKGROUND_TASK_WAIT_CEILING_MS, BACKGROUND_TASK_WAIT_DETAIL_PREFIX, ba
 import { attemptAwaitsAnswer } from "./parkedAttempt";
 import { durableStageTurnEvidence, stageTurnEvidenceCurrent, type StageTurnEvidence } from "./durableEvidence";
 import { defaultStageFailEdge, FAIL_EDGE_BUDGET_SPENT_DETAIL, advanceFailEdgeBudgetSpent, failEdgeBudgetSpent, failEdgeExhaustion, failEdgeMaxRounds, failEdgeRoundsUsed, terminalAdvanceHandoff, terminalReviewBudgetSpent, terminalReviewPark, terminalReviewPendingFromAttempt } from "./failEdgeBudget";
-import { acquirePublicationFileLock, releasePublicationFileLock, commitPipelineStage, currentPipelineBranchHead, currentPipelineRemoteBranchHead, DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, pipelineBaseBranchError, pipelinePublicationFence, pipelinePublicationInFlight, publicationFailureCause, publicationFailurePhase, publicationInterruptionCause, pipelineWorktreeChanges, pipelineWorktreeStamp, realProvisionExec, resolveDeliveryRemote, type ProvisionExecPort, publishPipelineBranch, readRemotePipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resolvePipelineBase, synchronizePipelineRetryHead, verifyPassedHeadIntegration, publishedHistoryRefusal, dirtyPipelineWorktree, isStageSettlementCommit } from "./git";
+import { acquirePublicationFileLock, releasePublicationFileLock, commitPipelineStage, currentPipelineBranchHead, currentPipelineRemoteBranchHead, DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, pipelineBaseBranchError, pipelinePublicationFence, pipelinePublicationInFlight, publicationFailureCause, publicationFailurePhase, publicationInterruptionCause, pipelineWorktreeChanges, pipelineWorktreeStamp, realProvisionExec, resolveDeliveryRemote, type ProvisionExecPort, publishPipelineBranch, readRemotePipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resolvePipelineBase, synchronizePipelineRetryHead, verifyPassedHeadIntegration, fetchDeliveryBaseTip, publishedHistoryRefusal, dirtyPipelineWorktree, isStageSettlementCommit } from "./git";
 import {
   DEFAULT_FAIL_EDGE_ROUNDS,
   MAX_FAIL_EDGE_ROUNDS,
@@ -197,7 +197,7 @@ import { publicationDecisionQuestion, publicationRefusalHandoff, publicationRefu
 import { composeCloudStageInput } from "./cloudStageInput";
 import { createStageInputExec } from "./stageInputExec";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
-import { acceptedSkipInputHead, renderStagePrompt } from "./prompts";
+import { acceptedSkipInputHead, isMergerBatchStage, renderStagePrompt } from "./prompts";
 import { resolveStageTestGuidance } from "./testGuidance";
 import { namedStageRuntime, takeTableRuntime, tableForBoundWork, tableForHeldEngine } from "./tableRuntime";
 import { PIPELINE_ROLE_IDS, pipelineRoleLookup, resolvePipelineRole, stageRuntimeIsExplicit, validatePipelineRoleParams, type PipelineRoleLookup } from "./roles";
@@ -6736,6 +6736,23 @@ async function cloudStartRecovery(pipeline: Pipeline, stage: PipelineStage, head
   if (!continuesFailedHead(stage)) return READ_ONLY_HEAD_WAY;
   const abandoned = head ? await abandonedPublishedHead(pipeline, head, exec, remoteSha) : null;
   return abandoned ? abandonedHeadWay(abandoned) : FAILED_HEAD_CONTINUATION_WAY;
+}
+
+/** A merge stage that finds its pull request behind main merges main into the
+ * lane while it runs. Its stage Git guard refuses a branch push, so the
+ * controller publishes that merge once it is proven a clean integration, and
+ * the same attempt goes on to wait for checks and merge. */
+function runningMergeStageAttempt(pipeline: Pipeline): PipelineStageAttempt | null {
+  if (pipeline.state !== "running" || pipeline.cursor?.state !== "running" || pipeline.closedAt || pipeline.hiddenAt) return null;
+  const stage = currentStage(pipeline);
+  const attempt = stage ? currentAttempt(pipeline, stage.id) : null;
+  if (!stage || !attempt || attempt.state !== "running" || attempt.verdict || attempt.report || attempt.completedAt) return null;
+  return isMergerBatchStage(stage, attempt.effectiveRole) ? attempt : null;
+}
+
+function mayPublishMergeStageIntegration(pipeline: Pipeline, attempt: PipelineStageAttempt, actor: PauseResumeActor | null): boolean {
+  if (actor?.kind === "agent" && actor.conversationId && actor.conversationId === attempt.conversationId) return true;
+  return mayAnswerPipelineDecision(pipeline, actor, "decision");
 }
 
 function awaitingPassedPublication(pipeline: Pipeline): boolean {
@@ -20862,7 +20879,7 @@ export async function patchPipeline(
   assertAuthority?: () => void,
   workspaceMemberId?: string,
   /** False when a request was admitted without a capability or direct operator
-      proof. Only a lane held by its publication retry gate reads it. */
+      proof. Required for gated retries and running merger publication. */
   callerProven = true,
 ): Promise<PipelinePatchResult> {
   let before: BriefTextSnapshot | undefined;
@@ -21055,6 +21072,10 @@ async function applyPipelinePatch(
     const moved = accepted !== pipeline.lastPassedCommit;
     const publicationFence = remoteActionFence(pipeline);
     const publicationEvidence = passedPublicationEvidence(pipeline);
+    const mergeAttempt = moved ? runningMergeStageAttempt(pipeline) : null;
+    if (mergeAttempt && (!callerProven || !mayPublishMergeStageIntegration(pipeline, mergeAttempt, actor))) {
+      return { error: "only the running merger, the lane creator, the current project seat or the operator can publish its main integration", status: 403 };
+    }
     const movedHead = req.acceptedSha === undefined && pipeline.state !== "paused"
       ? await movedRefusedPublicationHead(pipeline, ports) : null;
     let integration: PipelineStageAttempt["publicationIntegration"];
@@ -21076,7 +21097,7 @@ async function applyPipelinePatch(
       const head = await currentPipelineBranchHead(pipeline, ports.exec);
       if (!head.ok) return head.error;
       if (head.sha !== accepted) return `worktree HEAD ${shortId(head.sha)} does not equal acceptedSha ${shortId(accepted)}; ${mismatchedHeadNextStep(pipeline, head.sha)}`;
-      if (!custodyAcceptance && !failedContinuation) return null;
+      if (!custodyAcceptance && !failedContinuation && !mergeAttempt) return null;
       // The stage committer never ran; nothing uncommitted may be left behind.
       const status = await ports.exec("git", ["status", "--porcelain", "--untracked-files=all"], pipeline.worktreeDir, pipelineLiteralGitEnv());
       if (status.code !== 0) return "could not verify the lane worktree is clean; nothing was accepted, repeat publish once git status succeeds there";
@@ -21094,7 +21115,7 @@ async function applyPipelinePatch(
       return publicationRepairProducerRefusal(observed, currentAttempt(observed, observed.cursor!.stageId)!, custodyProducer, ports);
     };
     if (moved || custodyAcceptance) {
-      if (!custodyAcceptance && !failedContinuation && (!awaitingPassedPublication(pipeline) || pipeline.state !== "needs_decision")) {
+      if (!custodyAcceptance && !failedContinuation && !mergeAttempt && (!awaitingPassedPublication(pipeline) || pipeline.state !== "needs_decision")) {
         return { error: cloudCustodyPublicationRefusal(pipeline) ?? `accepting a moved head requires a parked passed stage in committing; ${refusedHeadNextStep(pipeline, accepted)}. ${
           currentStage(pipeline) && !continuesFailedHead(currentStage(pipeline)!) ? READ_ONLY_HEAD_WAY : FAILED_HEAD_CONTINUATION_WAY}`, status: 409 };
       }
@@ -21168,8 +21189,24 @@ async function applyPipelinePatch(
         && (!attempt.reviewHeadSha || attempt.expectedReviewHeadSha !== attempt.reviewHeadSha || attempt.reviewHeadSha !== boundary)) {
         return { error: "the approved review envelope does not match the passed head; a fresh review is required", status: 409 };
       }
-      const verified = await verifyPassedHeadIntegration(pipeline, boundary, accepted, ports.exec);
+      let verifiedMain: string | undefined;
+      if (mergeAttempt) {
+        if (!pipeline.publishedCommit || !/^[0-9a-f]{40}$/i.test(pipeline.publishedCommit)) {
+          return { error: "the lane has no published head to integrate main into", status: 409 };
+        }
+        const dropped = await publishedHistoryRefusal(pipeline, accepted, ports.exec);
+        if (dropped) return { error: dropped, status: 409 };
+        const main = await fetchDeliveryBaseTip(pipeline, ports.exec);
+        if (!main.ok) return { error: main.error, status: 409 };
+        verifiedMain = main.sha;
+      }
+      const verified = await verifyPassedHeadIntegration(pipeline, boundary, accepted, ports.exec, verifiedMain);
       if (!verified.ok) return { error: `${verified.error}; ${refusedHeadNextStep(pipeline, accepted)}`, status: 409 };
+      if (mergeAttempt) {
+        // The merger can still edit the checkout while the remote is read.
+        const changed = await acceptedHeadRefusal();
+        if (changed) return { error: changed, status: 409 };
+      }
       integration = { passedSha: verified.passedSha, acceptedSha: verified.acceptedSha, mainSha: verified.mainSha };
     }
     return scopedMutation(async (pipelines, persist) => {
@@ -21194,6 +21231,28 @@ async function applyPipelinePatch(
       const origin: PublicationOrigin = { source: "owner-action", actor: actor ?? { kind: "agent", role: null, conversationId: null }, decisionId: crypto.randomUUID(),
         ...(workspaceMemberId ? { memberId: workspaceMemberId } : {}),
         ...(after && challenge ? { retry: { after, challenge } } : {}) };
+      if (mergeAttempt) {
+        const attempt = runningMergeStageAttempt(current);
+        if (!attempt || !integration || !current.delivery || current.publishedCommit !== pipeline.publishedCommit
+          || current.baseBranch !== pipeline.baseBranch || current.delivery.operation?.state === "pending"
+            && current.delivery.operation.sha !== accepted) {
+          return { error: "the lane changed during main integration verification", status: 409 };
+        }
+        if (!mayPublishMergeStageIntegration(current, attempt, actor)) {
+          return { error: "the authority to publish this integration changed during verification", status: 403 };
+        }
+        // Keep the running attempt and its original pass boundary. Its later
+        // settlement can reuse the publisher's receipt for this exact head.
+        const reserved = queuePipelinePublication(current, ports.exec, { acceptedSha: accepted,
+          publishedSha: current.publishedCommit, origin }, true);
+        if (!reserved.ok) return { error: reserved.error, status: 409 };
+        deliveryJournal(current, "recovery", `merge stage ${current.cursor!.stageId} attempt ${attempt.n} asked to publish ${accepted}: `
+          + `a verified clean integration of origin/${current.baseBranch || DEFAULT_PIPELINE_BASE_BRANCH} at ${integration.mainSha} over published ${current.publishedCommit}`,
+          actor?.kind === "agent" ? actor.conversationId : null);
+        await persist();
+        requestPipelineTick();
+        return { pipeline: current };
+      }
       if (failedContinuation) {
         // The lane's creator or seat can change while git verifies the head.
         if (!mayAnswerPipelineDecision(current, actor, "decision")) return { error: FAILED_HEAD_PUBLISHER_REFUSAL, status: 403 };
