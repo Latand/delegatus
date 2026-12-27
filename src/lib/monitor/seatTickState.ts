@@ -374,6 +374,7 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
         from: String((raw.catchUpProgress as Record<string, unknown>).from), through: String((raw.catchUpProgress as Record<string, unknown>).through),
         covers: conversationIds((raw.catchUpProgress as Record<string, unknown>).covers),
         ...(typeof (raw.catchUpProgress as Record<string, unknown>).after === "string" ? { after: String((raw.catchUpProgress as Record<string, unknown>).after) } : {}) } } : {}),
+    ...(Array.isArray(raw.itemsShown) ? { itemsShown: conversationIds(raw.itemsShown) } : {}),
     lastWakeAt: isoOrNull(raw.lastWakeAt),
     ...(lastTaskWakeAt ? { lastTaskWakeAt } : {}),
     lastWakeReasons: (Array.isArray(raw.lastWakeReasons) ? raw.lastWakeReasons : [])
@@ -488,7 +489,8 @@ function readFile(filePath: string): SeatTickStateFile {
 // own clock when work is decided, while the uncredited backlog stays owed.
 export function seatTickStateForEpoch(row: SeatTickProjectState, seatEpoch: number | null): SeatTickProjectState {
   if (row.seatEpoch === seatEpoch) return row;
-  const itemsShown = row.itemsShown?.filter(version => isReminderVersion(version) || version.startsWith(SEAT_AGENDA_VERSION_PREFIX));
+  const itemsShown = row.itemsShown?.filter(version => isReminderVersion(version)
+    || version.startsWith(SEAT_AGENDA_VERSION_PREFIX) || version.startsWith("release-settled:"));
   return {
     ...emptySeatTickState(),
     seatEpoch,

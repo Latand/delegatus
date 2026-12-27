@@ -1,5 +1,6 @@
 "use client";
 
+import { holdAudioSession } from "@/lib/audio/session";
 import { setVoiceConnected, setVoiceSpeaking } from "@/lib/audio/app";
 import { BROWSER_DROP_CAUSES, type CompanionCommand, type CompanionEvent, type CompanionUsage, type ConnectionEpisode, type DropCause, type Payload, type ResumableCall, type ResumeCursor, type VoiceCompanionAdapter } from "./contract";
 import { createBrowserCues, type CompanionCues } from "./cues";
@@ -121,6 +122,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private closing: Promise<void> | null = null;
   private starting: Promise<void> | null = null;
+  private releaseStarting: (() => void) | null = null;
   private poll: Promise<void> | null = null;
   private pollAbort: AbortController | null = null;
   private pollEpoch = -1;
@@ -174,14 +176,19 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
   }
   start(options: StartOptions): Promise<void> {
     if (this.starting) return this.starting;
-    /* The tap is the user activation the sounds need. */
-    this.cues.prepare();
+    /* Cover the Talk tap and negotiation until the connected lease takes over. */
+    const release = holdAudioSession("play-and-record");
     this.project = options.project;
     const promise = this.begin(options);
     this.starting = promise;
-    return promise.finally(() => { if (this.starting === promise) this.starting = null; });
+    this.releaseStarting = release;
+    return promise.finally(() => {
+      release();
+      if (this.starting === promise) { this.starting = null; this.releaseStarting = null; }
+    });
   }
   private async begin(options: StartOptions): Promise<void> {
+    this.cues.prepare();
     const preparingAt = this.clock();
     if (this.sessionId || (!options.resume && this.media)) await this.close();
     this.stopObserver();
@@ -282,6 +289,11 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
           const mintUnanswered = !signal?.aborted && !(error instanceof Error && /^[A-Z_]{1,40}$/.test(error.message));
           if (!mintUnanswered) this.requestId = null;
           this.stopObserver();
+        }
+        // Only automatic retries have a next attempt to inherit the microphone.
+        if (!options.reconnect?.automatic && this.media === media) {
+          this.media = null;
+          await media.close();
         }
       } else await this.close();
       if (!options.resume) this.emit({ type: "error", code, recoverable: false, ...(typeof resetsAt === "number" ? { resetsAt } : {}) });
@@ -792,6 +804,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
   }
   close(): Promise<void> { return this.end(false); }
   private end(retain: boolean, cause?: DropCause, silent = false): Promise<void> {
+    this.releaseStarting?.();
     if (this.closing && !this.sessionId && !this.requestId) {
       if (!retain) { const media = this.media; this.media = null; void media?.close(); }
       return this.closing;

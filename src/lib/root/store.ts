@@ -120,6 +120,13 @@ export function readRootHead(filePath = rootLineageFile()): RootSessionV1 | null
   return meta.head ?? null;
 }
 
+/** Board reads can precede both activation and the first root session.
+    Leave creation to the first operation that needs a durable identity. */
+export function existingRootIdentity(filePath = rootLineageFile()): string | null {
+  const meta = rootLineageStore.readExistingRow(filePath, "meta");
+  return meta ? parseLineage(meta.value).rootId : null;
+}
+
 /** The stable root identity, minting one if the operator has never had a root
     session. Callers that must reference the root durably use this and nothing
     else — never a conversation id, never a transcript path (D5). */

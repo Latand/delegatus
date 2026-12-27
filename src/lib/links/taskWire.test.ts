@@ -9,7 +9,7 @@ const task: BoardTask = { id: ["00000000", "0000", "0000", "0000", "000000000001
 test("v6 questionnaire replicas round trip; v5 peers still receive the task without the replica", () => {
   const round = { id: `pr_${"a".repeat(32)}`, taskId: task.id, project: task.project, title: "Before work", createdAt: task.createdAt, source: { conversationId: null }, publicationKey: "question", inputDigest: "digest", variants: [], questions };
   const withQuestions = { ...task, prototypeReviews: [round] };
-  expect(TASK_WIRE_VERSION).toBe(7);
+  expect(TASK_WIRE_VERSION).toBe(8);
   const replica = prototypeReviewReplica(withQuestions)!;
   expect(isPrototypeReplica(replica, task.id, task.project)).toBe(true);
   expect(decodeWireRow(encodeTask(withQuestions, self, { peerTaskWireVersion: 6 }).row)).toHaveProperty("prototypeReviewReplica");
@@ -73,4 +73,24 @@ test("a replacement round that was answered still crosses the wire as a full row
     expect(wire).toMatchObject({ id: task.id, text: task.text });
     expect(wire && "prototypeReviewReplica" in wire && wire.prototypeReviewReplica?.rounds.map(round => round.id)).toEqual([first.id, second.id]);
   }
+});
+
+test("only v8 receives the operator wait, with no private hold fields", () => {
+  const blocked: BoardTask = { ...task, status: "blocked", machine: self.id };
+  const held: BoardTask = { ...blocked, hold: { kind: "operator", note: "Choose an option", ref: "private",
+    since: "2026-10-10T12:00:00Z", by: "agent", conversationId: "private-author", until: "2026-10-11T12:00:00Z" } };
+  const legacy = encodeTask(blocked, self).row;
+  const current = decodeWireRow(encodeTask(held, self, { peerTaskWireVersion: 8 }).row);
+  expect(current).toEqual({ ...legacy, operatorWait: true });
+  for (const peerTaskWireVersion of [0, 3, 5, 6, 7]) {
+    expect(decodeWireRow(encodeTask(held, self, { peerTaskWireVersion }).row)).toEqual(legacy);
+  }
+  expect(encodeTask({ ...held, status: "assigned" }, self).row).not.toHaveProperty("operatorWait");
+  expect(encodeTask({ ...held, hold: { ...held.hold!, kind: "worker" } }, self).row).toEqual(legacy);
+  expect(encodeTask({ ...held, machine: task.id, operatorWait: true }, self).row).not.toHaveProperty("operatorWait");
+  for (const operatorWait of [false, "true", 1, null, held.hold]) {
+    expect(() => decodeWireRow({ ...legacy, operatorWait })).toThrow("malformed operatorWait");
+  }
+  expect(() => decodeWireRow({ ...current, status: "assigned" })).toThrow("malformed operatorWait");
+  expect(() => decodeWireRow({ ...current, hold: held.hold })).toThrow("malformed hold");
 });

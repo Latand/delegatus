@@ -1,8 +1,10 @@
+import { linkedContext, runsHere } from "@/lib/links/linked";
 import { laneRouteNow, laneWaitCleared } from "@/lib/attention/routeTypes";
 import type { PullRequestState } from "@/lib/forge/workLinks";
 import { indexMergeSuccessors, mergeSuccessor } from "@/lib/pipelines/mergeSuccessor";
 import { pausedByOperator, pauseReminderDue } from "@/lib/pipelines/pauseReminder";
 import type { Pipeline } from "@/lib/pipelines/types";
+import { linkedWaiting } from "./boardStatus";
 import { deriveTaskSteps } from "./steps";
 import { currentPrototypeSummary, prototypeReviewSummary, prototypeRoundsSuperseded, prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
@@ -16,7 +18,7 @@ export type WaitingRoute =
     { carriedBy: "task" } | { carriedBy: "lane"; laneId: string })
   | { owner: "agents"; rule: "running" | "dated" | "dependency" | "lane"; action: string };
 
-type WaitingTask = Pick<BoardTask, "id" | "project" | "status" | "hold" | "steps" | "prototypeReview" | "prototypeReviews" | "prototypeReviewReplica" | "doneAt" | "updatedAt">;
+type WaitingTask = Pick<BoardTask, "machine" | "operatorWait" | "id" | "project" | "status" | "hold" | "steps" | "prototypeReview" | "prototypeReviews" | "prototypeReviewReplica" | "doneAt" | "updatedAt">;
 
 export type HoldPullRequestState = (taskId: string, ref: string) => PullRequestState | undefined;
 
@@ -96,7 +98,8 @@ export function waitingRouteIndex(
     for (const visited of path) cyclic.set(visited, result);
     return result;
   }
-  return { tasksById, lanesById, lanesByTask, liveAssignments, readyPauses, pullRequestState, publishedRound, hasCircularPrerequisite };
+  const linked = tasks.some(task => task.machine) ? linkedContext() : null;
+  return { linked, tasksById, lanesById, lanesByTask, liveAssignments, readyPauses, pullRequestState, publishedRound, hasCircularPrerequisite };
 }
 
 function laneOpen(lane: Pipeline): boolean {
@@ -125,6 +128,12 @@ function waitDigest(value: unknown): string {
 
 /** Who can take the next step on an open held or Waiting task. Clock in ms. */
 export function waitingRoute(task: WaitingTask, input: ReturnType<typeof waitingRouteIndex>, now: number, liveMember = false): WaitingRoute | null {
+  // The owner's seat alone can resume or escalate its work, including
+  // tasks attached to a stopped lane or a pause reminder on this machine.
+  if (task.machine && !runsHere(task, input.linked ?? linkedContext())) {
+    return linkedWaiting({ status: task.status, operatorWait: task.operatorWait, runsHere: false }) === "operator"
+      ? { owner: "operator", rule: "operator-hold" } : null;
+  }
   const { hold } = task;
   if (task.status === "done" || (!hold && task.status !== "blocked")) return null;
 

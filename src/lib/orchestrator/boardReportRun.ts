@@ -14,6 +14,7 @@ import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
 import { delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { firstLineTitle } from "@/lib/tasks/helpers";
+import { linkedContext, runsHere } from "@/lib/links/linked";
 import type { BoardTask } from "@/lib/tasks/types";
 
 import { composeBoardReport, issueNumbersOnBoard, type BoardReportFacts, type ReportAgent, type ReportLane, type ReportTask } from "./boardReport";
@@ -347,7 +348,8 @@ async function gatherBoardReportFacts(seat: BoardReportSeat, deadlineMs: number)
   const projectLanes = hot.filter((pipeline) => ours(pipeline.project) && !pipeline.hiddenAt);
   const tasks = read("tasks", () => loadTasksForList(), [] as readonly BoardTask[])
     .filter((task) => ours(task.project) && task.status !== "done");
-  const reportTasks = projectTaskPipelineIds(tasks, hot).flatMap((task) => reportTaskFrom(task) ?? []);
+  const linked = tasks.some(task => task.machine) ? linkedContext() : null;
+  const reportTasks = projectTaskPipelineIds(linked ? tasks.filter(task => runsHere(task, linked)) : tasks, hot).flatMap((task) => reportTaskFrom(task) ?? []);
   const revokedSeats = new Set(read("seats", () => orchestratorRevocations(), [])
     .filter((revocation) => ours(revocation.project) && revocation.conversationId !== seat.conversationId)
     .map((revocation) => revocation.conversationId));

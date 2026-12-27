@@ -1,3 +1,4 @@
+import { linkedWaiting } from "@/lib/tasks/boardStatus";
 import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { TaskStatus } from "@/lib/tasks/types";
@@ -172,7 +173,7 @@ function cardNeeds(card: KanbanCard, closing: ReadonlySet<string>): boolean {
   const motionReason = typeof card.motion.reason === "object" ? card.motion.reason : null;
   /* A stuck delivery or a failed launch is named on the card and pins nothing:
      the ⚠ counts what waits on the operator, as «Needs you» does. */
-  return live.some(needOwesAnswer) || prototypeWaits(card) || (card.motion.key === "needs-you"
+  return (card.task && linkedWaiting(card.task, card.status) === "operator") || live.some(needOwesAnswer) || prototypeWaits(card) || (card.motion.key === "needs-you"
     && (motionReason?.kind === "operator" || (card.stepSummary?.needsYou ?? 0) > 0));
 }
 

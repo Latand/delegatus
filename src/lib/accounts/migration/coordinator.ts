@@ -10,6 +10,7 @@ import {
   agentRegistry,
   conversationRegistryEntries,
   registryReceiptsForConversation,
+  isRegistryWriterBusyError,
   RegistryWriterBusyError,
   type AgentRegistry,
   type ConversationObservation,
@@ -1141,7 +1142,7 @@ export async function advanceConversationMigration(
       conversation = await advance("migration.transition",
         () => registry.transitionConversationMigration(waiting.id, migration.revision, ["waiting-turn"], { phase: "requested" }));
     } catch (error) {
-      if (error instanceof RegistryWriterBusyError) return waiting;
+      if (isRegistryWriterBusyError(error)) return waiting;
       throw error;
     }
     migration = conversation.migration!;
@@ -1386,7 +1387,7 @@ export async function advanceConversationMigration(
       return registry.conversation(latest.id) ?? latest;
     }
     if (error instanceof SuccessorPendingError) return latest ?? conversation;
-    if (error instanceof RegistryWriterBusyError) return latest ?? conversation;
+    if (isRegistryWriterBusyError(error)) return latest ?? conversation;
     if (isStructuredDeliveryControllerUnavailable(error)) return latest ?? conversation;
     const durableReceipt = latest?.migration?.providerReceipt;
     const fencedByDurableReceipt = receipt !== null && durableReceipt !== null && durableReceipt !== undefined
@@ -1428,7 +1429,7 @@ export async function advanceConversationMigration(
     } catch (transitionError) {
       /* The lock refused the failure: a pass with no change, and the next one
          meets the provider failure again. */
-      if (transitionError instanceof RegistryWriterBusyError) return latest ?? conversation;
+      if (isRegistryWriterBusyError(transitionError)) return latest ?? conversation;
       throw transitionError;
     }
     await cleanupDiscardedSuccessor(successorProvider, receipt, failed, registry);
@@ -1768,7 +1769,7 @@ export async function reconcileMigrations(
       try {
         await run();
       } catch (error) {
-        if (!(error instanceof RegistryWriterBusyError)) {
+        if (!isRegistryWriterBusyError(error)) {
           console.error("[account-migration] conversation lane failed", { conversationId, error: safeProviderDiagnostic(error) });
         }
       }
@@ -1863,7 +1864,7 @@ export async function reconcileMigrations(
     const ending = offLoop(registry, "migration.intent", null,
       () => registry.completeSettledMigrationIntent(intent.id, new Date(Date.now() + AUTO_BALANCE_COOLDOWN_MS).toISOString()))
       .then(() => undefined).catch(error => {
-        if (!(error instanceof RegistryWriterBusyError)) console.error("[account-migration] intent completion failed", safeProviderDiagnostic(error));
+        if (!isRegistryWriterBusyError(error)) console.error("[account-migration] intent completion failed", safeProviderDiagnostic(error));
       }).finally(() => {
         cursor.intents.delete(intent.id);
         if (!remaining()) requestAccountMigrationTick();
