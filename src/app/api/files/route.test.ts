@@ -1114,7 +1114,8 @@ describe("registry-only advances coalesce under a rebuild floor", () => {
       /* A controller that rewrites hundreds of rows at once sends the next
          registry read through a replay in slices; a message held behind
          that burst still reaches its card at once, and confirming it clears
-         the banner at once. */
+         the banner at once. The 300 SQLite writes can exceed five seconds on a
+         busy runner. The controlled clock above measures the rebuild floor. */
       test("a not-confirmed message behind a burst of churn reaches its card, and its banner clears, without the floor", async () => {
         const transcriptPath = path.join(registryRoot, `burst-${view}.jsonl`);
         fs.writeFileSync(transcriptPath, "\n");
@@ -1142,7 +1143,7 @@ describe("registry-only advances coalesce under a rebuild floor", () => {
         registry.discardDelivery(held.id);
         const cleared = await arrivesAtOnce(sequence);
         expect(cleared.find((entry) => entry.path === transcriptPath)?.stuckDelivery).toBeUndefined();
-      });
+      }, 30_000);
 
       test("a new conversation message reaches the board without the floor", async () => {
         const transcriptPath = path.join(registryRoot, `messages-${view}.jsonl`);
