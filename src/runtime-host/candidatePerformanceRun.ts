@@ -1725,7 +1725,9 @@ async function curatorMain(): Promise<void> {
     read before. `--phone` picks the client, `--records` the size of the history,
     `--throttled` a 1.6 Mbit/s link with 150 ms of latency. `--rebind` takes the
     transcript away and has the chat find it again; `--minute` keeps the chat open
-    for a minute while its live agent writes eight records a second. */
+    for a minute while its live agent writes eight records a second.
+    `--untouched` never opens the seat, and shows what a cold page asks of the
+    board by itself. */
 async function seatOpenMain() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "seat-open-"));
   const env = sandboxEnvironment(root);
@@ -1792,7 +1794,7 @@ async function seatOpenMain() {
         const result = await measureSeatInBrowser(baseUrl, project, message, prefix, transcript, {
           phone: process.argv.includes("--phone"), concurrent: process.argv.includes("--concurrent-board"),
           throttled: process.argv.includes("--throttled"), rebind: process.argv.includes("--rebind"), minute,
-          held: process.argv.includes("--hold-board"),
+          held: process.argv.includes("--hold-board"), untouched: process.argv.includes("--untouched"),
         });
         console.log(JSON.stringify({ count, ...result }));
       } finally { fs.writeFileSync(prefix + ".release", "done"); }

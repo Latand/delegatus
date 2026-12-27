@@ -6,20 +6,23 @@
 
 ## Implementation status
 
-The entry route, the shared reader and the client migration are implemented. The sections below remain the specification for the parts listed as open.
+The entry route, the keyed authority, the stored descriptor, the shared reader and the client migration are implemented. The sections below remain the specification. What is still unmeasured is listed under Open items.
 
 | Part | State |
 | --- | --- |
-| `GET /api/conversations/entry` by one ID or path, resolved in one registry read, with a second access and ownership check before release | Implemented in `src/app/api/conversations/entry/route.ts`, `src/lib/scanner/entry.ts` and `conversationEntry` in `src/lib/agent/registry.ts` |
-| Seat designation without a scan, `GET /api/orchestrator/seat?project=…&view=identity` | Implemented for canonical project keys. Other keys use the full seat read |
-| One reader and one six-second clock for the dock, kanban seat, phone card, sheet, footer and focused conversation | Implemented in `src/components/orchestrator/useSeatFile.ts`. A board row decorates an open entry and cannot open one |
-| Persisted descriptor and the `PROJECT_SUMMARY_VERSION` bump | Open. The entry reads the transcript's own 128 KiB tail, the same window the board reads, so no corpus pass is needed. Facts outside that window are omitted and `attention.complete` is false |
-| Keyed seat-store and placement reads, bound-agent evidence and visit counts through both workspace guards | Open. The entry uses the existing workspace scope |
+| `GET /api/conversations/entry` by one ID or path, resolved in one registry read, with a second access and ownership check before release | Implemented in `src/app/api/conversations/entry/route.ts`, `src/lib/scanner/entry.ts` and `readConversationEntry` in `src/lib/agent/registry.ts` |
+| Seat designation without a scan, `GET /api/orchestrator/seat?project=…&view=identity` | Implemented in `src/lib/orchestrator/seatDiscovery.ts` for a canonical key and its recorded predecessors. The manager rule decides whether a slot still grants anything, the slot is read again before release, and unreadable evidence is a 503 |
+| Keyed seat, placement and membership reads through both workspace guards | Implemented in `src/lib/orchestrator/seatStore.ts`, `src/lib/team/workspaces.ts` and `src/lib/team/workspaceAccess.ts`. The entry route test records the statements of one open and requires the same visited rows however many unrelated slots, placements and tasks exist |
+| Authority through the first message | Implemented. The log POST, the stream and the session read authorize each conversation and its physical file again after reading and before release (`src/lib/team/workspaceRoute.ts`) |
+| Persisted descriptor and the `PROJECT_SUMMARY_VERSION` bump | Implemented as version 5. A catalog row carries the transcript's facts and names the file and sidecar it was derived from by inode and change time. A row from another release, or about a replaced file, is a miss |
+| Read without a matching row | Implemented in `src/lib/scanner/transcriptWindow.ts`: at most 64 KiB each of head, tail and sidecar, with asynchronous I/O. A question that window cannot prove absent leaves `attention.complete` false |
+| One reader and one six-second clock for the dock, kanban seat, phone card, sheet, footer and focused conversation | Implemented in `src/components/orchestrator/useSeatFile.ts`. A board row adds listed decorative fields to an open entry of the same path, ID and generation, and cannot open one. A confirmed miss is asked about again only by Re-bind or a new designation. No path read follows a failed ID |
+| Order of seat answers in the client | Implemented in `src/components/orchestrator/useOrchestratorSeat.ts`. A reply is placed by when its read ran and by seat epoch, so a late one cannot restore a retired seat. The full status follows the identity answer, or 1.8 s if that is slower |
 | `GET /api/orchestrator/seat/transcript` | Kept for one release for tabs opened before the upgrade. No client code reads it |
 | Pinned files reads | Kept. Links, search, history and recovery still produce every pin variant |
-| Seat-open case in the candidate runner | Implemented as `--seat-open`, with `--records`, `--hold-board`, `--inline-board` and `--concurrent-board`. The 20,000-record, throttled-network and 60-second append campaigns are open |
+| Seat-open case in the candidate runner | Implemented as `--seat-open`, with `--phone`, `--records`, `--hold-board`, `--inline-board`, `--concurrent-board`, `--throttled`, `--rebind`, `--minute` and `--untouched` |
 
-### Before and after, one seat open
+### Before and after, one seat open, at the first version of this change
 
 Measured with `candidatePerformanceRun.ts --seat-open` in headless Chromium against two production builds, main at `377a6e53fe` and this change at `3834418e28`, on isolated state on a shared test machine with a load near 43 at the start. The seat carries the project's former key. Each run uses an untouched server and an empty browser cache. The time runs from page open to the seat's first message on screen, as median and range.
 
@@ -41,6 +44,31 @@ Measured with `candidatePerformanceRun.ts --seat-open` in headless Chromium agai
 - **Board builds.** Every build that passes the queue is attributed to the request that asked for it. The seat, entry and transcript routes asked for zero in all 48 queued runs. The four runs with the board built in the server process bypass the queue and its counter, so they carry times only. The remaining builds came from the board screen's own `/api/files` read and from the server's schedule. No run sent a pinned board read.
 
 On a small idle board the desktop times of the two builds overlap. The gain is that the seat opens while the board is slow or absent.
+
+### After the authority and descriptor work
+
+The same case at `40371ef2c7`, one untouched server per run, on a shared machine with a load of 7 to 12. The history holds 522 synthetic records unless the row says otherwise. Times are the median and range.
+
+| Client and condition | Runs | Page open to first message |
+| --- | ---: | --- |
+| Desktop, page's board reads held | 5 | 2,079 ms (2,029–2,508) |
+| Desktop, board build queue held | 3 | 2,521 ms (2,490–2,931) |
+| Phone, board build queue held | 3 | 1,605 ms (1,409–1,987) |
+| Phone, page's board reads held | 1 | 5,143 ms |
+| Desktop, board loading alongside | 3 | 2,194 ms (2,025–2,215) |
+| Desktop, board built in the server process | 1 | 2,021 ms |
+| Desktop, 20,000 records, page's board reads held | 1 | 2,202 ms |
+| Phone, 20,000 records, page's board reads held | 1 | 2,871 ms |
+| Phone at 1.6 Mbit/s and 150 ms | 2 | 12,428 and 13,324 ms |
+
+- **Latency.** The desktop cells sit around the 2 s target on this machine and some exceed it. In the slow phone run the entry was answered 2,385 ms after page open and the server then answered nothing for 1.6 s during its own startup. On the throttled link the page's code takes the first 10 to 11 s, and the entry is asked for within 200 ms of the page starting.
+- **Bytes.** The entry answer is 1,129 bytes decoded and about 600 on the wire at both 522 and 20,000 records.
+- **Board builds.** The seat, entry and transcript routes asked for and started none in any run, inline or in the worker, and no run sent a pinned board read. Compared with the same page that never opens the seat, the held and throttled cells make no additional board read. With the board loading alongside, the page reads its summary twice. So does a cold page with the seat left closed (`--untouched`), so the second read belongs to the shell.
+- **Controls.** Every run ends with a board asked for on purpose. The browser comparison saw it each time. The server counters recorded a worker start, an inline start with the worker disabled, and one waiting attempt with the queue held.
+- **Re-bind.** With the transcript taken away under an open chat the panel says so. After the file returns, one press opens it in 139 ms on desktop and 36 ms on the phone, with one entry read and no board build.
+- **A minute of appends.** With a live agent writing eight records a second the page starts 10 entry reads in 60 s, 6.0 s apart, never two at once, on desktop and on the throttled phone. An unanswered question placed mid-run is in the next entry after 3.9 s and 2.8 s, inside the 8 s limit. The feed paints it within 131 ms. Entry reads cost about 7.4 KB on the wire for the minute.
+
+**The catalog pass after the version bump.** Over 1,500 synthetic transcripts of about 150 KB the first pass takes 3.7 s and reads 396 MB; the previous version takes 1.6 s and reads 199 MB, since it never looked at a transcript's end. That is about 2.5 ms and 264 KB per transcript, once per version, in a pass that yields to requests. The stored row grows from about 625 to 1,545 bytes. A second pass over unchanged files writes no rows in either version.
 
 ## What failed
 
@@ -203,6 +231,6 @@ Board payload sizing, persistent first paint and layout revalidation belong to t
 
 ## Open items for implementation
 
-1. Wire the two keyed seat-store reads, alias snapshot inverse, registry and file authority through first message and subsequent batches. Supply query plans and measured visits through both workspace guards. Verify grant loss and replacement at the final disclosure check. (`docs/design/unified-owner-facts.md:93–117,123–146,441`.)
-2. Populate and validate the scanner format on real old and mixed-release rows. Measure each version switch, cold fallback parity and repair on the first current-writer pass after a predecessor rewrite. Bind the dock, card, sheet and focused conversation to the shared entry, port the #4371 cases above and measure idle and continuously appended seats against the ten-read ceiling and eight-second badge deadline on both network profiles. (`src/lib/scanner/projectCatalogStore.ts:139–159,187–202`, `src/components/ProjectDashboard.tsx:2399–2417,2538–2548`.)
-3. Add the opt-in case, preload latch and counters to the existing candidate runner. Publish the revision pair, per-cell traffic and latency, SQL visit counts, queue/worker controls and rendered evidence. At the implementation merge recheck the link inventory and the IndexedDB preview against the actual callers. Keep the old link regressions and verify zero attributable board work on seat open and Re-bind. (`src/runtime-host/candidatePerformanceRun.ts:838–907`, `src/runtime-host/candidateBrowserRun.ts:248–292`, `docs/design/unified-owner-facts.md:181–189`.)
+1. Measure the incident-size campaign with paired runs on a quiet reference machine: 20 pairs per cell for desktop and phone, two unrelated writers beside the appended seat, and a remote dismissal and Undo without a transcript append. The cells above are single runs or small groups on a shared machine.
+2. Measure the catalog pass that follows an upgrade on a real corpus, including the switches between two releases that write in turn. The synthetic pass above gives the cost per file.
+3. Remove `GET /api/orchestrator/seat/transcript` after one release. At that time recheck the link inventory and the IndexedDB preview against the actual callers, and keep the old link regressions.

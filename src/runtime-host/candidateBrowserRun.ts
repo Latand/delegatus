@@ -529,13 +529,13 @@ export interface SeatTranscript {
     until then, so a chat that appears did not get there through a board.
     `--concurrent-board` lets them run beside it, as they do in use. */
 export async function measureSeatInBrowser(baseUrl: string, project: string, message: string, prefix: string, transcript: SeatTranscript, options: {
-  phone: boolean; concurrent: boolean; throttled: boolean; minute: boolean; rebind: boolean; held: boolean;
+  phone: boolean; concurrent: boolean; throttled: boolean; minute: boolean; rebind: boolean; held: boolean; untouched: boolean;
 }) {
   const { phone } = options;
   const { chromium } = await import("playwright-core");
   const browser = await chromium.launch({ executablePath: candidateBrowserExecutable() ?? undefined,
     args: ["--no-sandbox", "--disable-dev-shm-usage"] });
-  const openPage = async () => {
+  const openPage = async (seat = true) => {
     const context = await browser.newContext({ viewport: phone ? { width: 390, height: 844 } : { width: 1440, height: 950 },
       hasTouch: phone, isMobile: phone, reducedMotion: "reduce" });
     const page = await context.newPage();
@@ -556,6 +556,7 @@ export async function measureSeatInBrowser(baseUrl: string, project: string, mes
     let mostInFlight = 0;
     let release!: () => void;
     const latch = new Promise<void>(resolve => { release = resolve; });
+    if (!seat) await page.route(/\/api\/(?:orchestrator\/seat|conversations\/entry)/, route => route.abort());
     if (!options.concurrent) await page.route(/\/api\/files(?:\?|$)/, async route => { await latch; await route.continue().catch(() => {}); });
     const start = performance.now();
     const elapsed = () => Math.round(performance.now() - start);
@@ -581,7 +582,7 @@ export async function measureSeatInBrowser(baseUrl: string, project: string, mes
     return { page, context, starts, traffic, readings, release, elapsed, mostInFlight: () => mostInFlight };
   };
   try {
-    const opened = await openPage();
+    const opened = await openPage(!options.untouched);
     const { page, starts, traffic, readings, elapsed } = opened;
     const before = boardCounters(prefix);
     const text = page.getByText(message, { exact: false }).first();
@@ -589,8 +590,8 @@ export async function measureSeatInBrowser(baseUrl: string, project: string, mes
     let tap: number | null = null;
     try {
       await page.goto(baseUrl + "/#p=" + project, { waitUntil: "commit", timeout: 10000 });
-      const timeout = () => Math.max(1, (options.throttled ? 30000 : 10000) - elapsed());
-      if (phone) {
+      const timeout = () => Math.max(1, (options.throttled ? 30000 : options.untouched ? 5000 : 10000) - elapsed());
+      if (phone && !options.untouched) {
         const control = page.locator("[data-mobile2-seat-open]").first();
         await control.waitFor({ timeout: timeout() });
         tap = elapsed();
@@ -660,8 +661,7 @@ export async function measureSeatInBrowser(baseUrl: string, project: string, mes
        what it asks of the board is the shell's own. */
     const window = elapsed();
     const asked = starts.slice();
-    const quiet = await openPage();
-    await quiet.page.route(/\/api\/(?:orchestrator\/seat|conversations\/entry)/, route => route.abort());
+    const quiet = await openPage(false);
     await quiet.page.goto(baseUrl + "/#p=" + project, { waitUntil: "commit", timeout: 10000 });
     while (quiet.elapsed() < window) await quiet.page.waitForTimeout(100);
     const unmatched = unmatchedBoardRequests(asked, quiet.starts);
