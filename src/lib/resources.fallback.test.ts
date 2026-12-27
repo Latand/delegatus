@@ -103,7 +103,9 @@ ${action}
       },
       stdout: "pipe", stderr: "pipe",
     });
-    const [code, output, error] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
+    const [code, output, error] = await Promise.all([
+      child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+    ]);
     expect(code, error).toBe(0);
     return JSON.parse(output);
   } finally {
