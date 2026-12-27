@@ -990,8 +990,10 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       : null;
     /* A stuck delivery or a failed launch stays among the reasons, named on
        the state line, and makes no card wait on the operator. */
-    const linkedWait = task && linkedWaiting(task, status) === "operator";
-    const needsYou = linkedWait || reasons.some(needOwesAnswer) || prototypeWaitsOnOperator(task?.prototypeReview, task);
+    // A linked operator hold contributes to motion like a local hold. A
+    // reasonless card.needsYou would announce a prototype review instead.
+    const linkedWait = !!task && linkedWaiting(task, status) === "operator";
+    const needsYou = reasons.some(needOwesAnswer) || prototypeWaitsOnOperator(task?.prototypeReview, task);
     const hide: GroupHideState = task && !shownOverHide
       ? groupHideState(task, { members: members.map((member) => member.file), pipelines: summaries.map((summary) => summary.pipeline), seat: input.seat })
       : { hidden: false, resurfaced: null };
@@ -1056,7 +1058,9 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       stepSummary: stepProjection.summary,
       ...(holdTarget ? { holdTarget: { title: holdTarget.text.split("\n")[0]!, done: holdTarget.status === "done" } } : {}),
       /* A card holding only unsent drafts has started nothing, so nothing stopped: it reads as not started in any column. */
-      motion: taskMotion({ status: !task && !members.length && !mirrors.length && drafts.length > 0 ? "inbox" : status, hold: task?.runsHere === false || overridden && overridden !== "blocked" ? undefined : task?.hold, needsYou, working,
+      motion: taskMotion({ status: !task && !members.length && !mirrors.length && drafts.length > 0 ? "inbox" : status,
+        hold: task?.runsHere === false || (overridden && overridden !== "blocked") ? undefined : task?.hold,
+        needsYou: linkedWait || needsYou, working,
         inFlight: inFlight.length > 0, pipelines: summaries.map(summary => summary.pipeline),
         steps: stepProjection.steps.map(step => ({ motion: step.motion, open: step.effectiveState === "open", hold: step.hold, since: step.since })) }, now * 1000),
       working,

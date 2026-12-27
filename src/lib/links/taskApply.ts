@@ -119,7 +119,13 @@ function mergeRow(local: BoardTask | null, row: WireTask, link: ApplyLink, write
     if (row.operatorWait) merged.operatorWait = true;
     else delete merged.operatorWait;
   }
-  if (!won) return boardChanged || merged.operatorWait !== local.operatorWait ? merged : null;
+  if (!won) {
+    if (merged.operatorWait === local.operatorWait) return boardChanged ? merged : null;
+    // A previous edit may have left o = self even though the peer now has
+    // every group. Suppress that echo while retaining any unsent local edit.
+    if (merged.sync && equalsSent(merged, row, self)) merged.sync.o = link.prefix;
+    return merged;
+  }
   if (row.updatedAt > merged.updatedAt) merged.updatedAt = row.updatedAt;
   merged.sync = { s: stamps, o: self.prefix };
   if (equalsSent(merged, row, self)) merged.sync.o = link.prefix;

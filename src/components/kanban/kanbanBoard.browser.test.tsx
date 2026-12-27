@@ -27748,6 +27748,7 @@ describe("synced task card", () => {
             expect(await host.innerText()).toContain("Stage");
             if (status === "blocked") {
               await row("local-request").waitFor();
+              if (!phone) expect(await peer.getAttribute("aria-label")).not.toContain(translate(lang, "proto.notice.ready"));
               expect(await row("peer-open").count()).toBe(0);
             }
             if (phone || status === "blocked") {

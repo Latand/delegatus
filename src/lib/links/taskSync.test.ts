@@ -30,7 +30,7 @@ import { linkedContext, runsElsewhere } from "./linked";
 import { installPrefix, nextStamp, STAMP_PATTERN } from "./stamp";
 import { applyTaskRows, resetRowBudgetsForTests } from "./taskApply";
 import { readLogPage, readScanPage, PAGE_BYTES } from "./taskFeed";
-import { encodeTask, decodeWireRow, MAX_WIRE_ROW_BYTES, type WireTask } from "./taskWire";
+import { encodeTask, decodeWireRow, MAX_WIRE_ROW_BYTES, type WireRow, type WireTask } from "./taskWire";
 import { tombstoneCollection } from "./tombstones";
 import { prototypeReviewReplica } from "@/lib/prototypeReview/model";
 import { readPrototypeReviews, withPrototypeReviewSummaries } from "@/lib/prototypeReview/read";
@@ -225,6 +225,16 @@ test("the stamp step stamps linked tasks only, per changed group, and leaves eve
     return { tasks, result: tasks[index]! };
   }, file);
   expect(assigned.sync!.s).toEqual(moved.sync!.s);
+  const reworded = edit(file, linkedTask.id, { hold: { kind: "operator", note: "Choose a new option" } });
+  expect(reworded.sync!.s.status).toBe(moved.sync!.s.status);
+  const released = mutateTasks(tasks => {
+    const task = tasks.find(row => row.id === linkedTask.id)!;
+    delete task.hold;
+    return { tasks, result: task };
+  }, file);
+  expect(released.status).toBe("blocked");
+  expect(released.sync!.s.status! > reworded.sync!.s.status!).toBe(true);
+  expect(wire(released)).not.toHaveProperty("operatorWait");
 });
 
 test("a pre-task-index database upgrades on reopen before a linked task write", () => {
@@ -955,6 +965,13 @@ test("an owner replay fills Waiting without echoing, changing status or acceptin
   expect(withPrototypeReviewSummaries([marked])[0]).toMatchObject({ operatorWait: true, runsHere: false, status: "blocked" });
   expect(apply(current)).toBe(0);
   expect(taskRevision(find(file, id)!)).toBe(taskRevision(marked));
+  const edited = edit(file, id, { text: "Revised work" });
+  expect(edited.sync!.o).toBe(installPrefix(SELF));
+  const acknowledged = wire(edited);
+  expect(acknowledged).not.toHaveProperty("operatorWait");
+  expect(apply(acknowledged)).toBe(1);
+  expect(find(file, id)!.sync!.o).toBe(peerLink.prefix);
+  expect(apply({ ...acknowledged, operatorWait: true })).toBe(1);
   const fresh = peerRow({ id: THIRD, status: "blocked", operatorWait: true }, Date.now() + 50);
   expect(apply({ ...fresh, id: SELF, machine: THIRD })).toBe(1);
   expect(find(file, SELF)!.operatorWait).toBeUndefined();
@@ -986,7 +1003,7 @@ test("push and pull negotiate operator waits across upgrades, saved cursors and 
     for (const version of [7, 8, 7]) {
       const answer = await serveTasks(grant, { taskWireVersion: version, tasks }, true);
       if ("error" in answer) throw new Error(answer.error);
-      expect((answer.parts.tasks as { rows: WireTask[] }).rows).toEqual([encodeTask(held, self, { peerTaskWireVersion: version }).row]);
+      expect((answer.parts.tasks as { rows: WireRow[] }).rows).toEqual([encodeTask(held, self, { peerTaskWireVersion: version }).row]);
     }
     const client = new TaskExchange(link, self);
     const first = await client.request(projects);
