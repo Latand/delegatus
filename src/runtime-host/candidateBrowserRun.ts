@@ -484,9 +484,9 @@ export async function measureBoardInBrowser(options: {
   }
 }
 
-/** Opens a project whose orchestrator was last written long ago and waits for its first
+/** Opens a project whose orchestrator was last written long ago and waits for its
     message on screen. By default the page's own board requests are held back
-    until then, so a chat that appears did not get there through a board;
+    until then, so a chat that appears did not get there through a board.
     `--concurrent-board` lets them run beside it, as they do in use. */
 export async function measureSeatInBrowser(baseUrl: string, project: string, message: string, prefix: string, phone: boolean) {
   const { chromium } = await import("playwright-core");

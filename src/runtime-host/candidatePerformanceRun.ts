@@ -1720,7 +1720,9 @@ async function curatorMain(): Promise<void> {
   console.log(JSON.stringify({ completed: true, ms, loopMaxMs }));
 }
 
-
+/** Opens an old, renamed and re-keyed seat once in a real browser over this
+    checkout's own production build, on a server and a state directory nothing has
+    read before. `--phone` picks the client, `--records` the size of the history. */
 async function seatOpenMain() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "seat-open-"));
   const env = sandboxEnvironment(root);
@@ -1737,7 +1739,9 @@ async function seatOpenMain() {
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, "old.jsonl");
     const now = "2026-01-01T00:00:00.000Z";
-    const content = JSON.stringify({ timestamp: now, type: "user", message: { role: "user", content: message } }) + "\n";
+    // The answer, unlike the first request, is never anybody's title.
+    const content = [["user", "Synthetic request"], ["assistant", message]]
+      .map(([role, text]) => JSON.stringify({ timestamp: now, type: role, message: { role, content: [{ type: "text", text }] } }) + "\n").join("");
     fs.writeFileSync(file, content);
     fs.utimesSync(file, new Date(now), new Date(now));
     const count = Number(option("--records") ?? 522);
@@ -1764,10 +1768,8 @@ async function seatOpenMain() {
       if (server.pid !== probe.pid()) throw new Error("wrong serving process");
       const { measureSeatInBrowser } = await import("./candidateBrowserRun");
       try {
-        for (const phone of [false, true]) {
-          const result = await measureSeatInBrowser(baseUrl, project, message, prefix, phone);
-          console.log(JSON.stringify({ count, ...result }));
-        }
+        const result = await measureSeatInBrowser(baseUrl, project, message, prefix, process.argv.includes("--phone"));
+        console.log(JSON.stringify({ count, ...result }));
       } finally { fs.writeFileSync(prefix + ".release", "done"); }
       return null;
     });
