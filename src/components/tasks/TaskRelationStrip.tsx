@@ -3,6 +3,7 @@
 import { Link2, StickyNote } from "lucide-react";
 
 import { useLocale } from "@/lib/i18n";
+import { taskBoardStatus } from "@/lib/tasks/boardStatus";
 import type { BoardTask } from "@/lib/tasks/types";
 
 import { TASK_TONES, taskTitle } from "@/components/tasks/taskModel";
@@ -46,7 +47,7 @@ export function TaskRelationStrip({
             title={`${title} — ${t(relation === "assignment" ? "tasks.relatedAssignedTitle" : "tasks.relatedSourceTitle")}`}
             onClick={() => onOpenTask(task)}
           >
-            <span aria-hidden className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: TASK_TONES[task.status].color }} />
+            <span aria-hidden className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: TASK_TONES[taskBoardStatus(task)].color }} />
             {relation === "source" ? (
               <Link2 className="h-3 w-3 shrink-0 text-info" aria-hidden />
             ) : (

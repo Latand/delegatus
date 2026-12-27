@@ -280,6 +280,9 @@ export interface AttentionRequestV1 {
   /** Set with the `expired` state, so a dropped request stays distinguishable
       from an unanswered one long after the POST that dropped it. */
   expiredCause?: ExpiryCause;
+  /** A clock expiry committed by a writer awaits its first poll. After that
+      only devices that received the offer can still be owed the report. */
+  expiryPendingFor?: "next" | string[];
   /** Why a follow ended, so the record never claims the operator is still
       looking at something they left by hand. */
   returnedVia?: "control" | "manual-move";

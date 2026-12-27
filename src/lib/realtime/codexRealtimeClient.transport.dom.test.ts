@@ -1,3 +1,4 @@
+import { fakeAudioSession } from "@/test-helpers/audioSession";
 import { afterAll, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 
@@ -91,6 +92,50 @@ afterAll(() => {
 function jsonResponse(status: number, body: Record<string, unknown>): Response {
   return { ok: status < 400, status, json: async () => body } as unknown as Response;
 }
+
+test("audio session covers realtime setup, rejection, hangup and a lost peer", async () => {
+  const { session, changes, restore } = fakeAudioSession();
+  const client = codexRealtimeClient("conversation_audio");
+  try {
+    globalThis.fetch = (async () => jsonResponse(409, { error: "refused" })) as unknown as typeof fetch;
+    const pending = client.start();
+    expect(session.type).toBe("play-and-record");
+    await pending;
+    expect(session.type).toBe("ambient");
+    globalThis.fetch = (async () => jsonResponse(200, { sdp: "answer" })) as unknown as typeof fetch;
+    await client.start();
+    StubPeerConnection.latest!.channel.onopen?.();
+    expect(session.type).toBe("play-and-record");
+    await client.stop();
+    await client.start();
+    StubPeerConnection.latest!.channel.onclose?.();
+    expect(client.micStream()).toBeNull();
+    expect(changes).toEqual(["auto", "play-and-record", "ambient", "play-and-record", "ambient", "play-and-record", "ambient"]);
+  } finally { await client.stop(); restore(); }
+});
+
+test("a late microphone grant cannot take the next call's audio session", async () => {
+  const { changes, restore } = fakeAudioSession();
+  const client = codexRealtimeClient("conversation_late_mic");
+  const devices = navigator.mediaDevices;
+  const original = devices.getUserMedia;
+  let grant!: (stream: MediaStream) => void;
+  let stopped = 0;
+  globalThis.fetch = (async () => jsonResponse(200, { sdp: "answer" })) as unknown as typeof fetch;
+  try {
+    devices.getUserMedia = () => new Promise(resolve => { grant = resolve; });
+    const first = client.start();
+    await client.stop();
+    devices.getUserMedia = original;
+    await client.start();
+    const current = client.micStream();
+    grant({ getTracks: () => [{ stop() { stopped++; } }] } as unknown as MediaStream);
+    await first;
+    expect(stopped).toBe(1);
+    expect(client.micStream()).toBe(current);
+    expect(changes).toEqual(["auto", "play-and-record", "ambient", "play-and-record"]);
+  } finally { devices.getUserMedia = original; await client.stop(); restore(); }
+});
 
 test("a rejected admission surfaces the backend error and leaves restart available", async () => {
   const requests: { action: unknown }[] = [];

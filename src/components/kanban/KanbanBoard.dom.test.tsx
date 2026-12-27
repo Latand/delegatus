@@ -149,7 +149,8 @@ test.each(["completed", "needs_decision"] as const)("Timeline expands resumed wo
     expect(host.querySelector('[data-timeline-task="resumed"]')?.getAttribute("data-expanded")).toBe("1");
     expect(host.querySelectorAll('[data-live="1"] [data-timeline-bar]')).toHaveLength(1);
     expect(host.querySelectorAll('[data-live="0"] [data-timeline-bar]')).toHaveLength(1);
-    expect(host.querySelectorAll('[data-timeline-strip]')).toHaveLength(2);
+    // The only observed turn started 120 seconds ago, after the first attempt ended.
+    expect(host.querySelectorAll('[data-timeline-strip]')).toHaveLength(1);
   } finally { dom.localStorage.removeItem(timelineStorageKey("fixture")); }
 });
 

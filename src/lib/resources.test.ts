@@ -25,17 +25,31 @@ const NODE_BIN = process.env.LLV_TEST_NODE_BIN || Bun.which("node");
 if (!NODE_BIN) throw new Error("resource tests require Node on PATH");
 const NODE_SHELL = shellQuote(NODE_BIN);
 
-test.skipIf(process.platform !== "linux").each([
+// Exercise the same kernel operation as the collector. An installed unshare
+// alone says nothing about whether this runner can create the namespace.
+const unshare = ["/usr/bin/unshare", "/bin/unshare"].find(existsSync);
+function canCreatePidNamespace(mountProc = false): boolean {
+  if (process.platform !== "linux" || !unshare) return false;
+  const result = spawnSync(unshare, ["-Urpf", ...(mountProc ? ["--mount-proc"] : []), "/bin/true"],
+    { encoding: "utf8", timeout: 5_000 });
+  if (result.error) throw result.error;
+  if (result.status === 1) return false;
+  if (result.status !== 0) throw new Error(`PID namespace probe failed: ${result.stderr}`);
+  return true;
+}
+const pidNamespaces = canCreatePidNamespace();
+const namespaceTest = test.skipIf(!pidNamespaces);
+
+namespaceTest.each([
   { label: "matching", acknowledge: true }, { label: "wrong", acknowledge: false },
   { label: "closed-input", acknowledge: null },
-])("a namespace worker requires a matching ownership acknowledgment ($label)", async ({ acknowledge }) => {
+])("[requires a private PID namespace] a namespace worker requires a matching ownership acknowledgment ($label)", async ({ acknowledge }) => {
   const directory = mkdtempSync(path.join(os.tmpdir(), "resource-namespace-ack-"));
   const marker = path.join(directory, "started");
   const token = "fixture-containment";
   const request = JSON.stringify({ input: "fixture" });
-  const namespace = ["/usr/bin/unshare", "/bin/unshare"].find(existsSync);
-  if (!namespace) throw new Error("resource namespace tests require unshare");
-  const child = ownFixtureTree(spawn(namespace, ["--user", "--map-root-user", "--pid", "--fork",
+  if (!unshare) throw new Error("resource namespace tests require unshare");
+  const child = ownFixtureTree(spawn(unshare, ["--user", "--map-root-user", "--pid", "--fork",
     "/bin/sh", "-c", RESOURCE_WORKER_PID_NAMESPACE_ENTRYPOINT, "fixture", token,
     "/bin/sh", "-c", String.raw`printf started > "$1"; IFS= read -r payload; printf '%s\n' "$payload"`, "fixture-worker", marker,
   ], { stdio: ["pipe", "pipe", "pipe"] }));
@@ -252,6 +266,20 @@ function retainPidNamespaceReference(pid: number, namespaceId: string): number {
   throw new Error(`PID ${pid} changed namespace from ${namespaceId} to ${actualNamespaceId} before the test reference was retained`);
 }
 
+async function expectFloodWorkerAbsent(directory: string, workerPid: number, namespaceId: string) {
+  expect(processExists(workerPid), "worker identity").toBeFalse();
+  expect(confirmedFixtureProcessGroups(path.join(directory, "fixture-worker")), "worker groups").toEqual([]);
+  // The shared host namespace contains the runner itself. Only a
+  // private namespace can be empty after the worker exits.
+  expect(namespaceId === readlinkSync("/proc/self/ns/pid")).toBe(!pidNamespaces);
+  if (pidNamespaces) expect(pidNamespaceMembers(namespaceId), "PID namespace members").toEqual([]);
+  expect(retainedPidNamespaceReferences(namespaceId), "production namespace references").toBe(1);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  expect(processExists(workerPid), "sustained worker identity").toBeFalse();
+  if (pidNamespaces) expect(pidNamespaceMembers(namespaceId), "sustained PID namespace members").toEqual([]);
+  else expect(confirmedFixtureProcessGroups(path.join(directory, "fixture-worker")), "sustained worker groups").toEqual([]);
+}
+
 function confirmedFixtureProcessGroups(executable: string): FixtureProcessGroup[] {
   const fixtureRoot = path.dirname(executable) + path.sep;
   const processes = procBackend.listProcesses().flatMap((process) => {
@@ -312,13 +340,22 @@ function killConfirmedFixtureProcessGroups(executable: string, groups: FixturePr
     // the ownership authority; never signal a historical group number which
     // may contain another run's processes.
     const cgroup = process.env.LLV_OWNED_TEST_RUN_CGROUP;
-    if (!cgroup) continue;
+    const portable = process.env.LLV_PORTABLE_TEST_RUNNER_PID;
+    const parent = process.env.LLV_FIXTURE_PARENT_IDENTITY;
+    if (!cgroup && (!parent || Number(portable) !== process.pid)) continue;
     for (const process of procBackend.listProcesses()) {
       if (processGroupId(process.pid) !== group.pgid) continue;
       const identity = captureProcessIdentity(process.pid);
-      try {
-        if (!readFileSync(`/proc/${process.pid}/cgroup`, "utf8").split("\n").includes(`0::${cgroup}`)) continue;
-      } catch { continue; }
+      if (cgroup) {
+        try {
+          if (!readFileSync(`/proc/${process.pid}/cgroup`, "utf8").split("\n").includes(`0::${cgroup}`)) continue;
+        } catch { continue; }
+      } else {
+        // A nested portable runner sets its own admission PID. Require both
+        // our admission and the binding to this test process on each member.
+        if (procBackend.readEnvVar(process.pid, "LLV_PORTABLE_TEST_RUNNER_PID") !== portable
+          || procBackend.readEnvVar(process.pid, "LLV_FIXTURE_PARENT_IDENTITY") !== parent) continue;
+      }
       signalFixtureIdentity(identity, "SIGKILL");
     }
   }
@@ -364,7 +401,7 @@ test("a historical resource PID never authorizes teardown of a same-argv bystand
   } finally { child.kill("SIGKILL"); await child.exited; }
 }, 3_000);
 
-test.skipIf(process.platform !== "linux")("resource absence recovery preserves an actually recycled same-argv PID", () => {
+test.skipIf(!pidNamespaces || !canCreatePidNamespace(true))("[requires a private PID namespace with mounted proc] resource absence recovery preserves an actually recycled same-argv PID", () => {
   const program = `
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -386,7 +423,7 @@ try {
 } finally { await stopFixtureProcess(bystander); }
 if (processExists(bystander.pid)) throw new Error("resource reuse probe left a survivor");
 `;
-  const result = spawnSync("unshare", ["-Urpf", "--mount-proc", process.execPath, "-e", program], { encoding: "utf8", timeout: 5_000 });
+  const result = spawnSync(unshare!, ["-Urpf", "--mount-proc", process.execPath, "-e", program], { encoding: "utf8", timeout: 5_000 });
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout).toContain("resource recycled-PID bystander survived");
 }, 7_000);
@@ -1629,13 +1666,7 @@ describe("resource recurring reads", () => {
         expect(Buffer.byteLength(outcome.diagnostic.failure?.stderr ?? "")).toBeLessThanOrEqual(
           RESOURCE_FAILURE_STDERR_MAX_BYTES,
         );
-        expect(processExists(workerPid), "worker identity").toBeFalse();
-        expect(confirmedFixtureProcessGroups(path.join(directory, "fixture-worker")), "worker groups").toEqual([]);
-        expect(pidNamespaceMembers(namespaceId), "PID namespace members").toEqual([]);
-        expect(retainedPidNamespaceReferences(namespaceId), "production namespace references").toBe(1);
-        await new Promise((resolve) => setTimeout(resolve, 30));
-        expect(processExists(workerPid), "sustained worker identity").toBeFalse();
-        expect(pidNamespaceMembers(namespaceId), "sustained PID namespace members").toEqual([]);
+        await expectFloodWorkerAbsent(directory, workerPid, namespaceId);
       } finally {
         closeSync(namespaceReference);
       }
@@ -1692,13 +1723,7 @@ describe("resource recurring reads", () => {
         expect(stderr).toContain("PASSWORD=<redacted>");
         expect(stderr).toContain("safe post-frame suffix");
         expect(stderr).not.toContain("post-frame-secret");
-        expect(processExists(workerPid), "worker identity").toBeFalse();
-        expect(confirmedFixtureProcessGroups(path.join(directory, "fixture-worker")), "worker groups").toEqual([]);
-        expect(pidNamespaceMembers(namespaceId), "PID namespace members").toEqual([]);
-        expect(retainedPidNamespaceReferences(namespaceId), "production namespace references").toBe(1);
-        await new Promise((resolve) => setTimeout(resolve, 30));
-        expect(processExists(workerPid), "sustained worker identity").toBeFalse();
-        expect(pidNamespaceMembers(namespaceId), "sustained PID namespace members").toEqual([]);
+        await expectFloodWorkerAbsent(directory, workerPid, namespaceId);
       } finally {
         closeSync(namespaceReference);
       }
@@ -2062,11 +2087,17 @@ describe("resource recurring reads", () => {
 
     /* One worker lifecycle per test. Twelve in one test shared a single
        5 s test budget, which a busy machine spent before the last of them. */
-    test.each((["inherited", "redirected"] as const).flatMap((pipes) => fixtures.map((fixture) => ({
-      label: `${pipes} ${fixture.name}`,
-      pipes,
-      fixture,
-    }))))("$label", async ({ pipes, fixture }) => {
+    for (const pipes of ["inherited", "redirected"] as const) {
+      for (const fixture of fixtures) {
+        // With individual signals denied, only the death of PID 1 can
+        // reap the detached child. Exercise all other cases on both paths.
+        const run = fixture.denyEscaped ? namespaceTest : test;
+        const requirement = fixture.denyEscaped ? "[requires a private PID namespace] " : "";
+        run(`${requirement}${pipes} ${fixture.name}`, () => checkEscape(pipes, fixture));
+      }
+    }
+
+    async function checkEscape(pipes: "inherited" | "redirected", fixture: typeof fixtures[number]) {
       await withResourceWorkerScript((directory) => {
         const escapedScript = path.join(directory, "escaped-child.cjs");
         const memberScript = path.join(directory, "term-member.cjs");
@@ -2185,7 +2216,10 @@ describe("resource recurring reads", () => {
           leaked = processExists(escapedPid);
         } finally {
           kill.mockRestore();
-          if (escapedPid > 0 && processExists(escapedPid)) realKill(escapedPid, "SIGKILL");
+          if (leaked) {
+            const executable = path.join(directory, "fixture-worker");
+            killConfirmedFixtureProcessGroups(executable, confirmedFixtureProcessGroups(executable));
+          }
         }
         await new Promise<void>((resolve) => setImmediate(resolve));
         const label = `${pipes} ${fixture.name}`;
@@ -2195,10 +2229,10 @@ describe("resource recurring reads", () => {
         if (fixture.denyEscaped) expect(injectedDenial, `${label} injected denial`).toBeTrue();
         expect(outcome.diagnostic, label).toMatchObject(fixture.expected);
       });
-    });
+    }
   });
 
-  test("pre-armed owner-mutating TERM descendants observe member-before-root cleanup", async () => {
+  namespaceTest("[requires a private PID namespace] pre-armed owner-mutating TERM descendants observe member-before-root cleanup", async () => {
     const fixtures = [
       {
         name: "success",
@@ -2372,7 +2406,7 @@ describe("resource recurring reads", () => {
     )), `uncontained outcomes: ${JSON.stringify(results)}`).toEqual([]);
   }, 15_000);
 
-  test("retains PID namespace membership authority through init disappearance", async () => {
+  namespaceTest("[requires a private PID namespace] retains PID namespace membership authority through init disappearance", async () => {
     await withResourceWorkerScript((directory) => {
       const escapedScript = path.join(directory, "retained-namespace-child.cjs");
       const memberScript = path.join(directory, "retained-namespace-member.cjs");
@@ -2463,7 +2497,7 @@ describe("resource recurring reads", () => {
     });
   });
 
-  test("six pre-armed concurrent containment cleanups stay healthy and reach exact zero", async () => {
+  namespaceTest("[requires a private PID namespace] six pre-armed concurrent containment cleanups stay healthy and reach exact zero", async () => {
     await withResourceWorkerScript((directory) => {
       const memberScript = path.join(directory, "concurrent-term-member.cjs");
       writeFileSync(memberScript, [
@@ -2521,8 +2555,9 @@ describe("resource recurring reads", () => {
         return timer;
       }) as typeof setTimeout);
       const namespaceReferences: Array<{ key: string; namespaceId: string; fd: number }> = [];
+      const reads: ReturnType<ReturnType<typeof workerTestReader>["read"]>[] = [];
       try {
-        const reads = Array.from({ length: 6 }, () => workerTestReader({
+        for (let i = 0; i < 6; i++) reads.push(workerTestReader({
           initial: null,
           workerLimits: {
             observeTimeoutMs: 3_000,
@@ -2595,6 +2630,13 @@ describe("resource recurring reads", () => {
         }
       } finally {
         timers.mockRestore();
+        // An assertion at the barrier must also restart the worker deadlines.
+        // Clearing the held timers first would strand every pending read.
+        if (preparing) {
+          preparing = false;
+          for (const timer of observationTimers) timer.refresh();
+        }
+        await Promise.allSettled(reads);
         for (const timer of observationTimers) clearTimeout(timer);
         for (const reference of namespaceReferences) closeSync(reference.fd);
       }
@@ -2606,7 +2648,7 @@ describe("resource recurring reads", () => {
     });
   }, 15_000);
 
-  test("a contained member that exits while cleanup verifies it leaves the observation healthy", async () => {
+  namespaceTest("[requires a private PID namespace] a contained member that exits while cleanup verifies it leaves the observation healthy", async () => {
     await withResourceWorkerScript((directory) => {
       const holder = (name: string) => `sh -c 'read host_pid _ < /proc/self/stat; printf "%s" "$host_pid" > "$1"; exec tail -f /dev/null' sh "${path.join(directory, name)}" &`;
       return [

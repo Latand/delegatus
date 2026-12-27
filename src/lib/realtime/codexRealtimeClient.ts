@@ -1,5 +1,7 @@
 "use client";
 
+import { prepareCallAudio } from "@/lib/audio/app";
+import { holdAudioSession } from "@/lib/audio/session";
 import {
   normalizeVoiceDeliveries,
   type RuntimeVoiceDelivery,
@@ -475,6 +477,7 @@ class CodexRealtimeClient {
   private readonly listeners = new Set<() => void>();
   private peer: RTCPeerConnection | null = null;
   private events: RTCDataChannel | null = null;
+  private releaseAudio: (() => void) | null = null;
   private media: MediaStream | null = null;
   private audio: HTMLAudioElement | null = null;
   private workerDeliveriesReady = true;
@@ -583,9 +586,17 @@ class CodexRealtimeClient {
     });
     const epoch = ++this.epoch;
     try {
+      this.releaseAudio = holdAudioSession("play-and-record");
+      prepareCallAudio(); // Retry from the call panel also starts here.
       const { stream: media } = await openVoiceMicrophone({
         echoCancellation: true, noiseSuppression: true, autoGainControl: true,
       });
+      if (epoch !== this.epoch) {
+        media.getTracks().forEach(track => track.stop());
+        releaseVoiceMicrophone(media);
+        return;
+      }
+      this.media = media;
       rememberMicGrant();
       const peer = new RTCPeerConnection();
       const events = peer.createDataChannel("oai-events");
@@ -595,13 +606,12 @@ class CodexRealtimeClient {
       document.body.append(audio);
       attachVoiceOutput(audio);
 
-      this.media = media;
       this.peer = peer;
       this.events = events;
       this.audio = audio;
       for (const track of media.getAudioTracks()) peer.addTrack(track, media);
       peer.ontrack = ({ streams }) => {
-        if (epoch !== this.epoch) return;
+        if (epoch !== this.epoch || this.audio !== audio) return;
         if (streams[0]) audio.srcObject = streams[0];
         void audio.play().catch(() => undefined);
       };
@@ -609,7 +619,7 @@ class CodexRealtimeClient {
         if (epoch === this.epoch) this.acceptWireMessage(message.data);
       };
       events.onopen = () => {
-        if (epoch === this.epoch) {
+        if (epoch === this.epoch && this.audio === audio) {
           this.update({ phase: "live", error: null, startedAt: Date.now() });
           this.flushWorkerDeliveries();
         }
@@ -695,7 +705,7 @@ class CodexRealtimeClient {
 
   async stop(): Promise<void> {
     if (this.snapshot.phase === "idle") return;
-    this.epoch += 1;
+    const epoch = ++this.epoch;
     this.update({ phase: "stopping", error: null });
     let failure: string | null = null;
     try {
@@ -711,6 +721,7 @@ class CodexRealtimeClient {
     } catch (error) {
       failure = error instanceof Error ? error.message : String(error);
     }
+    if (epoch !== this.epoch) return;
     /* Canonical pending deliveries intentionally survive an explicit hangup.
        A later Live Mode start retries the same stable id and the host resumes
        from its durable chunk cursor. */
@@ -1257,7 +1268,22 @@ class CodexRealtimeClient {
     this.update({ lines: lines.slice(-MAX_LINES) });
   }
 
+  private stopAudio(): void {
+    for (const track of this.media?.getTracks() ?? []) track.stop();
+    if (this.media) releaseVoiceMicrophone(this.media);
+    if (this.audio) {
+      detachVoiceOutput(this.audio);
+      this.audio.srcObject = null;
+      this.audio.remove();
+    }
+    this.media = null;
+    this.audio = null;
+    this.releaseAudio?.();
+    this.releaseAudio = null;
+  }
+
   private setError(message: string): void {
+    this.stopAudio();
     this.update({ phase: "error", error: message.slice(0, 500) });
   }
 
@@ -1309,14 +1335,9 @@ class CodexRealtimeClient {
     this.unloadHangup = null;
     this.events?.close();
     this.peer?.close();
-    for (const track of this.media?.getTracks() ?? []) track.stop();
-    if (this.media) releaseVoiceMicrophone(this.media);
-    if (this.audio) detachVoiceOutput(this.audio);
-    this.audio?.remove();
     this.events = null;
     this.peer = null;
-    this.media = null;
-    this.audio = null;
+    this.stopAudio();
     this.realtimeSessionId = null;
     /* A new call is a new utterance ledger. Carrying the counter across would
        let the first utterance of the next call be refused as superseded by the

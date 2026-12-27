@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 
 import { statePath } from "@/lib/configDir";
+import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import type { LegacyImportHooks, LegacyImportOutcome } from "@/lib/state/legacyImport";
 import { LegacyDocumentStore } from "@/lib/state/legacyDocumentStore";
 
@@ -13,6 +14,7 @@ import {
   MAX_CONTEXT_LABEL_LENGTH,
   MAX_JOURNAL_CANDIDATES,
   MAX_REASON_LENGTH,
+  OFFER_TTL_MS,
   QUEUE_CAP,
   type AttentionFileV1,
   type AttentionOrigin,
@@ -77,6 +79,8 @@ function isRequest(value: unknown): value is AttentionRequestV1 {
     && typeof request.stateChangedAt === "string"
     && typeof request.expiresAt === "string"
     && Array.isArray(request.offeredTo) && request.offeredTo.every((entry) => typeof entry === "string")
+    && (request.expiryPendingFor === undefined || (request.state === "expired" && (request.expiryPendingFor === "next"
+      || (Array.isArray(request.expiryPendingFor) && request.expiryPendingFor.every((entry) => typeof entry === "string")))))
     && Array.isArray(request.returnPoints)
     && Number.isInteger(request.revision) && request.revision! >= 0
   );
@@ -145,7 +149,10 @@ const attentionStore = new LegacyDocumentStore<AttentionFileV1>({
       schemaVersion: ATTENTION_SCHEMA_VERSION,
       revision: meta?.revision ?? 0,
       updatedAt: meta?.updatedAt ?? "",
-      requests: rows.filter((row) => row.key !== META_KEY).map((row) => row.value as AttentionRequestV1),
+      requests: rows.filter((row) => row.key !== META_KEY).map((row) => {
+        if (!isRequest(row.value)) throw new AttentionStoreError("attention state holds an invalid request");
+        return row.value;
+      }),
     };
   },
   toFile: (file) => file,
@@ -186,35 +193,68 @@ export function readAttentionFile(filePath = attentionFile(), now = new Date()):
   return file.updatedAt ? file : { ...file, updatedAt: now.toISOString() };
 }
 
-/** Trim history without ever dropping something still in flight. */
-function retain(requests: AttentionRequestV1[]): AttentionRequestV1[] {
-  const live = requests.filter((request) => !isTerminalAttentionState(request.state));
-  const terminal = requests.filter((request) => isTerminalAttentionState(request.state));
-  const kept = terminal.length > MAX_RETAINED_TERMINAL ? terminal.slice(terminal.length - MAX_RETAINED_TERMINAL) : terminal;
-  return requests.filter((request) => live.includes(request) || kept.includes(request));
+/** A board poll must not start a first-use import under another writer. */
+export function attentionSnapshot(filePath = attentionFile()): AttentionFileV1 {
+  return attentionStore.readExisting(filePath);
 }
 
-/**
- * One serialized read-modify-write over the attention file. The callback stays
- * synchronous; return `requests: undefined` to skip the write entirely, so a
- * no-op transition never churns the file revision.
- */
+/** Keep the last 50 terminal requests in queue order. For a burst of
+    expiries, give other devices one offer window to collect up to 50 more.
+    Start that window at settlement so a busy writer cannot spend it. */
+function retain(requests: AttentionRequestV1[], now: Date): AttentionRequestV1[] {
+  const history = requests.filter(request => isTerminalAttentionState(request.state));
+  if (history.length <= MAX_RETAINED_TERMINAL) return requests;
+  const overflow = history.slice(0, -MAX_RETAINED_TERMINAL);
+  const cutoff = now.getTime() - OFFER_TTL_MS;
+  const pending = overflow.filter(request => request.expiryPendingFor?.length && Date.parse(request.stateChangedAt) > cutoff);
+  const drop = new Set(overflow);
+  for (const request of pending.slice(-MAX_RETAINED_TERMINAL)) drop.delete(request);
+  return requests.filter(request => !drop.has(request));
+}
+
+function owesExpiry(request: AttentionRequestV1, deviceId: string): boolean {
+  const pending = request.expiryPendingFor;
+  return pending === "next" || !!pending?.includes(deviceId);
+}
+
+/** Settle the clock under the lease before a new request can supersede an
+    overdue offer or a late answer can revive it. Only a device poll consumes
+    a report. A write with no polling device leaves it for the next poll. */
 export function mutateAttention<R>(
-  mutate: (file: AttentionFileV1) => { requests: AttentionRequestV1[] | undefined; result: R },
-  options: { filePath?: string; now?: Date } = {},
+  mutate: (file: AttentionFileV1, expired: string[]) => { requests: AttentionRequestV1[] | undefined; result: R },
+  options: { filePath?: string; now?: Date; deviceId?: string } = {},
 ): R {
   const filePath = options.filePath ?? attentionFile();
   const now = options.now ?? new Date();
+  const { deviceId } = options;
   return attentionStore.mutate(filePath, (stored) => {
-    const current = stored.updatedAt ? stored : { ...stored, updatedAt: now.toISOString() };
-    const outcome = mutate(current);
+    const expired: string[] = [];
+    const requests = stored.requests.map((request): AttentionRequestV1 => {
+      const cause = expiryCauseByClock(request, now);
+      if (cause) {
+        const transition = applyAttentionEvent(request, { kind: "expire", cause }, { now });
+        if (!transition.ok) throw new AttentionStoreError("invalid clock expiry");
+        expired.push(request.id);
+        return {
+          ...transition.request,
+          expiryPendingFor: deviceId === undefined ? "next" : request.offeredTo.filter(id => id !== deviceId),
+        };
+      }
+      const pending = request.expiryPendingFor;
+      if (!pending || deviceId === undefined || !owesExpiry(request, deviceId)) return request;
+      expired.push(request.id);
+      const recipients = pending === "next" ? request.offeredTo : pending;
+      return { ...request, revision: request.revision + 1, expiryPendingFor: recipients.filter(id => id !== deviceId) };
+    });
+    const current = { ...stored, updatedAt: stored.updatedAt || now.toISOString(), requests };
+    const outcome = mutate(current, expired);
     return {
-      next: outcome.requests
+      next: outcome.requests || expired.length
         ? {
           schemaVersion: ATTENTION_SCHEMA_VERSION,
           revision: current.revision + 1,
           updatedAt: now.toISOString(),
-          requests: retain(outcome.requests),
+          requests: retain(outcome.requests ?? requests, now),
         } satisfies AttentionFileV1
         : undefined,
       result: outcome.result,
@@ -412,31 +452,27 @@ export function transitionAttentionRequest(
   }, { filePath: options.filePath, now });
 }
 
-/**
- * Expire everything the clock has run out on. Every expiry is a fact both sides
- * can see — the caller writes one line to the conversation and one event to the
- * journal for each id returned here.
- *
- * The clock has three causes, and the sweep carries whichever applies rather
- * than stamping them all `ttl`: an unanswered offer ran out; an agreed request
- * that never landed is `lost`; a follow nobody ever closed is `follow-elapsed`.
- * The last two are the recovery paths for the two states a request cannot leave
- * on its own — a device that agreed and then vanished mid-handoff, and an
- * operator who followed and walked away — and each of those, left live, is the
- * device's one offer slot held against everything raised after it.
- */
+/** Sweep without a device. Each clock transition is counted once. */
 export function sweepExpiredAttention(options: { filePath?: string; now?: Date } = {}): string[] {
-  const now = options.now ?? new Date();
-  return mutateAttention((file) => {
-    const expired: string[] = [];
-    const requests = file.requests.map((request) => {
-      const cause = expiryCauseByClock(request, now);
-      if (!cause) return request;
-      const transition = applyAttentionEvent(request, { kind: "expire", cause }, { now });
-      if (!transition.ok) return request;
-      expired.push(request.id);
-      return transition.request;
-    });
-    return { requests: expired.length ? requests : undefined, result: expired };
-  }, { filePath: options.filePath, now });
+  return mutateAttention((_, expired) => ({ requests: undefined, result: expired }), options);
+}
+
+/** The usual poll needs one snapshot and no lease. When work is due, use
+    the lease's own snapshot for both the decision and the answer. Contention
+    leaves the clock and pending reports on disk for the next attempt. */
+export function readDeviceRequests(deviceId: string, now: Date, filePath = attentionFile()) {
+  const file = attentionSnapshot(filePath);
+  const live = liveAttentionRequests(file);
+  const due = live.some(request => expiryCauseByClock(request, now));
+  if (!due && !file.requests.some(request => owesExpiry(request, deviceId))) return { live, expired: [] };
+
+  try {
+    return mutateAttention((current, expired) => ({
+      requests: undefined,
+      result: { live: liveAttentionRequests(current), expired },
+    }), { filePath, now, deviceId });
+  } catch (error) {
+    if (!(error instanceof FileTransactionBusyError)) throw error;
+    return { live: live.filter(request => !expiryCauseByClock(request, now)), expired: [] };
+  }
 }

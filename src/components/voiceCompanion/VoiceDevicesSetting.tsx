@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 import { ChoiceRow, SectionHead, useDensity } from "@/components/settings/settingsRows";
+import { holdAudioSession } from "@/lib/audio/session";
 import {
   listVoiceDevices,
   outputChoiceSupported,
@@ -61,12 +62,15 @@ export function VoiceDevicesSetting() {
 
   /* The one button: asks the browser for the microphone only to learn the device names, and lets it go at once. */
   const allow = async () => {
+    const release = holdAudioSession("play-and-record");
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       stream.getTracks().forEach(track => track.stop());
       rememberMicGrant();
     } catch {
       /* A refusal shows as the denied state once the permission is read again. */
+    } finally {
+      release();
     }
     await refresh();
   };
