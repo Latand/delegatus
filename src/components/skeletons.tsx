@@ -1,5 +1,6 @@
 "use client";
 
+import { readPlace, writePlace } from "./mobile/phoneKanbanPlace";
 import type { FirstPhoneCards } from "./mobile/firstPhoneCards";
 import type { FirstBox } from "./mobile/firstPhoneCardRows";
 import { TASK_COLOR_HEX } from "./tasks/taskColorHex";
@@ -217,6 +218,20 @@ export function PhoneKanbanSkeleton({ project, seat = true, active = "assigned",
   const { t } = useLocale();
   const first = useContext(FirstCardsContext);
   const cards = first && first.project === project ? first : null;
+  const list = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const element = list.current;
+    if (!element || !cards) return;
+    const { project, status } = cards;
+    element.scrollTop = readPlace(project).offsets[status] ?? 0;
+    const remember = () => writePlace(project, { offsets: { [status]: element.scrollTop } });
+    element.addEventListener("scroll", remember);
+    return () => {
+      element.removeEventListener("scroll", remember);
+      // A replacement may commit before the browser delivers its scroll event.
+      remember();
+    };
+  }, [cards]);
   if (cards) active = cards.status;
   return (
     <Status testId="phone-kanban" label={t("dash.loadingBoard")} className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${className}`}>
@@ -230,7 +245,7 @@ export function PhoneKanbanSkeleton({ project, seat = true, active = "assigned",
           </span>
         ))}
       </div>
-      <div className="flex min-h-0 flex-col gap-2 overflow-y-auto px-3 pb-3 pt-2">
+      <div ref={list} data-first-list={cards ? "" : undefined} className="flex min-h-0 flex-col gap-2 overflow-y-auto px-3 pb-3 pt-2">
         {cards ? cards.cards.map((card) => <FirstCard key={card.key} card={card} />)
           : Array.from({ length: 6 }, (_, index) => <PhoneCardSkeleton key={index} index={index} />)}
       </div>

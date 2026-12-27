@@ -4647,6 +4647,23 @@ describe("cold board", () => {
         }
         await page.close();
       }
+      for (const ready of [false, true]) {
+        const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+        await page.goto(`${base}/?kanban=1&first-links=child#p=atlas`);
+        const release = () => page.evaluate(() => (window as unknown as { releaseDashboard: () => void }).releaseDashboard());
+        const link = page.locator("[data-first-link]").first();
+        await link.waitFor();
+        expect(await link.getAttribute("href")).toBe("#c=conversation_child");
+        if (ready) {
+          await release();
+          await page.locator("[data-phone-kanban-column=inbox] [data-phone-card]").first().tap();
+        } else {
+          await link.tap();
+          await release();
+        }
+        await page.locator('[data-mobile2-screen=chat][data-mobile2-conversation="conversation_child"]').waitFor();
+        await page.close();
+      }
       /* A title is tappable before its card is whole, so the full card lands exactly on it:
          on a first open, on a board this phone saved, and on boards whose cards carry
          merges, questions and long stage chains. */
@@ -4654,6 +4671,10 @@ describe("cold board", () => {
       const every = (["en", "uk"] as const).flatMap(lang => (["light", "dark"] as const).map(theme => ({ lang, theme })));
       const openings = [
         ...every.map(look => ({ ...look, name: "open", query: "first-links=open" })),
+        ...every.flatMap(look => [
+          { ...look, name: "scroll-open", query: "first-links=open&scroll-links" },
+          { ...look, name: "scroll-reopen", query: "plain=16&first-links=saved&scroll-links" },
+        ]),
         ...every.map(look => ({ ...look, name: "reopen", query: "plain=10&first-links=saved" })),
         ...every.filter(look => look.theme === "light").flatMap(look => ["merge-states=1", "asks=1", "stageshapes=1", "cards=12"]
           .map(scene => ({ ...look, name: scene.split("=")[0]!, query: `${scene}&first-links=open` }))),
@@ -4669,14 +4690,36 @@ describe("cold board", () => {
         await page.locator("[data-first-link]").first().waitFor();
         await page.locator("[data-mobile2-bar]").first().waitFor();
         await page.evaluate(() => document.fonts.ready);
+        const scroll = name.startsWith("scroll-");
+        const saved = name.endsWith("reopen");
+        const scrollTo = async (selector: string, offset: number) => {
+          const top = await page.locator(selector).first().evaluate(async (row, y) => {
+            const list = row.closest<HTMLElement>("[data-phone-kanban-column], [data-first-list]")!;
+            list.scrollTop = y;
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            return list.scrollTop;
+          }, offset);
+          expect(top).toBe(offset);
+        };
+        if (scroll) await scrollTo("[data-first-link]", 300);
         const first = await cardPlaces(page, "[data-first-link]");
         expect(first.length).toBeGreaterThan(1);
         await shot("1-title");
-        await release(name === "reopen" ? "releaseSaved" : "releaseDashboard");
+        await release(saved ? "releaseSaved" : "releaseDashboard");
         const cards = "[data-phone-kanban-column=assigned] [data-phone-card]";
         await page.locator(cards).nth(first.length - 1).waitFor();
-        await page.waitForTimeout(400);
+        await page.locator("[data-phone-tab-count]").first().waitFor();
         const full = await cardPlaces(page, cards);
+        if (scroll && saved) {
+          await scrollTo(cards, 360);
+          const before = await cardPlaces(page, cards);
+          await release("releaseDashboard");
+          await page.locator("[data-saved-board]").waitFor({ state: "detached" });
+          await page.locator(cards).nth(before.length - 1).waitFor();
+          const after = await cardPlaces(page, cards);
+          moved.push(...movedCards(before, after).map(card => ({ name, lang, theme, ...card })));
+          readings.push({ name: "saved-to-live", lang, theme, first: before, full: after });
+        }
         await shot("2-full");
         readings.push({ name, lang, theme, first, full: full.slice(0, first.length) });
         moved.push(...movedCards(first, full).map(card => ({ name, lang, theme, ...card })));

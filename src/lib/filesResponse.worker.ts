@@ -47,7 +47,9 @@ function workerRequest(value: unknown): FilesResponseWorkerRequest | SeatSourceW
     && (value.query.project === undefined || typeof value.query.project === "string")
     && (value.query.conversationId === undefined || typeof value.query.conversationId === "string")) return value as unknown as SeatSourceWorkerRequest;
   if (record(value) && typeof value.project === "string") {
-    if (value.type === "phone-cards" && typeof value.boardScope === "string" && typeof value.status === "string"
+    if (value.type === "phone-cards" && typeof value.etag === "string"
+      && (value.projects === undefined || Array.isArray(value.projects) && value.projects.every(project => typeof project === "string"))
+      && typeof value.boardScope === "string" && typeof value.status === "string"
       && ["inbox", "assigned", "blocked", "done"].includes(value.status) && (value.lang === "en" || value.lang === "uk")) return value as unknown as SeatSourceWorkerRequest;
     if (value.type === "seat-reports") return value as unknown as SeatSourceWorkerRequest;
     if (value.type === "seat-agenda" && (typeof value.bodyFile === "string" || typeof value.boardScope === "string" && value.bodyFile === undefined) && typeof value.now === "number" && Number.isFinite(value.now)
@@ -292,11 +294,11 @@ async function seatSource(request: SeatSourceWorkerRequest): Promise<Record<stri
     value = (await agentLivenessSnapshot({ ...request.query, ...(request.query.project ? { liveOnly: true } : {}) },
       productionLivenessSources({ completedFileScan: completed }))).conversations;
   } else if (request.type === "phone-cards") {
-    const board = heldBoard.get(request.boardScope);
+    const board = heldBoard.get(request.boardScope, request.etag);
     if (board) {
       const { firstPhoneCards } = await import("@/components/mobile/firstPhoneCards");
       const { boardSeatRefs } = await import("@/lib/boardSummaryInputs");
-      value = firstPhoneCards(board as unknown as FilesResponse, request.project, request.status, boardSeatRefs(), Math.floor(Date.now() / 15000) * 15, request.lang);
+      value = firstPhoneCards(board as unknown as FilesResponse, request.project, request.status, boardSeatRefs(), Math.floor(Date.now() / 15000) * 15, request.lang, request.projects);
     }
   } else if (request.type === "seat-agenda") {
     if (request.bodyFile !== undefined && !isHandoverFile(statePath("files-response-results"), request.bodyFile)) throw new Error("seat agenda body path is outside the worker result directory");

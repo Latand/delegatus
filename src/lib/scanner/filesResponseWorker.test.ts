@@ -763,8 +763,8 @@ test("a seat agenda that names the board the worker built needs no body, and any
   const agenda = (body: string, board?: { scope: string; etag: string }) => seatAgendaInWorker(body, "fixture", now, runtime, "conversation_fixture", undefined, board);
   try {
     const first = await build(1);
-    const phone = async (project = "fixture", boardScope = scope, lang: "en" | "uk" = "en") =>
-      JSON.parse((await runSeatSourceInWorker({ type: "phone-cards", project, status: "blocked", boardScope, lang }, runtime)).body);
+    const phone = async (project = "fixture", boardScope = scope, lang: "en" | "uk" = "en", etag = first.etag) =>
+      JSON.parse((await runSeatSourceInWorker({ type: "phone-cards", etag, project, status: "blocked", boardScope, lang }, runtime)).body);
     expect((await phone()).cards.map((row: { href: string }) => row.href).sort()).toEqual(["#task=task_first", "#task=task_second"]);
     // The rows are written in the reader's language, whatever the worker's own is.
     expect(JSON.stringify((await phone()).cards)).toContain("Wait for memory");
@@ -782,6 +782,8 @@ test("a seat agenda that names the board the worker built needs no body, and any
 
     const second = await build(2, first);
     expect(second.delta?.base).toBe(first.etag);
+    expect(await phone()).toBeNull();
+    expect((await phone("fixture", scope, "en", second.etag)).cards).toHaveLength(2);
     expect(await agenda("{unread", { scope, etag: second.etag })).toEqual(expected);
     // The replacement of a retired worker holds nothing: the body answers.
     await drainFilesResponseWorker("restart held board");

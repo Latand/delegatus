@@ -84,3 +84,24 @@ test("a conversation that asks keeps the room of its Dismiss, and one on no task
   expect(asking.badges).toHaveLength(1);
   expect(cards.filter((card) => card.heading).map((card) => card.href)).toEqual(["#c=conversation_quiet"]);
 });
+
+test("Overview includes only live work from the selected workspace, including an empty selection", () => {
+  const board = {
+    tasks: [task("one", "assigned"), task("two", "assigned", { project: "other" })],
+    pipelines: [lane("lane-one", "one"), lane("lane-two", "two", { project: "other" })],
+    files: [], flows: [],
+  };
+  const links = (projects?: string[]) => firstPhoneCards(board, "__overview__", "assigned", null, NOW, "en", projects)
+    .cards.map(card => card.href).sort();
+  expect(links(["fixture"])).toEqual(["#task=one"]);
+  expect(links([])).toEqual([]);
+  expect(links()).toEqual(["#task=one", "#task=two"]);
+});
+
+test("Inbox opens the working child of an idle conversation", () => {
+  const parent = loose({});
+  const child = loose({ parent: parent.path, name: "child", title: "Check balance", path: "/fixture/child.jsonl",
+    conversationId: "conversation_child", spawnOrigin: "viewer", activity: "live", lastTurn: { startedAt: (NOW - 120) * 1000, endedAt: null },
+    lastAgentWorkAt: (NOW - 30) * 1000 });
+  expect(open("inbox", { files: [parent, child] }).map(card => card.href)).toEqual(["#c=conversation_child"]);
+});

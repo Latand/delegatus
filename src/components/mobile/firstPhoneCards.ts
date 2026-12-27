@@ -20,10 +20,11 @@ import { attentionKey, buildPhoneKanban } from "./phoneKanbanModel";
     retention, hiding, pins and order as the columns. Per-tab changes and
     saved layout preferences apply when the dashboard takes over. Each card
     carries the rows of the full card that replaces it. */
-export function firstPhoneCards(board: Pick<FilesResponse, "files" | "tasks" | "pipelines" | "flows" | "archivedProjects" | "projectDisplayNames"> & Partial<Pick<FilesResponse, "workLinks">>, project: string, status: TaskStatus, seat: SeatRefs | null, now: number, locale: Locale) {
+export function firstPhoneCards(board: Pick<FilesResponse, "files" | "tasks" | "pipelines" | "flows" | "archivedProjects" | "projectDisplayNames"> & Partial<Pick<FilesResponse, "workLinks">>, project: string, status: TaskStatus, seat: SeatRefs | null, now: number, locale: Locale, workspaceProjects?: readonly string[]) {
   const t: TFunction = (key, params) => translate(locale, key, params);
   const overview = project === OVERVIEW;
-  const includes = (row: { project: string }) => overview ? !board.archivedProjects?.includes(row.project) : row.project === project;
+  const scope = workspaceProjects && new Set(workspaceProjects);
+  const includes = (row: { project: string }) => overview ? (!scope || scope.has(row.project)) && !board.archivedProjects?.includes(row.project) : row.project === project;
   const tasks = board.tasks.filter(includes);
   // The dashboard scopes conversations to the project and keeps all lanes
   // for workflow membership, including their links across projects.
@@ -55,11 +56,11 @@ export function firstPhoneCards(board: Pick<FilesResponse, "files" | "tasks" | "
   const firstUnlinked = column.unlinked[0]?.key;
   for (const row of [...column.pinned, ...column.cards, ...column.unlinked].slice(0, 12)) {
     const { key, card, kind } = row;
-    const target = card.task ? ["task", card.task.id]
-      : kind === "pipeline" ? ["pipeline", card.pipelines[0]?.pipeline.id]
-      : ["c", card.members[0]?.file.conversationId];
-    if (!target[1] || !card.title || card.titlePending) break;
     const item = row.resolve();
+    const target = kind === "task" ? ["task", card.task?.id]
+      : kind === "pipeline" && item.shown ? ["pipeline", item.shown.pipeline.id]
+      : ["c", item.firstAgent?.conversationId];
+    if (!target[1] || !card.title || card.titlePending) break;
     const { title, ...rows } = firstPhoneCardRows(t, locale, item, now, board.workLinks);
     cards.push({ key, href: `#${target[0]}=${encodeURIComponent(target[1])}`, title: title.slice(0, 600), ...rows,
       color: item.edge ? null : card.color, projectName: overview ? board.projectDisplayNames?.[card.project] : undefined,

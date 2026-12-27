@@ -35,11 +35,8 @@ import { mobileRowState, pipelineAsks, type MobileRowState } from "./mobileBoard
  * i18n-free: it answers with facts, and `MobileKanban` says them.
  */
 
-/** How many Done cards show before «Show 20 more» (§3.2). */
-export const DONE_WINDOW = 20;
-
-/** The column a first visit opens on: where the work is (§2.4). */
-export const DEFAULT_COLUMN: TaskStatus = "assigned";
+import { DONE_WINDOW } from "./phoneKanbanDefaults";
+export { DEFAULT_COLUMN, DONE_WINDOW } from "./phoneKanbanDefaults";
 
 export type PhoneCardKind = "task" | "pipeline" | "conversation" | "flow";
 

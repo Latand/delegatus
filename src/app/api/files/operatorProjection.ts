@@ -32,7 +32,7 @@ import { secretRequestNotices } from "@/lib/secretRequests/operatorRead";
 import type { Locale } from "@/lib/i18n";
 import type { SecretRequestNotice } from "@/lib/secretRequests/view";
 import { buildFilesResponse } from "./response";
-import { cachedFileScan, fileScanBootstrapEpoch } from "@/lib/scanner/scanCache";
+import { cachedFileScan, completedFileScanDescriptor, fileScanBootstrapEpoch } from "@/lib/scanner/scanCache";
 import { fileScanWarning } from "@/lib/scanner/fileScanPass";
 import { readSummaryBootstrap, type SummaryBootstrap } from "@/lib/scanner/summaryBootstrap";
 import { buildFilesResponseInWorker, filesResponseWorkerEnabled, seatAgendaInWorker } from "@/lib/scanner/filesResponseWorker";
@@ -290,7 +290,7 @@ function hotStateSignature(collection: string, legacyFilename: string): string {
 }
 
 function projectionBaseKey(
-  scan: CachedScan,
+  scan: Pick<CachedScan, "generation" | "pinOverlayPaths">,
   pinnedPath: string | undefined,
 ): string {
   return createHash("sha1").update(JSON.stringify({
@@ -1082,13 +1082,23 @@ export async function operatorSeatAgenda(project: string, seatConversationId?: s
 
 /** Only a prepared global operator board can answer this optional read.
     No scan, new catalog build or per-project cache on the request path. */
-export async function operatorPhoneCards(project: string, status: string, lang: Locale): Promise<string | null> {
+export async function operatorPhoneCards(project: string, status: string, lang: Locale, projects?: readonly string[]): Promise<string | null> {
   if (!project || project.length > 1024 || (status !== "inbox" && status !== "assigned" && status !== "blocked" && status !== "done")) return null;
   const scope = projectionScopeKey(undefined, true, false);
-  if (!projectionCache().has(scope)) return null;
+  const cached = projectionCache().get(scope);
+  if (!cached) return null;
+  // A v2 refresh doesn't rebuild the plain scope. Check its scan and store
+  // revisions directly, including writes while the worker was answering.
+  const current = () => {
+    const scan = completedFileScanDescriptor();
+    const built = cached.representation.built;
+    return scan && built && scan.epoch === built.epoch && scan.generation === built.generation
+      && projectionCache().get(scope) === cached && cached.key.startsWith(projectionBaseKey(scan, undefined) + ":");
+  };
+  if (!current()) return null;
   const boardScope = createHash("sha1").update(scope).digest("hex");
   try {
-    const response = await performanceSpans.wait("files.phone-cards", () => runSeatSourceInWorker({ type: "phone-cards", boardScope, project, status, lang }));
-    return response.body === "null" ? null : response.body;
+    const response = await performanceSpans.wait("files.phone-cards", () => runSeatSourceInWorker({ type: "phone-cards", boardScope, etag: cached.representation.etag, project, projects, status, lang }));
+    return response.body === "null" || !current() ? null : response.body;
   } catch { return null; }
 }

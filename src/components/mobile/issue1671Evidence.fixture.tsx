@@ -24,6 +24,7 @@ import { Viewer } from "@/components/Viewer";
 import { ViewerStart } from "@/components/ViewerStart";
 import { resetFilesClientCacheForTests } from "@/hooks/useFiles";
 import { FILES_SNAPSHOT_VERSION, memoryFilesSnapshotStore } from "@/lib/client/filesSnapshotStore";
+import { FILES_AUTHORITY_HEADER, filesAuthorityStamp, SOLO_AUTHORITY } from "@/lib/filesAuthority";
 import { firstPhoneCards } from "./firstPhoneCards";
 import { refreshTeamView, setTeamViewForTests } from "@/components/team/teamClient";
 import { TeamPage } from "@/components/team/TeamPage";
@@ -1553,6 +1554,13 @@ if (WORKSPACES) {
 /* The one request that leaves the page: the evidence server draws task icons from lucide (#2102). */
 const serverFetch = window.fetch.bind(window);
 const firstLinks = new URLSearchParams(location.search).get("first-links");
+if (firstLinks === "child") {
+  const parent = conversation("/repo/parent.jsonl", "Idle parent");
+  kanbanFiles.splice(0, kanbanFiles.length, parent);
+  kanbanTasks.length = kanbanPipelines.length = 0;
+  kanbanConversation("Working child", "working", 120, { parent: parent.path, spawnOrigin: "viewer", conversationId: "conversation_child" });
+  sessionStorage.setItem("llv.phoneKanban." + PROJECT, JSON.stringify({ column: "inbox" }));
+}
 const dashboardRead = firstLinks && new Promise<void>(resolve => Object.assign(window, { releaseDashboard: resolve }));
 const savedList = WORKSPACE_PARAMS.has("saved-list");
 const savedBoard = firstLinks === "saved" ? {
@@ -1560,6 +1568,10 @@ const savedBoard = firstLinks === "saved" ? {
   ...(savedList ? { projectCatalog: [{ project: PROJECT, conversations: 1, smt: now }] } : {}),
   tasks: (kanbanTasks as import("@/lib/tasks/types").BoardTask[]).filter(task => task.id.startsWith("t-plain-")),
 } : null;
+if (savedBoard && WORKSPACE_PARAMS.has("scroll-links")) {
+  kanbanTasks.splice(0, kanbanTasks.length, ...savedBoard.tasks);
+  kanbanFiles.length = kanbanPipelines.length = 0;
+}
 if (savedBoard && savedList) {
   board.prefs.viewMode = "list";
   kanbanTasks.splice(0, kanbanTasks.length, ...savedBoard.tasks.map(task =>
@@ -1573,7 +1585,7 @@ const mergeSetting = { enabled: true };
 const bridgeSetting = { enabled: new URLSearchParams(location.search).get("bridge") !== "off" };
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input), location.origin);
-  if (WALK_MARKER && url.pathname === "/api/team") return Response.json({ mode: "solo", me: null, members: [] });
+  if ((firstLinks || WALK_MARKER) && url.pathname === "/api/team") return Response.json({ mode: "solo", me: null, members: [] });
   // The driver supplies the real server projection for the liveness case, and the task summary case's records.
   // `cold-summary`: a recorded board summary, served by the driver (docs/design/board-cold-load-summary.md).
   // The board's read waits for the driver's release, so it starts on the throttled network.
@@ -1852,7 +1864,8 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.pathname === "/api/files" && KANBAN) {
     if (dashboardRead && url.searchParams.get("view") === "phone-cards") {
       if (firstLinks === "unavailable") return new Response(null, { status: 204 });
-      return Response.json(firstPhoneCards(savedBoard ?? { files: kanbanFiles, tasks: kanbanTasks as import("@/lib/tasks/types").BoardTask[], pipelines: kanbanPipelines, flows: [], workLinks: kanbanLinks as import("@/lib/forge/workLinks").FilesWorkLinks }, PROJECT, "assigned", null, now, url.searchParams.get("lang") === "uk" ? "uk" : "en"));
+      return Response.json(firstPhoneCards(savedBoard ?? { files: kanbanFiles, tasks: kanbanTasks as import("@/lib/tasks/types").BoardTask[], pipelines: kanbanPipelines, flows: [], workLinks: kanbanLinks as import("@/lib/forge/workLinks").FilesWorkLinks }, PROJECT, firstLinks === "child" ? "inbox" : "assigned", null, now, url.searchParams.get("lang") === "uk" ? "uk" : "en"),
+        { headers: { [FILES_AUTHORITY_HEADER]: filesAuthorityStamp(SOLO_AUTHORITY, SOLO_AUTHORITY) } });
     }
     if (dashboardRead) await dashboardRead;
     return json({
