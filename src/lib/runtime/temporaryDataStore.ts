@@ -4,10 +4,8 @@ import type { Database } from "bun:sqlite";
 import { statePath } from "@/lib/configDir";
 import { assertNotOperatorStateUnderTest } from "@/lib/stateOwnership";
 import { assertRetentionTestPath } from "@/lib/retentionTestSafety";
-import { initializeRetentionSchema } from "./retentionSchema";
+import { TEMPORARY_DATA_INDEXES, initializeRetentionSchema } from "./retentionSchema";
 
-export const TEMPORARY_DATA_INDEXES = `CREATE INDEX IF NOT EXISTS candidates_due ON candidates(checkedAt,directory);
-  CREATE INDEX IF NOT EXISTS namespaces_due ON namespaces(checkedAt,directory)`;
 
 export type TemporaryDataKind = "lane-evidence" | "agent-evidence" | "journal" | "ownerless-copy" | "legacy-attempt-copy";
 export type TemporaryDataCandidate = {

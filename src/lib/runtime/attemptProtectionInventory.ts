@@ -2,10 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import type { Database } from "bun:sqlite";
-import { initializeRetentionSchema } from "./retentionSchema";
+import { ATTEMPT_PROTECTION_INDEXES, initializeRetentionSchema } from "./retentionSchema";
 import { statePath } from "../configDir";
 
-export const ATTEMPT_PROTECTION_INDEXES = "CREATE INDEX IF NOT EXISTS pending ON directories(file) WHERE version IS NULL";
 export type ProtectionMarker = { version: string; content?: Buffer };
 const inventoryRoot = (original: string) => statePath("attempt-protection", createHash("sha256").update(original).digest("hex"));
 const filename = (directory: string, original = directory) => path.join(inventoryRoot(original), directory === original ? "root.sqlite" : "quarantine.sqlite");

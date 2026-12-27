@@ -5,8 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
-import { ATTEMPT_PROTECTION_INDEXES } from "@/lib/runtime/attemptProtectionInventory";
-import { TEMPORARY_DATA_INDEXES } from "@/lib/runtime/temporaryDataStore";
+import { ATTEMPT_PROTECTION_INDEXES, TEMPORARY_DATA_INDEXES } from "@/lib/runtime/retentionSchema";
 
 import { databaseFileIdentity, databaseSwapMarker } from "./currentDatabase";
 import { legacyRollbackMirrorBudget, type RollbackMirrorStep } from "./checkpointRollbackMirrors";
