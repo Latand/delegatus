@@ -451,6 +451,18 @@ attempt limit. An updated incumbent accepts earlier passing envelopes when
 no current flag needs confirmation. A current flag with only one recorded
 pair requires fresh evidence for the exact revision.
 
+**Decision on 27 December 2026.** Two refusals of the same commit exposed a
+real server pause during startup retries. It explains the rules-window spike.
+Its role in the browser input delay remains unproven. Comparing the medians
+alone still refused both runs. We also tried requiring every candidate
+reading to exceed every base reading by at least one step. This cleared both
+runs and preserved sensitivity on stable metrics. In 40,000 simulated trials
+with a flagged metric that alternated between two levels, that rule caught
+a real 2.5× slowdown at both levels in 25% of cases. The current rule caught
+81%. We will fix the pause first and measure the 28 December release under
+the current rule. Reopen this decision if browser input alone blocks the
+repaired version twice and both runs include the new wheel delivery timings.
+
 ## 6. Keeping the empty-registry class caught
 
 Release 05d66b73 (#2714) passed every deployment probe because every probe ran
