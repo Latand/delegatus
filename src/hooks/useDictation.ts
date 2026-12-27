@@ -186,7 +186,8 @@ interface LiveSession {
 }
 
 export interface UseDictationOptions {
-  onError: (message: string) => void;
+  /** A temporary error lasts until the saved recording has its own notice. */
+  onError: (message: string, until?: Promise<boolean>) => void;
   /** Receives a transcript no stop() call was waiting for. The cap auto-stop
       fires with no pending resolver; without this handler that recording's
       text would be silently dropped. Composers return the insertion offset
@@ -260,7 +261,7 @@ export interface UseDictationResult {
    * OpenAI drain their final words under a deadline. An incomplete result returns null
    * and reports an error, so voice send keeps the draft for review.
    */
-  stop: () => Promise<string | null>;
+  stop: (intent?: "send") => Promise<string | null>;
   discard: () => void;
 }
 
@@ -803,7 +804,10 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
             onError(lostMessage(unrecognized, Boolean(shown), false, failure));
             return;
           }
-          void store.fail(recording, shown, "failed", shownStart).then(saved => {
+          const saving = store.fail(recording, shown, "failed", shownStart);
+          // A slow store must not delay the explanation or claim the audio is already safe.
+          onError(failure === undefined ? t("dictation.failed") : batchReason(failure), saving);
+          void saving.then(saved => {
             if (!mountedRef.current || callbacksRef.current.scope !== scope) return;
             if (!saved) { void store.remove(recording); callbacksRef.current.onError(lostMessage(unrecognized, Boolean(shown), false, failure)); return; }
             // The write receipt is enough to offer this recording, even if a list read would fail.
@@ -880,9 +884,17 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
     }
   };
 
-  const stop = (): Promise<string | null> => {
-    return new Promise((resolve) => {
+  const stop = (intent?: "send"): Promise<string | null> => {
+    return new Promise((settle) => {
       const trace = traceRef.current;
+      const resolve = (text: string | null) => {
+        // An empty tail is normal after live commits. With no commits it
+        // would send just the typed prefix or silently submit an empty field.
+        if (intent === "send" && text === "" && !trace?.commits) {
+          onError(t("dictation.batch.noSpeech"));
+          settle(null);
+        } else settle(text);
+      };
       if (trace && trace.stoppedAt === null) { trace.stoppedAt = Date.now(); publishDictationTrace(trace); }
       const capture = captureRef.current;
       if (capture) {
@@ -898,6 +910,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
         finishLive(live);
         return;
       }
+      if (intent === "send") onError(t("dictation.failed"));
       resolve(null);
     });
   };

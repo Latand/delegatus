@@ -4,6 +4,13 @@ import { useLayoutEffect } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
+import { ConversationComposer } from "@/components/ConversationComposer";
+import { readOutbox, resetOutboxForTests } from "@/components/conversation/outbox";
+import { setRuntimeUiEnabledForTests } from "@/hooks/runtimeBus";
+import { withComposerSubmission } from "@/lib/composerSubmissionPayloads";
+import type { FileEntry } from "@/lib/types";
+import { KanbanTaskComposer } from "@/components/kanban/KanbanDrafts";
+import { TaskSheet } from "@/components/tasks/TaskSheet";
 import { ComposerBar } from "@/components/ComposerBar";
 import { useComposer, type UseComposerReturn } from "@/hooks/useComposer";
 import { invalidateLiveToken } from "@/hooks/useDictation";
@@ -24,6 +31,7 @@ import { installComposerStorageForTests, type ComposerStorageForTests } from "@/
  * the status, so a warning raised before the insert is lost.
  */
 
+let phone = false;
 const dom = new Window();
 const saved = new Map<string, PropertyDescriptor | undefined>();
 const originalNow = Date.now;
@@ -36,7 +44,7 @@ const originalWindowClear = dom.clearTimeout.bind(dom);
 dom.setTimeout = ((run: () => void, ms = 0) => { const id = ++nextTimer; timers.set(id, { at: now + ms, run }); return id; }) as unknown as typeof dom.setTimeout;
 dom.clearTimeout = ((id: number) => { timers.delete(id); }) as unknown as typeof dom.clearTimeout;
 (dom as unknown as { matchMedia(query: string): unknown }).matchMedia = (query: string) => ({
-  matches: false, media: query, addEventListener() {}, removeEventListener() {},
+  matches: phone && query.includes("max-width"), media: query, addEventListener() {}, removeEventListener() {},
 });
 Date.now = () => now;
 const tick = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
@@ -63,16 +71,16 @@ class AudioFixture {
   createAnalyser() { return { frequencyBinCount: 64, getByteFrequencyData() {} }; }
   async close() {}
 }
-class Socket extends EventTarget {
+class Socket extends dom.EventTarget {
   static CONNECTING = 0; static OPEN = 1;
   static latest: Socket | undefined;
   readyState = 0; bufferedAmount = 0; sent: Array<string | ArrayBuffer> = [];
   constructor() { super(); Socket.latest = this; }
   send(data: string | ArrayBuffer) { this.sent.push(data); }
   close() { this.readyState = 3; }
-  open() { this.readyState = 1; this.dispatchEvent(new Event("open")); }
-  emit(value: unknown) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(value) })); }
-  drop() { this.readyState = 3; this.dispatchEvent(Object.assign(new Event("close"), { code: 1006, reason: "fixture" })); }
+  open() { this.readyState = 1; this.dispatchEvent(new dom.Event("open")); }
+  emit(value: unknown) { this.dispatchEvent(new dom.MessageEvent("message", { data: JSON.stringify(value) })); }
+  drop() { this.readyState = 3; this.dispatchEvent(Object.assign(new dom.Event("close"), { code: 1006, reason: "fixture" })); }
 }
 let provider = "openai";
 /* A lost connection after Stop recovers through the batch route; by default that recovery fails too. */
@@ -81,6 +89,10 @@ const uploads: number[] = [];
 const uploadSizes: number[] = [];
 const fakeFetch = (async (url: unknown, init?: RequestInit) => {
   const target = String(url);
+  if (target.endsWith("/api/tasks") && init?.method === "POST") {
+    submitted.push(JSON.parse(String(init.body)).text);
+    return Response.json({ error: "Task refused" }, { status: 409 });
+  }
   if (target.endsWith("/diagnostics")) return new Response(null, { status: 204 });
   if (target.endsWith("/token") && provider === "chatgpt") return new Response(null, { status: 409 });
   if (target.endsWith("/token")) return Response.json({ provider, token: "fixture" });
@@ -89,6 +101,8 @@ const fakeFetch = (async (url: unknown, init?: RequestInit) => {
   throw new Error(`Unexpected fixture request ${target}`);
 }) as typeof fetch;
 for (const [key, value] of Object.entries({
+  Event: dom.Event, CustomEvent: dom.CustomEvent, sessionStorage: dom.sessionStorage, localStorage: dom.localStorage,
+  HTMLTextAreaElement: dom.HTMLTextAreaElement, HTMLButtonElement: dom.HTMLButtonElement,
   window: dom, document: dom.document, navigator: dom.navigator, HTMLElement: dom.HTMLElement, Node: dom.Node,
   requestAnimationFrame: () => 1, cancelAnimationFrame() {}, AudioContext: AudioFixture, WebSocket: Socket,
   fetch: fakeFetch,
@@ -109,7 +123,7 @@ function Harness() {
    scope, the composer keeps its dictation audio in IndexedDB under that draft key. */
 let scope: string | undefined;
 function BarHarness({ initial = "" }: { initial?: string }) {
-  const result = useComposer({ initialText: () => initial, persistText: () => {}, submit: (text?: string) => { submitted.push(text); }, dictationScope: scope });
+  const result = useComposer({ initialText: () => initial, persistText: () => {}, submit: (text?: string) => { submitted.push(text); }, dictationScope: scope, holdInputWhileBusy: false });
   useLayoutEffect(() => { composer = result; });
   return (
     <ComposerBar composer={result} placeholder="Prompt" textareaAriaLabel="Prompt" imageAriaLabel="Add images"
@@ -159,6 +173,7 @@ const settleAll = async () => { for (let i = 0; i < 5; i++) { await tick(); awai
 
 afterEach(() => {
   flushSync(() => root?.unmount()); root = undefined; timers.clear(); dom.document.body.replaceChildren();
+  phone = false;
   storage?.uninstall(); storage = null;
 });
 afterAll(async () => {
@@ -645,6 +660,110 @@ async function reloadDraft(duringRead?: () => void) {
   await settleAll();
 }
 
+const sendButton = () => dom.document.querySelector<HTMLButtonElement>("button[data-composer-send=recording]")!;
+function enter() {
+  const el = field();
+  const props = (el as unknown as Record<string, { onKeyDown(event: unknown): void }>)[Object.keys(el).find(key => key.startsWith("__reactProps$"))!]!;
+  props.onKeyDown({ key: "Enter", nativeEvent: { isComposing: false }, preventDefault() {} });
+}
+
+test.each([false, true])("Enter and repeated clicks queue once during a previous delivery (phone %s)", async mobile => {
+  phone = mobile;
+  mount("soniox", true);
+  type("Typed");
+  flushSync(() => composer.setBusy(true));
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
+  audio(); await settleReact();
+  const button = sendButton();
+  expect(button.hasAttribute("data-mobile2-send")).toBe(mobile);
+  flushSync(() => { enter(); button.click(); button.click(); });
+  await tick();
+  expect(ws.sent.filter(frame => frame === "")).toHaveLength(1);
+  expect(submitted).toEqual([]);
+  final(ws, "last words", 100); ws.emit({ finished: true }); await settleAll();
+  expect(submitted).toEqual(["Typed last words"]);
+});
+
+test.each(["free", "saving"])("a delayed voice send reaches the conversation outbox or explains the refusal (%s)", async state => {
+  const id = "voice-draft";
+  const file = {
+    path: "voice.jsonl", root: "codex-sessions", name: "voice.jsonl", project: "draft",
+    engine: "codex", kind: "session", fmt: "codex", parent: null, mtime: 1, size: 1,
+    activity: "idle", proc: "running", pid: null, conversationId: id, pendingQuestion: null, waitingInput: null,
+  } as FileEntry;
+  setRuntimeUiEnabledForTests(false);
+  const original = globalThis.fetch;
+  globalThis.fetch = ((url, init) => String(url).includes("/transcribe")
+    ? fakeFetch(url, init) : new Promise<Response>(() => {})) as typeof fetch;
+  try {
+    mount("soniox");
+    dom.sessionStorage.setItem("llvDraft:" + id, "Send");
+    flushSync(() => root!.render(<ConversationComposer file={file} />));
+    flushSync(() => dom.document.querySelector<HTMLButtonElement>("[data-mic-phase=idle]")!.click());
+    await settleAll(); const ws = Socket.latest!; ws.open(); audio();
+    flushSync(enter); await settleReact();
+    const finish = async () => { final(ws, "this", 100); ws.emit({ finished: true }); await settleAll(); };
+    if (state === "saving") await withComposerSubmission(id, finish);
+    else await finish();
+    expect(readOutbox(id).map(entry => entry.text)).toEqual(state === "saving" ? [] : ["Send this"]);
+    expect(field().value).toBe(state === "saving" ? "Send this" : "");
+    if (state === "saving") expect(dom.document.querySelector("[data-testid=composer-status]")?.textContent).toBe(en["composer.previousSend"]);
+  } finally {
+    flushSync(() => root?.unmount()); root = undefined;
+    globalThis.fetch = original;
+    setRuntimeUiEnabledForTests(null);
+    resetOutboxForTests(); dom.sessionStorage.clear(); dom.localStorage.clear();
+  }
+});
+
+test.each(["board", "sheet"])("the %s task composer accepts its own voice send after a delayed final", async surface => {
+  mount("soniox");
+  dom.localStorage.clear();
+  flushSync(() => root!.render(surface === "board"
+    ? <KanbanTaskComposer project="draft" onCreated={() => {}} onCancel={() => {}} />
+    : <TaskSheet project="draft" initialView="new" files={[]} tasks={[]} onOpenTask={() => {}} onClose={() => {}} />));
+  type("Review");
+  flushSync(() => dom.document.querySelector<HTMLButtonElement>("[data-mic-phase=idle]")!.click());
+  await settleAll(); const ws = Socket.latest!; ws.open(); audio();
+  flushSync(() => sendButton().click()); await settleReact();
+  expect(submitted).toEqual([]);
+  final(ws, "this", 100); ws.emit({ finished: true }); await settleAll();
+  expect(submitted).toEqual(["Review this"]);
+  expect(field().value).toBe("Review this");
+  expect(dom.document.querySelector("[data-testid=composer-status]")?.textContent).toBe("Task refused");
+});
+
+test("Send explains a live stop with no speech and keeps the typed draft", async () => {
+  mount("soniox", true);
+  type("Typed");
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open(); audio(0);
+  const sending = composer.stopAndSend(); await tick(); ws.emit({ finished: true });
+  await sending; await settleAll();
+  expect(submitted).toEqual([]);
+  expect(field().value).toBe("Typed");
+  expect(dom.document.querySelector("[data-testid=composer-status]")?.textContent).toBe(en["dictation.batch.noSpeech"]);
+});
+
+test("a failed transcription explains the refusal even while its storage write is pending", async () => {
+  storage = installComposerStorageForTests(); scope = "draft-saving";
+  mount("soniox", true, true);
+  const store = dictationAudioStore()!;
+  const fail = store.fail;
+  let finish!: () => void;
+  store.fail = (...args) => new Promise(resolve => { finish = () => resolve(fail.apply(store, args)); });
+  try {
+    await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open(); audio();
+    soniox(ws, "shown");
+    const sending = composer.stopAndSend(); await tick(); ws.drop();
+    await sending; await settleReact();
+    expect(submitted).toEqual([]);
+    expect(field().value).toBe("shown");
+    expect(dom.document.querySelector("[data-testid=composer-status]")?.textContent).toContain("HTTP 503");
+  } finally { store.fail = fail; finish?.(); await settleAll(); }
+  expect(notice()?.textContent).toContain("HTTP 503");
+  expect(composer.status).toBeNull();
+});
+
 test.each(["answered", "pending"])("Send includes the mounted draft and final words with the recording list %s", async state => {
   storage = installComposerStorageForTests(); scope = "draft-mounted";
   const store = dictationAudioStore()!;
@@ -660,7 +779,7 @@ test.each(["answered", "pending"])("Send includes the mounted draft and final wo
     expect(Boolean(notice())).toBe(state === "answered");
     await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
     audio(); audio(); await settleReact();
-    flushSync(() => dom.document.querySelector<HTMLButtonElement>("button[data-composer-send=recording]")!.click());
+    flushSync(() => sendButton().click());
     await tick();
     expect(submitted).toEqual([]);
     final(ws, "tomorrow.", 200); ws.emit({ finished: true }); await settleAll();

@@ -5840,6 +5840,13 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      and the reason is shown. Quick-ack and the menu's own actions call their
      own path and keep their meaning in both modes. */
   const submitDraft = (overrideText?: string) => {
+    // A previous operation can still own the draft when the final words
+    // arrive. Retrying its sealed payload would omit those new words.
+    if (overrideText !== undefined && (composerSubmissionSaving(cardId) || parallelRequests.has(cardId)
+      || (!contextShown && retainedParallelFallback(overrideText)))) {
+      setStatus({ kind: "err", text: t("composer.previousSend") });
+      return;
+    }
     if (contextShown) {
       if (contextBlocked) {
         setStatus({ kind: "err", text: t("composer.context.blocked") });

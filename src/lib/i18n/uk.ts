@@ -1661,6 +1661,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "composer.payloadLocalAt": "Збережено локально · {time}",
   "composer.payloadRefused": "Відхилено до початку доставки: {reason}. Нічого не було прийнято, тож збережену копію можна надіслати знову або відкинути.",
   "composer.payloadChecking": "Перевіряємо квитанцію початкової доставки.",
+  "composer.previousSend": "Попереднє надсилання ще використовує цю чернетку. Перевірте його стан перед повторним надсиланням.",
   "composer.payloadRecheck": "Перевірити доставку",
   "composer.payloadRetry": "Повторити початкове повідомлення",
   "composer.payloadIncomplete": "початкове повідомлення неповне",

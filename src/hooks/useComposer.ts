@@ -11,6 +11,7 @@ import { useMeasuredHeight } from "@/hooks/useMeasuredHeight";
 import { usePhoneField } from "@/hooks/usePhoneField";
 import { cardComposerCeiling, keyboardInset, PHONE_LINE_PX, visibleViewportHeight, wholeLineCeiling } from "@/lib/composerScroll";
 import { draftFromLiveField } from "@/lib/composerLiveOverlay";
+import { getLocale, translate } from "@/lib/i18n";
 import { dictationAudioStore } from "@/lib/transcribe/dictationAudioStore";
 import type { RuntimeImageCapability } from "@/lib/runtime/structuredContent";
 
@@ -312,7 +313,11 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     setStatus(null);
   };
   const dictation = useDictation({
-    onError: (message) => setStatus({ kind: "err", text: message }),
+    onError: (message, until) => {
+      const error: ComposerStatus = { kind: "err", text: message };
+      setStatus(error);
+      void until?.then(() => setStatus(current => current === error ? null : current));
+    },
     onUnclaimedText: insertSpoken,
     onLiveCommit: insertSpoken,
     onPendingText: trackPartial,
@@ -398,10 +403,16 @@ export function useComposer({ initialText, persistText, submit, disabled = false
       voiceInFlight.current = value;
       setVoiceSending(value);
     },
-    stop: dictation.stop,
+    stop: () => dictation.stop("send"),
     currentText: () => textRef.current,
     setText,
-    submit: submitDraft,
+    submit: text => {
+      if (!text?.trim()) {
+        setStatus({ kind: "err", text: translate(getLocale(), "dictation.batch.noSpeech") });
+        return;
+      }
+      return submitDraft(text);
+    },
   });
 
   const dictationRecording = dictation.phase === "rec";

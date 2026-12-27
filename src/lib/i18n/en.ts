@@ -1670,6 +1670,7 @@ export const en = {
   "composer.payloadLocalAt": "Saved locally · {time}",
   "composer.payloadRefused": "Refused before delivery started: {reason}. Nothing was admitted, so the saved copy can be sent again or discarded.",
   "composer.payloadChecking": "Checking the original delivery receipt.",
+  "composer.previousSend": "A previous submission still holds this draft. Check its status before sending again.",
   "composer.payloadRecheck": "Re-check delivery",
   "composer.payloadRetry": "Retry original message",
   "composer.payloadIncomplete": "original message incomplete",
