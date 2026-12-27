@@ -1,3 +1,4 @@
+import { contextForStart } from "./startContext";
 import { NextRequest, NextResponse } from "next/server";
 
 import {
@@ -89,6 +90,9 @@ export async function executeSpawnAdmissionValidation(
   const lineageError = agentSpawnLineageError(req, body);
   if (lineageError) return refusal(body, lineageError, dependencies);
 
+  try {
+    if (contextForStart(body) && isAgentInitiatedSpawn(req)) return refusal(body, "startContext requires a browser start", dependencies);
+  } catch (error) { return refusal(body, (error as Error).message, dependencies); }
   const role = resolveSpawnRole(body);
   if (!role.ok) return refusal(body, role.error, dependencies);
 

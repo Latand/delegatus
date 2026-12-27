@@ -1630,6 +1630,7 @@ function mergeResumeLaunchProfile(current: LaunchProfile, requested: LaunchProfi
     readOnly: requested.readOnly ?? current.readOnly,
     sandbox: requested.sandbox ?? current.sandbox ?? null,
     allowSubagents: current.allowSubagents || requested.allowSubagents,
+    ...(current.startContext ? { startContext: current.startContext } : {}),
     /* Clean once, clean for good: a resume never brings memory back. */
     ...(current.cleanMemory || requested.cleanMemory ? { cleanMemory: true } : {}),
     ...(current.omitSkillsInstructions || requested.omitSkillsInstructions ? { omitSkillsInstructions: true } : {}),
@@ -10122,7 +10123,13 @@ export class AgentRegistry {
         && row.role === memoryRole) ?? null;
       const memoryProject = designatedSeatMembership?.containerId
         ?? explicitProject ?? existingConversation?.projectOwnership?.project ?? profile.project;
-      if (designatedSeatMembership && memoryProject
+      if (profile.startContext?.clean) {
+        profile.cleanMemory = true;
+        delete profile.learnedRules;
+        if (profile.startContext.role && memoryProject) {
+          profile.learnedRules = { project: memoryProject, roleId: profile.startContext.role };
+        }
+      } else if (designatedSeatMembership && memoryProject
         && (memoryRole === "orchestrator" || memoryRole === "maintainer" || memoryRole === "legatus")) {
         /* Designation is an explicit role transition. A conversation adopted
            from a stage must shed that stage's selector and clean-memory flag.

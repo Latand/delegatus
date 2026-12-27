@@ -26,6 +26,7 @@ export function roleMemoryProfileForIdentity(
   /** Proven from the durable record (operatorRootConversation): the selector is re-derived for Delegatus mode. */
   operatorRoot = false,
 ): LaunchProfile | null | undefined {
+  if (profile?.startContext?.clean) return profile;
   if (profile && !roleId && !designatedSeat) {
     const next = { ...profile };
     applyOperatorMemorySelector(next, project, operatorRoot);
@@ -51,12 +52,13 @@ export function memoryStartIdentity(registry: AgentRegistry, conversationId: str
 
 /** The selector survives in receipts; only engine options carry its text.
  * A ledger refusal stops a start: a successfully started attempt must have evidence. */
-export async function learnedRulesForLaunchProfile(profile: Pick<LaunchProfile, "cleanMemory" | "learnedRules"> & Partial<Pick<LaunchProfile, "title" | "goal">> | null | undefined, start?: MemoryEngineStart, onPrepared?: (receipt: MemoryDeliveryReceipt) => void): Promise<string | undefined> {
+export async function learnedRulesForLaunchProfile(profile: Pick<LaunchProfile, "cleanMemory" | "learnedRules" | "startContext"> & Partial<Pick<LaunchProfile, "title" | "goal">> | null | undefined, start?: MemoryEngineStart, onPrepared?: (receipt: MemoryDeliveryReceipt) => void): Promise<string | undefined> {
   const guidance = profile?.learnedRules?.roleId === "legatus" && !profile.cleanMemory && roleMemoryEnabled() ? LEGATUS_GUIDANCE : undefined;
   const maxBytes = SHADOW_BLOCK_MAX_BYTES - (guidance ? Buffer.byteLength(guidance) + 2 : 0);
   const learned = await launchMemory(profile, start, onPrepared, maxBytes);
   // Standing orders have a separate limit and must reach a seat in full.
-  return [await seatOrders(profile, start), learned, guidance].filter(Boolean).join("\n\n") || undefined;
+  const own = start?.engine === "antigravity" ? [] : profile?.startContext?.rules ?? [];
+  return [await seatOrders(profile, start), learned, guidance, ...own].filter(Boolean).join("\n\n") || undefined;
 }
 const LEGATUS_GUIDANCE = "For each form, search_memory with the form's project and subject. Decide each form using your judgment. If a remembered rule guided the choice, cite at most one active rule you received or opened and keep the reason to one line.";
 
@@ -83,11 +85,16 @@ async function seatOrders(profile: Parameters<typeof learnedRulesForLaunchProfil
 async function launchMemory(profile: Parameters<typeof learnedRulesForLaunchProfile>[0], start?: MemoryEngineStart, onPrepared?: (receipt: MemoryDeliveryReceipt) => void, maxBytes = SHADOW_BLOCK_MAX_BYTES): Promise<string | undefined> {
   const marker = profile?.learnedRules;
   const clean = profile?.cleanMemory === true;
+  const roleOnly = Boolean(clean && profile?.startContext?.clean && profile.startContext.role
+    && marker?.roleId === profile.startContext.role && !marker.reader && !start?.attempt);
+  const excluded = clean && !roleOnly;
+  const snapshotFor = (reader: NonNullable<typeof marker>) => learnedRulesSnapshot(reader.project, reader.roleId,
+    Infinity, reader.reader, roleOnly);
   const select = () => {
-    if (!marker || clean || roleIsClean(marker.roleId) || !roleMemoryEnabled()) return undefined;
+    if (!marker || excluded || roleIsClean(marker.roleId) || !roleMemoryEnabled()) return undefined;
     // An operator selector reads rules only while the engines' memory is off.
     if (marker.reader === "operator" && !operatorMemoryEnabled()) return undefined;
-    try { return learnedRulesSnapshot(marker.project, marker.roleId, Infinity, marker.reader === "operator" ? "operator" : undefined); }
+    try { return snapshotFor(marker); }
     catch (error) {
       if (stateLockDeferral(error)) throw error;
       // Store diagnostics can contain private text; log only the cause class.
@@ -106,7 +113,7 @@ async function launchMemory(profile: Parameters<typeof learnedRulesForLaunchProf
     onPrepared?.(receipt);
     return block;
   };
-  if (!marker || clean || roleIsClean(marker.roleId) || !roleMemoryEnabled()) return start ? record(bounded) : bounded()?.block;
+  if (!marker || excluded || roleIsClean(marker.roleId) || !roleMemoryEnabled()) return start ? record(bounded) : bounded()?.block;
   if (!start?.attempt) {
     const snapshot = await waitForStateLock("memory.selection-snapshot", select);
     if (!snapshot) return start ? record(bounded) : undefined;
@@ -117,10 +124,16 @@ async function launchMemory(profile: Parameters<typeof learnedRulesForLaunchProf
       // Selection can take long enough for the operator to withdraw a rule.
       // Revalidate ranked lines by exact text. selectedSnapshot also reserves
       // the current always-on set, including promotions since scoring.
-      const current = learnedRulesSnapshot(marker.project, marker.roleId, Infinity, marker.reader === "operator" ? "operator" : undefined);
+      const current = snapshotFor(marker);
       const eligible = new Set(current.rules.map(rule => `${rule.id}:${rule.hash}`));
       const survivingIds = new Set(projected.rules.filter(rule => eligible.has(`${rule.id}:${rule.hash}`)).map(rule => rule.id));
       const validated = selectedSnapshot(current, { ...selection, shadowIds: selection.shadowIds.filter(id => survivingIds.has(id)) }, marker.reader, maxBytes);
+      // A costume contributes the selected words alone. Stage notices, role
+      // instructions and the lesson footer belong to other launch types.
+      if (roleOnly) {
+        const words = new Map(current.candidates.flatMap(scope => scope.rules.map(rule => [rule.id, rule.rule] as const)));
+        validated.block = validated.rules.map(rule => words.get(rule.id)).join("\n");
+      }
       return { ...validated, reason: selection.reason, shadowIds: selection.selector === "whole" ? [] : validated.rules.map(rule => rule.id), evidence: selection.evidence };
     };
     return start ? record(delivery) : delivery()?.block;
