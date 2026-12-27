@@ -1111,6 +1111,9 @@ test("a hung transcript read times out with its path and can be rebound", async 
   expect(bindReason(host)).toBe("surface");
   expect(signal?.aborted).toBe(true);
   expect(host.textContent).not.toContain("Transcript not found");
+  /* Nothing is on screen, so nothing says that the transcript is, and one control finds it again. */
+  expect(host.textContent).not.toContain("runtime plane");
+  expect(host.querySelectorAll("[data-orchestrator-rebind]")).toHaveLength(1);
   transcriptRead = async () => Response.json({ file: orchestratorFile });
   expect(host.textContent).not.toContain("Opening the conversation");
   expect(host.querySelector("[data-orchestrator-rotate]")).not.toBeNull();

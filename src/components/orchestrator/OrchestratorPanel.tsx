@@ -892,7 +892,7 @@ export function OrchestratorPanel({
                   the operator can only read as a stuck seat (#1182). Both ways
                   forward ride here too — a bounded wait offers the same pair
                   whichever half is missing, and rotation is neither of them. */}
-              {state.bindFailure === "surface" ? (
+              {state.bindFailure === "surface" && file ? (
                 <p
                   data-orchestrator-bind="surface"
                   className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-sunken px-3 py-1.5 text-ui text-secondary"

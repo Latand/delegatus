@@ -338,6 +338,93 @@ describe("#4273 seat transcript recovery rendering", () => {
       }
     } finally { await browser.close(); server.stop(); }
   }, 300_000);
+
+  /* What an open chat says once its entry changes under it: attention nobody can read, a refusal and
+     a transcript that is gone. The draft waits through all of them. Frames: entry-states/. */
+  browserTest("an open conversation says when its attention cannot be read, and closes on a refusal with the draft kept", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "seat-transcript-recovery", "entry-states");
+    fs.mkdirSync(out, { recursive: true });
+    const conversationId = "conversation_orchestrator";
+    const seatPath = "/transcripts/quiet-seat.jsonl";
+    const reply = "The board is moving; two lanes wait for review.";
+    const draft = "Start with the upload lane";
+    const transcript = `${JSON.stringify({ timestamp: "2026-11-01T10:00:00.000Z", type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text: reply }] } })}\n`;
+    const file = { path: seatPath, project: "atlas", title: "Keep the board moving.", mtime: 1793527200, conversationId, root: "claude-projects",
+      name: "quiet-seat.jsonl", engine: "claude", kind: "session", fmt: "claude", parent: null, size: Buffer.byteLength(transcript), activity: "idle" };
+    let entry: "open" | "attention" | "refused" | "missing" = "open";
+    const server = await serveEvidenceFixture(out, "src/components/kanban/issue1695Evidence.fixture.tsx", {
+      "/api/files": () => Response.json({ files: [file, { ...file, path: "/transcripts/recent.jsonl", title: "Recent work", conversationId: "conversation_recent" }],
+        projectCatalog: [{ project: "atlas", conversations: 2, smt: file.mtime }], projectCwds: { atlas: "/repo/atlas" },
+        flows: [], pipelines: [], tasks: [], workflows: [], systemHealth: {} }),
+      "/api/logs": async (request: Request) => {
+        const { reqs } = await request.json() as { reqs: Array<{ id: string; path: string; offset: number }> };
+        const size = Buffer.byteLength(transcript);
+        return Response.json({ chunks: Object.fromEntries(reqs.map((read) => [read.id, read.path === seatPath
+          ? { data: read.offset >= size ? "" : transcript, start: 0, offset: size, size } : { data: "", start: 0, offset: 0, size: 0 }])) });
+      },
+      "/api/orchestrator/seat": () => Response.json({ seat: { project: "atlas", seatEpoch: 3, conversationId, path: seatPath, mandate: "Keep the board moving.",
+        promptVersion: null, predecessorConversationId: null, state: "active", designatedAt: "2026-11-01T10:00:00.000Z", activatedAt: "2026-11-01T10:00:01.000Z",
+        intent: { clientRequestId: "fixture-seat-designation", mode: "existing", launchId: null, error: null } },
+      pending: null, exists: true, lastFailure: null, previous: [], currentTask: null, all: null }),
+      "/api/orchestrator/seat/status": () => Response.json({ project: "atlas", designated: true, conversationId, transcriptPath: seatPath,
+        engine: "claude", model: "opus", liveness: { lifecycle: "idle", hostState: "alive", silentForMs: 0 } }),
+      "/api/conversations/entry": () => entry === "refused" ? Response.json({}, { status: 403 }) : entry === "missing" ? Response.json({}, { status: 404 })
+        : Response.json({ file, attention: { complete: entry === "open" } }),
+    });
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const { phone, width, height, lang, theme } of [
+        { phone: false, width: 1440, height: 900, lang: "en", theme: "light" }, { phone: false, width: 1440, height: 900, lang: "uk", theme: "dark" },
+        { phone: true, width: 390, height: 844, lang: "en", theme: "light" }, { phone: true, width: 390, height: 844, lang: "uk", theme: "dark" },
+        { phone: true, width: 844, height: 390, lang: "uk", theme: "light" },
+      ] as const) {
+        const label = `${phone ? "phone" : "desktop"}-${width}-${lang}-${theme}`;
+        entry = "open";
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=seat-head&seat=gone&seat-driver=1#p=atlas`,
+          { width, height }, theme, lang, "reduce", phone);
+        try {
+          if (phone) await page.locator("[data-mobile2-seat-open]").first().click();
+          else await page.locator("[data-kanban-board]").waitFor();
+          const chat = page.locator(phone ? '[data-testid="mobile-focused-pane"]' : `[data-orchestrator-conversation="${conversationId}"]`);
+          const said = chat.getByText(reply, { exact: true });
+          await said.waitFor();
+          const composer = page.locator("textarea").first();
+          await composer.fill(draft);
+          const notice = page.locator('[data-seat-attention="unavailable"]').first();
+          entry = "attention";
+          await notice.waitFor();
+          expect(await notice.textContent(), label).toContain(translate(lang, "orchPanel.attentionUnavailable"));
+          expect(await composer.inputValue(), label).toBe(draft);
+          const recheck = notice.getByRole("button", { name: translate(lang, "orchPanel.recheck"), exact: true });
+          const box = (await recheck.boundingBox())!;
+          expect(box.x >= 0 && box.x + box.width <= width && box.y + box.height <= height, `${label} recheck in view`).toBe(true);
+          await page.screenshot({ path: path.join(out, `${label}-attention.png`) });
+          entry = "open";
+          await recheck.click();
+          await notice.waitFor({ state: "detached" });
+          for (const state of ["refused", "missing"] as const) {
+            entry = state;
+            /* The phone's chat stands on the board's own row, so words already read stay readable when the file is gone. */
+            if (!phone || state === "refused") await said.waitFor({ state: "detached" });
+            if (phone) {
+              const closed = page.locator(`[data-seat-not-open=${state === "missing" ? "missing" : "unavailable"}]`);
+              await closed.waitFor();
+              expect(await closed.getByRole("button", { name: translate(lang, "orchPanel.rebind"), exact: true }).isVisible(), label).toBe(true);
+              expect(await page.locator("textarea").count(), `${label} composer`).toBe(0);
+            }
+            await page.screenshot({ path: path.join(out, `${label}-${state}.png`) });
+            entry = "open";
+            await page.getByRole("button", { name: translate(lang, "orchPanel.rebind"), exact: true }).first().click();
+            await said.waitFor();
+            expect(await composer.inputValue(), `${label} ${state} draft`).toBe(draft);
+          }
+          expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), label).toBeLessThanOrEqual(0);
+          expect(pageErrors, label).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 300_000);
 });
 
 describe("a designated seat whose host is gone is replaced only by an explicit rotation", () => {
