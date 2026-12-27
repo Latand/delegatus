@@ -2538,10 +2538,10 @@ async function check(
   const launch = successorLaunch();
   // Persist the obligation before touching the board. A refused write or
   // close retries on the next tick, including after a change of seat.
-  const opening = readState(canonical);
-  if (!legatus && (launch?.late || opening.lateLaunchAlarm)) {
+  const launchState = readState(canonical);
+  if (!legatus && (launch?.late || launchState.lateLaunchAlarm)) {
     try {
-      if (!opening.lateLaunchAlarm) writeState(canonical, { ...opening, lateLaunchAlarm: true });
+      if (!launchState.lateLaunchAlarm) writeState(canonical, { ...launchState, lateLaunchAlarm: true });
       const updated = ensureCard(canonical, { kind: "host-recovery", ref: "seat-successor-late",
         state: launch?.late ? "open" : "resolved",
         detail: launch?.late ? `The successor for seat epoch ${launch.epoch} is still pending after the designation wait. Wakes have resumed for the current orchestrator. Check the launch before retrying rotation.` : "",
@@ -2551,7 +2551,7 @@ async function check(
       console.error("[seat tick] successor notice deferred", error instanceof Error ? error.name : "unknown");
     }
   }
-  const deployPending = await seatTickDeployPending(canonical, launch?.late || opening.lateLaunchAlarm ? readState(canonical) : opening, policy, sources);
+  const deployPending = await seatTickDeployPending(canonical, launch?.late || launchState.lateLaunchAlarm ? readState(canonical) : launchState, policy, sources);
   // Deploy settlement cannot wait for the global memory collection. Keep its
   // preparation alive and carry opening credit durably until it is ready.
   if (deployPending && sources.prepareMemoryProblems) {
