@@ -6,6 +6,7 @@ import path from "node:path";
 import { deepFreeze } from "@/lib/deepFreeze";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { readAttribution, type ReadTotals } from "@/lib/readAttribution";
+import { setLegacyDocumentWriteHookForTests } from "@/lib/state/legacyDocumentStore";
 import { TASKS_FILE, loadTasksForList, mutateTasks } from "@/lib/tasks/store";
 import { loadPipelinesForList } from "@/lib/pipelines/store";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -13,7 +14,7 @@ import { closeAgentRegistryForTests } from "@/lib/agent/registry";
 import { resetPresenceForTest, upsertPresence } from "@/lib/view/presenceStore";
 import type { PresencePayloadV1 } from "@/lib/view/types";
 
-import { AttentionValidationError, readAttentionFile } from "./store";
+import { AttentionValidationError, mutateAttention, readAttentionFile } from "./store";
 import {
   answerAttentionRequest,
   attentionForDevice,
@@ -224,6 +225,41 @@ test("reading sweeps the clock, so an unacknowledged request cannot linger as a 
   expect(view.offer).toBeNull();
   /* Reported exactly once: the caller writes one conversation line per id. */
   expect(attentionForDevice(DEVICE, { now: later(OFFER_TTL_MS + 1) }).expired).toEqual([]);
+});
+
+test("a competing poll between the snapshot and the lease consumes the report only once", () => {
+  raise();
+  const now = later(OFFER_TTL_MS);
+  let reported: string[] = [];
+  setLegacyDocumentWriteHookForTests(collection => {
+    if (collection !== "attention") return;
+    setLegacyDocumentWriteHookForTests(null);
+    reported = attentionForDevice(DEVICE, { now }).expired;
+    raiseAttentionRequest({
+      origin: "operator", target: { kind: "task", taskId: "review" },
+      frameAtCreation: frame, intent: "show", reason: "Read the task.",
+    }, { now, id: "replacement" });
+  });
+  try {
+    const view = attentionForDevice(DEVICE, { now });
+    expect(reported).toEqual(["attention_1"]);
+    expect(view.expired).toEqual([]);
+    expect(view.live.map(entry => entry.request.id)).toEqual(["replacement"]);
+  } finally {
+    setLegacyDocumentWriteHookForTests(null);
+  }
+});
+
+test("history trimming waits for both devices to collect a batch of expiries", () => {
+  const { request } = raise({ origin: "operator", offeredTo: [DEVICE, "second"] });
+  const ids = Array.from({ length: 51 }, (_, index) => "entry-" + index);
+  mutateAttention(() => ({ requests: ids.map(id => ({ ...request, id })), result: null }), { now: T0 });
+  const now = later(OFFER_TTL_MS);
+  for (const device of [DEVICE, "second"]) {
+    expect(attentionForDevice(device, { now }).expired).toEqual(ids);
+    expect(attentionForDevice(device, { now }).expired).toEqual([]);
+  }
+  expect(readAttentionFile().requests).toHaveLength(50);
 });
 
 test("the root identity is resolved server-side, never taken from the caller", () => {
