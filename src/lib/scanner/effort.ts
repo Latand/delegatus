@@ -74,7 +74,8 @@ export interface EntryEffortResult {
   complete: boolean;
 }
 
-export function entryEffortResult(entry: FileEntry): EntryEffortResult {
+/** `tailOnly` answers from the tail window alone and never opens the head. */
+export function entryEffortResult(entry: FileEntry, tailOnly = false): EntryEffortResult {
   if (
     (entry.root !== "claude-projects" && entry.root !== "codex-sessions" && entry.root !== "openclaw-sessions" && entry.root !== "copilot-sessions" && entry.root !== "antigravity-sessions")
     || !entry.path.endsWith(".jsonl")
@@ -93,7 +94,7 @@ export function entryEffortResult(entry: FileEntry): EntryEffortResult {
     effort = normalizeEffort(pickEffort(entry, obj));
     if (effort) break;
   }
-  if (!effort) {
+  if (!effort && !tailOnly) {
     const head = headRecordsResult(entry.path, entry.size, mtimeMs);
     complete &&= head.complete;
     for (const obj of head.records) {
@@ -101,7 +102,7 @@ export function entryEffortResult(entry: FileEntry): EntryEffortResult {
       if (effort) break;
     }
   }
-  if (complete) effortCache.set(entry.path, [entry.size, mtimeMs, effort]);
+  if (complete && (effort || !tailOnly)) effortCache.set(entry.path, [entry.size, mtimeMs, effort]);
   return { value: effort ?? argv, complete };
 }
 

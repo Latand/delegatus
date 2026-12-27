@@ -53,6 +53,7 @@ mock.module("@/hooks/useConversationCatalog", () => ({
 
 const { ProjectDashboard } = await import("@/components/ProjectDashboard");
 const { resetOrchestratorSeatCacheForTests } = await import("../orchestrator/useOrchestratorSeat");
+const { resetConversationEntriesForTests } = await import("../orchestrator/useSeatFile");
 const { resetOrchestratorIncumbentCacheForTests } = await import("../orchestrator/useOrchestratorIncumbent");
 
 const dom = new Window({ url: "http://localhost/", width: 390, height: 844 });
@@ -109,9 +110,9 @@ const OVERRIDES: Record<string, unknown> = {
       }
       return jsonResponse({ board: boardState() });
     }
-    if (url.startsWith("/api/orchestrator/seat/transcript?")) {
+    if (url.startsWith("/api/conversations/entry?")) {
       transcriptReads += 1;
-      return jsonResponse({ conversationId: seatTranscript?.conversationId, file: seatTranscript });
+      return seatTranscript ? jsonResponse({ file: seatTranscript }) : new Response(null, { status: 404 });
     }
     if (url.startsWith("/api/orchestrator/seat/status")) return jsonResponse(incumbentAnswer);
     if (url.startsWith("/api/orchestrator/seat")) {
@@ -173,6 +174,7 @@ let roots: Root[] = [];
 beforeEach(() => {
   resetMobileNavForTests("/");
   resetOrchestratorSeatCacheForTests();
+  resetConversationEntriesForTests();
   resetOrchestratorIncumbentCacheForTests();
   roots = [];
   boardRevision += 1;
@@ -274,15 +276,13 @@ test("the phone opens an old designated transcript from outside the board window
   const recent = conversation({ activity: "live", proc: "running", pid: 41 });
   boardPrefs = { viewMode: "scheme" };
   const host = mount({ files: [recent], catalogKnown: true, catalogConversationCount: 2 });
-  expect(await waitFor(() => row(host)?.getAttribute("data-mobile2-seat-state") === "resolving")).toBe(true);
+  expect(await waitFor(() => transcriptReads === 1 && !!row(host))).toBe(true);
 
+  // The card already holds the conversation, so one tap opens it.
   flushSync(() => openButton(host).click());
-  const open = () => host.querySelector<HTMLButtonElement>("[data-orchestrator-confirm]");
-  expect(await waitFor(() => open()?.textContent?.includes("Open conversation") === true, 1_500)).toBe(true);
-  expect(transcriptReads).toBe(1);
-  flushSync(() => open()!.click());
   const focusedPath = () => host.querySelector('[data-testid="mobile-focused-pane"] [data-link-path]')?.getAttribute("data-link-path");
   expect(await waitFor(() => focusedPath() === old.path, 1_500)).toBe(true);
+  expect(transcriptReads).toBe(1);
 });
 
 test("recovered seat actions follow the current transcript after the activation path disappears", async () => {
@@ -292,6 +292,7 @@ test("recovered seat actions follow the current transcript after the activation 
     project: PROJECT,
     title: "Recovered seat",
   });
+  seatTranscript = current;
   seatAnswer = {
     seat: {
       project: PROJECT, seatEpoch: 4, conversationId: "conversation_old_seat",
@@ -316,7 +317,7 @@ test("recovered seat actions follow the current transcript after the activation 
   expect(menuButton).not.toBeNull();
   flushSync(() => menuButton!.click());
   expect(await waitFor(() => host.querySelector('[data-mobile2-sheet="menu"] [data-mobile2-menu-row="reports"]') !== null)).toBe(true);
-  expect(host.querySelector('[data-mobile2-sheet="menu"] [data-mobile2-menu-row="seat"]')).not.toBeNull();
+  expect(await waitFor(() => host.querySelector('[data-mobile2-sheet="menu"] [data-mobile2-menu-row="seat"]') !== null)).toBe(true);
   flushSync(() => (host.querySelector('[data-mobile2-sheet="menu"] [data-mobile2-menu-row="seat"]') as HTMLButtonElement).click());
   expect(await waitFor(() => host.querySelector('[data-mobile2-sheet="seat"] [data-orchestrator-confirm]') !== null)).toBe(true);
   expect(host.querySelector('[data-mobile2-sheet="seat"] [data-orchestrator-confirm]')?.textContent).toContain(translate("en", "mobile2.seat.open"));
@@ -330,6 +331,7 @@ for (const [form, indexedId] of [
     const replacement = conversation({
       path: "/repo/atlas/replacement-seat-generation.jsonl", conversationId: indexedId, project: PROJECT, title: "Replaced seat",
     });
+    seatTranscript = { ...replacement, conversationId: "conversation_old_seat" };
     seatAnswer = {
       seat: {
         project: PROJECT, seatEpoch: 4, conversationId: "conversation_old_seat",
@@ -372,7 +374,7 @@ test("the board's footer offers no create over a recorded seat whose transcript 
   boardPrefs = { viewMode: "scheme" };
   const host = mount({ files: [conversation({ activity: "live", proc: "running", pid: 41 })], catalogKnown: true, catalogConversationCount: 1 });
   const dock = () => host.querySelector<HTMLButtonElement>("[data-mobile2-board-dock]");
-  expect(await waitFor(() => row(host)?.getAttribute("data-mobile2-seat-state") === "resolving" && dock() !== null)).toBe(true);
+  expect(await waitFor(() => transcriptReads > 0 && row(host)?.getAttribute("data-mobile2-seat-shape") !== "invitation" && dock() !== null)).toBe(true);
   expect(dock()!.textContent).not.toContain(translate("en", "mobile2.seat.createDock"));
   flushSync(() => dock()!.click());
   expect(await waitFor(() => host.querySelector('[data-mobile2-sheet="seat"] [data-orchestrator-bind-failure="catalog"]') !== null)).toBe(true);

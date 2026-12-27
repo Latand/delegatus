@@ -741,6 +741,7 @@ export function deriveOrchestratorPanelState(input: {
   /** The direct seat transcript read reached a terminal outcome without a file. */
   transcriptMissing?: boolean;
   transcriptPending?: boolean;
+  transcriptUnavailable?: boolean;
   /** Epoch SECONDS, for the one reading that ages: the attention queue's
       stalled tier. Defaults to the wall clock, exactly as `attentionId` does. */
   now?: number;
@@ -748,7 +749,7 @@ export function deriveOrchestratorPanelState(input: {
   formsWaiting?: boolean;
 }): OrchestratorPanelState {
   const { status } = input;
-  const active = status?.seat && (status.exists || input.file !== null || input.transcriptPending || input.transcriptMissing) ? status.seat : null;
+  const active = status?.seat && (status.exists || input.file !== null || input.transcriptPending || input.transcriptMissing || input.transcriptUnavailable) ? status.seat : null;
   const pending = status?.pending ?? null;
   const clientError = unsettledClientError(status, input.submitFailure);
   const failure = currentSeatFailure(status?.lastFailure ?? null, active, status?.hostObservation ?? null);
@@ -777,7 +778,7 @@ export function deriveOrchestratorPanelState(input: {
       liveness,
       attention: input.file ? seatTurnAsks(input.file, input.now) : null,
       formsWaiting: input.formsWaiting === true,
-      bindFailure: !input.file && input.transcriptMissing ? "catalog" : bindFailureOf({
+      bindFailure: input.transcriptUnavailable ? "surface" : !input.file && input.transcriptMissing ? "catalog" : bindFailureOf({
         liveness,
         hostLive: input.hostLive === true,
         file: input.file,

@@ -3,19 +3,18 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { refreshRuntime } from "@/hooks/useRuntime";
-import { requestFilesRefresh } from "@/lib/filesEvents";
 import type { FileEntry } from "@/lib/types";
 
 import type { SeatRotateFlow } from "../mobile/MobileOrchestratorSheet";
 import { seatFlowStorage } from "../mobile/orchestratorDraftStorage";
 import {
   deriveOrchestratorPanelState,
-  resolveSeatFile,
   seatBindPending,
   seatRequestSettled,
   type OrchestratorPanelState,
   type OrchestratorSeatStatus,
 } from "./seatState";
+import type { ConversationEntryRead } from "./useSeatFile";
 import { incumbentHostLive, type OrchestratorIncumbent } from "./incumbent";
 import { useOrchestratorIncumbent, type OrchestratorIncumbentRead } from "./useOrchestratorIncumbent";
 import { useSeatConfirm } from "./useSeatConfirm";
@@ -56,7 +55,8 @@ export interface SeatPanel {
 
 export function useSeatPanel(input: {
   project: string;
-  files: readonly FileEntry[];
+  /** The seat conversation, read once by the caller for all its surfaces. */
+  entry: ConversationEntryRead;
   /** The caller's seat read (`useOrchestratorSeat`), shared rather than repolled. */
   seat: { status: OrchestratorSeatStatus | null; failed: boolean; refresh: () => Promise<void> };
   /** The host's conversation IS the project's seat. The caller already resolves
@@ -69,7 +69,7 @@ export function useSeatPanel(input: {
       conversation. Given one, this hook starts none of its own. */
   incumbentRead?: OrchestratorIncumbentRead;
 }): SeatPanel | null {
-  const { project, files, seat, holdsSeat, open, incumbentRead } = input;
+  const { project, entry, seat, holdsSeat, open, incumbentRead } = input;
   const { status, failed, refresh } = seat;
   const seatConversationId = status?.seat?.conversationId ?? null;
 
@@ -79,15 +79,7 @@ export function useSeatPanel(input: {
      the seat has already advanced to the successor while this slower poll still
      describes the predecessor. */
   const incumbent = read && read.conversationId === seatConversationId ? read : null;
-  const file = useMemo(
-    () => resolveSeatFile({
-      files,
-      conversationId: seatConversationId,
-      seatPath: status?.seat?.path ?? null,
-      currentPath: incumbent?.transcriptPath ?? null,
-    }),
-    [files, seatConversationId, status?.seat?.path, incumbent?.transcriptPath],
-  );
+  const { file } = entry;
   const surface = useSeatSurface(file);
   const unboundForMs = useSeatBindingFeedback({
     project,
@@ -169,7 +161,7 @@ export function useSeatPanel(input: {
     onRecheck: () => {
       void refresh();
       void refreshIncumbent();
-      requestFilesRefresh();
+      entry.retryTranscript();
       void refreshRuntime();
     },
   };

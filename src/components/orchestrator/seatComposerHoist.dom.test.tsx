@@ -158,6 +158,7 @@ function stubFetch(): void {
         projectCatalog: [{ project: PROJECT, conversations: 1 }],
       }));
     }
+    if (url.startsWith("/api/conversations/entry")) return Response.json({ file: seatFile });
     if (url.startsWith("/api/orchestrator/seat/status")) {
       return new Response(JSON.stringify({
         project: PROJECT,

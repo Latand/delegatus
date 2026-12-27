@@ -73,7 +73,7 @@ const { takePendingSeatOpen } = await import("../orchestrator/draftPrefill");
 const { resetOrchestratorSeatCacheForTests } = await import("../orchestrator/useOrchestratorSeat");
 
 const { resetOrchestratorIncumbentCacheForTests } = await import("../orchestrator/useOrchestratorIncumbent");
-const { SEAT_TRANSCRIPT_TIMEOUT_MS } = await import("../orchestrator/useSeatFile");
+const { SEAT_TRANSCRIPT_TIMEOUT_MS, resetConversationEntriesForTests } = await import("../orchestrator/useSeatFile");
 const { FILES_CHANGED_EVENT } = await import("@/lib/filesEvents");
 
 interface SeatAnswer { seat: unknown; pending: unknown; exists: boolean; deputies?: unknown[]; recoveryAlarm?: unknown }
@@ -95,7 +95,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const method = init?.method ?? "GET";
   const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
   requests.push({ url, method, body });
-  if (url.startsWith("/api/orchestrator/seat/transcript?")) return transcriptAnswer(init?.signal);
+  if (url.startsWith("/api/conversations/entry?")) return transcriptAnswer(init?.signal);
   if (url.startsWith("/api/orchestrator/seat/status")) return Response.json(incumbentAnswer);
   if (url.startsWith("/api/orchestrator/seat") && method === "POST") return postSeat(body);
   if (url.startsWith("/api/orchestrator/seat")) {
@@ -119,9 +119,10 @@ beforeEach(() => {
   /* Each test is a tab that has never read this project's seat; the answer is
      cached per project for the session since #1149. */
   resetOrchestratorSeatCacheForTests();
+  resetConversationEntriesForTests();
   resetOrchestratorIncumbentCacheForTests();
   incumbentAnswer = null;
-  transcriptAnswer = async () => Response.json({ conversationId: null, file: null });
+  transcriptAnswer = async () => Response.json({ file: orchestrator });
   runtimeRefreshes = 0;
   nav = createMobileNav(navHost());
   requests.length = 0;
@@ -935,6 +936,7 @@ test("an unreadable seat offers a re-read that recovers the row without a page r
 test("a missing seat transcript keeps the path, board link, rotation and Re-bind in the sheet", async () => {
   seatAnswer = { seat: seat(), pending: null, exists: false };
   incumbentAnswer = { project: "atlas", designated: true, conversationId: "conv_orchestrator", engine: "claude", model: "opus", liveness: { hostState: "alive", lifecycle: "running" } };
+  transcriptAnswer = async () => new Response(null, { status: 404 });
   // The board-card host, without mounting a conversation screen behind it.
   const cardView = (files: FileEntry[]) => <MobileNavContext.Provider value={nav}>
     <MobileSeatCard project="atlas" projectName="Atlas" files={files} now={NOW} onOpenConversation={() => { throw new Error("unexpected navigation"); }} />
@@ -989,17 +991,18 @@ test("a missing seat transcript keeps the path, board link, rotation and Re-bind
     await settle(root, cardView([]));
     expect(rebind()).not.toBeNull(); // Callback completion cannot clear the fault.
     deliver = true;
+    transcriptAnswer = async () => Response.json({ file: orchestrator });
     flushSync(() => rebind()!.click());
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(rebind()).toBeNull();
     expect(sheet(host)).not.toBeNull();
     expect(nav.getState().sheet).toBe("seat");
-    expect(catalogReads).toBe(2);
+    expect(catalogReads).toBe(0);
     expect(runtimeRefreshes).toBe(2);
     const reads = requests.slice(before);
     expect(reads.filter((r) => r.url.startsWith("/api/orchestrator/seat/status")).length).toBeGreaterThanOrEqual(2);
     expect(reads.filter((r) => r.url.startsWith("/api/orchestrator/seat?")).length).toBeGreaterThanOrEqual(2);
-    expect(reads.some((r) => r.url.startsWith("/api/orchestrator/seat/transcript?"))).toBe(true);
+    expect(reads.some((r) => r.url.startsWith("/api/conversations/entry?"))).toBe(true);
     expect(reads.every((r) => r.method === "GET")).toBe(true);
     expect(dom.localStorage.length).toBe(storageBefore);
   } finally {
@@ -1047,7 +1050,7 @@ test("a predecessor row cannot stand in for the mobile incumbent path", async ()
   actGlobal.IS_REACT_ACT_ENVIRONMENT = true;
   try {
     await act(async () => {
-      openButton(host).click();
+      host.querySelector<HTMLButtonElement>("[data-mobile2-seat-controls]")!.click();
       for (let turn = 0; turn < 24; turn += 1) await Promise.resolve();
       root.render(view([predecessor]));
     });
@@ -1055,15 +1058,16 @@ test("a predecessor row cannot stand in for the mobile incumbent path", async ()
     if (previousActEnvironment === undefined) delete actGlobal.IS_REACT_ACT_ENVIRONMENT;
     else actGlobal.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment;
   }
-  expect(requests.filter((request) => request.url.startsWith("/api/orchestrator/seat/transcript?")).length).toBeGreaterThan(0);
+  expect(requests.filter((request) => request.url.startsWith("/api/conversations/entry?")).length).toBeGreaterThan(0);
   expect(host.querySelector('[data-mobile2-seat-state="live"]')).not.toBeNull();
   expect(sheet(host)?.textContent).not.toContain("Transcript not found");
 });
 
-const lookups = () => requests.filter((request) => request.url.startsWith("/api/orchestrator/seat/transcript?")).length;
+const lookups = () => requests.filter((request) => request.url.startsWith("/api/conversations/entry?conversationId=")).length;
 const missingBadge = translate("en", "orchPanel.badgeTranscriptMissing");
 
-test("a terminal seat verdict outlives its sheet, and is asked again on reopening, a new generation or the file's arrival", async () => {
+test("a confirmed miss survives reopening and board changes until a new designation", async () => {
+  transcriptAnswer = async () => new Response(null, { status: 404 });
   incumbentAnswer = { project: "atlas", designated: true, conversationId: "conv_orchestrator", transcriptPath: orchestrator.path,
     engine: "claude", model: "opus", liveness: { hostState: "alive", lifecycle: "running" } };
   const read = (seatEpoch: number) => ({
@@ -1094,32 +1098,16 @@ test("a terminal seat verdict outlives its sheet, and is asked again on reopenin
   expect(badge(host)?.textContent).toBe(missingBadge);
   expect(lookups()).toBe(1);
 
-  // Reopening asks again and keeps the verdict on show until the answer lands.
-  let answer!: (response: Response) => void;
-  transcriptAnswer = () => new Promise((resolve) => { answer = resolve; });
   await open();
-  expect(lookups()).toBe(2);
-  expect(badge(host)?.textContent).toBe(missingBadge);
-  answer(Response.json({ conversationId: "conv_orchestrator", file: null }));
-  await show();
+  expect(lookups()).toBe(1);
   await close();
-
-  // A new generation of the seat owes nothing to the previous verdict.
-  current = read(5);
-  await show();
-  expect(badge(host)?.textContent).not.toBe(missingBadge);
-  transcriptAnswer = async () => Response.json({ conversationId: "conv_orchestrator", file: null });
-  await open();
-  expect(lookups()).toBe(3);
-  await close();
-  expect(badge(host)?.textContent).toBe(missingBadge);
-
-  // The file's arrival replaces the verdict, and it does not come back by itself.
   files = [orchestrator];
   await show();
-  expect(badge(host)?.textContent).not.toBe(missingBadge);
-  files = [];
+  expect(badge(host)?.textContent).toBe(missingBadge);
+  transcriptAnswer = async () => Response.json({ file: orchestrator });
+  current = read(5);
   await show();
+  expect(lookups()).toBe(2);
   expect(badge(host)?.textContent).not.toBe(missingBadge);
 });
 
@@ -1159,6 +1147,8 @@ test("a stalled mobile transcript body aborts at the deadline and exposes recove
   incumbentAnswer = { project: "atlas", designated: true, conversationId: "conv_orchestrator", engine: "claude", model: "opus",
     liveness: { hostState: "alive", lifecycle: "running" } };
   let signal: AbortSignal | null | undefined;
+  transcriptAnswer = async () => new Response(null, { status: 503 });
+  const { host, root } = await mount([]);
   transcriptAnswer = async (requestSignal) => {
     signal = requestSignal;
     return new Response(new ReadableStream({
@@ -1167,7 +1157,6 @@ test("a stalled mobile transcript body aborts at the deadline and exposes recove
       },
     }));
   };
-  const { host, root } = await mount([]);
   jest.useFakeTimers();
   const actGlobal = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
   const previousActEnvironment = actGlobal.IS_REACT_ACT_ENVIRONMENT;
@@ -1177,6 +1166,10 @@ test("a stalled mobile transcript body aborts at the deadline and exposes recove
       openButton(host).click();
       for (let turn = 0; turn < 16; turn += 1) await Promise.resolve();
       root.render(view([]));
+    });
+    await act(async () => {
+      (host.querySelector<HTMLButtonElement>("[data-orchestrator-rebind]"))!.click();
+      for (let turn = 0; turn < 16; turn += 1) await Promise.resolve();
     });
     await act(async () => {
       jest.advanceTimersByTime(SEAT_TRANSCRIPT_TIMEOUT_MS);
@@ -1189,9 +1182,8 @@ test("a stalled mobile transcript body aborts at the deadline and exposes recove
     else actGlobal.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment;
   }
   expect(signal?.aborted).toBe(true);
-  expect(sheet(host)?.textContent).toContain("Transcript not found");
-  expect(host.querySelector('[data-mobile2-seat-badge="danger"]')?.textContent).toBe(translate("en", "orchPanel.badgeTranscriptMissing"));
-  expect(sheet(host)?.textContent).toContain("/orchestrator.jsonl");
+  expect(sheet(host)?.textContent).not.toContain("Transcript not found");
+  expect(host.querySelector("[data-orchestrator-bind-failure=surface]")).not.toBeNull();
   expect(host.querySelector("[data-orchestrator-open-board]")).not.toBeNull();
   expect(host.querySelector("[data-orchestrator-rotate]")).not.toBeNull();
   expect(host.textContent).not.toContain("Opening the conversation");

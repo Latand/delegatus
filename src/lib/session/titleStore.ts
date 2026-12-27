@@ -210,6 +210,16 @@ export function titleKeysForEntry(
   return keys;
 }
 
+/** One conversation's rename, through keyed row reads instead of the whole store. */
+export function applyEntryTitle(entry: FileEntry, aliases: string[], paths: string[]): void {
+  for (const key of titleKeysForEntry(entry, aliases, paths)) {
+    const row = sessionTitleStore.readRow(titlesFile(), key)?.value as { record?: SessionTitleOverride } | undefined;
+    if (!row?.record || !isRecord(row.record) || row.record.key !== key) continue;
+    applyTitleOverride(entry, new Map([[key, row.record]]), aliases, paths);
+    return;
+  }
+}
+
 /** The single key a fresh rename is filed under — the most stable available. */
 export function preferredTitleKey(entry: Pick<FileEntry, "engine" | "path" | "conversationId">): string {
   return titleKeysForEntry(entry)[0]!;

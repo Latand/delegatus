@@ -135,9 +135,26 @@ function settleSeat(project: string, cwd: string | undefined, status: Orchestrat
     /* A failed re-read keeps the last good answer for the SAME project; the
        cache is keyed by project and cwd, so it cannot resurrect another
        checkout's registration status. */
-    status: status ?? answers.get(key)?.status ?? null,
+    status: status ?? answers.get(key)?.status ?? identities.get(project) ?? null,
     failed,
   });
+  if (status) rememberIdentity(project, status);
+}
+
+/** Which conversation holds the project's seat, asked beside the first full read
+    of a scope. The full answer waits for names, notes and deputies; the chat
+    needs only this. A failure is silent, because the full read is on its way. */
+async function loadSeatIdentity(project: string, cwd: string | undefined, key: string, signal: AbortSignal): Promise<void> {
+  try {
+    const response = await fetch(`/api/orchestrator/seat?${new URLSearchParams({ project, view: "identity" })}`, { signal, cache: "no-store" });
+    const body = response.ok ? await response.json() as { state?: unknown } : null;
+    if (signal.aborted || answers.has(key) || (body?.state !== "ready" && body?.state !== "pending")) return;
+    rememberIdentity(project, parseSeatStatus(body));
+    const read = cachedSeat(project, cwd);
+    const poll = polls.get(key);
+    // A reader waiting for a validated answer waits for the full one.
+    if (read) poll?.listeners.forEach((listener) => { if (!poll.waiting.has(listener)) listener(read); });
+  } catch { /* The full read answers. */ }
 }
 
 function loadSeat(project: string, cwd: string | undefined, key: string): void {
@@ -145,6 +162,7 @@ function loadSeat(project: string, cwd: string | undefined, key: string): void {
   if (!poll || poll.pending || !poll.controller) return;
   poll.pending = true;
   const { signal } = poll.controller;
+  if (!cachedSeat(project, cwd) && /^(repo|dir)-[a-f0-9]{32}$/.test(project)) void loadSeatIdentity(project, cwd, key, signal);
   void fetchOrchestratorSeat(project, cwd, signal)
     .then((status) => { if (!signal.aborted) settleSeat(project, cwd, status, false); })
     .catch((cause: unknown) => {
@@ -200,6 +218,7 @@ export function resetOrchestratorSeatCacheForTests(): void {
   for (const poll of polls.values()) stopPoll(poll);
   polls.clear();
   answers.clear();
+  identities.clear();
   seatConversations = null;
   seatConversationsListeners.clear();
   if (seatConversationsPoll) {
@@ -233,9 +252,22 @@ export async function fetchOrchestratorSeat(project: string, cwd?: string, signa
   return status;
 }
 
-const cachedSeat = (project: string | null, cwd: string | undefined): ScopedRead | null => (
-  project ? answers.get(readKey(project, cwd)) ?? null : null
-);
+/* The seat itself does not depend on the checkout a surface names, unlike the
+   registration and preflight a full answer carries. So the holder is kept by
+   project, and a scope read for the first time opens the same chat at once. */
+const identities = new Map<string, OrchestratorSeatStatus>();
+function rememberIdentity(project: string, { seat, pending, exists }: OrchestratorSeatStatus): void {
+  const next = parseSeatStatus({ seat, pending, exists });
+  if (JSON.stringify(identities.get(project)) !== JSON.stringify(next)) identities.set(project, next);
+}
+
+function cachedSeat(project: string | null, cwd: string | undefined): ScopedRead | null {
+  if (!project) return null;
+  const known = answers.get(readKey(project, cwd));
+  if (known) return known;
+  const status = identities.get(project);
+  return status?.seat ? { project, cwd: cwd ?? "", status, failed: false } : null;
+}
 
 /**
  * The project's orchestrator seat, polled — and answered at once for a project

@@ -56,7 +56,8 @@ function pickModel(entry: FileEntry, obj: Record<string, unknown>): string | nul
   return null;
 }
 
-export function entryModelsResult(entry: FileEntry): EntryModelsResult {
+/** `tailOnly` answers from the tail window alone and never opens the head. */
+export function entryModelsResult(entry: FileEntry, tailOnly = false): EntryModelsResult {
   if (entry.root === "claude-projects" && entry.path.includes(path.sep + "subagents" + path.sep)) {
     const meta = readJson(entry.path.slice(0, -".jsonl".length) + ".meta.json") ?? {};
     const model = stringValue(meta.model);
@@ -78,7 +79,7 @@ export function entryModelsResult(entry: FileEntry): EntryModelsResult {
     model = pickModel(entry, obj);
     if (model) break;
   }
-  if (!model) {
+  if (!model && !tailOnly) {
     const head = headRecordsResult(entry.path, entry.size, mtimeMs);
     complete &&= head.complete;
     for (const obj of head.records) {
@@ -87,7 +88,7 @@ export function entryModelsResult(entry: FileEntry): EntryModelsResult {
     }
   }
   const value = { display: shortModel(model), launch: model };
-  if (complete) modelCache.set(entry.path, [entry.size, mtimeMs, value]);
+  if (complete && (model || !tailOnly)) modelCache.set(entry.path, [entry.size, mtimeMs, value]);
   return { value, complete };
 }
 

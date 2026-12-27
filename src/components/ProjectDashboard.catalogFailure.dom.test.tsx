@@ -137,7 +137,7 @@ test("every catalog surface is fed the failure count", async () => {
      counts — not either against a literal — means a correctly guarded third
      site keeps passing and an unguarded one fails. */
   const skeletons = dashboard.match(/<(?:BoardRowsSkeleton|KanbanSkeleton)\b/g) ?? [];
-  const guarded = dashboard.match(/catalogFailures > 0 \? <CatalogFailureNotice[^\n]*?\/> : [^\n]*?<(?:BoardRowsSkeleton|KanbanSkeleton)\b/g) ?? [];
+  const guarded = dashboard.match(/catalogFailures > 0 \? <CatalogFailureNotice[^\n]*?\/> : [^\n]*?<BoardRowsSkeleton\b|<KanbanSkeleton\b[^\n]*? failures=\{catalogFailures\}/g) ?? [];
   expect(skeletons.length, "the dashboard renders no skeleton at all").toBeGreaterThan(0);
   expect(guarded.length, "a skeleton site does not yield to the catalog failure notice").toBe(skeletons.length);
 

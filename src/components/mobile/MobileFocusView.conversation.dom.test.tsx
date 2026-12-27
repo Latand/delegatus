@@ -52,6 +52,7 @@ mock.module("@/hooks/useLogTail", () => ({
 
 const { MobileFocusView, ChatBarTitle, BUMP_MS } = await import("./MobileFocusView");
 const { resetOrchestratorSeatCacheForTests } = await import("../orchestrator/useOrchestratorSeat");
+const { resetConversationEntriesForTests } = await import("../orchestrator/useSeatFile");
 const { resetOrchestratorIncumbentCacheForTests } = await import("../orchestrator/useOrchestratorIncumbent");
 import type { MobileNav, MobileNavHost } from "./mobileNav";
 
@@ -84,11 +85,14 @@ const OVERRIDES: Record<string, unknown> = {
     const url = String(input);
     const body = url.startsWith("/api/orchestrator/seat/status") ? incumbentBody
       : url.startsWith("/api/orchestrator/seat") ? seatBody
-        : {};
+        : url.startsWith("/api/conversations/entry") ? { file: seatEntry }
+          : {};
     /* The seat read also reads its revision header (#4545), so the double carries headers. */
     return { ok: true, status: 200, headers: new Headers(), json: async () => body, text: async () => JSON.stringify(body) };
   }) as unknown as typeof fetch,
 };
+/** The seat's conversation, as `GET /api/conversations/entry` answers it. */
+let seatEntry: FileEntry | null = null;
 /** The project's seat, as `GET /api/orchestrator/seat` answers it. */
 let seatBody: unknown = { seat: null, pending: null, exists: false };
 /** Its slower status read, for the sheet's identity block. */
@@ -116,6 +120,7 @@ beforeEach(() => {
   seatBody = { seat: null, pending: null, exists: false };
   incumbentBody = {};
   resetOrchestratorSeatCacheForTests();
+  resetConversationEntriesForTests();
   resetOrchestratorIncumbentCacheForTests();
 });
 afterEach(async () => {
@@ -702,6 +707,7 @@ test("the seat's own conversation reaches the seat from the menu's first row (§
     activity: "live",
     mtime: 9_900,
   });
+  seatEntry = seatFile;
   seatBody = {
     seat: {
       project: "demo", seatEpoch: 3, conversationId: "conv-seat", path: seatFile.path,
@@ -754,6 +760,7 @@ async function mountSeatConversation(): Promise<FileEntry> {
     activity: "idle",
     mtime: Math.floor(Date.now() / 1000) - 30,
   });
+  seatEntry = seatFile;
   seatBody = {
     seat: {
       project: "demo", seatEpoch: 3, conversationId: "conv-seat", path: seatFile.path,
@@ -808,6 +815,7 @@ const composerPlaceholder = () => (dom.document.querySelector("textarea") as unk
 /** Opens the conversation of the seat of `project`, then its ⋯ menu. */
 async function openSeatMenu(project: string): Promise<HTMLButtonElement> {
   const seatFile = entry({ path: "/holder.jsonl", title: "Watch every seat", conversationId: "conv-holder", activity: "idle", project, mtime: Math.floor(Date.now() / 1000) - 30 });
+  seatEntry = seatFile;
   seatBody = {
     seat: {
       project, seatEpoch: 2, conversationId: "conv-holder", path: seatFile.path,

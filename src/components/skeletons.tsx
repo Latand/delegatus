@@ -4,6 +4,7 @@ import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 
 import { useLocale, type MessageKey } from "@/lib/i18n";
 
+import { CatalogFailureNotice } from "./CatalogFailureNotice";
 import { TimelineBox } from "./feed/timeline/surface";
 import { kanbanColumnTracks, kanbanLayoutModeBeside, type KanbanLayoutMode } from "./kanban/kanbanLayout";
 import { useKanbanSeat } from "./kanban/kanbanSeatStore";
@@ -29,6 +30,9 @@ export const SKELETON_BAR = "skeleton-pulse rounded-[4px] bg-sunken motion-reduc
     read as one repeated bar. Percentages of the row's text column. */
 const TITLE_WIDTHS = [68, 58, 72, 62, 66, 60, 70, 64];
 const META_WIDTHS = [42, 38, 46, 40, 44, 39, 45, 41];
+
+/** Where the seat's «skip to the board» lands while the board loads. */
+export const LOADING_BOARD_ID = "loading-board";
 
 function Bar({ width, height, className = "" }: { width: string; height: number; className?: string }) {
   return <span aria-hidden className={`block shrink-0 ${SKELETON_BAR} ${className}`} style={{ width, height }} />;
@@ -241,8 +245,12 @@ export function KanbanColumnsSkeleton({ mode, style, status = true }: { mode: Ka
  * board at this width, and the heads carry their real names. The bar above is
  * the dashboard's own and is not drawn here. The Overview has a shape of its own
  * (`navigation/OverviewSkeleton.tsx`).
+ *
+ * `seat` is the project's real orchestrator, which opens without the board, in
+ * the place the placeholder keeps for it. `failures` puts the catalog notice
+ * where the columns would be.
  */
-export function KanbanSkeleton({ project = null }: { project?: string | null }) {
+export function KanbanSkeleton({ project = null, seat: liveSeat = null, failures = 0 }: { project?: string | null; seat?: React.ReactNode; failures?: number }) {
   const { t } = useLocale();
   const seat = useKanbanSeat(project ?? "");
   const withSeat = project !== null;
@@ -265,7 +273,7 @@ export function KanbanSkeleton({ project = null }: { project?: string | null }) 
   const seatStyle = side
     ? (seat.collapsed ? undefined : ({ "--seat-w": `${seat.width}px` } as CSSProperties))
     : seat.height !== null && !seat.collapsed ? ({ "--seat-h": `${seat.height}px` } as CSSProperties) : undefined;
-  const seatView = withSeat ? (
+  const seatView = liveSeat ?? (withSeat ? (
     <section aria-hidden data-skeleton-seat="" className={`seat${side ? " side" : ""}${seat.collapsed ? " folded" : ""}`} style={seatStyle}>
       <div className="seat-head">
         <span className="h-6 w-6 shrink-0 rounded-full bg-sunken" />
@@ -273,18 +281,22 @@ export function KanbanSkeleton({ project = null }: { project?: string | null }) 
         <Bar width="96px" height={10} />
       </div>
     </section>
-  ) : null;
+  ) : null);
   return (
     <div ref={rootRef} className="kb" data-kanban-skeleton="" data-mode={mode}>
-      <Status testId="kanban" label={t("dash.loadingBoard")} className={`kb-body${side ? " seat-side" : ""}`}>
+      <div className={`kb-body${side ? " seat-side" : ""}`}>
         {side ? seatView : null}
         <div className="kb-page">
           {side ? null : seatView}
-          <div className="board-frame">
-            <KanbanColumnsSkeleton mode={mode} style={tracks ? (tracks as CSSProperties) : undefined} status={false} />
+          <div className="board-frame" id={liveSeat ? LOADING_BOARD_ID : undefined} tabIndex={-1}>
+            {failures > 0 ? <CatalogFailureNotice failures={failures} className="mt-[12vh]" /> : (
+              <Status testId="kanban" label={t("dash.loadingBoard")} className="contents">
+                <KanbanColumnsSkeleton mode={mode} style={tracks ? (tracks as CSSProperties) : undefined} status={false} />
+              </Status>
+            )}
           </div>
         </div>
-      </Status>
+      </div>
     </div>
   );
 }

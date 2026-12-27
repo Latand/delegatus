@@ -4,6 +4,21 @@
 
 **Decision.** Give the existing conversation pane one authorized entry from `GET /api/conversations/entry`. The registry resolves the identity, the scanner describes one file, and a single mounted client reader serves the dock, phone sheet and phone conversation. Address the seat by its durable ID as soon as the designation is known. A board refresh, catalog publication or successful incumbent poll must never be a prerequisite for opening it. This specializes phase 1 of the merged owner-facts design. The parent design supplies the route, authority rules and wire limits. Main source references use revision `d435b522a35f973f943d611e66a0348606f27116`. (`docs/design/unified-owner-facts.md:87–97,148–165,175–189`.)
 
+## Implementation status
+
+The entry route, the shared reader and the client migration are implemented. The sections below remain the specification for the parts listed as open.
+
+| Part | State |
+| --- | --- |
+| `GET /api/conversations/entry` by one ID or path, resolved in one registry read, with a second access and ownership check before release | Implemented in `src/app/api/conversations/entry/route.ts`, `src/lib/scanner/entry.ts` and `conversationEntry` in `src/lib/agent/registry.ts` |
+| Seat designation without a scan, `GET /api/orchestrator/seat?project=…&view=identity` | Implemented for canonical project keys. Other keys use the full seat read |
+| One reader and one six-second clock for the dock, kanban seat, phone card, sheet, footer and focused conversation | Implemented in `src/components/orchestrator/useSeatFile.ts`. A board row decorates an open entry and cannot open one |
+| Persisted descriptor and the `PROJECT_SUMMARY_VERSION` bump | Open. The entry reads the transcript's own 128 KiB tail, the same window the board reads, so no corpus pass is needed. Facts outside that window are omitted and `attention.complete` is false |
+| Keyed seat-store and placement reads, bound-agent evidence and visit counts through both workspace guards | Open. The entry uses the existing workspace scope |
+| `GET /api/orchestrator/seat/transcript` | Kept for one release for tabs opened before the upgrade. No client code reads it |
+| Pinned files reads | Kept. Links, search, history and recovery still produce every pin variant |
+| Seat-open case in the candidate runner | Implemented as `--seat-open`, with `--records`, `--hold-board`, `--inline-board` and `--concurrent-board`. The 20,000-record, throttled-network and 60-second append campaigns are open |
+
 ## What failed
 
 Issue #4273, “Orchestrator panel spins forever outside the board window”, recorded these individual desktop responses on release `05574883`. The designated transcript existed, was ten days old, and carried the repository's former project key. The panel displayed an indefinite opening indicator. These are historical response sizes and elapsed times, with no percentile or mobile measurement attached. (Issue #4273, “Why the panel never resolves”.)

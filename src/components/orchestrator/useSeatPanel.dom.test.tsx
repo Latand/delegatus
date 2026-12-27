@@ -11,6 +11,7 @@ import type { FileEntry } from "@/lib/types";
 import { MobileOrchestratorSheet } from "../mobile/MobileOrchestratorSheet";
 import { resetOrchestratorIncumbentCacheForTests } from "./useOrchestratorIncumbent";
 import { resetOrchestratorSeatCacheForTests, useOrchestratorSeat } from "./useOrchestratorSeat";
+import { resetConversationEntriesForTests, useConversationEntry } from "./useSeatFile";
 import { useSeatPanel } from "./useSeatPanel";
 
 const dom = new HappyWindow({ innerWidth: 390, innerHeight: 844 });
@@ -68,10 +69,12 @@ const snapshot = (): RuntimeSnapshot => ({
   flows: [], workflows: [], tasks: [],
 });
 
+const NO_BOARD: FileEntry[] = [];
 function Consumer() {
   const read = useOrchestratorSeat(project);
   refreshSeat = read.refresh;
-  const panel = useSeatPanel({ project, files: [file()], seat: read, holdsSeat: true, open });
+  const entry = useConversationEntry(project, read.status?.seat, NO_BOARD);
+  const panel = useSeatPanel({ project, entry, seat: read, holdsSeat: true, open });
   if (!open || !panel) return null;
   return <MobileOrchestratorSheet project={project} projectName="Atlas" sheet="seat" now={1_800_000_000}
     state={panel.state} status={panel.status} file={panel.file} incumbent={panel.incumbent}
@@ -107,6 +110,7 @@ const catalogListener = () => { catalogReads++; };
 beforeEach(() => {
   resetOrchestratorIncumbentCacheForTests();
   resetOrchestratorSeatCacheForTests();
+  resetConversationEntriesForTests();
   clock = 0; timers.clear(); requests.length = 0; seq = 0; catalogReads = 0;
   project = "atlas"; conversationId = "conv_seat"; open = true;
   hostState = "alive"; statusDown = false; runtimeReady = false;
@@ -126,6 +130,7 @@ beforeEach(() => {
     if (init?.method && init.method !== "GET") throw new Error("unexpected mutation");
     if (url.includes("/seat/status")) return Response.json({ project, designated: true, conversationId,
       engine: "claude", model: "opus", liveness: { hostState, lifecycle: "running" } }, { status: statusDown ? 503 : 200 });
+    if (url.includes("/conversations/entry?")) return Response.json({ file: file() });
     if (url.includes("/orchestrator/seat?")) return Response.json({ seat: seat(), pending: null, exists: true });
     if (url.includes("/runtime/snapshot")) return Response.json(snapshot());
     if (url.includes("/accounts")) return Response.json({ claude: { accounts: [] }, codex: { accounts: [] } });
@@ -166,10 +171,11 @@ test("actual useSeatPanel and runtime bus clear the same seat only after Re-bind
   expect(reason()).toBeNull(); expect(rebind()).toBeNull();
   expect(host.querySelector('[data-mobile2-sheet="seat"]')).not.toBeNull();
   const reads = requests.slice(before);
-  for (const path of ["/seat?", "/seat/status", "/runtime/snapshot"]) {
+  for (const path of ["/seat?", "/seat/status", "/conversations/entry?", "/runtime/snapshot"]) {
     expect(reads.filter((r) => r.url.includes(path))).toHaveLength(2);
   }
-  expect(catalogReads).toBe(2);
+  // Re-bind reads the conversation itself and asks for no board.
+  expect(catalogReads).toBe(0);
   expect(reads.every((r) => r.method === "GET" && r.body === undefined)).toBe(true);
   expect(dom.localStorage.length).toBe(0); expect(dom.sessionStorage.length).toBe(0);
 });

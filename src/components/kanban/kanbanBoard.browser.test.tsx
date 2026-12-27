@@ -186,7 +186,7 @@ describe("#4273 seat transcript recovery rendering", () => {
       "/api/orchestrator/seat": () => Response.json({ seat, pending: null, exists: false, lastFailure: null, previous: [], currentTask: null, all: null }),
       "/api/orchestrator/seat/status": () => Response.json({ project: "atlas", designated: true, conversationId,
         transcriptPath: seatPath, engine: "claude", model: "opus", liveness: { lifecycle: "idle", hostState: "alive", silentForMs: 0 } }),
-      "/api/orchestrator/seat/transcript": () => mode === "opened"
+      "/api/conversations/entry": () => mode === "opened"
         ? Response.json({ conversationId, file: openedFile })
         : mode === "loading"
           ? new Response(new ReadableStream({ start() {} }), { headers: { "content-type": "application/json" } })
@@ -356,7 +356,7 @@ describe("a designated seat whose host is gone is replaced only by an explicit r
         rotation: { recommended: true, level: "recommend", thresholdUnknown: false, causes: [{ kind: "host_gone" }],
           reasons: ["the designated conversation's host is gone; rotate, or resume it with send_message_to_orchestrator"] },
       }),
-      "/api/orchestrator/seat/transcript": () => Response.json(rotated
+      "/api/conversations/entry": () => Response.json(rotated
         ? { conversationId: successorId, file: successorRow }
         : { conversationId: incumbentId, file: incumbentRow }),
       "/api/orchestrator/rotate": async (request: Request) => {
@@ -582,7 +582,7 @@ describe("a replace refused by a stuck pending intent says what holds the seat",
         rotation: { recommended: true, level: "recommend", thresholdUnknown: false, causes: [{ kind: "host_gone" }],
           reasons: ["the designated conversation's host is gone"] },
       }),
-      "/api/orchestrator/seat/transcript": () => Response.json({ conversationId: incumbentId, file: row }),
+      "/api/conversations/entry": () => Response.json({ conversationId: incumbentId, file: row }),
       "/api/orchestrator/rotate": async (request: Request) => {
         if (request.method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
         const posted = await request.json().catch(() => ({})) as Record<string, unknown>;

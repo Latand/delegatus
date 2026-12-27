@@ -9163,6 +9163,10 @@ export class SqliteAgentRegistryStore {
     });
   }
 
+  conversationPathsReady(): boolean {
+    return this.meta("conversation_paths_ready") === "1";
+  }
+
   private meta(key: string): string | null {
     return this.db.query<MetaRow, [string]>("SELECT key, value FROM registry_meta WHERE key = ?").get(key)?.value ?? null;
   }

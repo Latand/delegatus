@@ -97,3 +97,41 @@ if (prefix && isMainThread) {
   try { fs.writeFileSync(`${prefix}.pid`, String(process.pid)); } catch { /* the gate reads a missing pid as no probe */ }
   setTimeout(tick, INTERVAL_MS).unref();
 }
+
+/* The seat-open case counts every board build this server is asked for. All of
+   them, in the worker or inline, enter one queue, so the count is taken at its
+   door and an attempt that is refused, expires or throws is still counted. With
+   "hold" a first job keeps the queue busy, and no board can be built at all. */
+if (prefix && isMainThread && process.env.LLV_CANDIDATE_SEAT_OPEN) {
+  const { createFilesProjectionQueue } = await import("../app/api/files/projectionQueue");
+  const shared = globalThis as typeof globalThis & {
+    __llvFilesProjectionQueue?: ReturnType<typeof createFilesProjectionQueue>;
+    __llvFilesProjectionWorkerTail?: Promise<void>;
+  };
+  let attempts = 0;
+  const queue = shared.__llvFilesProjectionQueue = createFilesProjectionQueue({
+    maxDepth: 16, maxWaitMs: 30000,
+    tail: { get: () => shared.__llvFilesProjectionWorkerTail, set: value => { shared.__llvFilesProjectionWorkerTail = value; } },
+  });
+  const flush = () => {
+    const { waiting, started, refused, expired } = queue.diagnostics();
+    fs.writeFileSync(prefix + ".board.tmp", JSON.stringify({ attempts, waiting, started, refused, expired }));
+    fs.renameSync(prefix + ".board.tmp", prefix + ".board");
+  };
+  const run = queue.run.bind(queue);
+  queue.run = build => {
+    attempts += 1;
+    const pending = run(build);
+    flush();
+    return pending.finally(flush);
+  };
+  if (process.env.LLV_CANDIDATE_SEAT_OPEN === "hold") {
+    void queue.run(async () => {
+      flush();
+      const until = performance.now() + 120000;
+      while (!fs.existsSync(prefix + ".release") && performance.now() < until) await Bun.sleep(50);
+      return { timing: "sentinel" };
+    });
+  }
+  flush();
+}

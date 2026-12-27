@@ -15,7 +15,6 @@ import {
 } from "@/components/draft/AgentLaunchControls";
 import { refreshRuntime } from "@/hooks/useRuntime";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
-import { requestFilesRefresh } from "@/lib/filesEvents";
 import { useLocale, type MessageKey } from "@/lib/i18n";
 import {
   ORCHESTRATOR_PROMPT_VERSION,
@@ -75,7 +74,7 @@ import {
 import { useOrchestratorIncumbent } from "./useOrchestratorIncumbent";
 import { useOrchestratorSeat, type OrchestratorSeatRead } from "./useOrchestratorSeat";
 import { useSeatConfirm, type SeatConfirmFlow } from "./useSeatConfirm";
-import { useSeatFile } from "./useSeatFile";
+import { useConversationEntry } from "./useSeatFile";
 import { useSeatSurface } from "./useSeatSurface";
 import { DecisionColumn, DecisionStripLine, defaultDecisionTab, useOpenDecisionCount, type DecisionTab } from "@/components/decisions/DecisionColumn";
 import { takeLegatusNeedsRequest, useDecisionSurface, useLegatusNeedsRequest } from "@/components/decisions/decisionSurface";
@@ -222,6 +221,7 @@ export function OrchestratorPanel({
   project: string;
   projectName: string;
   projectCwd?: string;
+  /** Board rows, for what only the board knows about the open conversation. */
   files: readonly FileEntry[];
   /** The dock's close; on the seat, the Collapse/Expand toggle. */
   onClose: () => void;
@@ -297,16 +297,8 @@ export function OrchestratorPanel({
      retired orchestrator's model and context in the successor's header. */
   const incumbent = read && read.conversationId === seatConversationId ? read : null;
   const telegramLine = telegramActionLine(t, incumbent?.telegram);
-  /* The DURABLE id is the key, and the status read's `transcriptPath` is that id
-     resolved through the registry's current generation — which is what binds a
-     seat whose recorded path was replaced by a re-host (issue #1182). The
-     recorded path stays a hint, tried last. */
-  const seatPath = status?.seat?.path ?? null;
-  const currentPath = incumbent?.transcriptPath ?? null;
-  const { file, transcriptMissing, transcriptPending, retryTranscript } = useSeatFile({
-    project, files, conversationId: seatConversationId, seatEpoch: status?.seat?.seatEpoch ?? null, seatPath, currentPath,
-    enabled: seated && !collapsed,
-  });
+  const { file, transcriptMissing, transcriptPending, transcriptUnavailable, retryTranscript } =
+    useConversationEntry(project, status?.seat, files);
   const surface = useSeatSurface(file);
 
   /* The report log (#2146): a column right of the chat while the seat sits on
@@ -409,13 +401,12 @@ export function OrchestratorPanel({
   /* Runtime binding needs fresh host evidence. Transcript lookup has its own deadline. */
   const hostLive = !readStale && incumbentHostLive(incumbent);
   /**
-   * Re-bind refreshes the seat, transcript, board and runtime observations.
+   * Re-bind refreshes the seat, transcript and runtime observations.
    */
   const rebind = () => {
     void refresh();
     void refreshIncumbent();
     retryTranscript();
-    requestFilesRefresh();
     void refreshRuntime();
   };
 
@@ -436,7 +427,7 @@ export function OrchestratorPanel({
     incumbentFresh: !readStale,
     hostLive,
     unboundForMs,
-    transcriptMissing,
+    transcriptMissing, transcriptUnavailable,
     transcriptPending,
     /* The seat «needs you» while a form of its project waits, as «Needs you» counts.
        Legatus's seat says only what its own turn does: its card's «Needs you N»

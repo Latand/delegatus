@@ -50,6 +50,7 @@ export const WORKSPACE_ROUTES = {
   "/api/composer-upload": "project",
   "/api/conversation-host": "project",
   "/api/conversations": "collection",
+  "/api/conversations/entry": "project",
   "/api/conversations/[conversationId]/migration": "project",
   "/api/external-relay": "owner",
   "/api/external-relay/conversations": "owner",

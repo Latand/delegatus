@@ -69,6 +69,7 @@ const { MobileSeatCard } = await import("./MobileSeatCard");
 const { createMobileNav, MobileNavContext } = await import("./mobileNav");
 const { fakeHistory } = await import("./mobileNavTestHistory");
 const { resetOrchestratorSeatCacheForTests } = await import("../orchestrator/useOrchestratorSeat");
+const { resetConversationEntriesForTests } = await import("../orchestrator/useSeatFile");
 const { resetOrchestratorIncumbentCacheForTests } = await import("../orchestrator/useOrchestratorIncumbent");
 
 interface SeatAnswer { seat: unknown; pending: unknown; exists: boolean }
@@ -106,6 +107,10 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.startsWith("/api/orchestrator/seat/status")) return json(incumbentAnswer);
   if (url.startsWith("/api/orchestrator/seat")) return json(seatAnswer);
   if (url.startsWith("/api/accounts")) return json(accounts);
+  if (url.startsWith("/api/conversations/entry")) {
+    const file = [orchestrator, successor].find(({ conversationId }) => url.endsWith(`=${conversationId}`));
+    return file ? json({ file }) : json({}, 404);
+  }
   return json({});
 }) as typeof fetch;
 
@@ -117,6 +122,7 @@ afterAll(() => {
 });
 beforeEach(() => {
   resetOrchestratorSeatCacheForTests();
+  resetConversationEntriesForTests();
   resetOrchestratorIncumbentCacheForTests();
   nav = createMobileNav(navHost());
   requests.length = 0;

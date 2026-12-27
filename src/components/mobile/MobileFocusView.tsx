@@ -41,7 +41,8 @@ import { compactPipelineLayoutFlows } from "@/components/pipelines/pipelineModel
 import { conversationIdentity } from "@/lib/accounts/identity";
 import { useFavorites } from "@/components/favorites/FavoritesContext";
 import { useOrchestratorSeat } from "@/components/orchestrator/useOrchestratorSeat";
-import { resolveSeatFile, seatLivenessOf } from "@/components/orchestrator/seatState";
+import { useConversationEntry } from "../orchestrator/useSeatFile";
+import { seatLivenessOf } from "@/components/orchestrator/seatState";
 import { useOrchestratorIncumbent } from "@/components/orchestrator/useOrchestratorIncumbent";
 import { useSeatPanel } from "@/components/orchestrator/useSeatPanel";
 import { useSeatSurface } from "@/components/orchestrator/useSeatSurface";
@@ -432,37 +433,18 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
   // A missing activation path may already have recovered to a catalogued
   // generation. Keep seat actions attached to that durable conversation id.
   const seatConversationId = seatStatus?.seat?.conversationId ?? null;
-  const seatPath = seatStatus?.seat?.path ?? null;
+  const entry = useConversationEntry(project, seatStatus?.seat, files);
   /* The seat sheet over this conversation (§4.2, §4.5): the `⋯`'s first-group
      «Orchestrator seat» row is the phone's only route to the seat's status,
      mandate and rotation now that the pinned row went with the strip. */
   const [seatSheetOpen, setSeatSheetOpen] = useState(false);
-  /* The status read is enabled below; its last answer is this project's. */
-  const [seatReadWanted, setSeatReadWanted] = useState(false);
-  const seatIncumbentRead = useOrchestratorIncumbent(project, seatReadWanted);
-  const seatCurrentPath = seatIncumbentRead.incumbent?.conversationId === seatConversationId
-    ? seatIncumbentRead.incumbent?.transcriptPath ?? null
-    : null;
-  /* A pane at the path a reading already names, or one holding the seat's id at
-     its recorded path, names the seat by itself. Otherwise only the server's
-     current path says which pane holds it (a replacement may be listed under its
-     own native id), so the read is paid for here too, as it is while the sheet
-     is open. */
-  const boardNamesSeat = layout.nodes.some(({ file }) => seatCurrentPath !== null
-    ? file.path === seatCurrentPath
-    : seatStatus?.exists !== false && file.conversationId === seatConversationId && (seatPath === null || file.path === seatPath));
-  const wantsSeatRead = seatConversationId !== null && (seatSheetOpen || !boardNamesSeat);
-  if (seatReadWanted !== wantsSeatRead) setSeatReadWanted(wantsSeatRead);
-  const seatKey = useMemo(() => {
-    if (!seatConversationId) return null;
-    const seated = resolveSeatFile({
-      files: layout.nodes.map((node) => node.file),
-      conversationId: seatConversationId,
-      seatPath,
-      currentPath: seatCurrentPath,
-    });
-    return seated?.path ?? seatCurrentPath ?? seatPath;
-  }, [layout.nodes, seatConversationId, seatPath, seatCurrentPath]);
+  const seatIncumbentRead = useOrchestratorIncumbent(project, seatSheetOpen);
+  const seatFile = entry.file;
+  /* A pane already open on the seat's id is the seat before its own read lands,
+     so the bar never names it as an ordinary conversation first. */
+  const seatKey = seatFile?.path
+    ?? (seatConversationId ? layout.nodes.find(({ file }) => file.conversationId === seatConversationId)?.file.path : null)
+    ?? null;
   /* Everything the retired chip strip could pin is a switcher row, so removing
      the strip costs no destination: the conversations, the review-round decks
      that stand in for a folded reviewer transcript (#325 — a deck names the
@@ -525,17 +507,13 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
   const [reportsSheetOpen, setReportsSheetOpen] = useState(false);
   const [seatHandoff, setSeatHandoff] = useState(false);
   const holdsSeat = resolvedKey !== null && seatKey !== null && resolvedKey === seatKey;
-  const seatPanel = useSeatPanel({ project, files, seat: seatRead, holdsSeat, open: seatSheetOpen, incumbentRead: seatIncumbentRead });
+  const seatPanel = useSeatPanel({ project, entry, seat: seatRead, holdsSeat, open: seatSheetOpen, incumbentRead: seatIncumbentRead });
   const openDecisions = useOpenDecisionCount(project);
   /* Whether the seat's turn is idle with its host alive, read ONCE for every
      phone surface that names the seat: the bar, the switcher row and the ⋯
      menu head. The switcher opens over any conversation, so the seat's own
      file and surface are read here and not only through `useSeatPanel`, which
      answers while the seat itself is on screen. */
-  const seatFile = useMemo(
-    () => resolveSeatFile({ files, conversationId: seatConversationId, seatPath, currentPath: seatCurrentPath }),
-    [files, seatConversationId, seatPath, seatCurrentPath],
-  );
   const seatSurface = useSeatSurface(seatFile);
   const seatWaiting = seatPanel
     ? seatPanel.state.kind === "live" && seatPanel.state.liveness === "waiting"

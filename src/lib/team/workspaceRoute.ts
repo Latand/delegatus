@@ -387,7 +387,7 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
         || ["/api/projects/cloud-environments", "/api/projects/claude-cloud-tasks"].includes(route) && request.method === "POST";
       const legatusProject = route === "/api/orchestrator/seat" && request.method === "POST"
         ? localLegatusProject() : null;
-      const rawTranscript = ["/api/log", "/api/logs", "/api/logs/stream", "/api/session", "/api/pipelines/[id]/transcript"].includes(route);
+      const rawTranscript = ["/api/conversations/entry", "/api/log", "/api/logs", "/api/logs/stream", "/api/session", "/api/pipelines/[id]/transcript"].includes(route);
       const permitted = (project: string | null) => read ? scope!.access(project) !== "none" && (!rawTranscript || memberTranscriptProject(project))
         : (scope!.canAct(project) || route === "/api/orchestrator/seat" && request.method === "POST"
           && !!legatusProject && project === legatusProject && scope!.workspaces.length > 0 && scope!.projectFilter.allowed.length > 0)

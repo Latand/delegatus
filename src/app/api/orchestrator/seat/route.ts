@@ -1,5 +1,5 @@
 import { conversationWorkspacePrincipal } from "@/lib/team/workspacePrincipal";
-import { agentRegistry } from "@/lib/agent/registry";
+import { agentRegistry, readConversationEntry } from "@/lib/agent/registry";
 import { teamActor } from "@/lib/team/actor";
 import { workspaceRoute, requestWorkspaceScope } from "@/lib/team/workspaceRoute";
 import { resolveSeatProject } from "@/lib/orchestrator/seatProjectIdentity";
@@ -20,7 +20,7 @@ import { executeOrchestratorSeatRequest, productionSeatCommandDependencies, reco
 import type { SeatTransitionBlocker } from "@/lib/orchestrator/seatRecords";
 import { deputiesForSeatIn, deputyConversationRefsIn, readDeputyFileOrNull, type OrchestratorDeputy, type RetiredDeputyRef } from "@/lib/orchestrator/deputies";
 import { seatDeputyView, type SeatDeputyView } from "@/lib/orchestrator/deputyView";
-import { allSeatConversationsIn, orchestratorSeatIn, previousOrchestratorSeatsIn, seatTaskLookup, type OrchestratorSeat, type PreviousOrchestratorSeat, type SeatConversations, type SeatNotesTask } from "@/lib/orchestrator/seats";
+import { allSeatConversationsIn, orchestratorSeatIn, orchestratorSeatSlotFor, previousOrchestratorSeatsIn, seatTaskLookup, type OrchestratorSeat, type PreviousOrchestratorSeat, type SeatConversations, type SeatNotesTask } from "@/lib/orchestrator/seats";
 import { currentSeatFailure, type SeatHostObservation } from "@/lib/orchestrator/seatFailure";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { loadTasksForList } from "@/lib/tasks/store";
@@ -292,6 +292,36 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<Record<stri
   return NextResponse.json(result.body, { status: result.status });
 }
 
-export const GET = workspaceRoute("/api/orchestrator/seat", workspaceGET);
+/** Which conversation holds the seat, and nothing else. A cold screen can open
+    the chat on this answer while the full status is still being read: it takes
+    one seat slot and one registry record, resolves no names, reconciles no
+    launch and starts no scan. `path` is the conversation's current transcript,
+    which outlives the path recorded when the seat was taken. */
+async function seatIdentityGET(req: NextRequest): Promise<NextResponse> {
+  return withViewerOperation("seat.identity", async () => {
+    const headers = { "cache-control": "private, no-store" };
+    const { searchParams } = req.nextUrl;
+    const project = canonicalProject(searchParams.get("project")?.trim() ?? "");
+    if (searchParams.size !== 2 || searchParams.get("view") !== "identity" || !isCanonicalProjectId(project)) {
+      return NextResponse.json({ error: "a durable project key is required" }, { status: 400, headers });
+    }
+    const compact = (seat: OrchestratorSeat | null) => seat && {
+      project, conversationId: seat.conversationId, path: seat.path, seatEpoch: seat.seatEpoch, state: seat.state,
+      mandate: "", intent: { mode: seat.intent.mode, clientRequestId: seat.intent.clientRequestId },
+    };
+    const { active, pending } = orchestratorSeatSlotFor(project);
+    const seat = compact(active);
+    if (seat?.conversationId) {
+      try {
+        const target = await readConversationEntry({ conversationId: seat.conversationId }, AbortSignal.any([req.signal, AbortSignal.timeout(2_000)]));
+        if (target.kind === "ready") Object.assign(seat, { conversationId: target.id, path: target.path });
+      } catch { /* The recorded identity still names the seat; the entry read answers for itself. */ }
+    }
+    return NextResponse.json({ project, seat, pending: compact(pending), exists: seat !== null, state: pending ? "pending" : seat ? "ready" : "vacant" }, { headers });
+  });
+}
+
+export const GET = workspaceRoute("/api/orchestrator/seat", (request: NextRequest) =>
+  request.nextUrl.searchParams.has("view") ? seatIdentityGET(request) : workspaceGET(request));
 
 export const POST = workspaceRoute("/api/orchestrator/seat", workspacePOST);

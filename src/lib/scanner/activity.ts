@@ -431,6 +431,24 @@ export function tailRecordsResult(pathname: string, size: number, mtimeMs: numbe
   return { records: result.records.slice(), complete: true, prefixTruncated: result.prefixTruncated };
 }
 
+/** Puts one file's default tail window into the shared cache with asynchronous
+    reads, so the readers above find it there and a request never blocks on it.
+    False means the window is unreadable or the file moved on meanwhile. */
+export async function warmTranscriptTail(pathname: string, expected: fs.Stats): Promise<boolean> {
+  const { size, mtimeMs } = expected;
+  const cached = tailCache.get(pathname);
+  if (cached && cached.size === size && cached.mtimeMs === mtimeMs && cached.nbytes === 131_072) return true;
+  const read = await readStableTailRecords(pathname);
+  // A window inside one long record carries no evidence, as in readTail.
+  if (read.integrity !== "complete" || read.prefixTruncated && !read.records.length) return false;
+  const after = await fs.promises.stat(pathname).catch(() => null);
+  if (!after || after.ino !== expected.ino || after.dev !== expected.dev || after.size !== size || after.mtimeMs !== mtimeMs) return false;
+  const sourceBytes = 2 * Math.min(size, 131_072);
+  if (!admitTailEntry(pathname, sourceBytes)) return false;
+  tailCache.set(pathname, { size, mtimeMs, nbytes: 131_072, prefixTruncated: read.prefixTruncated, sourceBytes, records: read.records });
+  return true;
+}
+
 /** Makes room for `pathname` at `weight` and says whether it may be cached.
     The count and the total weight are both bounded. Pressure evicts the oldest
     entries above the default-window weight first, so a wide read never pushes
