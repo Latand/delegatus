@@ -787,6 +787,7 @@ test("a hosted seat whose turn is over reads «waiting» with its age in the qui
     mtime: NOW - 1_044,
     lastTurn: { startedAt: NOW * 1000 - 1_444_000, endedAt: NOW * 1000 - 1_044_000 },
   } as unknown as FileEntry;
+  transcriptAnswer = async () => Response.json({ file: idle });
   const files = [conversation({}), idle];
   const { host, root } = await mount(files);
 

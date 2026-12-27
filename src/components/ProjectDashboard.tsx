@@ -43,6 +43,7 @@ import { DesktopConversations } from "./DesktopConversations";
 import { clearDraftStorage, draftBand, draftCwd, draftParentConversationId, draftSrc, newDraftId, resolveSystemDraftCwd, setDraftBand, setDraftCwd, setDraftSrc, setDraftText } from "./DraftAgentPane";
 import { useOrchestratorSeat } from "./orchestrator/useOrchestratorSeat";
 import { useConversationEntry } from "./orchestrator/useSeatFile";
+import { seatTitleKey } from "@/lib/roleFrames";
 import { useSeatHostClaimed } from "./orchestrator/useSeatSurface";
 import { seatOnlyTask, type SeatRefs } from "@/lib/tasks/groupHide";
 import { useOrchestratorIncumbent } from "./orchestrator/useOrchestratorIncumbent";
@@ -289,6 +290,13 @@ export function boardFirstPaintReady(scanLoaded: boolean, boardLoaded: boolean):
 }
 
 /** `list` with the files the phone's conversation screen needs and the board does not hold; the same list when it holds them all. */
+/** A conversation this reader may no longer read: the screen it stands on, and
+    nothing it said. */
+function sealedConversation(file: FileEntry, title: string): FileEntry {
+  return { path: file.path, conversationId: file.conversationId, project: file.project, root: file.root, engine: file.engine, kind: file.kind, fmt: file.fmt,
+    name: "", title, parent: null, mtime: 0, size: 0, activity: "idle", proc: null, pid: null, model: null, pendingQuestion: null, waitingInput: null };
+}
+
 function withExtraFiles(list: FileEntry[], extra: readonly FileEntry[]): FileEntry[] {
   const missing = extra.filter((file) => !list.some((entry) => entry.path === file.path));
   return missing.length ? [...list, ...missing] : list;
@@ -1724,6 +1732,7 @@ function ProjectDashboardView({
      without this conversation in its window. */
   const openSeatConversation = (file: FileEntry) => {
     onUserNavigate?.();
+    if (isLaunchPlaceholder(file)) setLaunchedConversations((prev) => new Map(prev).set(file.path, file));
     setOpenedSeatTranscript({ project, file });
     recordFocusNavigation(file, project);
     markConversationSeen(file);
@@ -1856,9 +1865,19 @@ function ProjectDashboardView({
   const mobilePendingLaunch = mobileConversationKey && !mobileLaunchSuccessor
     && !files.some((file) => file.path === mobileConversationKey)
     ? launchedConversations.get(mobileConversationKey) ?? null : null;
+  /* The open chat is the seat's from the moment its entry answers for the path
+     on screen, however it was opened. */
+  if (seatFile && seatFile.path === mobileConversationKey && (openedSeatTranscript?.project !== project || openedSeatTranscript.file.path !== seatFile.path)) {
+    setOpenedSeatTranscript({ project, file: seatFile });
+  }
+  /* A resumed or migrated seat goes on at another path under the same durable
+     id, and the board may not list it yet. The chat on screen goes with it. */
+  const mobileSeatSuccessor = openedSeatTranscript?.project === project && openedSeatTranscript.file.path === mobileConversationKey
+    && seatFile && seatFile.conversationId === openedSeatTranscript.file.conversationId && seatFile.path !== mobileConversationKey ? seatFile : null;
   const mobileSeatTranscript = openedSeatTranscript?.project === project && openedSeatTranscript.file.path === mobileConversationKey
     ? seatFile?.conversationId === openedSeatTranscript.file.conversationId ? seatFile
-      : files.find((file) => file.path === mobileConversationKey) ?? (seatEntry.transcriptDenied ? null : openedSeatTranscript.file)
+      : files.find((file) => file.path === mobileConversationKey)
+        ?? (seatEntry.transcriptDenied ? sealedConversation(openedSeatTranscript.file, t(seatTitleKey(project))) : openedSeatTranscript.file)
     : null;
   /* A cloud conversation is no node of the board, so the phone keeps the ones
      opened in this tab: the switcher lists them and a swipe comes back to one,
@@ -1877,6 +1896,12 @@ function ProjectDashboardView({
     openSwitchboardFile(mobileLaunchSuccessor);
     /* eslint-disable-next-line react-hooks/exhaustive-deps -- one hand-over per successor */
   }, [mobileLaunchSuccessor]);
+  useEffect(() => {
+    if (!mobileSeatSuccessor) return;
+    mobileNav.replace({ kind: "chat", id: mobileSeatSuccessor.path });
+    /* eslint-disable-next-line react-hooks/set-state-in-effect -- the chat and the file it stands on move in one step */
+    setOpenedSeatTranscript({ project, file: mobileSeatSuccessor });
+  }, [mobileSeatSuccessor, mobileNav, project]);
   const crownedPaths = useMemo<ReadonlySet<string>>(() => new Set(favoriteRows.map((row) => row.file.path)), [favoriteRows]);
   /* A lane whose close is on its way is gone from the board already (#1671);
      the Viewer's badge reads the same closes. */
@@ -2588,7 +2613,7 @@ function ProjectDashboardView({
                      which still names the previously focused card for the
                      frame in which the new screen mounts, and painted that
                      other conversation's pane before replacing it. */
-                  focus={mobileLaunchSuccessor?.path ?? mobileConversationKey ?? highlight}
+                  focus={mobileLaunchSuccessor?.path ?? mobileSeatSuccessor?.path ?? mobileConversationKey ?? highlight}
                   onSelect={openSwitchboardFile}
                   onClose={(path) => swipeCardRef.current?.close(path)}
                   onReopen={(path) => swipeCardRef.current?.reopen(path)}

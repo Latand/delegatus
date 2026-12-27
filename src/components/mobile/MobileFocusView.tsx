@@ -41,6 +41,7 @@ import { compactPipelineLayoutFlows } from "@/components/pipelines/pipelineModel
 import { conversationIdentity } from "@/lib/accounts/identity";
 import { useFavorites } from "@/components/favorites/FavoritesContext";
 import { useOrchestratorSeat } from "@/components/orchestrator/useOrchestratorSeat";
+import { AttentionUnavailable, SeatNotOpen } from "../orchestrator/SeatNotices";
 import { useConversationEntry } from "../orchestrator/useSeatFile";
 import { seatLivenessOf } from "@/components/orchestrator/seatState";
 import { useOrchestratorIncumbent } from "@/components/orchestrator/useOrchestratorIncumbent";
@@ -325,10 +326,21 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
     }
   }, [focusPath, byKey, resolvedKey, project]);
 
+  const projectCwd = useMemo(() => draftWorkingDirectory(files, project), [files, project]);
+  const seatRead = useOrchestratorSeat(project, projectCwd || undefined);
+  const seatStatus = seatRead.status;
+  // A missing activation path may already have recovered to a catalogued
+  // generation. Keep seat actions attached to that durable conversation id.
+  const seatConversationId = seatStatus?.seat?.conversationId ?? null;
+  const entry = useConversationEntry(project, seatStatus?.seat, files);
+  const seatFile = entry.file;
+
   const activeNode = useMemo(() => layout.nodes.find((node) => node.file.path === resolvedKey) ?? null, [layout, resolvedKey]);
   const activeDeck = useMemo(() => layout.decks.find((deck) => deck.key === resolvedKey) ?? null, [layout, resolvedKey]);
   const activeDraft = useMemo(() => layout.drafts.find((draft) => draft.key === resolvedKey) ?? null, [layout, resolvedKey]);
-  const activeFile = activeNode?.file ?? null;
+  /* The seat's conversation is described by its own entry. The board's row for
+     it can be a generation behind, and what is sent goes to the entry's. */
+  const activeFile = activeNode && seatFile?.path === activeNode.file.path ? seatFile : activeNode?.file ?? null;
   /* The focused conversation's spawned children, for the `⋯` menu's rows. The
      desktop reads the same model for its badges; the state a row shows moves
      with this clock, so a child that goes quiet leaves «working» without a
@@ -427,19 +439,11 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
   );
 
   /* ── The switcher, and the swipe that walks it ─────────────────────────── */
-  const projectCwd = useMemo(() => draftWorkingDirectory(files, project), [files, project]);
-  const seatRead = useOrchestratorSeat(project, projectCwd || undefined);
-  const seatStatus = seatRead.status;
-  // A missing activation path may already have recovered to a catalogued
-  // generation. Keep seat actions attached to that durable conversation id.
-  const seatConversationId = seatStatus?.seat?.conversationId ?? null;
-  const entry = useConversationEntry(project, seatStatus?.seat, files);
   /* The seat sheet over this conversation (§4.2, §4.5): the `⋯`'s first-group
      «Orchestrator seat» row is the phone's only route to the seat's status,
      mandate and rotation now that the pinned row went with the strip. */
   const [seatSheetOpen, setSeatSheetOpen] = useState(false);
   const seatIncumbentRead = useOrchestratorIncumbent(project, seatSheetOpen);
-  const seatFile = entry.file;
   /* A pane already open on the seat's id is the seat before its own read lands,
      so the bar never names it as an ordinary conversation first. */
   const seatKey = seatFile?.path
@@ -507,6 +511,13 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
   const [reportsSheetOpen, setReportsSheetOpen] = useState(false);
   const [seatHandoff, setSeatHandoff] = useState(false);
   const holdsSeat = resolvedKey !== null && seatKey !== null && resolvedKey === seatKey;
+  /* The board awards the seat by its id, before and after the entry does. Until
+     the entry is open for this reader the screen offers nothing that acts on
+     the conversation, and a refusal takes what it showed off the screen. */
+  const seatClosed = !holdsSeat || seatFile ? null
+    : entry.transcriptMissing ? "missing" : entry.transcriptUnavailable ? "unavailable" : "opening";
+  const seatDenied = seatClosed !== null && entry.transcriptDenied;
+  const rebindSeat = () => { void seatRead.refresh(); entry.retryTranscript(); };
   const seatPanel = useSeatPanel({ project, entry, seat: seatRead, holdsSeat, open: seatSheetOpen, incumbentRead: seatIncumbentRead });
   const openDecisions = useOpenDecisionCount(project);
   /* Whether the seat's turn is idle with its host alive, read ONCE for every
@@ -612,7 +623,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
      ribbon stood, so the role is drawn once and the state line under the title
      keeps the width that shows the model. */
   const frameMark = frameRole ? <RoleAvatar role={frameRole} size={26} /> : null;
-  const title = activeFile ? (
+  const title = seatDenied ? <MobileBarTitle>{displayName}</MobileBarTitle> : activeFile ? (
     <>
       {frameMark}
       <ChatBarTitle
@@ -661,7 +672,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
         />
       );
     }
-    if (name === "menu" && activeFile && menuFace === "chat") {
+    if (name === "menu" && activeFile && menuFace === "chat" && !seatClosed) {
       return (
         <MobileConversationMenu
           file={activeFile}
@@ -720,10 +731,12 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
        decisions wait (variant 3 of docs/design/operator-decision-forms.md):
        it opens the sheet with «Рішення» and «Звіти». */
     <div key={activeNode.file.path} data-testid="mobile-focused-pane" className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-      {holdsSeat ? <DecisionStripLine count={openDecisions} onOpen={() => openOperatorDecisions({ project })} touch project={project} /> : null}
-      <ConversationRoleScope value={frameRole}>
+      {holdsSeat && !seatClosed ? <DecisionStripLine count={openDecisions} onOpen={() => openOperatorDecisions({ project })} touch project={project} /> : null}
+      {holdsSeat && entry.attentionUnavailable ? <AttentionUnavailable onRecheck={entry.retryTranscript} /> : null}
+      {seatDenied ? <div className="flex-1" /> : <ConversationRoleScope value={frameRole}>
         <BranchPane
-          file={activeNode.file}
+          file={activeFile!}
+          readOnly={seatClosed !== null}
           tasks={activeNode.tasks}
           isRoot={activeNode.isRoot}
           showFavorite
@@ -733,7 +746,8 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
           relatedTasks={relatedTasksByPath.get(activeNode.file.path)}
           onOpenTask={openPipelineTask}
         />
-      </ConversationRoleScope>
+      </ConversationRoleScope>}
+      {seatClosed ? <SeatNotOpen state={seatClosed} onRebind={rebindSeat} /> : null}
       {/* No badge rail and no docked tray over the feed (README §3.4, §6):
           the desktop scheme's badges are laid out from a card rect the phone
           does not have, so mounted here they floated down the feed's left edge
@@ -798,7 +812,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
         back={canLeave}
         host={host}
         onOpenSearch={activeEntry ? undefined : onOpenSearch}
-        barAction={activeEntry && holdsSeat ? (
+        barAction={activeEntry && holdsSeat && !seatClosed ? (
           /* The seat's own conversation opens its report log (#2146). */
           <button
             type="button"

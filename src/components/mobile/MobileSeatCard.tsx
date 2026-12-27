@@ -42,6 +42,7 @@ import { seatMandateDelivery, useSeatConfirm } from "../orchestrator/useSeatConf
 import { incumbentHostLive } from "../orchestrator/incumbent";
 import { useSeatBindingFeedback } from "../orchestrator/useSeatBindingFeedback";
 import { useConversationEntry } from "../orchestrator/useSeatFile";
+import { isLaunchPlaceholder } from "@/lib/accounts/identity";
 import { useSeatHostClaimed, useSeatSurface } from "../orchestrator/useSeatSurface";
 import { MobileMeter } from "./MobileMeter";
 import { MobileOrchestratorSheet, SeatBadge, seatBadgeReading, type SeatConfirmPayload, type SeatRotateFlow, type SeatTickFlow } from "./MobileOrchestratorSheet";
@@ -253,6 +254,10 @@ export function MobileSeatCard({
   const seated = Boolean(seatConversationId && status?.seat);
   const { file, transcriptMissing, transcriptPending, transcriptUnavailable, retryTranscript } =
     useConversationEntry(project, status?.seat, files);
+  /* A seat that is still being launched has a window on the board before it has
+     a transcript, and the tap opens that one. */
+  const openable = file ?? (transcriptPending
+    ? files.find((row) => isLaunchPlaceholder(row) && row.conversationId === seatConversationId) ?? null : null);
   /* The incumbent's wear and parameters are a question while the sheet shows
      them or a rotate draft is about to prefill from them. The closed card also
      needs the read while the runtime snapshot claims a host: after a Viewer
@@ -298,7 +303,7 @@ export function MobileSeatCard({
     transcriptMissing,
     transcriptPending, transcriptUnavailable,
   });
-  const ownView = seatCardView(state, { conversationReady: Boolean(file) });
+  const ownView = seatCardView(state, { conversationReady: Boolean(openable) });
   /* Legatus is started from its own screen and never from a project's create
      draft: its card keeps the seat's face, and a tap that is not the chat opens
      the seat's reading, whatever a read in between says. */
@@ -434,8 +439,8 @@ export function MobileSeatCard({
   }, [project, projectCwd, status, refresh, t]);
 
   const openConversation = useCallback(() => {
-    if (file) onOpenConversation(file);
-  }, [file, onOpenConversation]);
+    if (openable) onOpenConversation(openable);
+  }, [openable, onOpenConversation]);
 
   /**
    * Open the rotate draft — on the incumbent's OWN parameters.
