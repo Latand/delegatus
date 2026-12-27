@@ -2,6 +2,7 @@ import path from "node:path";
 
 import { readConversationEntry } from "@/lib/agent/registry";
 import { describeEntry } from "@/lib/scanner/entry";
+import { memberTranscriptProject } from "@/lib/team/workspaceAccess";
 import { requestWorkspaceScope, workspaceDenied, workspaceRoute } from "@/lib/team/workspaceRoute";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 
@@ -46,7 +47,7 @@ async function readEntry(request: Request, signal: AbortSignal): Promise<Respons
   // file's own project that has to be readable, now and after the last read.
   const allowed = () => {
     const scope = requestWorkspaceScope(request);
-    return !scope || scope.owner || scope.access(entry.project) !== "none";
+    return !scope || scope.owner || memberTranscriptProject(entry.project) && scope.access(entry.project) !== "none";
   };
   if (!allowed()) return denied();
   const current = await readConversationEntry(asked, signal);
