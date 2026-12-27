@@ -13,6 +13,20 @@ export function testRunnerCap(value: string | undefined): number {
   return Number(value);
 }
 
+export const nestedReservation = (cap: number) => Math.min(3, cap);
+
+export const nestedComparisonFile = (file: string): boolean => {
+  const relative = file.split(path.sep).join("/");
+  if (relative === "scripts/verify-native-codex-runtime.test.ts") return true;
+  // These controller fixtures start another Bun test process for real
+  // restarts or per-scenario isolation. Reserve its slot before the parent
+  // starts spending the test's wall-clock budget.
+  if (/^src\/lib\/pipelines\/engine\.(?:claudeLimit|fencedMessage|launchLease|mechanicalRecovery(?:\.(?:authority|launch))?|recovery|rolePrivacy|rolePrivacyEffects(?:\.part\d+)?|routing|spawnSilence|terminalBudget)\.test\.ts$/.test(relative)) return true;
+  return /^scripts\/(?:local-gate(?:-tests)?(?:\.|$)|cloud-checks\.|gate-slot\.|owned-runner\.|compiler-admission\.|check-worker-broker\.|merge-batch\.|privacy-)/.test(relative)
+    || /^src\/lib\/pipelines\/(?:git|parkedPublication|publicationRecovery|stageAttemptPush|stageCommitRepair|stagePublicationRepair)\./.test(relative)
+    || relative === "src/lib/git/agentHistoryGuard.test.ts";
+};
+
 /** The outer file runner holds one slot. Its descendants can only use the
  * remaining slots reserved for that file, even if a fixture requests more. */
 export function descendantTestSlots(env: NodeJS.ProcessEnv): number {
