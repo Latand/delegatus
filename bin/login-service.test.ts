@@ -99,17 +99,24 @@ function unitEnvironment(bytes: string) {
   }));
 }
 
-test("service commands refuse a checkout before launcher startup", () => {
+test("service commands refuse a checkout before launcher startup", async () => {
   const f = fixture();
   mkdirSync(path.join(f.root, "bin"));
   for (const name of readdirSync("bin").filter(name => name.endsWith(".mjs"))) copyFileSync(path.join("bin", name), path.join(f.root, "bin", name));
   writeFileSync(path.join(f.root, "package.json"), "{}");
   writeFileSync(path.join(f.root, ".git"), "gitdir: fixture");
+  // Always exercise the checkout guard as an ordinary login user. The
+  // actual CLI may refuse its root or container caller even earlier.
+  expect(await f.run()).toBe(1);
+  expect(f.output.join("\n")).toContain("checkout");
+  expect(f.calls).toEqual([]);
+  expect(existsSync(f.file)).toBe(false);
   const result = spawnSync(process.execPath, [path.join(f.root, "bin/cli.mjs"), "service", "install"], {
     env: { ...process.env, LLV_LANG: "en" }, encoding: "utf8",
   });
   expect(result.status).toBe(1);
-  expect(result.stdout + result.stderr).toContain("checkout");
+  const caller = loginServiceHost();
+  expect(result.stdout + result.stderr).toContain(caller.uid === 0 ? "without sudo" : caller.container ? "container's restart policy" : "checkout");
   expect(result.stdout + result.stderr).not.toContain("Unknown option");
 });
 
@@ -704,9 +711,9 @@ fs.writeFileSync(file, JSON.stringify(value)); process.exit(code);
   writeFileSync(driver, `
 import { loginServiceHost, runServiceCommand } from ${JSON.stringify(path.resolve("bin/login-service.mjs"))};
 import { inspectLoginService } from ${JSON.stringify(path.resolve("bin/login-service-status.mjs"))};
-const host = { ...loginServiceHost(), platform: "darwin", uid: process.getuid(), home: ${JSON.stringify(f.home)}, accountHome: ${JSON.stringify(f.home)}, container: false, temp: ${JSON.stringify(f.host.temp)}, live: () => false, portFree: async () => true };
+const host = { ...loginServiceHost(), platform: "darwin", uid: ${f.host.uid}, home: ${JSON.stringify(f.home)}, accountHome: ${JSON.stringify(f.home)}, container: false, temp: ${JSON.stringify(f.host.temp)}, live: () => false, portFree: async () => true };
 if (process.argv[2] === "doctor") {
-  host.inspect = async file => (await import("node:fs")).existsSync(file) ? "present" : "absent";
+  host.inspect = async file => file === ${JSON.stringify(f.file)} && (await import("node:fs")).existsSync(file) ? "present" : "absent";
   console.log(JSON.stringify(await inspectLoginService(host, new AbortController().signal)));
 } else process.exitCode = await runServiceCommand([process.argv[2]], { root: ${JSON.stringify(f.root)}, host });
 `);
