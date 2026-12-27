@@ -8,7 +8,8 @@ import { ledgerDeployments } from "@/lib/runtime/deploymentLedger";
 import { repoDirForProject, viewerOwnProjectKeys, type SeatTickSources } from "@/lib/monitor/seatTickSources";
 import { createTask } from "@/lib/tasks/commands";
 import { loadTasksByIds, mutateTasksFile } from "@/lib/tasks/store";
-import { pipelineDeliveryLookup } from "@/lib/pipelines/store";
+import type { ListLane } from "@/lib/pipelines/archiveList";
+import { findPipelineRecord, pipelineDeliveryLookup } from "@/lib/pipelines/store";
 import { indexMergeSuccessors, mergeSuccessor } from "@/lib/pipelines/mergeSuccessor";
 import { isReleasePublishStage } from "@/lib/pipelines/releaseTagPolicy";
 import { createPipelineFromRequest } from "@/lib/pipelines/engine";
@@ -246,20 +247,33 @@ function mergeActive(lane: Pipeline): boolean {
 
 export function releaseControllerForSources(sources: SeatTickSources) {
   // The original preparation can retain a cancelled merge after ownership moves.
-  const lanes = () => {
-    const current = sources.pipelines();
-    let all: readonly Pipeline[] | undefined;
+  const needsSuccessor = (lane: Pipeline) => (lane.state === "completed" || lane.state === "closed")
+    && lane.delivery && !lane.delivery.active;
+  const lanes = async (id?: string) => {
+    const live = id && sources.pipelines().find(lane => lane.id === id);
+    const direct = live && !needsSuccessor(live) ? [live] : null;
+    const archived = direct ? undefined : await sources.archivedPipelinesAsync?.();
+    const current = direct ?? sources.pipelines();
+    let all: readonly ListLane[] | undefined;
+    // Merge indexing needs only ownership. Fetch a release proof by id and
+    // verify its selection again after any intervening forge requests.
+    const detail = (row: ListLane | undefined) => {
+      if (!row || !("archiveFacts" in row)) return row;
+      const lane = findPipelineRecord(row.id);
+      if (!lane || sources.archivedPipelines() !== archived) throw new Error("release archive changed");
+      return lane;
+    };
     let owners: ReturnType<typeof indexMergeSuccessors> | undefined;
     let deliveryOwners: ReturnType<typeof indexMergeSuccessors> | undefined;
-    const retained = () => all ??= [...current, ...sources.archivedPipelines()];
+    const retained = () => all ??= [...current, ...(archived ?? sources.archivedPipelines())];
     const resolve = (lane: Pipeline, forForgeProof = false): Pipeline => {
-      if ((lane.state !== "completed" && lane.state !== "closed") || !lane.delivery || lane.delivery.active) return lane;
+      if (!needsSuccessor(lane)) return lane;
       const successor = mergeSuccessor(lane.state === "closed" ? { ...lane, state: "completed" } : lane,
         forForgeProof ? (deliveryOwners ??= indexMergeSuccessors(retained(), true)) : (owners ??= indexMergeSuccessors(retained())));
       return successor && canonicalOrchestratorProject(successor.project) === canonicalOrchestratorProject(lane.project)
-        ? successor : lane;
+        ? detail(successor)! : lane;
     };
-    return { current, find: (id: string) => current.find(lane => lane.id === id) ?? retained().find(lane => lane.id === id), resolve };
+    return { current, find: (id: string) => current.find(lane => lane.id === id) ?? detail(retained().find(lane => lane.id === id)), resolve };
   };
   const ports: ReleasePorts = {
     now: sources.now, settings: project => sources.settings(project).release,
@@ -290,7 +304,7 @@ export function releaseControllerForSources(sources: SeatTickSources) {
       const changes = cut ? await changesSinceRelease(repoDir, name, cut.revision, command, tag.boundary) : [];
       const registryHasTag = (await registryRelease(pkg.name, version))?.version === version;
       const repo = await command("gh", ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], repoDir);
-      const snapshot = lanes();
+      const snapshot = await lanes();
       let savedReleases: ReturnType<typeof readReleaseProject> | undefined;
       const releaseProject = () => savedReleases ??= readReleaseProject(project);
       const versionMismatch = pkg.version !== version;
@@ -405,8 +419,8 @@ export function releaseControllerForSources(sources: SeatTickSources) {
     },
     create: createReleasePipeline,
     lookup: key => pipelineDeliveryLookup({ requestKey: key })?.id ?? null,
-    pipeline: id => {
-      const snapshot = lanes();
+    pipeline: async id => {
+      const snapshot = await lanes(id);
       const saved = snapshot.find(id);
       const lane = saved ? snapshot.resolve(saved) : null;
       return lane ? { state: lane.state, merged: lane.merge?.state === "merged", mergeBy: lane.merge?.by,

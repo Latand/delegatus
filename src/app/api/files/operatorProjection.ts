@@ -10,6 +10,7 @@ import { NextRequest } from "next/server";
 import { agentRegistry } from "@/lib/agent/registry";
 import { SEAT_DECISIONS_COLLECTION } from "@/lib/prototypeReview/seatRounds";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
+import { ArchiveWorkerError, archiveWorkerFailure } from "@/lib/pipelines/archiveReader";
 import { pipelineRegistryHealthAsync } from "@/lib/pipelines/store";
 import { bridgeReportLogSignature } from "@/lib/bridge/store";
 import { stateDir, statePath } from "@/lib/configDir";
@@ -905,7 +906,12 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
   // This live health poll must work while writes and durable events are refused.
   // Return before presence, scans, migrations and projection-worker transport.
   if (url.searchParams.get("view") === "storage-health") {
-    return Response.json({ ...currentWriteHealth(), registryIssues: await withViewerOperation("files.health", pipelineRegistryHealthAsync) }, { headers: { "Cache-Control": "no-store" } });
+    // A dead archive worker leaves the registry unread (null). Report it here;
+    // unreadable rows still refuse the whole answer.
+    const registryIssues = await withViewerOperation("files.health", pipelineRegistryHealthAsync)
+      .catch(error => { if (error instanceof ArchiveWorkerError) return null; throw error; });
+    const archiveWorker = archiveWorkerFailure();
+    return Response.json({ ...currentWriteHealth(), registryIssues, ...(archiveWorker ? { archiveWorker } : {}) }, { headers: { "Cache-Control": "no-store" } });
   }
   const browser = request instanceof NextRequest ? request : new NextRequest(request.url, { headers: request.headers });
   const notices = skipBootstrap || keysOwnerGate(browser) ? undefined : await secretRequestNotices();

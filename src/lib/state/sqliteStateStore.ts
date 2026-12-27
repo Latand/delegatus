@@ -279,7 +279,7 @@ type CachedRecord<T> = {
 
 type TextVersion = { rowRevision: number; identity: string | null; archiveClock?: number };
 
-type ReadVersion = CollectionMeta & { archiveSchema?: number; archiveClock?: number };
+export type ReadVersion = CollectionMeta & { archiveSchema?: number; archiveClock?: number };
 
 interface CollectionCache<T> extends ReadVersion {
   records: Map<string, CachedRecord<T>>;
@@ -1930,7 +1930,9 @@ export type CompactEvidenceCache<T> = { identity: string; sourceRevision?: numbe
  * supplies a compact projection; this cache never retains historical JSON. */
 export async function readCompactPipelineEvidence<T>(filename: string, prior: CompactEvidenceCache<T> | undefined,
   project: (record: unknown, collection: string) => T,
-  options: { signal?: AbortSignal; deadline?: number } = {}): Promise<CompactEvidenceCache<T> | null> {
+  options: { signal?: AbortSignal; deadline?: number } = {},
+  archive?: (keys: Set<string>) => Promise<Map<string, T>>,
+  allowUnindexed = false): Promise<CompactEvidenceCache<T> | null> {
   const assertActive = () => {
     options.signal?.throwIfAborted();
     if (options.deadline !== undefined && performance.now() >= options.deadline) {
@@ -1947,15 +1949,16 @@ export async function readCompactPipelineEvidence<T>(filename: string, prior: Co
   try {
     db.exec("BEGIN");
     const schema = db.query<{ schema_version: number }, []>("PRAGMA schema_version").get()!.schema_version;
-    if (!evidenceIndexReadyAt(db, `${filename}:${openedIdentity}:${schema}`)) return null;
+    const indexed = evidenceIndexReadyAt(db, `${filename}:${openedIdentity}:${schema}`);
+    if (!indexed && !allowUnindexed) return null;
     if (databaseFileIdentity(filename) !== openedIdentity) throw new StateSnapshotChangedError();
     const identity = `${openedIdentity}:${schema}`;
     const collections = db.query<{ collection: string }, []>("SELECT collection FROM state_collections WHERE collection IN ('pipelines','pipelines_archive')").all();
     if (collections.length !== 2) return null;
-    const sourceRevision = db.query<{ revision: number }, []>("SELECT revision FROM pipeline_evidence_clock WHERE id=1").get()!.revision;
-    if (prior?.identity === identity && prior.sourceRevision === sourceRevision) return prior;
+    const sourceRevision = indexed ? db.query<{ revision: number }, []>("SELECT revision FROM pipeline_evidence_clock WHERE id=1").get()!.revision : undefined;
+    if (indexed && prior?.identity === identity && prior.sourceRevision === sourceRevision) return prior;
     const rows = new Map<string, { revision: number; value: T }>();
-    const incremental = prior?.identity === identity && prior.sourceRevision !== undefined && prior.sourceRevision <= sourceRevision;
+    const incremental = sourceRevision !== undefined && prior?.identity === identity && prior.sourceRevision !== undefined && prior.sourceRevision <= sourceRevision;
     let slice = performance.now();
     const yieldIfNeeded = async () => {
       await performanceSpans.wait("pipeline.yield", () => yieldToRuntime());
@@ -1966,7 +1969,11 @@ export async function readCompactPipelineEvidence<T>(filename: string, prior: Co
     // timer opportunities; source queries below visit only changed identities.
     if (incremental) for (const [key, value] of prior.rows) { rows.set(key, value); if (performance.now() - slice >= 4) await yieldIfNeeded(); }
     const read = db.query<{ value_json: string }, [string, string]>("SELECT value_json FROM state_rows WHERE collection=? AND row_key=?");
-    const headers = incremental
+    const archived = new Map<string, number>();
+    const headers = !indexed
+      ? db.query<{ collection: string; row_key: string; revision: number; present: string }, []>(`SELECT collection,row_key,-1 AS revision,row_key AS present
+          FROM state_rows WHERE collection IN ('pipelines','pipelines_archive') ORDER BY collection,row_order,row_key`).iterate()
+      : incremental
       ? db.query<{ collection: string; row_key: string; revision: number; present: string | null }, [number]>(`SELECT e.collection,e.row_key,e.revision,r.row_key AS present
           FROM pipeline_evidence_rows e INDEXED BY pipeline_evidence_changed LEFT JOIN state_rows r
           ON r.collection=e.collection AND r.row_key=e.row_key
@@ -1978,6 +1985,7 @@ export async function readCompactPipelineEvidence<T>(filename: string, prior: Co
       assertActive();
       const key = JSON.stringify([header.collection, header.row_key]);
       if (header.present === null) rows.delete(key);
+      else if (archive && header.collection === "pipelines_archive") archived.set(header.row_key, header.revision);
       else {
         const raw = performanceSpans.sync("state.sql-next", () => read.get(header.collection, header.row_key))!.value_json;
         let value: unknown;
@@ -1986,6 +1994,17 @@ export async function readCompactPipelineEvidence<T>(filename: string, prior: Co
         rows.set(key, { revision: header.revision, value: project(value, header.collection) });
       }
       if (performance.now() - slice >= 4) await yieldIfNeeded();
+    }
+    if (archive && archived.size) {
+      // Only keys cross into the worker. A later write is covered by the
+      // caller's freshness fence and remains in the next clock delta.
+      const values = await archive(new Set(archived.keys()));
+      assertActive();
+      if (databaseFileIdentity(filename) !== openedIdentity) throw new StateSnapshotChangedError();
+      for (const [id, revision] of archived) {
+        rows.set(JSON.stringify(["pipelines_archive", id]), { revision, value: values.get(id)! });
+        if (performance.now() - slice >= 4) await yieldIfNeeded();
+      }
     }
     return { identity, rows, sourceRevision };
   } finally { rollbackQuietly(db); db.close(); }
@@ -2625,12 +2644,28 @@ export class SqliteStateCollection<T> {
 
   private reusableCache(version: ReadVersion): CollectionCache<T> | null {
     const cache = this.cache;
-    if (!cache || cache.schema_version !== version.schema_version || cache.revision > version.revision
-      || cache.archiveSchema !== version.archiveSchema) return null;
+    return cache && this.canResume(cache, version) ? cache : null;
+  }
+
+  private canResume(cache: ReadVersion, version: ReadVersion): boolean {
+    if (cache.schema_version !== version.schema_version || cache.revision > version.revision
+      || cache.archiveSchema !== version.archiveSchema) return false;
     if (version.archiveClock !== undefined) {
-      return cache.archiveClock !== undefined && cache.archiveClock <= version.archiveClock ? cache : null;
+      return cache.archiveClock !== undefined && cache.archiveClock <= version.archiveClock;
     }
-    return cache.revision >= version.change_floor ? cache : null;
+    return cache.revision >= version.change_floor;
+  }
+
+  /** A separate reader can project payloads off process. Only this connection
+   * decides which keys changed and whether the result may still be published. */
+  projectionSnapshot(start?: ReadVersion) {
+    const context = this.refreshReadCache();
+    const version = this.checkedVersion(start);
+    return {
+      identity: context.identity, authority: context.authority, version,
+      changes: (prior: ReadVersion) => this.canResume(prior, version) ? this.changedKeys(prior, version) : null,
+      assertCurrent: () => { this.checkedVersion(version); this.assertReadContext(context); },
+    };
   }
 
   private archiveChanges(after: number, through: number, limit: number, key = "") {
@@ -2643,7 +2678,7 @@ export class SqliteStateCollection<T> {
 
   /** Select keys before fetching payloads. A missing journal revision cannot
       certify a delta, even when a later revision still has entries. */
-  private async changedKeys(cache: CollectionCache<T>, version: ReadVersion): Promise<Set<string> | null> {
+  private async changedKeys(cache: ReadVersion, version: ReadVersion): Promise<Set<string> | null> {
     const keys = new Set<string>();
     const limit = 256;
     if (version.archiveClock !== undefined && cache.archiveClock !== undefined) {
