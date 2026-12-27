@@ -445,7 +445,7 @@ export const requestSchema = z.preprocess((raw, context) => {
       context.addIssue({ code: "custom", message: "invalid guest delivery contract" });
   }
   if (!hasInboundMedia(request)) return;
-  try { validateMediaInput(request); }
+  try { validateMediaInput(request, "claim"); }
   catch { context.addIssue({ code: "custom", message: "invalid negotiated media input" }); }
 }));
 export type ExternalRelayRequest = z.infer<typeof requestSchema>;

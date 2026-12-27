@@ -205,7 +205,17 @@ originals, anchors, parents and history alike, from the Bot API's 20 MiB to the
 large-media ceiling of the owner media fetch (`MAX_LARGE_MEDIA_FILE_BYTES`,
 2 GiB, the same constant as `OWNER_MEDIA_LIMIT` in `ownerMedia.ts`; see
 `docs/design/relay-media-fetch.md` §4). Photos and documents keep 20 MiB. The
-request budget grows by one large-media ceiling. The file still comes from the
+request budget grows by one large-media ceiling. Claims admit distinct ready
+refs on the addressed message first, its parent second and history newest
+first. An item above the remaining budget becomes `too_large` on every copy
+of its ref and leaves room for later items. The ten-descriptor limit and
+structural checks still apply to the whole claim.
+
+A history-only video above 20 MiB appears in `<inbound_media>` with its ref,
+source `message_id`, `readable: false` and reason `large_on_demand`. It uses
+no transfer time or disk reservation at startup. When a permitted `get_media`
+returns that descriptor, the tool downloads it once under the shared byte
+budget. The file still comes from the
 lease-bound `GET /requests/{id}/media/{ref}`, which then answers with the
 owner media fetch's transfer contract: the service reads files above 20 MB
 through TDLib, and while it prepares one it answers
@@ -225,7 +235,9 @@ jobs already hold, with no await between that test and the debit. The
 reservation is released when the file is written or removed. A large video that
 runs out of time (`download_deadline`), whose ref expires during the wait
 (`media_unavailable`), or that finds no space in the probe or a full disk
-(`ENOSPC`) during the write (`insufficient_space`) stays on its message, and
+(`ENOSPC`) during the write (`insufficient_space`) stays on its message.
+A reset or 30-second socket stall after `200` headers drops the partial
+file and reports `incomplete`. In each case,
 `<inbound_media>` names that reason; the request continues. Without
 `relay_media_large`, a `202` answer is malformed and a ready video above
 20 MiB is refused as before.
