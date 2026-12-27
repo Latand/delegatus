@@ -128,3 +128,29 @@ test("an absolute path whose first segment is a number is a machine path in ever
   expect(task.item).toMatchObject({ note: expect.stringContaining("Note read [path] then"), hold: expect.stringContaining("Hold read [path] then") });
   expect(task.speech).not.toContain("12345");
 });
+
+test("the brief follows the panel, bounds title words and counts only recent project outcomes", async () => {
+  const { briefFacts, speakBrief } = await import("./handsFree/brief");
+  const { prototypeTask } = await import("./prototypeRead.fixture");
+  const now = Date.UTC(2026, 10, 4, 12);
+  const at = new Date(now).toISOString();
+  const task = prototypeTask();
+  task.text = "Review layout #2800 task_private 8aeea34";
+  const landed = { key: "merged", kind: "pr", project: "fixture", at, createdAt: at, title: "", look: "technical",
+    icon: null, frame: null, frameCheckedAt: null, acknowledgedAt: null, acknowledgedBy: null, refs: {} } as const;
+  const facts = briefFacts("fixture", now - 60_000, now, {
+    files: [], pipelines: [], tasks: [task],
+    secretRequestNotices: ["other", "fixture"].map(project => ({ id: project, project, createdAt: now, expiresAt: now + 60_000, target: "hidden" })),
+  }, [landed, { ...landed, project: "other" }, { ...landed, at: new Date(now - 60_000).toISOString() },
+    { ...landed, kind: "deploy", project: null, look: "incident", refs: { phase: "failed" } },
+    { ...landed, kind: "deploy", project: null, look: "deploy", refs: { phase: "succeeded" } }]);
+  expect(facts).toMatchObject({ landed: 1, failed: 1, shipped: 1 });
+  expect(facts.titles).toHaveLength(2);
+  const answer = speakBrief(facts, [2, 15, 8], "en");
+  expect(answer.speech).toContain("requests waiting: 3, oldest 15 min");
+  expect(answer.nextCursor).toBe(1);
+  const more = speakBrief(facts, [], "en", [], answer.nextCursor);
+  expect([answer.speech, more.speech].join(" ")).toContain("Review layout");
+  expect([answer.speech, more.speech].join(" ")).toContain("Secret request");
+  expect(JSON.stringify([answer, more])).not.toMatch(/hidden|2800|private|8aeea34/);
+});

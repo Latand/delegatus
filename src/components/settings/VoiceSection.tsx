@@ -19,7 +19,7 @@ import { BlockRow, BUTTON, ChoiceRow, DetailsRow, FieldRow, Gone, LinkRow, Liter
 
 /* A page's rows reach the foot of the sheet, so its actions can stand there. */
 const FILL = "flex flex-1 flex-col";
-type Control = "enabled" | "backend" | "cap" | "callMemory" | "timerTelegram" | "release";
+type Control = "enabled" | "backend" | "cap" | "callMemory" | "startHandsFree" | "timerTelegram" | "release";
 
 /**
  * «Voice Delegatus» in the Settings window (#2519 D): on or off, how the voice
@@ -137,6 +137,14 @@ export function VoiceSection({ sub, go, back }: { sub: SettingsSub | null; go: (
           </>
         ) : null}
         <VoiceDevicesSetting />
+        {settings ? (
+          <SwitchRow
+            attrs={{ "data-start-hands-free": "" }}
+            label={t("voiceCompanion.handsFree.start")}
+            enabled={settings.startHandsFree === true}
+            onToggle={() => void change({ startHandsFree: !settings.startHandsFree }, "startHandsFree")}
+          >{refusal("startHandsFree")}</SwitchRow>
+        ) : null}
         {settings ? (
           <SwitchRow
             attrs={{ "data-timer-telegram": "" }}

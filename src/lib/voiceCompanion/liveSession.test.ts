@@ -3968,3 +3968,64 @@ test("a concurrent policy denial stays sticky and fences the slower and next Voi
     if (oldClient === undefined) delete process.env.LLV_CHATGPT_PLAN_CLIENT_ID; else process.env.LLV_CHATGPT_PLAN_CLIENT_ID = oldClient;
   }
 });
+
+test("a quoted command is inert, hands-free crosses a dropped part, and off lasts only for this call", async () => {
+  const now = () => Date.UTC(2026, 10, 4, 12);
+  const f = fixture("synthetic-credential", undefined, now);
+  const start = { project: "fixture", locale: "en" as const, sdp: "v=0" };
+  let s = await f.service.start(start);
+  const ask = async (text: string, enabled: boolean, at: number) => {
+    f.provider.responder = calling(functionCall("mode-" + at, "hands_free", { enabled }));
+    f.provider.replay(s.providerId, said(text, at), delegationCreated("change-" + at, at + 600));
+    await f.service.drain(s.sessionId);
+  };
+  const enabled = () => new CompanionStorage(now).read().sessions[s.sessionId].handsFree;
+  try {
+    expect(enabled()).toBe(false);
+    await ask("If I say hands-free…", true, 0);
+    expect(enabled()).toBe(false);
+    await ask("Hands-free", true, 5000);
+    expect(enabled()).toBe(true);
+    f.provider.disconnect(s.providerId);
+    await f.service.drain(s.sessionId);
+    await f.service.close(s.sessionId);
+    s = await f.service.start({ ...start, resume: s.sessionId });
+    expect(enabled()).toBe(true);
+    expect(f.admission.events(s.sessionId, 0)).toContainEqual(expect.objectContaining({ type: "session.ready", handsFree: true }));
+    f.storage.updateSettings({ startHandsFree: true });
+    await ask("Hands-free off", false, 10000);
+    expect(enabled()).toBe(false);
+    await f.service.close(s.sessionId);
+    s = await f.service.start(start);
+    expect(enabled()).toBe(true);
+    expect(f.sends()).toBe(0);
+  } finally { await f.service.close(s.sessionId); }
+});
+
+for (const locale of ["en", "uk"] as const) test(`one hands-free brief round, ordered and bounded in ${locale}`, async () => {
+  const f = fixture("synthetic-credential", undefined, () => Date.UTC(2026, 10, 4, 12));
+  const read = spyOn(f.reads, "brief").mockResolvedValue({
+    titles: ["#2800 task_abcdef deadbeef pipeline-123 Review layout " + "Перевірка ".repeat(50), "Next"],
+    landed: 2, failed: 1, shipped: 3, lanes: 5, agents: { running: 9, limitWait: 2, stalled: 1, partial: true },
+  });
+  const s = await f.service.start({ project: "fixture", locale, sdp: "v=0" });
+  try {
+    f.provider.responder = (request, index) => {
+      const result = request.input.find(item => item.type === "function_call_output");
+      return backendResponse("brief-" + index, [result ? message(JSON.parse(String(result.output)).speech)
+        : functionCall("overview", "hands_free_brief", { cursor: null })]);
+    };
+    f.provider.replay(s.providerId, said(locale === "uk" ? "Що там?" : "What's going on?", 0), delegationCreated("brief", 600));
+    await f.service.drain(s.sessionId);
+    const outputs = f.provider.requests.at(-1)!.input.filter(row => row.type === "function_call_output");
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(outputs).toHaveLength(1);
+    const raw = String(outputs[0].output);
+    const { speech } = JSON.parse(raw);
+    expect(speech).toMatch(locale === "uk" ? /^Чекають на вас: 2 — Review layout.*запитів.*Злито.*ліній.*агентів.*ліміту.*зупинились.*\?$/ : /^Needs you: 2 — Review layout.*requests.*Merged.*lanes.*agents.*limit waits.*stalled.*\?$/);
+    expect(speech).not.toMatch(/2800|task_|deadbeef|pipeline|Next/);
+    expect(Buffer.byteLength(raw)).toBeLessThanOrEqual(500);
+    expect(spoken(f).at(-1)?.content).toBe(speech);
+    console.log("brief measurement", locale, outputs.length, Buffer.byteLength(speech), Buffer.byteLength(raw));
+  } finally { await f.service.close(s.sessionId); }
+});

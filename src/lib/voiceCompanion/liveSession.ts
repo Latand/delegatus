@@ -54,6 +54,7 @@ function privateSource(active: { privateKinds: Set<"telegram" | "tool"> }, sente
   const text = active.privateKinds.has("tool") ? "private data from an added tool was read" : "a Telegram group was read";
   return sentence ? text[0].toUpperCase() + text.slice(1) : text;
 }
+const modeContext = (enabled?: boolean) => `Hands-free mode is ${enabled ? "on" : "off"}.`;
 function triedTool(name: string, args: string, speech: string): string {
   const labels: Record<string, string> = { list_tasks: "searched the tasks", list_pipelines: "searched the pipelines", get_task: "read a task", get_pipeline: "read a pipeline",
     agent_activity: "checked agents", conversation_messages: "read a conversation", orchestrator_messages: "read orchestrator messages", orchestrator_actions: "read orchestrator actions", show_orchestrator_message: "showed an orchestrator message", search_transcripts: "searched conversations",
@@ -451,10 +452,11 @@ export class CompanionLiveSessions {
       finally { active.releaseState?.(); }
       throw error;
     }
+    const handsFree = this.admission.session(id).handsFree === true;
     let refused = false;
     let hungUpUnnamed = false;
     try {
-      const minted = await provider.create(key, input.locale, input.sdp, withoutLocalPaths(withoutCredentials(reportHeaderName(input.project, input.locale), secrets)), input.project, [memory, projectDirectory].filter(Boolean).join("\n"), voiceTools, callClockContext(clock, active.callStartedAt)).catch(error => {
+      const minted = await provider.create(key, input.locale, input.sdp, withoutLocalPaths(withoutCredentials(reportHeaderName(input.project, input.locale), secrets)), input.project, [memory, projectDirectory].filter(Boolean).join("\n"), voiceTools, callClockContext(clock, active.callStartedAt) + "\n" + modeContext(handsFree)).catch(error => {
         refused = codex || error instanceof Error && error.message === "PROVIDER_REFUSED";
         throw error;
       });
@@ -483,7 +485,7 @@ export class CompanionLiveSessions {
         if (active.ended || active.closePromise || active.limitReached) throw new Error("SESSION_CLOSED");
         const context = active.codexTurns.get(turnId) ?? active.codexTurn;
         if (context && !active.codexTurns.has(turnId)) this.codexTurn(active, turnId, context);
-        const result = await this.tool(active, { name, call_id: callId, arguments: JSON.stringify(args) }, turnId, name === "end_conversation" ? context?.endSourceTurn ?? context?.sourceTurn : context?.sourceTurn, context?.confirmationProposalId, context?.project, context?.attempt, context?.privateHistory === true);
+        const result = await this.tool(active, { name, call_id: callId, arguments: JSON.stringify(args) }, turnId, name === "end_conversation" || name === "hands_free" ? context?.endSourceTurn ?? context?.sourceTurn : context?.sourceTurn, context?.confirmationProposalId, context?.project, context?.attempt, context?.privateHistory === true);
         // Let the RPC owner's microtask write the tool result before hanging up.
         if (active.endRequested) active.timers.push(setTimeout(() => { void this.close(id, "tool"); }, 0));
         return result;
@@ -495,7 +497,7 @@ export class CompanionLiveSessions {
       // The call clock starts with the voice, on this server's clock.
       if (codex) this.storage.change(document => { document.sessions[id].usage!.startedAt = this.now(); });
       if (starter && plan?.owner(starter)) this.lastPlanBilling = { id, owner: starter, billing: active.planBilling };
-      this.admission.emit(id, { type: "session.ready", mode: "official-realtime" });
+      this.admission.emit(id, { type: "session.ready", mode: "official-realtime", handsFree });
       if (input.reconnect) {
         const start = this.admission.transcriptRecord(id).entries.find(row => row.kind === "session_start")!;
         this.admission.record(id, { ...start, data: { ...start.data, reconnect: { ...input.reconnect, noticedToReadyMs: input.reconnect.noticedToStartMs + Math.max(0, this.now() - active.createdAt) } } });
@@ -820,7 +822,7 @@ export class CompanionLiveSessions {
       // requires a current send result or a receipt read in this turn.
       const explicitlyAsked = explicitDelegationRequest(latestInput).admit;
       const deliveryLanguage = DELIVERY_LANGUAGE.test(latestInput);
-      const input: BackendItem[] = [...(active.memory ? [{ role: "developer", content: active.memory }] : []), { role: "user", content: `${delegationClockLine(active.clock, this.now(), active.callStartedAt)}\nProject currently in view: ${projectLabel}. Default reads and sends to this project; a named project overrides it.\n${active.projectDirectory}\nReads earlier in this call, newest last:\n${previousReads || "(none)"}\n\nRequests sent to the orchestrator in this call that still wait for its report:\n${awaitingList || "(none)"}\nAn ask that repeats or rephrases one of these passes its handle as pending_request. orchestrator_reports reads what came back.\n\nThe conversation so far, oldest first:\n${record || "(no transcript yet)"}${active.privateHistory ? `\nThe voice's replies since ${privateSource(active)} in this call are withheld from you, and so are the reads made while it was read. If the operator asks to send something the voice said since then, ask them to say in their own words what to send.` : ""}\n\nThe operator's latest turn, which this delegation answers: ${latest ? JSON.stringify(scrub(latest)) : "(not transcribed yet)"}\nAct on that turn alone. Earlier turns only resolve what it refers to; never add an earlier request it does not ask to send.\n\nThe voice delegated here. Answer it with the registry tools, or write and send the task the operator explicitly asked to send.${waiting
+      const input: BackendItem[] = [...(active.memory ? [{ role: "developer", content: active.memory }] : []), { role: "user", content: `${delegationClockLine(active.clock, this.now(), active.callStartedAt)}\n${modeContext(stored.handsFree)}\nProject currently in view: ${projectLabel}. Default reads and sends to this project; a named project overrides it.\n${active.projectDirectory}\nReads earlier in this call, newest last:\n${previousReads || "(none)"}\n\nRequests sent to the orchestrator in this call that still wait for its report:\n${awaitingList || "(none)"}\nAn ask that repeats or rephrases one of these passes its handle as pending_request. orchestrator_reports reads what came back.\n\nThe conversation so far, oldest first:\n${record || "(no transcript yet)"}${active.privateHistory ? `\nThe voice's replies since ${privateSource(active)} in this call are withheld from you, and so are the reads made while it was read. If the operator asks to send something the voice said since then, ask them to say in their own words what to send.` : ""}\n\nThe operator's latest turn, which this delegation answers: ${latest ? JSON.stringify(scrub(latest)) : "(not transcribed yet)"}\nAct on that turn alone. Earlier turns only resolve what it refers to; never add an earlier request it does not ask to send.\n\nThe voice delegated here. Answer it with the registry tools, or write and send the task the operator explicitly asked to send.${waiting
         ? `\n\nA request to the orchestrator is waiting for the operator's answer and has not been sent: "${waiting.instruction}". When the operator has just answered it, pass that answer on with resolve_orchestrator_confirmation.` : ""}` }];
       const calls = new Set<string>();
       // Tool rounds, then one answer with tools off, so what the reads returned is still spoken.
@@ -1477,6 +1479,14 @@ export class CompanionLiveSessions {
     }
     const active = this.active.get(id);
     if (!active || active.ended || active.closePromise) throw new Error("SESSION_CLOSED");
+    if (command.type === "hands-free") {
+      const result = await this.admission.setHandsFree(id, command.enabled, "tap");
+      if (!active.ended && !active.closePromise) {
+        active.connection?.send({ type: "session.instructions.append", event_id: randomUUID(), delegation_id: null, content: modeContext(command.enabled) });
+        this.append(active, null, result.speech);
+      }
+      return;
+    }
     const key = command.type === "cut" || command.type === "interrupt" ? command.cutId
       : command.type === "episode" || command.type === "poll-recovered" ? command.episodeId : undefined;
     const uncertain = command.type === "cut" && command.cursor.uncertain;

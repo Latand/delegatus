@@ -8,6 +8,7 @@ import { COMPOSER_FIELD_RESIZE_EVENT } from "@/lib/composerFocus";
 import { EngineMark } from "@/components/EngineMark";
 import { useActiveVoiceInput, useVoiceOutputFellBack } from "@/lib/audio/voiceDevices";
 import { useLocale } from "@/lib/i18n";
+import { useHandsFree } from "./useHandsFree";
 import { createCompanionStore } from "@/hooks/useVoiceCompanion";
 import type { Locale, VoiceCompanionAdapter } from "@/lib/voiceCompanion/contract";
 import { companionErrorMessage } from "@/lib/voiceCompanion/errors";
@@ -91,6 +92,7 @@ const UNSENT_NOTE: Record<string, "voiceCompanion.declined" | "voiceCompanion.un
 const TOOL_LINE = {
   list_tasks: "voiceCompanion.tool.list_tasks", get_task: "voiceCompanion.tool.get_task", list_pipelines: "voiceCompanion.tool.list_pipelines",
   get_pipeline: "voiceCompanion.tool.get_pipeline", agent_activity: "voiceCompanion.tool.agent_activity",
+  hands_free: "voiceCompanion.tool.handsFree", hands_free_brief: "voiceCompanion.tool.brief",
   conversation_messages: "voiceCompanion.tool.conversation_messages", end_conversation: "voiceCompanion.tool.end_conversation",
 } as const;
 /** Failures whose remedy is in the settings. */
@@ -435,6 +437,7 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
   const [store] = useState(() => createCompanionStore(adapter));
   useEffect(() => store.connect(), [store]);
   const state = useSyncExternalStore(store.subscribe, store.get, store.get);
+  const hands = useHandsFree(store, state);
   /* Between the tap on Talk and the session being ready (the microphone prompt, the mint): the end control is already there. */
   const [starting, setStarting] = useState(false);
   /* A failure known before any session exists, with a count so the same one can be said again. */
@@ -1292,6 +1295,7 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
     return () => { alive = false; clearInterval(timer); };
   }, [reading, adapter, following, waitingForReport, target, observe]);
   const phaseLabel = state.phase === "reconnecting" || state.connectionUnsteady ? companionErrorMessage("RECONNECT_PHASE", speechLocale) : starting && !connected ? t("voiceCompanion.phase.connecting") : t(`voiceCompanion.phase.${state.phase}`);
+  const phase = <span className="vc-phase" aria-hidden><span className="vc-dot" />{state.phase === "reconnecting" || state.connectionUnsteady ? <span className="vc-sr">{phaseLabel}</span> : phaseLabel}</span>;
   const muteLabel = `${t(muted ? "voiceCompanion.unmute" : "voiceCompanion.mute")}${connected && micInUse?.label ? ` · ${t("voiceCompanion.micInUse", { name: micInUse.label })}` : ""}`;
   const failing = floaters.some((floater) => floater.kind === "notice" && floater.tone === "failure");
   const attention = stage === "awaiting-confirmation" || stage === "answered" || failing;
@@ -1492,7 +1496,13 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
           >
             <CompanionCharacter ref={character} size={CHARACTER} />
           </button>
-          <span className="vc-state" data-companion-phase aria-hidden><span className="vc-phase"><span className="vc-dot" />{state.phase === "reconnecting" || state.connectionUnsteady ? <span className="vc-sr">{phaseLabel}</span> : phaseLabel}</span>{adapter.mode === "simulated" ? <span className="vc-sim">{t("voiceCompanion.simulated")}</span> : null}{connected && micInUse?.label ? <span className="vc-mic" data-companion-mic title={micInUse.label}><Mic size={10} aria-hidden /><span className="vc-mic-name">{micInUse.label}</span></span> : null}</span>
+          <span className="vc-state" data-companion-phase>
+            {connected ? <button type="button" className="vc-hands" data-companion-hands-free
+              aria-pressed={state.handsFree} disabled={hands.pending} onClick={hands.toggle}>
+              {phase}
+              <span data-hands-free-badge={state.handsFree ? "on" : "off"}>{t(hands.failed ? "voiceCompanion.handsFree.retry" : state.handsFree ? "voiceCompanion.handsFree.on" : "voiceCompanion.handsFree.off")}</span>
+            </button> : phase}
+            {adapter.mode === "simulated" ? <span className="vc-sim">{t("voiceCompanion.simulated")}</span> : null}{connected && micInUse?.label ? <span className="vc-mic" data-companion-mic title={micInUse.label}><Mic size={10} aria-hidden /><span className="vc-mic-name">{micInUse.label}</span></span> : null}</span>
           <div className="vc-controls">
             {connected || starting ? (
               <>

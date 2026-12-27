@@ -32174,6 +32174,96 @@ describe("parallel ask idle fallback", () => {
  * are never committed); the measurement records are written to `evidence/voice-companion/`.
  */
 describe("floating voice companion", () => {
+  browserTest("hands-free call control, badge and default on desktop and phone", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "hands-free");
+    fs.mkdirSync(out, { recursive: true });
+    const browser = await chromium.launch(LAUNCH);
+    const servers: { stop(): void }[] = [];
+    const whole = async (page: Page, selector: string) => {
+      const reading = await page.locator(selector).evaluate(node => {
+        const rect = node.getBoundingClientRect();
+        let top = 0, bottom = innerHeight, left = 0, right = innerWidth;
+        for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+          const box = parent.getBoundingClientRect(), style = getComputedStyle(parent);
+          if (/auto|scroll|clip|hidden/.test(style.overflowY)) { top = Math.max(top, box.top); bottom = Math.min(bottom, box.bottom); }
+          if (/auto|scroll|clip|hidden/.test(style.overflowX)) { left = Math.max(left, box.left); right = Math.min(right, box.right); }
+        }
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const inside = (r: DOMRect) => r.top >= top && r.bottom <= bottom && r.left >= left && r.right <= right;
+        const text = [...range.getClientRects()].filter(r => r.width && r.height);
+        return { visible: inside(rect) && text.length > 0 && text.every(inside), label: node.textContent, height: rect.height };
+      });
+      expect(reading.visible, JSON.stringify(reading)).toBe(true);
+      return reading;
+    };
+    try {
+      const board = await serveEvidenceFixture(path.resolve(".artifacts/hands-free/desktop"));
+      servers.push(board);
+      const phone = await serveEvidenceFixture(path.resolve(".artifacts/hands-free/mobile"), "src/components/mobile/issue1671Evidence.fixture.tsx");
+      servers.push(phone);
+      for (const width of [390, 1000, 1440]) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const mobile = width === 390;
+        const viewport = { width, height: mobile ? 844 : 900 };
+        const frame = (state: string) => path.join(out, `${width}-${lang}-${scheme}-${state}.png`);
+        const context = await browser.newContext({ viewport, colorScheme: scheme, hasTouch: mobile, isMobile: mobile, reducedMotion: "reduce" });
+        try {
+          await context.addInitScript(lang => localStorage.setItem("llv_lang", lang), lang);
+          const page = await context.newPage();
+          page.setDefaultTimeout(8000);
+          const errors: string[] = [];
+          page.on("pageerror", error => errors.push(error.message));
+          await page.goto(mobile ? `${phone.base}?voice=reconnect&voice-long=1&runtime=structured#c=conversation_running` : `${board.base}?scenario=voice-companion&reconnect=1`);
+          const head = page.locator("[data-phone-voice-head]");
+          if (mobile) await head.tap();
+          else {
+            await page.locator("[data-voice-companion][data-placed]").waitFor();
+            const expand = page.locator("[data-companion-expand]");
+            if (await expand.isVisible()) await expand.click();
+          }
+          await page.locator(mobile ? "[data-phone-voice-talk]" : "[data-companion-talk]").click();
+          await page.locator(mobile ? '[data-phone-voice][data-phase="idle"]' : '[data-voice-companion][data-phase="idle"]').waitFor();
+          const selector = mobile ? "[data-phone-voice-hands-free]" : "[data-companion-hands-free]";
+          const toggle = page.locator(selector);
+          const open = async () => { if (mobile && !await toggle.isVisible()) await head.tap(); await toggle.waitFor(); };
+          await open();
+          const verify = async (enabled: boolean) => {
+            await open();
+            const label = translate(lang, mobile ? enabled ? "voiceCompanion.handsFree.disable" : "voiceCompanion.handsFree.enable"
+              : enabled ? "voiceCompanion.handsFree.on" : "voiceCompanion.handsFree.off");
+            await toggle.filter({ hasText: label }).waitFor();
+            expect((await whole(page, selector)).label).toContain(label);
+            if (enabled) expect((await whole(page, '[data-hands-free-badge="on"]')).label).toContain(translate(lang, "voiceCompanion.handsFree"));
+            else expect(await page.locator('[data-hands-free-badge="on"]').count()).toBe(0);
+            await page.screenshot({ path: frame(enabled ? "on" : "off") });
+          };
+          await verify(false);
+          await toggle.click();
+          await verify(true);
+          await toggle.click();
+          await open();
+          await page.getByText(translate(lang, mobile ? "voiceCompanion.handsFree.enable" : "voiceCompanion.handsFree.off"), { exact: true }).first().waitFor();
+          expect(errors).toEqual([]);
+        } finally { await context.close(); }
+        const settings = await openVoice(browser, board.base, "&mount=product&backend=codex", { viewport, lang, scheme, product: true, phone: mobile, motion: "reduce" });
+        try {
+          const { page } = settings;
+          await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-voice-companion-settings")));
+          const row = page.locator("[data-start-hands-free]");
+          await row.waitFor();
+          await row.evaluate(node => node.scrollIntoView({ block: "center" }));
+          const control = row.getByRole("switch");
+          expect(await control.getAttribute("aria-checked")).toBe("false");
+          await control.click();
+          await row.locator('[aria-checked="true"]').waitFor();
+          await whole(page, "[data-start-hands-free] [data-settings-line]");
+          await page.screenshot({ path: frame("default") });
+          expect(settings.pageErrors).toEqual([]);
+        } finally { await settings.context.close(); }
+      }
+    } finally { await browser.close(); for (const server of servers) server.stop(); }
+  }, 300_000);
+
   browserTest("same-part voice recovery notice on desktop", async () => {
     const out = path.resolve(process.env.LLV_VOICE_RECONNECT_EVIDENCE ?? ".artifacts/voice-reconnect", "desktop");
     fs.mkdirSync(out, { recursive: true });

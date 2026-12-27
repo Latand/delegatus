@@ -366,6 +366,7 @@ export function createSimulatedCompanion(options: SimulatorOptions): SimulatedCo
     },
     async command(command) {
       if (!live) return;
+      if (command.type === "hands-free") { emit({ type: "hands-free.updated", enabled: command.enabled }); return; }
       if (command.type === "mute") { muted = command.muted; return; }
       if (command.type === "interrupt") { interrupted = command.responseId; return; }
       if (command.type !== "confirmation") return;

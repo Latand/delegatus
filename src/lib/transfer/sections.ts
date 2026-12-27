@@ -270,9 +270,9 @@ export const PARTS: readonly Part[] = [
     } },
 
   { kind: "map", id: "map:voice-settings", section: "settings.voice", root: "state", file: VOICE_COMPANION, path: ["settings"], skeleton: companionSkeleton, merge: "default",
-    accept: (key, value) => key === "enabled" ? typeof value === "boolean" : key === "monthlyCapUsd" ? typeof value === "number" && Number.isFinite(value) && value >= 0
+    accept: (key, value) => key === "enabled" || key === "startHandsFree" ? typeof value === "boolean" : key === "monthlyCapUsd" ? typeof value === "number" && Number.isFinite(value) && value >= 0
       : key === "backend" && (value === "api" || value === "codex"),
-    collect: source => mapRecords(source.stateText(VOICE_COMPANION), ["settings"], key => ["enabled", "monthlyCapUsd", "backend"].includes(key)) },
+    collect: source => mapRecords(source.stateText(VOICE_COMPANION), ["settings"], key => ["enabled", "monthlyCapUsd", "backend", "startHandsFree"].includes(key)) },
   { kind: "text", id: "text:voice-choices", section: "settings.voice", root: "config", fileOf: key => key, merge: "default",
     accept: (key, value) => (VOICE_CONFIG_FILE.test(key) || key === VOICE_PERSONA) && isString(value) && value.length <= 256 * 1024,
     collect: source => [...source.configNames().filter(name => VOICE_CONFIG_FILE.test(name)), VOICE_PERSONA].flatMap(name => {

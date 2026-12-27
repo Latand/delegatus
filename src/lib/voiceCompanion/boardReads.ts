@@ -1,3 +1,4 @@
+import type { BriefFacts } from "./handsFree/brief";
 import { hardenedRedact } from "@/lib/view/compactText";
 import { canonicalProject } from "@/lib/projects/aliases";
 import type { PrototypeReviewRead } from "@/lib/prototypeReview/types";
@@ -14,6 +15,7 @@ export interface VoiceProject { project: string; displayName: string; liveSeat: 
 export type ReadToolName = typeof READ_TOOL_NAMES[number];
 export const VOICE_IMAGES = Symbol("voice prototype frames");
 export interface BoardReadPaths {
+  brief?(project: string, since: number, now: number): Promise<BriefFacts>;
   call(name: string, args: Record<string, unknown>, redactText?: (text: string) => string): Promise<Record<string, unknown>>;
   projectFor(kind: "task" | "pipeline" | "conversation", id: string): Promise<string | null>;
   recipient(project: string): string | null;
@@ -84,6 +86,10 @@ function page(source: Record<string, unknown>, items: Record<string, unknown>[],
 export class CompanionBoardReads {
   private readonly redactors = new WeakMap<readonly string[], (text: string) => string>();
   constructor(private readonly paths: BoardReadPaths) {}
+  async brief(current: string | null, since: number, now: number) {
+    if (!this.paths.brief) throw new Error("TOOL_NOT_ALLOWED");
+    return this.paths.brief(this.resolveProject(current), since, now);
+  }
   projects(): VoiceProject[] { return this.paths.projects?.() ?? []; }
   projectRows(current?: string | null, all = false) { return voiceProjectRows(this.projects(), current ? canonicalProject(current) : current, all); }
   resolveProject(current: string | null, requested?: string, seated = false) { return this.paths.resolveProject(current, requested, seated); }

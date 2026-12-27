@@ -99,7 +99,8 @@ export type CompanionUsage = ApiCompanionUsage | CodexCompanionUsage;
 export type Payload =
   | { type: "usage.updated"; usage: CompanionUsage }
   | { type: "context.updated"; project: string | null }
-  | { type: "session.ready"; mode: CompanionMode }
+  | { type: "session.ready"; mode: CompanionMode; handsFree?: boolean }
+  | { type: "hands-free.updated"; enabled: boolean }
   | { type: "session.closed"; reason: "operator" | "tool" | "cap" | "limit" | "transport" | "error" | "content"; incomplete?: boolean; cause?: DropCause; episode?: ConnectionEpisode }
   | { type: "connection.unsteady"; unsteady: boolean }
   | { type: "input.speech.started"; itemId: Id }
@@ -161,6 +162,7 @@ export type CompanionCommand =
   | { type: "cut"; cutId: Id; cursor: ResumeCursor }
   | { type: "confirmation"; proposalId: Id; decision: "send" | "cancel"; via: "tap" | "speech"; confirmationItemId?: Id }
   | { type: "interrupt"; responseId: Id; cutId?: Id }
+  | { type: "hands-free"; enabled: boolean }
   | { type: "mute"; muted: boolean };
 
 /** A call that dropped and can go on as the same conversation. */

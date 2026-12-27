@@ -73,3 +73,13 @@ test("settings in team mode require an active human session", async () => {
   expect((await GET(request("GET", undefined, { cookie: `${MEMBER_COOKIE}=${owner.cookie}` }))).status).toBe(200);
   resetTeamStoreForTests();
 });
+
+test("starting hands-free is off until explicitly saved and read back", async () => {
+  expect(await (await GET(request("GET"))).json()).toMatchObject({ startHandsFree: false });
+  expect((await PUT(request("PUT", { startHandsFree: "on" }))).status).toBe(400);
+  expect((await PUT(request("PUT", { startHandsFree: true }, { "sec-fetch-site": "cross-site" }))).status).toBe(403);
+  for (const startHandsFree of [true, false]) {
+    expect((await PUT(request("PUT", { startHandsFree }))).status).toBe(200);
+    expect(await (await GET(request("GET"))).json()).toMatchObject({ startHandsFree });
+  }
+});

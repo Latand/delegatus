@@ -568,3 +568,22 @@ for (const [locale, words] of Object.entries(STEERED) as Array<["en" | "uk", typ
     } finally { await f.close(); }
   }, 20_000);
 }
+
+test("Codex handoffs use the same hands-free consent and single brief read", async () => {
+  const f = await fixture([], undefined, () => Date.UTC(2026, 10, 4, 12));
+  try {
+    for (const [id, text, enabled, expected] of [
+      ["quoted", "If I say hands-free…", true, false], ["enter", "Без рук", true, true], ["leave", "Досить без рук", false, false],
+    ] as const) {
+      f.replay(delta("user", text), done("user", text), handoff(id, text), turn(id), tool(id, id, "hands_free", { enabled }));
+      const answer = JSON.parse((await f.reply(id)).contentItems[0].text);
+      expect(answer.status).toBe(id === "quoted" ? "refused" : "done");
+      expect(f.admission.session(f.session.sessionId).handsFree).toBe(expected);
+    }
+    f.replay(handoff("overview", "What's going on?"), turn("overview"), tool("brief", "overview", "hands_free_brief", { cursor: null }));
+    const raw = (await f.reply("brief")).contentItems[0].text;
+    expect(JSON.parse(raw).speech).toStartWith("Needs you: 0");
+    expect(Buffer.byteLength(raw)).toBeLessThanOrEqual(500);
+    console.log("Codex brief measurement", f.wire().filter(row => row.id === "brief" && row.result).length, Buffer.byteLength(JSON.parse(raw).speech), Buffer.byteLength(raw));
+  } finally { await f.close(); }
+});

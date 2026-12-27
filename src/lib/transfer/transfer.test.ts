@@ -541,10 +541,12 @@ test("OpenAI service choices transfer with voice baselines and hold until the ta
   const { chooseService, resolveService } = await import("@/lib/openaiServices/policy");
   const { writeKey } = await import("@/lib/keys/store");
   const { writeTtsBackend } = await import("@/lib/ttsBackend");
+  const { CompanionStorage } = await import("@/lib/voiceCompanion/storage");
   const source = await freshTarget("services-source");
   const target = await freshTarget("services-target");
   const credential = ["sk", "proj", "v".repeat(48)].join("-");
   const bytes = await within(source, async () => {
+    new CompanionStorage().updateSettings({ startHandsFree: true });
     writeTtsBackend("soniox");
     await writeKey("openai", credential);
     await chooseService("read", "openai");
@@ -555,6 +557,7 @@ test("OpenAI service choices transfer with voice baselines and hold until the ta
   await within(target, async () => {
     const plan = await previewTransferImport(bytes);
     await applyTransferImport({ bundleSha256: plan.bundleSha256, revisions: plan.revisions });
+    expect(new CompanionStorage().settings().startHandsFree).toBe(true);
     expect(resolveService("read")).toMatchObject({ requested: "openai", effective: "soniox", held: true, available: false });
     expect(resolveService("memory")).toMatchObject({ requested: "openai", effective: "openrouter", held: true, available: false });
     await writeKey("openai", credential);

@@ -72,6 +72,13 @@ export const VOICE_COMPANION_CSS = `
   padding: 2px 8px; border-radius: 10px; border: 1px solid var(--color-border);
   background: var(--color-raised);
 }
+.vc-block:has(.vc-hands) { gap: 2px; }
+.vc-block:has(.vc-hands) .vc-figure { padding-block: 2px; }
+.vc-state:has(.vc-hands) { padding-block: 0; }
+.vc-hands { min-height: 28px; display: flex; flex-direction: column; align-items: center; color: var(--color-secondary); cursor: pointer; font: inherit; white-space: nowrap; padding: 0; pointer-events: auto; }
+.vc-hands:focus-visible { outline: 2px solid var(--color-accent); }
+.vc-hands [data-hands-free-badge] { text-decoration: underline; }
+.vc-hands:hover, .vc-hands[aria-pressed=true] { color: var(--color-primary); }
 .vc-phase { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; white-space: nowrap; }
 .vc-sim { color: var(--color-muted); white-space: nowrap; }
 /* The status block lets pointers through; the name takes them so its title can show the whole device. */
@@ -377,7 +384,7 @@ export const PHONE_VOICE_CSS = `
   position: absolute; width: 236px; padding: 4px 0 6px; pointer-events: auto;
   background: var(--color-raised); color: var(--color-primary); border: 1px solid var(--color-border); border-radius: 14px; box-shadow: var(--shadow-2);
 }
-.pvc-status { display: flex; align-items: center; gap: 7px; margin: 0; padding: 8px 14px 6px; font-size: 12px; line-height: 16px; color: var(--color-secondary); }
+.pvc-status { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin: 0; padding: 8px 14px 6px; font-size: 12px; line-height: 16px; color: var(--color-secondary); }
 .pvc-status b { font-weight: 600; color: var(--color-primary); }
 .pvc-status .vc-dot { width: 8px; height: 8px; }
 .pvc-mic { display: flex; align-items: flex-start; gap: 6px; margin: 0; padding: 0 14px 6px; font-size: 12px; line-height: 16px; color: var(--color-muted); }

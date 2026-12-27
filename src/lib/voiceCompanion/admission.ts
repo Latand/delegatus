@@ -1,3 +1,5 @@
+import type { CompanionBoardReads } from "./boardReads";
+import { speakBrief } from "./handsFree/brief";
 import { seatMessageKeys } from "@/lib/orchestrator/seatDeliveryKeys";
 import { seatRedirectNote } from "@/lib/orchestrator/seatChannel";
 import { createHash, randomUUID } from "node:crypto";
@@ -6,7 +8,7 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import { reportHeaderName } from "@/lib/projects/settings";
 import type { CompanionCommand, CompanionEvent, Delivery, Locale, Payload, Proposal, Recipient } from "./contract";
 import { admitDelegationProposal, type OperatorInput } from "./gate";
-import { askGist, VOICE_ASK_ENVELOPE_CHARS, liveProposalRefusal, waitingConfirmationWithdrawn, requestText, type EarlierRequest } from "./liveGate";
+import { handsFreeRequest, askGist, VOICE_ASK_ENVELOPE_CHARS, liveProposalRefusal, waitingConfirmationWithdrawn, requestText, type EarlierRequest } from "./liveGate";
 import { cleanStrings, withoutCredentials, withoutLocalPaths } from "./redaction";
 import { DELEGATION_REASONS, deliveryFailureReason, type DelegationCode } from "./delegationOutcome";
 import { CompanionTranscriptRecords, type TranscriptEntry } from "./transcriptRecord";
@@ -141,6 +143,7 @@ export class CompanionAdmission {
       ...(options.authority ? { authority: options.authority } : {}) };
     this.storage.change(document => {
       if (Object.values(document.sessions).filter(row => !row.closed).length >= 8) throw new Error("SESSION_LIMIT");
+      session.handsFree = document.settings.startHandsFree === true;
       this.baseline(session, session.project);
       document.sessions[session.id] = session;
     });
@@ -152,6 +155,34 @@ export class CompanionAdmission {
     const marks = session.reportWatermarks ??= {};
     if (Object.keys(marks).some(key => canonicalProject(key) === canonical)) return;
     marks[canonical] = this.paths.reports(canonical).reduce((seq, report) => Math.max(seq, report.seq), 0);
+  }
+  async brief(id: string, project: string | null, reads: CompanionBoardReads, secrets?: readonly string[], cursor?: number) {
+    const session = this.session(id);
+    const now = this.now();
+    const facts = await reads.brief(project, session.briefAt ?? session.createdAt, now);
+    const waits = this.awaitingReports(id).map(row => row.sentMinutesAgo);
+    return this.storage.changeAsync(document => {
+      const current = document.sessions[id];
+      if (!current || current.closed || current.endedAt !== undefined) throw new Error("SESSION_CLOSED");
+      if ((current.currentProject ?? null) !== project || current.briefAt !== session.briefAt) throw new Error("PROJECT_REFUSED");
+      if (!cursor) current.briefAt = now;
+      return speakBrief(facts, waits, current.locale, secrets, cursor);
+    });
+  }
+  async setHandsFree(id: string, enabled: boolean, source: "tap" | { turn?: number }) {
+    const clean = this.cleaner();
+    return this.storage.changeAsync(document => {
+      const session = document.sessions[id];
+      if (!session || session.closed || session.endedAt !== undefined) throw new Error("SESSION_CLOSED");
+      if (source !== "tap" && handsFreeRequest(session.inputs, source.turn) !== enabled) {
+        return { status: "refused", speech: session.locale === "uk" ? "Режим без рук не змінився." : "Hands-free mode is unchanged." };
+      }
+      session.handsFree = enabled;
+      this.append(session, { type: "hands-free.updated", enabled }, this.now(), clean);
+      return { status: "done", enabled, speech: session.locale === "uk"
+        ? enabled ? "Режим без рук увімкнено. Запитайте «Що там?», щоб почути огляд." : "Режим без рук вимкнено. Відповім, коли запитаєте."
+        : enabled ? "Hands-free on. Ask what's going on for a brief." : "Hands-free off. I'll answer when you ask." };
+    });
   }
   setProject(id: string, project: string | null): void {
     if (project !== null && (!project.trim() || project.length > 200)) throw new Error("PROJECT_REFUSED");
@@ -769,6 +800,8 @@ export class CompanionAdmission {
   reportSpeech(id: string): ReportSpeech[] { return this.session(id).reportSpeech ?? []; }
   /** Called inside the mint's lease transaction, before the provider can be asked. */
   adoptPending(previous: StoredSession, next: StoredSession, segments: readonly CallSegment[]): void {
+    next.handsFree = previous.handsFree === true;
+    next.briefAt = previous.briefAt ?? previous.createdAt;
     next.reportWatermarks = { ...previous.reportWatermarks };
     next.spokenReports = [...previous.spokenReports ?? []];
     const requests = this.records.read(previous.id).entries;

@@ -20,6 +20,7 @@ export function fixtureBoardReads(input: {
     loadTasks:()=>taskRows,listTaskRecords:()=>taskRows,getPipelines:()=>({pipelines:pipelineRows}) as ReturnType<typeof productionDomainDependencies.getPipelines>,
     listPipelineRecords:()=>pipelineRows,readPipelineRecord:id=>pipelineRows.find(row=>row.id===id)??null}});
   return new CompanionBoardReads({...paths,
+    brief: async () => ({ titles: [], landed: 0, failed: 0, shipped: 0, lanes: 0 }),
     resolveProject(current,requested) {if(!current || requested && requested !== current) throw new Error("PROJECT_REFUSED");return current;},
     async projectFor(kind,id) {if(kind === "task")return taskRows.find(row=>row.id===id)?.project??null;if(kind === "pipeline")return pipelineRows.find(row=>row.id===id)?.project??null;
       return (await input.activity("fixture")).find(row=>row.conversationId===id)?.project??null;},

@@ -42,6 +42,11 @@ export function reconnectEvidence(locale: "en" | "uk") {
         if (body.resume) await new Promise<void>(resolve => { release = resolve; });
         return Response.json({ sessionId: part.id, sdp: "answer" });
       }
+      if (body.action === "command" && body.command?.type === "hands-free") {
+        const part = sessions.find(row => row.id === body.sessionId);
+        if (!part || part.closed || failing) return Response.json({ code: "SESSION_CLOSED" }, { status: 409 });
+        event(part, { type: "hands-free.updated", enabled: body.command.enabled });
+      }
       if (body.action === "close") {
         const part = sessions.find(row => row.id === body.sessionId || row.request === body.requestId);
         if (part && !part.closed) { part.closed = body.reason ?? "operator"; event(part, { type: "session.closed", reason: body.reason ?? "operator" }); }

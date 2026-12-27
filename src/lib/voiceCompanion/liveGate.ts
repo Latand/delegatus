@@ -103,3 +103,17 @@ export function liveEndRefusal(inputs: readonly OperatorInput[], sourceTurn?: nu
     if (explicitEndRequest(words(inputs.filter(row => row.turn !== undefined && row.turn >= turn - back && row.turn <= turn))).admit) return null;
   return verdict.reason;
 }
+
+/** Match a whole command on the delegated turn. Missing words, quotations,
+ * conditions, a later turn or a model that reversed the request grant nothing. */
+export function handsFreeRequest(inputs: readonly OperatorInput[], turn?: number): boolean | null {
+  const last = inputs.at(-1);
+  if (!last || turn !== last.turn) return null;
+  const source = turn === undefined ? [last] : inputs.filter(row => row.turn === turn);
+  const text = words(source).normalize("NFC").toLowerCase().trim().replace(/[.!]+$/u, "")
+    .replace(/[\s,]+/gu, " ").replace(/^(?:please|будь ласка) | (?:please|будь ласка)$/gu, "")
+    .replace(/hands[-‑ ]free/gu, "hands-free");
+  if (/^(?:(?:turn on|enable|start) (?:the )?hands-free(?: mode)?|(?:turn )?hands-free(?: mode)? on|hands-free(?: mode)?|(?:(?:увімкни|ввімкни|включи) )?(?:режим )?без рук)$/u.test(text)) return true;
+  if (/^(?:(?:turn off|disable|stop|exit) (?:the )?hands-free(?: mode)?|(?:turn )?hands-free(?: mode)? off|(?:досить|вимкни|виключи|выключи) (?:режим )?без рук)$/u.test(text)) return false;
+  return null;
+}
