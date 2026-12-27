@@ -708,7 +708,7 @@ describe("shared memory settings", () => {
           expect(await page.locator("[data-message-row-root]", { has: offer }).textContent()).toContain(prompt);
           await page.screenshot({ path: path.join(out, `${lang}-${width}-offer.png`) });
           await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-settings")));
-          for (const reason of ["delivered", "noCandidates", "noMatches", "candidateTimeout", "timeout", "failed", "prepared", "capped", "unprovenOrigin", "ledgerPending", "unconfirmed"] as const) {
+          for (const reason of ["delivered", "noCandidates", "noMatches", "candidateTimeout", "timeout", "failed", "prepared", "capped", "unprovenOrigin", "late", "ledgerPending", "unconfirmed"] as const) {
             memoryIndex().recordLastTurn(project, receipt.conversationId, "fixture-operator", Date.now(), reason);
             await page.evaluate(() => window.dispatchEvent(new Event("delegatus:provider-key-changed")));
             const last = page.locator("[data-memory-last-turn]");
@@ -15665,6 +15665,88 @@ describe("openai key services", () => {
  *     src/components/mobile/issue1671Evidence.browser.test.tsx -t "memory source settings"
  */
 describe("memory source settings", () => {
+  /*
+   * What the memory page says beside the installation's own memory, and why the
+   * last message went without memories: one statement per state, two lines at
+   * most on the phone. Frames go to `$LLV_EVIDENCE_DIR/memory-page/`.
+   */
+  browserTest("the memory page agrees with the source switch, and says plainly why a message went without memory", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR?.trim() || ".artifacts", "memory-page");
+    fs.mkdirSync(out, { recursive: true });
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-memory-page-browser-"));
+    const previous = process.env.LLV_STATE_DIR;
+    process.env.LLV_STATE_DIR = path.join(root, "state");
+    fs.mkdirSync(process.env.LLV_STATE_DIR, { recursive: true, mode: 0o700 });
+    const { GET } = await import("@/app/api/memory/source/route");
+    const { engineMemoryOff } = await import("@/lib/memory/source");
+    const { seedMemorySourceState } = await import("@/lib/memory/fixtures/sourceStates");
+    let lastTurn: string = "unprovenOrigin";
+    const server = await serveEvidenceFixture(path.join(root, "bundle"), undefined, {
+      /* The real reading, of an installation that has an orchestrator: without one the row offers no choice. */
+      "/api/memory/source": async () => Response.json({ ...await (await GET()).json(), orchestrator: true }),
+      "/api/memory/settings": () => Response.json({ enabled: true, reasons: engineMemoryOff() ? ["memorySource"] : [], lastTurn, keySource: "file", capUsd: 5, spentUsd: 1.214, month: "2026-10",
+        counts: { decisions: 214, delivered: 61, prepared: 69, noCandidates: 48, noMatches: 97, skipped: 12, failed: 5 } }),
+      "/api/keys": { staging: false, owner: true, keys: [] },
+      "/api/telemetry": { enabled: false, locked: false, noticeDismissed: true },
+      "/api/team": { mode: "solo" },
+    });
+    const browser = await launchChromium();
+    const readings: Record<string, unknown>[] = [];
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [390, 1440] as const) {
+        const phone = width === 390;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=memory-settings&header=1`, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, phone ? 2 : 1);
+        try {
+          for (const [state, stored, turn] of [["paused", "active", "unprovenOrigin"], ["paused-draining", "draining", "memorySource"], ["unproven", "engines", "unprovenOrigin"], ["late", "engines", "late"]] as const) {
+            const key = `${state}-${lang}-${theme}-${width}`;
+            await seedMemorySourceState(stored);
+            lastTurn = turn;
+            const paused = stored !== "engines";
+            await page.goto(`${server.base}?scenario=memory-settings&header=1`);
+            await page.locator(phone ? '[data-mobile2-open="menu"]' : "[data-rail-menu]").first().click();
+            await page.locator(phone ? '[data-mobile2-menu-row="settings"]' : "[data-rail-menu-settings]").first().click();
+            const container = phone ? "[data-mobile2-sheet='settings']" : "[data-settings-window]";
+            await page.locator(phone ? `${container} [data-mobile2-menu-row="memory"]` : "[data-rail-menu-memory]").first().click();
+            await page.locator(`[data-memory-page][data-memory-tone="${paused ? "paused" : "working"}"]`).waitFor();
+            /* The installation's switch below, through its real route: on exactly while the page says it pauses picking. */
+            const source = page.locator(`${container} [data-header-menu-memory-source]`);
+            await source.waitFor();
+            await page.waitForFunction(([selector, state]) => document.querySelector(`${selector} [data-memory-source-state]`)?.getAttribute("data-memory-source-state") === state, [container, stored] as const);
+            expect({ key, on: await source.getByRole("switch").getAttribute("aria-checked") }).toEqual({ key, on: String(paused) });
+            await page.waitForTimeout(250);
+            const read = await page.locator(container).evaluate((node) => {
+              const lines = (element: Element | null) => {
+                if (!element) return 0;
+                const range = document.createRange(); range.selectNodeContents(element);
+                return new Set([...range.getClientRects()].filter((rect) => rect.width && rect.height).map((rect) => Math.round(rect.top))).size;
+              };
+              const box = node.getBoundingClientRect();
+              const page = node.querySelector<HTMLElement>("[data-memory-page]")!;
+              const hint = page.querySelector("[data-memory-paused]"), last = page.querySelector("[data-memory-last-turn]");
+              return { words: [...node.querySelectorAll("[data-memory-state]")].map((word) => word.textContent), page: page.textContent!, hint: hint?.textContent ?? null, hintLines: lines(hint),
+                last: last?.textContent ?? null, lastLines: lines(last), overflow: page.scrollWidth - page.clientWidth, inside: box.left >= 0 && box.right <= innerWidth && box.bottom <= innerHeight + 1 };
+            });
+            await page.screenshot({ path: path.join(out, `${key}.png`) });
+            readings.push({ key, ...read });
+            expect({ key, overflow: read.overflow > 1, inside: read.inside }).toEqual({ key, overflow: false, inside: true });
+            if (paused) {
+              expect({ key, hint: read.hint, last: read.last }).toEqual({ key, hint: translate(lang, "memoryPage.paused"), last: null });
+              for (const word of read.words) expect(word?.toLowerCase()).toContain(translate(lang, "memoryState.short.paused"));
+              for (const claim of ["memoryPage.explains", "memoryPage.openai.explains"] as const) expect(read.page).not.toContain(translate(lang, claim));
+            } else expect({ key, hint: read.hint, last: read.last?.trim() }).toEqual({ key, hint: null, last: translate(lang, `memory.last.${turn as "unprovenOrigin" | "late"}`) });
+            if (phone) expect({ key, hint: read.hintLines <= 2, last: read.lastLines <= 2 }).toEqual({ key, hint: true, last: true });
+          }
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally {
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2));
+      await browser.close(); server.stop();
+      if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 240_000);
+
   browserTest("«Delegatus memory»: every state at 360, 375 and 390, light and dark, en and uk", async () => {
     const FRAMES = path.resolve(process.env.LLV_MEMORY_SOURCE_FRAMES ?? ".artifacts/memory-source");
     fs.mkdirSync(FRAMES, { recursive: true });

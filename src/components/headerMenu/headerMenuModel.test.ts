@@ -64,6 +64,10 @@ test("memory's state comes from the reasons the product reports: what a person c
   expect(memoryTone({ enabled: true, reasons: ["noKey", "notOwner"] })).toBe("noKey");
   expect(memoryTone({ enabled: true, reasons: ["capped", "notOwner"] })).toBe("capped");
   expect(memoryTone({ enabled: true, reasons: ["notOwner"] })).toBe("notOwner");
+  /* While the installation's own memory is on, nothing is picked: no key, budget or switch changes that. */
+  for (const reasons of [["memorySource"], ["projectOff", "memorySource"], ["memorySource", "noKey", "capped", "notOwner"]] as const) {
+    expect(memoryTone({ enabled: !reasons.some((reason) => reason === "projectOff"), reasons: [...reasons] })).toBe("paused");
+  }
 });
 
 test("the month is its name, the reset its first day, money two decimals or none", () => {

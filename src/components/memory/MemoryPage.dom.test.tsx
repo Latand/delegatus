@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { installActEnv } from "@/test-helpers/actEnv";
 import { setLocale, translate } from "@/lib/i18n";
 import { OPEN_KEYS_EVENT, type OpenKeysRequest } from "@/components/keys/openKeys";
+import { MEMORY_SOURCE_CHANGED_EVENT } from "./MemorySourceRow";
 import { MemoryPanel, MemoryReadingProvider, MemoryStateWord } from "./MemoryPage";
 
 /* Shared memory's page of the header menu, over a stub of the product's own
@@ -221,7 +222,7 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: a refresh that fails af
   expect(host.querySelector("[data-memory-numbers]")).not.toBeNull();
 });
 
-for (const lang of ["en", "uk"] as const) for (const reason of ["noCandidates", "noMatches", "candidateTimeout", "timeout", "failed", "delivered"] as const) test(`${lang}: the existing status row explains the last turn (${reason})`, async () => {
+for (const lang of ["en", "uk"] as const) for (const reason of ["noCandidates", "noMatches", "candidateTimeout", "late", "timeout", "failed", "unprovenOrigin", "delivered"] as const) test(`${lang}: the existing status row explains the last turn (${reason})`, async () => {
   setLocale(lang);
   serve(() => ({ enabled: true, reasons: [], lastTurn: reason }));
   const host = await render();
@@ -245,4 +246,45 @@ test("a refused toggle flips the switch back and marks the row failed", async ()
   await act(async () => { refuse(); await new Promise((resolve) => setTimeout(resolve, 0)); });
   expect(switchOf(host).getAttribute("aria-checked")).toBe("false");
   expect(host.textContent).toContain(translate("en", "memory.save.failed"));
+});
+
+/* The installation's own memory is on (memory-source-switch.md §2, item 8): the hook offers nothing. */
+for (const lang of ["en", "uk"] as const) test(`${lang}: while Delegatus memory is on, the header, the hint and the last-message line say one thing once`, async () => {
+  setLocale(lang);
+  for (const { enabled, reasons, lastTurn } of [
+    { enabled: true, reasons: ["memorySource"], lastTurn: "memorySource" },
+    { enabled: true, reasons: ["memorySource"], lastTurn: "noMatches" },
+    { enabled: true, reasons: ["memorySource", "noKey"], lastTurn: "noKey" },
+    { enabled: false, reasons: ["projectOff", "memorySource"], lastTurn: "delivered" },
+  ]) {
+    serve(() => view("working", { enabled, reasons, lastTurn, provider: "openrouter", counts: ZERO, spentUsd: 0 }));
+    const host = await render();
+    const [word, short] = [...host.querySelectorAll("[data-memory-state]")];
+    expect(word!.textContent).toBe(translate(lang, "memoryState.paused"));
+    expect(short!.textContent).toBe(translate(lang, "memoryState.short", { state: translate(lang, "memoryState.short.paused") }));
+    expect(word!.querySelector("span")!.className).not.toContain("bg-success");
+    expect(host.querySelectorAll("[data-memory-paused]")).toHaveLength(1);
+    expect(host.querySelector("[data-memory-setting] [role=status]")!.textContent).toBe(translate(lang, "memoryPage.paused"));
+    expect(host.querySelector("[data-memory-last-turn]")).toBeNull();
+    expect(host.querySelector("[data-memory-reason]")).toBeNull();
+    expect(host.querySelector("[data-memory-numbers]")).toBeNull();
+    expect(host.textContent).not.toMatch(/model|модел|Working|Працює|OpenRouter/);
+    /* The project's own switch keeps its setting and stays usable for when picking resumes. */
+    expect(switchOf(host).getAttribute("aria-checked")).toBe(String(enabled));
+    expect(switchOf(host).disabled).toBe(false);
+    expect(switchOf(host).querySelector("span")!.className.includes("bg-accent")).toBe(false);
+    act(() => root?.unmount()); root = undefined; document.body.innerHTML = "";
+  }
+});
+
+test("a switched memory source is read at once: picking resumes, and the pause it ended is not told as news", async () => {
+  let paused = true;
+  serve(() => view("working", { reasons: paused ? ["memorySource"] : [], lastTurn: "memorySource" }));
+  const host = await render();
+  expect(host.querySelector("[data-memory-state]")!.getAttribute("data-memory-state")).toBe("paused");
+  paused = false;
+  await act(async () => { window.dispatchEvent(new Event(MEMORY_SOURCE_CHANGED_EVENT)); await new Promise((resolve) => setTimeout(resolve, 0)); });
+  expect(host.querySelector("[data-memory-state]")!.getAttribute("data-memory-state")).toBe("working");
+  expect(host.querySelector("[data-memory-setting] [role=status]")!.textContent).toBe(translate("en", "memoryPage.explains"));
+  expect(host.querySelector("[data-memory-last-turn]")).toBeNull();
 });

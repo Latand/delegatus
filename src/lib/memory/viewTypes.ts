@@ -1,11 +1,11 @@
 export type MemoryTurnReason = "projectOff" | "memorySource" | "noKey" | "notOwner" | "capped" | "unprovenOrigin" | "invalidTurn"
-  | "cancelled" | "timeout" | "candidateTimeout" | "ledgerPending" | "failed"
+  | "cancelled" | "late" | "timeout" | "candidateTimeout" | "ledgerPending" | "failed"
   | "noCandidates" | "noMatches" | "prepared" | "unconfirmed" | "delivered";
 /** Browser-safe, numeric status. Counts cover the whole installation. */
 export interface MemorySettingView {
   provider?: "openrouter" | "openai";
   enabled: boolean;
-  reasons: Array<"projectOff" | "noKey" | "capped" | "notOwner">;
+  reasons: Array<"projectOff" | "memorySource" | "noKey" | "capped" | "notOwner">;
   lastTurn?: MemoryTurnReason | null;
   keySource: "env" | "file" | null;
   staging?: boolean;

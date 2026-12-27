@@ -207,9 +207,11 @@ every other stage read.
    which is a second memory. In `delegatus/draining` and `delegatus/active`
    the hook therefore offers nothing and records the new turn reason
    `memorySource`; the per-project Shared memory setting is kept as it is and
-   takes effect again in the other positions. The project's existing
-   last-turn line says so (`view.ts:17`, `memory.last.*` in `en.ts:27` and
-   `uk.ts:27`) with one more reason string, so no new control appears. Recall over curated rules stays
+   takes effect again in the other positions. The settings view
+   reports the same reason (`memorySource` in `reasons`, `view.ts`), and the
+   Memory page says it once: the header word reads "Paused", the project
+   switch's hint names the «Delegatus memory» switch that pauses picking, and
+   the last-message line stays away. No new control appears. Recall over curated rules stays
    deferred.
 9. **Budgets stay as they are through the trial.** The orchestrator's
    target rises only if the import shows a seat candidate dropped for room

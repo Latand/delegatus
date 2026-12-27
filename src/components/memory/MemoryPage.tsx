@@ -4,6 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 
 import { memoryBlocked, memoryTone, money, monthName, monthResets, type MemoryTone, type MemoryView } from "@/components/headerMenu/headerMenuModel";
 import { onServiceSettled, openKeys } from "@/components/keys/openKeys";
+import { MEMORY_SOURCE_CHANGED_EVENT } from "@/components/memory/MemorySourceRow";
 import { SwitchRow } from "@/components/settings/settingsRows";
 import { useLocale } from "@/lib/i18n";
 
@@ -59,13 +60,15 @@ export function MemoryReadingProvider({ project, children }: { project: string |
       finally { reading.current--; }
     };
     reread.current = (keepSave) => { void readMemory(keepSave); };
-    /* A key saved in «Keys» lifts memory's «no key» at once; a provider chosen there names the one now serving memory. */
+    /* A key saved in «Keys» lifts memory's «no key» at once; a provider chosen there names the one now serving memory;
+       the installation's own memory, switched on this same page, pauses or resumes picking. */
     const refresh = () => { void readMemory(); };
     refresh();
     window.addEventListener("delegatus:provider-key-changed", refresh);
+    window.addEventListener(MEMORY_SOURCE_CHANGED_EVENT, refresh);
     const offService = onServiceSettled("memory", refresh);
     const timer = setInterval(refresh, 15_000);
-    return () => { revision.current++; abort.abort(); clearInterval(timer); offService(); window.removeEventListener("delegatus:provider-key-changed", refresh); };
+    return () => { revision.current++; abort.abort(); clearInterval(timer); offService(); window.removeEventListener("delegatus:provider-key-changed", refresh); window.removeEventListener(MEMORY_SOURCE_CHANGED_EVENT, refresh); };
   }, [project]);
   const setEnabled = useCallback(async (enabled: boolean) => {
     if (!project || writing.current) return;
@@ -113,7 +116,7 @@ function toneOf(reading: Reading): MemoryTone | "loading" {
 }
 
 const DOT: Record<MemoryTone | "loading", string> = {
-  working: "bg-success", off: "bg-muted", noKey: "bg-warning", capped: "bg-warning", notOwner: "bg-warning", unknown: "bg-muted", loading: "bg-muted",
+  working: "bg-success", off: "bg-muted", paused: "bg-warning", noKey: "bg-warning", capped: "bg-warning", notOwner: "bg-warning", unknown: "bg-muted", loading: "bg-muted",
 };
 function Dot({ className }: { className: string }) {
   return <span aria-hidden className={`h-[7px] w-[7px] shrink-0 rounded-full ${className}`} />;
@@ -164,6 +167,8 @@ export function MemoryPanel({ size = "menu" }: { size?: MemorySize }) {
     : tone === "capped" ? t("memoryPage.reason.capped", { cap: money(memory?.capUsd ?? 0), date: monthResets(memory?.month, lang) })
     : tone === "notOwner" ? t("memoryPage.reason.notOwner")
     : tone === "unknown" && (memory || readFailed) ? t("memoryPage.reason.unknown") : null;
+  /* While picking is paused the hint has said why a message goes without memory; once it is back, that pause is old news. */
+  const lastTurn = !readFailed && tone !== "paused" && memory?.lastTurn !== "memorySource" ? memory?.lastTurn : null;
   const counts = memory?.counts;
   /* While memory is blocked, a month of zeros says nothing. */
   const numbers = tone !== "unknown" && counts && memory?.spentUsd !== undefined && memory.capUsd !== undefined
@@ -180,6 +185,7 @@ export function MemoryPanel({ size = "menu" }: { size?: MemorySize }) {
       <SwitchRow
         label={t("memoryPage.forProject")}
         hint={memoryError === "save" ? <span role="status" className="text-danger">{t("memory.save.failed")}</span>
+          : tone === "paused" ? <span role="status" data-memory-paused="">{t("memoryPage.paused")}</span>
           : blocked ? undefined : <span role="status">{t(memory?.provider === "openai" ? "memoryPage.openai.explains" : "memoryPage.explains")}</span>}
         enabled={Boolean(memory?.enabled)}
         disabled={!memory}
@@ -188,9 +194,9 @@ export function MemoryPanel({ size = "menu" }: { size?: MemorySize }) {
         switchAttrs={{ "data-memory-switch": "" }}
         onToggle={() => { if (memory) setEnabled(!memory.enabled); }}
       />
-      {!readFailed && memory?.lastTurn ? (
+      {lastTurn ? (
         <p role="status" data-memory-status data-memory-setting data-settings-unit="" className={`${PAD[size]} ${LINE[size]} text-muted`}>
-          <span data-memory-last-turn>{t(`memory.last.${memory.lastTurn}`)}</span>
+          <span data-memory-last-turn>{t(`memory.last.${lastTurn}`)}</span>
         </p>
       ) : null}
       {reason ? (

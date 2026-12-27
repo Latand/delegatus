@@ -71,6 +71,8 @@ function syncLine(sync: MemorySourceView["sync"], t: TFunction, locale: Locale, 
 }
 
 const READ_MS = 15_000;
+/** The installation's memory source was written: Shared memory's reading beside the row follows at once. */
+export const MEMORY_SOURCE_CHANGED_EVENT = "delegatus:memory-source-changed";
 
 export function MemorySourceRow({ phone = false, inset = false, readEveryMs = READ_MS, onState }: {
   phone?: boolean;
@@ -122,6 +124,7 @@ export function MemorySourceRow({ phone = false, inset = false, readEveryMs = RE
       if (!response.ok) throw Error("write refused");
       const value = await response.json() as MemorySourceView;
       if (current === revision.current) { setView(value); setReadFailed(false); }
+      window.dispatchEvent(new Event(MEMORY_SOURCE_CHANGED_EVENT));
     } catch { if (current === revision.current) { setView(before); setSaveFailed(true); } }
     finally { writing.current = false; }
   }, [view]);
