@@ -264,7 +264,9 @@ export function releaseControllerForSources(sources: SeatTickSources) {
         const reviewed = passedReleaseReview(successor);
         const receipt = successor.merge;
         if (successor.state !== "completed" || successor.delivery?.active || !reviewed || !commitSha.test(reviewed)) return lane;
-        if (receipt && (receipt.state !== "merged" || receipt.by === "auto-merge" && receipt.reviewedHead !== reviewed)) return lane;
+        if (receipt && receipt.state !== "merged") return lane;
+        if (receipt?.by === "auto-merge" && (receipt.reviewedHead !== reviewed
+          || receipt.chain[0] !== reviewed || receipt.chain.at(-1) !== receipt.mergedHead)) return lane;
       }
       return successor;
     };
@@ -372,16 +374,12 @@ export function releaseControllerForSources(sources: SeatTickSources) {
           if (p.delivery?.disposition === "comparison" || p.id === recoveryForPipeline || p.id === recoveryOwnerId
             || canonicalOrchestratorProject(p.project) !== project || p.state === "closed"
             || !/^(Release\s+(Delegatus|\d)|Реліз\s)/i.test(p.task)) return false;
-          const releaseLane = p.stages.some(stage => stage.id === "prepare" || isReleasePublishStage(stage));
-          if (!releaseLane) return false;
-          const publishOnly = !p.stages.some(stage => stage.id === "prepare")
-            && p.stages.some(stage => isReleasePublishStage(stage));
-          // A completed publisher is terminal; consulting the merge-successor
-          // index here would copy and scan the cold archive on every seat tick.
-          if (p.state === "completed" && publishOnly) return false;
-          // A merged preparation already has its terminal merge receipt. It
-          // cannot be made more terminal by finding a later delivery owner.
-          if (p.state === "completed" && p.merge?.state === "merged") return false;
+          const preparation = p.stages.some(stage => stage.id === "prepare");
+          if (!preparation && !p.stages.some(stage => isReleasePublishStage(stage))) return false;
+          // Only the proven handoff above can retire a parked preparation.
+          if (p.state !== "completed") return true;
+          // Terminal publishers and merged preparations need no archive lookup.
+          if (!preparation || p.merge?.state === "merged") return false;
           const lane = snapshot.resolve(p);
           const published = !lane.stages.some(stage => stage.id === "prepare")
             && lane.stages.some(stage => isReleasePublishStage(stage));

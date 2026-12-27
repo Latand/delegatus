@@ -3,6 +3,7 @@ import { lstat, readFile } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import { statePath } from "@/lib/configDir";
+import { isReviewStage } from "@/lib/forge/autoMerge";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import { latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection";
@@ -97,8 +98,14 @@ export async function releaseCapturePipeline(repoDir: string, commit: string, pr
 }
 
 export function passedReleaseReview(lane: Pipeline) {
-  const review = latestOperationalStageAttempt(lane, "review");
-  return review?.state === "passed" ? review.reviewHeadSha ?? review.outputBaseHead ?? review.report?.provenance.head : null;
+  for (const stage of lane.stages) {
+    if (!isReviewStage(lane, stage)) continue;
+    const review = latestOperationalStageAttempt(lane, stage.id);
+    if (review?.state !== "passed") continue;
+    const head = review.reviewHeadSha ?? review.outputBaseHead ?? review.report?.provenance.head;
+    if (head === lane.lastPassedCommit) return head;
+  }
+  return null;
 }
 
 export async function proveForgeRelease(repoDir: string, repo: string, main: string, pr: MergedReleasePr, cut: string,

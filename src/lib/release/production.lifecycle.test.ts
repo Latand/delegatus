@@ -81,14 +81,18 @@ function fixture() {
   return { parent, child, rows, sources, ...adapter, requests };
 }
 
-test("a release follows its merged refresh delivery owner", async () => {
-  const h = fixture();
-  await sweepAutoMerge({ now: () => Date.parse(at), loadPipelines: () => h.rows,
-    mutate: async (id, change) => change(h.rows.find(row => row.id === id)!),
+function sweepCachedMerge(rows: Pipeline[]) {
+  return sweepAutoMerge({ now: () => Date.parse(at), loadPipelines: () => rows,
+    mutate: async (id, change) => change(rows.find(row => row.id === id)!),
     setting: () => ({ enabled: true, changedAt: at, changedBy: "fixture" }),
-    pullRequestOf: () => ({ repository: "example/release", number: 7 }), cachedState: () => "merged",
+    pullRequestOf: row => ({ repository: "example/release", number: row.delivery!.target.pr! }), cachedState: () => "merged",
     run: async () => { throw Error("unexpected forge read"); }, write: async () => { throw Error("unexpected write"); },
   } as AutoMergePorts);
+}
+
+test("a release follows its merged refresh delivery owner", async () => {
+  const h = fixture();
+  await sweepCachedMerge(h.rows);
   expect(h.parent.merge!.state).toBe("cancelled");
   expect(h.child.merge!.state).toBe("merged");
   await h.controller.reconcile(project);
@@ -207,6 +211,31 @@ test("a competing preparation blocks admission until only its comparison remains
   expect(h.requests).toHaveLength(1);
 });
 
+test("a cached outside merge cannot clear a parked competing release", async () => {
+  const h = await publisherFixture();
+  const owner = lane("competitor"), successor = lane("competitor-successor");
+  owner.state = "paused";
+  owner.delivery = { ...h.parent.delivery!, ownerId: owner.id, publish: "disabled",
+    target: { ...h.parent.delivery!.target, branch: "refs/heads/another", pr: 8 } };
+  successor.delivery = { ...owner.delivery, ownerId: successor.id, epoch: 2, publish: "enabled" };
+  successor.runs = h.child.runs;
+  successor.merge = { ...merge("cancelled"), prNumber: 8 };
+  await sweepCachedMerge([owner, successor]);
+  expect(successor.merge).toMatchObject({ state: "merged", by: "outside", mergeCommit: null, mergedHead: null });
+  h.rows.push(owner, successor);
+  expect(await h.reconcile()).toBe("release: release-in-flight");
+  expect(h.requests).toEqual([]);
+});
+
+test("a parked preparation blocks without reading the archive when no release landed", async () => {
+  const { parent } = fixture();
+  parent.state = "needs_decision";
+  parent.merge = merge("cancelled");
+  const result = await observe([parent], Array.from({ length: 256 }, (_, i) => lane(`cold-${i}`)));
+  expect(result.policy.live).toBe(true);
+  expect(result.archiveReads).toBe(0);
+});
+
 test.each(["needs_decision", "paused", "forge"] as const)("a parked preparation follows its reviewed merged successor (%s)", async state => {
   const h = await publisherFixture();
   h.parent.state = state === "forge" ? "needs_decision" : state;
@@ -217,11 +246,15 @@ test.each(["needs_decision", "paused", "forge"] as const)("a parked preparation 
   expect(readReleaseProject(project).live?.releasePipelineId).toBe(h.parent.id);
 });
 
-test.each(["failed", "stale", "active", "unmerged", "comparison", "missing review"])("a parked preparation waits on %s successor evidence", async barrier => {
+test.each(["failed", "stale", "unrelated head", "active", "unmerged", "comparison", "missing review"])("a parked preparation waits on %s successor evidence", async barrier => {
   const h = await publisherFixture();
   h.parent.state = "needs_decision";
   if (barrier === "failed") h.child.runs[0].attempts[0].state = "failed";
   if (barrier === "stale") h.child.runs[0].attempts[0].reviewHeadSha = brief.cut;
+  if (barrier === "unrelated head") {
+    h.child.runs[0].attempts[0].reviewHeadSha = h.child.lastPassedCommit = h.child.merge!.reviewedHead = "c".repeat(40);
+    h.child.merge!.chain = [h.child.lastPassedCommit];
+  }
   if (barrier === "active") h.parent.delivery!.active = true;
   if (barrier === "unmerged") h.child.merge = merge("waiting-checks");
   if (barrier === "comparison") h.child.delivery!.disposition = "comparison";
@@ -495,6 +528,22 @@ function saveLivePreparation(h: Awaited<ReturnType<typeof forgeRecovery>>) {
     } },
   }));
 }
+
+test.each(["builder", "reviewer"] as const)("parked successor proof checks the %s role independently of the stage name", async roleId => {
+  const h = await forgeRecovery("successor");
+  saveLivePreparation(h);
+  h.preparation.state = "needs_decision";
+  const successor = h.archived[0];
+  const id = roleId === "builder" ? "review" : "release-review";
+  const normalized = normalizeStages([{ id, kind: "run", role: { roleId }, prompt: "Check the release notes.", next: null }], pipelineRoleLookup);
+  expect(normalized.error).toBeUndefined();
+  successor.stages = normalized.stages!;
+  successor.runs = [{ stageId: id, attempts: [{
+    state: "passed", report: { provenance: { head: successor.lastPassedCommit } },
+  } as Pipeline["runs"][number]["attempts"][number]] }];
+  const result = await observe([h.preparation], h.archived, true, [h.pr], null, h.cut, true, true);
+  expect(result.recovery).toEqual({ commit: h.integrated, pr: h.pr.number, cut: roleId === "reviewer" ? h.cut : null });
+});
 
 test.each(["handoff", "recovery", "unchanged"])("both publisher stages can read the merged README capture on %s", async route => {
   const runId = "llv-readme-merged";
