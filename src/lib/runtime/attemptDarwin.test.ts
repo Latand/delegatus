@@ -12,7 +12,7 @@ import { writeJsonDurably } from "@/lib/state/durableJson";
 import { attemptTempJournalPath, readAttemptTempTrash, type ProcessScan } from "@/lib/tempSweep";
 import { plantKeepMarker, removeKeepMarkers } from "./keepMarker.testSupport";
 import * as filesystem from "./attemptTempFilesystem";
-import { restoreDarwinScratch } from "./attemptDarwinRemoval";
+import { checkBusyUnlink, restoreDarwinScratch } from "./attemptDarwinRemoval";
 import { attemptReferencesClear } from "./attemptTempFilesystem";
 import { attemptMutationCurrent, attemptPathWatches } from "./attemptMutationFence";
 import { darwinAttemptScan, darwinOwners, darwinTreeIdle } from "./attemptDarwinScan";
@@ -75,6 +75,20 @@ function fixture() {
 const record = (...fields: string[]) => fields.join("\0") + "\0\n";
 const census = new Map([[process.pid, ["program"]]]);
 const valid = record("p" + process.pid) + record("fcwd", "tDIR", "D0x1", "i22", "n/") + record("ftxt", "tREG", "D0x1", "i23", "n/program");
+
+test("scratch guarded unlink requires rejection while open and success after close", () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "scratch-probe-"));
+  cleanup.push(() => fs.rmdirSync(parent));
+  expect(() => checkBusyUnlink(parent, () => 0)).toThrow("permits unlink");
+  expect(() => checkBusyUnlink(parent, () => -1)).toThrow("guarded unlink unavailable");
+  let first = true;
+  checkBusyUnlink(parent, file => {
+    if (first) { first = false; return -1; }
+    fs.unlinkSync(file);
+    return 0;
+  });
+  expect(fs.readdirSync(parent)).toEqual([]);
+});
 
 test("scratch owner proof rejects truncated, missing and refused owners", () => {
   for (const data of ["", valid.slice(0, -1), valid.split("ftxt")[0]!, valid + record("f4", "tREG", "n/payload"),

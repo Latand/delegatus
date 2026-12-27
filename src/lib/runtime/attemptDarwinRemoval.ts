@@ -28,6 +28,20 @@ function exclusive(calls: Calls, fd: number) {
   requireProof(calls.ffsctl(fd, ONLY_OPEN_ONCE, Buffer.alloc(4), 0) === 0,
     "vnode in use or all-user open count unavailable");
 }
+// Older kernels reject AT_NODELETEBUSY. Verify both sides on this volume
+// before moving a single entry, including when the first entry is a directory.
+export function checkBusyUnlink(guard: string, unlink: (file: string) => number) {
+  const probe = path.join(guard, "busy-probe");
+  const fd = fs.openSync(probe, "wx", 0o600);
+  try {
+    try {
+      requireProof(unlink(probe) !== 0,
+        "filesystem permits unlink of an open file");
+    } finally { fs.closeSync(fd); }
+    requireProof(unlink(probe) === 0,
+      "guarded unlink unavailable on this volume");
+  } finally { fs.rmSync(probe, { force: true }); }
+}
 function move(calls: Calls, from: string, to: string, target = AT_FDCWD) {
   requireProof(calls.renameatx_np(AT_FDCWD, name(from), target, name(to), RENAME_EXCL) === 0,
     "exclusive rename unavailable");
@@ -101,6 +115,7 @@ export function removeDarwinScratch(directory: string, expected: string, started
   try {
     fs.mkdirSync(temporary, { mode: 0o700 });
     created = true;
+    checkBusyUnlink(temporary, file => calls.unlinkat(AT_FDCWD, name(file), AT_NODELETEBUSY));
     const guardIno = fs.lstatSync(temporary).ino;
     claim = path.join(scratch, `.delegatus-trash-claim-${root.dev}-${root.ino}-mac-${guardIno}-${root.mode & 0o777}-${nonce}`);
     move(calls, temporary, guardPath(claim));
@@ -116,25 +131,26 @@ export function removeDarwinScratch(directory: string, expected: string, started
     exclusive(calls, fd);
     move(calls, directory, claim);
     claimed = true;
-    const pending = [claim], directories: string[] = [];
+    const pending = [claim], directories: { current: string; inode: number }[] = [];
     while (pending.length) {
       checkAttemptTempDeadline();
       const current = pending.pop()!, st = fs.lstatSync(current);
       requireProof(st.dev === root.dev && st.isDirectory() && (current !== claim || identity(st) === expected),
         "mount or directory changed");
-      directories.push(current);
+      directories.push({ current, inode: st.ino });
       for (const entry of fs.readdirSync(current, { withFileTypes: true }))
         if (entry.isDirectory()) pending.push(path.join(current, entry.name));
     }
     const entries: { key: string; inode: number; directory: boolean; link: boolean }[] = [];
-    for (const current of directories.reverse()) {
+    for (const { current, inode } of directories.reverse()) {
       checkAttemptTempDeadline();
       const st = fs.lstatSync(current), bucket = String(st.ino);
-      requireProof(st.dev === root.dev && st.isDirectory() && calls.mkdirat(fd, name(bucket), 0o700) === 0, "staging unavailable");
+      requireProof(st.dev === root.dev && st.ino === inode && st.isDirectory() && calls.mkdirat(fd, name(bucket), 0o700) === 0, "staging unavailable");
       for (const child of fs.readdirSync(current)) {
         checkAttemptTempDeadline();
         const file = path.join(current, child), item = fs.lstatSync(file), key = bucket + "/" + child;
-        requireProof(child !== ".delegatus-keep" && item.dev === root.dev && !item.isSocket(), "marker, socket or mount changed");
+        requireProof(child !== ".delegatus-keep" && item.dev === root.dev
+          && (item.isDirectory() || item.isFile() || item.isSymbolicLink() || item.isFIFO()), "marker, special file or mount changed");
         move(calls, file, key, fd);
         entries.push({ key, inode: item.ino, directory: item.isDirectory(), link: item.isSymbolicLink() });
       }
