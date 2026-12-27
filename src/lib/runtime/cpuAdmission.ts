@@ -384,6 +384,19 @@ export class CpuAdmissionQueue {
     }
   }
   close(): void { this.db.close(); }
+  /** A sleep hint only. An older bounded peer with at least our slot options
+   * stays ahead even as both age. The head refreshes everyone's priorities.
+   * A departure or promotion wakes the next contender for a full check. */
+  behindGatePeer(key: string): boolean {
+    const peer = this.db.query<{ owner: string }, [string]>(`SELECT peer.owner FROM tickets me JOIN tickets peer
+      ON peer.fifo_seq < me.fifo_seq AND peer.since <= me.since AND peer.priority <= me.priority
+      AND peer.gate_cap >= me.gate_cap AND peer.gate_first_slot_only <= me.gate_first_slot_only
+      WHERE me.key = ? AND peer.key GLOB '${BOUNDED_GATE_PREFIX}*' AND peer.aging = 1
+      AND peer.owner IS NOT NULL AND peer.key NOT IN (SELECT key FROM suspended) LIMIT 1`).get(key);
+    if (!peer) return false;
+    const owner = parseSqliteJson(peer.owner, this.db) as ProcessIdentity;
+    return this.observer.status(owner) === "alive" && !this.observer.exited(owner);
+  }
   cancelWaitingCommand(key: string, owner: ProcessIdentity): void {
     this.db.query("DELETE FROM tickets WHERE key = ? AND owner = ?").run(key, JSON.stringify(owner));
   }
@@ -595,13 +608,7 @@ export class CpuAdmissionQueue {
       const status = this.observer.status(identity);
       return [row.owner, { identity, status, dead: status === "dead" || this.observer.exited(identity) }] as const;
     }));
-    const priorities = new Map<string, number>();
-    const rank = (binding: string) => {
-      if (!priorities.has(binding)) {
-        const priority = readCpuPriority(parseSqliteJson(binding, this.db) as CpuPrioritySource);
-        priorities.set(binding, priority === "high" ? 0 : priority === "low" ? 2 : 1);
-      }
-    };
+    const bindings = new Set<string>();
     const sampledAt = this.now();
     let sampledClock: LinuxGatePoll | null | undefined;
     const preflightClock = () => sampledClock === undefined ? sampledClock = this.linuxClock() : sampledClock;
@@ -610,7 +617,7 @@ export class CpuAdmissionQueue {
       const observed = owners.get(row.owner!);
       if (observed?.dead) continue;
       // The calling ticket returns from a hold and refreshes its binding below.
-      if (row.key === key) { if (!source && row.source) rank(row.source); continue; }
+      if (row.key === key) { if (!source && row.source) bindings.add(row.source); continue; }
       const wallQuiet = sampledAt - (row.polled ?? (row.owner === null ? sampledAt : row.since));
       // Without a boot clock here, the poll's wall-clock age applies.
       const quiet = boundedLinuxGateWaiter(row) && row.owner !== null && preflightClock()
@@ -618,9 +625,17 @@ export class CpuAdmissionQueue {
       const unverifiable = row.owner === null || observed?.status === "unverified";
       if (quiet > this.unpolledMs && (unverifiable || boundedLinuxGateWaiter(row))
         || quiet > CPU_QUEUE_ABANDONED_MS && unverifiable) continue;
-      if (row.source) rank(row.source);
+      if (row.source) bindings.add(row.source);
     }
-    if (source) rank(JSON.stringify(source));
+    if (source) bindings.add(JSON.stringify(source));
+    const priorities = new Map<string, number>();
+    const connections = new Map<string, Database>();
+    try {
+      for (const binding of bindings) {
+        const priority = readCpuPriority(parseSqliteJson(binding, this.db) as CpuPrioritySource, connections);
+        priorities.set(binding, priority === "high" ? 0 : priority === "low" ? 2 : 1);
+      }
+    } finally { for (const db of connections.values()) db.close(); }
     // Reported only once the transaction has committed what they describe.
     const decisions: string[] = [];
     const wait = this.db.transaction(() => {
