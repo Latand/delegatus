@@ -132,12 +132,13 @@ exec "$real" "$@"
 
 let helperSource: string | null | undefined;
 
-/** The helper ships in `bin/`, which a container's host namespace cannot see;
-    its text is copied to the launching home, the one path both sides share. */
+/** Packaged installs bundle the helper alongside the gate. The cached
+    copy in the launching home is visible on both sides of the bridge. */
 function readHelper(source: AgentEnvironment): string | null {
   if (helperSource !== undefined) return helperSource;
   const candidates = [
     path.resolve(process.cwd(), "bin", HELPER),
+    path.resolve(process.cwd(), "dist/gate", HELPER),
     path.resolve(process.cwd(), "..", "..", "bin", HELPER),
     path.join(stableMcpRuntimeRoot(source), "bin", HELPER),
   ];

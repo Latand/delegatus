@@ -5,8 +5,14 @@ import { gateToolingFiles } from "./gate-tooling";
 const root = process.cwd();
 const output = path.resolve(process.argv[2] ?? path.join(root, "dist/gate"));
 fs.mkdirSync(output, { recursive: true });
-// Ship the same credential-free native queue/app-server fixture CI exercises.
-for (const [entry, name] of [["src/lib/runtime/nativeCodexQueue.test.ts", "codex-probe.test.ts"], ["scripts/codex-update.ts", "codex-update.ts"]]) {
+for (const [entry, name] of [
+  // Ship the same credential-free native queue/app-server fixture CI exercises.
+  ["src/lib/runtime/nativeCodexQueue.test.ts", "codex-probe.test.ts"],
+  ["scripts/codex-update.ts", "codex-update.ts"],
+  // The standalone tool's audit path depends on the state owner and config
+  // resolver. Keep those imports in the single file copied to an agent.
+  ["bin/forge-app-token.mjs", "forge-app-token.mjs"],
+]) {
   const result = await Bun.build({ entrypoints: [path.join(root, entry)], target: "bun", format: "esm", naming: name, outdir: output, external: ["bun:test"] });
   if (!result.success) throw new AggregateError(result.logs, `Could not bundle ${name}`);
 }

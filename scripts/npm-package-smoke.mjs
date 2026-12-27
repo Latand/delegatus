@@ -624,8 +624,11 @@ async function smokeGate(bun, packageRoot, env) {
     DELEGATUS_AGENT_CPU: "off", DELEGATUS_CPU_PRESSURE: "off" };
   const entry = JSON.parse(await command(bun, ["-e", `
     const { installedGateAdmissionEnv, resolveSignalTooling } = await import(process.argv[1]);
-    console.log(JSON.stringify({ gate: resolveSignalTooling().gate, launcher: installedGateAdmissionEnv() }));
-  `, path.join(root, "src/lib/runtime/agentSignalSandbox.ts")], { cwd, env: gateEnv }));
+    const { agentForgeDir } = await import(process.argv[2]);
+    console.log(JSON.stringify({ gate: resolveSignalTooling().gate, launcher: installedGateAdmissionEnv(), forge: agentForgeDir(process.env) }));
+  `, path.join(root, "src/lib/runtime/agentSignalSandbox.ts"), path.join(root, "src/lib/git/agentForgeCredentials.ts")], { cwd, env: gateEnv }));
+  const helper = "forge-app-token.mjs";
+  assert((await readFile(path.join(entry.forge, helper))).equals(await readFile(path.join(cwd, "dist/gate", helper))));
   if (path.basename(path.dirname(entry.gate)) !== "gate") throw new Error("Installed launcher selected checkout tooling");
   if (process.platform === "linux" && !entry.launcher.LLV_GATE_BUN) throw new Error("Missing agent admission launcher");
   const gate = path.join(packageRoot, "dist/gate/gate-slot.sh");
