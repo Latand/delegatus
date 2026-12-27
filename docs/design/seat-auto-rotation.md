@@ -95,7 +95,12 @@ gate checks its conversation and every registry alias. If the ID is gone,
 the gate uses retained seat epochs and predecessor links to identify possible
 former holders. A completely lost revocation with no surviving identity evidence
 still requires repair before authority can be established. The sweep posts a
-repair card naming the stored row, even when the project lost its active seat. The operator's own session
+repair card naming the stored row, even when the project lost its active seat.
+A successful read after repair closes the card. Each designation saves its
+lineage in the same transaction. Replacing a damaged slot uses its surviving
+identity or the latest designation to revoke the predecessor. A known older
+revocation epoch yields to a newer active epoch across aliases. An unreadable
+epoch still holds the writer. The operator's own session
 is not asked about. What a replaced seat keeps: reads, lessons, its stage
 report, the handoff to the seat that holds its own project now, and the answer
 to the rotation that replaced it, read from the seat record or from its own
@@ -128,6 +133,15 @@ resume, both manual and automatic replacements wait for an idle predecessor.
 A changed turn or designation defers activation. A superseded epoch cannot
 take the seat. A definitive launch failure leaves the incumbent in charge.
 The original tick retains its work deadline. A later check owns recovery.
+
+If the host died mid-turn and cannot resume, the operator can close a manual
+replacement in the seat panel after the 15-minute wait, once its receipt
+names a materialized successor. Closing records the reason and leaves the
+incumbent seated. The successor sees an abandoned designation. The operator
+can retry with a fresh key. The close checks the pending epoch and request
+key under the seat writer. A concurrent activation can win only while that
+intent remains pending. Automatic replacements and project starts keep their
+own settlement rules. Legatus launch warnings use the Delegatus board.
 
 **Bounds of automatic rotation.** The hour of cooldown follows a failed
 attempt only. After three automatic replacements in a row of seats that did no

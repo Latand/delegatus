@@ -204,7 +204,7 @@ function afterSeatCommit(commit: SeatStoreCommit): void {
 }
 
 /** One serialized read-modify-write of the record, under the store's lease. */
-function mutateSeats<R>(operation: (file: OrchestratorSeatFile) => SeatStoreMutation<R>): R {
+function mutateSeats<R>(operation: (file: OrchestratorSeatFile, damage: readonly SeatRowDamage[]) => SeatStoreMutation<R>): R {
   return mutateOrchestratorSeatStore(operation, afterSeatCommit);
 }
 
@@ -803,7 +803,7 @@ export function completeOrchestratorSeatIntent(input: {
     ? input.preparedAuthCredentialBaseline !== undefined ? input.preparedAuthCredentialBaseline ?? undefined
       : captureSeatAuthCredentialBaseline(observed.engine ?? input.engine, input.path, `seat-auth-baseline:${canonicalOrchestratorProject(input.project)}:${observed.seatEpoch}`)
     : undefined;
-  return withAccountMutationLock(() => mutateSeats<CompleteSeatIntentResult>((file) => {
+  return withAccountMutationLock(() => mutateSeats<CompleteSeatIntentResult>((file, damage) => {
     const project = canonicalOrchestratorProject(input.project);
     const active = file.seats[project];
     if (active && active.intent.clientRequestId === input.clientRequestId) {
@@ -817,12 +817,22 @@ export function completeOrchestratorSeatIntent(input: {
       input.assertProjectStart(project);
     }
     const now = input.now ?? new Date().toISOString();
+    // The slot will be overwritten in this transaction. Recover only the
+    // revocation identity, never an active seat, mandate or rollback grant.
+    const damaged = active ? undefined : damage.find(row => row.project === project && row.key.startsWith("seat:"));
+    let prior: { conversationId: string; seatEpoch: number } | undefined;
+    if (damaged) for (const entry of file.seatLineage ?? []) {
+      if (entry.project === project && entry.seatEpoch < pending.seatEpoch && entry.seatEpoch > (prior?.seatEpoch ?? 0)
+        && (!damaged.conversationId || entry.conversationId === damaged.conversationId)) prior = entry;
+    }
+    const predecessor = active?.conversationId ?? damaged?.conversationId ?? prior?.conversationId;
     let revoked: OrchestratorRevocation | null = null;
-    if (active && active.conversationId && active.conversationId !== input.conversationId) {
+    if (predecessor && predecessor !== input.conversationId) {
       revoked = {
         project,
-        conversationId: active.conversationId,
-        seatEpoch: active.seatEpoch,
+        conversationId: predecessor,
+        // With only an id left, fence through the last epoch before this designation.
+        seatEpoch: active?.seatEpoch ?? prior?.seatEpoch ?? damaged?.seatEpoch ?? Math.max(1, pending.seatEpoch - 1),
         revokedAt: now,
         /* Bidirectional lineage: the revocation names its successor, the
            successor seat names its predecessor, and both cards stay navigable. */
@@ -833,9 +843,9 @@ export function completeOrchestratorSeatIntent(input: {
            its request returned — an accepted spawn activates from the
            reconciler, which has no request to ask. */
         triggeredBy: pending.triggeredBy ?? null,
-        activatedAt: active.activatedAt,
-        path: active.path,
-        engine: active.engine ?? null,
+        activatedAt: active?.activatedAt ?? null,
+        path: active?.path ?? null,
+        engine: active?.engine ?? null,
       };
       file.revocations.push(revoked);
     }
@@ -865,6 +875,8 @@ export function completeOrchestratorSeatIntent(input: {
     };
     delete file.pending[project];
     file.seats[project] = seat;
+    // Keep an independent identity even if the slot tears before the next write.
+    file.seatLineage!.push({ project, conversationId: input.conversationId, seatEpoch: seat.seatEpoch });
     return { write: true, result: { kind: "activated", seat, revoked } };
   }));
 }
@@ -918,12 +930,15 @@ export function failOrchestratorSeatIntent(
   /** The guarded retirement outcome behind this terminalization, when its
       launch provably never reached a host; see `OrchestratorSeatIntent.launchRetired`. */
   launchRetired?: OrchestratorSeatIntent["launchRetired"],
+  close?: { expectedEpoch: number; cancelDesignation: boolean },
 ): OrchestratorSeatTerminalization | null {
   return withAccountMutationLock(() => mutateSeats<OrchestratorSeatTerminalization | null>((file) => {
     const canonical = canonicalOrchestratorProject(project);
     const pending = file.pending[canonical];
-    if (!pending || pending.intent.clientRequestId !== clientRequestId) return { write: false, result: null };
+    if (!pending || pending.intent.clientRequestId !== clientRequestId
+      || close && pending.seatEpoch !== close.expectedEpoch) return { write: false, result: null };
     pending.intent.error = error.slice(0, 500);
+    if (close?.cancelDesignation) pending.intent.designationCancelled = true;
     if (launchId) pending.intent.launchId = launchId;
     if (launchRetired) pending.intent.launchRetired = launchRetired;
     else delete pending.intent.launchRetired;
@@ -1026,6 +1041,7 @@ export function abandonStillbornOrchestratorSeat(input: {
       };
       file.nextSeatEpoch += 1;
       file.seats[project] = restored;
+      file.seatLineage!.push({ project, conversationId: predecessor.conversationId, seatEpoch: restored.seatEpoch });
     } else {
       delete file.seats[project];
     }
@@ -1321,7 +1337,7 @@ interface SeatWriteIndex {
   seated: Map<string, number>;
   /** Its newest revocation. */
   revoked: Map<string, OrchestratorRevocation>;
-  uncertain: Map<string, string>;
+  uncertain: Map<string, SeatRowDamage>;
   unscoped: string[];
   alerts: { key: string; project: string | null }[];
 }
@@ -1329,6 +1345,11 @@ interface SeatWriteIndex {
    moment the seats or the project aliases change, so an index is never stale
    and an unchanged record is indexed once. */
 const seatWriteIndexes = new WeakMap<OrchestratorSeatFile, SeatWriteIndex>();
+
+/** Only a known revocation epoch can be superseded by a newer designation. */
+function damageEpoch(row: SeatRowDamage): number {
+  return row.key.startsWith("revocation:") ? row.seatEpoch ?? Infinity : Infinity;
+}
 
 function seatWriteIndex(file: OrchestratorSeatFile, damage: readonly SeatRowDamage[]): SeatWriteIndex {
   const cached = seatWriteIndexes.get(file);
@@ -1340,10 +1361,15 @@ function seatWriteIndex(file: OrchestratorSeatFile, damage: readonly SeatRowDama
   for (const revocation of file.revocations) {
     if (revocation.seatEpoch > (index.revoked.get(revocation.conversationId)?.seatEpoch ?? 0)) index.revoked.set(revocation.conversationId, revocation);
   }
+  // Retain the strongest possible revocation until all aliases are known.
   for (const row of damage) {
     let project = row.project;
+    const suspectId = (id: string) => {
+      const known = index.uncertain.get(id);
+      if (!known || damageEpoch(row) > damageEpoch(known)) index.uncertain.set(id, row);
+    };
     if (row.conversationId) {
-      index.uncertain.set(row.conversationId, row.key);
+      suspectId(row.conversationId);
     } else if (row.key === "seats" || row.key === "revocations") {
       // A whole missing section has no individual identities to check.
       index.unscoped.push(row.key);
@@ -1354,9 +1380,9 @@ function seatWriteIndex(file: OrchestratorSeatFile, damage: readonly SeatRowDama
       const projects = new Set<string>();
       const suspect = (owner: string, id: string | null, epoch?: number) => {
         if (!id || row.project && owner !== row.project || row.seatEpoch && epoch && row.seatEpoch !== epoch) return;
-        projects.add(owner);
         if (row.key.startsWith("revocation:") && (index.seated.has(id) || index.revoked.has(id))) return;
-        index.uncertain.set(id, row.key);
+        projects.add(owner);
+        suspectId(id);
       };
       for (const seat of file.seatLineage ?? []) suspect(seat.project, seat.conversationId, seat.seatEpoch);
       if (row.key.startsWith("revocation:")) {
@@ -1381,7 +1407,8 @@ function readWriteStanding() {
 /** The sweep also visits damage on projects whose active row disappeared. */
 export function seatRowAlerts() {
   const { file, damage } = readWriteStanding();
-  return file && damage.length ? seatWriteIndex(file, damage).alerts : [];
+  if (!file) return null;
+  return damage.length ? seatWriteIndex(file, damage).alerts : [];
 }
 
 /** Whether a conversation may write as far as the seats are concerned:
@@ -1408,11 +1435,13 @@ export function orchestratorSeatWriteStanding(conversationIds: readonly string[]
   const index = seatWriteIndex(file, damage);
   if (index.unscoped.length) return { kind: "unknown", unreadable: index.unscoped };
   let seated = 0;
+  for (const id of conversationIds) seated = Math.max(seated, index.seated.get(id) ?? 0);
   let revocation: OrchestratorRevocation | undefined;
   for (const id of conversationIds) {
     const damaged = index.uncertain.get(id);
-    if (damaged) return { kind: "unknown", unreadable: [damaged] };
-    seated = Math.max(seated, index.seated.get(id) ?? 0);
+    if (damaged && damageEpoch(damaged) >= seated) {
+      return { kind: "unknown", unreadable: [damaged.key] };
+    }
     const candidate = index.revoked.get(id);
     if (candidate && candidate.seatEpoch > (revocation?.seatEpoch ?? 0)) revocation = candidate;
   }

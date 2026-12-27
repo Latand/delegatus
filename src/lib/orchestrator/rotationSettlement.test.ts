@@ -20,6 +20,7 @@ import { loadRoleDefinitionsOrDefaults, saveRoleOverrides } from "@/lib/roles/st
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
 
 import {
+  closeStuckSeatIntent,
   setSeatCommandDependenciesForTests,
   type LaunchSettlement,
   type SeatCommandDependencies,
@@ -849,6 +850,43 @@ test("a rotation from an incumbent that holds turns still names the incumbent â€
   expect(rotated.status).toBe(200);
   const mandate = lastSpawnPrompt();
   expect(mandate).toContain(`"conversationId":"${INCUMBENT_ID}"`);
+});
+
+test("only the operator can abandon a late settled manual replacement when the old turn never ends", async () => {
+  seatSeeded(INCUMBENT_ID, "req_seed_00000001");
+  const key = "late-manual-stuck";
+  beginOrchestratorSeatIntent({ project: PROJECT, mandate: "Coordinate the board.", clientRequestId: key, mode: "spawn", now: AT });
+  const seatEpoch = orchestratorSeatFor(PROJECT).pending!.seatEpoch;
+  const closeStuckIntent = { clientRequestId: key, seatEpoch, reason: "The incumbent cannot be revived." };
+  const deadline = Date.parse(AT) + 15 * 60_000;
+  let now = deadline - 1;
+  const deps = { ...dependencies(), now: () => new Date(now).toISOString(),
+    automaticReplacementHold: () => ({ status: 409, body: { code: "rotation_turn_unsettled" } }) };
+  setSeatCommandDependenciesForTests(deps);
+  const settled = { kind: "settled" as const, conversationId: SUCCESSOR_ID, path: materialize(SUCCESSOR_ID), launchId: "late-launch" };
+  settlement = settled;
+  expect((await rotate({ closeStuckIntent })).status).toBe(409);
+  now = deadline;
+  settlement = { ...settled, path: null };
+  expect((await rotate({ closeStuckIntent })).status).toBe(409);
+  settlement = settled;
+  await tick(now);
+  expect(orchestratorSeatFor(PROJECT)).toMatchObject({ active: { conversationId: INCUMBENT_ID }, pending: { seatEpoch } });
+  expect((await closeStuckSeatIntent({ project: PROJECT, closeStuckIntent }, { kind: "agent", conversationId: INCUMBENT_ID }, deps)).status).toBe(409);
+  expect((await rotate({ closeStuckIntent: { ...closeStuckIntent, seatEpoch: seatEpoch + 1 } })).status).toBe(409);
+  expect(await rotate({ closeStuckIntent })).toMatchObject({ status: 200, body: { closed: true } });
+  expect(await rotate({ closeStuckIntent })).toMatchObject({ status: 200, body: { replayed: true } });
+  await tick(now);
+  resetOrchestratorSeatStoreForTests();
+  expect(designationStanding(PROJECT, key, now)).toMatchObject({ state: "abandoned" });
+  expect(await rotate({ clientRequestId: key })).toMatchObject({ status: 409, body: { code: "seat_designation_cancelled" } });
+  expect(orchestratorSeatFor(PROJECT)).toMatchObject({ active: { conversationId: INCUMBENT_ID }, pending: null });
+  settlement = { kind: "unknown" };
+  spawnAnswer = settledSpawn(SECOND_SUCCESSOR_ID, "retry-launch");
+  expect((await rotate({ clientRequestId: "manual-retry-after-close" })).status).toBe(200);
+  expect(orchestratorSeatFor(PROJECT)).toMatchObject({ active: { conversationId: SECOND_SUCCESSOR_ID }, pending: null });
+  expect(orchestratorRevocations().map(row => row.conversationId)).toEqual([INCUMBENT_ID]);
+  expect(spawns).toHaveLength(1);
 });
 
 test.each(["manual", "automatic"])("a late %s launch takes the seat once after the incumbent finishes", async mode => {

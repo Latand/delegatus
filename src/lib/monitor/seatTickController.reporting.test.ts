@@ -108,11 +108,13 @@ describe("seat auto-rotation through production seams", () => {
   }
   test.each(["seat", "revocation"])("the sweep reports the damaged %s row once without a seated project", kind => fixture(async f => {
     const { addStoredSeatRows } = await import("@/lib/orchestrator/seatStoreFixture");
+    const { orchestratorSeatCollectionForTests, resetOrchestratorSeatStoreForTests } = await import("@/lib/orchestrator/seatStore");
     const { loadTasks } = await import("@/lib/tasks/store");
     const key = kind === "seat" ? `seat:${PROJECT}` : "revocation:000000000042";
     addStoredSeatRows([{ key, value: { project: PROJECT, conversationId: "conversation_damaged" } }]);
     const deps = { ...f.rig.deps, ownsTraffic: () => true, recordSuccessions: () => [], curation: null };
     deps.sources!.activeSeats = () => [];
+    deps.sources!.tasks = () => loadTasks(statePath("tasks.json"));
     const ensure = (await import("./seatTickController")).ensureSeatTickCard;
     deps.ensureCard = () => false;
     await reconcileSeatTick(deps);
@@ -122,6 +124,13 @@ describe("seat auto-rotation through production seams", () => {
     const cards = loadTasks(statePath("tasks.json")).filter(task => task.text.includes(key));
     expect(cards).toHaveLength(1);
     expect(cards[0]).toMatchObject({ project: PROJECT, status: "inbox" });
+    orchestratorSeatCollectionForTests().patchSync(() => ({ records: [], deleteKeys: [key] }));
+    resetOrchestratorSeatStoreForTests();
+    deps.ensureCard = () => false;
+    await reconcileSeatTick(deps);
+    deps.ensureCard = ensure;
+    await reconcileSeatTick(deps);
+    expect(loadTasks(statePath("tasks.json")).find(task => task.id === cards[0]!.id)?.status).toBe("done");
   }));
   test("a refused notice survives another rotation and reaches the next wake", () => fixture(async f => {
     const log = spyOn(console, "error").mockImplementation(() => {});

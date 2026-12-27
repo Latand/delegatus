@@ -2491,6 +2491,20 @@ test.each(["open", "throws"] as const)("a stuck successor releases wakes at the 
   } finally { process.env.LLV_STATE_DIR = previous; }
 });
 
+test("a late Legatus launch opens and resolves a notice on the Delegatus board", async () => {
+  const { rig, launch, end } = launchRig();
+  const notices: string[] = [];
+  rig.deps.ensureCard = (project, card) => {
+    if (card.ref === "seat-successor-late") notices.push(`${project}:${card.state}`);
+    return true;
+  };
+  launch(8, null, NOW - 15 * MINUTE);
+  await runSeatTickCheck("legatus:fixture", rig.deps);
+  end();
+  await runSeatTickCheck("legatus:fixture", rig.deps);
+  expect(notices).toEqual(["Delegatus:open", "Delegatus:resolved"]);
+});
+
 test("a tick alone settles a failed successor and wakes the seat even with rotation off", async () => {
   const { productionSeatCommandDependencies, setSeatCommandDependenciesForTests } = await import("@/lib/orchestrator/seatCommand");
   const previous = process.env.LLV_STATE_DIR;

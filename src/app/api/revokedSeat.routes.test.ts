@@ -215,6 +215,19 @@ test("a retired replay only returns its recorded rotation", async () => {
   expect(orchestratorSeatFor(PROJECT).pending).toEqual(pending.seat);
 });
 
+test.each(["id", "lineage"])("repairing a seat with only its %s left keeps HTTP writes fenced", async evidence => {
+  const successor = agent("successor");
+  addStoredSeatRows([{ key: `seat:${PROJECT}`, value: evidence === "id" ? { conversationId: active.id } : null }]);
+  designate(successor.id, "repair-seat-http");
+  const before = world();
+  for (const proxied of [true, false]) {
+    expect(await send(newTask("old-after-repair"), active.capability, { proxied }))
+      .toMatchObject({ status: 403, body: { code: "orchestrator_seat_revoked" } });
+  }
+  expect(world()).toEqual(before);
+  expect(await send(newTask("successor-after-repair"), successor.capability)).toMatchObject({ status: 200, by: "route" });
+});
+
 test("a dropped revocation row defers HTTP writes until repaired", async () => {
   const before = world();
   const repair = damageStoredRevocation(retired.id, value => { delete value.revokedAt; return value; });

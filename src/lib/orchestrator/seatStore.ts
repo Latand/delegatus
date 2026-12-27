@@ -611,7 +611,7 @@ function damagedRow(key: string, value: unknown, resolve: ProjectResolver): Seat
   const project = key.startsWith(SLOT_PREFIX.seats) ? key.slice(SLOT_PREFIX.seats.length) : row?.project;
   return { key, project: typeof project === "string" && project ? resolve(project) : null,
     conversationId: typeof row?.conversationId === "string" && row.conversationId.trim() ? row.conversationId : null,
-    seatEpoch: Number.isSafeInteger(row?.seatEpoch) ? row!.seatEpoch! : null };
+    seatEpoch: Number.isSafeInteger(row?.seatEpoch) && row!.seatEpoch! > 0 ? row!.seatEpoch! : null };
 }
 
 function reportUnreadable(damage: SeatRowDamage[]): readonly string[] {
@@ -939,7 +939,7 @@ export function setOrchestratorSeatWriteHookForTests(hook: ((phase: "in-lease") 
  * only the rows that changed are written, in one transaction.
  */
 export function mutateOrchestratorSeatStore<R>(
-  operation: (file: OrchestratorSeatFile) => SeatStoreMutation<R>,
+  operation: (file: OrchestratorSeatFile, damage: readonly SeatRowDamage[]) => SeatStoreMutation<R>,
   afterCommit?: (commit: SeatStoreCommit) => void,
 ): R {
   const filePath = orchestratorSeatsLegacyPath();
@@ -957,7 +957,7 @@ export function mutateOrchestratorSeatStore<R>(
     identity = state.snapshot.identity;
     readRevision = state.snapshot.revision;
     const working = workingCopy(state);
-    outcome = operation(working.file);
+    outcome = operation(working.file, state.view.damage);
     if (!outcome.write) return { records: [] };
     const patch = rowsPatch(state, working.file, working.keys);
     pending = { previous: state.view.file, file: working.file, addedRevocations: patch.addedRevocations };

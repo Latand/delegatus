@@ -650,9 +650,16 @@ export function seatTransitionBlocker(seat: OrchestratorSeat, dependencies: Seat
       : settlement.kind === "failed" ? ["failing", after(READ_FAILURE_GRACE_MS)]
         // An admission still committing its membership is a launch in progress.
         : settlement.admitting ? ["launching", null] : ["unknown", null];
-  return { clientRequestId: seat.intent.clientRequestId, seatEpoch: seat.seatEpoch, launchId: seat.intent.launchId,
+  // A reserved id alone can still be in dispatch. Only a materialized
+  // manual successor waiting behind an incumbent can be abandoned here.
+  const lateManual = settlement.kind === "settled" && !settlement.stranded && !!settlement.path?.trim()
+    && !!settlement.launchId && (!seat.intent.launchId || seat.intent.launchId === settlement.launchId)
+    && !seat.intent.automaticReplacement && !projectStartSeatOperation(seat.intent.clientRequestId)
+    && Date.parse(dependencies.now()) >= designationDeadline(seat)
+    && !!orchestratorSeatFor(seat.project).active?.conversationId;
+  return { clientRequestId: seat.intent.clientRequestId, seatEpoch: seat.seatEpoch, launchId: lateManual ? settlement.launchId : seat.intent.launchId,
     designatedAt: seat.designatedAt, automatic: !!seat.intent.automaticReplacement, state, clearsAt,
-    closable: !(deadline && deadline > Date.now()) && state !== "launching" && !(state === "unknown" && seat.intent.mode === "spawn") };
+    closable: lateManual || (!(deadline && deadline > Date.now()) && state !== "launching" && !(state === "unknown" && seat.intent.mode === "spawn")) };
 }
 
 function inProgressSeatResponse(seat: OrchestratorSeat, dependencies: SeatCommandDependencies): SeatCommandResult {
@@ -1621,7 +1628,11 @@ async function runOrchestratorSeatRequest(
 
   /* Spawn mode: a fresh orchestrator whose FIRST PROMPT is the mandate, so the
      durable launch receipt is the exactly-once delivery mechanism. */
-  const incumbent = orchestratorSeatFor(project).active;
+  const { active: incumbent, history } = orchestratorSeatFor(project);
+  if (history.some(({ seat }) => seat.intent.clientRequestId === clientRequestId && seat.intent.designationCancelled)) {
+    return { status: 409, body: { code: "seat_designation_cancelled", admission: "refused",
+      error: "The operator closed this designation. Start a new rotation with a fresh request key." } };
+  }
   if (incumbent && incumbent.intent.clientRequestId !== clientRequestId && rawBody.replaceIncumbent !== true) {
     /* HIGH 5 (#758 review): a fresh spawn-mode designation over a live seat is
        an ACCIDENTAL rotation — no handoff, no lineage notes, no stated intent —
@@ -1971,8 +1982,8 @@ export const STUCK_INTENT_REASON_MAX = 400;
  * Close a pending seat intent that holds the project's seat transitions, with
  * the caller's reason, in the process that owns the seat store. It is guarded
  * by the project, the pending intent's seatEpoch and its clientRequestId, and
- * refused while that intent's launch is live: a live launch seats or fails by
- * itself. A launch nothing dispatches is retired first under its own
+ * refused during dispatch. The operator can abandon a late manual handover
+ * after materialization. A launch nothing dispatches is retired first under its own
  * compare-and-set, so a replay that claimed it in the meantime keeps it.
  */
 export async function closeStuckSeatIntent(
@@ -2021,9 +2032,16 @@ export async function closeStuckSeatIntent(
   const live = () => refuse(409, "stuck_intent_launch_live",
     "the pending intent's launch is live or unreadable; it seats or fails by itself", { blockedBy: blockerOf() });
   let launchRetired: OrchestratorSeat["intent"]["launchRetired"];
+  let abandonedLaunch: string | undefined;
   try {
     const blocker = seatTransitionBlocker(pending, dependencies);
     if (!blocker.closable) return live();
+    if (blocker.state === "launching") {
+      // Cancel only the designation. The admitted launch keeps its receipt.
+      // Activation rechecks the pending slot under the same seat writer.
+      if (closer.kind !== "operator" || !blocker.launchId) return live();
+      abandonedLaunch = blocker.launchId;
+    }
     const settlement = () => dependencies.launchSettlement({ launchId: pending.intent.launchId, clientRequestId });
     if (blocker.state === "stranded") {
       if (!dependencies.retireStrandedLaunch) return live();
@@ -2040,7 +2058,8 @@ export async function closeStuckSeatIntent(
       else if (after.kind !== "failed") return live();
     }
   } catch (error) { return unreadable(error); }
-  const terminalized = failOrchestratorSeatIntent(project, clientRequestId, reason, dependencies.now(), undefined, launchRetired);
+  const terminalized = failOrchestratorSeatIntent(project, clientRequestId, reason, dependencies.now(), abandonedLaunch, launchRetired,
+    { expectedEpoch: seatEpoch, cancelDesignation: !!abandonedLaunch });
   if (!terminalized) return refuse(409, "stuck_intent_mismatch", "the pending seat intent changed before it could be closed");
   return { status: 200, body: { ok: true, closed: true, project, seat: terminalized.seat } };
 }

@@ -35,7 +35,7 @@ export interface SeatTransitionBlocker {
   automatic: boolean;
   state: "stranded" | "launching" | "unadmitted" | "failing" | "unknown";
   clearsAt: string | null;
-  /** No live launch holds it, so the operator, Legatus or the seat may close it with a reason. */
+  /** A closable launching intent is a late materialized manual replacement. Only the operator can close that case. */
   closable: boolean;
 }
 
@@ -68,6 +68,8 @@ export interface OrchestratorSeatIntent {
       guarded retirement of an undispatched reservation succeeded. Absent for
       every other terminal outcome, whatever its error text says. */
   launchRetired?: "unadmitted" | "stranded";
+  /** The operator cancelled this designation after its launch materialized. */
+  designationCancelled?: true;
 }
 
 /**
@@ -310,6 +312,7 @@ export function normalizeSeat(value: unknown): OrchestratorSeat | null {
           ...(intent.automaticReplacement.provisional === true ? { provisional: true as const } : {}),
           ...(intent.automaticReplacement.capacityPolicy === "headroom" || intent.automaticReplacement.capacityPolicy === "quota"
             ? { capacityPolicy: intent.automaticReplacement.capacityPolicy } : {}) } } : {}),
+      ...(intent.designationCancelled === true ? { designationCancelled: true as const } : {}),
       ...(intent.launchRetired === "unadmitted" || intent.launchRetired === "stranded" ? { launchRetired: intent.launchRetired } : {}),
     },
     designatedAt: seat.designatedAt,

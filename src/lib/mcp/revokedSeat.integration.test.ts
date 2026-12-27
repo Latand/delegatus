@@ -311,6 +311,26 @@ test.each([
   expect(await create(agents.worker)).toMatchObject({ ok: true });
 });
 
+test.each(["id", "lineage"])("replacing a damaged seat revokes its holder by %s and preserves handoff", async evidence => {
+  addStoredSeatRows([{ key: `seat:${PROJECT}`, value: evidence === "id" ? { conversationId: SUCCESSOR } : null }]);
+  const old = service(SUCCESSOR);
+  expect(await old.call("create_task", { project: OTHER })).toMatchObject({ code: "orchestrator_seat_authority_unavailable" });
+  seat(PROJECT, RETURNED, "repair-designation");
+  expect(await old.call("create_task", { project: OTHER })).toMatchObject({ code: "orchestrator_seat_revoked" });
+  expect(await old.call("send_message", { conversationId: WORKER, text: "Wrong target." })).toMatchObject({ code: "orchestrator_seat_revoked" });
+  expect(await old.call("send_message", { conversationId: RETURNED, text: "Handoff." })).toMatchObject({ ok: true });
+  expect(old.calls).toEqual(["send_message"]);
+  expect(await service(RETURNED).call("create_task", { project: PROJECT })).toMatchObject({ ok: true });
+});
+
+test("a newer seat clears its own older damaged revocation through either alias", async () => {
+  seat(PROJECT, RETIRED_ALIAS, "returned-under-alias");
+  damageStoredRevocation(RETIRED, row => ({ ...row, revokedAt: null }));
+  for (const id of [RETIRED, RETIRED_ALIAS]) {
+    expect(await service(id).call("create_task", { project: PROJECT })).toMatchObject({ ok: true });
+  }
+});
+
 test("a dropped seat row cannot stop a different project or release its retired seat", async () => {
   addStoredSeatRows([{ key: `seat:${OTHER}`, value: { project: OTHER, state: "active" } }]);
   expect(await service(SUCCESSOR).call("create_task", { project: PROJECT })).toMatchObject({ ok: true });

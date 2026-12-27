@@ -2045,7 +2045,7 @@ function digest(parts: readonly string[]): string {
 /** Projects worth checking: everyone with a seat, plus everyone with work and
     nobody to do it. A project with neither is not a project the tick has an
     opinion about. */
-export function seatTickProjects(sources: SeatTickSources): string[] {
+export function seatTickProjects(sources: SeatTickSources, visitTask?: (task: BoardTask) => void): string[] {
   const canonicalProject = seatProjectResolver();
   const projects = new Set(sources.activeSeats().map(canonicalOrchestratorProject));
   for (const pipeline of sources.pipelines()) {
@@ -2055,6 +2055,7 @@ export function seatTickProjects(sources: SeatTickSources): string[] {
   const linked = tasks.some((task) => task.machine) ? linkedContext() : null;
   for (const task of tasks) {
     if (linked && !runsHere(task, linked)) continue;
+    visitTask?.(task);
     if ((task.status === "inbox" || task.status === "assigned") && task.project) projects.add(canonicalProject(task.project));
   }
   return [...projects].sort();

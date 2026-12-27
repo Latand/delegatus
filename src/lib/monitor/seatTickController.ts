@@ -413,6 +413,10 @@ function completedSeatTickCard(tasks: readonly BoardTask[], project: string, car
   });
 }
 
+function instanceRef(ref: string, instance: string): string {
+  return `${ref}-${crypto.createHash("sha256").update(instance).digest("hex").slice(0, 32)}`;
+}
+
 /**
  * One board card per condition, found by its `monitor-ref:` line rather than by
  * a receipt — so the idempotency survives a restart, and an operator who edits
@@ -438,7 +442,7 @@ function completedSeatTickCard(tasks: readonly BoardTask[], project: string, car
 export function ensureSeatTickCard(project: string, card: SeatTickCard, at: string): boolean {
   // Authentication and automatic rotation notices are separate occurrences. An older owed card can
   // finish beside a newer incident without rewriting or closing its notice.
-  if ((card.kind === "auth-failed" || card.kind === "auto-rotation" || card.kind === "host-recovery" || card.kind === "disk-pressure" || card.kind === "memory-pressure") && card.instance) card = { ...card, ref: `${card.ref}-${crypto.createHash("sha256").update(card.instance).digest("hex").slice(0, 32)}` };
+  if ((card.kind === "auth-failed" || card.kind === "auto-rotation" || card.kind === "host-recovery" || card.kind === "disk-pressure" || card.kind === "memory-pressure") && card.instance) card = { ...card, ref: instanceRef(card.ref, card.instance) };
   /* The board file is resolved HERE, per call, rather than taken from the
      module-load default `mutateTasksFile` would otherwise use. That default is
      frozen the first time `@/lib/tasks/store` is imported anywhere in the
@@ -2539,12 +2543,14 @@ async function check(
   // Persist the obligation before touching the board. A refused write or
   // close retries on the next tick, including after a change of seat.
   const launchState = readState(canonical);
-  if (!legatus && (launch?.late || launchState.lateLaunchAlarm)) {
+  if (launch?.late || launchState.lateLaunchAlarm) {
     try {
       if (!launchState.lateLaunchAlarm) writeState(canonical, { ...launchState, lateLaunchAlarm: true });
-      const updated = ensureCard(canonical, { kind: "host-recovery", ref: "seat-successor-late",
+      // Service projects have no board of their own.
+      const updated = (dependencies.ensureCard ?? ensureSeatTickCard)(legatus ? "Delegatus" : canonical, {
+        kind: "host-recovery", ref: "seat-successor-late", instance: legatus ? canonical : undefined,
         state: launch?.late ? "open" : "resolved",
-        detail: launch?.late ? `The successor for seat epoch ${launch.epoch} is still pending after the designation wait. Wakes have resumed for the current orchestrator. Check the launch before retrying rotation.` : "",
+        detail: launch?.late ? `The ${legatus ? "Legatus " : ""}successor for seat epoch ${launch.epoch} is still pending after the designation wait. Wakes have resumed for the current orchestrator. If the incumbent cannot finish, the operator can close a settled manual replacement from the seat panel before retrying.` : "",
       }, new Date(sources.now()).toISOString());
       if (updated && !launch?.late) writeState(canonical, { ...readState(canonical), lateLaunchAlarm: undefined });
     } catch (error) {
@@ -3654,18 +3660,40 @@ export async function reconcileSeatTick(dependencies: SeatTickControllerDependen
   if (generation !== tickHost.__llvSeatTickGeneration) return [];
   followProjectSuccessions(dependencies.recordSuccessions);
   const records: SeatTickRunRecord[] = [];
-  const projects = new Set(requestedProjects?.map(canonicalOrchestratorProject) ?? seatTickProjects(sources));
-  // The damaged row may itself be the only reason to visit this project.
-  // Leave one repair notice on the board, including across restarts.
-  if (!requestedProjects) for (const { key, project } of seatRowAlerts()) {
-    try {
+  const repairCards: BoardTask[] = [];
+  const projects = new Set(requestedProjects?.map(canonicalOrchestratorProject) ?? seatTickProjects(sources, task => {
+    if (task.status !== "done" && task.details?.includes("monitor-ref: seat-row-repair-")) repairCards.push(task);
+  }));
+  // Reuse the roster's board snapshot so a repair can close its card after
+  // a restart, even if the damaged project has no active seat. An unavailable
+  // seat store proves no repair.
+  const alerts = requestedProjects ? null : seatRowAlerts();
+  if (alerts) {
+    const open = new Set<string>();
+    const ensure = dependencies.ensureCard ?? ensureSeatTickCard;
+    const at = new Date(sources.now()).toISOString();
+    for (const { key, project } of alerts) {
       const owner = project && !isLegatusProject(project) ? project : "Delegatus";
-      (dependencies.ensureCard ?? ensureSeatTickCard)(owner, {
-        kind: "host-recovery", ref: "seat-row-repair", instance: key, state: "open",
-        detail: `Orchestrator record ${key} cannot be read. Repair this row to restore verified write access for affected agents.`,
-      }, new Date(sources.now()).toISOString());
-    } catch (error) {
-      console.error("[seat tick] seat repair notice deferred", error instanceof Error ? error.name : "unknown");
+      const ref = instanceRef("seat-row-repair", key);
+      open.add(`${owner}:${ref}`);
+      try {
+        ensure(owner, { kind: "host-recovery", ref, state: "open",
+          detail: `Orchestrator record ${key} cannot be read. Repair this row to restore verified write access for affected agents.`,
+        }, at);
+      } catch (error) {
+        console.error("[seat tick] seat repair notice deferred", error instanceof Error ? error.name : "unknown");
+      }
+    }
+    for (const task of repairCards) {
+      const ref = taskMonitorRef(task);
+      if (!ref || !/^seat-row-repair-[a-f0-9]{32}$/.test(ref)) continue;
+      const owner = canonicalOrchestratorProject(task.project);
+      if (open.has(`${owner}:${ref}`)) continue;
+      try {
+        ensure(owner, { kind: "host-recovery", ref, state: "resolved", detail: "" }, at);
+      } catch (error) {
+        console.error("[seat tick] seat repair close deferred", error instanceof Error ? error.name : "unknown");
+      }
     }
   }
   // Recovery must settle a curator whose project no longer has a seat or open work.
