@@ -466,7 +466,7 @@ export async function initializeHotStateStoresAtStartup(
   options.onStep?.();
   flows.loadFlows();
   pipelines.loadPipelines();
-  await pipelines.loadArchivedPipelinesForListAsync();
+  // Archive consumers prepare their own verified snapshot on demand.
   workflows.loadWorkflows();
   options.onStep?.();
   // Requests consume the persisted narrow projections from their first call.

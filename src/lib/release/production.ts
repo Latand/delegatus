@@ -247,9 +247,13 @@ function mergeActive(lane: Pipeline): boolean {
 
 export function releaseControllerForSources(sources: SeatTickSources) {
   // The original preparation can retain a cancelled merge after ownership moves.
-  const lanes = async () => {
-    const archived = await sources.archivedPipelinesAsync?.();
-    const current = sources.pipelines();
+  const needsSuccessor = (lane: Pipeline) => (lane.state === "completed" || lane.state === "closed")
+    && lane.delivery && !lane.delivery.active;
+  const lanes = async (id?: string) => {
+    const live = id && sources.pipelines().find(lane => lane.id === id);
+    const direct = live && !needsSuccessor(live) ? [live] : null;
+    const archived = direct ? undefined : await sources.archivedPipelinesAsync?.();
+    const current = direct ?? sources.pipelines();
     let all: readonly ListLane[] | undefined;
     // Merge indexing needs only ownership. Fetch a release proof by id and
     // verify its selection again after any intervening forge requests.
@@ -263,7 +267,7 @@ export function releaseControllerForSources(sources: SeatTickSources) {
     let deliveryOwners: ReturnType<typeof indexMergeSuccessors> | undefined;
     const retained = () => all ??= [...current, ...(archived ?? sources.archivedPipelines())];
     const resolve = (lane: Pipeline, forForgeProof = false): Pipeline => {
-      if ((lane.state !== "completed" && lane.state !== "closed") || !lane.delivery || lane.delivery.active) return lane;
+      if (!needsSuccessor(lane)) return lane;
       const successor = mergeSuccessor(lane.state === "closed" ? { ...lane, state: "completed" } : lane,
         forForgeProof ? (deliveryOwners ??= indexMergeSuccessors(retained(), true)) : (owners ??= indexMergeSuccessors(retained())));
       return successor && canonicalOrchestratorProject(successor.project) === canonicalOrchestratorProject(lane.project)
@@ -416,7 +420,7 @@ export function releaseControllerForSources(sources: SeatTickSources) {
     create: createReleasePipeline,
     lookup: key => pipelineDeliveryLookup({ requestKey: key })?.id ?? null,
     pipeline: async id => {
-      const snapshot = await lanes();
+      const snapshot = await lanes(id);
       const saved = snapshot.find(id);
       const lane = saved ? snapshot.resolve(saved) : null;
       return lane ? { state: lane.state, merged: lane.merge?.state === "merged", mergeBy: lane.merge?.by,

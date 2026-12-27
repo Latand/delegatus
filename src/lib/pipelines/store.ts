@@ -1,4 +1,4 @@
-import { currentArchive, readArchive } from "./archiveReader";
+import { archiveEvidence, currentArchive, readArchive } from "./archiveReader";
 import type { ArchivedLane } from "./archiveList";
 import { issueDeliveryHoldsArchive } from "@/lib/forge/issueDelivery";
 import { loadTasksByIds } from "@/lib/tasks/store";
@@ -295,6 +295,13 @@ export type PipelineStartupOwnership = { id: string; attempts: Array<{ conversat
 type CompactPipelineEvidence = { key: string; ownership?: PipelineStartupOwnership; issue?: RegistryRecordIssue };
 type PreparedPipelineEvidence = { pipelines: Pipeline[]; ownership?: PipelineStartupOwnership[]; issues: RegistryRecordIssue[]; signature: string };
 let compactEvidence: CompactEvidenceCache<CompactPipelineEvidence> | undefined;
+export function compactPipelineRecord(record: unknown, collection: string): CompactPipelineEvidence {
+  const key = registryRecordKey(record);
+  return performanceSpans.sync("pipeline.validate", () => isPipeline(record))
+    ? { key, ownership: startupOwnership(record as Pipeline) }
+    : { key, issue: pipelineRecordIssue(record, collection) };
+}
+
 function startupOwnership(pipeline: Pipeline): PipelineStartupOwnership {
   const attempts = pipeline.runs.flatMap(run => run.attempts);
   return { id: pipeline.id,
@@ -372,12 +379,8 @@ async function preparePipelineEvidence(mode: "startup" | "health" | "ownership" 
     const pipelines: Pipeline[] = [];
     const issues: RegistryRecordIssue[] = [];
     if (mode !== "startup") {
-      const prepared = await readCompactPipelineEvidence(stateDatabaseFile(), compactEvidence, (record, collection) => {
-        const key = registryRecordKey(record);
-        return performanceSpans.sync("pipeline.validate", () => isPipeline(record))
-          ? { key, ownership: startupOwnership(record as Pipeline) }
-          : { key, issue: pipelineRecordIssue(record, collection) };
-      }, budget);
+      const prepared = await readCompactPipelineEvidence(filename, compactEvidence, compactPipelineRecord, budget,
+        archiveEvidence<CompactPipelineEvidence>(filename, { kind: "ownership" }, budget), true);
       assertPipelineEvidenceBudget(budget);
       if (prepared) {
         const identities = new Set<string>();

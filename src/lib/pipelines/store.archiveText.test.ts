@@ -6,7 +6,7 @@ import path from "node:path";
 import { Database } from "bun:sqlite";
 import { cacheSizes } from "@/lib/cacheTelemetry";
 import { doneCandidates } from "@/lib/done/candidates";
-import { archiveSettledPipelines, assertPipelineListsReadable, buildPipeline, findPipelineRecord, loadArchivedPipelinesForList, loadArchivedPipelinesForListAsync, savePipelines } from "./store";
+import { loadPipelineOwnershipForStartupAsync, pipelineRegistryHealth, archiveSettledPipelines, assertPipelineListsReadable, buildPipeline, findPipelineRecord, loadArchivedPipelinesForList, loadArchivedPipelinesForListAsync, savePipelines } from "./store";
 
 const spec = (id: string) => `lane spec ${id} `.padEnd(12_000, "s");
 const prompt = (id: string) => `stage prompt ${id} `.padEnd(6_000, "p");
@@ -140,8 +140,11 @@ test("the Done title stays with its snapshot across a rewrite", async () => {
   }
 });
 
-test("a cold archive race and malformed JSON cannot publish partial lists", async () => {
+test("cold and warm archive races and malformed JSON cannot publish partial lists", async () => {
   const prior = process.env.LLV_STATE_DIR;
+  const { closeIdleArchiveHelper } = await import("./archiveReader");
+  const owner = process.env.LLV_STATE_OWNER;
+  process.env.LLV_STATE_OWNER = "viewer";
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "archive-race-"));
   process.env.LLV_STATE_DIR = root;
   try {
@@ -149,13 +152,45 @@ test("a cold archive race and malformed JSON cannot publish partial lists", asyn
     await archiveSettledPipelines(Date.parse("2026-08-01T00:00:00Z"));
     const db = new Database(path.join(root, "state.sqlite"));
     try {
-      const pending = loadArchivedPipelinesForListAsync();
+      const { GET } = await import("@/app/api/pipelines/route");
+      const { NextRequest } = await import("next/server");
+      const { boardLaneLocations } = await import("@/lib/orchestrator/boardReportRun");
+      const page = () => GET(new NextRequest("http://127.0.0.1/api/pipelines?includeClosed=true&limit=5"));
       const original = db.query<{ value_json: string }, []>("SELECT value_json FROM state_rows WHERE collection='pipelines_archive' AND row_key='first'").get()!;
       const write = db.query("UPDATE state_rows SET value_json=? WHERE collection='pipelines_archive' AND row_key='first'");
+      for (const phase of ["cold", "warm"]) {
+        if (phase === "warm") write.run(original.value_json);
+        const pending = loadArchivedPipelinesForListAsync();
+        const before = page();
+        write.run(JSON.stringify({ ...JSON.parse(original.value_json), branch: `pipeline/${phase}-first`, task: phase }));
+        expect(() => loadArchivedPipelinesForList()).toThrow();
+        const joined = loadArchivedPipelinesForListAsync();
+        const after = page();
+        const [first, second, left, right] = await Promise.all([pending, joined, before, after]);
+        expect(first).toBe(second);
+        expect(first[0]!.task).toBe(phase);
+        const board = (rows: typeof first | ReturnType<typeof lane>[]) => boardLaneLocations([], [], rows, () => true, dir => dir);
+        expect(board(first)).toEqual(board([findPipelineRecord("first")!, findPipelineRecord("second")!]));
+        for (const response of [left, right]) {
+          expect(response.status).toBe(200);
+          expect((await response.json()).pipelines).toMatchObject([{ id: "first", task: phase }, { id: "second" }]);
+        }
+      }
       write.run(original.value_json);
-      await expect(pending).rejects.toThrow("snapshot changed");
       const list = await loadArchivedPipelinesForListAsync();
       expect(list).toHaveLength(2);
+      const helpers = await import("@/lib/helperLease");
+      const input = helpers.leasedHelperInput;
+      const changeEachFill = spyOn(helpers, "leasedHelperInput").mockImplementation(child => {
+        write.run(original.value_json);
+        return input(child);
+      });
+      try {
+        write.run(original.value_json);
+        await expect(loadArchivedPipelinesForListAsync()).rejects.toThrow("snapshot changed");
+        expect(changeEachFill).toHaveBeenCalledTimes(2);
+        expect(() => loadArchivedPipelinesForList()).toThrow();
+      } finally { changeEachFill.mockRestore(); }
       write.run("{}");
       expect((await loadArchivedPipelinesForListAsync()).map(lane => lane.id)).toEqual(["second"]);
       expect(() => assertPipelineListsReadable()).toThrow("cannot verify");
@@ -172,10 +207,12 @@ test("a cold archive race and malformed JSON cannot publish partial lists", asyn
       expect(await loadArchivedPipelinesForListAsync()).toEqual([list[1]!]);
     } finally { db.close(); }
   } finally {
+    await closeIdleArchiveHelper();
+    if (owner === undefined) delete process.env.LLV_STATE_OWNER; else process.env.LLV_STATE_OWNER = owner;
     if (prior === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = prior;
     fs.rmSync(root, { recursive: true, force: true });
   }
-});
+}, 20_000);
 
 test("Done, cleanup and board facts agree with complete generated records", async () => {
   const { finishedWorkIndex } = await import("@/lib/attention/finishedWork");
@@ -216,6 +253,44 @@ test("Done, cleanup and board facts agree with complete generated records", asyn
     expect(facts(compact)).toEqual(facts(full));
     expect(JSON.stringify(compact)).not.toContain("stage prompt");
     expect(JSON.stringify(compact)).not.toContain("lane spec");
+  } finally {
+    if (prior === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = prior;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test.each(["health", "ownership"])("cold %s and a new archive entry need no full server decodes", async first => {
+  const prior = process.env.LLV_STATE_DIR;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "archive-health-"));
+  process.env.LLV_STATE_DIR = root;
+  try {
+    const { GET } = await import("@/app/api/files/route");
+    const health = async () => {
+      const response = await GET(new Request("http://127.0.0.1/api/files?view=storage-health"));
+      expect(response.status).toBe(200);
+      return (await response.json()).registryIssues;
+    };
+    savePipelines(["valid", "malformed", "future"].map(lane));
+    const archive = () => archiveSettledPipelines(Date.parse("2026-08-01T00:00:00Z"));
+    await archive();
+    const db = new Database(path.join(root, "state.sqlite"));
+    try {
+      const write = db.query("UPDATE state_rows SET value_json=? WHERE collection='pipelines_archive' AND row_key=?");
+      write.run(JSON.stringify({ id: "malformed", spec: spec("malformed") }), "malformed");
+      write.run(JSON.stringify({ ...lane("future"), state: "future" }), "future");
+      const expected = pipelineRegistryHealth();
+      expect(expected.map(issue => issue.reason).sort()).toEqual(["malformed", "unknown-but-preserved"]);
+      for (const ids of [["valid"], ["valid", "added"]]) {
+        if (ids.length > 1) { savePipelines([lane("added")]); expect(await archive()).toBe(1); }
+        const parse = spyOn(JSON, "parse");
+        try {
+          if (first === "health") expect(await health()).toEqual(expected);
+          expect(await loadPipelineOwnershipForStartupAsync()).toEqual(ids.map(id => ({ id, attempts: [], survivors: [] })));
+          expect(await health()).toEqual(expected);
+          expect(parse.mock.calls.filter(([raw]) => typeof raw === "string" && raw.includes("lane spec "))).toHaveLength(0);
+        } finally { parse.mockRestore(); }
+      }
+    } finally { db.close(); }
   } finally {
     if (prior === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = prior;
     fs.rmSync(root, { recursive: true, force: true });

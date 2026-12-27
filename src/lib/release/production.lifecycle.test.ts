@@ -790,3 +790,12 @@ test("release successor lookup hydrates the selected archived owner", async () =
   expect(await projected.ports.pipeline(h.parent.id)).toEqual(await h.ports.pipeline(h.parent.id));
   expect(await projected.ports.pipeline(h.child.id)).toMatchObject({ merged: true, mergeCommit: head });
 });
+
+test("a running release lane can reconcile while the archive is unavailable", async () => {
+  const running = lane("running-release");
+  running.state = "running";
+  const adapter = capture({ pipelines: () => [running],
+    archivedPipelinesAsync: async () => { throw new Error("archive unavailable"); } });
+  expect(await adapter.ports.pipeline(running.id)).toMatchObject({ state: "running" });
+  await expect(Promise.resolve(adapter.ports.pipeline("missing"))).rejects.toThrow("archive unavailable");
+});
