@@ -393,11 +393,21 @@ function installTool(directory: string, name: string, body = "exit 0"): Record<s
   return { PATH: `${directory}:${process.env.PATH ?? ""}` };
 }
 
+// Concurrent commit scans should exercise the local lock without competing
+// with other fixtures or a real publication. Keep stderr assertions strict.
+function fixtureSlot(): string {
+  const directory = mkdtempSync(join(tmpdir(), "llv-privacy-slot-"));
+  temporaryDirectories.push(directory);
+  return directory;
+}
+
 async function runGateArguments(arguments_: string[], environment: Record<string, string> = {}, cwd = join(import.meta.dir, "..")) {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...environment, NO_COLOR: "1" };
+  if (arguments_.includes("--check-commits")) env.LLV_GATE_LOCK_DIR = fixtureSlot();
   return runPrivacyTestProcess({
     cmd: [process.execPath, gate, ...arguments_],
     cwd,
-    env: { ...process.env, ...environment, NO_COLOR: "1" },
+    env,
     stderr: "pipe",
     stdout: "pipe",
   });
@@ -4997,7 +5007,8 @@ describe("mergeBoundaryReview", () => {
       const result = await runPrivacyTestProcess({
         cmd: [process.execPath, join(scripts, "privacy-publication-gate.ts"), "--require-known-values",
           "--check-commits", "--base", "main", ...flags], cwd: repo, stdout: "pipe", stderr: "pipe",
-        env: { ...process.env, LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: catalog, LLV_PRIVACY_KNOWN_VALUES_FILE: "",
+        env: { ...process.env, LLV_GATE_LOCK_DIR: fixtureSlot(),
+          LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: catalog, LLV_PRIVACY_KNOWN_VALUES_FILE: "",
           LLV_PRIVACY_KNOWN_VALUES: raw, LLV_PRIVACY_KNOWN_VALUES_FORMAT: "plain",
           LLV_REPOSITORY_PUBLICATION_IDENTITY: JSON.stringify({ policy: "repository", env: {
             GIT_AUTHOR_NAME: other.name, GIT_AUTHOR_EMAIL: other.email,
