@@ -290,6 +290,13 @@ export function useLogTail(file: FileEntry | null, pausedInput = false, cap = 25
     hasMoreRef.current = cached?.hasMore ?? false;
     sizeRef.current = cached?.size ?? file?.size ?? 0;
     tickTimeRef.current = cached?.tickTime ?? null;
+    /* Another pane on this transcript can store its tail between the render
+       above and this effect: a seat moving onto the loaded board does. The
+       replay of those rows appends none, so they are shown here. */
+    if (cached && path) {
+      setView((prev) => (prev.path !== path || prev.win === cached.win ? prev
+        : { ...prev, win: cached.win, size: cached.size, hasMore: cached.hasMore, tickTime: cached.tickTime, loading: false }));
+    }
   }, [path]);
 
   /* Forward polling rides the shared log bus: one batched request per tick

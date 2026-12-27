@@ -221,3 +221,26 @@ test("a catalog catch-up during idle heartbeats still rejects a later truncated 
   mount(at(size - 1));
   expect(dom.document.querySelector("output")?.textContent).toBe("");
 });
+
+test("a pane that mounts while another pane on the same transcript gets its first rows shows them too", async () => {
+  const file = entry("/project-a/moving-pane.jsonl");
+  const chunk = { data: "first\nsecond\n", start: 0, offset: 13, size: 13 } as LogChunk;
+  const host = dom.document.createElement("div");
+  dom.document.body.appendChild(host);
+  const root = createRoot(host as unknown as Element);
+  roots.push(root);
+  function Moved() {
+    /* The pane has rendered with nothing kept, and its own effects have not run. */
+    useLayoutEffect(() => { leaving.onChunk(chunk); }, []);
+    return <Probe file={file} />;
+  }
+  flushSync(() => root.render(<Probe key="leaving" file={file} />));
+  const leaving = await waitForSubscriber(file.path);
+  flushSync(() => root.render(<Moved key="arriving" />));
+  const arriving = await waitForSubscriber(file.path);
+  expect(arriving).not.toBe(leaving);
+  deliver(arriving, chunk);
+  expect(host.textContent).toBe("first|second");
+  deliver(arriving, { data: "third\n", start: 13, offset: 19, size: 19 } as LogChunk);
+  expect(host.textContent).toBe("first|second|third");
+});

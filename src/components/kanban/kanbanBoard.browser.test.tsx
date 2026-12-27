@@ -799,7 +799,7 @@ describe("a replace refused by a stuck pending intent says what holds the seat",
             const card = page.locator(`[data-mobile2-seat-card="${project}"]`);
             await card.waitFor({ timeout: 30_000 });
             await card.locator("[data-mobile2-open=seat]").first().click();
-          }
+          } else await page.locator("[data-kanban-board]").waitFor({ timeout: 30_000 });
           const surface = page.locator(phone ? "[data-mobile2-sheet='seat']" : "[data-kanban-seat] [data-orchestrator-panel]");
           await surface.waitFor({ timeout: 30_000 });
           await surface.locator("[data-orchestrator-rotate]").first().click();
