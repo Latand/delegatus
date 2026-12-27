@@ -6,6 +6,7 @@ import path from "node:path";
 import { expect, test } from "bun:test";
 import { captureProcessIdentity, processIdentityStatus } from "../src/lib/processIdentity";
 import { ownFixtureTree } from "../src/lib/testing/fixtureProcess";
+import { loginServiceHost, renderLoginService, runServiceCommand } from "./login-service.mjs";
 import { restartIntentFile, writeRestartIntent } from "./restart-intent.mjs";
 import {
   BROKEN_HOST, RECORD_LINUX_FIXTURE_PROCESS, STUB_HOST, STUB_NEXT, availablePort, children, git, install, readRecord, recordFixtureAgent, registerSelfUpdateCleanup, release, request, served, socketAnswers, start, stateText, stopFixtureLauncher, trackFixtureProcesses, until,
@@ -520,6 +521,53 @@ test.skipIf(!["darwin", "linux"].includes(process.platform))("a service restart 
   expect(existsSync(intent)).toBe(false);
   expect(processIdentityStatus(identity)).toBe("alive");
   expect(existsSync(flushed)).toBe(false);
+
+  // Use the packaged command with each manager protocol. Only the fixture
+  // manager sends TERM, and only to the launcher this test just started.
+  for (const platform of ["linux", "darwin"] as const) {
+    running = await start(fixture);
+    const home = fixture.env.HOME!;
+    const file = platform === "linux" ? path.join(home, ".config/systemd/user/delegatus.service")
+      : path.join(home, "Library/LaunchAgents/org.delegatus.server.plist");
+    mkdirSync(path.dirname(file), { recursive: true });
+    mkdirSync(path.join(fixture.checkout, "dist/standalone"), { recursive: true });
+    writeFileSync(path.join(fixture.checkout, "dist/standalone/server.js"), "");
+    writeFileSync(file, renderLoginService({ platform, root: fixture.checkout, bun: process.execPath,
+      port: 9123, env: {}, home }));
+    const managerPid = readRecord(fixture.state).launcher.pid;
+    const mutations: string[] = [];
+    const host: ReturnType<typeof loginServiceHost> = {
+      ...loginServiceHost(), platform, home, accountHome: home, uid: 501, temp: fixture.env.TMPDIR!,
+      wsl: () => null, container: false, env: fixture.env,
+      run: async (command, args) => {
+        const action = command === "systemctl" ? args[1]! : args[0]!;
+        let stdout = "";
+        if (action === "show") stdout = `LoadState=loaded\nFragmentPath=${file}\nActiveState=active\nMainPID=${managerPid}\n`;
+        if (action === "list") stdout = `{ "PID" = ${managerPid}; }`;
+        if (["restart", "bootout", "bootstrap"].includes(action)) {
+          mutations.push(action);
+          if (action !== "bootstrap") {
+            expect(existsSync(intent)).toBeTrue();
+            running.child.kill("SIGTERM");
+            expect(await settled).toEqual([0, null]);
+          }
+        }
+        return { code: 0, stdout, stderr: "" };
+      },
+    };
+    settled = once(running.child, "close");
+    const dotGit = path.join(fixture.checkout, ".git");
+    const hidden = path.join(fixture.root, "fixture-git");
+    renameSync(dotGit, hidden);
+    try {
+      expect(await runServiceCommand(["restart"], { root: fixture.checkout, host })).toBe(0);
+    } finally { renameSync(hidden, dotGit); }
+    expect(mutations).toEqual(platform === "linux" ? ["restart"] : ["bootout", "bootstrap"]);
+    expect(running.output()).toContain("Service restart (configuration)");
+    expect(existsSync(intent)).toBeFalse();
+    expect(processIdentityStatus(identity)).toBe("alive");
+    expect(existsSync(flushed)).toBeFalse();
+  }
 
   /* `service stop`: the same signal with no intent is a full stop. */
   running = await start(fixture);

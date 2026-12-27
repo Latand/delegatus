@@ -93,6 +93,7 @@ Options:
 
 Commands:
   service install [--port <n>]  Start Delegatus at login (opt-in)
+  service restart      Apply login service changes and keep running agents
   service stop         Stop the login service and its agents
   service remove       Remove the login service
   stop --all           Stop the Viewer, the runtime host and every agent
@@ -155,6 +156,7 @@ Commands:
 
 Команди:
   service install [--port <n>]  Запускати Delegatus під час входу
+  service restart      Застосувати зміни служби зі збереженням агентів
   service stop         Зупинити службу входу та її агентів
   service remove       Видалити службу входу
   stop --all           Зупинити Viewer, runtime host і кожен хост агента,

@@ -3114,6 +3114,7 @@ class Checkout:
                       "outcome": None, "placement": None, "diagnostics": []}
         self.relocation = relocation
         restart_intent = None
+        stop_pending = False
         try:
             # An incomplete final census cannot authorize stopping the service.
             # This conservative boundary precedes census observation. A matching
@@ -3144,7 +3145,14 @@ class Checkout:
             relocation["restartIntent"] = restart_intent["requestId"]
             # Marked before submission: a submission that times out may still stop.
             relocation["stopSubmitted"] = True
-            self.command(["systemctl", "--user", "--no-block", "stop", self.unit])
+            stop_pending = True
+            try:
+                self.command(["systemctl", "--user", "--no-block", "stop", self.unit])
+            except RuntimeError:
+                # The manager returned a refusal. A timeout instead leaves the
+                # job unresolved and TERM may still reach the old launcher.
+                stop_pending = False
+                raise
             # The Viewer can admit a standalone merger between the final
             # census and systemd receiving the stop. Reconcile the durable
             # registry once more while the named stop is pending; keep the
@@ -3153,6 +3161,7 @@ class Checkout:
                 if self.jobs() or self.active_state() not in ["inactive", "failed"]:
                     raise RuntimeError("named stop pending")
             retry(stopped, self.clock, STOP_SETTLE)
+            stop_pending = False
             # Admission is closed only after stop settlement. Reconcile once
             # more before starting the successor so a receipt written after
             # the first census is durably captured.
@@ -3202,7 +3211,7 @@ class Checkout:
             relocation["diagnostics"].append("relocation:" + type(error).__name__)
             relocation["outcome"] = relocation["outcome"] or "stop-incomplete"
         finally:
-            if restart_intent is not None:
+            if restart_intent is not None and not stop_pending:
                 withdraw_restart_intent(self.record_file, restart_intent)
             if relocation["stopSubmitted"]:
                 relocation["stopOutcome"] = relocation["outcome"]

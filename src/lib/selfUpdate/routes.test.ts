@@ -2640,7 +2640,7 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
       .toMatchObject({ state: "accepted", deploymentId, replayed: true });
   });
 
-  test.each(["accepted", "refused", "overlap"])("legacy service with an existing built pointer handles %s handoff without an apply intent", async outcome => {
+  test.each(["accepted", "refused", "timeout", "overlap"])("legacy service with an existing built pointer handles %s handoff without an apply intent", async outcome => {
     const h = harness(); const record = JSON.parse(readFileSync(h.recordFile, "utf8"));
     record.launcher.bootEpoch = "fixture-boot";
     writeFileSync(h.recordFile, JSON.stringify(record));
@@ -2664,7 +2664,10 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
       run: action => {
         expect(existsSync(restartFile)).toBe(true);
         if (outcome === "refused") throw new Error("manager unavailable");
-        runInstallAction(action, args => calls.push(args), undefined, { root: checkout, launcherPid: record.launcher.pid }, () => true);
+        runInstallAction(action, args => {
+          calls.push(args);
+          if (outcome === "timeout") throw Object.assign(new Error("manager timeout"), { code: "ETIMEDOUT" });
+        }, undefined, { root: checkout, launcherPid: record.launcher.pid }, () => true);
       }, entry: () => join(checkout, "bin", "cli.mjs"),
     };
     h.service.stop(); h.service = new SelfUpdateService(h.deps); setSelfUpdateServiceForTests(h.service);
@@ -2689,8 +2692,10 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
       expect(existsSync(record.releasePointer)).toBe(false);
       return;
     }
-    expect(result).toEqual({ ok: true });
+    if (outcome === "timeout") expect(result).toMatchObject({ ok: false, status: 503 });
+    else expect(result).toEqual({ ok: true });
     expect(consumeRestartIntent(restartFile, record.launcher)?.reason).toBe("service-update");
+    expect(consumeRestartIntent(restartFile, record.launcher)).toBeNull();
     expect(calls[0]?.slice(-4)).toEqual(["systemctl", "--user", "restart", "delegatus.service"]);
     expect(JSON.parse(readFileSync(join(h.deps.dir, "apply.json"), "utf8"))).toMatchObject({ state: "switching", target: tipSha, rollbackPointer: null,
       rollbackWebRevision: firstSha.slice(0, 7), rollbackHostRevision: firstSha.slice(0, 7), externalRestart: true });

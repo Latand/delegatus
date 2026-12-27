@@ -523,13 +523,27 @@ for (const name of ["LLV_STATE_DIR", "DELEGATUS_STATE_DIR", "XDG_CONFIG_HOME", "
   expect(f.calls).toEqual([]); expect(existsSync(f.file)).toBe(false);
 });
 
+test.each(["linux", "darwin"] as const)("%s refuses a configuration restart for another launcher", async platform => {
+  const f = fixture(platform);
+  expect(await f.run()).toBe(0);
+  const config = cliRuntimeHostConfig(f.root, { env: f.host.env, home: f.home });
+  const dir = path.join(config.stateDirectory, "self-update");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, `launcher-${config.installId}.json`), JSON.stringify({ socket: config.socketPath,
+    launcher: { pid: 999999, startIdentity: "stale", bootEpoch: "old" } }));
+  f.calls.length = 0;
+  expect(await f.run(["restart"])).toBe(1);
+  expect(f.mutations()).toEqual([]);
+  expect(readdirSync(dir)).toHaveLength(1);
+});
+
 test("changing a running service rewrites and reloads without restarting it", async () => {
   const f = fixture(); await f.run(); f.calls.length = 0;
   const bun = path.join(f.base, "new bun"); writeFileSync(bun, ""); f.host.bun = bun;
   expect(await f.run()).toBe(0);
   expect(f.mutations().map(args => args[1])).toEqual(["daemon-reload"]);
   expect(readFileSync(f.file, "utf8")).toContain(bun);
-  expect(f.output.join("\n")).toContain("next start");
+  expect(f.output.join("\n")).toContain("delegatus service restart");
 });
 
 test("Linux install refuses conflicting retained priority and confirms both loaded units on reinstall", async () => {

@@ -80,6 +80,10 @@ before writing the service file; log in to the desktop and repeat
 
 Ctrl-C, `delegatus service stop`, and removing the login service stop the
 installation's agents. The launcher logs how many agents it stopped.
+After changing the login service configuration, use `delegatus service restart`.
+It verifies the service manager PID against the running launcher before asking
+systemd or launchd to apply the change. A direct manager stop sends the same
+signal as a full shutdown.
 Viewer restarts and release handoffs preserve agent sessions. So does a
 service restart Delegatus issues itself, such as a deploy moving the service
 into its CPU slice: before it stops the unit, it writes a short-lived restart

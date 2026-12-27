@@ -76,3 +76,19 @@ export function consumeRestartIntent(file, launcher, now = Date.now()) {
   rmSync(file, { force: true });
   return intent;
 }
+
+/** Losing the manager client does not cancel a job it already submitted. */
+export function managerOutcomeUnknown(error) {
+  return error?.killed === true || error?.code === "ETIMEDOUT" || error?.name === "TimeoutError"
+    || error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" || !!error?.signal;
+}
+
+/** Preserve a timeout or interrupted client across the synchronous manager
+ * boundary. A definite refusal lets the issuer withdraw its own intent. */
+export function checkManagerSubmission(result) {
+  if (result.status === 0 && !result.error) return;
+  if (managerOutcomeUnknown(result.error) || result.signal || result.status === null && !result.error) {
+    throw Object.assign(new Error("Service manager submission outcome unknown"), { killed: true });
+  }
+  throw new Error("The user service manager did not accept the launcher action");
+}

@@ -291,7 +291,11 @@ async function recoverService(file) {
   try { await recoverPlannedService(JSON.parse(readFileSync(file, "utf8"))); }
   finally { rmSync(file, { force: true }); }
 }
-export async function recoverPlannedService(plan, proven = unitRunsLauncher) {
+/** @param {any} plan
+ * @param {typeof unitRunsLauncher} [proven]
+ * @param {(command: string, args: string[], options: {timeout: number, stdio: "ignore"}) => {status: number | null, error?: Error, signal?: string | null}} [submit]
+ */
+export async function recoverPlannedService(plan, proven = unitRunsLauncher, submit = spawnSync) {
   const name = basename(plan.requestFile);
   if (!/^request(?:-[^/\\]+)?\.json$/.test(name) || !SERVICE_UNIT.test(plan.unit) || typeof plan.root !== "string") throw new Error("Invalid recovery plan");
   const directory = dirname(plan.requestFile);
@@ -320,13 +324,16 @@ export async function recoverPlannedService(plan, proven = unitRunsLauncher) {
   // well: the unit is restarted only on proof that it runs this launcher.
   if (!proven(plan.unit, plan.root, intent.launcherPid)) throw new Error("The service is not proven to run this launcher; custody is retained");
   // A restart keeps the agents: name the launcher being stopped first.
-  const { withdrawRestartIntent, writeRestartIntent } = await import("./restart-intent.mjs");
+  const { checkManagerSubmission, managerOutcomeUnknown, withdrawRestartIntent, writeRestartIntent } = await import("./restart-intent.mjs");
   const restartIntentPath = join(directory, name.replace(/^request/, "restart-intent"));
   const restartIntent = writeRestartIntent(restartIntentPath, owner.launcher, "rollback-recovery", 90_000);
-  let restart;
-  try { restart = spawnSync("systemctl", ["--user", "restart", plan.unit], { timeout: 30_000, stdio: "ignore" }); }
-  finally { withdrawRestartIntent(restartIntentPath, restartIntent.requestId); }
-  if (restart.status !== 0) throw new Error("Service recovery was refused; custody is retained");
+  try {
+    checkManagerSubmission(submit("systemctl", ["--user", "restart", plan.unit], { timeout: 30_000, stdio: "ignore" }));
+  } catch (error) {
+    if (!managerOutcomeUnknown(error)) withdrawRestartIntent(restartIntentPath, restartIntent.requestId);
+    throw error;
+  }
+  // TERM consumes the intent. A successful client may still precede TERM.
   const deadline = Date.now() + 60_000;
   while (Date.now() < deadline) {
     const current = read(applyFile); const record = read(recordFile);

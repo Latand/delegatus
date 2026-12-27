@@ -5,7 +5,7 @@ import { checkoutAdmission } from "./deploymentAdmission";
 import { assertApprovedRevision, DeploymentRevisionRefused, isRevisionPrefix } from "@/lib/runtime/canonicalRevision";
 import { resolveTrackedRevision } from "./git";
 import { prepareLauncherCredentials, releaseLauncherCredentials } from "../../../bin/launcher-credentials.mjs";
-import { restartIntentFile, withdrawRestartIntent, writeRestartIntent } from "../../../bin/restart-intent.mjs";
+import { managerOutcomeUnknown, restartIntentFile, withdrawRestartIntent, writeRestartIntent } from "../../../bin/restart-intent.mjs";
 import { cliRuntimeHostConfig } from "../../../bin/server-runtime.mjs";
 /* The self-update service (#2007): one per web process, behind the Update
    surface's routes. It holds the update check, and either the checkout
@@ -2195,9 +2195,13 @@ export class SelfUpdateService {
           try {
             if (this.deps.install) this.deps.install.run(action, recovery);
             else runInstallAction(action, undefined, recovery, { root, launcherPid: record.launcher.pid });
-          } catch {
-            rmSync(file, { force: true });
-            return refuse(503, "cannot-restart", "The service recovery was not accepted; update custody is retained");
+          } catch (error) {
+            // A queued helper still needs its plan. Observe the same bounded
+            // settlement after losing the submission reply.
+            if (!managerOutcomeUnknown(error)) {
+              rmSync(file, { force: true });
+              return refuse(503, "cannot-restart", "The service recovery was not accepted; update custody is retained");
+            }
           }
           // The helper runs outside this service's unit and completes even
           // after this Viewer exits. A surviving caller reads its settlement.
@@ -2257,6 +2261,11 @@ export class SelfUpdateService {
         runInstallAction(action, undefined, undefined, root ? { root, launcherPid: record?.launcher.pid } : undefined);
       }
     } catch (error) {
+      if (restart && managerOutcomeUnknown(error)) {
+        // The helper may already be queued. Keep its trial and apply custody
+        // until the replacement launcher reconciles the handoff.
+        return refuse(503, "cannot-restart", "Service restart outcome unknown. Update custody is retained");
+      }
       if (restart) withdrawRestartIntent(restart.file, restart.requestId);
       if (record && action.id === "restart-service") {
         this.apply.restoreUntaken(record);

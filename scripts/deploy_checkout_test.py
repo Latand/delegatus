@@ -1756,6 +1756,8 @@ class CheckoutIntegration(unittest.TestCase):
                     result = deploy.run_switch(self.adapter, TARGET, samples=1, interval=0, timeout=2)
                 self.assertEqual(result["relocation"]["stopSubmitted"], stop_may_have_run, result)
                 if stop_may_have_run:
+                    pending = json.loads(deploy.restart_intent_file(self.record_file).read_text())
+                    self.assertEqual(pending, self.intents_at_stop[0])
                     cuts = {row["conversationId"]: row for row in self.read_merger_cuts()}
                     self.assertEqual(cuts[conversation]["admissionProof"], "fresh-cut-v1")
                     self.assertEqual(cuts["conversation_previous_merger"], json.loads(prior)[0])
@@ -3611,6 +3613,7 @@ except BlockingIOError:
         self.relocating()
         self.stop_refused = True
         result = deploy.run_switch(self.adapter, TARGET, samples=3, interval=2, timeout=5)
+        self.assertFalse(deploy.restart_intent_file(self.record_file).exists())
         self.assertEqual(self.service_commands(), ["stop", "start"])
         self.assertTrue(self.active)
         self.assertEqual(result["relocation"]["outcome"], "stop-incomplete")

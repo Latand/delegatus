@@ -107,7 +107,13 @@ for (const engine of ["codex", "claude"] as const) {
       const target = { stageId: "build", attempt: 1, launchId, conversationId, agentPath: artifactPath, paneId: null };
       let authorized = true;
       const refused = await engineModule.stopPipelineStageAgent(target, {
-        pause: true, termination: { persistCapturedTree: async () => { authorized = false; return true; } },
+        pause: true, termination: {
+          persistCapturedTree: async () => { authorized = false; return true; },
+          stopScope: async (_scope, options) => {
+            authorized = false;
+            options.authorize();
+          },
+        },
         eligible: () => authorized,
       });
       expect(refused.outcome).toBe("failed");
@@ -117,7 +123,7 @@ for (const engine of ["codex", "claude"] as const) {
       const paused = await patchPipeline(lane.id, { action: "pause" }, h.ports);
       expect(paused.pipeline?.stateDetail).toContain("host stopped");
       expect(paused.pipeline?.runs[0]!.attempts[0]!.suspension).toMatchObject({ hostResident: true, stoppedAt: expect.any(String) });
-      expect(sequence).toEqual(["terminate", "scope", "withdraw"]);
+      expect(sequence).toEqual(exited ? ["scope", "withdraw"] : ["terminate", "scope", "withdraw"]);
       expect(processIdentityMayRun(identity)).toBeFalse();
       expect(processIdentityMayRun(tool)).toBeFalse();
       expect(processIdentityMayRun(peerIdentity)).toBeTrue();

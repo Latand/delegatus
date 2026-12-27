@@ -40,7 +40,7 @@ fs.writeFileSync(HOST, [
   "import { spawn } from 'node:child_process';",
   "import fs from 'node:fs';",
   "const [, , , report, mode] = process.argv;",
-  "if (mode === 'stubborn') process.on('SIGTERM', () => {});",
+  "if (mode === 'stubborn') process.on('SIGTERM', () => fs.writeFileSync(report + '.term', 'term'));",
   "const run = (suffix, childMode) => spawn(process.execPath, [process.argv[1], 'app-server', report + suffix, childMode], { stdio: 'ignore' });",
   /* Children start in this process's group. `leader`: a member with a child
      of its own, and a sibling; `orphaner`: a child that starts one of its own
@@ -65,7 +65,7 @@ async function startHost(mode: "plain" | "stubborn" = "plain", socket: string | 
   const root = { pid, identity: probe!.identity(pid)! };
   const leaf = { pid: leafPid, identity: probe!.identity(leafPid)! };
   owned.push(root, leaf);
-  return { root, leaf, launcherIdentity: probe!.launcherIdentity(pid)! };
+  return { root, leaf, report, launcherIdentity: probe!.launcherIdentity(pid)! };
 }
 
 /** Starts the script detached, leading a process group of its own; returns its report file. */
@@ -210,11 +210,62 @@ test.skipIf(!probe)("a full stop leaves a recorded host claimed by another live 
   expect([host.root, host.leaf, otherViewer.root].every(alive)).toBe(true);
 });
 
+test.skipIf(!probe)("a launcher leaves unclaimed legacy hosts and setup trees of unknown origin intact", async () => {
+  const state = stateDirectory();
+  const config = { stateDirectory: state, installId: "aaaaaaaaaaaaaaaa", socketPath: path.join(state, "fixture.sock") };
+  const foreign = await startHost("plain", path.join(state, "other.sock"));
+  const setup = await startHost();
+  const entry = hostEntry("legacy", identity(foreign.root.pid, foreign.root.identity));
+  const receipt = { launchId: "setup", engine: "codex", hostSetup: { processes: [identity(setup.root.pid, setup.root.identity)] } };
+  fs.writeFileSync(path.join(state, "agent-registry.json"), JSON.stringify({ entries: { entry }, receipts: { setup: receipt } }));
+  expect(await stopLauncherAgents(config, undefined, async () => {})).toEqual({ stopped: 0, unverified: 2 });
+  expect([foreign.root, foreign.leaf, setup.root, setup.leaf].every(alive)).toBeTrue();
+  expect((await stopEverything({ stateDirectory: state, ...quick })).stopped).toHaveLength(1);
+  expect(alive(foreign.root)).toBeFalse();
+});
+
+test.skipIf(!probe)("a Viewer adopting the same native process after TERM fences escalation", async () => {
+  const state = stateDirectory();
+  const config = { stateDirectory: state, installId: "aaaaaaaaaaaaaaaa", socketPath: path.join(state, "fixture.sock") };
+  const host = await startHost("stubborn");
+  const viewer = await startHost();
+  const row = hostEntry("adopted", identity(host.root.pid, host.root.identity));
+  Object.assign(row.structuredHost, { installId: config.installId });
+  await writeRegistry(state, [row]);
+  const draining = stopLauncherAgents(config, undefined, async () => {});
+  for (let i = 0; i < 150 && !fs.existsSync(host.report + ".term"); i++) await Bun.sleep(10);
+  expect(fs.existsSync(host.report + ".term")).toBeTrue();
+  const db = new (await import("bun:sqlite")).Database(path.join(state, "agent-registry.sqlite"));
+  try {
+    const owner = identity(viewer.root.pid, viewer.root.identity);
+    db.query(`UPDATE registry_rows SET value_json = json_set(value_json, '$.claimOwner', ?,
+      '$.claimEpoch', 2, '$.structuredHost.writerClaimEpoch', 2) WHERE collection = 'entries'`)
+      .run(`structured-host:${JSON.stringify(owner)}`);
+  } finally { db.close(); }
+  expect(await draining).toEqual({ stopped: 0, unverified: 1 });
+  expect([host.root, host.leaf, viewer.root].every(alive)).toBeTrue();
+}, 10_000);
+
+test.skipIf(!probe)("a full stop checks retained native identities for installation and process reuse", async () => {
+  const state = stateDirectory();
+  const config = { stateDirectory: state, installId: "aaaaaaaaaaaaaaaa", socketPath: path.join(state, "fixture.sock") };
+  const hosts = await Promise.all([startHost(), startHost(), startHost(), startHost()]);
+  await writeRegistry(state, hosts.map(({ root }, index) => {
+    const native = identity(root.pid, index === 2 ? "stale" : root.identity);
+    const row = hostEntry("retained-" + index, native, index === 1 ? { hostExitProcess: native } : {});
+    Object.assign(row.structuredHost, { process: null, installId: index === 3 ? "bbbbbbbbbbbbbbbb" : config.installId,
+      ...(index === 1 ? {} : { exitProcess: native }) });
+    return row;
+  }));
+  expect(await stopLauncherAgents(config, undefined, async () => {})).toEqual({ stopped: 2, unverified: 0 });
+  expect(hosts.map(host => alive(host.root))).toEqual([false, false, true, true]);
+});
+
 test.skipIf(!probe)("a full stop opens the published JSON registry while a stale SQLite mirror exists", async () => {
   const state = stateDirectory();
   const installId = "aaaaaaaaaaaaaaaa";
   const config = { stateDirectory: state, installId, socketPath: path.join(state, "fixture.sock") };
-  const host = await startHost();
+  const host = await startHost("plain", config.socketPath);
   const stale = await startHost();
   await writeRegistry(state, [hostEntry("stale", identity(stale.root.pid, stale.root.identity))]);
   fs.writeFileSync(path.join(state, "agent-registry.backend.json"), JSON.stringify({ schemaVersion: 1, mode: "off", sqliteFile: null }));
@@ -231,7 +282,7 @@ test.if(process.platform === "linux")("a full stop retires the exact recorded sc
   const config = { stateDirectory: state, installId, socketPath: path.join(state, "fixture.sock") };
   const unit = "delegatus-agent-fixture.scope";
   const row = hostEntry("scope", identity(4_000_100, "4000100:1"));
-  Object.assign(row.structuredHost, { process: null, scope: { unit, bootEpoch: probe!.bootEpoch() } });
+  Object.assign(row.structuredHost, { installId, process: null, scope: { unit, bootEpoch: probe!.bootEpoch() } });
   await writeRegistry(state, [row]);
   const bin = path.join(state, "bin");
   fs.mkdirSync(bin);
@@ -240,6 +291,7 @@ test.if(process.platform === "linux")("a full stop retires the exact recorded sc
 printf '%s\\n' "$*" >> "$LLV_SCOPE_TEST_CALLS"
 case "$2" in
   show) if [ -e "$LLV_SCOPE_TEST_CALLS.done" ]; then printf 'not-found\\n'; exit 1; else printf 'loaded\\n'; fi ;;
+  kill) if [ -e "$LLV_SCOPE_TEST_CALLS.adopt" ]; then mv "$LLV_SCOPE_TEST_CALLS.adopt" "$(dirname "$LLV_SCOPE_TEST_CALLS")/agent-registry.json"; fi ;;
   stop) : > "$LLV_SCOPE_TEST_CALLS.done" ;;
 esac
 `, { mode: 0o700 });
@@ -255,6 +307,15 @@ esac
     Object.assign(row.structuredHost, { exitProcess: { pid: 4_000_100, startIdentity: "4000100:1", bootEpoch: "previous" } });
     fs.writeFileSync(path.join(state, "agent-registry.json"), JSON.stringify({ entries: { "codex:scope": row } }));
     expect(await stopLauncherAgents(config, undefined, async () => {})).toEqual({ stopped: 0, unverified: 1 });
+    // A generation change after the scope TERM withdraws KILL and stop.
+    fs.unlinkSync(calls + ".done");
+    const fresh = hostEntry("scope", identity(4_000_100, "4000100:1"));
+    Object.assign(fresh.structuredHost, { installId, process: null, scope: { unit, bootEpoch: probe!.bootEpoch() } });
+    fs.writeFileSync(path.join(state, "agent-registry.json"), JSON.stringify({ entries: { "codex:scope": fresh } }));
+    fresh.claimEpoch++;
+    fresh.structuredHost.writerClaimEpoch++;
+    fs.writeFileSync(calls + ".adopt", JSON.stringify({ entries: { "codex:scope": fresh } }));
+    expect(await stopLauncherAgents(config, undefined, async () => {})).toEqual({ stopped: 0, unverified: 1 });
   } finally {
     if (originalPath === undefined) delete process.env.PATH;
     else process.env.PATH = originalPath;
@@ -267,6 +328,9 @@ esac
     `--user show --value -p LoadState ${unit}`,
     `--user kill --kill-who=all --signal=SIGKILL ${unit}`,
     `--user stop --no-block ${unit}`,
+    `--user show --value -p LoadState ${unit}`,
+    `--user show --value -p LoadState ${unit}`,
+    `--user kill --kill-who=all --signal=SIGTERM ${unit}`,
     `--user show --value -p LoadState ${unit}`,
   ]);
 });
