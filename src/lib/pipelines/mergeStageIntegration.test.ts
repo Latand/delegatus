@@ -130,6 +130,17 @@ function expectNothingPublished(h: Fixture) {
   expect(fs.existsSync(h.hookLog)).toBe(false);
 }
 
+function expectPublicationTrail(h: Fixture, merged: string, main: string, published: string) {
+  const { journal, operation } = h.current().delivery!;
+  const proof = journal.findIndex(row => row.reason.includes(`asked to publish ${merged}: a verified clean integration of origin/main at ${main} over published ${published}`));
+  const execution = journal.findIndex(row => row.reason.startsWith(`publication ${operation!.id} via owner-action`));
+  expect(proof).toBeGreaterThanOrEqual(0);
+  expect(execution).toBeGreaterThan(proof);
+  for (const index of [proof, execution]) {
+    expect(journal[index]).toMatchObject({ kind: "recovery", conversationId: STAGE_CONVERSATION });
+  }
+}
+
 test("a merge stage's clean main merge is published by the controller and the stage keeps running", async () => {
   const h = fixture();
   try {
@@ -147,8 +158,7 @@ test("a merge stage's clean main merge is published by the controller and the st
     expect(h.pushes()).toBe(1);
     expect(fs.readFileSync(h.hookLog, "utf8")).toContain(`${merged} refs/heads/${h.lane.branch} ${h.passed}`);
     expectStageStillRunning(h);
-    expect(h.current().delivery!.journal.at(-2)).toMatchObject({ conversationId: STAGE_CONVERSATION,
-      reason: expect.stringContaining(`clean integration of origin/main at ${h.mainTip}`) });
+    expectPublicationTrail(h, merged, h.mainTip, h.passed);
 
     // Main moves again while checks run: a second clean merge publishes the same way.
     const second = h.moveMain("second.txt", "main moved again\n", "main moves again");
@@ -160,6 +170,7 @@ test("a merge stage's clean main merge is published by the controller and the st
     expect(h.remoteTip()).toBe(again);
     expect(h.current().publishedCommit).toBe(again);
     expect(h.pushes()).toBe(2);
+    expectPublicationTrail(h, again, second, merged);
     expectStageStillRunning(h);
   } finally { h.cleanup(); }
 });
