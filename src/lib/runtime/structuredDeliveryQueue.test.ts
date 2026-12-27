@@ -4893,8 +4893,9 @@ test.each([undefined, null, "named-turn", "incumbent"])("native seat composition
   const h = inboxHarness(2);
   Object.assign(h.engine, { supportsQueuedSend: true, usesNativeInputIdentity: true, acceptsInputDuringTurn: true });
   for (const input of h.inputs) input.payload.turnId = turnId;
-  h.engine.send = async (entry, _proof, authorize) => {
+  h.engine.send = async (entry, _proof, authorize, timing) => {
     authorize?.(); h.sends.push(entry);
+    timing?.("claude-write-end");
     return { outcome: "steered", turnId: "incumbent" };
   };
   await h.queue.drain();
