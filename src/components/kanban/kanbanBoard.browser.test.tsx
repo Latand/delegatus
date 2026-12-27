@@ -4574,6 +4574,281 @@ describe("ProjectDashboard derivation", () => {
   }, 900000);
 });
 
+/*
+ * docs/design/board-main-thread.md: how soon the large board answers the operator while its orchestrator streams and the catalog
+ * keeps changing. MT_BASE_BUNDLE points at the same fixture built from the merge base, and both sides then run in one browser,
+ * the order swapped every pair. MT_HIDDEN is how many hidden tasks the catalog also carries, MT_EDITS how many title edits arrive
+ * a second, MT_CPU how many times slower the browser's processor is made. MT_PROFILE=1 records the resting window alone, with a trace and a CPU profile; its timings are not compared.
+ */
+type MainThreadPhase = "rest" | "hover" | "click" | "type" | "spend" | "idle";
+type MainThreadWindow = ProjectPerformanceWindow & {
+  boardEdit(): void;
+  boardEditState(): { reads: { full: number; delta: number; same: number }; bytes: number; title: string } | null;
+  mainThread: {
+    phase(name: MainThreadPhase): void;
+    start(id: string, editsPerSecond: number): void;
+    stop(): MainThreadReading & { head: number };
+    spendOpened(id: string): boolean;
+  };
+};
+type MainThreadReading = {
+  phases: Array<{ name: MainThreadPhase; start: number }>;
+  longTasks: Array<{ start: number; duration: number }>;
+  answers: Array<{ phase: MainThreadPhase; type: string; at: number; ms: number }>;
+  events: number; edits: number; end: number;
+};
+
+function installMainThreadProbe() {
+  const w = window as unknown as MainThreadWindow;
+  const reading: MainThreadReading = { phases: [], longTasks: [], answers: [], events: 0, edits: 0, end: 0 };
+  let phase: MainThreadPhase = "idle";
+  let timers: Array<ReturnType<typeof setInterval>> = [];
+  let head = 0;
+  const observer = new PerformanceObserver(list => {
+    for (const entry of list.getEntries()) reading.longTasks.push({ start: entry.startTime, duration: entry.duration });
+  });
+  observer.observe({ type: "longtask" });
+  /* A message posted from the frame's own callback runs once that frame's style, layout and paint are done. */
+  const painted = (then: () => void) => requestAnimationFrame(() => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => { channel.port1.close(); then(); };
+    channel.port2.postMessage(null);
+  });
+  const spendAt = new Map<string, number>();
+  const listened: Partial<Record<MainThreadPhase, string[]>> = { hover: ["pointerover"], click: ["pointerdown", "click"], type: ["keydown"] };
+  for (const type of ["pointerover", "pointerdown", "click", "keydown"]) document.addEventListener(type, event => {
+    const target = event.target as Element | null;
+    const at = event.timeStamp;
+    if (phase === "spend" && type === "pointerover") {
+      const id = target?.closest<HTMLElement>("[data-spend]")?.dataset.spend;
+      if (!id || spendAt.has(id)) return;
+      spendAt.set(id, at);
+      /* The bubble is hidden by its own inline style until it has a place, so reading it forces no layout. */
+      const look = () => painted(() => {
+        const bubble = document.querySelector(`[data-spend-pop="${id}"]`)?.closest<HTMLElement>("[role=tooltip]");
+        if (bubble && bubble.style.visibility !== "hidden") reading.answers.push({ phase: "spend", type, at, ms: performance.now() - at });
+        else if (performance.now() - at < 5000) look();
+      });
+      return look();
+    }
+    if (!listened[phase]?.includes(type)) return;
+    /* One hover is one card entered, however many of its elements the pointer crosses. */
+    if (phase === "hover") {
+      const card = target?.closest(".card[data-id]");
+      if (!card || card.contains((event as PointerEvent).relatedTarget as Node | null)) return;
+    }
+    const during = phase;
+    painted(() => reading.answers.push({ phase: during, type, at, ms: performance.now() - at }));
+  }, { capture: true, passive: true });
+  w.mainThread = {
+    phase(name) { phase = name; spendAt.clear(); reading.phases.push({ name, start: performance.now() }); },
+    start(id, editsPerSecond) {
+      const started = performance.now();
+      head = w.projectSessions().find(session => session.id === id)?.revision ?? 1;
+      let seq = 1000;
+      const words = "the export keeps its own copy until the reader closes it and the next one waits ".split(" ");
+      timers = [setInterval(() => {
+        const due = Math.floor((performance.now() - started) / 100) * 4;
+        while (reading.events < due) {
+          const n = reading.events++;
+          w.runtimeEmit({ schemaVersion: 1, seq: ++seq, eventId: `main-thread-${seq}`, scope: { type: "session", id }, revision: ++head, kind: "delta",
+            occurredAt: new Date().toISOString(), payload: { conversationId: id, turnId: "turn-1", text: `${words[n % words.length]}${n % 90 === 89 ? ".\n\n" : " "}` } });
+        }
+      }, 100), setInterval(() => { w.boardEdit(); reading.edits++; }, 1000 / editsPerSecond)];
+    },
+    spendOpened: id => { const bubble = document.querySelector(`[data-spend-pop="${id}"]`)?.closest<HTMLElement>("[role=tooltip]"); return Boolean(bubble && bubble.style.visibility !== "hidden"); },
+    stop() { timers.forEach(clearInterval); reading.end = performance.now(); return { ...reading, head }; },
+  };
+}
+
+function mainThreadSummary(reading: MainThreadReading) {
+  const round = (ms: number) => Math.round(ms * 10) / 10;
+  const spread = (values: number[]) => ({ count: values.length, p50: round(percentile(values, 0.5)), p95: round(percentile(values, 0.95)), max: round(Math.max(0, ...values)) });
+  const at = (name: MainThreadPhase) => {
+    const index = reading.phases.findIndex(entry => entry.name === name);
+    return index < 0 ? [0, 0] as const : [reading.phases[index]!.start, reading.phases[index + 1]?.start ?? reading.end] as const;
+  };
+  const [from, until] = at("rest");
+  const rest = reading.longTasks.filter(task => task.start >= from && task.start < until);
+  const answers = (phase: MainThreadPhase, type: string) => reading.answers.filter(answer => answer.phase === phase && answer.type === type).map(answer => answer.ms);
+  return {
+    restSeconds: round((until - from) / 1000), restLongTasks: rest.length, restLongMs: round(rest.reduce((sum, task) => sum + task.duration, 0)),
+    restLongest: round(Math.max(0, ...rest.map(task => task.duration))),
+    restPeak3s: Math.max(0, ...rest.map(task => rest.filter(other => other.start >= task.start && other.start < task.start + 3000).length)),
+    hover: spread(answers("hover", "pointerover")), press: spread(answers("click", "pointerdown")), click: spread(answers("click", "click")),
+    type: spread(answers("type", "keydown")), spend: spread(answers("spend", "pointerover")),
+  };
+}
+
+/** Where the page, the seat, the board and everything it draws stand, in every arrangement of the columns and in the timeline. */
+async function mainThreadShapes(page: Page): Promise<Record<string, string[]>> {
+  const read = () => page.evaluate(async () => {
+    for (let frame = 0; frame < 30; frame++) await new Promise(resolve => requestAnimationFrame(resolve));
+    return [...document.querySelectorAll<HTMLElement>(".kb-page, [data-kanban-seat], .board-frame, .board, .column, .col-body, .card[data-id], .board-timeline, .board-timeline *")].map(element => {
+      const box = element.getBoundingClientRect();
+      return `${element.dataset.id ?? element.dataset.status ?? element.className} ${[box.x, box.y, box.width, box.height].map(value => Math.round(value * 10) / 10).join(" ")} ${element.scrollHeight}`;
+    });
+  });
+  const shapes: Record<string, string[]> = {};
+  for (const width of [1440, 1280, 1000, 700]) { await page.setViewportSize({ width, height: 900 }); shapes[width] = await read(); }
+  await page.setViewportSize(VIEWPORT);
+  await page.locator("[data-board-timeline-toggle]").click();
+  await page.locator(".board-frame > .board-timeline").waitFor();
+  shapes.timeline = await read();
+  await page.locator("[data-board-timeline-toggle]").click();
+  await page.locator(".board-frame > .board-timeline").waitFor({ state: "detached" });
+  return shapes;
+}
+
+describe("the large board's main thread under live updates", () => {
+  browserTest("hover, click, typing and the cost bubble answer while the orchestrator streams and the catalog changes", async () => {
+    const out = path.resolve(process.env.MT_OUT ?? ".artifacts/board-main-thread");
+    fs.mkdirSync(out, { recursive: true });
+    const base = process.env.MT_BASE_BUNDLE;
+    const profile = process.env.MT_PROFILE === "1";
+    const hidden = Number(process.env.MT_HIDDEN ?? 0), edits = Number(process.env.MT_EDITS ?? 1);
+    const restMs = Number(process.env.MT_REST_MS ?? 32_000), gestures = Number(process.env.MT_GESTURES ?? 32);
+    const cpu = Number(process.env.MT_CPU ?? 1);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const server = await serveEvidenceFixture(out);
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env, ignoreDefaultArgs: ["--hide-scrollbars"] });
+    const failures: string[] = [];
+    const results: unknown[] = [];
+    const shapes: Partial<Record<"before" | "after", Record<string, string[]>>> = {};
+    try {
+      for (let pair = 1; pair <= Number(process.env.MT_PAIRS ?? 1); pair++) for (const side of base ? (pair % 2 ? ["before", "after"] : ["after", "before"]) : ["after"]) {
+        const tag = `${hidden}-${edits}-cpu${cpu}-${pair}-${side}${profile ? "-profile" : ""}`;
+        const { context, page, pageErrors } = await openFixture(browser, "about:blank", VIEWPORT, "dark", "en", "no-preference");
+        try {
+          if (side === "before") {
+            await page.route("**/app.js", route => route.fulfill({ path: base!, contentType: "text/javascript" }));
+            await page.route("**/style.css", route => route.fulfill({ path: path.join(path.dirname(base!), "style.css"), contentType: "text/css" }));
+          }
+          await page.goto(`${server.base}?scenario=project-derivation&streaming=1&spend=1&mainthread=${hidden}`);
+          await page.waitForFunction(() => (window as unknown as MainThreadWindow).projectConnection?.() === "live", undefined, { timeout: 60_000 });
+          const seat = page.locator("[data-kanban-seat]");
+          await seat.waitFor();
+          for (const dismiss of await page.locator("[data-attention-toast-dismiss]").all()) await dismiss.click({ timeout: 2000 }).catch(() => {});
+          if (await seat.getAttribute("data-collapsed") === "1") await seat.locator("[data-seat-collapse]").click();
+          const field = seat.locator("textarea[data-composer-field]:visible");
+          await field.waitFor();
+          await page.locator('[data-spend="t-search"]').waitFor({ state: "attached" });
+          if (base && pair === 1 && !profile) shapes[side as "before" | "after"] = await mainThreadShapes(page);
+          await page.evaluate(installMainThreadProbe);
+          /* The page's first press also opens its sound output, once per page. */
+          await field.click();
+          await page.evaluate(() => (document.activeElement as HTMLElement).blur());
+          await page.mouse.move(2, 2);
+          const seatId = "conversation_orchestrator";
+          const ready = await page.evaluate(() => ({ cards: document.querySelectorAll("[data-kanban-board] .card[data-id]").length, elements: document.querySelectorAll("*").length,
+            corpus: (window as unknown as MainThreadWindow).projectCorpus, sessions: (window as unknown as MainThreadWindow).projectSessions().map(session => session.id) }));
+          expect(ready.cards).toBeGreaterThanOrEqual(400);
+          expect(ready.sessions).toContain(seatId);
+          await page.evaluate(({ seatId, edits }) => (window as unknown as MainThreadWindow).mainThread.start(seatId, edits), { seatId, edits });
+          await page.waitForTimeout(4000);
+          const phase = (name: MainThreadPhase) => page.evaluate(name => (window as unknown as MainThreadWindow).mainThread.phase(name), name);
+          const hostBefore = derivationHostSample();
+          const cdp = await context.newCDPSession(page);
+          if (cpu > 1) { await cdp.send("Emulation.setCPUThrottlingRate", { rate: cpu }); await page.waitForTimeout(2000); }
+          const trace: DerivationTrace[] = [];
+          if (profile) {
+            cdp.on("Tracing.dataCollected", event => trace.push(...event.value as unknown as DerivationTrace[]));
+            await cdp.send("Profiler.enable"); await cdp.send("Profiler.setSamplingInterval", { interval: 500 }); await cdp.send("Profiler.start");
+            await cdp.send("Tracing.start", { categories: "toplevel,devtools.timeline,disabled-by-default-devtools.timeline.stack,blink.user_timing,v8", transferMode: "ReportEvents" });
+          }
+          await phase("rest");
+          await page.evaluate(() => performance.mark("mt-start"));
+          await page.waitForTimeout(restMs);
+          await page.evaluate(() => performance.mark("mt-end"));
+          await phase("idle");
+          if (profile) {
+            const { profile: samples } = await cdp.send("Profiler.stop");
+            const done = new Promise<void>(resolve => cdp.once("Tracing.tracingComplete", () => resolve())); await cdp.send("Tracing.end"); await done;
+            fs.writeFileSync(path.join(out, `${tag}-trace.json`), JSON.stringify(trace));
+            fs.writeFileSync(path.join(out, `${tag}.cpuprofile`), JSON.stringify(samples));
+          } else {
+            /* Two cards whole on screen, clear of the seat and of the strips over the board. */
+            const spots = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-kanban-board] .card[data-id]")].flatMap(card => {
+              const box = card.getBoundingClientRect();
+              const spot = { x: box.left + 12, y: box.top + Math.min(24, box.height / 2) };
+              return box.width && document.elementFromPoint(spot.x, spot.y)?.closest(".card") === card ? [spot] : [];
+            }).slice(0, 4));
+            expect(spots.length).toBeGreaterThanOrEqual(2);
+            await phase("hover");
+            for (let n = 0; n < gestures; n++) { const spot = spots[n % spots.length]!; await page.mouse.move(spot.x, spot.y); await page.waitForTimeout(170 + n % 5 * 13); }
+            await phase("click");
+            for (let n = 0; n < gestures; n++) {
+              /* Every other press folds or opens a card; the ones between go to the orchestrator's field. */
+              const target = n % 2 ? field : page.locator(`${card("t-search")} [aria-expanded].fold`).first();
+              const box = (await target.boundingBox())!;
+              await page.mouse.click(box.x + Math.min(20, box.width / 2), box.y + box.height / 2);
+              await page.waitForTimeout(230 + n % 5 * 13);
+            }
+            await phase("idle");
+            await field.click();
+            await field.fill("");
+            await phase("type");
+            const text = "type the next instruction while it streams ".repeat(4).slice(0, gestures + 8);
+            for (const letter of text) { await page.keyboard.press(letter === " " ? "Space" : letter); await page.waitForTimeout(110); }
+            await phase("idle");
+            expect(await field.inputValue()).toBe(text);
+            await field.fill("");
+            await page.evaluate(() => (document.activeElement as HTMLElement).blur());
+            const mark = page.locator('[data-spend="t-search"]');
+            await mark.evaluate(element => element.scrollIntoView({ block: "center" }));
+            for (let n = 0; n < gestures; n++) {
+              await phase("idle");
+              await page.mouse.move(2, 2);
+              await page.locator('[data-spend-pop="t-search"]').waitFor({ state: "detached", timeout: 5000 });
+              await page.waitForTimeout(60 + n % 5 * 13);
+              const box = (await mark.boundingBox())!;
+              await phase("spend");
+              await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+              await page.waitForFunction(() => (window as unknown as MainThreadWindow).mainThread.spendOpened("t-search"), undefined, { timeout: 5000, polling: 50 });
+              await page.waitForTimeout(80);
+              if (n === 0) await page.screenshot({ path: path.join(out, `${tag}-spend.png`) });
+            }
+            await phase("idle");
+          }
+          const reading = await page.evaluate(() => (window as unknown as MainThreadWindow).mainThread.stop());
+          /* Nothing a faster board shows may be older than what the server and the stream last said. */
+          await page.waitForFunction(({ id, head }) => {
+            const w = window as unknown as MainThreadWindow;
+            return w.projectSessions().find(session => session.id === id)?.revision === head
+              && document.querySelector('[data-kanban-board] .card[data-id="task:load-task-0"]')?.textContent?.includes(w.boardEditState()!.title);
+          }, { id: seatId, head: reading.head }, { timeout: 10_000 });
+          const summary = mainThreadSummary(reading);
+          const state = await page.evaluate(() => (window as unknown as MainThreadWindow).boardEditState());
+          const result = { tag, side, pair, hidden, edits, cpu, browser: browser.version(), utc: new Date().toISOString(), ready, state, events: reading.events, editsSent: reading.edits, summary, hostBefore, hostAfter: derivationHostSample(), pageErrors, reading };
+          fs.writeFileSync(path.join(out, `${tag}.json`), JSON.stringify(result, null, 2));
+          results.push({ ...result, reading: undefined });
+          console.log("MT_RESULT", JSON.stringify({ tag, cards: ready.cards, elements: ready.elements, state, events: reading.events, edits: reading.edits, ...summary }));
+          expect(pageErrors).toEqual([]);
+          if (profile || side === "before") continue;
+          for (const kind of ["hover", "press", "click", "type"] as const) {
+            if (summary[kind].count < Math.min(30, gestures)) failures.push(`${tag}: ${kind} answered ${summary[kind].count} times`);
+            if (summary[kind].p95 > 100) failures.push(`${tag}: ${kind} p95 ${summary[kind].p95} ms`);
+          }
+          if (summary.spend.count < Math.min(30, gestures) || summary.spend.p95 > 150) failures.push(`${tag}: cost bubble ${JSON.stringify(summary.spend)}`);
+          if (summary.restPeak3s > 1) failures.push(`${tag}: ${summary.restPeak3s} long tasks in three seconds at rest`);
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, `${tag}-failure.png`) }).catch(() => {});
+          throw error;
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "summary.json"), JSON.stringify(results, null, 2));
+    } finally { await browser.close(); server.stop(); sockets.close(); }
+    /* A faster board that stands anywhere else is another board. */
+    if (shapes.before) {
+      expect(Object.values(shapes.before).every(boxes => boxes.length > 1)).toBe(true);
+      console.log("MT_SHAPES", JSON.stringify(Object.fromEntries(Object.entries(shapes.before).map(([name, boxes]) => [name, boxes.length]))));
+      expect(shapes.after).toEqual(shapes.before);
+    }
+    expect(failures).toEqual([]);
+  }, 1_800_000);
+});
+
 describe("board poll delta equivalence", () => {
   browserTest("full and delta feeds render the same desktop and phone board after updates", async () => {
     const out = path.resolve(".artifacts/board-poll");
