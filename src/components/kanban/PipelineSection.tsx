@@ -170,7 +170,7 @@ function stageProgress(t: TFunction, summary: KanbanPipeline, nameOf: (stage: Pi
     const stage = attempts > 1 ? t("kanban.stageAttempt", { stage: nameOf(live.stage), n: attempts }) : nameOf(live.stage);
     return t("kanban.progress.live", { stage, state: attemptStateLabel(t, live.state) });
   }
-  if (pipeline.state === "completed") return pipelineStateLabel(t, pipeline.state);
+  if (pipeline.state === "completed") return pipelineStateLabel(t, pipeline);
   const failed = chips.find((chip) => chip.state === "failed");
   if (failed) return t("kanban.progress.failed", { stage: nameOf(failed.stage) });
   return pipelineStateLabel(t, pipeline.state);

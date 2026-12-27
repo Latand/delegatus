@@ -1050,6 +1050,49 @@ describe("outstanding human reviews (#2866)", () => {
 });
 
 describe("merge runner (#2187 §4.3-§4.4)", () => {
+  test.each([true, false])("a final visual pass leaves a draft's task open until merge (automatic merging %s)", async enabled => {
+    const record = lane("visual-pass");
+    record.taskIds = ["task-1"];
+    record.finishesTaskIds = ["task-1"];
+    record.baseBranch = "main";
+    record.baseRef = MAIN_1;
+    record.delivery = completedDelivery(record);
+    record.publishedCommit = HEAD_A;
+    const visual = record.stages[1]!;
+    visual.id = "visual";
+    record.stages[0]!.next = visual.id;
+    record.runs[1]!.stageId = visual.id;
+    visual.effectiveRole = { ...visual.effectiveRole, roleId: "visual-critic" };
+    const passed = record.runs[1]!.attempts[0]!;
+    passed.effectiveRole = visual.effectiveRole;
+    passed.reviewHeadSha = HEAD_A;
+    const pr = openPr(11, { isDraft: true, checks: [red("ci")] });
+    const h = harness({ setting: { enabled }, required: ["ci"], lanes: [record], prs: [pr], tasks: record.taskIds });
+    await h.sweep();
+    await h.sweepFinishes();
+    expect(pr.isDraft).toBe(true);
+    expect(h.merges()).toHaveLength(0);
+    expect(h.taskStatus("task-1")).toBe("assigned");
+    expect(h.pipeline(record.id).taskFinishes).toBeUndefined();
+
+    pr.checks = [green("ci")];
+    h.advance(MERGE_POLL_MS);
+    await h.sweep();
+    await h.sweepFinishes();
+    expect(pr.isDraft).toBe(false);
+    expect(h.taskStatus("task-1")).toBe("assigned");
+    if (enabled) {
+      await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS * 2, () => h.merges().length > 0);
+      expect(h.merge(record.id)?.state).toBe("merged");
+      await h.sweepFinishes();
+    } else {
+      expect(h.merges()).toHaveLength(0);
+      await sweepTaskFinishes({ ...h.ports, cachedState: () => "merged" });
+    }
+    expect(h.taskStatus("task-1")).toBe("done");
+    expect(h.pipeline(record.id).taskFinishes).toMatchObject([{ taskId: "task-1", outcome: "moved" }]);
+  });
+
   test("a completed writable review queues, merges after green checks, then finishes its task", async () => {
     const completed = lane("L1");
     completed.taskIds = ["task-1"];

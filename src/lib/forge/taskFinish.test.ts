@@ -147,8 +147,36 @@ describe("§5.2: when a marked lane finishes its task", () => {
     expect(h.moves).toEqual([{ taskId: TASK, pipelineId: "marked" }]);
   });
 
-  test("setting off lets a PR-free lane with changes finish", async () => {
-    const h = harness({ lanes: [lane("free", "completed", { finishesTaskIds: [TASK], baseRef: "b".repeat(40) })] });
+  test.each(["internal", "remote-branch", undefined] as const)("unpublished changes stay open with publication %s", async publication => {
+    const marked = lane("local", "completed", { finishesTaskIds: [TASK], baseRef: "b".repeat(40), publication, publishedCommit: null });
+    const h = harness({ lanes: [marked] });
+    await h.sweep();
+    expect(h.status()).toBe("assigned");
+    h.set("local", row => { row.publishedCommit = row.baseRef; });
+    await h.sweep();
+    expect(h.status()).toBe("assigned");
+    h.turnOn();
+    await h.sweep();
+    expect(h.moves).toHaveLength(0);
+    expect(h.pipeline("local").taskFinishes).toBeUndefined();
+  });
+
+  test("a settled publication covers the accepted commit only in its delivery epoch", async () => {
+    const sha = "a".repeat(40);
+    const marked = lane("owner", "completed", { finishesTaskIds: [TASK], baseRef: "b".repeat(40), publishedCommit: null,
+      delivery: { target: { repository: "repo-fixture", remote: "origin", branch: "refs/heads/topic" },
+        disposition: "owner", publish: "disabled", active: false, ownerId: "owner", epoch: 2, journal: [],
+        operation: { id: "publish", epoch: 1, sha, state: "settled", result: { ok: true, remote: "published", sha } } } });
+    const h = harness({ lanes: [marked] });
+    await h.sweep();
+    expect(h.status()).toBe("assigned");
+    h.set("owner", row => { row.delivery!.operation!.epoch = 2; });
+    await h.sweep();
+    expect(h.status()).toBe("done");
+  });
+
+  test("setting off lets a PR-free lane with published changes finish", async () => {
+    const h = harness({ lanes: [lane("free", "completed", { finishesTaskIds: [TASK], baseRef: "b".repeat(40), publishedCommit: "a".repeat(40) })] });
     await h.sweep();
     expect(h.status()).toBe("done");
   });

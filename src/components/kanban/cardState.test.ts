@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { laneNeed } from "@/components/attention/needReason";
+import { laneMergeUnsettled } from "@/components/pipelines/pipelineBlockModel";
 import { laneRouteKey, type AttentionRouteMark } from "@/lib/attention/routeTypes";
 import { translate, type TFunction } from "@/lib/i18n";
 import type { Pipeline } from "@/lib/pipelines/types";
@@ -44,6 +45,30 @@ function card(pipelines: Pipeline[], extra: Partial<KanbanCard> = {}): KanbanCar
     ...extra,
   } as unknown as KanbanCard;
 }
+
+test.each(["internal", "remote-branch", undefined] as const)("the card waits for publication of the accepted head (%s)", publication => {
+  const pipeline = lane("local", "completed", { cursor: null, closedAt: iso(2), baseRef: "b".repeat(40),
+    lastPassedCommit: "a".repeat(40), publishedCommit: null, publication });
+  const attempt = pipeline.runs[0]!.attempts[0]!;
+  attempt.state = "passed";
+  attempt.error = null;
+  attempt.effectiveRole = { engine: "codex", model: "fixture", effort: "high", access: "read-write", roleId: "builder", promptScaffold: null };
+  const read = () => cardState(card([pipeline], { motion: motion("done") }), NOW / 1000)!;
+  for (const published of [null, pipeline.baseRef]) {
+    pipeline.publishedCommit = published;
+    const state = read();
+    expect(state.owner).toBe("waiting");
+    expect(laneMergeUnsettled(pipeline)).toBe(true);
+    for (const t of [en, uk]) expect(cardStateText(t, state, clock)).toContain(t("taskHistory.unpublished"));
+    expect(cardAnswers(state)).toBe(false);
+  }
+  pipeline.publishedCommit = pipeline.lastPassedCommit;
+  expect(read().owner).toBe("done");
+  expect(laneMergeUnsettled(pipeline)).toBe(false);
+  pipeline.publishedCommit = null;
+  attempt.effectiveRole.access = "read-only";
+  expect(read().owner).toBe("done");
+});
 
 test("the summary names the holder only when the lane status is out of view", () => {
   const held = lane("wait", "completed", { cursor: null, mergeHeldBy: "project seat" });

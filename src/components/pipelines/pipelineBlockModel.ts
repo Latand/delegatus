@@ -6,6 +6,7 @@ import type { Pipeline, PipelineStage, StageFinding } from "@/lib/pipelines/type
 import type { KanbanPipeline, KanbanStageChip } from "@/components/kanban/kanbanModel";
 import { pipelineActionOptions } from "@/components/kanban/stagesModel";
 import { stageAccess, type StageChipState } from "./pipelineModel";
+import { laneHasUnpublishedChanges } from "@/lib/pipelines/taskFinish";
 import { currentProviderWait, latestAttempt, stageAttempts } from "@/lib/pipelines/stageChip";
 import { pipelineMovedAtMs, stageFindings } from "@/lib/pipelines/laneReads";
 
@@ -438,9 +439,9 @@ export function mergeNeedsYou(pipeline: Pick<Pipeline, "state" | "merge" | "dism
 /** A completed lane whose merge is still moving or stopped on the operator is
     not finished business: the boards keep it out of the fold of finished
     lanes, so "waiting for checks" and a stopped merge's answers stay in view. */
-export function laneMergeUnsettled(pipeline: Pick<Pipeline, "state" | "merge" | "mergeHeldBy" | "dismissedAt">): boolean {
+export function laneMergeUnsettled(pipeline: Pipeline): boolean {
   const word = laneMergeWord(pipeline);
-  return word === "held" || word === "waiting" || word === "updating" || word === "merging" || mergeNeedsYou(pipeline);
+  return word === "held" || word === "waiting" || word === "updating" || word === "merging" || mergeNeedsYou(pipeline) || laneHasUnpublishedChanges(pipeline);
 }
 
 export { pendingCheckNames } from "@/lib/forge/mergeReasons";

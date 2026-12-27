@@ -28,7 +28,7 @@ import { failEdgeExhaustion, passedBudgetFix } from "@/lib/pipelines/failEdgeBud
 import { headContinuationsOf } from "@/lib/pipelines/headContinuation";
 import { isReviewGate } from "@/lib/roles/sizing";
 import { hasLaterArchivedDeliveryOwner, findPipelineRecord, selectForgePipelines, loadPipelinesForList, loadPipelinesForListAsync, loadPipelinesForTasks, pipelineDeliveryLookup, withPipelineMutation } from "@/lib/pipelines/store";
-import { openPipelinesOnTask } from "@/lib/pipelines/taskFinish";
+import { laneHasNoImplementation, laneHasUnpublishedChanges, openPipelinesOnTask } from "@/lib/pipelines/taskFinish";
 import { PIPELINE_MERGE_LIVE_STATES, type Pipeline, type PipelineMerge, type PipelineMergeMethod, type PipelineStage, type PipelineStageAttempt } from "@/lib/pipelines/types";
 import { mergeOnReviewSetting, type MergeOnReviewSetting } from "@/lib/projects/settings";
 import { patchTask } from "@/lib/tasks/commands";
@@ -2973,28 +2973,8 @@ async function reconcileBatchLanding(read: Pipeline, pr: { repository: string; n
 
 /* ── A pipeline that finishes its task (#2187 §5) ───────────────────────── */
 
-/** Exact base/head equality proves a lane has nothing to merge. Legacy
-    symbolic or missing bases provide no such evidence. */
-function laneHasNoCommits(pipeline: Pipeline): boolean {
-  return /^[0-9a-f]{40}$/i.test(pipeline.baseRef ?? "") && pipeline.lastPassedCommit === pipeline.baseRef;
-}
-
 function laneNeedsNoPr(pipeline: Pipeline, ports: Pick<AutoMergePorts, "hasPublishedPrototype">): boolean {
-  if (laneHasNoCommits(pipeline)) return true;
-  const attempts = pipeline.runs.flatMap((run) => run.attempts
-    .filter((attempt) => !attempt.historical && attempt.state !== "pending" && attempt.state !== "skipped")
-    .map((attempt) => ({ attempt, readOnly: pipeline.stages.some((stage) => stage.id === run.stageId && stage.kind === "run")
-      && attempt.effectiveRole.access === "read-only" })));
-  // Read-only outputs are committed by the controller. Those commits do not
-  // turn a research or design lane into an implementation awaiting a PR.
-  if (attempts.length && attempts.every((entry) => entry.readOnly)) return true;
-  // outputBaseHead is observed at settlement, after the preceding writers.
-  // A stage report alone precedes settlement and cannot prove no later commit.
-  const writers = attempts.filter((entry) => !entry.readOnly);
-  if (/^[0-9a-f]{40}$/i.test(pipeline.baseRef ?? "") && attempts.some(({ attempt: output, readOnly }) => readOnly
-    && output.state === "passed" && output.outputBaseHead === pipeline.baseRef
-    && writers.every(({ attempt: writer }) => Date.parse(writer.completedAt ?? "") < Date.parse(output.completedAt ?? "")))) return true;
-  return ports.hasPublishedPrototype?.(pipeline) === true;
+  return laneHasNoImplementation(pipeline) || ports.hasPublishedPrototype?.(pipeline) === true;
 }
 
 function hasPublishedPrototype(pipeline: Pipeline): boolean {
@@ -3032,8 +3012,9 @@ export function laneFinishedForTasks(pipeline: Pipeline, ports: Pick<AutoMergePo
   const delivery = pipeline.delivery?.target.pr;
   if (delivery && pr?.number !== delivery && !links.some(link => link.number === delivery && link.via.includes("delivery-pr"))) return false;
   if (merge?.prNumber) return landed({ repository: merge.repository, number: merge.prNumber });
-  return Boolean(pr || links.length || merge?.state === "merged"
-    || !ports.setting(pipeline.project).enabled || laneNeedsNoPr(pipeline, ports));
+  if (pr || links.length || merge?.state === "merged") return true;
+  if (ports.setting(pipeline.project).enabled) return laneNeedsNoPr(pipeline, ports);
+  return !laneHasUnpublishedChanges(pipeline) || ports.hasPublishedPrototype?.(pipeline) === true;
 }
 
 /** The marked tasks a pipeline has not finished yet. */
