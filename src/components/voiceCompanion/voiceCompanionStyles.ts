@@ -73,6 +73,8 @@ export const VOICE_COMPANION_CSS = `
   background: var(--color-raised);
 }
 .vc [data-hands-free-badge] { color: var(--color-primary); background: var(--color-sunken); border-radius: 999px; padding: 0 6px; white-space: nowrap; }
+/* The desktop chip keeps its box: the outline is drawn inside it. */
+.vc-state [data-hands-free-badge] { background: var(--color-accent-soft); box-shadow: inset 0 0 0 1px var(--color-accent); }
 .vc-hands-error { color: var(--color-danger); text-wrap: balance; }
 .vc-phase { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; white-space: nowrap; }
 .vc-sim { color: var(--color-muted); white-space: nowrap; }
@@ -92,6 +94,8 @@ export const VOICE_COMPANION_CSS = `
 .vc-btn:hover { background: var(--color-sunken); color: var(--color-primary); }
 .vc-btn:active { transform: scale(0.94); }
 .vc-btn[data-on] { color: var(--color-danger); }
+/* Hands-free on: the look stays under the pointer in both themes, so it outranks the hover rules in darkControls.css. */
+.vc .vc-controls .vc-btn[data-companion-hands-free][aria-pressed="true"] { background: var(--color-accent-soft); border-color: var(--color-accent); color: var(--color-accent); }
 .vc-btn:disabled { opacity: 0.45; cursor: default; }
 .vc-talk {
   display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 11px; border: 0; border-radius: 999px;

@@ -32272,11 +32272,33 @@ describe("floating voice companion", () => {
                 });
                 expect(geometry).toEqual({ gaps: [4, 4], padding: ["2px", "2px"], fits: true, button: [28, 28, "50%"] });
               }
+              if (!mobile && !failed) await page.mouse.move(1, 1);
               if (name) await page.screenshot({ path: frame(variant === "mic" || variant === "pop" ? `${variant}-${name}` : name) });
             };
+            /* The toggle as drawn once its transition is over: glyph, fill and outline. */
+            const look = () => toggle.evaluate(async button => {
+              await Promise.all(button.getAnimations().map(animation => animation.finished));
+              const { color, backgroundColor, borderColor } = getComputedStyle(button);
+              return { color, backgroundColor, borderColor };
+            });
+            const badgeContrast = () => page.locator("[data-hands-free-badge]").evaluate(badge => {
+              const light = (color: string) => {
+                const [r, g, b] = color.match(/[\d.]+/g)!.slice(0, 3).map(Number).map(value => value / 255).map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+                return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+              };
+              const ratio = (a: string, b: string) => (Math.max(light(a), light(b)) + 0.05) / (Math.min(light(a), light(b)) + 0.05);
+              const chip = getComputedStyle(badge), pill = getComputedStyle(badge.parentElement!).backgroundColor;
+              const behind = pill === "rgba(0, 0, 0, 0)" ? getComputedStyle(document.body).backgroundColor : pill;
+              return { text: ratio(chip.color, chip.backgroundColor), outline: ratio(chip.boxShadow.match(/rgba?\([^)]*\)/)?.[0] ?? chip.backgroundColor, behind), height: badge.getBoundingClientRect().height };
+            });
             type Controls = ReturnType<typeof import("@/components/voiceCompanion/reconnectEvidence.fixture").reconnectEvidence>["controls"];
             await verify(false, false, "off");
+            const off: Awaited<ReturnType<typeof look>>[] = [];
             if (!mobile) {
+              off.push(await look());
+              await toggle.hover();
+              off.push(await look());
+              await page.screenshot({ path: frame(variant === "mic" ? "mic-off-hover" : "off-hover") });
               await page.locator("[data-companion-phase]").click({ force: true });
               expect(await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.modeChanges())).toBe(0);
             }
@@ -32287,6 +32309,19 @@ describe("floating voice companion", () => {
               await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.recover());
               await toggle.click();
               await verify(!enabled, false, enabled ? undefined : "on");
+              if (!mobile && !enabled) {
+                const on = await look();
+                await toggle.hover();
+                expect(await look()).toEqual(on);
+                for (const state of off) {
+                  expect(on.backgroundColor).not.toBe(state.backgroundColor);
+                  expect(on.borderColor).not.toBe(state.borderColor);
+                }
+                const chip = await badgeContrast();
+                expect(chip.outline).toBeGreaterThanOrEqual(3);
+                expect(chip.text).toBeGreaterThanOrEqual(4.5);
+                expect(chip.height).toBe(14);
+              }
             }
             expect(errors).toEqual([]);
           } finally { await context.close(); }
