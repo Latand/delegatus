@@ -1,5 +1,6 @@
 "use client";
 
+import { taskBoardStatus } from "@/lib/tasks/boardStatus";
 import { Search } from "lucide-react";
 import { useDeferredValue, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 
@@ -157,7 +158,7 @@ export function OverviewSearch({ query, onQuery, found, places, archived, fleet,
         {heading(t("overview.found.tasks"), found.tasks.length)}
         {tasks.map((task) => row(`task:${task.id}`, { run: () => onOpenTask(task) }, <span className="min-w-0 flex-1">
           <span className="block font-medium">{textField(task.text, "title") || t("kanban.untitled")}</span>
-          <span className="block text-label text-muted">{displayName(task.project)} · {t(`kanban.status.${task.status}`)}</span>
+          <span className="block text-label text-muted">{displayName(task.project)} · {t(`kanban.status.${taskBoardStatus(task)}`)}</span>
         </span>))}
         {moreRow("tasks", found.tasks.length - tasks.length)}
       </div> : null}

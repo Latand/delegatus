@@ -21,7 +21,11 @@ import { noteStateCommit, setStateFreeBytesProbeForTests, stateWriteHealth } fro
 import { readSeatTickState, writeSeatTickState } from "@/lib/monitor/seatTickState";
 import { buildPipeline, findPipelineRecord, savePipelines, withPipelineMutation } from "@/lib/pipelines/store";
 
-import { updateRemoteProjects } from "./boardLinks";
+import { TaskExchange } from "./taskExchange";
+import { shutdownTaskPageWorker } from "./taskPageWorker";
+import { serveTasks } from "./taskServe";
+import { writeGrants, type Grant } from "./state";
+import { updateRemoteProjects, writeTaskCursor } from "./boardLinks";
 import { linkedContext, runsElsewhere } from "./linked";
 import { installPrefix, nextStamp, STAMP_PATTERN } from "./stamp";
 import { applyTaskRows, resetRowBudgetsForTests } from "./taskApply";
@@ -29,7 +33,7 @@ import { readLogPage, readScanPage, PAGE_BYTES } from "./taskFeed";
 import { encodeTask, decodeWireRow, MAX_WIRE_ROW_BYTES, type WireTask } from "./taskWire";
 import { tombstoneCollection } from "./tombstones";
 import { prototypeReviewReplica } from "@/lib/prototypeReview/model";
-import { readPrototypeReviews } from "@/lib/prototypeReview/read";
+import { readPrototypeReviews, withPrototypeReviewSummaries } from "@/lib/prototypeReview/read";
 import type { PrototypeReviewRound } from "@/lib/prototypeReview/types";
 
 const remote = "code.example.test/acme/widget";
@@ -62,8 +66,10 @@ function linkedInstall(options: { link?: boolean } = {}) {
   fs.writeFileSync(path.join(state, "links/shared.json"), JSON.stringify({ v: 1, all: false, projects: [key] }));
   fs.writeFileSync(path.join(state, "links/peers.json"), JSON.stringify({ v: 1, peers: [{ id: PEER, url: "https://beta.example.test", token: "t".repeat(43), grantId: randomUUID(), install: PEER, label: "beta", store: randomUUID(), state: "active", lastCall: null, error: null }] }));
   const file = path.join(state, "tasks.json");
-  mutateTasks(() => ({ tasks: [], result: null }), file);
+  // Establish ownership before the first task write. Changing it later would
+  // require a second preparation backup at the same frozen instant.
   if (options.link !== false) updateRemoteProjects(PEER, [{ key, name: "widget" }], randomUUID());
+  mutateTasks(() => ({ tasks: [], result: null }), file);
   return { state, file, db: path.join(state, "state.sqlite") };
 }
 
@@ -209,7 +215,7 @@ test("the stamp step stamps linked tasks only, per changed group, and leaves eve
   expect(other.machine).toBeUndefined();
   expect(other.sync).toBeUndefined();
   const before = find(file, linkedTask.id)!.sync!.s;
-  const moved = edit(file, linkedTask.id, { status: "blocked" });
+  const moved = edit(file, linkedTask.id, { status: "blocked", hold: { kind: "operator", note: "Choose an option" } });
   expect(moved.sync!.s.status! > before.status!).toBe(true);
   for (const group of ["text", "look", "place", "links", "machine", "handover"] as const) expect(moved.sync!.s[group]).toBe(before[group]);
   // An assignment-only write is not a group change.
@@ -919,4 +925,88 @@ test("linked prototype stamps include aliased peer rows and preserve exact legac
     peerDatabase.close();
     expect(JSON.parse(unchanged.value_json)).toEqual(legacy);
   } finally { resetProjectAliasesForTests(); }
+});
+
+test("an owner replay fills Waiting without echoing, changing status or accepting a third party's wait", () => {
+  setSystemTime(new Date("2026-10-17T00:00:00Z"));
+  const { file } = linkedInstall();
+  const id = ["abcd1234", "0000", "4000", "8000", "000000000001"].join("-");
+  const peer = { id: PEER, prefix: peerLink.prefix };
+  const held: BoardTask = { id, project: key, text: "Peer work", status: "blocked", placement: "unplaced", machine: PEER,
+    createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), assignments: [],
+    hold: { kind: "operator", note: "Choose a format", since: new Date().toISOString(), by: "agent" } };
+  const row = (peerTaskWireVersion: number) => decodeWireRow(encodeTask(held, peer, { peerTaskWireVersion }).row);
+  const old = row(7);
+  const current = row(8);
+  const apply = (incoming: typeof old, link = peerLink) => applyTaskRows([incoming], link, { filePath: file }).changed;
+  expect(apply(old)).toBe(1);
+  const legacy = find(file, id)!;
+  expect(legacy.operatorWait).toBeUndefined();
+  expect(withPrototypeReviewSummaries([legacy])[0]).toMatchObject({ runsHere: false, machine: PEER, status: "blocked" });
+  expect(apply(current, { ...peerLink, install: THIRD, prefix: installPrefix(THIRD) })).toBe(0);
+  const revision = taskFeedSource(file)!.revision();
+  expect(apply(current)).toBe(1);
+  expect(readLogPage([revision], { filePath: file, self: { id: SELF, prefix: installPrefix(SELF) },
+    projects: peerLink.projects, skipPrefix: peerLink.prefix, peerTaskWireVersion: 8 })).toMatchObject({ kind: "page", rows: [] });
+  const marked = find(file, id)!;
+  expect(marked.hold).toBeUndefined();
+  expect(marked.sync).toEqual(legacy.sync);
+  expect(marked.sync!.o).toBe(peerLink.prefix);
+  expect(withPrototypeReviewSummaries([marked])[0]).toMatchObject({ operatorWait: true, runsHere: false, status: "blocked" });
+  expect(apply(current)).toBe(0);
+  expect(taskRevision(find(file, id)!)).toBe(taskRevision(marked));
+  const fresh = peerRow({ id: THIRD, status: "blocked", operatorWait: true }, Date.now() + 50);
+  expect(apply({ ...fresh, id: SELF, machine: THIRD })).toBe(1);
+  expect(find(file, SELF)!.operatorWait).toBeUndefined();
+  expect(apply(fresh)).toBe(1);
+  expect(find(file, THIRD)).toMatchObject({ machine: PEER, status: "blocked", operatorWait: true });
+  const later = peerRow({ id, status: "blocked" }, Date.now() + 100);
+  expect(apply(later)).toBe(1);
+  expect(apply(current)).toBe(0);
+  expect(find(file, id)!.operatorWait).toBeUndefined();
+  expect(apply({ ...later, operatorWait: true })).toBe(1);
+  expect(apply(peerRow({ id, machine: SELF, status: "blocked" }, Date.now() + 200))).toBe(1);
+  const local = find(file, id)!;
+  expect(local.operatorWait).toBeUndefined();
+  expect(withPrototypeReviewSummaries([local])[0]).toMatchObject({ runsHere: true, status: "blocked" });
+});
+
+test("push and pull negotiate operator waits across upgrades, saved cursors and rollback", async () => {
+  setSystemTime(new Date("2026-10-17T00:00:00Z"));
+  const { file } = linkedInstall();
+  const self = { id: SELF, prefix: installPrefix(SELF) };
+  const link = { id: PEER, install: PEER, store: THIRD };
+  const grant: Grant = { id: PEER, install: PEER, label: "Peer", hash: "", scopes: [], created: Date.now(),
+    lastUsed: null, requests: 0, movedAt: null, flushedAt: null };
+  writeGrants({ v: 1, codes: [], grants: [grant] });
+  const held = edit(file, create(file, "Check the schedule").id, { hold: { kind: "operator", note: "Choose a time" } });
+  const projects = new Set([key]);
+  const tasks = { after: null, scan: { p: [key], after: "" } };
+  try {
+    for (const version of [7, 8, 7]) {
+      const answer = await serveTasks(grant, { taskWireVersion: version, tasks }, true);
+      if ("error" in answer) throw new Error(answer.error);
+      expect((answer.parts.tasks as { rows: WireTask[] }).rows).toEqual([encodeTask(held, self, { peerTaskWireVersion: version }).row]);
+    }
+    const client = new TaskExchange(link, self);
+    const first = await client.request(projects);
+    expect(first.push?.rows).toEqual([encodeTask(held, self, { peerTaskWireVersion: 0 }).row]);
+    await client.accept({ taskWireVersion: 7, ack: { push: null } }, projects);
+    const legacy = await client.request(projects);
+    expect(legacy.push?.rows).toEqual([encodeTask(held, self, { peerTaskWireVersion: 7 }).row]);
+    await client.accept({ taskWireVersion: 8, ack: { push: null } }, projects);
+    expect((await client.request(projects)).push?.rows).toEqual([wire(held)]);
+    // The old initiator had already seen the v8 advertisement.
+    writeTaskCursor(PEER, THIRD, { pull: [0], pushed: [0], pullCovered: [key], pushCovered: [key], boardReplayVersion: 1 }, 8);
+    const upgraded = new TaskExchange(link, self);
+    await upgraded.accept({ taskWireVersion: 8 }, projects);
+    expect(await upgraded.request(projects)).toMatchObject({ tasks, push: { rows: [wire(held)] } });
+    upgraded.save();
+    const restarted = new TaskExchange(link, self);
+    restarted.begin();
+    expect((await restarted.request(projects)).push).toBeUndefined();
+    expect(restarted.pending()).toBe(true);
+    await restarted.accept({ taskWireVersion: 7 }, projects);
+    expect((await restarted.request(projects)).push?.rows).toEqual([encodeTask(held, self, { peerTaskWireVersion: 7 }).row]);
+  } finally { await shutdownTaskPageWorker(); }
 });

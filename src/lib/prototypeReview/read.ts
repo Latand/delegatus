@@ -6,7 +6,7 @@ import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import type { BoardTask } from "@/lib/tasks/types";
 import { prototypeRoot, storedMediaPath } from "./store";
 import { canonicalProject } from "@/lib/projects/aliases";
-import { runsElsewhere } from "@/lib/links/linked";
+import { linkedContext, runsElsewhere, runsHere } from "@/lib/links/linked";
 import { firstLineTitle } from "@/lib/tasks/helpers";
 import { loadTasksForList } from "@/lib/tasks/store";
 import { findSeatRound, loadSeatRounds } from "./seatRounds";
@@ -29,8 +29,10 @@ export function resolvedPrototypeSummary(task: BoardTask, index: ReadonlyMap<str
 }
 
 export function withPrototypeReviewSummaries<T extends BoardTask>(tasks: readonly T[], index: ReadonlyMap<string, AttentionDismissalV1> = prototypeDismissals(), now = Date.now()): Array<Omit<T, "prototypeReviews" | "prototypeReviewReplica" | "prototypeReviewEvictions" | "prototypeReviewHistoryTruncated"> & { prototypeReview?: PrototypeReviewSummary }> {
+  const context = tasks.some(task => task.machine) ? linkedContext() : null;
   return tasks.map(({ prototypeReviews, prototypeReviewReplica, prototypeReviewEvictions: _evictions,
     prototypeReviewHistoryTruncated: _historyTruncated, ...task }) => {
+    if (context && task.machine) task.runsHere = runsHere(task, context);
     const prototypeReview = resolvedPrototypeSummary({ ...task, prototypeReviews, prototypeReviewReplica }, index, now);
     return prototypeReview ? { ...task, prototypeReview } : task;
   });

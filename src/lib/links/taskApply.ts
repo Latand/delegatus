@@ -63,6 +63,7 @@ function mergeRow(local: BoardTask | null, row: WireTask, link: ApplyLink, write
     const task: BoardTask = { id: row.id, project: row.project, status: row.status, text: row.text, placement: row.placement,
       assignments: [], createdAt: row.createdAt, updatedAt: row.updatedAt, machine: row.machine, sync: { s: { ...row.s }, o: link.prefix } };
     for (const group of TASK_SYNC_GROUPS) if (group !== "machine") assignGroup(task, row, group);
+    if (row.operatorWait && row.machine === link.install) task.operatorWait = true;
     // A machine asks only for itself.
     if (row.handover && row.handover.to !== link.install) delete task.handover;
     task.sync!.o = equalsSent(task, row, self) ? link.prefix : self.prefix;
@@ -108,7 +109,17 @@ function mergeRow(local: BoardTask | null, row: WireTask, link: ApplyLink, write
     stamps[group] = row.s[group];
     won = true;
   }
-  if (!won) return boardChanged ? merged : null;
+  // A capability replay can fill an equal-stamp wait. Only the current owner
+  // can attest it. A new status or owner invalidates the previous answer.
+  // Keep this outside wireGroup equality and the local hold digest so this
+  // read-side metadata never makes an incoming row a local status edit.
+  if (merged.machine !== local.machine || stamps.status !== effectiveStamp(local, "status", self.prefix)) delete merged.operatorWait;
+  if (merged.machine === link.install && row.machine === link.install && row.s.status === stamps.status
+    && row.s.machine === stamps.machine && row.status === merged.status) {
+    if (row.operatorWait) merged.operatorWait = true;
+    else delete merged.operatorWait;
+  }
+  if (!won) return boardChanged || merged.operatorWait !== local.operatorWait ? merged : null;
   if (row.updatedAt > merged.updatedAt) merged.updatedAt = row.updatedAt;
   merged.sync = { s: stamps, o: self.prefix };
   if (equalsSent(merged, row, self)) merged.sync.o = link.prefix;
