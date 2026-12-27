@@ -16896,10 +16896,10 @@ async function applySkippedStage(pipeline: Pipeline, stage: PipelineStage, attem
       acceptedSha: sha, publishedSha: pipeline.publishedCommit ?? null,
       ...(action.actor ? { origin: { source: "owner-action", actor: action.actor, decisionId: action.id } as const } : {}),
     }, true);
-    if (!published.ok) {
-      await park(pipeline, `publishing the skipped stage: ${published.error}`, attempt);
-    } else if (published.remote === "unavailable") {
-      await park(pipeline, `publishing the skipped stage: ${MISSING_DELIVERY_REMOTE}`, attempt);
+    if (!published.ok || published.remote === "unavailable") {
+      // Park the lane while retaining the terminal skip on its attempt.
+      attempt.error = `publishing the skipped stage: ${published.ok ? MISSING_DELIVERY_REMOTE : published.error}`;
+      await park(pipeline, attempt.error);
     } else if (published.remote === "unreachable") {
       setCursorState(pipeline, stage.id, "committing");
       await keepPassedStageUnpublished(pipeline, attempt, published.detail);
@@ -18029,12 +18029,12 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
         const deliveryRefusalCleared = pipeline.delivery
           && pipeline.stateDetail?.startsWith("publishing the passed stage: Viewer publication denied:")
           && !deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery.target, active: true }));
-        const publicationSucceeded = operation?.sha === pipeline.lastPassedCommit
-          && operation.state === "settled" && operation.result?.ok && operation.result.remote === "published"
-          && operation.epoch === pipeline.delivery?.epoch
+        // Older skip parks changed the attempt itself to needs_decision.
+        // A skip may retain a verdict from before the operator skipped it.
+        const skipPark = pipeline.stateDetail?.startsWith("publishing the skipped stage:");
+        const publicationSucceeded = settledPublicationForHead(pipeline, pipeline.lastPassedCommit)
           && !deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery!.target, active: true }))
-          && operation.passedStage !== false
-          && ((operation.passedStage === true && awaitingPassedPublication(pipeline)) || passedStagePublicationPark(pipeline, passed));
+          && operation?.passedStage !== false;
         const interruptedPublicationCleared = operation?.sha === pipeline.lastPassedCommit
           && operation.epoch === pipeline.delivery?.epoch
           && !deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery!.target, active: true }))
@@ -18046,9 +18046,13 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
             || (operation.state === "settled" && operation.passedStage === true
               && operation.result?.ok === false && publicationNotLanded(operation.result)
               && pipeline.stateDetail === operation.result.error && !passed?.publicationRetry?.exhausted));
-        if (pipeline.state === "needs_decision" && passed && stageHeadAccepted(passed)
-          && (deliveryRefusalCleared || publicationSucceeded || interruptedPublicationCleared)) {
-          passed.state = "passed";
+        const resumePublication = skipPark
+          ? publicationSucceeded && (passed?.state === "skipped" || passed?.state === "needs_decision")
+          : stageHeadAccepted(passed) && (deliveryRefusalCleared || interruptedPublicationCleared
+            || (publicationSucceeded && ((operation?.passedStage === true && awaitingPassedPublication(pipeline))
+              || passedStagePublicationPark(pipeline, passed))));
+        if (pipeline.state === "needs_decision" && passed && resumePublication) {
+          passed.state = skipPark ? "skipped" : "passed";
           passed.error = null;
           pipeline.state = "running";
           pipeline.stateDetail = null;
