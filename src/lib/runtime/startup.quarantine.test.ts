@@ -20,6 +20,7 @@ import { bindStructuredDeliveryQueue } from "./structuredDeliveryController";
 import { enqueueStructuredMessage } from "./structuredMessageDelivery";
 import { interruptionObligationDirectory, interruptionObligationStore } from "./interruptionObligations";
 import { addStructuredRestartConversation, projectHostedRestart, waitFor } from "./startupRecipient.fixture";
+import { adoptClaudeRegistryHosts } from "./registry";
 import { restartCutEvidenceHolds, restartCutEvidenceUnresolved } from "./restartCutHold";
 
 const { adoptStructuredHostsAtStartup, structuredStartupDeferral } = await import(
@@ -112,7 +113,7 @@ test("one blocked row completes boot and sixty subsequent admissions reuse it", 
   }
 });
 
-test.each(["delivered", "rejected"] as const)("a pending send on a row retry holds the continuation without decoding unrelated owners until %s", async outcome => {
+test.each(["delivered", "rejected"] as const)("a pending send on a row retry resumes the turn once after a failed claim (send %s)", async outcome => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-retry-owners-"));
   let owners = 0;
   const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, {
@@ -124,12 +125,13 @@ test.each(["delivered", "rejected"] as const)("a pending send on a row retry hol
   setSystemTime(new Date("2026-10-19T00:00:00Z"));
   try {
     const other = registry.ensureConversation("claude", path.join(directory, "other.jsonl"), null);
-    for (let index = 0; index < 64; index++) {
+    const archivedOwners = 64;
+    for (let index = 0; index < archivedOwners; index++) {
       const row = registry.holdDelivery(other.id, "old message", `old-send-${index}`);
       registry.recordDeliveryOutcome(row.id, "delivered");
     }
-    expect(registry.archiveInactiveRows(500)).toBeGreaterThanOrEqual(64);
-    const sessionId = ["f2000000", "0000", "4000", "8000", "000000000075"].join("-");
+    expect(registry.archiveInactiveRows(500)).toBeGreaterThanOrEqual(archivedOwners);
+    const sessionId = ["f2000000", "0000", "4000", "8000", outcome === "delivered" ? "000000000075" : "000000000076"].join("-");
     const hostKey = `claude:${sessionId}`;
     const { conversation, artifactPath } = addStructuredRestartConversation(registry, directory, {
       engine: "claude", sessionId, status: "idle", turn: "idle",
@@ -145,49 +147,80 @@ test.each(["delivered", "rejected"] as const)("a pending send on a row retry hol
     journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
       conversationId: conversation.id, text: "follow up", policy: "queue" });
     const ledger = createFakeDeliveryLedger();
-    const host = Object.assign(new FakeEngineHost(ledger), { onStateChange: () => () => {} });
-    let available = false;
+    const host = Object.assign(new FakeEngineHost(ledger), {
+      onStateChange: () => () => {}, setWriterFence: () => {}, onEvent: () => () => {},
+    });
+    const sends = spyOn(host, "send");
+    let attempts = 0;
     const retries = startupRowRetries(registry);
-    // Keep the journal send in flight until the test supplies its outcome.
     const client = runtimeJournalClient(journal);
-    client.effectBatch = async (kinds, after) => available ? journal.effectBatch(100, kinds, after) : [];
     // Distinguish the row timer from the one-second evidence probe.
     await retries.failed(hostKey, "incumbent-owned", Date.now() + 500);
     const boot = () => adoptStructuredHostsAtStartup({
       registry, client, interruptions: store, orchestratorSeats: () => [],
       refreshTranscriptState: async () => {}, pipelineEvidence: () => ({ settled: new Set(), deferred: new Set() }),
-      adopt: async () => [], adoptClaude: async () => available ? [{ key: { engine: "claude", sessionId }, host: host as never }] : [],
+      adopt: async () => [], resolveClaudeOwner: () => null,
+      adoptClaude: (store, optionsFor, env, shouldAdopt, processed, hooks) => adoptClaudeRegistryHosts(
+        store, optionsFor, { ...env, NODE_ENV: "test", LLV_STRUCTURED_HOSTS: "1" }, shouldAdopt, processed, {
+          ...hooks,
+          claimHost: async (entry, owner) => {
+            if (++attempts === 1) throw new Error("first claim refused");
+            return hooks!.claimHost!(entry, owner);
+          },
+          adoptHost: async () => host as never,
+        }),
       schedule: (callback, delay) => { scheduled.push({ callback, delay }); return {}; },
     });
     await boot();
+    expect(attempts).toBe(0);
     const retry = (delay: number) => {
-      const timer = scheduled.find(task => task.delay === delay);
-      expect(timer).toBeDefined();
+      const index = scheduled.findIndex(task => task.delay === delay);
+      expect(index).toBeGreaterThanOrEqual(0);
       setSystemTime(Date.now() + delay);
-      timer!.callback();
+      scheduled.splice(index, 1)[0]!.callback();
     };
     owners = 0;
     retry(1_500);
     await waitFor(() => retries.get(hostKey)?.attempts === 2 && scheduled.some(task => task.delay === 2_000), 2_000);
-    expect(retries.get(hostKey)?.attempts).toBe(2);
+    expect(retries.get(hostKey)).toMatchObject({ attempts: 2, reason: "adoption-failed" });
+    expect(attempts).toBe(1);
+    expect(journal.operationResult(operationId)?.receipt.status).toBe("queued");
     expect(store.list().find(row => row.id === obligation.id)?.state).toBe("owed");
     expect(ledger.writes).toHaveLength(0);
-    expect(owners).toBe(0);
 
     // Only a proven pre-dispatch failure leaves this turn needing a continuation.
     if (outcome === "rejected") journal.transitionOperation(operationId, "rejected", { reason: "fenced before execution" });
-    else journal.transitionOperation(operationId, "delivered", { turnId: "follow-up" });
-    available = true;
     retry(2_000);
-    await waitFor(() => !retries.get(hostKey) && (outcome === "delivered" || ledger.writes.length > 0), 2_000);
+    await waitFor(() => ledger.writes.length > 0, 2_000);
+    expect(attempts).toBe(2);
     await boot();
+    if (outcome === "delivered") {
+      // Delivery can settle after the adoption pass read the pending send.
+      // Let the scheduled reconciliation observe it under the original key.
+      await waitFor(() => journal.operationResult(operationId)?.receipt.status === "delivered", 2_000);
+      if (retries.get(hostKey)) {
+        retry(60_000);
+        await waitFor(() => !retries.get(hostKey), 2_000);
+        await boot();
+      }
+    }
+    expect(attempts).toBe(2);
+    expect(retries.get(hostKey)).toBeUndefined();
+    // A continuation creates its own delivery owner. Neither path should
+    // read the archive to decide whether to enqueue it.
+    expect(owners).toBeLessThan(archivedOwners);
+    expect(sends).toHaveBeenCalledTimes(1);
+    expect(ledger.writes).toHaveLength(1);
     const cut = store.list().find(row => row.id === obligation.id);
     if (outcome === "delivered") {
+      expect(owners).toBe(0);
       expect(cut?.state).toBe("discharged");
-      expect(ledger.writes).toHaveLength(0);
+      expect(ledger.writes[0]).toMatchObject({ id: operationId, text: "follow up" });
+      expect(journal.snapshot().recentOperations.map(receipt => receipt.operationId)).toEqual([operationId]);
+      expect(journal.operationResult(operationId)?.receipt.status).toBe("delivered");
     } else {
-      expect(ledger.writes).toHaveLength(1);
       expect(cut?.operationId).toBe(ledger.writes[0]!.id);
+      expect(cut?.attempts).toBe(1);
     }
   } finally {
     await bindStructuredDeliveryQueue([], { registry, client: null });
