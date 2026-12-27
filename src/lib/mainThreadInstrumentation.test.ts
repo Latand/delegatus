@@ -11,6 +11,7 @@ import { agentLivenessSnapshot, type AgentLivenessSources } from "./lifecycle/li
 import { blockingWaitRole, recordBlockingWait, registryWaitCallSite, resetBlockingWaitsForTests } from "./blockingWaits";
 import { assertOperationLease } from "./operationLease";
 import { DeletionPlan } from "./maintenance/deletionPlan";
+import { indexMergeHolds } from "./forge/resolve";
 import { indexMergeSuccessors } from "./pipelines/mergeSuccessor";
 import { retentionBytes } from "./selfUpdate/retentionInspection";
 import { RetentionInspectionError, type RetentionInspection } from "./selfUpdate/retentionWorker";
@@ -138,13 +139,14 @@ test.each([
 ] as const)("%s %s labels fixture reads and thrown reads", async (file, name, label) => {
   for (const failed of [false, true]) {
     const h = harness();
+    const mergerSnapshot = bind(expressions("src/lib/forge/autoMerge.ts", "mergerSnapshot")[0]!, {});
     const entry = bind(expressions(file, name)[0]!, {
       withViewerOperation: h.operation,
       performanceSpans: { sync: (_site: string, work: () => unknown) => work() },
       mergeRows: async function* (rows: Iterable<unknown>) { yield* rows; },
-      admissionReasons: new Map(), laneReasons: new Map(), indexMergeSuccessors,
+      admissionReasons: new Map(), laneReasons: new Map(), laneFailures: new Map(), indexMergeSuccessors, indexMergeHolds, mergerSnapshot,
       reconcileDraftReadiness: bind(expressions("src/lib/forge/autoMerge.ts", "reconcileDraftReadiness")[0]!, {
-        draftReadBackoff: () => new Map(),
+        draftReadBackoff: () => new Map(), mergerSnapshot,
       }),
       sweepDeferredPullRequestRefreshes: bind(expressions("src/lib/forge/autoMerge.ts", "sweepDeferredPullRequestRefreshes")[0]!, {}),
       refreshLimit: bind(expressions("src/lib/forge/autoMerge.ts", "refreshLimit")[0]!, {}),
@@ -157,7 +159,7 @@ test.each([
         loadPipelines: () => { h.slow(); if (failed) throw new Error("fixture refusal"); return []; },
         loadTasks: () => [],
       });
-    } catch (error) { expect(failed).toBe(true); expect(String(error)).toContain("fixture refusal"); }
+    } catch (error) { expect(failed, String(error)).toBe(true); expect(String(error)).toContain("fixture refusal"); }
     h.check(label);
   }
 });

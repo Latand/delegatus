@@ -38033,6 +38033,7 @@ describe("creating a new agent: the composer alone, and the conversation after S
                 loadingShape: await shape.locator('[data-skeleton="feed"]').count(),
                 statusSentence: await draft.getByText(tr("draft.launchedStructured")).count(),
                 pane: await box(draft),
+                draftInset: await draft.evaluate((pane) => parseFloat(getComputedStyle(pane).paddingTop)),
                 message: await box(shape.locator("[data-message-row]")),
                 composer: await box(draft.locator("[data-draft-form]")),
               };
@@ -38058,8 +38059,8 @@ describe("creating a new agent: the composer alone, and the conversation after S
               });
             };
             /* On desktop the launch hands the in-card draft over to the agent window. On the phone
-               the conversation takes over the same screen and preserves the message's position. */
-            const receipt = async (state: string, text: string, before: { message: { left: number; top: number; right: number; bottom: number } }) => {
+               the timeline takes over the same screen without the draft pane’s top padding. */
+            const receipt = async (state: string, text: string, before: { draftInset: number; message: { left: number; top: number; right: number; bottom: number } }) => {
               await page.locator("[data-draft-pane]").first().waitFor({ state: "detached", timeout: 10_000 });
               const row = conversationRows(text);
               await row.waitFor({ timeout: 5_000 });
@@ -38067,8 +38068,9 @@ describe("creating a new agent: the composer alone, and the conversation after S
               const message = await box(row);
               expect(within(message), `${label(state)} the first message in the viewport`).toBe(true);
               if (view.touch) {
-                const moved = Math.max(...(["left", "top", "right", "bottom"] as const).map((edge) => Math.abs(message[edge] - before.message[edge])));
-                expect(moved, `${label(state)} the first message where it was: ${JSON.stringify({ before: before.message, after: message })}`).toBeLessThanOrEqual(1);
+                const expected = { ...before.message, top: before.message.top - before.draftInset, bottom: before.message.bottom - before.draftInset };
+                const moved = Math.max(...(["left", "top", "right", "bottom"] as const).map((edge) => Math.abs(message[edge] - expected[edge])));
+                expect(moved, `${label(state)} the first message aligned with the timeline: ${JSON.stringify({ expected, after: message })}`).toBeLessThanOrEqual(1);
               } else {
                 const panel = await box(conversation);
                 expect(message.left >= panel.left && message.right <= panel.right && message.top >= panel.top && message.bottom <= panel.bottom,
@@ -38082,7 +38084,8 @@ describe("creating a new agent: the composer alone, and the conversation after S
                   const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT);
                   const ranges: Range[] = [];
                   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-                    if (!node.textContent?.trim()) continue;
+                    // The delivery button's screen-reader description has no visible line.
+                    if (!node.textContent?.trim() || node.parentElement?.closest(".sr-only")) continue;
                     const range = document.createRange();
                     range.selectNodeContents(node);
                     ranges.push(range);
@@ -38247,7 +38250,8 @@ describe("creating a new agent: the composer alone, and the conversation after S
               const offered = await popover.locator('[data-runtime-row="account"]').evaluateAll((rows) => rows.map((row) => row.getAttribute("data-runtime-value")));
               expect(within(await box(popover)), `${label(pass)} the popover in the window`).toBe(true);
               await popover.locator('[data-runtime-value="account-account-k"]').click();
-              const face = (await pill.innerText()).replace(/\s+/g, " ").trim();
+              const face = (await pill.getAttribute("title")) ?? "";
+              const picked = await pill.locator("[data-runtime-pill-next-account]").innerText();
               const controlsRead = await composerOnly(pass);
               await prompt.fill(TYPED[lang]);
               await prompt.press("Enter");
@@ -38258,7 +38262,7 @@ describe("creating a new agent: the composer alone, and the conversation after S
               expect(head, `${label(pass)} the account the agent starts on`).toBe(tr("draft.accountStartsOn", { account: "Account H" }));
               expect(offered, `${label(pass)} the accounts offered`).toEqual(["account-default", "account-account-k"]);
               expect(face, `${label(pass)} the pill names the engine and the account`).toContain("Copilot · Auto");
-              expect(face, `${label(pass)} the pill names the account`).toContain("Account K");
+              expect(picked, `${label(pass)} the pill names the account`).toContain("Account K");
               expect(launchedWith, `${label(pass)} what was launched`).toEqual({ count: 1, engine: "copilot", model: "auto", accountId: "account-k", fast: null });
             } else if (pass === "signed-out") {
               const blocked = draft.locator('[data-testid="composer-send-blocked"]');
@@ -38319,7 +38323,7 @@ describe("creating a new agent: the composer alone, and the conversation after S
                 expect(sheetTitle, `${label("picker")} the sheet says it is a new agent`).toBe(tr("draft.sheetTitle"));
                 expect(await nextMessageNames(), `${label("picker")} the sheet speaks of no next message`).toEqual([]);
                 await runtimeSheet.locator("[data-runtime-sheet-row]").filter({ hasText: "Claude · Fable 5.2" }).click();
-                await runtimeSheet.locator("[data-runtime-sheet-row]").filter({ hasText: /^high$/ }).click();
+                await runtimeSheet.getByRole("radio", { name: tr("reasoningTier.high"), exact: true }).click();
                 await runtimeSheet.locator('[data-runtime-sheet-account="account-c"]').click();
                 await runtimeSheet.locator("[data-runtime-sheet-close]").click();
               } else {
@@ -38343,14 +38347,14 @@ describe("creating a new agent: the composer alone, and the conversation after S
               await shoot("chosen");
               const face = (await pill.getAttribute("title")) ?? "";
               expect(face, `${label("chosen")} the pill names the model`).toContain("Fable 5.2");
-              expect(face, `${label("chosen")} the pill names the tier`).toContain(view.touch ? "high" : tr("reasoningTier.high"));
+              expect(face, `${label("chosen")} the pill names the tier`).toContain(tr("reasoningTier.high"));
               /* The desktop face names the picked account; the phone's chip names none, as a conversation's
                  does not, and its sheet marks the account the launch goes to. */
               if (view.touch) {
                 await pill.click();
                 expect(await page.locator('[data-runtime-sheet] [data-runtime-sheet-account="account-c"]').getAttribute("data-runtime-account-next"), `${label("chosen")} the sheet marks the account`).toBe("true");
                 await page.locator("[data-runtime-sheet] [data-runtime-sheet-close]").click();
-              } else expect(face, `${label("chosen")} the pill names the account`).toContain("Account C");
+              } else expect(await pill.locator("[data-runtime-pill-next-account]").innerText(), `${label("chosen")} the pill names the account`).toContain("Account C");
               const pillName = await pill.getAttribute("aria-label");
               expect(pillName, `${label("chosen")} the pill's name says what the agent starts with`).toContain(tr("draft.runtimePill"));
               expect(await nextMessageNames(), `${label("chosen")} the draft speaks of no next message`).toEqual([]);
