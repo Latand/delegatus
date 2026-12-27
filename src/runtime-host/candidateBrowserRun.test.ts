@@ -27,7 +27,7 @@ const WINDOW_MS = 12_000;
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-candidate-browser-"));
 afterAll(() => fs.rmSync(directory, { recursive: true, force: true }));
 
-type Fault = "none" | "stalled-targets" | "late-targets" | "snapshot-503" | "held-server" | "attention-errors" | "endless-success";
+type Fault = "none" | "stalled-targets" | "late-targets" | "snapshot-503" | "held-server" | "attention-errors" | "attention-429" | "endless-success";
 const HELD_MS = 800;
 
 const PAGE = `<!doctype html><html><body>
@@ -43,7 +43,6 @@ const PAGE = `<!doctype html><html><body>
     window.unread = fetch("/api/attention");
     if (window.attentionFault === "attention-errors") {
       fetch("/api/attention?cancel").then(response => response.body.cancel());
-      window.busy = fetch("/api/attention?busy");
     }
   }
   new EventSource("/api/streams");
@@ -53,7 +52,7 @@ const PAGE = `<!doctype html><html><body>
 const board = path.join(directory, "board.ts");
 fs.writeFileSync(board, `const fault = process.argv[2];
 const page = ${JSON.stringify(PAGE)}.replace("<script>", "<script>window.attentionFault=" +
-  JSON.stringify(["attention-errors", "endless-success"].includes(fault) ? fault : null) + ";");
+  JSON.stringify(["attention-errors", "attention-429", "endless-success"].includes(fault) ? fault : null) + ";");
 const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
@@ -76,7 +75,7 @@ const server = Bun.serve({
     }
     if (route === "/api/runtime/snapshot") return fault === "snapshot-503" ? Response.json({ error: "runtime host is unavailable" }, { status: 503 }) : Response.json({ sessions: [] });
     if (route === "/api/attention") {
-      const status = fault === "endless-success" ? 200 : request.url.endsWith("?busy") ? 429 : 503;
+      const status = fault === "endless-success" ? 200 : fault === "attention-429" ? 429 : 503;
       return new Response(new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(8192)); } }), {
         status, headers: { "content-type": "application/json", "cache-control": "no-store" },
       });
@@ -269,17 +268,26 @@ test.skipIf(!browser)("unread and cancelled attention errors keep their status a
   expect(result.measurements).toMatchObject({ apiErrors: 16, apiUnfinished: 0, apiFirstError: "/api/attention HTTP 503" });
   expect(candidateBrowserBreaches(result.measurements)).toContain(error);
   for (const view of result.diagnostics) {
-    expect(view.nonSuccess).toHaveLength(2);
-    expect(view.nonSuccess).toContainEqual({ route: "/api/attention", status: 429, count: 1 });
+    expect(view.nonSuccess).toHaveLength(1);
     expect(view.nonSuccess).toContainEqual({ route: "/api/attention", status: 503, count: 2 });
     const attention = view.opening.filter(row => row.route === "/api/attention");
-    expect(attention.map(row => row.status).sort()).toEqual([429, 503, 503]);
+    expect(attention.map(row => row.status).sort()).toEqual([503, 503]);
     expect(attention.some(row => row.status === 503 && row.error === "net::ERR_ABORTED")).toBe(true);
     expect(view.failures.filter(row => row.error === "HTTP 503")).toHaveLength(2);
   }
   const outcome = await throughCoordinator({ ...passingCandidatePerformanceMeasurements(), browser: result.measurements });
   expect(outcome.status?.error).toContain(error);
   expect(outcome).toMatchObject({ promoted: [], retired: true, servingKept: true });
+}, 120_000);
+
+test.skipIf(!browser)("an unread 429 counts as a failed HTTP answer", async () => {
+  const result = await measure("attention-429");
+  expect(result.measurements).toMatchObject({ apiErrors: 8, apiUnfinished: 0, apiFirstError: "/api/attention HTTP 429" });
+  expect(candidateBrowserBreaches(result.measurements)).toContain("8 other browser API request(s) failed, first /api/attention HTTP 429");
+  for (const view of result.diagnostics) {
+    expect(view.nonSuccess).toEqual([{ route: "/api/attention", status: 429, count: 1 }]);
+    expect(view.failures).toEqual([{ route: "/api/attention", error: "HTTP 429" }]);
+  }
 }, 120_000);
 
 test.skipIf(!browser)("successful headers with an endless body still refuse promotion", async () => {

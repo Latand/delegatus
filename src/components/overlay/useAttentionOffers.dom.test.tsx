@@ -322,7 +322,14 @@ test("a handoff with nowhere to land closes the request rather than reporting an
 });
 
 test.each([false, true])("a refused poll consumes its body without applying the view (records only %s)", async recordsOnly => {
-  const response = Response.json(view("offered"), { status: 503 });
+  let cancelled = false;
+  const response = new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(JSON.stringify(view("offered"))));
+      controller.close();
+    },
+    cancel() { cancelled = true; },
+  }), { status: 503 });
   const calls: string[] = [];
   const fetchFn = (async (url: string) => {
     calls.push(url);
@@ -332,6 +339,7 @@ test.each([false, true])("a refused poll consumes its body without applying the 
   await settle();
   expect(calls).toEqual([recordsOnly ? "/api/attention?records=only" : `/api/attention?deviceId=${DEVICE}`]);
   expect(response.bodyUsed).toBe(true);
+  expect(cancelled).toBe(false);
   expect(handle.current!.offer).toBeNull();
   expect(handle.current!.refusal).toBeNull();
 });

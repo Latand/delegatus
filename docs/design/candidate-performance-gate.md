@@ -1172,10 +1172,11 @@ process, with nothing of the caller's environment but its `PATH`:
   Every `/api/` request except the declared event streams (`/api/streams`,
   `/api/runtime/stream`, `/api/logs/stream`) counts. A request still open
   after the drain contributes its age if it received no response or has an
-  incomplete 2xx body. An unread non-2xx response counts the wait to its
-  headers. A failed transfer counts the time until failure. A page abort
-  or a network change alone is excused. Any other transfer failure and
-  every 5xx count as errors, including a 5xx before a page abort.
+  incomplete 2xx body. An unread non-2xx response counts as a failed answer
+  with its HTTP status and the wait to its headers. A failed transfer counts
+  the time until failure. A page abort or a network change alone is excused.
+  An HTTP refusal before either event still counts as a failure. Completed
+  responses retain the existing 5xx rule.
 
 Each release reports its event-loop stalls of 100 ms or more and its own
 steps of that length (a registry write, a keyed read, the board handler's

@@ -270,7 +270,7 @@ export async function measureBoardInBrowser(options: {
         const timing = request.timing();
         started.refusal = {
           route: started.route, files: started.route === "/api/files", status: response.status(),
-          at: started.at, ms: Date.now() - started.startedAt,
+          at: started.at, ms: Date.now() - started.startedAt, error: `HTTP ${response.status()}`,
           queuedMs: Math.round(Math.max(0, timing.requestStart)),
           firstByteMs: Math.round(Math.max(0, timing.responseStart)),
         };
@@ -391,14 +391,14 @@ export async function measureBoardInBrowser(options: {
       const stillSelected = await holdsSelection(view);
       if (await view.page.locator("[data-stale-focus-notice]").count()) view.staleSeen += 1;
       const cards = await view.page.locator("[data-kanban-card]").count();
-      const answered = view.requests.filter((request) => request.files && !request.error && request.status >= 200 && request.status < 400);
-      // Count only completed file responses above. Settle each remaining
-      // refusal once, even if a late browser event follows the drain.
+      // Settle each remaining refusal once, even if a late event follows
+      // the drain. Headers alone cannot supply a successful file reading.
       for (const [request, started] of view.open) {
         if (!started.refusal) continue;
         view.requests.push(started.refusal);
         view.open.delete(request);
       }
+      const answered = view.requests.filter(request => request.files && !request.error && request.status >= 200 && request.status < 400);
       const statuses = new Map<string, BrowserViewDiagnostics["nonSuccess"][number]>();
       for (const { route, status } of view.requests) {
         if (!status || (status >= 200 && status < 300)) continue;
@@ -417,10 +417,12 @@ export async function measureBoardInBrowser(options: {
       /* A poll the page itself abandons for a newer one is the client's
          choice, and a request Chromium drops because the machine's network
          interfaces changed is the host's; the time of either is still
-         counted above. A 5xx or any other failure is an error. */
-      const failures = view.requests.filter(request => request.status >= 500
-        || (request.error !== undefined ? !BROWSER_NOT_A_FAILURE.has(request.error) : request.status === 0));
-      const failureReason = (request: Request) => request.status >= 500 ? `HTTP ${request.status}` : request.error ?? "failed";
+         counted above. Neither excuses a refusal received before the abort.
+         Completed requests retain the existing 5xx rule. */
+      const failures = view.requests.filter(request => request.status
+        ? request.status >= 500 || request.error !== undefined
+        : !BROWSER_NOT_A_FAILURE.has(request.error ?? ""));
+      const failureReason = (request: Request) => request.status ? `HTTP ${request.status}` : request.error ?? "failed";
       const errors = failures.filter(request => request.files).length;
       const otherErrors = failures.filter(request => !request.files);
       readings.push({
