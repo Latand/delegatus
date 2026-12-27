@@ -475,7 +475,9 @@ test("an admitted continuation keeps one reservation when its interruption journ
   try {
     const cut = incumbentConversation("claude", cutSessionId(305), deadEngine(2_000_001_305));
     await releaseIncumbent([cut], journal, () => deadEngine(2_000_001_305));
-    const [owed] = obligationsFor(cut.registryFile);
+    // Let an in-flight journal writer finish before taking the test's own lock.
+    const cuts = interruptionObligationDirectory(cut.registryFile);
+    const [owed] = await readInterruptionObligations(cuts);
     expect(owed?.state).toBe("owed");
     registry = new AgentRegistry(cut.registryFile);
     const ledger = createFakeDeliveryLedger();
@@ -484,7 +486,7 @@ test("an admitted continuation keeps one reservation when its interruption journ
     client.command = async (...args) => {
       const result = await command(...args);
       if (!peer && args[0].idempotencyKey === owed!.id) {
-        peer = startJournalPeer(interruptionObligationDirectory(cut.registryFile), path.join(directory, "continuation-writer"));
+        peer = startJournalPeer(cuts, path.join(directory, "continuation-writer"));
         await peer.ready();
       }
       return result;
@@ -503,7 +505,7 @@ test("an admitted continuation keeps one reservation when its interruption journ
     expect(continuationsIn(ledger)).toHaveLength(1);
     expect(reservations()).toHaveLength(1);
     expect(reservations()[0]?.command.operationId).toBe(reservation!.command.operationId);
-    expect(obligationsFor(cut.registryFile)).toMatchObject([{ id: owed!.id, operationId: reservation!.command.operationId }]);
+    expect(await readInterruptionObligations(cuts)).toMatchObject([{ id: owed!.id, operationId: reservation!.command.operationId }]);
   } finally {
     await peer?.stop();
     registry?.close();
