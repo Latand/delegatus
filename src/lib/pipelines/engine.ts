@@ -6755,31 +6755,36 @@ function publicationDeadlineCause(published: RefusedPublication): string | null 
     : "a check reached its execution deadline without a verdict";
 }
 
+function publicationParkPrefix(attempt: PipelineStageAttempt): string {
+  return attempt.state === "skipped" ? "publishing the skipped stage:" : "publishing the passed stage:";
+}
+
 /** The first line of a publication park: the cause and what a person does. */
-function passedPublicationParkDetail(attempt: PipelineStageAttempt, published: RefusedPublication): string {
+function publicationParkDetail(attempt: PipelineStageAttempt, published: RefusedPublication): string {
+  const prefix = publicationParkPrefix(attempt);
   const failure = published.failure;
-  if (failure?.retryableApp403) return `publishing the passed stage: ${APP_PUSH_WAIT_REASON}; the one-hour automatic retry window ended. Check GitHub App git access, then publish to try again.\n${published.error}`;
+  if (failure?.retryableApp403) return `${prefix} ${APP_PUSH_WAIT_REASON}; the one-hour automatic retry window ended. Check GitHub App git access, then publish to try again.\n${published.error}`;
   const retried = attempt.publicationRetry?.exhausted ? `; retried ${PUBLICATION_RETRY_DELAYS_MS.length} times` : "";
   if (published.remote === "unreachable") {
-    return `publishing the passed stage: checking the remote pipeline branch failed${retried}. Check remote access and connectivity, then use publish to try again.\n${published.error}`;
+    return `${prefix} checking the remote pipeline branch failed${retried}. Check remote access and connectivity, then use publish to try again.\n${published.error}`;
   }
   const deadlineCause = publicationDeadlineCause(published);
   if (deadlineCause && attempt.publicationRetry?.exhausted) {
-    return `publishing the passed stage: ${deadlineCause} after ${PUBLICATION_RETRY_DELAYS_MS.length} automatic retries. This is a capacity failure; once capacity is available, use publish to try again.\n${published.error}`;
+    return `${prefix} ${deadlineCause} after ${PUBLICATION_RETRY_DELAYS_MS.length} automatic retries. This is a capacity failure; once capacity is available, use publish to try again.\n${published.error}`;
   }
   if (publicationNotLanded(published)) {
-    return `publishing the passed stage: ${publicationInterruptionCause(failure)}${retried}. Nothing on this branch caused it: check that the hook can finish on this machine (time limit, memory, a stopped Viewer), then retry-stage.\n${published.error}`;
+    return `${prefix} ${publicationInterruptionCause(failure)}${retried}. Nothing on this branch caused it: check that the hook can finish on this machine (time limit, memory, a stopped Viewer), then retry-stage.\n${published.error}`;
   }
-  if (!failure) return `publishing the passed stage: ${published.error}`;
+  if (!failure) return `${prefix} ${published.error}`;
   if (publicationRemoteRefusal(failure)) {
-    return `publishing the passed stage: ${publicationFailureCause(failure)}. The remote cause is unknown; the accepted head is preserved. Inspect the remote refusal before using publish to try again.\n${published.error}`;
+    return `${prefix} ${publicationFailureCause(failure)}. The remote cause is unknown; the accepted head is preserved. Inspect the remote refusal before using publish to try again.\n${published.error}`;
   }
   const action = commitsRefusedByPrivacy(failure)
     ? "The commits this push carries were refused: correct their author, message or content on this branch, then retry-stage."
     : failure.changedFiles === 0
     ? `The stage changed no files${retried}, so the cause is on the base branch or in the hook itself: fix it there, then retry-stage.`
     : "Fix it on this branch or on the base branch, then retry-stage.";
-  return `publishing the passed stage: ${publicationFailureCause(failure)}. ${action}\n${published.error}`;
+  return `${prefix} ${publicationFailureCause(failure)}. ${action}\n${published.error}`;
 }
 
 /** Privacy reads the pushed commits themselves, a merge of the base branch
@@ -6809,7 +6814,7 @@ async function retryRefusedPublication(
 ): Promise<boolean> {
   if (pipeline.publicationRetryGate?.after) {
     recordSettledPublicationFailure(pipeline, attempt, ports);
-    attempt.error = `publishing the passed stage: ${retryRequired}\n${published.error}`;
+    attempt.error = `${publicationParkPrefix(attempt)} ${retryRequired}\n${published.error}`;
     await park(pipeline, attempt.error);
     return true;
   }
@@ -7087,12 +7092,12 @@ async function retryTerminalStagePublication(
   if (!published.ok) {
     if (await retryRefusedPublication(pipeline, attempt, published, ports)) return;
     if (await requestStagePublicationRepair(pipeline, stage, attempt, published, ports, persist)) return;
-    attempt.error = afterCommitRepair(attempt, passedPublicationParkDetail(attempt, published));
+    attempt.error = afterCommitRepair(attempt, publicationParkDetail(attempt, published));
     await park(pipeline, attempt.error);
     return;
   }
   if (published.remote === "unavailable") {
-    attempt.error = `publishing the passed stage: ${MISSING_DELIVERY_REMOTE}`;
+    attempt.error = `${publicationParkPrefix(attempt)} ${MISSING_DELIVERY_REMOTE}`;
     await park(pipeline, attempt.error);
     return;
   }
@@ -7100,7 +7105,7 @@ async function retryTerminalStagePublication(
     const refusal = settledPublicationRefusal(pipeline);
     if (refusal) {
       if (await retryRefusedPublication(pipeline, attempt, refusal, ports)) return;
-      attempt.error = afterCommitRepair(attempt, passedPublicationParkDetail(attempt, refusal));
+      attempt.error = afterCommitRepair(attempt, publicationParkDetail(attempt, refusal));
       await park(pipeline, attempt.error);
       return;
     }
@@ -7817,7 +7822,7 @@ async function requestStagePublicationRepair(
     refusedAt: ports.now(), detail: published.error, paths: [], messageTs: durable?.message?.ts ?? null,
     parkDetail: preserveTree
       ? `publishing the passed stage: ${publicationFailureCause(failure)}. Restore the check environment, then retry the accepted head.\n${published.error}`
-      : passedPublicationParkDetail(attempt, published),
+      : publicationParkDetail(attempt, published),
     ...(preserveTree ? { preserveTree: true } : {}),
   };
   pipeline.stateDetail = PUBLICATION_REPAIR_DETAIL;
@@ -16898,7 +16903,7 @@ async function applySkippedStage(pipeline: Pipeline, stage: PipelineStage, attem
     }, true);
     if (!published.ok || published.remote === "unavailable") {
       // Park the lane while retaining the terminal skip on its attempt.
-      attempt.error = `publishing the skipped stage: ${published.ok ? MISSING_DELIVERY_REMOTE : published.error}`;
+      attempt.error = `${publicationParkPrefix(attempt)} ${published.ok ? MISSING_DELIVERY_REMOTE : published.error}`;
       await park(pipeline, attempt.error);
     } else if (published.remote === "unreachable") {
       setCursorState(pipeline, stage.id, "committing");
@@ -18029,9 +18034,11 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
         const deliveryRefusalCleared = pipeline.delivery
           && pipeline.stateDetail?.startsWith("publishing the passed stage: Viewer publication denied:")
           && !deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery.target, active: true }));
-        // Older skip parks changed the attempt itself to needs_decision.
-        // A skip may retain a verdict from before the operator skipped it.
-        const skipPark = pipeline.stateDetail?.startsWith("publishing the skipped stage:");
+        // Older reservation failures changed the attempt to needs_decision.
+        // Queued refusals kept the skip but used the passed-stage reason.
+        // Either kind can retain a pass verdict from before the skip.
+        const skipPark = pipeline.stateDetail?.startsWith("publishing the skipped stage:")
+          || (passed?.state === "skipped" && pipeline.stateDetail?.startsWith("publishing the passed stage:"));
         const publicationSucceeded = settledPublicationForHead(pipeline, pipeline.lastPassedCommit)
           && !deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery!.target, active: true }))
           && operation?.passedStage !== false;
@@ -18048,7 +18055,7 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
               && pipeline.stateDetail === operation.result.error && !passed?.publicationRetry?.exhausted));
         const resumePublication = skipPark
           ? publicationSucceeded && (passed?.state === "skipped" || passed?.state === "needs_decision")
-          : stageHeadAccepted(passed) && (deliveryRefusalCleared || interruptedPublicationCleared
+          : passed?.state !== "skipped" && stageHeadAccepted(passed) && (deliveryRefusalCleared || interruptedPublicationCleared
             || (publicationSucceeded && ((operation?.passedStage === true && awaitingPassedPublication(pipeline))
               || passedStagePublicationPark(pipeline, passed))));
         if (pipeline.state === "needs_decision" && passed && resumePublication) {

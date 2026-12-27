@@ -1114,6 +1114,48 @@ for (const legacy of [false, true]) test(`a parked skip waits for its own publis
   } finally { h.cleanup(); }
 });
 
+for (const priorPass of [false, true]) for (const legacy of [false, true]) test(
+  `a refused queued skip resumes on publication (prior pass: ${priorPass}, legacy: ${legacy})`, async () => {
+    const h = fixture();
+    h.ports.now = () => "2026-10-22T12:00:00.000Z";
+    try {
+      const attempt = h.lane.runs[0]!.attempts[0]!;
+      attempt.startedAt = "2026-10-22T11:00:00.000Z";
+      if (!priorPass) {
+        attempt.state = "needs_decision";
+        attempt.verdict = null;
+      }
+      savePipelines([h.lane]);
+      fs.writeFileSync(h.hook, "#!/bin/sh\necho pre-push: privacy >&2\nexit 1\n", { mode: 0o700 });
+      expect((await patchPipeline(h.lane.id, { action: "skip-stage" }, h.ports)).error).toBeUndefined();
+      await h.tick();
+      const parked = h.current();
+      expect(parked).toMatchObject({ state: "needs_decision", lastPassedCommit: h.head,
+        delivery: { operation: { state: "settled", result: { ok: false } } } });
+      const skipped = parked.runs[0]!.attempts[0]!;
+      expect(skipped).toMatchObject({ state: "skipped", completedAt: h.ports.now(), verdict: attempt.verdict });
+      expect(skipped.output).toStartWith("Skipped by ");
+      expect(h.pushes()).toBe(1);
+      if (legacy) {
+        skipped.error = parked.stateDetail = parked.stateDetail!.replace("publishing the skipped stage:", "publishing the passed stage:");
+        savePipelines([parked]);
+      } else expect(parked.stateDetail).toStartWith("publishing the skipped stage:");
+
+      fs.unlinkSync(h.hook);
+      h.git("push", "-q", "origin", h.lane.branch);
+      h.ports.now = () => "2026-10-22T12:05:00.000Z";
+      expect((await patchPipeline(h.lane.id, { action: "publish" }, h.ports)).error).toBeUndefined();
+      await h.tick();
+      const resumed = h.current();
+      expect(settledPublicationForHead(resumed, h.head)).toMatchObject({ remote: "published" });
+      expect(resumed).toMatchObject({ state: "completed", publishedCommit: h.head, cursor: null });
+      expect(resumed.runs[0]!.attempts[0]).toMatchObject({ state: "skipped", error: null,
+        output: skipped.output, completedAt: skipped.completedAt, verdict: skipped.verdict });
+      expect(h.pushes()).toBe(1);
+    } finally { h.cleanup(); }
+  },
+);
+
 test.each(["repaired", "unrepaired"])("skip-stage retries a settled publication failure (%s hook)", async hookState => {
   const repaired = hookState === "repaired";
   const h = fixture();
