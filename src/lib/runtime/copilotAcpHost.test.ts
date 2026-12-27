@@ -519,6 +519,24 @@ describe("CopilotAcpHost", () => {
     } finally { await host.release(); }
   });
 
+  test("a dispatch revoked during the start sync writes no prompt and releases the reservation", async () => {
+    const child = new FakeCopilot();
+    const store = new FileRuntimeEventStore(fs.mkdtempSync(path.join(sandbox, "start-")));
+    const host = await CopilotAcpHost.start(options(child, { eventStore: store }));
+    try {
+      let allowed = true;
+      const sending = host.send({ id: "revoked", text: "work" }, undefined, () => {
+        if (!allowed) throw new Error("dispatch revoked");
+      });
+      allowed = false;
+      await expect(sending).rejects.toThrow("dispatch revoked");
+      expect(child.prompts).toHaveLength(0);
+      expect(await host.health()).toMatchObject({ status: "idle", activeTurnRef: null });
+      expect(await host.send({ id: "next", text: "work" })).toMatchObject({ outcome: "turn-started" });
+      expect(child.prompts).toHaveLength(1);
+    } finally { await host.release(); }
+  });
+
   test("a send while a prompt is in flight is refused stale-turn and writes nothing", async () => {
     const child = new FakeCopilot();
     const host = await CopilotAcpHost.start(options(child));
