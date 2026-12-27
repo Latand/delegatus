@@ -1406,7 +1406,11 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
      deploy into thirty minutes of paused lanes. */
   const settledDeploys = seatSettledDeploys(input);
   const settledMaintenance = seatSettledMaintenance(input);
-  const childrenSettled = (input.releaseAlerts?.length ?? 0) > 0 || settledMaintenance.length > 0 || harvest.length > 0 || persistedChildStalls.length > 0 || settledDeploys.length > 0;
+  const shownItems = new Set(input.state.itemsShown ?? []);
+  // A delivered run must neither shorten the interval nor ride along as a
+  // reason when another run settles. Blockers keep their per-seat delivery.
+  const releaseAlerts = (input.releaseAlerts ?? []).filter(alert => alert.kind !== "release-settled" || !shownItems.has(alert.id));
+  const childrenSettled = releaseAlerts.length > 0 || settledMaintenance.length > 0 || harvest.length > 0 || persistedChildStalls.length > 0 || settledDeploys.length > 0;
   const liveChildren = runningChildren.filter((child) => !isStalledActivity(child.activity));
   const childInterval = childrenSettled
     ? SEAT_TICK_SETTLED_CHILD_WAKE_INTERVAL_MS
@@ -1476,7 +1480,7 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
        (#1749): a lane it launched that settled and is standing there is the
        obligation the tick was blind to for the whole of the evidence in that
        issue, while five slots went to children of seats two weeks retired. */
-    for (const alert of input.releaseAlerts ?? []) candidates.push({ kind: alert.kind, detail: alert.label });
+    for (const alert of releaseAlerts) candidates.push({ kind: alert.kind, detail: alert.label });
     if (settledMaintenance.length > 0) {
       const newest = settledMaintenance.at(-1)!;
       candidates.push({ kind: "maintenance-settled", detail: newest.state === "failed" ? `board maintenance failed: ${newest.failure?.kind}` : `board maintenance finished: ${newest.counts.tasks} task(s) changed, ${newest.log.attention.length} item(s) for the operator` });
@@ -1592,8 +1596,7 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
   const taskAskKeys = new Map(seatOwnedTasks.map(task => [task.id, taskKey(task.id, "seat-ask")]));
   const taskAskTimes = taskAskKeys.size ? reminderStamps(input.state.itemsShown ?? []) : undefined;
   const legacyTimes: string[] = [];
-  const shownItems = new Set(input.state.itemsShown ?? []);
-  const composed = wakeItems({ input, ownLanes, stalled: persistedStalls, stalledChildren: persistedChildStalls, harvest, runningChildren, laneEvents, unstarted: [], reminders: reminders.filter(item => item.kind !== "task"), stoppedSummary: stoppedLanes.summary })
+  const composed = wakeItems({ input, releaseAlerts, ownLanes, stalled: persistedStalls, stalledChildren: persistedChildStalls, harvest, runningChildren, laneEvents, unstarted: [], reminders: reminders.filter(item => item.kind !== "task"), stoppedSummary: stoppedLanes.summary })
     .map(item => {
       const itemVersion = agendaVersion(item, input);
       const askKey = item.kind === "ask" && taskAskKeys.get(item.id);
@@ -2178,6 +2181,7 @@ function unreadableChildren(
  * window" true without a second budget — the slice below takes the head.
  */
 function wakeItems(context: {
+  releaseAlerts: NonNullable<SeatTickCheckInput["releaseAlerts"]>;
   reminders: readonly SeatTickItem[];
   input: SeatTickCheckInput;
   ownLanes: readonly SeatTickOwnLaneInput[];
@@ -2207,7 +2211,8 @@ function wakeItems(context: {
       deploy: { deploymentId: deploy.deploymentId, phase: deploy.phase, sha: deploy.sha, error: deploy.error },
     });
   }
-  for (const alert of input.releaseAlerts ?? []) items.push({ kind: "signal", id: alert.id, label: alert.label });
+  for (const alert of context.releaseAlerts) items.push({ kind: "signal", id: alert.id, label: alert.label,
+    ...(alert.kind === "release-settled" ? { itemVersion: alert.id } : {}) });
   for (const run of seatSettledMaintenance(input)) {
     const pageSize = 3;
     const entries = run.log.seat ?? [];
@@ -2434,7 +2439,21 @@ export function seatTickWakeCommitPlan(
   const pageRows = verdict.kind === "wake" ? [...(verdict.taskPage?.rows ?? []), ...(verdict.lanePage?.rows ?? [])]
     .filter(row => carries(redactMonitorText(row.line))) : [];
   if (verdict.kind === "proactive") return { ...response, proposal: true, reasons: [], fingerprint, eventsThrough, children: [], announcedLanes: [], announcedDeploys: [], announcedMaintenance: [], shownChildren: [], ...note, ...(formPage ? { formPage } : {}), ...(context.wakeIntervalMs ? { wakeIntervalMs: context.wakeIntervalMs } : {}) };
-  const items = verdict.items.filter(item => carries(renderedSeatTickBullet(item)));
+  const items = verdict.items.flatMap(item => {
+    const bullet = renderedSeatTickBullet(item);
+    if (carries(bullet)) return [item];
+    // The text limit can cut the detail after the full run key and settlement
+    // time. Bind credit to the actual redacted line, checked again on landing.
+    if (item.kind === "signal" && item.itemVersion === item.id && item.id.startsWith("release-settled:")) {
+      const prefix = `- [signal] ${item.id} — `;
+      for (const line of carriedLines ?? []) {
+        if (line.startsWith(prefix) && line.endsWith("…") && bullet.startsWith(line.slice(0, -1))) {
+          return [{ ...item, manifestLine: line }];
+        }
+      }
+    }
+    return [];
+  });
   // Delivery advances past only the merges its complete bullets carried.
   // A merge held back by the item or text bound keeps the cursor in front of it.
   const deliveredMerges = new Set(items.flatMap(item => item.mergeEventSeq === undefined ? [] : [item.mergeEventSeq]));
@@ -2775,12 +2794,14 @@ function mergeAgendaVersions(before: readonly string[], delivered: readonly stri
   const reminders = merged.filter(token => recentReminderVersion(token, now));
   const sweep = retainedWaitingSweepVersion(merged);
   const cursor = sweep && !recentReminderVersion(sweep, now) ? [sweep] : [];
-  const ordinary = merged.filter(token => !recentReminderVersion(token, now) && token !== sweep);
-  if (!activeStallTokens) return [...ordinary.slice(-2000), ...cursor, ...reminders];
+  // Only the bounded release history retires these receipts.
+  const releases = merged.filter(token => token.startsWith("release-settled:"));
+  const ordinary = merged.filter(token => !token.startsWith("release-settled:") && !recentReminderVersion(token, now) && token !== sweep);
+  if (!activeStallTokens) return [...ordinary.slice(-2000), ...cursor, ...reminders, ...releases];
   const active = new Set(activeStallTokens.map(token => `stall:${createHash("sha256").update(token).digest("hex")}`));
   const retained = ordinary.filter(token => active.has(token));
   const history = ordinary.filter(token => !active.has(token)).slice(-2000);
-  return [...history, ...retained, ...cursor, ...reminders];
+  return [...history, ...retained, ...cursor, ...reminders, ...releases];
 }
 
 /** Production landings use the exact frozen text. The renderer may have cut

@@ -872,12 +872,14 @@ export function completeOrchestratorSeatIntent(input: {
 /** Fill runtime metadata on active seats created before engine/model became
  * durable seat fields. Existing values remain authoritative. */
 export function repairOrchestratorSeatRuntimeIdentity(input: {
+  assertOwner?: () => void;
   project: string;
   conversationId: string;
   engine?: string | null;
   model?: string | null;
 }): OrchestratorSeat | null {
   return withAccountMutationLock(() => mutateSeats<OrchestratorSeat | null>((file) => {
+    input.assertOwner?.();
     const project = canonicalOrchestratorProject(input.project);
     const seat = file.seats[project];
     if (!seat || seat.conversationId !== input.conversationId) return { write: false, result: null };

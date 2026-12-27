@@ -4,17 +4,8 @@ import { NextRequest } from "next/server";
 
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 
-/*
- * Contention on `attention.json` is the server's problem, not the caller's.
- * `mutateAttention` runs under the shared file transaction, which throws
- * `FileTransactionBusyError` when the queued lock is exhausted; answering that
- * with 400 INVALID_REQUEST tells a well-formed client both that it was wrong
- * and that retrying is pointless. Both statements are false.
- *
- * The service is mocked rather than the lock genuinely starved: exhausting the
- * real queue takes 30 seconds of wall clock, and what is under test is the
- * route's mapping, not the lock.
- */
+// A busy error that escapes the service remains retryable on every route.
+// The real SQLite writer and the clock sweep are covered in route.storeBusy.test.ts.
 
 const service = await import("@/lib/attention/service");
 const busy = () => { throw new FileTransactionBusyError("attention state is busy"); };
@@ -38,7 +29,7 @@ async function expectBusy(response: Response): Promise<void> {
   expect(response.headers.get("Retry-After")).toBe("1");
 }
 
-test("reading this device's offers while the record is locked is a retryable server condition", async () => {
+test("a busy read outside the expiry sweep still reaches the route mapper", async () => {
   await expectBusy(await GET(new NextRequest("http://127.0.0.1:8898/api/attention?deviceId=device-a", { headers })));
 });
 
