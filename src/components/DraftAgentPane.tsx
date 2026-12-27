@@ -818,15 +818,16 @@ export function useDraftLaunch({
       openLaunchSignIn(signInFirst);
       return;
     }
-    if (attachments.images.length && spawnImagesDisabled) {
+    const images = attachments.imagesRef.current;
+    if (images.length && spawnImagesDisabled) {
       setStatus({ kind: "err", text: spawnImagesReason ?? t("composer.structuredImagesUnavailable") });
       return;
     }
-    if (attachments.images.length && !attachments.validate()) return;
+    if (images.length && !attachments.validate()) return;
     if (!launchCwd) return;
-    if (!payloadText.trim() && !attachments.images.length) return;
+    if (!payloadText.trim() && !images.length) return;
     const candidate = createSpawnAttempt(newAttemptId(), Date.now(), {
-      title: draftSpawnTitle(engine, "", payloadText, attachments.images.length),
+      title: draftSpawnTitle(engine, "", payloadText, images.length),
       engine,
       model,
       cwd: launchCwd,
@@ -835,7 +836,7 @@ export function useDraftLaunch({
       ...speedBody(engine, speed),
       accountId: launch.launchAccountId,
       "prompt": payloadText,
-      images: attachments.images.map((image) => ({ base64: image.base64, mime: image.mime })),
+      images: images.map((image) => ({ base64: image.base64, mime: image.mime })),
       src,
       ...(parentConversationId ? { parentConversationId } : {}),
       ...(draftBand(draftId).startsWith("task:") ? { taskId: draftBand(draftId).slice("task:".length) } : {}),
