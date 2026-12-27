@@ -325,6 +325,10 @@ export interface BoardTask {
   /** Linked boards (docs/design/linked-installs.md M.3, M.4): the `installId`
       of the machine that runs the task. Absent means this machine. */
   machine?: string;
+  /** Owner's positive signal on a linked blocked task. No hold details travel. */
+  operatorWait?: true;
+  /** Read projection for the UI, including tasks stamped with this install's id. */
+  runsHere?: boolean;
   /** One last-write-wins stamp per field group and `o`, the 8-hex prefix of
       the install whose copy equals this row. Only on tasks that were ever in
       a linked project. */
