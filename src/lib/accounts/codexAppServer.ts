@@ -14,6 +14,7 @@ import {
   type AppServerRequestId,
 } from "./codexAppServerProtocol";
 import { signalDetachedProcessGroup, signalProcessGroup, type ProcessSignal } from "../processGroup";
+import { cleanCodexArgs, openCleanCodexHome, type CleanCodexHome } from "../agent/cleanCodexHome";
 import { headlessCodexThreadConfig } from "../codexHeadlessConfig";
 
 export interface CodexAppServerChild {
@@ -42,6 +43,7 @@ export interface CodexAppServerOptions {
   launchBinary?: string;
   /** Complete argv for a specialised app-server consumer. */
   args?: readonly string[];
+  cleanRepository?: boolean;
   spawn?: CodexAppServerSpawn;
   clock?: CodexAppServerClock;
   requestTimeoutMs?: number;
@@ -309,6 +311,7 @@ export class CodexAppServerClient {
     private readonly shutdownGraceMs: number,
     private readonly maxStdoutBufferBytes: number,
     private readonly signalProcess: ProcessSignal,
+    private readonly cleanHome?: CleanCodexHome,
   ) {
     if (reapAppServersOnExit) exitReapedAppServers.add(child);
     child.stdout.on("data", (chunk: Buffer | string) => this.acceptStdout(typeof chunk === "string" ? chunk : this.stdoutDecoder.write(chunk)));
@@ -317,6 +320,7 @@ export class CodexAppServerClient {
     });
     child.on("error", (error) => this.fail(new CodexAppServerError(`Codex app-server child error: ${error.message}`, "unknown")));
     child.on("close", (code, signal) => {
+      this.cleanHome?.close();
       this.reaped = true;
       this.emitLifecycle({ type: "reaped" });
       const detail = this.stderrTail ? `: ${this.stderrTail}` : "";
@@ -342,14 +346,26 @@ export class CodexAppServerClient {
       ? protocol.initializeCapabilities(["account/read", "account/rateLimits/read", "thread/start", "thread/realtime/start", "thread/realtime/appendSpeech", "thread/realtime/stop"])
       : protocol.initializeCapabilities(["account/read", "account/rateLimits/read", "account/login/start"]);
     options.assertCurrent?.();
+    const clean = options.cleanRepository === undefined ? undefined : await openCleanCodexHome(options.home);
+    const home = clean?.home ?? options.home;
+    const args = options.cleanRepository === undefined ? options.args ?? CODEX_ACCOUNT_APP_SERVER_ARGS
+      : [...cleanCodexArgs(options.cleanRepository), "-c", "mcp_servers={}", "app-server"];
+    let child: CodexAppServerChild;
+    try {
+      if (clean) options.assertCurrent?.();
+      child = options.spawn ? options.spawn(home, args) : spawnCodexAppServer(home, args, binary);
+    } catch (error) {
+      clean?.close();
+      throw error;
+    }
     const client = new CodexAppServerClient(
-      options.spawn ? options.spawn(options.home, options.args ?? CODEX_ACCOUNT_APP_SERVER_ARGS)
-        : spawnCodexAppServer(options.home, options.args ?? CODEX_ACCOUNT_APP_SERVER_ARGS, binary),
+      child,
       options.clock ?? defaultClock,
       options.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS,
       options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS,
       options.maxStdoutBufferBytes ?? DEFAULT_MAX_STDOUT_BUFFER_BYTES,
       options.signalProcess ?? process.kill,
+      clean,
     );
     client.protocol = protocol;
     client.experimentalApi = capabilities.experimentalApi;
@@ -476,13 +492,13 @@ export class CodexAppServerClient {
 
   async forkThread(threadId: string, options: { omitSkillsInstructions?: boolean } = {}): Promise<AppServerThreadRef> {
     const response = await this.request("thread/fork", { threadId,
-      ...(options.omitSkillsInstructions ? { config: { skills: { include_instructions: false } } } : {}),
+      ...(this.cleanHome || options.omitSkillsInstructions ? { config: { skills: { include_instructions: false } } } : {}),
     });
     const thread = isRecord(response) && isRecord(response.thread) ? response.thread : response;
     if (!isRecord(thread)) throw protocolError("thread/fork response is malformed");
     return {
       id: requiredString(thread, "id", "thread/fork"),
-      path: typeof thread.path === "string" ? thread.path : null,
+      path: typeof thread.path === "string" ? this.cleanHome?.transcript(thread.path) ?? thread.path : null,
     };
   }
 
@@ -504,7 +520,7 @@ export class CodexAppServerClient {
       includeLayers: false,
     });
     const config = {
-      ...headlessCodexThreadConfig(effectiveConfig, false, undefined, undefined, "stdio", [], false, options.omitSkillsInstructions === true),
+      ...headlessCodexThreadConfig(effectiveConfig, false, undefined, undefined, "stdio", [], !!this.cleanHome, !!this.cleanHome || options.omitSkillsInstructions === true),
       ...(options.effort ? { model_reasoning_effort: options.effort } : {}),
     };
     const resumeParams = {
@@ -530,7 +546,7 @@ export class CodexAppServerClient {
     }
     const thread = isRecord(response) && isRecord(response.thread) ? response.thread : response;
     if (!isRecord(thread)) throw protocolError("thread/resume response is malformed");
-    return { id: requiredString(thread, "id", "thread/resume"), path: typeof thread.path === "string" ? thread.path : null };
+    return { id: requiredString(thread, "id", "thread/resume"), path: typeof thread.path === "string" ? this.cleanHome?.transcript(thread.path) ?? thread.path : null };
   }
 
   async readThread(threadId: string): Promise<AppServerThreadRef> {
@@ -539,7 +555,7 @@ export class CodexAppServerClient {
     const response = await this.request("thread/read", { threadId });
     const thread = isRecord(response) && isRecord(response.thread) ? response.thread : response;
     if (!isRecord(thread)) throw protocolError("thread/read response is malformed");
-    return { id: requiredString(thread, "id", "thread/read"), path: typeof thread.path === "string" ? thread.path : null };
+    return { id: requiredString(thread, "id", "thread/read"), path: typeof thread.path === "string" ? this.cleanHome?.transcript(thread.path) ?? thread.path : null };
   }
 
   async setThreadName(threadId: string, name: string): Promise<void> {

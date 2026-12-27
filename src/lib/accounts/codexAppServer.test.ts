@@ -977,3 +977,36 @@ test("a process that opted in ends a wedged app-server group as it exits", async
     fs.rmSync(root, { recursive: true, force: true });
   }
 }, 20_000);
+
+test("migration forks and resumes in the clean account home and returns canonical session paths", async () => {
+  const account = fs.mkdtempSync(path.join(os.tmpdir(), "migration-clean-"));
+  const child = new FakeChild();
+  let home = "";
+  const commands: Record<string, unknown>[] = [];
+  child.onWrite = message => {
+    if (typeof message.id !== "number") return;
+    if (String(message.method).startsWith("thread/")) commands.push(message);
+    child.respond(message.id, { config: {}, thread: { id: "fixture", path: path.join(home, "sessions", "example.jsonl") } });
+  };
+  try {
+    const client = await CodexAppServerClient.start({
+      launchBinary: "/fixture/codex", readProtocolVersion: () => "0.162.1", signalProcess: signalFakeGroup,
+      home: account, protocolProfile: "thread-control", cleanRepository: false,
+      spawn(directory, args) {
+        home = directory;
+        expect(args).toContain("project_doc_max_bytes=0");
+        expect(args).toContain("skills.include_instructions=false");
+        return child as never;
+      },
+    });
+    try {
+      expect(home).not.toBe(fs.realpathSync(account));
+      for (const result of [await client.forkThread("original"), await client.resumeThread("fixture"), await client.readThread("fixture")]) {
+        expect(result.path).toBe(path.join(fs.realpathSync(account), "sessions", "example.jsonl"));
+      }
+      for (const command of commands.slice(0, 2)) {
+        expect(command.params).toMatchObject({ config: { skills: { include_instructions: false } } });
+      }
+    } finally { client.close(); child.exit(); }
+  } finally { fs.rmSync(account, { recursive: true, force: true }); }
+});
