@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { nestedComparisonFile, TEST_RUNNER_CAP_ENV, testRunnerCap } from "./gate-test-slots";
+import { nestedComparisonFile, nestedReservation, TEST_RUNNER_CAP_ENV, testRunnerCap } from "./gate-test-slots";
 import { discover, plan } from "./gate-plan";
 
 export const browserDrivers = [
@@ -141,23 +141,48 @@ function fileSeconds(file: string) {
   return otherSeconds[file] ?? (nestedComparisonFile(file) ? 120 : 20);
 }
 
-/** Nested fixtures reserve the runner. For ordinary work allow the longest
- * file its full time and divide the rest among the workers. This covers an
- * unlucky last start even though the comparator executes in path order. */
+/** Replay the comparator's path order and FIFO slot reservations. At either
+ * hosted cap only one worker can claim a nested file at a time. While it
+ * waits or runs, other workers can already queue ordinary files behind it. */
+function headSeconds(files: readonly string[]) {
+  const cap = shardRunnerCap(files, "4");
+  const workers = Array<number>(cap).fill(0);
+  const slots = Array<number>(cap).fill(0);
+  const ordinary: string[] = [], nested: string[] = [];
+  for (const file of [...files].sort()) (nestedComparisonFile(file) ? nested : ordinary).push(file);
+  let i = 0, j = 0, nestedUntil = 0, start = 0;
+  while (i < ordinary.length || j < nested.length) {
+    const ready = workers[0]!;
+    const useNested = i === ordinary.length
+      || (j < nested.length && nestedUntil <= ready && nested[j]! < ordinary[i]!);
+    const file = useNested ? nested[j++]! : ordinary[i++]!;
+    const width = useNested ? nestedReservation(cap) : 1;
+    // Reservations start in request order, once all requested slots are free.
+    start = Math.max(start, ready, slots[width - 1]!, useNested ? nestedUntil : 0);
+    const end = start + fileSeconds(file);
+    if (useNested) nestedUntil = end;
+    workers[0] = end;
+    workers.sort((a, b) => a - b);
+    slots.fill(end, 0, width).sort((a, b) => a - b);
+  }
+  return workers[cap - 1]!;
+}
+
+/** Balance by weight first, then allow for idle slots in execution order. */
 export function packShards(files: readonly string[], count: number) {
   if (!Number.isInteger(count) || count < 1 || count > maxShards) throw new Error(`Invalid shard count ${count}`);
   const cap = shardRunnerCap(files, "4");
-  const shards = Array.from({ length: count }, () => ({ seconds: 0, files: [] as string[] }));
+  const shards = Array.from({ length: count }, () => ({ weight: 0, files: [] as string[] }));
   const ordered = [...new Set(files)].sort().map(file => ({
     file, nested: nestedComparisonFile(file), seconds: fileSeconds(file),
   })).sort((a, b) => Number(b.nested) - Number(a.nested) || b.seconds - a.seconds);
   for (const { file, nested, seconds } of ordered) {
-    const target = shards.reduce((best, shard) => shard.seconds < best.seconds ? shard : best);
+    const target = shards.reduce((best, shard) => shard.weight < best.weight ? shard : best);
     const previous = target.files.at(-1);
-    target.seconds += nested || !previous || nestedComparisonFile(previous) ? seconds : seconds / cap;
+    target.weight += nested || !previous || nestedComparisonFile(previous) ? seconds : seconds / cap;
     target.files.push(file);
   }
-  return shards;
+  return shards.map(({ files, weight }) => ({ files, seconds: Math.max(weight, headSeconds(files)) }));
 }
 
 export function planShards(files: readonly string[], changedFiles: number) {

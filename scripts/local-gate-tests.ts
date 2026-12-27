@@ -13,7 +13,7 @@ import { registrationFingerprints } from "./test-registration-evidence";
 import { cpuWaitBudget } from "../src/lib/runtime/cpuAdmissionBudget";
 import { OWNED_PROCESS_REPORT } from "../src/lib/testing/ownedProcessReport";
 import { ownedTestCleanupRefusal, singleTestLine } from "./touched-test-output";
-import { claimDescendantTestSlots, DESCENDANT_TEST_ROOT_ENV, DESCENDANT_TEST_SLOTS_ENV, effectiveTestRunnerCap, nestedComparisonFile, TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
+import { claimDescendantTestSlots, DESCENDANT_TEST_ROOT_ENV, DESCENDANT_TEST_SLOTS_ENV, effectiveTestRunnerCap, nestedComparisonFile, nestedReservation, TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
 
 export { nestedComparisonFile };
 
@@ -84,7 +84,6 @@ export function comparisonPhaseBudgetMs(fileCount: number): number {
 
 /** Limit fixtures that run their own test runners or repeatedly launch Git
  * and its hooks. Ordinary files can still use the remaining workers. */
-const nestedReservation = (cap: number) => Math.min(3, cap);
 const nestedWorkerLimit = (cap: number) => Math.min(NESTED_FILE_WORKERS, Math.floor(cap / nestedReservation(cap)));
 export function comparisonFileWorkers(files: readonly string[], ceiling: number, sharedPortable = false, runnerCap = ceiling): number {
   const nested = files.filter(nestedComparisonFile).length;

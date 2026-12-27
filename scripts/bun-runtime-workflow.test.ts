@@ -448,6 +448,30 @@ test("engine work expands a small diff and reserves time for the last worker and
   expect(planShards(Array.from({ length: 200 }, (_, i) => engine(`future.${i}`)), 1)).toHaveLength(26);
 });
 
+test("the head estimate waits for both engine slots before each nested file in path order", () => {
+  const engine = (name: string) => `src/lib/pipelines/engine.${name}.test.ts`;
+  // Each pair leaves one idle worker while the longer file finishes.
+  const files = ["cloud.deadline", "deliveryConfirmation", "mechanicalRecovery.launch",
+    "publicationLanguage", "restoreContinuation", "routing", "succession.part2"].map(engine);
+  expect(packShards(files.reverse(), 1)[0]!.seconds).toBe(146 + 41 + 167 + 118 + 96);
+});
+
+test("an ordinary file queued behind a nested reservation runs before the next nested file", () => {
+  const files = ["controllerSnapshot", "mechanicalRecovery.authority", "mechanicalRecovery.launch",
+    "ports", "providerBudgetPoolOutput.part2"].map(name => `src/lib/pipelines/engine.${name}.test.ts`);
+  expect(packShards(files, 1)[0]!.seconds).toBe(11 + 90 + 155 + 41 + 25);
+});
+
+test("idle time at nested files pushes a six-shard plan past the head target", () => {
+  const files = Array.from({ length: 6 }, (_, i) => [
+    "a", "b", "c", "scripts/local-gate.sample", "src/lib/pipelines/engine.new",
+    "src/lib/pipelines/engine.rolePrivacyEffects.part90", "x", "y", "z",
+  ].map(prefix => `${prefix}${i}.test.ts`)).flat();
+  // The packing weight is 540. The three short files on each end need two waves.
+  expect(packShards(files, 6).map(shard => shard.seconds)).toEqual(Array(6).fill(40 + 120 + 180 + 180 + 40));
+  expect(planShards(files, 1)).toHaveLength(7);
+});
+
 test("PR test arguments select one shard or one browser driver", () => {
   const head = "a".repeat(40), base = "b".repeat(40);
   const driver = browserDrivers[0]!.file;

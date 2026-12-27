@@ -13,6 +13,8 @@ export function testRunnerCap(value: string | undefined): number {
   return Number(value);
 }
 
+export const nestedReservation = (cap: number) => Math.min(3, cap);
+
 export const nestedComparisonFile = (file: string): boolean => {
   const relative = file.split(path.sep).join("/");
   if (relative === "scripts/verify-native-codex-runtime.test.ts") return true;
