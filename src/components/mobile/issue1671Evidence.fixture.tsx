@@ -2045,6 +2045,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     } });
   }
   if (LONG_HISTORY && url.pathname === "/api/log" && url.searchParams.get("path") === RUNNING_PATH) {
+    if (url.searchParams.has("lineage")) return json({ paths: [RUNNING_PATH], complete: true });
     const before = Number(url.searchParams.get("before"));
     const bytes = Math.min(4 * 1024 * 1024, Math.max(768 * 1024, Number(url.searchParams.get("bytes") ?? 0)));
     evidence.historyReads.push({ before, bytes });

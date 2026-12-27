@@ -359,7 +359,9 @@ in the field, and the menu has it only where the field does not.
 Since 2026-12-27 "First request" stands after the pipeline row: it opens a
 sheet with the whole text the conversation started with, read from the start
 of the transcript, so a history that loads in parts is two taps from its
-beginning however long it is.
+beginning however long it is. After an account switch the text comes from the
+conversation's oldest file (`GET /api/log?lineage=1`); when that file is gone
+the sheet says the start could not be read.
 
 Removed by name in the family:
 

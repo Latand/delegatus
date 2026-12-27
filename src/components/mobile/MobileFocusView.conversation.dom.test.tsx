@@ -1010,7 +1010,9 @@ test("two taps from the chat open the first request, read from the start of the 
   const read: string[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (!String(input).startsWith("/api/log?")) return answered(input, init);
-    read.push(new URL(String(input), "http://localhost").searchParams.get("path")!);
+    const query = new URL(String(input), "http://localhost").searchParams;
+    if (query.has("lineage")) return Response.json({ paths: ["/repo/archived-predecessor.jsonl", query.get("path")], complete: true });
+    read.push(query.get("path")!);
     return Response.json({ start: 0, offset: 0, size: Buffer.byteLength(data), data });
   }) as typeof fetch;
   try {
@@ -1027,7 +1029,8 @@ test("two taps from the chat open the first request, read from the start of the 
     await settle();
     expect(nav.getState().sheet).toBe("first-request");
     expect(dom.document.querySelector("[data-mobile2-first-request] p")?.textContent).toBe(words);
-    expect(read).toEqual([stageConversation.path]);
+    /* The file an account switch left behind, which the loaded feed does not hold. */
+    expect(read).toEqual(["/repo/archived-predecessor.jsonl"]);
   } finally {
     globalThis.fetch = answered;
   }

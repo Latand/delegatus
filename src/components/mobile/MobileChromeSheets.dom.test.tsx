@@ -255,7 +255,7 @@ test("the task menu reads in Ukrainian", async () => {
 });
 
 const FIRST_REQUEST = "Знайди, чому дошка відстає.\n\n  1. Перевір журнал.\n  2. Полагодь.";
-const answerHistory = (respond: () => Response | Promise<Response>) => { globalThis.fetch = (async () => respond()) as unknown as typeof fetch; };
+const answerHistory = (respond: () => Response | Promise<Response>) => { globalThis.fetch = (async (input: RequestInfo | URL) => String(input).includes("&lineage=1") ? Response.json({ paths: [conversation.path], complete: true }) : respond()) as unknown as typeof fetch; };
 const history = (...records: unknown[]) => {
   const data = records.map((record) => `${JSON.stringify(record)}\n`).join("");
   return Response.json({ start: 0, offset: 0, size: Buffer.byteLength(data), data });
@@ -268,6 +268,9 @@ test("the first request sheet waits, then shows the message whole with its own l
   const host = mount(<MobileFirstRequestSheet file={conversation} onClose={() => undefined} />);
   expect(firstRequest(host).getAttribute("data-mobile2-first-request")).toBe("loading");
   expect(firstRequest(host).textContent).toBe(translate("en", "common.loading"));
+  /* The conversation's files first, then their start. */
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  expect(firstRequest(host).getAttribute("data-mobile2-first-request")).toBe("loading");
   await act(async () => {
     release(history(
       { type: "user", uuid: "u1", timestamp: "2026-12-20T09:00:00Z", message: { role: "user", content: FIRST_REQUEST } },

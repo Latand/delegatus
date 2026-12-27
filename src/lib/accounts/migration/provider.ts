@@ -41,6 +41,7 @@ import { isCurrentOperatorSeat } from "@/lib/orchestrator/managerAuthoritySource
 
 import { launchProfileCodexSandbox, launchProfileEngineReadOnly, type LaunchProfile, type ProviderReceipt, type SuccessorProviderPort, type ViewerConversationId } from "./contracts";
 import { forkClaudeHistoryAsync, hashValidatedHistoryAsync, HistorySecurityError, MissingSourceAncestorError, MigrationTargetUnavailableError, safeCopyHistoryAsync, validateHistorySource } from "./safeHistoryCopy";
+import { readCodexSessionMeta } from "./codexSessionMeta";
 import { validateMigrationTargetRoot } from "./targetRoot";
 
 interface StructuredHostPublicationInput {
@@ -258,11 +259,6 @@ export function captureCodexSourceAuthority(
   };
 }
 
-interface CodexSessionMeta {
-  id: string;
-  forkedFromId: string | null;
-}
-
 interface CodexForkArtifact {
   id: string;
   path: string;
@@ -304,7 +300,6 @@ interface CodexProviderOperationJournal {
   supersededForks: CodexForkArtifact[];
 }
 
-const CODEX_META_SCAN_BYTES = 256 * 1024;
 /** Directory-entry bound on a fork-recovery scan. A cross-operation scan walks
     an account's whole session tree, so it is bounded the same way the rollout
     lookup is; running short returns the candidates found rather than throwing,
@@ -859,37 +854,6 @@ async function withCodexOperationLease<T>(
     throw new Error("Codex provider operation is busy");
   } finally {
     removeProviderLockIfOwned(ticketPath, owner.token);
-  }
-}
-
-function readCodexSessionMeta(pathname: string): CodexSessionMeta | null {
-  let descriptor: number | null = null;
-  try {
-    const listed = fs.lstatSync(pathname);
-    if (!listed.isFile() || listed.isSymbolicLink()) return null;
-    descriptor = fs.openSync(pathname, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-    const buffer = Buffer.alloc(Math.min(CODEX_META_SCAN_BYTES, Math.max(1, listed.size)));
-    const bytes = fs.readSync(descriptor, buffer, 0, buffer.length, 0);
-    for (const line of buffer.subarray(0, bytes).toString("utf8").split("\n")) {
-      if (!line.trim()) continue;
-      try {
-        const record = JSON.parse(line) as { type?: unknown; payload?: unknown };
-        if (record.type !== "session_meta" || !record.payload || typeof record.payload !== "object" || Array.isArray(record.payload)) continue;
-        const payload = record.payload as { id?: unknown; forked_from_id?: unknown };
-        if (typeof payload.id !== "string" || !payload.id) return null;
-        if (payload.forked_from_id !== undefined && payload.forked_from_id !== null
-          && (typeof payload.forked_from_id !== "string" || !payload.forked_from_id)) return null;
-        return {
-          id: payload.id,
-          forkedFromId: typeof payload.forked_from_id === "string" && payload.forked_from_id ? payload.forked_from_id : null,
-        };
-      } catch { /* continue through bounded metadata rows */ }
-    }
-    return null;
-  } catch {
-    return null;
-  } finally {
-    if (descriptor !== null) fs.closeSync(descriptor);
   }
 }
 
