@@ -15,7 +15,6 @@ const stages = [{ id: "build", kind: "run", role: { roleId: "builder" }, prompt:
 const readdir = fs.promises.readdir;
 const readlink = fs.readlinkSync;
 let privatePids = false;
-let otherMount = false;
 const fixturePids = new Set<number>([process.pid]);
 beforeEach(() => {
   // The runner itself can have a private PID namespace. Model the controller's
@@ -23,7 +22,6 @@ beforeEach(() => {
   fs.readlinkSync = new Proxy(readlink, {
     apply(target, receiver, args) {
       if (args[0] === "/proc/self/ns/pid") return privatePids ? "pid:[1]" : "pid:[4026531836]";
-      if (args[0] === "/proc/self/ns/mnt" && otherMount) return "mnt:[1]";
       return Reflect.apply(target, receiver, args);
     },
   });
@@ -36,11 +34,28 @@ beforeEach(() => {
 });
 afterEach(() => {
   fs.readlinkSync = readlink;
-  privatePids = otherMount = false;
+  privatePids = false;
   fs.promises.readdir = readdir;
   fixturePids.clear();
   fixturePids.add(process.pid);
 });
+
+/** Show the holder probe one process in another mount namespace. The probe
+    scans the host's real process list, so every other Git writer on it has
+    to keep the namespace it really has. */
+async function withForeignMount<T>(root: string, pid: number, run: () => T | Promise<T>): Promise<T> {
+  const bun = process.execPath;
+  const shim = path.join(root, "foreign-mount.cjs");
+  const probe = path.join(root, "foreign-mount-bun");
+  fs.writeFileSync(shim, `
+    const fs = require("node:fs"), readlink = fs.readlinkSync;
+    fs.readlinkSync = (file, ...rest) => file === "/proc/${pid}/ns/mnt" ? "mnt:[1]" : readlink(file, ...rest);
+  `);
+  fs.writeFileSync(probe, `#!/bin/sh\nexec '${bun}' --preload '${shim}' "$@"\n`, { mode: 0o755 });
+  process.execPath = probe;
+  try { return await run(); }
+  finally { process.execPath = bun; }
+}
 
 async function holdOpen(file: string, flag: "wx" | "r", privateProcess = false) {
   const child = spawn(process.execPath, ["-e", `
@@ -265,6 +280,7 @@ linuxTest.each(["options", "mount", "unreadable", "omitted"] as const)(
     const go = path.join(root, "go");
     let child: ReturnType<typeof spawn> | undefined;
     let done: Promise<unknown[]> | undefined;
+    let unrelated: ReturnType<typeof spawn> | undefined;
     try {
       const lane = loadPipelines().find(row => row.id === box.id)!;
       const gitDir = await git(worktree, "rev-parse", "--absolute-git-dir");
@@ -282,6 +298,16 @@ linuxTest.each(["options", "mount", "unreadable", "omitted"] as const)(
         expect(built.exitCode, built.stderr.toString()).toBe(0);
         Object.assign(env, { LD_PRELOAD: library });
       }
+      if (mode === "mount") {
+        // A host can run other Git writers. An earlier PID is scanned first.
+        const other = path.join(root, "unrelated-repository");
+        fs.mkdirSync(other);
+        await git(other, "init", "--initial-branch=main");
+        unrelated = spawn("git", ["-c", "core.hooksPath=" + hooks, "-c", "user.name=Fixture", "-c", "user.email=noreply@example.invalid",
+          "commit", "--allow-empty", "-m", "Unrelated writer"], { cwd: other, env, stdio: ["ignore", "ignore", "pipe"] });
+        const [waiting] = await once(unrelated.stderr!, "data", { signal: AbortSignal.timeout(5_000) });
+        expect(waiting.toString()).toContain("ready");
+      }
       const options = mode === "options" ? ["--git-dir", gitDir, "--work-tree", "."] : [];
       child = spawn("git", ["-c", "core.hooksPath=" + hooks, ...options, "commit", "-am", "Live writer"],
         { cwd: worktree, env, stdio: ["ignore", "ignore", "pipe"] });
@@ -291,8 +317,9 @@ linuxTest.each(["options", "mount", "unreadable", "omitted"] as const)(
       const stat = fs.statSync(lock, { bigint: true });
       const bytes = fs.readFileSync(lock);
       if (mode !== "omitted") fixturePids.add(child.pid!);
-      otherMount = mode === "mount";
-      const result = await withLaneIndexLockRecovery(lane, h.ports.exec)("git", ["add", "-u"], worktree);
+      const recover = () => withLaneIndexLockRecovery(lane, h.ports.exec)("git", ["add", "-u"], worktree);
+      const result = mode === "mount" ? await withForeignMount(root, child.pid!, recover) : await recover();
+      if (unrelated) expect(processIdentityStatus(captureProcessIdentity(unrelated.pid!))).toBe("alive");
       expect(result.code).toBe(128);
       expect(result.stderr).toContain("index.lock recovery blocked:");
       expect(result.stderr).toContain("PID " + child.pid);
@@ -307,6 +334,7 @@ linuxTest.each(["options", "mount", "unreadable", "omitted"] as const)(
     } finally {
       fs.writeFileSync(go, "");
       if (child) await done?.catch(() => stopFixtureProcess(child!));
+      if (unrelated) await stopFixtureProcess(unrelated);
       fs.rmSync(root, { recursive: true, force: true });
     }
   });

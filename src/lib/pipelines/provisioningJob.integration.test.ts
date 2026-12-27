@@ -16,6 +16,8 @@ import type { Pipeline } from "./types";
 
 test("concurrent provisions defer to a queued repository owner and all start their first stage", () => withControllerAuditState(async () => {
   const { h, repo, root, base } = await realWorktreeLane("provision-queue-budget", BUILD_ONLY as never);
+  // The original lane stays live while the three queued lanes start.
+  const { setProjectWorkerLimit } = await import("@/lib/operator/workerLimit");
   const commonDir = path.join(repo, ".git");
   const stripe = provisioningStripe(commonDir);
   const gates = Array.from({ length: 3 }, () => ({ reached: latch(), release: latch() }));
@@ -31,6 +33,7 @@ test("concurrent provisions defer to a queued repository owner and all start the
       if (!pipeline) throw new Error(error);
       return pipeline;
     }));
+    setProjectWorkerLimit(lanes[0]!.project, lanes.length + 1, { kind: "operator", via: "fixture" }, null);
     const byId = new Map(lanes.map((lane, i) => [lane.id, gates[i]!]));
     h.ports.observeProvisioningCheckpoint = async (id, step) => {
       const gate = byId.get(id);

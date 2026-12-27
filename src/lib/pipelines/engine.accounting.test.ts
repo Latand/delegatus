@@ -47,6 +47,7 @@ test("unknown and declared operator repeat causes persist through the real retry
     attempt.state = "failed"; attempt.completedAt = h.ports.now();
     lane.state = "needs_decision"; lane.cursor!.state = "running";
     h.ports.paneAgentAlive = async () => false;
+    h.ports.stageHostResident = async () => false;
     savePipelines([lane]);
     const result = await patchPipeline(lane.id, { action: "retry-stage", repeatReason }, h.ports);
     expect(result.error).toBeUndefined();
@@ -55,6 +56,9 @@ test("unknown and declared operator repeat causes persist through the real retry
     expect(next.n).toBe(2);
     expect(next.accounting!.repeatReason).toBe(repeatReason ?? "unknown");
     expect(isStoredPipeline(loadPipelines()[0])).toBe(true);
+    // Each cause runs on its own harness, so its host ends with the case.
+    const { activeWorkers, releaseWorker } = await import("@/lib/state/workerSlots");
+    for (const worker of activeWorkers()) await releaseWorker(worker.grant_id, "verified-exit");
   }
 });
 

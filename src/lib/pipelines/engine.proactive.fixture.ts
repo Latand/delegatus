@@ -46,12 +46,15 @@ export async function fixture(name: string, cloud = false, repoDir = "/repo", pr
   const id = made.pipeline.id;
   const current = () => loadPipelines().find(row => row.id === id)!;
   const tick = async (n = 3) => { for (let i = 0; i < n; i++) await tickPipelines([], h.ports); };
-  const pass = async (verdict: "pass" | "fail" | "needs_decision" = "pass") => {
+  const finishScope = async (verdict: "pass" | "fail" | "needs_decision" = "pass") => {
     const report = await engineModule.reportStageCompletion({ verdict, ...(verdict !== "pass" ? { findings: [{ severity: "P1", text: "Scope authority is required" }] } : {}) },
       { kind: "agent", role: "reviewer", conversationId: "conversation_stage_1" }, h.ports);
     expect(report.error).toBeUndefined();
     const entry = finishReported(h, "/codex/stage-1.jsonl", "pass", "Frozen scope checked");
     await tickPipelines([entry], h.ports);
+  };
+  const pass = async (verdict?: Parameters<typeof finishScope>[0]) => {
+    await finishScope(verdict);
     await tick();
   };
   const complete = async () => {
@@ -63,5 +66,5 @@ export async function fixture(name: string, cloud = false, repoDir = "/repo", pr
       await tick();
     }
   };
-  return { h, task, project, at, request, id, current, tick, pass, complete, seatConversationId: seat.seat.conversationId! };
+  return { h, task, project, at, request, id, current, tick, finishScope, pass, complete, seatConversationId: seat.seat.conversationId! };
 }

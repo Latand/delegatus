@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -12,7 +13,11 @@ import { projectForCwd } from "@/lib/scanner/describe";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { adoptClaudeRegistryHosts, adoptCodexRegistryHosts } from "./registry";
-import { addStructuredRestartConversation } from "./startupRecipient.fixture";
+import { addStructuredRestartConversation, runtimeJournalClient } from "./startupRecipient.fixture";
+import { adoptStructuredHostsAtStartup } from "./startup";
+import { bindStructuredDeliveryQueue } from "./structuredDeliveryController";
+import { RuntimeJournal } from "@/runtime-host/journal";
+import { PIPELINES_SCHEMA_VERSION } from "@/lib/pipelines/store";
 import { recoverWorker, reconcileWorkerHosts, WorkerRecoveryHeld } from "./workerCustody";
 
 const original = process.env.LLV_STATE_DIR;
@@ -141,6 +146,36 @@ test("upgrade imports an idle live host once above a lowered limit and preserves
   await releaseWorker(blocker, "verified-exit");
   expect((await acquireWorker({ project, owner: "another", generation: "two", kind: "local" })).hold?.running).toBe(1);
   expect(activeWorkers().map(row => row.grant_id)).toEqual([grant!]);
+});
+
+test.each(["null", "{broken"])("the owed worker import migrates nothing while the legacy archive reads %s", async bytes => {
+  const file = path.join(directory, "pipelines-archive.json");
+  const state = new Database(path.join(directory, "state.sqlite"));
+  const migrated = () => state.query("SELECT collection FROM state_collections WHERE collection IN ('pipelines','pipelines_archive')").all();
+  const fenced = () => !!state.query("SELECT 1 FROM worker_cloud_upgrade").get();
+  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
+  const timers: Array<() => unknown> = [];
+  const elapse = async () => { for (const run of timers.splice(0)) await run(); };
+  try {
+    expect(migrated()).toEqual([]);
+    state.exec("INSERT OR IGNORE INTO worker_cloud_upgrade VALUES (1)");
+    fs.writeFileSync(file, bytes);
+    await adoptStructuredHostsAtStartup({ registry, client: runtimeJournalClient(journal), orchestratorSeats: () => [],
+      refreshTranscriptState: async () => {}, resolveCodexOwner: () => null, resolveClaudeOwner: () => null,
+      adoptClaude: async () => [], schedule: callback => { timers.push(callback); return { unref() {} }; } });
+    for (let round = 0; round < 3; round++) await elapse();
+    expect(migrated()).toEqual([]);
+    expect(fenced()).toBe(true);
+    expect(fs.readFileSync(file, "utf8")).toBe(bytes);
+    // The import is still owed, so a repaired archive admits workers again.
+    fs.writeFileSync(file, JSON.stringify({ schemaVersion: PIPELINES_SCHEMA_VERSION, pipelines: [] }));
+    await elapse();
+    expect(fenced()).toBe(false);
+  } finally {
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    journal.close();
+    state.close();
+  }
 });
 
 test.each([false, true])("migration waits or continues its admitted source at capacity (source admitted %s)", async admitted => {

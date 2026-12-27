@@ -704,6 +704,9 @@ test("a stage conversation switched to another account continues on the message 
   const h = harness();
   const spawn = h.ports.spawnAgent;
   h.ports.spawnAgent = async (input, onReserved) => {
+    // The real spawn records the stage membership used to identify the
+    // migrating worker as the existing lane's owner.
+    registry.rememberMembership(stageConversation, input.membership);
     const spawned = await spawn(input, (reserved) => onReserved({ ...reserved, conversationId: stageConversation }));
     return { ...spawned, conversationId: stageConversation, transcript: sourcePath };
   };

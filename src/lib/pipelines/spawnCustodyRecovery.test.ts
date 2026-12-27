@@ -101,8 +101,14 @@ async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "followi
       prior.state = "failed";
       prior.paneId = null;
       prior.completedAt = NOW;
-      prior.verdict = { status: "fail", findings: [] };
-      prior.error = "previous attempt failed";
+      // The launch completed, but its turn failed without a verdict. A
+      // verified failed verdict would request a conditional writer stop.
+      prior.verdict = null;
+      prior.error = "previous attempt ended without a verdict";
+      h.ports.spawnReceipt = id => id === prior.launchId ? {
+        state: "completed", launchId: id, conversationId: prior.conversationId!,
+        sessionId: prior.sessionId, transcript: prior.agentPath, paneId: null,
+      } : production.spawnReceipt(id);
       parked.state = "needs_decision";
       savePipelines([parked]);
       const host = Bun.spawn([process.execPath, "-e", 'console.log("ready"); setInterval(() => {}, 1000)'],
@@ -112,6 +118,9 @@ async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "followi
         const line = await reader.read();
         expect(new TextDecoder().decode(line.value)).toBe("ready\n");
         const hostProcess = h.ports.conversationHostProcess;
+        const resident = h.ports.stageHostResident;
+        h.ports.stageHostResident = async target => target.conversationId === prior.conversationId
+          ? host.exitCode === null && host.signalCode === null : resident(target);
         h.ports.conversationHostProcess = async conversationId => {
           return conversationId === prior.conversationId
             ? { state: host.exitCode === null && host.signalCode === null ? "alive" : "gone", pid: host.pid }
@@ -119,6 +128,8 @@ async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "followi
         };
         expect(await patchPipeline(parked.id, { action: "retry-stage" }, h.ports))
           .toMatchObject({ error: expect.stringContaining("live stage host") });
+        const { activeWorker } = await import("@/lib/state/workerIdentity");
+        expect(activeWorker(prior.workerGrant!.id)?.conversation).toBe(prior.conversationId);
         host.kill();
         await host.exited;
         expect(await patchPipeline(parked.id, { action: "retry-stage" }, h.ports)).not.toHaveProperty("error");

@@ -111,8 +111,10 @@ async function coordinationRole(registry: AgentRegistry, conversation: RegistryC
     || !!productionDeputyPrincipal(conversation.id);
 }
 
-/** Upgrade only. Remote execution has no local process to import at boot. */
-export async function adoptCloudWorkers(assertActive: () => void) {
+/** Upgrade only. Remote execution has no local process to import at boot.
+ * `importHosts` counts live hosts a refused boot skipped before new workers
+ * are admitted again. */
+export async function adoptCloudWorkers(assertActive: () => void, importHosts?: () => Promise<void>) {
   const { selectControllerPipelines, resumePipelineControllerUpgrade } = await import("@/lib/pipelines/store");
   const { sharedStateReadonlyDatabase, stateTransactionAsync } = await import("@/lib/state/sqliteStateStore");
   const { statePath } = await import("@/lib/configDir");
@@ -133,6 +135,7 @@ export async function adoptCloudWorkers(assertActive: () => void) {
       if (result.hold && result.hold.reason !== "predecessor") throw new WorkerRecoveryHeld();
     }
   }
+  await importHosts?.();
   if (upgrading) await stateTransactionAsync(file, "worker.cloud-adoption", db => {
     assertActive();
     db.exec("DELETE FROM worker_cloud_upgrade WHERE id=1");
@@ -173,8 +176,14 @@ export async function recoverWorker(registry: AgentRegistry, conversation: Regis
     for (const member of pipelineLinks) {
       const lane = findPipelineRecord(member.containerId);
       const attempt = lane?.runs.find(run => run.stageId === member.stageId)?.attempts.at(-1);
-      if (!lane || !attempt || lane.cursor?.stageId !== member.stageId || attempt.n !== member.round
+      if (!lane || !attempt || attempt.n !== member.round
         || attempt.conversationId !== conversation.id || attempt.historical) continue;
+      // Close clears the cursor while a claimed host can still owe a
+      // delivery. Keep its exact reservation through the pre-exec check.
+      // The writer rechecks the grant, generation, binding and project.
+      const closingReservation = lane.state === "closed" && typeof reservation === "object"
+        && prior?.grant_id === reservation.expected && prior.owner === "lane:" + lane.id;
+      if (lane.cursor?.stageId !== member.stageId && !closingReservation) continue;
       kind = "local";
       owner = "lane:" + lane.id;
       token = JSON.stringify([member.stageId, attempt.n, kind]);

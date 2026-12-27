@@ -6,7 +6,7 @@ import { interruptionObligationDirectory, interruptionObligationStore } from "./
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { FakeEngineHost, createFakeDeliveryLedger } from "./fixtures/fakeEngineHost";
 import path from "node:path";
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { AgentRegistry } from "@/lib/agent/registry";
@@ -24,6 +24,16 @@ import { bindStructuredDeliveryQueue } from "./structuredDeliveryController";
    must make the pass retry, not wait for on-demand hosting the way a row whose
    engine is long gone does (#1364). Seen in the candidate gate's hand-over
    rehearsal, where the worker stayed unhosted for the rest of the run. */
+
+// Every case retires its own registry and may reuse the same native IDs.
+const fixtureBindings = new Set<string>();
+afterEach(async () => {
+  const { activeWorkers, releaseWorker } = await import("@/lib/state/workerSlots");
+  for (const row of activeWorkers()) {
+    if (row.kind === "helper" && row.binding && fixtureBindings.has(row.binding)) await releaseWorker(row.grant_id, "verified-exit");
+  }
+  fixtureBindings.clear();
+});
 
 function runtimeJournalClient(journal: RuntimeJournal): RuntimeHostClient {
   return {
@@ -44,6 +54,7 @@ function runtimeJournalClient(journal: RuntimeJournal): RuntimeHostClient {
 /** A Codex row the adopter passes over this pass: still claimed by a live
     Viewer, its engine released, in the given hand-over state. */
 function passedOverRow(registry: AgentRegistry, directory: string, sessionId: string, status: "unhosted" | "dead", pendingAction: "handoff" | null) {
+  fixtureBindings.add(`codex:${sessionId}`);
   const artifactPath = path.join(directory, `${sessionId}.jsonl`);
   fs.writeFileSync(artifactPath, `${JSON.stringify({ payload: { type: "user_message" }, timestamp: new Date().toISOString() })}\n`);
   const launchProfile = emptyLaunchProfile({ cwd: directory });

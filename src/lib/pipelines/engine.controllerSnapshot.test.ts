@@ -45,6 +45,9 @@ test("a controller evidence reply cannot overwrite a concurrent lane edit or tri
   await tickPipelines([], h.ports);
   const lane = loadPipelines()[0]!;
   const attempt = lane.runs[0]!.attempts[0]!;
+  // The historical transcript remains readable after its host exited.
+  const { releaseWorker } = await import("@/lib/state/workerSlots");
+  expect(await releaseWorker(attempt.workerGrant!.id, "verified-exit")).toBe(true);
   attempt.historical = true;
   lane.state = "paused";
   savePipelines([lane]);
