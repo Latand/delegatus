@@ -3191,11 +3191,17 @@ export class RuntimeJournal {
     } else if (this.structuredHosts
       && command.kind === "send"
       && isStructuredHostKind(session?.hostKind)) {
+      // A held drain can arrive between the resume and publication of its
+      // writer. A rejection here would own the key even after publication.
+      // Only ordinary operator messages can wait for that writer. A named
+      // turn or an idle condition still requires its original target.
+      const awaitingWriter = command.origin?.kind === "operator" && !command.turnId && !command.onlyIfIdle
+        && (session?.host === "registering" || session?.host === "recovering");
       if (command.policy === "queue" && session?.hostKind === "codex-app-server"
         && session.diagnostics?.queueCapability === "unknown") {
         status = "rejected";
         reason = "native-queue-capability-unknown";
-      } else if (!session || session.host !== "hosted") {
+      } else if (!awaitingWriter && session?.host !== "hosted") {
         status = "rejected";
         reason = session?.host === "dead" || session?.host === "unhosted" ? "dead-host" : "no-claim";
       /* A NAMED turn is the fence. An explicit `null` on an ordinary send has

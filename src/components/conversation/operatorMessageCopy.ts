@@ -4,6 +4,7 @@ import type { OperatorMessageState } from "@/lib/runtime/operatorMessageState";
 const copy = {
   en: {
     accepted: "Accepted", confirmed: "Delivered", lost: "Not delivered", unknown: "Delivery unconfirmed",
+    "recovering-host": "Waiting for the agent to restart",
     "awaiting-turn": "Waiting for the current turn to finish",
     "claude-echo": "Claude acknowledged this input",
     "claude-result": "Claude listed this input in the result",
@@ -15,6 +16,7 @@ const copy = {
   },
   uk: {
     accepted: "Прийнято", confirmed: "Доставлено", lost: "Не доставлено", unknown: "Доставку не підтверджено",
+    "recovering-host": "Очікує перезапуску агента",
     "awaiting-turn": "Очікує завершення поточного ходу",
     "claude-echo": "Claude підтвердив цей ввід",
     "claude-result": "Claude вказав це повідомлення в результаті",

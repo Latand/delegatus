@@ -181,10 +181,19 @@ function refusalEvidence(value: string | null | undefined, current: DeliveryRefu
     count: same ? Math.min(1_000_000, current.count + 1) : 1 };
 }
 
+export function isHostResumePhase(phase: DeliveryPhase["phase"]): boolean {
+  return phase === "recovering-host" || phase === "startup";
+}
+
 function withPhase(current: Pick<DeliveryProgressRecord, "phaseHistory" | "phaseHistoryDropped"> | null, phase: DeliveryPhase): Pick<DeliveryProgressRecord, "phaseHistory" | "phaseHistoryDropped"> {
   const history = [...current?.phaseHistory ?? [], phase].sort((left, right) => left.at.localeCompare(right.at));
   const dropped = Math.max(0, history.length - DELIVERY_PHASE_HISTORY_LIMIT);
-  return { phaseHistory: history.slice(dropped), phaseHistoryDropped: (current?.phaseHistoryDropped ?? 0) + dropped };
+  // Keep the resume marker through a noisy drain. Its deadline is measured
+  // from the original admission and must survive a restart and history trim.
+  if (dropped && isHostResumePhase(history[0]!.phase) && !history.slice(dropped).some(step => isHostResumePhase(step.phase)))
+    history.splice(1, dropped);
+  else history.splice(0, dropped);
+  return { phaseHistory: history, phaseHistoryDropped: (current?.phaseHistoryDropped ?? 0) + dropped };
 }
 
 function parseRecord(json: string, db: BunDatabase): DeliveryProgressRecord | null {
