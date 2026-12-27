@@ -57,6 +57,7 @@ import {
 import { draftWorkingDirectory } from "./projectModel";
 import { cleanTitle } from "@/lib/title";
 import { speedBody } from "@/components/ReasoningControls";
+import type { StartContext } from "@/lib/agent/startContext";
 
 type Engine = "claude" | "codex" | "copilot" | "antigravity";
 
@@ -272,6 +273,13 @@ export function clearDraftStorage(id: string) {
   for (const name of ["engine", "model", "cwd", "cwdSeed", "text", "boot", "src", "parentConversationId", "band", "effort", "speed", "accountId", "role", "roleParams", "reviews", "confirm"]) sessionStorage.removeItem(field(id, name));
 }
 
+/** The agent a failed launch asked for, given to the draft that asks again with the same words. */
+export function reopenDraft(from: string, to: string, text: string) {
+  for (const name of ["engine", "model", "effort", "speed", "accountId"]) writeField(to, name, readField(from, name));
+  writeField(to, "text", text);
+  clearDraftStorage(from);
+}
+
 /** Source transcript a handoff draft continues; empty for a plain draft. */
 export function draftSrc(id: string): string {
   return readField(id, "src");
@@ -426,11 +434,12 @@ export type DraftHome = { project: string; displayName: string } | null | undefi
  * The launch behind every draft: the text and its attachments, the engine,
  * model and account, the image negotiation, the one durable attempt with its
  * recovery, and Send. The board's draft (`DraftAgentPane`) and the sidebar's
- * New agent window (`navigation/NewAgentWindow`) draw it each in its own form.
+ * New agent window (`newAgent/NewAgentHost`) draw it each in its own form.
  *
  * `folder` is given by the window alone, which stands on no board: the picked
  * project's folder, "" while it is unknown. With no project picked ("") the
- * agent starts in the home folder.
+ * agent starts in the home folder. `startContext` is that window's too: what
+ * the agent receives besides the question.
  */
 export function useDraftLaunch({
   draftId,
@@ -438,12 +447,14 @@ export function useDraftLaunch({
   files,
   onSpawned,
   folder,
+  startContext,
 }: {
   draftId: string;
   project: string;
   files: FileEntry[];
   onSpawned: (file: FileEntry) => void;
   folder?: string;
+  startContext?: StartContext;
 }) {
   const { t } = useLocale();
   /* A handoff draft carries the transcript it continues; set by the opener
@@ -839,6 +850,7 @@ export function useDraftLaunch({
       src,
       ...(parentConversationId ? { parentConversationId } : {}),
       ...(draftBand(draftId).startsWith("task:") ? { taskId: draftBand(draftId).slice("task:".length) } : {}),
+      ...(startContext ? { startContext } : {}),
     });
     /* Persist before POST: a navigation now has the launch id, timestamp, and
        exact recoverable payload needed to reconcile the original request. */
@@ -875,7 +887,7 @@ export function useDraftLaunch({
             : spawnImageNegotiation.status === "loading" ? t("draft.sourceFolderPending") : t("draft.sourceFolderUnknown");
 
   return {
-    attempt, attentionRef, blockedReason, composer, home, launch, member, phase, projectAccounts, send, signInFirst,
+    attempt, attentionRef, blockedReason, composer, cwd: launchCwd, home, launch, member, phase, projectAccounts, send, signInFirst,
     images: { disabled: spawnImagesDisabled, reason: spawnImagesReason, failed: spawnImageNegotiation.status === "error", retry: () => {
       setSpawnImageNegotiation({ status: "loading", requestKey: spawnImageNegotiationKey });
       setSpawnNegotiationAttempt((attempt) => attempt + 1);

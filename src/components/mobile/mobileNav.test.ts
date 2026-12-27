@@ -840,6 +840,21 @@ describe("history entries", () => {
     expect(screenFromFragment("#task=")).toBeNull();
   });
 
+  test("«New agent» is one entry on the board's own URL, and Back returns to the board", () => {
+    const { nav, b } = phone();
+    nav.openSheet("projects");
+    const url = b.host.href();
+    nav.push({ kind: "new-agent" });
+    expect(kinds(nav)).toEqual(["board", "new-agent"]);
+    expect(b.host.href()).toBe(url);
+    expect(readMobileNavEntry(b.state())).toEqual({ stack: [BOARD, { kind: "new-agent" }], sheet: null, project: "atlas" });
+    nav.openSheet("card");
+    nav.closeSheet();
+    expect([nav.getState().sheet, ...kinds(nav)]).toEqual([null, "board", "new-agent"]);
+    nav.back();
+    expect(kinds(nav)).toEqual(["board"]);
+  });
+
   test("a screen's scroll is kept while it stays in the stack, and a new visit starts at the top", () => {
     const { nav } = phone();
     nav.push({ kind: "task", id: "t1" });

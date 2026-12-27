@@ -57,7 +57,7 @@ interface StructuredHostPublicationInput {
 
 export interface ProviderDependencies {
   accounts: Pick<AccountManager, "resolveSpawn" | "resolveTranscriptOwner">;
-  startCodex(home: string, assertCurrent?: () => void): Promise<CodexAppServerClient>;
+  startCodex(home: string, assertCurrent?: () => void, context?: LaunchProfile["startContext"]): Promise<CodexAppServerClient>;
   claudeStatus(home: string): Promise<{ loggedIn: boolean; indeterminate?: boolean }>;
   /** Liveness and retirement of a successor an older release launched in a
       terminal pane. A receipt persisted before viewer-written forks still
@@ -101,7 +101,10 @@ export class CodexForkOutcomeUnknownError extends Error {
 
 const defaultDependencies: ProviderDependencies = {
   accounts: accountManager,
-  startCodex: (home, assertCurrent) => CodexAppServerClient.start({ home, protocolProfile: "thread-control", assertCurrent }),
+  startCodex: (home, assertCurrent, context) => CodexAppServerClient.start({
+    home, protocolProfile: "thread-control", assertCurrent,
+    cleanRepository: context?.clean ? context.repository : undefined,
+  }),
   claudeStatus: (home) => realClaudeLoginPorts.status(home),
   verifyClaudeHost: async (host) => paneSuccessorProcessAlive(host),
   /* No release can close a terminal pane. A successor whose process is gone
@@ -538,6 +541,7 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
       assertCurrent: assertAdoptionCurrent,
       cwd: input.profile.cwd,
       codexHome: input.target.home,
+      startContext: input.profile.startContext,
       cleanMemory: input.profile.cleanMemory === true,
       nativeMemoryEnabled,
       omitSkillsInstructions: input.profile.omitSkillsInstructions === true || sessionOriginFor(migrating ?? {}) === "delegated",
@@ -712,6 +716,7 @@ async function publishClaudeSuccessorHost(
     host = await ClaudeStreamBrokerHost.adopt(input.receipt.nativeId, {
       cwd: input.profile.cwd,
       claudeProjectsDir: input.target.transcriptRoot,
+      startContext: input.profile.startContext,
       cleanMemory: input.profile.cleanMemory === true,
       appendSystemPrompt,
       /* The successor is a re-host like any other, so it carries the grant the
@@ -1638,7 +1643,7 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
       }
       return;
     }
-    const client = await this.dependencies.startCodex(target.home, input.assertCurrent);
+    const client = await this.dependencies.startCodex(target.home, input.assertCurrent, input.launchProfile.startContext);
     try {
       input.assertCurrent?.();
       const account = await client.readAccount();
@@ -1954,7 +1959,7 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
     if (!fork && !refork && !prepared.fresh && journal.forkRequestedAtMs !== null) throw new CodexForkOutcomeUnknownError();
     if (!fork) {
       assertLeaseOwned();
-      const sourceClient = await this.dependencies.startCodex(source.home, assertLeaseOwned);
+      const sourceClient = await this.dependencies.startCodex(source.home, assertLeaseOwned, profile.startContext);
       let created: Awaited<ReturnType<CodexAppServerClient["forkThread"]>>;
       try {
         assertLeaseOwned();
@@ -2053,7 +2058,7 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
     assertLeaseOwned();
     await recordContinuityPath(copied.path);
     assertLeaseOwned();
-    const targetClient = await this.dependencies.startCodex(target.home, assertLeaseOwned);
+    const targetClient = await this.dependencies.startCodex(target.home, assertLeaseOwned, profile.startContext);
     try {
       assertLeaseOwned();
       const account = await targetClient.readAccount();

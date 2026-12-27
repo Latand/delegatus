@@ -2743,6 +2743,7 @@ export async function claudeStructuredHostOptions(
     providerAccount: Boolean(input.account.claudeProvider),
     allowSubagents: profile.allowSubagents,
     operatorDecisionForms: operatorDecisionFormsRequired(agentRole, input.spec.transcript),
+    startContext: profile.startContext,
     cleanMemory: profile.cleanMemory === true,
     appendSystemPrompt: await learnedRulesForLaunchProfile(profile, input.receipt && input.registry ? { engine: "claude", ...memoryStartIdentity(input.registry, input.receipt.conversationId), cwd: input.spec.cwd, home: input.account.home, env: access.env, claudeSettingsPath: launchPaths.spawnPolicyBaseSettingsPath, providerAccount: Boolean(input.account.claudeProvider) } : undefined, onMemoryPrepared),
     mcpServers: profile.mcpServers,
@@ -2845,6 +2846,7 @@ export async function defaultStartHost(
       allowSubagents: profile.allowSubagents,
       operatorDecisionForms: operatorDecisionFormsRequired(input.receipt.agentRole, input.receipt.artifactPath ?? input.spec.transcript),
       launchedWorker: launchedWorkerFromRecords(input.registry.conversation(input.receipt.conversationId), input.receipt, input.receipt.artifactPath ?? input.spec.transcript),
+      startContext: profile.startContext,
       cleanMemory: profile.cleanMemory === true,
       nativeMemoryEnabled,
       ...(profile.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
@@ -4060,7 +4062,7 @@ export async function spawnStructuredConversation(
       claimEpoch: stagedClaimEpoch,
       claimOwner: stagedClaimOwner,
       pendingAction: "spawn",
-    })));
+    }, memoryDelivery?.contextDelivery ?? (input.engine === "copilot" ? { rules: [], engineMemory: true } : undefined))));
     if (staged.kind === "conflict") throw new Error(`structured spawn registry conflict: ${staged.code}`);
     const stagedPath = identityMaterializationFence().allowsReceipt(staged.receipt, { structured: true })
       ? identity.path

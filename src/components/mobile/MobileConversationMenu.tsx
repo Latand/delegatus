@@ -118,12 +118,14 @@ export function MobileConversationMenu({
   onAttention?: () => void;
   attentionCount?: number;
   onOpenPipeline?: () => void;
-  onRename: () => void;
+  /** Absent where the screen has no title to edit in place. */
+  onRename?: () => void;
   onToggleCrown?: () => void;
   /** Drops a draft that continues this conversation (§4.2 «Hand off»). The
       board owns the draft, so the row only asks for it. */
   onHandoff?: () => void;
-  onOpenHost: () => void;
+  /** Absent where the screen owns no host sheet. */
+  onOpenHost?: () => void;
   /** This conversation's spawned children, as in-flow rows (README §6: the
       phone has no badge rail over the feed — #1439). Each row opens the
       child's CURRENT generation, the path the model already resolved. */
@@ -385,14 +387,14 @@ export function MobileConversationMenu({
           ) : null}
           {cloud && !onOpenProjectMenu ? null : <MobileSheetFold id="manage" title={t("mobile2.chat.sectionManage")} open={opened === "manage"} onToggle={() => toggle("manage")}>
             {cloud ? null : <>
-            <MobileSheetRow
+            {onRename ? <MobileSheetRow
               icon={<PencilLine className="h-[18px] w-[18px]" aria-hidden />}
               label={t("mobile2.chat.menuRename")}
               disabled={!file.renamable}
               onSelect={act(onRename)}
               testId="mobile-menu-rename"
               attrs={{ "data-mobile2-menu-row": "rename" }}
-            />
+            /> : null}
             {onToggleCrown ? (
               <MobileSheetRow
                 icon={<Crown className={`h-[18px] w-[18px] ${crowned ? "fill-crown text-crown" : ""}`} aria-hidden />}
@@ -427,7 +429,7 @@ export function MobileConversationMenu({
                 attrs={{ "data-mobile2-menu-row": "predecessor", "data-continues-conversation": file.continues.conversationId }}
               />
             ) : null}
-            <MobileSheetRow
+            {onOpenHost ? <MobileSheetRow
               icon={<Info className="h-[18px] w-[18px]" aria-hidden />}
               label={t("mobile2.chat.menuDetails")}
               /* Only when this screen was told the count. The conversation screen
@@ -438,7 +440,7 @@ export function MobileConversationMenu({
               trailing={hostTaskCount ? t("mobile2.menu.hostTasks", { count: hostTaskCount }) : undefined}
               onSelect={act(onOpenHost)}
               attrs={{ "data-mobile2-open": "host", "data-mobile2-menu-row": "host" }}
-            />
+            /> : null}
             {controls.terminal.state === "hidden" ? null : (
               <MobileSheetRow
                 icon={<SquareTerminal className="h-[18px] w-[18px]" aria-hidden />}

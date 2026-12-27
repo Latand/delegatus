@@ -354,6 +354,7 @@ export interface QueuedPinnedSpawn {
 }
 
 export interface SpawnReceipt {
+  contextDelivery?: import("./startContext").ContextDelivery;
   /** A reservation becomes wakeable when its structured launch payload commits. */
   operatorLaunchWake?: { project: string; state: "reserved" | "pending" | "recorded" };
   /** Immutable invented-task custody, independent from editable membership. */
@@ -1631,6 +1632,7 @@ function mergeResumeLaunchProfile(current: LaunchProfile, requested: LaunchProfi
     readOnly: requested.readOnly ?? current.readOnly,
     sandbox: requested.sandbox ?? current.sandbox ?? null,
     allowSubagents: current.allowSubagents || requested.allowSubagents,
+    ...(current.startContext ? { startContext: current.startContext } : {}),
     /* Clean once, clean for good: a resume never brings memory back. */
     ...(current.cleanMemory || requested.cleanMemory ? { cleanMemory: true } : {}),
     ...(current.omitSkillsInstructions || requested.omitSkillsInstructions ? { omitSkillsInstructions: true } : {}),
@@ -10150,7 +10152,13 @@ export class AgentRegistry {
         && row.role === memoryRole) ?? null;
       const memoryProject = designatedSeatMembership?.containerId
         ?? explicitProject ?? existingConversation?.projectOwnership?.project ?? profile.project;
-      if (designatedSeatMembership && memoryProject
+      if (profile.startContext?.clean) {
+        profile.cleanMemory = true;
+        delete profile.learnedRules;
+        if (profile.startContext.role && memoryProject) {
+          profile.learnedRules = { project: memoryProject, roleId: profile.startContext.role };
+        }
+      } else if (designatedSeatMembership && memoryProject
         && (memoryRole === "orchestrator" || memoryRole === "maintainer" || memoryRole === "legatus")) {
         /* Designation is an explicit role transition. A conversation adopted
            from a stage must shed that stage's selector and clean-memory flag.
@@ -10501,6 +10509,11 @@ export class AgentRegistry {
         || normalized.spec.engine !== receipt.engine
         || normalized.spec.cwd !== receipt.cwd) {
         throw new Error("queued pinned spawn payload conflicts with its durable receipt");
+      }
+      // Admission derived the memory selector after the CLI spec was built.
+      // Queue release restores the spec, so keep that same admitted profile.
+      if (receipt.launchProfile.startContext) {
+        normalized.spec.launchProfile = { ...receipt.launchProfile, title: normalized.spec.launchProfile.title };
       }
       receipt.queuedPinnedSpawn = normalized;
       if (receipt.operatorLaunchWake?.state === "reserved") receipt.operatorLaunchWake.state = "pending";
@@ -11153,7 +11166,7 @@ export class AgentRegistry {
     return { kind: "settled", receipt: clone(receipt), entry: clone(full), conversation: clone(conversation) };
   }
 
-  stageStructuredSpawn(launchId: string, entry: Omit<AgentRegistryEntry, "updatedAt">): SpawnSettlement {
+  stageStructuredSpawn(launchId: string, entry: Omit<AgentRegistryEntry, "updatedAt">, delivery?: SpawnReceipt["contextDelivery"]): SpawnSettlement {
     return this.mutateHostExit(entry.key, (file) => {
       const paths = new Set([entry.artifactPath]);
       const signature = migrationReadinessSignature(file, entry.key.engine, paths);
@@ -11161,6 +11174,10 @@ export class AgentRegistry {
         ...entry,
         structuredHostOperationId: launchId,
       }, "route-completed", false);
+      if (staged.kind !== "conflict" && staged.receipt.launchProfile.startContext && delivery) {
+        file.receipts[launchId]!.contextDelivery = clone(delivery);
+        staged.receipt.contextDelivery = clone(delivery);
+      }
       advanceMigrationScopeRevision(file, entry.key.engine, signature, paths);
       return staged;
     });

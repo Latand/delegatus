@@ -648,11 +648,12 @@ const ROLE_AVATARS = SCENARIO === "role-avatars";
    them too), so the blocks that read lane rows keep their setup. */
 const CALM = SCENARIO === "calm-cards";
 setKanbanCardsOpenByDefault(!CALM && new URLSearchParams(location.search).get("cards") !== "closed");
-/* Five states no single press reaches (`?naseed=`): a handoff draft, restored the way the product restores
+/* States no single press reaches (`?naseed=`): `window` and `window-refused` are the New agent window's own launch and its refusal
+   (`captureNewAgentWindow`), read in the page's language; then a handoff draft, restored the way the product restores
    a tab's drafts, continuing the conversation «Worker waiting for a seat»; the same draft when the source's
    folder is on no record; the engine's active account signed out; a launch the server refuses by name; and
    two Copilot accounts to choose between. */
-const NEW_AGENT_SEEDS = ["handoff", "handoff-lost", "signed-out", "refused", "copilot"] as const;
+const NEW_AGENT_SEEDS = ["handoff", "handoff-lost", "signed-out", "refused", "copilot", "window", "window-refused"] as const;
 const NEW_AGENT_SEED = NEW_AGENT ? NEW_AGENT_SEEDS.find((seed) => seed === new URLSearchParams(location.search).get("naseed")) ?? null : null;
 if (NEW_AGENT_SEED === "handoff" || NEW_AGENT_SEED === "handoff-lost") {
   sessionStorage.setItem("llvDrafts:atlas", JSON.stringify(["na-handoff"]));
@@ -4604,6 +4605,30 @@ const launchTimeline: Array<{ at: number; lines: (stamp: (ms: number) => number)
   { at: 7_000, lines: (at) => [said(at(7_000), "The project has three parts:\n\n- the server, which owns the state\n- the web board, which reads it\n- the scripts that drive both\n\nNothing needs changing yet.")] },
   { at: 9_400, lines: (at) => [said(at(9_400), "Summary: the README describes the layout above and points at the scripts directory for the rest.")] },
 ];
+/* The answer of the New agent window's conversation. */
+const windowTimeline: typeof launchTimeline = [
+  { at: 2_600, lines: (at) => [said(at(2_600), L("I will compare the two exports row by row, then look at the code that writes them.", "Порівняю два експорти рядок за рядком, а тоді подивлюся на код, який їх пише."))] },
+  { at: 2_800, lines: (at) => tool(at(2_800), "toolu_window_read", "Read", { file_path: "exports/november.csv" }) },
+  { at: 3_000, lines: (at) => [said(at(3_000), L("Both files hold the same 1,204 orders. The totals differ by 0.03 because the first export rounds each row and the second rounds the sum.\n\nRounding the sum in both places makes them equal. Shall I change the first export?", "В обох файлах ті самі 1204 замовлення. Підсумки різняться на 0,03, бо перший експорт округлює кожен рядок, а другий — суму.\n\nЯкщо в обох місцях округлювати суму, вони збіжаться. Змінити перший експорт?"))] },
+];
+/* What a start sends of the memory, as `POST /api/spawn/context` names it: the most before the start, the ones sent after it. */
+const windowRules = (role: string | null) => {
+  /* `?narules=long`: rules of 150 to 300 characters, as long as the product lets a learned rule be. */
+  const own = new URLSearchParams(location.search).get("narules") === "long" ? [
+    L("Before the first edit, read the project's instruction files and the tests beside the code you are about to change, then write down in one line which behaviour must stay as it is.", "До першої правки прочитай інструкції проєкту й тести поруч із кодом, який збираєшся змінити, а тоді одним рядком запиши, яка поведінка має лишитися такою, як є."),
+    L("When a test fails, run the same test on the base revision with the same isolation before you blame the change. Keep both results, name the command and the revision of each, and report the failing line as it was printed. A failure on both sides is noted and left alone.", "Коли тест падає, запусти його ж на базовій ревізії з такою самою ізоляцією, перш ніж винуватити зміну. Збережи обидва результати, назви команду й ревізію кожного і наведи рядок помилки таким, як його надруковано. Помилку з обох боків занотуй і не чіпай."),
+    L("Describe a defect by the file, the line, the input that shows it and the result somebody expected. Leave out the history of how it was found unless it changes what has to be fixed.", "Описуючи помилку, назви файл, рядок, дані, на яких її видно, і результат, якого чекали. Історію пошуку пропусти, якщо вона не змінює того, що треба виправити."),
+    L("Leave unrelated changes in the working tree alone, even when they look like mistakes. Say where they are, who would have to decide about them, and go on with the work you were asked to do. Never reset, stash or format a file that somebody else is editing at the moment.", "Не чіпай сторонніх змін у робочій копії, навіть якщо вони схожі на помилки. Скажи, де вони й хто має про них вирішити, і продовжуй доручену роботу. Ніколи не скидай, не ховай і не форматуй файл, який саме зараз редагує хтось інший."),
+    L("Ask before you delete data that somebody else made. A copy, a cache and a log can each be the only record of an event, so check for a second one first and name what you found.", "Запитай, перш ніж видаляти чужі дані. Копія, кеш і журнал можуть бути єдиним записом події, тож спершу перевір, чи є другий, і назви, що знайдено."),
+  ] : [
+    L("Read the project's instructions before the first edit.", "Прочитай інструкції проєкту до першої правки."),
+    L("Run the tests a change touches and paste the failing line into the answer.", "Запусти тести, яких торкається зміна, і встав у відповідь рядок, що впав."),
+    L("Name the file and the line when you describe a defect.", "Описуючи помилку, назви файл і рядок."),
+    L("Leave unrelated changes in the working tree alone.", "Не чіпай сторонніх змін у робочій копії."),
+    L("Ask before deleting data somebody else made.", "Запитай, перш ніж видаляти чужі дані."),
+  ];
+  return Array.from({ length: role ? 14 : 23 }, (_, index) => ({ id: `r_${index}`, text: own[index % own.length]! }));
+};
 function launchTranscript(): string {
   if (!launchRun.startedAt) return "";
   const elapsed = Date.now() - launchRun.startedAt;
@@ -4611,7 +4636,7 @@ function launchTranscript(): string {
   /* A row's stamp is its own time on the clock, so the feed's times read as a turn that ran. */
   const stamp = (ms: number) => (Date.now() - (launchRun.startedAt + ms)) / 1_000;
   const rows = [asked(stamp(LAUNCH_RECEIPT_MS), launchRun.prompt)];
-  for (const entry of launchTimeline) if (elapsed >= entry.at + LAUNCH_HOLD_MS) rows.push(...entry.lines(stamp));
+  for (const entry of NEW_AGENT_SEED === "window" ? windowTimeline : launchTimeline) if (elapsed >= entry.at + LAUNCH_HOLD_MS) rows.push(...entry.lines(stamp));
   return `${rows.join("\n")}\n`;
 }
 /* The launch's name: its first line, or for a picture with no words the title it was launched with. */
@@ -5299,7 +5324,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const images = { supported: true, reason: null, formats: ["image/png", "image/jpeg"], maxImages: 8, maxRawBytesPerImage: 5_000_000, maxEncodedBytesPerRequest: 20_000_000 };
     /* A handoff's source names its own checkout, as the route reads it from the source transcript. */
     const sourceCwd = url.searchParams.get("src") && NEW_AGENT_SEED !== "handoff-lost" ? "/repo/worktrees/export-csv" : null;
-    return json({ dirs: ["/repo", "/repo/worktrees/export-csv", "/srv/atlas-docs"], cwd: sourceCwd, spawnTransport: "structured", imageInput: { claude: images, codex: images, copilot: images } });
+    return json({ dirs: ["/repo", "/repo/worktrees/export-csv", "/srv/atlas-docs"], cwd: sourceCwd, home: { project: "home", displayName: "home" }, spawnTransport: "structured", imageInput: { claude: images, codex: images, copilot: images } });
   }
   /* Dictation in the draft's composer: no live token, so the recording is transcribed on stop, and the
      answer is the first prompt the operator spoke. */
@@ -5309,6 +5334,16 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   /* What each launch asked for, kept for the driver: this page answers its own requests, so none reaches the network. */
   if (NEW_AGENT && url.pathname === "/api/spawn" && method === "POST") launchRun.requests.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+  if (NEW_AGENT && url.pathname === "/api/spawn/context" && method === "POST") {
+    const asked = JSON.parse(String(init?.body)) as { launchId?: string; startContext?: { role?: string | null } };
+    if (!asked.launchId) { const rules = windowRules(asked.startContext?.role ?? null); return json({ rules, ceiling: rules.length }); }
+    const sent = launchRun.requests.at(-1)?.startContext as { role?: string | null } | undefined;
+    const rules = windowRules(sent?.role ?? null).slice(0, -2);
+    return json({ rules, count: rules.length });
+  }
+  if (NEW_AGENT_SEED === "window-refused" && url.pathname === "/api/spawn" && method === "POST") {
+    return json({ error: L("The account has reached its weekly limit. It opens again on Monday at 09:00.", "Акаунт вичерпав тижневий ліміт. Він відкриється знову в понеділок о 09:00.") }, 422);
+  }
   if (NEW_AGENT_SEED === "refused" && url.pathname === "/api/spawn" && method === "POST") {
     return json({ error: L("Launch refused: /repo/worktrees/export-csv is not a checkout this account may write to.", "Запуск відхилено: /repo/worktrees/export-csv не є копією, у яку цей акаунт може писати.") }, 422);
   }

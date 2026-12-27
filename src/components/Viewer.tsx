@@ -52,7 +52,6 @@ import { openCaptionTarget as openCaptionTargetIn } from "@/lib/audio/captionNav
 import { attentionEntryProject, prepareNeedsYouQueue, laneFocusId, laneFocusPath, needsYouHolds, type MobileAttentionEntry } from "./attention/attentionQueue";
 import { LegatusNeedsSheet, MobileNoticesSheet, type MobileNoticeRow } from "./legatus/LegatusNeedsSheet";
 import { LegatusScreen } from "./legatus/LegatusScreen";
-import { requestNewAgent } from "./legatus/newAgentRequest";
 import type { RailSystemRows } from "./legatus/railSystem";
 import { SeatRecoveryAlarm } from "./orchestrator/SeatRecoveryAlarm";
 import { seatRecoveryLost } from "./orchestrator/seatState";
@@ -99,10 +98,10 @@ import { BarIslandProvider, BarNeedsFilterProvider, BoardPaneProvider, type BarN
 import { GlobalSearch, transcriptFocusHash } from "./search/GlobalSearch";
 import { ProjectDashboard, queueColumnOpen, TASK_FOCUS_EVENT } from "./ProjectDashboard";
 import { TaskToastHost } from "./tasks/taskToast";
-import { buildProjectSummaries, isChildConversation, OVERVIEW, projectKey, railProjectOrder } from "./projectModel";
+import { isChildConversation, OVERVIEW, projectKey } from "./projectModel";
 import { readFleet } from "./navigation/fleet";
 import type { OverviewTarget } from "./navigation/useOverviewWork";
-import { NewAgentHost } from "./navigation/NewAgentWindow";
+import { NewAgentHost } from "./newAgent/NewAgentHost";
 import { Sidebar } from "./navigation/Sidebar";
 import { SidebarRestoreContext } from "./navigation/SidebarRestore";
 import { SIDEBAR_HIDDEN_STORAGE_KEY, useStoredChoice } from "./navigation/storedChoice";
@@ -1341,22 +1340,22 @@ function ViewerApp() {
   const legatusProject = legatus.read?.seat ? legatus.read.project : null;
   const legatusTick = useSeatTickSettings(legatusProject ?? "", isMobile && legatusProject !== null, "summary");
   const legatusTone = legatusProject ? seatTickReading({ answer: legatusTick.answer, failed: legatusTick.failed }, clock * 1000, t).tone : null;
-  /* New agent. The desktop opens the launch window over whatever is on screen;
-     the phone goes to its board's draft, on the project on screen or else the
-     first in its sheet's order. */
-  const [newAgentOpen, setNewAgentOpen] = useState(false);
-  const closeNewAgent = useCallback(() => setNewAgentOpen(false), []);
+  /* New agent opens its own window over whatever is on screen; on the phone it
+     is a screen of the stack, which can wait under another one. */
+  const [newAgentAsked, setNewAgentAsked] = useState(0);
+  const [newAgentWindow, setNewAgentWindow] = useState(false);
+  const newAgentStacked = useSyncExternalStore(mobileNav.subscribe, () => mobileNav.getState().stack.some(({ kind }) => kind === "new-agent"), () => false);
+  const newAgentScreen = isMobile && phoneTopKey === "new-agent";
+  const newAgentOpen = isMobile ? newAgentStacked : newAgentWindow;
+  const closeNewAgent = useCallback(() => {
+    if (phoneRef.current.mobile) mobileNav.back();
+    else setNewAgentWindow(false);
+  }, [mobileNav]);
   const newAgent = useCallback(() => {
-    if (!isMobile) {
-      setNewAgentOpen(true);
-      return;
-    }
-    const target = project !== OVERVIEW ? project
-      : railProjectOrder(buildProjectSummaries(files, clock, workflows, projectCatalog, pipelines, projectDisplayNames, fleet.formsByProject, fleet.workingByProject), crownedProjects, archivedProjects)[0];
-    if (!target) return;
-    requestNewAgent();
-    selectProject(target);
-  }, [isMobile, project, files, clock, workflows, projectCatalog, pipelines, projectDisplayNames, fleet, crownedProjects, archivedProjects, selectProject]);
+    setNewAgentAsked((count) => count + 1);
+    if (!phoneRef.current.mobile) setNewAgentWindow(true);
+    else if (topScreen(mobileNav.getState()).kind !== "new-agent") mobileNav.push({ kind: "new-agent" });
+  }, [mobileNav]);
   const legatusShown = legatusOpen && project === OVERVIEW;
   /* Legatus's own recovery alarm, on every project board (desktop and phone):
      its silence must be seen from wherever the operator works, not only from
@@ -2118,7 +2117,7 @@ function ViewerApp() {
             </div>
           );
         }}>
-        {relayIdOfChatsProject(project) && !liftedProject ? (
+        {newAgentScreen ? null : relayIdOfChatsProject(project) && !liftedProject ? (
           <RelayChatsView relayId={relayIdOfChatsProject(project)!} payload={relayChats} mobileShell={mobileShell} />
         ) : project === OVERVIEW && !liftedProject && legatusOpen ? (
           <LegatusScreen
@@ -2206,6 +2205,24 @@ function ViewerApp() {
         </BarNeedsFilterProvider>
         </BoardPaneProvider>
         </SidebarRestoreContext>
+        <NewAgentHost
+          request={newAgentAsked}
+          open={newAgentOpen}
+          covered={isMobile && !newAgentScreen}
+          phone={isMobile}
+          mobileShell={mobileShell}
+          onClose={closeNewAgent}
+          files={files}
+          now={clock}
+          projectCatalog={railCatalog}
+          projectDisplayNames={projectDisplayNames}
+          pipelines={pipelines}
+          workflows={workflows}
+          projectCwds={projectCwds}
+          fleet={fleet}
+          archivedProjects={archivedProjects}
+          crownedProjects={crownedProjects}
+        />
         <StateWritesAlert storage={systemHealth.storage} />
         {/* A pasted link still looking for its conversation says so. It is a strip in
             the column's flow under the board, as the storage alert is, so the board
@@ -2266,23 +2283,6 @@ function ViewerApp() {
       <SelfUpdateHost />
       <LinkedSettingsHost />
       <TelemetrySettingsHost />
-      {isMobile ? null : (
-        <NewAgentHost
-          open={newAgentOpen}
-          onClose={closeNewAgent}
-          onLaunched={openFile}
-          files={files}
-          now={clock}
-          projectCatalog={railCatalog}
-          projectDisplayNames={projectDisplayNames}
-          pipelines={pipelines}
-          workflows={workflows}
-          projectCwds={projectCwds}
-          fleet={fleet}
-          archivedProjects={archivedProjects}
-          crownedProjects={crownedProjects}
-        />
-      )}
       {/* The one Settings window: the header menu's Settings, «Open Keys» and the install notice open it. */}
       <LateSettingsWindow project={project === OVERVIEW ? null : project} />
       {/* Role memory's rules window, opened from the board's ⋯ and from a stage report's rule line. */}

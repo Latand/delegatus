@@ -1,3 +1,4 @@
+import { claudeSettingSourceArgs } from "@/lib/agent/spawnPolicy";
 import { StructuredAnswerError } from "./engineHost";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
@@ -540,6 +541,7 @@ export interface ClaudeStreamBrokerHostOptions {
   operatorDecisionForms?: boolean;
   /** No automatic memory: no shared-memory hook and Claude's auto memory off. */
   cleanMemory?: boolean;
+  startContext?: import("@/lib/agent/startContext").StartContext;
   appendSystemPrompt?: string;
   mcpServers?: string[];
   validateTelegramGrant?: TelegramGrantCheck;
@@ -1638,6 +1640,12 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       ...(options.operatorDecisionForms ? ["AskUserQuestion", "ExitPlanMode"] : []),
     ];
     if (disallowedTools.length > 0) args.push("--disallowedTools", disallowedTools.join(","));
+    const cleanRepository = options.startContext?.clean ? options.startContext.repository : undefined;
+    if (cleanRepository !== undefined && !options.claudeConfigDir) {
+      relay?.close();
+      options.releaseCleanup?.();
+      throw Error("A clean Claude launch requires the account settings directory");
+    }
     if (options.claudeConfigDir) {
       const profileId = `structured-${crypto.createHash("sha256").update(sessionId).digest("hex").slice(0, 24)}`;
       let settings: ReturnType<typeof applyClaudeSpawnPolicy>;
@@ -1645,6 +1653,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         settings = applyClaudeSpawnPolicy(options.claudeConfigDir, {
           allowSubagents: options.allowSubagents,
           cleanMemory: options.cleanMemory,
+          cleanRepository,
           baseSettingsPath: options.spawnPolicyBaseSettingsPath,
           providerAccount: options.providerAccount,
           publicationEnv: options.env ?? process.env,
@@ -1664,13 +1673,13 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       ...(engineMemoryOff(options) ? { autoMemoryEnabled: false } : {}),
       env: { ...agentPublicationIdentityEnv(options.env ?? process.env), ...(engineMemoryOff(options) ? { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" } : {}) },
     }), "--strict-mcp-config");
-    if (options.providerAccount) args.push("--setting-sources", "");
+    args.push(...claudeSettingSourceArgs(cleanRepository, options.providerAccount));
     if (resume) args.push("--resume", sessionId);
     else args.push("--session-id", sessionId);
     if (options.model) args.push("--model", options.model);
     if (options.effort) args.push("--effort", options.effort);
     if (options.systemPrompt) args.push("--system-prompt", options.systemPrompt);
-    const appended = [options.cleanMemory ? "" : options.appendSystemPrompt, telegram.unavailable ? TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE : ""].filter(Boolean).join("\n\n");
+    const appended = [options.cleanMemory && !options.startContext ? "" : options.appendSystemPrompt, telegram.unavailable && !options.startContext?.clean ? TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE : ""].filter(Boolean).join("\n\n");
     if (appended) args.push("--append-system-prompt", appended);
     if (options.ownerRelayHandoffOnly) {
       args.push("--tools", "Read", "--allowedTools", "Read(./**),mcp__viewer__send_message_to_orchestrator");
