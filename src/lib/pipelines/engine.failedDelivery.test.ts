@@ -13,6 +13,10 @@ async function failedDelivery(name: string, engine: "codex" | "claude", memory: 
   const lane = loadPipelines()[0]!;
   const attempt = lane.runs[0]!.attempts[0]!;
   const error = memory ? new RoleMemoryChanged().message : "delivery failed during launch";
+  // Publication returns the admission lease separately from the native
+  // writer claim. Keep it in one case to exercise that independent fence.
+  const owner = f.registry.spawnReceipt(id)?.admissionOwner;
+  if (name !== "admission" && owner) expect(f.registry.releaseStructuredSpawnAdmissionOwner(id, owner).released).toBeTrue();
   f.registry.failSpawn(id, error);
   lane.state = "needs_decision";
   attempt.state = "needs_decision";
@@ -46,7 +50,7 @@ for (const memory of [false, true]) for (const role of ["codex", "claude", "crit
   });
 }
 
-test.each(["file", "link", "late-file", "late-delivery", "foreign", "unknown", "survivor", "writer", "delivered"] as const)(
+test.each(["admission", "file", "link", "late-file", "late-delivery", "foreign", "unknown", "survivor", "writer", "delivered"] as const)(
   "a failed delivery keeps the original launch on %s", async mode => {
     const f = await failedDelivery(mode, "codex", false);
     const file = f.entry.artifactPath;
@@ -81,4 +85,29 @@ test.each([false, true])("a settled failed launch uses the owning agent's report
   expect(f.attempt().verdict?.status).toBe("pass");
   expect(f.attempt().roleMemoryDispatchWait).toBeUndefined();
   expect(f.replacements).toHaveLength(0);
+});
+
+test("a failed delivery during an active memory wait releases to a new attempt", async () => {
+  const f = await failedDelivery("still-waiting", "codex", true);
+  f.lane.state = "running";
+  f.lane.runs[0]!.attempts[0]!.state = "spawning";
+  f.delivery.duplicateRisk = false;
+  savePipelines([f.lane]);
+  expect((await f.retry()).error).toBeUndefined();
+  expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(2);
+  expect(f.attempt().state).toBe("failed");
+});
+
+test("the recorded host incarnation must exit before retry can release the missing file", async () => {
+  const { ownedIdleChild } = await import("./engine.roleMemoryDispatch.fixture");
+  const { captureProcessIdentity } = await import("@/lib/processIdentity");
+  const f = await failedDelivery("exit", "codex", false);
+  const child = await ownedIdleChild();
+  f.registry.upsert({ ...f.entry, hostExitProcess: captureProcessIdentity(child.pid) });
+  f.ports.conversationHostProcess = f.production.conversationHostProcess;
+  expect((await f.retry()).status).toBe(409);
+  child.stdin.end();
+  await child.exited;
+  expect((await f.retry()).error).toBeUndefined();
+  expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(2);
 });

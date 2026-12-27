@@ -435,3 +435,77 @@ test("a previously adopted running turn never re-enters silent first-message rep
     expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
   } finally { setAgentRegistryForTests(null); await f.host.end(); }
 });
+
+test("late publication books the receipt timer and takes the original prompt once", async () => {
+  const f = await stagedRecoveryHarness("timeout", { startedAt: Date.parse("2026-10-19T12:00:00Z") });
+  const { stagedLaunchRecovery } = await import("@/lib/runtime/structuredSpawn");
+  await tickPipelines([], f.h.ports);
+  f.advance(1_000);
+  await tickPipelines([], f.h.ports);
+  const retry = stagedLaunchRecovery(f.registry.spawnReceipt(f.launchId()))!;
+  expect(retry).toMatchObject({ phase: "unpublished", checks: 1 });
+  expect(Date.parse(f.attempt().controllerWait!.retryAfter)).toBe(retry.nextTryAt);
+  f.advance(retry.nextTryAt - Date.parse(f.h.ports.now()) - 1);
+  await tickPipelines([], f.h.ports);
+  expect(f.messages()).toBe(0);
+  f.advance(1);
+  await tickPipelines([], f.h.ports);
+  expect(f.messages()).toBe(1);
+  expect(f.starts()).toBe(1);
+});
+
+test.each([false, true])("a silent publishing owner releases within five minutes even without a probe (blocked=%s)", async blocked => {
+  const f = await silentLaunch(true);
+  try {
+    await tickPipelines([], f.h.ports);
+    const id = f.launchId();
+    expect(f.registry.spawnReceipt(id)?.state).toBe("path-pending");
+    if (blocked) f.h.ports.recoverStagedLaunch = async () => {};
+    f.advance(2_000);
+    await tickPipelines([], f.h.ports);
+    expect(f.messages()).toBe(0);
+    f.advance(4 * 60_000);
+    await tickPipelines([], f.h.ports);
+    expect(f.registry.spawnReceipt(id)?.state).toBe("failed");
+    expect((await import("@/lib/processIdentity")).processIdentityStatus(f.host.process)).toBe("dead");
+    expect(loadPipelines()[0]!.runs[0]!.attempts[1]?.restartContext?.previousAttempt).toBe(1);
+    expect(f.messages()).toBe(0);
+  } finally { setAgentRegistryForTests(null); await f.host.end(); }
+});
+
+test("an unconfirmed publication stop rechecks the same owner before the five-minute limit", async () => {
+  const f = await silentLaunch(true);
+  try {
+    await tickPipelines([], f.h.ports);
+    const id = f.launchId();
+    const stop = f.h.ports.stopStageAgent;
+    f.h.ports.stopStageAgent = async () => ({ outcome: "unconfirmed", operationId: null, detail: "still stopping" });
+    f.advance(240_000);
+    await tickPipelines([], f.h.ports);
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+    expect(f.registry.spawnReceipt(id)?.state).toBe("path-pending");
+    const retry = Date.parse(f.attempt().controllerWait!.retryAfter);
+    const remaining = retry - Date.parse(f.h.ports.now());
+    expect(remaining).toBeGreaterThan(0);
+    expect(remaining).toBeLessThan(60_000);
+    f.h.ports.stopStageAgent = stop;
+    f.advance(remaining);
+    await tickPipelines([], { ...f.h.ports });
+    expect(f.registry.spawnReceipt(id)?.state).toBe("failed");
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(2);
+  } finally { setAgentRegistryForTests(null); await f.host.end(); }
+});
+
+test("a first send still in flight keeps publication custody at the deadline", async () => {
+  const f = await silentLaunch(true);
+  try {
+    await tickPipelines([], f.h.ports);
+    const id = f.launchId();
+    f.h.ports.conversationDeliveryOutstanding = () => true;
+    f.advance(240_000);
+    await tickPipelines([], f.h.ports);
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+    expect(f.registry.spawnReceipt(id)?.state).toBe("path-pending");
+    expect((await import("@/lib/processIdentity")).processIdentityStatus(f.host.process)).toBe("alive");
+  } finally { setAgentRegistryForTests(null); await f.host.end(); }
+});
