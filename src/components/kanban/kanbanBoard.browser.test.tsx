@@ -4581,7 +4581,8 @@ describe("ProjectDashboard derivation", () => {
  * the order swapped every pair. MT_HIDDEN is how many hidden tasks the catalog also carries, MT_EDITS how many title edits arrive
  * a second, MT_CPU how many times slower the browser's processor is made. A run is held to the limits with idle windows of a
  * minute (MT_REST_MS, MT_REST_WINDOWS of them) and MT_GESTURES of 30 or more; a shorter one is named “-diagnostic” and judges no
- * timing. A pair takes about five minutes, so three need LLV_OWNED_RUN_TIMEOUT_MS above the runner's fifteen. MT_PROFILE=1 records one resting window alone, with a trace and a CPU profile; its timings are not compared.
+ * timing. A pair takes about five minutes and the test runner stops at fifteen, so MT_PAIR names
+ * the first of the MT_PAIRS this process runs. MT_PROFILE=1 records one resting window alone, with a trace and a CPU profile; its timings are not compared.
  */
 type MainThreadPhase = "rest" | "hover" | "click" | "type" | "spend" | "idle";
 type MainThreadWindow = ProjectPerformanceWindow & {
@@ -4763,7 +4764,7 @@ describe("the large board's main thread under live updates", () => {
     const profile = process.env.MT_PROFILE === "1";
     const hidden = Number(process.env.MT_HIDDEN ?? 0), edits = Number(process.env.MT_EDITS ?? 1);
     const restMs = Number(process.env.MT_REST_MS ?? BOARD_LIMITS.idleWindowMs), windows = profile ? 1 : Number(process.env.MT_REST_WINDOWS ?? 2), gestures = Number(process.env.MT_GESTURES ?? 32);
-    const cpu = Number(process.env.MT_CPU ?? 1);
+    const cpu = Number(process.env.MT_CPU ?? 1), first = Number(process.env.MT_PAIR ?? 1);
     const diagnostic = profile || restMs < BOARD_LIMITS.idleWindowMs || gestures < BOARD_LIMITS.responses;
     const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
     const server = await serveEvidenceFixture(out);
@@ -4774,7 +4775,7 @@ describe("the large board's main thread under live updates", () => {
     const shapes: Partial<Record<"before" | "after", Record<string, string[]>>> = {};
     try {
       if (base && !profile) for (const side of ["before", "after"] as const) shapes[side] = await mainThreadGeometry(browser, server.base, { bundle: side === "before" ? base : undefined });
-      for (let pair = 1; pair <= Number(process.env.MT_PAIRS ?? 1); pair++) for (const side of base ? (pair % 2 ? ["before", "after"] : ["after", "before"]) : ["after"]) {
+      for (let pair = first; pair < first + Number(process.env.MT_PAIRS ?? 1); pair++) for (const side of base ? (pair % 2 ? ["before", "after"] : ["after", "before"]) : ["after"]) {
         const tag = `${hidden}-${edits}-cpu${cpu}-${pair}-${side}${profile ? "-profile" : diagnostic ? "-diagnostic" : ""}`;
         const { context, page, pageErrors, field } = await openMainThreadBoard(browser, server.base, { hidden, bundle: side === "before" ? base : undefined });
         try {
@@ -4881,7 +4882,7 @@ describe("the large board's main thread under live updates", () => {
           throw error;
         } finally { await context.close(); }
       }
-      fs.writeFileSync(path.join(out, "summary.json"), JSON.stringify(results, null, 2));
+      fs.writeFileSync(path.join(out, `summary-${first}.json`), JSON.stringify(results, null, 2));
     } finally { await browser.close(); server.stop(); sockets.close(); }
     /* A faster board that stands anywhere else is another board. */
     if (shapes.before) {
@@ -4889,7 +4890,7 @@ describe("the large board's main thread under live updates", () => {
       expect(shapes.after).toEqual(shapes.before);
     }
     expect(failures).toEqual([]);
-  }, 3_600_000);
+  }, 900_000);
 
   browserTest("a dropped catalog update is caught whichever title it leaves on the card, while the stream reaches its end", async () => {
     const out = path.resolve(process.env.MT_OUT ?? ".artifacts/board-main-thread");
