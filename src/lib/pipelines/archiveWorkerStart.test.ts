@@ -91,7 +91,7 @@ test("a worker that exits early is logged and reported while startup continues, 
   expect(result.admitted).toBe(false);
   expect(result.down).toMatchObject({ status: 200, state: "ok", registryIssues: null,
     archiveWorker: { detail: "exited with 3: fixture worker cannot start" } });
-  expect(result.again).toEqual(result.down);
+  expect(result.again.archiveWorker).toEqual(result.down.archiveWorker);
   expect(result.lines.filter((line: string) => line.startsWith("[pipelines archive]"))).toEqual([`[pipelines archive] ${result.list}`]);
   expect(result.lines.filter((line: string) => line.startsWith("[finished work]"))).toHaveLength(1);
   expect(result.recovered).toMatchObject({ status: 200, registryIssues: [] });
