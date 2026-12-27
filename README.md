@@ -237,8 +237,10 @@ Delegatus to merge after review and the required checks pass. Under the default
 advance policy, a spent review budget allows one last fix; when that fix passes
 and the eligible lane completes, its head is merged automatically once the
 required checks are green. Findings from the exhausted review stay on the
-pipeline for a follow-up task. With stop-after-fix, the lane waits in
-needs_review; with park, it reaches needs_decision first.
+pipeline for a follow-up task. With `stop-after-fix`, the lane waits
+for your review in `needs_review` only if the final fix changes the head.
+An unchanged head moves on automatically. With `park`, the lane reaches
+`needs_decision` first.
 
 The map traces the work from request to report through the orchestrator, task
 board, development and review, with help from Legatus and the ticker.

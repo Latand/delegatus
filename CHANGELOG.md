@@ -237,11 +237,12 @@ compatibility raises the major version.
   OpenCode's local store and grouped under their project. A session whose
   folder now holds a different repository is withheld ([#4875]).
 - **Let an agent finish a failed update.** On managed and checkout installs the
-  Update panel offers it beside the reason an update failed. A deployer receives
-  that failure and a target revision: on a managed install, the newest verified
-  revision when one newer than the installed revision exists. Otherwise it gets
-  the failed target with no permission to deploy it, and is told to investigate
-  read-only. Its
+  Update panel offers it beside the reason an update failed. On an eligible
+  checkout install, the deployer gets permission to deploy only the failed
+  revision once it passes the required checks. On a managed install, the grant
+  covers only the newest verified revision ahead of the installed one. If no
+  such revision is available, the managed install gives the deployer the
+  failed target for read-only investigation without a deploy grant. Its
   instructions tell it to ask you before every step that changes the running
   Delegatus. Pressing again while it works opens it ([#4855]).
 - **A deployment reports what became of interrupted agents.** Delegatus watches
@@ -345,8 +346,9 @@ compatibility raises the major version.
   fix.** When that fix passes and the eligible lane completes, its head is
   merged automatically once the required checks are green. Findings from
   the exhausted review stay on the lane for a follow-up task. With
-  stop-after-fix, the lane waits in needs_review; with park, it reaches
-  needs_decision first ([#4701], [#4890]).
+  `stop-after-fix`, the lane waits for your review in `needs_review` only if
+  the final fix changes the head. An unchanged head moves on automatically.
+  With `park`, the lane reaches `needs_decision` first ([#4701], [#4890]).
 - **Merge batches land on reviewed heads and green required checks.** The local
   test gate is now optional ([#4479]).
 - **Skipping a stage can name the exact commit to accept,** and the next stage
