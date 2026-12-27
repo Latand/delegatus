@@ -677,6 +677,40 @@ async function registryRefusal(name: string, alive: boolean) {
   return { f, registry, registryFile, target, key, recovery, pass, ports, cwd, dead };
 }
 
+test("successor admission rechecks exit after reserving the retirement of a refused writer", async () => {
+  const { registry, key, pass, ports, f, target, cwd } = await registryRefusal("reserved-retirement", false);
+  try {
+    await pass();
+    expect(latest()).toMatchObject({ n: 2, state: "pending" });
+    ports.stageHostTreeStillRunning = engineModule.defaultPipelinePorts().stageHostTreeStillRunning;
+    let guard: (() => void) | undefined;
+    ports.spawnAgent = async (input, onReserved, _prepare, _phase, beforeReserve) => {
+      if (!input.refusedWriter || !beforeReserve) throw new Error("missing predecessor proof");
+      beforeReserve();
+      const begun = beginLegacySpawnFixture(registry, {
+        engine: "codex", cwd, transport: "structured", supersedes: target.conversationId,
+        supersedesReason: "stage-retry", clientAttemptId: input.clientAttemptId,
+        requestDigest: "retirement-recheck", retireStageWriter: { ...input.refusedWriter, assertCurrent: beforeReserve },
+      });
+      if (begun.kind !== "created") throw new Error("successor reservation failed");
+      const { launchId, conversationId } = begun.receipt;
+      await onReserved({ launchId, conversationId });
+      beforeReserve();
+      guard = beforeReserve;
+      return { launchId, conversationId, sessionId: null, transcript: null, paneId: null };
+    };
+    f.advance(61_000);
+    await tickPipelines([], ports);
+    expect(registry.hostEntry(key)?.structuredWriterRetired).toBeTrue();
+    expect(guard).toBeDefined();
+    expect(guard!).not.toThrow();
+    registry.upsert({ ...registry.hostEntry(key)!, pendingHostExits: [
+      { launchId: target.launchId, process: captureProcessIdentity(process.pid) },
+    ] });
+    expect(guard!).toThrow(String(process.pid));
+  } finally { setAgentRegistryForTests(null); }
+}, 30_000);
+
 test("the pending checkpoint rejects a registry change after the final refusal read", async () => {
   const { registry, key, pass, f } = await registryRefusal("checkpoint", false);
   const { SqliteStateCollection, StateSnapshotChangedError } = await import("@/lib/state/sqliteStateStore");

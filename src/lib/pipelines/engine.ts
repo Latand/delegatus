@@ -11407,6 +11407,7 @@ async function spawnCorrelatedRunStage(
         if (!proof || refused && refused.conversationId !== spawnInput.supersedes) throw new SpawnAdmissionSnapshotRefused();
         const prior = priorStageAttempts(current, stage.id, attempt.n, ports);
         const gate = await priorWriterGate(prior, ports);
+        let retiring = refused && prior.find(item => item.stageId === refused.stageId && item.candidate.n === refused.attempt);
         const assertExit = () => {
           const running = gate.blocker();
           if (running) throw new PriorStageHostStillRunning(running);
@@ -11432,6 +11433,13 @@ async function spawnCorrelatedRunStage(
              recorded before the agent is actuated. */
           adoptPipelineFallbackTask(pipeline, tasksForBinding());
           await persist();
+          // A refused writer is retired in the reservation transaction. That
+          // entry write invalidates its exit evidence. Probe it once more
+          // before dispatch, then fence later callbacks on the new revision.
+          if (retiring) {
+            await gate.refresh(retiring);
+            retiring = null;
+          }
           if (refused && !await refusalHostQuiet(refused, ports)) throw new StateSnapshotChangedError();
           assertExit();
           assertProactivePipelineExecution(findPipelineRecord(pipeline.id) ?? pipeline, "dispatch", { id: reservation.accountId ?? null, engine: attempt.effectiveRole.engine, model: attempt.effectiveRole.model });
