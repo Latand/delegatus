@@ -318,3 +318,40 @@ for (const [fault, status] of [["endless-success", 200], ["endless-300", 300]] a
     for (const view of result.diagnostics) expect(view.unfinished).toMatchObject([{ route: "/api/attention" }]);
   }, 120_000);
 }
+
+/* The seat-open case says that opening a conversation starts no board. It is
+   worth believing only while it can see one that is started. */
+test("the seat-open probe counts a board build in the worker's queue and one in the server's own process, by who asked", async () => {
+  const prefix = path.join(fs.mkdtempSync(path.join(directory, "seat-")), "probe");
+  const probe = serverLoopProbe(prefix);
+  const server = path.join(directory, "seat-board.ts");
+  fs.writeFileSync(server, `import http from "node:http";
+const { GET } = await import(${JSON.stringify(path.resolve(import.meta.dir, "../app/api/files/operatorProjection.ts"))});
+http.createServer(async (request, response) => { response.end(String((await GET(new Request("http://127.0.0.1/api/files"))).status)); }).listen(0, "127.0.0.1", function () { console.log(this.address().port); });
+`);
+  const { boardCounters, seatBuilds } = await import("./candidateBrowserRun");
+  for (const worker of [false, true]) {
+    const child = Bun.spawn([process.execPath, ...probe.preload, server], { cwd: path.resolve(import.meta.dir, "../.."), stdout: "pipe", stderr: "inherit",
+      env: { ...process.env, ...probe.env, LLV_CANDIDATE_SEAT_OPEN: "count", LLV_STATE_DIR: fs.mkdtempSync(path.join(directory, "seat-state-")),
+        NODE_ENV: "production", ...(worker ? {} : { LLV_FILES_RESPONSE_WORKER_DISABLED: "1" }) } });
+    try {
+      const reader = child.stdout.getReader();
+      const port = Number(new TextDecoder().decode((await reader.read()).value).trim());
+      await fetch(`http://127.0.0.1:${port}/api/orchestrator/seat?project=x`);
+      const { queue, startedBy, askedBy } = boardCounters(prefix);
+      const kind = worker ? "worker" : "inline";
+      expect({ inline: queue.inline, worker: queue.worker, attempts: queue.attempts }).toEqual({ inline: worker ? 0 : 1, worker: worker ? 1 : 0, attempts: worker ? 1 : 0 });
+      expect(startedBy).toEqual({ [`/api/orchestrator/seat ${kind}`]: 1 });
+      expect(seatBuilds({ startedBy, askedBy })).toBeGreaterThan(0);
+    } finally { child.kill(); await child.exited; }
+  }
+}, 60_000);
+
+test("a board request the untouched page does not make is counted against the seat", async () => {
+  const { unmatchedBoardRequests, seatBuilds } = await import("./candidateBrowserRun");
+  const read = (query: string, route = "/api/files") => ({ route, query, pinned: query.includes("path="), at: 0 });
+  const shell = [read("?view=board"), read("?view=board&summary=1")];
+  expect(unmatchedBoardRequests([...shell, read("?conversationId=x", "/api/conversations/entry")], shell)).toEqual([]);
+  expect(unmatchedBoardRequests([...shell, read("?view=board"), read("?view=board&path=a")], shell).map(({ query }) => query)).toEqual(["?view=board", "?view=board&path=a"]);
+  expect(seatBuilds({ askedBy: { "/api/files": 3, schedule: 1 }, startedBy: { "/api/files inline": 1 } })).toBe(0);
+});

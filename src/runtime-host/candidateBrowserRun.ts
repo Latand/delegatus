@@ -484,42 +484,91 @@ export async function measureBoardInBrowser(options: {
   }
 }
 
+/** What one page asked the server for, as the seat-open case counts it. */
+export interface SeatRequestStart { route: string; query: string; pinned: boolean; at: number }
+
+/** Board requests of a page that opened the seat which the same page, not
+    opening it, does not make: another scope, a pin, or the same read once more. */
+export function unmatchedBoardRequests(opened: readonly SeatRequestStart[], untouched: readonly SeatRequestStart[]): SeatRequestStart[] {
+  const shell = new Map<string, number>();
+  for (const { route, query } of untouched) if (route === "/api/files") shell.set(query, (shell.get(query) ?? 0) + 1);
+  return opened.filter(({ route, query }) => {
+    if (route !== "/api/files") return false;
+    const left = shell.get(query) ?? 0;
+    if (left) shell.set(query, left - 1);
+    return !left;
+  });
+}
+
+interface BoardCounters { queue: Record<string, number>; askedBy: Record<string, number>; startedBy: Record<string, number> }
+export const boardCounters = (prefix: string): BoardCounters => {
+  const { askedBy, startedBy, ...queue } = JSON.parse(fs.readFileSync(prefix + ".board", "utf8")) as Record<string, number> & Pick<BoardCounters, "askedBy" | "startedBy">;
+  return { queue, askedBy, startedBy };
+};
+const boardSince = (prefix: string, then: BoardCounters) => {
+  const now = boardCounters(prefix);
+  const since = (key: keyof BoardCounters) => Object.fromEntries(Object.keys(now[key]).map(name => [name, now[key][name]! - (then[key][name] ?? 0)]));
+  return { ...since("queue"), askedBy: since("askedBy"), startedBy: since("startedBy") };
+};
+/** Builds that a seat, entry or transcript request asked for or started. */
+export const seatBuilds = (builds: { askedBy: Record<string, number>; startedBy: Record<string, number> }) =>
+  [builds.askedBy, builds.startedBy].flatMap(Object.entries).reduce((sum, [origin, count]) =>
+    /^\/api\/(orchestrator|conversations|logs?|streams)\b/.test(origin) ? sum + (count as number) : sum, 0);
+
+/** The seat's transcript, for the steps that change it under an open chat. */
+export interface SeatTranscript {
+  /** Takes the file away, and puts the same file back. */
+  withhold(): void;
+  restore(): void;
+  /** Appends one complete record: a step, or an open question. */
+  append(kind: "inert" | "question"): void;
+}
+
 /** Opens a project whose orchestrator was last written long ago and waits for its
     message on screen. By default the page's own board requests are held back
     until then, so a chat that appears did not get there through a board.
     `--concurrent-board` lets them run beside it, as they do in use. */
-export async function measureSeatInBrowser(baseUrl: string, project: string, message: string, prefix: string, phone: boolean) {
+export async function measureSeatInBrowser(baseUrl: string, project: string, message: string, prefix: string, transcript: SeatTranscript, options: {
+  phone: boolean; concurrent: boolean; throttled: boolean; minute: boolean; rebind: boolean; held: boolean;
+}) {
+  const { phone } = options;
   const { chromium } = await import("playwright-core");
   const browser = await chromium.launch({ executablePath: candidateBrowserExecutable() ?? undefined,
     args: ["--no-sandbox", "--disable-dev-shm-usage"] });
-  try {
-    const page = await browser.newPage({ viewport: phone ? { width: 390, height: 844 } : { width: 1440, height: 950 },
+  const openPage = async () => {
+    const context = await browser.newContext({ viewport: phone ? { width: 390, height: 844 } : { width: 1440, height: 950 },
       hasTouch: phone, isMobile: phone, reducedMotion: "reduce" });
+    const page = await context.newPage();
+    if (options.throttled) {
+      const cdp = await context.newCDPSession(page);
+      await cdp.send("Network.enable");
+      await cdp.send("Network.emulateNetworkConditions", { offline: false, latency: 150, downloadThroughput: 200_000, uploadThroughput: 200_000 });
+    }
     await page.addInitScript(key => {
       localStorage.setItem("llv_lang", "en");
       localStorage.setItem("llvSound", "0");
       localStorage.setItem("llvProject", key);
     }, project);
-    const starts: { route: string; pinned: boolean; at: number }[] = [];
+    const starts: SeatRequestStart[] = [];
     const traffic: { route: string; status: number; bytes: number; wire: number; ms: number }[] = [];
     const readings: Promise<void>[] = [];
+    let inFlight = 0;
+    let mostInFlight = 0;
     let release!: () => void;
     const latch = new Promise<void>(resolve => { release = resolve; });
-    const concurrent = process.argv.includes("--concurrent-board");
-    if (!concurrent) await page.route(/\/api\/files(?:\?|$)/, async route => { await latch; await route.continue().catch(() => {}); });
-    const counters = () => {
-      const { askedBy, ...queue } = JSON.parse(fs.readFileSync(prefix + ".board", "utf8")) as Record<string, number> & { askedBy: Record<string, number> };
-      return { queue, askedBy };
-    };
-    const before = counters();
+    if (!options.concurrent) await page.route(/\/api\/files(?:\?|$)/, async route => { await latch; await route.continue().catch(() => {}); });
     const start = performance.now();
     const elapsed = () => Math.round(performance.now() - start);
     const label = (url: URL) => url.pathname + (url.searchParams.get("view") === "identity" ? "?view=identity" : "");
+    const entry = (url: string) => url.includes("/api/conversations/entry");
     page.on("request", req => {
       const url = new URL(req.url());
-      if (url.pathname.startsWith("/api/")) starts.push({ route: label(url), pinned: url.searchParams.has("path"), at: elapsed() });
+      if (url.pathname.startsWith("/api/")) starts.push({ route: label(url), query: url.search, pinned: url.searchParams.has("path"), at: elapsed() });
+      if (entry(req.url())) mostInFlight = Math.max(mostInFlight, inFlight += 1);
     });
+    page.on("requestfailed", req => { if (entry(req.url())) inFlight -= 1; });
     page.on("requestfinished", req => {
+      if (entry(req.url())) inFlight -= 1;
       const url = new URL(req.url());
       if (!url.pathname.startsWith("/api/")) return;
       const ms = elapsed();
@@ -529,41 +578,112 @@ export async function measureSeatInBrowser(baseUrl: string, project: string, mes
           wire: (await req.sizes()).responseBodySize });
       })().catch(() => {}));
     });
+    return { page, context, starts, traffic, readings, release, elapsed, mostInFlight: () => mostInFlight };
+  };
+  try {
+    const opened = await openPage();
+    const { page, starts, traffic, readings, elapsed } = opened;
+    const before = boardCounters(prefix);
+    const text = page.getByText(message, { exact: false }).first();
     let outcome = "timeout";
     let tap: number | null = null;
     try {
       await page.goto(baseUrl + "/#p=" + project, { waitUntil: "commit", timeout: 10000 });
-      const timeout = () => Math.max(1, 10000 - elapsed());
+      const timeout = () => Math.max(1, (options.throttled ? 30000 : 10000) - elapsed());
       if (phone) {
         const control = page.locator("[data-mobile2-seat-open]").first();
         await control.waitFor({ timeout: timeout() });
         tap = elapsed();
         await control.click({ timeout: timeout() });
         // The card opens the chat itself, or its sheet, whose button does.
-        const text = page.getByText(message, { exact: false }).first();
         const open = page.locator("[data-orchestrator-confirm]").first();
         await text.or(open).first().waitFor({ timeout: timeout() });
         if (!await text.isVisible()) await open.click({ timeout: timeout() });
       }
-      await page.getByText(message, { exact: false }).first().waitFor({ timeout: timeout() });
+      await text.waitFor({ timeout: timeout() });
       outcome = "message";
     } catch (error) {
       if (!(error instanceof Error && error.name === "TimeoutError")) throw error;
-    } finally { release(); }
+    }
     const ms = elapsed();
     const observed = starts.slice();
-    const reading = Promise.all(readings);
-    const after = counters();
-    const since = (now: Record<string, number>, then: Record<string, number>) =>
-      Object.fromEntries(Object.keys(now).map(key => [key, now[key]! - (then[key] ?? 0)]));
-    const builds = { ...since(after.queue, before.queue), askedBy: since(after.askedBy, before.askedBy) };
+    const builds = boardSince(prefix, before);
     const state = await page.locator("[data-orchestrator-state], [data-mobile2-seat-card], [data-kanban-seat]").first()
       .evaluate(el => el.getAttribute("data-orchestrator-state") ?? el.getAttribute("data-mobile2-seat-state") ?? el.getAttribute("data-collapsed"), undefined, { timeout: 500 }).catch(() => null);
-    await reading;
+
+    /* The transcript is taken away until the chat says so, comes back, and is
+       found again by the chat's own control. */
+    let rebind: Record<string, unknown> | null = null;
+    if (options.rebind && outcome === "message") {
+      const from = { at: elapsed(), counters: boardCounters(prefix) };
+      transcript.withhold();
+      const missing = page.getByText("Transcript not found").first();
+      const shown = await missing.waitFor({ timeout: 10000 }).then(() => true, () => false);
+      transcript.restore();
+      const clicked = elapsed();
+      await page.getByRole("button", { name: "Re-bind" }).first().click({ timeout: 5000 });
+      const found = await text.waitFor({ timeout: 10000 }).then(() => true, () => false);
+      const during = boardSince(prefix, from.counters);
+      rebind = { missingShown: shown, outcome: found ? "message" : "timeout", ms: elapsed() - clicked, windowMs: elapsed() - from.at,
+        entryRequests: starts.filter(r => r.at >= clicked && r.route === "/api/conversations/entry").length, seatBuilds: seatBuilds(during), builds: during };
+    }
+
+    /* A minute with the chat on screen while the agent keeps writing. */
+    let minute: Record<string, unknown> | null = null;
+    if (options.minute && outcome === "message") {
+      const from = elapsed();
+      const already = starts.length;
+      let asked = 0;
+      let answered: number | null = null;
+      page.on("response", async response => {
+        if (!asked || answered !== null || !response.url().includes("/api/conversations/entry")) return;
+        const body = await response.json().catch(() => null) as { file?: { pendingQuestion?: unknown } } | null;
+        if (body?.file?.pendingQuestion) answered ??= elapsed();
+      });
+      let painted: number | null = null;
+      while (elapsed() - from < 60_000) {
+        const question = !asked && elapsed() - from > 25_000;
+        transcript.append(question ? "question" : "inert");
+        if (question) asked = elapsed();
+        if (asked && painted === null && await page.getByText("Ship the synthetic release?").first().isVisible()) painted = elapsed();
+        await page.waitForTimeout(125);
+      }
+      const reads = starts.slice(already).filter(r => r.route === "/api/conversations/entry").map(r => r.at);
+      const gaps = reads.slice(1).map((at, index) => at - reads[index]!);
+      const bytes: Record<string, number> = {};
+      for (const row of traffic) if (row.ms >= from) bytes[row.route] = (bytes[row.route] ?? 0) + row.wire;
+      minute = { entryRequests: reads.length, smallestGapMs: gaps.length ? Math.min(...gaps) : null, mostInFlight: opened.mostInFlight(),
+        questionToEntryMs: answered === null ? null : answered - asked, questionToScreenMs: painted === null ? null : painted - asked, wireBytes: bytes };
+    }
+
+    /* The same page, which never reads the seat, for as long as the first took:
+       what it asks of the board is the shell's own. */
+    const window = elapsed();
+    const asked = starts.slice();
+    const quiet = await openPage();
+    await quiet.page.route(/\/api\/(?:orchestrator\/seat|conversations\/entry)/, route => route.abort());
+    await quiet.page.goto(baseUrl + "/#p=" + project, { waitUntil: "commit", timeout: 10000 });
+    while (quiet.elapsed() < window) await quiet.page.waitForTimeout(100);
+    const unmatched = unmatchedBoardRequests(asked, quiet.starts);
+
+    /* Both detectors have to see a board that is asked for on purpose. */
+    const marked = starts.length;
+    const controlBefore = boardCounters(prefix);
+    await page.evaluate(() => { void fetch("/api/files?project=positive-control&view=board").catch(() => {}); });
+    opened.release();
+    quiet.release();
+    const explicit = await fetch(baseUrl + "/api/files", { headers: { "cache-control": "no-cache" }, signal: AbortSignal.timeout(options.held ? 4_000 : 60_000) })
+      .then(response => response.status, () => null);
+    const control = boardSince(prefix, controlBefore) as ReturnType<typeof boardSince> & Record<string, number>;
+    const positiveControl = { explicitStatus: explicit, attempts: control.attempts, waiting: control.waiting, inline: control.inline, worker: control.worker,
+      browserSeen: unmatchedBoardRequests(starts.slice(marked), []).length };
+
+    await Promise.all(readings);
     const metadata = traffic.filter(r => r.ms <= ms && ["/api/orchestrator/seat/transcript", "/api/conversations/entry"].includes(r.route));
     return { client: phone ? "phone" : "desktop", outcome, state, ms, tapToMessage: tap === null ? null : ms - tap,
       boardRequests: observed.filter(r => r.route === "/api/files").length,
-      pins: observed.filter(r => r.route === "/api/files" && r.pinned).length,
-      builds, metadata, traffic: traffic.filter(r => r.ms <= ms), starts: observed };
+      pins: asked.filter(r => r.route === "/api/files" && r.pinned).length,
+      unmatchedBoardRequests: unmatched, seatBuilds: seatBuilds(builds), builds, rebind, minute, positiveControl,
+      metadata, traffic: traffic.filter(r => r.ms <= ms), starts: observed };
   } finally { await browser.close(); }
 }
