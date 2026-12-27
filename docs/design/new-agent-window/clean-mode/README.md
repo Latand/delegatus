@@ -18,6 +18,43 @@ stays as it is.
 repository instructions off by default. Show a visible switch whenever a
 project is selected. Hide it in the home folder.
 
+## As built
+
+The window is `src/components/newAgent/`:
+
+| File | What it holds |
+|---|---|
+| `NewAgentHost.tsx` | the window and the phone's screen, the questions kept in this tab, the launch, the conversation after it |
+| `FacesForm.tsx` | the two figures with the costumes, the question, the project, the agent, the line that says what goes in |
+| `startParts.tsx` | the rows of that line: the learned rules, the person's own rules, the repository's switch |
+| `useStartRules.ts` | the reading of `POST /api/spawn/context`, before the start and after it |
+| `StartedConversation.tsx` | the conversation in the same window, with «Received» in its header |
+| `newAgentDrafts.ts`, `AgentFace.tsx` | the kept questions with their choices, and the figure |
+
+- `useDraftLaunch` (`DraftAgentPane.tsx`) starts the agent for a board's draft
+  and for this window. The window adds `startContext` to its request.
+- Until New agent is pressed the window reads nothing. The rules are asked for
+  after it is on screen, and Start does not wait for them. A bare clean start
+  has none to ask for.
+- A kept question comes back with its choices. An empty one opens on the usual
+  agent. A launch refused at once, and one that fails after its receipt, both
+  bring the question back with the reason under it.
+- Clean offers Claude and Codex. Another chosen engine gives way to Claude.
+- The preview and the costumes belong to the owner. A workspace member gets the
+  two figures, the repository's switch and their own rules.
+- In a low window the figures shrink into the title's line while the list is
+  open, so the question stays in sight. On the phone they shrink while the
+  keyboard is open, and the started screen shows the figure at 40 px.
+- On the phone the window is the `new-agent` screen of `mobileNav.ts`. Its lists
+  are sheets, so Back closes them first. A reload returns to the conversation.
+- Escape in the conversation's field leaves the field, and the next one closes
+  the window. Closing gives the focus back to the control that opened it.
+
+Every state is drawn by `captureNewAgentWindow`
+(`src/components/kanban/issue1695BrowserHarness.ts`) in the board's and the
+phone's browser drivers, at 1440x900, 1000x700 and 390x844, light and dark, en
+and uk.
+
 [FEASIBILITY.md](FEASIBILITY.md) records the prototype experiments. The
 prototype sources and rendering instructions below refer to PR #5610.
 
@@ -80,18 +117,12 @@ conversation with its composer (`BranchPane`), `MobileShell`, `MobileSheet`,
 New, drawn with the product's tokens: the window (the recipe of
 `src/components/navigation/NavWindow.tsx`, which is fixed at 440 px), the two
 figures, the right half, the attachments, the started header, and the words in
-`WORDS` of `data.ts`. The project and agent lines copy
-`src/components/navigation/NewAgentWindow.tsx`, which exports none of its parts.
+`WORDS` of `data.ts`. The project and agent lines copied the window that stood
+before this one.
 
-Two things differ from the product today, in every look:
-
-- A start closes the window and opens the conversation on its project's board
-  (`src/components/Viewer.tsx:2238`). The decided behaviour keeps the window.
-  `src/components/externalRelay/RelayChats.tsx:147` already mounts `BranchPane`
-  outside a board.
-- The window is mounted on the desktop alone (`Viewer.tsx:2234`); the phone's
-  row opens a draft on a board (`Viewer.tsx:1326`). The phone frames are a new
-  screen.
+Two things differed from the product when the looks were drawn: a start closed
+the window and opened the conversation on its project's board, and the phone's
+row opened a draft on a board. Both work as decided now.
 
 ## Building it
 

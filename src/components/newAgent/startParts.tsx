@@ -129,7 +129,7 @@ export function RepositoryRow({ contents, phone, disabled, onChange }: { content
   );
 }
 
-/** A rule of the person's own: one line, added with Enter. */
+/** A rule of the person's own, added with Enter. The field grows with a long one, up to four lines. */
 function AddRule({ phone, onAdd }: { phone: boolean; onAdd: (rule: string) => void }) {
   const { t } = useLocale();
   const [writing, setWriting] = useState(false);
@@ -148,14 +148,16 @@ function AddRule({ phone, onAdd }: { phone: boolean; onAdd: (rule: string) => vo
   const finish = (value: string, back: boolean) => {
     if (done.current) return;
     done.current = true;
-    if (value.trim()) onAdd(value.trim());
+    const rule = value.replace(/\s+/g, " ").trim();
+    if (rule) onAdd(rule);
     setWriting(false);
     if (back) window.setTimeout(() => opener.current?.focus({ preventScroll: true }), 0);
   };
   return (
     <span className="flex py-1">
-      <input
+      <textarea
         autoFocus
+        rows={1}
         data-rule-field=""
         maxLength={LONGEST_RULE}
         aria-label={t("nav.start.ruleField")}
@@ -165,7 +167,7 @@ function AddRule({ phone, onAdd }: { phone: boolean; onAdd: (rule: string) => vo
           if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); event.nativeEvent.stopImmediatePropagation(); finish("", true); }
         }}
         onBlur={(event) => finish(event.currentTarget.value, false)}
-        className={`min-w-0 flex-1 rounded-control border border-accent bg-canvas px-2.5 text-ui outline-none placeholder:text-muted ${phone ? "h-11" : "h-8"}`}
+        className={`min-w-0 flex-1 resize-none rounded-control border border-accent bg-canvas px-2.5 text-ui outline-none [field-sizing:content] placeholder:text-muted ${phone ? "max-h-[104px] min-h-11 py-[11px] leading-5" : "max-h-[86px] min-h-8 py-[6px] leading-[18px]"}`}
       />
     </span>
   );
