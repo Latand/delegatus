@@ -38417,6 +38417,8 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
   const answersAlike = async (page: Page) => {
     const drawn = (selector: string) => page.locator(`[data-project-rail] ${selector}`).evaluate((row) => { const style = getComputedStyle(row); return [style.backgroundColor, style.boxShadow, style.outlineStyle].join(" "); });
     const wrong: string[] = [];
+    await page.mouse.move(700, 500);
+    await page.waitForTimeout(200);
     const rest = await drawn("[data-rail-new-agent]");
     const reach: [string, (selector: string) => Promise<void>][] = [
       ["pointer", (selector) => page.hover(selector)],
