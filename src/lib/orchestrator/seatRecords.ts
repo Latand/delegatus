@@ -362,7 +362,7 @@ export function normalizeOrchestratorSeatDocument(value: unknown, resolve: Proje
     if (parsed.revocations !== undefined && !Array.isArray(parsed.revocations)) dropped?.("revocations", null);
     for (const [project, candidate] of Object.entries(parsed.seats ?? {})) {
       const seat = normalizeSeat(candidate);
-      if (seat && seat.project === project && seat.state === "active" && seat.conversationId) {
+      if (seat && seat.project === project && seat.state === "active" && seat.conversationId?.trim()) {
         const canonical = resolve(project);
         seatLineage.push({ project: canonical, conversationId: seat.conversationId, seatEpoch: seat.seatEpoch });
         retainNewestSeat(file.seats, { ...seat, project: canonical });
@@ -393,8 +393,9 @@ export function normalizeOrchestratorSeatDocument(value: unknown, resolve: Proje
     }
     for (const [index, candidate] of (Array.isArray(parsed.revocations) ? parsed.revocations : []).entries()) {
       const revocation = candidate as Partial<OrchestratorRevocation> | null;
-      if (revocation && typeof revocation.project === "string" && typeof revocation.conversationId === "string"
-        && typeof revocation.seatEpoch === "number" && Number.isInteger(revocation.seatEpoch)
+      if (revocation && typeof revocation.project === "string" && revocation.project
+        && typeof revocation.conversationId === "string" && revocation.conversationId.trim()
+        && typeof revocation.seatEpoch === "number" && Number.isInteger(revocation.seatEpoch) && revocation.seatEpoch >= 1
         && typeof revocation.revokedAt === "string") {
         const entry: OrchestratorRevocation = {
           project: resolve(revocation.project),

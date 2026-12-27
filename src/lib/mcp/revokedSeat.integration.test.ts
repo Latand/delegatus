@@ -272,6 +272,8 @@ test("a replaced seat stays fenced while its own redesignation is pending, throu
    answered was that nobody had replaced this seat (#5490). */
 test.each([
   ["no revokedAt", (value: Record<string, unknown>) => { delete value.revokedAt; return value; }],
+  ["invalid epoch", (value: Record<string, unknown>) => ({ ...value, seatEpoch: 0 })],
+  ["empty identity", (value: Record<string, unknown>) => ({ ...value, conversationId: " " })],
   ["no conversation", (value: Record<string, unknown>) => ({ ...value, conversationId: 7 })],
   ["nothing at all", () => null],
 ] as const)("a dropped revocation row defers writes until repaired: %s", async (_name, damage) => {
