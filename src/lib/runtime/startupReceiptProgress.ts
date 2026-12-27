@@ -1,5 +1,5 @@
 import { stat } from "node:fs/promises";
-import type { RegistryFile } from "@/lib/agent/registry";
+import { claudeDeliveryPaths, type RegistryFile } from "@/lib/agent/registry";
 import { statePath } from "@/lib/configDir";
 import type { RuntimeHostClient } from "./client";
 
@@ -33,13 +33,16 @@ export class StartupReceiptProgress {
       const conversation = snapshot.conversations[owner.conversationId];
       const target = conversation?.generations.find(row => row.id === (owner.targetGenerationId ?? held.generationId));
       if (!target || (conversation.engine !== "claude" && conversation.engine !== "codex")) return;
-      const transcript = await fileVersion(target.path);
+      // A late echo or a competing match can appear in any registered copy.
+      // Keep absent paths in the key and never cache an unreadable input.
+      const paths = conversation.engine === "claude" ? claudeDeliveryPaths(snapshot, owner) : [target.path];
+      const transcripts = await Promise.all(paths.map(fileVersion));
       const ledger = conversation.engine === "claude"
         ? await fileVersion(statePath("claude-delivery-ledger", encodeURIComponent(target.id) + ".jsonl")) : "";
-      if (transcript === null || ledger === null) return;
+      if (!paths.length || transcripts.includes(null) || ledger === null) return;
       const recipient = JSON.stringify([generation, id, owner.conversationId, owner.command.kind,
         owner.requestDigest, owner.contentDigest, owner.evidenceImageCount, owner.batchId, owner.settledAt, owner.terminalReason,
-        held.error, conversation.engine, target.id, target.path, transcript, ledger]);
+        held.error, conversation.engine, target.id, paths, transcripts, ledger]);
       const prior = this.finished.get(operationId);
       const sameRecipient = prior?.recipient === recipient;
       return {

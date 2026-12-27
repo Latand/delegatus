@@ -6764,7 +6764,7 @@ function dirtyPublicationRetry(pipeline: Pipeline): boolean {
     && !deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...delivery.target, active: true }));
 }
 
-const PUBLICATION_REWRITE_ACTION = "Amend the refused commit or squash it with its corrective follow-up, preserving the follow-up tree. Keep the published parent or lane base. Have the lane creator, project seat or operator review the clean worktree HEAD and use publish with acceptedSha set to that HEAD.";
+const PUBLICATION_REWRITE_ACTION = "Amend the refused commit or squash it with its corrective follow-up, preserving the follow-up tree. Keep the published parent or lane base, or rebase the correction onto the advanced base branch while retaining published history. Have the lane creator, project seat or operator review the clean worktree HEAD and use publish with acceptedSha set to that HEAD.";
 const PUBLICATION_PRIVACY_RETRY_ACTION = "The commits this push carries were refused: correct their author, message or content on this branch, then retry-stage.";
 
 function publicationRewriteRefusal(pipeline: Pipeline): (RefusedPublication & { refusedSha: string }) | null {
@@ -8474,7 +8474,7 @@ async function settleRejectedPublicationRepair(
   if (clean.ok && clean.sha !== repair.sha && refusal) {
     // A producer can report that it is blocked after a clean amend already
     // exists. Preserve that externally created rewrite for the explicit
-    // acceptedSha decision when it proves the same unpublished parent.
+    // acceptedSha decision when its original boundary is preserved.
     const rewrite = await verifyPublicationRewrite(pipeline, clean.sha, ports.exec, refusal.refusedSha);
     if (rewrite.ok) {
       if (repair.rollback) repair.rollback.phase = "done";
@@ -13545,7 +13545,7 @@ async function refusalLaunchProof(host: NonNullable<ReturnType<typeof refusedPre
 
 function priorStageAttempts(pipeline: Pipeline, stageId: string, attempt: number, ports: PipelinePorts) {
   return pipeline.runs.flatMap(run => run.attempts.flatMap(candidate => {
-    if (run.stageId === stageId && candidate.n === attempt || candidate.cloud
+    if (run.stageId === stageId && candidate.n === attempt || (candidate.cloud && !candidate.cloud.fallback)
       || !(candidate.conversationId || candidate.launchId || candidate.agentPath)) return [];
     if (!ports.stageHostTreeStillRunning) return [];
     const receipt = candidate.launchId && ports.spawnReceipt(candidate.launchId);
@@ -17173,7 +17173,7 @@ function remoteActionFence(pipeline: Pipeline, acceptedSha?: string): string {
     hidden: pipeline.hiddenAt, closed: pipeline.closedAt,
     delivery: pipeline.delivery ? { target: pipeline.delivery.target, epoch: pipeline.delivery.epoch, owner: pipeline.delivery.ownerId, active: pipeline.delivery.active, operation: pipeline.delivery.operation?.id } : null,
     // Older controllers cannot settle a receipt whose fence binds a revision.
-    skipRewrite: exactSkipRewrite(pipeline, acceptedSha) && [pipeline.lastPassedCommit, pipeline.baseRef,
+    skipRewrite: exactSkipRewrite(pipeline, acceptedSha) && [pipeline.lastPassedCommit, pipeline.baseRef, pipeline.baseBranch,
       pipeline.publishedCommit, pipeline.stateDetail, pipeline.publicationRetryGate, attempt?.publicationRepair],
     exactSkip: acceptedSha === undefined ? undefined : [acceptedSha, pipeline.repoDir, pipeline.publication,
       pipeline.delivery?.disposition, pipeline.delivery?.publish, pipeline.delivery?.operation?.state],
@@ -21518,7 +21518,7 @@ async function applyPipelinePatch(
       if (moved && rewrite) {
         if (!mayAnswerPipelineDecision(current, actor, "decision")) return { error: rewriteAuthorityError, status: 403 };
         if (!attempt || publicationRewriteSha(current) !== rewrite || current.publishedCommit !== pipeline.publishedCommit
-          || current.baseRef !== pipeline.baseRef || current.repoDir !== pipeline.repoDir
+          || current.baseRef !== pipeline.baseRef || current.baseBranch !== pipeline.baseBranch || current.repoDir !== pipeline.repoDir
           || !publicationRewriteRepairSettled(attempt)) return { error: "the lane changed during accepted-head verification; read it again", status: 409 };
         if (attempt.publicationRepair && !custodyAcceptance) {
           const refusal = publicationRepairProducerRefusal(current, attempt, rewriteProducer, ports);

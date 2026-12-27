@@ -1158,6 +1158,7 @@ test.each(["before sweep", "during backoff", "replacement", "mid-page", "lost re
 );
 
 test.each(["retire", "release", "replace"] as const)("a shared legacy Claude scan checks authority before allocation (%s)", checkClaudeScan);
+test("a late Claude echo in a registered copy settles the original receipt on startup retry", () => checkClaudeScan("late copy"));
 test("an interrupted Claude scan retries the unconfirmed operation", () => checkClaudeScan("append"));
 
 const nativeScans = ["missing", "moved", "unreadable", "moving", "shared", "stale", "restored",
@@ -1166,17 +1167,17 @@ const legacyScans = ["legacy missing", "legacy moved", "legacy unreadable", "leg
 test.each([...nativeScans])("native Claude receipt with a %s transcript", checkClaudeScan);
 test.each([...legacyScans])("Claude receipt recovery with a %s transcript", checkClaudeScan);
 
-async function checkClaudeScan(scenario: "retire" | "release" | "replace" | "append"
+async function checkClaudeScan(scenario: "retire" | "release" | "replace" | "append" | "late copy"
   | typeof nativeScans[number] | typeof legacyScans[number]) {
   const now = Date.parse("2026-12-25T10:00:00Z");
-  setSystemTime(now - 2 * 86_400_000);
+  setSystemTime(scenario === "late copy" ? now : now - 2 * 86_400_000);
   const f = migrationDeliveryFixture();
   const fixtureUuid = (index: number) => "00000000-0000-4000-8000-" + String(index).padStart(12, "0");
   const sessionId = fixtureUuid({
     retire: 33, release: 34, replace: 35, append: 36, missing: 37, moved: 38, unreadable: 39, moving: 40, shared: 41,
     stale: 42, restored: 43, journal: 44, "journal retry": 45, "no write": 46, foreign: 47, "unreadable first": 48,
     contended: 49, "legacy missing": 71, "legacy moved": 72, "legacy unreadable": 73, "legacy ambiguous": 74,
-    "legacy empty": 75, "legacy foreign": 76,
+    "legacy empty": 75, "legacy foreign": 76, "late copy": 77,
   }[scenario]);
   const slug = path.basename(f.root);
   const transcript = scenario === "shared"
@@ -1227,6 +1228,31 @@ async function checkClaudeScan(scenario: "retire" | "release" | "replace" | "app
     if (scenario !== "shared") fs.writeFileSync(transcript, padding.repeat(count === 16 ? 2048 : 1) + turns.join("\n") + "\n");
     const bind = (client: RuntimeHostClient) => bindStructuredDeliveryQueue([], { registry: f.registry, client,
       deferStartupWork: true, hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
+    if (scenario === "late copy") {
+      const copy = path.join(f.root, "second", path.basename(transcript));
+      fs.mkdirSync(path.dirname(copy));
+      fs.writeFileSync(transcript, padding);
+      f.registry.recordConversationContinuityPath(id, copy);
+      let reads = 0;
+      await bind({ ...f.client,
+        startupSessionEvidence: async ids => ({ generation: "one", version: "1", effectsVersion: "1", sessions: ids.map(() => 1) }),
+        operationStatus: async op => { reads++; return f.journal.operationResult(op); },
+      });
+      const cut = () => expect(completeStructuredDeliveryQueueStartup([], phase => {
+        if (phase === "draining startup delivery queue") throw new Error("pass interrupted");
+      })).rejects.toThrow("pass interrupted");
+      await cut();
+      await cut();
+      expect(reads).toBe(1);
+      expect(f.journal.operationResult("op0")?.receipt.status).toBe("failed");
+      fs.writeFileSync(copy, turns[0]! + "\n");
+      await completeStructuredDeliveryQueueStartup([]);
+      expect(sendReceiptFor(f.registry.deliverySnapshotForOperation("op0"), "op0")?.state).toBe("delivered");
+      expect(f.journal.operationResult("op0")?.receipt.status).toBe("delivered");
+      expect(ledger.load(sessionId)[0]?.engineMessageId).toBe(fixtureUuid(0));
+      expect(f.host.ledger.writes).toEqual([]);
+      return;
+    }
     if (native || scenario.startsWith("legacy ")) {
       const moved = path.join(scenario === "shared" ? path.join(sharedClaudeProjectsRoot(), slug) : path.join(f.root, "moved"), path.basename(transcript));
       fs.mkdirSync(path.dirname(moved), { recursive: true });

@@ -1336,7 +1336,8 @@ test("a privacy refusal of an unchanged head is never retried or bypassed: the p
   } finally { h.cleanup(); }
 });
 
-test("resolve-decision preserves a parent content refusal through a same-tree squash and explicit publication", async () => {
+test.each(["published parent", "advanced main"])(
+  "resolve-decision preserves a parent content refusal through a squash onto %s and explicit publication", async boundary => {
   const h = fixture();
   const launches = ["privacy-follow-up", "privacy-squash"];
   try {
@@ -1394,8 +1395,16 @@ test("resolve-decision preserves a parent content refusal through a same-tree sq
     expect(continuation.publicationRecovery?.[refused]?.privacyCommitContentRefused).toBe(true);
     const squash = await commit(launches[1]!);
     h.git("reset", "-q", "--soft", h.passed);
-    const rewritten = await squash("add relative fixture");
+    await squash("add relative fixture");
     expect(h.git("rev-parse", "HEAD^{tree}")).toBe(h.git("rev-parse", `${corrected}^{tree}`));
+    if (boundary === "advanced main") {
+      const source = path.join(h.root, "source");
+      h.git("-C", source, "merge", "-q", "--no-ff", h.passed, "-m", "integrate published work");
+      h.git("-C", source, "push", "-q", "origin", "main");
+      h.git("rebase", "--onto", "origin/main", h.passed);
+      expect(h.git("show", "HEAD:main.txt")).toBe("hook repair");
+    }
+    const rewritten = h.git("rev-parse", "HEAD");
     continuation.cursor!.state = "committing";
     const next = continuation.runs[0]!.attempts[1]!;
     Object.assign(next, { launchId: launches[1], startedAt: now, state: "committing", verdict: { status: "pass" } });
@@ -1452,7 +1461,8 @@ test.each([
   { boundary: "lane base", producerReply: "pass" },
   { boundary: "skip-stage", producerReply: "blocked" },
   { boundary: "autosquash", producerReply: "pass" },
-] as const)("a parked commit-content refusal accepts an amend on the $boundary after a $producerReply producer reply", async ({ boundary, producerReply }) => {
+  { boundary: "advanced main", producerReply: "pass" },
+] as const)("a parked commit-content refusal accepts a rewrite on the $boundary after a $producerReply producer reply", async ({ boundary, producerReply }) => {
   const h = fixture();
   try {
     const published = boundary === "published parent";
@@ -1525,7 +1535,16 @@ test.each([
     h.git("add", "output.txt");
     h.git("commit", "-q", "--fixup", refused);
     const followUp = h.git("rev-parse", "HEAD");
-    if (boundary === "autosquash") {
+    if (boundary === "advanced main") {
+      const source = path.join(h.root, "source");
+      fs.writeFileSync(path.join(source, "later.txt"), "new main work\n");
+      h.git("-C", source, "add", "later.txt");
+      h.git("-C", source, "commit", "-qm", "advance main");
+      h.git("-C", source, "push", "-q", "origin", "main");
+      h.git("-c", "sequence.editor=true", "rebase", "-i", "--autosquash", "--onto", "origin/main", parent);
+      expect(h.git("rev-parse", "HEAD^")).toBe(h.git("rev-parse", "origin/main"));
+      expect(h.git("show", "HEAD:later.txt")).toBe("new main work");
+    } else if (boundary === "autosquash") {
       h.git("-c", "sequence.editor=true", "rebase", "-i", "--autosquash", parent);
     } else {
       h.git("reset", "-q", "--soft", refused);
@@ -1553,7 +1572,7 @@ test.each([
     expect(parked.delivery!.operation!.state).toBe("settled");
     expect(parked.stateDetail!.split("\n")[0]).toContain("use publish with acceptedSha");
     if (producerReply === "blocked") expect(parked.stateDetail).toContain("The refused commit requires an amend.");
-    if (!published) {
+    if (!published && boundary !== "advanced main") {
       // Older records retain only the scanner's textual notice.
       delete parked.delivery!.operation!.result!.failure!.privacyCommitContentRefused;
       savePipelines([parked]);
@@ -1563,6 +1582,22 @@ test.each([
     expect(await patchPipeline(h.lane.id, { action: "publish", acceptedSha: followUp }, ports)).toMatchObject({
       status: 409, error: expect.stringContaining("same single published parent or lane base"),
     });
+    if (published) {
+      // This base is genuine but it omits the published lane parent.
+      h.git("reset", "-q", "--hard", "origin/main");
+      h.git("cherry-pick", rewritten);
+      expect(await patchPipeline(h.lane.id, { action: "publish", acceptedSha: h.git("rev-parse", "HEAD") }, ports))
+        .toMatchObject({ status: 409, error: expect.stringContaining("keep that history") });
+    }
+    if (boundary === "advanced main") {
+      // A local tracking ref alone cannot authorize an unpublished base.
+      h.git("reset", "-q", "--hard", h.passed);
+      h.git("cherry-pick", rewritten);
+      h.git("update-ref", "refs/remotes/origin/main", h.passed);
+      expect(await patchPipeline(h.lane.id, { action: "publish", acceptedSha: h.git("rev-parse", "HEAD") }, ports))
+        .toMatchObject({ status: 409 });
+      h.git("fetch", "-q", "origin", "main");
+    }
     h.git("reset", "-q", "--hard", rewritten);
     expect(await patchPipeline(h.lane.id, retry, ports)).toMatchObject({
       status: 409, error: expect.stringContaining("use publish with acceptedSha"),

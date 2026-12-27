@@ -1954,26 +1954,21 @@ export async function publishedHistoryRefusal(pipeline: Pipeline, accepted: stri
   return null;
 }
 
-/** An amend replaces the refused commit. A squash must additionally preserve
- * the exact tree of its single corrective child. */
+/** The reviewed replacement is one commit on the original boundary or
+ * its published base-branch successor. A squash also preserves the exact
+ * corrective tree, including only a clean integration of the new base. */
 export async function verifyPublicationRewrite(pipeline: Pipeline, accepted: string, exec: ExecPort, refused = pipeline.lastPassedCommit): Promise<PipelineGitResult> {
   const git = withLiteralGitObjects(exec);
-  const boundaryError = { ok: false as const, error: "the refused commit and acceptedSha must share the same single published parent or lane base" };
-  if (refused === accepted || !/^[0-9a-f]{40}$/.test(refused)) return boundaryError;
-  if (refused !== pipeline.lastPassedCommit) {
-    const proof = await git("git", ["show", "-s", "--no-show-signature", "--no-notes", "--format=%T %P",
-      pipeline.lastPassedCommit, accepted, "--"], pipeline.worktreeDir);
-    const [passed, replacement] = proof.stdout.trim().split("\n");
-    const tree = replacement?.split(" ")[0];
-    if (proof.code !== 0 || !tree || !/^[0-9a-f]{40}$/.test(tree) || passed !== `${tree} ${refused}`) {
-      return { ok: false, error: "the squash must preserve the tree of the single follow-up to the refused commit" };
-    }
-  }
+  const boundaryError = { ok: false as const, error: "the refused commit and acceptedSha must share the same single published parent or lane base, or the replacement must rebase onto the advanced base branch and keep that history" };
+  if (refused === accepted || !/^[0-9a-f]{40}$/.test(refused) || !/^[0-9a-f]{40}$/.test(accepted)) return boundaryError;
   const commits = await git("git", ["show", "-s", "--no-show-signature", "--no-notes", "--format=%H %P", refused, accepted, "--"], pipeline.worktreeDir);
-  const [refusedLine] = commits.stdout.trim().split("\n");
+  const [refusedLine, acceptedLine] = commits.stdout.trim().split("\n");
   const parent = refusedLine?.split(" ")[1];
-  if (commits.code !== 0 || !parent || !/^[0-9a-f]{40}$/i.test(parent)
-    || commits.stdout.trim() !== `${refused} ${parent}\n${accepted} ${parent}`) return boundaryError;
+  const replacementParent = acceptedLine?.split(" ")[1];
+  if (commits.code !== 0 || !parent || !replacementParent || !/^[0-9a-f]{40}$/.test(parent) || !/^[0-9a-f]{40}$/.test(replacementParent)
+    || commits.stdout.trim() !== `${refused} ${parent}\n${accepted} ${replacementParent}`) return boundaryError;
+  const rebased = parent !== replacementParent;
+  if (rebased && (replacementParent === refused || !validBaseBranch(pipeline.baseBranch))) return boundaryError;
   const advertised = await git("git", ["ls-remote", "--refs", "--", pipeline.delivery!.target.remote], pipeline.worktreeDir,
     pipelineLiteralGitEnv(), { timeoutMs: parseInt(REMOTE_READ_TIMEOUT) * 1_000 });
   if (advertised.code !== 0) return failure("checking whether the refused commit was published", advertised);
@@ -1993,12 +1988,35 @@ export async function verifyPublicationRewrite(pipeline: Pipeline, accepted: str
     if (reachable.code === 0) return { ok: false, error: "the refused commit is already reachable from an advertised remote ref" };
     if (reachable.code !== 1) return failure("checking remote reachability of the refused commit", reachable);
   }
-  const remote = await readRemotePipelineBranch(pipeline, git, "checking the remote pipeline branch", pipeline.delivery!.target.branch);
+  const remote = await readRemotePipelineBranch(pipeline, git, "checking the remote pipeline branch",
+    rebased ? `refs/heads/${pipeline.baseBranch}` : pipeline.delivery!.target.branch);
   if (!remote.ok) return remote;
   if (parent !== (remote.sha || (pipeline.publishedCommit ? "" : pipeline.baseRef))) return boundaryError;
+  if (rebased) {
+    // The branch can move between the advertised-ref scan and this exact read.
+    if (replacementParent !== remote.baseSha) return boundaryError;
+    const kept = await git("git", ["merge-base", "--is-ancestor", parent, replacementParent], pipeline.worktreeDir);
+    const removed = await git("git", ["merge-base", "--is-ancestor", refused, replacementParent], pipeline.worktreeDir);
+    if (kept.code !== 0 || removed.code !== 1) return boundaryError;
+  }
   if (pipeline.publishedCommit && pipeline.publishedCommit !== parent) {
     const recorded = await git("git", ["merge-base", "--is-ancestor", pipeline.publishedCommit, parent], pipeline.worktreeDir);
     if (recorded.code !== 0) return { ok: false, error: "the remote parent does not preserve the lane's recorded published history" };
+  }
+  if (refused !== pipeline.lastPassedCommit) {
+    const proof = await git("git", ["show", "-s", "--no-show-signature", "--no-notes", "--format=%T %P",
+      pipeline.lastPassedCommit, accepted, "--"], pipeline.worktreeDir);
+    const [passed, replacement] = proof.stdout.trim().split("\n");
+    const tree = passed?.split(" ")[0];
+    const squashError = { ok: false as const, error: "the squash must preserve the tree of the single follow-up to the refused commit" };
+    if (proof.code !== 0 || !tree || !/^[0-9a-f]{40}$/.test(tree) || passed !== `${tree} ${refused}`) return squashError;
+    let expected = tree;
+    if (rebased) {
+      const merged = await compareStageTrees(pipeline, pipeline.lastPassedCommit, replacementParent, git);
+      if (merged.code !== 0) return squashError;
+      expected = merged.stdout.split("\0")[0]!.trim();
+    }
+    if (replacement !== `${expected} ${replacementParent}`) return squashError;
   }
   const checkout = await cleanPipelineCheckout(pipeline, exec, true);
   if (!checkout.ok) return checkout;
