@@ -11154,6 +11154,78 @@ describe("older history on the phone", () => {
   }, 300_000);
 });
 
+describe("the first request of a long history", () => {
+  /*
+   * A conversation several tail windows long, standing at its end. The first
+   * request is not on the page; ⋯ and «First request» show it whole after one
+   * read of the transcript's start, and closing the sheet leaves the feed
+   * where it stood. The desktop at 1440 keeps its window as it was. Frames go
+   * to `$LLV_EVIDENCE_DIR/first-request/`.
+   */
+  browserTest("two taps from the end of the chat show the whole first request, en and uk, light and dark", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR?.trim() || ".artifacts", "first-request");
+    fs.mkdirSync(out, { recursive: true });
+    const bundle = fs.mkdtempSync(path.join(os.tmpdir(), "first-request-bundle-"));
+    const { base, stop } = await serveEvidenceFixture(bundle, "src/components/mobile/issue1671Evidence.fixture.tsx");
+    const browser = await launchChromium();
+    const readings: Array<Record<string, unknown>> = [];
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [390, 1440] as const) {
+        const phone = width === 390;
+        const opening = lang === "uk" ? "Перебудуй проєкцію статусів дошки." : "Rebuild the board status projection.";
+        const closing = lang === "uk" ? "Наприкінці коротко напиши, що змінилося." : "At the end, say briefly what changed.";
+        const lastAnswer = lang === "uk" ? "Смуга 420 відтворилася" : "Lane 420 replayed";
+        const { context, page, pageErrors } = await openFixture(browser, `${base}?long-history&runtime=structured#c=conversation_running`, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, phone ? 2 : 1);
+        const key = `${lang}-${theme}-${width}`;
+        try {
+          await page.waitForFunction((words) => document.querySelector("[data-log-feed-scroller]")?.textContent?.includes(words), lastAnswer);
+          await page.waitForTimeout(500);
+          const atEnd = await page.evaluate((words) => {
+            const feed = document.querySelector<HTMLElement>("[data-log-feed-scroller]")!;
+            return { fromEnd: Math.round(feed.scrollHeight - feed.scrollTop - feed.clientHeight), top: Math.round(feed.scrollTop), holdsRequest: feed.textContent!.includes(words) };
+          }, closing);
+          expect(atEnd.holdsRequest).toBe(false);
+          await page.screenshot({ path: path.join(out, `chat-end-${key}.png`) });
+          if (!phone) { readings.push({ key, ...atEnd }); expect(pageErrors).toEqual([]); continue; }
+          expect(atEnd.fromEnd).toBeLessThanOrEqual(2);
+          const reads = () => page.evaluate(() => (window as unknown as { evidence: { historyReads: unknown[] } }).evidence.historyReads.length);
+          const before = await reads();
+          await page.locator('[data-mobile2-bar] [data-mobile2-open="menu"]').first().tap();
+          const row = page.locator('[data-mobile2-sheet="menu"] [data-mobile2-menu-row="first-request"]');
+          await row.waitFor();
+          expect((await row.textContent())?.trim()).toBe(translate(lang, "mobile2.chat.firstRequest"));
+          await page.waitForTimeout(250);
+          await page.screenshot({ path: path.join(out, `menu-${key}.png`) });
+          await row.tap();
+          await page.locator('[data-mobile2-first-request="ready"]').waitFor();
+          await page.waitForTimeout(250);
+          const sheet = await page.evaluate(() => {
+            const body = document.querySelector<HTMLElement>("[data-mobile2-first-request]")!;
+            const box = body.closest<HTMLElement>("[data-mobile2-sheet]")!.getBoundingClientRect();
+            const text = body.querySelector("p")!;
+            const lines = text.getBoundingClientRect();
+            return { text: text.textContent!, overflowX: body.scrollWidth - body.clientWidth, pageOverflowX: document.documentElement.scrollWidth - innerWidth,
+              inside: box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight + 1, wholeShown: lines.top >= box.top && lines.bottom <= innerHeight };
+          });
+          await page.screenshot({ path: path.join(out, `sheet-${key}.png`) });
+          expect(sheet.text.startsWith(opening) && sheet.text.endsWith(closing)).toBe(true);
+          expect(sheet.text.split("\n")).toHaveLength(8);
+          expect({ ...sheet, text: "" }).toEqual({ text: "", overflowX: 0, pageOverflowX: 0, inside: true, wholeShown: true });
+          expect(await reads() - before).toBe(1);
+          await page.keyboard.press("Escape");
+          await page.locator('[data-mobile2-sheet="first-request"]').waitFor({ state: "detached" });
+          expect(await page.evaluate(() => Math.round(document.querySelector<HTMLElement>("[data-log-feed-scroller]")!.scrollTop))).toBe(atEnd.top);
+          expect(pageErrors).toEqual([]);
+          readings.push({ key, taps: 2, ...atEnd, ...sheet });
+        } finally { await context.close(); }
+      }
+    } finally {
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2));
+      await browser.close(); stop(); fs.rmSync(bundle, { recursive: true, force: true });
+    }
+  }, 240_000);
+});
+
 describe("long conversation scroll", () => {
   /*
    * A reader partway up a long conversation while an older page arrives. The

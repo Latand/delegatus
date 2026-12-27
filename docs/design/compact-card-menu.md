@@ -356,6 +356,10 @@ card and Stop host, and a conversation's subagents are one more row that opens
 in place and says how many it holds.
 Since 2026-12-22 Interrupt is no longer at rest there: Stop stands beside Send
 in the field, and the menu has it only where the field does not.
+Since 2026-12-27 "First request" stands after the pipeline row: it opens a
+sheet with the whole text the conversation started with, read from the start
+of the transcript, so a history that loads in parts is two taps from its
+beginning however long it is.
 
 Removed by name in the family:
 

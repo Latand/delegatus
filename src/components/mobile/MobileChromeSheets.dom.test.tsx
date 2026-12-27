@@ -48,7 +48,7 @@ mock.module("@/hooks/useRuntime", () => ({
 mock.module("../LogFeed", () => ({ LogFeed: ({ file }: { file: FileEntry }) => <div data-fake-log-feed={file.path} /> }));
 
 const { MobileConversationMenu } = await import("./MobileConversationMenu");
-const { MobileBackgroundSheet, MobilePinnedSheet } = await import("./MobileChromeSheets");
+const { MobileBackgroundSheet, MobileFirstRequestSheet, MobilePinnedSheet } = await import("./MobileChromeSheets");
 
 const conversation = {
   path: "/repo/atlas/agent.jsonl", root: "claude-projects", name: "agent.jsonl", project: "atlas", title: "Orchestrator",
@@ -253,3 +253,41 @@ test("the task menu reads in Ukrainian", async () => {
   const items = host.querySelector("[data-mobile2-task-actions]")!;
   expect([...items.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent?.trim())).toEqual(["Зупинити задачу", "Показати вивід", "Копіювати команду"]);
 });
+
+const FIRST_REQUEST = "Знайди, чому дошка відстає.\n\n  1. Перевір журнал.\n  2. Полагодь.";
+const answerHistory = (respond: () => Response | Promise<Response>) => { globalThis.fetch = (async () => respond()) as unknown as typeof fetch; };
+const history = (...records: unknown[]) => {
+  const data = records.map((record) => `${JSON.stringify(record)}\n`).join("");
+  return Response.json({ start: 0, offset: 0, size: Buffer.byteLength(data), data });
+};
+const firstRequest = (host: HTMLElement) => host.querySelector("[data-mobile2-first-request]")!;
+
+test("the first request sheet waits, then shows the message whole with its own line breaks", async () => {
+  let release: (response: Response) => void = () => undefined;
+  answerHistory(() => new Promise<Response>((resolve) => { release = resolve; }));
+  const host = mount(<MobileFirstRequestSheet file={conversation} onClose={() => undefined} />);
+  expect(firstRequest(host).getAttribute("data-mobile2-first-request")).toBe("loading");
+  expect(firstRequest(host).textContent).toBe(translate("en", "common.loading"));
+  await act(async () => {
+    release(history(
+      { type: "user", uuid: "u1", timestamp: "2026-12-20T09:00:00Z", message: { role: "user", content: FIRST_REQUEST } },
+      { type: "user", uuid: "u2", timestamp: "2026-12-20T09:05:00Z", message: { role: "user", content: "And then?" } },
+    ));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(firstRequest(host).getAttribute("data-mobile2-first-request")).toBe("ready");
+  expect(firstRequest(host).querySelector("p")?.textContent).toBe(FIRST_REQUEST);
+});
+
+for (const [name, respond, key] of [
+  ["a conversation nobody wrote to says so", () => history(), "mobile2.chat.firstRequestEmpty"],
+  ["a read the server refused says it failed", () => Response.json({ error: "path not allowed" }, { status: 403 }), "mobile2.chat.firstRequestFailed"],
+] as const) {
+  test(`the first request sheet: ${name}`, async () => {
+    setLocale("uk");
+    answerHistory(respond);
+    const host = mount(<MobileFirstRequestSheet file={conversation} onClose={() => undefined} />);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(firstRequest(host).querySelector('[role="status"]')?.textContent).toBe(translate("uk", key));
+  });
+}
