@@ -5,6 +5,7 @@ import { checkoutAdmission } from "./deploymentAdmission";
 import { assertApprovedRevision, DeploymentRevisionRefused, isRevisionPrefix } from "@/lib/runtime/canonicalRevision";
 import { resolveTrackedRevision } from "./git";
 import { prepareLauncherCredentials, releaseLauncherCredentials } from "../../../bin/launcher-credentials.mjs";
+import { restartIntentFile, withdrawRestartIntent, writeRestartIntent } from "../../../bin/restart-intent.mjs";
 import { cliRuntimeHostConfig } from "../../../bin/server-runtime.mjs";
 /* The self-update service (#2007): one per web process, behind the Update
    surface's routes. It holds the update check, and either the checkout
@@ -2241,13 +2242,22 @@ export class SelfUpdateService {
       writeDrain(this.drainFile, { id: intent.requestId, target: intent.target, since: intent.startedAt, until: this.deps.now() + DRAIN_LEASE_MS, persistent: true });
       this.apply.patch({ state: "switching", externalRestart: true });
     }
+    let restart: { file: string; requestId: string } | undefined;
     try {
+      // The service manager sends the same TERM for restart and stop. A
+      // launcher without execve needs the same proof as deploy recovery.
+      if (record && action.id === "restart-service") {
+        const file = restartIntentFile(launcherControlFile(record.requestFile, "launcher"));
+        const { requestId } = writeRestartIntent(file, record.launcher, "service-update", 90_000);
+        restart = { file, requestId };
+      }
       if (this.deps.install) this.deps.install.run(action);
       else {
         const root = record?.checkout ?? (record ? packageRoot(record) : decision.installRoot);
         runInstallAction(action, undefined, undefined, root ? { root, launcherPid: record?.launcher.pid } : undefined);
       }
     } catch (error) {
+      if (restart) withdrawRestartIntent(restart.file, restart.requestId);
       if (record && action.id === "restart-service") {
         this.apply.restoreUntaken(record);
         const trialFile = launcherControlFile(record.requestFile, "trial");

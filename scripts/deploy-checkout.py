@@ -1111,6 +1111,48 @@ def write_atomic(destination, contents, *, exclusive=False):
             os.unlink(name)
 
 
+RESTART_INTENT_KIND = "delegatus-service-restart-v1"
+
+
+def restart_intent_file(record_file):
+    """bin/restart-intent.mjs: launcher-<id>.json -> restart-intent-<id>.json."""
+    record_file = pathlib.Path(record_file)
+    return record_file.with_name("restart-intent" + record_file.name[len("launcher"):])
+
+
+def write_restart_intent(record_file, reason, ttl):
+    """A launcher drains every agent on a plain SIGTERM. Before this procedure
+    stops the unit to restart it, it names the exact launcher it stops (pid,
+    start identity, boot) so that launcher keeps its agents (bin/restart-intent.mjs)."""
+    try:
+        launcher = json.loads(pathlib.Path(record_file).read_bytes()).get("launcher") or {}
+    except (OSError, ValueError, AttributeError) as error:
+        raise SwitchRefused("launcher record unreadable for the restart intent: " + type(error).__name__) from error
+    pid, identity = launcher.get("pid"), launcher.get("startIdentity")
+    if type(pid) is not int or pid <= 1 or not isinstance(identity, str) or not identity:
+        raise SwitchRefused("launcher identity unavailable for the restart intent")
+    named = {"pid": pid, "startIdentity": identity}
+    if isinstance(launcher.get("bootEpoch"), str) and launcher["bootEpoch"]:
+        named["bootEpoch"] = launcher["bootEpoch"]
+    now = datetime.datetime.now(datetime.timezone.utc)
+    stamp = lambda moment: moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    intent = {"kind": RESTART_INTENT_KIND, "requestId": uuid.uuid4().hex, "reason": reason, "launcher": named,
+              "requestedAt": stamp(now), "expiresAt": stamp(now + datetime.timedelta(seconds=ttl))}
+    try:
+        write_json(restart_intent_file(record_file), intent)
+    except OSError as error:
+        raise SwitchRefused("restart intent unwritable: " + type(error).__name__) from error
+    return intent
+
+
+def withdraw_restart_intent(record_file, intent):
+    """Removes the intent only while it is still this procedure's request."""
+    path = restart_intent_file(record_file)
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        if json.loads(path.read_bytes()).get("requestId") == intent["requestId"]:
+            path.unlink()
+
+
 def proc_field(pid, field, root="/proc"):
     proc = pathlib.Path(root) / str(pid)
     if field == "cwd":
@@ -3071,6 +3113,7 @@ class Checkout:
                       "signalled": [], "started": False, "startAttempts": 0,
                       "outcome": None, "placement": None, "diagnostics": []}
         self.relocation = relocation
+        restart_intent = None
         try:
             # An incomplete final census cannot authorize stopping the service.
             # This conservative boundary precedes census observation. A matching
@@ -3095,6 +3138,10 @@ class Checkout:
                     raise SwitchRefused("service placement changed before relocation")
                 self.require_relocation_safe()
             self.arm_merger_recovery(before_stop=final_relocation_fence)
+            # This stop is a restart: the launcher keeps its agents only when
+            # the intent names it. Without one, no stop is submitted.
+            restart_intent = write_restart_intent(self.record_file, "deploy-relocation", STOP_SETTLE + 60)
+            relocation["restartIntent"] = restart_intent["requestId"]
             # Marked before submission: a submission that times out may still stop.
             relocation["stopSubmitted"] = True
             self.command(["systemctl", "--user", "--no-block", "stop", self.unit])
@@ -3155,6 +3202,8 @@ class Checkout:
             relocation["diagnostics"].append("relocation:" + type(error).__name__)
             relocation["outcome"] = relocation["outcome"] or "stop-incomplete"
         finally:
+            if restart_intent is not None:
+                withdraw_restart_intent(self.record_file, restart_intent)
             if relocation["stopSubmitted"]:
                 relocation["stopOutcome"] = relocation["outcome"]
                 self.start(relocation)

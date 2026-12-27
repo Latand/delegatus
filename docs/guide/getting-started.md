@@ -243,8 +243,9 @@ Run the command for your install path. Delegatus listens on
   install commands above. Install one, restart Delegatus and open the setup
   guide.
 
-The command starts two processes: the web app, and the runtime host that
-launches and supervises agents. Ctrl+C stops both.
+The command starts the web app and the runtime host. Ctrl+C stops them and
+the agents launched by this installation. The terminal prints how many
+agents stopped.
 
 Delegatus reads the transcripts already on your machine, from
 `~/.claude/projects`, `~/.codex/sessions` and `~/.copilot/session-state`, so

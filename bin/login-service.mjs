@@ -62,7 +62,7 @@ export function renderLoginService({ platform, root, bun, port, env, home }) {
 
 const COPY = {
   en: {
-    usage: "Usage: delegatus service install [--port <n>] | delegatus service remove",
+    usage: "Usage: delegatus service install [--port <n>] | delegatus service stop | delegatus service remove",
     unsupported: "Start at login is available on Linux and macOS.", root: "Run as the user who uses Delegatus, without sudo.",
     container: "Use the container's restart policy. See docs/docker.md.", bun: "Run this command with Bun.",
     checkout: "A checkout keeps its own service and deploy procedure. See docs/guide/operations.md and docs/deploy-checkout.md.",
@@ -97,7 +97,7 @@ const COPY = {
     wslBusy: "Another Delegatus service command is changing WSL settings. Retry when it finishes.",
   },
   uk: {
-    usage: "Використання: delegatus service install [--port <n>] | delegatus service remove",
+    usage: "Використання: delegatus service install [--port <n>] | delegatus service stop | delegatus service remove",
     unsupported: "Запуск під час входу доступний у Linux і macOS.", root: "Запустіть від користувача, який працює з Delegatus, без sudo.",
     container: "Скористайтеся політикою перезапуску контейнера. Див. docs/docker.md.", bun: "Запустіть цю команду через Bun.",
     checkout: "Клон репозиторію використовує власну службу й процедуру деплою. Див. docs/guide/operations.md і docs/deploy-checkout.md.",
@@ -180,7 +180,7 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
   const [action, ...options] = args;
   let port = 8898;
   if (action === "install" && options.length === 2 && options[0] === "--port" && /^\d+$/.test(options[1])) port = Number(options[1]);
-  else if (!["install", "remove", "uninstall"].includes(action) || options.length) { log(copy.usage); return 2; }
+  else if (!["install", "stop", "remove", "uninstall"].includes(action) || options.length) { log(copy.usage); return 2; }
   if (!Number.isInteger(port) || port < 1 || port > 65535) { log(lang === "uk" ? `Некоректний порт: ${options[1]}` : `Invalid port: ${options[1]}`); return 1; }
   let wslLock, recoverWindowsRemoval;
   try {
@@ -215,7 +215,7 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
     const domain = `gui/${host.uid}`;
     const job = `${domain}/${AGENT_NAME}`;
     const call = (args) => host.run(linux ? "systemctl" : "launchctl", linux ? ["--user", ...args] : args, {
-      env: host.env, timeoutMs: ["disable", "bootout"].includes(args[0]) ? 125_000 : 5000,
+      env: host.env, timeoutMs: ["stop", "disable", "bootout"].includes(args[0]) ? 125_000 : 5000,
     });
     const requireCall = async args => { const result = await call(args); if (result.code !== 0) throw new Error(copy.failed); return result; };
     let unit = {}, loaded = false, macRunning = false, disabled = false, config = path.join(host.accountHome, ".config");
@@ -262,9 +262,10 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
         log(copy.absent); return 0;
       }
       assertFile(file, previous, copy);
-      if (linux) await requireCall(["disable", "--now", SERVICE_NAME]);
+      if (linux) await requireCall(action === "stop" ? ["stop", SERVICE_NAME] : ["disable", "--now", SERVICE_NAME]);
       else if (loaded) await requireCall(["bootout", job]);
       assertFile(file, previous, copy);
+      if (action === "stop") { log(copy.stopped); return 0; }
       unlinkSync(file);
       if (linux) {
         await requireCall(["daemon-reload"]);
