@@ -84,7 +84,7 @@ async function seatOrders(profile: Parameters<typeof learnedRulesForLaunchProfil
 
 async function launchMemory(profile: Parameters<typeof learnedRulesForLaunchProfile>[0], start?: MemoryEngineStart, onPrepared?: (receipt: MemoryDeliveryReceipt) => void, maxBytes = SHADOW_BLOCK_MAX_BYTES): Promise<string | undefined> {
   const marker = profile?.learnedRules;
-  const clean = profile?.cleanMemory === true;
+  const clean = profile?.cleanMemory === true || profile?.startContext?.clean === true;
   const roleOnly = Boolean(clean && profile?.startContext?.clean && profile.startContext.role
     && marker?.roleId === profile.startContext.role && !marker.reader && !start?.attempt);
   const excluded = clean && !roleOnly;
@@ -104,9 +104,19 @@ async function launchMemory(profile: Parameters<typeof learnedRulesForLaunchProf
   };
   /* The snapshot holds every rule its reader has. Whatever could not select
      from it still delivers at most the one maximum. */
+  const selected = (snapshot: ReturnType<typeof snapshotFor>, selection: Parameters<typeof selectedSnapshot>[1]) => {
+    const result = selectedSnapshot(snapshot, selection, marker?.reader, maxBytes);
+    // A costume contributes the selected words alone. Stage notices, role
+    // instructions and the lesson footer belong to other launch types.
+    if (roleOnly) {
+      const words = new Map(snapshot.candidates.flatMap(scope => scope.rules.map(rule => [rule.id, rule.rule] as const)));
+      result.block = result.rules.map(rule => words.get(rule.id)).join("\n");
+    }
+    return result;
+  };
   const bounded = () => {
     const snapshot = select();
-    return snapshot && selectedSnapshot(snapshot, { selector: "whole", scores: [], shadowIds: [] }, marker?.reader, maxBytes);
+    return snapshot && selected(snapshot, { selector: "whole", scores: [], shadowIds: [] });
   };
   const record = async (selection: Parameters<typeof recordMemoryDelivery>[2]) => {
     const { block, receipt } = await recordMemoryDelivery(profile?.startContext ? { ...start!, captureContext: true } : start!, clean, selection);
@@ -127,13 +137,7 @@ async function launchMemory(profile: Parameters<typeof learnedRulesForLaunchProf
       const current = snapshotFor(marker);
       const eligible = new Set(current.rules.map(rule => `${rule.id}:${rule.hash}`));
       const survivingIds = new Set(projected.rules.filter(rule => eligible.has(`${rule.id}:${rule.hash}`)).map(rule => rule.id));
-      const validated = selectedSnapshot(current, { ...selection, shadowIds: selection.shadowIds.filter(id => survivingIds.has(id)) }, marker.reader, maxBytes);
-      // A costume contributes the selected words alone. Stage notices, role
-      // instructions and the lesson footer belong to other launch types.
-      if (roleOnly) {
-        const words = new Map(current.candidates.flatMap(scope => scope.rules.map(rule => [rule.id, rule.rule] as const)));
-        validated.block = validated.rules.map(rule => words.get(rule.id)).join("\n");
-      }
+      const validated = selected(current, { ...selection, shadowIds: selection.shadowIds.filter(id => survivingIds.has(id)) });
       return { ...validated, reason: selection.reason, shadowIds: selection.selector === "whole" ? [] : validated.rules.map(rule => rule.id), evidence: selection.evidence };
     };
     return start ? record(delivery) : delivery()?.block;

@@ -1,3 +1,4 @@
+import { mayReadStartMemory } from "./startContextAccess";
 import { contextForStart } from "./startContext";
 import { NextRequest, NextResponse } from "next/server";
 
@@ -91,7 +92,9 @@ export async function executeSpawnAdmissionValidation(
   if (lineageError) return refusal(body, lineageError, dependencies);
 
   try {
-    if (contextForStart(body) && isAgentInitiatedSpawn(req)) return refusal(body, "startContext requires a browser start", dependencies);
+    const context = contextForStart(body);
+    if (context?.role && !mayReadStartMemory(req)) return NextResponse.json({ error: "Role memory requires owner access" }, { status: 403 });
+    if (context && isAgentInitiatedSpawn(req)) return refusal(body, "startContext requires a browser start", dependencies);
   } catch (error) { return refusal(body, (error as Error).message, dependencies); }
   const role = resolveSpawnRole(body);
   if (!role.ok) return refusal(body, role.error, dependencies);

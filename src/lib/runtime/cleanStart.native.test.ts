@@ -6,7 +6,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { setCodexFeatureReaderForTest } from "@/lib/agent/codexSpawnPolicy";
 import { parseStartContext } from "@/lib/agent/startContext";
-import { applyClaudeSpawnPolicy, claudeSettingSourceArgs } from "@/lib/agent/spawnPolicy";
+import { ClaudeStreamBrokerHost, FileClaudeDeliveryLedger, type ClaudeStreamBrokerHostOptions } from "./claudeStreamBrokerHost";
 import { registerSignalFixtureMcp } from "./agentSignalSandbox.fixture";
 import { CodexAppServerHost, type CodexAppServerHostOptions } from "./codexAppServerHost";
 import { FileRuntimeEventStore } from "./eventStore";
@@ -78,25 +78,41 @@ test.skipIf(!claude).each([false, true])("Claude uses marked sources and enforce
       { type: "message_stop" },
     ]);
   } });
-  try {
-    const policy = applyClaudeSpawnPolicy(home, { cleanRepository: repository, cwd });
-    const child = Bun.spawn([claude!, "-p", question, "--model", "fixture-model", "--settings", policy.settingsPath,
-      "--strict-mcp-config", "--mcp-config", policy.mcpConfigPath, "--append-system-prompt", own,
-      ...claudeSettingSourceArgs(repository), "--allowedTools", "Read"], { cwd, env: { ...env,
+  const options: ClaudeStreamBrokerHostOptions = {
+    binary: claude!, cwd, claudeConfigDir: home, claudeProjectsDir: path.join(home, "projects"),
+    model: "fixture-model", permissionMode: "default", env, cleanMemory: true,
+    startContext: parseStartContext({ clean: true, repository, rules: [own] }), appendSystemPrompt: own,
+    eventStore: new FileRuntimeEventStore(path.join(root, "events")),
+    deliveryLedger: new FileClaudeDeliveryLedger(path.join(root, "ledger")),
+    readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+    spawnProcess(command, args, settings) {
+      return spawn(command, [...args, "--allowedTools", "Read"], { ...settings, env: { ...settings.env, ...env,
         CLAUDE_CONFIG_DIR: home, ANTHROPIC_BASE_URL: "http://127.0.0.1:" + server.port, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-        CLAUDE_CODE_OAUTH_TOKEN: path.basename(root) }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-    const timer = setTimeout(() => child.kill("SIGKILL"), 45_000);
-    try {
-      const [code, errors] = await Promise.all([child.exited, new Response(child.stderr).text(), new Response(child.stdout).text()]);
-      expect(code, errors.slice(-400)).toBe(0);
-    } finally { clearTimeout(timer); }
+        CLAUDE_CODE_OAUTH_TOKEN: path.basename(root) } });
+    },
+  };
+  try {
+    let session: string | undefined;
+    for (const id of ["first", "resume"]) {
+      const host: ClaudeStreamBrokerHost = session ? await ClaudeStreamBrokerHost.adopt(session, options) : await ClaudeStreamBrokerHost.start(options);
+      try {
+        session = host.identity.sessionId;
+        const before = requests.length;
+        await host.send({ id, text: question + " " + id });
+        const deadline = performance.now() + 15_000;
+        while (performance.now() < deadline && (requests.length === before || (await host.health()).activeTurnRef)) await Bun.sleep(25);
+        expect(requests.length).toBeGreaterThan(before);
+        check(requests[before]!, repository);
+      } finally { await host.release(); }
+    }
     expect(requests.length).toBeGreaterThanOrEqual(3);
-    check(requests[0]!, repository);
     expect(requests[0]!.includes("PROJECT_SKILL")).toBe(repository);
     expect(requests[0]!.includes("PROJECT_HOOK")).toBe(repository);
     expect(requests[0]!.includes("mcp__viewer")).toBe(true);
     expect(requests[1]!.includes("PRIVATE_CONTENT")).toBe(false);
-    expect(requests[1]!).toMatch(/denied|permission|refused|not allowed/i);
+    const refusal = JSON.parse(requests[1]!).messages.at(-1).content.find((item: { tool_use_id: string }) => item.tool_use_id === "tool_1");
+    expect(refusal?.is_error).toBe(true);
+    expect(JSON.stringify(refusal)).toMatch(/denied|permission|refused|not allowed/i);
     expect(requests[2]!.includes("READ_CONTROL")).toBe(true);
   } finally { server.stop(true); remove(); }
 }, 60_000);

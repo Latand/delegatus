@@ -10482,6 +10482,11 @@ export class AgentRegistry {
         || normalized.spec.cwd !== receipt.cwd) {
         throw new Error("queued pinned spawn payload conflicts with its durable receipt");
       }
+      // Admission derived the memory selector after the CLI spec was built.
+      // Queue release restores the spec, so keep that same admitted profile.
+      if (receipt.launchProfile.startContext) {
+        normalized.spec.launchProfile = { ...receipt.launchProfile, title: normalized.spec.launchProfile.title };
+      }
       receipt.queuedPinnedSpawn = normalized;
       if (receipt.operatorLaunchWake?.state === "reserved") receipt.operatorLaunchWake.state = "pending";
       receipt.launchProfile = emptyLaunchProfile({ ...receipt.launchProfile, title: queuedTitle }, this.mcpGrantPolicy);

@@ -1,3 +1,4 @@
+import { mayReadStartMemory } from "./startContextAccess";
 import { contextForStart } from "./startContext";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { localLegatusProject } from "@/lib/orchestrator/legatusSeat";
@@ -532,6 +533,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   try { startContext = contextForStart(body); }
   catch (error) { return refuse((error as Error).message); }
   if (startContext && agentInitiated) return NextResponse.json({ error: "startContext requires a browser start" }, { status: 403 });
+  if (startContext?.role && !mayReadStartMemory(req)) return NextResponse.json({ error: "Role memory requires owner access" }, { status: 403 });
   const diskCleaner = role.value?.role === "cleaner" && role.value.params.mode === "disk";
   if (diskCleaner && engine !== "codex") return refuse("disk cleaner requires the Codex read-only sandbox");
   if (diskCleaner && body.allowSubagents === true) return refuse("disk cleaner cannot enable subagents");
@@ -715,7 +717,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   let grantsTelegram = false;
   const authorizeLaunch = (receipt: SpawnReceipt | null = existingAttempt) => {
     dependencies.projectStartAdmission?.();
-    if (startContext?.role && (!directOperatorActivityAuthority(req).ok || requestWorkspaceScope(req)?.owner === false)) {
+    if (startContext?.role && !mayReadStartMemory(req)) {
       throw new TeamError("workspace_forbidden", "Role memory requires owner access", 403);
     }
     if (grantsTelegram && spawnActor.kind === "member") {
@@ -770,6 +772,9 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   try {
     /* Materialization changes files and the index, so admit the caller and
        task first. Compose before receipts, digests, or deferred delivery. */
+    // Clean messages must fit verbatim. Reject before the oversized-message
+    // fallback can write a file and replace the question with an excerpt.
+    if (startContext?.clean) assertStructuredTextEnvelope(prompt);
     prompt = await composeStructuredFirstMessage(prompt, cwd);
     assertStructuredTextEnvelope(prompt);
   } catch (error) {

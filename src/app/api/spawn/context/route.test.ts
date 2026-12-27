@@ -9,7 +9,7 @@ import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { parseStartContext } from "@/lib/agent/startContext";
 import type { MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
 import { learnedRulesForLaunchProfile, roleMemoryProfileForIdentity } from "@/lib/memory/roleLaunch";
-import { leaveLessons, recordLessonRequest, deleteRule } from "@/lib/memory/roleStore";
+import { roleMemoryCollection, deleteRule } from "@/lib/memory/roleStore";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { POST as spawn } from "../route";
@@ -69,6 +69,8 @@ test("preview and spawn reject malformed or privileged choices before starting a
 
 test("a direct start binds the choices to the request and preserves the message verbatim", async () => {
   const store = new AgentRegistry(path.join(cwd, "spawn.json"), undefined, undefined, { sqliteMode: "off" });
+  const socket = process.env.LLV_RUNTIME_HOST_SOCKET;
+  process.env.LLV_RUNTIME_HOST_SOCKET = path.join(cwd, "unused.sock");
   const body = { ...preview, engine: "claude", clientAttemptId: "context-identity", prompt: "  Explore this project.\n" };
   const account = { engine: "claude" as const, accountId: "default", kind: "managed" as const,
     home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" as const } };
@@ -79,6 +81,8 @@ test("a direct start binds the choices to the request and preserves the message 
   });
   try {
     expect((await submit(body, false)).status).toBe(403);
+    expect((await submit({ ...body, prompt: "x".repeat(32_001) })).status).toBe(413);
+    expect((await submit({ ...body, cwd: "~", startContext: { ...context, repository: true } })).status).toBe(400);
     const response = await submit(body);
     expect(response.status, await response.text()).toBe(202);
     const receipt = store.spawnReceiptForClientAttempt(body.clientAttemptId)!;
@@ -86,23 +90,37 @@ test("a direct start binds the choices to the request and preserves the message 
     expect(receipt.agentRole).toBeNull();
     expect(receipt.launchDisplay?.echo).toBe(body.prompt);
     expect((await submit({ ...body, startContext: { ...context, rules: [] } })).status).toBe(409);
-  } finally { store.close(); }
+  } finally {
+    if (socket) process.env.LLV_RUNTIME_HOST_SOCKET = socket;
+    else delete process.env.LLV_RUNTIME_HOST_SOCKET;
+    store.close();
+  }
 });
 
 test("the selected role alone reaches the launch, and its receipt survives a store reopen and resume", async () => {
   const source = { project, pipelineId: "example", stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: "conversation_example" };
   const at = "2026-10-12T00:00:00.000Z";
   const why = "A restart exposed a discrepancy between the stored and active settings.";
-  recordLessonRequest({ ...source, at });
-  const saved = leaveLessons({ source, request: source, none: null, now: at, lessons: [
-    { scope: "role", rule, why },
-    { scope: "project", rule: "Count the number of registered projects before adding another one.", why },
-    { scope: "machine", rule: "Remember the deployment schedule when planning the maintenance window.", why },
-  ] });
-  const id = saved.left[0]!.id;
-  expect(await (await POST(request(preview))).json()).toMatchObject({ ceiling: 2, rules: [{ id, text: rule }], engineMemory: false });
+
+  const id = "r_0000000000000001", common = "r_0000000000000002";
+  const shared = "Check access before opening a stored record on any machine.";
+  roleMemoryCollection(true)!.boundedPatch(32, tx => {
+    for (const [scope, key, text] of [
+      ["role:" + project + ":builder", id, rule], ["role:*:builder", common, shared],
+      ["role:*:architect", "r_0000000000000003", "Other role."],
+      ["project:" + project, "r_0000000000000004", "Project only."],
+      ["machine", "r_0000000000000005", "Machine only."],
+    ] as const) {
+      tx.put({ kind: "rule", id: key, scope, rule: text, why, source, state: "active", hints: [], createdAt: at, changedAt: at });
+      tx.put({ kind: "scope", scope, revision: 1, active: [key], history: [] });
+    }
+  });
+  const expected = [{ id, text: rule }, { id: common, text: shared }];
+  expect(await (await POST(request(preview))).json()).toMatchObject({ ceiling: 3, rules: expected, engineMemory: false });
+  expect(await (await POST(request({ ...preview, startContext: { clean: true } }))).json())
+    .toMatchObject({ ceiling: 0, rules: [], repositoryInstructions: false, engineMemory: false });
   const filename = path.join(cwd, "registry.json");
-  const open = () => new AgentRegistry(filename, undefined, undefined, { sqliteMode: "off" });
+  const open = () => new AgentRegistry(filename, undefined, undefined, { sqliteMode: "sqlite" });
   let store = open();
   setAgentRegistryForTests(store);
   try {
@@ -114,8 +132,8 @@ test("the selected role alone reaches the launch, and its receipt survives a sto
     let memory: MemoryDeliveryReceipt | undefined;
     const profile = begun.receipt.launchProfile;
     const text = await learnedRulesForLaunchProfile(profile, { engine: "codex", conversationId, cwd }, value => { memory = value; });
-    expect(text).toEqual([rule, own].join("\n\n"));
-    expect(memory?.contextDelivery?.rules.map(item => item.id)).toEqual([id]);
+    expect(text).toEqual(rule + "\n" + shared + "\n\n" + own);
+    expect(memory?.contextDelivery?.rules.map(item => item.id)).toEqual([id, common]);
     const key = { engine: "codex" as const, sessionId: "window-fixture" };
     const owner = captureProcessIdentity(process.pid);
     const staged = store.stageStructuredSpawn(launchId, {
@@ -130,8 +148,9 @@ test("the selected role alone reaches the launch, and its receipt survives a sto
     store = open();
     setAgentRegistryForTests(store);
     deleteRule(id);
+    deleteRule(common);
     const answer = await POST(request({ launchId }));
-    expect(await answer.json()).toMatchObject({ count: 2, rules: [{ id, text: rule }], startContext: context, engineMemory: false });
+    expect(await answer.json()).toMatchObject({ count: 3, rules: expected, startContext: context, engineMemory: false });
     const resumed = store.beginSpawnRequest({ engine: "codex", cwd, conversationId, purpose: "resume-successor",
       origin: { kind: "successor" }, launchProfile: emptyLaunchProfile({ cwd }) });
     if (resumed.kind !== "created") throw Error("resume unavailable");

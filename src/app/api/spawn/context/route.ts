@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import type { NextRequest } from "next/server";
 import { validExplicitProject } from "@/lib/accounts/migration/contracts";
-import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
+import { mayReadStartMemory } from "@/lib/agent/startContextAccess";
 import { prepareAgentRegistry } from "@/lib/agent/registry";
 import { admittedSpawnCwd } from "@/lib/agent/spawnCommand";
 import { contextForStart, type StartContext } from "@/lib/agent/startContext";
@@ -13,7 +13,6 @@ import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { waitForStateLock } from "@/lib/state/lockWait";
-import { requestWorkspaceScope } from "@/lib/team/workspaceRoute";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -34,9 +33,8 @@ function contents(engine: string, context: StartContext, engineMemory: boolean,
 export async function POST(request: NextRequest) {
   const rejection = rejectCrossOrigin(request);
   if (rejection) return rejection;
-  const allowed = () => directOperatorActivityAuthority(request).ok && requestWorkspaceScope(request)?.owner !== false;
   const denied = () => reply({ error: "Role memory requires owner access" }, 403);
-  if (!allowed()) return denied();
+  if (!mayReadStartMemory(request)) return denied();
   const invalid = () => reply({ error: "Invalid start context request" }, 400);
   const input = await request.json().catch(() => null);
   if (!input || typeof input !== "object" || Array.isArray(input)) return invalid();
@@ -57,7 +55,7 @@ export async function POST(request: NextRequest) {
         return reply(contents(receipt.engine, context, engineMemory, rules.map(({ id, hash }) =>
           ({ id, text: citedRuleForOperator(id, hash)?.text ?? null })), true));
       }, { signal: request.signal });
-      return allowed() ? response : denied();
+      return mayReadStartMemory(request) ? response : denied();
     }
     if (Object.keys(input).some(key => !["cwd", "engine", "project", "startContext"].includes(key))
       || !["codex", "claude", "antigravity", "copilot"].includes(engine)
@@ -72,13 +70,13 @@ export async function POST(request: NextRequest) {
     const project = input.project == null ? projectForCwd(directory) : validExplicitProject(input.project);
     if (!project || isLegatusProject(project)) return invalid();
     const preview = await waitForStateLock("spawn.context-preview", () => {
-      const automatic = operatorMemoryEnabled();
+      const operatorRules = operatorMemoryEnabled();
       const role = context.role;
-      const snapshot = roleMemoryEnabled() && (role || (!context.clean && automatic && engine !== "copilot"))
+      const snapshot = roleMemoryEnabled() && (role || (!context.clean && operatorRules && engine !== "copilot"))
         ? learnedRulesSnapshot(project, role, Infinity, role ? undefined : "operator", !!role) : undefined;
       const rules = snapshot?.candidates.flatMap(scope => scope.rules.map(rule => ({ id: rule.id, text: rule.rule }))) ?? [];
-      return contents(engine, context, !context.clean && !automatic, rules, false);
+      return contents(engine, context, !context.clean && !operatorRules && engine !== "codex" && engine !== "antigravity", rules, false);
     }, { signal: request.signal });
-    return allowed() ? reply(preview) : denied();
+    return mayReadStartMemory(request) ? reply(preview) : denied();
   } catch { return reply({ error: "Start context unavailable" }, 503); }
 }
