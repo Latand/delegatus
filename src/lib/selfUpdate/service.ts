@@ -1,7 +1,8 @@
 import { registerCleanerReleaseSweep, registerDiskPressureSweep } from "@/lib/state/diskPressureSweeps";
 import type { CleanerSlice } from "@/lib/cleaner/diskJournal";
 import { diskCleanerAllowed } from "@/lib/cleaner/diskState";
-import { checkoutAdmission } from "./deploymentAdmission";
+import { withViewerOperation } from "@/lib/viewerLoopMonitor";
+import { checkoutAdmission, DEPLOY_ADMISSION_WAIT_MS, DeploymentAdmissionBudget } from "./deploymentAdmission";
 import { assertApprovedRevision, DeploymentRevisionRefused, isRevisionPrefix } from "@/lib/runtime/canonicalRevision";
 import { resolveTrackedRevision } from "./git";
 import { prepareLauncherCredentials, releaseLauncherCredentials } from "../../../bin/launcher-credentials.mjs";
@@ -99,6 +100,7 @@ export interface RunnerPort {
 }
 
 export interface ServiceDeps {
+  admissionNow?(): number;
   now(): number;
   protectedWork?: WorkEvidence;
   env: Readonly<Record<string, string | undefined>>;
@@ -185,7 +187,6 @@ const SAVE_DELAY_MS = 1_000;
 const DEPLOYMENT_WATCH_MS = 1_000;
 const UNDESCRIBABLE_HOLD_MS = 30_000;
 const DEPLOY_BUSY_WAIT_MS = 1000;
-const DEPLOY_ADMISSION_WAIT_MS = 10_000;
 const LAUNCH_SETUP_WAIT_MS = 60_000;
 const LAUNCH_SETUP_CLEANUP_WAIT_MS = 1_000;
 
@@ -2300,26 +2301,25 @@ export class SelfUpdateService {
 
   async deployRevision(request: ViewerDeploymentRequest, authorize?: () => void): Promise<CheckoutDeployResult> {
     const requestedRevision = request.trackedRevision ?? request.ref ?? request.revision;
-    const deadlineAt = Date.now() + DEPLOY_ADMISSION_WAIT_MS;
     let attempt = 0;
     const settled = await checkoutAdmission(this.deps.dir, request, authorize, generation => { attempt = generation; return null; });
     if (settled) return settled;
+    const budget = new DeploymentAdmissionBudget(this.deps.admissionNow);
     const busyHolderSettled = Symbol("busy-holder-settled");
     const finishBusy = (record: LauncherRecord): Promise<CheckoutBusyReceipt | ViewerDeploymentReceipt | typeof busyHolderSettled> => checkoutAdmission(
       this.deps.dir, request, authorize, () => {
         const deployment = checkoutDeployments(this.deps.dir).find(row => !row.terminal);
         if (deployment) return { state: "busy", deploymentId: deployment.deploymentId, revision: deployment.revision };
         return this.checkoutHolder(record) ?? busyHolderSettled;
-      }, { attempt, retireOnBusy: true, deadlineAt },
+      }, { attempt, retireOnBusy: true, budget },
     );
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<ViewerDeploymentReceipt>((resolve, reject) => {
-      // Arm the absolute budget before invoking any admission callback: a
-      // synchronous green or health adapter can stall this event loop.
-      timer = setTimeout(() => {
-        void checkoutAdmission(this.deps.dir, { ...request, reconcileOnly: true }, authorize,
-          (): never => { throw new Error("Reconciliation cannot admit a deployment"); }, { attempt }).then(resolve, reject);
-      }, Math.max(0, deadlineAt - Date.now()));
+    const timeout = Promise.withResolvers<ViewerDeploymentReceipt>();
+    const stopWatching = budget.watch(() => {
+      // The lock either replays a concurrent admission or fences this
+      // generation. A timeout leaves the key available for a retry.
+      void checkoutAdmission(this.deps.dir, request, authorize,
+        (): never => { throw new Error("Timeout cannot admit a deployment"); }, { attempt, budget })
+        .then(timeout.resolve, timeout.reject);
     });
     // Serialize target resolution with admission so two exact requests cannot build together.
     const preceding = this.deploying;
@@ -2366,7 +2366,7 @@ export class SelfUpdateService {
               const current = checkoutDeployments(this.deps.dir).find(row => row.deploymentId === active.deploymentId);
               if (!current || current.revision !== target) throw new Error("The deployment changed during admission");
               return joinDeployment(current);
-            }, { attempt, deadlineAt });
+            }, { attempt, budget });
           }
         }
         const settledBusy = await finishBusy(record);
@@ -2395,12 +2395,12 @@ export class SelfUpdateService {
         revision = await registryRevision();
         if (revision.sha !== target) throw new DeploymentRevisionRefused("The requested revision has no published package; deploy its published revision");
       }
-      const observedGreen = await this.installRevisionGreen(record, target, "exact-deploy");
+      const observedGreen = await withViewerOperation("self-update.deployment-checks", () => this.installRevisionGreen(record, target, "exact-deploy"));
       // Running CI remains pending after the automatic check-wait budget expires.
       const green: GreenVerdict = observedGreen.state === "checks-timeout" ? { ...observedGreen, state: "pending" } : observedGreen;
       if (green.state !== "green") return checkoutAdmission(this.deps.dir, request, authorize, () => ({ state: "refused" as const, revision: target, code: "deploy_not_green" as const,
         outcome: "not-executed" as const, evidence: "not-admitted" as const, nextAction: "retry-same-key" as const, retryable: true as const, green,
-        error: `The requested revision is not green (${green.state})${green.checks?.length ? `: ${green.checks.join(", ")}` : green.detail ? `: ${green.detail}` : ""}. Retry the same key once checks are green.` }), { attempt, refuse: true, deadlineAt });
+        error: `The requested revision is not green (${green.state})${green.checks?.length ? `: ${green.checks.join(", ")}` : green.detail ? `: ${green.detail}` : ""}.${budget.pauseDetail()} Retry the same key once checks are green.` }), { attempt, refuse: true, budget });
       const health = await this.deps.hostHealth().catch(() => null);
       const current = await this.decide();
       if (current.record?.launcher.pid !== record.launcher.pid || current.record.launcher.startIdentity !== record.launcher.startIdentity) throw new Error("The launcher changed during deployment admission");
@@ -2447,7 +2447,7 @@ export class SelfUpdateService {
           throw error;
         }
         return { state: "accepted" as const, deploymentId, revision: target, replayed: false };
-      }, { attempt, retireOnBusy: "deployment", deadlineAt });
+      }, { attempt, retireOnBusy: "deployment", budget });
       for (;;) {
         const receipt = await admit();
         if (receipt.state !== "busy" || !("holder" in receipt)) return receipt;
@@ -2468,10 +2468,10 @@ export class SelfUpdateService {
       return checkoutAdmission(this.deps.dir, { ...request, reconcileOnly: true }, authorize,
         (): never => { throw new Error("Reconciliation cannot admit a deployment"); }, { attempt, closeError: error });
     });
-    const bounded = Promise.race([running, timeout]);
+    const bounded = Promise.race([running, timeout.promise]);
     this.deploying = bounded;
     try { return await bounded; } finally {
-      if (timer !== undefined) clearTimeout(timer);
+      stopWatching();
       if (this.deploying === bounded) this.deploying = null;
     }
   }

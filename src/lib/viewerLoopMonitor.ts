@@ -40,6 +40,7 @@ export type ViewerOperation = "pipelines.from-conversation.preview" | "pipelines
   | "prototype.publish" | "prototype.copy" | "prototype.state" | "prototype.delivery" | "prototype.telegram"
   | "attention.finished-cleanup" | "attention.finished-cleanup.archive" | "attention.reconcile" | "temp.sweep" | "forge.auto-merge" | "forge.sweep" | "forge.app-connect"
   | "agents.reconcile"
+  | "self-update.deployment-checks"
   | "hosts.retirement" | "self-update.retention" | "spawn-notice.prune" | "delivery-progress.restore" | "delivery-progress.prune"
   | "resources.read" | "seat.panel" | "seat.transcript" | "attention.read" | "pipelines.revalidate" | "runtime-journal.receipt-sweep"
   | "done.sweep" | "done.media" | "done.frame-source" | "secret-requests.sweep"

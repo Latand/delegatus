@@ -2,21 +2,31 @@ import { expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { checkoutAdmission } from "./deploymentAdmission";
+import { checkoutAdmission, DeploymentAdmissionBudget } from "./deploymentAdmission";
 import { saveCheckoutDeployment } from "./deployments";
 import type { ViewerDeploymentStatus } from "@/lib/runtime/contracts";
 
 const SHA = "a".repeat(40);
-test("a callback that reaches the admission fence after its deadline closes the key without admitting", async () => {
+test("a deadline at the final fence retires only the expired generation", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "checkout-admission-deadline-"));
   const request = { revision: SHA, idempotencyKey: "expired-admission-deadline" };
   let effects = 0;
   try {
-    await expect(checkoutAdmission(directory, request, undefined, () => ++effects, { deadlineAt: Date.now() - 1 }))
-      .rejects.toMatchObject({ code: "deploy_not_admitted" });
-    await expect(checkoutAdmission(directory, request, undefined, () => ++effects))
-      .rejects.toMatchObject({ code: "deploy_not_admitted" });
+    let now = 0;
+    const budget = new DeploymentAdmissionBudget(() => now);
+    now += 12_800;
+    expect(budget.expired()).toBe(false);
+    for (let tick = 1; tick < 99; tick++) {
+      now += 100;
+      expect(budget.expired()).toBe(false);
+    }
+    now += 100;
+    await expect(checkoutAdmission(directory, request, undefined, () => ++effects, { attempt: 0, budget }))
+      .rejects.toMatchObject({ code: "deploy_admission_timeout", message: expect.stringContaining("12700 ms of server pause") });
+    await expect(checkoutAdmission(directory, request, undefined, () => ++effects, { attempt: 0 }))
+      .rejects.toMatchObject({ code: "deploy_attempt_superseded" });
     expect(effects).toBe(0);
+    expect(await checkoutAdmission(directory, request, undefined, attempt => attempt)).toBe(1);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { candidateArtifactExternalId, CANDIDATE_ARTIFACT_CHECK } from "@/runtime-host/candidateArtifactEvidence";
 import { binding, passingArtifact } from "@/runtime-host/fixtures/candidateArtifactEvidence";
 import { GreenReader } from "./green";
+import { CANONICAL_REMOTE } from "./git";
 
 const SHA = "a".repeat(40);
 const HEAD = "b".repeat(40);
@@ -106,7 +107,7 @@ describe("green merge evidence", () => {
       targetRuns, requiredChecks: [{ context: "runtime-gate", app_id: 15368 }, { context: "typecheck", app_id: 15368 }] });
     expect(await h.subject.read("github.com/latand/delegatus", "main", SHA, "/checkout", undefined, true, "exact-deploy"))
       .toMatchObject({ state: "pending", checks: ["runtime-gate", "typecheck"], total: 2 });
-    expect(h.calls).toContain(`https://api.github.com/repos/latand/delegatus/commits/${SHA}/check-runs?per_page=100`);
+    expect(h.calls.some(url => url.includes(`/commits/${SHA}/check-runs?`))).toBe(true);
     h.advance(91 * 60_000);
     expect(await h.subject.read("github.com/latand/delegatus", "main", SHA, "/checkout", undefined, true, "exact-deploy"))
       .toMatchObject({ state: "pending", checks: ["runtime-gate", "typecheck"] });
@@ -150,6 +151,35 @@ describe("green merge evidence", () => {
       .toMatchObject({ state: "red", detail: "runtime-gate", checks: ["runtime-gate", "typecheck"] });
   });
 
+  for (const policy of ["exact-deploy", "manual-update", "managed-update", "automatic"] as const) {
+    const run = (id: number, result: string) => ({
+      id, name: "audit", app: { id: 15368 },
+      ...(["queued", "in_progress"].includes(result) ? { status: result, conclusion: null }
+        : { status: "completed", conclusion: result }),
+    });
+    const check = async (runs: Record<string, unknown>[]) => {
+      const h = reader({ requiredChecks: [{ context: "audit", app_id: 15368 }], runs });
+      const verdict = await h.subject.read(CANONICAL_REMOTE, "main", SHA, "mirror", undefined, true, policy);
+      return { verdict, url: new URL(h.calls.find(url => url.includes("/check-runs"))!) };
+    };
+    test.each(["queued", "in_progress", "cancelled"])(`${policy} keeps success across a %s repeat`, async repeat => {
+      const { verdict, url } = await check([run(4, repeat), run(1, "failure"), run(3, "success")]);
+      expect(verdict).toMatchObject({ state: "green", done: 1, total: 1 });
+      expect(url.searchParams.get("filter")).toBe("all");
+    });
+    test.each(["queued", "in_progress", "cancelled"])(`${policy} waits without success after %s`, async repeat => {
+      const { verdict } = await check([run(4, repeat), { ...run(3, "success"), app: { id: 999 } }]);
+      expect(verdict).toMatchObject({ state: "pending", checks: ["audit"], done: policy === "automatic" ? 1 : 0 });
+    });
+    test(`${policy} keeps the newer failure across unfinished and cancelled repeats`, async () => {
+      const { verdict } = await check([run(4, "queued"), run(2, "failure"), run(3, "cancelled"), run(1, "success")]);
+      expect(verdict).toMatchObject({ state: "red", detail: "audit", checks: ["audit"] });
+    });
+    test(`${policy} cannot borrow a success from a different commit`, async () => {
+      const { verdict } = await check([run(1, "queued"), { ...run(2, "success"), head_sha: TREE }]);
+      expect(verdict).toMatchObject({ state: "pending", checks: ["audit"] });
+    });
+  }
   test("a queued rerun supersedes an older failure before it has a start time", async () => {
     const h = reader({ required: ["build", "privacy"], runs: [
       { id: 12, name: "build", status: "queued", conclusion: null, started_at: null, app: { id: 15368 } },
@@ -176,11 +206,11 @@ describe("green merge evidence", () => {
     expect(await h.subject.read("github.com/example/project", "main", SHA, "/checkout")).toMatchObject(
       conclusion === "failure" ? { state: "red", detail: "newcomer" } : { state: "green" },
     );
-    expect(h.calls).toContain(`https://api.github.com/repos/example/project/commits/${HEAD}/check-runs?per_page=100`);
+    expect(h.calls.some(url => url.includes(`/commits/${HEAD}/check-runs?`))).toBe(true);
     expect(h.calls.some(url => url.includes(`/commits/${SHA}/check-runs`))).toBe(false);
   });
 
-  test.each([null, -1, 15368])("a cancelled required check remains red (app binding: %s)", async appId => {
+  test.each([null, -1, 15368])("a cancelled required check waits for a result (app binding: %s)", async appId => {
     const h = reader({
       ...(appId === null ? { required: ["newcomer"] } : { requiredChecks: [{ context: "newcomer", app_id: appId }] }),
       runs: [
@@ -188,7 +218,7 @@ describe("green merge evidence", () => {
         { name: "newcomer", status: "completed", conclusion: "cancelled", app: { id: 15368 } },
       ],
     });
-    expect(await h.subject.read("github.com/example/project", "main", SHA, "/checkout")).toMatchObject({ state: "red", detail: "newcomer" });
+    expect(await h.subject.read(CANONICAL_REMOTE, "main", SHA, "mirror")).toMatchObject({ state: "pending", detail: "newcomer" });
   });
 
   test.each([false, true])("the next deploy read sees a successful rerun after red (previous green: %s)", async previousGreen => {
@@ -306,25 +336,33 @@ describe("green merge evidence", () => {
       return Response.json(body);
     };
     const subject = new GreenReader({ fetch: fetcher as typeof fetch, treeOf: async () => TREE, now: () => 1000 });
-    expect((await subject.read("github.com/Latand/delegatus", "main", SHA, "/checkout")).state).toBe("green");
+    const read = () => subject.read(CANONICAL_REMOTE, "main", SHA, "mirror", undefined, true);
+    expect((await read()).state).toBe("green");
     expect(calls.some(url => url.includes(`/commits/${SHA}/check-runs`))).toBe(true);
     expect(calls.some(url => url.includes(`/commits/${HEAD}/check-runs`))).toBe(false);
     for (const conclusion of ["skipped", "neutral", "failure"]) {
       runs[0]!.conclusion = conclusion;
-      expect((await subject.read("github.com/Latand/delegatus", "main", SHA, "/checkout", undefined, true)).state).not.toBe("green");
+      expect((await read()).state).not.toBe("green");
     }
     runs[0]!.conclusion = "success";
     runs[0]!.app.id = 999;
-    expect((await subject.read("github.com/Latand/delegatus", "main", SHA, "/checkout", undefined, true)).state).not.toBe("green");
+    expect((await read()).state).not.toBe("green");
     runs[0]!.app.id = 15368;
     for (const [key, value] of [["path", ".github/workflows/other.yml"], ["head_sha", HEAD], ["event", "pull_request"], ["check_suite_id", 78]] as const) {
       const original = workflow[key];
       Object.assign(workflow, { [key]: value });
-      expect((await subject.read("github.com/Latand/delegatus", "main", SHA, "/checkout", undefined, true)).state).not.toBe("green");
+      expect((await read()).state).not.toBe("green");
       Object.assign(workflow, { [key]: original });
     }
     workflows.push({ ...workflow, id: 2, created_at: "2026-01-02T00:00:00Z", status: "in_progress", conclusion: "" });
-    expect((await subject.read("github.com/Latand/delegatus", "main", SHA, "/checkout", undefined, true)).state).toBe("pending");
+    expect((await read()).state).toBe("green");
+    Object.assign(workflows[1]!, { status: "completed", conclusion: "cancelled" });
+    expect((await read()).state).toBe("green");
+    workflows[1]!.conclusion = "failure";
+    expect((await read()).state).toBe("red");
+    workflows.shift();
+    workflows[0]!.conclusion = "cancelled";
+    expect((await read()).state).toBe("pending");
   });
 
   test("neutral checks are green; absent checks are not; a missing required context waits", async () => {
