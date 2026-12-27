@@ -18,6 +18,8 @@ import { type RuntimeHostClient } from "./client";
 import type { StructuredStartupDependencies } from "./startup";
 import { bindStructuredDeliveryQueue } from "./structuredDeliveryController";
 import { enqueueStructuredMessage } from "./structuredMessageDelivery";
+import { interruptionObligationDirectory, interruptionObligationStore } from "./interruptionObligations";
+import { addStructuredRestartConversation, projectHostedRestart, waitFor } from "./startupRecipient.fixture";
 import { restartCutEvidenceHolds, restartCutEvidenceUnresolved } from "./restartCutHold";
 
 const { adoptStructuredHostsAtStartup, structuredStartupDeferral } = await import(
@@ -109,6 +111,91 @@ test("one blocked row completes boot and sixty subsequent admissions reuse it", 
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test.each(["delivered", "rejected"] as const)("a pending send on a row retry holds the continuation without decoding unrelated owners until %s", async outcome => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-retry-owners-"));
+  let owners = 0;
+  const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, {
+    sqliteMode: "sqlite",
+    onSqliteRowPayloadRead(collection, count) { if (collection === "deliveryOperationOwners") owners += count; },
+  });
+  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
+  const scheduled: { callback: () => void; delay: number }[] = [];
+  setSystemTime(new Date("2026-10-19T00:00:00Z"));
+  try {
+    const other = registry.ensureConversation("claude", path.join(directory, "other.jsonl"), null);
+    for (let index = 0; index < 64; index++) {
+      const row = registry.holdDelivery(other.id, "old message", `old-send-${index}`);
+      registry.recordDeliveryOutcome(row.id, "delivered");
+    }
+    expect(registry.archiveInactiveRows(500)).toBeGreaterThanOrEqual(64);
+    const sessionId = ["f2000000", "0000", "4000", "8000", "000000000075"].join("-");
+    const hostKey = `claude:${sessionId}`;
+    const { conversation, artifactPath } = addStructuredRestartConversation(registry, directory, {
+      engine: "claude", sessionId, status: "idle", turn: "idle",
+    });
+    const store = interruptionObligationStore(interruptionObligationDirectory(registry.filename));
+    const { obligation } = store.record({
+      engine: "claude", conversationId: conversation.id, path: artifactPath, hostKey,
+      claimEpoch: 3, turnRef: "cut-turn", owner: null, seat: null, checkpoint: { lastEventAt: null, lastEventKind: null },
+      boundary: "release-cut", reason: "viewer-release", recordedAt: new Date(Date.now() - 2_000).toISOString(),
+    });
+    projectHostedRestart(journal, "claude", conversation.id, sessionId, directory, artifactPath);
+    const operationId = "pending-follow-up";
+    journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
+      conversationId: conversation.id, text: "follow up", policy: "queue" });
+    const ledger = createFakeDeliveryLedger();
+    const host = Object.assign(new FakeEngineHost(ledger), { onStateChange: () => () => {} });
+    let available = false;
+    const retries = startupRowRetries(registry);
+    // Keep the journal send in flight until the test supplies its outcome.
+    const client = runtimeJournalClient(journal);
+    client.effectBatch = async (kinds, after) => available ? journal.effectBatch(100, kinds, after) : [];
+    // Distinguish the row timer from the one-second evidence probe.
+    await retries.failed(hostKey, "incumbent-owned", Date.now() + 500);
+    const boot = () => adoptStructuredHostsAtStartup({
+      registry, client, interruptions: store, orchestratorSeats: () => [],
+      refreshTranscriptState: async () => {}, pipelineEvidence: () => ({ settled: new Set(), deferred: new Set() }),
+      adopt: async () => [], adoptClaude: async () => available ? [{ key: { engine: "claude", sessionId }, host: host as never }] : [],
+      schedule: (callback, delay) => { scheduled.push({ callback, delay }); return {}; },
+    });
+    await boot();
+    const retry = (delay: number) => {
+      const timer = scheduled.find(task => task.delay === delay);
+      expect(timer).toBeDefined();
+      setSystemTime(Date.now() + delay);
+      timer!.callback();
+    };
+    owners = 0;
+    retry(1_500);
+    await waitFor(() => retries.get(hostKey)?.attempts === 2 && scheduled.some(task => task.delay === 2_000), 2_000);
+    expect(retries.get(hostKey)?.attempts).toBe(2);
+    expect(store.list().find(row => row.id === obligation.id)?.state).toBe("owed");
+    expect(ledger.writes).toHaveLength(0);
+    expect(owners).toBe(0);
+
+    // Only a proven pre-dispatch failure leaves this turn needing a continuation.
+    if (outcome === "rejected") journal.transitionOperation(operationId, "rejected", { reason: "fenced before execution" });
+    else journal.transitionOperation(operationId, "delivered", { turnId: "follow-up" });
+    available = true;
+    retry(2_000);
+    await waitFor(() => !retries.get(hostKey) && (outcome === "delivered" || ledger.writes.length > 0), 2_000);
+    await boot();
+    const cut = store.list().find(row => row.id === obligation.id);
+    if (outcome === "delivered") {
+      expect(cut?.state).toBe("discharged");
+      expect(ledger.writes).toHaveLength(0);
+    } else {
+      expect(ledger.writes.map(write => write.id)).toEqual([cut?.operationId]);
+    }
+  } finally {
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    journal.close();
+    registry.close();
+    setSystemTime();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}, 15_000);
 
 test("a scheduled row retry releases the completed startup pass snapshot", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-startup-retry-retention-"));
