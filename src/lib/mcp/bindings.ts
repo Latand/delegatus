@@ -10598,12 +10598,11 @@ export function viewerMcpBindings(
     conversation_messages: reads.conversation_messages,
     close_deployment_work: Object.assign(
       async (args: McpToolArgs, context?: McpToolCallContext) => {
-        context?.assertCaller?.();
         const writer = deploymentWorkWriter(domainDependencies);
         const result = closeDeploymentWork(statePath("self-update"), {
           deploymentId: required(args, "deploymentId"), rowId: required(args, "rowId"),
           reason: hardenedRedact(required(args, "reason")), clientRequestId: requestId(args), writer,
-        });
+        }, context?.assertCaller);
         if ("error" in result) throw new McpToolRefusal(result.error, { code: "deployment_work_refused", retryable: false });
         return result;
       },
@@ -10611,7 +10610,7 @@ export function viewerMcpBindings(
         authorizeReceipt: () => {
           const writer = deploymentWorkWriter(domainDependencies);
           return () => {
-            const current = deploymentWorkWriter(domainDependencies);
+            const current = runWithMcpCallerResolution(() => deploymentWorkWriter(domainDependencies));
             if (current.kind !== writer.kind || current.conversationId !== writer.conversationId) {
               throw new McpToolRefusal("Deployment work caller changed", { code: "deployment_work_refused", retryable: false });
             }

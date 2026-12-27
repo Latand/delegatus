@@ -47,7 +47,7 @@ type CloseWork = Pick<NonNullable<WorkRow["closure"]>, "rowId" | "clientRequestI
 
 /** The MCP binding supplies the authenticated writer. Serialize with deadline
  * settlement and late recovery. Never change serving status or the journal. */
-export function closeDeploymentWork(directory: string, input: CloseWork):
+export function closeDeploymentWork(directory: string, input: CloseWork, assertCaller?: () => void):
   { error: string } | { deploymentId: string; rowId: string; state: "closed"; reason: string; closedAt: string } {
   const { deploymentId, rowId, clientRequestId, writer } = input;
   const reason = input.reason.trim();
@@ -66,13 +66,20 @@ export function closeDeploymentWork(directory: string, input: CloseWork):
       if (prior.closure.rowId !== rowId || prior.reason !== reason || prior.state !== "closed") {
         return { error: "Closure request already used for a different decision" };
       }
+      assertCaller?.();
       return { deploymentId, rowId, state: "closed", reason, closedAt: prior.closure.at };
     }
     const row = report.rows.find((item, index) => (item.state === "owed" || item.state === "given_up")
       && workRowId(report, item, index) === rowId);
     if (!row || row.state !== "owed" && row.state !== "given_up") return { error: "Deployment work row changed or already settled" };
-    const stageOnly = row.hostKey === null && !!row.stage && !row.process && !row.obligationId;
-    if (!stageOnly && !recordedProcessGone(row)) return { error: "The recorded process may still be alive" };
+    // A lost binding leaves the stage and its engine in separate census rows.
+    // Check every possible owner, even one whose own row has already settled.
+    const hosts = row.hostKey === null && row.stage && !row.process && !row.obligationId
+      ? report.rows.filter(host => host.hostKey && (host.hostKey === row.attemptKey || row.conversationId
+        && (host.conversationId === row.conversationId || host.historicalConversationId === row.conversationId)))
+      : [row];
+    if (!hosts.length || !hosts.every(recordedProcessGone)) return { error: "The recorded process may still be alive" };
+    assertCaller?.();
     const closedAt = new Date().toISOString();
     row.closure = { rowId, clientRequestId, writer, at: closedAt, previous: { state: row.state, reason: row.reason } };
     row.state = "closed";

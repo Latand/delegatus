@@ -78,7 +78,7 @@ export interface WorkEvidence {
   cutsFinal?(): boolean;
 }
 
-export type WorkObservation = Partial<Pick<WorkRow, "backfill" | "obligationId" | "watching" | "stage" | "owner" | "state" | "reason">> & { working?: true };
+export type WorkObservation = Partial<Pick<WorkRow, "backfill" | "obligationId" | "watching" | "stage" | "owner" | "state" | "reason">> & { workingFrom?: string };
 
 /** The dispatching process records demotion. Its first successor records
     startup recognition when the native launcher stopped the old Viewer directly. */
@@ -318,7 +318,7 @@ export class CheckoutWorkObserver {
       observation = this.evidence.read(row, Date.parse(report.cutAt), next, report.generation !== generation);
     } catch { observation = { reason: "Recovery evidence is unavailable" }; }
     // A failed automatic send does not rule out a manual continuation.
-    if (observation.working || observation.state && observation.state !== "given_up" || row.watching && !observation.obligationId
+    if (observation.workingFrom || observation.state && observation.state !== "given_up" || row.watching && !observation.obligationId
       || from === null || !this.evidence.progress) return observation;
     const until = Math.min(next, this.now() + 1);
     const remaining = Math.min(SAMPLE_MS, budgetEnd - this.now());
@@ -368,6 +368,7 @@ export class CheckoutWorkObserver {
       // Preserve a definitive failure when its journal entry expires or a
       // read is unavailable. A bound cut can still acquire an owner or fail.
       if (evidence.state === "closed" || evidence.state === "recovered" || evidence.state === "given_up"
+        || evidence.state === "not_interrupted" && row.state === "owed" && row.parkedAtCut && !row.obligationId && !report.discoveryOpen
         || row.state === "owed" && evidence.obligationId) Object.assign(row, evidence);
       else if (evidence.backfill) row.backfill = evidence.backfill;
     }
@@ -385,7 +386,7 @@ export class CheckoutWorkObserver {
     const markerVersion = fileToken(marker);
     const { verdict: last, nextCutAt } = readPending(this.dir, id);
     const deadline = Date.parse(last.deadlineAt);
-    const expire = () => workAtDeadline(this.dir, id, last).settledAt ? null : 1000;
+    const expire = () => workAtDeadline(this.dir, id, last, this.evidence).settledAt ? null : 1000;
     if (this.now() >= deadline) return expire();
     const file = join(this.dir, inventoryName(id));
     const version = fileToken(file);
@@ -402,9 +403,9 @@ export class CheckoutWorkObserver {
         if (this.now() >= deadline) return expire();
         if (row.state !== "owed") continue;
         const result = this.recovery(row, report, Math.min(nextCutAt ?? Infinity, deadline), from, budgetEnd);
-        const { working, ...evidence } = result instanceof Promise ? await result : result;
+        const { workingFrom, ...evidence } = result instanceof Promise ? await result : result;
         if (result instanceof Promise && (!this.active || fileToken(marker) !== markerVersion)) return null;
-        Object.assign(row, evidence, { workingAt: working ? this.now() : undefined });
+        Object.assign(row, evidence, { workingAt: workingFrom ? this.now() : undefined });
       }
       if (!report.discoveryOpen && report.rows.every(row => row.state !== "owed") && (this.evidence.cutsFinal?.() ?? true)) report.settledAt = new Date(this.now()).toISOString();
     }

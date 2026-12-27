@@ -83,11 +83,13 @@ function fixture(hosts: CutIdentity[], clock = { now: start }) {
   };
   const deploy = (id: string, rollback = false) => {
     const { apply, launcher } = dispatch(id);
-    deploymentHandoff(dir)!.close(true);
+    const handoff = deploymentHandoff(dir)!;
+    handoff.close(true);
     const successor = new ApplyController(dir);
     const error = rollback ? { kind: "fell-back" as const, revision: "aaaaaaa", detail: "The candidate failed to start" } : null;
     expect(successor.observe({ ...launcher, launcher: { ...launcher.launcher, requestId: apply.current!.requestId, error } }, true, clock.now))
       .toBe(rollback ? "failed" : "done");
+    return handoff;
   };
   const record = (n: number, patch: { engine?: "codex" | "claude"; hostKey?: string; claimEpoch?: number; answeredBy?: string; stage?: CutIdentity["stage"]; boundary?: string } = {}) => {
     const item = host(n);
@@ -119,7 +121,7 @@ function stageHost(n: number, pipelineId: string, stageId: string, attempt: numb
   return { ...host(n), stage: { pipelineId, stageId, attempt }, owner: "pipeline controller", watching: true };
 }
 
-test.each(["paused", "needs_decision", "lost", "cut", "new decision"] as const)(
+test.each(["paused", "needs_decision", "lost", "cut", "late", "late cut", "new decision"] as const)(
   "a successor checks parked stage custody before settling the report (%s)", async scenario => {
     const item = stageHost(1, "lane", "build", 1);
     const f = fixture([item]);
@@ -137,9 +139,11 @@ test.each(["paused", "needs_decision", "lost", "cut", "new decision"] as const)(
           conversationId: item.conversationId }] }] } as Pipeline;
       f.stages.push(lane);
       const id = "checkout-parked";
-      f.deploy(id);
+      const handoff = f.deploy(id);
       lane.state = "needs_decision";
       lane.runs[0].attempts[0].state = "needs_decision";
+      const late = scenario === "late" || scenario === "late cut";
+      if (late) f.startup.recognized = f.startup.complete = false;
       if (scenario === "cut") {
         f.record(1, { stage: item.stage, hostKey: item.hostKey });
       }
@@ -150,7 +154,17 @@ test.each(["paused", "needs_decision", "lost", "cut", "new decision"] as const)(
       const observer = f.reader({ ...f.evidence, read: (row, at, next) => f.evidence.read(row, at, next, true) });
       observer.start();
       await observer.sample();
-      const survived = scenario === "paused" || scenario === "needs_decision";
+      if (late) {
+        const cut = scenario === "late cut" ? f.record(1, { stage: item.stage, hostKey: item.hostKey }) : null;
+        if (cut) handoff.onCut(cut);
+        f.clock.now += PROTECTED_WORK_BUDGET_MS;
+        expect(f.status(id).protectedWork).toMatchObject({ owed: 1, givenUp: 0 });
+        if (cut) expect(f.inventory(id).rows[0].obligationId).toBe(cut.id);
+        f.startup.recognized = f.startup.complete = true;
+        f.clock.now++;
+        await observer.sample();
+      }
+      const survived = scenario === "paused" || scenario === "needs_decision" || scenario === "late";
       expect(f.inventory(id).rows[0].state).toBe(survived ? "not_interrupted" : "given_up");
       expect(f.status(id).protectedWork).toMatchObject(survived
         ? { state: "recovered", givenUp: 0, owed: 0, recovered: 0, items: [] }
@@ -324,7 +338,8 @@ test.each(engines)("a parked %s attempt that a retry releases after the deployme
 });
 
 test.each((["turn", "wakeup"] as const).flatMap(evidence =>
-  (["holds", "stops", "parks", "delivers", "reports", "goes unobserved"] as const).map(outcome => [evidence, outcome] as const)))(
+  (["holds", "stops", "parks", "delivers", "reports", "goes unobserved", "cut", "fails",
+    "fails at deadline", "stops after sample", "controller"] as const).map(outcome => [evidence, outcome] as const)))(
   "a restored stage with a fresh %s stays owed until its outcome is known (%s)", async (evidence, outcome) => {
     const item = stageHost(1, "lane", "visual", 1);
     const f = fixture([item]);
@@ -335,7 +350,10 @@ test.each((["turn", "wakeup"] as const).flatMap(evidence =>
       f.stages.push({ id: "lane", state: "running", cursor: { stageId: "visual" },
         runs: [{ stageId: "visual", attempts: [{ n: 1, state: "running", conversationId: item.conversationId }] }] } as Pipeline);
       const id = "checkout-wait";
-      f.deploy(id);
+      const handoff = f.deploy(id);
+      if (outcome === "controller") handoff.onCut(f.record(1, {
+        engine: "claude", hostKey: item.hostKey, stage: item.stage, answeredBy: STAGE_CUT_RESOLUTION,
+      }));
       const lane = f.stages[0], attempt = lane.runs[0].attempts[0];
       attempt.restoreContinuation = { cutAt: iso(start), conversationId: item.conversationId!,
         transcriptPath: "visual", count: 1, promptBoundary: 1, requestedAt: iso(start), deadline: iso(start + 180000),
@@ -350,6 +368,7 @@ test.each((["turn", "wakeup"] as const).flatMap(evidence =>
         openedAt: iso(f.clock.now), since: iso(f.clock.now), until: iso(f.clock.now + PROTECTED_WORK_BUDGET_MS),
         silentSince: start + 1, tasks: [{ id: "scheduled", kind: "wakeup" }],
       };
+      await initializeRecipientInterruptionIndex(f.cuts);
       const observer = f.reader();
       observer.start();
       await observer.sample();
@@ -366,10 +385,26 @@ test.each((["turn", "wakeup"] as const).flatMap(evidence =>
       if (outcome === "delivers") f.deliver(item.conversationId!, "restore-visual");
       if (outcome === "reports") attempt.report = { at: iso(f.clock.now) } as PipelineStageAttempt["report"];
       await observer.sample();
+      if (outcome === "cut" || outcome === "fails" || outcome === "fails at deadline") {
+        const cut = f.record(1, { engine: "claude", hostKey: item.hostKey, stage: item.stage });
+        if (outcome !== "fails at deadline") handoff.onCut(cut);
+        if (outcome !== "cut") {
+          interruptionObligationStore(f.cuts).update(cut.id, { state: "failed", resolvedAt: iso(f.clock.now) });
+          if (outcome === "fails at deadline") f.clock.now = start + PROTECTED_WORK_BUDGET_MS;
+          await observer.sample();
+          expect(f.status(id).protectedWork).toMatchObject({ givenUp: 1, items: [{ reason: "The interruption continuation failed" }] });
+          return;
+        }
+      }
+      if (outcome === "stops after sample") {
+        turn(null);
+        delete attempt.backgroundWait;
+      }
       const settled = outcome === "delivers" || outcome === "reports";
       expect(f.status(id).protectedWork!.recovered).toBe(settled ? 1 : 0);
       f.clock.now = start + PROTECTED_WORK_BUDGET_MS;
-      expect(f.status(id).protectedWork).toMatchObject(settled || outcome === "holds"
+      if (outcome !== "cut") await observer.sample();
+      expect(f.status(id).protectedWork).toMatchObject(settled || outcome === "holds" || outcome === "controller"
         ? { state: "recovered", recovered: 1, owed: 0, givenUp: 0 }
         : { state: "needs_decision", recovered: 0, owed: outcome === "parks" ? 0 : 1, givenUp: outcome === "parks" ? 1 : 0,
           items: [{ conversationId: item.conversationId, stage: item.stage }] });
@@ -1426,7 +1461,8 @@ test("replacing or refusing a prepared census removes both private copies", () =
 });
 
 const { closeDeploymentWork } = deploymentActions;
-const exited = () => ({ ...captureProcessIdentity(process.pid), startIdentity: "previous-process" });
+const exited = () => ({ ...captureProcessIdentity(process.pid), startIdentity: process.platform === "darwin"
+  ? `${process.pid}:1:000000` : `${process.pid}:1` });
 const writer = { kind: "seat" as const, conversationId: "conversation_seat" };
 
 test.each(["sample", "deadline", "late"] as const)("a dead unbound host closes with historical ownership at %s", async path => {
@@ -1465,7 +1501,10 @@ test.each(["sample", "deadline", "late"] as const)("a dead unbound host closes w
 
 test("automatic and manual closure both refuse live, uncertain and malformed host identities", async () => {
   const live = captureProcessIdentity(process.pid);
-  const hosts = [live, { ...live, startIdentity: null }, null, { ...live, pid: 0 }, { ...live, startIdentity: "" }]
+  const absent = { ...live, pid: 0x7fffffff, startIdentity: null };
+  const hosts = [live, { ...live, bootEpoch: "unrecognized" }, { ...absent, bootEpoch: null },
+    ...(process.platform === "linux" ? [{ ...absent, bootEpoch: live.bootEpoch?.replace(/:pidns:.+$/, ":pidns:pid:[1]") }] : []),
+    { ...live, startIdentity: "unrecognized" }, { ...live, startIdentity: null }, null, { ...live, pid: 0 }, { ...live, startIdentity: "" }]
     .map((process, i) => ({ ...host(i), process, conversationId: null }));
   const f = fixture(hosts);
   const id = "checkout-live";
@@ -1524,3 +1563,22 @@ test("a reasoned closure fences late evidence, survives reload and leaves indepe
   rmSync(compactFile(f.dir, id));
   expect(f.status(id).protectedWork).toEqual(after);
 });
+
+test.each(["live", "unknown", "missing", "exited", "historical"] as const)(
+  "a stage without a binding checks the captured engine before closing (%s)", scenario => {
+    const id = "checkout-stage";
+    const conversationId = "conversation_stage";
+    const f = fixture(scenario === "missing" ? [] : [{ ...host(1), conversationId: null, process: scenario === "unknown" ? null
+      : scenario === "exited" ? exited() : captureProcessIdentity(process.pid),
+      historicalConversationId: scenario === "historical" ? conversationId : undefined }]);
+    f.stages.push({ id: "lane", state: "running", cursor: { stageId: "build" },
+      runs: [{ stageId: "build", attempts: [{ n: 1, state: "running", conversationId,
+        effectiveRole: { engine: "codex" }, sessionId: scenario === "historical" ? null : "host-1" }] }] } as Pipeline);
+    f.deploy(id);
+    f.clock.now += PROTECTED_WORK_BUDGET_MS;
+    const stage = f.status(id).protectedWork!.items.find(row => row.stage)!;
+    const result = closeDeploymentWork(f.dir, { deploymentId: id, rowId: stage.rowId!, writer,
+      clientRequestId: "close-stage", reason: "Reviewed" });
+    expect(result).toMatchObject(scenario === "exited" ? { state: "closed" } : { error: "The recorded process may still be alive" });
+    expect(f.inventory(id).rows.find(row => row.stage)?.state).toBe(scenario === "exited" ? "closed" : "owed");
+  });

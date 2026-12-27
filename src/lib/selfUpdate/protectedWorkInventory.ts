@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { join } from "node:path";
 import type { TailBackfill } from "@/lib/scanner/activity";
-import { processIdentityProvenDead, type ProcessIdentity } from "@/lib/processIdentity";
+import { processIdentityProvenDead, systemBootEpoch, type ProcessIdentity } from "@/lib/processIdentity";
 import type { DeploymentWorkItem, DeploymentWorkVerdict } from "@/lib/runtime/contracts";
 
 export const PROTECTED_WORK_BUDGET_MS = 5 * 60_000;
@@ -44,14 +44,18 @@ export interface WorkRow extends CutIdentity {
   reason: string;
 }
 
-/** Reject malformed identities before probing. The kernel probe treats invalid
- * PIDs and mismatched start tokens as exits. */
+/** PID absence and reuse are evidence only in the captured process domain.
+ * A malformed token must not look like a different process at the same PID. */
 export function recordedProcessGone(row: Readonly<WorkRow>) {
   const identity = row.process;
-  return !!identity && Number.isSafeInteger(identity.pid) && identity.pid > 0 && identity.pid <= 0x7fffffff
-    && (identity.startIdentity === null || typeof identity.startIdentity === "string" && !!identity.startIdentity.trim())
-    && (identity.bootEpoch == null || typeof identity.bootEpoch === "string")
-    && processIdentityProvenDead(identity);
+  if (!identity?.bootEpoch || identity.bootEpoch !== systemBootEpoch()) return false;
+  const { pid, startIdentity } = identity;
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;
+  if (startIdentity !== null) {
+    const format = process.platform === "darwin" ? /^\d+:\d+:\d{6}$/ : /^\d+:\d+$/;
+    if (typeof startIdentity !== "string" || !startIdentity.startsWith(`${pid}:`) || !format.test(startIdentity)) return false;
+  }
+  return processIdentityProvenDead(identity);
 }
 
 export function deadUnboundHost(row: Readonly<WorkRow>) {

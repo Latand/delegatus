@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { DeploymentWorkVerdict } from "@/lib/runtime/contracts";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { FileTransactionAdmissionError, withFileTransactionAttempt } from "@/lib/state/fileTransaction";
+import { checkoutWorkEvidence } from "./protectedWorkEvidence";
 import { SAMPLE_MS, deadUnboundHost, inventoryName, readInventory, summarizeInventory, validWorkItems, type CutIdentity, type WorkInventory } from "./protectedWorkInventory";
 
 export const pendingDirectory = (dir: string) => join(dir, "protected-work", "pending");
@@ -50,7 +51,7 @@ export function saveObservation(dir: string, id: string, report: WorkInventory) 
 
 /** All terminal readers and the sampler use the same per-deployment writer.
     A busy reader returns the last observing receipt and retries on its next read. */
-export function workAtDeadline(dir: string, id: string, last: DeploymentWorkVerdict) {
+export function workAtDeadline(dir: string, id: string, last: DeploymentWorkVerdict, evidence = checkoutWorkEvidence()) {
   try {
     return withFileTransactionAttempt(compactFile(dir, id), "deployment work receipt is busy", () => {
       const current = readCompact(dir, id);
@@ -72,9 +73,17 @@ export function workAtDeadline(dir: string, id: string, last: DeploymentWorkVerd
       if (!report.settledAt) {
         try { mergeHandoff(dir, report); }
         catch { report.inventoryError = "The release handoff inventory is unreadable"; }
-        // An older sight of work, from before a Viewer stopped sampling, proves nothing.
-        for (const row of report.rows) if (row.state === "owed" && (row.workingAt ?? 0) >= Date.parse(report.deadlineAt) - 2 * SAMPLE_MS) {
-          Object.assign(row, { state: "recovered", reason: "The restored stage was still at work when the window ended" });
+        // A recent sample only selects rows to recheck. A handoff or a failed
+        // continuation may have arrived after the last live turn.
+        const deadline = Date.parse(report.deadlineAt);
+        for (const row of report.rows) {
+          if (row.state !== "owed" || !row.workingAt || row.workingAt < deadline - 2 * SAMPLE_MS) continue;
+          try {
+            const { workingFrom, ...current } = evidence.read(row, Date.parse(report.cutAt), deadline, false);
+            Object.assign(row, current, workingFrom
+              ? { state: "recovered", reason: "The restored stage was still at work when the window ended" }
+              : undefined);
+          } catch { row.reason = "Recovery evidence is unavailable"; }
         }
         // A status read may reach the deadline before the sampler runs.
         for (const row of report.rows) Object.assign(row, deadUnboundHost(row));
@@ -158,7 +167,7 @@ export function mergeHandoff(dir: string, report: WorkInventory) {
       const prior = byHost.get(hostIdentity(cut))?.find(row => !row.obligationId && (!row.turnRef || !cut.turnRef || row.turnRef === cut.turnRef))
         ?? (cut.stage && byStage.get(stageIdentity(cut)));
       if (prior && !prior.obligationId) {
-        Object.assign(prior, { ...cut, turnRef: cut.turnRef ?? prior.turnRef, stage: prior.stage ?? cut.stage,
+        Object.assign(prior, { ...cut, workingAt: undefined, turnRef: cut.turnRef ?? prior.turnRef, stage: prior.stage ?? cut.stage,
           owner: prior.stage || prior.reviewer ? prior.owner : cut.owner, process: prior.process ?? cut.process });
       } else {
         report.rows.push(cut);

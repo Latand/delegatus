@@ -361,7 +361,7 @@ function stageOutcome(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: numbe
     const freshTurn = host?.activeTurnRef && host.activeTurnRef !== row.turnRef
       && resumed != null && resumed > Date.parse(restore.cutAt) && resumed < next;
     if ((freshTurn || freshWait) && host?.kind === "claude-broker" && host.process && processIdentityStatus(host.process) === "alive") {
-      return { working: true, watching: false, reason: "The restored stage is at work; its continuation is not delivered yet" };
+      return { workingFrom: restore.cutAt, watching: false, reason: "The restored stage is at work; its continuation is not delivered yet" };
     }
   }
   if (link && inWindow(link.requestedAt) && lane?.state !== "closed") return { watching: false, reason: "Awaiting the stage controller's replacement" };
@@ -382,7 +382,7 @@ function read(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next:
   // predates the cut must stay observable until the successor checks custody.
   const parked = row.parkedAtCut && row.stage && !row.obligationId;
   const ended = !row.obligationId && (stage === endedEarlier.failed || stage === endedEarlier.skipped);
-  if (stage?.working || stage?.state && !ended && !(parked && stage === decision)) return stage;
+  if (stage?.state && !ended && !(parked && stage === decision)) return stage;
   if (row.reviewer && row.reviewer.round !== null) {
     const round = ports.flow?.(row.reviewer.flowId)?.rounds.find(candidate => candidate.n === row.reviewer!.round);
     if (round?.verdict && round.reviewedAt && Date.parse(round.reviewedAt) >= cutAt && Date.parse(round.reviewedAt) < next) {
@@ -431,11 +431,11 @@ function read(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next:
     && recognized(row.hostKey)) {
     return { state: "not_interrupted", reason: "Startup found the captured turn ended before the cut" };
   }
-  if (!cut && row.watching && successor && row.hostKey && recognized(row.hostKey)) {
+  if (!cut && !row.obligationId && row.watching && successor && row.hostKey && recognized(row.hostKey)) {
     return { state: "not_interrupted", reason: "Startup found no interruption for the predecessor" };
   }
-  if (!cut) return stage ?? { reason: row.obligationId ? "The bound interruption record is unavailable"
-    : row.watching ? "Awaiting restart cut recognition" : "No recovery evidence for the captured turn" };
+  if (!cut && row.obligationId) return { reason: "The bound interruption record is unavailable" };
+  if (!cut) return stage ?? { reason: row.watching ? "Awaiting restart cut recognition" : "No recovery evidence for the captured turn" };
   const identity = { obligationId: cut.id, watching: false, stage: row.stage ?? cut.stage ?? null,
     owner: cut.stage ? "pipeline controller" as const : row.owner };
   if (cut.resolvedAt && Date.parse(cut.resolvedAt) >= next) {
@@ -446,7 +446,11 @@ function read(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next:
   }
   if (cut.state === "failed") return { ...identity, ...givenUp("The interruption continuation failed") };
   if (cut.state === "discharged") {
-    if (cut.resolution === STAGE_CUT_RESOLUTION) return { ...identity, owner: "pipeline controller", reason: stage?.reason ?? "Awaiting the stage controller's replacement" };
+    if (cut.resolution === STAGE_CUT_RESOLUTION) {
+      // The controller reserves the continuation with this exact cut time.
+      if (stage?.workingFrom === cut.recordedAt) return { ...identity, ...stage };
+      return { ...identity, owner: "pipeline controller", reason: stage?.reason ?? "Awaiting the stage controller's replacement" };
+    }
     if (cut.resolution === REVIEWER_CUT_RESOLUTION) return { ...identity, owner: "review flow", reason: "Awaiting the review flow's replacement" };
     if (cut.resolution === "its pipeline stage is already settled") return { ...identity, reason: stage?.reason ?? "The stage has no confirmed report or delivery" };
     if (["a newer message already resumed the conversation", "the captured merger turn settled"].includes(cut.resolution ?? "")) {

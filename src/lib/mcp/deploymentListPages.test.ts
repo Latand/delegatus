@@ -355,7 +355,7 @@ test("only the serving project seat and operator can close deployment rows from 
   const row = checkoutRow(1);
   const { deploymentId } = row;
   const deadlineAt = new Date(Date.parse(row.createdAt) + PROTECTED_WORK_BUDGET_MS).toISOString();
-  const dead = { ...captureProcessIdentity(process.pid), startIdentity: "previous-process" };
+  const dead = { ...captureProcessIdentity(process.pid), pid: 0x7fffffff, startIdentity: null };
   const verdict = saveObservation(dir, deploymentId, {
     deploymentId, cutAt: row.createdAt, deadlineAt, settledAt: deadlineAt, generation: "first",
     rows: (["owed", "given_up"] as const).map((state, index) => ({
@@ -379,7 +379,15 @@ test("only the serving project seat and operator can close deployment rows from 
     viewerProjects: () => ["repo-viewer"], callerProject: () => project,
   } as unknown as ViewerMcpDomainDependencies;
   const bindings = viewerMcpBindings(undefined, undefined, dependencies);
-  const tools = createMcpToolService(bindings, new MemoryMcpReceiptStore());
+  const receipts = new MemoryMcpReceiptStore();
+  const claim = receipts.claim.bind(receipts);
+  let withdraw = false;
+  receipts.claim = (...args) => {
+    const receipt = claim(...args);
+    if (withdraw) caller = { ...caller, kind: "agent" };
+    return receipt;
+  };
+  const tools = createMcpToolService(bindings, receipts);
   const status = await tools.callTool("deployment_status", { deploymentId, compact: true });
   expect(status).toMatchObject({ ok: true, deployment: { protectedWork: { state: "needs_decision" } } });
   const items = (status as unknown as { deployment: ViewerDeploymentStatus }).deployment.protectedWork!.items;
@@ -398,12 +406,27 @@ test("only the serving project seat and operator can close deployment rows from 
   project = "repo-viewer";
   expect(await close({ ...request, reason: "   ", clientRequestId: "missing" })).toMatchObject({ ok: false });
   expect(readInventory(dir, deploymentId).rows.map(item => item.state)).toEqual(["owed", "given_up"]);
+  const operator: CallerAttribution = { kind: "gateway", conversationId: "conversation_root", role: null };
+  for (const authorized of [operator, seat]) {
+    caller = authorized;
+    withdraw = true;
+    const refusal = await close({ ...request, clientRequestId: `withdraw-${caller.kind}` });
+    expect(refusal).toMatchObject({ ok: false, code: "deployment_work_refused" });
+    expect(readInventory(dir, deploymentId).rows[0].state).toBe("owed");
+  }
+  withdraw = false;
+  caller = seat;
   expect(await close(request)).toMatchObject({ ok: true, state: "closed", reason: request.reason });
   expect(await close(request)).toMatchObject({ ok: true, replayed: true });
   caller = { ...seat, kind: "agent" };
   expect(await close(request)).toMatchObject({ ok: false });
-  caller = { kind: "gateway", conversationId: "conversation_root", role: null };
-  expect(await close({ ...request, rowId: items[1].rowId, clientRequestId: "decision-two" })).toMatchObject({ ok: true });
+  caller = operator;
+  const second = { ...request, rowId: items[1].rowId, clientRequestId: "decision-two" };
+  expect(await close(second)).toMatchObject({ ok: true });
+  withdraw = true;
+  const replay = await close(second);
+  expect(replay).toMatchObject({ ok: false, code: "deployment_work_refused" });
+  expect(replay).not.toHaveProperty("closedAt");
   expect(readInventory(dir, deploymentId).rows.map(item => item.closure?.writer.kind)).toEqual(["seat", "operator"]);
   const expected = { phase: "succeeded", protectedWork: { state: "closed", closed: 2, recovered: 0, owed: 0, givenUp: 0 } };
   expect(await bindings.deployment_status({ deploymentId })).toMatchObject({ deployment: expected });
