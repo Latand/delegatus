@@ -1,5 +1,6 @@
 "use client";
 
+import { taskBoardStatus } from "@/lib/tasks/boardStatus";
 import { ChevronLeft } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
@@ -125,7 +126,7 @@ function NewTaskView({
 
 function TaskSheetRow({ task, onOpen }: { task: BoardTask; onOpen: () => void }) {
   const { t } = useLocale();
-  const tone = TASK_TONES[task.status];
+  const tone = TASK_TONES[taskBoardStatus(task)];
   /* A board summary row carries some of the task's assignments and says how
      many it left out: the row counts them all, as the full record does. */
   const assigned = task.assignments.length + (task.omitted?.assignments ?? 0);
@@ -143,7 +144,7 @@ function TaskSheetRow({ task, onOpen }: { task: BoardTask; onOpen: () => void })
           className="shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-bold"
           style={{ backgroundColor: tone.soft, color: tone.color }}
         >
-          {t(`tasks.status.${task.status}`)}
+          {t(`tasks.status.${taskBoardStatus(task)}`)}
         </span>
         <span className="min-w-0 flex-1 truncate text-[12.5px] font-semibold">
           {taskTitle(task.text) || t("tasks.untitled")}

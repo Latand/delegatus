@@ -15,7 +15,7 @@ import {
   readOnlyConversationLookupFromSnapshot,
   DeliveryReservationConflictError,
   REGISTRY_WRITER_BUSY,
-  RegistryWriterBusyError,
+  isRegistryWriterBusyError,
   type AgentRegistry,
   type RegistryConversation,
 } from "@/lib/agent/registry";
@@ -2370,7 +2370,7 @@ export async function enqueueStructuredMessage(
         if (!ownerFirstPromptAllowed(registry, assigned.command.operationId)) throw new Error("owner relay first prompt authorization revoked");
       }
       catch (error) {
-        if (error instanceof RegistryWriterBusyError) {
+        if (isRegistryWriterBusyError(error)) {
           // Admission failed before client.command: this attempt never wrote
           // to the journal. Another process may have re-armed this reservation
           // during authorization or writer admission. Decide loss from the

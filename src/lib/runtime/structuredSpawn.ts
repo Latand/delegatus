@@ -52,7 +52,7 @@ import { codexNativeMemoryEnabled } from "@/lib/agent/codexSpawnPolicy";
 import type { SpawnAccountAdmission } from "@/lib/agent/accountLiveness";
 import { readClaudePermissionMode } from "@/lib/agent/claudePermissionMode";
 import { effectiveClaudePermissionMode, resolveAntigravityBinary, resolveCopilotBinary, type AgentEngine, type ResumeSpec } from "@/lib/agent/cli";
-import { RegistryWriterBusyError, conversationIdsResolvingTo, identityMaterializationFence, resolveConversationAlias, structuredClaimIdentity, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type SpawnReceipt, type StructuredSetupCleanupEvidence, type StructuredHostColumns, type StructuredHostClaimDecision } from "@/lib/agent/registry";
+import { isRegistryWriterBusyError, RegistryWriterBusyError, conversationIdsResolvingTo, identityMaterializationFence, resolveConversationAlias, structuredClaimIdentity, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type SpawnReceipt, type StructuredSetupCleanupEvidence, type StructuredHostColumns, type StructuredHostClaimDecision } from "@/lib/agent/registry";
 import { sessionKey, sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
 import { forEachStartupBatch } from "./startupWork";
 import { readRuntimeSnapshot } from "./snapshotReads";
@@ -3870,7 +3870,7 @@ export async function spawnStructuredConversation(
       });
       try { return await attempt(); }
       catch (error) {
-        if (preHostWriterRetried || !(error instanceof RegistryWriterBusyError) || error.label !== label) throw error;
+        if (preHostWriterRetried || !isRegistryWriterBusyError(error) || error.label !== label) throw error;
         preHostWriterRetried = true;
         assertAdmissionCurrent();
         await input.authorize?.();
@@ -3952,8 +3952,7 @@ export async function spawnStructuredConversation(
             // Replay only this custody write: tryWriter refused before its
             // mutation. Never recreate the host or resend its first message.
             // The pipeline controller can retry after this in-place deadline.
-            if (!(error instanceof RegistryWriterBusyError)
-              || error.label !== "spawn.setup-custody") throw error;
+            if (!isRegistryWriterBusyError(error) || error.label !== "spawn.setup-custody") throw error;
             contention ??= { holder: error.holder, since: now(), deadline: now() + budgetMs };
             contention.holder = error.holder;
             const delay = Math.min(backoff, remaining());
@@ -4274,7 +4273,7 @@ export async function spawnStructuredConversation(
     // setup failure path here would tear down a host that received its turn.
     const settled = await input.registry.deliveryWriteOrBusy({ label: "registry.finalizeStructuredSpawn", operationId },
       () => input.registry.finalizeStructuredSpawn(operationId)).catch(error => {
-      if (error instanceof RegistryWriterBusyError && error.label === "registry.finalizeStructuredSpawn") return null;
+      if (isRegistryWriterBusyError(error) && error.label === "registry.finalizeStructuredSpawn") return null;
       throw error;
     });
     if (!settled) {
@@ -4316,7 +4315,7 @@ export async function spawnStructuredConversation(
         // Admission succeeded, but this owner never called startHost. Preserve the
         // existing prepublication class; recovery still requires the original journal.
         const preHostReason = input.receipt.purpose === "launch" && runtimeAdmitted && !hostStartRequested
-          && error instanceof RegistryWriterBusyError
+          && isRegistryWriterBusyError(error)
           ? `structured spawn interrupted before identity staging: ${structuredSpawnFailureReason(error)}` : null;
         if (!host && !key && !(error instanceof StructuredHostAdoptionCleanupError)
           && pending?.queuedPinnedSpawn) input.admissionActive?.();

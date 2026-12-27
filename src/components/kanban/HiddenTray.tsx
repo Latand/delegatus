@@ -1,5 +1,6 @@
 "use client";
 
+import { taskBoardStatus } from "@/lib/tasks/boardStatus";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { useLocale } from "@/lib/i18n";
@@ -87,7 +88,7 @@ export function HiddenTray({ anchor, groups, offBoard, closed, older = null, foc
           {head(t("kanban.trayEmptyHead"))}
           {offBoard.map((task) => (
             <div key={task.id} className="row" data-hidden-task={task.id} {...targeted(task.id)}>
-              <span className="pill" data-status={task.status} style={{ pointerEvents: "none" }}>{statusLabel(t, task.status)}</span>
+              <span className="pill" data-status={taskBoardStatus(task)} style={{ pointerEvents: "none" }}>{statusLabel(t, taskBoardStatus(task))}</span>
               <span className="t">
                 <span className="title">{titleOf(task.text)}</span>
                 <span className="meta">{t("kanban.offBoardMeta")}</span>
@@ -154,7 +155,7 @@ function OlderSection({ older, known, head, onClose, onOpenTask }: {
       </div>
       {pages.rows.map((task) => (
         <div key={task.id} className="row" data-older-task={task.id}>
-          <span className="pill" data-status={task.status} style={{ pointerEvents: "none" }}>{statusLabel(t, task.status)}</span>
+          <span className="pill" data-status={taskBoardStatus(task)} style={{ pointerEvents: "none" }}>{statusLabel(t, taskBoardStatus(task))}</span>
           <span className="t">
             <span className="title">{titleOf(task.text)}</span>
           </span>
