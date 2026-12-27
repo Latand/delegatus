@@ -126,7 +126,7 @@ import { sessionKeyId, type SessionKey } from "./sessionKey";
 import { NativeCallerArtifacts } from "./nativeCallerArtifacts";
 import { drainRegistryEndingChanges, endingInstant, OWNER_ENDINGS_CURSOR, prepareRegistryEndingsBatch, registryEndingChangesPending, registryEndingsPrepared, RETIRED_ENDING_TRIGGERS } from "./registryEndings";
 import { receiptAdmissionSql, receiptGrantSql, deliveryCollection, deliveryHeaderSql, deliveryVersionObjects, deliveryVersionSql, installDeliveryVersions, type DeliveryCollection } from "./registryDeliveryVersions";
-import { archiveCandidates, archiveInactiveRegistryRows, boundedArchiveCandidates, installRegistryArchive } from "./registryArchive";
+import { archiveCandidates, archiveInactiveRegistryRows, boundedArchiveCandidates, installRegistryArchive, orderedRecordsSql } from "./registryArchive";
 import { observeSupersededArchive, retirementApproval, retirementDue, RETIREMENT_CYCLE_BATCHES, retireSupersededArchiveBatch, type RetirementObservation } from "./registryArchiveRetirement";
 import { protectionConversation, protectionDelivery, protectionEntry, type WorktreeProtection } from "./worktreeProtection";
 
@@ -3218,7 +3218,7 @@ export class SqliteAgentRegistryStore {
             `SELECT row_key,value_json,row_order FROM ${this.recordsSource}
               WHERE collection='heldDeliveries' AND json_extract(value_json,'$.state') IS ?`).join(" UNION ALL ") + " ORDER BY row_order"
           : cwdLookup ? cwdLookup.sql
-            : `SELECT row_key,value_json,row_order FROM ${this.recordsSource} WHERE collection=? ORDER BY row_order`;
+            : this.orderedRecords();
         const bindings = collection === "heldDeliveries" ? ["held", "assigned", "delivery-uncertain", null]
           : cwdLookup?.bindings ?? [collection];
         if (collection !== "heldDeliveries")
@@ -6245,6 +6245,15 @@ export class SqliteAgentRegistryStore {
     return rows.sort((a, b) => a.row_order - b.row_order).map(row => row.row_key);
   }
 
+  /** The statement that reads every row of a collection in order. A store
+      no writer has given the version index yet keeps the plain form. */
+  private orderedRecords(source = this.recordsSource): string {
+    const view = source === "registry_records" ? this.db.query<{ sql: string }, []>(`
+      SELECT sql FROM sqlite_master WHERE type='view' AND name='registry_records'
+        AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='index' AND name='registry_cold_archive')`).get()?.sql : undefined;
+    return orderedRecordsSql(source, view);
+  }
+
   /** Read inside the caller's keyed transaction. The targeted liveness verdict
       asks whether any delivery still differs from delivered, including legacy
       rows whose missing state normalizes to held. One actual row witnesses it. */
@@ -8302,9 +8311,8 @@ export class SqliteAgentRegistryStore {
         if (!trackMutations) {
           const storedValue = {} as typeof value;
           // With no cold mappings, the collection-order index can stream the hot table directly.
-          const source = this.changesReady && !this.coldKeys.size ? "registry_rows" : this.recordsSource;
           const statement = this.db.prepare<Pick<StoredRow, "row_key" | "value_json">, [string]>(
-            `SELECT row_key, value_json FROM ${source} WHERE collection = ? ORDER BY row_order`);
+            this.orderedRecords(this.changesReady && !this.coldKeys.size ? "registry_rows" : this.recordsSource));
           const storedKeys = useRowCache ? new Set<string>() : undefined;
           try {
             for (const batch of payloadBatches(statement.iterate(collection))) {
@@ -8368,12 +8376,10 @@ export class SqliteAgentRegistryStore {
           const storedRow = this.db.query<Pick<StoredRow, "value_json">, [string, string]>(
             `SELECT value_json FROM ${this.recordsSource} WHERE collection = ? AND row_key = ?`,
           );
-          const storedRows = this.db.query<Pick<StoredRow, "row_key" | "value_json">, [string]>(
-            `SELECT row_key, value_json FROM ${this.recordsSource} WHERE collection = ? ORDER BY row_order`,
-          );
           const readAllStoredRows = () => {
             if (storedPayloadRows) return storedPayloadRows;
-            storedPayloadRows = storedRows.all(collection);
+            storedPayloadRows = this.db.query<Pick<StoredRow, "row_key" | "value_json">, [string]>(
+              this.orderedRecords()).all(collection);
             this.onRowPayloadRead?.(collection, storedPayloadRows.length);
             orderedKeys = storedPayloadRows.map((row) => row.row_key);
             storedKeySet = new Set(orderedKeys);
