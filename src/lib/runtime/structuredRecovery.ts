@@ -727,7 +727,7 @@ async function recoverCandidate(
           if (claim?.structuredHost && claim.claimOwner) {
             let host: CodexAppServerHost | undefined;
             const releaseConnection = async () => {
-              host?.detachForViewerRestart();
+              await host?.detachForViewerRestart();
               await registry.deliveryWriteOrBusy({ label: "registry.release-startup-reconnect" },
                 () => registry.releaseStructuredHostClaim(current!.key, claim.claimOwner!, claim.claimEpoch));
             };
