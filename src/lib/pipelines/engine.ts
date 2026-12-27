@@ -59,7 +59,7 @@ import { resolveSendReceipt, SEND_LOST_REASON, sendReceiptFor, type SendReceipt 
 import { FENCED_MESSAGE_RETRY_DELAYS_MS, fencedFirstMessageRetrySafe } from "./fencedFirstMessage";
 import { interruptedStageLaunch, interruptedStageLaunchFailure, prepublicationStageJournalProof, unstartedStageLaunchRefusal } from "./interruptedLaunch";
 import { stageRepairDelivery } from "./repairDelivery";
-import { APP_PUSH_RETRY_WINDOW_MS, APP_PUSH_WAIT_REASON, PUBLICATION_RETRY_DELAYS_MS, publicationDependencyValidationDeadline, publicationEnvironmentFailure, publicationInterrupted, publicationRemoteRefusal, recordPublicationFailure, recoverablePublication, STAGE_SETTLEMENT_ADMISSION_SUPERSEDED, supersededAdmission } from "./publicationHistory";
+import { APP_PUSH_RETRY_WINDOW_MS, APP_PUSH_WAIT_REASON, PUBLICATION_RETRY_DELAYS_MS, privacyRefusedSha, publicationDependencyValidationDeadline, publicationEnvironmentFailure, publicationInterrupted, publicationRemoteRefusal, recordPublicationFailure, recoverablePublication, STAGE_SETTLEMENT_ADMISSION_SUPERSEDED, supersededAdmission } from "./publicationHistory";
 import type { RuntimeSwitchDelivery } from "./runtimeSwitch";
 import type { PipelineAccountHold, PipelineRuntimeSwitch } from "./types";
 import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
@@ -168,7 +168,7 @@ import { BACKGROUND_TASK_WAIT_CEILING_MS, BACKGROUND_TASK_WAIT_DETAIL_PREFIX, ba
 import { attemptAwaitsAnswer } from "./parkedAttempt";
 import { durableStageTurnEvidence, stageTurnEvidenceCurrent, type StageTurnEvidence } from "./durableEvidence";
 import { defaultStageFailEdge, FAIL_EDGE_BUDGET_SPENT_DETAIL, advanceFailEdgeBudgetSpent, failEdgeBudgetSpent, failEdgeExhaustion, failEdgeMaxRounds, failEdgeRoundsUsed, terminalAdvanceHandoff, terminalReviewBudgetSpent, terminalReviewPark, terminalReviewPendingFromAttempt } from "./failEdgeBudget";
-import { acquirePublicationFileLock, releasePublicationFileLock, commitPipelineStage, currentPipelineBranchHead, currentPipelineRemoteBranchHead, DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, pipelineBaseBranchError, pipelinePublicationFence, pipelinePublicationInFlight, publicationFailureCause, publicationFailurePhase, publicationInterruptionCause, pipelineWorktreeChanges, pipelineWorktreeStamp, realProvisionExec, resolveDeliveryRemote, type ProvisionExecPort, publishPipelineBranch, readRemotePipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resolvePipelineBase, synchronizePipelineRetryHead, verifyPassedHeadIntegration, publishedHistoryRefusal, dirtyPipelineWorktree, isStageSettlementCommit } from "./git";
+import { acquirePublicationFileLock, releasePublicationFileLock, commitPipelineStage, currentPipelineBranchHead, currentPipelineRemoteBranchHead, DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, pipelineBaseBranchError, pipelinePublicationFence, pipelinePublicationInFlight, publicationFailureCause, publicationFailurePhase, publicationInterruptionCause, pipelineWorktreeChanges, pipelineWorktreeStamp, realProvisionExec, resolveDeliveryRemote, type ProvisionExecPort, publishPipelineBranch, readRemotePipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resolvePipelineBase, synchronizePipelineRetryHead, verifyPublicationRewrite, verifyPassedHeadIntegration, publishedHistoryRefusal, dirtyPipelineWorktree, isStageSettlementCommit } from "./git";
 import {
   DEFAULT_FAIL_EDGE_ROUNDS,
   MAX_FAIL_EDGE_ROUNDS,
@@ -6712,6 +6712,53 @@ function dirtyPublicationRetry(pipeline: Pipeline): boolean {
     && !deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...delivery.target, active: true }));
 }
 
+const PUBLICATION_REWRITE_ACTION = "Amend the refused commit or squash it with its corrective follow-up, preserving the follow-up tree. Keep the published parent or lane base. Have the lane creator, project seat or operator review the clean worktree HEAD and use publish with acceptedSha set to that HEAD.";
+const PUBLICATION_PRIVACY_RETRY_ACTION = "The commits this push carries were refused: correct their author, message or content on this branch, then retry-stage.";
+
+function publicationRewriteRefusal(pipeline: Pipeline): (RefusedPublication & { refusedSha: string }) | null {
+  const delivery = pipeline.delivery;
+  const operation = delivery?.operation;
+  const refused = pipeline.lastPassedCommit;
+  if (!delivery?.active || !delivery.target.remote || !publishesRemoteBranch(pipeline)
+    || !operation || operation.epoch !== delivery.epoch || operation.sha !== refused
+    || pipeline.publishedCommit === refused || pipeline.remoteAction?.state === "pending") return null;
+  const refusal = settledPublicationRefusal(pipeline);
+  const failure = refusal?.failure;
+  if (!refusal || refusal.outcome || !failure || failure.step !== "publishing the pipeline branch"
+    || failure.code !== 1 || failure.signal || failure.privacyConfigurationFault
+    || recoverablePublication(refusal)) return null;
+  const refusedSha = privacyRefusedSha(failure, refused);
+  return refusedSha ? { ...refusal, refusedSha } : null;
+}
+
+/** resolve-decision retires the settled operation. Only its immediate
+ * continuation can recover that refusal at a subsequent custody park. */
+function publicationRewriteSha(pipeline: Pipeline): string | null {
+  if (awaitingPassedPublication(pipeline)) return publicationRewriteRefusal(pipeline)?.refusedSha ?? null;
+  const delivery = pipeline.delivery;
+  const stageId = pipeline.cursor?.stageId;
+  const attempt = stageId && currentAttempt(pipeline, stageId);
+  if (!stageId || !attempt || !attempt.decisionAnswerId || pipeline.state !== "needs_decision"
+    || !passedStageCustodyPark(pipeline, attempt) || !delivery?.active || !delivery.target.remote
+    || !publishesRemoteBranch(pipeline) || delivery.operation || pipeline.remoteAction?.state === "pending"
+    || pipeline.publishedCommit === pipeline.lastPassedCommit) return null;
+  const decision = pipeline.decisionAnswers?.find(answer => answer.clientRequestId === attempt.decisionAnswerId
+    && answer.stageId === stageId && answer.nextAttempt === attempt.n && answer.attempt === attempt.n - 1);
+  const previous = decision && runFor(pipeline, stageId)?.attempts[decision.attempt - 1];
+  const history = pipeline.publicationRecovery;
+  const entry = history?.[pipeline.lastPassedCommit]?.history.at(-1);
+  if (!decision || previous?.verdict?.status !== "pass" || !previous.completedAt
+    || entry?.epoch !== delivery.epoch || entry.cause !== "check-failure") return null;
+  return entry.decisionAnswerId === decision.clientRequestId && entry.privacyRefusedSha
+    && history?.[entry.privacyRefusedSha]?.privacyCommitContentRefused ? entry.privacyRefusedSha : null;
+}
+
+function publicationRewriteRepairSettled(attempt: PipelineStageAttempt): boolean {
+  const repair = attempt.publicationRepair;
+  return !repair || !!repair.settledAt && (repair.outcome?.status === "rejected" || repair.outcome?.status === "accepted") && !repair.committedSha
+    && (!repair.rollback || repair.rollback.phase === "done");
+}
+
 function refusedPassedPublicationAttempt(pipeline: Pipeline): PipelineStageAttempt | null {
   const delivery = pipeline.delivery;
   const operation = delivery?.operation;
@@ -6735,7 +6782,9 @@ async function movedRefusedPublicationHead(pipeline: Pipeline, ports: PipelinePo
 
 async function parkMovedPassedPublication(pipeline: Pipeline, attempt: PipelineStageAttempt, head: string, ports: PipelinePorts): Promise<void> {
   const base = pipeline.baseBranch || DEFAULT_PIPELINE_BASE_BRANCH;
-  const detail = afterCommitRepair(attempt, `the worktree moved to ${shortId(head)} after accepting ${shortId(pipeline.lastPassedCommit)}. Use publish acceptedSha=${head} to accept a verified clean integration of origin/${base}. Other changes require a fresh review.`);
+  const rewrite = publicationRewriteRefusal(pipeline);
+  const detail = afterCommitRepair(attempt, rewrite ? passedPublicationParkDetail(pipeline, attempt, rewrite)
+    : `the worktree moved to ${shortId(head)} after accepting ${shortId(pipeline.lastPassedCommit)}. Use publish acceptedSha=${head} to accept a verified clean integration of origin/${base}. Other changes require a fresh review.`);
   recordSettledPublicationFailure(pipeline, attempt, ports);
   attempt.error = detail;
   await park(pipeline, detail);
@@ -6756,7 +6805,7 @@ function publicationDeadlineCause(published: RefusedPublication): string | null 
 }
 
 /** The first line of a publication park: the cause and what a person does. */
-function passedPublicationParkDetail(attempt: PipelineStageAttempt, published: RefusedPublication): string {
+function passedPublicationParkDetail(pipeline: Pipeline, attempt: PipelineStageAttempt, published: RefusedPublication): string {
   const failure = published.failure;
   if (failure?.retryableApp403) return `publishing the passed stage: ${APP_PUSH_WAIT_REASON}; the one-hour automatic retry window ended. Check GitHub App git access, then publish to try again.\n${published.error}`;
   const retried = attempt.publicationRetry?.exhausted ? `; retried ${PUBLICATION_RETRY_DELAYS_MS.length} times` : "";
@@ -6774,8 +6823,8 @@ function passedPublicationParkDetail(attempt: PipelineStageAttempt, published: R
   if (publicationRemoteRefusal(failure)) {
     return `publishing the passed stage: ${publicationFailureCause(failure)}. The remote cause is unknown; the accepted head is preserved. Inspect the remote refusal before using publish to try again.\n${published.error}`;
   }
-  const action = commitsRefusedByPrivacy(failure)
-    ? "The commits this push carries were refused: correct their author, message or content on this branch, then retry-stage."
+  const action = publicationRewriteRefusal(pipeline) ? PUBLICATION_REWRITE_ACTION
+    : commitsRefusedByPrivacy(failure) ? PUBLICATION_PRIVACY_RETRY_ACTION
     : failure.changedFiles === 0
     ? `The stage changed no files${retried}, so the cause is on the base branch or in the hook itself: fix it there, then retry-stage.`
     : "Fix it on this branch or on the base branch, then retry-stage.";
@@ -7066,7 +7115,8 @@ async function retryTerminalStagePublication(
     }
   }
   if (!current.ok || current.sha !== pipeline.lastPassedCommit) {
-    const detail = afterCommitRepair(attempt, current.ok
+    const rewrite = publicationRewriteRefusal(pipeline);
+    const detail = afterCommitRepair(attempt, rewrite ? passedPublicationParkDetail(pipeline, attempt, rewrite) : current.ok
       ? `the worktree moved to ${shortId(current.sha)} after accepting ${shortId(pipeline.lastPassedCommit)}; commit and publish the current head before completing this stage`
       : `the accepted head cannot be verified before completion: ${current.error}`);
     // Head verification can be retried without discarding the accepted pass.
@@ -7087,7 +7137,7 @@ async function retryTerminalStagePublication(
   if (!published.ok) {
     if (await retryRefusedPublication(pipeline, attempt, published, ports)) return;
     if (await requestStagePublicationRepair(pipeline, stage, attempt, published, ports, persist)) return;
-    attempt.error = afterCommitRepair(attempt, passedPublicationParkDetail(attempt, published));
+    attempt.error = afterCommitRepair(attempt, passedPublicationParkDetail(pipeline, attempt, published));
     await park(pipeline, attempt.error);
     return;
   }
@@ -7100,7 +7150,7 @@ async function retryTerminalStagePublication(
     const refusal = settledPublicationRefusal(pipeline);
     if (refusal) {
       if (await retryRefusedPublication(pipeline, attempt, refusal, ports)) return;
-      attempt.error = afterCommitRepair(attempt, passedPublicationParkDetail(attempt, refusal));
+      attempt.error = afterCommitRepair(attempt, passedPublicationParkDetail(pipeline, attempt, refusal));
       await park(pipeline, attempt.error);
       return;
     }
@@ -7734,6 +7784,12 @@ async function reconcileParkedPublicationRepair(pipeline: Pipeline, ports: Pipel
   }
   if (!passedStagePublicationPark(pipeline, attempt)) return false;
   if (restoreParkedPublishedPass(pipeline)) return true;
+  if (publicationRewriteRefusal(pipeline)) {
+    if (!pipeline.stateDetail?.includes(PUBLICATION_PRIVACY_RETRY_ACTION)) return false;
+    pipeline.stateDetail = pipeline.stateDetail.replace(PUBLICATION_PRIVACY_RETRY_ACTION, PUBLICATION_REWRITE_ACTION);
+    attempt.error = pipeline.stateDetail;
+    return true;
+  }
   const before = JSON.stringify([attempt.publicationRepair, attempt.publicationRepairAbandonment]);
   const metadataRepair = publicationMetadataRepairDetail(pipeline, attempt);
   const detail = publicationCodeRepairDetail(pipeline, attempt) ?? metadataRepair;
@@ -7817,7 +7873,7 @@ async function requestStagePublicationRepair(
     refusedAt: ports.now(), detail: published.error, paths: [], messageTs: durable?.message?.ts ?? null,
     parkDetail: preserveTree
       ? `publishing the passed stage: ${publicationFailureCause(failure)}. Restore the check environment, then retry the accepted head.\n${published.error}`
-      : passedPublicationParkDetail(attempt, published),
+      : passedPublicationParkDetail(pipeline, attempt, published),
     ...(preserveTree ? { preserveTree: true } : {}),
   };
   pipeline.stateDetail = PUBLICATION_REPAIR_DETAIL;
@@ -7968,6 +8024,26 @@ async function settlePublicationRepairWithCustody(
     && liveBackgroundTasks(observed.durable?.backgroundTasks ?? [], unixMs(ports.now())).length === 0;
   const deadProducer = producerGone(evidence);
   const declined = publicationRepairDeclined(repair, evidence?.durable ?? null);
+  const durable = evidence?.durable;
+  const completed = !!repair.requestedAt && durable?.turn === "terminal"
+    && (durable.message?.ts ?? 0) > (repair.messageTs ?? 0)
+    && (durable.lastRecordAt ?? durable.message?.ts ?? 0) >= unixMs(repair.requestedAt)
+    && evidence?.active === false
+    && !!worker?.attempt.conversationId
+    && ports.conversationDeliveryOutstanding?.(worker.attempt.conversationId) !== true
+    && liveBackgroundTasks(durable.backgroundTasks ?? [], unixMs(ports.now())).length === 0;
+  const rewrite = publicationRewriteRefusal(pipeline);
+  if (rewrite && completed && !declined && !repair.outcome && !repair.rollback && !repair.committedSha) {
+    // A producer's successful response cannot adopt or queue a replacement
+    // for a privacy-refused commit. Keep its checkout for explicit review,
+    // including histories that do not qualify for the one-commit amend path.
+    repair.outcome = { status: "accepted" };
+    repair.settledAt = ports.now();
+    attempt.error = passedPublicationParkDetail(pipeline, attempt, rewrite);
+    await park(pipeline, attempt.error);
+    await persist();
+    return false;
+  }
   const recordedRefusal = repair.outcome?.status === "rejected" && repair.outcome.source !== "abandonment";
   // Uncommitted output of a dead producer has to be read by a review stage.
   const unreviewed = deadProducer && attempt.effectiveRole.roleId !== "reviewer"
@@ -8341,8 +8417,20 @@ async function settleRejectedPublicationRepair(
   const repair = attempt.publicationRepair!;
   // A clean unchanged head needs no discard. Preserve the original timeout
   // and delivery refusal records; their retry path still checks live producers.
+  const clean = await currentPipelineBranchHead(pipeline, ports.exec);
+  const refusal = publicationRewriteRefusal(pipeline);
+  if (clean.ok && clean.sha !== repair.sha && refusal) {
+    // A producer can report that it is blocked after a clean amend already
+    // exists. Preserve that externally created rewrite for the explicit
+    // acceptedSha decision when it proves the same unpublished parent.
+    const rewrite = await verifyPublicationRewrite(pipeline, clean.sha, ports.exec, refusal.refusedSha);
+    if (rewrite.ok) {
+      if (repair.rollback) repair.rollback.phase = "done";
+      await persist();
+      return true;
+    }
+  }
   if (!repair.rollback) {
-    const clean = await currentPipelineBranchHead(pipeline, ports.exec);
     if (clean.ok && clean.sha === repair.sha) return true;
     if (repair.preserveTree) {
       retirePendingStageReservation(pipeline);
@@ -16852,6 +16940,14 @@ async function admitExistingPipelineDelivery(pipeline: Pipeline, ports: Pipeline
   });
 }
 
+// A pending exact skip owns the same settled refusal that admitted it.
+// Keep the original park and bind the receipt to that refusal across restart.
+function exactSkipRewrite(pipeline: Pipeline, sha?: string): string | undefined {
+  if (!sha || sha === pipeline.lastPassedCommit || pipeline.state !== "needs_decision") return;
+  const refused = publicationRewriteSha({ ...pipeline, remoteAction: undefined });
+  return refused === pipeline.lastPassedCommit ? refused : undefined;
+}
+
 /** Only the admitted stage, checkout and delivery epoch may consume a result. */
 function remoteActionFence(pipeline: Pipeline, acceptedSha?: string): string {
   const stage = currentStage(pipeline);
@@ -16869,6 +16965,8 @@ function remoteActionFence(pipeline: Pipeline, acceptedSha?: string): string {
     hidden: pipeline.hiddenAt, closed: pipeline.closedAt,
     delivery: pipeline.delivery ? { target: pipeline.delivery.target, epoch: pipeline.delivery.epoch, owner: pipeline.delivery.ownerId, active: pipeline.delivery.active, operation: pipeline.delivery.operation?.id } : null,
     // Older controllers cannot settle a receipt whose fence binds a revision.
+    skipRewrite: exactSkipRewrite(pipeline, acceptedSha) && [pipeline.lastPassedCommit, pipeline.baseRef,
+      pipeline.publishedCommit, pipeline.stateDetail, pipeline.publicationRetryGate, attempt?.publicationRepair],
     exactSkip: acceptedSha === undefined ? undefined : [acceptedSha, pipeline.repoDir, pipeline.publication,
       pipeline.delivery?.disposition, pipeline.delivery?.publish, pipeline.delivery?.operation?.state],
   })).digest("hex");
@@ -16955,6 +17053,8 @@ export async function settlePendingRemoteActions(ports: PipelinePorts = defaultP
     }
     if (descriptor === null) continue;
     const abort = new AbortController();
+    const rewrite = action.action === "skip-stage" && exactSkipRewrite(preview, action.acceptedSha);
+    let producer: RepairProducerEvidence | undefined;
     const settlementFence = action.fence;
     const matches = (pipeline: Pipeline | null) => pipeline?.remoteAction?.id === action.id
       && pipeline.remoteAction.state === "pending" && pipeline.remoteAction.acceptedSha === action.acceptedSha
@@ -16967,6 +17067,9 @@ export async function settlePendingRemoteActions(ports: PipelinePorts = defaultP
       const skipRefusal = action.action === "skip-stage" ? visualCriticSkipRefusal(stage, stage ? currentAttempt(pipeline, stage.id) : null,
         action.operatorCriticSkip ? action.actor : null) : null;
       if (skipRefusal) return { error: skipRefusal, status: 403 };
+      if (rewrite && !mayAnswerPipelineDecision(pipeline, action.actor, "decision")) {
+        return { error: "the authority to accept this rewrite changed", status: 403 };
+      }
       if (action.acceptedSha !== undefined) {
         const survivor = pipelineSurvivorRefusal(pipeline);
         if (survivor) return survivor;
@@ -17002,7 +17105,10 @@ export async function settlePendingRemoteActions(ports: PipelinePorts = defaultP
         if (!abort.signal.aborted && action.retryReceipt?.claimId && (await ports.claimSpawnRetry(action.retryReceipt.launchId, action.retryReceipt.claimId)) !== "claimed") abort.abort();
         if (cleanupError) result = { ok: false, error: cleanupError };
         else if (!abort.signal.aborted && action.action === "skip-stage" && stage && attempt && action.acceptedSha !== undefined) {
-          result = await alignPipelineSkipHead(preview, action.acceptedSha, exec);
+          if (rewrite) {
+            producer = await readRepairProducerEvidence(preview, stage, attempt, ports, true);
+            result = await verifyPublicationRewrite(preview, action.acceptedSha, exec, rewrite);
+          } else result = await alignPipelineSkipHead(preview, action.acceptedSha, exec);
         } else if (!abort.signal.aborted && action.action === "skip-stage" && stage && attempt) {
           const outputs = attemptStage(stage, attempt).outputs ?? [];
           const receiptKey = crypto.createHash("sha256").update(JSON.stringify({ stage: stage.id, attempt: attempt.n,
@@ -17052,6 +17158,12 @@ export async function settlePendingRemoteActions(ports: PipelinePorts = defaultP
         const pipeline = pipelines.find((item) => item.id === preview.id);
         if (!pipeline || pipeline.remoteAction?.id !== action.id || pipeline.remoteAction.state !== "pending") return;
         const refusal = budgetRefusal(pipeline);
+        if (rewrite && result.ok && !refusal && matches(pipeline)) {
+          const copy = structuredClone(pipeline);
+          const worker = currentAttempt(copy, copy.cursor!.stageId)!;
+          const reason = publicationRepairProducerRefusal(copy, worker, producer, ports);
+          if (reason) result = { ok: false, error: reason };
+        }
         const stale = Boolean(refusal) || !matches(pipeline) || !receiptMatches()
           || (action.retryReceipt?.claimId !== undefined && (await ports.claimSpawnRetry(action.retryReceipt.launchId, action.retryReceipt.claimId)) !== "claimed");
         pipeline.remoteAction = { ...action, state: "settled", settledAt: ports.now(), ...(!result.ok || stale ? { error: refusal?.error ?? (stale ? "remote action superseded" : (result as { error: string }).error) } : {}) };
@@ -17060,7 +17172,7 @@ export async function settlePendingRemoteActions(ports: PipelinePorts = defaultP
           : result.ok ? `${action.action} remote verification settled` : `${action.action} remote verification failed: ${result.error}`, action.actor?.kind === "agent" ? action.actor.conversationId : null);
         if (stale) { await persist(); return; }
         if (!result.ok) {
-          if (action.action !== "takeover") pipeline.stateDetail = result.error;
+          if (!rewrite && action.action !== "takeover") pipeline.stateDetail = result.error;
           await persist(); return;
         }
         if (action.action === "retry-stage") {
@@ -17083,6 +17195,13 @@ export async function settlePendingRemoteActions(ports: PipelinePorts = defaultP
         }
         if (action.action === "skip-stage") {
           pipeline.stateDetail = null;
+          if (rewrite) {
+            const worker = currentAttempt(pipeline, pipeline.cursor!.stageId)!;
+            recordSettledPublicationFailure(pipeline, worker, ports);
+            delete worker.publicationRepair;
+            delete worker.publicationRepairAbandonment;
+            delete worker.publicationRetry;
+          }
           await applySkippedStage(pipeline, currentStage(pipeline)!, currentAttempt(pipeline, currentStage(pipeline)!.id)!, result.sha, ports, action);
           recordHandLaunch(pipeline, action.actor, ports.now());
         }
@@ -20438,6 +20557,11 @@ async function resolveDecision(
   next.decisionAnswerId = decision.clientRequestId;
   if (publicationDecision && pipeline.delivery?.operation?.state === "settled") {
     recordSettledPublicationFailure(pipeline, attempt, ports);
+    const operation = pipeline.delivery.operation;
+    const entry = pipeline.publicationRecovery?.[operation.sha]?.history.at(-1);
+    if (entry?.operationId === operation.id && publicationRewriteRefusal(pipeline)) {
+      entry.decisionAnswerId = decision.clientRequestId;
+    }
     delete pipeline.delivery.operation;
   }
   pipeline.decisionAnswers = [...(pipeline.decisionAnswers ?? []), decision];
@@ -20934,9 +21058,12 @@ async function applyPipelinePatch(
       if (!callerProven || !mayAnswerPipelineDecision(pipeline, actor, "decision")) return { error: "publication retry requires a lane owner", status: 403 };
       if (!matchesPublicationChallenge(pipeline, req.acceptedSha, req.publicationRetryChallenge)) return { error: retryRequired, status: 409 };
     }
+    const rewrite = publicationRewriteSha(pipeline);
+    const rewriteAuthorityError = "only the lane creator, project seat or operator can accept a rewrite after a commit-content privacy refusal";
     let accepted = pipeline.lastPassedCommit;
     if (req.acceptedSha !== undefined && req.acceptedSha.toLowerCase() !== pipeline.lastPassedCommit.toLowerCase()) {
       if (!/^[0-9a-f]{7,40}$/i.test(req.acceptedSha)) return { error: "publication requires an accepted SHA from get_pipeline or git", status: 400 };
+      if (rewrite && (!callerProven || !mayAnswerPipelineDecision(pipeline, actor, "decision"))) return { error: rewriteAuthorityError, status: 403 };
       const head = await currentPipelineBranchHead(pipeline, ports.exec);
       if (!head.ok) return { error: head.error, status: 409 };
       const resolved = resolveShortId([pipeline.lastPassedCommit, head.sha], req.acceptedSha);
@@ -20949,7 +21076,9 @@ async function applyPipelinePatch(
     const publicationEvidence = passedPublicationEvidence(pipeline);
     const movedHead = req.acceptedSha === undefined && pipeline.state !== "paused"
       ? await movedRefusedPublicationHead(pipeline, ports) : null;
+    if (rewrite && !moved && !movedHead) return { error: PUBLICATION_REWRITE_ACTION, status: 409 };
     let integration: PipelineStageAttempt["publicationIntegration"];
+    let rewriteProducer: RepairProducerEvidence | undefined;
     // A pass whose commit custody settlement refused: whoever answers the
     // lane's decisions accepts its clean head after reviewing it, in place.
     // A refused push can park a lane whose HEAD is still the passed commit;
@@ -21000,9 +21129,10 @@ async function applyPipelinePatch(
       const headRefusal = await acceptedHeadRefusal();
       if (headRefusal) return { error: headRefusal, status: 409 };
       const ancestor = await ports.exec("git", ["merge-base", "--is-ancestor", pipeline.lastPassedCommit, accepted], pipeline.worktreeDir, pipelineLiteralGitEnv());
-      // A reviewed custody head may amend or rebase commits that were never
-      // published. Every other moved head still extends the passed commit.
-      replacesPassed = custodyAcceptance && ancestor.code === 1;
+      // A reviewed custody head can rebase unpublished commits. A recorded
+      // content refusal also requires the decision that authorized its repair.
+      const priorRefusal = pipeline.publicationRecovery?.[pipeline.lastPassedCommit]?.history.at(-1)?.privacyRefusedSha;
+      replacesPassed = (!!rewrite || (custodyAcceptance && !priorRefusal)) && ancestor.code === 1;
       if (ancestor.code === 1 && failedContinuation) return {
         status: 409,
         error: `The previously passed commit is not an ancestor of acceptedSha. `
@@ -21052,7 +21182,14 @@ async function applyPipelinePatch(
         }
       }
     }
-    if (moved && !custodyAcceptance && !failedContinuation) {
+    if (moved && rewrite) {
+      const stage = currentStage(pipeline)!;
+      const attempt = currentAttempt(pipeline, stage.id)!;
+      if (!publicationRewriteRepairSettled(attempt)) return { error: "the producer repair must settle before accepting a rewrite", status: 409 };
+      if (attempt.publicationRepair && !custodyAcceptance) rewriteProducer = await readRepairProducerEvidence(pipeline, stage, attempt, ports, true);
+      const verified = await verifyPublicationRewrite(pipeline, accepted, ports.exec, rewrite);
+      if (!verified.ok) return { error: verified.error, status: 409 };
+    } else if (moved && !custodyAcceptance && !failedContinuation) {
       const attempt = currentAttempt(pipeline, pipeline.cursor!.stageId)!;
       const boundary = attempt.publicationIntegration?.acceptedSha === pipeline.lastPassedCommit
         ? attempt.publicationIntegration.passedSha : pipeline.lastPassedCommit;
@@ -21134,6 +21271,9 @@ async function applyPipelinePatch(
         return { pipeline: current };
       }
       const attempt = current.cursor ? currentAttempt(current, current.cursor.stageId) : null;
+      if (!rewrite && awaitingPassedPublication(current) && publicationRewriteRefusal(current)) {
+        return { error: PUBLICATION_REWRITE_ACTION, status: 409 };
+      }
       if (req.acceptedSha === undefined && attempt && runningPassWithPublishedHead(current)) {
         delete attempt.settlementAdmissionRetry;
         renewPullRequestInspection(current, attempt, ports.now());
@@ -21167,6 +21307,27 @@ async function applyPipelinePatch(
         const producerRefusal = custodyProducerRefusal(current);
         if (producerRefusal) return { error: producerRefusal, status: 409 };
       }
+      if (moved && rewrite) {
+        if (!mayAnswerPipelineDecision(current, actor, "decision")) return { error: rewriteAuthorityError, status: 403 };
+        if (!attempt || publicationRewriteSha(current) !== rewrite || current.publishedCommit !== pipeline.publishedCommit
+          || current.baseRef !== pipeline.baseRef || current.repoDir !== pipeline.repoDir
+          || !publicationRewriteRepairSettled(attempt)) return { error: "the lane changed during accepted-head verification; read it again", status: 409 };
+        if (attempt.publicationRepair && !custodyAcceptance) {
+          const refusal = publicationRepairProducerRefusal(current, attempt, rewriteProducer, ports);
+          if (refusal) return { error: refusal, status: 409 };
+          if ((rewriteProducer?.conversationId && ports.conversationDeliveryOutstanding?.(rewriteProducer.conversationId))
+            || liveBackgroundTasks(rewriteProducer?.durable?.backgroundTasks ?? [], unixMs(ports.now())).length) {
+            return { error: "the producer repair still holds delivery or background work", status: 409 };
+          }
+        }
+        recordSettledPublicationFailure(current, attempt, ports);
+        deliveryJournal(current, "recovery", `accepted rewrite ${accepted} after commit-content privacy refusal of ${rewrite}`,
+          actor?.kind === "agent" ? actor.conversationId : null);
+        // The rejected turn's checkout custody ended at the old head.
+        delete attempt.publicationRepair;
+        delete attempt.publicationRepairAbandonment;
+        delete attempt.publicationRetry;
+      }
       if (moved && attempt?.publicationRepair && publicationRepairPreservesTree(current, attempt)
         && !mayAnswerPipelineDecision(current, actor, "decision")) {
         return { error: "only the pipeline creator conversation, the project's current designated seat, or a direct user action can accept an integration during environmental publication repair", status: 403 };
@@ -21180,7 +21341,7 @@ async function applyPipelinePatch(
           acceptedAttempt.completedAt ??= ports.now();
           if (current.delivery) deliveryJournal(current, "recovery", `accepted reviewed head ${accepted}${replaced} after commit custody was refused: ${
             redactBounded((current.stateDetail ?? "").split("\n")[0]!, 300)}`, actor?.kind === "agent" ? actor.conversationId : null);
-        } else acceptedAttempt.publicationIntegration = integration;
+        } else if (!rewrite) acceptedAttempt.publicationIntegration = integration;
       }
       const resumesPass = moved || custodyAcceptance || resumablePassedPublication(current);
       const acceptedSha = req.acceptedSha === undefined ? current.lastPassedCommit : accepted;
@@ -22295,6 +22456,7 @@ async function applyPipelinePatch(
       // The accepted work stays committed while recovery chooses between a
       // publication retry and a fresh attempt for an unreachable producer.
       if (stage && attempt && (passedStagePublicationPark(pipeline, attempt) || resumablePassedPublication(pipeline))) {
+        if (publicationRewriteRefusal(pipeline)) return { error: PUBLICATION_REWRITE_ACTION, status: 409 };
         if (attempt.publicationRepair || passedStagePublicationPark(pipeline, attempt)) {
           const repairRefusal = publicationRepairProducerRefusal(pipeline, attempt, decisionProducerEvidence, ports);
           if (repairRefusal) return { error: repairRefusal, status: 409 };
@@ -22676,13 +22838,22 @@ async function applyPipelinePatch(
       if (acceptedSha !== undefined && (pipeline.delivery?.operation?.state === "pending" || pipeline.delivery?.operation?.state === "running")) {
         return { error: "lane publication is still pending; wait for its receipt to settle before skipping at an accepted revision", status: 409 };
       }
+      const rewrite = exactSkipRewrite(pipeline, acceptedSha);
+      if (publicationRewriteSha(pipeline) && !rewrite) return { error: PUBLICATION_REWRITE_ACTION, status: 409 };
+      if (rewrite) {
+        if (!callerProven || !mayAnswerPipelineDecision(pipeline, actor, "decision")) {
+          return { error: "only a lane owner can accept a rewritten commit", status: 403 };
+        }
+        if (pipeline.publicationRetryGate?.after) return { error: retryRequired, status: 409 };
+        if (!publicationRewriteRepairSettled(attempt)) return { error: "the producer repair must settle before accepting a rewrite", status: 409 };
+      }
       await cancelProviderStageRetry(pipeline, attempt, "automatic provider retry cancelled by stage skip");
       pipeline.remoteAction = { id: crypto.randomUUID(), action: "skip-stage", state: "pending",
         fence: remoteActionFence(pipeline, acceptedSha), at: ports.now(), actor,
         ...(acceptedSha === undefined ? {} : { acceptedSha }),
         ...(actor?.kind === "operator" && isVisualCriticStage(stage, attempt) ? { operatorCriticSkip: true as const } : {}) };
-      pipeline.stateDetail = "stage skip accepted; cleanup and checkout verification pending";
-      if (pipeline.delivery) deliveryJournal(pipeline, "recovery", pipeline.stateDetail, actor?.kind === "agent" ? actor.conversationId : null);
+      if (!rewrite) pipeline.stateDetail = "stage skip accepted; cleanup and checkout verification pending";
+      if (pipeline.delivery) deliveryJournal(pipeline, "recovery", rewrite ? "stage skip pending verification of the privacy rewrite" : pipeline.stateDetail!, actor?.kind === "agent" ? actor.conversationId : null);
       await persist(); requestPipelineTick();
       return { pipeline };
     } else if (req.action === "override-stage") {
