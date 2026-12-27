@@ -5,7 +5,7 @@ import path from "node:path";
 import { NextRequest } from "next/server";
 
 import { backgroundPublicOrigin, selfFile } from "./links/self";
-import { prototypeTelegramLink } from "./prototypeReview/telegramPost";
+import { prototypeTelegramLink } from "./prototypeReview/telegramLink";
 import type { PrototypeReviewRound } from "./prototypeReview/types";
 import { configuredPublicOrigin, publicOriginForRequest } from "./publicOrigin";
 import { rejectCrossOrigin, rejectForeignHost } from "./sameOrigin";
