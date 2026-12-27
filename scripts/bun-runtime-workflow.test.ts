@@ -6,8 +6,9 @@ import { execFileSync } from "node:child_process";
 import { SUPPORTED_CODEX_VERSIONS } from "../src/lib/accounts/codexVersions";
 import {
   CHROME_SOCKET_SUFFIX_BYTES, UNIX_SOCKET_PATH_BYTES, browserDriverEnvironment, browserDrivers, omitRequiredOwnerTests,
-  parseArguments, selectPullRequestTests, shardFiles, shardRunnerCap, shortBrowserTemp,
+  packShards, parseArguments, planShards, selectPullRequestTests, shardRunnerCap, shortBrowserTemp,
 } from "./ci-pr-tests";
+import { comparisonPhaseBudgetMs } from "./local-gate-tests";
 import { batchTests, discover } from "./gate-plan";
 import { nativeBatches, nativeShard, parseNativeArguments } from "./verify-native-codex-runtime";
 import { isolatedEnvironment } from "./local-gate";
@@ -36,7 +37,7 @@ interface WorkflowStep {
   env?: Record<string, string>;
 }
 
-type WorkflowJob = { if?: string; needs?: string[]; name?: string; outputs?: Record<string, string>; strategy?: { matrix: { repetition?: number[]; codex?: string; shard?: number[] | string; driver?: string[] } }; steps: WorkflowStep[] };
+type WorkflowJob = { if?: string; needs?: string[]; name?: string; outputs?: Record<string, string>; strategy?: { "max-parallel"?: number; matrix: { repetition?: number[]; codex?: string; shard?: number[] | string; driver?: string[] } }; steps: WorkflowStep[] };
 const workflow = Bun.YAML.parse(workflowSource) as { jobs: Record<string, WorkflowJob> };
 // The build job and the runtime checks that need no build.
 const steps = workflow.jobs["bun-runtime"].steps;
@@ -326,7 +327,7 @@ test("runtime CI requires installed-package MCP and audio smoke after prepack", 
 
 
 test("one stable runtime context receives the PR selection and every runtime job", () => {
-  expect(runtimeGate.needs).toEqual(["runtime-controls", "bun-runtime", "native-codex-runtime", "native-codex-latest", "pull-request-tests"]);
+  expect(runtimeGate.needs).toEqual(["runtime-controls", "bun-runtime", "native-codex-runtime", "native-codex-latest", "pull-request-plan", "pull-request-tests"]);
   expect(runtimeGate.if).toBe(`always() && (${workflow.jobs["bun-runtime"]!.if})`);
   expect(workflow.jobs["runtime-controls"]!.if).toBe(workflow.jobs["bun-runtime"]!.if);
   expect([...scripts, ...controlScripts].join("\n").match(/bun scripts\/build-mcp\.ts/g)).toBeNull();
@@ -338,11 +339,22 @@ test("one stable runtime context receives the PR selection and every runtime job
   expect(readmeRules?.env?.LLV_STATE_DIR).toBe("${{ runner.temp }}/readme-rules-state");
   expect(scripts.join("\n")).not.toContain("capture-readme-media.test.ts");
   const shards = workflow.jobs["pull-request-tests"]!;
-  // Six shards ordinarily, twenty-six for a large batch; each list is 1..n without gaps.
-  const selection = String(shards.strategy?.matrix.shard);
-  expect(selection).toStartWith("${{ fromJSON(github.event.pull_request.changed_files > 150 && ");
-  const lists = [...selection.matchAll(/'(\[[\d,]+\])'/g)].map(match => JSON.parse(match[1]!) as number[]);
-  expect(lists).toEqual([26, 6].map(count => Array.from({ length: count }, (_, index) => index + 1)));
+  const planner = workflow.jobs["pull-request-plan"]!;
+  expect(planner.if).toBe("github.event_name == 'pull_request'");
+  expect(planner.steps.slice(0, 3)).toEqual(prSteps.slice(0, 3));
+  expect(planner.steps[3]!.with?.["bun-version"]).toBe("${{ steps.pin.outputs.version }}");
+  expect(planner.steps.at(-1)).toMatchObject({ id: "plan" });
+  expect(planner.steps.at(-1)!.env?.CHANGED_FILES).toBe("${{ github.event.pull_request.changed_files }}");
+  expect(planner.steps.at(-1)!.run).toContain('--plan "$CHANGED_FILES"');
+  expect(planner.outputs?.shards).toBe("${{ steps.plan.outputs.shards }}");
+  expect(shards.needs).toEqual(["pull-request-plan"]);
+  expect(shards.strategy?.matrix.shard).toBe("${{ fromJSON(needs.pull-request-plan.outputs.shards) }}");
+  expect(shards.strategy?.["max-parallel"]).toBe(26);
+  expect(runtimeGate.steps[0]!.env).toMatchObject({
+    PR_PLAN_RESULT: "${{ needs.pull-request-plan.result }}",
+    PR_SHARDS: "${{ needs.pull-request-plan.outputs.shards }}",
+    PR_TEST_RESULT: "${{ needs.pull-request-tests.result }}",
+  });
   expect(prSteps.at(-1)!.env?.SHARD).toBe("${{ matrix.shard }}/${{ strategy.job-total }}");
   expect(prSteps.at(-1)!.run).toContain('--shard "$SHARD"');
 });
@@ -401,32 +413,52 @@ test("engine shards leave capacity for restart children and respect smaller limi
 });
 
 test("PR test shards cover every selected file once and spread comparator fixtures first", () => {
-  const sizes: Record<string, number> = {
-    "scripts/local-gate-tests.test.ts": 60, "scripts/local-gate-tests.recovery.test.ts": 29,
-    "scripts/local-gate-tests.baseline.test.ts": 21, "scripts/local-gate-tests.retry.test.ts": 20,
-    "src/lib/scanner/describe.test.ts": 90, "src/lib/proc/index.test.ts": 3, "bin/bind-guard.test.ts": 10,
-  };
-  const files = Object.keys(sizes).reverse();
-  const plan = [0, 1, 2, 3].map(index => shardFiles(files, index, 4, file => sizes[file]!));
-  expect(plan.flat().sort()).toEqual([...files].sort());
-  // Each of the four comparator fixtures lands on its own shard.
-  expect(plan.map(shard => shard.filter(file => file.startsWith("scripts/local-gate-tests")).length)).toEqual([1, 1, 1, 1]);
-  expect(plan[0]).toEqual(["scripts/local-gate-tests.test.ts", "src/lib/scanner/describe.test.ts"]);
-  // Input order and duplicates do not change the plan.
-  expect([0, 1, 2, 3].map(index => shardFiles([...files, ...files].sort(), index, 4, file => sizes[file]!))).toEqual(plan);
-  expect(shardFiles(files, 0, 1, file => sizes[file]!)).toEqual([...files].sort());
-  expect(() => shardFiles(files, 4, 4, () => 1)).toThrow("Invalid shard 5/4");
+  const files = [
+    "scripts/local-gate-tests.test.ts", "scripts/local-gate-tests.recovery.test.ts",
+    "scripts/local-gate-tests.baseline.test.ts", "scripts/local-gate-tests.retry.test.ts",
+    "src/lib/scanner/describe.test.ts", "src/lib/proc/index.test.ts", "bin/bind-guard.test.ts",
+  ];
+  const plan = packShards(files, 4);
+  expect(plan.flatMap(shard => shard.files).sort()).toEqual([...files].sort());
+  expect(plan.map(shard => shard.files.filter(file => file.startsWith("scripts/local-gate-tests")).length)).toEqual([1, 1, 1, 1]);
+  expect(packShards([...files, ...files].reverse(), 4)).toEqual(plan);
+  expect(packShards(files, 1)[0]!.files.sort()).toEqual([...files].sort());
+  expect(() => packShards(files, 0)).toThrow("Invalid shard count");
+});
+
+test("even an empty selection emits a job and a large diff keeps all 26", () => {
+  expect(planShards([], 0)).toEqual([{ files: [], seconds: 0 }]);
+  const files = Array.from({ length: 72 }, (_, i) => `ordinary.${i}.test.ts`);
+  expect(planShards(files, 150)).toHaveLength(6);
+  expect(planShards(files.slice(0, 1), 151)).toHaveLength(26);
+});
+
+test("engine work expands a small diff and reserves time for the last worker and nested files", () => {
+  const engine = (name: string) => `src/lib/pipelines/engine.${name}.test.ts`;
+  const files = Array.from({ length: 72 }, (_, i) => engine(`new.${i}`));
+  const plan = planShards(files, 1);
+  expect(plan).toHaveLength(15);
+  expect(plan.flatMap(shard => shard.files).sort()).toEqual([...files].sort());
+  for (const shard of plan) expect(shard.seconds * 1000).toBeLessThanOrEqual(0.6 * comparisonPhaseBudgetMs(shard.files.length));
+  expect(packShards([engine("cloud.continuation"), engine("accountGuard"), engine("fencedMessage")], 1)[0]!.seconds)
+    .toBe(270 + 200 / 2 + 50);
+  const heavy = ["cloud.continuation", "providerBudgetChains.part2", "proactive"].map(engine);
+  const balanced = packShards([...heavy, engine("historyWrites"), engine("capacity")], 3);
+  expect(balanced.map(shard => shard.files[0])).toEqual(heavy);
+  expect(planShards(Array.from({ length: 200 }, (_, i) => engine(`future.${i}`)), 1)).toHaveLength(26);
 });
 
 test("PR test arguments select one shard or one browser driver", () => {
   const head = "a".repeat(40), base = "b".repeat(40);
   const driver = browserDrivers[0]!.file;
+  expect(parseArguments([head, base, "--plan", "151"])).toEqual({ head, base, changedFiles: 151 });
   expect(parseArguments([head, base])).toEqual({ head, base, shard: { index: 0, count: 1 } });
   expect(parseArguments([head, base, "--shard", "3/4"])).toEqual({ head, base, shard: { index: 2, count: 4 } });
   expect(parseArguments([head, base, "--browser", driver])).toEqual({ head, base, browser: driver, budgetMinutes: 55 });
   expect(parseArguments([head, base, "--browser", driver, "--tests", "a|b", "--budget-minutes", "90"]))
     .toEqual({ head, base, browser: driver, tests: "a|b", budgetMinutes: 90 });
-  for (const invalid of [[head], [head, base, "--shard"], [head, base, "--shard", "5/4"], [head, base, "--shard", "0/4"],
+  for (const invalid of [[head], [head, base, "--plan"], [head, base, "--plan", "invalid"],
+    [head, base, "--shard"], [head, base, "--shard", "1/27"], [head, base, "--shard", "5/4"], [head, base, "--shard", "0/4"],
     [head, base, "--shard", "1/4", "extra"], [head, base, "--other", "1"], [head, base, "--browser", driver, "--tests"],
     [head, base, "--browser", driver, "--budget-minutes", "0"], [head, base, "--browser", driver, "--tests", "a", "--tests", "b"],
     [head, base, "--browser", driver, "--other", "1"]]) {
@@ -465,23 +497,31 @@ test("scoped PR tests leave exact-head coverage to existing required owners", ()
 });
 
 const runtimeVerdicts = ["success", "failure", "cancelled", "skipped", ""];
-type GateResults = { controls: string; bun: string; codex: string; latest: string; selection: string };
-const gateVariables = { controls: "CONTROLS_RESULT", bun: "BUN_RESULT", codex: "CODEX_RESULT", latest: "CODEX_LATEST_RESULT", selection: "PR_TEST_RESULT" } as const;
-function runtimeGateExit(event: string, window: "0" | "1", results: GateResults) {
-  const env: Record<string, string | undefined> = { ...process.env, GITHUB_EVENT_NAME: event, NATIVE_WINDOW: window };
+type GateResults = { controls: string; bun: string; codex: string; latest: string; plan: string; selection: string };
+const gateVariables = { controls: "CONTROLS_RESULT", bun: "BUN_RESULT", codex: "CODEX_RESULT", latest: "CODEX_LATEST_RESULT", plan: "PR_PLAN_RESULT", selection: "PR_TEST_RESULT" } as const;
+function runtimeGateExit(event: string, window: "0" | "1", results: GateResults, shards = "[1,2]") {
+  const env: Record<string, string | undefined> = { ...process.env, GITHUB_EVENT_NAME: event, NATIVE_WINDOW: window, PR_SHARDS: shards };
   for (const [key, name] of Object.entries(gateVariables)) env[name] = results[key as keyof GateResults];
   return Bun.spawnSync(["bash", "-c", runtimeGate.steps[0]!.run!], { env }).exitCode;
 }
-const allSucceeded: GateResults = { controls: "success", bun: "success", codex: "success", latest: "success", selection: "success" };
+const allSucceeded: GateResults = { controls: "success", bun: "success", codex: "success", latest: "success", plan: "success", selection: "success" };
 
 test.each(Object.keys(gateVariables).flatMap(job => runtimeVerdicts.map(verdict => [job, verdict] as const)))(
   "runtime gate verdict when %s is %j", (job, verdict) => {
     const results = { ...allSucceeded, [job]: verdict };
     for (const [event, window] of [["pull_request", "0"], ["pull_request", "1"], ["push", "1"], ["schedule", "1"]] as const) {
       // The gate requires the native job that this event runs and ignores the other one.
-      const required = ["controls", "bun", window === "1" ? "codex" : "latest", ...(event === "pull_request" ? ["selection"] : [])];
+      const required = ["controls", "bun", window === "1" ? "codex" : "latest", ...(event === "pull_request" ? ["plan", "selection"] : [])];
       expect(runtimeGateExit(event, window, results)).toBe(required.includes(job) && verdict !== "success" ? 1 : 0);
     }
+  },
+);
+
+test.each(["", "[]", "{", "null", "{}", "[0]", "[1,1]", "[1,3]", '["1"]', "[1] [2]",
+  JSON.stringify(Array.from({ length: 27 }, (_, i) => i + 1))])(
+  "runtime gate refuses missing or malformed shard output %j even with successful jobs", shards => {
+    expect(runtimeGateExit("pull_request", "0", allSucceeded, shards)).toBe(1);
+    expect(runtimeGateExit("push", "1", allSucceeded, shards)).toBe(0);
   },
 );
 
@@ -554,7 +594,15 @@ test.skipIf(process.env.LLV_PR_CI_CONTROL !== "1")("required PR selection distin
       expect(git(checkout, "diff", "--name-only", mergeBase, head)).toBe(engine);
       expect(batchTests([engine], exists, false)).toEqual([exact]);
       expect(selectPullRequestTests(checkout, head, mergeBase)).toEqual({ touched: [sibling, exact], linux: [] });
-      const result = Bun.spawnSync([process.execPath, path.join(repositoryRoot, "scripts/ci-pr-tests.ts"), head, mergeBase],
+      const matrix = path.join(scratch, head + ".matrix");
+      const script = path.join(repositoryRoot, "scripts/ci-pr-tests.ts");
+      const planning = Bun.spawnSync([process.execPath, "--no-install", script, head, mergeBase, "--plan", "1"],
+        { cwd: checkout, env: { ...env, GITHUB_OUTPUT: matrix, GITHUB_STEP_SUMMARY: undefined } });
+      expect(planning.exitCode, planning.stderr.toString()).toBe(0);
+      const outputLine = fs.readFileSync(matrix, "utf8").trim();
+      expect(outputLine).toBe("shards=[1,2]");
+      expect(runtimeGateExit("pull_request", "0", allSucceeded, outputLine.slice("shards=".length))).toBe(0);
+      const result = Bun.spawnSync([process.execPath, script, head, mergeBase],
         { cwd: checkout, env: { ...env, CI: "true", GITHUB_ACTIONS: "true", GITHUB_STEP_SUMMARY: undefined }, timeout: 60_000 });
       const output = result.stdout.toString() + result.stderr.toString();
       expect(result.exitCode, output).toBe(expected);
