@@ -7,6 +7,7 @@ import { freshLaunchFailure } from "@/lib/tasks/launchFailureReporting";
 import type {
   SpawnNoticeAttempt,
   SpawnNoticeChild,
+  SpawnNoticeOutcome,
   SpawnNoticeSettlement,
   SpawnNoticeSkip,
   SpawnNoticeTurn,
@@ -75,7 +76,7 @@ export interface SpawnNoticeSweepPorts {
   recipient(launcher: string): SpawnNoticeRecipient;
   lossRelevant?(row: SpawnNoticeTurn): boolean;
   finalMessage(child: string, turnId: string, turn?: Pick<SpawnNoticeTurn, "startedAt" | "endedAt">): SpawnNoticeFinalMessage;
-  origin(child: string): MessageOrigin;
+  origin(child: string, outcome?: SpawnNoticeOutcome): MessageOrigin;
   recordAttempt(child: string, attempt: SpawnNoticeAttempt): void;
   settle(child: string, turnIds: readonly string[], settlement: SpawnNoticeSettlement, at: string): void;
   deliver(request: SpawnNoticeDeliveryRequest): Promise<SpawnNoticeDeliveryAnswer>;
@@ -176,7 +177,9 @@ function iso(ms: number): string {
   return new Date(ms).toISOString();
 }
 
-async function deliverAttempt(child: string, attempt: SpawnNoticeAttempt, ports: SpawnNoticeSweepPorts): Promise<void> {
+async function deliverAttempt(
+  child: string, attempt: SpawnNoticeAttempt, ports: SpawnNoticeSweepPorts, outcome: SpawnNoticeOutcome | undefined,
+): Promise<void> {
   const at = iso(ports.now());
   const answer = await ports.deliver({
     pid: null,
@@ -185,7 +188,7 @@ async function deliverAttempt(child: string, attempt: SpawnNoticeAttempt, ports:
     clientMessageId: attempt.clientMessageId,
     text: attempt.text,
     images: [],
-    origin: ports.origin(child),
+    origin: ports.origin(child, outcome),
     policy: "steer-or-queue",
   }).catch((error: unknown): SpawnNoticeDeliveryAnswer => ({
     ok: false,
@@ -253,7 +256,10 @@ async function sweepChild(child: string, rows: SpawnNoticeTurn[], ports: SpawnNo
   if (record?.attempt) {
     const attempt = { ...record.attempt, attempts: record.attempt.attempts + 1 };
     ports.recordAttempt(child, attempt);
-    await deliverAttempt(child, attempt, ports);
+    // The last turn in the saved attempt supplied its text. Newer pending
+    // rows must never change which kind of notice we are retrying.
+    const last = attempt.turnIds.at(-1);
+    await deliverAttempt(child, attempt, ports, rows.find(row => row.turnId === last)?.outcome);
     return;
   }
   const now = ports.now();
@@ -286,5 +292,5 @@ async function sweepChild(child: string, rows: SpawnNoticeTurn[], ports: SpawnNo
     firstAttemptAt: iso(now),
   };
   ports.recordAttempt(child, attempt);
-  await deliverAttempt(child, attempt, ports);
+  await deliverAttempt(child, attempt, ports, newest.outcome);
 }

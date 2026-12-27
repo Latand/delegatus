@@ -9,11 +9,11 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { NextRequest } from "next/server";
 import { sqliteRegistryFixture, registryLockHolder } from "@/lib/agent/registryLockHolderFixture";
-import { REGISTRY_WRITER_BUSY, setAgentRegistryForTests } from "@/lib/agent/registry";
+import { AgentRegistry, REGISTRY_WRITER_BUSY, RegistryWriterBusyError, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import { claudeTranscriptPath } from "@/lib/agent/transcript";
 import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
-import { executeSpawnRequest, productionSpawnCommandDependencies } from "@/lib/agent/spawnCommand";
+import { POST as spawnPost } from "@/app/api/spawn/route";
 import { ensureOperatorSpawnCapability } from "@/lib/agent/operatorCapability";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { reportSpawnHeaders } from "@/lib/telegram/reportSpawn";
@@ -104,7 +104,7 @@ interface CustodyControl {
   sleep: (ms: number, now: number) => Promise<number>;
 }
 
-async function fixture(held: "released" | "late-release" | "expired" | "revoked" | "owner-released" | "pipeline" | "stalled" | "repeat" | "retained" | "retained-concurrent" | "retained-expired" | "retained-revoked" | "retained-owner-released" | "native-retained" | "native-retained-expired" | "native-retained-concurrent" | "socket-retained" | "socket-retained-expired" | "native-retained-fence" | "native-retained-fence-expired" | "socket-retained-fence" | "socket-retained-fence-expired" | "late-contention" | "expired-once" | "concurrent-permit" = "released", retryMs?: number, queuedDeadlineMs?: number, control?: CustodyControl, preHostWriter?: PreHostWriter) {
+async function fixture(held: "released" | "late-release" | "expired" | "revoked" | "owner-released" | "pipeline" | "stalled" | "repeat" | "retained" | "retained-concurrent" | "retained-expired" | "retained-revoked" | "retained-owner-released" | "native-retained" | "native-retained-expired" | "native-retained-concurrent" | "socket-retained" | "socket-retained-expired" | "native-retained-fence" | "native-retained-fence-expired" | "socket-retained-fence" | "socket-retained-fence-expired" | "late-contention" | "expired-once" | "concurrent-permit" = "released", retryMs?: number, queuedDeadlineMs?: number, control?: CustodyControl, preHostWriter?: PreHostWriter, Registry = AgentRegistry) {
   const retainingFence = held.includes("-fence");
   const observed: Array<{ starts: number; accountLock: boolean }> = [];
   const atPermit = Promise.withResolvers<void>();
@@ -135,7 +135,7 @@ async function fixture(held: "released" | "late-release" | "expired" | "revoked"
     // clock only while the intended writer owns the lock.
     sqliteWriterDeadlineMs: 5_000,
     writerClock: () => (writerClockMs += preHostWriterHeld ? 5_000 : 5),
-  } : {});
+  } : {}, Registry);
   cleanups.push(storage.cleanup);
   const { registry, root } = storage;
   // TASKS_FILE is captured when the module loads. Each registry fixture uses
@@ -232,8 +232,8 @@ async function fixture(held: "released" | "late-release" | "expired" | "revoked"
     submissions.set(String(body.clientAttemptId), body);
     const request = { headers: reportSpawnHeaders(ensureOperatorSpawnCapability(), VIEWER_SPAWN_CAPABILITY_HEADER),
       json: async () => body } as unknown as NextRequest;
-    const response = await executeSpawnRequest(request, { ...productionSpawnCommandDependencies,
-      registry: () => registry, assertStructuredRuntime: () => {}, engineReadiness: () => "connected",
+    const response = await spawnPost.withDependencies(request, { ...spawnPost.productionDependencies,
+      assertStructuredRuntime: () => {}, engineReadiness: () => "connected",
       autonomousStructured: true, authorizeAutonomousLaunch: () => { authorize?.(); if (!authorized) throw new Error("fixture authority revoked"); },
       resolveHealthySpawnAccount: async () => account, resolveSpawnAccount: () => account,
       preflightProtocol: async () => {}, runtimeHostClient: () => runtime,
@@ -876,6 +876,48 @@ function custodyWaitRecords() {
 }
 const states = (f: Awaited<ReturnType<typeof fixture>>) => Object.values(f.registry.readOnlySnapshot().receipts)
   .map(row => ({ state: row.state, error: row.error }));
+
+// Evaluate the registry as a separate startup bundle. The spawn route gets
+// its instance through the shared process slot, just as it does at startup.
+async function startupRegistry(): Promise<typeof import("@/lib/agent/registry")> {
+  return import(`${path.resolve(import.meta.dir, "../agent/registry.ts")}?startup`);
+}
+
+for (const held of ["released", "expired"] as const)
+test(`spawn route handles a writer from another bundle when ${held}`, async () => {
+  const startup = await startupRegistry();
+  expect(startup.RegistryWriterBusyError).not.toBe(RegistryWriterBusyError);
+  const f = await fixture(held, undefined, undefined, undefined, undefined, startup.AgentRegistry);
+  expect(spawnPost.productionDependencies.registry()).toBe(startup.agentRegistry());
+  const sdk = await connect(f);
+  expect((await sdk.call()).isError).not.toBe(true);
+  await f.drain();
+  expect(sdk.dispatches()).toBe(1);
+  if (held === "released") {
+    expect(states(f)).toEqual([{ state: "completed", error: null }]);
+    expect(f.delays).toEqual([25]);
+    expect(f.counts()).toEqual({ attempts: 1, starts: 1, sends: 1, waits: 1 });
+  } else {
+    expect(states(f)).toEqual([{ state: "failed", error: expect.stringContaining("waited 5000ms") }]);
+    expect(f.delays.reduce((sum, delay) => sum + delay, 0)).toBe(5_000);
+    expect(f.counts()).toMatchObject({ attempts: 1, starts: 0, sends: 0 });
+  }
+});
+
+for (const kind of ["wrong label", "lookalike"] as const)
+test(`spawn route does not retry a custody refusal with a ${kind}`, async () => {
+  const startup = await startupRegistry();
+  const error = kind === "wrong label" ? new startup.RegistryWriterBusyError("registry.host-checkpoint")
+    : Object.assign(new Error(FAILURE), { name: "RegistryWriterBusyError", label: "spawn.setup-custody" });
+  const f = await fixture();
+  const write = spyOn(f.registry, "recordStructuredHostSetup").mockImplementation(() => { throw error; });
+  cleanups.push(() => write.mockRestore());
+  const sdk = await connect(f);
+  await sdk.call(); await f.drain();
+  expect(states(f)).toEqual([{ state: "failed", error: error.message }]);
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(f.counts()).toEqual({ attempts: 1, starts: 0, sends: 0, waits: 0 });
+});
 
 test("each brief writer is waited out, however long the engine took to start after the first", async () => {
   const f = await fixture("late-contention");

@@ -260,6 +260,9 @@ export interface EngineHost {
   /** send() accepts input into the engine's own queue while a turn is active
       or awaiting attention, preserving that turn until it finishes. */
   readonly supportsQueuedSend?: boolean;
+  /** A full native window keeps new sends in the journal until a vacancy. */
+  readonly inputWindowFull?: boolean;
+  onStateChange?(listener: (state: HostState) => void): () => void;
   /** The broker persists per-input native identity even with admission off.
       Queue attempts must keep observed turn fences out of payload identity. */
   readonly usesNativeInputIdentity?: boolean;

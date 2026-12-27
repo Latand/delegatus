@@ -1,7 +1,7 @@
 import { agentRegistry, type ConversationLookup } from "@/lib/agent/registry";
 import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { loadPipelinesForList } from "@/lib/pipelines/store";
-import { rootIdentity } from "@/lib/root/store";
+import { existingRootIdentity, rootIdentity } from "@/lib/root/store";
 import { loadTasksByIds } from "@/lib/tasks/store";
 import { freshness, listPresence } from "@/lib/view/presenceStore";
 import type { StoredViewSession } from "@/lib/view/types";
@@ -10,6 +10,7 @@ import { attentionCapablePresence, noticeCapablePresence } from "./eligibility";
 
 import {
   applyAttentionEvent,
+  expiryCauseByClock,
   offerStatusForDevice,
   offerStillActionable,
   returnControlIsLive,
@@ -19,10 +20,9 @@ import {
 import { withLaneRoutes } from "./routeOverlay";
 import { attentionTargetRecords, type AttentionRecordSources, type AttentionTargetRecords } from "./targetRecords";
 import {
+  attentionSnapshot,
   createAttentionRequest,
-  liveAttentionRequests,
-  readAttentionFile,
-  sweepExpiredAttention,
+  readDeviceRequests,
   transitionAttentionRequest,
   type AttentionCreateInput,
 } from "./store";
@@ -47,15 +47,14 @@ export interface DeviceAttentionOffer {
 }
 
 export interface DeviceAttentionView {
-  rootId: string;
+  /** Null until the first root session or attention request creates it. */
+  rootId: string | null;
   /** The one request this device should act on, if any. At most one is offered
       per device; the rest wait. */
   offer: DeviceAttentionOffer | null;
   /** Everything still in flight for this device, newest last. */
   live: DeviceAttentionOffer[];
-  /** Requests the clock ran out on during this read. Each is one line in the
-      conversation and one journal event, so an unseen request is a fact both
-      sides can see. */
+  /** Clock expiries reported to this device by this poll. */
   expired: string[];
   /**
    * The board rows this device is owed, as the server holds them right now
@@ -97,12 +96,9 @@ export function attentionForDevice(
   } = {},
 ): DeviceAttentionView {
   const now = options.now ?? new Date();
-  /* Sweeping on read is what makes expiry hold without a daemon: the clock is
-     checked by whoever next looks, and nothing silently lingers as a live card
-     because no background job happened to run. */
-  const expired = sweepExpiredAttention({ filePath: options.filePath, now });
-  const file = readAttentionFile(options.filePath, now);
-  const live = liveAttentionRequests(file)
+  const rootId = existingRootIdentity();
+  const { live: requests, expired } = readDeviceRequests(deviceId, now, options.filePath);
+  const live = requests
     .sort(byAge)
     .map((request) => ({
       request,
@@ -123,7 +119,7 @@ export function attentionForDevice(
     ?? null;
 
   return {
-    rootId: rootIdentity(),
+    rootId,
     offer,
     live,
     expired,
@@ -160,7 +156,7 @@ export function attentionRecordsForSurface(
       now,
       ...(options.echoedPipelineIds ? { echoedPipelineIds: options.echoedPipelineIds } : {}),
     }),
-    notices: attentionNotices(readAttentionFile(options.filePath, now), now),
+    notices: attentionNotices(attentionSnapshot(options.filePath), now),
   };
 }
 
@@ -177,7 +173,8 @@ export function attentionNotices(file: AttentionFileV1, now: Date): AttentionNot
   return file.requests
     .filter((request) => request.origin === "root-agent"
       && request.state !== "declined" && request.state !== "superseded"
-      && Date.parse(request.createdAt) >= floor)
+      && request.state !== "expired" && !expiryCauseByClock(request, now)
+      && Date.parse(request.createdAt) > floor)
     .sort((left, right) => byAge(right, left))
     .map((request) => ({
       id: request.id,
