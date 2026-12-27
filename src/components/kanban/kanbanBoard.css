@@ -963,8 +963,13 @@
    busy board). `container-type: size` also made the page's height independent
    of its content, which a percentage does not need: the page is a flexed item
    of a definite column, so 100% resolves against it. Width queries still
-   resolve against the page (`inline-size`). */
-.kb .board-frame { flex: 0 0 auto; height: max(440px, 100%); min-height: 0; display: flex; flex-direction: column; outline: none; }
+   resolve against the page (`inline-size`).
+   Its height is never its content's, and `contain: size` says so: without it
+   the browser asked every card on the board how tall it was whenever anything
+   on the page moved, each piece of text the orchestrator streams included
+   (docs/design/board-main-thread.md). It adds no clip, no stacking context and
+   no containing block. */
+.kb .board-frame { contain: size; flex: 0 0 auto; height: max(440px, 100%); min-height: 0; display: flex; flex-direction: column; outline: none; }
 /* The board's scrollers scroll on the compositor. At a device pixel ratio
    under 1.5 Chromium keeps a scroller whose background is not opaque on the
    main thread, to keep LCD text in it, and none of these has one of its own:

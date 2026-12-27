@@ -2980,6 +2980,15 @@ if (PROJECT_DERIVATION) for (let i = 0; i < 600; i++) {
   tasks.push(task(`history-task-${i}`, "done", `Historical task ${i}`, "Synthetic acceptance notes. ".repeat(12), 100000,
     i < 60 ? [files.find(f => f.name === `history-builder-${i}.jsonl`)!] : [], i < 60 ? {} : { board: "hidden" }));
 }
+/* The large project board of docs/design/board-main-thread.md, over the derivation corpus: a hundred more cards the board draws,
+   and `&mainthread=<n>` further hidden tasks of the same project, which the board reads and never draws. */
+const MAIN_THREAD = PROJECT_DERIVATION ? new URLSearchParams(location.search).get("mainthread") : null;
+if (MAIN_THREAD !== null) {
+  for (let i = 0; i < 100; i++) tasks.push(task(`load-task-${i}`, i % 2 ? "assigned" : "inbox", `Board task ${i}`, "Synthetic acceptance notes. ".repeat(4), 3000 + i));
+  for (let i = 0; i < Number(MAIN_THREAD); i++) {
+    tasks.push(task(`load-hidden-${i}`, "done", `Hidden task ${i}`, "Synthetic history notes. ".repeat(56), 200000 + i, [], { board: "hidden" }));
+  }
+}
 if (EDITING) {
   const at = (id: string) => tasks.findIndex((entry) => entry.id === id);
   const hide = (id: string, by: "operator" | "agent", secondsAgo: number) => {
@@ -3856,6 +3865,37 @@ function pollResponse(body: string, init?: RequestInit): Response {
   pollReads.push({ delta: Boolean(delta), bytes: new TextEncoder().encode(encoded).length });
   return response;
 }
+
+/* One card's title alternating between two values, as the server answers it: both bodies and both deltas are encoded once, before
+   the measured window, so an update costs the page what the client does with it and nothing of the fixture's own. */
+const EDIT_TITLES = ["Board task 0", "Board task 0, edited"] as const;
+let droppedEdit: string | null = null;
+type BoardEdit = { etag: string; body: string; delta: string };
+let boardEdits: { rows: [BoardEdit, BoardEdit]; at: 0 | 1; reads: { full: number; delta: number; same: number } } | null = null;
+function encodeBoardEdits(body: string): void {
+  const raw = { ...JSON.parse(body), boardProtocol: 2, boardScope: "fixture.global" };
+  const edited = { ...raw, tasks: raw.tasks.map((row: BoardTask) => row.id === "load-task-0" ? { ...row, text: row.text.replace(EDIT_TITLES[0], EDIT_TITLES[1]) } : row) };
+  const row = (value: typeof raw, etag: string, from: typeof raw, base: string): BoardEdit =>
+    ({ etag, body: JSON.stringify(value), delta: JSON.stringify({ deltas: [diffBoard(from, value, base, etag)] }) });
+  boardEdits = { rows: [row(raw, '"edit-0"', edited, '"edit-1"'), row(edited, '"edit-1"', raw, '"edit-0"')], at: 0, reads: { full: 0, delta: 0, same: 0 } };
+}
+function boardEditResponse(init?: RequestInit): Response {
+  const { rows, at, reads } = boardEdits!;
+  const held = new Headers(init?.headers).get("if-none-match");
+  const headers = { ETag: rows[at].etag, "content-type": "application/json", "x-llv-board-protocol": "2" };
+  if (held === rows[at].etag) { reads.same++; return new Response(null, { status: 304, headers }); }
+  const other = rows[1 - at]!;
+  /* The update the control lost: the page is told that what it holds is current. */
+  if (held === other.etag && droppedEdit === EDIT_TITLES[at]) return new Response(null, { status: 304, headers: { ...headers, ETag: other.etag } });
+  if (held === other.etag) { reads.delta++; return new Response(rows[at].delta, { headers: { ...headers, "x-llv-files-delta-base": other.etag } }); }
+  reads.full++;
+  return new Response(rows[at].body, { headers });
+}
+if (MAIN_THREAD !== null) Object.assign(window, {
+  boardEdit: () => { if (boardEdits) { boardEdits.at = boardEdits.at ? 0 : 1; window.dispatchEvent(new Event("llv:files-changed")); } },
+  boardEditDrop: (title: string | null) => { droppedEdit = title; },
+  boardEditState: () => boardEdits && { reads: { ...boardEdits.reads }, bytes: boardEdits.rows[0].body.length, title: EDIT_TITLES[boardEdits.at] },
+});
 
 /* A production-shaped, invented catalog for the landing board's poll cost.
    Keep inactive history: the Overview still projects it before filtering. */
@@ -5345,6 +5385,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     });
   }
   if (url.pathname === "/api/files") {
+    if (MAIN_THREAD !== null) {
+      if (method === "HEAD") return new Response(null, { status: 204 });
+      if (url.searchParams.get("view") === "storage-health") return json({ state: "ok", since: null, freeBytes: 1024 ** 3, registryIssues: [] });
+      if (boardEdits) return boardEditResponse(init);
+    }
     if (isolationStream) {
       const probe = isolationStream.fileProbe(method, url.searchParams);
       if (probe) return probe;
@@ -5442,6 +5487,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       return new Response(body, { headers: { "content-type":"application/json", ETag:'"isolation-1"', "x-llv-board-protocol":"2" } });
     }
     if (evidence.filesDelayMs) await new Promise((resolve) => setTimeout(resolve, evidence.filesDelayMs));
+    if (MAIN_THREAD !== null) { encodeBoardEdits(body); return boardEditResponse(init); }
     if (pollTransport) return pollResponse(body, init);
     return new Response(body, { status: 200, headers: { "content-type": "application/json" } });
   }
