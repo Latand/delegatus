@@ -2979,6 +2979,7 @@ export class SqliteAgentRegistryStore {
       this.preserveIssuedSnapshots();
     } finally {
       this.closed = true;
+      this.scanViewCache = null;
       // A reader closed after an aborted preparation must leave the parses
       // its writer store still shares; it only drops its own reference.
       if (!this.rowCacheBorrowed) for (const rows of this.rowCache.values()) rows.clear();
@@ -3038,6 +3039,7 @@ export class SqliteAgentRegistryStore {
     this.databaseReopens += 1;
     this.processlessArchiveEntries.clear();
     this.processlessArchiveSchemaVersion = null;
+    this.scanViewCache = null;
     // A restored file may have the same revision and counter stamp as the file
     // it replaced. No parsed row or assembled grant from the old inode holds.
     for (const rows of this.rowCache.values()) rows.clear();

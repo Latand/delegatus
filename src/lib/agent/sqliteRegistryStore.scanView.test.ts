@@ -44,7 +44,7 @@ function fixture() {
   seed.close();
   initial.conversationAliases["conversation_retired-scan-view" as keyof RegistryFile["conversationAliases"]] = second.id;
   const filename = path.join(directory, "agent-registry.sqlite");
-  const open = (options: { onSnapshotLoad?: () => void } = {}) => {
+  const open = (options: { onSnapshotLoad?: () => void; readOnly?: boolean } = {}) => {
     const store = new SqliteAgentRegistryStore(filename, { initialSnapshot: initial, normalize: normalizeRegistry, ...options });
     stores.push(store);
     return store;
@@ -102,4 +102,28 @@ test("the scan view refuses writes and operation owners, and a peer commit gives
   expect(next).not.toBe(view);
   expect(next.conversations[first.id]).toBeUndefined();
   expect(registryRowProjection(next, PATHS).map(([key]) => key)).not.toContain(first.id);
+});
+
+test("the scanner drops cached rows when a restored registry has the same revision", () => {
+  const { open, filename, first } = fixture();
+  const writer = open();
+  stores.pop();
+  writer.close();
+  const replacement = filename + ".replacement";
+  fs.copyFileSync(filename, replacement);
+  const peer = new Database(replacement);
+  try {
+    peer.query("DELETE FROM registry_rows WHERE collection='conversations' AND row_key=?").run(first.id);
+  } finally { peer.close(); }
+
+  const reader = open({ readOnly: true });
+  const before = reader.scanViewSnapshot();
+  expect(before.file.conversations[first.id]).toBeDefined();
+  for (const suffix of ["", "-wal", "-shm"]) {
+    if (fs.existsSync(filename + suffix)) fs.renameSync(filename + suffix, filename + ".old" + suffix);
+  }
+  fs.renameSync(replacement, filename);
+  const after = reader.scanViewSnapshot();
+  expect(after.revision).toBe(before.revision);
+  expect(after.file.conversations[first.id]).toBeUndefined();
 });
