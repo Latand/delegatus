@@ -20,10 +20,10 @@ import { WaitingPictures } from "../composer/WaitingPictures";
 import { DropMenu, type DropChoice } from "../navigation/DropMenu";
 import { sidebarOrder } from "../navigation/projectOrder";
 import { useSidebarProjects, type SidebarProjectsInput } from "../navigation/useSidebarProjects";
-import { WholeRows } from "../navigation/WholeRows";
 import { engineOffered } from "../team/projectAccountsClient";
 import { AgentFace, cleanEngineOf } from "./AgentFace";
 import type { NewAgentDraft } from "./newAgentDrafts";
+import { ReadingList } from "./ReadingList";
 import { ContentsLine, FOCUS, PartRows, RepositoryRow, type StartContents } from "./startParts";
 import { useStartRules } from "./useStartRules";
 
@@ -63,7 +63,7 @@ function Figures({ context, engine, costumes, low, phone, disabled, onChange }: 
 }) {
   const { t } = useLocale();
   const group = useRef<HTMLDivElement>(null);
-  const title = phone ? null : <h2 className="min-w-0 flex-1 text-title font-semibold">{t("nav.newAgent")}</h2>;
+  const title = phone ? null : <h2 className="min-w-0 flex-1 text-title font-semibold leading-[22px]">{t("nav.newAgent")}</h2>;
   /* The arrows move the choice, as in every radio group. */
   const onKeyDown = (event: ReactKeyboardEvent) => {
     if (disabled || !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
@@ -340,7 +340,7 @@ export function FacesForm({ launch: { attempt, attentionRef, blockedReason, comp
       <span className={`w-14 shrink-0 text-secondary ${phone ? "pt-3.5" : "pt-2"}`}>{t("nav.start.gets")}</span>
       <div data-start-gets="" className="flex min-h-0 min-w-0 flex-1 flex-col rounded-control border border-border bg-canvas max-sm:bg-card">
         {unfolded
-          ? <WholeRows of="agent"><PartRows contents={contents} reading={reading} phone={false} withRepository={!repository} disabled={fieldsDisabled} onChange={setContext} onFold={() => { setOpen(false); setFolded(true); }} /></WholeRows>
+          ? <ReadingList><PartRows contents={contents} reading={reading} phone={false} withRepository={!repository} disabled={fieldsDisabled} onChange={setContext} onFold={() => { setOpen(false); setFolded(true); }} /></ReadingList>
           : <ContentsLine contents={contents} phone={phone} focused={folded} onOpen={() => (phone ? nav.openSheet("card") : setOpen(true))} />}
         {repository ? <div className="shrink-0 border-t border-border px-2.5"><RepositoryRow contents={contents} phone={phone} disabled={fieldsDisabled} onChange={setContext} /></div> : null}
       </div>

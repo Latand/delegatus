@@ -4532,7 +4532,14 @@ const windowTimeline: typeof launchTimeline = [
 ];
 /* What a start sends of the memory, as `POST /api/spawn/context` names it: the most before the start, the ones sent after it. */
 const windowRules = (role: string | null) => {
-  const own = [
+  /* `?narules=long`: rules of 150 to 300 characters, as long as the product lets a learned rule be. */
+  const own = new URLSearchParams(location.search).get("narules") === "long" ? [
+    L("Before the first edit, read the project's instruction files and the tests beside the code you are about to change, then write down in one line which behaviour must stay as it is.", "До першої правки прочитай інструкції проєкту й тести поруч із кодом, який збираєшся змінити, а тоді одним рядком запиши, яка поведінка має лишитися такою, як є."),
+    L("When a test fails, run the same test on the base revision with the same isolation before you blame the change. Keep both results, name the command and the revision of each, and report the failing line as it was printed. A failure on both sides is noted and left alone.", "Коли тест падає, запусти його ж на базовій ревізії з такою самою ізоляцією, перш ніж винуватити зміну. Збережи обидва результати, назви команду й ревізію кожного і наведи рядок помилки таким, як його надруковано. Помилку з обох боків занотуй і не чіпай."),
+    L("Describe a defect by the file, the line, the input that shows it and the result somebody expected. Leave out the history of how it was found unless it changes what has to be fixed.", "Описуючи помилку, назви файл, рядок, дані, на яких її видно, і результат, якого чекали. Історію пошуку пропусти, якщо вона не змінює того, що треба виправити."),
+    L("Leave unrelated changes in the working tree alone, even when they look like mistakes. Say where they are, who would have to decide about them, and go on with the work you were asked to do. Never reset, stash or format a file that somebody else is editing at the moment.", "Не чіпай сторонніх змін у робочій копії, навіть якщо вони схожі на помилки. Скажи, де вони й хто має про них вирішити, і продовжуй доручену роботу. Ніколи не скидай, не ховай і не форматуй файл, який саме зараз редагує хтось інший."),
+    L("Ask before you delete data that somebody else made. A copy, a cache and a log can each be the only record of an event, so check for a second one first and name what you found.", "Запитай, перш ніж видаляти чужі дані. Копія, кеш і журнал можуть бути єдиним записом події, тож спершу перевір, чи є другий, і назви, що знайдено."),
+  ] : [
     L("Read the project's instructions before the first edit.", "Прочитай інструкції проєкту до першої правки."),
     L("Run the tests a change touches and paste the failing line into the answer.", "Запусти тести, яких торкається зміна, і встав у відповідь рядок, що впав."),
     L("Name the file and the line when you describe a defect.", "Описуючи помилку, назви файл і рядок."),

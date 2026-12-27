@@ -27,6 +27,7 @@ The window is `src/components/newAgent/`:
 | `NewAgentHost.tsx` | the window and the phone's screen, the questions kept in this tab, the launch, the conversation after it |
 | `FacesForm.tsx` | the two figures with the costumes, the question, the project, the agent, the line that says what goes in |
 | `startParts.tsx` | the rows of that line: the learned rules, the person's own rules, the repository's switch |
+| `ReadingList.tsx` | the box those rows are read in: whole lines over «More below», at a height that scrolling never changes |
 | `useStartRules.ts` | the reading of `POST /api/spawn/context`, before the start and after it |
 | `StartedConversation.tsx` | the conversation in the same window, with «Received» in its header |
 | `newAgentDrafts.ts`, `AgentFace.tsx` | the kept questions with their choices, and the figure |
@@ -43,7 +44,9 @@ The window is `src/components/newAgent/`:
 - The preview and the costumes belong to the owner. A workspace member gets the
   two figures, the repository's switch and their own rules.
 - In a low window the figures shrink into the title's line while the list is
-  open, so the question stays in sight. On the phone they shrink while the
+  open, so the question stays in sight. The list takes the height that is left,
+  and the learned rules open with their row at its top when they do not fit
+  under it. On the phone they shrink while the
   keyboard is open, and the started screen shows the figure at 40 px.
 - On the phone the window is the `new-agent` screen of `mobileNav.ts`. Its lists
   are sheets, so Back closes them first. A reload returns to the conversation.
@@ -53,7 +56,9 @@ The window is `src/components/newAgent/`:
 Every state is drawn by `captureNewAgentWindow`
 (`src/components/kanban/issue1695BrowserHarness.ts`) in the board's and the
 phone's browser drivers, at 1440x900, 1000x700 and 390x844, light and dark, en
-and uk.
+and uk. `walkNewAgentRules` beside it reads the learned rules down and back, with
+rules of 40 to 300 characters, and fails when the window moves, a line is never
+whole or a gap opens.
 
 [FEASIBILITY.md](FEASIBILITY.md) records the prototype experiments. The
 prototype sources and rendering instructions below refer to PR #5610.

@@ -1,12 +1,13 @@
 "use client";
 
 import { ChevronDown, FileText, Layers, PenLine, Plus, Wrench, X, type LucideIcon } from "lucide-react";
-import { useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { SettingSwitch } from "@/components/ProjectSettingRow";
 import type { StartContext } from "@/lib/agent/startContext";
 import { useLocale, type TFunction } from "@/lib/i18n";
 
+import { READING_FOOT } from "./ReadingList";
 import type { StartRulesReading } from "./useStartRules";
 
 export const FOCUS = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40";
@@ -91,6 +92,13 @@ function RuleList({ reading, phone }: { reading: StartRulesReading; phone: boole
   const { t } = useLocale();
   const [all, setAll] = useState(false);
   const list = useRef<HTMLUListElement>(null);
+  /* Opened below the list's foot, the rules come up with their row at the top. */
+  useLayoutEffect(() => {
+    const block = list.current?.parentElement;
+    const scroller = block?.closest<HTMLElement>("[data-reading-list]");
+    if (!block || !scroller) return;
+    if (block.offsetTop + block.offsetHeight > scroller.scrollTop + scroller.clientHeight - READING_FOOT) scroller.scrollTop = block.parentElement!.offsetTop;
+  }, []);
   if (reading.rules?.state !== "read") return null;
   const { rules } = reading.rules;
   const more = all ? 0 : rules.length - FIRST_RULES;
@@ -231,8 +239,8 @@ export function PartRows({ contents, reading, phone, withRepository = true, disa
   };
   return (
     <div data-parts="" className={`flex flex-col ${onFold ? "px-2.5" : ""}`}>
-      {rows.map((part) => <div key={`${part.id}${part.index ?? ""}`} data-snap="" className="flex flex-col">{row(part)}</div>)}
-      {onChange && !disabled && rules.length < MOST_RULES ? <div data-snap="" className="flex flex-col"><AddRule phone={phone} onAdd={(rule) => onChange({ rules: [...rules, rule] })} /></div> : null}
+      {rows.map((part) => <div key={`${part.id}${part.index ?? ""}`} className="flex flex-col">{row(part)}</div>)}
+      {onChange && !disabled && rules.length < MOST_RULES ? <div className="flex flex-col"><AddRule phone={phone} onAdd={(rule) => onChange({ rules: [...rules, rule] })} /></div> : null}
     </div>
   );
 }

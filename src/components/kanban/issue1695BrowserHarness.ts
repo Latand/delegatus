@@ -7105,6 +7105,7 @@ const NEW_AGENT_STATES: readonly { name: string; seed?: string; only?: "phone" |
   { name: "role", act: async ({ page, pick, write }) => { await newAgentClean(page); await pick("project", "atlas"); await newAgentRole(page, "architect"); await write(); } },
   { name: "contents", act: async ({ page, pick, write, contents, rule }) => { await newAgentClean(page); await pick("project", "atlas"); await newAgentRole(page, "architect"); await write(); await contents(); await rule(true); } },
   { name: "rules", act: async ({ page, write, contents }) => { await newAgentClean(page); await newAgentRole(page, "builder"); await write(); await contents(); await page.click("[data-read-rules]"); } },
+  { name: "rules-all", only: "desktop", act: async ({ page, pick, write, contents, rule }) => { await newAgentClean(page); await pick("project", "atlas"); await newAgentRole(page, "builder"); await write(); await contents(); await rule(true); await page.click("[data-read-rules]"); await page.click("[data-more-rules]"); } },
   { name: "writing-rule", act: async ({ page, pick, write, contents, rule }) => { await newAgentClean(page); await pick("project", "atlas"); await write(); await contents(); await rule(false); } },
   { name: "home-clean", act: async ({ page, contents }) => { await newAgentClean(page); await contents(); } },
   { name: "usual-project", act: async ({ pick, write, contents }) => { await pick("project", "atlas"); await write(); await contents(); } },
@@ -7123,6 +7124,9 @@ const NEW_AGENT_STATES: readonly { name: string; seed?: string; only?: "phone" |
     await newAgentClean(page); await pick("project", "atlas"); await newAgentRole(page, "architect"); await write(); await contents(); await rule(true);
     if (phone) await page.keyboard.press("Escape");
     await start(); await newAgentAnswered(page); await page.click("[data-start-received]"); await page.waitForSelector("[data-start-received-list] [data-read-rules]");
+  } },
+  { name: "received-all", only: "desktop", act: async ({ page, write, start }) => {
+    await write(); await start(); await newAgentAnswered(page); await page.click("[data-start-received]"); await page.click("[data-start-received-list] [data-read-rules]"); await page.click("[data-start-received-list] [data-more-rules]");
   } },
   { name: "keyboard", only: "phone", act: async ({ page, pick, write, keyboard }) => { await newAgentClean(page); await pick("project", "atlas"); await newAgentRole(page, "architect"); await write(); await keyboard(); } },
   { name: "keyboard-usual", only: "phone", act: async ({ write, keyboard }) => { await write(); await keyboard(); } },
@@ -7146,7 +7150,9 @@ const readNewAgentFrame = (page: Page, phone: boolean) => page.evaluate((phone) 
       const style = getComputedStyle(box);
       if (style.overflowX === "visible" && style.overflowY === "visible") continue;
       const edge = box.getBoundingClientRect();
-      clip.left = Math.max(clip.left, edge.left); clip.right = Math.min(clip.right, edge.right); clip.top = Math.max(clip.top, edge.top); clip.bottom = Math.min(clip.bottom, edge.bottom);
+      clip.left = Math.max(clip.left, edge.left); clip.right = Math.min(clip.right, edge.right);
+      /* A list that is read paints whole lines only, and says how much of its box it leaves out. */
+      clip.top = Math.max(clip.top, edge.top + Number((box as HTMLElement).dataset.cutAbove ?? 0)); clip.bottom = Math.min(clip.bottom, edge.bottom - Number((box as HTMLElement).dataset.cutBelow ?? 0));
     }
     return clip;
   };
@@ -7244,4 +7250,107 @@ export async function captureNewAgentWindow(browser: Browser, base: string, out:
     }
   }));
   return { frames, failures };
+}
+
+/** The open list of the desktop's window, as it stands at one moment. */
+const readNewAgentRules = (page: Page) => page.evaluate(() => {
+  const px = (value: number) => Math.round(value * 10) / 10;
+  const place = document.querySelector<HTMLElement>("[data-nav-window='new-agent']")!;
+  const list = place.querySelector<HTMLElement>("[data-reading-list]")!;
+  const box = list.getBoundingClientRect();
+  const top = box.top + Number(list.dataset.cutAbove ?? 0), bottom = box.bottom - Number(list.dataset.cutBelow ?? 0);
+  const range = document.createRange();
+  const shown: string[] = [], all: string[] = [];
+  let first = Infinity, last = 0;
+  const texts = document.createTreeWalker(list, NodeFilter.SHOW_TEXT);
+  while (texts.nextNode()) {
+    range.selectNodeContents(texts.currentNode);
+    const owner = texts.currentNode.parentElement!.closest("li");
+    const rule = owner ? [...list.querySelectorAll("li")].indexOf(owner) : -1;
+    [...range.getClientRects()].forEach((line, index) => {
+      if (rule >= 0) all.push(`${rule}.${index}`);
+      if (line.top < top - 0.5 || line.bottom > bottom + 0.5) return;
+      if (rule >= 0) shown.push(`${rule}.${index}`);
+      first = Math.min(first, line.top); last = Math.max(last, line.bottom);
+    });
+  }
+  const row = list.querySelector("[data-read-rules]")!.closest("[data-part]")!.getBoundingClientRect();
+  const more = list.scrollHeight - list.scrollTop - list.clientHeight > 1;
+  const frame = place.getBoundingClientRect(), start = place.querySelector("[data-start-agent]")!.getBoundingClientRect();
+  return {
+    /* What stands still while the list scrolls. */
+    still: [frame.top, frame.height, start.top, box.top, box.height].map(px).join(" "),
+    height: Math.round(frame.height), room: Math.round(innerHeight - 88), list: Math.round(box.height),
+    shown, all, row: row.top >= top - 0.5 && row.bottom <= bottom + 0.5,
+    blank: { above: Math.round(first - box.top), below: Math.round(box.bottom - (more ? 30 : 0) - last) },
+    more, said: Boolean(place.querySelector("[data-below]")), top: list.scrollTop,
+  };
+});
+
+/**
+ * Reads the learned rules before the start, as a person does: the press, «more», down to the end by the wheel and back.
+ * The first rules stand under their row, every line of every rule is whole at some step in both directions, no step
+ * leaves a gap, and the window, the list and Start keep their places all the way.
+ */
+export async function walkNewAgentRules(browser: Browser, base: string, out: string, { width, height, scheme, lang, clean, own, long }: NewAgentView & { clean: boolean; own: boolean; long: boolean }): Promise<string[]> {
+  const name = `${width}x${height}-${scheme}-${lang}-read-${clean ? "clean" : "usual"}-${long ? "long" : "short"}${own ? "-own" : ""}`;
+  const failures: string[] = [];
+  const { context, page, pageErrors } = await openFixture(browser, `${base}?scenario=new-agent&rail=many&naseed=window${long ? "&narules=long" : ""}`, { width, height }, scheme, lang, "reduce");
+  const fail = (step: string, words: string) => failures.push(`${name}: ${step}: ${words}`);
+  const settle = () => page.waitForTimeout(180);
+  const look = async (step: string, frame = false) => {
+    await settle();
+    const now = await readNewAgentRules(page);
+    if (frame) await page.screenshot({ path: path.join(out, `${name}-${step}.png`) });
+    if (now.more !== now.said) fail(step, now.more ? "nothing says there is more" : "the foot says there is more at the end");
+    if (now.blank.above > 36 || now.blank.below > 36) fail(step, `a gap of ${now.blank.above} px above and ${now.blank.below} px below`);
+    if (now.more && now.height < now.room - 1) fail(step, `the window is ${now.height} px high and has room for ${now.room}`);
+    for (const problem of await readNewAgentFrame(page, false)) fail(step, problem);
+    return now;
+  };
+  try {
+    await page.waitForSelector("[data-rail-new-agent]", { timeout: 30_000 });
+    await page.addStyleTag({ content: "[data-attention-toast], [data-telemetry-notice], [role='tooltip'] { display: none !important; }" });
+    await page.click("[data-rail-new-agent]");
+    await page.waitForSelector("[data-start-question]");
+    if (clean) { await newAgentClean(page); await newAgentRole(page, "architect"); }
+    await page.click("[data-pick='project']");
+    await page.locator("[data-drop-choice^='atlas']").first().click();
+    await page.click("[data-start-gets] [data-start-contents]");
+    if (own) { await page.click("[data-add-rule]"); await page.fill("[data-rule-field]", lang === "uk" ? "Коротко." : "Be brief."); await page.keyboard.press("Enter"); }
+    await page.click("[data-read-rules]");
+    for (const step of ["1-pressed", "2-more"]) {
+      if (step === "2-more") {
+        await page.locator("[data-more-rules]").scrollIntoViewIfNeeded();
+        await page.click("[data-more-rules]");
+      }
+      const now = await look(step, true);
+      if (step === "1-pressed" && !(now.row && now.shown.includes("0.0"))) fail(step, `the first rule is out of sight under its row; shown: ${now.shown.join(" ") || "none"}`);
+      if (now.shown.length < 3) fail(step, `${now.shown.length} lines of the rules are in sight`);
+    }
+    await page.locator("[data-reading-list]").hover();
+    const still = (await readNewAgentRules(page)).still;
+    for (const [way, delta] of [["down", 60], ["up", -60]] as const) {
+      if (way === "down") { await page.locator("[data-reading-list]").evaluate((list) => { list.scrollTop = 0; }); }
+      const seen = new Set<string>();
+      let lines: string[] = [];
+      for (let step = 0, before = -1; step < 200; step += 1) {
+        const now = await look(`${way}-${step}`, step === 4);
+        if (now.still !== still) fail(`${way}-${step}`, `the window moved: ${still} -> ${now.still}`);
+        now.shown.forEach((line) => seen.add(line));
+        lines = now.all;
+        if (now.top === before) break;
+        before = now.top;
+        await page.mouse.wheel(0, delta);
+      }
+      const missed = lines.filter((line) => !seen.has(line));
+      if (missed.length || !lines.length) fail(way, `never whole: ${missed.join(" ")} of ${lines.length} lines`);
+      await look(way === "down" ? "3-end" : "4-top", true);
+    }
+    if (pageErrors.length) fail("page", pageErrors.join(" | "));
+  } catch (error) {
+    fail("walk", (error as Error).message.split("\n").slice(0, 3).join(" "));
+    await page.screenshot({ path: path.join(out, `${name}.failed.png`) }).catch(() => {});
+  } finally { await context.close().catch(() => {}); }
+  return failures;
 }

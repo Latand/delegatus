@@ -15,6 +15,7 @@ import type { FileEntry } from "@/lib/types";
 
 import { AgentFace } from "./AgentFace";
 import type { NewAgentDraft } from "./newAgentDrafts";
+import { ReadingList } from "./ReadingList";
 import { FOCUS, PartRows, type StartContents } from "./startParts";
 import { useStartRules } from "./useStartRules";
 
@@ -87,7 +88,7 @@ export function StartedConversation({ started, onClose }: { started: Started; on
           <X className="h-4 w-4" aria-hidden />
         </button>
       </div>
-      {open ? <div data-start-received-list="" role="region" aria-label={t("nav.start.agentGot")} tabIndex={-1} className="min-h-0 overflow-y-auto pl-[46px] pr-2 pt-1.5 outline-none [scrollbar-width:thin]"><PartRows contents={contents} reading={reading} phone={false} /></div> : null}
+      {open ? <div data-start-received-list="" role="region" aria-label={t("nav.start.agentGot")} tabIndex={-1} className="flex min-h-0 flex-col pl-[46px] pr-2 pt-1.5 outline-none"><ReadingList><PartRows contents={contents} reading={reading} phone={false} /></ReadingList></div> : null}
     </div>
   );
   return (

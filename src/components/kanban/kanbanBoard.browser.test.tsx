@@ -36,7 +36,7 @@ import { DEMO_IDS, demoAnswer, demoInstruction, SCENARIOS, scenarioText } from "
 import { DELEGATION_LINGER_MS, REPORT_CAP } from "@/components/voiceCompanion/VoiceCompanion";
 import { roleAvatarDarkCss } from "@/components/brand/roleAvatarDarkCss";
 import { costumeSvg } from "@/components/brand/roleCostumes";
-import { captureNewAgentWindow, captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeAlignment, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, serveEvidenceFixture, waitForSectionOpen, captureLaneReviewFrames, captureTaskFilesFrames, captureTaskTimelinePrototype, readTimerFoldedRows } from "./issue1695BrowserHarness";
+import { captureNewAgentWindow, captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeAlignment, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, serveEvidenceFixture, waitForSectionOpen, walkNewAgentRules, captureLaneReviewFrames, captureTaskFilesFrames, captureTaskTimelinePrototype, readTimerFoldedRows } from "./issue1695BrowserHarness";
 import { LEGATUS_MOVEMENT } from "@/components/onboarding/explainers/legatusShow";
 import { ORCHESTRATOR_MOVEMENT } from "@/components/onboarding/explainers/orchestratorShow";
 import { kanbanLayoutMode } from "./KanbanBoard";
@@ -38315,6 +38315,15 @@ describe("the New agent window", () => {
     }
     expect(failures).toEqual([]);
   }), 1_200_000);
+
+  browserTest("the learned rules are read before the start, down and back, while the window stands still", () => open(async (browser, base) => {
+    const walks = ([[1440, 900], [1000, 700]] as const).flatMap(([width, height], size) => [true, false].flatMap((clean) => [true, false].flatMap((long) => [true, false].map((own, at) => ({
+      width, height, clean, long, own, scheme: (size + at) % 2 ? "dark" as const : "light" as const, lang: (at + Number(clean)) % 2 ? "uk" as const : "en" as const,
+    })))));
+    const failures: string[] = [];
+    await Promise.all(Array.from({ length: 3 }, async () => { for (let walk = walks.shift(); walk; walk = walks.shift()) failures.push(...await walkNewAgentRules(browser, base, out, walk)); }));
+    expect(failures).toEqual([]);
+  }), 900_000);
 
   browserTest("the keyboard alone starts a clean agent, the conversation stays in the window, and closing it gives the focus back", () => open(async (browser, base) => {
     const { context, page, pageErrors } = await openFixture(browser, `${base}?scenario=new-agent&rail=many&naseed=window`, { width: 1440, height: 900 }, "light", "en", "reduce");
