@@ -857,8 +857,8 @@ async function reconcileDraftStop(pipeline: Pipeline, expected: string | null | 
       merge.reason = reason;
       return true;
     }
+    // Queue rotation uses the stop time to let peers pass a returning draft.
     merge.state = "queued";
-    merge.blockedAt = null;
     merge.reason = null;
     merge.nextReadAt = null;
     merge.readFailures = 0;
@@ -2216,6 +2216,7 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
     if (after?.state === "MERGED") {
       delete live.effectUncertain;
       live.state = "merged";
+      live.blockedAt = null;
       live.by = "auto-merge";
       live.postMergeWatch ??= true;
       live.mergedHead = after?.headRefOid ?? view!.headRefOid;
