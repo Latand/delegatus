@@ -4796,6 +4796,8 @@ for (const kind of ["interrupt", "kill"] as const) test(`a revoked seat can stil
 
 // Seat inbox: a deterministic host changes turns only when the test releases it.
 function inboxHarness(count = 8, overrides: Partial<StructuredDeliveryQueuePort> = {}) {
+  // Drain this live inbox just after its last admission, on the same clock as its receipts.
+  setSystemTime(new Date("2026-10-17T06:01:00.000Z"));
   const inputs: StructuredDeliveryEffect[] = Array.from({ length: count }, (_, i) => ({
     id: `inbox-effect-${i}`, kind: "runtime.send", eventSeq: i + 1,
     payload: { kind: "send", operationId: `inbox-${i}`, conversationId: "conversation_inbox",
