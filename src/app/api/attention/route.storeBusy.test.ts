@@ -7,8 +7,9 @@ import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { NextRequest } from "next/server";
 
 import { answerAttentionRequest, attentionRecordsForSurface, raiseAttentionRequest } from "@/lib/attention/service";
-import { AttentionStoreError, readAttentionFile } from "@/lib/attention/store";
+import { AttentionStoreError, importLegacyAttention, readAttentionFile } from "@/lib/attention/store";
 import { ACCEPTED_LANDING_GRACE_MS, OFFER_TTL_MS } from "@/lib/attention/types";
+import { rootLineageFile, rootLineageStore } from "@/lib/root/store";
 import { resetLegacyDocumentStoresForTests, setLegacyDocumentWriteHookForTests } from "@/lib/state/legacyDocumentStore";
 import { POST as answer } from "./[id]/route";
 import { GET, POST } from "./route";
@@ -27,13 +28,17 @@ beforeEach(() => {
   sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "attention-route-"));
   process.env.LLV_STATE_DIR = sandbox;
   setSystemTime(start);
+  // Finish first-use imports before the competing writer takes the database.
+  importLegacyAttention();
+  attentionRecordsForSurface();
+});
+
+function offerRequest() {
   raiseAttentionRequest(input, { id: "request" });
   for (const deviceId of ["first", "second"]) {
     expect(answerAttentionRequest("request", { kind: "offer", deviceId }).ok).toBe(true);
   }
-  // Finish first-use imports before the competing writer takes the database.
-  attentionRecordsForSurface();
-});
+}
 
 afterEach(() => {
   setSystemTime();
@@ -71,7 +76,34 @@ async function read(query = "deviceId=first") {
   return { ...await response.json(), status: response.status };
 }
 
+test.each(["before", "after"])("a busy first board read needs no root creation %s lineage import", async phase => {
+  if (phase === "after") rootLineageStore.importLegacy(rootLineageFile());
+  const writes: string[] = [];
+  setLegacyDocumentWriteHookForTests(collection => { writes.push(collection); });
+  await withWriter(async () => {
+    expect(await read("records=only")).toMatchObject({ status: 200, notices: [] });
+    expect(await read()).toMatchObject({ status: 200, rootId: null, live: [], offer: null, expired: [] });
+  });
+  expect((await read()).rootId).toBeNull();
+  expect(writes).toEqual([]);
+  setLegacyDocumentWriteHookForTests(null);
+  const { request } = raiseAttentionRequest(input, { id: "created" });
+  expect((await read()).rootId).toBe(request.requestedBy.rootId);
+});
+
+test("the first poll reads a legacy root without importing it", async () => {
+  const lineage = {
+    schemaVersion: 1, rootId: "root_board", revision: 0, updatedAt: new Date(start).toISOString(), sessions: [],
+  };
+  fs.writeFileSync(rootLineageFile(), JSON.stringify(lineage));
+  await withWriter(async () => {
+    expect(await read()).toMatchObject({ status: 200, rootId: lineage.rootId });
+  });
+  expect(JSON.parse(fs.readFileSync(rootLineageFile(), "utf8"))).toEqual(lineage);
+});
+
 test("a poll with no expiry never attempts a write", async () => {
+  offerRequest();
   const writes: string[] = [];
   setLegacyDocumentWriteHookForTests(collection => { writes.push(collection); });
   expect((await read()).status).toBe(200);
@@ -80,6 +112,7 @@ test("a poll with no expiry never attempts a write", async () => {
 });
 
 test("both board reads succeed while the writer refuses creation and answers", async () => {
+  offerRequest();
   await withWriter(async () => {
     const post = (suffix: string, body: unknown) => new NextRequest(url + suffix, {
       method: "POST", headers: { host: "127.0.0.1", origin: new URL(url).origin, "content-type": "application/json" },
@@ -102,6 +135,7 @@ test("both board reads succeed while the writer refuses creation and answers", a
 });
 
 test("a busy expiry stays hidden until a poll can commit and report it once per device", async () => {
+  offerRequest();
   setSystemTime(start + OFFER_TTL_MS);
   await withWriter(async () => {
     for (const device of ["first", "second", "first"]) {
@@ -119,6 +153,7 @@ test("a busy expiry stays hidden until a poll can commit and report it once per 
 });
 
 test("a later write settles a lost landing and leaves both reports for polling", async () => {
+  offerRequest();
   expect(answerAttentionRequest("request", { kind: "accept", deviceId: "first" }).ok).toBe(true);
   setSystemTime(start + ACCEPTED_LANDING_GRACE_MS);
   await withWriter(async () => {
@@ -138,6 +173,7 @@ test("a later write settles a lost landing and leaves both reports for polling",
 });
 
 test("a broken expiry write remains an error and leaves the report pending", async () => {
+  offerRequest();
   setSystemTime(start + OFFER_TTL_MS);
   setLegacyDocumentWriteHookForTests(collection => {
     if (collection === "attention") throw new AttentionStoreError("write failed");
@@ -148,6 +184,7 @@ test("a broken expiry write remains an error and leaves the report pending", asy
 });
 
 test("neither board read hides a corrupt stored request", async () => {
+  offerRequest();
   resetLegacyDocumentStoresForTests();
   const db = new Database(path.join(sandbox, "state.sqlite"), { readwrite: true });
   try {

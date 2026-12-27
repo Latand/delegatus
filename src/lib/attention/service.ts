@@ -1,7 +1,7 @@
 import { agentRegistry, type ConversationLookup } from "@/lib/agent/registry";
 import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { loadPipelinesForList } from "@/lib/pipelines/store";
-import { rootIdentity } from "@/lib/root/store";
+import { existingRootIdentity, rootIdentity } from "@/lib/root/store";
 import { loadTasksByIds } from "@/lib/tasks/store";
 import { freshness, listPresence } from "@/lib/view/presenceStore";
 import type { StoredViewSession } from "@/lib/view/types";
@@ -47,7 +47,8 @@ export interface DeviceAttentionOffer {
 }
 
 export interface DeviceAttentionView {
-  rootId: string;
+  /** Null until the first root session or attention request creates it. */
+  rootId: string | null;
   /** The one request this device should act on, if any. At most one is offered
       per device; the rest wait. */
   offer: DeviceAttentionOffer | null;
@@ -95,6 +96,7 @@ export function attentionForDevice(
   } = {},
 ): DeviceAttentionView {
   const now = options.now ?? new Date();
+  const rootId = existingRootIdentity();
   const { live: requests, expired } = readDeviceRequests(deviceId, now, options.filePath);
   const live = requests
     .sort(byAge)
@@ -117,7 +119,7 @@ export function attentionForDevice(
     ?? null;
 
   return {
-    rootId: rootIdentity(),
+    rootId,
     offer,
     live,
     expired,
