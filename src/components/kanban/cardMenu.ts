@@ -47,7 +47,7 @@ export interface MenuGroup {
 }
 
 /** An action on a lane, as the pipeline route takes it. */
-export interface LaneAct { action: PipelineActionKind; stageId: string | null; stageName: string | null; expectedAttempt: number | null }
+export interface LaneAct { quiet?: boolean; action: PipelineActionKind; stageId: string | null; stageName: string | null; expectedAttempt: number | null }
 
 export interface CardMenuPorts {
   act(pipeline: Pipeline, act: LaneAct): void;

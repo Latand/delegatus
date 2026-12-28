@@ -127,7 +127,8 @@ export interface Step {
   attempt: PipelineStageAttempt | null;
   role: FrameRole;
   name: string;
-  state: "ahead" | "run" | "back" | "passed" | "skipped" | "failed" | "silent" | "paused";
+  /** `asks` waits for an answer now; `asked` got one and went on in a later attempt. */
+  state: "ahead" | "run" | "back" | "passed" | "skipped" | "failed" | "silent" | "paused" | "asks" | "asked";
   age: string | null;
   quiet: string | null;
   result: string | null;
@@ -138,6 +139,7 @@ export interface Step {
  * A repair returns to the review even when the chain puts that review behind the cursor. */
 export function trackSteps(t: TFunction, lane: KanbanPipeline, files: readonly FileEntry[], now: number): Step[] {
   const { pipeline } = lane;
+  const question = laneQuestion(pipeline);
   const steps: Step[] = [];
   const make = (stage: PipelineStage, attempt: PipelineStageAttempt | null): Step => {
     const role = (attempt?.effectiveRole ?? stage.effectiveRole).roleId ?? "neutral";
@@ -147,6 +149,7 @@ export function trackSteps(t: TFunction, lane: KanbanPipeline, files: readonly F
     const since = file && silentRecord(file, now / 1000);
     const state = !attempt ? "ahead" : live ? pipeline.state === "paused" ? "paused" : since ? "silent" : "run"
       : sentBackTo(pipeline, stage.id, attempt.n) ? "back"
+      : attempt.state === "needs_decision" && attempt.verdict?.status === "needs_decision" ? attempt.n === question?.attempt && stage.id === question.stage.id ? "asks" : "asked"
       : attempt.state === "passed" || attempt.state === "skipped" ? attempt.state : "failed";
     return {
       key: `${pipeline.id}:${stage.id}:${attempt?.n ?? "ahead"}`, stage, attempt, state, role,
@@ -166,8 +169,10 @@ export function trackSteps(t: TFunction, lane: KanbanPipeline, files: readonly F
   const repair = lane.chips.find(c => c.stage.id === current && c.branch);
   const ahead = new Set<string>();
   if (repair?.stage.next) ahead.add(repair.stage.next);
+  /* The stage under the cursor already stands in the row while its attempt runs or waits for an answer. */
+  const here = steps.some(s => s.stage.id === current && (!s.attempt?.completedAt || s.state === "asks"));
   for (const { chip, at } of laneChain(lane)) {
-    if (chip && at !== "past" && !(chip.stage.id === current && steps.some(s => s.stage.id === current && !s.attempt?.completedAt))) ahead.add(chip.stage.id);
+    if (chip && at !== "past" && !(chip.stage.id === current && here)) ahead.add(chip.stage.id);
   }
   for (const id of ahead) {
     const stage = pipeline.stages.find(s => s.id === id);

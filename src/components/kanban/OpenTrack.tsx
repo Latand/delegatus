@@ -1,7 +1,7 @@
 "use client";
 
-import { ArrowLeft, Check, ChevronDown, ChevronLeft, CornerUpLeft, FileDiff, GitMerge, MessageSquareText, MoreHorizontal, Pause, Play, SkipForward, User, VolumeX, X } from "lucide-react";
-import { lazy, Suspense, useEffect, useMemo, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { ArrowLeft, Check, ChevronDown, ChevronLeft, CornerUpLeft, FileDiff, GitMerge, MessageCircleQuestion, MessageSquareText, MoreHorizontal, Pause, Play, SkipForward, User, VolumeX, X } from "lucide-react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { EngineMark } from "@/components/EngineMark";
 import { browserFetch } from "@/components/laneReview/client";
@@ -9,7 +9,6 @@ import { LaneReviewSheet } from "@/components/laneReview/LaneReviewSheet";
 import { useLaneChanges } from "@/components/laneReview/useLaneChanges";
 import { stageConversationFile } from "@/components/pipelines/cloudConversation";
 import { laneQuestion } from "@/components/pipelines/laneQuestion";
-import { LaneQuestionForm } from "@/components/pipelines/LaneQuestionForm";
 import { attemptConversation } from "@/components/pipelines/pipelineModel";
 import { TaskIconGlyph } from "@/components/tasks/TaskIcon";
 import { WorkLinkChip } from "@/components/workLinks/WorkLinkChips";
@@ -28,7 +27,7 @@ import { summarizePipeline, type KanbanCard, type KanbanPipeline } from "./kanba
 import { AskButton } from "./OpenedCard";
 import { pipelineActionOptions, pipelineEnded } from "./stagesModel";
 import { duration, groupOf, headline, laneName, queueLine, titleOf, trackSteps, type Step } from "./trackModel";
-import { TrackQuestion } from "./TrackQuestion";
+import { StageQuestion, TrackQuestion } from "./TrackQuestion";
 
 const TrackTalk = lazy(() => import("./TrackTalk"));
 
@@ -106,17 +105,61 @@ function Decided({ row, size, compact }: { row: TaskDecision; size: number; comp
   </div>;
 }
 
-const ENDS = { passed: Check, paused: Pause, silent: VolumeX, back: CornerUpLeft, failed: X, skipped: SkipForward };
+/** Where the lane stands now: at work, held, silent or waiting for an answer. */
+const WORKING: readonly Step["state"][] = ["run", "paused", "silent", "asks"];
+const ENDS = { passed: Check, paused: Pause, silent: VolumeX, back: CornerUpLeft, failed: X, skipped: SkipForward, asks: MessageCircleQuestion, asked: MessageCircleQuestion };
 function Doer({ step, size }: { step: Step; size: number }) {
   const { t } = useLocale();
   const End = step.state === "run" || step.state === "ahead" ? null : ENDS[step.state];
   const engine = step.attempt?.effectiveRole.engine;
-  const label = step.state === "silent" ? t("tracks.quiet") : t(`tracks.${step.state}`);
+  const label = step.state === "silent" ? t("tracks.quiet") : step.state === "asks" ? t("laneQuestion.status") : t(`tracks.${step.state}`);
   return <span className="op-doer" role="img" aria-label={label} data-state={step.state} style={{ "--s": size + "px" } as CSSProperties}>
     <RoleAvatar role={step.role} size={size} />
     {End && <i data-end={step.state}><End aria-hidden /></i>}
     {step.state === "run" && engine && <i data-end="run"><EngineMark engine={engine} size={12} /></i>}
   </span>;
+}
+
+/** A step narrower than this breaks its name. */
+const STEP = 164, GAP = 3, PEEK = 56;
+
+/** The way from left to right. A row too long for the panel opens at the step
+    at work, with whole steps on the screen and the next one fading at the edge
+    it continues past. It moves only when it opens: afterwards it is the reader's. */
+function Steps({ current, count, phone, children }: { current: number; count: number; phone: boolean; children: ReactNode }) {
+  const row = useRef<HTMLOListElement>(null);
+  const placed = useRef(false);
+  useLayoutEffect(() => {
+    const list = row.current;
+    if (!list || phone) return;
+    const edges = () => {
+      list.toggleAttribute("data-before", list.scrollLeft > 1);
+      list.toggleAttribute("data-after", list.scrollLeft + list.clientWidth < list.scrollWidth - 1);
+    };
+    const fit = () => {
+      const style = getComputedStyle(list);
+      const room = list.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0);
+      if (room <= 0) return;
+      if (count * (STEP + GAP) - GAP <= room) list.style.removeProperty("--step");
+      else {
+        const shown = Math.max(1, Math.floor((room - PEEK) / (STEP + GAP)));
+        list.style.setProperty("--step", Math.max(STEP, (room - PEEK) / shown - GAP) + "px");
+      }
+      const step = list.children[current];
+      if (!placed.current && step) {
+        placed.current = true;
+        const past = step.getBoundingClientRect().right - list.getBoundingClientRect().right + GAP + PEEK / 2;
+        if (past > 0) list.scrollLeft += past;
+      }
+      edges();
+    };
+    fit();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(fit);
+    observer?.observe(list);
+    list.addEventListener("scroll", edges, { passive: true });
+    return () => { observer?.disconnect(); list.removeEventListener("scroll", edges); };
+  }, [current, count, phone]);
+  return <ol ref={row}>{children}</ol>;
 }
 
 interface View {
@@ -173,7 +216,7 @@ function Way({ view, summary, records }: { view: View; summary: KanbanPipeline; 
       </span>{!selected && links}
         {folds && <button type="button" className="cb-fold" aria-expanded={open} aria-label={t("tracks.stages")} onClick={() => toggle(!open)}><ChevronDown aria-hidden /></button>}
       </header>
-      {open ? <ol>{steps.map(step => <li key={step.key} data-state={step.state}>
+      {open ? <Steps phone={phone} count={steps.length} current={steps.findLastIndex(s => WORKING.includes(s.state))}>{steps.map(step => <li key={step.key} data-state={step.state}>
         <button type="button" data-step={step.key} disabled={!step.attempt} aria-current={selected === step || undefined} onClick={() => show(step.key)}>
           <span className="o2-part"><Doer step={step} size={36} /><span><b>{step.name}</b>
             {!selected && step.attempt && <small>{step.age && <time>{step.age}</time>}<MessageSquareText className="op-opens" aria-label={t("tracks.talk")} /></small>}
@@ -187,7 +230,7 @@ function Way({ view, summary, records }: { view: View; summary: KanbanPipeline; 
           </span>}
         </button>
         {!selected && asked(step).map((row, i) => <Decided key={i} size={phone ? 28 : 24} row={row} />)}
-      </li>)}</ol> : decisions.length ? <p className="op-choices">{decisions.map((row, i) => <Decided key={i} size={24} row={row} compact />)}</p> : null}
+      </li>)}</Steps> : decisions.length ? <p className="op-choices">{decisions.map((row, i) => <Decided key={i} size={24} row={row} compact />)}</p> : null}
     </section>}
     {selected ? <article className="op-stage">
       <header>
@@ -220,7 +263,7 @@ export function OpenTrack(view: View & { projectName?: string; style: CSSPropert
   const hold = () => {
     for (const pipeline of live) {
       const option = pipelineActionOptions(pipeline).find(o => o.action === action && !o.refusal);
-      if (option) ports.act(card, pipeline, { action, stageId: option.stageId, stageName: null, expectedAttempt: option.attempt });
+      if (option) ports.act(card, pipeline, { quiet: true, action, stageId: option.stageId, stageName: null, expectedAttempt: option.attempt });
     }
   };
   const menu = <button type="button" className="op-round" aria-label={t("tracks.more")} data-menu={card.id} aria-haspopup="menu" onClick={event => ports.menu(card, event.currentTarget)}><MoreHorizontal aria-hidden /></button>;
@@ -247,18 +290,19 @@ export function OpenTrack(view: View & { projectName?: string; style: CSSPropert
       <b>{stageKey ? title : view.projectName ?? card.project}</b>{!stageKey && menu}
     </div>}
     {!(phone && stageKey) && <header className="o2-head">
-      <div className="o2-name"><TaskIconGlyph name={displayTaskIcon(card.icon, card.title).icon} size={phone ? 30 : 34} strokeWidth={2} />
+      <div className="o2-lead"><div className="o2-name"><TaskIconGlyph name={displayTaskIcon(card.icon, card.title).icon} size={phone ? 30 : 34} strokeWidth={2} />
         <h1><button type="button" title={card.title} onClick={() => ports.whole(card)}>{title}</button></h1>
       </div>
       {done && <p className="op-now"><Check aria-hidden /><b>{t("tracks.passed")}</b>{age && <time>{t("tracks.ago", { time: age })}</time>}</p>}
-      {(reason || summary) && !stageKey && <p className="op-summary">{reason || summary}</p>}
+      {(reason || summary) && !stageKey && <p className="op-summary">{reason || summary}</p>}</div>
       {!phone && controls}
     </header>}
     {!stageKey && review?.waitingReviewId && !review.waitingDismissal && !review.elsewhere && <TrackQuestion card={card} now={now} phone={phone} />}
     {!stageKey && lanes.map(({ pipeline }) => {
       const q = laneQuestion(pipeline);
-      return q && <LaneQuestionForm key={pipeline.id} question={q} stageName={t(`tracks.role.${q.stage.effectiveRole.roleId ?? "neutral"}`)} />;
+      return q && <StageQuestion key={pipeline.id} question={q} now={now} phone={phone} />;
     })}
+    {!card.pipelines.length && card.description && <p className="op-about">{card.description}</p>}
     {lanes.map(lane => <Way key={lane.pipeline.id} view={view} summary={lane} records={records} />)}
     {!stageKey && loose.map((row, i) => <Decided key={i} row={row} size={34} />)}
     {phone && !stageKey && controls}

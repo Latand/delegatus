@@ -60,6 +60,8 @@ export interface PipelineActionIntent {
   requestId?: string;
   /** The record the card drew: pause and resume predict their result from it. */
   pipeline?: Pipeline;
+  /** The control that sent it already shows the outcome, so success is only spoken. A failure is always shown. */
+  quiet?: boolean;
 }
 
 /** Skip and Close are the two acts the engine cannot take back. */
@@ -69,7 +71,7 @@ const mintRequestId = (): string => (typeof crypto !== "undefined" && typeof cry
   ? `board-${crypto.randomUUID()}`
   : `board-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`);
 
-type Show = (text: string, action?: ReceiptAction, options?: { error?: boolean; ttl?: number }) => number;
+type Show = (text: string, action?: ReceiptAction, options?: { error?: boolean; quiet?: boolean; ttl?: number }) => number;
 
 const STAGE_BOUND: ReadonlySet<PipelineActionKind> = new Set(["retry-stage", "skip-stage"]);
 /** Acts the engine takes only against the revision the operator saw. */
@@ -139,7 +141,7 @@ export function usePipelineActions(ports: PipelinePorts, show: Show, t: TFunctio
       busy(pipelineId, null);
       if (result.ok) {
         /* For retry and skip the engine checked this stage and attempt before acting. */
-        show(t(`kanban.pipelineAct.done.${action}`, { title, stage: stageName ?? "" }));
+        show(t(`kanban.pipelineAct.done.${action}`, { title, stage: stageName ?? "" }), undefined, intent.quiet ? { quiet: true } : undefined);
       } else if (result.unknown) {
         show(t("kanban.pipelineAct.unknown", { action: label(stageName), title }), { label: t("kanban.pipelineAct.checkAgain"), run: () => check.current(intent) }, { error: true });
       } else if (isStageChanged(result)) {

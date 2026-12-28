@@ -1,7 +1,7 @@
 "use client";
 
 import { Loader2, RotateCw } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent } from "react";
 
 import { DECISION_BRAND_BUTTON, DECISION_SECONDARY_BUTTON } from "@/components/decisions/DecisionCard";
 import { browserPipelinePorts, isStageChanged, type PipelinePorts } from "@/components/kanban/pipelinePorts";
@@ -72,13 +72,8 @@ type Phase =
   | { kind: "refused"; error: string }
   | { kind: "unknown"; error: string };
 
-export function LaneQuestionForm({ question, stageName, showText = true, ports = browserPipelinePorts }: {
-  question: LaneQuestion;
-  stageName: string;
-  /** False where the stage's question already stands above the form. */
-  showText?: boolean;
-  ports?: PipelinePorts;
-}) {
+/** Reads, fences and sends one answer. Every form that draws a stage's question answers through it. */
+export function useLaneAnswer(question: LaneQuestion, stageName: string, ports: PipelinePorts = browserPipelinePorts) {
   const { t } = useLocale();
   const key = questionKey(question);
   const [text, setText] = useState(() => held.get(key)?.text ?? "");
@@ -150,7 +145,7 @@ export function LaneQuestionForm({ question, stageName, showText = true, ports =
   const ready = read.kind === "ready" && !sending && phase.kind !== "sent" && phase.kind !== "stale";
   const valid = text.trim() !== "" && text.length <= MAX_DECISION_ANSWER_CHARS;
   const tooltip = t("laneQuestion.tooltip", { id: question.stage.id, attempt: question.attempt });
-  const status = (() => {
+  const status = ((): { tone: string; line: string; title?: string } | null => {
     if (phase.kind === "sent") return { tone: "text-success", line: t("laneQuestion.sent", { stage: stageName }) };
     if (phase.kind === "stale") return { tone: "text-danger", line: t("laneQuestion.stale") };
     /* The engine's own words stay in the tooltip: they are English and name ids. */
@@ -160,14 +155,46 @@ export function LaneQuestionForm({ question, stageName, showText = true, ports =
     if (read.kind === "unread") return { tone: "text-danger", line: t("laneQuestion.unread") };
     return null;
   })();
+  return {
+    status, tooltip, sending, resend, send, refresh,
+    canSend: ready && valid,
+    reading: read.kind === "reading",
+    sent: phase.kind === "sent",
+    stale: phase.kind === "stale" || read.kind === "moved" || read.kind === "unread",
+    /** What the form's root says of itself, for the driver and for the card that focuses it. */
+    root: {
+      "data-lane-question": question.pipelineId,
+      "data-lane-question-stage": question.stage.id,
+      "data-lane-question-phase": phase.kind,
+      "data-lane-question-read": read.kind,
+      "aria-label": t("laneQuestion.aria", { stage: stageName }),
+    },
+    note: phase.kind === "idle" ? read.kind : phase.kind,
+    field: {
+      value: text,
+      "data-lane-question-field": "",
+      disabled: sending || resend,
+      maxLength: MAX_DECISION_ANSWER_CHARS,
+      onChange: (event: ChangeEvent<HTMLTextAreaElement>) => edit(event.target.value),
+      onKeyDown: (event: KeyboardEvent<HTMLTextAreaElement>) => {
+        if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); if (ready && valid) void send(); }
+      },
+    },
+  };
+}
 
+export function LaneQuestionForm({ question, stageName, showText = true, ports }: {
+  question: LaneQuestion;
+  stageName: string;
+  /** False where the stage's question already stands above the form. */
+  showText?: boolean;
+  ports?: PipelinePorts;
+}) {
+  const { t } = useLocale();
+  const { status, tooltip, sending, resend, send, refresh, canSend, reading, sent, stale, root, note, field } = useLaneAnswer(question, stageName, ports);
   return (
     <section
-      data-lane-question={question.pipelineId}
-      data-lane-question-stage={question.stage.id}
-      data-lane-question-phase={phase.kind}
-      data-lane-question-read={read.kind}
-      aria-label={t("laneQuestion.aria", { stage: stageName })}
+      {...root}
       className="kb-viewer flex min-w-0 flex-col gap-1.5"
       onClick={(event) => event.stopPropagation()}
     >
@@ -177,36 +204,21 @@ export function LaneQuestionForm({ question, stageName, showText = true, ports =
       {showText ? <p data-lane-question-text="" data-stage-question={question.stage.id} tabIndex={0} className="m-0 max-h-48 min-w-0 overflow-y-auto whitespace-pre-wrap text-ui text-primary [overflow-wrap:anywhere] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40">
         {question.text}
       </p> : null}
-      {phase.kind === "sent" ? null : (
-        <textarea
-          value={text}
-          rows={2}
-          data-lane-question-field=""
-          aria-label={t("laneQuestion.field")}
-          placeholder={t("laneQuestion.placeholder")}
-          disabled={sending || resend}
-          maxLength={MAX_DECISION_ANSWER_CHARS}
-          className={FIELD}
-          onChange={(event) => edit(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); if (ready && valid) void send(); }
-          }}
-        />
-      )}
-      {status ? <p role={status.tone === "text-danger" ? "alert" : "status"} data-lane-question-note={phase.kind === "idle" ? read.kind : phase.kind} title={"title" in status ? status.title : undefined} className={`m-0 min-w-0 text-label font-semibold ${status.tone} [overflow-wrap:anywhere]`}>{status.line}</p> : null}
-      {phase.kind === "sent" ? null : (
+      {sent ? null : <textarea {...field} rows={2} aria-label={t("laneQuestion.field")} placeholder={t("laneQuestion.placeholder")} className={FIELD} />}
+      {status ? <p role={status.tone === "text-danger" ? "alert" : "status"} data-lane-question-note={note} title={status.title} className={`m-0 min-w-0 text-label font-semibold ${status.tone} [overflow-wrap:anywhere]`}>{status.line}</p> : null}
+      {sent ? null : (
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           {resend ? (
             <button type="button" data-lane-question-resend="" className={DECISION_BRAND_BUTTON} onClick={() => void send()}>
               <RotateCw className="h-3.5 w-3.5" aria-hidden />{t("laneQuestion.resend")}
             </button>
           ) : (
-            <button type="button" data-lane-question-send="" className={DECISION_BRAND_BUTTON} disabled={!ready || !valid} onClick={() => void send()}>
-              {sending || read.kind === "reading" ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
+            <button type="button" data-lane-question-send="" className={DECISION_BRAND_BUTTON} disabled={!canSend} onClick={() => void send()}>
+              {sending || reading ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
               {t(sending ? "laneQuestion.sending" : "proto.answer")}
             </button>
           )}
-          {phase.kind === "stale" || read.kind === "moved" || read.kind === "unread" ? (
+          {stale ? (
             <button type="button" data-lane-question-refresh="" className={DECISION_SECONDARY_BUTTON} onClick={refresh}>
               <RotateCw className="h-3.5 w-3.5" aria-hidden />{t("laneQuestion.refresh")}
             </button>

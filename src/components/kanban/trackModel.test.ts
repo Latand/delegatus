@@ -3,7 +3,7 @@ import { translate, type TFunction } from "@/lib/i18n";
 import { FRAME_ROLES } from "@/lib/roleFrames";
 import { summarizePipeline, type KanbanCard } from "./kanbanModel";
 import { crew, duration, groupTracks, headline, laneName, titleOf, trackSteps } from "./trackModel";
-import { NOW_MS, SHOPS } from "./trackShop.fixture";
+import { NOW_MS, shop, SHOPS } from "./trackShop.fixture";
 
 const words = (locale: "uk" | "en"): TFunction => (key, params) => translate(locale, key, params);
 const en = words("en"), uk = words("uk");
@@ -50,6 +50,20 @@ test("each attempt has its own place, including the review after a repair", () =
   const done = trackSteps(en, row.pipelines[0]!, [], NOW_MS);
   expect(done.map(s => s.state)).toEqual(["passed", "passed", "back", "passed", "passed", "passed"]);
   expect(done[4]!.name).toBe("Review");
+});
+
+test("a stage that asks stands once, waiting, and an answered one is no failure", () => {
+  const { task, lanes } = shop("refund", { title: "Refunds" }, [{ id: "refund", title: "Refunds", way: "pcr", runs: [{ of: "p", from: 90, to: 60 }, { of: "c", from: 59, to: 20 }] }]);
+  const { pipeline } = lanes[0]!;
+  const attempts = pipeline.runs[1]!.attempts;
+  Object.assign(attempts[0]!, { state: "needs_decision", verdict: { status: "needs_decision", findings: [] }, report: { at: attempts[0]!.completedAt, summary: "Automatic or by hand?" } });
+  Object.assign(pipeline, { state: "needs_decision", cursor: { stageId: "code", state: "needs_decision", input: null, activatedBy: null } });
+  const states = () => trackSteps(en, summarizePipeline(pipeline), [], NOW_MS).map(s => [s.stage.id, s.state]);
+  expect(task.id).toBe("refund");
+  expect(states()).toEqual([["plan", "passed"], ["code", "asks"], ["review", "ahead"]]);
+  attempts.push({ ...attempts[0]!, n: 2, state: "running", startedAt: new Date(NOW_MS - 60000).toISOString(), completedAt: null, verdict: null, report: null });
+  Object.assign(pipeline, { state: "running", cursor: { stageId: "code", state: "running", input: null, activatedBy: null } });
+  expect(states()).toEqual([["plan", "passed"], ["code", "asked"], ["code", "run"], ["review", "ahead"]]);
 });
 
 test("role labels and activity in both languages and absent time", () => {

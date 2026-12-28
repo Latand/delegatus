@@ -37,6 +37,7 @@ const dom = new Window({ url: "http://localhost/", width: 1440, height: 900 });
 Object.assign(globalThis, {
   window: dom,
   document: dom.document,
+  getComputedStyle: dom.getComputedStyle.bind(dom),
   navigator: dom.navigator,
   localStorage: dom.localStorage,
   sessionStorage: dom.sessionStorage,
@@ -210,7 +211,7 @@ function pipelineRoute(stored: () => Pipeline) {
   return { ports, patches, reads, state };
 }
 
-function mount(pipeline: Pipeline, options: { files?: FileEntry[]; status?: TaskStatus; assigned?: FileEntry[] } = {}) {
+function mount(pipeline: Pipeline, options: { files?: FileEntry[]; status?: TaskStatus; assigned?: FileEntry[]; tracks?: boolean } = {}) {
   const host = document.createElement("div");
   document.body.appendChild(host);
   const root = createRoot(host);
@@ -221,6 +222,7 @@ function mount(pipeline: Pipeline, options: { files?: FileEntry[]; status?: Task
   const render = () => flushSync(() => root.render(
     <KanbanBoard
       project="fixture"
+      tracks={options.tracks}
       groups={[]}
       manual={options.assigned ?? []}
       files={currentFiles}
@@ -299,7 +301,7 @@ test("the card's ⋯ leads with its pipeline: hold it, open its stages, answer i
   click(laneMenu(host));
   const groups = [...host.querySelectorAll<HTMLElement>(".gm .gm-group")].map((group) => [...group.querySelectorAll(".gm-label")].map((label) => label.firstChild?.textContent));
   expect(groups).toEqual([
-    ["Pause", "Open stages", "Retry or skip"],
+    ["Stop", "Open stages", "Retry or skip"],
     ["Rename", "Add a description", "Look", "Move"],
     ["Hide from board", "Close the pipeline"],
   ]);
@@ -333,19 +335,38 @@ test("Pause goes to the pipeline route drawn at once from the record it predicts
   await tick();
   route.state.hold = true;
   click(laneMenu(host));
-  click(menuItem(host, "Pause"));
+  click(menuItem(host, "Stop"));
   await tick();
   expect(route.patches).toEqual([{ id: "p-search", body: { action: "pause" } }]);
   /* The port is handed the paused record to draw before the request (audit B8); no busy line holds the lane. */
   expect(route.state.predicted.map((record) => [record.id, record.state, record.pausedState])).toEqual([["p-search", "paused", "running"]]);
   /* A second press while the first is out sends nothing. */
   click(laneMenu(host));
-  click(menuItem(host, "Pause"));
+  click(menuItem(host, "Stop"));
   await tick();
   expect(route.patches).toHaveLength(1);
   route.state.release();
   await tick();
   expect(receiptTexts(host)).toEqual(["Paused «Restore search results after the index rebuild»"]);
+});
+
+test("Stop in an opened track speaks its success and shows a refusal", async () => {
+  const { host, route, update } = mount(searchPipeline(), { tracks: true });
+  await tick();
+  click(host.querySelector('[data-task="t-search"] .track-hit'));
+  await tick();
+  click(host.querySelector('[data-track-action="pause"]'));
+  await tick();
+  expect(route.patches.map((patch) => patch.body)).toEqual([{ action: "pause" }]);
+  expect(receiptTexts(host)).toEqual([]);
+  const spoken = host.querySelector("[aria-live] [data-quiet-receipt]");
+  expect(spoken?.textContent).toBe("Paused «Restore search results after the index rebuild»");
+  expect(spoken?.className).toBe("sr-only");
+  update(searchPipeline({ state: "paused", pausedState: "running" } as Partial<Pipeline>));
+  route.state.answers.push({ ok: false, status: 409, error: "pipeline is not paused" });
+  click(host.querySelector('[data-track-action="resume"]'));
+  await tick();
+  expect(receiptTexts(host)).toEqual(["Resume was refused: pipeline is not paused"]);
 });
 
 test("a refused action keeps the server's words beside a Retry that sends it again", async () => {
@@ -969,7 +990,7 @@ test("an action with no answer is not confirmed, never refused; Check again only
   await tick();
   route.state.answers.push({ ok: false, status: 0, error: "Failed to fetch", unknown: true });
   click(laneMenu(host));
-  click(menuItem(host, "Pause"));
+  click(menuItem(host, "Stop"));
   await tick();
   const receipt = () => host.querySelector("[data-kanban-receipt].error");
   expect(receipt()?.querySelector(".msg")?.textContent).toBe("Pause for «Restore search results after the index rebuild» is not confirmed: no answer came back, so it may or may not have run. Nothing is sent again.");

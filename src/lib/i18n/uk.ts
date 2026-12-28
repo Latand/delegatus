@@ -9303,6 +9303,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "tracks.ahead": "Далі",
   "tracks.skipped": "Пропущено",
   "tracks.failed": "Збій",
+  "tracks.asked": "Питання",
   "tracks.repair": "Виправлення",
   "tracks.you": "Ви",
   "tracks.agent": "Агент",

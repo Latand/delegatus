@@ -39,7 +39,7 @@ const { TelegramLine } = await import("@/components/navigation/TelegramLine");
 const { TelegramFooterRow } = await import("@/components/TelegramConnect");
 const { ArtifactPreviewHost } = await import("@/components/preview/ArtifactPreviewHost");
 const { openArtifactPreview } = await import("@/components/preview/previewBus");
-const { CardAlbumButton } = await import("@/components/taskAlbum/AlbumButton");
+const { PhoneAlbumRow } = await import("@/components/taskAlbum/AlbumButton");
 const en = (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) => translate("en", key, params);
 
 let asks: { arrive: () => void; fail: (cause: unknown) => void }[] = [];
@@ -79,9 +79,9 @@ const WINDOWS: { name: string; label: string; page: ReactNode; open: () => Promi
   {
     name: "the task album", label: en("album.title"), close: en("common.close"),
     page: <article onClick={() => cardPresses.push("click")} onPointerDown={() => cardPresses.push("pointerdown")} onKeyDown={(event) => cardPresses.push(event.key)}>
-      <CardAlbumButton taskId="task-1" title="Task" pipelines={[]} files={[]} />
+      <PhoneAlbumRow taskId="task-1" title="Task" pipelines={[]} files={[]} rowClass="" />
     </article>,
-    open: async () => { await until(() => document.querySelector("[data-album-button]") !== null); await press("[data-album-button]"); cardPresses = []; },
+    open: async () => { await until(() => document.querySelector("[data-phone-task-album]") !== null); await press("[data-phone-task-album]"); cardPresses = []; },
   },
   {
     name: "the sidebar Telegram panel", label: en("telegram.title"), close: en("telegram.close"),

@@ -253,8 +253,8 @@ const PHONE_CHECK_TERMS: CheckTerms = { laneHeading: "mobile2.pipeline.checksLan
 
 /** The board's pipeline answers on the phone's receipt: the desktop's words,
     its Retry or Check again as the receipt's action, a refusal in danger. */
-const phoneShow = (text: string, action?: BoardReceiptAction, options?: { error?: boolean }): number =>
-  showReceipt(text, action ? { kind: "act", label: action.label, run: action.run } : null, { error: options?.error }).id;
+const phoneShow = (text: string, action?: BoardReceiptAction, options?: { error?: boolean; quiet?: boolean }): number =>
+  showReceipt(text, action ? { kind: "act", label: action.label, run: action.run } : null, { error: options?.error, quiet: options?.quiet }).id;
 
 /** A stage an act names, as the pipeline showed it. */
 type ActStage = Pick<PipelineAnswer, "stageId" | "stageName" | "expectedAttempt">;
@@ -317,7 +317,7 @@ export function usePhonePipelineActs({ ports, acts, onClosed }: {
     answer,
     /** A row of the card's own menu: the same act, held or sent as this hook holds and sends it. */
     act: (pipeline: Pipeline, act: LaneAct): void => {
-      if (act.action === "pause" || act.action === "resume") actions.start(intent(pipeline, act.action));
+      if (act.action === "pause" || act.action === "resume") actions.start({ ...intent(pipeline, act.action), quiet: act.quiet });
       else answer(pipeline, { ...act, action: act.action as PipelineAnswer["action"] });
     },
   };

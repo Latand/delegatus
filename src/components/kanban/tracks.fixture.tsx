@@ -13,6 +13,7 @@ import { setLocale } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
 import { KanbanBoard } from "./KanbanBoard";
 import { frame, SHOTS } from "./trackPictures.fixture";
+import { plainShops } from "./trackPlain.fixture";
 import { NOW_MS, SHOPS, type Attempt } from "./trackShop.fixture";
 
 const phone = window.innerWidth < 600;
@@ -20,6 +21,7 @@ const uk = localStorage.getItem("llv_lang") !== "en";
 setLocale(uk ? "uk" : "en");
 document.documentElement.dataset.theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 const title = uk ? "Крамниця квітів" : "Flower shop";
+if (new URLSearchParams(location.search).has("plain")) plainShops(uk);
 const tasks = SHOPS.map(({ task }, i) => {
   const waiting = task.prototypeReviews?.find(round => !round.decision);
   if (waiting) task.prototypeReview = { latestReviewId: waiting.id, waitingReviewId: waiting.id, title: waiting.title, createdAt: waiting.createdAt, rounds: 1, asks: "questions" };

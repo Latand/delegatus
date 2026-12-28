@@ -9384,6 +9384,7 @@ export const en = {
   "tracks.ahead": "Next",
   "tracks.skipped": "Skipped",
   "tracks.failed": "Failed",
+  "tracks.asked": "Asked",
   "tracks.repair": "Repair",
   "tracks.you": "You",
   "tracks.agent": "Agent",
