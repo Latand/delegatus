@@ -552,3 +552,30 @@ test("an action continuation metadata retry reuses its page and result overlap w
   const result = seatActions(source, filename, args, value => value, () => "Retained title", retained);
   expect(result.rows).toMatchObject([{ action: "Updated task «Retained title»", outcome: "done" }]);
 });
+
+test("foreign seat rotation rejects old handles before opening even a reused transcript", async () => {
+  const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
+  const project = "remote-board";
+  const filename = path.join(root, "remote.jsonl");
+  const now = "2026-10-10T12:00:00.000Z";
+  const rotate = (conversationId: string) => {
+    beginOrchestratorSeatIntent({ project, clientRequestId: conversationId, mandate: "Own the board", mode: "spawn", promptVersion: null, now });
+    completeOrchestratorSeatIntent({ project, clientRequestId: conversationId, conversationId, path: filename, now });
+  };
+  rotate("conversation_first");
+  fs.writeFileSync(filename, ["Earlier", "Latest"].map(text => JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } })).join("\n") + "\n");
+  let opens = 0;
+  const reads = new CompanionBoardReads(createCompanionBoardReadPaths({ transcript: {
+    selectedContext: { selectedConversation: () => ({ resolve: id => ({ conversationId: id, project, path: filename, engine: "claude" }), readTail: () => null }), pathAllowed: candidate => candidate === filename },
+    pinnedTranscript: candidate => { opens++; const descriptor = fs.openSync(candidate, "r");
+      return { descriptor, stat: fs.fstatSync(descriptor), rootName: "claude-projects", root, sameIdentity: () => true }; },
+  } }));
+  const read = (args = {}) => reads.call("home", "orchestrator_messages", { project, limit: 1, ...args });
+  const first = await read();
+  expect(first.rows).toMatchObject([{ text: "Latest" }]);
+  expect((await read({ before: first.before })).rows).toMatchObject([{ text: "Earlier" }]);
+  rotate("conversation_second");
+  await expect(read({ before: first.before })).rejects.toThrow("INVALID_CURSOR");
+  await expect(read({ message: first.before })).rejects.toThrow("INVALID_CURSOR");
+  expect(opens).toBe(2);
+});
