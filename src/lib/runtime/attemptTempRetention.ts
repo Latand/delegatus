@@ -1,3 +1,5 @@
+import { restoreDarwinScratch } from "./attemptDarwinRemoval";
+import { darwinTreeIdle } from "./attemptDarwinScan";
 import { attemptTempRemaining, checkAttemptTempDeadline, sweepMonotonicNow, withAttemptTempDeadline, ATTEMPT_TEMP_REPLY_MARGIN_MS } from "./attemptTempDeadline";
 import fs from "node:fs";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
@@ -7,7 +9,7 @@ import type { Database } from "bun:sqlite";
 import { statePath } from "@/lib/configDir";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { withFileTransactionAsync, FileTransactionBusyError } from "@/lib/state/fileTransaction";
-import { attemptTempJournalPath, retireEmptyAttemptJournal, inspectTree, mountPointsUnder, sweepStaleTempDirs, resolvePhysicalPath, type ProcessScan } from "@/lib/tempSweep";
+import { attemptTempJournalPath, readAttemptTempTrash, retireEmptyAttemptJournal, inspectTree, mountPointsUnder, sweepStaleTempDirs, resolvePhysicalPath, type ProcessScan } from "@/lib/tempSweep";
 import { DeletionPlan } from "@/lib/maintenance/deletionPlan";
 import { skippedProtectedReason } from "@/lib/maintenance/protectedPaths";
 import { checkoutMemoryCheckpoint, allocatedAttemptBytes, attemptReferencesClear, attemptTreeHold, attemptProcessReferencesClear, attemptProcessScanComplete, blockedSubtrees, inspectAttemptTree,
@@ -100,7 +102,9 @@ export const PRESSURE_INVENTORY_PAGE = 512;
 /** Visits that may resume one root's interrupted removal within a pass. */
 const PASS_RESUMES_PER_ROOT = 8;
 export function attemptTempRootWindow(bytes: number) {
-  return Math.min(ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS, ATTEMPT_TEMP_ROOT_BUDGET_MS + Math.floor(Math.max(0, bytes) / 1024 ** 3) * 1000);
+  // A Darwin dispatch includes a fresh process census and vnode inventory.
+  const minimum = process.platform === "darwin" ? 15_000 : ATTEMPT_TEMP_ROOT_BUDGET_MS;
+  return Math.min(ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS, minimum + Math.floor(Math.max(0, bytes) / 1024 ** 3) * 1000);
 }
 /** One pressure pass: an inventory fixed when the pass starts, ordered by
  * recorded size and age, and a durable position.
@@ -1078,7 +1082,7 @@ function initialRootReport(store: AttemptTempStore, options: AttemptTempSweepOpt
     evidenceSelections: {} as Record<string, AttemptEvidenceSelection>,
     bytes: store.bytes(), reclaimedBytes: 0, capBytes, configuredCapBytes, overCapBytes: 0, inventoryWalks: 0, outcomes: [] as Outcome[],
     pressure, lowSpace, freeBytes, lowSpaceThresholdBytes: ATTEMPT_TEMP_LOW_SPACE_BYTES, spaceError,
-    rootBudgetMs: pressure || options.scheduledOnly ? ATTEMPT_TEMP_ROOT_BUDGET_MS : null,
+    rootBudgetMs: pressure || options.scheduledOnly ? attemptTempRootWindow(0) : null,
     rootPageLimit: pressure ? null : budget,
     /** Every root the ledger holds for the operator, not only this page's. */
     blocked: { roots: 0, bytes: 0, listed: [] as BlockedRoot[] },
@@ -1136,7 +1140,8 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
   // the last few seconds. Each destructive step below still waits for
   // `unchangedAll`, which reads every inventoried directory again.
   const routinePage = options.scheduledOnly && !options.selection;
-  const inventory = new RepositoryLinkInventory({ now, budgetMs: routinePage ? remaining() : Math.min(30_000, remaining()),
+  const inventory = new RepositoryLinkInventory({ now, verifyPrivateBoundaries: !!options.scheduledOnly || !!options.cleaner,
+    budgetMs: routinePage ? remaining() : Math.min(30_000, remaining()),
     walkMs: routinePage || options.cleaner?.overCap ? ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS : undefined,
     retained: options.checkoutReads, progress: options.checkoutProgress, validationReuseMs: options.checkoutReads ? 5_000 : 0 });
   const recovery = options.selection || remaining() <= 0
@@ -1299,6 +1304,10 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         return;
       }
       const pendingTrash = !stat && pendingJournal;
+      if (pendingTrash && process.platform === "darwin" && options.mode !== "dry-run") {
+        const intent = readAttemptTempTrash(attemptTempJournalPath(owner.directory), parent);
+        if (intent?.identity === owner.identity) restoreDarwinScratch(intent.trash);
+      }
       if (recoveredTrash) {
         if (!store.recoveredTrashCurrent(owner.directory)) {
           store.refreshTrashRecovery(owner.directory);
@@ -1473,15 +1482,26 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       const processScanKnown = (snapshot: ProcessScan) => {
         if (attemptProcessScanComplete(snapshot)) return true;
         disposition = "held";
-        reason = "process scan could not establish whether the root has a holder";
+        reason = snapshot.reason ?? "process scan could not establish whether the root has a holder";
         reasonCode = "process_scan_unverified";
         return false;
       };
       const processInputsClear = (directory: string) => {
-        if (!pressure && dispatchState !== "expired" && (dispatchState === undefined || !finished(dispatchState))) return true;
+        if (process.platform !== "darwin" && !inventory.hasPrivateBoundaries && !pressure && dispatchState !== "expired" && (dispatchState === undefined || !finished(dispatchState))) return true;
         const snapshot = options.scan([owner.directory, directory]);
-        if (!processScanKnown(snapshot)) return false;
-        if (attemptProcessReferencesClear(owner.directory, directory, snapshot)) return true;
+        if (!processScanKnown(snapshot)) {
+          // A false guard becomes a generic authority error in native removal.
+          // Carry the failed observation through that boundary instead.
+          if (snapshot.reason) throw new AttemptTempBudgetDeferred(snapshot.reason);
+          return false;
+        }
+        if ((process.platform === "darwin" || inventory.hasPrivateBoundaries) && !inventory.unchangedAll(snapshot)) {
+          reason = "checkout changed during process observation";
+          reasonCode = "checkout_changed";
+          return false;
+        }
+        if (attemptProcessReferencesClear(owner.directory, directory, snapshot)
+          && (process.platform !== "darwin" || directory === owner.directory || darwinTreeIdle(directory, snapshot))) return true;
         disposition = "live";
         reason = "live process reference at dispatch";
         reasonCode = "process_reference";
@@ -1640,7 +1660,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
           store.rootEligible(owner.directory, false);
           disposition = "evidence"; reason = "mounted tree"; reasonCode = "mount_boundary"; return false;
         }
-        const proof = pressure || state === "expired" || options.mode === "dry-run" ? await protectedTree(directory) : null;
+        const proof = process.platform === "darwin" || pressure || state === "expired" || options.mode === "dry-run" ? await protectedTree(directory) : null;
         const protection: AttemptProtection = proof?.protection ?? { current: () => true };
         namespaceProtection = protection.namespace;
         const treeHold = proof ? proof.hold : await attemptTreeHold(directory, owner.directory, { budgetMs: remaining(), bytes });
@@ -1756,12 +1776,14 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       };
       let beforeRemoval: number | null = null;
       if (cleaner && options.mode !== "dry-run") cleaner.journal("intent", owner.directory, bytes, cleanerProof());
+      let deletionStarted = false;
       const result = await sweepStaleTempDirs({
         roots: [{ path: path.dirname(owner.directory), via: "" }], onlyDirectories: [owner.directory], plan,
         eligible, maxAgeMs: 0, maxRemovals: 1, mode: options.mode, disposable: true, keepRefusedTrash: recoveredTrash,
         ...(cleaner?.overCap ? { idleRequiredMs: cleaner.idleMs } : {}),
         dispatchGuard: dispatchEligible,
-        remove: (directory, mutationStarted) => {
+        remove: (directory, markStarted) => {
+          const mutationStarted = () => { deletionStarted = true; markStarted(); };
           const startRemoval = () => { beforeRemoval ??= free(); mutationStarted(); };
           if (options.remove) return options.remove(directory, () => eligible(directory), () => dispatchEligible(directory), startRemoval);
           const closedRoot = dispatchState !== undefined && disposableClosed(dispatchState);
@@ -1803,8 +1825,21 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       // No removal is in flight once the sweep returns. Cancel a refused
       // replay before releasing its claim so a permanent pin cannot fence
       // retry/reopen forever. Uncertain removals keep their recovery journal.
-      if (!recoveredTrash && !result.removed.length && !result.trashFinished && !result.errors.length && options.mode !== "dry-run")
-        restoreRefusedAttemptTrash(owner.directory, owner.identity);
+      if (!deletionStarted && !result.removed.length && !result.trashFinished && options.mode !== "dry-run") {
+        if (!recoveredTrash) {
+          if (!result.errors.length) restoreRefusedAttemptTrash(owner.directory, owner.identity);
+        } else if (pendingTrash && sameOwner(store.owner(owner.directory)) && pathCurrent(owner.directory)
+          && store.recoveredTrashCurrent(owner.directory)) {
+          // A native claim may already be partially emptied by a previous
+          // process. Only cancel a refusal of the original journaled rename.
+          const intent = readAttemptTempTrash(attemptTempJournalPath(owner.directory), parent);
+          if (intent?.identity === owner.identity && path.basename(intent.trash).startsWith(`.delegatus-trash-${path.basename(owner.directory)}-`)) {
+            restoreRefusedAttemptTrash(owner.directory, owner.identity);
+            store.clearTrashRecovery(owner.directory);
+            recoveredTrash = false;
+          }
+        }
+      }
       if (cleaner && options.mode !== "dry-run" && !result.removed.length && !result.trashFinished
         && !fs.existsSync(attemptTempJournalPath(owner.directory)) && fs.existsSync(owner.directory)) {
         cleaner.journal("refused", owner.directory, bytes, result.errors.join("; ") || reason);

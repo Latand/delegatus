@@ -232,7 +232,7 @@ export type ScannedProcess = {
   uninspectable?: string;
 };
 
-export type ProcessScan = { ownNamespace: string | null; processes: ScannedProcess[]; unverified?: boolean };
+export type ProcessScan = { ownNamespace: string | null; processes: ScannedProcess[]; unverified?: boolean; reason?: string };
 
 /** Programs, by the kernel's process name, that run as the login user, refuse
  * inspection as part of how they work and never work inside a temp tree of
