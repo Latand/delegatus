@@ -440,6 +440,82 @@ test("settling a delivery batches archive replay and keeps earlier delivery and 
   } finally { probe.mockRestore(); }
 }, 30_000);
 
+test("hot replay keeps frozen views separate across edits and same-size key changes", () => {
+  const { store } = fixture(8);
+  const { conversations } = store.readOnlySnapshot().file;
+  const first = conversations.conversation_retention_0!.id;
+  const second = conversations.conversation_retention_1!.id;
+  const aliases = () => store.readOnlySnapshot().file.conversationAliases;
+  const memo = () => (store as unknown as {
+    readerViews: { rows: Map<string, Map<string, unknown>> };
+  }).readerViews.rows.get("conversationAliases")!;
+  store.mutate(file => { file.conversationAliases.conversation_old = first; }, false);
+  const pinned = aliases();
+  const cached = memo();
+  store.mutate(file => { file.conversationAliases.conversation_old = second; }, false);
+  const changed = aliases();
+  expect(memo()).toBe(cached);
+  store.mutate(file => {
+    delete file.conversationAliases.conversation_old;
+    file.conversationAliases.conversation_new = first;
+  }, false);
+  const latest = aliases();
+  expect([...memo().keys()]).toEqual(["conversation_new"]);
+  expect(pinned).toEqual({ conversation_old: first });
+  expect(changed).toEqual({ conversation_old: second });
+  expect(latest).toEqual({ conversation_new: first });
+  for (const view of [pinned, changed, latest]) expect(Object.isFrozen(view)).toBe(true);
+});
+
+test("appended receipt versions share one prefix, roll over and replay replacements in order", async () => {
+  const { store, filename } = fixture(8);
+  const original = store.readOnlySnapshot().file;
+  const receipt = original.receipts["retention-launch-5"]!;
+  const keys = [...registryRowKeys(original.receipts)];
+  const index = () => (store as unknown as { coldViewCache: {
+    coldIds: Map<string, { prefix?: object; size: number; keys(): Iterable<string> }>;
+  } }).coldViewCache.coldIds.get("receipts")!;
+  const prefix = index();
+  const append = (from: number, count: number) => {
+    store.mutate(file => {
+      for (let i = from; i < from + count; i++) {
+        const launchId = "added-" + i;
+        keys.push(launchId);
+        file.receipts[launchId] = { ...receipt, launchId, clientAttemptId: "attempt-" + i };
+      }
+    }, false);
+    const view = store.readOnlySnapshot().file;
+    expect(registryRowKeys(view.receipts)).toEqual(keys);
+    expect(view.receipts[keys.at(-1)!]!.launchId).toBe(keys.at(-1)!);
+    return view;
+  };
+  const first = append(0, 1);
+  const firstIndex = index();
+  expect(firstIndex.prefix).toBe(prefix);
+  const projector = { id: "version-append", collection: "receipts" as const, project: (row: { launchId: string }) => row.launchId };
+  const atLimit = append(1, 511);
+  expect(registryRowProjection(atLimit, projector).map(([,id]) => id)).toEqual(keys);
+  expect(index().prefix).toBe(prefix);
+  expect(index().size).toBe(prefix.size + 512);
+  expect([...index().keys()].slice(-2)).toEqual(["added-510", "added-511"]);
+  const rolled = append(512, 1);
+  expect(index().prefix).toBeUndefined();
+  expect(index().size).toBe(prefix.size + 513);
+  expect(firstIndex.size).toBe(prefix.size + 1);
+  expect(original.receipts["added-0"]).toBeUndefined();
+  expect(first.receipts["added-1"]).toBeUndefined();
+  expect(registryRowProjection(rolled, projector).map(([,id]) => id)).toEqual(keys);
+  append(513, 1);
+  store.mutate(file => { file.receipts["added-513"]!.error = "updated"; }, false);
+  const replaced = store.readOnlySnapshot().file;
+  expect(index().prefix).toBeUndefined();
+  expect(replaced.receipts["added-513"]!.error).toBe("updated");
+  expect(registryRowKeys(replaced.receipts)).toEqual(keys);
+  const [exit, output] = await child(filename, "receipt-versions");
+  expect(exit).toBe(0);
+  expect(JSON.parse(output)).toEqual({ keys, error: "updated" });
+}, 60_000);
+
 test("a peer observation preserves the warm writer source without walking cold keys", () => {
   const { filename,store,db } = fixture(2401);
   const reader = new SqliteAgentRegistryStore(filename,{ normalize: normalizeRegistry,

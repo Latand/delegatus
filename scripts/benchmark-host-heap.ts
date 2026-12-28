@@ -1,5 +1,9 @@
 /** Run on the test runner with bun scripts/benchmark-host-heap.ts.
  * --steady compares 60 active hosts across 12 rounds after one warm-up.
+ * Add --attribute for two more three-round intervals. Run with
+ * BUN_JSC_logGC=true and check stderr for FullCollection between markers.
+ * --keyed-control replaces the last interval's snapshot with the equivalent
+ * operation lookup. Requires a controller that already uses keyed host reads.
  * --snapshot traces one host on a smaller registry to bound graph memory.
  * Use the same script on both revisions, in a fresh process each time. */
 import assert from "node:assert/strict";
@@ -7,14 +11,18 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
-import { heapSize, heapStats } from "bun:jsc";
+import { edenGC, heapSize, heapStats } from "bun:jsc";
 import type { RuntimeEventSubscriber } from "../src/lib/runtime/hostEventWindow";
 import type { HostState } from "../src/lib/runtime/engineHost";
 import { readHeapSnapshot, readHeapSnapshotStrings } from "./heap-snapshot-top";
 
 const steady = process.argv.includes("--steady");
 const trace = process.argv.includes("--snapshot");
+const attribute = process.argv.includes("--attribute");
+const keyedControl = process.argv.includes("--keyed-control");
 assert(!(steady && trace));
+assert(!attribute || steady);
+assert(!keyedControl || attribute);
 const root = fs.mkdtempSync(path.join(tmpdir(), "host-heap-"));
 for (const name of ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMPDIR", "LLV_STATE_DIR"]) {
   const dir = path.join(root, name);
@@ -190,7 +198,6 @@ async function steadyHosts() {
   const { FileRuntimeEventStore } = await import("../src/lib/runtime/eventStore");
   // The earlier synchronous ledger has no HostEventSync.
   const { HostEventSync } = await import("../src/lib/runtime/hostEventWindow");
-  const { SqliteAgentRegistryStore } = await import("../src/lib/agent/sqliteRegistryStore");
   const store = new FileRuntimeEventStore();
   const ticks: Array<(round: number) => Promise<void>> = [];
   let statuses = 0;
@@ -241,50 +248,57 @@ async function steadyHosts() {
     });
   }
 
-  // Count iterator results without retaining them or changing the snapshot
-  // consumer. Instrument only this isolated process, including implicit reads.
-  const prototype = SqliteAgentRegistryStore.prototype;
-  const refresh = Reflect.get(prototype, "refreshSnapshotSteps") as () => Generator<void, unknown>;
-  let steps = 0;
-  Reflect.set(prototype, "refreshSnapshotSteps", function (this: InstanceType<typeof SqliteAgentRegistryStore>) {
-    const iterator = refresh.call(this);
-    const next = iterator.next.bind(iterator);
-    iterator.next = () => { steps++; return next(); };
-    return iterator;
-  });
+  // heapSize is the last collection's reading. Measure what survives
+  // a young collection on each side of the operation, after the original
+  // workload. Old generations accumulate until the block's full GC. A
+  // full collection inside a block invalidates its growth measurement.
+  function youngHeap() {
+    edenGC();
+    return heapSize();
+  }
   try {
     for (let i = 1; i <= 60; i++) await registerLive(i);
     registry.readOnlySnapshot();
-    for (let round = 1; round <= 13; round++) {
-      steps = snapshots = windowBytes = 0;
+    for (let round = 1; round <= (attribute ? 19 : 13); round++) {
+      snapshots = windowBytes = 0;
+      const measuring = round > 13;
+      const keyed = keyedControl && round > 16;
+      if (measuring) console.error("begin round", round);
+      const startHeap = measuring ? heapSize() : undefined;
       const start = performance.now();
       await Promise.all(ticks.map(tick => tick(round)));
+      const afterHosts = measuring ? youngHeap() : undefined;
       const id = "send-" + round;
       const delivery = registry.holdDelivery(f.conversation.id, "test", id, "text", [], null,
         { operationId: id, kind: "send", policy: "queue", turnId: null });
       assert(registry.beginDeliveryAttempt(delivery.id, delivery.generationId!));
       registry.recordDeliveryOutcome(delivery.id, "delivered");
       // A periodic reader such as attention reconciliation observes the changes.
-      const before = heapSize();
+      const beforeRead = measuring ? youngHeap() : undefined;
       const readStart = performance.now();
-      assert.equal(registry.readOnlySnapshot().heldDeliveries[delivery.id]?.state, "delivered");
+      const delivered = (keyed ? registry.deliverySnapshotForOperation(id) : registry.readOnlySnapshot())
+        .heldDeliveries[delivery.id];
+      assert.equal(delivered?.state, "delivered");
+      assert.equal(delivered.command.operationId, id);
       const readMs = performance.now() - readStart;
-      const readDelta = heapSize() - before;
+      if (keyed) assert.equal(snapshots, 0, "implicit snapshot defeats the keyed control");
       await Bun.sleep(0);
       assert.equal(statuses, 60 * (round + 1));
       const live = structuredDeliveryHeapCounts();
       assert.equal(live.hosts, 60);
+      assert.equal(live.registrations, 60);
       assert.equal(live.attachments, 60);
       const elapsedMs = performance.now() - start;
-      const heap = heapSize();
-      const { objectTypeCounts: counts } = heapStats();
-      const collect = round === 1 || round === 7 || round === 13;
+      const heap = measuring ? youngHeap() : heapSize();
+      if (measuring) console.error("end round", round);
+      const counts = measuring ? undefined : heapStats().objectTypeCounts;
+      const collect = round === 1 || round === 7 || round === 13 || round === 16 || round === 19;
       if (collect) Bun.gc(true);
       console.log(JSON.stringify({ round, ...live, statuses, windowBytes, heap, afterGC: collect ? heapSize() : undefined,
-        strings: counts.string, objects: counts.Object, snapshots, steps, readDelta, readMs, elapsedMs }));
+        strings: counts?.string, objects: counts?.Object, snapshots, keyed, startHeap, afterHosts, beforeRead,
+        readSurvivorBytes: beforeRead === undefined ? undefined : heap - beforeRead, readMs, elapsedMs }));
     }
   } finally {
-    Reflect.set(prototype, "refreshSnapshotSteps", refresh);
     ticks.length = 0;
     await closeAll();
   }
