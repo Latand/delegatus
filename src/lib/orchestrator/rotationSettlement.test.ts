@@ -21,6 +21,7 @@ import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
 
 import {
   closeStuckSeatIntent,
+  reconcileOrchestratorSeatLaunch,
   setSeatCommandDependenciesForTests,
   type LaunchSettlement,
   type SeatCommandDependencies,
@@ -874,7 +875,20 @@ test("only the operator can abandon a late settled manual replacement when the o
   expect(orchestratorSeatFor(PROJECT)).toMatchObject({ active: { conversationId: INCUMBENT_ID }, pending: { seatEpoch } });
   expect((await closeStuckSeatIntent({ project: PROJECT, closeStuckIntent }, { kind: "agent", conversationId: INCUMBENT_ID }, deps)).status).toBe(409);
   expect((await rotate({ closeStuckIntent: { ...closeStuckIntent, seatEpoch: seatEpoch + 1 } })).status).toBe(409);
-  expect(await rotate({ closeStuckIntent })).toMatchObject({ status: 200, body: { closed: true } });
+  // An activation that already read the receipt must revalidate the slot
+  // after waiting for evidence about the old turn.
+  let entered!: () => void, release!: () => void;
+  const observing = new Promise<void>(resolve => { entered = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const reconciliation = reconcileOrchestratorSeatLaunch(PROJECT, { ...deps, automaticReplacementHold: async () => {
+    entered();
+    await held;
+    return null;
+  } });
+  await observing;
+  try {
+    expect(await rotate({ closeStuckIntent })).toMatchObject({ status: 200, body: { closed: true } });
+  } finally { release(); await reconciliation; }
   expect(await rotate({ closeStuckIntent })).toMatchObject({ status: 200, body: { replayed: true } });
   await tick(now);
   resetOrchestratorSeatStoreForTests();
@@ -903,6 +917,9 @@ test.each(["manual", "automatic"])("a late %s launch takes the seat once after t
   settlement = { kind: "settled", conversationId: SUCCESSOR_ID, path: materialize(SUCCESSOR_ID), launchId: "late-launch" };
   await tick(late);
   expect(designationStanding(PROJECT, key, late)).toEqual({ state: "late" });
+  if (mode === "automatic") {
+    expect((await rotate({ closeStuckIntent: { clientRequestId: key, seatEpoch: incumbent.seatEpoch + 1, reason: "Still busy." } })).status).toBe(409);
+  }
   expect(orchestratorSeatFor(PROJECT).active?.conversationId).toBe(INCUMBENT_ID);
   busy = false;
   await tick(late);

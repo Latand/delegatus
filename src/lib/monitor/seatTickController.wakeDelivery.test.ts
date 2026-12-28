@@ -2492,7 +2492,10 @@ test.each(["open", "throws"] as const)("a stuck successor releases wakes at the 
 });
 
 test("a late Legatus launch opens and resolves a notice on the Delegatus board", async () => {
-  const { rig, launch, end } = launchRig();
+  // Use a durable file so the harness never reseeds a service project
+  // between the alarm write and its first completed check.
+  const stateFile = path.join(fs.mkdtempSync(path.join(SANDBOX, "late-legatus-")), "seat-tick.json");
+  const { rig, launch, end } = launchRig({ stateFile });
   const notices: string[] = [];
   rig.deps.ensureCard = (project, card) => {
     if (card.ref === "seat-successor-late") notices.push(`${project}:${card.state}`);
