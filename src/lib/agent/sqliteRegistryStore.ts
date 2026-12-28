@@ -936,12 +936,14 @@ function finishSteps<T>(steps: Generator<void, T>): T {
   return next.value;
 }
 
+type ReceiptHost = { session: string; order: number };
 /** One archived row of a view: its key, the immutable version it holds and
  * that version's place in its collection. */
 type ColdHeader = { collection: RowCollection; row_key: string; archive_id: number; row_order: number;
-  deferred?: HistoryProjection };
+  deferred?: HistoryProjection; host?: ReceiptHost };
 type HistoryProjection = { claimsGrant: boolean; operationId: string | null; admission?: unknown[] };
-type DeliveryHeader = { admission: string | null; row_key: string; row_order: number; archive_id: number | null; value_json: string | null; servers: string | null; operation_id: string | null };
+type DeliveryHeader = { admission: string | null; row_key: string; row_order: number; archive_id: number | null; value_json: string | null; servers: string | null; operation_id: string | null }
+  & ({ host_session: string | null; host_order: number; legacy_unprojected: number } | { host_session?: undefined; legacy_unprojected?: undefined });
 // SQLite archive ids are positive. Negative ids identify one unarchived
 // version to the projection and grant caches, including across reader swaps.
 let nextDeferredId = 0;
@@ -986,7 +988,45 @@ function deferredHeader(collection: DeliveryCollection, row: DeliveryHeader, adm
     launchProfile: { mcpServers: JSON.parse(row.servers) },
   });
   return { collection, row_key: row.row_key, row_order: row.row_order, archive_id: --nextDeferredId,
+    ...(row.host_session != null ? { host: { session: row.host_session, order: row.host_order } } : {}),
     deferred: { claimsGrant, operationId: row.operation_id, admission } };
+}
+
+/** SQL NOT IN omits a missing or null state, even though normalization
+ * supplies "starting". Remember hostless keys too so a held view cannot
+ * promote them to open launches when a peer changes their payload. */
+type LegacyReceipts = Map<string, ReceiptHost | null>;
+
+function rememberLegacyReceipt(legacy: LegacyReceipts, row: DeliveryHeader) {
+  if (row.legacy_unprojected) legacy.set(row.row_key, row.host_session == null ? null
+    : { session: row.host_session, order: row.host_order });
+}
+
+/** Settled and legacy receipts share the same host selection order. */
+class HostedReceipts {
+  private readonly sessions = new Map<string, { key: string; order: number }[]>();
+  private readonly launches = new Set<string>();
+
+  add(key: string, host: ReceiptHost) {
+    this.launches.add(key);
+    if (!host.session) return;
+    const rows = this.sessions.get(host.session) ?? [];
+    rows.push({ key, order: host.order });
+    this.sessions.set(host.session, rows);
+  }
+
+  select(keys: Set<string>, sessions: Set<string>, entryKeys: string[], operations: Set<string>, settled?: HostedReceipts) {
+    if (!this.launches.size && !settled?.launches.size) return;
+    // The SQL join required both a projected entry key and a matching
+    // embedded identity. A mismatched stored entry must not grant ownership.
+    const matches = new Set(entryKeys.filter(key => sessions.has(key) && (this.sessions.has(key) || settled?.sessions.has(key))));
+    // Match the old expression index's BINARY session order, then rowid.
+    for (const session of [...matches].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))) {
+      const rows = [...(this.sessions.get(session) ?? []), ...(settled?.sessions.get(session) ?? [])];
+      for (const { key } of rows.sort((a, b) => a.order - b.order)) keys.add(key);
+    }
+    for (const operation of operations) if (this.launches.has(operation) || settled?.launches.has(operation)) keys.add(operation);
+  }
 }
 
 /** The archived rows a journal replay found changed since the last view: the
@@ -1819,7 +1859,8 @@ export interface SqliteRegistryStoreOptions {
 declare const DECIDED: unique symbol;
 export type DecidedRegistryFile = RegistryFile & { readonly [DECIDED]: true };
 
-type StampedSnapshot = SqliteRegistrySnapshot & { stamp: string; deferred?: ColdHeader[]; independentReceipts?: boolean };
+type HotSnapshot = SqliteRegistrySnapshot & { deferred: ColdHeader[]; legacy: LegacyReceipts };
+type StampedSnapshot = SqliteRegistrySnapshot & { stamp: string; deferred?: ColdHeader[]; legacy?: LegacyReceipts; independentReceipts?: boolean };
 /** One sliced journal replay and its outcome once its steps are exhausted. */
 type SliceReplay = {
   steps: Generator<void, StampedSnapshot | null>;
@@ -1930,7 +1971,8 @@ const NO_ARCHIVED_IDS: ReadonlyMap<string, number> = new Map();
     decision pinned on versions that claim more than the baseline, and for
     operation owners those synthesized from archived deliveries (operation id
     to delivery id). `read` answers {@link NOT_ARCHIVED} for any other key. */
-type DeliveryCut = { changeId: number; admissions?: ReadonlyMap<string, unknown[]>; conversations?: RegistryFile["conversations"]; aliases?: RegistryFile["conversationAliases"] };
+type DeliveryCut = { changeId: number; admissions?: ReadonlyMap<string, unknown[]>; hosted?: HostedReceipts;
+  conversations?: RegistryFile["conversations"]; aliases?: RegistryFile["conversationAliases"] };
 type ArchivedRows = {
   readonly cut: DeliveryCut;
   readonly ids: ReadonlyMap<string, number>;
@@ -2170,6 +2212,8 @@ export class SqliteAgentRegistryStore {
       grant decisions are all unchanged (#2761). */
   private coldViewCache: {
     signature: string;
+    legacy: LegacyReceipts;
+    residentHosts: HostedReceipts;
     headers: readonly ColdHeader[];
     /** Derived from `headers` once: keys and version ids per collection. */
     coldKeys: Map<RowCollection, Set<string>>;
@@ -3779,7 +3823,7 @@ export class SqliteAgentRegistryStore {
     this.coldKeysChangeId = changeId;
   }
 
-  private loadHotInTransaction(): SqliteRegistrySnapshot & { deferred: ColdHeader[] } {
+  private loadHotInTransaction(): HotSnapshot {
     return finishSteps(this.loadHotSteps());
   }
 
@@ -3884,8 +3928,9 @@ export class SqliteAgentRegistryStore {
 
   /** `cacheWrites` is the parse cache's write position when the read
       transaction began; a caller that yields before this read passes it. */
-  private *loadHotSteps(cacheWrites = rowCacheWrites): Generator<void, SqliteRegistrySnapshot & { deferred: ColdHeader[] }> {
+  private *loadHotSteps(cacheWrites = rowCacheWrites): Generator<void, HotSnapshot> {
     const deferred: ColdHeader[] = [];
+    const legacy: LegacyReceipts = new Map();
     yield* this.refreshColdKeySteps();
     const input: Record<string, unknown> = { version: 2,entries: {},receipts: {} };
     const hasCold = this.db.query("SELECT 1 FROM registry_cold WHERE collection=? LIMIT 1");
@@ -3900,6 +3945,7 @@ export class SqliteAgentRegistryStore {
               if (row.archive_id === null) {
                 if (row.value_json === null) deferred.push(deferredHeader(collection, row, this.receiptAdmission(row.row_key, row.admission)));
                 else {
+                  rememberLegacyReceipt(legacy, row);
                   this.onRowPayloadRead?.(collection, 1);
                   values[row.row_key] = this.parseRow(collection, row.row_key, row.value_json, true, true);
                 }
@@ -3995,7 +4041,7 @@ export class SqliteAgentRegistryStore {
       }
     }
     this.hotGrantsTracked = true;
-    return { deferred,file,revision: Number(this.meta("revision") ?? 0) };
+    return { deferred,legacy,file,revision: Number(this.meta("revision") ?? 0) };
   }
 
   /** Every key of one collection in stored order, kept until the journal moves one. */
@@ -4379,9 +4425,17 @@ export class SqliteAgentRegistryStore {
       const changedCollections = new Set<RowCollection>();
       const affectedOwners = new Set<string>();
       const deferred = new Map<string, ColdHeader>();
+      // Copy only when a legacy receipt enters or leaves this view.
+      const priorLegacy = this.coldViewCache?.legacy;
+      let legacy = priorLegacy ?? new Map<string, ReceiptHost | null>();
+      const editLegacy = () => {
+        if (legacy === priorLegacy) legacy = new Map(legacy);
+        return legacy;
+      };
       const defer = (kind: RowCollection, key: string) => {
         if (!this.deferSettled || !deliveryCollection(kind)) return false;
         const row = this.db.query<DeliveryHeader, [string]>(deliveryHeaderSql(kind, true)).get(key);
+        if (row?.legacy_unprojected) rememberLegacyReceipt(editLegacy(), row);
         if (row?.value_json !== null || row.archive_id !== null) return false;
         deferred.set(grantDecisionKey(kind, key), deferredHeader(kind, row, this.receiptAdmission(key, row.admission)));
         return true;
@@ -4401,7 +4455,10 @@ export class SqliteAgentRegistryStore {
       for (const { collection, row_key: key } of changes) {
         yield;
         if (collection === "conversations" || collection === "conversationAliases") reachedConversationChanges.add(key);
-        else if (collection === "receipts") journalledReceipts.add(key);
+        else if (collection === "receipts") {
+          journalledReceipts.add(key);
+          if (legacy.has(key)) editLegacy().delete(key);
+        }
         if (collection === "meta") {
           if (!META_FIELDS.includes(key as typeof META_FIELDS[number])) continue;
           const raw = this.meta(key);
@@ -4607,7 +4664,7 @@ export class SqliteAgentRegistryStore {
           coldDelta.added.push(pending ?? { collection, row_key: change.row_key, archive_id: current, row_order: versionOrder.get(current)!.row_order });
         }
       }
-      const remembered = yield* this.rememberReadOnlySteps({ file,revision,stamp },false,false,
+      const remembered = yield* this.rememberReadOnlySteps({ file,revision,stamp,legacy },false,false,
         { archiveUnchanged,ownerKeys,...(kept && !archiveUnchanged ? { coldDelta } : {}) });
       this.snapshotChangeId = this.changeId();
       if (ownsTransaction) this.db.exec("COMMIT");
@@ -5634,7 +5691,16 @@ export class SqliteAgentRegistryStore {
       }
       synthetic = syntheticHash.digest("hex");
     }
-    const nextCache: NonNullable<typeof this.coldViewCache> = { signature,headers,coldKeys,coldIds,grouped,coldSignatures,forgets: this.coldGrantForgets,syntheticOwners,synthetic,hotSources: new Map(),collections: new Map() };
+    const legacy = snapshot.legacy ?? new Map<string, ReceiptHost | null>();
+    const residentHosts = prior?.legacy === legacy ? prior.residentHosts : new HostedReceipts();
+    if (prior?.legacy !== legacy) for (const [key, host] of legacy) {
+      if (host) residentHosts.add(key, host);
+      yield;
+    }
+    const nextCache: NonNullable<typeof prior> = {
+      signature, legacy, residentHosts, headers, coldKeys, coldIds, grouped, coldSignatures,
+      forgets: this.coldGrantForgets, syntheticOwners, synthetic, hotSources: new Map(), collections: new Map(),
+    };
     const reused = new Set<RowCollection>();
     /* Collections whose archived versions and pinned decisions are the ones
        the previous build held: only their hot rows differ, so the accessors
@@ -5700,12 +5766,14 @@ export class SqliteAgentRegistryStore {
       nextCache.collections.set(collection,{ hot,...(deliveries ? { deliveries } : {}),synthetic,built,cold,order });
     }
     const admissions = new Map<string, unknown[]>();
+    const hosted = new HostedReceipts();
     for (const collection of coldKeys.keys()) {
       if (reused.has(collection) || coldReused.has(collection)) continue;
       const pinned = new Map<number, (string[] | undefined)[]>();
       collections.set(collection,pinned);
-      for (const { row_key: key,archive_id: id } of grouped.get(collection) ?? []) {
+      for (const { row_key: key,archive_id: id,host } of grouped.get(collection) ?? []) {
         yield;
+        if (host) hosted.add(key, host);
         const projection = this.coldRowProjections.get(id);
         if (projection?.admission) admissions.set(key, projection.admission);
         if (!projection?.claimsGrant) continue;
@@ -5745,7 +5813,7 @@ export class SqliteAgentRegistryStore {
       const order = yield* this.orderedKeysSteps(collection);
       const archived = this.archivedRows(collection, coldIds.get(collection) ?? NO_ARCHIVED_IDS, pinned,
         collection === "deliveryOperationOwners" && syntheticOwners.size ? syntheticOwners : null, identity, snapshot.stamp,
-        { changeId: coldGrantChangeId, ...(collection === "receipts" ? { admissions } : {}), ...(collection === "receipts" && this.deferSettled && !snapshot.independentReceipts
+        { changeId: coldGrantChangeId, ...(collection === "receipts" ? { admissions, hosted } : {}), ...(collection === "receipts" && this.deferSettled && !snapshot.independentReceipts
           ? { conversations: this.readOnlyHotFile.conversations, aliases: this.readOnlyHotFile.conversationAliases } : {}) });
       const built = this.mergedArchiveReader(collection, archived, yield* mergedOrder(collection,order), file[collection] as Record<string, unknown>,
         collection === "deliveryOperationOwners" ? ownerView : undefined);
@@ -5886,6 +5954,9 @@ export class SqliteAgentRegistryStore {
       }
       return indexed();
     });
+    const deferred = this.deferSettled;
+    const hosted = this.coldViewCache?.collections.get("receipts")?.cold?.cut.hosted;
+    const { legacy, residentHosts } = this.coldViewCache!;
     livenessReaders.set(file,() => {
       const projection = this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_liveness_entries'").get();
       const indexedEntryKeys = () => (projection
@@ -5919,12 +5990,15 @@ export class SqliteAgentRegistryStore {
       const holdsLiveness = (receipt: RegistryFile["receipts"][string]) =>
         !["completed", "failed", "conflicted"].includes(receipt.state)
         || receipt.admissionOwner != null || receipt.queuedPinnedSpawn != null
-        || (receiptHasHost(receipt) && (entryKeySet.has(`${receipt.key?.engine}:${receipt.key?.sessionId}`)
+        || (!deferred && receiptHasHost(receipt) && (entryKeySet.has(`${receipt.key?.engine}:${receipt.key?.sessionId}`)
           || operationIds.has(receipt.launchId)));
       const receiptKeys = new Set(pinnedReceipts
-        ? pinnedReceipts(indexedReceiptKeys, holdsLiveness)
+        ? pinnedReceipts(indexedReceiptKeys, holdsLiveness, legacy)
         : indexedReceiptKeys());
-      if (entryKeys.length) {
+      if (deferred) {
+        residentHosts.select(receiptKeys, entryKeySet, pinnedEntryKeys, operationIds, hosted);
+      } else if (entryKeys.length) {
+        // Eager compatibility readers have no versioned receipt headers.
         const placeholders = entryKeys.map(() => "?").join(",");
         // Bind the indexed expression directly: the join's TEXT affinity alone
         // makes SQLite scan the receipt index instead of seeking these keys.
@@ -5935,7 +6009,6 @@ export class SqliteAgentRegistryStore {
             AND (json_extract(r.value_json,'$.verifiedHost.agent') IS NOT NULL OR json_extract(r.value_json,'$.pane.panePid') IS NOT NULL)
             AND NOT EXISTS (SELECT 1 FROM registry_cold c WHERE c.collection='receipts' AND c.row_key=r.row_key)`)
           .all(...entryKeys)) receiptKeys.add(row.row_key);
-        const operationIds = entries.flatMap(row => row.structuredHostOperationId ? [row.structuredHostOperationId] : []);
         for (const operationId of operationIds) {
           const row = this.db.query<{ row_key: string }, [string]>(`SELECT row_key FROM registry_rows WHERE collection='receipts' AND row_key=?
             AND (json_extract(value_json,'$.verifiedHost.agent') IS NOT NULL OR json_extract(value_json,'$.pane.panePid') IS NOT NULL)
@@ -6082,7 +6155,7 @@ export class SqliteAgentRegistryStore {
     let seen = changeId;
     let changed: Set<string> | null = new Set();
     let order: ReadonlyMap<string, number> | undefined = originalOrder;
-    return (indexed: () => string[], holds: (row: Row) => boolean, exclude?: ReadonlySet<string>): string[] => {
+    return (indexed: () => string[], holds: (row: Row) => boolean, exclude?: Pick<ReadonlySet<string>, "has">): string[] => {
       /* The index is read before the journal: whatever commits between the
          two reads is in the journal, and is then answered from the view. */
       const current = indexed();

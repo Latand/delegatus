@@ -41,7 +41,7 @@ import type {
   SessionMaterializationEvidence,
 } from "./engineHost";
 import { normalizeQueueEntry, StructuredHostAdoptionCleanupError } from "./engineHost";
-import { attachRuntimeEvents, boundMap, HostEventWindow, refillBeforeSend, type RuntimeEventSubscriber } from "./hostEventWindow";
+import { attachRuntimeEvents, boundMap, HostEventSync, HostEventWindow, refillBeforeSend, type RuntimeEventSubscriber } from "./hostEventWindow";
 import {
   FileRuntimeEventStore,
   nextRuntimeEventSequence,
@@ -85,6 +85,7 @@ type PendingRequest = {
   timer: ReturnType<typeof setTimeout> | null;
 };
 type RunningPrompt = {
+  sent: boolean;
   turnId: string;
   entryId: string;
   /** Settles after the turn-ended event for this prompt was emitted. */
@@ -313,6 +314,14 @@ export class CopilotAcpHost implements EngineHost {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly options: CopilotAcpHostOptions;
   private readonly eventStore: RuntimeEventStore;
+  private readonly eventSync = new HostEventSync(
+    seq => this.eventStore.pendingSync?.(this.identity.sessionId, seq),
+    error => {
+      this.ledgerFailed = true;
+      this.fail(error);
+    },
+    paused => paused ? this.child.stdout.pause() : this.child.stdout.resume(),
+  );
   private readonly turnSilence: TurnSilence;
   private readonly readImage: (ref: StructuredImageRef) => Buffer;
   private readonly requestTimeoutMs: number;
@@ -523,6 +532,8 @@ export class CopilotAcpHost implements EngineHost {
     const host = new CopilotAcpHost(child, { ...options, releaseCleanup });
     try {
       await host.handshake(resumeSessionId);
+      await host.eventSync.through();
+      options.assertCurrent?.();
       return host;
     } catch (error) {
       try {
@@ -577,6 +588,7 @@ export class CopilotAcpHost implements EngineHost {
     return attachRuntimeEvents(afterSeq, {
       window: () => this.events,
       ledger: () => this.eventStore.load(this.identity.sessionId),
+      sync: this.eventSync,
       subscribers: this.subscribers,
     }, () => this.refillEventWindow());
   }
@@ -595,7 +607,7 @@ export class CopilotAcpHost implements EngineHost {
     if (this.unavailable()) return { outcome: "rejected", reason: "dead-host" };
     const normalized = normalizeQueueEntry(entry);
     const already = this.sentEntries.get(normalized.id);
-    if (already) return { outcome: "turn-started", turnId: already };
+    if (already) return this.eventSync.acknowledge({ outcome: "turn-started", turnId: already } as const);
     if (this.running || this.outstandingPrompt) return { outcome: "rejected", reason: "stale-turn" };
     if (typeof normalized.expectedTurnId === "string") return { outcome: "rejected", reason: "stale-turn" };
     const prompt: JsonObject[] = [];
@@ -608,15 +620,36 @@ export class CopilotAcpHost implements EngineHost {
     this.turnCounter += 1;
     const turnId = `copilot:${this.turnCounter}-${crypto.randomBytes(4).toString("hex")}`;
     const firstPrompt = this.sentEntries.size === 0;
-    this.sentEntries.set(normalized.id, turnId);
-    /* Ids and turn ids only; a resend comes long before four thousand later sends. */
-    boundMap(this.sentEntries, COPILOT_SENT_ENTRY_MEMORY);
     let settle!: () => void;
-    const running: RunningPrompt = { turnId, entryId: normalized.id, settled: new Promise((resolve) => { settle = resolve; }) };
+    const running: RunningPrompt = { sent: false, turnId, entryId: normalized.id, settled: new Promise((resolve) => { settle = resolve; }) };
     this.agentStateTurnStartedAt = Date.now();
     this.running = running;
     this.outstandingPrompt = running;
     this.emit({ kind: "turn-started", turnId });
+    // Reserve this turn through sync. Revalidate the original idle route
+    // and writer immediately before crossing the native dispatch boundary.
+    const sync = this.eventSync.through();
+    try {
+      if (sync) await sync;
+      if (this.unavailable() || this.ledgerFailed || this.running !== running || this.outstandingPrompt !== running) {
+        throw new Error("ACP prompt lost its writer before dispatch");
+      }
+      if (sync) authorizeDispatch?.();
+    } catch (error) {
+      if (this.outstandingPrompt === running) this.outstandingPrompt = null;
+      settle();
+      if (this.running !== running || this.releasing || this.ledgerFailed) throw error;
+      if (this.unavailable()) {
+        this.running = null;
+        throw error;
+      }
+      this.finishTurn(running, "interrupted");
+      await this.eventSync.through();
+      throw error;
+    }
+    running.sent = true;
+    this.sentEntries.set(normalized.id, turnId);
+    boundMap(this.sentEntries, COPILOT_SENT_ENTRY_MEMORY);
     const request = this.request("session/prompt", { sessionId: this.identity.sessionId, prompt }, null);
     void request.then(
       (result) => {
@@ -661,7 +694,7 @@ export class CopilotAcpHost implements EngineHost {
    */
   async interrupt(turnRef: string): Promise<void> {
     const running = this.running;
-    if (!running || running.turnId !== turnRef) return;
+    if (!running?.sent || running.turnId !== turnRef) return;
     if (this.unavailable()) throw new Error("Copilot host is unavailable");
     this.cancelledTurns.add(running.turnId);
     this.notify("session/cancel", { sessionId: this.identity.sessionId });
@@ -691,6 +724,7 @@ export class CopilotAcpHost implements EngineHost {
       throw new Error(`Copilot turn did not stop within ${this.interruptTimeoutMs}ms of session/cancel`);
     }
     this.failedInterrupts.delete(running.turnId);
+    await this.eventSync.through();
   }
 
   /** Answers an open `session/request_permission` with the chosen option. */
@@ -715,13 +749,16 @@ export class CopilotAcpHost implements EngineHost {
     this.write({ jsonrpc: "2.0", id: open.rpcId, result: { outcome: { outcome: "selected", optionId: chosen } } });
     this.attentions.delete(attentionRef);
     this.emit({ kind: "attention-resolved", id: attentionRef, resolution: "answered" });
+    await this.eventSync.through();
   }
 
-  async health(): Promise<HostState> { return this.currentState(); }
+  async health(): Promise<HostState> { return this.eventSync.acknowledge(this.currentState()); }
+
+  pendingEventSync(): Promise<void> | undefined { return this.eventSync.through(); }
 
   onStateChange(listener: (state: HostState) => void): () => void {
     this.stateListeners.add(listener);
-    listener(this.currentState());
+    this.eventSync.publishState(this.stateListeners, this.currentState(), listener);
     return () => this.stateListeners.delete(listener);
   }
 
@@ -740,7 +777,7 @@ export class CopilotAcpHost implements EngineHost {
 
   async release(): Promise<void> {
     this.turnSilence.stop();
-    if (this.released) return;
+    if (this.released) return this.eventSync.through();
     if (!this.releasePromise) {
       const attempt = this.releaseAndReap();
       this.releasePromise = attempt;
@@ -748,7 +785,8 @@ export class CopilotAcpHost implements EngineHost {
         if (this.releasePromise === attempt) this.releasePromise = null;
       });
     }
-    return this.releasePromise;
+    await this.releasePromise;
+    await this.eventSync.through();
   }
 
   /** Resource cleanup may release only the exact child the row authorized. */
@@ -793,13 +831,13 @@ export class CopilotAcpHost implements EngineHost {
 
   reconcileAgentStateTerminal(turnRef: string, _nativeId: string | null, _at: number, outcome: "completed" | "interrupted" | "error" = "completed"): boolean {
     const running = this.running;
-    if (!running || running.turnId !== turnRef || this.writerFence?.() === false) return false;
+    if (!running?.sent || running.turnId !== turnRef || this.writerFence?.() === false) return false;
     this.finishTurn(running, outcome);
     return this.running !== running;
   }
 
   agentStateMemory() {
-    return { activeTurnRef: this.running?.turnId ?? null, pendingAttention: [...this.attentions.keys()], eventCursor: this.cursor,
+    return { activeTurnRef: this.running?.turnId ?? null, pendingAttention: [...this.attentions.keys()], terminalPending: this.eventSync.waiting, eventCursor: this.cursor,
       promptOrdinal: this.agentStateNativePromptAnchor === null ? null : this.turnCounter, startedAt: this.agentStateTurnStartedAt };
   }
 
@@ -807,9 +845,13 @@ export class CopilotAcpHost implements EngineHost {
   private agentStateNativePromptAnchor: NativePromptAnchor | null = null;
 
   agentControlState() {
+    return this.controlState(this.running?.sent ? this.running.turnId : null);
+  }
+
+  private controlState(turnId: string | null) {
     const facts = hostControlFacts(this.identity.sessionId,
       this.dead ? "dead" : this.released ? "unhosted" : "idle",
-      this.running?.turnId ?? null, this.attentions.size > 0, this.attentions.size > 0, this.launchFlags);
+      turnId, this.attentions.size > 0, this.attentions.size > 0, this.launchFlags);
     const pid = this.reaped || this.released ? null : nativeProcessId(this.child) ?? null;
     return { ...facts, transport: pid ? { pid, startIdentity: this.childStartIdentity,
       endpoint: `stdio:${pid}` } : null };
@@ -821,7 +863,7 @@ export class CopilotAcpHost implements EngineHost {
 
   private currentState(): HostState {
     const pid = this.reaped || this.released ? null : nativeProcessId(this.child) ?? null;
-    const { status, turnId } = this.agentControlState();
+    const { status, turnId } = this.controlState(this.running?.turnId ?? null);
     return {
       status,
       sessionKey: this.identity.sessionId,
@@ -894,6 +936,7 @@ export class CopilotAcpHost implements EngineHost {
       this.fail(new Error(`runtime event ledger failed: ${safeError(error)}`));
       return;
     }
+    this.eventSync.appended(nextCursor);
     this.eventWindowRevision += 1;
     this.eventWindow.append(sequenced);
     for (const subscriber of this.subscribers) {
@@ -976,7 +1019,7 @@ export class CopilotAcpHost implements EngineHost {
     if (method === "session/request_permission" && id !== undefined) {
       const params = record(message.params) ?? {};
       if (this.writerFence?.() === false) return;
-      if (this.replaying || !this.running || params.sessionId !== this.identity.sessionId) {
+      if (this.replaying || !this.running?.sent || params.sessionId !== this.identity.sessionId) {
         /* Nothing can answer a request no turn owns. */
         this.write({ jsonrpc: "2.0", id, result: { outcome: { outcome: "cancelled" } } });
         return;
@@ -1012,6 +1055,7 @@ export class CopilotAcpHost implements EngineHost {
     const update = record(params?.update);
     const kind = stringField(update, "sessionUpdate");
     if (!update || !kind) return;
+    if (this.running && !this.running.sent) return;
     const turnId = this.running?.turnId ?? null;
     if (kind === "agent_thought_chunk") {
       const text = stringField(record(update.content), "text");
@@ -1174,7 +1218,6 @@ export class CopilotAcpHost implements EngineHost {
   }
 
   private notifyStateListeners(): void {
-    const state = this.currentState();
-    for (const listener of this.stateListeners) listener(state);
+    this.eventSync.publishState(this.stateListeners, this.currentState());
   }
 }

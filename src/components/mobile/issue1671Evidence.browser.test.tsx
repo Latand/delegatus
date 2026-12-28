@@ -414,6 +414,16 @@ describe("projects sheet system line", () => {
             const folded = await read(page);
             const dotOff = await dotOffset(page);
             measured.push({ tag, state: "folded", ...folded, dotOff });
+            /* New agent is a row like Overview: one box, one icon column, one ink. */
+            const [entry, overview] = await sheet.evaluate((sheet, selectors) => selectors.map((selector) => {
+              const row = sheet.querySelector<HTMLElement>(selector)!;
+              const icon = row.querySelector("svg")!, box = row.getBoundingClientRect(), mark = icon.getBoundingClientRect();
+              const texts = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+              const text = texts.nextNode()!, words = document.createRange(), style = getComputedStyle(text.parentElement!);
+              words.selectNodeContents(text);
+              return JSON.stringify({ height: box.height, left: box.left, words: words.getBoundingClientRect().left, icon: mark.left, mark: mark.width, ink: getComputedStyle(icon).color, colour: style.color, text: style.fontSize, weight: style.fontWeight, ground: getComputedStyle(row).backgroundColor });
+            }), ["[data-mobile2-new-agent]", '[data-mobile2-project="__overview__"]']);
+            if (entry !== overview) fail(`New agent is drawn ${entry}, Overview ${overview}`);
             if (folded.block > 44.5) fail(`the system block takes ${folded.block} px`);
             if (folded.under > 44.5) fail(`${folded.under} px of the sheet lie under the list`);
             if (folded.whole < 5) fail(`${folded.whole} of ${folded.rows} project rows are whole, not 5`);
@@ -540,6 +550,15 @@ describe("projects sheet system line", () => {
             await page.screenshot({ path: path.join(out, `${tag}-folder-picker.png`) });
             measured.push({ tag, state: "folder-picker", opened, ...picker });
             if (picker.above < -0.5 || picker.below < -0.5) fail(`the folder picker does not fit the list: ${JSON.stringify(picker)}`);
+            if (scene.name === "solo") {
+              /* The entry's press puts the sheet away and opens the new agent. */
+              await page.keyboard.press("Escape");
+              if (!await sheet.count()) await page.locator('[data-mobile2-open="projects"]').first().click();
+              await sheet.locator("[data-mobile2-new-agent]").click();
+              await sheet.waitFor({ state: "detached" });
+              await page.waitForTimeout(500);
+              await page.screenshot({ path: path.join(out, `${tag}-new-agent-open.png`) });
+            }
             if (pageErrors.length) fail(`page errors: ${pageErrors.join(" | ")}`);
           } finally { await context.close(); }
         }
