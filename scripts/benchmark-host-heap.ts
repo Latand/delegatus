@@ -164,18 +164,28 @@ async function closeAll() {
   windowBytes = 0;
 }
 
-let base = 0;
-async function sample(phase: string) {
+// Registry setup can leave the warm heap larger than the first live sample.
+// Compare waiting populations with each other and release steps in sequence.
+let warmHeap: number;
+let firstWaiting: { heap: number; hosts: number } | undefined;
+let previousHeap: number;
+async function sample(phase: "warm" | "waiting" | "drained" | "closed") {
   const usedBeforeGC = process.memoryUsage().heapUsed;
   for (let i = 0; i < 3; i++) { await Bun.sleep(0); Bun.gc(true); }
   const heap = heapSize();
-  if (!base) base = heap;
   const { objectTypeCounts: counts } = heapStats();
   const live = structuredDeliveryHeapCounts();
   assert.equal(live.attachments, registered.length);
+  assert.equal(live.hosts, registered.length);
+  if (phase === "warm") warmHeap = heap;
+  if (phase === "waiting") firstWaiting ??= { heap, hosts: live.hosts };
+  const waitingBytesPerHost = phase === "waiting" && firstWaiting && live.hosts > firstWaiting.hosts
+    ? Math.round((heap - firstWaiting.heap) / (live.hosts - firstWaiting.hosts)) : null;
+  const freedBytes = phase === "drained" || phase === "closed" ? previousHeap - heap : null;
+  previousHeap = heap;
   const reachableHosts = live.hosts ? undefined : hosts.filter(ref => ref.deref()).length;
-  console.log(JSON.stringify({ phase, ...live, windowBytes, usedBeforeGC, heap, delta: heap - base, reachableHosts,
-    bytesPerHost: live.hosts ? Math.round((heap - base) / live.hosts) : null,
+  console.log(JSON.stringify({ phase, ...live, windowBytes, usedBeforeGC, heap, warmDeltaBytes: heap - warmHeap, reachableHosts,
+    waitingBytesPerHost, freedBytes, freedBytesPerHost: freedBytes === null ? null : Math.round(freedBytes / hosts.length),
     strings: counts.string, objects: counts.Object, promises: counts.Promise, snapshots, elapsedMs: Math.round(performance.now()) }));
   if (!live.hosts) assert.equal(reachableHosts, 0);
 }
