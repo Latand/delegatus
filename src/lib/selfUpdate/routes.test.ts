@@ -111,7 +111,7 @@ async function until(predicate: (s: Snapshot) => boolean, timeoutMs = 10_000): P
     if (predicate(last)) return last;
     await Bun.sleep(20);
   }
-  throw new Error(`timed out: ${JSON.stringify({ check: last?.check.state, update: last?.update.state, busy: last?.busy })}`);
+  throw new Error(`timed out: ${JSON.stringify({ check: last?.check.state, error: last?.check.error, update: last?.update.state, busy: last?.busy })}`);
 }
 
 function baseDeps(dir: string, overrides: Partial<ServiceDeps>): ServiceDeps {
