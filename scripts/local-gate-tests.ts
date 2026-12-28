@@ -67,7 +67,9 @@ const mergeObservedSites = (first: readonly TestSite[], retry: readonly TestSite
 const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 
 const MIN_PHASE_BUDGET_MS = 15 * 60_000;
-const COMPARISON_BUDGET_MS = 40 * 60_000;
+const STANDARD_COMPARISON_MS = 40 * 60_000;
+const MAX_COMPARISON_MS = 150 * 60_000;
+const LARGE_SELECTION_THRESHOLD = 400;
 const FILE_BUDGET_MS = 5 * 60 * 1000;
 const BASELINE_FILE_WORKERS = 3;
 /** Every base sample needs a checkout of its own. A comparison started by hand
@@ -76,10 +78,21 @@ const BASELINE_FILE_WORKERS = 3;
 const stageComparison = (env: NodeJS.ProcessEnv) => /[\\/]llv-(?:read-only-)?stage-[A-Za-z0-9]{6}[\\/]tmp[\\/]?$/.test(env.TMPDIR ?? "");
 const NESTED_FILE_WORKERS = 2;
 
-/** Expand larger selections gradually. Head, baseline and confirmations
- * also share the comparison ceiling. */
+/** Resume the same growth rate for large batches, leaving one minimum
+ * phase for the baseline even at the comparison ceiling. */
 export function comparisonPhaseBudgetMs(fileCount: number): number {
-  return Math.min(COMPARISON_BUDGET_MS, MIN_PHASE_BUDGET_MS + Math.ceil(Math.max(0, fileCount - 30) / 4) * 60_000);
+  if (fileCount > LARGE_SELECTION_THRESHOLD) {
+    return Math.min(MAX_COMPARISON_MS - MIN_PHASE_BUDGET_MS,
+      STANDARD_COMPARISON_MS + Math.ceil((fileCount - LARGE_SELECTION_THRESHOLD) / 4) * 60_000);
+  }
+  return Math.min(STANDARD_COMPARISON_MS, MIN_PHASE_BUDGET_MS + Math.ceil(Math.max(0, fileCount - 30) / 4) * 60_000);
+}
+
+/** Charge setup to head so it cannot consume the baseline reserve. */
+export function comparisonDeadlines(start: number, fileCount: number) {
+  const headUntil = start + Math.max(STANDARD_COMPARISON_MS, comparisonPhaseBudgetMs(fileCount));
+  const reserve = fileCount > LARGE_SELECTION_THRESHOLD ? MIN_PHASE_BUDGET_MS : 0;
+  return { headUntil, comparisonDeadline: headUntil + reserve };
 }
 
 /** Limit fixtures that run their own test runners or repeatedly launch Git
@@ -1082,7 +1095,7 @@ export async function touchedTests(root: string, baseRef: string, selected: read
   const budget = cpuWaitBudget(options.env ?? process.env);
   const inherited = budget.env;
   const now = () => performance.now() - budget.elapsed();
-  const comparisonDeadline = now() + COMPARISON_BUDGET_MS;
+  const comparisonStart = now();
   const logTiming = () => {
     const wall = performance.now() - started, wait = budget.elapsed();
     log(`touched-tests: timing ${wall.toFixed(0)}ms wall; ${wait.toFixed(0)}ms CPU admission; ${Math.max(0, wall - wait).toFixed(0)}ms execution`);
@@ -1101,6 +1114,7 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     const files = [...new Set(selected.map(file => path.relative(root, path.resolve(root, file))))].sort();
     if (!files.length) throw new Error("refusing an empty test list");
     for (const file of files) if (file.startsWith("../") || path.isAbsolute(file) || !/\.test\.[cm]?[jt]sx?$/.test(file) || file.includes(".browser.test.") || !statSync(path.join(root, file)).isFile()) throw new Error(`missing or invalid test path: ${file}`);
+    const { headUntil, comparisonDeadline } = comparisonDeadlines(comparisonStart, files.length);
     const budgets = options.budgets ?? { fileMs: FILE_BUDGET_MS, runMs: comparisonPhaseBudgetMs(files.length) };
     const runOptions = { now, budgets, comparisonDeadline, log, slots, runnerCap, workers: Math.min(runnerCap, BASELINE_FILE_WORKERS) };
     const baseWorkers = stageComparison(request) ? 1 : BASELINE_FILE_WORKERS;
@@ -1152,7 +1166,8 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     let freshHead: TestRun;
     let headDeadline: BudgetExhausted | undefined;
     try {
-      freshHead = await runFiles(root, pending, sandbox, inherited, "head", { ...runOptions, workers, reserveFileBudget, allowIncomplete: true,
+      freshHead = await runFiles(root, pending, sandbox, inherited, "head", { ...runOptions, comparisonDeadline: headUntil,
+        workers, reserveFileBudget, allowIncomplete: true,
         onFile: headCache ? (run, cleanup) => {
           if (!cleanup.headCheckpoint || !isGreenHeadFile(run)) return;
           if (sameHeadInputs()) headCache.write(headKey(run.completed[0]!), run);
