@@ -415,6 +415,22 @@ function RefreshLine({ account, state, facts, receipts, engine, chart, onChart }
   );
 }
 
+function CodexSignInFailure({ account }: { account: AccountOption }) {
+  const { t } = useLocale();
+  const s = useSizes();
+  if (account.loginPending || (account.loginState !== "failed" && account.loginState !== "stale")) return null;
+  let text: string;
+  switch (account.loginReason) {
+    case "start-failed": text = t("accounts.claudeLogin.err.generic"); break;
+    case "child-died": text = t("accounts.codexLogin.stopped"); break;
+    case "login-unsuccessful": text = t("accounts.codexLogin.unsuccessful"); break;
+    case "viewer-restarted": text = t("accounts.claudeLogin.err.interrupted"); break;
+    case "account-read-failed": text = t("accounts.codexLogin.readFailed"); break;
+    default: return null;
+  }
+  return <p role="status" data-account-line className={`font-semibold text-danger ${s.line}`}>{text}</p>;
+}
+
 /** The device sign-in a Codex row in flight shows: the verification link, its code and Cancel. Claude's login row carries its own. */
 function DeviceSignInLine({ account, deviceAuth, onCancel }: { account: AccountOption; deviceAuth: DeviceAuth; onCancel: () => void }) {
   const { t } = useLocale();
@@ -827,7 +843,7 @@ function AccountRow({ account, engine, quota, surface }: {
           <ResetLine account={account} state={state} facts={facts} now={now} receipts={receipts} />
           {challenge ? (
             <DeviceSignInLine account={account} deviceAuth={challenge} onCancel={() => signIn.cancel(account)} />
-          ) : null}
+          ) : engine === "codex" ? <CodexSignInFailure account={account} /> : null}
           {engine === "claude" && !account.provider
             ? <ClaudeLoginRow key={account.login?.operationId ?? account.id} account={account} state={state} loginBusy={loginBusy} headSignIn={canSignIn} inRow />
             : null}
@@ -915,7 +931,9 @@ function InactiveAccountRow({ account, state, phone, loginBusy, signIn }: {
           {canSignIn ? <SignInButton account={account} disabled={busy || loginBusy} onStart={() => signIn.start(account)} /> : null}
         </div>
         <div data-account-below className={`flex flex-col gap-0.5 ${s.indent} ${s.below} empty:hidden`}>
-          {challenge ? <DeviceSignInLine account={account} deviceAuth={challenge} onCancel={() => signIn.cancel(account)} /> : null}
+          {challenge ? (
+            <DeviceSignInLine account={account} deviceAuth={challenge} onCancel={() => signIn.cancel(account)} />
+          ) : engine === "codex" ? <CodexSignInFailure account={account} /> : null}
           {engine === "claude" && !account.provider
             ? <ClaudeLoginRow key={account.login?.operationId ?? account.id} account={account} state={state} loginBusy={loginBusy} headSignIn={canSignIn} inRow />
             : null}

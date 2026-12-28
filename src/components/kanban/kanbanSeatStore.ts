@@ -251,6 +251,9 @@ export interface SeatToggleSignal {
   unread: boolean;
   /** A live, settled seat holds the project: its header carries the tick chip. */
   live: boolean;
+  /** A wait belongs to the confirmed conversation, even during rotation. */
+  conversationId?: string;
+  waitingFor?: "task" | "decision";
 }
 
 const signals = new Map<string, SeatToggleSignal>();
@@ -262,7 +265,8 @@ export function publishSeatSignal(project: string, signal: SeatToggleSignal | nu
     if (!previous) return;
     signals.delete(project);
   } else {
-    if (previous && previous.tone === signal.tone && previous.label === signal.label && previous.unread === signal.unread && previous.live === signal.live) return;
+    if (previous && previous.tone === signal.tone && previous.label === signal.label && previous.unread === signal.unread && previous.live === signal.live
+      && previous.conversationId === signal.conversationId && previous.waitingFor === signal.waitingFor) return;
     signals.set(project, signal);
   }
   for (const listener of signalListeners) listener();

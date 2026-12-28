@@ -145,11 +145,13 @@ const TASKS: BoardTask[] = [{
 const idlePorts: TaskMutationPorts = { patch: async () => ({ ok: false, status: 500, error: "unused" }), read: async () => null, changed: () => {} };
 
 const realFetch = globalThis.fetch;
+let statusFields: Record<string, unknown>;
 beforeEach(() => {
+  statusFields = {};
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url.startsWith("/api/orchestrator/seat/status")) {
-      return new Response(JSON.stringify({ project: PROJECT, designated: true, conversationId: SEAT, engine: "claude", model: "opus", accountId: "spare", rotation: null, context: null }));
+      return new Response(JSON.stringify({ project: PROJECT, designated: true, conversationId: SEAT, engine: "claude", model: "opus", accountId: "spare", rotation: null, context: null, ...statusFields }));
     }
     return new Response(JSON.stringify({}), { status: 200, headers: { "content-type": "application/json" } });
   }) as unknown as typeof fetch;
@@ -177,12 +179,12 @@ function seedOpenBuilder(): void {
   dom.localStorage.setItem(`${READER_STORAGE_PREFIX}${PROJECT}`, JSON.stringify([{ key: builder.conversationId, path: builder.path, folded: false }]));
 }
 
-async function mount(): Promise<HTMLElement> {
+async function mount(current: FileEntry = seatFile): Promise<HTMLElement> {
   const host = dom.document.createElement("div") as unknown as HTMLElement;
   dom.document.body.append(host as never);
   const root = createRoot(host);
   roots.push(root);
-  const files = [seatFile, builder];
+  const files = [current, builder];
   flushSync(() => root.render(
     <>
       <VoiceComposerHost files={files} />
@@ -229,6 +231,20 @@ async function showing(host: HTMLElement, key: string): Promise<HTMLElement> {
   return agentWindow(host)!.querySelector<HTMLElement>(`[data-kanban-reader="${key}"]`)!;
 }
 const isFocused = (element: Element | null) => element !== null && dom.document.activeElement === (element as never);
+
+for (const [scenario, expected] of [["confirmed", "waiting"], ["previous", "done"], ["undesignated", "done"], ["open", "working"]] as const) {
+  test(`a hosted seat with a waiting status shows ${expected} in the reader and open agents (${scenario})`, async () => {
+    statusFields = { liveness: { lifecycle: "waiting", hostState: "alive" }, designated: scenario !== "undesignated",
+      conversationId: scenario === "previous" ? "former-seat" : SEAT };
+    const host = await mount({ ...seatFile, activity: "idle",
+      lastTurn: scenario === "open" ? { startedAt: NOW * 1000 - 30000, endedAt: null } : null });
+    click(expandButton(host));
+    const reader = await showing(host, SEAT);
+    expect(reader.querySelector(".ch-state")?.textContent).toStartWith(expected);
+    const jump = agentWindow(host)?.querySelector(`[data-open-agent="${SEAT}"] [data-open-agent-jump]`);
+    expect(jump?.getAttribute("aria-label")).toContain(expected);
+  });
+}
 
 test("the seat's head carries the expand button again, in the head's own icon-button look, labelled in en and uk", async () => {
   const host = await mount();

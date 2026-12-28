@@ -28,6 +28,7 @@ import type { BoardTask } from "@/lib/tasks/types";
 import { PrototypeNoticeChip } from "@/components/prototypeReview/PrototypeNoticeRow";
 import type { FileEntry } from "@/lib/types";
 
+import { mobileRowState, rowStateWord } from "../mobile/mobileBoardModel";
 import { decisionLine } from "../attention/decision";
 import { FeedSkeleton } from "../skeletons";
 import { RoleAvatar } from "../brand/RoleAvatar";
@@ -295,7 +296,7 @@ export function OrchestratorPanel({
      the seat has already advanced to the successor while this slower poll still
      describes the predecessor — showing that as «the incumbent» would put the
      retired orchestrator's model and context in the successor's header. */
-  const incumbent = read && read.conversationId === seatConversationId ? read : null;
+  const incumbent = read && read.project === project && read.conversationId === seatConversationId ? read : null;
   const telegramLine = telegramActionLine(t, incumbent?.telegram);
   /* The DURABLE id is the key, and the status read's `transcriptPath` is that id
      resolved through the registry's current generation — which is what binds a
@@ -464,14 +465,18 @@ export function OrchestratorPanel({
   /* The seat's state as one word and one tone: the head's word, the side
      rail's dot and the header toggle's dot all read this. */
   const incident = seatIncidentShows(state, legatus?.incident);
-  const signal: { label: string; tone: SeatWordTone } = incident ? { label: t("legatus.incident.word"), tone: "failed" } : seatWordOf(t, state);
+  const reading = seatWordOf(t, state, file);
+  const signal: { label: string; tone: SeatWordTone } = incident ? { label: t("legatus.incident.word"), tone: "failed" } : reading;
   const seatEngine = file?.engine ?? status?.seat?.engine ?? null;
   const signalRef = useRef(onSeatSignal);
   signalRef.current = onSeatSignal;
   const seatLive = state.kind === "live" && !rotating;
+  const conversationId = state.kind === "live" ? state.conversationId : undefined;
+  const waitingFor = state.kind !== "live" ? undefined
+    : state.formsWaiting ? "decision" : state.liveness === "waiting" ? "task" : undefined;
   useEffect(() => {
-    signalRef.current?.({ tone: signal.tone, label: signal.label, unread: unreadReply, live: seatLive });
-  }, [signal.tone, signal.label, unreadReply, seatLive]);
+    signalRef.current?.({ tone: signal.tone, label: signal.label, unread: unreadReply, live: seatLive, conversationId, waitingFor });
+  }, [signal.tone, signal.label, unreadReply, seatLive, conversationId, waitingFor, project]);
 
   /** `replayRequestId` re-posts an EXISTING durable intent by its own key — the
       seat command then completes that intent with ITS original mandate, so the
@@ -645,7 +650,7 @@ export function OrchestratorPanel({
             {collapsed || legatus ? null : <span className="proj" title={projectName}>{projectName}</span>}
             {incident ? (
               <span className="state failed" data-orchestrator-badge="incident"><i aria-hidden />{signal.label}</span>
-            ) : <StateBadge state={state} file={file} word />}
+            ) : <StateBadge state={state} file={file} reading={reading} word />}
             {liveDeputy && !collapsed ? <SeatDeputyChip project={project} deputy={liveDeputy} /> : null}
           </span>
           {state.kind === "loading" || failed ? null : (
@@ -760,7 +765,7 @@ export function OrchestratorPanel({
           {role === "legatus" ? null : <span className="truncate text-caption text-muted" title={projectName}>{projectName}</span>}
         </span>
         {liveDeputy ? <SeatDeputyChip project={project} deputy={liveDeputy} /> : null}
-        <StateBadge state={state} file={file} />
+        <StateBadge state={state} file={file} reading={reading} />
         {reportsToggle}
         <button
           type="button"
@@ -1457,20 +1462,19 @@ const SEAT_BADGE: Record<SeatBadge, { tone: string; key: MessageKey }> = {
  * surfaces the operator reached it through.
  */
 /** The seat's state as the head, the side rail and the header toggle show it. */
-export interface SeatSignal {
-  tone: SeatWordTone;
-  label: string;
-  /** A reply landed while the seat was collapsed. */
-  unread: boolean;
-  /** A live, settled seat: the incumbent's header, and its tick chip, exist. */
-  live: boolean;
-}
+export type SeatSignal = import("../kanban/kanbanSeatStore").SeatToggleSignal;
 
-export type SeatWordTone = "working" | "needs" | "failed" | "accent" | "quiet";
+export type SeatWordTone = SeatSignal["tone"];
+
+interface SeatWord {
+  label: string;
+  tone: SeatWordTone;
+  style: string;
+}
 
 /** The seat's one state word and its tone: success is working, warning needs
     the operator, danger failed, muted is idle. */
-export function seatWordOf(t: (key: MessageKey) => string, state: OrchestratorPanelState): { label: string; tone: SeatWordTone } {
+export function seatWordOf(t: (key: MessageKey) => string, state: OrchestratorPanelState, file: FileEntry | null = null): SeatWord {
   const seatBadge = state.kind === "live" ? seatBadgeOf(state) : null;
   const badge = seatBadge ? SEAT_BADGE[seatBadge] : null;
   const tone = badge
@@ -1489,37 +1493,30 @@ export function seatWordOf(t: (key: MessageKey) => string, state: OrchestratorPa
         : state.kind === "draft"
           ? "orchPanel.badgeNone"
           : "orchPanel.badgeReading");
+  /* A live host may be waiting on a check or blocked by a limit.
+     Keep the seat's own recovery alarms and project decisions authoritative. */
+  if (state.kind === "live" && file && seatRole(state.seat.project) !== "legatus"
+    && (seatBadge === "working" || seatBadge === "waiting" || seatBadge === "stalled" || state.attention && seatBadge === "needs-you")) {
+    const row = mobileRowState(file, Date.now() / 1000, { seatWaiting: state.liveness === "waiting" });
+    if (row.key === "limit" || row.key === "held" || row.key === "stalled" || (row.badge && state.attention)) {
+      return { label: rowStateWord(t, row), tone: "needs", style: WARNING_BADGE };
+    }
+    if (row.activity === "checking") return { label: rowStateWord(t, row), tone: "working", style: SEAT_BADGE.working.tone };
+  }
   const wordTone: SeatWordTone = tone.includes("success") ? "working" : tone.includes("warning") ? "needs" : tone.includes("danger") ? "failed" : tone.includes("accent") ? "accent" : "quiet";
-  return { label, tone: wordTone };
+  return { label, tone: wordTone, style: tone };
 }
 
-function StateBadge({ state, file, word = false }: { state: OrchestratorPanelState; file: FileEntry | null; word?: boolean }) {
+function StateBadge({ state, file, reading, word = false }: { state: OrchestratorPanelState; file: FileEntry | null; reading: SeatWord; word?: boolean }) {
   const { t } = useLocale();
   const seatBadge = state.kind === "live" ? seatBadgeOf(state) : null;
-  const badge = seatBadge ? SEAT_BADGE[seatBadge] : null;
-  const tone = badge
-    ? badge.tone
-    : state.kind === "intent-error"
-      ? DANGER_BADGE
-      : state.kind === "creating"
-        ? "border-accent/45 bg-accent-soft text-accent"
-        : QUIET_BADGE;
-  const label = badge
-    ? t(badge.key)
-    : t(state.kind === "creating"
-      ? "orchPanel.badgeCreating"
-      : state.kind === "intent-error"
-        ? "orchPanel.badgeFailed"
-        : state.kind === "draft"
-          ? "orchPanel.badgeNone"
-          : "orchPanel.badgeReading");
+  const { label, tone: wordTone, style } = reading;
   /* The tooltip follows the badge: a seat the badge calls «needs you» carries
      the decision behind it, and every other badge is already its own whole
      answer. */
   const decision = seatBadge === "needs-you" && state.kind === "live" && state.attention && file ? decisionLine(t, file) : null;
   if (word) {
     /* The seat header's form: a dot and the word, toned the same way. */
-    const wordTone = tone.includes("success") ? "working" : tone.includes("warning") ? "needs" : tone.includes("danger") ? "failed" : tone.includes("accent") ? "accent" : "quiet";
     return (
       <span className={`state ${wordTone}`} data-orchestrator-badge={seatBadge ?? state.kind} title={decision ?? undefined}>
         <i aria-hidden />
@@ -1531,7 +1528,7 @@ function StateBadge({ state, file, word = false }: { state: OrchestratorPanelSta
     <span
       data-orchestrator-badge={seatBadge ?? state.kind}
       title={decision ?? undefined}
-      className={`shrink-0 rounded-full border px-2 py-0.5 text-caption font-semibold ${tone}`}
+      className={`shrink-0 rounded-full border px-2 py-0.5 text-caption font-semibold ${style}`}
     >
       {label}
     </span>

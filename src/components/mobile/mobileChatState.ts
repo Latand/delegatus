@@ -1,17 +1,10 @@
-import { accountIdFromPath } from "@/lib/accounts/badge";
-import { activeCardMigration } from "@/lib/accounts/migration";
-import { fileAgentActivity } from "@/lib/lifecycle/agentActivity";
 import type { TFunction } from "@/lib/i18n";
 import { cloudConversationPath, isCloudConversationPath } from "@/lib/pipelines/cloudStage";
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
 
-import { heldStuckDelivery } from "../attention";
-import { mobileRowState } from "./mobileBoardModel";
+import { mobileRowState, statePhrase } from "./mobileBoardModel";
 import { latestAttempt, stageChipState, type StageChipState } from "../pipelines/pipelineModel";
-import { clockDuration } from "../turnDuration";
-import { fmtAge } from "../utils";
-import { workingSince } from "../workingSince";
 
 /**
  * One state, one phrase, one precedence (docs/design/mobile-v2/README.md §2
@@ -107,33 +100,6 @@ export interface ChatStateOptions {
   seatWaiting?: boolean;
 }
 
-/** How many deliveries the account-switch fence is holding for this card. */
-export function heldDeliveries(file: FileEntry): number {
-  const migration = activeCardMigration(file.migration, accountIdFromPath(file.path));
-  return migration?.heldDeliveries ?? 0;
-}
-
-/**
- * Messages queued behind something that is not the agent, or null.
- *
- * Two authorities say so and the phone treats them as one word, because to the
- * operator they are one fact — what they sent has not been delivered:
- *
- *  - the account-switch fence, with the registry's unsettled count
- *    ({@link heldDeliveries}), the same level-wise read the composer's held
- *    ribbon and the outgoing bubbles use;
- *  - a delivery the outbox is still holding past the queue's wait, which is one
- *    reservation and therefore one message.
- *
- * A lane in either state must not read as running: that is exactly the shape of
- * the 2026-08 audit's finding 3.
- */
-export function heldMessages(file: FileEntry, nowMs: number = Date.now()): number | null {
-  const fence = heldDeliveries(file);
-  if (fence > 0) return fence;
-  return file.stuckDelivery && heldStuckDelivery(file, nowMs / 1000) !== null ? 1 : null;
-}
-
 /**
  * The one state of a conversation: the board row's own (`mobileRowState`), so
  * the phone's bar, the switcher and the menu name a conversation the way the
@@ -147,26 +113,10 @@ export function chatState(file: FileEntry, { offline = false, nowMs = Date.now()
 export interface ChatStateBits {
   key: ChatStateKey;
   tone: ChatTone;
-  /** The full meta phrase: «working 12:40», «limit · Main resets 16:40». */
+  /** The full meta phrase, including the elapsed time or reset details when available. */
   phrase: string;
   /** The badge word for a row that needs the operator, or null. */
   badge: string | null;
-}
-
-/** Elapsed run time of the open turn, as the ticking clock the bar shows. */
-export function workingElapsed(file: FileEntry, nowMs: number): string | null {
-  const startedAt = workingSince(file);
-  if (startedAt === null) return null;
-  return clockDuration(Math.max(0, (nowMs - startedAt) / 1000));
-}
-
-/** The rate-limit wall's reset clock, or null when the engine reported none. */
-function limitReset(file: FileEntry): string | null {
-  const at = file.rateLimit?.resetAt ?? null;
-  if (at === null) return null;
-  const date = new Date(at * 1000);
-  if (Number.isNaN(date.getTime())) return null;
-  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 
 /**
@@ -176,64 +126,20 @@ function limitReset(file: FileEntry): string | null {
  */
 export function chatStateBits(t: TFunction, file: FileEntry, options: ChatStateOptions = {}): ChatStateBits {
   const nowMs = options.nowMs ?? Date.now();
-  const key = chatState(file, { ...options, nowMs });
-  const tone = TONES[key];
-  const age = fmtAge(file.mtime);
-  /* With no age to tell, the phrase ends at its word: no separator before nothing. */
-  const aged = (message: "mobile2.chat.stateKilledAge" | "mobile2.chat.stateStalled" | "mobile2.chat.stateWaiting" | "mobile2.chat.stateQuestion" | "mobile2.chat.stateReturned" | "mobile2.chat.stateDone") => {
-    const phrase = t(message, { age });
-    return age ? phrase : phrase.replace(/\s*·\s*$/u, "");
-  };
-  switch (key) {
-    case "offline":
-      return { key, tone, phrase: t("mobile2.chat.stateOffline"), badge: null };
-    case "killed":
-      return { key, tone, phrase: aged("mobile2.chat.stateKilledAge"), badge: null };
-    case "stalled": {
-      if (file.agentActivity) {
-        const minutes = Math.floor((fileAgentActivity(file, nowMs).idleForMs ?? 0) / 60_000);
-        return { key, tone, phrase: `${t("cardStatus.idle")} ${t("cardStatus.idleMinutes", { n: minutes })}`, badge: t("mobile2.chat.badgeStalled") };
-      }
-      return { key, tone, phrase: aged("mobile2.chat.stateStalled"), badge: t("mobile2.chat.badgeStalled") };
-    }
-    case "limit": {
-      const reset = limitReset(file);
-      const account = file.rateLimit?.accountId ?? null;
-      const phrase = reset === null
-        ? t("mobile2.chat.stateLimit")
-        : account
-          ? t("mobile2.chat.stateLimitAccountAt", { account, time: reset })
-          : t("mobile2.chat.stateLimitAt", { time: reset });
-      return { key, tone, phrase, badge: t("mobile2.chat.badgeLimit") };
-    }
-    case "held":
-      return { key, tone, phrase: t("mobile2.chat.stateHeldQueued", { count: heldMessages(file, nowMs) ?? 1 }), badge: null };
-    case "waiting": {
-      const question = Boolean(file.pendingQuestion || file.waitingInput || file.bridgeAsk);
-      /* An idle seat with no form open asks nothing: its word is «waiting»,
-         with no «needs you» chip beside it. */
-      if (mobileRowState(file, nowMs / 1000, { decisionWaiting: options.decisionWaiting, seatWaiting: options.seatWaiting }).badge === null) {
-        return { key, tone: "neutral", phrase: aged("mobile2.chat.stateWaiting"), badge: null };
-      }
-      return {
-        key,
-        tone,
-        phrase: aged(question ? "mobile2.chat.stateQuestion" : "mobile2.chat.stateWaiting"),
-        badge: question ? t("mobile2.chat.badgeQuestion") : t("mobile2.chat.badgeWaiting"),
-      };
-    }
-    case "working": {
-      if (file.agentActivity && file.proc === "running" && fileAgentActivity(file, nowMs).state === "checking") {
-        return { key, tone, phrase: t("cardStatus.checking"), badge: null };
-      }
-      const elapsed = workingElapsed(file, nowMs);
-      return { key, tone, phrase: elapsed === null ? t("mobile2.chat.stateWorking") : t("mobile2.chat.stateWorkingFor", { elapsed }), badge: null };
-    }
-    case "returned":
-      return { key, tone, phrase: aged("mobile2.chat.stateReturned"), badge: null };
-    default:
-      return { key, tone, phrase: aged("mobile2.chat.stateDone"), badge: null };
-  }
+  if (options.offline) return { key: "offline", tone: TONES.offline, phrase: t("mobile2.chat.stateOffline"), badge: null };
+  const now = nowMs / 1000;
+  const row = mobileRowState(file, now, options);
+  const { key } = row;
+  const age = file.mtime > 0 ? Math.max(0, now - file.mtime) : null;
+  const phrase = statePhrase(t, row, now, age);
+  const quiet = key === "waiting" && row.badge === null;
+  const tone = quiet ? "neutral" : TONES[key];
+  const question = file.pendingQuestion || file.waitingInput || file.bridgeAsk;
+  const badge = key === "waiting" && !quiet ? t(question ? "mobile2.chat.badgeQuestion" : "mobile2.chat.badgeWaiting")
+    : key === "stalled" ? t("mobile2.chat.badgeStalled")
+    : key === "limit" ? t("mobile2.chat.badgeLimit")
+    : null;
+  return { key, tone, phrase, badge };
 }
 
 /** Where a conversation sits in its pipeline, for the bar's `stage k/n` and

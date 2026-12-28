@@ -78,7 +78,7 @@ export function useSeatPanel(input: {
   /* A reading is only about the conversation it names: right after a rotation
      the seat has already advanced to the successor while this slower poll still
      describes the predecessor. */
-  const incumbent = read && read.conversationId === seatConversationId ? read : null;
+  const incumbent = read && read.project === project && read.conversationId === seatConversationId ? read : null;
   const file = useMemo(
     () => resolveSeatFile({
       files,

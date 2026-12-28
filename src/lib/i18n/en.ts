@@ -1546,6 +1546,9 @@ export const en = {
   "accounts.limitsChecked": "Checked",
   "accounts.noDataYet": "No data yet",
   "accounts.limitsStale": "Last known values",
+  "accounts.codexLogin.stopped": "Codex closed before sign-in finished.",
+  "accounts.codexLogin.unsuccessful": "Codex could not confirm the sign-in.",
+  "accounts.codexLogin.readFailed": "Codex could not read the account details.",
   // Claude sign-in slice (#61)
   "accounts.claudeLoginStarted": "Sign-in started for {label}",
   "accounts.claudeLogin.starting": "Starting sign-in…",

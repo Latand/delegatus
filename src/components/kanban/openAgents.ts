@@ -71,7 +71,7 @@ export function openAgents(t: TFunction, views: readonly ReaderView[], open: rea
   return open.flatMap(({ key }) => {
     const view = byKey.get(key);
     if (!view) return [];
-    const row = mobileRowState(view.file, now, { seatWaiting: view.seat === true && view.seatWaiting === true });
+    const row = mobileRowState(view.file, now, view.seat ? view : {});
     const { name, card } = readerNames(t, view);
     return [{
       key,

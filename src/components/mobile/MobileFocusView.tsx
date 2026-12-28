@@ -41,6 +41,7 @@ import { compactPipelineLayoutFlows } from "@/components/pipelines/pipelineModel
 import { conversationIdentity } from "@/lib/accounts/identity";
 import { useFavorites } from "@/components/favorites/FavoritesContext";
 import { useOrchestratorSeat } from "@/components/orchestrator/useOrchestratorSeat";
+import { incumbentHostLive } from "@/components/orchestrator/incumbent";
 import { resolveSeatFile, seatLivenessOf } from "@/components/orchestrator/seatState";
 import { useOrchestratorIncumbent } from "@/components/orchestrator/useOrchestratorIncumbent";
 import { useSeatPanel } from "@/components/orchestrator/useSeatPanel";
@@ -440,9 +441,14 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
   /* The status read is enabled below; its last answer is this project's. */
   const [seatReadWanted, setSeatReadWanted] = useState(false);
   const seatIncumbentRead = useOrchestratorIncumbent(project, seatReadWanted);
-  const seatCurrentPath = seatIncumbentRead.incumbent?.conversationId === seatConversationId
-    ? seatIncumbentRead.incumbent?.transcriptPath ?? null
-    : null;
+  const incumbent = seatIncumbentRead.incumbent?.project === project && seatIncumbentRead.incumbent.conversationId === seatConversationId
+    ? seatIncumbentRead.incumbent : null;
+  const seatCurrentPath = incumbent?.transcriptPath ?? null;
+  const seatFile = useMemo(
+    () => resolveSeatFile({ files, conversationId: seatConversationId, seatPath, currentPath: seatCurrentPath }),
+    [files, seatConversationId, seatPath, seatCurrentPath],
+  );
+  const seatSurface = useSeatSurface(seatFile);
   /* A pane at the path a reading already names, or one holding the seat's id at
      its recorded path, names the seat by itself. Otherwise only the server's
      current path says which pane holds it (a replacement may be listed under its
@@ -451,7 +457,10 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
   const boardNamesSeat = layout.nodes.some(({ file }) => seatCurrentPath !== null
     ? file.path === seatCurrentPath
     : seatStatus?.exists !== false && file.conversationId === seatConversationId && (seatPath === null || file.path === seatPath));
-  const wantsSeatRead = seatConversationId !== null && (seatSheetOpen || !boardNamesSeat);
+  /* A hosted transcript without a turn boundary needs the incumbent even
+     when opened directly, before the operator visits the seat sheet. */
+  const missingTurn = !seatFile?.lastTurn && (seatSurface === "structured" || seatSurface === "live-root");
+  const wantsSeatRead = seatConversationId !== null && (seatSheetOpen || !boardNamesSeat || missingTurn);
   if (seatReadWanted !== wantsSeatRead) setSeatReadWanted(wantsSeatRead);
   const seatKey = useMemo(() => {
     if (!seatConversationId) return null;
@@ -532,15 +541,10 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
      menu head. The switcher opens over any conversation, so the seat's own
      file and surface are read here and not only through `useSeatPanel`, which
      answers while the seat itself is on screen. */
-  const seatFile = useMemo(
-    () => resolveSeatFile({ files, conversationId: seatConversationId, seatPath, currentPath: seatCurrentPath }),
-    [files, seatConversationId, seatPath, seatCurrentPath],
-  );
-  const seatSurface = useSeatSurface(seatFile);
   const seatWaiting = seatPanel
     ? seatPanel.state.kind === "live" && seatPanel.state.liveness === "waiting"
     : seatConversationId !== null
-      && seatLivenessOf({ file: seatFile, surface: seatSurface, incumbent: null, hostLive: false }) === "waiting";
+      && seatLivenessOf({ file: seatFile, surface: seatSurface, incumbent, hostLive: !seatIncumbentRead.stale && incumbentHostLive(incumbent) }) === "waiting";
   /* A rotation confirmed from here lands in the SUCCESSOR: the incumbent stays
      live under the draft for as long as the rotation takes, so the phone waits
      for the seat read to name a conversation other than this one — and for the

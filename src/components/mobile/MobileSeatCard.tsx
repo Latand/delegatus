@@ -656,15 +656,17 @@ export function MobileSeatCard({
           </span>
         ) : (
           <span className="flex min-w-0 flex-1 flex-col gap-1">
-            <span className="flex min-w-0 items-center gap-1.5">
+            <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
               <span className="min-w-0 truncate text-body font-semibold leading-tight text-primary">{legatus ? legatus.title : t("mobile2.seat.title")}</span>
-              {legatus ? (
-                <span data-mobile2-seat-badge={badge.tone} data-mobile2-seat-state-word="" className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-label tabular-nums text-secondary">
-                  <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${STATE_DOT[badge.tone]}`} />
-                  {badge.text}
-                </span>
-              ) : <SeatBadge tone={badge.tone}>{badge.text}</SeatBadge>}
-              {view.rotation ? <RotateCw className="h-3.5 w-3.5 shrink-0 text-warning" aria-hidden /> : null}
+              <span className="inline-flex items-center gap-1.5">
+                {legatus ? (
+                  <span data-mobile2-seat-badge={badge.tone} data-mobile2-seat-state-word="" className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-label tabular-nums text-secondary">
+                    <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${STATE_DOT[badge.tone]}`} />
+                    {badge.text}
+                  </span>
+                ) : <SeatBadge tone={badge.tone}>{badge.text}</SeatBadge>}
+                {view.rotation ? <RotateCw className="h-3.5 w-3.5 shrink-0 text-warning" aria-hidden /> : null}
+              </span>
             </span>
             {legatus ? null : nowLine ? (
               <span data-mobile2-seat-now className="min-w-0 truncate text-label leading-tight text-secondary">{nowLine}</span>

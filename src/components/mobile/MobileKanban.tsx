@@ -450,8 +450,8 @@ function AgentsLine({ item, nowMs, remote }: { item: PhoneCard; nowMs: number; r
     && item.card.working > 0 && !cardWaitsForCpu(item.card.pipelines, item.card.working) && agents.conversations <= item.card.working;
   const word = agents.conversations ? (motionCountsAgents ? null : t("mobile2.kanban.agents", { count: agents.conversations })) : remote ? null : t("mobile2.kanban.noAgents");
   const showWorking = agents.working > 0 && item.card.motion.key !== "working";
-  const lead = Boolean(showWorking || word);
-  if (!lead && agents.atMs <= 0) return null;
+  /* A work age needs its agent count. An edit date already says what it dates. */
+  if (!showWorking && !word && (agents.worked || agents.atMs <= 0)) return null;
   return (
     <span data-phone-card-agents="" className="flex min-w-0 items-center gap-[5px] text-label tabular-nums text-muted">
       {showWorking ? (

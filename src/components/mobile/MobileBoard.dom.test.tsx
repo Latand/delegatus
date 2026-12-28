@@ -135,7 +135,7 @@ const OVERRIDES: Record<string, unknown> = {
        the footer seats one first. */
     if (url.startsWith("/api/orchestrator/seat")) {
       seatReads += 1;
-      return jsonResponse({ seat: seatAnswer, pending: null, exists: true });
+      return Response.json({ seat: seatAnswer, pending: null, exists: true });
     }
     if (url.startsWith("/api/limits")) return { ok: false, status: 503, json: async () => ({}), text: async () => "" };
     return jsonResponse({});
@@ -325,7 +325,7 @@ test("with no conversation focused the phone leaf is the board: the seat card ab
   const tabs = q(root, "[data-phone-kanban-tabs]")!;
   expect(seat).not.toBeNull();
   expect(seat.compareDocumentPosition(tabs as unknown as Node) & 4).toBe(4);
-  expect(all(root, "[role=tab]").map((tab) => tab.getAttribute("data-phone-kanban-tab"))).toEqual(["inbox", "assigned", "blocked", "done"]);
+  expect(all(root, "[role=tab]").map((tab) => tab.getAttribute("data-phone-kanban-tab"))).toEqual(["inbox", "assigned", "blocked", "done", "timeline"]);
   /* A first visit opens on Assigned; this project has no task, so it says so
      and points at Inbox, where its work is. */
   expect(board(root)!.getAttribute("data-phone-kanban-active")).toBe("assigned");
@@ -339,7 +339,7 @@ test("with no conversation focused the phone leaf is the board: the seat card ab
   expect(cards[0]!.textContent).toContain("Implement the export endpoint");
   expect(q(cards[0]!, "[data-phone-card-badge]")!.textContent).toBe(translate("en", "mobile2.board.badgeQuestion"));
   expect(cards[0]!.textContent).toContain("Which format?");
-  const lane = cards.find((card) => card.getAttribute("data-phone-card-kind") === "pipeline")!;
+  const lane = cards.find((card) => card.getAttribute("data-phone-card") === `pipeline:${decisionPipeline.id}`)!;
   expect(lane).toBeDefined();
   expect(lane.textContent).toContain("Fast conversation switching");
   /* The pipeline card (#2072 slice 3): the stage chain by the names the stage
@@ -454,7 +454,7 @@ test("the board's footer lands the operator in the orchestrator's conversation, 
   expect(empty.textContent).toContain(translate("en", "mobile2.seat.createDock"));
 
   seatAnswer = {
-    project: PROJECT, seatEpoch: 1, conversationId: "conversation_atlas_orchestrator", path: running.path,
+    project: PROJECT, seatEpoch: 1, conversationId: running.conversationId, path: running.path,
     mandate: "Run the atlas board.", state: "active", designatedAt: "2100-01-02T13:00:00.000Z",
     intent: { clientRequestId: "seat-atlas-1", mode: "existing", launchId: null, error: null },
   };
@@ -473,7 +473,7 @@ test("the board's footer lands the operator in the orchestrator's conversation, 
   await settle();
   expect(topScreen(getMobileNav().getState())).toEqual({ kind: "chat", id: running.path });
   expect(q(seated, '[data-testid="mobile-focused-pane"]')).not.toBeNull();
-  expect(q(seated, "[data-mobile2-title-text]")?.textContent).toContain(running.title);
+  expect(q(seated, "[data-mobile2-title-text]")?.textContent).toBe(translate("en", "orchPanel.title"));
   /* Same open as a row's, and the same reason it is not the resolver's. */
   expect(opened).toEqual([]);
 });
@@ -492,7 +492,7 @@ test("each phrase carries its age, and the held plurals read right at 1 and at n
     const t = tOf(locale);
     const age = translate(locale, "time.agoMin", { n: 15 });
     expect(statePhrase(t, bits("killed"), NOW)).toBe(translate(locale, "mobile2.board.killedAge", { age }));
-    expect(statePhrase(t, bits("stalled"), NOW)).toBe(translate(locale, "mobile2.board.stalled", { age }));
+    expect(statePhrase(t, bits("stalled"), NOW)).toBe(`${translate(locale, "kanban.memberState.stalled")} · ${age}`);
     expect(statePhrase(t, bits("waiting"), NOW)).toBe(translate(locale, "mobile2.chat.stateWaiting", { age }));
     expect(statePhrase(t, bits("returned"), NOW)).toBe(translate(locale, "mobile2.board.returned", { age }));
     expect(statePhrase(t, bits("done"), NOW)).toBe(translate(locale, "mobile2.board.done", { age }));
@@ -553,7 +553,7 @@ test("the phone reads the seat ONCE: the board keeps it out of the list and the 
      second instance for the same key doubled every phone's seat traffic to
      answer one question. */
   seatAnswer = {
-    project: PROJECT, seatEpoch: 1, conversationId: "conversation_atlas_orchestrator", path: running.path,
+    project: PROJECT, seatEpoch: 1, conversationId: running.conversationId, path: running.path,
     mandate: "Run the atlas board.", state: "active", designatedAt: "2100-01-02T13:00:00.000Z",
     intent: { clientRequestId: "seat-atlas-1", mode: "existing", launchId: null, error: null },
   };

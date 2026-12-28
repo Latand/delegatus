@@ -18588,3 +18588,40 @@ browserTest("folder picker above System on first open at 390 px", async () => {
     }
   } finally { await browser.close(); sockets.close(); server.stop(); }
 }, 120_000);
+
+browserTest("working phone cards keep the motion line without a lone age", async () => {
+  const { base, stop } = await serveFixture();
+  const browser = await launchChromium();
+  const failures: string[] = [];
+  try {
+    for (const width of [390, 540]) for (const lang of ["en", "uk"] as const) for (const theme of SCHEMES) {
+      const key = `working-${width}-${lang}-${theme}`;
+      const context = await browser.newContext({ viewport: { width, height: 844 }, hasTouch: true, isMobile: true, colorScheme: theme });
+      try {
+        await context.addInitScript(language => localStorage.setItem("llv_lang", language), lang);
+        const page = await context.newPage();
+        await page.clock.setFixedTime(new Date("2026-12-02T09:30:00Z"));
+        await page.goto(`${base}/?kanban=1&agent-age=1&runtime=structured&seathost=1044#p=atlas`);
+        await page.locator('[data-phone-kanban-tab="assigned"]').click();
+        await pagerAtRest(page);
+        const card = page.locator('[data-phone-card="task:one"]');
+        const motion = card.locator('[data-motion="working"]');
+        await motion.waitFor();
+        const seat = page.locator("[data-mobile2-seat-card] [data-mobile2-seat-badge]");
+        await seat.waitFor();
+        expect((await seat.innerText()).split(" · ")[0]).toBe(translate(lang, "orchPanel.badgeWaiting"));
+        const mixed = page.locator('[data-phone-card="task:mixed"] [data-phone-card-agents]');
+        expect(await mixed.innerText()).toContain(translate(lang, "mobile2.kanban.agents", { count: 2 }));
+        await page.screenshot({ path: path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", `${key}.png`) });
+        expect(await motion.innerText()).toContain(translate(lang, "kanban.motion.workingN", { count: 1 }));
+        expect(await motion.evaluate(element => {
+          const range = document.createRange();
+          range.selectNodeContents(element);
+          return [...range.getClientRects()].every(r => r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight);
+        })).toBe(true);
+        if (await card.locator("[data-phone-card-agents]").count()) failures.push(key);
+      } finally { await context.close(); }
+    }
+    expect(failures).toEqual([]);
+  } finally { await browser.close(); stop(); }
+}, 180_000);
