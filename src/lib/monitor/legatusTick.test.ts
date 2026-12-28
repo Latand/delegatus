@@ -1798,3 +1798,117 @@ test("a governor storage failure leaves incident and launch delivery on the same
   expect(rig.sent[0]?.text).toContain("Temperature at or above 90 °C");
   expect(rig.sent[0]?.text).toContain(destinationWorker);
 }));
+
+test("the project seat receives each confirmed stop ID and reason in one ordinary wake", () => isolated(async project => {
+  const { reconcileAgentStops } = await import("./seatAgenda");
+  const seat = designate(DESTINATION, destinationWorker);
+  designate(project, LEGATUS);
+  const effect = { id: "stop-notice:stop-turn", eventSeq: 1, kind: "runtime.stop-notice",
+    payload: { project: DESTINATION, action: "interrupt", conversationId: "conversation_held", operationId: "stop-turn", reason: "Stop duplicate work" } };
+  const client = { effectBatch: async () => [effect] };
+  await reconcileAgentStops(client, () => {});
+  using db = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
+  db.query("INSERT INTO seat_agenda(id, kind, target, source_project, ref, text) VALUES (?, 'confirmed-stop', ?, ?, ?, ?)")
+    .run("pause:pause-generation", DESTINATION, DESTINATION, "lane-held", "Review the import");
+  const ids = pendingSeatAgenda(DESTINATION, 10).map(agendaVersionFor);
+  expect(ids).toHaveLength(2);
+  expect(seatAgendaAuthorized(DESTINATION, LEGATUS, ids)).toBe(false);
+  expect(seatAgendaAuthorized(DESTINATION, destinationWorker, ids)).toBe(true);
+  expect(pendingSeatAgenda(project, 10)).toEqual([]);
+  const rig = withAgenda(harness({ seat, turn: "idle", now: NOW + 65 * MINUTE,
+    settings: defaultSeatTickSettings(DESTINATION),
+    delivery: { ok: true, target: "structured", outcome: "delivered", structured: true } }));
+  await runSeatTickCheck(DESTINATION, rig.deps);
+  expect(rig.sent[0]?.conversationId).toBe(destinationWorker);
+  for (const detail of ["interrupt:stop-turn", "conversation_held", "Stop duplicate work", "pause:pause-generation", "lane-held", "Review the import"]) {
+    expect(rig.sent[0]?.text).toContain(detail);
+  }
+  await reconcileAgentStops(client, () => {});
+  await runSeatTickCheck(DESTINATION, rig.deps);
+  expect(pendingSeatAgenda(DESTINATION, 10)).toEqual([]);
+  expect(rig.sent).toHaveLength(1);
+}));
+
+test("the live Legatus list is local, metadata-only and rechecks access on repeated MCP reads", () => isolated(async project => {
+  const { buildPipeline, savePipelines, loadPipelines } = await import("@/lib/pipelines/store");
+  const { createSecretRequest, secretRequestRecords } = await import("@/lib/secretRequests/store");
+  const { loadSeatRounds } = await import("@/lib/prototypeReview/seatRounds");
+  const { revoke, grant } = memberSeat(project);
+  const outside = "agenda-outside";
+  const parked = (key: string) => {
+    const lane = buildPipeline({ id: "lane-" + key, project: key, stages: [
+      { id: "build", kind: "run", prompt: "build", next: null,
+        effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } },
+    ], task: "Private lane brief", repoDir: process.env.TMPDIR!,
+      srcPath: null, srcConversationId: null, now: AT });
+    lane.state = "needs_decision";
+    lane.stateDetail = "Check the fixture import";
+    return lane;
+  };
+  savePipelines([parked(DESTINATION), parked(outside)]);
+  const source = { conversationId: destinationWorker };
+  const form = await publishPrototype({ title: "Choose an import", clientRequestId: "inside-form", questions }, null, source, DESTINATION);
+  const hidden = await publishPrototype({ title: "Private choice", clientRequestId: "outside-form", questions }, null, source, outside);
+  const root = fs.mkdtempSync(path.join(process.env.TMPDIR!, "list-"));
+  const previous = process.env.LLV_SECRET_ROOTS;
+  process.env.LLV_SECRET_ROOTS = root;
+  setSystemTime(NOW);
+  try {
+    const request = await createSecretRequest({ project: DESTINATION, requester: { ...source, seat: { ...source, title: null },
+      title: "Private title", model: null, role: "worker", engine: "codex" } }, {
+      clientRequestId: "read-only-request", purpose: "Import from fixture-private.env with FIXTURE_INPUT",
+      destination: { kind: "env", path: path.join(root, "fixture-private.env"), key: "FIXTURE_INPUT" },
+    }, NOW);
+    let caller = LEGATUS;
+    setCallerConversationResolverForTests(() => caller);
+    const dependencies = { ...productionDomainDependencies, attentionAuthority: () => ({ kind: "worker" as const, conversationId: caller, role: null }) };
+    const service = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, undefined, dependencies), new MemoryMcpReceiptStore()), dependencies);
+    const read = (key?: string) => service.callTool("dismiss_attention", { clientRequestId: "same-observation",
+      kinds: ["prototype", "lane-decision", "secret-request"], ...(key ? { project: key } : {}) });
+    const snapshot = async () => JSON.stringify([loadPipelines(), loadSeatRounds(), await secretRequestRecords()]);
+    const before = await snapshot();
+    const result = await read();
+    expect(result).toMatchObject({ ok: true });
+    if (!result.ok) throw new Error(result.error);
+    const rows = result.rows as { id: string }[];
+    expect(rows).toHaveLength(3);
+    expect(rows.find(row => row.id === request.id)).toEqual({ kind: "secret-request", project: DESTINATION,
+      id: request.id, purpose: "Import from [redacted] with [redacted]", requester: destinationWorker,
+      createdAt: NOW, expiresAt: request.expiresAt, state: "pending" });
+    expect(rows.find(row => row.id === form.id)).toEqual({ kind: "prototype", id: form.id, project: DESTINATION, title: form.title });
+    expect(rows.find(row => row.id === "lane-" + DESTINATION)).toEqual({ kind: "lane-decision", id: "lane-" + DESTINATION,
+      project: DESTINATION, reason: "Check the fixture import" });
+    for (const value of [root, "FIXTURE_INPUT", "fixture-private.env", "Private", hidden.id, outside, request.destinationRevision]) {
+      expect(JSON.stringify(result)).not.toContain(value);
+    }
+    expect(await read(DESTINATION)).toMatchObject({ ok: true, rows });
+    expect(await read(outside)).toMatchObject({ ok: false });
+    expect(await snapshot()).toBe(before);
+    const responseAuthority = { checks: [] as Array<() => void> };
+    expect(await service.callTool("dismiss_attention", { clientRequestId: "before-revoke", kinds: ["prototype"] }, { responseAuthority }))
+      .toMatchObject({ ok: true });
+    const check = () => responseAuthority.checks.forEach(assert => assert());
+    check();
+    revoke();
+    expect(check).toThrow();
+    expect(await read(DESTINATION)).toMatchObject({ ok: false });
+    expect(JSON.stringify(await read())).not.toContain(form.id);
+    grant();
+    expect(await read()).toMatchObject({ ok: true, rows });
+    caller = "conversation_ordinary";
+    expect(await read(DESTINATION)).toMatchObject({ ok: false });
+    caller = LEGATUS;
+    designate(project, "conversation_list_successor");
+    expect(await read()).toMatchObject({ ok: false });
+    caller = "conversation_list_successor";
+    expect(await read(outside)).toMatchObject({ ok: true });
+    expect(JSON.stringify(await read())).toContain(hidden.id);
+    expect(await snapshot()).toBe(before);
+  } finally {
+    setSystemTime();
+    if (previous === undefined) delete process.env.LLV_SECRET_ROOTS;
+    else process.env.LLV_SECRET_ROOTS = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+    savePipelines([]);
+  }
+}));

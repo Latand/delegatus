@@ -1,5 +1,5 @@
 import { checkCapacity } from "./capacityGovernor";
-import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, reconcileOperatorLaunchAgenda } from "./seatAgenda";
+import { reconcileAgentStops, acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, reconcileOperatorLaunchAgenda } from "./seatAgenda";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { captureSeatWakeResponseStart, observeSeatWakeResponse, type SeatWakeResponse, type WakeResponseEvidence, type WakeResponseStart } from "./seatWakeResponse";
 import { seatTickInstructionLines, seatTickInstructionReview } from "./seatTickInstructions";
@@ -635,6 +635,7 @@ export interface SeatTickSources extends SeatOrderPorts {
       an agent just recorded takes effect at the very next check rather than at
       the next deploy. A project nobody configured reads the defaults. */
   settings: (project: string) => SeatTickSettings;
+  reconcileAgentStops?(authorize: () => void): Promise<void>;
   seatAgenda?: typeof pendingSeatAgenda;
   reconcileOperatorLaunchAgenda?: (limit: number) => Promise<void>;
   acknowledgeAgenda?: typeof acknowledgeSeatAgenda;
@@ -843,6 +844,10 @@ export function defaultSeatTickSources(): SeatTickSources {
   const prepareMemoryProblems = () => preparingMemoryProblems ??= prepareMemoryProblemRead().finally(() => { preparingMemoryProblems = undefined; });
   return {
     ...admission,
+    async reconcileAgentStops(authorize) {
+      const client = runtimeHostClient();
+      if (client) await reconcileAgentStops(client, authorize);
+    },
     seatAgenda: pendingSeatAgenda,
     reconcileOperatorLaunchAgenda: async limit => {
       await reconcileLegatusFormAgenda();

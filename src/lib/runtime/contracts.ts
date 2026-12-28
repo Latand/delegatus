@@ -495,7 +495,13 @@ export function runtimeSettingsCapability(engine: RuntimeEngine, nativeTurnProfi
   return { perTurnEffort: engine === "codex", perTurnModel: engine === "codex" && nativeTurnProfile };
 }
 
+export interface RuntimeStopNotice {
+  project: string;
+  reason: string;
+}
+
 export interface RuntimeInterruptCommand extends RuntimeCommandBase {
+  stopNotice?: RuntimeStopNotice;
   kind: "interrupt";
   turnId?: string | null;
   /** Authenticated caller, stamped by the admission surface. */
@@ -540,6 +546,7 @@ export function runtimeIdleKillMatches(
 }
 
 export interface RuntimeKillCommand extends RuntimeCommandBase {
+  stopNotice?: RuntimeStopNotice;
   kind: "kill";
   /** Viewer-derived cohort; the first admission owns it across retries. */
   pendingSendIds?: string[];

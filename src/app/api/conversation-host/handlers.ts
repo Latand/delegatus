@@ -197,7 +197,7 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
   // the synthetic request it built carries no session cookie.
   const inProcessPerson = trustedActor?.kind === "operator" || trustedActor?.kind === "member";
 
-  let body: { urgent?: unknown; orchestratorRelayProject?: unknown; requesterRequestId?: unknown; pid?: unknown; path?: unknown; conversationId?: unknown; clientMessageId?: unknown; operationId?: unknown; text?: unknown; policy?: unknown; image?: unknown; images?: unknown; files?: unknown; action?: unknown; key?: unknown; label?: unknown; question?: unknown; decision?: unknown; requestId?: unknown; answer?: unknown; target?: unknown; model?: unknown; effort?: unknown; fast?: unknown; serviceTier?: unknown; accountId?: unknown; turnId?: unknown };
+  let body: { reason?: unknown; urgent?: unknown; orchestratorRelayProject?: unknown; requesterRequestId?: unknown; pid?: unknown; path?: unknown; conversationId?: unknown; clientMessageId?: unknown; operationId?: unknown; text?: unknown; policy?: unknown; image?: unknown; images?: unknown; files?: unknown; action?: unknown; key?: unknown; label?: unknown; question?: unknown; decision?: unknown; requestId?: unknown; answer?: unknown; target?: unknown; model?: unknown; effort?: unknown; fast?: unknown; serviceTier?: unknown; accountId?: unknown; turnId?: unknown };
   try {
     body = (await req.json()) as {
       pid?: unknown;
@@ -353,10 +353,13 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
         return NextResponse.json({ error: "direct operator activity could not be recorded" }, { status: 503 });
       }
     }
+    const stop = explicitAction === "kill" || explicitAction === "interrupt";
+    if (stop && body.reason !== undefined && (typeof body.reason !== "string" || !body.reason.trim() || body.reason.length > 2000))
+      return NextResponse.json({ error: "invalid stop reason" }, { status: 400 });
     const controlCaller = callerConversationId(req);
     const result = await dependencies.applyConversationAction({
       actor: controlCaller ? { kind: "agent", conversationId: controlCaller } : { kind: "operator" },
-      ...(["interrupt", "kill"].includes(explicitAction) ? { controlOrigin: controlCaller
+      ...(stop ? { reason: typeof body.reason === "string" ? body.reason.trim() : undefined, controlOrigin: controlCaller
         ? { kind: "agent" as const, conversationId: controlCaller }
         : inProcessPerson || operatorBrowserRequest(req) ? { kind: "operator" as const } : API_CLIENT_ORIGIN } : {}),
       ...(answerOrigin ? { controlOrigin: answerOrigin } : {}),

@@ -146,7 +146,7 @@ export function parseRuntimeCommandSubject(value: unknown): { conversationId: st
   }
 }
 
-export function parseRuntimeCommand(kind: RuntimeOperationKind, value: unknown, options: { durableReplay?: boolean } = {}): RuntimeOperationCommand {
+export function parseRuntimeCommand(kind: RuntimeOperationKind, value: unknown, options: { durableReplay?: boolean; trustedControl?: boolean } = {}): RuntimeOperationCommand {
   const body = object(value);
   if (Buffer.byteLength(JSON.stringify(body)) > MAX_OPERATION_BYTES) throw new Error("request body exceeds 256 KiB");
   const conversationId = requiredId(body.conversationId, "conversationId");
@@ -281,9 +281,18 @@ export function parseRuntimeCommand(kind: RuntimeOperationKind, value: unknown, 
     };
   }
 
+  // Only the Viewer derives a destination. Ignore wire-supplied routing.
+  let stopNotice;
+  if (options.trustedControl && body.stopNotice !== undefined && (kind === "interrupt" || kind === "kill")) {
+    const { project, reason } = object(body.stopNotice);
+    if (typeof project !== "string" || !project.trim() || typeof reason !== "string" || !reason.trim() || reason.length > 2000)
+      throw new Error("invalid stop notice");
+    stopNotice = { project, reason };
+  }
   if (kind === "interrupt") {
     return {
       kind,
+      ...(stopNotice ? { stopNotice } : {}),
       conversationId,
       ...(operationId ? { operationId } : {}),
       idempotencyKey,
@@ -304,6 +313,7 @@ export function parseRuntimeCommand(kind: RuntimeOperationKind, value: unknown, 
     const sessionKey = runtimeSessionKey(body.sessionKey);
     return {
       kind,
+      ...(stopNotice && !body.onlyIfIdle ? { stopNotice } : {}),
       conversationId,
       ...(operationId ? { operationId } : {}),
       idempotencyKey,

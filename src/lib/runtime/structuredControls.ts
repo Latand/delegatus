@@ -1,3 +1,4 @@
+import { agentStopNotice } from "./stopNotice";
 import { checkpointControlFacts } from "@/lib/agentState/control";
 import { hotRegistryRows } from "@/lib/agent/sqliteRegistryStore";
 import { fencePendingSends } from "./sendSettlement";
@@ -90,6 +91,7 @@ function entryForProviderLaunch(entries: Record<string, AgentRegistryEntry>, eng
 }
 
 export interface StructuredControlRequest {
+  reason?: string;
   path: string;
   conversationId: string;
   action: string;
@@ -699,8 +701,11 @@ export async function dispatchStructuredControl(
       return { status: 409, body: { ok: false, outcome: "failed", code: "stale-turn",
         error: "the turn this interrupt was meant for is no longer running" } };
     }
+    const stopNotice = !request.onlyIfIdle && (request.controlOrigin || request.reason)
+      && (request.action === "kill" || request.action === "interrupt")
+      ? agentStopNotice(conversation, request.action, request.reason) : undefined;
     const command: RuntimeOperationCommand = request.action === "kill"
-      ? { kind: "kill", operationId, idempotencyKey: operationId, conversationId: conversation.id, sessionKey, pendingSendIds,
+      ? { kind: "kill", ...(stopNotice ? { stopNotice } : {}), operationId, idempotencyKey: operationId, conversationId: conversation.id, sessionKey, pendingSendIds,
           ...(targets ? { targets } : {}),
           origin: request.controlOrigin ?? (request.actor?.kind === "agent" ? { kind: "agent", conversationId: request.actor.conversationId } : { kind: "operator" }),
           ...(request.onlyIfIdle ? { onlyIfIdle: request.onlyIfIdle } : {}),
@@ -728,6 +733,7 @@ export async function dispatchStructuredControl(
             }
           : {
               kind: "interrupt",
+              ...(stopNotice ? { stopNotice } : {}),
               origin: request.controlOrigin ?? (request.actor?.kind === "agent" ? { kind: "agent", conversationId: request.actor.conversationId }
                 : { kind: "operator" }),
               operationId,

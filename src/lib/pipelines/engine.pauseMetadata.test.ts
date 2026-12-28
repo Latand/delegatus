@@ -114,3 +114,40 @@ test("legacy pause callers get an explicit missing-reason record and no conditio
   await patchPipeline(lane.id, { action: "pause" }, h.ports);
   expect(loadPipelines().find(p => p.id === lane.id)!.pause).toEqual({ reason: "No pause reason supplied", actor: { kind: "operator" } });
 });
+
+test("only a confirmed pause queues its generation for the owning seat, once across replay and resume", async () => {
+  const { savePipelines } = await import("./engine.fixture");
+  const { pendingSeatAgenda, acknowledgeSeatAgenda, agendaVersionFor } = await import("@/lib/monitor/seatAgenda");
+  const h = harness();
+  const lane = await create(h.ports);
+  lane.state = "running";
+  lane.cursor!.state = "running";
+  lane.runs[0]!.attempts.push({ n: 1, state: "running", effectiveRole: lane.stages[0]!.effectiveRole,
+    launchId: "launch-one", conversationId: "conversation_stage_1", sessionId: "session-one",
+    agentPath: "/codex/stage-1.jsonl", paneId: null, flowId: null, startedAt: lane.createdAt,
+    completedAt: null, input: null, activatedBy: null, output: null, verdict: null, error: null });
+  savePipelines([lane]);
+  const notices = (project: string) => pendingSeatAgenda(project, 100).filter(entry => entry.ref === lane.id);
+  h.setConversationActive(true);
+  h.setStageHost("conversation_stage_1", { outcome: "failed", error: "still resident" });
+  const request = { action: "pause" as const, reason: "Wait for the data import" };
+  const pending = await patchPipeline(lane.id, request, h.ports);
+  expect(pending.pipeline?.stateDetail).toContain("waiting for host termination");
+  expect(notices(lane.project)).toEqual([]);
+  h.setStageHost("conversation_stage_1", { outcome: "stopped" });
+  const settled = await patchPipeline(lane.id, request, h.ports);
+  const id = "pause:" + settled.pipeline!.controlGeneration;
+  expect(notices("other-project")).toEqual([]);
+  expect(notices(lane.project)).toMatchObject([{ kind: "confirmed-stop", target: lane.project, id, text: request.reason }]);
+  const attempts = h.calls.filter(line => line.startsWith("stop-host:"));
+  await patchPipeline(lane.id, request, h.ports);
+  expect(h.calls.filter(line => line.startsWith("stop-host:"))).toEqual(attempts);
+  expect(notices(lane.project)).toHaveLength(1);
+  await acknowledgeSeatAgenda(lane.project, notices(lane.project).map(agendaVersionFor));
+  await patchPipeline(lane.id, request, h.ports);
+  expect(notices(lane.project)).toEqual([]);
+  await patchPipeline(lane.id, { action: "resume" }, h.ports);
+  await patchPipeline(lane.id, request, h.ports);
+  expect(notices(lane.project)).toHaveLength(1);
+  expect(notices(lane.project)[0]!.id).not.toBe(id);
+});

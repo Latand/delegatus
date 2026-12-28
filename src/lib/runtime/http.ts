@@ -25,6 +25,7 @@ import { admitAgentInput } from "./telegramAuthority";
 import { imageWithinProjects, noteConversationImages } from "./imageProjects";
 
 import { isRuntimeHostTransportFailure, RuntimeHostUnavailableError, runtimeHostClient, type RuntimeHostClient } from "./client";
+import { agentStopNotice } from "./stopNotice";
 import { parseRuntimeCommand, parseRuntimeCommandSubject } from "./commands";
 import { API_CLIENT_ORIGIN } from "./messageOrigin";
 import { runtimePresentationReceipt, terminalRetryOperationId, type RuntimeOperationCommand, type RuntimeOperationKind } from "./contracts";
@@ -298,6 +299,13 @@ async function dispatchRuntimeCommand(
       parseValue = parsed;
     }
     command = parseRuntimeCommand(kind, parseValue);
+    if (command.kind === "interrupt" || (command.kind === "kill" && !command.onlyIfIdle)) {
+      const reason = (value as Record<string, unknown>).reason;
+      if (reason !== undefined && (typeof reason !== "string" || !reason.trim() || reason.length > 2000)) throw new Error("invalid stop reason");
+      const target = (dependencies.registry ?? agentRegistry)().conversation(command.conversationId as `conversation_${string}`);
+      const notice = agentStopNotice(target, command.kind, reason as string | undefined);
+      if (notice) command.stopNotice = notice;
+    }
   } catch (error) {
     return stopped(NextResponse.json({ error: error instanceof Error ? error.message : "runtime command is invalid" }, { status: 400 }),
       "intake", "command-invalid");

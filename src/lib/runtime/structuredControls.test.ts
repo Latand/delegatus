@@ -1247,6 +1247,7 @@ test.each((["interrupt", "kill"] as const).flatMap(action => ["monitor", "api-cl
     expect(result).toMatchObject({ status: 202, body: { receipt: { status: action === "interrupt" ? "pending" : "queued",
       origin: caller === "operator" ? "operator" : "system" } } });
     journal.transitionOperation("verified-control-origin", "failed");
+    expect(journal.effectBatch(100, ["runtime.stop-notice"])).toEqual([]);
     journal.append({ scope: { type: "session", id: fixture.conversationId }, kind: "delta", payload: { text: "later history" } });
     journal.compact(1);
     expect(await hasRuntimeSwitchKill(client, fixture.conversationId, new Date(1000).toISOString(), [], true)).toBe(caller === "operator");
@@ -2200,3 +2201,109 @@ for (const mode of ["dispatch", "lost-reply", "recovery"] as const) {
     },
   );
 }
+
+test("a lost conversation stop reply and a lost projection acknowledgement leave one kill and one project wake", async () => {
+  const { viewerMcpBindings } = await import("@/lib/mcp/bindings");
+  const { TOOL_INPUT_SCHEMAS } = await import("@/lib/mcp/server");
+  const { pendingSeatAgenda, reconcileAgentStops, acknowledgeSeatAgenda, agendaVersionFor } = await import("@/lib/monitor/seatAgenda");
+  const sessionId = ["00000000", "0000", "4000", "8000", "000000000046"].join("-");
+  const fixture = structuredConversation({ sessionId });
+  const filename = path.join(sandbox, "stop-notice.sqlite");
+  let journal = new RuntimeJournal(filename, { structuredHosts: true, now: () => 1000 });
+  journal.append({ scope: { type: "session", id: fixture.conversationId }, kind: "session-status", payload: {
+    conversationId: fixture.conversationId, sessionKey: { engine: "codex", sessionId },
+    host: "hosted", turn: "running", activeTurnId: "turn-live", writerClaim: "stop-writer", attentionIds: [],
+  } });
+  let kills = 0;
+  let lose = true;
+  const client = {
+    command: async (command: RuntimeOperationCommand) => journal.executeOperation(command),
+    effectBatch: async (kinds, after) => journal.effectBatch(100, kinds, after),
+    acknowledgeTerminalProjection: async (ids, authorize, stops) => {
+      authorize?.();
+      if (lose) throw new Error("reply lost");
+      return journal.acknowledgeTerminalProjection(ids, stops);
+    },
+  } as RuntimeHostClient;
+  setConversationHostDependenciesForTests({
+    applyConversationAction: request => applyConversationAction(request, {
+      registry: () => fixture.registry, structuredEnabled: () => true,
+      resumeConversation: async () => { throw new Error("unexpected resume"); },
+      dispatchStructuredControl: input => dispatchStructuredControl(input, { registry: fixture.registry, client, enabled: () => true, kick: () => {} }),
+    }),
+  });
+  const args = TOOL_INPUT_SCHEMAS.conversation_action.parse({ conversationId: fixture.conversationId,
+    action: "kill", clientRequestId: "stop-gesture", reason: "Stop duplicate work" });
+  const binding = viewerMcpBindings(undefined, { post: async (route, body) => {
+    const reply = await conversationHostPOST(new NextRequest(new URL(route, "http://localhost"), {
+      method: "POST", headers: { host: "localhost", "content-type": "application/json" }, body: JSON.stringify(body),
+    }));
+    const result = await reply.json();
+    expect(reply.ok, JSON.stringify(result)).toBe(true);
+    return result;
+  } });
+  const drain = async () => {
+    const queue = new StructuredDeliveryQueue({
+      effects: async (kinds, after) => journal.effectBatch(100, kinds, after),
+      status: async id => journal.operationResult(id)?.receipt ?? null,
+      transition: async (id, status, details, options) => { journal.transitionOperation(id, status, details, options); },
+    }, () => null, async () => { kills++; return true; }, undefined, null, undefined, undefined, undefined, { now: () => 1000 });
+    try { await queue.drain(); } finally { queue.retire(); }
+  };
+  try {
+    const admitted = await binding.conversation_action(args);
+    expect(journal.effectBatch(100, ["runtime.stop-notice"])).toEqual([]);
+    await drain();
+    journal.close();
+    journal = new RuntimeJournal(filename, { structuredHosts: true, now: () => 1000 });
+    const retry = await binding.conversation_action(args);
+    expect(retry).toMatchObject({ operationId: admitted.operationId, receipt: { status: "delivered" } });
+    await drain();
+    expect(kills).toBe(1);
+    const project = projectForCwd(sandbox)!;
+    const notices = () => pendingSeatAgenda(project, 20).filter(row => row.ref === fixture.conversationId);
+    await expect(reconcileAgentStops(client, () => {})).rejects.toThrow("reply lost");
+    expect(notices()).toMatchObject([{ id: "kill:" + retry.operationId, target: project, text: args.reason }]);
+    expect(pendingSeatAgenda("other-project", 20)).toEqual([]);
+    await acknowledgeSeatAgenda(project, notices().map(agendaVersionFor));
+    lose = false;
+    await reconcileAgentStops(client, () => {});
+    expect(notices()).toEqual([]);
+    expect(journal.effectBatch(100, ["runtime.stop-notice"])).toEqual([]);
+  } finally { setConversationHostDependenciesForTests(null); journal.close(); fixture.registry.close(); }
+});
+
+test("the runtime interrupt route ignores a supplied destination and keeps confirmation through compaction", async () => {
+  const { handleRuntimeCommand } = await import("./http");
+  const fixture = structuredConversation({ sessionId: "interrupt-projection" });
+  const conversationId = fixture.conversationId;
+  const journal = new RuntimeJournal(path.join(sandbox, "interrupt-projection.sqlite"), { structuredHosts: true, now: () => 1000 });
+  const client = { command: async (command: RuntimeOperationCommand) => journal.executeOperation(command) } as unknown as RuntimeHostClient;
+  const submit = (reason: string) => handleRuntimeCommand(new NextRequest("http://localhost/api/runtime/interrupt", {
+    method: "POST", headers: { host: "localhost", "content-type": "application/json" },
+    body: JSON.stringify({ conversationId, idempotencyKey: "interrupt-request", reason,
+      stopNotice: { project: "other-project", reason: "untrusted" } }),
+  }), "interrupt", { enabled: () => true, structuredEnabled: () => true, registry: () => fixture.registry, client: () => client, kick: () => {} });
+  try {
+    journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+      conversationId, sessionKey: { engine: "codex", sessionId: "interrupt-projection" },
+      host: "hosted", turn: "running", activeTurnId: "turn-live", writerClaim: "interrupt-writer", attentionIds: [],
+    } });
+    expect((await submit(" ")).status).toBe(400);
+    const reason = "Wait for import";
+    const response = await submit(reason);
+    expect(response.status).toBe(202);
+    const { operationId } = await response.json();
+    journal.transitionOperation(operationId, "interrupted");
+    journal.acknowledgeTerminalProjection([operationId]);
+    journal.append({ scope: { type: "session", id: conversationId }, kind: "delta", payload: { text: "later" } });
+    journal.compact(1);
+    expect(journal.effectBatch(100, ["runtime.stop-notice"], 0, conversationId)).toMatchObject([
+      { id: "stop-notice:" + operationId, payload: { project: projectForCwd(sandbox), reason, operationId, conversationId, action: "interrupt" } },
+    ]);
+    expect(journal.acknowledgeTerminalProjection([operationId], true)).toBe(1);
+    expect(await (await submit(reason)).json()).toMatchObject({ error: "stop operation was already confirmed and compacted" });
+    expect(journal.effectBatch(100, ["runtime.interrupt"])).toEqual([]);
+    expect(journal.effectBatch(100, ["runtime.stop-notice"])).toEqual([]);
+  } finally { journal.close(); fixture.registry.close(); }
+});

@@ -1209,9 +1209,10 @@ function agendaWake(entries: readonly SeatAgendaEntry[], limit: number): Extract
   const page = entries.slice(0, Math.max(0, limit));
   const items = page.map((entry): SeatTickItem => ({
     kind: "agenda",
-    id: entry.kind === "legatus-message" ? entry.id : entry.ref,
+    id: entry.kind === "legatus-message" || entry.kind === "confirmed-stop" ? entry.id : entry.ref,
     ...(entry.kind === "legatus-message" ? legatusAgendaItem(entry) : {
-      label: entry.kind === "capacity-critical" ? `Critical machine pressure: ${entry.text}`
+      label: entry.kind === "confirmed-stop" ? `${entry.id.startsWith("pause:") ? "Lane paused" : "Agent stopped"} ${entry.ref}, reason ${JSON.stringify(entry.text)}`
+      : entry.kind === "capacity-critical" ? `Critical machine pressure: ${entry.text}`
       : entry.kind === "seat-wakes" ? `Seat of ${entry.source_project}: ${entry.text}`
       : entry.reportDigest ? `Delegatus issue report ${entry.reportDigest} in ${entry.source_project}`
       : entry.kind === "legatus-question" ? `Form in ${entry.source_project}${entry.task_id ? `, task ${entry.task_id}` : ""}${entry.text ? ` — ${entry.text}` : ""}`
@@ -1221,6 +1222,7 @@ function agendaWake(entries: readonly SeatAgendaEntry[], limit: number): Extract
   }));
   const reasons = [...new Set(page.map(entry => entry.kind))]
     .map(kind => ({ kind, detail: kind === "legatus-message" ? "Legatus sent a message for the seat"
+      : kind === "confirmed-stop" ? "A stop was confirmed in this project"
       : kind === "capacity-critical" ? "Critical machine pressure"
       : kind === "seat-wakes" ? "A project seat's wakes stopped or resumed"
       : kind === "legatus-question" ? "A form started waiting" : "The operator launched an agent" }));

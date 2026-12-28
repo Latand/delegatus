@@ -426,7 +426,7 @@ export class RuntimeHost {
           throw new Error("runtime projection acknowledgement ids are invalid");
         }
         result = await withViewerOperation("runtime.rpc", () =>
-          this.journal.acknowledgeTerminalProjectionAsync(operationIds as string[], options.signal));
+          this.journal.acknowledgeTerminalProjectionAsync(operationIds as string[], options.signal, request.params?.stopNotices === true));
       } else if (request.method === "viewer-deployment-request" || request.method === "viewer-deployment-tracked" || request.method === "viewer-deployment-reconcile") {
         if (!this.deployments) throw new Error("viewer deployments are disabled");
         if (request.params?.reconcileOnly !== undefined && typeof request.params.reconcileOnly !== "boolean") throw new Error("invalid reconciliation flag");
