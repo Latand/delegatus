@@ -404,8 +404,9 @@ function mcpBundle(label: string) {
           ? { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "viewer", version: "1" } }
           : request.method === "tools/list"
             ? { tools: [{ name: "release", inputSchema: { type: "object" } }] }
-            : { content: [{ type: "text", text: "${label}" }] };
-        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\\n");
+            : request.method === "tools/call" ? { content: [{ type: "text", text: "${label}" }] } : undefined;
+        const answer = result ? { result } : { error: { code: -32601, message: "Method not found: " + request.method } };
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, ...answer }) + "\\n");
       }
     });
   `;
