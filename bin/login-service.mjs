@@ -4,7 +4,7 @@ import { homedir, tmpdir, userInfo } from "node:os";
 import path from "node:path";
 import { assertLauncherAvailable, portFree } from "./launcher-adoption.mjs";
 import { currentBootEpoch, readStartIdentity } from "./self-update-supervisor.mjs";
-import { managerOutcomeUnknown, restartIntentFile, withdrawRestartIntent, writeRestartIntent } from "./restart-intent.mjs";
+import { managerOutcomeUnknown, restartIntentFile, SERVICE_STOP, withdrawRestartIntent, writeRestartIntent } from "./restart-intent.mjs";
 import { lockPosixFile } from "./launcher-lock.mjs";
 import { cliRuntimeHostConfig } from "./server-runtime.mjs";
 import { applyCpuPlacement } from "./install-cpu-placement.mjs";
@@ -81,6 +81,7 @@ const COPY = {
     busy: "Port is busy; the service was not started:", next: "It starts at the next desktop login.",
     later: "Changes apply at the next start (on macOS, next login). Restart at a quiet moment:",
     check: "Check: delegatus doctor", undo: "Undo: delegatus service remove", removed: "Removed:", stopped: "Delegatus stopped. Run delegatus to start it from a terminal.",
+    agentsLeft: "Could not verify the running launcher, so its agents may keep running. Stop them with delegatus stop --all.",
     dropin: "Your service drop-ins were left in place:",
     wslManager: "WSL needs systemd and a running user service manager. Enable systemd in /etc/wsl.conf, run wsl.exe --shutdown from Windows, and reopen this distribution.",
     wsl1: "Delegatus services require WSL 2. In Windows PowerShell, check the distribution name with wsl.exe --list --verbose, then run wsl.exe --set-version <distro> 2 with that name. Reopen the distribution and enable systemd.",
@@ -116,6 +117,7 @@ const COPY = {
     busy: "Порт зайнятий; службу не запущено:", next: "Запуск відбудеться під час наступного входу в робочий стіл.",
     later: "Зміни діятимуть із наступного запуску (у macOS — входу). Перезапустіть у вільний момент:",
     check: "Перевірка: delegatus doctor", undo: "Скасування: delegatus service remove", removed: "Видалено:", stopped: "Delegatus зупинено. Команда delegatus запустить його з термінала.",
+    agentsLeft: "Не вдалося перевірити запущений процес Delegatus, тому його агенти можуть працювати далі. Зупиніть їх командою delegatus stop --all.",
     dropin: "Ваші додаткові налаштування служби збережено:",
     wslManager: "Для WSL потрібні systemd і запущений менеджер служб користувача. Увімкніть systemd у /etc/wsl.conf, виконайте wsl.exe --shutdown у Windows і знову відкрийте цей дистрибутив.",
     wsl1: "Для служби Delegatus потрібен WSL 2. У Windows PowerShell перевірте назву дистрибутива командою wsl.exe --list --verbose і підставте її в команду wsl.exe --set-version <distro> 2. Знову відкрийте дистрибутив і ввімкніть systemd.",
@@ -258,21 +260,29 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
     if (linux && unit.FragmentPath && unit.FragmentPath !== file) throw new Error(`${copy.foreign} ${unit.FragmentPath}`);
     const previous = ownedFile(file, copy);
     if (previous === null && (linux ? unit.LoadState !== "not-found" : loaded)) throw new Error(`${copy.foreign} ${file}`);
-    if (action === "restart") {
+    // The launcher the manager runs, proven by its own record. An intent names it.
+    const managedLauncher = () => {
       const pid = linux ? Number(unit.MainPID) : macPid;
       if (!previous || !Number.isSafeInteger(pid) || pid <= 1 || !existsSync(record)) throw new Error(copy.manager);
       const { launcher, socket } = JSON.parse(readFileSync(record, "utf8"));
       if (socket !== manual.socketPath || launcher?.pid !== pid || !launcher.bootEpoch || launcher.bootEpoch !== currentBootEpoch()
         || !launcher.startIdentity || launcher.startIdentity !== readStartIdentity(pid)) throw new Error(copy.changed);
-      assertFile(file, previous, copy);
+      return launcher;
+    };
+    const declared = async (launcher, reason, args) => {
       const intentFile = restartIntentFile(record);
-      const intent = writeRestartIntent(intentFile, launcher, "configuration", 150_000);
+      const intent = writeRestartIntent(intentFile, launcher, reason, 150_000);
       try {
-        await requireCall(linux ? ["restart", SERVICE_NAME] : ["bootout", job]);
+        await requireCall(args);
       } catch (error) {
         if (!managerOutcomeUnknown(error)) withdrawRestartIntent(intentFile, intent.requestId);
         throw error;
       }
+    };
+    if (action === "restart") {
+      const launcher = managedLauncher();
+      assertFile(file, previous, copy);
+      await declared(launcher, "configuration", linux ? ["restart", SERVICE_NAME] : ["bootout", job]);
       if (!linux) {
         assertFile(file, previous, copy);
         await requireCall(["bootstrap", domain, file]);
@@ -288,7 +298,13 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
       }
       assertFile(file, previous, copy);
       if (linux) await requireCall(action === "stop" ? ["stop", SERVICE_NAME] : ["disable", "--now", SERVICE_NAME]);
-      else if (loaded) await requireCall(["bootout", job]);
+      // launchd boots a job out alike for a restart and a stop. Without this
+      // declaration the launcher would keep its agents.
+      else if (loaded) {
+        let launcher;
+        if (macRunning) { try { launcher = managedLauncher(); } catch { log(copy.agentsLeft); } }
+        await (launcher ? declared(launcher, SERVICE_STOP, ["bootout", job]) : requireCall(["bootout", job]));
+      }
       assertFile(file, previous, copy);
       if (action === "stop") { log(copy.stopped); return 0; }
       unlinkSync(file);

@@ -3609,6 +3609,39 @@ except BlockingIOError:
         self.assertEqual(self.surviving, {150})
         self.assertEqual(result["verdict"], "fail")
 
+    def test_a_client_killed_by_a_signal_leaves_its_outcome_unknown(self):
+        with self.assertRaises(TimeoutError):
+            deploy.command([sys.executable, "-c", "import os, signal; print('submitted', flush=True); os.kill(os.getpid(), signal.SIGTERM)"])
+        with self.assertRaises(RuntimeError):
+            deploy.command([sys.executable, "-c", "raise SystemExit(1)"])
+
+    def test_a_stop_submitted_before_its_client_died_keeps_the_restart_intent(self):
+        interrupted = [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"]
+        for client in [interrupted, [sys.executable, "-c", "raise SystemExit(1)"]]:
+            with self.subTest(client=client[-1]):
+                self.relocating()
+                execute, submitted = self.adapter.command, []
+                def client_dies(command, cwd=None):
+                    if command[:4] == ["systemctl", "--user", "--no-block", "stop"]:
+                        execute(command, cwd)
+                        submitted.append(True)
+                        # The manager delivers TERM only after the client is gone.
+                        self.active = True
+                        return deploy.command(client)
+                    if self.active and submitted == [True] and "list-jobs" in command:
+                        # Seen pending once; then the stop settles.
+                        submitted.append(False)
+                        self.active = False
+                        return "7 " + self.adapter.unit + " stop running"
+                    return execute(command, cwd)
+                self.adapter.command = client_dies
+                try:
+                    deploy.run_switch(self.adapter, TARGET, samples=1, interval=0, timeout=2)
+                finally:
+                    self.adapter.command = execute
+                self.assertEqual(submitted, [True, False])
+                self.assertEqual(json.loads(deploy.restart_intent_file(self.record_file).read_text()), self.intents_at_stop[-1])
+
     def test_a_refused_stop_still_ends_with_a_start(self):
         self.relocating()
         self.stop_refused = True

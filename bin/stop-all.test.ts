@@ -210,6 +210,86 @@ test.skipIf(!probe)("a full stop leaves a recorded host claimed by another live 
   expect([host.root, host.leaf, otherViewer.root].every(alive)).toBe(true);
 });
 
+const OURS = "aaaaaaaaaaaaaaaa";
+const THEIRS = "bbbbbbbbbbbbbbbb";
+/** Host A of this launcher, with a member that has a child of its own and a sibling. */
+async function nestedHosts() {
+  const report = spawnTree("leader");
+  const a = await reported(report);
+  const b = await reported(`${report}.member`);
+  return { a, b, child: await reported(`${report}.member.leaf`), sibling: await reported(`${report}.sibling`) };
+}
+const ownedBy = (installId: string, sessionId: string, host: { pid: number; identity: string }) => {
+  const row = hostEntry(sessionId, identity(host.pid, host.identity));
+  Object.assign(row.structuredHost, { installId });
+  return row;
+};
+const fenced = (state: string) => ({ stateDirectory: state, installId: OURS, socketPath: path.join(state, "fixture.sock") });
+
+test.skipIf(!probe)("a full stop spares another installation's agent running beneath its own, with its children", async () => {
+  const state = stateDirectory();
+  const { a, b, child, sibling } = await nestedHosts();
+  await writeRegistry(state, [ownedBy(OURS, "outer", a), ownedBy(THEIRS, "inner", b)]);
+  expect(await stopLauncherAgents(fenced(state), undefined, async () => {})).toEqual({ stopped: 1, unverified: 0 });
+  expect([a, b, child, sibling].map(alive)).toEqual([false, true, true, false]);
+}, 15_000);
+
+test.skipIf(!probe)("a full stop still ends its own agent started from inside another installation's", async () => {
+  const state = stateDirectory();
+  const { a, b, child, sibling } = await nestedHosts();
+  await writeRegistry(state, [ownedBy(THEIRS, "outer", a), ownedBy(OURS, "inner", b)]);
+  expect(await stopLauncherAgents(fenced(state), undefined, async () => {})).toEqual({ stopped: 1, unverified: 0 });
+  expect([a, b, child, sibling].map(alive)).toEqual([true, false, false, true]);
+}, 15_000);
+
+test.skipIf(!probe)("an identity two installations record is left alone and reported unverified", async () => {
+  const state = stateDirectory();
+  const host = await startHost();
+  await writeRegistry(state, [ownedBy(OURS, "ours", host.root), ownedBy(THEIRS, "theirs", host.root)]);
+  expect(await stopLauncherAgents(fenced(state), undefined, async () => {})).toEqual({ stopped: 0, unverified: 1 });
+  expect([host.root, host.leaf].every(alive)).toBeTrue();
+}, 15_000);
+
+test.skipIf(!probe)("another installation registering a captured child during the stop fences its escalation", async () => {
+  const state = stateDirectory();
+  const host = await startHost("stubborn");
+  const mine = ownedBy(OURS, "outer", host.root);
+  const write = (rows: unknown[]) => {
+    const file = path.join(state, "agent-registry.json");
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify({ entries: Object.fromEntries(rows.map((row, index) => [String(index), row])) }));
+    fs.renameSync(`${file}.tmp`, file);
+  };
+  write([mine]);
+  const draining = stopLauncherAgents(fenced(state), undefined, async () => {});
+  for (let i = 0; i < 150 && !fs.existsSync(host.report + ".term"); i++) await Bun.sleep(10);
+  expect(fs.existsSync(host.report + ".term")).toBeTrue();
+  write([mine, ownedBy(THEIRS, "adopted", host.leaf)]);
+  expect(await draining).toEqual({ stopped: 1, unverified: 0 });
+  expect([host.root, host.leaf].map(alive)).toEqual([false, true]);
+}, 15_000);
+
+test.if(process.platform === "linux")("a recorded scope that holds another installation's agent gets no signal", async () => {
+  const state = stateDirectory();
+  const foreign = await startHost();
+  const row = ownedBy(OURS, "scoped", { pid: 4_000_100, identity: "4000100:1" });
+  Object.assign(row.structuredHost, { process: null, scope: { unit: "delegatus-agent-shared.scope", bootEpoch: probe!.bootEpoch() } });
+  await writeRegistry(state, [row, ownedBy(THEIRS, "tenant", foreign.root)]);
+  const bin = path.join(state, "bin");
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh\necho "$*" >> '${state}/calls'\necho loaded\n`, { mode: 0o700 });
+  const linux = processProbe("linux") as { inUnit(pid: number, unit: string): boolean };
+  const { inUnit } = linux;
+  expect(inUnit(process.pid, "delegatus-agent-shared.scope")).toBeFalse();
+  const originalPath = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${originalPath}`;
+  linux.inUnit = (pid, unit) => unit === "delegatus-agent-shared.scope" && pid === foreign.root.pid;
+  try {
+    expect(await stopLauncherAgents(fenced(state), undefined, async () => {})).toEqual({ stopped: 0, unverified: 1 });
+  } finally { linux.inUnit = inUnit; process.env.PATH = originalPath; }
+  expect(fs.existsSync(path.join(state, "calls"))).toBeFalse();
+  expect([foreign.root, foreign.leaf].every(alive)).toBeTrue();
+}, 15_000);
+
 test.skipIf(!probe)("a launcher leaves unclaimed legacy hosts and setup trees of unknown origin intact", async () => {
   const state = stateDirectory();
   const config = { stateDirectory: state, installId: "aaaaaaaaaaaaaaaa", socketPath: path.join(state, "fixture.sock") };

@@ -148,7 +148,7 @@ import {
   type StructuredHostTerminationDependencies,
 } from "@/lib/runtime/structuredHostControl";
 import { redactBounded } from "@/lib/monitor/redact";
-import { captureProcessIdentity, processIdentityMayRun, processIdentityStatus, sameRecordedProcessIdentity, systemBootEpoch, type ProcessIdentity } from "@/lib/processIdentity";
+import { captureProcessIdentity, processIdentityMayRun, processIdentityStatus, recordedProcessMayRun, sameRecordedProcessIdentity, systemBootEpoch, type ProcessIdentity } from "@/lib/processIdentity";
 import { parseReview, type ReviewFinding } from "@/lib/review";
 import { spawnStructuredConversation, stagedLaunchRecovery, recoverStagedStructuredLaunch, releaseFailedStagedLaunchContinuation, STAGED_RECOVERY_MAX_CHECKS, STAGED_RECOVERY_BUDGET_MS, type StagedLaunchRecovery } from "@/lib/runtime/structuredSpawn";
 import { projectForCwd } from "@/lib/scanner/describe";
@@ -1521,7 +1521,7 @@ async function unverifiedFirstMessageNeverStarted(
   const key = before.key;
   if (before.engine !== "claude" || before.purpose !== "launch" || before.transport !== "structured"
     || key?.engine !== "claude" || !before.artifactPath || before.pane
-    || before.admissionOwner && processIdentityMayRun(before.admissionOwner)
+    || before.admissionOwner && recordedProcessMayRun(before.admissionOwner)
     || before.hostSetup && !setupTreeProvenGone(before, before.hostSetup)
     || !client.launchDispatchEvidence) return false;
   const candidates = claudeStagedTranscriptCandidates(before.artifactPath, key.sessionId);
@@ -1541,7 +1541,7 @@ async function unverifiedFirstMessageNeverStarted(
       ...(entry.pendingHostExits ?? []).map(exit => exit.process), ...(entry.structuredTerminationSurvivors ?? [])];
     return entry.claimOwner === null && entry.pendingAction === null && !exitedEngineScope(entry)
       && processes.every(identity => !identity || (Number.isSafeInteger(identity.pid) && identity.pid > 1
-        && !!identity.startIdentity && !!identity.bootEpoch && !processIdentityMayRun(identity)));
+        && !!identity.startIdentity && !recordedProcessMayRun(identity)));
   };
   const journalSilent = async () => {
     const [operation, evidence] = await Promise.all([

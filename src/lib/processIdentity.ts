@@ -155,6 +155,20 @@ export function processIdentityMayRun(
   return !probe.processExited?.(identity.pid);
 }
 
+/** `processIdentityMayRun` for a caller that replaces the recorded process.
+    A pid read here says nothing about one recorded in another PID namespace:
+    a missing or reused local pid proves an exit only inside the domain that
+    recorded it, or after a proven reboot. */
+export function recordedProcessMayRun(
+  identity: Readonly<ProcessIdentity>,
+  probe: ProcessIdentityProbe = defaultProbe,
+): boolean {
+  const current = probe.bootEpoch();
+  if (!identity.bootEpoch || !current) return true;
+  if (identity.bootEpoch !== current) return !bootEpochProvesExit(identity.bootEpoch, current);
+  return processIdentityMayRun(identity, probe);
+}
+
 export function processIdentityProvenDead(
   identity: Readonly<ProcessIdentity>,
   probe: ProcessIdentityProbe = defaultProbe,

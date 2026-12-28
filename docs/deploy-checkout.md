@@ -326,13 +326,14 @@ preflight and immediately before stop. An admitted relocation runs in this order
 2. It writes a restart intent beside the launcher record
    (`self-update/restart-intent-<install>.json`, `bin/restart-intent.mjs`)
    naming the recorded launcher by PID, start identity and boot, with an
-   expiry. A launcher treats a plain SIGTERM as a full stop that ends every
+   expiry. A launcher treats a systemd stop job as a full stop that ends every
    agent of the installation; the intent makes this stop a restart, so the
    protected agents keep running. Without a readable launcher identity no
    stop is submitted (`stop-refused`). It then submits
    `systemctl --user --no-block stop`, waits until no job is pending and the
    unit is inactive or failed, and withdraws the intent if the launcher has
-   not consumed it.
+   not consumed it. The intent stays while the outcome of the submission is
+   unknown: a deadline, a client killed by a signal, or a stop job still listed.
 3. For up to 30 seconds it waits for the old cgroup to be empty and released.
    Released means its directory is gone, or systemd no longer names it as the
    unit's `ControlGroup`.

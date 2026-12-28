@@ -78,6 +78,11 @@ const linuxProbe = {
     return running(fields) ? fields[19] : null;
   },
   bootEpoch: () => currentBootEpoch("linux"),
+  /** Whether a process sits in a unit's cgroup; an unreadable live one may. */
+  inUnit(pid, unit) {
+    try { return readFileSync(`/proc/${pid}/cgroup`, "utf8").split(/[/\n]/).includes(unit); }
+    catch { return running(linuxStat(pid)); }
+  },
   bootTimeMs() {
     try {
       const match = /^btime\s+(\d+)$/m.exec(readFileSync("/proc/stat", "utf8"));
@@ -374,7 +379,8 @@ function claimOwner(entry) {
 // its more specific role across registry rows and both shutdown snapshots.
 function retainMember(members, id, member) {
   const prior = members.get(id);
-  if (!prior || member.helper || (member.root && !prior.helper)) members.set(id, member);
+  const recorded = member.recorded || prior?.recorded;
+  members.set(id, { ...(!prior || member.helper || (member.root && !prior.helper) ? member : prior), recorded });
 }
 
 /* A setup receipt whose tree was never proven gone stays unverified forever in
@@ -417,7 +423,76 @@ function custodyVersions({ entries, setups }, released = new Set()) {
   return versions;
 }
 
-function agentSnapshot({ entries, setups }, config, probe, viewer, proven = new Map()) {
+/** Registry rows and unconfirmed launch setups in one shape. */
+function custodyEntries({ entries, setups }, probe, epoch) {
+  return [...entries, ...(setups ?? []).map(receipt => ({
+    key: receipt.key ?? { engine: receipt.engine, sessionId: receipt.launchId },
+    claimOwner: receipt.admissionOwner ? `structured-host:${JSON.stringify(receipt.admissionOwner)}` : null,
+    structuredTerminationSurvivors: [...(receipt.hostSetup.processes ?? []), ...(receipt.hostSetup.cleanupSurvivors ?? [])],
+    unverifiedSetup: (receipt.hostSetup.cleanupTreeUnverified === true
+      || (receipt.hostSetup.execPermitGranted === true && !receipt.hostSetup.processes?.length))
+      && setupMayLiveThisBoot(receipt, probe, epoch),
+  }))];
+}
+
+/* Who holds an entry: `viewerClaim` for the stopping launcher's own Viewer,
+   `competing` for another installation or another live Viewer. */
+function entryCustody(entry, config, probe, epoch, table, ownsViewer = () => false) {
+  const install = entry.structuredHost?.installId;
+  const owner = claimOwner(entry);
+  const ownerStatus = owner?.bootEpoch ? epochVerdict(owner.bootEpoch, epoch) : "unverifiable";
+  const ownerIdentity = recordedProcess(owner) && probe.identity(owner.pid);
+  const viewerClaim = ownerStatus === "this" && !!ownerIdentity && ownerIdentity === owner.startIdentity && ownsViewer(owner.pid);
+  const liveClaim = owner && ownerStatus !== "earlier-boot" && !viewerClaim
+    && (ownerStatus === "other-pid-namespace" || ownerIdentity === owner.startIdentity && !!ownerIdentity
+      || (!ownerIdentity && table.has(owner.pid)));
+  return { install, viewerClaim, competing: !!liveClaim || !!install && install !== config.installId };
+}
+
+/* The pids a drain of `agents` must not signal: every process recorded for an
+   agent that is not provably this launcher's, and what runs under it. One can
+   sit inside a captured tree, or be recorded by two sessions at once. Each
+   process belongs to its nearest recorded ancestor, so an agent of this
+   launcher started from inside a foreign one is still stopped. The earliest
+   table that lists a process decides: once a parent exits, its children are
+   reparented and the current table no longer says whose they were. */
+function protectedProcesses(registry, agents, config, probe, tables) {
+  const epoch = probe.bootEpoch();
+  const table = tables.at(-1);
+  const recorded = new Set([...agents.values()].flatMap(({ members }) =>
+    [...members].filter(([, member]) => member.recorded).map(([id]) => id)));
+  const entries = custodyEntries(registry, probe, epoch)
+    .map(entry => ({ entry, key: agentKey(entry), custody: entryCustody(entry, config, probe, epoch, table) }));
+  const competing = new Set(entries.filter(({ custody }) => custody.competing).map(({ key }) => key));
+  const roots = new Set();
+  for (const { entry, key, custody } of entries) {
+    if (!competing.has(key) && custody.install) continue;
+    for (const target of registryTargets([entry], config.stateDirectory)) {
+      const verdict = target.bootEpoch ? epochVerdict(target.bootEpoch, epoch) : "unverifiable";
+      const current = probe.identity(target.pid);
+      if (["earlier-boot", "other-pid-namespace"].includes(verdict)
+        || target.startIdentity && current && current !== target.startIdentity) continue;
+      const id = `${target.pid}/${target.startIdentity}`;
+      if (competing.has(key) || !recorded.has(id) && !agents.get(key)?.members.has(id)) roots.add(target.pid);
+    }
+  }
+  const own = new Set([...recorded].map(id => Number(id.slice(0, id.indexOf("/")))).filter(pid => !roots.has(pid)));
+  const result = new Set(roots);
+  const judged = new Set();
+  for (const rows of tables) {
+    for (const pid of rows.keys()) {
+      if (judged.has(pid)) continue;
+      judged.add(pid);
+      let at = pid;
+      for (let depth = 0; at > 1 && depth < 64 && !own.has(at) && !roots.has(at); depth++) at = rows.get(at)?.ppid;
+      // Without a recorded ancestor, the group it was started in says whose it is.
+      if (!own.has(at) && (roots.has(at) || roots.has(rows.get(pid)?.pgid))) result.add(pid);
+    }
+  }
+  return result;
+}
+
+function agentSnapshot(registry, config, probe, viewer, proven = new Map()) {
   const epoch = probe.bootEpoch();
   const table = probe.table();
   const chain = ownChain(table);
@@ -430,25 +505,10 @@ function agentSnapshot({ entries, setups }, config, probe, viewer, proven = new 
   };
   const agents = new Map();
   const excluded = new Set();
-  const setupEntries = (setups ?? []).map(receipt => ({
-    key: receipt.key ?? { engine: receipt.engine, sessionId: receipt.launchId },
-    claimOwner: receipt.admissionOwner ? `structured-host:${JSON.stringify(receipt.admissionOwner)}` : null,
-    structuredTerminationSurvivors: [...(receipt.hostSetup.processes ?? []), ...(receipt.hostSetup.cleanupSurvivors ?? [])],
-    unverifiedSetup: (receipt.hostSetup.cleanupTreeUnverified === true
-      || (receipt.hostSetup.execPermitGranted === true && !receipt.hostSetup.processes?.length))
-      && setupMayLiveThisBoot(receipt, probe, epoch),
-  }));
-  for (const entry of [...entries, ...setupEntries]) {
+  for (const entry of custodyEntries(registry, probe, epoch)) {
     const key = agentKey(entry);
-    const install = entry.structuredHost?.installId;
-    const owner = claimOwner(entry);
-    const ownerStatus = owner?.bootEpoch ? epochVerdict(owner.bootEpoch, epoch) : "unverifiable";
-    const ownerIdentity = recordedProcess(owner) && probe.identity(owner.pid);
-    const viewerClaim = ownerStatus === "this" && !!ownerIdentity && ownerIdentity === owner.startIdentity && ownsViewer(owner.pid);
-    const liveClaim = owner && ownerStatus !== "earlier-boot" && !viewerClaim
-      && (ownerStatus === "other-pid-namespace" || ownerIdentity === owner.startIdentity && !!ownerIdentity
-        || (!ownerIdentity && table.has(owner.pid)));
-    if (liveClaim || (install && install !== config.installId)) {
+    const { install, viewerClaim, competing } = entryCustody(entry, config, probe, epoch, table, ownsViewer);
+    if (competing) {
       excluded.add(key);
       continue;
     }
@@ -477,7 +537,7 @@ function agentSnapshot({ entries, setups }, config, probe, viewer, proven = new 
         const id = `${member.pid}/${member.identity}`;
         const root = member.pid === target.pid && target.kind !== "transport-helper" && target.kind !== "signal-sandbox";
         const helper = member.pid === target.pid && target.kind === "transport-helper";
-        retainMember(members, id, { ...member, root, helper });
+        retainMember(members, id, { ...member, root, helper, recorded: member.pid === target.pid });
       }
     }
     const host = entry.structuredHost;
@@ -495,12 +555,13 @@ function agentSnapshot({ entries, setups }, config, probe, viewer, proven = new 
     }
   }
   for (const key of excluded) agents.delete(key);
-  return { agents, excluded };
+  return { agents, excluded, table };
 }
 
 /* Let the native root flush, and leave the exit-receipt writer and FIFO drain
-   running until their input closes. Escalation reaches only captured identities. */
-async function drainAgents(agents, probe, directory, versions) {
+   running until their input closes. Escalation reaches only captured identities,
+   and never one another agent's record claims by then. */
+async function drainAgents(agents, probe, config, versions, tables) {
   const selected = new Map();
   const owners = new Map();
   for (const [key, agent] of agents) {
@@ -512,11 +573,15 @@ async function drainAgents(agents, probe, directory, versions) {
     }
   }
   const lost = new Set();
+  const foreign = new Set();
   let pendingRead;
   const refresh = async () => {
-    pendingRead ??= readRegistryEntries(directory, true).then(registry => {
+    pendingRead ??= readRegistryEntries(config.stateDirectory, true).then(registry => {
       pendingRead = null;
-      return registry.state === "read" ? custodyVersions(registry) : new Map();
+      if (registry.state !== "read") return new Map();
+      // Once protected, a process stays so: its record may already be gone.
+      for (const pid of protectedProcesses(registry, agents, config, probe, [...tables, probe.table()])) foreign.add(pid);
+      return custodyVersions(registry);
     });
     const current = await pendingRead;
     for (const key of agents.keys()) {
@@ -526,12 +591,12 @@ async function drainAgents(agents, probe, directory, versions) {
   const options = {
     refresh,
     signal: (pid, signal) => {
-      if (![...owners.get(pid)].some(key => lost.has(key))) process.kill(pid, signal);
+      if (!foreign.has(pid) && ![...owners.get(pid)].some(key => lost.has(key))) process.kill(pid, signal);
     },
     sleep: wait, graceMs: 1_000, killMs: 1_000, pollMs: 25,
   };
   const members = [...selected.values()];
-  const alive = (member) => probe.identity(member.pid) === member.identity;
+  const alive = (member) => !foreign.has(member.pid) && probe.identity(member.pid) === member.identity;
   if (members.length) await refresh();
   for (const member of members) {
     if (!member.root || !alive(member)) continue;
@@ -540,10 +605,10 @@ async function drainAgents(agents, probe, directory, versions) {
   await until(() => !members.some(alive), 2_000, options.pollMs, options.sleep);
   // A native engine that needs SIGKILL still has an exit to report. Its
   // waiter is outside its tree and must be able to reap it and fsync first.
-  if (members.some(member => !member.helper && alive(member))) await terminate(members.filter(member => !member.helper), probe, options);
+  if (members.some(member => !member.helper && alive(member))) await terminate(members.filter(member => !member.helper && alive(member)), probe, options);
   const helpers = members.filter(member => member.helper);
   if (!await until(() => !helpers.some(alive), 1_000, options.pollMs, options.sleep)) {
-    await terminate(helpers, probe, options);
+    await terminate(helpers.filter(alive), probe, options);
   }
   const table = members.length ? probe.table() : null;
   const epoch = probe.bootEpoch();
@@ -551,10 +616,14 @@ async function drainAgents(agents, probe, directory, versions) {
   await Promise.all([...agents].map(async ([key, { members, scope, unverified }]) => {
     const scopeState = scope ? await drainScope(scope, epoch, async () => {
       await refresh();
-      return !lost.has(key);
+      // A signal to the unit reaches everything in it.
+      return !lost.has(key) && ![...foreign].some(pid => probe.inUnit?.(pid, scope.unit));
     }) : "gone";
     if (lost.has(key) || unverified || scopeState === "unverified"
-      || [...members.values()].some(member => alive(member) || (table?.has(member.pid) && !probe.identity(member.pid)))) result.unverified++;
+      // Another installation's child inside this tree is its own business. An
+      // identity recorded for both leaves this agent's end unproven.
+      || [...members.values()].some(member => foreign.has(member.pid) ? member.recorded
+        : alive(member) || (table?.has(member.pid) && !probe.identity(member.pid)))) result.unverified++;
     else if (members.size || scopeState === "stopped") result.stopped++;
   }));
   return result;
@@ -596,7 +665,8 @@ async function drainScope(scope, epoch, authorized) {
 export async function stopLauncherAgents(config, viewer, stopViewer) {
   const probe = processProbe();
   const before = await readRegistryEntries(config.stateDirectory, true);
-  const captured = probe ? agentSnapshot(before, config, probe, viewer).agents : new Map();
+  const first = probe ? agentSnapshot(before, config, probe, viewer) : null;
+  const captured = first?.agents ?? new Map();
   await stopViewer();
   const after = await readRegistryEntries(config.stateDirectory, true);
   if (!probe || after.state === "unreadable" || before.state === "read" && after.state === "missing") return { stopped: 0, unverified: 1 };
@@ -622,7 +692,7 @@ export async function stopLauncherAgents(config, viewer, stopViewer) {
       newer.unverified ||= agent.unverified;
     }
   }
-  return drainAgents(fresh.agents, probe, config.stateDirectory, versions);
+  return drainAgents(fresh.agents, probe, config, versions, [first.table, fresh.table]);
 }
 
 /**

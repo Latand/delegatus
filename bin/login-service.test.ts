@@ -5,8 +5,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { loginServiceHost, renderLoginService, runServiceCommand, serviceEnvironment, SERVICE_MARKER } from "./login-service.mjs";
 import { cliRuntimeHostConfig } from "./server-runtime.mjs";
-import { managerConfigHome } from "./service-manager.mjs";
-import { readStartIdentity } from "./self-update-supervisor.mjs";
+import { consumeRestartIntent, restartIntentFile, stopKeepsAgents } from "./restart-intent.mjs";
+import { managerConfigHome, serviceCommand } from "./service-manager.mjs";
+import { currentBootEpoch, readStartIdentity } from "./self-update-supervisor.mjs";
 import { detectWsl, detectWslKind } from "./wsl-environment.mjs";
 import { keepaliveScript } from "./wsl-service.mjs";
 
@@ -535,6 +536,51 @@ test.each(["linux", "darwin"] as const)("%s refuses a configuration restart for 
   expect(await f.run(["restart"])).toBe(1);
   expect(f.mutations()).toEqual([]);
   expect(readdirSync(dir)).toHaveLength(1);
+});
+
+for (const platform of ["linux", "darwin"] as const) for (const outcome of ["interrupted", "truncated", "refused"] as const) {
+  test(`${platform} restart keeps its intent when the manager client is ${outcome}`, async () => {
+    const f = fixture(platform);
+    expect(await f.run()).toBe(0);
+    f.manager.active = "active";
+    const config = cliRuntimeHostConfig(f.root, { env: f.host.env, home: f.home });
+    const dir = path.join(config.stateDirectory, "self-update");
+    mkdirSync(dir, { recursive: true });
+    const launcher = { pid: process.pid, startIdentity: readStartIdentity(process.pid), bootEpoch: currentBootEpoch() };
+    const record = path.join(dir, `launcher-${config.installId}.json`);
+    writeFileSync(record, JSON.stringify({ socket: config.socketPath, launcher }));
+    const answer = f.host.run;
+    const script = { interrupted: "echo submitted; kill -TERM $$", truncated: "head -c 70000 /dev/zero", refused: "exit 1" }[outcome];
+    f.host.run = async (command, args, options) => {
+      if (args.includes("restart") || args[0] === "bootout") return serviceCommand("/bin/sh", ["-c", script]);
+      const result = await answer(command, args, options);
+      return { ...result, stdout: args[0] === "list" ? `{ "PID" = ${process.pid}; }`
+        : args.includes("delegatus.service") ? `${result.stdout}MainPID=${process.pid}\n` : result.stdout };
+    };
+    expect(await f.run(["restart"])).toBe(1);
+    expect(consumeRestartIntent(restartIntentFile(record), launcher)?.reason).toBe(outcome === "refused" ? undefined : "configuration");
+  });
+}
+
+test("macOS stop declares a full stop to the launcher launchd boots out", async () => {
+  const f = fixture("darwin");
+  expect(await f.run()).toBe(0);
+  const config = cliRuntimeHostConfig(f.root, { env: f.host.env, home: f.home });
+  const dir = path.join(config.stateDirectory, "self-update");
+  mkdirSync(dir, { recursive: true });
+  const launcher = { pid: process.pid, startIdentity: readStartIdentity(process.pid), bootEpoch: currentBootEpoch() };
+  const record = path.join(dir, `launcher-${config.installId}.json`);
+  writeFileSync(record, JSON.stringify({ socket: config.socketPath, launcher }));
+  const answer = f.host.run;
+  let kept: boolean | undefined;
+  f.host.run = async (command, args, options) => {
+    if (args[0] === "bootout") kept = stopKeepsAgents(restartIntentFile(record), launcher, { launchd: () => true }).keep;
+    const result = await answer(command, args, options);
+    return args[0] === "list" ? { ...result, stdout: `{ "PID" = ${process.pid}; }` } : result;
+  };
+  expect(await f.run(["stop"])).toBe(0);
+  expect(kept).toBe(false);
+  expect(f.output.join("\n")).not.toContain("stop --all");
 });
 
 test("changing a running service rewrites and reloads without restarting it", async () => {

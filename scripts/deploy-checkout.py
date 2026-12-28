@@ -1418,6 +1418,10 @@ def command(args, cwd=None, timeout=10):
                 with contextlib.suppress(OSError):
                     stream.close()
         raise TimeoutError("command deadline") from None
+    if child.returncode < 0:
+        # The client died of a signal, so it reported nothing. What it
+        # submitted may still run, exactly as after a deadline.
+        raise TimeoutError("command interrupted")
     if child.returncode:
         # Subprocess output and arguments can contain paths or credentials.
         raise RuntimeError("command refused")
@@ -3149,9 +3153,12 @@ class Checkout:
             try:
                 self.command(["systemctl", "--user", "--no-block", "stop", self.unit])
             except RuntimeError:
-                # The manager returned a refusal. A timeout instead leaves the
-                # job unresolved and TERM may still reach the old launcher.
-                stop_pending = False
+                # A nonzero exit is a refusal once the manager shows no stop job
+                # on a unit still active; a client can also fail after it
+                # submitted the job. A timeout or a client killed by a signal
+                # leaves it unresolved, and TERM may still reach the launcher.
+                with contextlib.suppress(Exception):
+                    stop_pending = bool(self.jobs()) or self.active_state() != "active"
                 raise
             # The Viewer can admit a standalone merger between the final
             # census and systemd receiving the stop. Reconcile the durable

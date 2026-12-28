@@ -82,13 +82,16 @@ Ctrl-C, `delegatus service stop`, and removing the login service stop the
 installation's agents. The launcher logs how many agents it stopped.
 After changing the login service configuration, use `delegatus service restart`.
 It verifies the service manager PID against the running launcher before asking
-systemd or launchd to apply the change. A direct manager stop sends the same
-signal as a full shutdown.
+systemd or launchd to apply the change.
+On Linux `systemctl --user restart delegatus.service` keeps the agents too, and
+`systemctl --user stop` ends them: the launcher asks systemd which job sent the
+signal. launchd sends one signal for both, so on macOS a direct
+`launchctl bootout` keeps the agents. Stop them with `delegatus service stop`
+or `delegatus stop --all`.
 Viewer restarts and release handoffs preserve agent sessions. So does a
 service restart Delegatus issues itself, such as a deploy moving the service
 into its CPU slice: before it stops the unit, it writes a short-lived restart
-intent naming the exact launcher, and that launcher keeps its agents. Any
-other stop of the service stops them.
+intent naming the exact launcher, and that launcher keeps its agents.
 Agents that survive a crash appear in their usual board positions. The
 serving Viewer retires agents whose previous Viewer is gone once it verifies
 two hours of inactivity. `LLV_HOST_RETIREMENT_IDLE_HOURS` overrides the interval.

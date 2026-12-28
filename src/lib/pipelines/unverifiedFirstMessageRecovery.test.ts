@@ -22,7 +22,7 @@ beforeEach(() => setSystemTime(new Date(NOW)));
 afterEach(() => setSystemTime());
 
 type Evidence = "never-started" | "prompted-transcript" | "prompted-other-root" | "journal-turn"
-  | "missing-process" | "incomplete" | "missing-entry" | "wrong-launch" | "live-host" | "still-delivering" | "acknowledged" | "codex";
+  | "other-namespace" | "other-namespace-owner" | "other-namespace-survivor" | "missing-process" | "incomplete" | "missing-entry" | "wrong-launch" | "live-host" | "still-delivering" | "acknowledged" | "codex";
 
 let sessionSequence = 0;
 const sessionIdFor = (n: number) => ["70000000", "0000", "4000", "8000", String(n).padStart(12, "0")].join("-");
@@ -130,6 +130,25 @@ async function failUnverified(launch: Launch, receipt: SpawnReceipt, cwd: string
     else data.entries[Object.keys(data.entries)[0]!].structuredHostOperationId = "different-launch";
     fs.writeFileSync(file, JSON.stringify(data));
   }
+  if (evidence.startsWith("other-namespace")) {
+    // The same exited pid, recorded by a process in another PID namespace of
+    // this boot: nothing read here can prove that one gone.
+    const file = path.join(launch.root, "registry.json");
+    const data = JSON.parse(fs.readFileSync(file, "utf8"));
+    const elsewhere = { ...hostProcess, bootEpoch: hostProcess.bootEpoch!.replace(/:pidns:.*$/, ":pidns:pid:[1]") };
+    const entry = Object.values(data.entries)[0] as { hostExitProcess?: unknown; structuredTerminationSurvivors?: unknown;
+      structuredHost: { process?: unknown; exitProcess?: unknown } | null };
+    if (evidence === "other-namespace-owner") data.receipts[launchId].admissionOwner = elsewhere;
+    else if (evidence === "other-namespace-survivor") entry.structuredTerminationSurvivors = [elsewhere];
+    else {
+      const host = entry.structuredHost;
+      let moved = 0;
+      if (entry.hostExitProcess) { entry.hostExitProcess = elsewhere; moved++; }
+      for (const role of ["process", "exitProcess"] as const) if (host?.[role]) { host[role] = elsewhere; moved++; }
+      expect(moved).toBeGreaterThan(0);
+    }
+    fs.writeFileSync(file, JSON.stringify(data));
+  }
   return { artifactPath, messageId, sessionId };
 }
 
@@ -184,7 +203,8 @@ test("a turn starting during the read or a cancelled read never proves an unveri
   } finally { await launch.close(); }
 });
 
-for (const evidence of ["never-started", "prompted-transcript", "missing-process", "missing-entry", "wrong-launch", "incomplete"] as const) {
+for (const evidence of ["never-started", ...(process.platform === "linux"
+  ? ["other-namespace", "other-namespace-owner", "other-namespace-survivor"] as const : []), "prompted-transcript", "missing-process", "missing-entry", "wrong-launch", "incomplete"] as const) {
   test(`retry-stage after an unverified first message requires positive recipient exit proof (${evidence})`, async () => {
     const launch = environment();
     const h = harness();
@@ -239,6 +259,7 @@ for (const evidence of ["never-started", "prompted-transcript", "missing-process
         await tickPipelines([], h.ports);
         await engineModule.drainStageActivations(h.ports);
         expect(tries).toBe(1);
+        expect(row().runs[0]!.attempts).toHaveLength(1);
         expect(row().runs[0]!.attempts.at(-1)).toMatchObject({ launchId: original });
         expect(row().state).toBe("needs_decision");
       }

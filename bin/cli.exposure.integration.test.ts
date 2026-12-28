@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
@@ -655,7 +655,8 @@ setInterval(() => { if (existsSync(join(process.env.LLV_STATE_DIR, "bind-exit"))
     const agent = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
     children.add(agent);
     const identity = captureProcessIdentity(agent.pid!);
-    recordFixtureAgent(state, "claude", identity);
+    const launcherRecord = (await readdir(path.join(state, "self-update"))).map(name => /^launcher-([^/]+)\.json$/.exec(name)?.[1]).find(Boolean);
+    recordFixtureAgent(state, "claude", identity, launcherRecord);
     await writeFile(path.join(state, "bind-exit"), "exit");
     expect(await waitForExit(child, 10_000)).toBe(status);
     expect(processIdentityStatus(identity)).toBe(status === 0 ? "dead" : "alive");

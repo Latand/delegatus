@@ -6,16 +6,24 @@
    Before the issuer stops the unit, it writes this intent next to the launcher
    record, naming the launcher it is about to stop by pid, start identity and
    boot, with an expiry. A launcher that receives SIGTERM consumes an unexpired
-   intent that names exactly itself and stops without draining agents. Any
-   other SIGTERM, or an intent for another launcher, a reused pid or an
-   earlier boot, is a full stop. The issuer withdraws its own intent once the
+   intent that names exactly itself and stops without draining agents. An
+   intent for another launcher, a reused pid or an earlier boot is none.
+
+   Without an intent the service manager's own job decides (`stopKeepsAgents`):
+   `systemctl restart` keeps the agents and `systemctl stop` ends them. launchd
+   boots a job out the same way for both, so there an unmarked TERM keeps the
+   agents and `delegatus service stop` or `remove` writes a stop intent. Any
+   other SIGTERM is a full stop. The issuer withdraws its own intent once the
    stop has settled, so a stop it never delivered cannot linger as a restart.
    scripts/deploy-checkout.py writes the same record. */
 import { randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { launchdOwned, systemdTermination } from "./service-manager.mjs";
 
 export const RESTART_INTENT_KIND = "delegatus-service-restart-v1";
+/** The reason of an intent that declares a full stop. */
+export const SERVICE_STOP = "service-stop";
 
 /** The intent beside a launcher record: launcher-<id>.json → restart-intent-<id>.json. */
 export function restartIntentFile(recordFile) {
@@ -77,10 +85,19 @@ export function consumeRestartIntent(file, launcher, now = Date.now()) {
   return intent;
 }
 
+/** Whether a SIGTERM to `launcher` keeps its agents, and what said so. */
+export function stopKeepsAgents(file, launcher, { launchd = launchdOwned, systemd = systemdTermination } = {}) {
+  const intent = consumeRestartIntent(file, launcher);
+  if (intent) return { keep: intent.reason !== SERVICE_STOP, reason: intent.reason };
+  if (launchd()) return { keep: true, reason: "launchd" };
+  const job = systemd();
+  return { keep: job === "restart" || job === "unknown", reason: job === "unknown" ? "service manager did not answer" : "systemd" };
+}
+
 /** Losing the manager client does not cancel a job it already submitted. */
 export function managerOutcomeUnknown(error) {
-  return error?.killed === true || error?.code === "ETIMEDOUT" || error?.name === "TimeoutError"
-    || error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" || !!error?.signal;
+  return error?.killed === true || error?.code === "ETIMEDOUT" || ["TimeoutError", "AbortError"].includes(error?.name)
+    || ["ERR_CHILD_PROCESS_STDIO_MAXBUFFER", "ENOBUFS"].includes(error?.code) || !!error?.signal;
 }
 
 /** Preserve a timeout or interrupted client across the synchronous manager

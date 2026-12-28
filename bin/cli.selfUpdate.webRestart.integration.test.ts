@@ -7,7 +7,8 @@ import { expect, test } from "bun:test";
 import { captureProcessIdentity, processIdentityStatus } from "../src/lib/processIdentity";
 import { ownFixtureTree } from "../src/lib/testing/fixtureProcess";
 import { loginServiceHost, renderLoginService, runServiceCommand } from "./login-service.mjs";
-import { restartIntentFile, writeRestartIntent } from "./restart-intent.mjs";
+import { managerOutcomeUnknown, restartIntentFile, writeRestartIntent } from "./restart-intent.mjs";
+import { serviceCommand } from "./service-manager.mjs";
 import {
   BROKEN_HOST, RECORD_LINUX_FIXTURE_PROCESS, STUB_HOST, STUB_NEXT, availablePort, children, git, install, readRecord, recordFixtureAgent, registerSelfUpdateCleanup, release, request, served, socketAnswers, start, stateText, stopFixtureLauncher, trackFixtureProcesses, until,
 } from "./__fixtures__/cli-self-update";
@@ -581,6 +582,61 @@ test.skipIf(!["darwin", "linux"].includes(process.platform))("a service restart 
   expect(await settled).toEqual([0, null]);
   expect(running.output().match(/\[delegatus\] Stopped 1 agent\./g)).toHaveLength(1);
   expect(readFileSync(flushed, "utf8")).toBe("flushed");
+  expect(processIdentityStatus(identity)).toBe("dead");
+}, 60_000);
+
+test.if(process.platform === "linux")("a plain systemctl restart keeps the recorded agent, as does one whose client died, and systemctl stop ends it", async () => {
+  const fixture = install();
+  fixture.env.LLV_LANG = fixture.env.DELEGATUS_LANG = "en";
+  const jobs = path.join(fixture.root, "manager.jobs"), units = path.join(fixture.root, "manager.units");
+  const bin = path.join(fixture.root, "manager-bin");
+  mkdirSync(bin);
+  writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh
+case "$2" in
+  list-jobs) cat '${jobs}' ;;
+  show) case "$*" in *property=MainPID*) cat '${units}' ;; *) exit 1 ;; esac ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  Object.assign(fixture.env, { PATH: `${bin}:${fixture.env.PATH}`, INVOCATION_ID: "fixture", MANAGERPID: "2" });
+  let running = await start(fixture);
+  const installId = path.basename(readRecord(fixture.state).socket).slice("runtime-host-".length, -".sock".length);
+  const ready = path.join(fixture.root, "agent.ready");
+  const agent = spawn(process.execPath, ["-e", `
+    require("node:fs").writeFileSync(process.argv[1], "ready");
+    setInterval(() => {}, 1_000);
+  `, ready], { detached: true, stdio: "ignore" });
+  children.add(agent);
+  const identity = captureProcessIdentity(agent.pid!);
+  await until(() => existsSync(ready));
+  recordFixtureAgent(fixture.state, "codex", identity, installId);
+  /* systemd sends its TERM while the job is listed under its own type. */
+  const terminate = async (type: "restart" | "stop" | null) => {
+    writeFileSync(jobs, type ? `7 delegatus.service ${type} running\n` : "");
+    writeFileSync(units, `MainPID=${running.child.pid}\nId=delegatus.service\n`);
+    const settled = once(running.child, "close");
+    running.child.kill("SIGTERM");
+    expect(await settled).toEqual([0, null]);
+    return running.output();
+  };
+  const restarted = await terminate("restart");
+  expect(restarted).toContain("[delegatus] Service restart (systemd): agents keep running.");
+  expect(restarted).not.toContain("Stopped");
+  expect(processIdentityStatus(identity)).toBe("alive");
+
+  /* `delegatus service restart` whose systemctl submitted the job and died:
+     the TERM comes later, and nothing but the intent explains it. */
+  running = await start(fixture);
+  const intent = restartIntentFile(path.join(fixture.state, "self-update", `launcher-${installId}.json`));
+  writeRestartIntent(intent, readRecord(fixture.state).launcher, "configuration", 60_000);
+  const lost = await serviceCommand("/bin/sh", ["-c", "echo submitted; kill -TERM $$"]).then(() => null, error => error);
+  expect(lost).toMatchObject({ signal: "SIGTERM" });
+  if (!managerOutcomeUnknown(lost)) unlinkSync(intent);
+  expect(await terminate(null)).toContain("Service restart (configuration): agents keep running.");
+  expect(processIdentityStatus(identity)).toBe("alive");
+
+  running = await start(fixture);
+  expect(await terminate("stop")).toContain("[delegatus] Stopped 1 agent.");
   expect(processIdentityStatus(identity)).toBe("dead");
 }, 60_000);
 

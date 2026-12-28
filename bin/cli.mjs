@@ -1034,7 +1034,8 @@ async function stopAll(serverProcess, tailscaleProcess, runtimeHostSupervisor) {
 
 /* `serverRef.current` is whichever web process runs at shutdown: a
    self-update restart (#2007) replaces the one startup launched. A SIGTERM
-   is a full stop unless Delegatus itself declared it a service restart. */
+   is a full stop unless Delegatus declared it a service restart or the service
+   manager is restarting this launcher's unit (bin/restart-intent.mjs). */
 function installSignalHandlers(stopProcesses, restartRequested = () => false) {
   let stopping = null;
   const stop = (fullStop = false) => stopping ??= (async () => {
@@ -1341,7 +1342,7 @@ async function main() {
       }),
     },
   );
-  const { consumeRestartIntent, restartIntentFile } = await import("./restart-intent.mjs");
+  const { stopKeepsAgents, restartIntentFile } = await import("./restart-intent.mjs");
   // Register cleanup before starting the runtime host. Fatal startup errors and
   // terminal signals retire the same owned processes and cancel recovery.
   stopStartedProcesses = installSignalHandlers(async fullStop => {
@@ -1371,11 +1372,13 @@ async function main() {
       ? `Зупинено агентів: ${result.stopped}.${result.unverified ? ` Зупинку не підтверджено для ${result.unverified}.` : ""}`
       : `Stopped ${result.stopped} agent${result.stopped === 1 ? "" : "s"}.${result.unverified ? ` Could not verify shutdown for ${result.unverified}.` : ""}`;
     console.log(`[delegatus] ${text}`);
-    return result.unverified ? 1 : 0;
+    // The message names what is left. A failing status would make a service
+    // manager that restarts on failure bring Delegatus back after a stop.
+    return 0;
   }, () => {
-    const intent = consumeRestartIntent(restartIntentFile(selfUpdate.record), record.read().launcher);
-    if (intent) console.log(`[delegatus] ${LANG === "uk" ? `Перезапуск служби (${intent.reason}): агенти працюють далі.` : `Service restart (${intent.reason}): agents keep running.`}`);
-    return !!intent;
+    const { keep, reason } = stopKeepsAgents(restartIntentFile(selfUpdate.record), record.read().launcher);
+    if (keep) console.log(`[delegatus] ${LANG === "uk" ? `Перезапуск служби (${reason}): агенти працюють далі.` : `Service restart (${reason}): agents keep running.`}`);
+    return keep;
   });
   try {
     await runtimeHostSupervisor.start();

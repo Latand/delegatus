@@ -3,7 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { consumeRestartIntent, restartIntentFile, withdrawRestartIntent, writeRestartIntent } from "./restart-intent.mjs";
+import { consumeRestartIntent, managerOutcomeUnknown, restartIntentFile, SERVICE_STOP, stopKeepsAgents, withdrawRestartIntent, writeRestartIntent } from "./restart-intent.mjs";
+
+import { launchdOwned, serviceCommand, systemdTermination } from "./service-manager.mjs";
 
 const NOW = Date.parse("2026-12-19T10:00:00.000Z");
 const launcher = { pid: 4_242, startIdentity: "987654", bootEpoch: "linux:boot-a:pidns:pid:[1]" };
@@ -54,6 +56,69 @@ test("a malformed or foreign file is no intent", () => {
     fs.writeFileSync(file, body);
     expect(consumeRestartIntent(file, launcher, NOW)).toBeNull();
   }
+});
+
+test("an intent decides a TERM before the service manager's job does", () => {
+  const { file } = fixture();
+  const verdict = (launchd: boolean, job: "restart" | "stop" | "unknown" | null) =>
+    stopKeepsAgents(file, launcher, { launchd: () => launchd, systemd: () => job }).keep;
+  writeRestartIntent(file, launcher, "configuration", 60_000);
+  expect(verdict(false, "stop")).toBe(true);
+  // launchd reports nothing: an unmarked TERM is its restart, a declared stop is a stop.
+  expect(verdict(true, null)).toBe(true);
+  writeRestartIntent(file, launcher, SERVICE_STOP, 60_000);
+  expect(verdict(true, null)).toBe(false);
+  expect(verdict(false, "restart")).toBe(true);
+  expect(verdict(false, "unknown")).toBe(true);
+  expect(verdict(false, "stop")).toBe(false);
+  expect(verdict(false, null)).toBe(false);
+});
+
+test("launchd owns only the job it started itself", () => {
+  const job = { platform: "darwin" as const, env: { XPC_SERVICE_NAME: "org.delegatus.server" }, ppid: 1 };
+  expect(launchdOwned(job)).toBe(true);
+  expect(launchdOwned({ ...job, ppid: 400 })).toBe(false);
+  expect(launchdOwned({ ...job, env: { XPC_SERVICE_NAME: "application.terminal" } })).toBe(false);
+  expect(launchdOwned({ ...job, platform: "linux" })).toBe(false);
+});
+
+test.if(process.platform === "linux")("the systemd job that concerns the launcher's own unit names the reason for TERM", () => {
+  const { directory } = fixture();
+  const bin = path.join(directory, "bin");
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh
+[ "$1" = --user ] || exit 1
+case "$2" in
+  list-jobs) cat '${directory}/jobs' ;;
+  show) cat '${directory}/units' ;;
+esac
+`, { mode: 0o700 });
+  const ask = (type: string | null, overrides: Record<string, string | undefined> = {}, ids = { pid: 700, ppid: 600 }) => {
+    fs.writeFileSync(path.join(directory, "jobs"), `11 other.service stop running\n${type ? `12 fixture.service ${type} running\n` : ""}`);
+    fs.writeFileSync(path.join(directory, "units"), `MainPID=5\nId=other.service\n\nMainPID=${type ? 700 : 0}\nId=fixture.service\n`);
+    return systemdTermination({ env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, INVOCATION_ID: "a", MANAGERPID: "9", SYSTEMD_EXEC_PID: "700", ...overrides }, ...ids });
+  };
+  expect(ask("restart")).toBe("restart");
+  expect(ask("stop")).toBe("stop");
+  // A bootstrap forwards the signal of its unit to the launcher it started.
+  expect(ask("restart", {}, { pid: 701, ppid: 700 })).toBe("restart");
+  // Another unit's job, or none, says nothing about this launcher.
+  expect(ask("restart", {}, { pid: 702, ppid: 650 })).toBeNull();
+  expect(ask(null)).toBeNull();
+  // A shell below a service inherits its variables: only the process systemd started may assume a restart.
+  fs.rmSync(path.join(bin, "systemctl"));
+  fs.writeFileSync(path.join(bin, "systemctl"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  expect(ask("stop")).toBe("unknown");
+  expect(ask("stop", { SYSTEMD_EXEC_PID: "9" })).toBeNull();
+  expect(ask("stop", { INVOCATION_ID: undefined })).toBeNull();
+});
+
+test("a manager client that died, or whose reply was cut, leaves the outcome unknown; an exit code is an answer", async () => {
+  const run = (script: string) => serviceCommand("/bin/sh", ["-c", script]).then(result => result.code, error => managerOutcomeUnknown(error));
+  expect(await run("echo submitted; kill -TERM $$")).toBe(true);
+  expect(await run("head -c 70000 /dev/zero")).toBe(true);
+  expect(await run("exit 4")).toBe(4);
+  expect(await serviceCommand("/nonexistent/manager", []).catch(managerOutcomeUnknown)).toBe(false);
 });
 
 test("a launcher without a verifiable identity cannot be declared restarting", () => {
