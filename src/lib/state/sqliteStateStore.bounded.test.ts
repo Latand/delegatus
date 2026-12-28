@@ -422,7 +422,7 @@ test("controller candidate indexes backfill retained rows and follow peer writes
   type WorkRow = Row & { state: string; runs: unknown[]; remoteAction?: { state: string }; pendingReviewFlowCleanup?: string[];
     closeTeardown?: { phase: string }; closeReport?: { unconfirmed: string[]; stillRunning: string[] } };
   const selected: WorkRow = { key: "closed-launch", value: 1, state: "closed",
-    runs: [{ attempts: [{ launchId: "pending", state: "spawning", verdict: null }] }] };
+    runs: [{ attempts: [{ launchId: "pending", conversationId: "conversation_pending", state: "spawning", verdict: null }] }] };
   const other: WorkRow = { key: "parked", value: 2, state: "needs_decision", runs: [], remoteAction: { state: "pending" } };
   const rows: WorkRow[] = [selected, other, ...Array.from({ length: 2_000 }, (_, n) => ({ key: `retained-${n}`, value: n,
     state: "closed", runs: [{ attempts: [{ launchId: `settled-${n}`, state: "failed", verdict: null }] }] })),

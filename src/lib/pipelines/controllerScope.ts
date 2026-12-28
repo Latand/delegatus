@@ -19,7 +19,7 @@ export function controllerCloseBudget(id: string): CloseBudget | undefined {
 }
 export const controllerReferences = (id: string) => scope.getStore()?.references?.get(id);
 
-type GuardIndex = { version: 2; activation: Set<number>; survivor: Set<number>; membership: Set<string>; settled: Set<string>; working: Map<string, number[]>;
+type GuardIndex = { version: 3; helpers: Map<string, Set<number>>; activation: Set<number>; survivor: Set<number>; membership: Set<string>; settled: Set<string>; working: Map<string, number[]>;
   closeId?: string; closeCount: number; closedHosts: Map<string, number[]> };
 const closeTargetKey = (host: PipelineStageHostRef) => JSON.stringify([host.stageId, host.attempt, host.conversationId, host.agentPath, host.paneId ?? null]);
 type HostIdentity = Pick<PipelineStageHostRef, "conversationId" | "agentPath" | "paneId">;
@@ -29,8 +29,8 @@ const guardHost = globalThis as typeof globalThis & { __llvPipelineGuardIndexes?
 const guardIndexes = guardHost.__llvPipelineGuardIndexes ??= new WeakMap<Pipeline, GuardIndex>();
 /** Built once per immutable decoded revision, outside ordinary warmed phases. */
 export function indexControllerGuards(pipeline: Pipeline): void {
-  if (guardIndexes.get(pipeline)?.version === 2) return;
-  const index: GuardIndex = { version: 2, activation: new Set(), survivor: new Set(), membership: new Set(), settled: new Set(pipeline.terminalReap?.settledAttempts), working: new Map(),
+  if (guardIndexes.get(pipeline)?.version === 3) return;
+  const index: GuardIndex = { version: 3, helpers: new Map(), activation: new Set(), survivor: new Set(), membership: new Set(), settled: new Set(pipeline.terminalReap?.settledAttempts), working: new Map(),
     closeId: pipeline.closeTeardown?.id, closeCount: pipeline.closeTeardown?.hosts?.length ?? 0, closedHosts: new Map() };
   pipeline.closeTeardown?.hosts?.forEach((host, position) => {
     const key = closeTargetKey(host.target), positions = index.closedHosts.get(key) ?? [];
@@ -39,6 +39,11 @@ export function indexControllerGuards(pipeline: Pipeline): void {
   });
   pipeline.runs.forEach((run, r) => run.attempts.forEach((attempt, a) => {
     const position = r * 4294967296 + a + 1;
+    if (pendingHelper(attempt)) {
+      const helpers = index.helpers.get(run.stageId) ?? new Set<number>();
+      helpers.add(position);
+      index.helpers.set(run.stageId, helpers);
+    }
     if (attempt.activation) index.activation.add(position);
     if (attempt.unresolvedTermination) index.survivor.add(position);
     if (pipelineAttemptMayBeWorking(attempt)) for (const key of hostKeys(attempt)) {
@@ -88,6 +93,30 @@ export function controllerOffWindowGuard(pipeline: Pipeline, kind: "activation" 
   for (const ref of refs) if (positions.has(ref.position)) selected++;
   return positions.size > selected;
 }
+function pendingHelper(attempt: Pipeline["runs"][number]["attempts"][number]) {
+  return attempt.historical && (attempt.state === "spawning" || attempt.state === "running");
+}
+
+/** The selected helpers may have finished during reconciliation. Other
+ * windows still own their results. Adoption can also append a new tail. */
+export function stageHasPendingHelper(pipeline: Pipeline, stageId: string): boolean {
+  const run = pipeline.runs.find(run => run.stageId === stageId);
+  if (!run) return false;
+  const refs = controllerReferences(pipeline.id);
+  if (!refs) return run.attempts.some(pendingHelper);
+  indexControllerGuards(pipeline);
+  const helpers = guardIndexes.get(pipeline)!.helpers.get(stageId);
+  let selected = 0;
+  for (const ref of refs) {
+    if (ref.stageId !== stageId) continue;
+    if (helpers?.has(ref.position)) selected++;
+    const attempt = run.attempts[ref.attempt];
+    if (attempt && pendingHelper(attempt)) return true;
+  }
+  const tail = run.attempts.at(-1);
+  return (helpers?.size ?? 0) > selected || !!(tail && pendingHelper(tail));
+}
+
 /** An off-window round sharing this conversation, path or pane may still own
  * a turn. Selected attempts are mutable in this tick and are checked directly. */
 export function controllerOffWindowWorkingHost(pipeline: Pipeline, host: HostIdentity): boolean | undefined {

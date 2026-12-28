@@ -294,7 +294,7 @@ async function backgroundPark(h: ReturnType<typeof harness>) {
 }
 
 test("a turn that ends on a fenced fail while its background task runs stays open, and the verdict after the notification settles it", async () => {
-  const h = harness();
+  const h = harness(true);
   await runningStage(h);
 
   /* The 14b93cd8 shape: the capture starts in the background and the turn
@@ -571,7 +571,7 @@ test("a persistent monitor the agent keeps answering parks the lane at the whole
 });
 
 test("one orphan notification after a restart ends every task it lists, and the stage reports and settles", async () => {
-  const h = harness();
+  const h = harness(true);
   await runningStage(h);
 
   append(
@@ -631,7 +631,7 @@ test("a background task that already reported inside the turn does not hold it",
 });
 
 test("a monitor holds the stage through its event notices and releases it on its terminal one", async () => {
-  const h = harness();
+  const h = harness(true);
   await runningStage(h);
 
   append(
@@ -714,7 +714,7 @@ test("stage_report's production reader retires only the monitor named by a text-
 });
 
 test("stage_report refuses a verdict while a background task runs, records nothing, and accepts it once the task reports", async () => {
-  const h = harness();
+  const h = harness(true);
   await runningStage(h);
 
   append(records.backgroundStart(h.now() + 2_000));
