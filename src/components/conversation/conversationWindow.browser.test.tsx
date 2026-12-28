@@ -67,14 +67,15 @@ const senderFaults = (page: import("playwright-core").Page, whole = false, seen 
       if (text.textContent!.trim() && !text.parentElement!.closest("[data-message-sender], .tl-own-time, .tl-own-status, .sr-only, button")) words.push(...linesOf(text));
     }
     const box = body.getBoundingClientRect(), edge = box.left, time = end.getBoundingClientRect(), last = words.at(-1);
-    const start = (end.closest(".tl-own-status") ?? end).getBoundingClientRect().left;
+    // The dot, its gap and any retry action wrap with the delivery line.
+    const status = (end.closest(".tl-own-status") ?? end).getBoundingClientRect();
     if (last) {
       const drawn = words.reduce((count, line, at) => count + (at === 0 || line.top >= words[at - 1]!.bottom - 2 ? 1 : 0), 0);
       const beside = time.top < last.bottom - 2 && time.left >= last.right + 4 && time.left <= last.right + 28;
       /* A message cut at its beginning has the way to the rest of it in between. */
       const foot = Math.max(last.bottom, body.querySelector("[data-closes-above]")?.getBoundingClientRect().bottom ?? 0);
-      const under = time.top >= foot - 2 && time.top <= foot + 24 && Math.abs(start - edge) <= 1;
-      const room = last.right + 10 + time.width <= box.right;
+      const under = time.top >= foot - 2 && time.top <= foot + 24 && Math.abs(status.left - edge) <= 1;
+      const room = last.right + 10 + status.width <= box.right;
       if (!(sender && drawn > 1 ? under : beside || (!room && time.top >= last.bottom - 2)))
         fault(`${drawn} lines end at ${last.right}, ${last.bottom} and the time stands at ${time.left}, ${time.top}`);
     }
