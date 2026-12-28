@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AgentRegistry, normalizeRegistry, setAgentRegistryForTests } from "./registry";
-import { registryRowProjection, SqliteAgentRegistryStore } from "./sqliteRegistryStore";
+import { registryRowKeys, registryRowProjection, SqliteAgentRegistryStore } from "./sqliteRegistryStore";
 import { installRegistryArchive } from "./registryArchive";
 import { databaseFileIdentity, DatabaseReplacedError } from "@/lib/state/currentDatabase";
 import { backupsDue, runBackupPass } from "@/lib/state/durability";
@@ -391,6 +391,55 @@ for (const invalidFirst of [true,false]) {
   });
 }
 
+test("settling a delivery batches archive replay and keeps earlier delivery and owner views pinned", () => {
+  const { store } = fixture(1025);
+  const before = store.readOnlySnapshot().file;
+  const deliveries = [...registryRowKeys(before.heldDeliveries)];
+  const owners = [...registryRowKeys(before.deliveryOperationOwners)];
+  const id = "appended-delivery";
+  const operationId = "appended-operation";
+  const delivery = before.heldDeliveries["retention-delivery-0"]!;
+  const owner = before.deliveryOperationOwners[delivery.command.operationId]!;
+  const command = { ...delivery.command, operationId };
+  store.mutate(file => {
+    file.heldDeliveries[id] = { ...delivery, command, id, clientMessageId: id };
+    file.deliveryOperationOwners[operationId] = { ...owner, command, deliveryId: id, clientMessageId: id };
+  }, false);
+  const pending = store.readOnlySnapshot().file;
+  store.mutate(file => {
+    const at = "2026-10-04T00:00:00.000Z";
+    Object.assign(file.heldDeliveries[id]!, { state: "delivered", deliveredAt: at });
+    Object.assign(file.deliveryOperationOwners[operationId]!, { terminalState: "delivered", settledAt: at });
+  }, false);
+
+  // Count actual iterator results consumed by a synchronous snapshot.
+  // A yield per retained header alone would exceed this bound.
+  const replay = store as unknown as { refreshSnapshotSteps(): Generator<void, unknown> };
+  const refresh = replay.refreshSnapshotSteps.bind(store);
+  let steps = 0;
+  const probe = spyOn(replay, "refreshSnapshotSteps").mockImplementation(() => {
+    const iterator = refresh();
+    const next = iterator.next.bind(iterator);
+    iterator.next = () => { steps++; return next(); };
+    return iterator;
+  });
+  try {
+    const settled = store.readOnlySnapshot().file;
+    expect(registryRowKeys(before.heldDeliveries)).toEqual(deliveries);
+    expect(registryRowKeys(before.deliveryOperationOwners)).toEqual(owners);
+    expect(before.heldDeliveries[id]).toBeUndefined();
+    expect(before.deliveryOperationOwners[operationId]).toBeUndefined();
+    expect(pending.heldDeliveries[id]!.state).toBe("held");
+    expect(pending.deliveryOperationOwners[operationId]!.terminalState).toBeNull();
+    expect(registryRowKeys(settled.heldDeliveries)).toEqual([...deliveries, id]);
+    expect(registryRowKeys(settled.deliveryOperationOwners)).toEqual([...owners, operationId]);
+    expect(settled.heldDeliveries[id]!.state).toBe("delivered");
+    expect(settled.deliveryOperationOwners[operationId]!.terminalState).toBe("delivered");
+    expect(steps).toBeGreaterThan(0);
+    expect(steps).toBeLessThan(1024);
+  } finally { probe.mockRestore(); }
+}, 30_000);
+
 test("a peer observation preserves the warm writer source without walking cold keys", () => {
   const { filename,store,db } = fixture(2401);
   const reader = new SqliteAgentRegistryStore(filename,{ normalize: normalizeRegistry,
@@ -401,11 +450,11 @@ test("a peer observation preserves the warm writer source without walking cold k
   const warm = reader.snapshot();
   const cache = reader as unknown as {
     writerSnapshotCache: { source: object; stamp: string; rowCount: number };
-    coldViewCache: { coldKeys: Map<string, Set<string>> };
+    coldViewCache: { coldIds: Map<string, Map<string, number>> };
   };
   const { source, stamp, rowCount } = cache.writerSnapshotCache;
   expect(rowCount).toBeLessThan(8192);
-  const keys = cache.coldViewCache.coldKeys.get("receipts")!;
+  const keys = cache.coldViewCache.coldIds.get("receipts")!;
   expect(keys.size).toBeGreaterThan(2000);
   const visits = spyOn(keys,"has");
   try {
