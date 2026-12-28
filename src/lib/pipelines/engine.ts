@@ -14900,7 +14900,7 @@ async function replaceUnansweredStageLaunch(
   };
   if (!await stillUnanswered()) return false;
   if (sendPending()) return waitForProof("first-message delivery is still pending");
-  let host = await ports.conversationHostProcess?.(attempt.conversationId, { requireProcessEvidence: !!receipt.staged });
+  let host = await ports.conversationHostProcess?.(attempt.conversationId, receipt.staged ? { requireProcessEvidence: true } : undefined);
   if (host?.state === "unknown" && ports.conversationHostExited?.(attempt.conversationId, attempt.launchId) === true) {
     host = await ports.conversationHostProcess?.(attempt.conversationId);
   }

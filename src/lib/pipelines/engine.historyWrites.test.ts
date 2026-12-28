@@ -210,7 +210,10 @@ test.each(["resume", "close"] as const)("retaining a stopped receipt still allow
     expect(observation.arrivals()).toBe(1);
     const lane = loadPipelines()[0]!;
     expect(lane.state).toBe(action === "resume" ? "paused" : "closed");
-    if (action === "resume") expect(lane.runs[0]!.attempts[0]!.suspension?.resumeRequestedAt).toBe(lane.resumedAt);
+    if (action === "resume") {
+      expect(lane.resumedAt).toBeString();
+      expect(lane.resumedAt).toBe(lane.runs[0]!.attempts[0]!.suspension?.resumeRequestedAt);
+    }
   } finally { observation.db.close(); }
 });
 
