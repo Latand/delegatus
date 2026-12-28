@@ -121,6 +121,11 @@ function closeRow({ t, ports, ...input }: CardMenuInput, pipeline: Pipeline): Me
   return { id: "close", icon: CircleX, tone: "danger", label: t("kanban.pipelineAct.label.close", { title: "", stage: "" }), why: close.refusal ? t(`kanban.pipelineAct.refusal.${close.refusal}`) : t("kanban.pipelineAct.closeWhy"), disabled: input.busy(pipeline) !== null || close.refusal !== null, onSelect: () => ports.act(pipeline, { action: "close", stageId: close.stageId, stageName: null, expectedAttempt: close.attempt }) };
 }
 
+/** Only these lanes participate in the open track's task-wide action. */
+export function hasTrackControl(pipeline: Pipeline) {
+  return !pipelineEnded(pipeline) && pipeline.state !== "draft" && pipeline.state !== "needs_decision";
+}
+
 export function cardMenuGroups(input: CardMenuInput): MenuGroup[] {
   const { t, card, lead, ports } = input;
   /* The pipelines the closed card draws a chain for (`cardLanes`): one whose merge stopped is among them. */
@@ -158,7 +163,7 @@ export function cardMenuGroups(input: CardMenuInput): MenuGroup[] {
   groups.push({ id: "away", rows: last });
   if (input.unfolded) {
     // The open track already shows the stages and the task-wide control.
-    const visible = (row: MenuRow) => row.id !== "stages" && (several || (row.id !== "pause" && row.id !== "resume"));
+    const visible = (row: MenuRow) => row.id !== "stages" && (several || !lead || !hasTrackControl(lead) || (row.id !== "pause" && row.id !== "resume"));
     groups[0]!.rows = groups[0]!.rows.filter(visible);
   }
   return groups.filter((group) => group.rows.length);

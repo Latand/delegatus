@@ -998,9 +998,17 @@ export async function openEventDialog(page: Page, event: keyof typeof EVENT_DIAL
   }, { event, dialog: EVENT_DIALOGS[event], detail }, { polling: 50 });
 }
 
-/** The phone's whole-task screen for a board card: a tap opens the card in place, so the way there is the held finger's sheet, "Open the whole task". */
+/** The phone's whole-task screen for a board card: the title in an open track, or the held finger’s sheet in columns. */
 export async function openPhoneTask(page: Page, id: string, timeout = 20_000): Promise<void> {
-  await page.locator(`[data-phone-card="task:${id}"]`).first().dispatchEvent("contextmenu", undefined, { timeout });
+  const card = page.locator(`[data-phone-card="task:${id}"]`).first();
+  const title = page.locator(`[data-tracks] [data-opened="task:${id}"] h1 button`);
+  await card.or(title).first().waitFor({ timeout });
+  if (await title.count() || await card.locator(".track-hit").count()) {
+    if (!await title.count()) await card.locator(".track-hit").click({ timeout });
+    await title.click({ timeout });
+    return;
+  }
+  await card.dispatchEvent("contextmenu", undefined, { timeout });
   await page.locator('[data-phone-card-menu] [data-menu-row="openTask"]').click({ timeout });
 }
 

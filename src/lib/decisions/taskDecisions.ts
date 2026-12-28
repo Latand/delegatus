@@ -26,7 +26,7 @@ export type TaskDecision = Answer & (
 type FormRow = {
   review_id: string; question_id: string; question: string; options_json: string;
   form_revision: number | null; answered_by: Author; answered_at: string; outcome: string;
-  choice_json: string; comment: string | null; form_comment: string | null;
+  member_id: string | null; choice_json: string; comment: string | null; form_comment: string | null;
 };
 
 // Replay the same projection for rounds whose import has not reached the ledger.
@@ -35,10 +35,10 @@ const rounds = "SELECT value AS round, ?2 AS task_id, ?3 AS task_project FROM js
 const fields = `d.review_id, d.question_id, d.question, d.options_json, d.question_index,
   r.form_revision, r.answered_by, r.answered_at, r.outcome, r.choice_json, r.comment, r.form_comment, r.revision_key`;
 const forms = `WITH current AS (
-  SELECT ${fields} FROM (${decisionRowsSql(rounds)}) d
+  SELECT ${fields}, NULL AS member_id FROM (${decisionRowsSql(rounds)}) d
   JOIN (${revisionRowsSql(rounds, "'task'", "NULL")}) r ON r.decision_id = d.id
 ), history AS (
-  SELECT ${fields} FROM operator_decisions d JOIN operator_decision_revisions r ON r.decision_id = d.id
+  SELECT ${fields}, r.adopted_by_member_id AS member_id FROM operator_decisions d JOIN operator_decision_revisions r ON r.decision_id = d.id
   WHERE d.kind = 'form' AND d.task_id = ?2 AND d.project IN (SELECT value FROM json_each(?4))
 )
 SELECT * FROM history UNION ALL SELECT * FROM current WHERE revision_key NOT IN (SELECT revision_key FROM history)
@@ -54,8 +54,10 @@ export function taskDecisions(db: Database, task: BoardTask, projects: string[],
   for (const row of rows) {
     const round = sources.get(row.review_id);
     const { pipelineId, stageId, attempt } = round?.source ?? {};
-    const by = round?.decision?.at === row.answered_at ? round.decision.decidedBy : undefined;
-    const name = by?.kind === "member" && row.answered_by === "member" ? memberName(by.memberId) : undefined;
+    const decision = round?.decision;
+    const by = decision?.at === row.answered_at && (decision.revision ?? null) === row.form_revision ? decision.decidedBy : undefined;
+    const member = row.member_id ?? (by?.kind === "member" ? by.memberId : undefined);
+    const name = row.answered_by === "member" && member ? memberName(member) : undefined;
     const labels: string[] = JSON.parse(row.choice_json);
     result.push({
       kind: "form", reviewId: row.review_id, questionId: row.question_id, revision: row.form_revision,

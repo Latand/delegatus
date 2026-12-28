@@ -1,21 +1,45 @@
 import { laneQuestion } from "@/components/pipelines/laneQuestion";
-import type { TFunction } from "@/lib/i18n";
+import { laneMergeText, laneMergeWord } from "@/components/pipelines/pipelineBlockModel";
+import type { AttentionFormRef } from "@/lib/attention/routeTypes";
+import type { TaskDecision } from "@/lib/decisions/taskDecisions";
+import type { Locale, TFunction } from "@/lib/i18n";
 import { stageResultLine } from "@/lib/pipelines/answers";
 import { laneStopKind } from "@/lib/pipelines/laneStop";
 import type { Pipeline, PipelineStage, PipelineStageAttempt } from "@/lib/pipelines/types";
 import { stageFindingFromText } from "@/lib/pipelines/verdict";
+import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
 import { conversationFrameRole, type FrameRole } from "@/lib/roleFrames";
 import type { FileEntry } from "@/lib/types";
-import { laneStopWhy } from "./cardState";
+import { laneState, laneStopWhy } from "./cardState";
 import { silentRecord, type KanbanCard, type KanbanPipeline } from "./kanbanModel";
 import { laneChain, sentBackTo } from "./laneChain";
 import { sameName } from "./taskWork";
 
 export type Group = "asks" | "work" | "stands" | "waits" | "new" | "done" | "later";
+/** A routed wait belongs to its form, even when several lanes name it. */
+export function trackQuestions(card: KanbanCard) {
+  const forms: AttentionFormRef[] = [];
+  const questions = [];
+  const task = card.task;
+  const review = task?.prototypeReview;
+  if (task && review?.waitingReviewId && !review.elsewhere && prototypeWaitsOnOperator(review, task)) {
+    forms.push({ taskId: task.id, reviewId: review.waitingReviewId });
+  }
+  for (const { pipeline } of card.pipelines) {
+    if (pipeline.state !== "needs_decision" && !pipeline.attentionRoute) continue;
+    const { owner, route, answer } = laneState(pipeline);
+    if (owner !== "you") continue;
+    const form = route?.form;
+    if (form && !forms.some(row => row.reviewId === form.reviewId)) forms.push(form);
+    const question = answer === "question" && laneQuestion(pipeline);
+    if (question) questions.push(question);
+  }
+  return { forms, questions };
+}
+
 export function groupOf(card: KanbanCard, today: number): Group {
-  const review = card.task?.prototypeReview;
-  if (review?.waitingReviewId && !review.waitingDismissal && !review.elsewhere) return "asks";
-  if (card.pipelines.some(({ pipeline }) => laneQuestion(pipeline))) return "asks";
+  const { forms, questions } = trackQuestions(card);
+  if (forms.length || questions.length) return "asks";
   switch (card.motion.key) {
     case "needs-you": return "asks";
     case "working": return "work";
@@ -58,12 +82,12 @@ export function headline(card: KanbanCard) {
 
 export function queueLine(t: TFunction, card: KanbanCard, group: Group) {
   const task = card.task;
-  const form = task?.prototypeReviews?.find(round => !round.decision && round.id === task.prototypeReview?.waitingReviewId);
-  const review = task?.prototypeReview;
-  const question = card.pipelines.map(({ pipeline }) => laneQuestion(pipeline)).find(Boolean);
   if (group === "asks") {
-    if (review?.waitingReviewId && !review.waitingDismissal && !review.elsewhere)
-      return { line: form?.questions?.[0]?.text ?? review.title, since: form?.createdAt ?? review.createdAt };
+    const { forms: [form], questions: [question] } = trackQuestions(card);
+    const review = task?.prototypeReview;
+    if (form && form.reviewId === review?.waitingReviewId)
+      return { line: review.firstQuestion ?? review.title, since: review.createdAt };
+    if (form) return { line: t("cardState.you.plain") };
     return { line: question?.text ?? task?.hold?.note, since: question?.askedAt ?? task?.hold?.since };
   }
   if (group !== "stands") return {};
@@ -74,13 +98,34 @@ export function queueLine(t: TFunction, card: KanbanCard, group: Group) {
     const stop = laneStopKind(pipeline);
     if (!stop) continue;
     if (stop.kind === "review") {
-      const count = pipeline.runs.flatMap(run => run.attempts).filter(a => a.state === "failed" && !a.historical).length;
+      const review = pipeline.runs.find(run => run.stageId === stop.stageId);
+      const count = review?.attempts.filter(a => !a.historical && sentBackTo(pipeline, review.stageId, a.n)).length;
       if (count) return { line: t("tracks.returns", { count }), since };
     }
     return { line: laneStopWhy(t, pipeline, stop, true), since };
   }
   const key = card.motion.reason === "silent" ? "quiet" : card.motion.reason === "paused" ? "paused" : "unknown";
   return { line: t(`tracks.${key}`), since };
+}
+
+export function trackLaneState(t: TFunction, pipeline: Pipeline, now: number, locale: Locale) {
+  const merge = laneMergeWord(pipeline);
+  if (merge) return { state: merge, text: merge === "merged" ? t("tracks.merged") : laneMergeText(t, pipeline, now, locale) };
+  const state = pipeline.state === "completed" ? "passed" : pipeline.state === "paused" ? "paused"
+    : laneStopKind(pipeline) || pipeline.state === "closed" ? "stopped" : "run";
+  return { state, text: t(`tracks.${state}`) };
+}
+
+export function decisionWords(t: TFunction, row: TaskDecision) {
+  const who = row.author === "operator" ? t("tracks.you")
+    : row.author === "member" ? (row.kind === "form" && row.memberName) || t("externalRelay.answers.role.member")
+    : t(`tracks.${row.author}`);
+  const choice = row.choice || (row.kind === "form"
+    ? row.outcome === "rejected" ? t("proto.rejected")
+      : row.outcome === "skipped" || row.outcome === "form-skipped" ? t("decisions.answered.skipped")
+      : row.comment
+    : row.answer);
+  return { who, choice };
 }
 
 export interface Agent {

@@ -8,10 +8,13 @@ import { initialDraft, saveDecisionDraft, useStoredDecisionDraft } from "@/compo
 import type { LaneQuestion } from "@/components/pipelines/laneQuestion";
 import { useLaneAnswer } from "@/components/pipelines/LaneQuestionForm";
 import { CardPrototypeButton } from "@/components/prototypeReview/PrototypeReviewButton";
+import { openPrototypeReview } from "@/hooks/usePrototypeReview";
+import type { AttentionFormRef } from "@/lib/attention/routeTypes";
 import { useLocale } from "@/lib/i18n";
 import { normalizePrototypeAnswers } from "@/lib/prototypeReview/questions";
 import type { OperatorDecisionView } from "@/lib/prototypeReview/types";
 import type { FrameRole } from "@/lib/roleFrames";
+import { formAnswerTarget } from "./cardState";
 import type { KanbanCard } from "./kanbanModel";
 import { duration, titleOf } from "./trackModel";
 
@@ -25,7 +28,8 @@ function Asks({ role, phone, since, tooltip, children }: { role: FrameRole; phon
 /** A longer question is set as reading text: at the size of a heading it would fill the panel. */
 const longText = (text: string) => text.length > 160 || undefined;
 
-function Form({ round, read, card, now, phone }: {
+function Form({ round, read, card, now, phone, fallback }: {
+  fallback: ReactNode;
   round: OperatorDecisionView; read: ReturnType<typeof useOperatorDecisions>; card: KanbanCard; now: number; phone: boolean;
 }) {
   const { t } = useLocale();
@@ -41,7 +45,7 @@ function Form({ round, read, card, now, phone }: {
   try { normalizePrototypeAnswers(questions, answers, comment); } catch { valid = false; }
   const pictures = single && first && !first.multiple && first.options.length === round.variants.length && first.options.length <= 2
     && round.variants.every((v, index) => v.number === index + 1 && v.frames[0]?.image.available && v.frames[0].image.url);
-  if (!first || draft.reject || round.nativeAssociationState) return <CardPrototypeButton task={card.task!} title={titleOf(card)} />;
+  if (!first || draft.reject || round.nativeAssociationState) return fallback;
   return <form className="op-ask" onSubmit={event => {
     event.preventDefault();
     if (valid) void read.answer(round.id, { chosen: draft.chosen, answers, comment }, round);
@@ -57,10 +61,9 @@ function Form({ round, read, card, now, phone }: {
         </button>)}
       <div className="op-rows"><DecisionQuestions questions={questions} answers={answers} open boxed={false} heading={!single} onSelect={select} /></div>
     </div>
-    {round.variants.length > 0 && !pictures && <CardPrototypeButton task={card.task!} title={titleOf(card)} />}
+    {round.variants.length > 0 && !pictures && fallback}
     <div className="op-send">
       <input placeholder={t("tracks.own")} aria-label={t("tracks.own")} value={comment}
-        onFocus={() => { if (single && first.other && !answers[0]?.other) select(first.id, "other"); }}
         onChange={event => saveDecisionDraft(round, { ...draft, comment: event.target.value })} />
       <button type="submit" className="op-main" disabled={!valid}>{t("tracks.answer")}</button>
     </div>
@@ -68,11 +71,15 @@ function Form({ round, read, card, now, phone }: {
   </form>;
 }
 
-export function TrackQuestion({ card, now, phone }: { card: KanbanCard; now: number; phone: boolean }) {
+export function TrackQuestion({ card, form, now, phone }: { card: KanbanCard; form: AttentionFormRef; now: number; phone: boolean }) {
+  const { t } = useLocale();
   const read = useOperatorDecisions(card.project, true);
-  const round = read.decisions?.find(r => r.id === card.task?.prototypeReview?.waitingReviewId && r.taskId === card.task.id && !r.decision);
-  if (!round) return read.failed && card.task ? <CardPrototypeButton task={card.task} title={titleOf(card)} /> : null;
-  return <Form key={round.id} round={round} read={read} card={card} now={now} phone={phone} />;
+  const round = read.decisions?.find(r => r.id === form.reviewId && r.taskId === form.taskId && !r.decision);
+  const fallback = card.task && card.task.prototypeReview?.waitingReviewId === form.reviewId
+    ? <CardPrototypeButton task={card.task} title={titleOf(card)} />
+    : <button type="button" className="op-main" onClick={() => openPrototypeReview(formAnswerTarget({ kind: "form", title: null, ...form }, card.project))}>{t("tracks.answer")}</button>;
+  if (!round) return read.failed ? fallback : null;
+  return <Form key={round.id} round={round} read={read} card={card} now={now} phone={phone} fallback={fallback} />;
 }
 
 /** The question a stage stopped on. The answer goes to the stage itself, by the same guarded request as everywhere else. */

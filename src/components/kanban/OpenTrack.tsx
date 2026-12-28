@@ -8,7 +8,6 @@ import { browserFetch } from "@/components/laneReview/client";
 import { LaneReviewSheet } from "@/components/laneReview/LaneReviewSheet";
 import { useLaneChanges } from "@/components/laneReview/useLaneChanges";
 import { stageConversationFile } from "@/components/pipelines/cloudConversation";
-import { laneQuestion } from "@/components/pipelines/laneQuestion";
 import { attemptConversation } from "@/components/pipelines/pipelineModel";
 import { TaskIconGlyph } from "@/components/tasks/TaskIcon";
 import { WorkLinkChip } from "@/components/workLinks/WorkLinkChips";
@@ -17,16 +16,15 @@ import { usePipelineFullRecord } from "@/hooks/useFiles";
 import type { TaskDecision } from "@/lib/decisions/taskDecisions";
 import { useLocale } from "@/lib/i18n";
 import { isCloudConversationPath } from "@/lib/pipelines/cloudStage";
-import { laneStopKind } from "@/lib/pipelines/laneStop";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { AlbumPage } from "@/lib/taskAlbum/album";
 import { displayTaskIcon } from "@/lib/tasks/taskIconSuggest";
 import type { FileEntry } from "@/lib/types";
-import type { LaneAct } from "./cardMenu";
+import { hasTrackControl, type LaneAct } from "./cardMenu";
 import { summarizePipeline, type KanbanCard, type KanbanPipeline } from "./kanbanModel";
 import { AskButton } from "./OpenedCard";
 import { pipelineActionOptions, pipelineEnded } from "./stagesModel";
-import { duration, groupOf, headline, laneName, queueLine, titleOf, trackSteps, type Step } from "./trackModel";
+import { decisionWords, duration, groupOf, headline, laneName, queueLine, titleOf, trackLaneState, trackQuestions, trackSteps, type Step } from "./trackModel";
 import { StageQuestion, TrackQuestion } from "./TrackQuestion";
 
 const TrackTalk = lazy(() => import("./TrackTalk"));
@@ -49,31 +47,59 @@ type Frame = { pipelineId: string; stageId: string; attempt: number; src: string
 type Records = { decisions: TaskDecision[]; frames: Frame[] };
 const EMPTY: Records = { decisions: [], frames: [] };
 
-function useTrackRecords(card: KanbanCard): Records {
-  const [records, set] = useState<{ key: string; value: Records }>();
+function withPictures(reports: Frame[], album?: AlbumPage) {
+  const frames = [...reports];
+  const seen = new Set(frames.map(f => JSON.stringify([f.pipelineId, f.stageId, f.attempt, f.src])));
+  for (const { source: { stage }, src } of album?.items ?? []) {
+    if (!stage) continue;
+    const key = JSON.stringify([stage.pipelineId, stage.stageId, stage.attempt, src]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    frames.push({ ...stage, src });
+  }
+  return frames;
+}
+
+async function readRecord<T>(id: string, part: string, signal: AbortSignal): Promise<T | undefined> {
+  try {
+    const response = await fetch(`/api/tasks/${encodeURIComponent(id)}/${part}`, { cache: "no-store", signal });
+    if (response.ok) return await response.json();
+  } catch { /* Optional evidence. A failed read must never reuse another task's rows. */ }
+}
+
+function useTrackRecords(card: KanbanCard, stageOpen: boolean): Records {
+  const [records, set] = useState<{ key: string; value: Records; cursor?: string | null }>();
   const id = card.task?.id;
   const key = JSON.stringify([card.project, id, card.task?.updatedAt, card.task?.prototypeReview, ...card.pipelines.map(({ pipeline: p }) =>
     [p.id, p.state, p.boardRevision, p.decisionAnswers?.length, p.runs.map(r => [r.attempts.length, r.attempts.at(-1)?.completedAt])])]);
   useEffect(() => {
     if (!id) return;
     const stop = new AbortController();
-    const read = async <T,>(part: string): Promise<T | undefined> => {
-      try {
-        const response = await fetch(`/api/tasks/${encodeURIComponent(id)}/${part}`, { cache: "no-store", signal: stop.signal });
-        if (response.ok) return await response.json();
-      } catch { /* Optional evidence. A failed read must never reuse another task's rows. */ }
-    };
-    void Promise.all([read<Records>("decisions"), read<Records>("picture?stages=1"), read<AlbumPage>("album?limit=200")]).then(([history, reports, album]) => {
+    void Promise.all([
+      readRecord<Records>(id, "decisions", stop.signal),
+      readRecord<Records>(id, "picture?stages=1", stop.signal),
+      readRecord<AlbumPage>(id, "album?limit=200", stop.signal),
+    ]).then(([history, reports, album]) => {
       if (stop.signal.aborted) return;
-      const frames = [...(reports?.frames ?? [])];
-      for (const item of album?.items ?? []) {
-        const at = item.source.stage;
-        if (at && !frames.some(f => f.src === item.src && f.pipelineId === at.pipelineId && f.stageId === at.stageId && f.attempt === at.attempt)) frames.push({ ...at, src: item.src });
-      }
-      set({ key, value: { decisions: history?.decisions ?? [], frames } });
+      const frames = withPictures(reports?.frames ?? [], album);
+      set({ key, value: { decisions: history?.decisions ?? [], frames }, cursor: album?.nextCursor });
     });
     return () => stop.abort();
   }, [id, key]);
+  // Older conversation pictures are needed only when a stage opens.
+  const cursor = records?.key === key ? records.cursor : null;
+  useEffect(() => {
+    if (!id || !stageOpen || !cursor) return;
+    const stop = new AbortController();
+    void readRecord<AlbumPage>(id, `album?limit=200&cursor=${encodeURIComponent(cursor)}`, stop.signal).then(page => {
+      if (!page || stop.signal.aborted) return;
+      set(held => held?.key === key && held.cursor === cursor ? {
+        key, value: { ...held.value, frames: withPictures(held.value.frames, page) },
+        cursor: Number(page.nextCursor) > Number(cursor) ? page.nextCursor : null,
+      } : held);
+    });
+    return () => stop.abort();
+  }, [id, key, stageOpen, cursor]);
   return records?.key === key ? records.value : EMPTY;
 }
 
@@ -96,10 +122,10 @@ function Links({ pipeline }: { pipeline: Pipeline }) {
 function Decided({ row, size, compact }: { row: TaskDecision; size: number; compact?: boolean }) {
   const { t, locale } = useLocale();
   const role = row.author === "seat" ? "orchestrator" : row.author === "legatus" ? "legatus" : null;
-  const who = row.author === "operator" ? t("tracks.you") : row.author === "member" ? row.kind === "form" && row.memberName || t("tracks.you") : t(`tracks.${row.author}`);
-  const face = <span className="op-who" aria-label={who} title={who} role="img" data-by={role ?? "you"} style={{ "--s": size + "px" } as CSSProperties}>
+  const { who, choice: words } = decisionWords(t, row);
+  const face = <span className="op-who" aria-label={who} title={who} role="img" data-by={role ?? (row.author === "operator" ? "you" : row.author)} style={{ "--s": size + "px" } as CSSProperties}>
     {role ? <RoleAvatar role={role} size={size} /> : <User aria-hidden />}</span>;
-  const choice = <b title={row.kind === "stage" ? row.answer : row.comment ?? row.choice}>{row.choice || row.kind === "form" && row.comment}</b>;
+  const choice = <b title={row.kind === "stage" ? row.answer : row.comment ?? words ?? undefined}>{words}</b>;
   return compact ? <span className="op-choice">{face}{choice}</span> : <div className="op-decided">
     {face}<div><p>{row.question}</p>{choice}<small>{who} <time dateTime={row.at}>{new Date(row.at).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", hour12: false })}</time></small></div>
   </div>;
@@ -173,7 +199,7 @@ interface View {
 
 function Way({ view, summary, records }: { view: View; summary: KanbanPipeline; records: Records }) {
   const { card, stageKey, show, phone, ports, now } = view;
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
   const whole = usePipelineFullRecord(summary.pipeline.id, !!summary.pipeline.omitted?.texts);
   const lane = useMemo(() => summary.pipeline.omitted?.texts && whole.pipeline && whole.pipeline.id === summary.pipeline.id
     ? summarizePipeline(whole.pipeline) : summary, [summary, whole.pipeline]);
@@ -187,9 +213,8 @@ function Way({ view, summary, records }: { view: View; summary: KanbanPipeline; 
   const open = !folds || expanded;
   const single = steps.length === 1;
   const name = laneName(card, pipeline);
-  const state = pipeline.merge?.state === "merged" ? "merged" : pipeline.state === "completed" ? "passed"
-    : pipeline.state === "paused" ? "paused" : laneStopKind(pipeline) || over ? "stopped" : "run";
-  const Glyph = silent ? VolumeX : state === "merged" ? GitMerge : state === "passed" ? Check : state === "run" ? null : Pause;
+  const { state, text } = trackLaneState(t, pipeline, now, locale);
+  const Glyph = silent ? VolumeX : state === "merged" ? GitMerge : state === "passed" ? Check : ["run", "merging", "updating"].includes(state) ? null : Pause;
   const decisions = records.decisions.filter(d => d.pipelineId === pipeline.id && steps.some(s => s.stage.id === d.stageId));
   const asked = (step: Step) => decisions.filter(row => {
     const attempts = steps.filter(s => s.stage.id === row.stageId);
@@ -212,7 +237,7 @@ function Way({ view, summary, records }: { view: View; summary: KanbanPipeline; 
   return <>
     {!(phone && selected) && <section className="o2-lane" data-single={single || undefined} data-lane={pipeline.id}>
       <header><span className="op-lane">{name && <h2 title={pipeline.task}>{name}</h2>}
-        <span className="op-state">{Glyph ? <Glyph aria-hidden /> : <i aria-hidden />}{silent?.quiet ? t("tracks.silent", { time: silent.quiet }) : t(`tracks.${state}`)}</span>
+        <span className="op-state">{Glyph ? <Glyph aria-hidden /> : <i aria-hidden />}{silent?.quiet ? t("tracks.silent", { time: silent.quiet }) : text}</span>
       </span>{!selected && links}
         {folds && <button type="button" className="cb-fold" aria-expanded={open} aria-label={t("tracks.stages")} onClick={() => toggle(!open)}><ChevronDown aria-hidden /></button>}
       </header>
@@ -251,13 +276,13 @@ function Way({ view, summary, records }: { view: View; summary: KanbanPipeline; 
 export function OpenTrack(view: View & { projectName?: string; style: CSSProperties }) {
   const { t } = useLocale();
   const { card, phone, stageKey, ports, now, show } = view;
-  const records = useTrackRecords(card);
+  const records = useTrackRecords(card, !!stageKey);
   const title = titleOf(card);
   const summary = headline(card);
   const lanes = card.pipelines.filter(lane => !stageKey || stageKey.startsWith(lane.pipeline.id + ":"))
     .sort((a, b) => a.pipeline.createdAt.localeCompare(b.pipeline.createdAt));
   const loose = records.decisions.filter(row => !lanes.some(({ pipeline }) => pipeline.id === row.pipelineId && pipeline.stages.some(stage => stage.id === row.stageId)));
-  const live = card.pipelines.map(lane => lane.pipeline).filter(p => !pipelineEnded(p) && p.state !== "draft" && p.state !== "needs_decision");
+  const live = card.pipelines.map(lane => lane.pipeline).filter(hasTrackControl);
   const resume = live.every(p => p.state === "paused");
   const action = resume ? "resume" : "pause";
   const hold = () => {
@@ -277,7 +302,7 @@ export function OpenTrack(view: View & { projectName?: string; style: CSSPropert
   const age = done ? duration(t, card.task?.doneAt, now) : null;
   const group = groupOf(card, now);
   const reason = !lanes.length && group === "stands" ? queueLine(t, card, group).line : null;
-  const review = card.task?.prototypeReview;
+  const { forms, questions } = trackQuestions(card);
   return <div className="o2 cb-tile-host" role="region" tabIndex={-1} aria-label={title} onKeyDown={event => {
       if (event.target !== event.currentTarget) return;
       if (event.key === "Enter" || event.key === " ") { event.preventDefault(); ports.close(); }
@@ -297,11 +322,8 @@ export function OpenTrack(view: View & { projectName?: string; style: CSSPropert
       {(reason || summary) && !stageKey && <p className="op-summary">{reason || summary}</p>}</div>
       {!phone && controls}
     </header>}
-    {!stageKey && review?.waitingReviewId && !review.waitingDismissal && !review.elsewhere && <TrackQuestion card={card} now={now} phone={phone} />}
-    {!stageKey && lanes.map(({ pipeline }) => {
-      const q = laneQuestion(pipeline);
-      return q && <StageQuestion key={pipeline.id} question={q} now={now} phone={phone} />;
-    })}
+    {!stageKey && forms.map(form => <TrackQuestion key={form.reviewId} form={form} card={card} now={now} phone={phone} />)}
+    {!stageKey && questions.map(q => <StageQuestion key={`${q.pipelineId}:${q.stage.id}:${q.attempt}`} question={q} now={now} phone={phone} />)}
     {!card.pipelines.length && card.description && <p className="op-about">{card.description}</p>}
     {lanes.map(lane => <Way key={lane.pipeline.id} view={view} summary={lane} records={records} />)}
     {!stageKey && loose.map((row, i) => <Decided key={i} row={row} size={34} />)}

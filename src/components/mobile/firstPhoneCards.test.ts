@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 
+import { withPrototypeReviewSummaries } from "@/lib/prototypeReview/read";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { BoardTask, TaskStatus } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
@@ -125,4 +126,17 @@ test("the first Tracks rows reserve a long title in full and leave the seat to t
   const preview = firstPhoneCards({ tasks: [task("long", "inbox", { text: title })], files: [file], pipelines: [], flows: [] },
     "fixture", "assigned", { paths: [file.path], conversationIds: [], previous: { paths: [], conversationIds: [] } }, NOW, "en");
   expect(preview.tracks!.flatMap(group => group.rows).map(row => row.title)).toEqual([title]);
+});
+
+test("the first phone track previews only the first question from the operator summary", () => {
+  const waiting = task("layout", "assigned", { prototypeReviews: [{
+    id: "layout-form", taskId: "layout", project: "fixture", title: "Layout", createdAt: ago(20),
+    source: { conversationId: null }, publicationKey: "layout", inputDigest: "layout", variants: [],
+    questions: [{ id: "side", text: "Which side should the menu use?", options: [{ label: "Left", recommended: true }, { label: "Right" }] },
+      { id: "position", text: "How high?", options: [{ label: "Top", recommended: true }] }],
+  }] });
+  const tasks = withPrototypeReviewSummaries([waiting], new Map());
+  const preview = firstPhoneCards({ tasks, files: [], pipelines: [], flows: [] }, "fixture", "assigned", null, NOW, "en");
+  expect(preview.tracks?.[0]?.rows[0]?.line).toBe("Which side should the menu use?");
+  expect(JSON.stringify(preview)).not.toContain("How high?");
 });

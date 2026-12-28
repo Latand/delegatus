@@ -28,8 +28,12 @@ test("task decisions interleave revisions with stages and withhold unrelated and
     putRow(db, "tasks", "t:task", task);
     const list = read();
     expect(list.map(row => row.choice)).toEqual(["Existing review", "Desktop, Phone", "Go ahead.", "New window", "Desktop, Phone"]);
+    expect(list.slice(0, 2).map(row => [row.author, "memberName" in row])).toEqual([["member", false], ["member", false]]);
     expect(list[2]).toMatchObject({ author: "seat", stageId: "check", answer: "Go ahead. Keep both." });
     expect(list[3]).toMatchObject({ author: "member", memberName: "Member", stageId: "build", attempt: 2 });
+    db.query("INSERT INTO operator_decision_revisions (revision_key, decision_id, source, answered_by, answered_via, outcome, choice_json, answered_at, recorded_at, adopted_by_member_id) SELECT 'adopted', id, 'adoption', 'member', 'viewer', 'skipped', '[]', ?1, ?1, 'past' FROM operator_decisions WHERE question_id = 'place'").run(at(5));
+    const adopted = taskDecisions(db, task, [task.project], [], new Set(), id => id === "past" ? "Former member" : undefined);
+    expect(adopted.at(-1)).toMatchObject({ author: "member", memberName: "Former member", outcome: "skipped" });
     expect(JSON.stringify(list)).not.toContain("private");
     expect(taskDecisions(db, { ...task, project: "other" }, ["other"], [], new Set(), () => undefined)).toEqual([]);
   } finally {

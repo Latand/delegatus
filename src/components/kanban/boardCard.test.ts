@@ -166,6 +166,9 @@ test("an open track keeps actions which are absent from its header and stage lis
   expect(closed).toContain("pause");
   expect(closed).toContain("stages");
   expect(actions(true)).toEqual(closed.filter(action => action !== "pause" && action !== "stages"));
+  of.pipelines[0]!.pipeline.state = "needs_decision";
+  expect(actions(true)).toContain("pause");
+  expect(actions(true)).toEqual(actions(false).filter(action => action !== "stages"));
 });
 
 test("a task with no conversation starts its first agent from the card's menu, and any other from the large window", () => {

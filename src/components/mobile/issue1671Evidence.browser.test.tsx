@@ -4329,12 +4329,12 @@ describe("cold board", () => {
   interface Fill { expandedSaved: boolean; scrolls: Set<string>; flush: () => void; first: Element[]; log: Array<{ assigned: number; kept: boolean }>; release: () => void }
   type FillWindow = { fill: Fill };
   /** A phone on a board of three long columns, held at its first frame until `rest` draws the others, with what a reload finds in the session. */
-  async function coldBoard(run: (page: Page, cdp: CDPSession, rest: () => Promise<void>) => Promise<void>, offsets: Record<string, number> = {}, height = 664, lang = "en", theme: "light" | "dark" = "light", reopen = false): Promise<void> {
+  async function coldBoard(run: (page: Page, cdp: CDPSession, rest: () => Promise<void>) => Promise<void>, offsets: Record<string, number> = {}, height = 664, lang = "en", theme: "light" | "dark" = "light", reopen = false, sameTasks = false): Promise<void> {
     const { base, stop } = await serveFixture();
     const browser = await launchChromium();
     try {
       const context = await browser.newContext({ viewport: { width: 390, height }, hasTouch: true, isMobile: true, deviceScaleFactor: 2, locale: lang, colorScheme: theme });
-      await context.addInitScript(({ saved, language }) => {
+      await context.addInitScript(({ saved, language, count }) => {
         localStorage.setItem("llv_lang", language);
         sessionStorage.setItem("llv.phoneKanban.atlas", JSON.stringify({ column: "assigned", offsets: saved, doneShown: 20 }));
         /* React asks for its next task through a message port; a touch or a scroll is answered without one. */
@@ -4355,7 +4355,7 @@ describe("cold board", () => {
           window.addEventListener("scroll", event => {
             const panel = event.target;
             if (!(panel instanceof Element) || !event.isTrusted) return;
-            const key = panel.getAttribute("data-phone-kanban-column");
+            const key = panel.matches("[data-tracks] [data-board]") ? "assigned" : panel.getAttribute("data-phone-kanban-column");
             if (!key || !(key in saved)) return;
             event.stopImmediatePropagation();
             scrolls.add(key);
@@ -4380,17 +4380,17 @@ describe("cold board", () => {
         const fill: Fill = { expandedSaved: false, scrolls, flush, first: [], log: [], release: () => { holding = false; for (const send of held.splice(0)) send(); } };
         (window as unknown as FillWindow).fill = fill;
         new MutationObserver(() => {
-          const cards = document.querySelectorAll('[data-phone-kanban-column="assigned"] [data-phone-card]');
-          if (document.querySelector("[data-saved-board] [data-phone-tab-count]")) fill.expandedSaved = true;
+          const cards = document.querySelectorAll('[data-phone-kanban-column="assigned"] [data-phone-card], [data-tracks] [data-phone-card]');
+          if (document.querySelector("[data-saved-board] [data-phone-tab-count]") || (cards.length >= 3 * count && document.querySelector("[data-saved-board] [data-tracks]"))) fill.expandedSaved = true;
           if (!fill.first.length && cards.length) { fill.first = [...cards]; holding = true; }
           if (fill.first.length) fill.log.push({ assigned: cards.length, kept: fill.first.every((card) => card.isConnected) });
         }).observe(document, { childList: true, subtree: true });
-      }, { saved: offsets, language: lang });
+      }, { saved: offsets, language: lang, count: CARDS });
       const page = await context.newPage();
       const errors: string[] = [];
       page.on("pageerror", (error) => errors.push(error.message));
       const cdp = await context.newCDPSession(page);
-      await page.goto(`${base}/?kanban=1&plain=${CARDS}${reopen ? "&first-links=saved" : ""}#p=atlas`);
+      await page.goto(`${base}/?kanban=1&plain=${CARDS}${reopen ? "&first-links=saved" : ""}${sameTasks ? "&scroll-links" : ""}#p=atlas`);
       if (reopen) {
         await page.locator("[data-first-link]").first().waitFor();
         await page.evaluate(() => (window as unknown as { releaseSaved: () => void }).releaseSaved());
@@ -4398,7 +4398,8 @@ describe("cold board", () => {
       await page.waitForFunction(() => (window as unknown as FillWindow).fill.first.length > 0, undefined, { timeout: 30_000 });
       await run(page, cdp, async () => {
         await page.evaluate(() => (window as unknown as FillWindow).fill.release());
-        await page.waitForFunction((cards) => ["inbox", "assigned", "blocked"].every((status) => document.querySelectorAll(`[data-phone-kanban-column="${status}"] [data-phone-card]`).length >= cards), CARDS, { timeout: 30_000 });
+        await page.waitForFunction((cards) => ["inbox", "assigned", "blocked"].every(status =>
+          document.querySelectorAll(`[data-phone-kanban-column="${status}"] [data-phone-card], [data-tracks] [data-phone-card^="task:t-plain-${status}-"]`).length >= cards), CARDS, { timeout: 30_000 });
 
       });
       expect(errors).toEqual([]);
@@ -4437,9 +4438,21 @@ describe("cold board", () => {
     }
   }, 60_000);
 
-  browserTest("cold board restores a tab chosen during saved expansion with either catalog", async () => {
+  browserTest("cold board restores the reading position during saved expansion with either catalog", async () => {
     for (const freshFirst of [false, true]) {
       await coldBoard(async (page, _cdp, rest) => {
+        const tracks = page.locator("[data-tracks] [data-board]");
+        if (await tracks.count()) {
+          await tracks.evaluate(el => { el.scrollTop = 320; });
+          await page.waitForFunction(() => (window as unknown as FillWindow).fill.scrolls.has("assigned"));
+          await page.evaluate(() => (window as unknown as FillWindow).fill.flush());
+          if (freshFirst) await refresh(page);
+          await rest();
+          if (!freshFirst) await refresh(page);
+          await page.locator("[data-saved-board]").waitFor({ state: "detached" });
+          expect(await tracks.evaluate(el => [el.scrollTop, JSON.parse(sessionStorage.getItem("llv.phoneKanban.atlas")!).offsets.assigned])).toEqual([320, 320]);
+          return;
+        }
         const panel = page.locator("[data-phone-kanban-column=blocked]");
         expect(await panel.locator("[data-phone-card]").count()).toBe(0);
         await page.locator("[data-phone-kanban-tab=blocked]").tap();
@@ -4456,7 +4469,7 @@ describe("cold board", () => {
         expect(await page.evaluate(() => (window as unknown as FillWindow).fill.expandedSaved)).toBe(!freshFirst);
         await page.evaluate(() => (window as unknown as FillWindow).fill.flush());
         expect(await position()).toEqual({ shown: 1500, kept: 1500 });
-      }, { blocked: 1500 }, 844, "uk", "dark", true);
+      }, { blocked: 1500, assigned: 0 }, 844, "uk", "dark", true, true);
     }
   }, 120_000);
 
@@ -4472,7 +4485,7 @@ describe("cold board", () => {
     try {
       for (const lang of ["en", "uk"]) for (const theme of ["light", "dark"] as const) {
         await coldBoard(async (page, _cdp, rest) => {
-          const visible = () => page.locator("[data-phone-kanban-column=assigned]").evaluate(panel => {
+          const visible = () => page.locator("[data-phone-kanban-column=assigned], [data-tracks] [data-board]").evaluate(panel => {
             const clip = panel.getBoundingClientRect();
             return [...panel.querySelectorAll("[data-phone-card]")].flatMap(card => {
               const box = card.getBoundingClientRect();
@@ -4509,8 +4522,12 @@ describe("cold board", () => {
             const box = card.getBoundingClientRect();
             return [card.getAttribute("data-kanban-card"), box.x, box.y, box.width, box.height, card.textContent];
           }));
-          expect(cards).toHaveLength(phase === "saved" ? 30 : 75);
           await capture(page, `${phase}-1366-${lang}-${theme}`, cards);
+          if (phase === "fresh" && await page.locator("[data-tracks]").count()) {
+            expect(cards).toHaveLength(50);
+            await page.locator("[data-expand-older]").click();
+            expect(await page.locator("[data-kanban-card]").count()).toBe(75);
+          } else expect(cards).toHaveLength(phase === "saved" ? 30 : 75);
         }
         await page.close();
       }
@@ -4522,13 +4539,14 @@ describe("cold board", () => {
 
   browserTest("cold board reopen keeps the task tapped on the first saved screen through the fresh list", async () => {
     await coldBoard(async page => {
-      const first = page.locator("[data-saved-board] [data-phone-kanban-column=assigned] [data-phone-card]").first();
+      const tracks = await page.locator("[data-tracks]").count();
+      const first = page.locator("[data-saved-board] [data-phone-kanban-column=assigned] [data-phone-card], [data-saved-board] [data-tracks] [data-phone-card]").first();
       const id = (await first.getAttribute("data-phone-card"))!.slice("task:".length);
-      expect(id.startsWith("t-plain-assigned-")).toBe(true);
+      expect(id.startsWith(tracks ? "t-plain-" : "t-plain-assigned-")).toBe(true);
       expect(await page.locator("[data-phone-tab-count]").count()).toBe(0);
       await first.tap();
       await page.evaluate(() => (window as unknown as FillWindow).fill.release());
-      const task = page.locator(`[data-mobile2-task="${id}"] [data-phone-task-body="${id}"]`);
+      const task = page.locator(tracks ? `[data-opened="task:${id}"] h1` : `[data-mobile2-task="${id}"] [data-phone-task-body="${id}"]`);
       await task.waitFor();
       await page.evaluate(() => (window as unknown as { releaseDashboard: () => void }).releaseDashboard());
       await page.locator("[data-saved-board]").waitFor({ state: "detached" });
@@ -4567,6 +4585,22 @@ describe("cold board", () => {
           if (process.env.LLV_EVIDENCE_DIR) await page.screenshot({ path: path.join(process.env.LLV_EVIDENCE_DIR, "cold-board", `${column}-${phase}-390x${height}-${lang}-${theme}.png`) });
           return geometry;
         };
+        if (await page.locator("[data-tracks]").count()) {
+          const cards = "[data-tracks] [data-phone-card]";
+          const board = page.locator("[data-tracks] [data-board]");
+          await page.evaluate(() => document.fonts.ready);
+          const initial = await page.evaluate(() => (window as unknown as FillWindow).fill.first.length);
+          expect(initial).toBeGreaterThan(0);
+          expect(initial).toBeLessThan(3 * CARDS);
+          const first = (await cardPlaces(page, cards)).filter(row => row.top < height);
+          expect(first.length).toBeGreaterThan(0);
+          await touch(cdp, along([310, 420], [50, 420], 10), 16);
+          await rest();
+          expect(await board.evaluate(el => el.scrollLeft)).toBe(0);
+          expect(movedCards(first, await cardPlaces(page, cards))).toEqual([]);
+          expect(await page.evaluate(() => (window as unknown as FillWindow).fill.first.every(el => el.isConnected))).toBe(true);
+          return;
+        }
         const original = await capture("assigned", "before");
 
         await touch(cdp, along([350, 420], [40, 424], 10), 16);
@@ -4587,8 +4621,21 @@ describe("cold board", () => {
   }, 300_000);
 
   browserTest("cold board offsets: closed columns stand where they were left, on screen and in the session", async () => {
-    const saved = { inbox: 900, blocked: 1500 };
+    const saved = { inbox: 900, blocked: 1500, assigned: 1200 };
     await coldBoard(async (page, _cdp, rest) => {
+      const tracks = page.locator("[data-tracks] [data-board]");
+      if (await tracks.count()) {
+        const position = () => tracks.evaluate(el => ({ top: el.scrollTop, offsets: JSON.parse(sessionStorage.getItem("llv.phoneKanban.atlas")!).offsets }));
+        expect(await position()).toEqual({ top: saved.assigned, offsets: saved });
+        await rest();
+        await page.evaluate(() => (window as unknown as FillWindow).fill.flush());
+        expect(await position()).toEqual({ top: saved.assigned, offsets: saved });
+        await tracks.evaluate(el => { el.scrollTop = 650; });
+        await page.waitForFunction(() => (window as unknown as FillWindow).fill.scrolls.has("assigned"));
+        await page.evaluate(() => (window as unknown as FillWindow).fill.flush());
+        expect(await position()).toEqual({ top: 650, offsets: { ...saved, assigned: 650 } });
+        return;
+      }
       const read = () => page.evaluate(() => {
         const top = (status: string) => Math.round(document.querySelector(`[data-phone-kanban-column="${status}"]`)!.scrollTop);
         const { offsets } = JSON.parse(sessionStorage.getItem("llv.phoneKanban.atlas")!) as { offsets: Record<string, number> };
@@ -4609,7 +4656,7 @@ describe("cold board", () => {
       expect(waiting.kept).toEqual(saved);
       await rest();
       await deliver();
-      expect(await read()).toEqual({ shown: saved, kept: saved });
+      expect(await read()).toEqual({ shown: { inbox: saved.inbox, blocked: saved.blocked }, kept: saved });
     }, saved);
   }, 120_000);
   /** Where each card of the open column stands, and how its title wraps:
@@ -4796,8 +4843,13 @@ describe("cold board", () => {
         await page.locator("[data-phone-voice]").waitFor({ state: "attached" });
         // An idle head stays clear of cards. The bottom of the column
         // reserves its place once the companion is mounted.
-        await page.locator("[data-phone-kanban-column=assigned]").evaluate(panel => { panel.scrollTop = panel.scrollHeight; });
+        await page.locator("[data-phone-kanban-column=assigned], [data-tracks] [data-board]").evaluate(panel => { panel.scrollTop = panel.scrollHeight; });
         await page.locator("[data-phone-voice-head]").waitFor();
+        if (await page.locator("[data-tracks]").count()) {
+          const last = await page.locator("[data-phone-card]").last().boundingBox();
+          const head = await page.locator("[data-phone-voice-head]").boundingBox();
+          expect(last!.y + last!.height).toBeLessThanOrEqual(head!.y);
+        }
         expect(await pending.count()).toBe(0);
         await shot("ready");
         await context.close();

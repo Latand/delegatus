@@ -224,6 +224,8 @@ export interface PrototypeReviewSummary {
   undelivered?: Array<{ reviewId: string; title: string; at: string }>;
   asks?: "questions";
   waitingDismissal?: { at: string; by: import("@/lib/attention/dismissalTypes").DismissedBy };
+  /** First question of the waiting round on the operator's board. */
+  firstQuestion?: string;
   latestReviewId: string;
   waitingReviewId: string | null;
   title: string;

@@ -57,11 +57,12 @@ const BOTTOMS = "[data-composer-box], [data-mobile2-composer], [data-mobile2-doc
 const SHEET = "[data-mobile2-sheet]";
 /* The column of forms and decisions, on a page or in a sheet. */
 const FORMS = "[data-decision-column]";
-const PANES = "[data-log-feed-scroller], [data-phone-kanban-column]";
+const BOARD_PANES = 'html [data-tracks][data-device="phone"] [data-board], html [data-phone-kanban-column]';
+const PANES = `[data-log-feed-scroller], ${BOARD_PANES}`;
 /* What a change to the page must touch to move the head: the chrome, a sheet, a pane. */
 const SHELL_PARTS = `${TOPS}, ${BOTTOMS}, ${SHEET}, ${PANES}, ${FORMS}`;
 /* A message and a card are hidden whole or left whole by the cleared page. */
-const ATOMIC = "[data-mobile-message], [data-phone-card-shell], [data-phone-kanban-more], [data-phone-kanban-unlinked]";
+const ATOMIC = "[data-mobile-message], [data-tracks] [data-phone-card], [data-phone-card-shell], [data-phone-kanban-more], [data-phone-kanban-unlinked]";
 
 interface Box { x: number; y: number; width: number; height: number }
 interface Pane { x: number; width: number; top: number; bottom: number; background: string }
@@ -568,7 +569,7 @@ export function PhoneVoiceCompanion({ adapter, project, locale: sessionLocale, s
   const onRow = useLiesOnRow(idle && !docked && !sessionSeen && !menu && !drag && !sheetOpen && !overForms ? rest : null, root);
   /* The conversation's feed ends above the band: its tail is aligned on the blank space under its last row, which a
      padding would add to. The board's column keeps the band as room at its end. */
-  const bandStyle = band !== null ? <style>{`html [data-log-feed-scroller] { margin-bottom: ${band}px; } html [data-phone-kanban-column] { padding-bottom: ${band}px; }`}</style> : null;
+  const bandStyle = band !== null ? <style>{`html [data-log-feed-scroller] { margin-bottom: ${band}px; } ${BOARD_PANES} { padding-bottom: ${band}px; }`}</style> : null;
   /* Keyed as the drawn head below, so going away and coming back is one element. */
   if (!shell || !rest || overForms || onRow) return <><section key="voice" ref={root} className="vc pvc" data-phone-voice data-phase={state.phase} aria-hidden style={{ visibility: "hidden" }}>{onRow ? bandStyle : null}<span ref={probe} className="pvc-probe" /></section></>;
 

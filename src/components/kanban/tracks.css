@@ -159,7 +159,7 @@ button:hover > .op-opens, button:hover .op-opens { color: var(--color-accent); }
 .op-changes { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 9px 0 7px; border: 1px solid var(--border-strong); border-radius: 13px; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .op-changes > svg { width: 14px; height: 14px; }
 .op-who { flex: none; display: grid; place-items: center; width: var(--s); height: var(--s); }
-.op-who[data-by="you"], .op-who[data-by="agent"] { border-radius: 50%; background: var(--ink); color: var(--card); }
+.op-who[data-by="you"], .op-who[data-by="member"], .op-who[data-by="agent"] { border-radius: 50%; background: var(--ink); color: var(--card); }
 .op-who > svg.lucide { width: 58%; height: 58%; stroke-width: 2.4; }
 .op-decided { display: flex; align-items: flex-start; gap: 11px; min-width: 0; }
 .op-decided > div { min-width: 0; display: flex; flex-direction: column; }
@@ -410,6 +410,7 @@ button:hover > .op-opens, button:hover .op-opens { color: var(--color-accent); }
 .c2-track[data-back] .c2-agent { max-width: calc(min(35%, 272px) + 54px); width: max-content; }
 .c2-track[data-over][data-back] .c2-agent { max-width: calc(var(--at) + 8px); }
 .c2-track .cb-says { flex: 0 1 auto; display: flex; align-items: baseline; }
+.c2[data-tight] .c2-track .cb-says { padding-inline: 8px; }
 .c2-track .cb-says b { overflow: hidden; text-overflow: ellipsis; }
 .c2-track .cb-says time { flex: none; }
 .cb-page-root .o2 { min-width: 0; grid-template-columns: minmax(0, 1fr); outline: none; }
@@ -425,7 +426,8 @@ button:hover > .op-opens, button:hover .op-opens { color: var(--color-accent); }
 .op-choice { white-space: normal; }
 .op-choice b { min-width: 0; }
 .op-lane h2 { overflow-wrap: anywhere; }
-.op-lane .op-state { flex: none; }
+.op-lane .op-state { flex: none; max-width: 100%; white-space: normal; }
+.op-state > :is(i,svg) { flex-shrink: 0; }
 .o2-lane li .op-decided small { white-space: normal; }
 .cb-page-root[data-device="desktop"] .o2-lane > ol { overflow-x: auto; padding: 6px; margin: -6px; }
 .cb-page-root[data-device="desktop"] .o2-lane li { min-width: var(--step, 0px); }

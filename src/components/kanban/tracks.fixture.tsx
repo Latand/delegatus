@@ -7,6 +7,7 @@ import { ProjectList } from "@/components/navigation/ProjectList";
 import { readFleet } from "@/components/navigation/fleet";
 import { MobileKanban } from "@/components/mobile/MobileKanban";
 import { WorkLinksProvider } from "@/components/workLinks/workLinksContext";
+import { laneRouteKey } from "@/lib/attention/routeTypes";
 import { taskPicture } from "@/lib/done/taskPicture";
 import { RUNTIME_PLANE_ABSENT } from "@/lib/runtime/flags";
 import { setLocale } from "@/lib/i18n";
@@ -21,10 +22,27 @@ const uk = localStorage.getItem("llv_lang") !== "en";
 setLocale(uk ? "uk" : "en");
 document.documentElement.dataset.theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 const title = uk ? "Крамниця квітів" : "Flower shop";
-if (new URLSearchParams(location.search).has("plain")) plainShops(uk);
+const params = new URLSearchParams(location.search);
+if (params.has("plain")) plainShops(uk);
+const route = params.get("route");
+if (route) {
+  const asked = SHOPS.find(shop => shop.task.id === "asked")!;
+  const lane = asked.lanes[0]!.pipeline;
+  const key = laneRouteKey(lane, "lane-decision");
+  if (route === "seat") lane.attentionRoute = { key, owner: "seat", seat: "conversation_seat" };
+  if (route === "dismissed") lane.dismissedAt = new Date(NOW_MS).toISOString();
+  if (route === "form") {
+    const source = SHOPS.find(shop => shop.task.id === "colour")!.task.prototypeReviews![0]!;
+    asked.task.prototypeReviews = [{ ...source, id: "escalation", title: "Layout", taskId: asked.task.id }];
+    lane.attentionRoute = { key, owner: "form", form: { taskId: asked.task.id, reviewId: "escalation" } };
+  }
+}
+const reads: string[] = [];
+const posts: unknown[] = [];
+Object.assign(window, { trackEvidence: { reads, posts } });
 const tasks = SHOPS.map(({ task }, i) => {
   const waiting = task.prototypeReviews?.find(round => !round.decision);
-  if (waiting) task.prototypeReview = { latestReviewId: waiting.id, waitingReviewId: waiting.id, title: waiting.title, createdAt: waiting.createdAt, rounds: 1, asks: "questions" };
+  if (waiting) task.prototypeReview = { latestReviewId: waiting.id, waitingReviewId: waiting.id, title: waiting.title, firstQuestion: waiting.questions?.[0]?.text, createdAt: waiting.createdAt, rounds: 1, asks: "questions" };
   task.updatedAt = new Date(NOW_MS - i * 1000).toISOString();
   return task;
 });
@@ -49,6 +67,7 @@ const links = Object.fromEntries(SHOPS.flatMap(shop => Object.entries(shop.links
 const decisions = tasks.flatMap(task => (task.prototypeReviews ?? []).filter(r => !r.decision).map(r => ({
   ...r, taskId: task.id, variants: r.variants.map(v => ({ ...v, frames: v.frames.map(f => ({ ...f, image: { ...f.image, url: frame(f.image.id).src, available: true } })) })),
 })));
+const boardTasks = tasks.map(({ prototypeReviews: _rounds, ...task }) => task);
 const server = window.fetch.bind(window);
 const changed = new EventTarget();
 (window as Window).fetch = async (input, init) => {
@@ -64,7 +83,10 @@ const changed = new EventTarget();
     })) });
   }
   if (path === "/api/projects/decisions") {
-    if (init?.method === "POST") decisions.splice(0);
+    if (init?.method === "POST") {
+      posts.push(JSON.parse(String(init.body)));
+      decisions.splice(0);
+    }
     return Response.json({ project: "flowers", decisions });
   }
   const [, , kind, id, part] = path.split("/");
@@ -76,8 +98,12 @@ const changed = new EventTarget();
       return summary ? Response.json({ summary: { ...summary, total: summary.files, files: [] } }) : Response.json({}, { status: 404 });
     }
     if (init?.method === "PATCH") {
-      const paused = JSON.parse(String(init.body)).action === "pause";
-      lane.pipeline = { ...lane.pipeline, state: paused ? "paused" : "running", pausedAt: paused ? new Date(NOW_MS).toISOString() : null, pausedState: paused ? "running" : null };
+      const patch = JSON.parse(String(init.body));
+      posts.push(patch);
+      const paused = patch.action === "pause";
+      const prior = lane.pipeline.state === "needs_decision" ? "needs_decision" : "running";
+      lane.pipeline = { ...lane.pipeline, state: paused ? "paused" : lane.pipeline.pausedState ?? "running",
+        pausedAt: paused ? new Date(NOW_MS).toISOString() : null, pausedState: paused ? prior : null };
       changed.dispatchEvent(new Event("change"));
     }
     return Response.json({ pipeline: lane.pipeline, revision: "1" });
@@ -105,7 +131,19 @@ const changed = new EventTarget();
       const shot = pic && SHOTS[pic.frame.path.replace(/\.png$/, "")];
       return Response.json({ picture: pic && { ...pic, src: shot?.[task.status === "done" ? "done" : phone ? "bead" : "pill"]?.src } });
     }
-    if (part === "album") return Response.json({ items: [] });
+    if (part === "album") {
+      reads.push(url.search);
+      if (params.has("album") && id === "wedding") {
+        const image = (stageId: string, n: number) => ({
+          source: { stage: { pipelineId: "date", stageId, attempt: 1 } }, src: frame("call-phone").src + "#" + n,
+        });
+        if (!url.searchParams.has("cursor")) return Response.json({
+          items: Array.from({ length: 200 }, (_, i) => image(i ? "code" : "fix", i)), nextCursor: "200",
+        });
+        return Response.json({ items: [image("plan", 200), image("plan", 200)], nextCursor: null });
+      }
+      return Response.json({ items: [] });
+    }
   }
   return Response.json({}, { status: 404 });
 };
@@ -114,7 +152,7 @@ const older = Array.from({ length: 713 }, (_, i) => ({
   ...tasks.find(task => task.id === "price")!, id: "archive-" + i, board: "hidden" as const,
   doneAt: new Date(NOW_MS - (i + 1) * 86400000).toISOString(),
 }));
-const common = { tracks: true, project: "flowers", groups: [], manual: [], files, flows: [], tasks, allTasks: [...tasks, ...older], drafts: [], now: NOW_MS / 1000, seatRefs: null };
+const common = { tracks: true, project: "flowers", groups: [], manual: [], files, flows: [], tasks: boardTasks, allTasks: [...boardTasks, ...older], drafts: [], now: NOW_MS / 1000, seatRefs: null };
 const noop = () => {};
 function Room() {
   const [pipelines, change] = useState(() => lanes.map(l => l.pipeline));

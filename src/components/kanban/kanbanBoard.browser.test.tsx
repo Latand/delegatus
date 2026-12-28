@@ -53171,25 +53171,69 @@ describe("agent attention while writing", () => {
 });
 
 describe("Tracks", () => {
+  /* No word in two pieces, no text past its card or the screen, no line cut before its last one is full. */
+  const textProblems = (page: Page) => page.evaluate(() => {
+    const found: string[] = [];
+    const range = document.createRange();
+    for (const el of document.querySelectorAll<HTMLElement>("[data-tracks] :is(h1, h2, h3, p, b, small, em, time, .c2-label > span, .op-did, .op-findings li, .op-state), [data-group-menu] .gm-label")) {
+      if (el.closest(".op-talk, .sr-only") || !el.getClientRects().length) continue;
+      const text = (el.textContent ?? "").slice(0, 70), style = getComputedStyle(el);
+      if (style.overflowX === "hidden" && el.scrollWidth > el.clientWidth + 1) found.push(`cut ${el.clientWidth}/${el.scrollWidth}: ${text}`);
+      const row = el.closest("ol"), box = el.getBoundingClientRect();
+      if (!row && (box.right > innerWidth + 1 || box.left < -1)) found.push(`off the screen: ${text}`);
+      const card = el.closest(".cb-says, .op-ask, .c2-queued, .cb-crowd > li, .o2-head")?.getBoundingClientRect();
+      range.selectNodeContents(el);
+      const words = style.overflowX === "hidden" ? box : range.getBoundingClientRect();
+      if (card && (words.right > card.right + 1 || words.bottom > card.bottom + 1 || words.top < card.top - 1)) found.push(`past its card: ${text}`);
+      const nodes = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      for (let node = nodes.nextNode(); node; node = nodes.nextNode()) for (const word of (node.textContent ?? "").matchAll(/[\p{L}\p{N}’']+/gu)) {
+        range.setStart(node, word.index); range.setEnd(node, word.index + word[0].length);
+        if (new Set([...range.getClientRects()].map(rect => Math.round(rect.top))).size > 1) found.push(`split ${word[0]}: ${text}`);
+      }
+    }
+    /* Air above and below the words of a tile. */
+    for (const tile of document.querySelectorAll<HTMLElement>("[data-tracks] :is(.c2-queued:is([data-state=ask], [data-state=stands]), .cb-crowd > li[data-tall], [data-tight] .cb-crowd > li)")) {
+      const words = [...tile.querySelectorAll("h3, p, b, em")].map(el => el.getBoundingClientRect()), box = tile.getBoundingClientRect();
+      const air = Math.min(Math.min(...words.map(rect => rect.top)) - box.top, box.bottom - Math.max(...words.map(rect => rect.bottom)));
+      if (air < 5.5) found.push(`${air.toFixed(1)} px of air: ${tile.textContent?.slice(0, 60)}`);
+    }
+    const head = document.querySelector(".o2-head"), controls = head?.querySelector(".op-controls");
+    if (head && controls && controls.getBoundingClientRect().top - head.getBoundingClientRect().top > 12) found.push("the buttons left the first row");
+    return found;
+  });
+  const menuCheck = async (page: Page) => {
+    const menu = page.locator('[data-group-menu="card"]');
+    await menu.waitFor();
+    expect(await menu.getAttribute("aria-label")).toBeTruthy();
+    expect(await menu.evaluate(root => {
+      const box = root.getBoundingClientRect();
+      return root.contains(document.activeElement) && box.left >= 0 && box.top >= 0 &&
+        box.right <= innerWidth && box.bottom <= innerHeight &&
+        [...root.querySelectorAll<HTMLElement>('[role^="menuitem"]')].every(item =>
+          (item.getAttribute("aria-label") || item.innerText.trim()) && item.scrollWidth <= item.clientWidth + 1);
+    })).toBe(true);
+    expect(await page.locator("[data-opened] [data-menu]").getAttribute("aria-expanded")).toBe("true");
+  };
+
   browserTest("eight moments on the project board", async () => {
     const out = path.join(process.env.LLV_EVIDENCE_DIR ?? os.tmpdir(), "tracks");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(path.join(os.tmpdir(), "tracks-assets"), "src/components/kanban/tracks.fixture.tsx");
     const browser = await chromium.launch(LAUNCH);
     try {
-      for (const width of [1440, 390]) for (const [theme, lang] of [["light", "uk"], ["dark", "uk"], ["light", "en"]] as const) {
+      for (const width of [1440, 1060, 390]) for (const [theme, lang] of [["light", "uk"], ["dark", "uk"], ["light", "en"], ["dark", "en"]] as const) {
         const phone = width === 390;
         const { context, page, pageErrors } = await openFixture(browser, server.base, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 1, new Date("2026-12-24T14:30:00Z"));
         page.setDefaultTimeout(4000);
         const frame = async (moment: string) => {
-          if (lang !== "uk") return;
           await page.mouse.move(0, 0);
           await page.evaluate(async () => {
             await document.fonts.ready;
             await Promise.all([...document.images].map(image => image.decode().catch(() => null)));
             await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
           });
-          await page.screenshot({ path: path.join(out, `${width}-uk-${theme}-${moment}.png`), animations: "disabled" });
+          await page.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-${moment}.png`), animations: "disabled" });
+          if (moment !== "diagnostic") expect(await textProblems(page)).toEqual([]);
         };
         const open = async (id: string) => {
           await page.locator(`[data-task="${id}"] .track-hit`).click();
@@ -53226,7 +53270,7 @@ describe("Tracks", () => {
           await frame("c-stage");
           await page.locator(phone ? ".track-top .op-round" : ".op-stage .op-round").first().click();
           await page.locator("button[data-menu]").first().click();
-          await page.locator('[data-group-menu="card"]').waitFor();
+          await menuCheck(page);
           await frame("d-menu");
           await page.keyboard.press("Escape");
           for (const [id, moment] of [["call", "e-small"], ["colour", "f-asks"], ["hours", "g-silent"]] as const) {
@@ -53237,10 +53281,26 @@ describe("Tracks", () => {
             if (id === "colour") await page.locator(".op-ask").waitFor();
             await frame(moment);
             if (id === "colour") {
-              await page.locator(".op-option").last().click();
-              expect(await page.locator(".op-option").last().getAttribute("data-chosen")).toBe("true");
-              await page.locator(".op-send button").click();
+              const input = page.locator(".op-send input");
+              const other = lang === "en" && theme === "dark";
+              if (theme === "light") {
+                await page.locator("[data-prototype-option]").first().press("ArrowDown");
+                await page.keyboard.press("Tab");
+                expect(await input.evaluate(el => el === document.activeElement)).toBe(true);
+              } else {
+                await page.locator(other ? "[data-prototype-other]" : ".op-option").last().click();
+                await input.click();
+              }
+              await input.fill("Keep the label");
+              if (theme === "light") {
+                await page.keyboard.press("Tab");
+                await page.keyboard.press("Enter");
+              } else await page.locator(".op-send button").click();
               await page.locator(".op-ask").waitFor({ state: "detached" });
+              const sent = await page.evaluate(() => (window as unknown as { trackEvidence: { posts: unknown[] } }).trackEvidence.posts);
+              expect(sent).toHaveLength(1);
+              expect(sent[0]).toMatchObject({ reviewId: "swatch", comment: "Keep the label",
+                answers: [other ? { questionId: "q", options: [], other: true } : { questionId: "q", options: [1] }] });
             }
           }
           await back();
@@ -53285,36 +53345,7 @@ describe("Tracks", () => {
           await page.mouse.move(0, 0);
           await settled();
           await page.screenshot({ path: path.join(out, `${tag}-${moment}.png`), animations: "disabled" });
-          /* No word in two pieces, no text past its card or the screen, no line cut before its last one is full. */
-          for (const problem of await page.evaluate(() => {
-            const found: string[] = [];
-            const range = document.createRange();
-            for (const el of document.querySelectorAll<HTMLElement>("[data-tracks] :is(h1, h2, h3, p, b, small, em, time, .c2-label > span, .op-did)")) {
-              if (el.closest(".op-talk, .sr-only") || !el.getClientRects().length) continue;
-              const text = (el.textContent ?? "").slice(0, 70), style = getComputedStyle(el);
-              if (style.overflowX === "hidden" && el.scrollWidth > el.clientWidth + 1) found.push(`cut ${el.clientWidth}/${el.scrollWidth}: ${text}`);
-              const row = el.closest("ol"), box = el.getBoundingClientRect();
-              if (!row && (box.right > innerWidth + 1 || box.left < -1)) found.push(`off the screen: ${text}`);
-              const card = el.closest(".cb-says, .op-ask, .c2-queued, .cb-crowd > li, .o2-head")?.getBoundingClientRect();
-              range.selectNodeContents(el);
-              const words = style.overflowX === "hidden" ? box : range.getBoundingClientRect();
-              if (card && (words.right > card.right + 1 || words.bottom > card.bottom + 1 || words.top < card.top - 1)) found.push(`past its card: ${text}`);
-              const nodes = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-              for (let node = nodes.nextNode(); node; node = nodes.nextNode()) for (const word of (node.textContent ?? "").matchAll(/[\p{L}\p{N}’']+/gu)) {
-                range.setStart(node, word.index); range.setEnd(node, word.index + word[0].length);
-                if (new Set([...range.getClientRects()].map(rect => Math.round(rect.top))).size > 1) found.push(`split ${word[0]}: ${text}`);
-              }
-            }
-            /* Air above and below the words of a tile. */
-            for (const tile of document.querySelectorAll<HTMLElement>("[data-tracks] :is(.c2-queued:is([data-state=ask], [data-state=stands]), .cb-crowd > li[data-tall], [data-tight] .cb-crowd > li)")) {
-              const words = [...tile.querySelectorAll("h3, p, b, em")].map(el => el.getBoundingClientRect()), box = tile.getBoundingClientRect();
-              const air = Math.min(Math.min(...words.map(rect => rect.top)) - box.top, box.bottom - Math.max(...words.map(rect => rect.bottom)));
-              if (air < 5.5) found.push(`${air.toFixed(1)} px of air: ${tile.textContent?.slice(0, 60)}`);
-            }
-            const head = document.querySelector(".o2-head"), controls = head?.querySelector(".op-controls");
-            if (head && controls && controls.getBoundingClientRect().top - head.getBoundingClientRect().top > 12) found.push("the buttons left the first row");
-            return found;
-          })) problems.push(`${tag} ${moment}: ${problem}`);
+          for (const problem of await textProblems(page)) problems.push(`${tag} ${moment}: ${problem}`);
         };
         const open = async (id: string) => {
           await page.locator(`[data-task="${id}"] .track-hit`).click();
@@ -53334,11 +53365,25 @@ describe("Tracks", () => {
           }
           await open("wedding");
           await frame("b-task");
+          await page.locator('[data-step="date:review:1"]').click();
+          await page.locator(".op-talk [data-tts-body]").first().waitFor();
+          await frame("c-stage");
+          await page.locator(phone ? ".track-top .op-round" : ".op-stage .op-round").first().click();
+          await page.locator("[data-opened] [data-menu]").press("Enter");
+          await menuCheck(page);
+          await frame("d-menu");
+          await page.keyboard.press("Escape");
+          await page.locator('[data-group-menu="card"]').waitFor({ state: "detached" });
+          expect(await page.locator("[data-opened] [data-menu]").evaluate(el => el === document.activeElement)).toBe(true);
           await page.locator('[data-track-action="pause"]').click();
           await page.locator('[data-track-action="resume"]').waitFor();
           await page.locator("[data-quiet-receipt]").waitFor({ state: "attached" });
           expect(await page.locator("[data-mobile2-receipt], [data-kanban-receipt]").count()).toBe(0);
           await frame("h-stopped");
+          await back();
+          await open("call");
+          await page.locator(".op-thumbs img").waitFor();
+          await frame("e-small");
           await back();
           await open("colour");
           await page.locator(".op-ask").waitFor();
@@ -53374,9 +53419,17 @@ describe("Tracks", () => {
             await page.locator("[data-lane-question] [data-lane-question-field]").waitFor();
             expect(await page.locator('[data-lane="askedlane"] li').evaluateAll(list => list.map(item => item.getAttribute("data-state")))).toEqual(["passed", "asks", "ahead"]);
             await frame("k-asked");
+            await page.locator("[data-opened] [data-menu]").click();
+            await page.locator('[data-menu-row="pause"]').click();
+            await page.locator('[data-track-action="resume"]').waitFor();
+            expect(await page.locator("[data-lane-question]").count()).toBe(0);
+            await page.locator('[data-track-action="resume"]').click();
+            await page.locator('[data-lane-question][data-lane-question-read="ready"]').waitFor();
             await page.locator("[data-lane-question-field]").fill("500");
             await page.locator("[data-lane-question-send]").click();
             await page.locator("[data-lane-question]").waitFor({ state: "detached" });
+            const actions = await page.evaluate(() => (window as unknown as { trackEvidence: { posts: { action: string }[] } }).trackEvidence.posts.map(row => row.action));
+            expect(actions.slice(-3)).toEqual(["pause", "resume", "resolve-decision"]);
           }
           expect(pageErrors).toEqual([]);
         } catch (error) {
@@ -53387,6 +53440,60 @@ describe("Tracks", () => {
       expect(problems).toEqual([]);
     } finally { if (problems.length) console.log(problems.join("\n")); await browser.close(); server.stop(); }
   }, 600000);
+
+  browserTest("route stage questions once and fetch older pictures on opening a stage", async () => {
+    const server = await serveEvidenceFixture(path.join(os.tmpdir(), "tracks-questions"), "src/components/kanban/tracks.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const width of [1440, 390]) for (const route of ["seat", "dismissed", "form", "direct"]) {
+        const phone = width === 390;
+        const { context, page, pageErrors } = await openFixture(browser, server.base + `?plain&album&route=${route}`,
+          { width, height: phone ? 844 : 900 }, "light", "en", "reduce", phone, 1, new Date("2026-12-24T14:30:00Z"));
+        page.setDefaultTimeout(5000);
+        const reads = () => page.evaluate(() => (window as unknown as { trackEvidence: { reads: string[] } }).trackEvidence.reads);
+        try {
+          const card = page.locator('[data-task="asked"]');
+          await card.waitFor();
+          expect(await reads()).toEqual([]);
+          const ours = route === "form" || route === "direct";
+          expect(await card.getAttribute("data-in") === "asks").toBe(ours);
+          const text = await card.innerText();
+          expect(text.includes("Should refunds")).toBe(route === "direct");
+          expect(text.includes("Where on the page")).toBe(route === "form");
+          await card.locator(".track-hit").click();
+          await page.locator("[data-opened]").waitFor();
+          if (ours) await page.locator(".op-ask").waitFor();
+          expect(await page.locator(".op-ask").count()).toBe(ours ? 1 : 0);
+          expect(await page.locator("[data-lane-question]").count()).toBe(route === "direct" ? 1 : 0);
+          expect(await page.locator(".op-ask .op-send").count()).toBe(ours ? 1 : 0);
+          if (route === "form") {
+            await page.locator(".op-send button").click();
+            await page.locator(".op-ask").waitFor({ state: "detached" });
+            expect(await page.evaluate(() => (window as unknown as { trackEvidence: { posts: unknown[] } }).trackEvidence.posts)).toMatchObject([{ reviewId: "escalation" }]);
+          }
+          if (route === "direct") {
+            await page.keyboard.press("Escape");
+            await page.locator('[data-task="wedding"] .track-hit').click();
+            await page.locator('[data-step="date:fix:1"] .op-thumbs img').waitFor();
+            const images = await page.locator('[data-step="date:code:1"] .op-thumbs img').evaluateAll(nodes => nodes.map(node => node.getAttribute("src")));
+            expect(images).toHaveLength(200);
+            expect(images[0]).not.toEndWith("#1");
+            expect(images[1]).toEndWith("#1");
+            expect((await reads()).some(url => url.includes("cursor"))).toBe(false);
+            await page.locator('[data-step="date:plan:1"]').click();
+            await page.locator(".op-pictures img").first().waitFor();
+            expect(await page.locator(".op-pictures img").count()).toBe(1);
+            expect(await page.locator(".op-pictures img").first().getAttribute("src")).toEndWith("#200");
+            expect((await reads()).at(-1)).toBe("?limit=200&cursor=200");
+            await page.locator(phone ? ".track-top .op-round" : ".op-stage .op-round").first().click();
+            await page.locator('[data-step="date:fix:1"]').click();
+            expect(await page.locator(".op-pictures img").getAttribute("src")).toEndWith("#0");
+          }
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 180000);
 
   browserTest("screenshots of a phone and a desktop as task pictures", async () => {
     const out = path.join(process.env.LLV_EVIDENCE_DIR ?? os.tmpdir(), "tracks");

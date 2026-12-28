@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { translate, type TFunction } from "@/lib/i18n";
 import { FRAME_ROLES } from "@/lib/roleFrames";
 import { summarizePipeline, type KanbanCard } from "./kanbanModel";
-import { crew, duration, groupTracks, headline, laneName, titleOf, trackSteps } from "./trackModel";
+import { crew, decisionWords, duration, groupTracks, headline, laneName, queueLine, titleOf, trackLaneState, trackSteps } from "./trackModel";
 import { NOW_MS, shop, SHOPS } from "./trackShop.fixture";
 
 const words = (locale: "uk" | "en"): TFunction => (key, params) => translate(locale, key, params);
@@ -84,4 +84,48 @@ test("the largest team leads, with active agents in start order and a paused lan
   const agents = crew(en, pay, NOW_MS);
   expect(agents.map(row => row.key)).toEqual(["deal", "plan", "desk", "no", "bank", "bonus", "mail", "match", "sms"]);
   expect(agents.at(-1)?.idle).toBe(true);
+});
+
+test("a form preview survives removal of full rounds and falls back on an older board", () => {
+  const row = card("colour");
+  delete row.task!.prototypeReviews;
+  row.task!.prototypeReview = { title: "Layout", waitingReviewId: "a", latestReviewId: "a", createdAt: row.task!.createdAt, rounds: 1, firstQuestion: "Which side?" };
+  expect(queueLine(en, row, "asks").line).toBe("Which side?");
+  delete row.task!.prototypeReview.firstQuestion;
+  expect(queueLine(en, row, "asks").line).toBe("Layout");
+});
+
+test("only the review attempts that sent work back count, even after an unrelated retry", () => {
+  const row = card("date", "stopped");
+  const lane = structuredClone(row.pipelines[0]!.pipeline);
+  row.pipelines = [{ ...row.pipelines[0]!, pipeline: lane }];
+  const build = lane.runs.find(run => run.stageId === "code")!;
+  build.attempts.unshift({ ...build.attempts[0]!, state: "failed", n: 0 });
+  expect(queueLine(en, row, "stands").line).toBe("Returned 2 times in review");
+  lane.runs.find(run => run.stageId === "fix")!.attempts = [];
+  expect(queueLine(en, row, "stands").line).toBe(en("cardState.whyShort.review"));
+});
+
+test("a completed lane keeps its merge state and its words until merged", () => {
+  const lane = card("wedding").pipelines[0]!.pipeline;
+  for (const [t, locale] of [[en, "en"], [uk, "uk"]] as const) {
+    for (const [state, word] of [["waiting-checks", "waiting"], ["updating", "updating"], ["merging", "merging"], ["blocked", "stopped"], ["merged", "merged"]] as const) {
+      const current = { ...lane, merge: { ...lane.merge!, state } };
+      expect(trackLaneState(t, current, NOW_MS, locale)).toEqual({ state: word,
+        text: word === "merged" ? t("tracks.merged") : t(`pipelineBlock.merge.${word}`, { age: "" }).replace(/ · $/, "") });
+    }
+    expect(trackLaneState(t, { ...lane, mergeHeldBy: "project seat" }, NOW_MS, locale)).toEqual({ state: "held", text: t("pipelineBlock.merge.heldSeat") });
+    expect(trackLaneState(t, { ...lane, merge: undefined }, NOW_MS, locale).state).toBe("passed");
+  }
+});
+
+test("a member's decision names the author when known and shows the recorded outcome without options", () => {
+  const row: Extract<import("@/lib/decisions/taskDecisions").TaskDecision, { kind: "form" }> = { kind: "form", reviewId: "a", questionId: "q", revision: 1, author: "member", at: new Date(NOW_MS).toISOString(),
+    question: "Keep it?", options: [], choice: "", outcome: "skipped", comment: null };
+  for (const [t, who, skipped, rejected] of [[en, "Member", "Skipped", "Rejected"], [uk, "Учасник", "Пропущено", "Відхилено"]] as const) {
+    expect(decisionWords(t, row)).toEqual({ who, choice: skipped });
+    expect(decisionWords(t, { ...row, outcome: "form-skipped" }).choice).toBe(skipped);
+    expect(decisionWords(t, { ...row, outcome: "rejected" }).choice).toBe(rejected);
+    expect(decisionWords(t, { ...row, options: ["Keep"], choice: "Keep", outcome: "chosen", memberName: "Editor" })).toEqual({ who: "Editor", choice: "Keep" });
+  }
 });
