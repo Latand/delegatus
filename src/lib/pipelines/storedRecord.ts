@@ -1,9 +1,10 @@
+import { validShortLabel } from "@/lib/tasks/shortLabel";
 import { isIssueDelivery } from "@/lib/forge/issueDelivery";
 import { isHostTerminationProgress, isTerminationCursor } from "./hostTerminationProof";
 import { attemptAccountingSchema, laneClassSchema, repeatReasonSchema } from "./accounting";
 import { isTaskSummaryContent } from "@/lib/tasks/summary";
 import { isStagePromptContext } from "./prompts";
-import { cloudStageConfigurationError, isCloudRuntime, isCloudStageAttempt } from "./cloudStage";
+import { cloudStageConfigurationError, isCloudRuntime, isCloudStageAttempt, validCloudLimitMinutes } from "./cloudStage";
 import { isPublicationRecovery } from "./publicationHistory";
 import { pipelinePauseInputSchema } from "./pauseMetadata";
 import path from "node:path";
@@ -17,7 +18,7 @@ import { isLegacyReviewLoopStage, legacyReviewLoopReachable, legacyReviewLoopSha
 import { normalizeStageOutputPath } from "./stageAccess";
 import { MAX_DECISION_ANSWER_CHARS, PIPELINE_FAIL_EDGE_EXHAUSTIONS } from "./types";
 import type { EffectivePipelineRole, Pipeline, PipelineCreationIntent, PipelineEdgeActivation, PipelineStage, PipelineStageAttempt, PipelineTerminalReap, PipelineUnconfirmedHost } from "./types";
-import { stageVerdictFrom } from "./verdict";
+import { renderedFrames, stageVerdictFrom } from "./verdict";
 
 export const PIPELINES_SCHEMA_VERSION = 5;
 export const PIPELINE_ROLE_IDS = ["orchestrator", "reviewer", "verifier", "builder", "architect", "cleaner", "prod-auditor", "deployer", "merger", "visual-critic"] as const;
@@ -541,6 +542,7 @@ function isAttemptDefinition(value: unknown): boolean {
   const role = definition.role;
   return (definition.runtime === undefined || definition.runtime === "local" || isCloudRuntime(definition.runtime))
     && validAgentMemoryMax(definition.agentMemoryMaxBytes)
+    && validCloudLimitMinutes(definition.cloudLimitMinutes)
     && typeof definition.boundAt === "string"
     && typeof definition.stageDigest === "string"
     && typeof definition.prompt === "string"
@@ -778,6 +780,7 @@ function isStage(value: unknown): value is PipelineStage {
   const stage = value as Partial<PipelineStage>;
   const role = (value as { role?: unknown }).role;
   if (!(
+    (stage.doing === undefined || validShortLabel(stage.doing, 32)) &&
     typeof stage.id === "string" &&
     (stage.kind === "run" || isLegacyReviewLoopStage(stage)) &&
     typeof stage.prompt === "string" &&
@@ -790,6 +793,7 @@ function isStage(value: unknown): value is PipelineStage {
     (stage.serviceTier == null || typeof stage.serviceTier === "string") &&
     (stage.preferredServiceTier === undefined || (typeof stage.preferredServiceTier === "string" && /^[a-z][a-z0-9_-]{0,31}$/.test(stage.preferredServiceTier))) &&
     validAgentMemoryMax(stage.agentMemoryMaxBytes) &&
+    validCloudLimitMinutes(stage.cloudLimitMinutes) &&
     (stage.access === undefined || stage.access === "read-only" || stage.access === "read-write") &&
     (stage.sandbox === undefined || stage.sandbox === "full" || stage.sandbox === "restricted") &&
     (stage.outputs === undefined || (
@@ -1157,6 +1161,10 @@ function isPipelineShape(value: unknown): value is Pipeline {
     (pipeline.creationRequest === undefined || (typeof pipeline.creationRequest.key === "string" && !!pipeline.creationRequest.key && typeof pipeline.creationRequest.digest === "string")) &&
     (pipeline.refreshOf === undefined || isRefreshOf(pipeline.refreshOf)) &&
     typeof pipeline.task === "string" &&
+    (pipeline.picture === undefined || (pipeline.picture?.pipelineId === pipeline.id && typeof pipeline.picture.stageId === "string"
+      && Number.isSafeInteger(pipeline.picture.attempt) && typeof pipeline.picture.at === "string"
+      && renderedFrames.safeParse([pipeline.picture.frame]).success)) &&
+    (pipeline.name === undefined || validShortLabel(pipeline.name, 28)) &&
     (pipeline.prTitle === undefined || typeof pipeline.prTitle === "string" && !!pipeline.prTitle.trim() && pipeline.prTitle.length <= 120 && !/[\r\n]/.test(pipeline.prTitle)) &&
     Array.isArray(pipeline.taskIds) &&
     pipeline.taskIds.every((taskId) => typeof taskId === "string") &&

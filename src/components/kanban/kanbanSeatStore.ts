@@ -9,8 +9,8 @@ import { useCallback, useSyncExternalStore } from "react";
  * in this browser's storage and never in the shared board preferences another
  * device reads.
  *
- * The seat has no hide. Collapsed is the smallest it gets, and a window under
- * 800 px tall starts there until the operator says otherwise.
+ * Tracks starts with the orchestrator button. The columns start with a
+ * collapsed header in short windows. Either honors an explicit choice.
  *
  * Version 2 (#1841) adds where the seat sits, above the columns or at their
  * left, and how wide it was dragged there. Both are one choice per browser;
@@ -200,15 +200,15 @@ export function expandKanbanSeat(project: string): void {
   write({ ...current, collapsed: { ...current.collapsed, [project]: false } });
 }
 
-export function useKanbanSeat(project: string): KanbanSeatState {
+export function useKanbanSeat(project: string, startFolded = false): KanbanSeatState {
   const record = useSyncExternalStore(subscribe, read, serverSnapshot);
   const windowHeight = typeof window === "undefined" ? 900 : window.innerHeight;
-  const collapsed = seatCollapsed(record, project, windowHeight);
+  const collapsed = record.collapsed[project] ?? (startFolded || windowHeight < SEAT_SHORT_WINDOW);
   const toggle = useCallback(() => {
     const current = read();
     const height = typeof window === "undefined" ? 900 : window.innerHeight;
-    write({ ...current, collapsed: { ...current.collapsed, [project]: !seatCollapsed(current, project, height) } });
-  }, [project]);
+    write({ ...current, collapsed: { ...current.collapsed, [project]: !(current.collapsed[project] ?? (startFolded || height < SEAT_SHORT_WINDOW)) } });
+  }, [project, startFolded]);
   const setHeight = useCallback((height: number) => {
     write({ ...read(), height: clampSeatHeight(height, typeof window === "undefined" ? 900 : window.innerHeight) });
   }, []);

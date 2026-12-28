@@ -104,12 +104,12 @@ function mount(tasks: BoardTask[]) {
 const cardEl = (host: HTMLElement, id: string) => [...host.querySelectorAll<HTMLElement>(".card")].find((card) => card.getAttribute("data-id") === `task:${id}`) ?? null;
 const askButton = (host: HTMLElement, id: string) => cardEl(host, id)?.querySelector<HTMLElement>("[data-ask-orchestrator]") ?? null;
 
-test("every task card has one ask button, in its foot", () => {
+test("every task card has one ask button, in the open card's foot", () => {
   const host = mount([task("a", "assigned", "Fix the mobile board\nSecond line"), task("b", "inbox", "Write the changelog")]);
   for (const id of ["a", "b"]) {
     const buttons = cardEl(host, id)!.querySelectorAll("[data-ask-orchestrator]");
     expect(buttons).toHaveLength(1);
-    expect(buttons[0]!.closest(".foot")).not.toBeNull();
+    expect(buttons[0]!.closest(".bc-foot")).not.toBeNull();
     expect(buttons[0]!.getAttribute("aria-label")).toBeTruthy();
   }
 });
@@ -117,7 +117,7 @@ test("every task card has one ask button, in its foot", () => {
 test("pressing it adds this task's chip to the project's orchestrator, and changes nothing else on the card", () => {
   const note = { text: "Review is running. Route checks are next.", author: { kind: "agent" as const, conversationId: "conversation_fixture" }, updatedAt: "2026-09-19T10:00:00.000Z" };
   const host = mount([task("a", "assigned", "Fix the mobile board\nSecond line", { color: "teal", note })]);
-  const noteLine = cardEl(host, "a")!.querySelector("[data-task-note=compact]")!;
+  const noteLine = cardEl(host, "a")!.querySelector('[data-news="note"]')!;
   expect(noteLine.textContent).toContain(note.text);
   expect(noteLine.querySelectorAll("button,input,textarea")).toHaveLength(0);
   const withoutButton = () => {
@@ -132,7 +132,7 @@ test("pressing it adds this task's chip to the project's orchestrator, and chang
   /* No input anywhere was written to, and the rest of the card is exactly as it was. */
   expect([...host.querySelectorAll("input, textarea")].every((input) => (input as HTMLInputElement).value === "")).toBe(true);
   expect(withoutButton()).toBe(before);
-  expect(cardEl(host, "a")!.querySelector("[data-task-note=compact]")!.textContent).toContain(note.text);
+  expect(cardEl(host, "a")!.querySelector('[data-news="note"]')!.textContent).toContain(note.text);
   /* The button itself says it took, wherever the composer is. */
   expect(askButton(host, "a")!.getAttribute("aria-pressed")).toBe("true");
 });
@@ -142,7 +142,7 @@ test("the chip carries the card's own title, identifiers intact, capped once", (
   const host = mount([task("a", "assigned", `${title}\nSecond line`)]);
   flushSyncClick(askButton(host, "a"));
   expect(readTaskChips("fixture")).toMatchObject([{ id: "a", title: title.slice(0, 80).trim() }]);
-  expect(host.querySelector("h3.title")!.textContent).toBe(title);
+  expect(host.querySelector("h3.bc-title")!.textContent).toBe(title);
 });
 
 test("several cards add several chips; pressing a pressed button takes its chip back off", () => {

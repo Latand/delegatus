@@ -19,6 +19,8 @@ export interface Receipt {
   text: string;
   action?: ReceiptAction;
   error?: boolean;
+  /** The screen already shows the outcome where it was pressed: only a screen reader hears this one. */
+  quiet?: boolean;
   ttl: number;
 }
 
@@ -27,9 +29,14 @@ const MAX_RECEIPTS = 3;
 export function useReceipts() {
   const [receipts, setReceipts] = useState<Receipt[]>([]);
   const nextId = useRef(1);
-  const show = useCallback((text: string, action?: ReceiptAction, options: { error?: boolean; ttl?: number } = {}) => {
+  const show = useCallback((text: string, action?: ReceiptAction, options: { error?: boolean; quiet?: boolean; ttl?: number } = {}) => {
     const id = nextId.current++;
-    setReceipts((current) => [...current, { id, text, action, error: options.error, ttl: options.ttl ?? (options.error ? 12_000 : 7_000) }].slice(-MAX_RECEIPTS));
+    setReceipts((current) => {
+      const next = [...current, { id, text, action, error: options.error, quiet: options.quiet, ttl: options.ttl ?? (options.error ? 12_000 : 7_000) }];
+      /* A receipt nobody sees takes no place from one on the screen. */
+      const seen = next.filter((receipt) => !receipt.quiet).slice(-MAX_RECEIPTS);
+      return next.filter((receipt) => receipt.quiet || seen.includes(receipt));
+    });
     return id;
   }, []);
   const dismiss = useCallback((id: number) => {
@@ -55,6 +62,7 @@ function ReceiptView({ receipt, onDismiss }: { receipt: Receipt; onDismiss: (id:
       if (timer.current) clearTimeout(timer.current);
     };
   }, [arm]);
+  if (receipt.quiet) return <span className="sr-only" data-quiet-receipt="">{receipt.text}</span>;
   return (
     <div
       className={`receipt${receipt.error ? " error" : ""}`}

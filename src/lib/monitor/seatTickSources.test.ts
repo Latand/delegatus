@@ -4450,3 +4450,51 @@ test("a native wake observer waits for durable original-key proof without mutati
     expect(JSON.stringify(registry.readOnlySnapshot())).toBe(before);
   } finally { setAgentRegistryForTests(null); }
 });
+
+test("archive facts preserve PR evidence and its ownership recheck", async () => {
+  const { archiveListRow } = await import("@/lib/pipelines/archiveList");
+  const { refreshSeatTickEvidence } = await import("./seatTickSources");
+  const lanes = [archivedLane({ task: "A   long title ".repeat(80), taskFinishWaits: [{ open: ["one", "two"] }],
+    runs: [{ stageId: "work", attempts: [{ state: "passed", report: { provenance: { pullRequest: { number: 1289 } } } }] }] }),
+    archivedLane({ id: "newer", createdAt: new Date(NOW - 5.8 * DAY_MS).toISOString() })];
+  const observe = async (rows: Record<string, unknown>[], race?: () => Promise<void>) => {
+    const ports = sources({ pipelines: [], archivedPipelines: rows,
+      openPullRequests: [openPullRequest({ createdAt: new Date(NOW - 5.5 * DAY_MS).toISOString() })] });
+    const input = await gatherSeatTickInput(PROJECT, withCursor(0, OVERDUE), DEFAULT_SEAT_TICK_POLICY, ports);
+    if (race) {
+      const read = ports.archivedPipelines;
+      ports.archivedPipelinesAsync = async () => { await race(); return read(); };
+    }
+    const fresh = await refreshSeatTickEvidence(input, ports);
+    return { before: input.pullRequests, after: fresh.pullRequests, local: fresh.signals };
+  };
+  const full = await observe(lanes);
+  expect(full.before[0]).toMatchObject({ pipelineId: "pipeline_z9", taskWaits: 2 });
+  const compact = lanes.map(row => archiveListRow(row as import("@/lib/pipelines/types").Pipeline));
+  expect(await observe(compact)).toEqual(full);
+  const { Database } = await import("bun:sqlite");
+  const { loadArchivedPipelinesForListAsync, savePipelines, buildPipeline, archiveSettledPipelines } = await import("@/lib/pipelines/store");
+  const prior = process.env.LLV_STATE_DIR!;
+  const root = fs.mkdtempSync(path.join(SANDBOX, "ownership-race-"));
+  process.env.LLV_STATE_DIR = root;
+  try {
+    const row = buildPipeline({ id: "peer", task: "Archived peer", project: "other", repoDir: "/repo",
+      stages: [{ id: "build", kind: "run", prompt: "Build", next: null,
+        effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-only", promptScaffold: null } }],
+      srcPath: null, srcConversationId: null, now: "2026-07-01T00:00:00.000Z" });
+    row.state = "closed"; row.cursor = null; row.closedAt = "2026-07-02T00:00:00.000Z";
+    savePipelines([row]);
+    expect(await archiveSettledPipelines(NOW)).toBe(1);
+    const db = new Database(path.join(root, "state.sqlite"));
+    try {
+      let reads = 0;
+      expect(await observe(compact, async () => {
+        reads++;
+        const pending = loadArchivedPipelinesForListAsync();
+        db.exec("UPDATE state_rows SET value_json=value_json WHERE collection='pipelines_archive'");
+        expect((await pending).map(lane => lane.id)).toEqual(["peer"]);
+      })).toEqual(full);
+      expect(reads).toBeGreaterThan(0);
+    } finally { db.close(); }
+  } finally { process.env.LLV_STATE_DIR = prior; }
+});

@@ -1,3 +1,5 @@
+import { settlePicture } from "@/lib/done/taskPicture";
+import { validShortLabel } from "@/lib/tasks/shortLabel";
 import { isDeepStrictEqual } from "node:util";
 import { restoreRejectedPublicationRepair, retainPublicationRepairHead } from "./publicationRepairRollback";
 import { briefTextSnapshot, withBriefWarnings, type BriefTextSnapshot, type BriefWarning } from "./briefWarnings";
@@ -19,7 +21,7 @@ import { prepareLockedDependencies } from "./lockedDependencies";
 import { settledPublicationForHead } from "./publicationEvidence";
 import { claudeCloudTaskFingerprint, codexCloudEnvironmentId, pipelineStageRuntime, reserveCloudStageAccount } from "@/lib/projects/settings";
 import { cloudAccountVersion, recordCloudEnvironmentConnectFailure, cloudEnvironmentChoiceFingerprint } from "@/lib/projects/codexCloudEnvironments";
-import { CLAUDE_SUBMISSION_FORMAT, CLOUD_CODEX_TURN_LIMIT_MS, cloudObserveRetryDelay, cloudTaskDeadlineMs, CLOUD_POLL_MAX_MS, CLOUD_SAVE_MAX_MS, CLOUD_SAVE_OFFLINE_LIMIT, CLOUD_SAVE_WINDOW_MS, cloudEngine, cloudLabel, cloudPollDelay, cloudSaveDelay, hasCloudDiff, cloudWaitLimit, cloudStageDeadlineMs, isCloudRuntime, type CloudRuntime, type CloudTaskAccess, cloudStageConfigurationError, cloudServiceTierError, cloudTransportError, validCloudTaskReference, validCloudThreadReference, type CloudStageClient, type CloudStageAttempt, type CloudStageSubmitInput } from "./cloudStage";
+import { CLAUDE_SUBMISSION_FORMAT, CLOUD_LIMIT_REFUSAL, CLOUD_STAGE_TIMEOUT_MS, cloudObserveRetryDelay, cloudTurnLimitMinutes, validCloudLimitMinutes, CLOUD_POLL_MAX_MS, CLOUD_SAVE_MAX_MS, CLOUD_SAVE_OFFLINE_LIMIT, CLOUD_SAVE_WINDOW_MS, cloudEngine, cloudLabel, cloudPollDelay, cloudSaveDelay, hasCloudDiff, cloudWaitLimit, isCloudRuntime, type CloudRuntime, type CloudTaskAccess, cloudStageConfigurationError, cloudServiceTierError, cloudTransportError, validCloudTaskReference, validCloudThreadReference, type CloudStageClient, type CloudStageAttempt, type CloudStageSubmitInput } from "./cloudStage";
 import { hostedCloudStageClient, CloudSubmissionNotStartedError } from "./cloudHostedClient";
 import { claudeCloudStageClient, CLAUDE_SUBMISSION_RECOVERY_MS } from "./cloudClaudeClient";
 import { HostedCloudError, HostedEnvironmentOffline, HostedHeadChanged, HostedSessionTimeout } from "./cloudHostedErrors";
@@ -5767,6 +5769,7 @@ function bindAttemptDefinition(stage: PipelineStage, attempt: PipelineStageAttem
     ...(stage.runtime ? { runtime: stage.runtime } : {}),
     stageDigest: stageDigest(stage),
     ...(stage.agentMemoryMaxBytes !== undefined ? { agentMemoryMaxBytes: stage.agentMemoryMaxBytes } : {}),
+    ...(stage.cloudLimitMinutes !== undefined ? { cloudLimitMinutes: stage.cloudLimitMinutes } : {}),
     "prompt": stage.prompt,
     account: stage.account?.trim() || null,
     role: stage.role ? structuredClone(stage.role) : null,
@@ -5844,7 +5847,7 @@ function attemptStage(stage: PipelineStage, attempt: PipelineStageAttempt | null
   const definition = attempt?.definition;
   if (!attempt || !definition) return stage;
   const identity = { ...stage };
-  for (const key of ["account", "role", "sandbox", "outputs", "runtime", "agentMemoryMaxBytes"] as const) delete identity[key];
+  for (const key of ["account", "role", "sandbox", "outputs", "runtime", "agentMemoryMaxBytes", "cloudLimitMinutes"] as const) delete identity[key];
   return {
     ...identity,
     "prompt": definition.prompt,
@@ -5852,6 +5855,7 @@ function attemptStage(stage: PipelineStage, attempt: PipelineStageAttempt | null
     ...(definition.account ? { account: definition.account } : {}),
     ...(definition.role ? { role: definition.role } : {}),
     ...(definition.agentMemoryMaxBytes !== undefined ? { agentMemoryMaxBytes: definition.agentMemoryMaxBytes } : {}),
+    ...(definition.cloudLimitMinutes !== undefined ? { cloudLimitMinutes: definition.cloudLimitMinutes } : {}),
     ...(definition.sandbox ? { sandbox: definition.sandbox } : {}),
     ...(definition.outputs ? { outputs: definition.outputs } : {}),
     effectiveRole: attempt.effectiveRole,
@@ -6113,6 +6117,7 @@ async function advancePipeline(
   accepted = false,
 ): Promise<void> {
   await retireAttemptGitBinding(pipeline, attempt?.launchId);
+  settlePicture(pipeline);
   const legacyPark = accepted && pipeline.reviewPending?.terminalRecheck ? pipeline.reviewPending : null;
   const acceptedReview = legacyPark ? pipeline.stages.find(candidate => candidate.id === legacyPark.stageId) : null;
   const successor: ReturnType<typeof passSuccessor> = acceptedReview
@@ -7192,6 +7197,7 @@ async function routeFailedAttempt(
       input,
       activatedBy: { stageId: stage.id, attempt: attempt.n, edge: "fail" },
     };
+    settlePicture(pipeline);
     pipeline.state = "running";
     pipeline.stateDetail = null;
     pipeline.pausedState = null;
@@ -7215,6 +7221,7 @@ async function routeFailedAttempt(
       input,
       activatedBy: { stageId: stage.id, attempt: attempt.n, edge: "fail", budgetSpent: true },
     };
+    settlePicture(pipeline);
     pipeline.state = "running";
     pipeline.stateDetail = null;
     pipeline.pausedState = null;
@@ -12809,8 +12816,8 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
     const remaining = recovering ? CLAUDE_SUBMISSION_RECOVERY_MS : cloudWaitLimit(original) - unixMs(ports.now());
     const abort = new AbortController();
     const submitting = !original.taskId;
-    // A held Codex task is read in full even past its deadline (#4773).
-    const observing = runtime === "codex-cloud" && !submitting;
+    // A held task is read in full even past its deadline (#4773).
+    const observing = !submitting;
     let timer = setTimeout(() => abort.abort(), Math.max(1, recovering ? Math.min(CLAUDE_SUBMISSION_RECOVERY_MS, remaining) : submitting ? remaining : observing ? 30_000 : Math.min(30_000, remaining)));
     const execute: ExecPort = async (command, args, cwd, env, options) => {
       const current = reader.read();
@@ -13066,7 +13073,6 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
           }
           submitted = recovered.receipt;
           cloud.submissionRecovery!.state = "found";
-          cloud.deadlineAt = new Date(unixMs(ports.now()) + cloudStageDeadlineMs(runtime, attempt.effectiveRole.access)).toISOString();
         } else {
           submitted = await performanceSpans.wait("controller.job-wait", () => boundedCloudCall(() =>
             prepare(undefined, prompt => {
@@ -13085,7 +13091,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         }
         cloud.phase = "polling"; cloud.nextPollAt = ports.now();
         // The turn runs on the provider from here, so its limit starts now (#4773).
-        if (runtime === "codex-cloud") cloud.deadlineAt = new Date(unixMs(ports.now()) + CLOUD_CODEX_TURN_LIMIT_MS).toISOString();
+        grantCloudTurnLimit(cloud, bound.cloudLimitMinutes, ports);
         assertCurrent();
       } else {
         const access = { taskId: cloud.taskId!, ...(cloud.thread ? { thread: structuredClone(cloud.thread) } : {}),
@@ -13184,10 +13190,11 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
       // Only consecutive failures count against a task (#4773, #5435).
       delete cloud.failures;
       if (cloud.phase !== "failed" && cloud.phase !== "completed" && unixMs(ports.now()) >= cloudWaitLimit(cloud)) {
-        if (runtime !== "codex-cloud" || !cloud.taskId || cloud.save?.completed) throw new Error(`${label} stage timed out`);
+        if (!cloud.taskId || cloud.save?.completed) throw new Error(`${label} stage timed out`);
         // The read answered, so this is no failed round: park the record as it stands (#4773).
         cloud.phase = "failed"; cloud.fallbackEligible = false;
-        cloud.error = `${label} stage reached its observation limit at ${cloud.deadlineAt}; the remote task ${cloud.taskId} may still be running. retry-stage observes the same task again`;
+        const remote = runtime === "claude-cloud" ? "session" : "task";
+        cloud.error = `${label} stage reached its observation limit at ${cloud.deadlineAt}; the remote ${remote} ${cloud.taskId} may still be running. retry-stage observes the same ${remote} again`;
       }
       if (cloud.phase !== "failed") { delete cloud.error; delete cloud.fallbackEligible; delete cloud.failureConfirmed; }
       await checkpoint(cloud);
@@ -13383,6 +13390,12 @@ function cloudProjectSetupError(pipeline: Pipeline, stage: PipelineStage): strin
   return "project setup requires a local builder so the recipe prepares its execution worktree";
 }
 
+/** Start the observation limit of a held cloud task from now. */
+function grantCloudTurnLimit(cloud: CloudStageAttempt, stageLimit: number | null | undefined, ports: PipelinePorts): void {
+  cloud.limitMinutes = cloudTurnLimitMinutes(stageLimit);
+  cloud.deadlineAt = new Date(unixMs(ports.now()) + cloud.limitMinutes * 60_000).toISOString();
+}
+
 async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
   ports: PipelinePorts, persist: () => void | Promise<void>): Promise<void> {
   const bound = attemptStage(stage, attempt);
@@ -13465,7 +13478,7 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
     attempt.cloud = { phase: "reserved", environmentId,
       branch: pipeline.delivery.target.branch.replace(/^refs\/heads\//, ""), headSha: continuedFrom?.sha ?? pipeline.lastPassedCommit,
       ...(continuedFrom ? { continuedFrom } : {}),
-      deadlineAt: new Date(unixMs(ports.now()) + cloudStageDeadlineMs(runtime, attempt.effectiveRole.access)).toISOString(),
+      deadlineAt: new Date(unixMs(ports.now()) + CLOUD_STAGE_TIMEOUT_MS).toISOString(),
       nextPollAt: ports.now(), polls: 0, taskId: null, taskUrl: null, model: null };
     setCursorState(pipeline, stage.id, "running");
     await persist();
@@ -13534,12 +13547,11 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
   if (saving ? pipeline.stateDetail !== saving : pipeline.stateDetail?.startsWith(CLOUD_SAVING_DETAIL)) {
     pipeline.stateDetail = saving; await persist();
   }
-  // A held Codex task is read once more however late, so a finished turn is
-  // collected. Only an answer that it still runs, or failed reads, park it (#4773).
-  const readsLate = runtime === "codex-cloud" && !!cloud.taskId && !saving;
+  // A held task is read once more however late, so a finished turn is collected.
+  // Only an answer that it still runs, or failed reads, park it (#4773).
+  const readsLate = !!cloud.taskId && !saving;
   if (unixMs(ports.now()) >= limit && !readsLate) {
     if (saving) return reject(unsavedCloudDiff(cloud.taskId!, new Error("The export did not succeed within its window")).message);
-    if (cloud.taskId) return reject(`${label} stage timed out; remote execution is unresolved, retry to reconcile the original task`);
     return fallback(`${label} stage timed out before submission`);
   }
   const delay = unixMs(cloud.nextPollAt) - unixMs(ports.now());
@@ -18347,6 +18359,7 @@ export function normalizeStages(
     }
     const before = violations.length;
     const stage = raw as Partial<PipelineStageInput>;
+    if (stage.doing !== undefined && !validShortLabel(stage.doing, 32)) violations.push({ field: at("doing"), message: "doing must be one non-empty line up to 32 characters", expected: "short stage activity" });
     const id = typeof stage.id === "string" ? stage.id.trim() : "";
     const idValid = /^[A-Za-z0-9_-]{1,64}$/.test(id) && !ids.has(id);
     if (!idValid) {
@@ -18450,6 +18463,9 @@ export function normalizeStages(
     if (!validAgentMemoryMax(stage.agentMemoryMaxBytes)) {
       violations.push({ field: at("agentMemoryMaxBytes"), message: "agentMemoryMaxBytes must be null or integer bytes from 1 GiB through 1 TiB", expected: "integer bytes from 1 GiB through 1 TiB, null to inherit" });
     }
+    if (!validCloudLimitMinutes(stage.cloudLimitMinutes)) {
+      violations.push({ field: at("cloudLimitMinutes"), message: CLOUD_LIMIT_REFUSAL, expected: "whole minutes from 10 through 1440, null for the default" });
+    }
     if (stage.sandbox !== undefined && stage.sandbox !== "full" && stage.sandbox !== "restricted") {
       violations.push({ field: at("sandbox"), message: `stage ${id} sandbox must be full or restricted`, expected: STAGE_SANDBOX_SHAPE });
     }
@@ -18502,6 +18518,7 @@ export function normalizeStages(
     const onFailEdge = rawOnFail ? normalizedFailEdge(rawOnFail) : null;
     const input: PipelineStageInput = {
       id,
+      ...(stage.doing ? { doing: stage.doing.trim() } : {}),
       kind: stage.kind as PipelineStage["kind"],
       ...(roleId ? { role: { roleId: roleId as PipelineRoleId, ...(roleParams && Object.keys(roleParams).length ? { params: roleParams as Record<string, string | number> } : {}) } } : {}),
       ...(stage.runtime !== undefined ? { runtime: stage.runtime } : {}),
@@ -18511,6 +18528,7 @@ export function normalizeStages(
       ...(stage.serviceTier !== undefined ? { serviceTier: stage.serviceTier } : {}),
       ...(stage.preferredServiceTier !== undefined ? { preferredServiceTier: stage.preferredServiceTier } : {}),
       ...(stage.agentMemoryMaxBytes !== undefined ? { agentMemoryMaxBytes: stage.agentMemoryMaxBytes } : {}),
+      ...(stage.cloudLimitMinutes !== undefined ? { cloudLimitMinutes: stage.cloudLimitMinutes } : {}),
       ...(stage.access !== undefined ? { access: stage.access } : {}),
       ...(stage.sandbox !== undefined ? { sandbox: stage.sandbox } : {}),
       ...(outputs !== undefined ? { outputs } : {}),
@@ -18606,6 +18624,7 @@ function draftStageInputs(stages: PipelineStage[]): PipelineStageInput[] {
   return stages.map((stage) => ({
     id: stage.id,
     kind: stage.kind,
+    ...(stage.doing ? { doing: stage.doing } : {}),
     ...(stage.role ? { role: structuredClone(stage.role) } : {}),
     ...(stage.runtime !== undefined ? { runtime: stage.runtime } : {}),
     ...(stage.engine !== undefined ? { engine: stage.engine } : {}),
@@ -18614,6 +18633,7 @@ function draftStageInputs(stages: PipelineStage[]): PipelineStageInput[] {
     ...(stage.serviceTier !== undefined ? { serviceTier: stage.serviceTier } : {}),
     ...(stage.preferredServiceTier !== undefined ? { preferredServiceTier: stage.preferredServiceTier } : {}),
     ...(stage.agentMemoryMaxBytes !== undefined ? { agentMemoryMaxBytes: stage.agentMemoryMaxBytes } : {}),
+    ...(stage.cloudLimitMinutes !== undefined ? { cloudLimitMinutes: stage.cloudLimitMinutes } : {}),
     ...(stage.access !== undefined ? { access: stage.access } : {}),
     ...(stage.sandbox !== undefined ? { sandbox: stage.sandbox } : {}),
     ...(stage.outputs !== undefined ? { outputs: [...stage.outputs] } : {}),
@@ -19128,6 +19148,7 @@ async function admitPipelineFromRequest(
      because each carries its own code, field and status. */
   const violations: PipelineValidationViolation[] = [];
   const task = typeof req.task === "string" ? req.task.trim() : "";
+  if (req.name !== undefined && !validShortLabel(req.name, 28)) violations.push({ field: "name", message: "name must be one non-empty line up to 28 characters", expected: "short pipeline name" });
   if (!task) violations.push({ field: "task", message: "task is required", expected: `non-empty string up to ${MAX_TASK_LENGTH} characters` });
   else if (task.length > MAX_TASK_LENGTH) violations.push({ field: "task", message: `task exceeds ${MAX_TASK_LENGTH} characters`, expected: `non-empty string up to ${MAX_TASK_LENGTH} characters` });
   if (req.mergeHold !== undefined && typeof req.mergeHold !== "boolean") {
@@ -19307,7 +19328,7 @@ async function admitPipelineFromRequest(
   const inventedTasks = declaredTasks.filter(task => task.proactive && !proactiveCandidateDecision(task).adopted);
   if (inventedTasks.length && !options.creationRequest) {
     const key = `proactive:${inventedTasks.map(task => task.id).sort().join(":")}`;
-    const intent = { task, spec, stages: normalized.stages, taskIds, ...(req.mergeHold ? { mergeHold: true } : {}) };
+    const intent = { task, name: req.name, spec, stages: normalized.stages, taskIds, ...(req.mergeHold ? { mergeHold: true } : {}) };
     options = { ...options, creationRequest: { key, digest: crypto.createHash("sha256").update(JSON.stringify(intent)).digest("hex") } };
   }
   const pipeline = buildPipeline({
@@ -19320,6 +19341,7 @@ async function admitPipelineFromRequest(
     })(),
     id: inventedTasks.length && options.creationRequest ? crypto.createHash("sha256").update(options.creationRequest.key).digest("hex").slice(0, 16) : crypto.randomUUID().slice(0, 8),
     task,
+    ...(req.name ? { name: req.name.trim() } : {}),
     ...(req.prTitle ? { prTitle: req.prTitle.trim() } : {}),
     taskIds,
     ...(taskSpawn ? { creationIntent: { kind: "task-spawn" as const, taskId: taskSpawn.task.id, launchId: taskSpawn.params.launchId } } : {}),
@@ -21510,6 +21532,7 @@ async function applyPipelinePatch(
         const movedAccountRefusal = stageAccountRefusal(pipeline.stages, project, ports, memberBoundEdit(pipeline));
         if (movedAccountRefusal) return movedAccountRefusal;
       }
+      if (pipeline.task !== task) delete pipeline.name;
       pipeline.task = task;
       if (spec) pipeline.spec = spec;
       else delete pipeline.spec;
@@ -21999,7 +22022,7 @@ async function applyPipelinePatch(
           if (refusal) return { error: refusal, status: 409 };
           cloud.phase = cloud.result && (attempt.effectiveRole.access === "read-only" || hasCloudDiff(cloud)) ? "completed" : "polling";
           cloud.failures = 0;
-          cloud.deadlineAt = new Date(unixMs(ports.now()) + cloudTaskDeadlineMs(attemptCloudRuntime(stage, attempt), attempt.effectiveRole.access)).toISOString();
+          grantCloudTurnLimit(cloud, stage.cloudLimitMinutes, ports);
           cloud.nextPollAt = ports.now();
           delete cloud.error; delete cloud.fallbackEligible; delete cloud.failureConfirmed; delete cloud.save;
           attempt.state = "running"; attempt.error = null; attempt.completedAt = null;
@@ -22719,7 +22742,7 @@ async function applyPipelinePatch(
         if (!seenAttempt || !seenConversation) {
           return { error: "the stage's running attempt changed since this runtime was chosen; read the stage again before choosing", status: 409, code: "STAGE_CHANGED", field: seenAttempt ? "expectedConversationId" : "expectedAttempt" };
         }
-        if (req.runtime !== undefined || req.role !== undefined || req.prompt !== undefined || req.access !== undefined || req.agentMemoryMaxBytes !== undefined) return { error: "role, prompt, access and memory cap apply from the next attempt; send a separate override-stage", status: 400 };
+        if (req.runtime !== undefined || req.role !== undefined || req.prompt !== undefined || req.access !== undefined || req.agentMemoryMaxBytes !== undefined || req.cloudLimitMinutes !== undefined) return { error: "role, prompt, access, memory cap and cloud limit apply from the next attempt; send a separate override-stage", status: 400 };
         if (req.applyNowCut !== undefined && req.applyNowCut !== "boundary" && req.applyNowCut !== "none") return { error: "applyNowCut must be boundary or none", status: 400 };
         const parkedSource = pipeline.state === "needs_decision" && live?.state === "needs_decision" && !live.report && !live.pausedHostExit
           && (pendingRuntimeSwitchRetry(live) || live.providerWait?.condition.kind === "usage_limit" || !!live.conversationId && (ports.runtimeSwitchSourceUnavailable?.(live.conversationId)
@@ -22734,7 +22757,7 @@ async function applyPipelinePatch(
       }
       const reach = stageEditReach(pipeline, target.id);
       const changesRoleOrRuntime = req.runtime !== undefined || req.role !== undefined || req.engine !== undefined || req.model !== undefined || req.effort !== undefined || req.serviceTier !== undefined;
-      if (!req.applyNow && !changesRoleOrRuntime && req.prompt === undefined && req.account === undefined && req.agentMemoryMaxBytes === undefined) return { error: "override-stage needs at least one field to change", status: 400 };
+      if (!req.applyNow && !changesRoleOrRuntime && req.prompt === undefined && req.account === undefined && req.agentMemoryMaxBytes === undefined && req.cloudLimitMinutes === undefined) return { error: "override-stage needs at least one field to change", status: 400 };
       /* Validate the runtime types up front: resolvePipelineRole treats a
          non-string, non-null model/effort as absent and silently uses the
          fallback, so a raw `model: 123` / `effort: false` would 200 with the old
@@ -22744,6 +22767,7 @@ async function applyPipelinePatch(
       if (req.model !== undefined && req.model !== null && typeof req.model !== "string") return { error: "model must be a string or null", status: 400 };
       if (req.effort !== undefined && req.effort !== null && typeof req.effort !== "string") return { error: "effort must be a string or null", status: 400 };
       if (!validAgentMemoryMax(req.agentMemoryMaxBytes)) return { error: "agentMemoryMaxBytes must be null or integer bytes from 1 GiB through 1 TiB", status: 400 };
+      if (!validCloudLimitMinutes(req.cloudLimitMinutes)) return { error: CLOUD_LIMIT_REFUSAL, status: 400 };
       if (req.serviceTier != null && typeof req.serviceTier !== "string") return { error: "serviceTier must be a string or null", status: 400 };
 
       /* Resolve the role/runtime combination through the same path creation uses
@@ -22840,6 +22864,7 @@ async function applyPipelinePatch(
       }
 
       if (req.agentMemoryMaxBytes !== undefined) target.agentMemoryMaxBytes = req.agentMemoryMaxBytes;
+      if (req.cloudLimitMinutes !== undefined) target.cloudLimitMinutes = req.cloudLimitMinutes;
       if (req.prompt !== undefined) {
         if (typeof req.prompt !== "string" || !req.prompt.trim()) return { error: "prompt must be a non-empty string", status: 400 };
         const prompt = req.prompt.trim();
@@ -23008,6 +23033,7 @@ async function applyPipelinePatch(
         req.effort !== undefined ? "effort" : null,
         req.serviceTier !== undefined ? "service tier" : null,
         req.agentMemoryMaxBytes !== undefined ? "memory cap" : null,
+        req.cloudLimitMinutes !== undefined ? "cloud limit" : null,
         req.prompt !== undefined ? "prompt" : null,
         req.account !== undefined ? "account" : null,
       ].filter((field): field is string => field !== null);

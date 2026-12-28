@@ -51,12 +51,14 @@ const SETTLE_MS = 250;
 const NOT_A_HANDLE = "input, textarea, select, [contenteditable], .reader-slot, .stage-detail, [data-no-drag]";
 
 /** Whether a press at `offsetX` on `target` may start a drag. The press on a
-    scrollbar (the open Details text scrolls inside the card) is the scroller's. */
+    scrollbar (the open Details text scrolls inside the card) is the scroller's;
+    a line drawn past an element's own edge, as the chain's is, is no scrollbar. */
 export function isCardHandle(event: { target: EventTarget | null; offsetX?: number }): boolean {
   const target = event.target as HTMLElement | null;
   if (!target?.closest) return true;
   if (target.closest(NOT_A_HANDLE)) return false;
-  return !(target.scrollHeight > target.clientHeight && (event.offsetX ?? 0) >= target.clientWidth && target.clientWidth > 0);
+  const x = event.offsetX ?? 0;
+  return !(target.scrollHeight > target.clientHeight && target.clientWidth > 0 && x >= target.clientWidth && x < target.offsetWidth);
 }
 
 export interface CardDragOptions {

@@ -88,18 +88,20 @@ export function headerHome(surface: HeaderSurface, item: HeaderItem): { where: "
 /* ---- Shared memory's state, in words ---------------------------------- */
 
 export type MemoryView = Partial<MemorySettingView> & { enabled: boolean; status?: "unavailable" };
-export type MemoryTone = "working" | "off" | "noKey" | "capped" | "notOwner" | "unknown";
+export type MemoryTone = "working" | "off" | "paused" | "noKey" | "capped" | "notOwner" | "unknown";
 
 /** The one state a person needs at a glance, from the reasons the product
-    reports: what blocks it first, the one a person can lift first among
-    them, then the switch. */
+    reports: the installation's own memory first, because while it is on
+    nothing is picked whatever else holds; then what blocks memory, the one a
+    person can lift first among them; then the switch. */
 export function memoryTone(view: MemoryView | null): MemoryTone {
   if (!view || view.status === "unavailable" || !view.reasons) return "unknown";
+  if (view.reasons.includes("memorySource")) return "paused";
   for (const reason of ["noKey", "capped", "notOwner"] as const) if (view.reasons.includes(reason)) return reason;
   return view.reasons.includes("projectOff") || !view.enabled ? "off" : "working";
 }
 
-export const memoryBlocked = (tone: MemoryTone) => tone === "noKey" || tone === "capped" || tone === "notOwner";
+export const memoryBlocked = (tone: MemoryTone) => tone === "paused" || tone === "noKey" || tone === "capped" || tone === "notOwner";
 
 type Lang = "en" | "uk";
 const monthParts = (value: string | undefined) => {

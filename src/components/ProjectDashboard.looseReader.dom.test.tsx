@@ -63,6 +63,7 @@ const jsonResponse = (body: unknown) => ({ ok: true, status: 200, json: async ()
 
 const OVERRIDES: Record<string, unknown> = {
   window: dom,
+  getComputedStyle: dom.getComputedStyle.bind(dom),
   document: dom.document,
   navigator: dom.navigator,
   location: dom.location,
@@ -227,8 +228,8 @@ const cardOf = (host: HTMLElement, id: string) => host.querySelector(`[data-kanb
 const focusedCard = () => (dom.document.activeElement as unknown as HTMLElement | null)?.closest?.("[data-kanban-card]")?.getAttribute("data-kanban-card") ?? null;
 const navigate = (id: string) => dom.dispatchEvent(new dom.CustomEvent("llv:mcp-navigate", { detail: { kind: "pipeline", id } }));
 const readyOn = (host: HTMLElement, project: string) => project === PROJECT
-  ? host.querySelector(`[data-member="${implementer.path}"]`) !== null && cardOf(host, "task:task-here") !== null
-  : host.querySelector(`[data-member="${otherImplementer.path}"]`) !== null && cardOf(host, "task:task-there") !== null;
+  ? cardOf(host, "task:task-here") !== null
+  : cardOf(host, "task:task-there") !== null;
 
 /** The reviewer's round, open in the window on this project's Board. The other project was shown in this tab
     first, so a switch to it finds its board already loaded and keeps the Board mounted, as the Viewer does. */

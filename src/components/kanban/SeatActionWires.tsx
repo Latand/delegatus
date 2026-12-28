@@ -85,7 +85,7 @@ export function SeatActionWires(props: {
           const card = root.querySelector<HTMLElement>(`[data-phone-card="task:${CSS.escape(taskId)}"]`);
           if (!card) return;
           card.scrollIntoView({ block: "nearest" });
-          card.focus({ preventScroll: true });
+          card.querySelector<HTMLElement>("[data-phone-card-title]")?.focus({ preventScroll: true });
           created.ring(taskId);
         },
       });

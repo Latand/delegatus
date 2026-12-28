@@ -5,17 +5,15 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 
 import { roleNameById } from "@/components/builderCopy";
 import { useLocale, type TFunction } from "@/lib/i18n";
-import { ordinal, parseCpuQueueDetail } from "@/lib/runtime/cpuQueueText";
 import { edgeRoundsUsed, failEdgeExhaustion, failEdgeMaxRounds } from "@/lib/pipelines/failEdgeBudget";
 import { PIPELINE_CONTROLLER_ROLE, PIPELINE_GRAPH_EDIT_CAUSES, type Pipeline, type PipelineGraphEdit, type PipelineStage, type PipelineStageReportEntry, type StageFinding } from "@/lib/pipelines/types";
-import { attemptConversation, attemptStateLabel, latestAttempt, pipelineReviewHeads, pipelineStateLabel, type StageChipState } from "@/components/pipelines/pipelineModel";
+import { attemptConversation, attemptStateLabel, latestAttempt, type StageChipState } from "@/components/pipelines/pipelineModel";
 
 /* The stage-name rule lives beside `stageChipLabel` so the phone reads it
    without pulling a kanban component (#1865). */
 export { stageDisplayName, stageNames } from "@/components/pipelines/pipelineModel";
-import { StageLessonLine } from "@/components/roleMemory/LearnedRules";
-import { currentProviderWait } from "@/lib/pipelines/stageChip";
-import { mergeHoldText, pipelineReason } from "@/components/pipelines/pipelineBlockModel";
+import { StageLessonLine } from "@/components/roleMemory/rulesEntry";
+import { LIVE_CHIP_STATES, loopArcs, type LoopArc } from "@/components/pipelines/pipelineBlockModel";
 import { fmtAge } from "@/components/utils";
 
 import type { KanbanPipeline, KanbanRecordedConversation } from "./kanbanModel";
@@ -29,6 +27,9 @@ import { StageGlyph } from "./StageGlyph";
 /* The stage mark moved beside the model glyph that stands in for it; its
    importers keep reading it here. */
 export { StageToneMark } from "./StageGlyph";
+/* So did what a card says about its lanes, which the phone's title stage
+   reads in a worker with no component beside it. */
+export { cardWaitsForCpu, loopArcs, pipelineProgress, pipelineTitle, type LoopArc } from "@/components/pipelines/pipelineBlockModel";
 
 /* The pieces of a pipeline the card's lane row (`PipelineBlock`, #2072) and
    the Stages sheet share: the stage graph, the stage report and graph-edit
@@ -48,14 +49,6 @@ export const ROLE_GLYPH: Record<string, React.ReactNode> = {
   cleaner: <><circle cx="6" cy="6" r="2" /><circle cx="6" cy="18" r="2" /><circle cx="18" cy="12" r="2" /><path d="M6 8v8M8 6c6 0 8 2 8 4" /></>,
 };
 
-const LIVE_CHIP_STATES = new Set<StageChipState>(["running", "reviewing", "committing"]);
-
-/** Keep real agent work visible when only another lane is queued. */
-export function cardWaitsForCpu(pipelines: readonly KanbanPipeline[], working: number): boolean {
-  const active = pipelines.filter(({ pipeline }) => pipeline.state === "running" || pipeline.state === "provisioning");
-  return working === 0 && active.length > 0 && active.every(({ pipeline }) => !!parseCpuQueueDetail(pipeline.stateDetail));
-}
-
 /** How many findings of the card's ranked list it shows before counting. */
 const SHOWN_STAGE_FINDINGS = 3;
 
@@ -66,13 +59,6 @@ function actorName(t: TFunction, actor: PipelineGraphEdit["actor"]): string {
   if (actor.kind === "operator") return t("kanban.graph.editedByOperator");
   if (actor.role === PIPELINE_CONTROLLER_ROLE) return t("kanban.graph.editedByController");
   return actor.role ? roleNameById(t, actor.role) : t("kanban.actor.agent");
-}
-
-/** The title a pipeline carries on a card: the first line of the task it was
-    created with. An empty one falls back to the generic word. */
-export function pipelineTitle(t: TFunction, pipeline: Pipeline): string {
-  const first = (pipeline.task ?? "").split("\n").map((line) => line.trim()).find(Boolean);
-  return first || t("kanban.pipeline");
 }
 
 /** The latest completion a stage reported for itself, with its findings in
@@ -92,7 +78,7 @@ export function StageReportLine({ pipeline, entry, names, shown = SHOWN_STAGE_FI
   const findings: StageFinding[] = attempt?.report?.verdict.rankedFindings
     ?? attempt?.verdict?.rankedFindings
     ?? (attempt?.report?.verdict.findings ?? attempt?.verdict?.findings ?? []).map((text) => ({ severity: null, text }));
-  if (pipeline.omitted && (findings.length || entry.summary)) return <LaneReadNotice id={pipeline.id} />;
+  if (pipeline.omitted && (findings.length || entry.summary != null)) return <LaneReadNotice id={pipeline.id} />;
   const at = Date.parse(entry.at);
   return (
     <>
@@ -146,36 +132,6 @@ export function GraphEditLine({ edit }: { edit: PipelineGraphEdit }) {
   );
 }
 
-export function pipelineProgress(t: TFunction, summary: KanbanPipeline, nameOf: (stage: PipelineStage) => string): string {
-  const stage = stageProgress(t, summary, nameOf);
-  const hold = mergeHoldText(t, summary.pipeline.mergeHeldBy);
-  return hold ? `${stage} · ${hold}` : stage;
-}
-
-function stageProgress(t: TFunction, summary: KanbanPipeline, nameOf: (stage: PipelineStage) => string): string {
-  const { pipeline, chips } = summary;
-  if (currentProviderWait(pipeline)) return pipelineReason(t, pipeline, nameOf) ?? t("pipelinePresentation.waiting");
-  const cpuWait = parseCpuQueueDetail(pipeline.stateDetail);
-  if (cpuWait) return t(cpuWait.stalled ? "kanban.progress.cpuQueueStalled" : cpuWait.heldBy === "pressure" ? "kanban.progress.cpuPressure" : "kanban.progress.cpuQueue", { position: cpuWait.position, ordinal: ordinal(cpuWait.position), minutes: cpuWait.minutes, priority: t(`kanban.priority.${cpuWait.priority ?? "normal"}`) });
-  if (pipeline.state === "provisioning") return t("kanban.progress.provisioning");
-  /* #1938: the spent review budget, with its verdict and both heads. */
-  const review = pipelineReviewHeads(t, pipeline);
-  if (review) return `${pipelineStateLabel(t, pipeline.state)} · ${review}`;
-  const needs = chips.find((chip) => chip.state === "needs_decision");
-  if (needs) return t("kanban.progress.needs", { stage: nameOf(needs.stage) });
-  const live = chips.find((chip) => LIVE_CHIP_STATES.has(chip.state));
-  if (live) {
-    /* One attempt caption (#1892): «Review · 2 running». */
-    const attempts = summary.views.get(live.stage.id)?.attempts ?? 0;
-    const stage = attempts > 1 ? t("kanban.stageAttempt", { stage: nameOf(live.stage), n: attempts }) : nameOf(live.stage);
-    return t("kanban.progress.live", { stage, state: attemptStateLabel(t, live.state) });
-  }
-  if (pipeline.state === "completed") return pipelineStateLabel(t, pipeline.state);
-  const failed = chips.find((chip) => chip.state === "failed");
-  if (failed) return t("kanban.progress.failed", { stage: nameOf(failed.stage) });
-  return pipelineStateLabel(t, pipeline.state);
-}
-
 export const graphStateWord = (t: TFunction, state: StageChipState) => t(`kanban.graphState.${state}`);
 
 export function stageRoleId(stage: PipelineStage): string {
@@ -189,46 +145,6 @@ export function stageRoleId(stage: PipelineStage): string {
    running rather than left to read like one that is over. At rest the row
    says nothing; the budget is configuration, and it lives in the pill's
    tooltip, the Stages sheet and the graph, which still draws the edge. */
-
-/** What the arc says at a glance: nothing, a count, or a spent budget. */
-export type ArcState = "rest" | "fired" | "exhausted";
-
-export interface LoopArc {
-  loop: KanbanPipeline["loops"][number];
-  /** The graph's own edge id, so the two surfaces name one edge alike. */
-  id: string;
-  state: ArcState;
-  /** The target is running right now because this edge sent the work back. */
-  live: boolean;
-  /** The lane STOPPED on this edge: the budget was gone when the source failed
-      again, so the pipeline is standing there waiting for the operator. The
-      spent arc says what happened rather than what a further failure costs. */
-  parked: boolean;
-}
-
-const RETURNED_RUNNING = new Set<StageChipState>(["running", "reviewing", "committing"]);
-
-/** Every fail edge of a pipeline with the state its arc draws, from the data
-    graph slice 5 already records (#1743) — nothing here is a new reading. */
-export function loopArcs(summary: KanbanPipeline): LoopArc[] {
-  return summary.loops.map((loop) => {
-    const attempt = latestAttempt(summary.pipeline, loop.to.id);
-    const returned = attempt?.activatedBy?.stageId === loop.from.id && attempt.activatedBy.edge === "fail";
-    /* The engine parks the lane on the failing stage and leaves the cursor
-       there, so a pipeline waiting for a decision AT the source of a spent
-       edge is a lane that stopped on this edge — which is the state a red arc
-       is most often read in. */
-    return {
-      loop,
-      id: `${loop.from.id}:fail:${loop.to.id}`,
-      state: loop.fired === 0 ? "rest" : loop.fired >= loop.max ? "exhausted" : "fired",
-      live: Boolean(returned) && RETURNED_RUNNING.has(summary.views.get(loop.to.id)?.state ?? "pending"),
-      parked: loop.fired >= loop.max
-        && summary.pipeline.state === "needs_decision"
-        && summary.pipeline.cursor?.stageId === loop.from.id,
-    };
-  });
-}
 
 /** What a spent fail edge costs the lane, by what its creator asked a spent
     budget to do (#2011, #2187 §3.6): the fix stage takes the last findings and

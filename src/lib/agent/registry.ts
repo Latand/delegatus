@@ -7,7 +7,7 @@ import type { AgentProjection, AgentStateJournal, AgentStateMetrics, AgentStateM
 import { agentStateMetricsForStorage, emptyAgentStateMetrics, validNativePromptAnchor } from "@/lib/agentState/model";
 import { copyAgentStateRow, normalizeAgentStateMetrics, normalizeAgentStateRows } from "@/lib/agentState/store";
 import { normalizeViewerMcpObservation, type ViewerMcpObservation } from "@/lib/runtime/engineHost";
-import { recordedAgentScope, recordedScopeProcess, normalizeAgentScope, sameAgentScope, type AgentScopeIdentity } from "@/lib/runtime/agentScope";
+import { differentKernelBoot, recordedAgentScope, recordedScopeProcess, normalizeAgentScope, sameAgentScope, type AgentScopeIdentity } from "@/lib/runtime/agentScope";
 import { registryWriterDetail } from "./registryWriter";
 import { STRUCTURED_CLAIM_PREFIX, structuredClaimIdentity } from "./structuredClaimIdentity";
 import { normalizeCleanerSandboxObservation, type CleanerSandboxObservation } from "./cleanerLaunchPolicy";
@@ -42,6 +42,7 @@ import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import {
   bootEpochProvesExit,
   captureProcessIdentity,
+  kernelBootedAfter,
   processIdentityMayOwn,
   processIdentityStatus,
   sameRecordedProcessIdentity,
@@ -353,6 +354,7 @@ export interface QueuedPinnedSpawn {
 }
 
 export interface SpawnReceipt {
+  contextDelivery?: import("./startContext").ContextDelivery;
   /** A reservation becomes wakeable when its structured launch payload commits. */
   operatorLaunchWake?: { project: string; state: "reserved" | "pending" | "recorded" };
   /** Immutable invented-task custody, independent from editable membership. */
@@ -1630,6 +1632,7 @@ function mergeResumeLaunchProfile(current: LaunchProfile, requested: LaunchProfi
     readOnly: requested.readOnly ?? current.readOnly,
     sandbox: requested.sandbox ?? current.sandbox ?? null,
     allowSubagents: current.allowSubagents || requested.allowSubagents,
+    ...(current.startContext ? { startContext: current.startContext } : {}),
     /* Clean once, clean for good: a resume never brings memory back. */
     ...(current.cleanMemory || requested.cleanMemory ? { cleanMemory: true } : {}),
     ...(current.omitSkillsInstructions || requested.omitSkillsInstructions ? { omitSkillsInstructions: true } : {}),
@@ -2689,22 +2692,39 @@ function unprovenSetupRoots(receipt: Pick<SpawnReceipt, "key">,
     && !setupExecAckWithheld(setup, root));
 }
 
-function setupProcessesGone(setup: NonNullable<SpawnReceipt["hostSetup"]>, withheldExec = false): boolean {
-  return (!missingSetupProcess(setup) || withheldExec)
+/** A host shutdown can stop a launch after its exec permit and before the
+    engine's identity is recorded. No process outlives its kernel, so an
+    unverified setup recorded wholly on an earlier boot needs no engine record.
+    A container can show its own boot ID on the same kernel, so the running
+    kernel must also have started after this setup did. */
+function setupFromEarlierBoot(receipt: Pick<SpawnReceipt, "hostSetupStartedAt">,
+  setup: NonNullable<SpawnReceipt["hostSetup"]>): boolean {
+  const boot = systemBootEpoch();
+  return (setup.cleanupTreeUnverified === true || setup.cleanupConfirmed === true)
+    && setup.adoptionClaimEpoch === undefined && setup.processes.length > 0
+    && setup.processes.every(root => !!root.bootEpoch && differentKernelBoot(root.bootEpoch, boot))
+    && kernelBootedAfter(receipt.hostSetupStartedAt);
+}
+
+function setupProcessesGone(receipt: Pick<SpawnReceipt, "hostSetupStartedAt">,
+  setup: NonNullable<SpawnReceipt["hostSetup"]>, withheldExec = false): boolean {
+  return (!missingSetupProcess(setup) || withheldExec || setupFromEarlierBoot(receipt, setup))
     && !setup.processes.some(setupProcessMayOwn)
     && !setup.cleanupSurvivors?.some(setupProcessMayOwn)
-    && !setup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid));
+    && !setup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid)
+      // This boot can reuse the number of a root the earlier kernel ran.
+      && !(setup.processes.some(root => root.pid === pid) && setupFromEarlierBoot(receipt, setup)));
 }
 
 /** Reconciliation supplies proof only for the unchanged setup it inspected.
     Subsequent readers, including older Viewers, rely on persisted coverage. */
-export function setupTreeProvenGone(receipt: Pick<SpawnReceipt, "key">,
+export function setupTreeProvenGone(receipt: Pick<SpawnReceipt, "key" | "hostSetupStartedAt">,
   setup: NonNullable<SpawnReceipt["hostSetup"]>, proof?: SetupExitProof): boolean {
   // The fallback launcher may have stopped before native exec. Accept that
   // proof only for the exact unstaged roots the launcher observed and reaped.
   const withheldExec = !receipt.key && setup.adoptionClaimEpoch === undefined && setup.processes.length > 0
     && setup.processes.every(root => setupExecAckWithheld(setup, root));
-  if (!setupProcessesGone(setup, withheldExec)) return false;
+  if (!setupProcessesGone(receipt, setup, withheldExec)) return false;
   if (!setup.cleanupTreeUnverified) return unprovenSetupRoots(receipt, setup).length === 0;
   return proof === "previous boot" || !!proof && !!setup.cleanupScope && setup.cleanupScope.uid === process.getuid?.();
 }
@@ -2772,7 +2792,7 @@ function abandonedStartingSetup(receipt: SpawnReceipt): boolean {
   const setup = receipt.hostSetup;
   return receipt.state === "starting" && !receipt.queuedPinnedSpawn && unstagedStructuredSetup(receipt)
     && !!setup && setup.processes.length > 0 && !setup.cleanupConfirmed
-    && setupProcessesGone(setup);
+    && setupProcessesGone(receipt, setup);
 }
 
 function failedUnstagedStructuredSetup(receipt: SpawnReceipt): boolean {
@@ -2857,7 +2877,7 @@ function resumeSetupFencedUntilReboot(receipt: SpawnReceipt, entry: AgentRegistr
     && admitted.pid === holder.pid && admitted.startIdentity === holder.startIdentity && admitted.bootEpoch === holder.bootEpoch
     && !setup.cleanupConfirmed && setup.cleanupTreeUnverified === true && !setup.cleanupScope
     && setup.processes.length > 0 && setup.processes.every(root => root.bootEpoch === boot)
-    && setupProcessesGone(setup);
+    && setupProcessesGone(receipt, setup);
 }
 
 interface LaunchSetupVerdict {
@@ -9219,7 +9239,7 @@ export class AgentRegistry {
         const admission = launchSetupAdmissionOwner(receipt);
         // Keep the fence through writer contention. Only a committed proof
         // removes the unverified flag and retires this row from the index.
-        if ((setup && (setup.cleanupTreeUnverified || setup.execAckWithheld?.length || !setupProcessesGone(setup)))
+        if ((setup && (setup.cleanupTreeUnverified || setup.execAckWithheld?.length || !setupProcessesGone(receipt, setup)))
           || (admission && processIdentityMayOwn(admission))) {
           return receipt.launchId;
         }
@@ -9317,7 +9337,7 @@ export class AgentRegistry {
         if (!receipt || (receipt.state !== "failed" && !abandoned) || !receipt.hostSetup) return [];
         const unstaged = abandoned || failedUnstagedStructuredSetup(receipt);
         const unverified = unconfirmedLaunchSetup(receipt)?.cleanupTreeUnverified;
-        const rootsGone = unverified && setupProcessesGone(receipt.hostSetup);
+        const rootsGone = unverified && setupProcessesGone(receipt, receipt.hostSetup);
         // An abandoned setup is inspected; only a whole-tree proof changes it.
         if (!abandoned && unverified) {
           if (mode === "deploy" && (!unstaged || !receipt.hostSetup.processes.length
@@ -9346,7 +9366,7 @@ export class AgentRegistry {
     const candidates = inspected.filter(row => {
       if (!row.setup.cleanupTreeUnverified && !row.abandoned) return true;
       const reason = !row.unstaged ? "setup already staged or adopted"
-        : !row.setup.processes.length || missingSetupProcess(row.setup) ? "missing process evidence"
+        : !row.setup.processes.length || missingSetupProcess(row.setup) && !setupFromEarlierBoot(row, row.setup) ? "missing process evidence"
         : row.setup.cleanupTreeUnverified && !row.rootsGone ? "live or unresolved process"
         : Date.now() >= waitDeadlineAt ? "deadline expired"
         : !setupTreeProvenGone(row, row.setup, row.proof) ? "whole-tree exit unverified" : undefined;
@@ -10132,7 +10152,13 @@ export class AgentRegistry {
         && row.role === memoryRole) ?? null;
       const memoryProject = designatedSeatMembership?.containerId
         ?? explicitProject ?? existingConversation?.projectOwnership?.project ?? profile.project;
-      if (designatedSeatMembership && memoryProject
+      if (profile.startContext?.clean) {
+        profile.cleanMemory = true;
+        delete profile.learnedRules;
+        if (profile.startContext.role && memoryProject) {
+          profile.learnedRules = { project: memoryProject, roleId: profile.startContext.role };
+        }
+      } else if (designatedSeatMembership && memoryProject
         && (memoryRole === "orchestrator" || memoryRole === "maintainer" || memoryRole === "legatus")) {
         /* Designation is an explicit role transition. A conversation adopted
            from a stage must shed that stage's selector and clean-memory flag.
@@ -10483,6 +10509,11 @@ export class AgentRegistry {
         || normalized.spec.engine !== receipt.engine
         || normalized.spec.cwd !== receipt.cwd) {
         throw new Error("queued pinned spawn payload conflicts with its durable receipt");
+      }
+      // Admission derived the memory selector after the CLI spec was built.
+      // Queue release restores the spec, so keep that same admitted profile.
+      if (receipt.launchProfile.startContext) {
+        normalized.spec.launchProfile = { ...receipt.launchProfile, title: normalized.spec.launchProfile.title };
       }
       receipt.queuedPinnedSpawn = normalized;
       if (receipt.operatorLaunchWake?.state === "reserved") receipt.operatorLaunchWake.state = "pending";
@@ -11135,7 +11166,7 @@ export class AgentRegistry {
     return { kind: "settled", receipt: clone(receipt), entry: clone(full), conversation: clone(conversation) };
   }
 
-  stageStructuredSpawn(launchId: string, entry: Omit<AgentRegistryEntry, "updatedAt">): SpawnSettlement {
+  stageStructuredSpawn(launchId: string, entry: Omit<AgentRegistryEntry, "updatedAt">, delivery?: SpawnReceipt["contextDelivery"]): SpawnSettlement {
     return this.mutateHostExit(entry.key, (file) => {
       const paths = new Set([entry.artifactPath]);
       const signature = migrationReadinessSignature(file, entry.key.engine, paths);
@@ -11143,6 +11174,10 @@ export class AgentRegistry {
         ...entry,
         structuredHostOperationId: launchId,
       }, "route-completed", false);
+      if (staged.kind !== "conflict" && staged.receipt.launchProfile.startContext && delivery) {
+        file.receipts[launchId]!.contextDelivery = clone(delivery);
+        staged.receipt.contextDelivery = clone(delivery);
+      }
       advanceMigrationScopeRevision(file, entry.key.engine, signature, paths);
       return staged;
     });

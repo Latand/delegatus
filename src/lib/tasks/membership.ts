@@ -687,6 +687,7 @@ export function refineTask(existing: readonly BoardTask[], input: RefineTaskInpu
     /* A first-action refine is an explicit naming: the text may cross to a
        linked board (docs/design/linked-installs.md M.3). */
     tasks[index] = { ...task, text, chosen: true, origin: { ...origin, refinement: "titled", refinedBy: caller, refinedText: text }, updatedAt: now };
+    if (task.text !== text) delete tasks[index]!.name;
     refined.push({ taskId: task.id, result: "applied" });
   }
   return { ok: true, tasks, refined };

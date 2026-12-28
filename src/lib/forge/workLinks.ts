@@ -1,3 +1,4 @@
+import type { ListLane } from "@/lib/pipelines/archiveList";
 import type { Pipeline } from "@/lib/pipelines/types";
 
 /*
@@ -298,7 +299,7 @@ function manualDrafts(links: readonly StoredWorkLink[] | undefined): LinkDraft[]
   return (links ?? []).map((link) => ({ repository: link.repository, number: link.number, kind: link.kind, source: "manual", via: ["manual"] }));
 }
 
-export type PipelineLinkRecord = Pick<Pipeline, "branch" | "createdAt" | "delivery" | "runs" | "workLinks"> & Partial<Pick<Pipeline, "closedAt">>;
+export type PipelineLinkRecord = Pick<ListLane, "branch" | "createdAt" | "delivery" | "runs" | "workLinks"> & Partial<Pick<Pipeline, "closedAt">>;
 
 const stripHeads = (ref: string) => ref.replace(/^refs\/heads\//, "");
 

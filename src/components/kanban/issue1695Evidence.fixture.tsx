@@ -1,3 +1,7 @@
+import { accountsBody as accountPanel, telegramBody } from "@/components/onDemand/dialogs";
+import { previewBody } from "@/components/preview/PreviewSheet";
+import { openArtifactPreview } from "@/components/preview/previewBus";
+import { createPart } from "@/lib/client/part";
 import { installIsolationStream, isolationCorpus } from "./composerIsolation.fixture";
 import { AccountsPanel, MobileAccountsPanel } from "@/components/AccountsPanel";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
@@ -47,7 +51,8 @@ import { createRoot } from "react-dom/client";
 import { LinkAuthorize } from "@/components/links/LinkAuthorize";
 import { SETTINGS_SCENE, settingsEvidenceRoute } from "@/components/settings/settingsEvidence.fixture";
 import { OrchestratorDock } from "@/components/orchestrator/OrchestratorDock";
-import { LearnedRulesRow, LearnedRulesWindowHost, RulesWindow } from "@/components/roleMemory/LearnedRules";
+import { RulesWindow } from "@/components/roleMemory/LearnedRules";
+import { LearnedRulesRow, LearnedRulesWindowHost } from "@/components/roleMemory/rulesEntry";
 import type { AttentionDismissalMark, DismissalTarget } from "@/lib/attention/dismissalTypes";
 import { applyAttentionEvent, offerStatusForDevice, returnControlIsLive, type AttentionEvent } from "@/lib/attention/machine";
 import type { AttentionOrigin, AttentionRequestV1 } from "@/lib/attention/types";
@@ -90,7 +95,6 @@ import { prototypeReviewSummary, prototypeRoundsSuperseded } from "@/lib/prototy
 import type { PrototypeAnswer, PrototypeQuestion, PrototypeDeliveryPhase, PrototypeDeliveryState, PrototypeMediaView, PrototypeReviewSummary, PrototypeRoundView } from "@/lib/prototypeReview/types";
 import { fireTasksChanged } from "@/components/tasks/taskApi";
 import type { BoardTask, TaskStatus } from "@/lib/tasks/types";
-import { TaskSpendMarks } from "./TaskSpend";
 import type { TaskSpendAccount, TaskSpendProvider, TaskSpendSummary } from "@/lib/activity/taskLimitSpendTypes";
 import type { FileEntry } from "@/lib/types";
 import type { BoardProjectStateV1 } from "@/lib/view/types";
@@ -643,11 +647,12 @@ const ROLE_AVATARS = SCENARIO === "role-avatars";
    them too), so the blocks that read lane rows keep their setup. */
 const CALM = SCENARIO === "calm-cards";
 setKanbanCardsOpenByDefault(!CALM && new URLSearchParams(location.search).get("cards") !== "closed");
-/* Five states no single press reaches (`?naseed=`): a handoff draft, restored the way the product restores
+/* States no single press reaches (`?naseed=`): `window` and `window-refused` are the New agent window's own launch and its refusal
+   (`captureNewAgentWindow`), read in the page's language; then a handoff draft, restored the way the product restores
    a tab's drafts, continuing the conversation «Worker waiting for a seat»; the same draft when the source's
    folder is on no record; the engine's active account signed out; a launch the server refuses by name; and
    two Copilot accounts to choose between. */
-const NEW_AGENT_SEEDS = ["handoff", "handoff-lost", "signed-out", "refused", "copilot"] as const;
+const NEW_AGENT_SEEDS = ["handoff", "handoff-lost", "signed-out", "refused", "copilot", "window", "window-refused"] as const;
 const NEW_AGENT_SEED = NEW_AGENT ? NEW_AGENT_SEEDS.find((seed) => seed === new URLSearchParams(location.search).get("naseed")) ?? null : null;
 if (NEW_AGENT_SEED === "handoff" || NEW_AGENT_SEED === "handoff-lost") {
   sessionStorage.setItem("llvDrafts:atlas", JSON.stringify(["na-handoff"]));
@@ -1047,6 +1052,29 @@ const meshQuiet = OVERVIEW_SCOPE ? add(conversation("mesh-quiet", "Wrote the mig
 const RAIL = new URLSearchParams(location.search).get("rail");
 /* The states a frame of the default list cannot show: `copilot` signs a Copilot account in, `stale` ages the memory
    and Claude readings and fails the Codex read, `empty`, `loading` and `unreachable` are the list's own three notices. */
+// Hold only the requested imports. Release runs the real loader, including
+// after a refusal. Each browser context owns a fresh set of parts.
+const holdPanels = new URLSearchParams(location.search).has("holdPanels");
+if (holdPanels) {
+  for (const part of [accountPanel, telegramBody, previewBody]) {
+    const load = part.load;
+    Object.assign(part, createPart(async () => {
+      document.body.dataset.waitingPart = "";
+      await new Promise<void>((resolve, reject) => {
+        window.addEventListener("answer-part", (event) => {
+          delete document.body.dataset.waitingPart;
+          if ((event as CustomEvent).detail) resolve();
+          else reject(new Error("offline"));
+        }, { once: true });
+      });
+      return load();
+    }));
+  }
+  window.addEventListener("open-files", () => {
+    const siblings = ["one", "two", "three"].map((name) => ({ path: `/work/${name}.txt` }));
+    openArtifactPreview(siblings[0]!.path, undefined, { siblings });
+  });
+}
 const RAIL_STATE = RAIL ? new URLSearchParams(location.search).get("railstate") : null;
 const railCatalog: { project: string; displayName: string; conversations: number; smt: number }[] = [];
 const RAIL_LONG = "northwind-customer-data-platform-migration";
@@ -2631,7 +2659,7 @@ if (CALM) {
       closedAt: iso(110 * MIN), stateDetail: "completed", merge: merge("blocked", 2302, { reason: "conflict with the base branch", blockedAt: iso(25 * MIN), requestedAt: iso(110 * MIN) }), createdAt: iso(160 * MIN),
     }), "seat"),
     pipeline("p-calm-refresh", L("Refresh PR #2302 from main", "Оновити PR #2302 з main"), "t-calm-merge", "running", [stage("refresh", "builder", null)], [
-      { stageId: "refresh", attempts: [attempt(1, "running", conv("calm-refresh", "Merging current main", 30, working()), span(6 * MIN, null))] },
+      { stageId: "refresh", attempts: [attempt(1, "running", conv("calm-refresh", "Merging current main", 30, working({ lastAgentWorkAt: (now - 30) * 1_000 })), span(6 * MIN, null))] },
     ], { stageId: "refresh", state: "running", input: null, activatedBy: null }, { createdAt: iso(7 * MIN) }),
     /* C3: the seat asked the operator in a decision form. */
     routed(pipeline("p-calm-form", L("Retry banner: keep it or drop it", "Банер повтору: лишити чи прибрати"), "t-calm-form", "needs_decision", [stage("design", "architect", null)], [
@@ -2938,6 +2966,10 @@ if (OVERVIEW_SCOPE) {
     task("t-mesh-quiet", "done", "Write the migration notes", "", 6 * 60 * MIN, [meshQuiet!], { project: MESH }),
   );
 }
+/* `&done=idle`: nobody works on a Done card, so the Overview empties that column while the others hold work. */
+if (OVERVIEW_SCOPE && new URLSearchParams(location.search).get("done") === "idle") {
+  tasks.find((entry) => entry.id === "t-attach")!.status = "assigned";
+}
 if (ICONS) {
   const stored: Record<string, string> = {
     "t-upload": "cloud-upload", "t-disk": "hard-drive", "t-auth": "key-round", "t-interrupt": "hand",
@@ -2951,6 +2983,15 @@ if (ICONS) {
 if (PROJECT_DERIVATION) for (let i = 0; i < 600; i++) {
   tasks.push(task(`history-task-${i}`, "done", `Historical task ${i}`, "Synthetic acceptance notes. ".repeat(12), 100000,
     i < 60 ? [files.find(f => f.name === `history-builder-${i}.jsonl`)!] : [], i < 60 ? {} : { board: "hidden" }));
+}
+/* The large project board of docs/design/board-main-thread.md, over the derivation corpus: a hundred more cards the board draws,
+   and `&mainthread=<n>` further hidden tasks of the same project, which the board reads and never draws. */
+const MAIN_THREAD = PROJECT_DERIVATION ? new URLSearchParams(location.search).get("mainthread") : null;
+if (MAIN_THREAD !== null) {
+  for (let i = 0; i < 100; i++) tasks.push(task(`load-task-${i}`, i % 2 ? "assigned" : "inbox", `Board task ${i}`, "Synthetic acceptance notes. ".repeat(4), 3000 + i));
+  for (let i = 0; i < Number(MAIN_THREAD); i++) {
+    tasks.push(task(`load-hidden-${i}`, "done", `Hidden task ${i}`, "Synthetic history notes. ".repeat(56), 200000 + i, [], { board: "hidden" }));
+  }
 }
 if (EDITING) {
   const at = (id: string) => tasks.findIndex((entry) => entry.id === id);
@@ -3404,7 +3445,7 @@ async function orchestratorAct(acts: SeatAct | SeatAct[]): Promise<{ landed: boo
         { stageId: "build", state: "running", input: null, activatedBy: null },
         { srcConversationId: who === "seat" ? orchestrator.conversationId : null, createdAt: at }));
       touchedLanes = true;
-      landed.push(() => !!arrowCard(act.taskId)?.querySelector(`[data-pipeline="${id}"]`) || !!document.querySelector(`[data-phone-card="task:${CSS.escape(act.taskId)}"][data-phone-card-pipeline="${id}"]`));
+      landed.push(() => !!arrowCard(act.taskId)?.querySelector(`:is([data-chain="${id}"], [data-full-chain="${id}"])`));
     } else {
       /* The lane's running stage is launched again by hand: a new attempt that carries its launcher, as the engine writes it. */
       const position = pipelines.findIndex((entry) => entry.taskIds.includes(act.taskId) && entry.cursor);
@@ -3742,7 +3783,7 @@ class StreamEventSource extends QuietEventSource {
       // The real runtime route sends a named heartbeat every 15 seconds while
       // quiet. A slow CPU-throttled mount can outlast the client's 20-second
       // watchdog before the driver starts streaming its measured events.
-      if (PROJECT_DERIVATION) this.heartbeatTimer = window.setInterval(() => {
+      if (PROJECT_DERIVATION || SCENARIO === "board-timeline") this.heartbeatTimer = window.setInterval(() => {
         for (const listener of this.heartbeats) listener({ data: "{}" });
       }, 15_000);
     }
@@ -3829,6 +3870,37 @@ function pollResponse(body: string, init?: RequestInit): Response {
   return response;
 }
 
+/* One card's title alternating between two values, as the server answers it: both bodies and both deltas are encoded once, before
+   the measured window, so an update costs the page what the client does with it and nothing of the fixture's own. */
+const EDIT_TITLES = ["Board task 0", "Board task 0, edited"] as const;
+let droppedEdit: string | null = null;
+type BoardEdit = { etag: string; body: string; delta: string };
+let boardEdits: { rows: [BoardEdit, BoardEdit]; at: 0 | 1; reads: { full: number; delta: number; same: number } } | null = null;
+function encodeBoardEdits(body: string): void {
+  const raw = { ...JSON.parse(body), boardProtocol: 2, boardScope: "fixture.global" };
+  const edited = { ...raw, tasks: raw.tasks.map((row: BoardTask) => row.id === "load-task-0" ? { ...row, text: row.text.replace(EDIT_TITLES[0], EDIT_TITLES[1]) } : row) };
+  const row = (value: typeof raw, etag: string, from: typeof raw, base: string): BoardEdit =>
+    ({ etag, body: JSON.stringify(value), delta: JSON.stringify({ deltas: [diffBoard(from, value, base, etag)] }) });
+  boardEdits = { rows: [row(raw, '"edit-0"', edited, '"edit-1"'), row(edited, '"edit-1"', raw, '"edit-0"')], at: 0, reads: { full: 0, delta: 0, same: 0 } };
+}
+function boardEditResponse(init?: RequestInit): Response {
+  const { rows, at, reads } = boardEdits!;
+  const held = new Headers(init?.headers).get("if-none-match");
+  const headers = { ETag: rows[at].etag, "content-type": "application/json", "x-llv-board-protocol": "2" };
+  if (held === rows[at].etag) { reads.same++; return new Response(null, { status: 304, headers }); }
+  const other = rows[1 - at]!;
+  /* The update the control lost: the page is told that what it holds is current. */
+  if (held === other.etag && droppedEdit === EDIT_TITLES[at]) return new Response(null, { status: 304, headers: { ...headers, ETag: other.etag } });
+  if (held === other.etag) { reads.delta++; return new Response(rows[at].delta, { headers: { ...headers, "x-llv-files-delta-base": other.etag } }); }
+  reads.full++;
+  return new Response(rows[at].body, { headers });
+}
+if (MAIN_THREAD !== null) Object.assign(window, {
+  boardEdit: () => { if (boardEdits) { boardEdits.at = boardEdits.at ? 0 : 1; window.dispatchEvent(new Event("llv:files-changed")); } },
+  boardEditDrop: (title: string | null) => { droppedEdit = title; },
+  boardEditState: () => boardEdits && { reads: { ...boardEdits.reads }, bytes: boardEdits.rows[0].body.length, title: EDIT_TITLES[boardEdits.at] },
+});
+
 /* A production-shaped, invented catalog for the landing board's poll cost.
    Keep inactive history: the Overview still projects it before filtering. */
 if (OVERVIEW_PERFORMANCE) {
@@ -3911,6 +3983,12 @@ const SPEND_TASKS: Record<string, TaskSpendSummary> = {
     { ...spendProvider("codex", [spendAccount("codex:a", "A", "pro", 1.1, 23_000_000, 47, null)]), basis: "plan",
       budgets: [{ low: 650, mid: 900, high: 1200, grade: "measured" }] },
   ] },
+  /* The calm board's lane with a stopped merge, and its working one. */
+  "t-calm-merge": { providers: [
+    spendProvider("claude", [spendAccount("claude:a", "A", "max", 0.4, 610_000, 53, 0.4)]),
+    spendProvider("codex", [spendAccount("codex:a", "A", "pro", 0.2, 90_000, 61, 0.2)]),
+  ] },
+  "t-calm-run": { providers: [spendProvider("claude", [spendAccount("claude:a", "A", "max", 1.1, 1_100_000, 53, 1.1)])] },
   /* A tiny spend. */
   "t-links": { providers: [spendProvider("claude", [spendAccount("claude:b", "B", "max", 0.3, 17_000_000, 31, 0.3)])] },
   /* A Claude account with no limit readings: tokens only. */
@@ -4536,6 +4614,30 @@ const launchTimeline: Array<{ at: number; lines: (stamp: (ms: number) => number)
   { at: 7_000, lines: (at) => [said(at(7_000), "The project has three parts:\n\n- the server, which owns the state\n- the web board, which reads it\n- the scripts that drive both\n\nNothing needs changing yet.")] },
   { at: 9_400, lines: (at) => [said(at(9_400), "Summary: the README describes the layout above and points at the scripts directory for the rest.")] },
 ];
+/* The answer of the New agent window's conversation. */
+const windowTimeline: typeof launchTimeline = [
+  { at: 2_600, lines: (at) => [said(at(2_600), L("I will compare the two exports row by row, then look at the code that writes them.", "Порівняю два експорти рядок за рядком, а тоді подивлюся на код, який їх пише."))] },
+  { at: 2_800, lines: (at) => tool(at(2_800), "toolu_window_read", "Read", { file_path: "exports/november.csv" }) },
+  { at: 3_000, lines: (at) => [said(at(3_000), L("Both files hold the same 1,204 orders. The totals differ by 0.03 because the first export rounds each row and the second rounds the sum.\n\nRounding the sum in both places makes them equal. Shall I change the first export?", "В обох файлах ті самі 1204 замовлення. Підсумки різняться на 0,03, бо перший експорт округлює кожен рядок, а другий — суму.\n\nЯкщо в обох місцях округлювати суму, вони збіжаться. Змінити перший експорт?"))] },
+];
+/* What a start sends of the memory, as `POST /api/spawn/context` names it: the most before the start, the ones sent after it. */
+const windowRules = (role: string | null) => {
+  /* `?narules=long`: rules of 150 to 300 characters, as long as the product lets a learned rule be. */
+  const own = new URLSearchParams(location.search).get("narules") === "long" ? [
+    L("Before the first edit, read the project's instruction files and the tests beside the code you are about to change, then write down in one line which behaviour must stay as it is.", "До першої правки прочитай інструкції проєкту й тести поруч із кодом, який збираєшся змінити, а тоді одним рядком запиши, яка поведінка має лишитися такою, як є."),
+    L("When a test fails, run the same test on the base revision with the same isolation before you blame the change. Keep both results, name the command and the revision of each, and report the failing line as it was printed. A failure on both sides is noted and left alone.", "Коли тест падає, запусти його ж на базовій ревізії з такою самою ізоляцією, перш ніж винуватити зміну. Збережи обидва результати, назви команду й ревізію кожного і наведи рядок помилки таким, як його надруковано. Помилку з обох боків занотуй і не чіпай."),
+    L("Describe a defect by the file, the line, the input that shows it and the result somebody expected. Leave out the history of how it was found unless it changes what has to be fixed.", "Описуючи помилку, назви файл, рядок, дані, на яких її видно, і результат, якого чекали. Історію пошуку пропусти, якщо вона не змінює того, що треба виправити."),
+    L("Leave unrelated changes in the working tree alone, even when they look like mistakes. Say where they are, who would have to decide about them, and go on with the work you were asked to do. Never reset, stash or format a file that somebody else is editing at the moment.", "Не чіпай сторонніх змін у робочій копії, навіть якщо вони схожі на помилки. Скажи, де вони й хто має про них вирішити, і продовжуй доручену роботу. Ніколи не скидай, не ховай і не форматуй файл, який саме зараз редагує хтось інший."),
+    L("Ask before you delete data that somebody else made. A copy, a cache and a log can each be the only record of an event, so check for a second one first and name what you found.", "Запитай, перш ніж видаляти чужі дані. Копія, кеш і журнал можуть бути єдиним записом події, тож спершу перевір, чи є другий, і назви, що знайдено."),
+  ] : [
+    L("Read the project's instructions before the first edit.", "Прочитай інструкції проєкту до першої правки."),
+    L("Run the tests a change touches and paste the failing line into the answer.", "Запусти тести, яких торкається зміна, і встав у відповідь рядок, що впав."),
+    L("Name the file and the line when you describe a defect.", "Описуючи помилку, назви файл і рядок."),
+    L("Leave unrelated changes in the working tree alone.", "Не чіпай сторонніх змін у робочій копії."),
+    L("Ask before deleting data somebody else made.", "Запитай, перш ніж видаляти чужі дані."),
+  ];
+  return Array.from({ length: role ? 14 : 23 }, (_, index) => ({ id: `r_${index}`, text: own[index % own.length]! }));
+};
 function launchTranscript(): string {
   if (!launchRun.startedAt) return "";
   const elapsed = Date.now() - launchRun.startedAt;
@@ -4543,7 +4645,7 @@ function launchTranscript(): string {
   /* A row's stamp is its own time on the clock, so the feed's times read as a turn that ran. */
   const stamp = (ms: number) => (Date.now() - (launchRun.startedAt + ms)) / 1_000;
   const rows = [asked(stamp(LAUNCH_RECEIPT_MS), launchRun.prompt)];
-  for (const entry of launchTimeline) if (elapsed >= entry.at + LAUNCH_HOLD_MS) rows.push(...entry.lines(stamp));
+  for (const entry of NEW_AGENT_SEED === "window" ? windowTimeline : launchTimeline) if (elapsed >= entry.at + LAUNCH_HOLD_MS) rows.push(...entry.lines(stamp));
   return `${rows.join("\n")}\n`;
 }
 /* The launch's name: its first line, or for a picture with no words the title it was launched with. */
@@ -4978,6 +5080,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   // The driver supplies the real server projection for the liveness case, and the task summary case's records.
   if (["stale-working", "finished-work", "task-summary", "board-timeline"].includes(new URLSearchParams(location.search).get("scenario") ?? "")
     && ["/api/files", "/api/tasks", "/api/board/work-time", "/api/pipelines/summary-lane"].includes(url.pathname)) return serverFetch(input, init);
+  // `&scene=invoices`: the drawn board's records, seat, spend and pictures come from the driver too (invoiceBoard.fixture.ts).
+  if (params.get("scene") === "invoices" && (["/api/task-spend", "/api/task-album", "/api/orchestrator/seat"].includes(url.pathname) || /^\/api\/tasks\/[^/]+\/album$/.test(url.pathname)
+    || ((init?.method ?? "GET") === "GET" && /^\/api\/pipelines\/[^/]+$/.test(url.pathname)))) return serverFetch(input, init);
 
   /* The project-names case answers with a real scan, so the board, its seat and its lists come from there too. */
   if (SCENARIO === "project-names" && ["/api/files", "/api/tasks", "/api/conversations", "/api/orchestrator/seat"].includes(url.pathname)) return serverFetch(input, init);
@@ -5002,6 +5107,12 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   /* `&background=1`: the driver answers the System snapshot and the disk cleaner's switch. */
   if (new URLSearchParams(location.search).has("background") && ["/api/resources", "/api/operator/settings"].includes(url.pathname)) {
     return serverFetch(url.pathname + url.search, init);
+  }
+  if (holdPanels && url.pathname === "/api/artifact") {
+    const name = url.searchParams.get("path")!.split("/").pop()!;
+    return url.searchParams.has("mode")
+      ? json({ name, kind: "text", mime: "text/plain", size: name.length, etag: '"fixture"' })
+      : new Response(name, { headers: { etag: '"fixture"' } });
   }
   if (MADE_FILES && (url.pathname.startsWith("/api/artifact") || /^\/api\/pipelines\/p-stop-once(?:\/changes)?$/.test(url.pathname)
     || /^\/api\/tasks\/t-stop-once\/(?:files(?:\/content)?|album)$/.test(url.pathname))) return serverFetch(url.pathname + url.search, init);
@@ -5225,7 +5336,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const images = { supported: true, reason: null, formats: ["image/png", "image/jpeg"], maxImages: 8, maxRawBytesPerImage: 5_000_000, maxEncodedBytesPerRequest: 20_000_000 };
     /* A handoff's source names its own checkout, as the route reads it from the source transcript. */
     const sourceCwd = url.searchParams.get("src") && NEW_AGENT_SEED !== "handoff-lost" ? "/repo/worktrees/export-csv" : null;
-    return json({ dirs: ["/repo", "/repo/worktrees/export-csv", "/srv/atlas-docs"], cwd: sourceCwd, spawnTransport: "structured", imageInput: { claude: images, codex: images, copilot: images } });
+    return json({ dirs: ["/repo", "/repo/worktrees/export-csv", "/srv/atlas-docs"], cwd: sourceCwd, home: { project: "home", displayName: "home" }, spawnTransport: "structured", imageInput: { claude: images, codex: images, copilot: images } });
   }
   /* Dictation in the draft's composer: no live token, so the recording is transcribed on stop, and the
      answer is the first prompt the operator spoke. */
@@ -5235,6 +5346,16 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   /* What each launch asked for, kept for the driver: this page answers its own requests, so none reaches the network. */
   if (NEW_AGENT && url.pathname === "/api/spawn" && method === "POST") launchRun.requests.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+  if (NEW_AGENT && url.pathname === "/api/spawn/context" && method === "POST") {
+    const asked = JSON.parse(String(init?.body)) as { launchId?: string; startContext?: { role?: string | null } };
+    if (!asked.launchId) { const rules = windowRules(asked.startContext?.role ?? null); return json({ rules, ceiling: rules.length }); }
+    const sent = launchRun.requests.at(-1)?.startContext as { role?: string | null } | undefined;
+    const rules = windowRules(sent?.role ?? null).slice(0, -2);
+    return json({ rules, count: rules.length });
+  }
+  if (NEW_AGENT_SEED === "window-refused" && url.pathname === "/api/spawn" && method === "POST") {
+    return json({ error: L("The account has reached its weekly limit. It opens again on Monday at 09:00.", "Акаунт вичерпав тижневий ліміт. Він відкриється знову в понеділок о 09:00.") }, 422);
+  }
   if (NEW_AGENT_SEED === "refused" && url.pathname === "/api/spawn" && method === "POST") {
     return json({ error: L("Launch refused: /repo/worktrees/export-csv is not a checkout this account may write to.", "Запуск відхилено: /repo/worktrees/export-csv не є копією, у яку цей акаунт може писати.") }, 422);
   }
@@ -5311,6 +5432,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     });
   }
   if (url.pathname === "/api/files") {
+    if (MAIN_THREAD !== null) {
+      if (method === "HEAD") return new Response(null, { status: 204 });
+      if (url.searchParams.get("view") === "storage-health") return json({ state: "ok", since: null, freeBytes: 1024 ** 3, registryIssues: [] });
+      if (boardEdits) return boardEditResponse(init);
+    }
     if (isolationStream) {
       const probe = isolationStream.fileProbe(method, url.searchParams);
       if (probe) return probe;
@@ -5408,6 +5534,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       return new Response(body, { headers: { "content-type":"application/json", ETag:'"isolation-1"', "x-llv-board-protocol":"2" } });
     }
     if (evidence.filesDelayMs) await new Promise((resolve) => setTimeout(resolve, evidence.filesDelayMs));
+    if (MAIN_THREAD !== null) { encodeBoardEdits(body); return boardEditResponse(init); }
     if (pollTransport) return pollResponse(body, init);
     return new Response(body, { status: 200, headers: { "content-type": "application/json" } });
   }
@@ -6587,15 +6714,6 @@ createRoot(document.getElementById("root")!).render(location.pathname === "/year
   diskDensity === "full"
     ? <div className="bg-panel" style={{ marginTop: "auto" }}><ResourcesFooter /></div>
     : <div className="flex flex-col justify-end bg-card" style={{ width: 240, height: "100vh" }}><SystemBlock /></div>
-) : SPEND === "pair" && params.has("narrowPair") ? (
-  /* A narrow pointer preview exercises both interactive badges together.
-     Touch devices use the Viewer's passive faces and task screen below. */
-  <div className="kb gap-2 p-2" style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", alignContent: "center" }}>
-    {tasks.map(item => <article key={item.id} className="card" data-kanban-card={`task:${item.id}`}>
-      <h3 className="title">{item.text.split("\n")[0]}</h3>
-      <div className="card-state"><TaskSpendMarks taskId={item.id} interactive /></div>
-    </article>)}
-  </div>
 ) : SCENARIO === "task-queue-preview" ? queueTaskPreview : SCENARIO === "native-queue-proof" ? queueProofPreview : SCENARIO === "service-tier" || SCENARIO === "role-defaults" ? (
   SPEED_PARAMS.has("draft") ? <div className="p-6"><SpeedDraftScene mode={SPEED_PARAMS.get("draft")!} /></div>
   : SPEED_PARAMS.has("speed") ? <div className="p-6" style={{ paddingTop: 400 }}><SpeedSeatScene /></div>

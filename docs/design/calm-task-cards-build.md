@@ -1,5 +1,10 @@
 # Calm task cards: build plan
 
+> **On the desktop this card is replaced** by the stage chain
+> ([board-rewrite](board-rewrite/README.md)). The state line, the timeline on a
+> task's screen and the stop's answers below still describe the phone; who owns a
+> stop is decided as before.
+
 Status: build design. Written against `main` at `0f9a382e0` (2026-10-12).
 Every `file:line` below is to that commit. Production still runs `0ef6ec49`
 (deployed 2026-10-11 18:35Z), which predates the seat routing of #2769; see
@@ -335,8 +340,8 @@ and the client already reads; the cause only picks words.
 |---|---|---|
 | **you** | `laneNeed(pipeline)` returns an uncleared need (`needReason.ts:108`), or the lane's route is `form` | amber (`--color-warning`) |
 | **seat** | `laneRouteNow(pipeline)?.owner === "seat"` (`routeTypes.ts:106`) | indigo (`--color-accent`) |
-| **waiting** | route `system` (an automatic retry), `paused`, a merge waiting for checks, provisioning waiting for disk, a draft, or a stop someone cleared (`laneNeed(…).cleared`) | grey ring |
-| **working** | `running`, provisioning, a merge updating or merging | green (`--color-success`) |
+| **waiting** | route `system` (an automatic retry), `paused`, a merge waiting for checks, provisioning waiting for disk, a draft, a stop someone cleared (`laneNeed(…).cleared`), or a `running` lane whose agent finished: its result is being published or it waits for a CPU slot (`laneWait`, `src/lib/pipelines/laneStanding.ts`) | grey ring |
+| **working** | any other `running`, provisioning, a merge updating or merging | green (`--color-success`) |
 | **done** | `completed` (merge merged, none, or cancelled) or `closed` | faded green |
 
 Card owner: **you** when `card.needsYou` (`kanbanModel.ts:677`, which already

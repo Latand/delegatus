@@ -22,8 +22,12 @@ export function resolvedPrototypeSummary(task: BoardTask, index: ReadonlyMap<str
   const record = summary.waitingReviewId ? index.get(`prototype:${summary.waitingReviewId}`) : undefined;
   const { waitingDismissal: _held, ...current } = summary;
   /* Only this installation drives a decision's delivery, so only its own rounds say how it goes. */
-  const held = prototypeReviews?.at(-1)?.decision;
-  return { ...current, ...(runsElsewhere(task) ? { elsewhere: true as const } : {}), ...(current.decision && held ? { decision: { ...current.decision, phase: prototypeDeliveryPhase(held.delivery, now) } } : {}),
+  const latest = prototypeReviews?.at(-1);
+  const held = latest?.decision;
+  const elsewhere = runsElsewhere(task);
+  const question = latest && latest.id === current.waitingReviewId && !held && !record && !elsewhere
+    ? latest.questions?.[0]?.text.trim() : undefined;
+  return { ...current, ...(question ? { firstQuestion: [...question].slice(0, 240).join("") } : {}), ...(elsewhere ? { elsewhere: true as const } : {}), ...(current.decision && held ? { decision: { ...current.decision, phase: prototypeDeliveryPhase(held.delivery, now) } } : {}),
     ...(prototypeReviews ? { undelivered: prototypeReviews.filter(round => round.decision && !index.has(`prototype:${round.id}`) && prototypeDeliveryPhase(round.decision.delivery, now) === "attention").map(round => ({ reviewId: round.id, title: round.title, at: round.decision!.at })) } : {}),
     ...(record?.kind === "prototype" && record.taskId === task.id ? { waitingDismissal: { at: record.at, by: record.by } } : {}) };
 }

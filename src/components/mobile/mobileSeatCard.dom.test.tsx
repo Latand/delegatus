@@ -50,6 +50,7 @@ mock.module("@/hooks/useRuntime", () => ({
   useRuntime: () => ({ enabled: false, connection: "live", resyncedAt: null, store: emptyStore() }),
   useRuntimeEnabled: () => false,
   useRuntimeSession: () => null,
+  useRuntimeSessionFact: ((_id, read) => read(null, false)) as typeof actualRuntimeHooks.useRuntimeSessionFact,
   useRuntimeSessionByArtifact: () => null,
   useRuntimeReceiptsForArtifact: () => [],
   useRuntimeFlow: () => null,

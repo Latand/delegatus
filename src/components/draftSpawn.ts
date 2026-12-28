@@ -1,6 +1,7 @@
 import type { FileEntry, StructuredSpawnCardState } from "@/lib/types";
 import { derivedSpawnTitle, durableSemanticTitle, SPAWN_TITLE_REQUIRED_ERROR } from "@/lib/title";
 import type { MandateDelivery } from "@/lib/runtime/messageOrigin";
+import { parseStartContext, type StartContext } from "@/lib/agent/startContext";
 
 /* The draft spawn lifecycle, as a pure module the pane renders from.
  *
@@ -62,6 +63,8 @@ export interface RecoverableSpawnRequest {
   /** Task a band-local launch belongs to (#1586); the server records the
       membership before the agent starts. */
   taskId?: string;
+  /** What the New agent window chose for this launch; absent on every other draft. */
+  startContext?: StartContext;
 }
 
 /** The pre-title client persisted this same body without `title`. */
@@ -136,6 +139,17 @@ export function draftSpawnTitle(
   return derivedSpawnTitle(role || engine, promptText, imageFallback);
 }
 
+/** A stored choice the spawn route would refuse is never replayed. */
+function validStartContext(value: unknown): boolean {
+  if (value === undefined) return true;
+  try {
+    parseStartContext(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Validates records before a reload replays them. Missing or altered fields
     leave the card frozen until exact recovery data arrives. */
 export function hasRecoverableRequest(attempt: SpawnAttempt): attempt is SpawnAttempt & { request: PersistedSpawnRequest } {
@@ -159,6 +173,7 @@ export function hasRecoverableRequest(attempt: SpawnAttempt): attempt is SpawnAt
     (request.reviews === undefined || typeof request.reviews === "string") &&
     (request.role === "reviewer" ? Boolean(request.reviews?.trim()) : request.reviews === undefined) &&
     (request.confirm === undefined || typeof request.confirm === "string") &&
+    validStartContext(request.startContext) &&
     Array.isArray(request.images) && request.images.every((image) => typeof image?.base64 === "string" && typeof image?.mime === "string"),
   );
 }
@@ -184,6 +199,7 @@ export function spawnRequestBody(attempt: SpawnAttempt & { request: PersistedSpa
     ...(request.reviews ? { reviews: request.reviews } : {}),
     ...(request.confirm ? { confirm: request.confirm } : {}),
     ...(request.taskId ? { taskId: request.taskId } : {}),
+    ...(request.startContext ? { startContext: request.startContext } : {}),
   };
 }
 

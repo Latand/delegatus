@@ -108,7 +108,7 @@ and no wheel handler: Chromium honours the property for wheel, trackpad and keyb
 ## Whole-page scroll: the page's own scrollbar
 
 The page scrolls from its own vertical scrollbar, and from the strips that belong to neither panel:
-the seat's head, the row of column heads (with the jump strip above it in scroll mode) and the
+the seat's head, the row of column heads and the
 gaps. All of it exists today; nothing is added.
 
 - **Placement, desktop.** `.kb-page`'s scrollbar: 15 px wide at the right edge of the window, from

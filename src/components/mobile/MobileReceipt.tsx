@@ -35,6 +35,8 @@ export interface Receipt {
   inverse: ReceiptAction | null;
   /** A refusal or a failure: the danger mark and edge instead of the check. */
   error?: boolean;
+  /** The screen already shows the outcome where it was pressed: only a screen reader hears this one. */
+  quiet?: boolean;
 }
 
 export interface ReceiptTimers {
@@ -42,10 +44,12 @@ export interface ReceiptTimers {
   clear(handle: unknown): void;
 }
 
+export type ReceiptOptions = Pick<Receipt, "error" | "quiet">;
+
 export interface ReceiptStore {
   getState(): Receipt | null;
   subscribe(listener: () => void): () => void;
-  show(text: string, inverse?: ReceiptAction | null, options?: { error?: boolean }): Receipt;
+  show(text: string, inverse?: ReceiptAction | null, options?: ReceiptOptions): Receipt;
   dismiss(): void;
   /** Run the inverse action and take the receipt down. */
   undo(): void;
@@ -81,7 +85,7 @@ export function createReceiptStore(timers: ReceiptTimers = REAL_TIMERS): Receipt
     show(text, inverse = null, options) {
       if (handle !== null) timers.clear(handle);
       seq += 1;
-      const receipt: Receipt = { id: seq, text, inverse, ...(options?.error ? { error: true } : {}) };
+      const receipt: Receipt = { id: seq, text, inverse, ...(options?.error ? { error: true } : {}), ...(options?.quiet ? { quiet: true } : {}) };
       handle = timers.set(() => {
         handle = null;
         if (current?.id === receipt.id) set(null);
@@ -101,7 +105,7 @@ export function createReceiptStore(timers: ReceiptTimers = REAL_TIMERS): Receipt
 /** The tab's one receipt slot. */
 export const receipts: ReceiptStore = createReceiptStore();
 
-export function showReceipt(text: string, inverse?: ReceiptAction | null, options?: { error?: boolean }): Receipt {
+export function showReceipt(text: string, inverse?: ReceiptAction | null, options?: ReceiptOptions): Receipt {
   return receipts.show(text, inverse, options);
 }
 
@@ -126,6 +130,7 @@ export function MobileReceipt({ store = receipts, placement = "flow" }: { store?
   const { t } = useLocale();
   const receipt = useReceipt(store);
   if (!receipt) return null;
+  if (receipt.quiet) return <div role="status" className="sr-only" data-quiet-receipt="">{receipt.text}</div>;
   return (
     <div
       role="status"

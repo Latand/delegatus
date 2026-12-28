@@ -322,6 +322,15 @@ test("a lane in the CPU queue, provisioning or paused names that, not a stage's 
   expect(waits(paused).words).toBe("Stage 2 of 2 · paused · waiting for a deploy window");
 });
 
+test("a lane publishing a passed stage's result names that stage, not the one ahead", () => {
+  const stages = [stage("build", "builder", "review"), stage("review", "reviewer", null)];
+  const publishing = lane(stages, { build: [attempt(1, "passed")] }, "running", "build", { cursor: { stageId: "build", state: "committing" } });
+  expect(waits(publishing)).toMatchObject({ owner: "waiting" });
+  expect(waits(publishing).words).toContain("ublishing the result of build");
+  const paused = lane(stages, { build: [attempt(1, "passed")] }, "paused", "build", { cursor: { stageId: "build", state: "committing" }, stateDetail: "Waiting for the CPU queue · 2nd · waited 4 min · normal priority" });
+  expect(waits(paused).words).toContain("aused");
+});
+
 test("a completed lane says it is done and a single-stage lane drops the position", () => {
   const done = threeStages("completed", "review", { brief: [attempt(1, "passed")], build: [attempt(1, "passed")], review: [attempt(1, "passed")] });
   expect(waits(done)).toMatchObject({ owner: "done", words: "Done", stageId: null });

@@ -466,7 +466,7 @@ export async function initializeHotStateStoresAtStartup(
   options.onStep?.();
   flows.loadFlows();
   pipelines.loadPipelines();
-  pipelines.loadArchivedPipelinesForList();
+  // Archive consumers prepare their own verified snapshot on demand.
   workflows.loadWorkflows();
   options.onStep?.();
   // Requests consume the persisted narrow projections from their first call.
@@ -996,7 +996,8 @@ export async function runStructuredHostStartup(
   const maxRetryMs = options.maxRetryMs ?? 300_000;
   const jitterRatio = Math.min(Math.max(options.jitterRatio ?? 0.2, 0), 1);
   const random = options.random ?? Math.random;
-  let retryMs = options.initialRetryMs ?? 5_000;
+  const initialRetryMs = options.initialRetryMs ?? 5_000;
+  let retryMs = initialRetryMs;
   let retryPending = false;
   let running = false;
   let finished = false;
@@ -1049,9 +1050,13 @@ export async function runStructuredHostStartup(
         throw error;
       }
       if (retryPending) return;
+      /* A pass that ran out of budget after adding to its checkpoint resumes
+         from it at the first retry delay; only an attempt that read nothing
+         new backs off further. */
+      const resumable = typeof error === "object" && error !== null && (error as { resumable?: unknown }).resumable === true;
       const jitter = 1 + ((Math.min(Math.max(random(), 0), 1) * 2) - 1) * jitterRatio;
-      const delayMs = Math.min(maxRetryMs, Math.max(0, Math.round(retryMs * jitter)));
-      retryMs = Math.min(retryMs * 2, maxRetryMs);
+      const delayMs = Math.min(maxRetryMs, Math.max(0, Math.round((resumable ? initialRetryMs : retryMs) * jitter)));
+      if (!resumable) retryMs = Math.min(retryMs * 2, maxRetryMs);
       retryPending = true;
       markStructuredHostStartupFailed(classification.category, {
         deadline, hostKey: diagnostic.hostKey, nextRetryAt: new Date(Date.now() + delayMs).toISOString(),
@@ -1059,6 +1064,7 @@ export async function runStructuredHostStartup(
       log("[structured hosts] startup adoption failed; retry scheduled", {
         ...diagnostic,
         category: classification.category, attempt: attempts, retryInMs: delayMs,
+        ...(resumable ? { resumesFromCheckpoint: true } : {}),
       });
       schedule(() => {
         if (!retryPending || running || finished) return;
@@ -1154,6 +1160,19 @@ export async function checkStateDatabasesBeforeStores(
     if (error instanceof SchemaRecoveryError) throw error;
     console.error("[state durability] activation check failed", error instanceof Error ? error.message : String(error));
     return { start: () => {} };
+  }
+}
+
+/** The cleanup needs every archived lane. When those cannot be read it changes
+    nothing and leaves its marker unset, so the next startup runs it again;
+    the server still serves. A retired release still stops here. */
+export async function cleanupFinishedWorkWithoutBlockingStartup(signal: AbortSignal, assertActive: () => void): Promise<void> {
+  try {
+    const { cleanupFinishedWorkAtStartup } = await import("@/lib/attention/finishedWorkCleanup");
+    await cleanupFinishedWorkAtStartup(undefined, assertActive);
+  } catch (error) {
+    signal.throwIfAborted();
+    console.error("[finished work] startup cleanup skipped until the next startup", error instanceof Error ? error.message : String(error));
   }
 }
 
@@ -1402,8 +1421,7 @@ export async function registerViewerRuntime(): Promise<void> {
     startup.begin("activation");
     let activationSteps = 0;
     const activationStep = () => startup.progress(++activationSteps, 0);
-    const { cleanupFinishedWorkAtStartup } = await import("@/lib/attention/finishedWorkCleanup");
-    await startupBarrier.run(() => cleanupFinishedWorkAtStartup(undefined, assertStartupActive));
+    await startupBarrier.run(() => cleanupFinishedWorkWithoutBlockingStartup(startupAbort.signal, assertStartupActive));
     assertStartupActive();
     activationStep();
     let activatedAuthority: HotStateAuthority | null = null;

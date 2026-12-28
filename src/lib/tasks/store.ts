@@ -1,3 +1,4 @@
+import { validShortLabel } from "@/lib/tasks/shortLabel";
 import { taskAccountingSchema, retainAccountingHold } from "./accounting";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { retainProactiveScope, validProactiveProvenance } from "./proactiveScope";
@@ -275,6 +276,7 @@ function coerceTask(value: unknown, canonical = canonicalProject): BoardTask | n
   const pinned = placement === "pinned" && hasPos;
   const task: BoardTask = {
     ...raw,
+    ...(raw.name !== undefined ? { name: validShortLabel(raw.name, 28) ? raw.name.trim() : undefined } : {}),
     id: raw.id!,
     project: canonical(raw.project!),
     status: raw.status!,

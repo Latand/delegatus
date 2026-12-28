@@ -206,13 +206,13 @@ async function until(check: () => boolean, maxMs = 5_000): Promise<void> {
 }
 
 /** The lane's card where the columns pin what needs the operator: a parked lane never is. */
-const row = (host: HTMLElement, id: string) => host.querySelector(`[data-phone-kanban] [data-phone-card-pipeline="${id}"][data-needs="1"]`) as HTMLElement | null;
+const row = (host: HTMLElement, id: string) => host.querySelector(`[data-phone-kanban] [data-phone-card="pipeline:${id}"][data-attention="needs"]`) as HTMLElement | null;
 /** Any card of the lane. */
-const card = (host: HTMLElement, id: string) => host.querySelector(`[data-phone-kanban] [data-phone-card-pipeline="${id}"]`) as HTMLElement | null;
-const sheetAction = (key: string) => dom.document.querySelector(`[data-phone-card-sheet] [data-phone-card-action="${key}"]`) as unknown as HTMLElement;
+const card = (host: HTMLElement, id: string) => host.querySelector(`[data-phone-kanban] [data-phone-card="pipeline:${id}"]`) as HTMLElement | null;
+const sheetAction = (key: string) => dom.document.querySelector(`[data-phone-card-menu] [data-menu-row="${key}"]`) as unknown as HTMLElement;
 const badge = (host: HTMLElement) => host.querySelector("[data-mobile2-attention-count]")?.getAttribute("data-mobile2-attention-count") ?? null;
-/* The inbox tab's ⚠: what waits on the operator there, which a parked lane never adds to. */
-const tabNeeds = (host: HTMLElement) => host.querySelector("[data-phone-kanban-tab=inbox] [data-phone-tab-needs]")?.textContent ?? null;
+/* The inbox tab's amber share: what waits on the operator there, which a parked lane never adds to. */
+const tabNeeds = (host: HTMLElement) => host.querySelector("[data-phone-kanban-tab=inbox] [data-share=ask]");
 const receiptText = () => dom.document.querySelector("[data-mobile2-receipt]")?.textContent ?? "";
 
 /* A held finger on the card: the column pager owns the sideways swipe, so a
@@ -226,7 +226,7 @@ async function hold(target: HTMLElement): Promise<void> {
   act(() => { press("pointerup"); });
 }
 
-test("phone: a parked lane pins nothing and holds to Close lane alone, and the bar's ⚠ counts forms and stays away", async () => {
+test("phone: a parked lane pins nothing and holds to Close pipeline, and the bar's ⚠ counts forms and stays away", async () => {
   const host = await mountViewer();
   await until(() => card(host, "p-a") !== null && card(host, "p-b") !== null);
   /* Two stopped lanes and no form: «Needs you» holds nothing (operator,
@@ -237,8 +237,8 @@ test("phone: a parked lane pins nothing and holds to Close lane alone, and the b
   expect(row(host, "p-b")).toBeNull();
 
   await hold(card(host, "p-a")!);
-  expect(dom.document.querySelector('[data-phone-card-sheet] [data-phone-card-action="dismiss"]')).toBeNull();
-  expect(sheetAction("closeLane")).not.toBeNull();
+  expect(sheetAction("dismiss")).toBeNull();
+  expect(sheetAction("close")).not.toBeNull();
   expect(dismissals).toEqual([]);
 });
 
@@ -248,7 +248,7 @@ test("phone: Close lane leaves the board on the tap, sends nothing inside its re
   expect(tabNeeds(host)).toBeNull();
 
   await hold(card(host, "p-b")!);
-  act(() => sheetAction("closeLane").click());
+  act(() => sheetAction("close").click());
   expect(card(host, "p-b")).toBeNull();
   expect(tabNeeds(host)).toBeNull();
   await act(async () => { await Bun.sleep(40); });
@@ -269,10 +269,10 @@ test("phone: a Close lane that has gone out stays off the board until it is answ
   pipelineReply = () => new Promise<Response>((resolve) => { answers.push(resolve); });
 
   await hold(card(host, "p-a")!);
-  act(() => sheetAction("closeLane").click());
+  act(() => sheetAction("close").click());
   /* A second Close lane inside the first one's window sends the first. */
   await hold(card(host, "p-b")!);
-  act(() => sheetAction("closeLane").click());
+  act(() => sheetAction("close").click());
   await until(() => answers.length === 1);
   expect(pipelinePatches).toEqual([{ action: "close" }]);
   expect(card(host, "p-a")).toBeNull();

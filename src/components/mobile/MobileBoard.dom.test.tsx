@@ -312,6 +312,7 @@ const board = (root: HTMLElement) => q(root, "[data-phone-kanban]");
 /** A row of the columns by the conversation it opens. */
 const rowFor = (root: HTMLElement, path: string) => q(root, `[data-phone-card-agent="${path}"]`);
 const rowPaths = (root: HTMLElement) => all(root, "[data-phone-card-agent]").map((el) => el.getAttribute("data-phone-card-agent"));
+const asksShare = (root: HTMLElement) => q(root, '[data-phone-kanban-tab=inbox] [data-share="ask"]');
 const inbox = (root: HTMLElement) => click(q(root, "[data-phone-kanban-tab=inbox]"));
 
 test("with no conversation focused the phone leaf is the board: the seat card above the tabs, and what needs the operator first", async () => {
@@ -325,7 +326,7 @@ test("with no conversation focused the phone leaf is the board: the seat card ab
   const tabs = q(root, "[data-phone-kanban-tabs]")!;
   expect(seat).not.toBeNull();
   expect(seat.compareDocumentPosition(tabs as unknown as Node) & 4).toBe(4);
-  expect(all(root, "[role=tab]").map((tab) => tab.getAttribute("data-phone-kanban-tab"))).toEqual(["inbox", "assigned", "blocked", "done"]);
+  expect(all(root, "[role=tab]").map((tab) => tab.getAttribute("data-phone-kanban-tab"))).toEqual(["inbox", "assigned", "blocked", "done", "timeline"]);
   /* A first visit opens on Assigned; this project has no task, so it says so
      and points at Inbox, where its work is. */
   expect(board(root)!.getAttribute("data-phone-kanban-active")).toBe("assigned");
@@ -335,24 +336,21 @@ test("with no conversation focused the phone leaf is the board: the seat card ab
      what no task owns, the lane parked on a decision among them: its stop is
      its seat's, since «Needs you» holds forms only (operator, 2026-12-04). */
   const cards = all(root, '[data-phone-kanban-column="inbox"] [data-phone-card]');
-  expect(cards[0]!.getAttribute("data-phone-card-agent")).toBe(asking.path);
+  expect(cards[0]).toBe(rowFor(root, asking.path)!);
   expect(cards[0]!.textContent).toContain("Implement the export endpoint");
-  expect(q(cards[0]!, "[data-phone-card-badge]")!.textContent).toBe(translate("en", "mobile2.board.badgeQuestion"));
-  expect(cards[0]!.textContent).toContain("Which format?");
-  const lane = cards.find((card) => card.getAttribute("data-phone-card-kind") === "pipeline")!;
+  expect(q(cards[0]!, "[data-card-line]")!.textContent).toContain("Needs your answer");
+  expect(q(cards[0]!, "[data-phone-card-answer]")).not.toBeNull();
+  const lane = cards.find((card) => card.textContent!.includes("Fast conversation switching"))!;
   expect(lane).toBeDefined();
-  expect(lane.textContent).toContain("Fast conversation switching");
-  /* The pipeline card (#2072 slice 3): the stage chain by the names the stage
-     list gives, and the reason; no need badge, since nobody owes it an answer. */
-  expect(lane.querySelector("[data-phone-card-badge]")).toBeNull();
-  expect([...lane.querySelectorAll(".pb-pill .pb-name")].map((node) => node.textContent)).toEqual(["Implement", "Review"]);
-  expect(lane.querySelector("[data-pipeline-reason]")?.textContent).toBe(
-    `${translate("en", "pipelineBlock.reason.failed", { stage: "Review" })} · ${translate("en", "pipelineVerdict.findings", { count: 2 })} · 1h`,
-  );
-  /* The question carries the edge; nothing after it needs the operator. */
-  expect(cards[0]!.getAttribute("data-needs")).toBe("1");
-  expect(cards.slice(1).some((card) => card.getAttribute("data-needs") === "1")).toBe(false);
-  expect(q(root, "[data-phone-kanban-tab=inbox] [data-phone-tab-needs]")!.textContent).toBe("1");
+  expect(lane.dataset.phoneCardKind).toBe("pipeline");
+  /* The pipeline card: the stage chain by the names the stage list gives and
+     the reason it stands; no Answer, since nobody owes it one. */
+  expect(q(lane, "[data-phone-card-answer]")).toBeNull();
+  expect(lane.textContent).toContain("Implement");
+  expect(q(lane, '[data-at="here"]')!.textContent).toContain("Review");
+  /* The question is the one card that needs the operator, and the tab's bar has its share. */
+  expect(cards.map((card) => card.dataset.attention ?? null)).toEqual(["needs", ...cards.slice(1).map(() => null)]);
+  expect(asksShare(root)).not.toBeNull();
   /* The working conversation and the finished one are rows no task owns. */
   expect(q(root, "[data-phone-kanban-unlinked]")).not.toBeNull();
   expect(rowFor(root, running.path)).not.toBeNull();
@@ -366,7 +364,7 @@ test("the board has no Host section: background processes are rows in the host s
   const root = mount({ files: [asking, running, finished, backgroundTask] });
   expect(await waitFor(() => board(root) !== null)).toBe(true);
   expect(board(root)!.textContent).not.toContain("next dev · port 8899");
-  expect(rowPaths(root)).not.toContain(backgroundTask.path);
+  expect(rowFor(root, backgroundTask.path)).toBeNull();
   /* Nor a docked strip above the board, which is what the phone used to show. */
   expect(q(root, "[data-mobile2-host-tasks]")).toBeNull();
 
@@ -385,10 +383,9 @@ test("what Inbox pins is what the bar's badge counts: the form that waits, and n
   expect(await waitFor(() => board(root) !== null)).toBe(true);
   /* «Needs you» holds forms only (operator, 2026-12-04): the question pins, and
      the stopped lane goes to its project's seat, so it pins nothing here. */
-  const pinned = all(root, '[data-phone-kanban-column="inbox"] [data-phone-card][data-needs="1"]');
-  expect(pinned.map((card) => card.getAttribute("data-phone-card-agent"))).toEqual([asking.path]);
-  expect(q(root, '[data-phone-kanban-column="inbox"] [data-phone-card-kind="pipeline"]')!.getAttribute("data-needs")).toBeNull();
-  expect(q(root, "[data-phone-kanban-tab=inbox] [data-phone-tab-needs]")!.textContent).toBe(String(pinned.length));
+  const pinned = all(root, '[data-phone-kanban-column="inbox"] [data-phone-card][data-attention="needs"]');
+  expect(pinned).toEqual([rowFor(root, asking.path)!]);
+  expect(asksShare(root)).not.toBeNull();
   const badge = q(root, "[data-mobile2-attention-count]")!;
   expect(badge).not.toBeNull();
   expect(badge.getAttribute("data-mobile2-attention-count")).toBe(String(pinned.length));
@@ -536,13 +533,11 @@ test("a row at its account's limit says which account and when the window reopen
   const row = rowFor(root, limited.path)!;
   expect(row).not.toBeNull();
   /* A wall lifts on its own clock and asks nothing of the operator
-     (docs/design/needs-attention.md §3, reason 4): no pin, no edge, no badge,
-     and the row still says which account and when. */
-  expect(row.getAttribute("data-needs")).toBeNull();
-  expect(row.getAttribute("data-edge")).toBeNull();
-  expect(q(row, "[data-phone-card-badge]")).toBeNull();
-  expect(q(row, "[data-phone-card-state]")!.className).toContain("text-warning");
-  expect(q(row, "[data-phone-card-meta]")!.textContent).toContain(translate("en", "mobile2.board.limitAccountResets", {
+     (docs/design/needs-attention.md §3, reason 4): no pin and no Answer, and
+     the row still says which account and when. */
+  expect(row.dataset.attention).toBeUndefined();
+  expect(q(row, "[data-phone-card-answer]")).toBeNull();
+  expect(q(row, "[data-card-line]")!.textContent).toContain(translate("en", "mobile2.board.limitAccountResets", {
     account: "Main", time: formatResetClock(RESET_AT, NOW),
   }));
 });
@@ -593,7 +588,7 @@ const hold = async (card: HTMLElement) => {
 };
 const page = () => dom.document.body as unknown as HTMLElement;
 const receiptNow = () => q(page(), "[data-mobile2-receipt]");
-const sheetActions = () => all(page(), "[data-phone-card-sheet] [data-phone-card-action]").map((el) => el.getAttribute("data-phone-card-action"));
+const sheetActions = () => all(page(), "[data-phone-card-menu] [data-menu-row]").map((el) => el.getAttribute("data-menu-row"));
 const laneCard = (root: HTMLElement) => q(root, '[data-phone-card-kind="pipeline"]');
 
 for (const kind of ["root", "manual"] as const) {
@@ -640,12 +635,11 @@ test("a row no task owns holds to Close card: the card leaves on the tap, nothin
   await hold(rowFor(root, running.path)!);
   expect(getMobileNav().getState().sheet).toBe("card");
   expect(sheetActions()).toEqual(["close"]);
-  expect(q(page(), '[data-phone-card-action="close"]')!.textContent).toContain(translate("en", "mobile2.board.closeCardHint"));
   /* The held press did not open the conversation. */
   expect(topScreen(getMobileNav().getState())).toEqual({ kind: "board" });
 
   const before = requestLog.length;
-  click(q(page(), '[data-phone-card-action="close"]'));
+  click(q(page(), '[data-phone-card-menu] [data-menu-row="close"]'));
   /* Gone on the tap, before any answer. */
   expect(await waitFor(() => rowFor(root, running.path) === null)).toBe(true);
   expect(receiptNow()!.textContent).toContain(translate("en", "mobile2.chat.closed", { title: running.title }));
@@ -669,24 +663,22 @@ test("a close the server refuses brings the row back and says the close was not 
   inbox(root);
   await settle();
   await hold(rowFor(root, finished.path)!);
-  click(q(page(), '[data-phone-card-action="close"]'));
+  click(q(page(), '[data-phone-card-menu] [data-menu-row="close"]'));
   expect(await waitFor(() => rowFor(root, finished.path) === null)).toBe(true);
   expect(await waitFor(() => rowFor(root, finished.path) !== null)).toBe(true);
   expect(await waitFor(() => receiptNow()?.textContent?.includes(translate("en", "mobile2.board.closeNotSaved", { title: finished.title })) === true)).toBe(true);
   expect(mutations.some((mutation) => mutation.kind === "close")).toBe(false);
 });
 
-test("a lane parked on a decision holds to Close lane alone: its stop is its seat's, so the card offers no Dismiss; Close lane waits out its receipt", async () => {
+test("a lane parked on a decision holds to its lane's own rows with Close last: its stop is its seat's, so the sheet offers no Dismiss; Close lane waits out its receipt", async () => {
   const root = mount({ pipelines: [decisionPipeline] });
   expect(await waitFor(() => board(root) !== null && laneCard(root) !== null)).toBe(true);
   inbox(root);
   await settle();
   /* «Needs you» holds forms only (operator, 2026-12-04): the stopped lane draws no need. */
-  expect(laneCard(root)!.getAttribute("data-needs")).toBeNull();
+  expect(laneCard(root)!.dataset.attention).toBeUndefined();
   await hold(laneCard(root)!);
-  expect(sheetActions()).toEqual(["closeLane"]);
-  expect(page().textContent).toContain(translate("en", "mobile2.board.closeLaneHint"));
-  expect(q(page(), "[data-phone-card-sheet]")!.textContent).not.toMatch(/\b(Mute|Delete)\b/);
+  expect(sheetActions()).toEqual(["pause", "stages", "again", "close"]);
   /* The held press did not open the pipeline under it. */
   expect(topScreen(getMobileNav().getState())).toEqual({ kind: "board" });
   flushSync(() => getMobileNav().closeSheet());
@@ -695,7 +687,7 @@ test("a lane parked on a decision holds to Close lane alone: its stop is its sea
   /* Close lane: the card goes on the tap, and nothing is sent inside the window. */
   expect(await waitFor(() => laneCard(root) !== null)).toBe(true);
   await hold(laneCard(root)!);
-  click(q(page(), '[data-phone-card-action="closeLane"]'));
+  click(q(page(), '[data-phone-card-menu] [data-menu-row="close"]'));
   expect(await waitFor(() => q(root, '[data-phone-card-kind="pipeline"]') === null)).toBe(true);
   expect(receiptNow()!.textContent).toContain(translate("en", "mobile2.pipeline.archived"));
   await settle();
@@ -707,7 +699,7 @@ test("a lane parked on a decision holds to Close lane alone: its stop is its sea
 
   /* Letting the window close sends the engine's own close. */
   await hold(laneCard(root)!);
-  click(q(page(), '[data-phone-card-action="closeLane"]'));
+  click(q(page(), '[data-phone-card-menu] [data-menu-row="close"]'));
   flushSync(() => pendingPipelineActs.flush());
   expect(await waitFor(() => pipelinePatches.length === 1)).toBe(true);
   expect(pipelinePatches[0]!.body).toEqual({ action: "close" });

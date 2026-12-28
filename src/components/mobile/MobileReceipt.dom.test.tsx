@@ -111,6 +111,20 @@ test("every inverse the design names has its label, in both locales", () => {
   for (const kind of kinds) expect(translate("uk", `mobile2.receipt.${kind}`).length).toBeGreaterThan(0);
 });
 
+test("a quiet receipt is spoken, takes no room and leaves on the same clock", () => {
+  const { timers, fire } = clock();
+  const store = createReceiptStore(timers);
+  const host = mount(<MobileReceipt store={store} />);
+  flushSync(() => { store.show("Paused", null, { quiet: true }); });
+  expect(receipt(host)).toBeNull();
+  const spoken = host.querySelector('[role="status"]')!;
+  expect([spoken.textContent, spoken.className]).toEqual(["Paused", "sr-only"]);
+  flushSync(() => { store.show("Refused", null, { error: true }); });
+  expect(receipt(host)?.textContent).toBe("Refused");
+  flushSync(() => fire(2));
+  expect(host.textContent).toBe("");
+});
+
 test("a receipt without an inverse carries no button", () => {
   const { timers } = clock();
   const store = createReceiptStore(timers);

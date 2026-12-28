@@ -1,6 +1,10 @@
 "use client";
 
-import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { readPlace, writePlace } from "./mobile/phoneKanbanPlace";
+import type { FirstPhoneCards } from "./mobile/firstPhoneCards";
+import type { FirstBox } from "./mobile/firstPhoneCardRows";
+import { TASK_COLOR_HEX } from "./tasks/taskColorHex";
+import { createContext, useContext, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 
 import { useLocale, type MessageKey } from "@/lib/i18n";
 
@@ -138,26 +142,17 @@ const COLUMN_LABEL: Record<(typeof KANBAN_COLUMNS)[number], MessageKey> = {
 /** Card placeholders per column: two waiting, one assigned, none elsewhere. */
 const COLUMN_CARDS: Record<(typeof KANBAN_COLUMNS)[number], number> = { inbox: 2, assigned: 1, blocked: 0, done: 0 };
 
-/** Pill widths of a skeleton card's stage chain, in px, varied by card. */
-const PILL_WIDTHS = [[88, 66], [76, 72], [44, 82, 72], [], [68, 74]] as const;
-
-/** One placeholder card of the phone's columns (`MobileKanban`'s card): two
-    title bars, a row of stage-pill shapes with the link bar at the right, or
-    the agents line on a card that has no pipeline. */
-function PhoneCardSkeleton({ index }: { index: number }) {
-  const pills = PILL_WIDTHS[index % PILL_WIDTHS.length]!;
-  const oneLine = index % 3 === 1;
+/** One placeholder card of the phone's columns (`PhoneCard`): its title and its chain. */
+export function PhoneCardSkeleton({ index }: { index: number }) {
   return (
-    <div aria-hidden data-skeleton-card="" className="flex min-h-14 flex-col gap-2 rounded-[12px] bg-card px-3 py-2.5 shadow-1">
-      <Bar width={`${TITLE_WIDTHS[index % TITLE_WIDTHS.length] + 22}%`} height={12} />
-      {oneLine ? null : <Bar width={`${META_WIDTHS[index % META_WIDTHS.length] + 12}%`} height={12} />}
-      {pills.length ? (
-        <span className="flex items-center gap-2.5">
-          {pills.map((width, pill) => <Bar key={pill} width={`${width}px`} height={22} className="rounded-full" />)}
-          <span className="flex-1" />
-          <Bar width="38px" height={10} />
-        </span>
-      ) : <Bar width="36%" height={10} />}
+    <div aria-hidden data-skeleton-card="" className="phone-card">
+      <Bar width={`${TITLE_WIDTHS[index % TITLE_WIDTHS.length] + 22}%`} height={13} />
+      {/* The chain standing up: what is behind, the stage it stands at, what is ahead. */}
+      <span className="flex flex-col gap-3.5 pt-1">
+        {[24, 34, 28].slice(0, index % 3 === 1 ? 1 : 3).map((width) => (
+          <span key={width} className="flex items-center gap-2.5"><Bar width="8px" height={8} className="rounded-full" /><Bar width={`${width}%`} height={10} /></span>
+        ))}
+      </span>
     </div>
   );
 }
@@ -165,25 +160,113 @@ function PhoneCardSkeleton({ index }: { index: number }) {
 /**
  * The phone's columns with nothing cached (#2072 slice 4, phone-kanban §3.9):
  * the orchestrator card's placeholder where the card will be, the tab strip
- * with its real labels, Assigned selected as the board opens, and dimmed
- * count placeholders, then cards in the card's own anatomy.
+ * with its real labels, Assigned selected as the board opens, a bar under each
+ * column's name, then cards in the card's own anatomy.
  */
-export function PhoneKanbanSkeleton({ seat = true, active = "assigned", className = "" }: { seat?: boolean; active?: (typeof KANBAN_COLUMNS)[number]; className?: string }) {
+export const FirstCardsContext = createContext<FirstPhoneCards | null>(null);
+
+/** A card's rows before the card is drawn: its own classes, its words as bars. */
+function FirstBoxes({ boxes }: { boxes: readonly FirstBox[] }) {
+  return boxes.map((box, index) => {
+    const Tag = box.li ? "li" : box.c === "bc-chain" ? "ol" : "span";
+    return <Tag key={index} aria-hidden className={box.c} {...box.d}>
+      {box.t ? <span className={`${SKELETON_BAR} text-transparent [box-decoration-break:clone] select-none`}>{box.t}</span> : box.b ? <FirstBoxes boxes={box.b} /> : null}
+    </Tag>;
+  });
+}
+
+function FirstCard({ card }: { card: FirstPhoneCards["cards"][number] }) {
+  return (
+    <>
+      {card.heading ? <div className="flex min-h-[34px] shrink-0 items-center px-1 pt-1.5 text-label font-semibold text-secondary">{card.heading}</div> : null}
+      <a data-phone-card={card.key} data-first-link="" href={card.href} className={card.face}>
+        {card.color ? <span className="pc-label" style={{ background: TASK_COLOR_HEX[card.color] }} /> : null}
+        {card.projectName ? <span className="bc-kicker">{card.projectName}</span> : null}
+        <span className="bc-face">
+          <span className="bc-title">
+            {card.icon ? <span aria-hidden data-first-icon="" className="mt-0.5 h-[14px] w-[14px] shrink-0 rounded bg-sunken" /> : null}
+            <span data-phone-card-title="" className="min-w-0 flex-1 line-clamp-4">{card.title}</span>
+          </span>
+          <span className="bc-state"><FirstBoxes boxes={card.rows} /></span>
+        </span>
+      </a>
+    </>
+  );
+}
+
+/** The first response reserves exactly the same title, question, age and
+    activity boxes as the working phone board, without loading its actions. */
+function FirstTracks({ tracks }: { tracks: NonNullable<FirstPhoneCards["tracks"]> }) {
   const { t } = useLocale();
+  const section = ({ group, rows, count }: typeof tracks[number]) => rows.length ? (
+    <section key={group} className={group === "work" ? "c2-work" : group === "done" ? "c2-done" : undefined}>
+      <header className="cb-head"><h2>{t(`tracks.${group}`)}<span>{count}</span></h2></header>
+      <ul className={group === "work" || group === "done" ? undefined : "c2-queue"}>
+        {rows.map(row => {
+          const reason = group === "asks" || group === "stands";
+          return <li key={row.key} className={`cb-tile-host ${group === "work" ? "c2-track" : group === "done" ? "c2-finished" : "c2-queued"}`}
+            style={{ "--c": TASK_COLOR_HEX[row.color ?? "slate"] } as CSSProperties}
+            data-state={group === "asks" ? "ask" : group} data-in={group} data-phone-card={row.key} data-first-link={row.href ? "" : undefined}>
+            {row.href && <a className="track-hit" href={row.href} aria-label={row.title} />}
+            {group === "work" ? <>
+              <div className="c2-label"><h3 data-phone-card-title="">{row.title}</h3><span>{row.doing}</span></div>
+              <div className="c2-bar skeleton-pulse" />
+            </> : group === "done" ? <><span className="bg-sunken" /><b data-phone-card-title="">{row.title}</b></> : <>
+              {reason ? <span className="c2-since"><i className="block h-[26px] w-[26px]" />{row.age && <time>{row.age}</time>}</span>
+                : <i className="block h-5 w-5 shrink-0" />}
+              <div><h3 data-phone-card-title="">{row.title}</h3>{row.line && <p>{row.line}</p>}</div>
+            </>}
+          </li>;
+        })}
+      </ul>
+    </section>
+  ) : null;
+  return <>
+    <div className="cb-first">{tracks.slice(0, 2).map(section)}</div>
+    <span className="cb-later">{tracks.slice(3, 5).map(({ group, count }) => count ? <span key={group} className="cb-link">{t(`tracks.${group}`)} {count}</span> : null)}</span>
+    <div className="c2-center">{tracks.slice(2, 3).map(section)}</div>
+    {tracks.slice(3).map(section)}
+  </>;
+}
+
+export function PhoneKanbanSkeleton({ project, seat = true, active = "assigned", className = "" }: { project?: string; seat?: boolean; active?: (typeof KANBAN_COLUMNS)[number]; className?: string }) {
+  const { t } = useLocale();
+  const first = useContext(FirstCardsContext);
+  const cards = first && first.project === project ? first : null;
+  const list = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const element = list.current;
+    if (!element || !cards) return;
+    const { project, status } = cards;
+    element.scrollTop = readPlace(project).offsets[status] ?? 0;
+    const remember = () => writePlace(project, { offsets: { [status]: element.scrollTop } });
+    element.addEventListener("scroll", remember);
+    return () => {
+      element.removeEventListener("scroll", remember);
+      // A replacement may commit before the browser delivers its scroll event.
+      remember();
+    };
+  }, [cards]);
+  if (cards?.tracks?.some(group => group.rows.length)) return (
+    <Status testId="phone-kanban" label={t("dash.loadingBoard")} className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${className}`}>
+      <div className="cb-page-root" data-device="phone">
+        <div className="cb-board c2" data-first-list="" ref={list}><FirstTracks tracks={cards.tracks} /></div>
+      </div>
+    </Status>
+  );
+  if (cards) active = cards.status;
   return (
     <Status testId="phone-kanban" label={t("dash.loadingBoard")} className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${className}`}>
       {seat ? <div className="shrink-0 pb-1 pt-1.5"><SkeletonSeat /></div> : null}
-      <div aria-hidden data-skeleton-tabs="" className="grid shrink-0 grid-cols-4 gap-1 border-b border-border px-1.5 pt-1">
+      <div aria-hidden data-skeleton-tabs="" className="pk-tabs">
         {KANBAN_COLUMNS.map((status) => (
-          <span key={status} className={`relative flex min-h-11 min-w-0 flex-col items-center justify-center gap-1 rounded-t-[10px] px-1 pb-2 pt-1.5 ${status === active ? "bg-card" : ""}`}>
-            <span className={`whitespace-nowrap text-ui font-semibold leading-none ${status === active ? "text-primary" : "text-secondary"}`}>{t(COLUMN_LABEL[status])}</span>
-            <Bar width="22px" height={8} className="rounded-full" />
-            {status === active ? <span className="absolute inset-x-[20%] bottom-0 h-0.5 rounded-full bg-accent" /> : null}
-          </span>
+          <span key={status} data-selected={status === active ? "" : undefined}>{t(COLUMN_LABEL[status])}<Bar width="46px" height={3} className="mt-[5px]" /></span>
         ))}
+        {seat ? <span>{t("timeline.title")}</span> : null}
       </div>
-      <div className="flex flex-col gap-2 px-3 pb-3 pt-2">
-        {Array.from({ length: 6 }, (_, index) => <PhoneCardSkeleton key={index} index={index} />)}
+      <div ref={list} data-first-list={cards ? "" : undefined} className="flex min-h-0 flex-col gap-2 overflow-y-auto px-3 pb-3 pt-2">
+        {cards ? cards.cards.map((card) => <FirstCard key={card.key} card={card} />)
+          : Array.from({ length: 6 }, (_, index) => <PhoneCardSkeleton key={index} index={index} />)}
       </div>
     </Status>
   );
@@ -213,11 +296,11 @@ export function KanbanColumnsSkeleton({ mode, style, status = true }: { mode: Ka
       {...(status ? { role: "status", "aria-busy": true, "aria-live": "polite" as const } : {})}
     >
       {status ? <span className="sr-only">{t("kanban.loading")}</span> : null}
-      {mode === "scroll" || mode === "tabs" ? (
-        <div className={`tabs-nav${mode === "scroll" ? " jump" : ""}`} aria-hidden>
+      {mode === "tabs" ? (
+        <div className="tabs-nav" aria-hidden>
           {KANBAN_COLUMNS.map((status) => (
             /* The strip's own buttons, inert: `.tabs-nav button` sizes them. */
-            <button key={status} type="button" tabIndex={-1} aria-selected={mode === "tabs" ? status === "assigned" : undefined}>{t(COLUMN_LABEL[status])}</button>
+            <button key={status} type="button" tabIndex={-1} aria-selected={status === "assigned"}>{t(COLUMN_LABEL[status])}</button>
           ))}
         </div>
       ) : null}

@@ -3,6 +3,7 @@ import { yieldToRuntime } from "@/lib/cooperative";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { mayRunStateStartupMutation } from "@/lib/stateOwnership";
 import { statePath } from "@/lib/configDir";
 import { procBackend } from "@/lib/proc";
 import type { ExternalRelayAnswer, ExternalRelayCompletion, ExternalRelayOwner, ExternalRelayTarget } from "./protocol";
@@ -155,7 +156,9 @@ export type RunRecord = {
     diagnostic?: OwnerTurnDiagnostic; continuation?: { operationId: string; retryOfOperationId?: string; deadlineAt?: string; failureReason?: string; primaryFailure?: OwnerTurnDiagnostic["primaryFailure"]; quota?: import("./ownerQuota").OwnerQuotaRetry }; clientAttemptId: string; prototype?: true;
     /** A carried switch still has to be present when a prototype decision is written. */
     prototypeGrant?: Pick<TrustedRequesterEntry, "id" | "project">;
-    request?: { text: string; requestText: string | null }; bridgeReport?: OwnerBridgeContext; admissionComplete?: boolean; cancel?: "interrupt" | "kill"; confirmed?: boolean;
+    request?: { text: string; requestText: string | null }; bridgeReport?: OwnerBridgeContext;
+    publications?: import("./ownerPublications").OwnerPublication[];
+    admissionComplete?: boolean; cancel?: "interrupt" | "kill"; confirmed?: boolean;
     /** When the cutoff was first written; older rows are stamped on recovery. */
     cancelledAt?: string;
     /** Terminal local recovery; executor termination is still unproven. The
@@ -246,9 +249,10 @@ function custodyDatabase(file: string, readonly = false): Database {
   return new sqlite.Database(file, readonly ? { readonly: true } : { readwrite: true, create: true });
 }
 
+const custodyIndex = "CREATE INDEX IF NOT EXISTS by_conversation ON custody(conversation)";
 const custodySchema = `CREATE TABLE source(identity TEXT NOT NULL);
   CREATE TABLE custody(request TEXT PRIMARY KEY, conversation TEXT NOT NULL, entry TEXT NOT NULL);
-  CREATE INDEX by_conversation ON custody(conversation)`;
+  ${custodyIndex}`;
 
 type CustodyChange = { requestId: string; run?: RunRecord };
 
@@ -314,6 +318,7 @@ function advanceCustodyIndex(file: string, before: string | null, next: string, 
     if (!db.query("SELECT 1 FROM pragma_table_info('custody') WHERE name = 'request'").get()
       || !db.query("SELECT 1 FROM source WHERE identity = ?").get(before)) return false;
     db.transaction(() => {
+      if (mayRunStateStartupMutation(path.dirname(file))) db.exec(custodyIndex);
       writeCustody(db, change);
       db.query("UPDATE source SET identity = ?").run(next);
     })();

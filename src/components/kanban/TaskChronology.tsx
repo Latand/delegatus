@@ -52,9 +52,9 @@ export function resultAfterColon(locale: string, result: string): string {
 const MARK = "\u0001";
 const REASON_KEY = { fix: "chronology.answers", retry: "chronology.retryOf", refresh: "chronology.afterUpdate" } as const;
 
-/** One entry in the operator's words. */
-export function chronologyEntryText(t: TFunction, entry: ChronologyEntry, pipeline: Pipeline | undefined): string {
-  const stage = stageLabel(t, entry, pipeline);
+/** One entry in the operator's words. `named` is the stage as the surface around it calls it. */
+export function chronologyEntryText(t: TFunction, entry: ChronologyEntry, pipeline: Pipeline | undefined, named: string | null = null): string {
+  const stage = named ?? stageLabel(t, entry, pipeline);
   const who = entry.by ? clearedByText(t, entry.by) : t(`chronology.who.${entry.actor ?? "agent"}`);
   switch (entry.kind) {
     case "task-created":

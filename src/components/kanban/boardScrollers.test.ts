@@ -9,7 +9,8 @@ import postcss from "postcss";
    waited for a repaint of the page. The stylesheet is read here, so dropping
    the promotion from any of them fails. The browser half, that the scroll
    really is compositor-driven, is the kanban browser driver's case. */
-const root = postcss.parse(readFileSync(join(import.meta.dir, "kanbanBoard.css"), "utf8"));
+const sheet = ["kanbanBoard.css", "boardCard.css"].map((name) => readFileSync(join(import.meta.dir, name), "utf8")).join("\n");
+const root = postcss.parse(sheet);
 
 const BOARD_SCROLLERS = [".kb .kb-page", ".kb .col-body", ".kb .board.scroll", ".kb .board.reading"];
 
@@ -35,14 +36,29 @@ test("every board scroller scrolls on the compositor", () => {
    and its style was re-resolved on every scroll frame of the page, which laid
    the whole board out again: about 11 ms per frame on a busy board, and the
    reason a conversation scrolled inside a card dropped frames. Nothing the
-   page scrolls may be sized in container-query height units. */
-test("the board frame is not sized against a size container", () => {
+   page scrolls may be sized in container-query height units. The page is no
+   query container at all: the cards are, and one around them had every layout
+   of the page restyle the contents of every card in view. */
+test("the board frame is not sized against a size container, and the page around the cards is none", () => {
   const frame = declarationsFor(".kb .board-frame");
   expect(frame.get("height")).toBe("max(440px, 100%)");
-  expect(declarationsFor(".kb .kb-page").get("container-type")).toBe("inline-size");
-  const css = readFileSync(join(import.meta.dir, "kanbanBoard.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  expect(declarationsFor(".kb .kb-page").get("container-type")).toBeUndefined();
+  const css = sheet.replace(/\/\*[\s\S]*?\*\//g, "");
   expect(css).not.toMatch(/\d(cqh|cqb)\b/);
   expect(css).not.toMatch(/container-type:\s*size\b/);
+});
+
+/* The page asked every card for its height whenever anything on it moved, once per piece of text the orchestrator streamed
+   (docs/design/board-main-thread.md). The frame's height is its own rule's, so the columns are size-contained; the timeline's is
+   its content's, and there the containment would fold it to its minimum. The browser half is the kanban driver's "main thread" case. */
+test("the columns' frame is size-contained, and the timeline's, which is as tall as its rows, is not", () => {
+  expect(declarationsFor(".kb .board-frame").get("contain")).toBe("size");
+  const timeline: Array<{ height: string | null; contain: string | null }> = [];
+  postcss.parse(readFileSync(join(import.meta.dir, "boardTimeline.css"), "utf8")).walkRules(/\.board-frame:has\(> \.board-timeline\)/, (rule) => {
+    const value = (prop: string) => (rule.nodes.find((node) => node.type === "decl" && node.prop === prop) as postcss.Declaration | undefined)?.value ?? null;
+    timeline.push({ height: value("height"), contain: value("contain") });
+  });
+  expect(timeline).toEqual([{ height: "auto", contain: "none" }]);
 });
 
 /* A card is a flex item of its column, and a card whose contents the browser

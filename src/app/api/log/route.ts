@@ -11,7 +11,8 @@ import { ownerTranscriptMayExist, transcriptDeletionBlocker, type DeletionSafety
 import { removeTranscriptFromDisk } from "@/lib/scanner/deleteTranscript";
 import { pathAllowed } from "@/lib/scanner/roots";
 import { claudeSubagentOwnerPath, transcriptProcessMayBeRunning } from "@/lib/scanner/transcripts";
-import type { ApiError, LogChunk } from "@/lib/types";
+import { transcriptLineage } from "@/lib/session/transcriptLineage";
+import type { ApiError, LogChunk, TranscriptLineage } from "@/lib/types";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -24,19 +25,26 @@ const deletionSafetyDependencies: DeletionSafetyDependencies = {
 };
 
 /**
- * Chunked log reads. Two modes:
+ * Chunked log reads. Two modes, and one answer about files:
  *  - tail (default): `offset` continues a forward poll; the very first read
  *    of a large file jumps to the last MAX_CHUNK bytes;
  *  - history: `before` returns the chunk of bytes ENDING at that offset, so
  *    the client can walk backwards page by page to the file start. `bytes`
- *    asks for a larger page than a tail window; the server caps it.
+ *    asks for a larger page than a tail window; the server caps it;
+ *  - `lineage`: no bytes, the transcripts this conversation is written in,
+ *    oldest first, for a reader that starts at the conversation's beginning.
  */
 async function workspaceGET(
   req: NextRequest,
-): Promise<NextResponse<LogChunk | ApiError>> {
+): Promise<NextResponse<LogChunk | TranscriptLineage | ApiError>> {
   const path = req.nextUrl.searchParams.get("path") ?? "";
   const allowed = feedPathAllowed(req);
   const revision = req.nextUrl.searchParams.get("revision") ?? undefined;
+
+  if (req.nextUrl.searchParams.has("lineage")) {
+    if (!path || !allowed(path)) return NextResponse.json({ error: "path not allowed" }, { status: 403 });
+    return NextResponse.json(await transcriptLineage(path, allowed));
+  }
 
   const beforeParam = req.nextUrl.searchParams.get("before");
   if (beforeParam !== null) {

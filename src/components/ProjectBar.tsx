@@ -4,6 +4,8 @@ import { Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Filter, 
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 
+import { RoleAvatar } from "./brand/RoleAvatar";
+import { seatRole } from "@/lib/roleFrames";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { Z } from "@/components/layers";
 import { useSwapGuard } from "@/components/menuSwapGuard";
@@ -377,7 +379,8 @@ const SEAT_DOT_TONE: Record<string, string> = {
  * the tooltip. Tasks live on the kanban board itself; the old Tasks panel and
  * its segment left the bar on 2026-10-12.
  */
-export function BarPanelToggles({ project, orchestrator, tail }: {
+export function BarPanelToggles({ project, orchestrator, tail, tracks }: {
+  tracks?: boolean;
   /** The project whose seat the toggle shows: its holder's name is the word. */
   project?: string;
   /** The group's last segment: the recent agents' control. */
@@ -402,7 +405,7 @@ export function BarPanelToggles({ project, orchestrator, tail }: {
           className={`${BAR_CONTROL} ${orchestrator.open ? BAR_PRESSED : BAR_OUTLINED}`}
         >
           <span className="relative inline-flex">
-            <Bot className={BAR_ICON} aria-hidden />
+            {tracks ? <RoleAvatar role={seatRole(project)} size={28} /> : <Bot className={BAR_ICON} aria-hidden />}
             {orchestrator.dot ? (
               <i
                 className={`absolute -bottom-px -right-px h-1.5 w-1.5 rounded-full ring-1 ring-card ${SEAT_DOT_TONE[orchestrator.dot.tone] ?? "bg-muted"}`}

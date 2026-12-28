@@ -614,6 +614,21 @@ describe("traversals", () => {
     expect(nav.land(b.state(), event)).toBe(landing);
   });
 
+  test("another conversation opened from a sheet over this one: the sheet's pop brings nothing back on screen", async () => {
+    const { nav, b } = phone();
+    nav.push({ kind: "chat", id: "/repo/c1.jsonl" });
+    nav.openSheet("talks");
+    const landings: ReturnType<typeof nav.land>[] = [];
+    const land = nav.land;
+    nav.land = (state, event) => { const landing = land.call(nav, state, event); landings.push(landing); return landing; };
+    nav.closeSheet();
+    nav.replace({ kind: "chat", id: "/repo/c2.jsonl" });
+    await settle();
+    expect(landings.map((landing) => landing.kind === "phone" && landing.topChanged)).toEqual([false]);
+    expect(topScreen(nav.getState())).toEqual({ kind: "chat", id: "/repo/c2.jsonl" });
+    expect(readMobileNavEntry(b.state())?.stack.at(-1)).toEqual({ kind: "chat", id: "/repo/c2.jsonl" });
+  });
+
   test("a link the store did not write, from a task: the conversation it opens takes its entry, and Back returns to the task", () => {
     const { nav, b } = phone();
     nav.push({ kind: "task", id: "t1" });
@@ -838,6 +853,21 @@ describe("history entries", () => {
     expect(screenFromFragment("#accounts")).toEqual({ kind: "accounts" });
     expect(screenFromFragment("#c=c1")).toBeNull();
     expect(screenFromFragment("#task=")).toBeNull();
+  });
+
+  test("«New agent» is one entry on the board's own URL, and Back returns to the board", () => {
+    const { nav, b } = phone();
+    nav.openSheet("projects");
+    const url = b.host.href();
+    nav.push({ kind: "new-agent" });
+    expect(kinds(nav)).toEqual(["board", "new-agent"]);
+    expect(b.host.href()).toBe(url);
+    expect(readMobileNavEntry(b.state())).toEqual({ stack: [BOARD, { kind: "new-agent" }], sheet: null, project: "atlas" });
+    nav.openSheet("card");
+    nav.closeSheet();
+    expect([nav.getState().sheet, ...kinds(nav)]).toEqual([null, "board", "new-agent"]);
+    nav.back();
+    expect(kinds(nav)).toEqual(["board"]);
   });
 
   test("a screen's scroll is kept while it stays in the stack, and a new visit starts at the top", () => {

@@ -55,11 +55,10 @@ findings; under `park`, N rounds are N fixes and N + 1 reviews.
 
 ## On the board
 
-On the task's card a pipeline takes one row: its stages as a chain, its
-state, its pull request and the issues that pull request closes. Skip or
-retry the stage and close the pipeline are in the card's ⋯ and on the stop's
-own entry in the timeline. Open the row to see the stage graph beside each
-stage's conversation, as in the picture above.
+On the task's card a pipeline is a chain of its stages, with the state written
+under the stage it stands on. Skip or retry the stage and close the pipeline
+are in the card's ⋯. **Open stages** there, or a press on a stage's name, shows
+the stage graph beside each stage's conversation, as in the picture above.
 [Everyday workflows](workflows.md#watch-a-pipeline) shows what to do when a
 stage stops.
 

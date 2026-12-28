@@ -19,8 +19,8 @@ import type { ReaderPlacement } from "./KanbanReaders";
 
 export const AGENT_WINDOW_BESIDE = 1100;
 export const AGENT_WINDOW_MARGIN = 8;
-/** The list's column: 248 px on a large screen, 220 px below 1200 px. */
-export const agentWindowListWidth = (viewport: number): number => (viewport >= 1200 ? 248 : 220);
+/** The list's column: 272 px on a large screen, 240 px below 1200 px. */
+export const agentWindowListWidth = (viewport: number): number => (viewport >= 1200 ? 272 : 240);
 /** A new agent's first read past this shows the reader as it is. */
 export const READER_READY_LIMIT_MS = 1200;
 

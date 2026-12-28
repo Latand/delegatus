@@ -58,11 +58,12 @@ const boardState = () => ({
   pathAliases: {}, explicitManual: [], prefs: { ...emptyPrefs(), ...boardPrefs },
 });
 const jsonResponse = (body: unknown) => ({
-  ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body),
+  ok: true, status: 200, headers: new Headers(), json: async () => body, text: async () => JSON.stringify(body),
 });
 
 const OVERRIDES: Record<string, unknown> = {
   window: dom,
+  getComputedStyle: dom.getComputedStyle.bind(dom),
   document: dom.document,
   navigator: dom.navigator,
   Node: dom.Node,

@@ -37,8 +37,9 @@ import type { BranchGroup } from "@/components/projectModel";
 import { draftWorkingDirectory } from "@/components/projectModel";
 import { cleanTitle, engineBadge, effortTitle, conversationModelLabel } from "@/components/utils";
 
-import { compactPipelineLayoutFlows } from "@/components/pipelines/pipelineModel";
-import { conversationIdentity } from "@/lib/accounts/identity";
+import type { Talk } from "@/components/kanban/taskWork";
+import { compactPipelineLayoutFlows, resolveStageNavFile } from "@/components/pipelines/pipelineModel";
+import { conversationIdentity, isLaunchPlaceholder, formatConversationHash } from "@/lib/accounts/identity";
 import { useFavorites } from "@/components/favorites/FavoritesContext";
 import { useOrchestratorSeat } from "@/components/orchestrator/useOrchestratorSeat";
 import { resolveSeatFile, seatLivenessOf } from "@/components/orchestrator/seatState";
@@ -57,12 +58,13 @@ import { WakeupChip, wakeupChipKey } from "@/components/WakeupChip";
 
 import { MobileBarTitle, MobileShell, ReachLine, useMobileShellChrome, type MobileShellHost, type SheetRenderer } from "./MobileShell";
 import { ConversationRoleScope, RoleAvatar } from "../brand/RoleAvatar";
-import { MobileBackgroundSheet, MobilePinnedSheet } from "./MobileChromeSheets";
+import { MobileBackgroundSheet, MobileFirstRequestSheet, MobilePinnedSheet } from "./MobileChromeSheets";
 import { DecisionStripLine, useOpenDecisionCount } from "@/components/decisions/DecisionColumn";
 import { openOperatorDecisions } from "@/components/decisions/decisionSurface";
 
 import { MobileConversationMenu } from "./MobileConversationMenu";
 import { MobileOrchestratorSheet } from "./MobileOrchestratorSheet";
+import { TaskTalksSheet, TaskTalksStrip, type TaskTalksBoard } from "./MobileTaskTalks";
 import { MobileSwitchSheet, switchList, swipeTarget, type SwitchCandidate, type SwitchEntry } from "./MobileSwitchSheet";
 import { CHAT_TONE_DOT, CHAT_TONE_TEXT, chatStateBits, stagePosition, type StagePosition } from "./mobileChatState";
 import { topScreen, useMobileNav, useMobileNavStore } from "./mobileNav";
@@ -168,6 +170,8 @@ interface Props {
   onHandoff?: (file: FileEntry) => void;
   /** The task screen's opener, for the conversation's task strip (#2072 slice 5). */
   onOpenTask?: (task: BoardTask) => void;
+  /** What the phone's board reads: the task's other conversations stand over this one. Absent, nothing does. */
+  taskBoard?: TaskTalksBoard;
   /** In-flow alert the project board renders above the leaf. */
   alert?: React.ReactNode;
   /** Engine-native subagent tray surface (issue #142). The DOCKED tray is gone
@@ -199,7 +203,7 @@ interface Props {
  * not loaded — the same shell renders the board leaf, which lane 2 fills with
  * the board list.
  */
-export function MobileFocusView({ project, projectName, groups, manual, files, flows, reviewGroups = [], pipelines, surfacePipelines = [], tasks, sheetTasks, drafts, favorites, isolatedManualPaths = EMPTY_PATHS, loaded, focus, onSelect, onClose, onReopen, onDraftClose, onDraftSpawned, onConversationOpened, shellHost = null, renderBoardSheet, onOpenSearch, hostTaskCount = 0, onHandoff, onOpenTask, alert }: Props) {
+export function MobileFocusView({ project, projectName, groups, manual, files, flows, reviewGroups = [], pipelines, surfacePipelines = [], tasks, sheetTasks, drafts, favorites, isolatedManualPaths = EMPTY_PATHS, loaded, focus, onSelect, onClose, onReopen, onDraftClose, onDraftSpawned, onConversationOpened, shellHost = null, renderBoardSheet, onOpenSearch, hostTaskCount = 0, onHandoff, onOpenTask, taskBoard, alert }: Props) {
   const { t } = useLocale();
   /* The screen is mounted INSIDE the project board's shell (lane 2 pushes it
      when a conversation reaches the top of the stack), so the badge, the
@@ -401,9 +405,12 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
     const timer = window.setTimeout(() => setTaskChange(null), TASK_CHANGE_MS);
     return () => window.clearTimeout(timer);
   }, [taskChange]);
+  /* A launch still starting has no transcript yet, and a cloud attempt's is not on this machine. */
+  const hasFirstRequest = Boolean(activeFile && !isLaunchPlaceholder(activeFile) && !activeFile.cloudAttempt);
   /* A sheet whose contents are gone — the last task finished, the pinned task
      was closed, the swipe moved to a conversation with neither — leaves with them. */
-  const orphanSheet = (navState.sheet === "pinned" && pinnedRelations.length === 0) || (navState.sheet === "background" && backgroundTasks.length === 0);
+  const orphanSheet = (navState.sheet === "pinned" && pinnedRelations.length === 0) || (navState.sheet === "background" && backgroundTasks.length === 0)
+    || (navState.sheet === "first-request" && !hasFirstRequest);
   useEffect(() => {
     if (orphanSheet) nav.closeSheet();
   }, [orphanSheet, nav]);
@@ -667,7 +674,25 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
      back, or nothing). */
   const canLeave = navState.stack.length > 1;
 
+  /* The task's other conversations, in its opened card's order. One takes this one's place on the stack, so ‹ still
+     returns to the card. */
+  const talksTask = taskBoard && activeFile && activeTask && (sheetTasks ?? tasks).some((task) => task.id === activeTask.id) ? activeTask.id : null;
+  const openTalk = (talk: Talk) => {
+    if (navState.sheet === "talks") nav.closeSheet();
+    const file = talk.file ?? resolveStageNavFile({ conversationId: talk.conversation?.conversationId ?? null, agentPath: talk.conversation?.path ?? null }, files);
+    const entry = file ? switchEntries.find((candidate) => candidate.key === file.path) : undefined;
+    if (entry) switchTo(entry, true);
+    else if (file) {
+      onSelect(file);
+      setFocusPath(file.path);
+      if (topScreen(navState).kind === "chat") nav.replace({ kind: "chat", id: file.path });
+    } else if (talk.conversation) window.location.hash = formatConversationHash({ conversationId: talk.conversation.conversationId ?? undefined, path: talk.conversation.path ?? "" });
+  };
+
   const renderSheet: SheetRenderer = (name, close) => {
+    if (name === "talks") {
+      return talksTask ? <TaskTalksSheet board={taskBoard!} taskId={talksTask} current={conversationIdentity(activeFile!)} onOpen={openTalk} onClose={close} /> : null;
+    }
     if (name === "switch") {
       return (
         <MobileSwitchSheet
@@ -693,6 +718,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
           backgroundCount={backgroundTasks.length}
           onOpenPinned={() => nav.openSheet("pinned")}
           onOpenBackground={() => nav.openSheet("background")}
+          onOpenFirstRequest={hasFirstRequest ? () => nav.openSheet("first-request") : undefined}
           attentionCount={host?.attentionCount ?? 0}
           onAttention={(host?.attentionCount ?? 0) > 0 ? () => nav.openSheet("attention") : undefined}
           onReports={holdsSeat ? () => nav.push({ kind: "reports" }) : undefined}
@@ -728,6 +754,9 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
     }
     if (name === "pinned" && pinnedRelations.length > 0) {
       return <MobilePinnedSheet relations={pinnedRelations} onOpenTask={openPipelineTask} onClose={close} />;
+    }
+    if (name === "first-request" && activeFile && hasFirstRequest) {
+      return <MobileFirstRequestSheet key={activeFile.path} file={activeFile} onClose={close} />;
     }
     if (name === "background" && backgroundTasks.length > 0) {
       return <MobileBackgroundSheet tasks={backgroundTasks} onClose={close} />;
@@ -837,6 +866,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
         renderSheet={renderSheet}
       >
         {alert}
+        {talksTask ? <TaskTalksStrip board={taskBoard!} taskId={talksTask} current={conversationIdentity(activeFile!)} onOpen={openTalk} onOpenList={() => nav.openSheet("talks")} /> : null}
         {leaf}
       </MobileShell>
       {/* Rename edits the title cell in place (§4.2, #1348): the editor lays

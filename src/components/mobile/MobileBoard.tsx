@@ -15,11 +15,12 @@ import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { seatRole } from "@/lib/roleFrames";
 import { seatKey } from "@/lib/seatWords";
-import { formatResetClock } from "../rateLimit";
+import { accountWallText } from "../rateLimit";
 import { clockDuration, humanizeDuration } from "../turnDuration";
 import { fileModelLabel, fmtAgeWith } from "../utils";
 
 import {
+  BADGE_LABEL,
   buildMobileBoard,
   catalogContinuation,
   type MobileBoardConversation,
@@ -129,16 +130,8 @@ export function statePhrase(t: TFunction, state: MobileRowState, now: number): s
       return t("mobile2.board.killedAge", { age: fmtAgeWith(t, seconds) });
     case "stalled":
       return t("mobile2.board.stalled", { age: fmtAgeWith(t, seconds) });
-    case "limit": {
-      /* The wall the operator is actually waiting on is WHEN it lifts, and on
-         which account. A read that names neither still says the row is at a
-         limit — the badge beside it says «limit» either way. */
-      if (state.resetAt === null) return state.account ? t("mobile2.board.limitAccount", { account: state.account }) : t("mobile2.board.limit");
-      const resets = formatResetClock(state.resetAt, now);
-      return state.account
-        ? t("mobile2.board.limitAccountResets", { account: state.account, time: resets })
-        : t("mobile2.board.limitResets", { time: resets });
-    }
+    case "limit":
+      return accountWallText(t, state, now);
     case "held":
       return t("mobile2.board.heldQueued", { count: state.held });
     case "waiting":
@@ -152,17 +145,6 @@ export function statePhrase(t: TFunction, state: MobileRowState, now: number): s
       return t("mobile2.board.done", { age: fmtAgeWith(t, seconds) });
   }
 }
-
-export const BADGE_LABEL = {
-  question: "mobile2.board.badgeQuestion",
-  plan: "mobile2.board.badgePlan",
-  decision: "mobile2.board.badgeDecision",
-  permission: "attention.decisionPermission",
-  delivery: "needs.delivery",
-  launch: "needs.launch",
-  memory: "needs.memory",
-  ask: "needs.ask",
-} as const;
 
 /** A conversation as a phone row: the board's, and the task screen's agents
     (#2072 slice 5). */
@@ -392,8 +374,15 @@ export function mobileBoardOf(props: MobileBoardData): MobileBoardModel {
  * footer says what the board is missing and opens the create draft. There is
  * no mic on it, because there is nothing yet to dictate to.
  */
-export function MobileBoardDock({ project, onTell, create = false, unresolved = false }: { project?: string; onTell: () => void; create?: boolean; unresolved?: boolean }) {
+export function MobileBoardDock({ project, onTell, create = false, unresolved = false, tracks }: { tracks?: boolean; project?: string; onTell: () => void; create?: boolean; unresolved?: boolean }) {
   const { t } = useSeatLocale(project);
+  if (tracks && !create && !unresolved) return (
+    <button className="cb-write" type="button" data-mobile2-board-dock data-walk-anchor="seat" data-mobile2-go="chat"
+      aria-label={t("mobile2.board.tellOrchestratorLabel")} onClick={onTell}>
+      <RoleAvatar role={seatRole(project)} size={28} />
+      <span>{t(seatRole(project) === "legatus" ? "mobile2.board.tellOrchestrator" : "tracks.tell")}</span><ChevronRight aria-hidden />
+    </button>
+  );
   return (
     <button
       type="button"

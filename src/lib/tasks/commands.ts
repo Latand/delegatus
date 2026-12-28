@@ -1,3 +1,4 @@
+import { validShortLabel } from "@/lib/tasks/shortLabel";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { taskDeclaration, acceptTaskSchema, retainAccountingHold } from "./accounting";
 import { textLengthError } from "@/lib/textLimits";
@@ -73,6 +74,7 @@ export type CreateTaskResult =
   | TaskRefusal;
 
 export interface CreateTaskInput {
+  name?: unknown;
   status?: unknown;
   accounting?: unknown;
   /** Integer estimate from 0 to 100; null leaves it absent. */
@@ -492,6 +494,7 @@ export function createTask(
   let project = normalizeProject(input.project);
   if (!project) return { ok: false, error: "project is required", status: 400 };
   if (isLegatusProject(project)) return { ok: false, error: "the service project has no board", status: 400 };
+  if (input.name !== undefined && !validShortLabel(input.name, 28)) return { ok: false, error: "name must be one non-empty line up to 28 characters", status: 400 };
   const text = normalizeText(input.text);
   if (!text) return { ok: false, error: "task text is required", status: 400 };
   if (text.length > TASK_TEXT_LIMIT) return textLimitError(text.length);
@@ -608,6 +611,7 @@ export function createTask(
     ...(deps.statusActor ? { statusBy: { actor: structuredClone(deps.statusActor), from: null, at: now } } : {}),
     ...(hold ? { hold } : {}),
     text,
+    ...(input.name ? { name: input.name.trim() } : {}),
     ...(details.details ? { details: details.details } : {}),
     ...(steps.steps ? { steps: steps.steps } : {}),
     placement,
@@ -943,6 +947,7 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
   if (task.accounting && !task.accounting.readyAt && (patch.status === "inbox" || patch.status === "assigned"))
     patch.accounting = { ...task.accounting, ...patch.accounting, readyAt: now };
   const updated: BoardTask = withTaskCompletion({ ...task, ...patch, updatedAt: presentationOnly ? task.updatedAt : now }, task);
+  if (updated.text.split("\n", 1)[0] !== task.text.split("\n", 1)[0]) delete updated.name;
   if (updated.accounting) updated.accounting = structuredClone(updated.accounting);
   retainAccountingHold(updated);
   if (Object.hasOwn(patch, "board")) {

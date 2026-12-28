@@ -49,7 +49,7 @@ afterAll(async () => {
   setLocale("en");
 });
 
-const { AccountRowsSkeleton, BoardRowsSkeleton, FeedSkeleton, KanbanSkeleton, PhoneKanbanSkeleton } = await import("./skeletons");
+const { FirstCardsContext, AccountRowsSkeleton, BoardRowsSkeleton, FeedSkeleton, KanbanSkeleton, PhoneKanbanSkeleton } = await import("./skeletons");
 const { SEAT_HEIGHT_VERSION, SEAT_STORAGE_KEY } = await import("./kanban/kanbanSeatStore");
 
 let roots: Root[] = [];
@@ -97,25 +97,19 @@ test("the phone board skeleton draws the board's sections, a seat and its rows",
 
 test("the phone's columns skeleton draws the seat, the real column tabs with Assigned open, and cards in the card's anatomy, in en and uk (#2072 slice 4)", () => {
   const host = render(<PhoneKanbanSkeleton />);
-  const labels = () => [...host.querySelectorAll("[data-skeleton-tabs] > span > span:first-child")].map((node) => node.textContent);
-  expect(labels()).toEqual([en["kanban.status.inbox"], en["kanban.status.assigned"], en["kanban.status.blocked"], en["kanban.status.done"]]);
-  /* Counts are not known yet: a dimmed bar where each will be. */
-  for (const tab of host.querySelectorAll("[data-skeleton-tabs] > span")) expect(tab.querySelectorAll(".skeleton-pulse").length).toBe(1);
-  /* The board opens on Assigned: its tab is the selected surface with the underline. */
-  const tabs = [...host.querySelectorAll("[data-skeleton-tabs] > span")];
-  expect(tabs.map((tab) => tab.className.includes("bg-card"))).toEqual([false, true, false, false]);
-  expect(tabs[1]!.querySelector(".bg-accent")).not.toBeNull();
+  const labels = () => [...host.querySelectorAll("[data-skeleton-tabs] > span")].map((node) => node.textContent);
+  expect(labels()).toEqual([en["kanban.status.inbox"], en["kanban.status.assigned"], en["kanban.status.blocked"], en["kanban.status.done"], en["timeline.title"]]);
+  /* What a column holds is not known yet: a dimmed bar where each column's own will be. */
+  const tabs = [...host.querySelectorAll<HTMLElement>("[data-skeleton-tabs] > span")];
+  expect(tabs.map((tab) => tab.querySelectorAll(".skeleton-pulse").length)).toEqual([1, 1, 1, 1, 0]);
+  /* The board opens on Assigned. */
+  expect(tabs.map((tab) => tab.dataset.selected)).toEqual([undefined, "", undefined, undefined, undefined]);
   expect(host.querySelector("[data-skeleton-seat]")).not.toBeNull();
   const cards = [...host.querySelectorAll("[data-skeleton-card]")];
   expect(cards.length).toBeGreaterThanOrEqual(5);
-  for (const card of cards) {
-    expect(card.className).toContain("rounded-[12px]");
-    expect(card.className).toContain("min-h-14");
-  }
-  /* Pill shapes where a stage chain will be, on most cards. */
-  expect(cards.filter((card) => card.querySelector(".rounded-full[style*='height: 22px']")).length).toBeGreaterThanOrEqual(3);
+  for (const card of cards) expect(card.classList.contains("phone-card")).toBe(true);
   flushSync(() => setLocale("uk"));
-  expect(labels()).toEqual([translate("uk", "kanban.status.inbox"), translate("uk", "kanban.status.assigned"), translate("uk", "kanban.status.blocked"), translate("uk", "kanban.status.done")]);
+  expect(labels()).toEqual([translate("uk", "kanban.status.inbox"), translate("uk", "kanban.status.assigned"), translate("uk", "kanban.status.blocked"), translate("uk", "kanban.status.done"), translate("uk", "timeline.title")]);
   flushSync(() => setLocale("en"));
 });
 
@@ -206,4 +200,27 @@ test("a phone screen change slides without starting from a blank frame, and a pr
   expect(motion).not.toContain("opacity");
   expect(motion).not.toContain("switch:");
   expect(shell).toContain("motion-reduce:transition-none");
+});
+
+test("the first links belong only to the opening board, and a card's coming rows are bars no reader is told about", () => {
+  const card = { key: "task:one", title: "Check invoice", href: "#task=one", color: "teal" as const, projectName: undefined, heading: undefined, icon: true,
+    badges: [], rows: [{ c: "card-state phone", b: [{ c: "card-state-dot" }, { c: "card-state-words", t: "Working 5m" }] }], face: "face-of-the-card", frame: null, dismiss: false, foot: [] };
+  const framed = { ...card, key: "task:two", href: "#task=two", icon: false, rows: [{ c: "answer-row", t: "Answer" }], heading: "Not on a task" };
+  const host = render(<FirstCardsContext.Provider value={{ project: "fixture", status: "blocked", cards: [card, framed] }}>
+    <PhoneKanbanSkeleton project="elsewhere" /><PhoneKanbanSkeleton project="fixture" />
+  </FirstCardsContext.Provider>);
+  const links = [...host.querySelectorAll<HTMLAnchorElement>("[data-phone-card]")];
+  expect(links.map((link) => link.getAttribute("href"))).toEqual(["#task=one", "#task=two"]);
+  expect(links[0]!.className).toBe("face-of-the-card");
+  expect(links.map((link) => link.querySelector("[data-first-icon]") !== null)).toEqual([true, false]);
+  /* The only words a reader hears or sees are the title's. */
+  for (const link of links) {
+    const spoken = link.cloneNode(true) as HTMLElement;
+    spoken.querySelectorAll('[aria-hidden="true"]').forEach((node) => node.remove());
+    expect(spoken.textContent).toBe("Check invoice");
+  }
+  expect(links[1]!.querySelector(".bc-state > .answer-row")).not.toBeNull();
+  /* The coming cards are known, so no guessed placeholder stands under them. */
+  const board = links[0]!.closest('[data-skeleton="phone-kanban"]')!;
+  expect(board.querySelectorAll("[data-skeleton-card]")).toHaveLength(0);
 });

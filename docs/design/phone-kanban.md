@@ -1,5 +1,9 @@
 # Phone kanban: a convenient board on mobile (#2072)
 
+> **Superseded in part.** The phone card, its tabs and its sheet are described in
+> [`board-rewrite/README.md`](board-rewrite/README.md), "The phone". This note
+> records the design they replaced; its class and attribute names are historical.
+
 Design only. The operator reviews this note and its rendered mockups before any
 build starts. Every file:line below is on `origin/main` at `fcf9c0110` (the
 merge of #2068) unless it says otherwise; the round-2 pipeline sections cite

@@ -55,6 +55,7 @@ const jsonResponse = (body: unknown) => ({ ok: true, status: 200, json: async ()
 
 const OVERRIDES: Record<string, unknown> = {
   window: dom,
+  getComputedStyle: dom.getComputedStyle.bind(dom),
   document: dom.document,
   navigator: dom.navigator,
   Node: dom.Node,
@@ -189,7 +190,7 @@ const readerOf = (host: HTMLElement, file: FileEntry): "window" | "card" | null 
   /* Shown in the window: not the agent it is still bringing in. */
   return reader.closest("[data-agent-window] .reader-slot:not([data-incoming])") ? "window" : reader.closest("[data-kanban-card]") ? "card" : null;
 };
-const boardReady = (host: HTMLElement) => boardShown(host) && host.querySelector(`[data-member="${implementer.path}"]`) !== null;
+const boardReady = (host: HTMLElement) => boardShown(host) && host.querySelector(`[data-kanban-card="flow:${flow.id}"]`) !== null;
 
 for (const [label, file] of TARGETS) {
   test(`${label}: on no card, and a catalog landing opens its transcript and composer on the Board, with nothing written`, async () => {
@@ -239,9 +240,13 @@ test("under a standing landing, a card's link to Conversations opens the project
   /* A search lands on the implementer, and the landing stands. */
   rerender({ path: implementer.path, nonce: 1, catalog: true });
   expect(await waitFor(() => host.querySelector(`[data-agent-window] [data-link-path="${implementer.path}"]`) !== null)).toBe(true);
-  const link = Array.from(host.querySelectorAll<HTMLButtonElement>("[data-kanban-card] .refs .ref"))
-    .find((button) => (button.textContent ?? "").includes("Conversations"));
-  expect(link).toBeDefined();
+  const card = host.querySelector<HTMLElement>(`[data-kanban-card="flow:${flow.id}"]`)!;
+  const title = card.querySelector<HTMLButtonElement>(".title-trigger")!;
+  if (title.getAttribute("aria-expanded") !== "true") flushSync(() => title.click());
+  const technical = card.querySelector<HTMLButtonElement>("[data-technical-toggle]")!;
+  if (technical.getAttribute("aria-expanded") !== "true") flushSync(() => technical.click());
+  const link = card.querySelector<HTMLButtonElement>("[data-other-surfaces]");
+  expect(link).not.toBeNull();
   flushSync(() => link!.click());
   /* The list is the header's recent agents: it opens under its icon, and the Board and the landing stay. */
   expect(await waitFor(() => host.querySelector("header.bar [data-bar-recent-list] [data-desktop-conversations-scroll]") !== null)).toBe(true);

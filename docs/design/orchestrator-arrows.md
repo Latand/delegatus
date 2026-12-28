@@ -319,7 +319,7 @@ column, nothing of the seat and no line of text
 (`docs/design/orchestrator-wire-routing.md` §5): straight into a card of the
 column beside a seat at the side, along the bus above the columns to a farther
 one; with the seat on top, down from its bottom edge when it spans the gutter,
-out of its facing side when it does not, round the row of column links along
+out of its facing side when it does not, round the row of column tabs along
 the bus when a link stands in the way, and down the board's left margin only
 under a row of tabs as wide as the board. Folded on top with no frame, the seat
 is its avatar and title, so its wires leave the avatar's side or the space just

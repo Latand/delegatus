@@ -146,3 +146,14 @@ test("only an address that opens a board counts", () => {
     expect([url, sent.length]).toEqual([url, counts ? 1 : 0]);
   }
 });
+
+test("the first visible track counts on a board without a column pager", () => {
+  const root = board({ assigned: [120] }, { active: "assigned" });
+  const list = root.querySelector("[data-phone-kanban-column=assigned]")!;
+  list.removeAttribute("data-phone-kanban-column");
+  list.setAttribute("data-board", "");
+  root.setAttribute("data-tracks", "");
+  notePhoneBoard(root);
+  paint();
+  expect(sent.map(request => request.url)).toEqual([PHONE_OPEN_PATH]);
+});

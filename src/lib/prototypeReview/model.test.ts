@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 
 import type { BoardTask } from "@/lib/tasks/types";
 
-import { prototypeReviewNotices, prototypeReviewSummary, withPrototypeReviewSummaries } from "./read";
+import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
+import { taskForResponse, prototypeReviewNotices, prototypeReviewSummary, withPrototypeReviewSummaries } from "./read";
 import { prototypeRoundsSuperseded, prototypeRoundMetadata } from "./model";
 import type { PrototypeReviewRound } from "./types";
 
@@ -79,8 +80,15 @@ test("questionnaire summaries and notices ask for answers and record an answered
   const questionRound = { ...round("a", "Before work", "2026-10-01T00:00:00Z", false), variants: [], questions };
   const summary = prototypeReviewSummary([questionRound]);
   expect(summary?.asks).toBe("questions");
+  const board = () => withPrototypeReviewSummaries([task([questionRound])], new Map())[0]!;
+  expect(board().prototypeReview).toMatchObject({ title: "Before work", firstQuestion: "Where?" });
+  expect(board()).not.toHaveProperty("prototypeReviews");
+  expect(taskForResponse({ headers: new Headers({ [VIEWER_SPAWN_CAPABILITY_HEADER]: "present" }) }, task([questionRound]))).not.toHaveProperty("prototypeReview");
+  questions[0]!.text = "a".repeat(239) + "🌼end";
+  expect(board().prototypeReview?.firstQuestion).toEqual("a".repeat(239) + "🌼");
   expect(prototypeReviewNotices([task([questionRound])])[0]?.asks).toBe("questions");
   questionRound.decision = { chosen: [], answers: [{ questionId: "first", options: [0] }], comment: "", at: questionRound.createdAt, delivery: { state: "sent", text: "", conversationId: null, clientMessageId: "answer" } };
+  expect(board().prototypeReview?.firstQuestion).toBeUndefined();
   expect(prototypeReviewSummary([questionRound])?.decision).toMatchObject({ answered: true, chosen: [] });
   expect(prototypeReviewNotices([task([questionRound])])).toEqual([]);
 });

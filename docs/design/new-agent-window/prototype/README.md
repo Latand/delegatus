@@ -21,7 +21,9 @@ The three variants differ in one thing: where the agent runs.
 Before Send the window holds its title, its close button and the form. The list
 of agents beside it and the status line come with the agent, from Send on.
 
-## What the press does today
+## What the press did before the window
+
+This section and the next describe the code before the window was built; `newAgentRequest.ts` is gone.
 
 The sidebar row and the phone's row call one handler
 (`src/components/ProjectRail.tsx:447`,

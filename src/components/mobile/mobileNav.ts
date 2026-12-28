@@ -40,9 +40,11 @@ export type MobileScreen =
   | { kind: "pipeline"; id: string }
   | { kind: "accounts" }
   /* The orchestrator's report log (#2146), one tap from its conversation. */
-  | { kind: "reports" };
+  | { kind: "reports" }
+  /* «New agent» from the project sheet: the question, then its conversation. */
+  | { kind: "new-agent" };
 export type MobileScreenKind = MobileScreen["kind"];
-const SHEET_NAMES = ["projects", "attention", "menu", "host", "search", "seat", "rotate", "tick", "reports", "switch", "model", "stage", "row", "links", "card", "status", "lane", "hidden", "tasks", "pinned", "background", "prototype-review", "decisions", "changes", "settings", "notices"] as const;
+const SHEET_NAMES = ["projects", "attention", "menu", "host", "search", "seat", "rotate", "tick", "reports", "switch", "talks", "model", "stage", "row", "links", "card", "status", "lane", "hidden", "tasks", "pinned", "first-request", "background", "prototype-review", "decisions", "changes", "settings", "notices"] as const;
 export type MobileSheetName = (typeof SHEET_NAMES)[number];
 /** How the current state was reached; the shell picks its transition from it. */
 export type MobileNavMotion = "load" | "push" | "pop" | "switch" | "sheet" | "act";
@@ -84,7 +86,7 @@ export interface MobileClosedChat {
   at: number;
 }
 
-const SCREEN_KINDS: ReadonlySet<string> = new Set(["board", "chat", "task", "pipelines", "pipeline", "accounts", "reports"]);
+const SCREEN_KINDS: ReadonlySet<string> = new Set(["board", "chat", "task", "pipelines", "pipeline", "accounts", "reports", "new-agent"]);
 const WITH_ID: ReadonlySet<string> = new Set(["chat", "task", "pipeline"]);
 const SHEETS: ReadonlySet<string> = new Set(SHEET_NAMES);
 /** Sheets that stay under a screen pushed from them, so Back from that screen
@@ -824,7 +826,9 @@ export function createMobileNav(host: MobileNavHost): MobileNav {
         if (entry && !followed && (!sameStack(entry.stack, state.stack) || entry.sheet !== state.sheet)) {
           set({ stack: entry.stack, sheet: entry.sheet, motion: "pop", bump: null });
         }
-        result = entry ? { kind: "phone", entry, topChanged: !sameScreen(before, topScreen(entry)) } : { kind: "foreign" };
+        /* A screen that waited for this pop has taken the entry over: what the
+           entry named before is not on screen, and nothing of it replays. */
+        result = entry ? { kind: "phone", entry, topChanged: !followed && !sameScreen(before, topScreen(entry)) } : { kind: "foreign" };
       } else if (entry) {
         adopt = false;
         pendingPops = 0;
