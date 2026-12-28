@@ -50,7 +50,42 @@ if (mode === "--lock-fd") {
     process.exit(70);
   }
 }
+// Inspect argv, never shell text or the payload after the client's separator.
+// Only the two entry points beside this gate can delegate a submission. Match
+// the executable the wrapper actually selects, including --dg-run's first
+// value (parseArguments in dg-run-step.ts) and stage-checkout's optional ref.
+function remoteSubmission(argv: string[], scripts: string, cwd: string, search: string | undefined, bun: string): boolean {
+  const [program, script, ...args] = argv;
+  if (!program) return false;
+  // Bun normalizes parent traversals during script lookup. A symlink
+  // followed by ".." can name a different file for a native exec.
+  const unambiguous = (file: string) => !file.split(path.sep).includes("..");
+  const client = (name?: string) => {
+    if (name === "dg-run") return true;
+    if (!name || !path.isAbsolute(name) || path.basename(name) !== "dg-run" || !unambiguous(name)) return false;
+    const installed = Bun.which("dg-run", { PATH: search ?? "", cwd });
+    return !!installed && fs.realpathSync(name) === fs.realpathSync(installed);
+  };
+  try {
+    if (client(program)) return true;
+    if (!script || script.startsWith("-") || !["stage-checkout.ts", "dg-run-step.ts"].includes(path.basename(script))) return false;
+    if (!["bun", "bun-container", "bun.exe"].includes(path.basename(program)) && program !== bun) return false;
+    if (!unambiguous(program) || !unambiguous(script)) return false;
+    const interpreter = Bun.which(program, { PATH: search ?? "", cwd });
+    if (!interpreter || fs.realpathSync(interpreter) !== fs.realpathSync(bun)) return false;
+    const entry = path.isAbsolute(script) ? script : cwd + path.sep + script;
+    const name = path.basename(script);
+    if (fs.realpathSync(entry) !== path.join(scripts, name)) return false;
+    const at = args.indexOf("--");
+    if (name === "stage-checkout.ts") {
+      return args[0] === "--job" && (at === 1 || at === 2 && !args[1]!.startsWith("-")) && client(args[at + 1]);
+    }
+    const option = args.indexOf("--dg-run");
+    return option >= 0 && option + 1 < at && client(args[option + 1]);
+  } catch { return false; }
+}
 if (mode === "--reuse-slot") {
+  if (remoteSubmission(process.argv.slice(3), import.meta.dir, process.cwd(), process.env.PATH, process.execPath)) process.exit(0);
   if (inheritedCpuSlot()) process.exit(0);
   if (process.env.LLV_GATE_SLOT_BROKER && process.env.LLV_GATE_SLOT_LEASE) {
     try {
@@ -167,9 +202,11 @@ function legacyLinuxGateRunning(queue: CpuAdmissionQueue): boolean {
     if (path.basename(directory) === directoryName && fs.existsSync(path.join(root, ".git")) &&
       fs.existsSync(path.join(root, "scripts", "gate-runner")) && fs.existsSync(script)) return path.join(directory, path.basename(script));
   };
-  const isHookParent = (command: string[], cwd: () => string) => {
-    const argv = path.basename(command[0] ?? "") === "bash" && command[2] === "--in-cpu-scope" && path.basename(command[1] ?? "") === "gate-slot.sh"
+  const scopedCommand = (command: string[]) =>
+    path.basename(command[0] ?? "") === "bash" && command[2] === "--in-cpu-scope" && path.basename(command[1] ?? "") === "gate-slot.sh"
       ? command.slice(3) : command;
+  const isHookParent = (command: string[], cwd: () => string) => {
+    const argv = scopedCommand(command);
     // This identifies the hook command. Older wrappers could admit it directly.
     const name = path.basename(argv[0] ?? "");
     const bunHook = isBun(name) && argv.length === 3 && argv[2] === "pre-push" && path.basename(argv[1] ?? "") === "local-gate.ts";
@@ -181,10 +218,11 @@ function legacyLinuxGateRunning(queue: CpuAdmissionQueue): boolean {
   };
   const hookBootstrap = (argv: string[], cwd: () => string) => {
     if (path.basename(argv[1] ?? "") !== "local-gate.ts") return;
-    if (!(argv.length === 3 && (argv[2] === "pre-commit" || argv[2] === "pre-push")) &&
+    const check = argv.length === 4 && argv[2] === "check-step";
+    if (!check && !(argv.length === 3 && (argv[2] === "pre-commit" || argv[2] === "pre-push")) &&
       !(argv.length === 4 && argv[2] === "pre-push" && argv[3] === "--publication-prepare")) return;
     const entry = checkoutEntry(argv[1]!, "scripts", cwd);
-    if (entry) return { mode: argv[3] ?? argv[2], entry: fs.realpathSync(entry), packaged: false };
+    if (entry) return { mode: check ? `check-step ${argv[3]}` : argv[3] ?? argv[2], entry: fs.realpathSync(entry), packaged: false };
     // Canonical gate tools may come from a release image with no Git metadata.
     // The checkout is still the subject. Only a recorded Viewer launch can
     // exempt this preparer (see hookClient).
@@ -365,25 +403,52 @@ function legacyLinuxGateRunning(queue: CpuAdmissionQueue): boolean {
       if (`${dir.dev}:${dir.ino}` !== phase.directoryIdentity || path.dirname(proofPath) !== phase.log + ".gate" ||
         log !== fs.realpathSync(path.join(recorder, "root", phase.log))) return false;
       const recordedArgs = argv[4] === "--manifest" && argv[6] === "--" ? argv.slice(7) : argv.slice(4);
-      const hook = command[2] === "--in-cpu-scope" && path.basename(command[1] ?? "") === "gate-slot.sh" ? command.slice(3) : command;
+      const hook = scopedCommand(command);
       if (JSON.stringify(recordedArgs) !== JSON.stringify(hook) || JSON.stringify(hook) !== JSON.stringify(phase.command) ||
         !isHookParent(hook, readCwd(base)) || !samePool(readEnvironment(base)("LLV_GATE_LOCK_DIR"))) return false;
       if (!epoch || (history ??= queue.legacyGateHistory(epoch)).retirements.has(phase.wrapper.startIdentity)) return false;
       return { runId: phase.runId, proofFile: file, wrapper: phase.wrapper, recorder: phase.recorder, scope: phase.scope };
     } catch { return false; }
   };
+  // A routed plan has no outer gate ticket. Match its live dispatcher
+  // directly to the recorded hook, in the same scope, on each drain probe.
+  const dispatchers: string[] = [];
+  const pendingDispatches: Array<() => boolean> = [];
+  const routedDispatch = (base: string, proof: RecordedWaitProof, matchesScope: (scope: string) => boolean) => {
+    const argv = readArgv(base);
+    if (!isBun(argv[0]) || argv.length !== 5 || argv[2] !== "pre-push" || argv[3] !== "--admitted" || argv[4] !== "--per-step") return false;
+    const membership = fs.readFileSync(path.join(base, "cgroup"), "utf8");
+    if (!matchesScope(membership)) return false;
+    const parent = path.join(proc, readStat(base)[1]!);
+    const hook = readArgv(parent), entry = isHookParent(hook, readCwd(parent));
+    if (!entry || !isBun(hook[0]) || fs.readFileSync(path.join(parent, "cgroup"), "utf8") !== membership ||
+      fs.realpathSync(entry) !== fs.realpathSync(path.resolve(readCwd(base)(), argv[1]!))) return false;
+    const env = readEnvironment(parent);
+    const file = env("LLV_GATE_RECORD_WAIT_ONLY");
+    return !!file && path.join(proc, String(proof.wrapper.pid), "root", file) === proof.proofFile &&
+      !env("LLV_GATE_SLOT_LEASE") && samePool(env("LLV_GATE_LOCK_DIR"));
+  };
   const recordedGateWaiting = (proof: RecordedWaitProof, matchesScope: (scope: string) => boolean) => {
     try {
       const phase = JSON.parse(fs.readFileSync(proof.proofFile, "utf8"));
       const child = phase.child;
       if (phase.runId !== proof.runId || phase.wrapper?.startIdentity !== proof.wrapper.startIdentity ||
-        phase.recorder?.startIdentity !== proof.recorder.startIdentity || phase.scope !== proof.scope ||
-        typeof child?.ticket !== "string" || typeof child?.identity?.startIdentity !== "string" ||
-        typeof child?.scope !== "string") return undefined;
+        phase.recorder?.startIdentity !== proof.recorder.startIdentity || phase.scope !== proof.scope) return undefined;
       const recorder = recordedParent(proof.recorder), wrapper = recordedParent(proof.wrapper);
       if (!recorder || !wrapper || cpuOwnerExited(proof.recorder) || cpuOwnerExited(proof.wrapper) ||
         fs.readFileSync(path.join(recorder, "cgroup"), "utf8") !== proof.scope ||
         fs.readFileSync(path.join(wrapper, "cgroup"), "utf8") !== proof.scope) return undefined;
+      if (child === undefined) {
+        // procfs can list the dispatcher after its supervisor. Resolve these
+        // checks at the end of the same sweep, without a second process scan.
+        pendingDispatches.push(() => dispatchers.some(base => {
+          try { return routedDispatch(base, proof, matchesScope); }
+          catch { return false; }
+        }));
+        return true;
+      }
+      if (typeof child?.ticket !== "string" || typeof child.identity?.startIdentity !== "string" ||
+        typeof child.scope !== "string") return undefined;
       const identity = child.identity.startIdentity as string;
       if (waiting.get(identity) !== child.ticket) return undefined;
       const gate = path.join(proc, identity.split(":")[0]!);
@@ -401,24 +466,28 @@ function legacyLinuxGateRunning(queue: CpuAdmissionQueue): boolean {
     }
   };
   const serviceClients = new Map<string, { unit: string; runner: string; exempt: boolean; recorded?: false | RecordedWaitProof }>();
-  const wrapperBypassed = (base: string) => {
-    const stamp = readEnvironment(base)("LLV_GATE_HOOK_WRAPPER_IDENTITY");
-    return stamp !== undefined && stamp === `${localPid(base)}:${readStat(base)[19]}`;
-  };
   const isHookRunner = (argv: string[], base: string) => {
     const command = argv.slice(argv[2] === "--portable" || argv[2] === "--namespace" ? 3 : 2);
     const cwd = readCwd(base);
+    const env = readEnvironment(base);
+    if (!samePool(env("LLV_GATE_LOCK_DIR"))) return false;
     const hook = isHookParent(command, cwd);
-    if (!hook && !hookBootstrap(command, cwd)) return false;
-    if (!samePool(readEnvironment(base)("LLV_GATE_LOCK_DIR"))) return false;
     const runner = fs.realpathSync(path.resolve(cwd(), argv[1]!));
-    const explicitlyBypassed = Boolean(hook && wrapperBypassed(base));
+    // A client still has an owned service (or a portable guardian). Without
+    // this proof it would look like an older slotless heavy command and
+    // block the first local claim even with every slot free.
+    const raw = scopedCommand(command);
+    const stamp = env("LLV_GATE_HOOK_WRAPPER_IDENTITY");
+    const stamped = stamp !== undefined && stamp === `${localPid(base)}:${readStat(base)[19]}`;
+    const remote = !hook && stamped && remoteSubmission(raw, path.dirname(runner), cwd(), env("PATH"), path.join(base, "exe"));
+    if (!remote && !hook && !hookBootstrap(command, cwd)) return false;
+    const explicitlyBypassed = Boolean(hook && stamped);
     // A recorder-backed wrapper must prove its own waiter. Nested runners
     // inherit the phase path but cannot present the wrapper's kernel identity.
-    const recorded = explicitlyBypassed && readEnvironment(base)("LLV_GATE_RECORD_WAIT_ONLY")
+    const recorded = explicitlyBypassed && env("LLV_GATE_RECORD_WAIT_ONLY")
       ? recordedWaitClient(base, command, readStat(base)[1]) : undefined;
     const direct = hookClient(command, cwd, base, runner) && !wasRetired(base);
-    let exempt = explicitlyBypassed || direct;
+    let exempt = remote || explicitlyBypassed || direct;
     // A historical wrapper still supported at cutover takes its bypass branch
     // for this exact hook argv and execs the runner in its own place, on the
     // service and on the portable fallback alike. Its admitted path holds a
@@ -428,7 +497,7 @@ function legacyLinuxGateRunning(queue: CpuAdmissionQueue): boolean {
       const parent = readStat(base)[1];
       return /^[1-9]\d*$/.test(parent!) && path.basename(readArgv(path.join(proc, parent!))[1] ?? "") !== "gate-slot.sh";
     };
-    exempt ||= Boolean(hook && !readEnvironment(base)("GIT_DIR") &&
+    exempt ||= Boolean(hook && !env("GIT_DIR") &&
       historicalHookWrappers.has(createHash("sha256")
         .update(fs.readFileSync(path.resolve(cwd(), path.dirname(argv[1]!), "gate-slot.sh"))).digest("hex")) &&
       !wasRetired(base) && (skippedAdmission(base) || launchedInPlace()));
@@ -502,6 +571,7 @@ function legacyLinuxGateRunning(queue: CpuAdmissionQueue): boolean {
     try {
       const argv = readArgv(base);
       const script = path.basename(argv[1] ?? "");
+      if (script === "local-gate.ts" && argv[4] === "--per-step") dispatchers.push(base);
       if (!["gate-slot.sh", "owned-runner.ts", "test-child-guardian.ts"].includes(script)) return false;
       const fields = readStat(base);
       if (["Z", "X", "x"].includes(fields[0]!)) return false;
@@ -541,6 +611,8 @@ function legacyLinuxGateRunning(queue: CpuAdmissionQueue): boolean {
   };
   const occupied = () => {
     serviceClients.clear();
+    dispatchers.length = 0;
+    pendingDispatches.length = 0;
     const services: string[] = [];
     return fs.readdirSync(proc).some(entry => {
       if (!/^[1-9]\d*$/.test(entry)) return false;
@@ -548,7 +620,7 @@ function legacyLinuxGateRunning(queue: CpuAdmissionQueue): boolean {
         return fs.statSync(path.join(proc, entry)).uid === uid && readCandidate(entry, services);
       }
       catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
-    }) || services.some(entry => readCandidate(entry, services, true));
+    }) || services.some(entry => readCandidate(entry, services, true)) || pendingDispatches.some(verified => !verified());
   };
   // Re-list after inspecting the original processes: cleanup can pass to a
   // newly spawned supervisor while an older process is exiting.

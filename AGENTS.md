@@ -97,7 +97,10 @@ fingerprints and supplied learned-rule texts. The hosted privacy check keeps
 whole-file coverage. Pre-push checks
 commit publication, types, changed-file lint, touched tests, and scoped Linux,
 pinned Bun runtime, native Codex and supply-chain gates. Tests and builds use
-isolated state roots; heavy commands go through `scripts/gate-slot.sh`.
+isolated state roots. Run local heavy commands through `scripts/gate-slot.sh`.
+Run `dg-run`, `bun scripts/stage-checkout.ts --job` and
+`bun scripts/dg-run-step.ts` directly, including for long jobs. The test
+machine has its own queue.
 
 For an intermediate source export, run
 `bash scripts/gate-slot.sh bun scripts/check-source.ts -- <command> [args...]`.
@@ -155,7 +158,7 @@ get 30 minutes and ordinary changes get 15. The publisher raises the budget to
 An explicit caller deadline remains authoritative. The shared rule is
 `src/lib/pipelines/gateBudget.ts`. Both must pass; a refusal or
 timeout stops the peer and waits for owned process cleanup. Privacy retains its
-refusal text and exit behaviour. Pre-push takes one admission for independent types/lint,
+refusal text and exit behaviour. A fully local pre-push takes one admission for independent types/lint,
 test, runtime and native lanes. Pre-commit lint on up to 40 files needs no
 admission. Privacy, types and ESLint retain their own checks.
 A push with no changed file against the merge base runs privacy with
@@ -226,7 +229,9 @@ four consumers) and the native Codex steps go there too: the job installs the
 pinned Bun and the Codex version into its cache, and the build hands its
 output to its consumers through their shared project's cache (§8.16). Only
 privacy, whitespace, install and supply-chain steps stay here, for the local
-state `STEP_PLACES` in `scripts/local-gate.ts` names for each. The pre-commit
+state `STEP_PLACES` in `scripts/local-gate.ts` names for each. In a routed plan
+each capped local step holds a place only through its own cleanup. Run
+`local-gate.ts check-step` directly so it can select the runner. The pre-commit
 eslint takes the same route. With `"remoteOnly": true` the SSH client ends a
 command the runner takes but cannot run with exit 75, never a local run. A lane
 whose `scripts/local-gate-capabilities.json` lacks `publicationRunnerRoute`

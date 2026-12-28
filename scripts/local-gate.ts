@@ -910,7 +910,7 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
         if (!outcome.stopped && !outcome.incompleteComparison && outcome.code === 0) options.passes?.passed(step);
         continue;
       }
-      // Grouped steps share machine admission and keep separate logs.
+      // Grouped steps keep separate logs and share the plan deadline.
       const members = group.map(member => ({ member, log: path.join(logDir, `${member.name.replace(/[^\w.-]+/g, "-")}.log`) }));
       // A member that cannot be prepared or started stops the rest of its group,
       // and the group is reported once every member has settled: nothing a
@@ -1180,7 +1180,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   const planHandoff = JSON.stringify({ version: graph.version, planId: graph.planId, steps: workerSteps, runner: runnerPreference(process.env) });
   // The test machine takes the steps STEP_PLACES names when the gate runner's
   // configuration enables dg-run and the caller did not turn the runner off.
-  // The admitted half and the commit hook route; the parent learns which
+  // The dispatcher, independent checks and commit hook route. The parent learns which
   // steps its admitted half will send so it installs no tool for them here.
   // A commit hook started inside an owned runner has no envelope of its own
   // parent and reads the caller's choice from its environment.
@@ -1189,8 +1189,18 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
     try { return readFileSync(workerEnv.LLV_GATE_RUNNER_CONFIG || path.join(machineHome(), ".config", "delegatus", "gate-runner.json"), "utf8"); }
     catch { return undefined; }
   })()) : undefined;
-  const routesHere = admitted || mode === "pre-commit";
+  const routesHere = admitted || mode === "pre-commit" || !!requestedStep;
   const remoteStep = (step: Step) => routes(step.name, { runner: routeRunner, setting: dgRun });
+  const perStep = admitted && !requestedStep && process.argv[4] === "--per-step";
+  // A configuration change across admission must not turn a local grant
+  // into a remote wait or drop the reservation for a local compiler.
+  const routedPlan = steps.some(step => (!requestedStep || step.name === requestedStep) && remoteStep(step));
+  if (admitted && perStep !== routedPlan) {
+    throw new AdmittedGateFailed(75, "gate-runner: no verdict: remote-runner-unavailable: routing changed before the plan started");
+  }
+  // The recorder observes this dispatcher. Its local workers must never
+  // replace the hook's proof with their own, unrelated ticket.
+  if (perStep) delete workerEnv.LLV_GATE_RECORD_WAIT_ONLY;
   /** One Viewer build per invocation: its consumers restore exactly it. */
   const buildToken = randomUUID();
   const binding = publicationPrepare || transport ? publicationCheckBinding(process.env) : undefined;
@@ -1203,7 +1213,9 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   const canonicalTools = process.env.LLV_GATE_CANONICAL_TOOLS === "1";
   const slotScript = canonicalTools ? path.join(import.meta.dir, "gate-slot.sh") : "scripts/gate-slot.sh";
   const gateScript = canonicalTools ? import.meta.path : "scripts/local-gate.ts";
-  if (requestedStep && !admitted) {
+  // A routed check-step uses the hook's cleanup bootstrap below. Only a
+  // local check needs the whole-plan slot and its nested lease.
+  if (requestedStep && !admitted && selected && !remoteStep(selected)) {
     await runAdmittedChecks(["bash", "scripts/gate-slot.sh", process.execPath, gateScript, "check-step", requestedStep, "--admitted"],
       root, { ...workerEnv, LLV_GATE_RUNNER: "off", LLV_GATE_PLAN_HANDOFF: planHandoff }, deadline);
     return;
@@ -1356,6 +1368,10 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
         env.LLV_OWNED_RUN_COMPLETION_RECEIPT = completionReceipt.path;
         env.LLV_OWNED_RUN_COMPLETION_TOKEN = completionReceipt.token;
       }
+      if (perStep && step.capped && workerEnv.LLV_GATE_PUBLICATION_ADMIT_BY) {
+        // A routed plan has no outer gate to consume this admission bound.
+        env.LLV_GATE_PUBLICATION_ADMIT_BY = String(until + cpuInheritedWaitMs(waitEnv));
+      }
       const effectiveCommand = step.capped ? ["bash", slotScript, ...command] : command;
       return { command: runtimeConsumer ? [process.execPath, path.join(import.meta.dir, "owned-runner.ts"), ...effectiveCommand] : effectiveCommand,
         env, ...(completionReceipt ? { completionReceipt, requireCompletionReceipt: true as const } : {}), ...(usesBuild ? { root: runtimeTree } : {}),
@@ -1457,10 +1473,15 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
       await runSteps(mode, steps, options);
     } else if (mode === "pre-push" && !admitted) {
       const privacy = (cancel?: AbortSignal) => runSteps(mode, steps.filter(step => step.name === "privacy"), { ...options, cancel });
-      const memoryBytes = imagePreparation && steps.some(step => step.name === "types" || step.name === "Viewer build")
+      // The parent already owns cleanup. A routed plan dispatches directly
+      // under that owner. Every local capped step still goes through
+      // gate-slot in prepare(), releasing its claim before its successor.
+      // Keep the shared admission and memory reservation for local plans.
+      const dispatch = [process.execPath, gateScript, "pre-push", "--admitted"];
+      const memoryBytes = imagePreparation && !routedPlan && steps.some(step => step.name === "types" || step.name === "Viewer build")
         ? String(publicationMemoryBytes(process.env.NODE_OPTIONS)) : undefined;
       const localChecks = (cancel: AbortSignal) => runAdmittedChecks(
-          ["bash", slotScript, process.execPath, gateScript, "pre-push", "--admitted"], root,
+          routedPlan ? [...dispatch, "--per-step"] : ["bash", slotScript, ...dispatch], root,
           { ...workerEnv, LLV_GATE_RUNNER: "off", LLV_GATE_PUBLICATION_MEMORY_BYTES: memoryBytes, LLV_GATE_PLAN_HANDOFF: planHandoff,
             LLV_GATE_PUBLICATION_ADMIT_BY: publicationPrepare && deadline ? String(deadline.at + (deadline.cpuWaitMs ?? 0)) : undefined },
           deadline, cancel, publicationPrepare ? path.join(sandbox, "admitted-checks.log") : undefined);
