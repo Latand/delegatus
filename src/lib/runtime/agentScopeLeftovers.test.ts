@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { AGENT_SCOPE_TASK_ALARM, agentScopeTaskCount, agentSliceDirectories, classifyAgentScopes, scanAgentScopes } from "./agentScopeLeftovers";
+import { AGENT_SCOPE_TASK_ALARM, agentScopeTaskCount, agentSliceDirectories, classifyAgentScopes, describeProcesses, scanAgentScopes } from "./agentScopeLeftovers";
 
 const MEMBERSHIPS = "0::/user.slice/user-1000.slice/user@1000.service/delegatus.slice/delegatus.service\n";
 const AGENTS = "user.slice/user-1000.slice/user@1000.service/delegatus.slice/delegatus-agents.slice";
@@ -95,4 +95,19 @@ test("classification names an exited agent, a twice-unrecorded scope and a runaw
   // The alarm is a parameter.
   expect(classifyAgentScopes([{ unit: unit("codex", "3"), tasks: 40 }], recorded, { rootExited, unrecordedBefore: new Set(), taskAlarm: 40 }).leftovers)
     .toEqual([{ unit: unit("codex", "3"), tasks: 40, reason: "task-count", key: "codex:live" }]);
+});
+
+test("a process is named by its executable and the script it runs, never by another argument", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agent-scope-names-"));
+  roots.push(directory);
+  const script = path.join(directory, "chain.sh");
+  fs.writeFileSync(script, "read _\n");
+  for (const [argv, name] of [
+    [["bash", script, "--token", "argument-value"], "bash chain.sh"],
+    [["bash", "-c", "read _ # argument-value"], "bash"],
+  ] as const) {
+    const child = Bun.spawn([...argv], { stdin: "pipe", stdout: "ignore", stderr: "ignore" });
+    try { expect(describeProcesses([child.pid])).toMatch(new RegExp(`^1 process: pid ${child.pid} \\([^)]+\\) ${name}$`)); }
+    finally { child.kill("SIGKILL"); await child.exited; }
+  }
 });

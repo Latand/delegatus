@@ -36,8 +36,7 @@ export function kanbanLayoutMode(width: number): KanbanLayoutMode {
     while the strip is hovered, focused or under a dragged card. */
 export function kanbanColumnTracks(
   mode: KanbanLayoutMode,
-  { overview, wide, reading, agents, strips }: {
-    overview: boolean;
+  { wide, reading, agents, strips }: {
     wide: TaskStatus | null;
     reading: ReadonlySet<TaskStatus>;
     agents?: ReadonlySet<TaskStatus>;
@@ -45,7 +44,7 @@ export function kanbanColumnTracks(
   },
 ): (Record<`--c-${TaskStatus}`, string> & Partial<Record<`--kb-track-${TaskStatus}`, string>>) | null {
   if (mode !== "wide" && mode !== "narrow") return null;
-  const balanced = mode === "wide" && !overview;
+  const balanced = mode === "wide";
   const shelf = mode === "narrow" ? "220px" : balanced ? "minmax(232px, var(--shelf-balanced))" : "minmax(232px, var(--shelf-w))";
   const work = mode === "narrow" ? "minmax(440px, 1fr)" : "minmax(var(--work-min), 1fr)";
   const tracks: Record<`--c-${TaskStatus}`, string> & Partial<Record<`--kb-track-${TaskStatus}`, string>> = { "--c-inbox": shelf, "--c-assigned": work, "--c-blocked": shelf, "--c-done": shelf };

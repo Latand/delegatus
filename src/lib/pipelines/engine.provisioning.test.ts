@@ -2196,23 +2196,18 @@ test("a pass that advances to a pending stage schedules its own follow-up tick (
   }
 });
 
-test("role-less run stages persist the Builder registry runtime", async () => {
+test("role-less run stages plan the Builder registry runtime and start on its present value", async () => {
   const h = harness();
   await create(h.ports, [
     { id: "research", kind: "run", prompt: "research", next: "summarize" },
     { id: "summarize", kind: "run", prompt: "summarize", next: null },
   ] as never);
+  const builder = { roleId: null, engine: "codex", model: "gpt-5.6-sol", access: "read-write", promptScaffold: null };
+  expect(loadPipelines()[0]!.stages[0]!.effectiveRole).toEqual({ ...builder, effort: "medium" } as never);
   h.setBuilderEffort("low");
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
-  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.effectiveRole).toEqual({
-    roleId: null,
-    engine: "codex",
-    model: "gpt-5.6-sol",
-    effort: "medium",
-    access: "read-write",
-    promptScaffold: null,
-  });
+  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.effectiveRole).toEqual({ ...builder, effort: "low" } as never);
 });
 
 test("an unbound sidecar signals the Viewer before any local pipeline preparation", async () => {

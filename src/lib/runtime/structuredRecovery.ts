@@ -6,6 +6,7 @@ import type { AccountContext } from "@/lib/accounts/contracts";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { resolveContinuityAccount } from "@/lib/accounts/manager";
 import { emptyLaunchProfile, type ViewerConversationId } from "@/lib/accounts/migration/contracts";
+import { telegramWithheld } from "./telegramAuthority";
 import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import type { ResumeSpec } from "@/lib/agent/cli";
 import { conversationIdsResolvingTo, agentRegistry, storedPaneAgentRuns, type AgentRegistry, type ProcessIdentity, type RegistryFile, type SpawnBeginResult } from "@/lib/agent/registry";
@@ -611,6 +612,7 @@ async function stopStalledClaudeHost(
     authorize, authorizeAsync,
     onFirstEffect: () => { stopping = true; },
     terminateOwnedHost: async () => false,
+    keepReleasedScopes: true,
     persistCapturedTree: identities => write(() => {
       if (authorize()) return false;
       capture = registry.captureStructuredTerminationSurvivors(key, process, identities, source);
@@ -725,7 +727,7 @@ async function recoverCandidate(
           if (claim?.structuredHost && claim.claimOwner) {
             let host: CodexAppServerHost | undefined;
             const releaseConnection = async () => {
-              host?.detachForViewerRestart();
+              await host?.detachForViewerRestart();
               await registry.deliveryWriteOrBusy({ label: "registry.release-startup-reconnect" },
                 () => registry.releaseStructuredHostClaim(current!.key, claim.claimOwner!, claim.claimEpoch));
             };
@@ -743,6 +745,9 @@ async function recoverCandidate(
                 ...(current.spec.launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
                 cwd: current.spec.cwd, codexHome: account.home,
                 mcpServers: current.spec.launchProfile?.mcpServers ?? ["viewer"],
+                validateTelegramGrant: () => {
+                  if (telegramWithheld(id => registry.conversation(id as ViewerConversationId), current!.conversationId)) return "withheld";
+                },
                 plugins: current.spec.launchProfile?.plugins ?? [],
                 env: { ...withoutUnsupportedApiCredentials(account.env),
                   ...await stageGitEnvironment(registry, current.conversationId, entry.structuredHostOperationId, current.spec.cwd) }, socketOwner,

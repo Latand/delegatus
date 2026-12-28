@@ -20,7 +20,7 @@ installActEnv();
 const dom = new Window({ url: "http://localhost:3000/", width: 1440, height: 900 });
 Object.assign(globalThis, {
   window: dom, document: dom.document, navigator: dom.navigator,
-  HTMLElement: dom.HTMLElement, Node: dom.Node, Event: dom.Event, KeyboardEvent: dom.KeyboardEvent,
+  HTMLElement: dom.HTMLElement, Element: dom.Element, Node: dom.Node, Event: dom.Event, KeyboardEvent: dom.KeyboardEvent,
   CustomEvent: dom.CustomEvent, localStorage: dom.localStorage, sessionStorage: dom.sessionStorage,
   requestAnimationFrame: dom.requestAnimationFrame.bind(dom),
   cancelAnimationFrame: dom.cancelAnimationFrame.bind(dom),
@@ -375,15 +375,35 @@ test("a row opens the preview above the album; Escape closes the sheet, then the
   expect(calls[0]!.url).toBe(`/api/tasks/task-1/files/content?lane=a&head=${HEAD}&file=docs%2Fsummary.md&mode=meta`);
   expect(calls.some((call) => call.url === `/api/tasks/task-1/files/content?lane=a&head=${HEAD}&file=docs%2Fsummary.md`)).toBe(true);
   expect(calls.some((call) => call.url.startsWith("/api/artifact"))).toBe(false);
-  expect(sheet.textContent).toContain("at aaaaaaa");
   expect(sheet.textContent).toContain("Heading");
-  expect(sheet.querySelector<HTMLAnchorElement>("a[download]")!.getAttribute("href")).toBe(`/api/tasks/task-1/files/content?lane=a&head=${HEAD}&file=docs%2Fsummary.md&download=1`);
+  /* The version and the download open from the file's name; Escape closes that before the sheet. */
+  await act(async () => sheet.querySelector<HTMLButtonElement>("[data-preview-about]")!.click());
+  const facts = sheet.querySelector<HTMLElement>("[data-preview-facts]")!;
+  expect(facts.textContent).toContain("at aaaaaaa");
+  expect(facts.querySelector<HTMLAnchorElement>("[data-preview-download]")!.getAttribute("href")).toBe(`/api/tasks/task-1/files/content?lane=a&head=${HEAD}&file=docs%2Fsummary.md&download=1`);
+  await press("Escape");
+  expect(document.querySelector("[data-preview-facts]")).toBeNull();
+  expect(document.querySelector("[data-artifact-preview]")).not.toBeNull();
   await press("Escape");
   expect(document.querySelector("[data-artifact-preview]")).toBeNull();
   expect(document.querySelector("[data-task-album]")).not.toBeNull();
   expect(document.activeElement).toBe(row);
   await press("Escape");
   expect(document.querySelector("[data-task-album]")).toBeNull();
+});
+
+test("the preview steps through the lane's other files, and never to one that cannot open", async () => {
+  lanesAnswer = () => ({ lanes: [okLane("a", [file("docs/one.md"), file("link.md", { mode: "link", previewable: false }), file("docs/two.md")])], omitted: 0 });
+  const host = await mount([pipeline("a", "2026-11-01T00:00:00Z")]);
+  await openFiles(host);
+  await act(async () => document.querySelector<HTMLButtonElement>("[data-task-file='docs/one.md'] button")!.click());
+  await settle(120);
+  expect(document.querySelector("[data-preview-place]")!.textContent).toBe("1 / 2");
+  calls.length = 0;
+  await act(async () => document.querySelector<HTMLButtonElement>("[data-preview-step='next']")!.click());
+  await settle(120);
+  expect(document.querySelector("[data-preview-place]")!.textContent).toBe("2 / 2");
+  expect(calls[0]!.url).toBe(`/api/tasks/task-1/files/content?lane=a&head=${HEAD}&file=docs%2Ftwo.md&mode=meta`);
 });
 
 test("Markdown from a lane renders no script, image, frame or code-running link", async () => {
@@ -408,7 +428,7 @@ test("Markdown from a lane renders no script, image, frame or code-running link"
   expect((globalThis as { __ran?: number }).__ran).toBeUndefined();
 });
 
-test("the sheet's failure states come from the route's status", async () => {
+test("the sheet's failure states come from the route's answer", async () => {
   lanesAnswer = () => ({ lanes: [okLane("a", [file("docs/summary.md")])], omitted: 0 });
   const original = globalThis.fetch;
   const host = await mount([pipeline("a", "2026-11-01T00:00:00Z")]);
@@ -418,6 +438,6 @@ test("the sheet's failure states come from the route's status", async () => {
     : original(input)) as typeof fetch;
   await act(async () => document.querySelector<HTMLButtonElement>("[data-task-file='docs/summary.md'] button")!.click());
   await settle(80);
-  expect(document.querySelector("[data-artifact-state]")!.getAttribute("data-artifact-state")).toBe("denied");
+  expect(document.querySelector("[data-artifact-state]")!.getAttribute("data-artifact-state")).toBe("link");
   globalThis.fetch = original;
 });

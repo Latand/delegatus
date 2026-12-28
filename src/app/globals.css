@@ -21,6 +21,11 @@
 /* Turbo's «Форсаж» switch and its mark (docs/design/turbo-mode.md §6). */
 @import "../components/orchestrator/turbo.css";
 
+/* The conversation's feed on every surface (docs/design/conversation-rewrite). */
+@import "../components/feed/timeline/timeline.css";
+/* The message field, what waits in it and the full-screen viewer (the same record). */
+@import "../components/composer/field.css";
+
 /* The setup guide's two explainer shows (docs/design/onboarding-explainers). */
 @import "../components/onboarding/explainers/explainers.css";
 
@@ -937,10 +942,5 @@ body {
   .press-scale:active:not(:disabled) { scale: 0.96; position: relative; }
   .press-scale:active:not(:disabled)::after { content: ""; position: absolute; inset: calc(-2.5% - 2px); }
 }
-
-/* The phone's one row inside its composer box (2026-10-11): the undelivered
-   chip and the own-message navigator. Both are drawn into it from elsewhere
-   (the receipts, the feed), so the row takes no room while it holds neither. */
-[data-composer-status-line]:not(:has([data-receipts-chip], [data-own-steps])) { display: none; }
 
 textarea[data-composer-field] { field-sizing: content; }

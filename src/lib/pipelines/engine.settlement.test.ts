@@ -3,6 +3,9 @@ import { tickPipelinesController } from "./controllerPass";
 import { settlePipelineControllerJobs } from "./controllerJobs";
 import { publishPipelineBranch } from "./git";
 import { recordPublicationFailure, PUBLICATION_RETRY_DELAYS_MS } from "./publicationHistory";
+import { PUBLICATION_ROLE_MEMORY_BUSY, setPublicationRoleMemoryWaitMsForTests } from "./git";
+import * as roleStore from "@/lib/memory/roleStore";
+import { spyOn } from "bun:test";
 
 test.each(["automatic", "publish", "retry-stage", "dirty-tick", "dirty-publish", "dirty-retry-stage", "moved", "rollback-pending"] as const)(
   "a settled publication reaches the pass edge after interrupted pushes and a retired admission (%s)", async action => {
@@ -867,3 +870,76 @@ test.each([
   expect(h.killedPanes).toHaveLength(0);
   expect(box.order).toEqual(["commit", "push-rejected", `push:${box.passedSha}`]);
 });
+
+/* A passed stage's publication reads role memory's learned rules for the
+   privacy gate. Another state writer used to refuse that read at once and the
+   lane parked for a person. The read now waits within a bound, and a writer
+   that outlasts it leaves a push that did not land: the controller retries it
+   on the publication backoff and parks with the cause on its first line. */
+test.each(["lifted", "still-held"] as const)("a role memory store held by another writer at publication retries the same push: %s", async (outcome) => {
+  const h = harness();
+  const box = publishHarness(h);
+  const scheduled: number[] = [];
+  h.ports.scheduleTick = delay => { scheduled.push(delay); };
+  const realRead = roleStore.lessonPublicationEnv;
+  let held = true;
+  let refused = 0;
+  // The real store refuses while another connection holds the write lock.
+  // The lock is held only around this read, so the lane's own writes proceed.
+  const read = spyOn(roleStore, "lessonPublicationEnv").mockImplementation(() => {
+    if (!held) return realRead();
+    const holder = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
+    holder.exec("BEGIN IMMEDIATE");
+    try { return realRead(); } catch (error) { refused++; throw error; }
+    finally { holder.exec("ROLLBACK"); holder.close(); }
+  });
+  realRead();
+  setPublicationRoleMemoryWaitMsForTests(150);
+  try {
+    await create(h.ports, PUBLISH_STAGES as never, REMOTE_BRANCH);
+    await tickPipelines([], h.ports);
+    await tickPipelines([], h.ports);
+    await tickPipelines([h.finish("/codex/stage-1.jsonl", "pass", "Accepted output")], h.ports);
+    const waiting = loadPipelines()[0]!;
+    expect(refused).toBeGreaterThan(1);
+    expect(waiting).toMatchObject({ state: "running", lastPassedCommit: box.passedSha, publishedCommit: null,
+      cursor: { stageId: "build", state: "committing" } });
+    expect(waiting.stateDetail).toContain(PUBLICATION_ROLE_MEMORY_BUSY);
+    expect(waiting.stateDetail).toContain(`automatic retry 1 of ${PUBLICATION_RETRY_DELAYS_MS.length}`);
+    expect(waiting.publicationRecovery?.[box.passedSha]?.history).toEqual([expect.objectContaining({
+      cause: "interrupted", detail: PUBLICATION_ROLE_MEMORY_BUSY, retryAt: expect.any(String) })]);
+    expect(waiting.runs[0]!.attempts).toHaveLength(1);
+    expect(scheduled.some(delay => delay >= 1_000)).toBe(true);
+    expect(box.order).toEqual(["commit"]);
+
+    for (const [index, delay] of PUBLICATION_RETRY_DELAYS_MS.entries()) {
+      if (outcome === "lifted" && index === 1) held = false;
+      h.advanceWallClock(delay + 1_000);
+      await tickPipelines([], h.ports);
+      await tickPipelines([], h.ports);
+      if (outcome === "lifted" && !held) break;
+      const retried = loadPipelines()[0]!;
+      if (index + 1 < PUBLICATION_RETRY_DELAYS_MS.length) {
+        expect(retried.state).toBe("running");
+        expect(retried.stateDetail).toContain(`automatic retry ${index + 2} of ${PUBLICATION_RETRY_DELAYS_MS.length}`);
+      }
+    }
+    const after = loadPipelines()[0]!;
+    expect(after.runs[0]!.attempts).toHaveLength(1);
+    if (outcome === "lifted") {
+      expect(after).toMatchObject({ state: "running", publishedCommit: box.passedSha,
+        cursor: { stageId: "review", activatedBy: { stageId: "build", attempt: 1, edge: "pass" } } });
+      expect(box.order).toEqual(["commit", `push:${box.passedSha}`]);
+      return;
+    }
+    expect(after.state).toBe("needs_decision");
+    expect(after.stateDetail!.split("\n")[0]).toStartWith(`publishing the passed stage: ${PUBLICATION_ROLE_MEMORY_BUSY}; retried ${PUBLICATION_RETRY_DELAYS_MS.length} times.`);
+    expect(after.publicationRecovery?.[box.passedSha]?.history.map(entry => entry.cause))
+      .toEqual(Array(PUBLICATION_RETRY_DELAYS_MS.length + 1).fill("interrupted"));
+    expect(box.order).toEqual(["commit"]);
+    expect(h.spawnInputs).toHaveLength(1);
+  } finally {
+    read.mockRestore();
+    setPublicationRoleMemoryWaitMsForTests(undefined);
+  }
+}, 60_000);

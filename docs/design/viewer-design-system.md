@@ -1,5 +1,10 @@
 # Viewer design system — issue #155, Deliverable A
 
+> Since 2026-12-22 the conversation's rows are drawn by the timeline feed
+> ([conversation-rewrite](conversation-rewrite/README.md), `src/components/feed/timeline/`).
+> `FeedItem`, `ToolCard`, `CmdGroupCard`, `McpCallCard`, `LiveTurnRows` and
+> `TurnStatusBar` below are the parts it replaced.
+
 Design direction for making the viewer feel like a designed product instead of a
 functional wall of boxes. Grounded in the actual code as of `origin/main`
 (post-#146): `src/app/globals.css`, `ProjectDashboard`, `MobileFocusView`,

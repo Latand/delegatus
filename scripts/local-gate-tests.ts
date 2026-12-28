@@ -13,7 +13,9 @@ import { registrationFingerprints } from "./test-registration-evidence";
 import { cpuWaitBudget } from "../src/lib/runtime/cpuAdmissionBudget";
 import { OWNED_PROCESS_REPORT } from "../src/lib/testing/ownedProcessReport";
 import { ownedTestCleanupRefusal, singleTestLine } from "./touched-test-output";
-import { claimDescendantTestSlots, DESCENDANT_TEST_ROOT_ENV, DESCENDANT_TEST_SLOTS_ENV, effectiveTestRunnerCap, TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
+import { claimDescendantTestSlots, DESCENDANT_TEST_ROOT_ENV, DESCENDANT_TEST_SLOTS_ENV, effectiveTestRunnerCap, nestedComparisonFile, nestedReservation, TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
+
+export { nestedComparisonFile };
 
 export interface TestSite { file: string; suite: string; suitePath?: string[]; name: string; kind: "test" | "error"; occurrence?: number; selection?: string; provenance?: string; identity?: string; ambiguous?: boolean; registration?: string; sourceLine?: number; registrationFingerprint?: string }
 export interface TestRun { failures: TestSite[]; passed: TestSite[]; skipped?: TestSite[]; elapsedMs: number; completed: string[]; selections?: Record<string, string>; incomplete?: Record<string, string> }
@@ -80,20 +82,8 @@ export function comparisonPhaseBudgetMs(fileCount: number): number {
   return Math.min(COMPARISON_BUDGET_MS, MIN_PHASE_BUDGET_MS + Math.ceil(Math.max(0, fileCount - 30) / 4) * 60_000);
 }
 
-export const nestedComparisonFile = (file: string): boolean => {
-  const relative = file.split(path.sep).join("/");
-  if (relative === "scripts/verify-native-codex-runtime.test.ts") return true;
-  // These launch tests wait for a second Bun test process. Reserve its
-  // slot before the parent starts spending the test's wall-clock budget.
-  if (/^src\/lib\/pipelines\/engine\.(?:claudeLimit|fencedMessage|launchLease|rolePrivacyEffects(?:\.part[23])?|routing|terminalBudget)\.test\.ts$/.test(relative)) return true;
-  return /^scripts\/(?:local-gate(?:-tests)?(?:\.|$)|cloud-checks\.|gate-slot\.|owned-runner\.|compiler-admission\.|check-worker-broker\.|merge-batch\.|privacy-)/.test(relative)
-    || /^src\/lib\/pipelines\/(?:git|parkedPublication|publicationRecovery|stageAttemptPush|stageCommitRepair|stagePublicationRepair)\./.test(relative)
-    || relative === "src/lib/git/agentHistoryGuard.test.ts";
-};
-
 /** Limit fixtures that run their own test runners or repeatedly launch Git
  * and its hooks. Ordinary files can still use the remaining workers. */
-const nestedReservation = (cap: number) => Math.min(3, cap);
 const nestedWorkerLimit = (cap: number) => Math.min(NESTED_FILE_WORKERS, Math.floor(cap / nestedReservation(cap)));
 export function comparisonFileWorkers(files: readonly string[], ceiling: number, sharedPortable = false, runnerCap = ceiling): number {
   const nested = files.filter(nestedComparisonFile).length;
@@ -1121,7 +1111,8 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     const cleanupIdentity = files.length > 1 ? serviceCleanupIdentity(root, env) : undefined;
     const checkpointEnvironment = cleanupIdentity ? headCheckpointEnvironment(root, sandbox, inherited) : undefined;
     const inputs = checkpointEnvironment ? gateInputSnapshot(root, base,
-      [{ name: "touched tests", command: ["bun", "scripts/local-gate-tests.ts", "--base", base, ...files] }], checkpointEnvironment.env) : undefined;
+      [{ name: "touched tests", command: ["bun", "scripts/local-gate-tests.ts", "--base", base, ...files] }],
+      checkpointEnvironment.env, { reuseFileDigests: true }) : undefined;
     const initial = inputs?.snapshot();
     const headCache = initial ? headFileCache(root) : undefined;
     // A green file already ran to completion under its individual limit.

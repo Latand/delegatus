@@ -1,5 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
 import type { RuntimeEventStore } from "./eventStore";
-import { RuntimeReplayGapError, type RuntimeEvent } from "./engineHost";
+import { RuntimeReplayGapError, type HostState, type RuntimeEvent } from "./engineHost";
 
 /**
  * How many of its newest events an engine host keeps in memory. Every event
@@ -258,8 +259,128 @@ export interface RuntimeEventSubscriber {
   closed: boolean;
 }
 
+type StateListener = (state: HostState) => void;
+type DeferredState = { state: HostState; listeners: Set<StateListener>; recipients: StateListener[] };
+
+/** A batch can absorb arbitrarily many cursor updates. Pause the input pipe
+ * after a material burst or a slow predecessor, leaving the current chunk
+ * and already admitted work free to finish. */
+export class HostEventSync {
+  private latest?: Promise<void>;
+  private failed = false;
+  private terminal = false;
+  private durableCursor = 0;
+  private readonly batches = new Map<Promise<void>, { first: number; last: number; changes: DeferredState[] }>();
+  private paused = false;
+
+  constructor(private readonly pending: (seq?: number) => Promise<void> | undefined,
+    private readonly fail: (error: Error) => void,
+    private readonly pauseInput?: (paused: boolean) => void) {}
+
+  private pause(paused: boolean): void {
+    if (paused === this.paused) return;
+    this.paused = paused;
+    this.pauseInput?.(paused);
+  }
+
+  appended(seq: number): void {
+    const sync = this.pending();
+    if (sync && !this.failed) this.track(sync, seq);
+  }
+
+  private track(sync: Promise<void>, seq: number): DeferredState[] {
+    const existing = this.batches.get(sync);
+    if (existing) { existing.last = Math.max(existing.last, seq); return existing.changes; }
+    const predecessor = this.latest;
+    this.latest = sync;
+    if (predecessor) {
+      const timer = setTimeout(() => this.pause(true), 100);
+      const submitted = () => clearTimeout(timer);
+      void predecessor.then(submitted, submitted);
+    }
+    const changes: DeferredState[] = [];
+    const batch = { first: seq, last: seq, changes };
+    this.batches.set(sync, batch);
+    void sync.then(() => {
+      this.batches.delete(sync);
+      if (this.failed) return;
+      this.durableCursor = batch.last;
+      if (this.latest === sync) {
+        this.latest = undefined;
+        this.pause(false);
+      }
+      for (const { state, recipients, listeners } of changes) {
+        for (const listener of recipients) if (listeners.has(listener)) listener(state);
+      }
+    }, error => {
+      this.batches.delete(sync);
+      if (!this.failed) {
+        this.failed = true;
+        this.latest = sync;
+        this.fail(new Error("runtime event ledger failed: " + (error instanceof Error ? error.message : String(error)), { cause: error }));
+        this.pause(false);
+      }
+      const last = changes.at(-1);
+      if (last) this.publishReap(last.listeners, last.state);
+    });
+    return changes;
+  }
+
+  get waiting(): boolean { return !!this.latest && !this.terminal; }
+  get inputPaused(): boolean { return this.paused; }
+
+  through(seq?: number): Promise<void> | undefined {
+    if (this.failed || seq === undefined && this.latest) return this.latest;
+    // The store can retire its descriptor before this host's rejection
+    // handler runs. A reader woken in that interval still owes this batch.
+    if (seq !== undefined) for (const [sync, batch] of this.batches) {
+      if (seq >= batch.first && seq <= batch.last) return sync;
+    }
+    return this.pending(seq);
+  }
+
+  async acknowledge<T>(value: T): Promise<T> {
+    const sync = this.through();
+    if (sync) await sync;
+    return value;
+  }
+
+  publishState(listeners: Set<StateListener>, state: HostState, initial?: StateListener): void {
+    if (this.failed) {
+      this.publishReap(listeners, state);
+      return;
+    }
+    if (!listeners.size && state.status !== "dead" && state.status !== "unhosted") return;
+    const sync = this.through(state.eventCursor);
+    if (!sync) {
+      this.durableCursor = state.eventCursor;
+      if (initial) initial(state);
+      else for (const listener of listeners) listener(state);
+      return;
+    }
+    const changes = this.track(sync, state.eventCursor);
+    const last = changes.at(-1);
+    if (!initial && last && last.recipients.length === listeners.size && last.recipients.every(listener => listeners.has(listener))
+      && isDeepStrictEqual({ ...last.state, eventCursor: state.eventCursor }, state)) {
+      last.state = state;
+      return;
+    }
+    changes.push({ state, listeners, recipients: initial ? [initial] : [...listeners] });
+    if (changes.length >= 64) this.pause(true);
+  }
+
+  // Reaping is independent evidence. The registry still fences the terminal
+  // checkpoint by owner and epoch. Never advance it over a failed event.
+  private publishReap(listeners: Set<StateListener>, state: HostState): void {
+    if (this.terminal || state.pid !== null || (state.status !== "dead" && state.status !== "unhosted")) return;
+    this.terminal = true;
+    for (const listener of listeners) listener({ ...state, eventCursor: this.durableCursor });
+  }
+}
+
 /** What `attach` reads from its host. */
 export interface RuntimeEventSource {
+  sync?: HostEventSync;
   window(): readonly RuntimeEvent[];
   ledger(): readonly RuntimeEvent[];
   readonly subscribers: Set<RuntimeEventSubscriber>;
@@ -333,6 +454,15 @@ export function attachRuntimeEvents(afterSeq: number, source: RuntimeEventSource
         const event = subscriber.queue.shift();
         if (event) {
           if (event.seq > subscriber.afterSeq) {
+            const sync = source.sync?.through(event.seq);
+            if (sync) {
+              // Cancellation releases this read even when the kernel stalls.
+              // Use a fresh cancellation promise per wait to avoid retaining
+              // every completed race for the life of a stream.
+              const cancelSync = new Promise<void>(resolve => { cancelRead = resolve; });
+              await Promise.race([sync, cancelSync]);
+              if (cancelled) return;
+            }
             subscriber.afterSeq = event.seq;
             yield event;
           }

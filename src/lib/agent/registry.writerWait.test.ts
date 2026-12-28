@@ -171,7 +171,7 @@ test("spawn failure rechecks recovery authority after waiting for a peer writer"
   const begun = registry.beginSpawnRequest({ engine: "codex", cwd: "/repo", transport: "structured", accountId: null,
     launchProfile: emptyLaunchProfile({ cwd: "/repo", title: "Cancelled recovery fixture" }) });
   registry.holdDelivery(begun.receipt.conversationId, "Original instruction", `spawn_${begun.receipt.launchId}`, "text");
-  const before = structuredClone(registry.readOnlySnapshot());
+  const before = registry.snapshot();
   const peer = new Database(path.join(directory, "agent-registry.sqlite"));
   let active = true;
   let advanced = false;

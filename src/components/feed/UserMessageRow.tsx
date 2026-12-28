@@ -1,9 +1,10 @@
 "use client";
 
-import { useContext, type ReactNode } from "react";
+import { useContext, useState, type ReactNode } from "react";
 import { MessageDeliveryPresentation } from "@/hooks/useDeliveryProgress";
 
 import { useIsMobile } from "@/hooks/useIsMobile";
+import { useLocale } from "@/lib/i18n";
 import type { SelectedContextPreview } from "@/lib/selection/selectedContext";
 import type { MessageSender } from "@/lib/team/contract";
 import { SenderLine } from "@/components/team/SenderLine";
@@ -13,40 +14,32 @@ import { artifactContentUrl } from "@/components/preview/artifactResource";
 import { openArtifactPreview } from "@/components/preview/previewBus";
 import { useFileGrant } from "./fileGrant";
 
-import { ChevronUp, FileText, Layers } from "../icons";
+import { FileText, Layers, Mic } from "../icons";
 import { stripTaskReferencePrelude, taskReferencesFromText } from "@/lib/selection/selectedContext";
 import { SelectedContextBadge } from "../SelectedContextBadge";
 import { TaskChipBadges } from "../orchestrator/TaskChipRow";
-import { CopyButton } from "./CopyButton";
-import { MESSAGE_ACTION } from "./actionStyles";
+import { clockTime, hhmm } from "../utils";
+import type { Picture } from "./items/pictures";
 import { mdBlocks } from "./markdown";
-import { BUBBLE_MEASURE } from "./measure";
 import { tr } from "./parse";
+import { CopyIcon } from "./timeline/parts";
+import { PictureRows } from "./timeline/Pictures";
 
 /**
- * The operator's own message, in the one shape it ever has (send-latency
- * slice 3).
+ * The person's own message, in the one shape it ever has: a tinted block that
+ * interrupts the line of the agent's work, with the time after its last word,
+ * its pictures under the text and Copy at its top right.
  *
- * A message used to be drawn twice by two different components: the outbox
- * painted a 75%-wide bubble at 0.8 opacity with a status line under it, and
- * the transcript's own record replaced it with an 86%-wide bubble at full
- * opacity with a copy control — so on a phone the operator watched their
- * message change width, weight and controls on the way to being confirmed.
- * Both callers render THIS component now, so there is nothing left to differ:
- * width, opacity, padding, type size, markdown, the long-message disclosure
- * and the action gutter are written once.
- *
- * Projected messages keep their actions in the bubble. For other rows,
- * the row is a column: the message line, which is identical in every state,
- * and an optional slot under it that only a proven failure fills. The action
- * gutter is a fixed-size box — the copy control's own geometry — so swapping
- * the pending affordance for the copy control moves nothing. The row places
- * that box: beside the bubble on the desktop, and on the phone under it at its
- * trailing edge (#2148), so the bubble reads first and nothing floats beside it.
+ * The outbox draws it from the moment Send is pressed and the transcript's own
+ * record keeps it, so there is nothing to differ: width, type, markdown, the
+ * long-message disclosure and the place of its controls are written once. The
+ * state of a message still on its way stands in words where its time does, and
+ * Copy never leaves its place.
  */
 
-/** Long enough that the bubble folds it away (the transcript's own rule). */
+/** Longer than this opens at its beginning. */
 const LONG_MESSAGE = 500;
+const SHOWN = 280;
 
 export function UserMessageRow({
   text: rawText,
@@ -58,31 +51,45 @@ export function UserMessageRow({
   rowAttributes,
   sender,
   tone,
+  at,
+  pictures,
+  spoken,
+  transcript,
   unfolded,
 }: {
   text: string;
   /** What the copy control puts on the clipboard; defaults to {@link text}. */
   copyText?: string;
   selectedContext?: SelectedContextPreview | null;
-  /** Inside the bubble, under the body: the submission's attachment count. */
+  /** Inside the block, under the text: the submission's attachment count. */
   bubbleFooter?: ReactNode;
-  /** The action gutter. Defaults to the copy control every message has. */
+  /** The transport's own affordance, before Copy. */
   action?: ReactNode;
-  /** Under the bubble: the failure line, the transport disclosure. */
+  /** Under the block: the failure line, the transport disclosure. */
   below?: ReactNode;
   rowAttributes?: Record<string, string | undefined>;
   /** Who sent it, in a team (sign-in-and-team §6.7). Absent draws nothing. */
   sender?: MessageSender | null;
   /** `context` marks a message that was added to the agent's context rather
-      than sent to it: a dashed bubble and a chip, colour and border only. */
+      than sent to it: a dashed edge and a chip, colour and border only. */
   tone?: "context";
+  /** When it was sent. */
+  at?: number | null;
+  /** The pictures it carried, drawn under its text. */
+  pictures?: readonly Picture[];
+  /** Said aloud: what to call it, over the text. */
+  spoken?: string;
+  /** The call around spoken words, opened on demand. */
+  transcript?: string;
   /** A long message opens unfolded: one still on its way is read in full. */
   unfolded?: boolean;
 }) {
   const isMobile = useIsMobile();
+  const { t } = useLocale();
+  const [whole, setWhole] = useState(Boolean(unfolded));
   const delivery = useContext(MessageDeliveryPresentation);
-  /* A delivered message carries no status line: it is drawn like every other
-     delivered row, the copy control beside it; only its marker stays. */
+  /* A message still on its way says its state in words where its time stands.
+     A delivered one is drawn like every other row; only its marker stays. */
   const indicated = !!delivery && delivery.state !== "confirmed";
   if (delivery) {
     action = undefined;
@@ -107,83 +114,81 @@ export function UserMessageRow({
      footer names the file beside the count of their other attachments. */
   const text = attachment ? attachment.excerpt ?? "" : body;
   const long = !attachment && text.length > LONG_MESSAGE;
-  const gutter = action ?? <CopyButton text={copyText ?? body} label={tr("feed.copyMd")} className={MESSAGE_ACTION} />;
+  const time = clockTime(at);
+  const sign = delivery?.controls(copyText ?? body, typeof at === "number" ? at : null);
+  const clock = indicated ? sign : time ? <time className="tl-own-time" title={hhmm(at)}>{time}</time> : null;
+  /* The time follows the last word; a block of markdown has no last line to
+     follow, so it stands under it. */
+  const inline = Boolean(text) && !attachment && !long && !/\n|[#>|`]|^\s*[-*\d]/.test(text);
+  /* Under a name the drawn lines decide: words that fit one line have the time
+     after them, words that wrap have it under them (`.tl-own-line`). */
+  const oneParagraph = Boolean(sender) && Boolean(text) && !attachment && !long && !/\n|^\s*(\||```|~~~)|!\[/.test(text.trim());
+  const side = (
+    <span className="tl-own-side" data-mobile-message-actions={isMobile ? "" : undefined}>
+      {indicated ? null : sign}
+      {action}
+      <CopyIcon text={copyText ?? body} label={tr("feed.copyMd")} />
+    </span>
+  );
   return (
-    <div className="my-3 flex flex-col items-end" data-message-row-root="" {...rowAttributes}>
-      {sender ? <SenderLine sender={sender} mobile={isMobile} /> : null}
-      {tone === "context" ? (
-        <span data-message-context-chip className="mb-0.5 inline-flex items-center gap-1 text-caption font-semibold text-info">
-          <Layers className="h-3 w-3" aria-hidden />
-          {tr("outbox.context.chip")}
-        </span>
-      ) : null}
-      <div
-        className="group/msg flex w-full items-start justify-end gap-1.5"
-        data-mobile-message={isMobile ? "user" : undefined}
-      >
-        {isMobile || indicated ? null : <span className="mt-2 flex shrink-0">{gutter}</span>}
-        {/* Mobile v2 (#1439, lane 4): the user keeps the bubble, at 86% and
-            15 px on the phone (README §2.6). */}
-        <div
-          data-user-bubble
-          style={delivery ? { position: "relative" } : undefined}
-          className={`${isMobile
-            ? "max-w-[86%] whitespace-pre-wrap break-words rounded-surface bg-user px-3 py-[9px] text-title leading-[1.45]"
-            : `${BUBBLE_MEASURE} whitespace-pre-wrap break-words rounded-surface bg-user px-4 py-2.5`}${tone === "context" ? " border border-dashed border-info/45" : ""}`}
-        >
-          {/* #844: what this turn pointed at, from the reference persisted on
-              the record itself — the same badge the composer showed before the
-              operator sent it, so the two can be compared at a glance. */}
-          {selectedContext ? <SelectedContextBadge reference={selectedContext} className="mb-1.5" /> : null}
-          {/* The tasks the operator attached as chips: what the message was about. */}
-          {tasks?.length ? <TaskChipBadges tasks={tasks} project={selectedContext?.project} className="mb-1.5" /> : null}
-          {long ? (
-            <details className="group/usr" open={unfolded}>
-              <summary className="cursor-pointer list-none [&::-webkit-details-marker]:hidden">
-                <span className="group-open/usr:hidden">
-                  {text.slice(0, 180)}… <span className="font-semibold text-accent">({tr("common.chars", { n: text.length })})</span>
-                </span>
-                <span className="hidden items-center gap-1 text-[11px] font-semibold text-muted group-open/usr:inline-flex">
-                  {tr("common.collapse")} <ChevronUp className="h-3 w-3" aria-hidden />
-                </span>
-              </summary>
-              {mdBlocks(text)}
-            </details>
-          ) : attachment ? (
-            text ? <span data-text-excerpt className="line-clamp-2 break-words">{text}</span> : null
-          ) : (
-            mdBlocks(text)
-          )}
-          {attachment ? (
-            <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
-              {bubbleFooter ?? (attachment.operatorPaths.length ? (
-                <span className="text-caption font-semibold text-muted">
-                  {tr("composer.attachmentsCount", { count: attachment.operatorPaths.length })}
-                </span>
-              ) : null)}
-              <a data-text-attachment href={artifactContentUrl(attachment.path, { grant })}
-                onClick={(event) => {
-                  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey
-                    || attachmentTarget?.kind !== "file") return;
-                  event.preventDefault();
-                  openArtifactPreview(attachment.path, attachmentTarget, { grant });
-                }}
-                className="inline-flex items-center gap-1 rounded border border-border bg-sunken px-2 py-1 text-caption font-semibold text-muted transition-[border-color,color] duration-150 hover:border-accent/50 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40">
-                <FileText className="h-3 w-3" aria-hidden />
-                {attachment.name}
-              </a>
-            </span>
-          ) : bubbleFooter}
-          {delivery?.controls(copyText ?? body)}
+    <div className="tl-own-root" data-message-row-root="" {...rowAttributes}>
+      <div className="tl-own" data-user-bubble="" data-mobile-message={isMobile ? "user" : undefined} data-context={tone === "context" ? "" : undefined}>
+        <div className="tl-own-main">
+          <div className="tl-own-body">
+            {sender ? <SenderLine sender={sender} mobile={isMobile} /> : null}
+            {spoken ? <span className="tl-own-spoken" data-spoken=""><Mic aria-hidden />{spoken}</span> : null}
+            {tone === "context" ? (
+              <span data-message-context-chip className="mb-0.5 flex items-center gap-1 text-caption font-semibold text-info">
+                <Layers className="h-3 w-3" aria-hidden />
+                {tr("outbox.context.chip")}
+              </span>
+            ) : null}
+            {/* #844: what this turn pointed at, from the reference persisted on
+                the record itself. */}
+            {selectedContext ? <SelectedContextBadge reference={selectedContext} className="mb-1.5" /> : null}
+            {tasks?.length ? <TaskChipBadges tasks={tasks} project={selectedContext?.project} className="mb-1.5" /> : null}
+            {attachment ? (
+              text ? <span data-text-excerpt className="line-clamp-2 break-words">{text}</span> : null
+            ) : oneParagraph ? <div className="tl-own-line"><div>{mdBlocks(text.trim())}</div>{clock ? <div>{clock}</div> : null}</div> : inline ? <span>{mdBlocks(text)}</span> : text ? mdBlocks(long && !whole ? `${text.slice(0, SHOWN).trimEnd()}…` : text) : null}
+            {inline && !oneParagraph ? clock : null}
+            {long ? (
+              <button type="button" className="tl-text-button block" data-closes-above="" aria-expanded={whole} onClick={() => setWhole(!whole)}>
+                {t(whole ? "conversation.message.short" : "conversation.message.whole")}
+              </button>
+            ) : null}
+            {transcript ? (
+              <details className="tl-own-transcript">
+                <summary>{t("feed.voiceContext")}</summary>
+                <pre>{transcript}</pre>
+              </details>
+            ) : null}
+            {attachment ? (
+              <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
+                {bubbleFooter ?? (attachment.operatorPaths.length ? (
+                  <span className="text-caption font-semibold text-muted">
+                    {tr("composer.attachmentsCount", { count: attachment.operatorPaths.length })}
+                  </span>
+                ) : null)}
+                <a data-text-attachment href={artifactContentUrl(attachment.path, { grant })}
+                  onClick={(event) => {
+                    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey
+                      || attachmentTarget?.kind !== "file") return;
+                    event.preventDefault();
+                    openArtifactPreview(attachment.path, attachmentTarget, { grant });
+                  }}
+                  className="inline-flex min-h-[var(--tl-hit)] items-center gap-1 text-caption font-semibold text-accent hover:underline">
+                  <FileText className="h-3 w-3" aria-hidden />
+                  {attachment.name}
+                </a>
+              </span>
+            ) : pictures?.length ? null : bubbleFooter}
+            {inline || oneParagraph ? null : clock ? <div className="tl-own-under">{clock}</div> : null}
+          </div>
+          {side}
         </div>
+        {pictures?.length ? <PictureRows pictures={pictures} /> : null}
       </div>
-      {/* The room the open menu stands in when nothing beside its indicator is
-          clear (`MessageDeliveryMenu`); empty otherwise. */}
-      {indicated && !isMobile ? <div data-message-menu-room="" aria-hidden className="w-full shrink-0" /> : null}
-      {/* The 44 px target keeps its size; the negative margins hand the part
-          of it past the text back to the gaps around the row. */}
-      {isMobile && !indicated ? <div data-mobile-message-actions className="-mr-3 -my-1.5 flex h-11 items-center">{gutter}</div> : null}
-      {below}
+      {below ? <div className="tl-own-below">{below}</div> : null}
     </div>
   );
 }

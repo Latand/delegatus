@@ -49,6 +49,7 @@ import { writeSeatTickState } from "@/lib/monitor/seatTickState";
 import { OperationLease } from "@/lib/operationLease";
 import { conversationDeliverabilityFromRecord } from "@/lib/conversation/deliverability";
 import { agentLivenessSnapshot, productionLivenessSources } from "@/lib/lifecycle/liveness";
+import { projectStartKey } from "@/lib/projects/startContract";
 import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
 
 type UnsequencedEvent = RuntimeEvent extends infer Event
@@ -4057,7 +4058,9 @@ test("a resume starts no host while a terminal-row orphan's writer outlives its 
   const tree = await orphanWriterTree({ toolIgnoresTerm: true });
   try {
     const resumed = await resumeOverOrphanWriterTree("resume-orphan-tree-incomplete", tree, { graceMs: 60_000, deadlineMs: 300 });
-    expect(resumed.outcome).toBe("structured resume host claim is unavailable");
+    expect(resumed.outcome).toStartWith("structured resume host claim is unavailable: ");
+    // The writer in the way is named, with its pid.
+    expect(resumed.outcome).toContain(`an unfinished stop holds 1 process: pid ${tree.tool.pid} (`);
     expect(resumed.atStart).toEqual([]);
     expect(tree.toolAlive()).toBe(true);
     expect(resumed.row?.structuredHost?.process).toEqual(tree.engine);
@@ -7089,7 +7092,7 @@ test("issue 1071: a stage retry supersedes its queued predecessor even though it
 });
 
 
-test.each(["healthy", "uncertain acknowledgement", "payload timeout"] as const)("a recreated controller recovers durable identity without its continuation closure (%s)", async (fault) => {
+test.each(["healthy", "uncertain acknowledgement", "payload timeout", "missing project start link"] as const)("a recreated controller recovers durable identity without its continuation closure (%s)", async (fault) => {
   const id = crypto.randomUUID();
   const cwd = path.join(sandbox, `durable-staged-${id}`);
   fs.mkdirSync(cwd, { recursive: true });
@@ -7127,6 +7130,15 @@ test.each(["healthy", "uncertain acknowledgement", "payload timeout"] as const)(
   // Lose every launch-local closure, as a replaced Viewer does. The host here
   // stands for startup's adopted host of the SAME session; recovery cannot start one.
   (process as typeof process & { __llvStagedContinuations?: Map<string, unknown> }).__llvStagedContinuations?.delete(begun.receipt.launchId);
+  const clientAttemptId = fault === "missing project start link" ? projectStartKey("seat", "7".repeat(64)) : null;
+  if (clientAttemptId) {
+    // On restart the launch ledger can retain a project-start key even when
+    // the original MCP receipt is gone. Inject that evidence after staging so
+    // the foreground admission check cannot settle the recovery fixture early.
+    const retained = registry.snapshot();
+    retained.receipts[begun.receipt.launchId]!.clientAttemptId = clientAttemptId;
+    fs.writeFileSync(registry.filename, JSON.stringify(retained));
+  }
   const reopened = new AgentRegistry(registry.filename, undefined, undefined, { sqliteMode: "off" });
   await bindStructuredDeliveryQueue([ { key, host } ], { registry: reopened, client });
   const { recoverStagedStructuredLaunch } = await import("./structuredSpawn");
@@ -7153,6 +7165,18 @@ test.each(["healthy", "uncertain acknowledgement", "payload timeout"] as const)(
   const firstRecovery = stagedLaunchRecovery(reopened.snapshot().receipts[begun.receipt.launchId])!;
   await recoverStagedStructuredLaunch(begun.receipt.launchId, reopened, client, { now: () => firstRecovery.nextTryAt });
   await kickStructuredDeliveryQueue();
+  if (fault === "missing project start link") {
+    try {
+      expect(host.sent).toEqual([]);
+      expect(await client.operationStatus(`spawn_message_${begun.receipt.launchId}`)).toBeNull();
+      expect(reopened.spawnReceipt(begun.receipt.launchId)).toMatchObject({ state: "path-pending", clientAttemptId, key });
+      expect(starts).toBe(1);
+    } finally {
+      await bindStructuredDeliveryQueue([]);
+      journal.close();
+    }
+    return;
+  }
   await waitFor(() => host.sent.length === 1);
   const recovery = stagedLaunchRecovery(reopened.snapshot().receipts[begun.receipt.launchId])!;
   await recoverStagedStructuredLaunch(begun.receipt.launchId, reopened, client, { now: () => recovery.nextTryAt });

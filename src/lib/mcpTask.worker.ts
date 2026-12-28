@@ -231,6 +231,12 @@ input.on("line", (line: string) => {
       .finally(() => admission.close());
     return;
   }
+  if (request.name === "relayLaunched") {
+    try { send({ id: request.id, result: { relayLaunched: agentRegistry().relayLaunchedConversation(String(request.args.conversationId ?? "")) } }); }
+    catch { send({ id: request.id, error: "task executor could not read this conversation's launch" }); }
+    finally { admission.close(); }
+    return;
+  }
   if ((!TASK_EXECUTOR_TOOLS.has(request.name) && request.name !== "httpTaskCall") || !request.caller) {
     logMcpLifecycle("invalid-task-request"); process.exit(1);
   }

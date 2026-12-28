@@ -2,7 +2,8 @@ import { REPOSITORY_IDENTITY, repositoryPublicationSource } from "@/lib/git/repo
 import { OPERATOR_CREDENTIAL_ENV, withoutOperatorCredentials } from "./operatorCredentials";
 import { engineMemoryOff } from "@/lib/memory/source";
 import { operatorDecisionFormsRequired } from "@/lib/orchestrator/operatorDecisionForms";
-import { codexOperatorQuestionPolicy } from "./operatorQuestionPolicy";
+import type { LaunchedWorker } from "./launchedWorker";
+import { codexNativeToolPolicy } from "./operatorQuestionPolicy";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -184,7 +185,7 @@ export interface ResumeSpec {
   publicationIdentity?: string | null;
   publicationSettings?: Record<string, unknown>;
   /** Only legacy launches probe native policy; structured hosts read it themselves. */
-  codexPublication?: { home: string; command: string; mcpServers: string[]; operatorDecisionForms?: boolean; subcommand?: string; viewerMcpArgs?: string };
+  codexPublication?: { home: string; command: string; mcpServers: string[]; operatorDecisionForms?: boolean; launchedWorker?: LaunchedWorker | null; subcommand?: string; viewerMcpArgs?: string };
   claudeTerminalPolicy?: { home: string; options: Parameters<typeof applyClaudeSpawnPolicy>[1] };
 }
 
@@ -225,7 +226,7 @@ export function withSpawnCapability(spec: ResumeSpec, capability: string, source
       const input = spec.codexPublication;
       const hook = installCodexMemoryHook(input.home, publicationEnv);
       if (hook) {
-        const policy = input.operatorDecisionForms ? codexOperatorQuestionPolicy(input.home).config : codexProcessCleanupConfig(input.home);
+        const policy = codexNativeToolPolicy(input, input.home)?.config ?? codexProcessCleanupConfig(input.home);
         const args = codexMemoryHookArgs(hook, policy.hooks.state).map(shellQuote).join(" ");
         command = command.replace(input.command, `${input.command} ${args}`);
       }
@@ -271,6 +272,8 @@ export interface FreshSpecOptions {
   /** Allow native Claude sub-agents and the Codex multi-agent feature. */
   allowSubagents?: boolean;
   operatorDecisionForms?: boolean;
+  /** Codex only: set when an agent or a pipeline launched this conversation. */
+  launchedWorker?: LaunchedWorker | null;
   mcpServers?: readonly string[];
   /** Route admission owns policy materialization after its durable reservation. */
   deferClaudeSpawnPolicy?: boolean;
@@ -333,6 +336,8 @@ export interface ResumeSpecOptions {
   permissionMode?: string | null;
   allowSubagents?: boolean;
   operatorDecisionForms?: boolean;
+  /** Codex only: set when an agent or a pipeline launched this conversation. */
+  launchedWorker?: LaunchedWorker | null;
   mcpServers?: readonly string[];
   /** Codex plugin grant replayed from the conversation's durable profile
       (issue #687). A resume is the controlled path by which an existing
@@ -614,13 +619,13 @@ export function freshSpecFor(engine: AgentEngine, cwd: string, options: FreshSpe
   if (options.serviceTier) args.push("-c", `service_tier=${options.serviceTier === "standard" ? "default" : options.serviceTier}`);
   else if (options.fast != null) args.push("-c", `service_tier=${options.fast ? "priority" : "standard"}`);
   if (options.readOnly) args.push("--sandbox", "read-only");
-  args.push(...codexSubagentArgs(args[0], options.allowSubagents, process.env, true));
+  args.push(...codexSubagentArgs(args[0], options.allowSubagents, process.env, { codexHome: home }));
   args.push(...codexProcessCleanupArgs(home));
-  if (options.operatorDecisionForms) args.push(...codexOperatorQuestionPolicy(home).args);
+  args.push(...codexNativeToolPolicy(options, home)?.args ?? []);
   const command = args.map(shellQuote).join(" ") + (mcp.viewerMcpArgs ? ` ${mcp.viewerMcpArgs}` : "");
   return {
     command: telegramScopedCommand(`${codexEnvPrefix(home, mcpServers)} ${command}`, mcpServers),
-    codexPublication: { home, command, mcpServers, operatorDecisionForms: options.operatorDecisionForms, viewerMcpArgs: mcp.viewerMcpArgs },
+    codexPublication: { home, command, mcpServers, operatorDecisionForms: options.operatorDecisionForms, launchedWorker: options.launchedWorker, viewerMcpArgs: mcp.viewerMcpArgs },
     cwd,
     windowName: "codex-new",
     engine: "codex",
@@ -780,17 +785,20 @@ export function resumeSpecForSession(
   else if (options.fast != null) command += ` -c ${shellQuote(`service_tier=${options.fast ? "priority" : "standard"}`)}`;
   const codexSandbox = launchProfileCodexSandbox(options);
   if (codexSandbox) command += ` --sandbox ${codexSandbox}`;
-  if (options.permissionMode && ["untrusted", "on-request", "never"].includes(options.permissionMode)) {
-    command += ` --ask-for-approval ${shellQuote(options.permissionMode)}`;
-  }
-  command += ` ${codexSubagentArgs(codexBinary, options.allowSubagents, process.env, true).join(" ")}`;
+  const approvalPolicy = options.permissionMode && ["untrusted", "on-request", "never"].includes(options.permissionMode)
+    ? options.permissionMode : null;
+  if (approvalPolicy) command += ` --ask-for-approval ${shellQuote(approvalPolicy)}`;
+  // The reviewer comes from the account's config file; plain flags stay readable.
+  command += ` ${codexSubagentArgs(codexBinary, options.allowSubagents, process.env, { codexHome: home, approvalPolicy })
+    .map((arg) => /^[\w.=-]+$/.test(arg) ? arg : shellQuote(arg)).join(" ")}`;
   command += ` ${codexProcessCleanupArgs(home).map(shellQuote).join(" ")}`;
-  if (options.operatorDecisionForms) command += ` ${codexOperatorQuestionPolicy(home).args.map(shellQuote).join(" ")}`;
+  const toolPolicy = codexNativeToolPolicy(options, home);
+  if (toolPolicy) command += ` ${toolPolicy.args.map(shellQuote).join(" ")}`;
   // Publication must stay with the other global options before resume.
   const subcommand = ` resume ${sessionId}`;
   return {
     command: telegramScopedCommand(`${codexEnvPrefix(home, mcpServers)} ${command}${subcommand}`, mcpServers),
-    codexPublication: { home, command, mcpServers, subcommand, operatorDecisionForms: options.operatorDecisionForms, viewerMcpArgs: mcp.viewerMcpArgs },
+    codexPublication: { home, command, mcpServers, subcommand, operatorDecisionForms: options.operatorDecisionForms, launchedWorker: options.launchedWorker, viewerMcpArgs: mcp.viewerMcpArgs },
     cwd,
     windowName: "codex-resume",
     engine: "codex",

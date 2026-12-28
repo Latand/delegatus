@@ -3,7 +3,10 @@ import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import type WebSocket from "ws";
-import { DIFF_CHUNK_BYTES, createHostedCloudStageClient, CloudSubmissionNotStartedError, type HostedCloudDependencies } from "./cloudHostedClient";
+import { DIFF_CHUNK_BYTES, createHostedCloudStageClient, CloudSubmissionNotStartedError, hostedCloudPrincipal, type HostedCloudDependencies } from "./cloudHostedClient";
+import { HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, HostedRpcRefusal } from "./cloudHostedErrors";
+import { createCloudTranscriptReader } from "./cloudTranscript";
+import type { Pipeline } from "./types";
 import type { CloudTaskAccess, CloudStageClient } from "./cloudStage";
 import { CLOUD_SAVE_COMMAND_MS, CLOUD_STAGE_TIMEOUT_MS } from "./cloudStage";
 import { RoleMemoryRefusal } from "@/lib/memory/roleStore";
@@ -927,4 +930,135 @@ test.each(["failed", "interrupted"])("the diff of a %s turn is still exported fr
   f.respond((frame, socket) => frame.method === "thread/turns/list"
     ? { data: [{ ...turn, status, error: { message: "Provider failure" } }], nextCursor: null } : answer(frame, socket));
   expect(await f.client.readDiff(f.access)).toBe(patch.toString());
+});
+
+/* ── The conversation window's read ── */
+
+const transcriptItems = (turnId: string, count: number) => Array.from({ length: count }, (_, index) => ({ turnId, startedAtMs: 1_000 * (index + 1), completedAtMs: 1_000 * (index + 1) + 500, item: { type: "agentMessage", id: `item-${index + 1}`, text: `step ${index + 1}` } }));
+function transcriptThread(f: ReturnType<typeof fixture>, turns: { id: string; status?: string; items: ReturnType<typeof transcriptItems> }[]) {
+  f.respond((frame, socket) => {
+    const params = frame.params ?? {};
+    if (frame.method === "thread/turns/list") return { data: [...turns].reverse().map(({ id, status }) => ({ id, model, status: status ?? "completed" })), nextCursor: null };
+    if (frame.method !== "thread/items/list") return f.original(frame, socket);
+    const all = [...turns.find(turn => turn.id === params.turnId)!.items].reverse(), from = Number(params.cursor ?? 0), limit = Number(params.limit);
+    return { data: all.slice(from, from + limit), nextCursor: from + limit < all.length ? String(from + limit) : null };
+  });
+}
+
+test.each(["inProgress", "completed", "failed"])("a transcript of a turn that is %s reads back through every turn to the start, with reads only", async status => {
+  const f = fixture();
+  transcriptThread(f, [{ id: "turn-part-1", items: transcriptItems("turn-part-1", 2) }, { id: turn.id, status, items: transcriptItems(turn.id, 5) }]);
+  const seen: string[] = [];
+  let before: string | null = null;
+  do {
+    const page = await f.client.readTranscript!({ ...f.access, before, limit: 3 });
+    seen.push(...page.entries.map(entry => entry.id)); before = page.before;
+  } while (before);
+  expect(seen).toEqual([5, 4, 3, 2, 1].map(n => `${turn.id}:item-${n}`).concat(["turn-part-1:item-2", "turn-part-1:item-1"]));
+  const methods = new Set(f.frames.filter(frame => frame.method).map(frame => frame.method!));
+  expect([...methods].sort()).toEqual(["initialize", "initialized", "thread/items/list", "thread/read", "thread/turns/list"]);
+  expect([...methods].some(method => method === "thread/resume" || method.startsWith("turn/") || method === "command/exec")).toBe(false);
+  expect(f.sockets.every(socket => socket.readyState === 3)).toBe(true);
+});
+
+test("a transcript entry carries the item's own times, and a page never asks for more than 100", async () => {
+  const f = fixture();
+  transcriptThread(f, [{ id: turn.id, items: transcriptItems(turn.id, 1) }]);
+  const page = await f.client.readTranscript!({ ...f.access, before: null, limit: 500 });
+  expect(page.entries).toEqual([{ id: `${turn.id}:item-1`, at: "1970-01-01T00:00:01.000Z", endedAt: "1970-01-01T00:00:01.500Z", payload: { type: "agentMessage", id: "item-1", text: "step 1" } }]);
+  expect(f.frames.find(frame => frame.method === "thread/items/list")!.params).toMatchObject({ limit: 100, sortDirection: "desc", turnId: turn.id });
+  expect(page.scrub("fixture-auth fixture-routing kept")).toBe("[redacted] [redacted] kept");
+});
+
+test("a running turn that lists nothing answers an empty page", async () => {
+  const f = fixture();
+  transcriptThread(f, [{ id: turn.id, status: "inProgress", items: [] }]);
+  expect(await f.client.readTranscript!({ ...f.access, before: null, limit: 100 })).toMatchObject({ entries: [], before: null });
+});
+
+test("a transcript under another sign-in is refused before the thread is read", async () => {
+  const f = fixture();
+  await expect(f.client.readTranscript!({ ...f.access, environmentPrincipal: "f".repeat(64), before: null, limit: 10 })).rejects.toBeInstanceOf(HostedLoginChanged);
+  expect(f.frames.some(frame => frame.method?.startsWith("thread/"))).toBe(false);
+  await f.client.readTranscript!({ ...f.access, environmentPrincipal: hostedCloudPrincipal({ token: "fixture-auth", account: "fixture-routing" }), before: null, limit: 10 });
+});
+
+test.each(["", "x", "[]", '["../other",null]', '["turn-fixture",""]', '["turn-fixture",7]'])("a transcript position the client did not write is refused: %s", async before => {
+  const f = fixture();
+  if (!before) return void expect((await f.client.readTranscript!({ ...f.access, before: null, limit: 10 })).before).toBeNull();
+  await expect(f.client.readTranscript!({ ...f.access, before, limit: 10 })).rejects.toThrow("transcript position invalid");
+  expect(f.frames.some(frame => frame.method === "thread/items/list")).toBe(false);
+});
+
+test.each([[{ "retry-after": "30" }, 30_000], [{}, null]] as const)("a refused handshake keeps its 429 wait for the window and its category for the engine: %o", async (headers, wait) => {
+  const f = fixture({ socket: () => {
+    const socket = Object.assign(new EventEmitter(), { readyState: 0, send() {}, terminate() { socket.emit("close"); } });
+    queueMicrotask(() => socket.emit("unexpected-response", {}, { statusCode: 429, headers, resume() {} }));
+    return socket as unknown as WebSocket;
+  } });
+  const error = await f.client.readTranscript!({ ...f.access, before: null, limit: 10 }).catch(error => error);
+  expect(error).toBeInstanceOf(HostedRateLimit);
+  expect(error.retryAfterMs).toBe(wait);
+  const polled = await f.client.poll(f.access).catch(error => error);
+  expect({ message: polled.message, category: polled.category }).toEqual({ message: "Codex Cloud handshake refused", category: "account-limit" });
+});
+
+test("a frame over the socket's byte limit is told apart from a lost socket, and both stay unavailable", async () => {
+  for (const [code, expected] of [["WS_ERR_UNSUPPORTED_MESSAGE_LENGTH", true], ["ECONNRESET", false]] as const) {
+    const f = fixture();
+    f.respond((frame, socket) => {
+      if (frame.method !== "thread/items/list") return f.original(frame, socket);
+      socket.emit("error", Object.assign(new Error("fixture"), { code }));
+      return undefined;
+    });
+    const error = await f.client.readTranscript!({ ...f.access, before: null, limit: 10 }).catch(error => error);
+    expect({ large: error instanceof HostedReplyTooLarge, category: error.category }).toEqual({ large: expected, category: "unavailable" });
+  }
+});
+
+test("an item-list throttle rests both transcript windows for its delay, or a minute", async () => {
+  for (const [error, wait] of [
+    [{ code: 429, message: "slow down", data: { retryAfterMs: 45_000 } }, 45_000],
+    [{ code: -32000, message: "slow down", data: { codexErrorInfo: "rateLimitExceeded", retry_after: 90 } }, 90_000],
+    [{ code: -32000, message: "slow down", data: { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } } } }, 60_000],
+    [{ code: -32000, message: "slow down", data: { code: "rateLimitExceeded" } }, 60_000],
+  ] as const) {
+    const f = fixture();
+    f.respond((frame, socket) => {
+      if (frame.method !== "thread/items/list") return f.original(frame, socket);
+      socket.receive({ id: frame.id, error } as never);
+      return undefined;
+    });
+    let clock = 1_000_000;
+    const lane = { id: "lane-1", project: "p", stages: [{ id: "review", kind: "run", runtime: "codex-cloud", effectiveRole: { model } }], closedAt: null, runs: [{ stageId: "review", attempts: [{ n: 1, state: "running", startedAt: "2026-11-01T00:00:00.000Z",
+      completedAt: null, effectiveRole: { model }, definition: { runtime: "codex-cloud" }, cloud: { phase: "polling", taskId: f.access.taskId, thread: f.access.thread, environmentId: f.access.environmentId, branch: f.access.branch, headSha } }] }] } as unknown as Pipeline;
+    const read = createCloudTranscriptReader({ pipeline: () => lane, client: () => f.client, account: () => f.access.account, now: () => clock });
+    const window = (limit: number) => read({ pipelineId: "lane-1", stageId: "review", attempt: 1, before: null, limit, signal: new AbortController().signal }).catch(error => error);
+    expect(await window(100)).toMatchObject({ code: "rate_limited", retryAfterMs: wait });
+    const asked = () => f.frames.filter(frame => frame.method === "thread/items/list").length;
+    clock += wait - 1;
+    expect(await window(30)).toMatchObject({ code: "rate_limited", retryAfterMs: 1 });
+    expect([asked(), f.sockets.length]).toEqual([1, 1]);
+    clock += 1;
+    await window(30);
+    expect(asked()).toBe(2);
+  }
+});
+
+test("a throttled RPC reads to the engine as it did, and a spent quota is no throttle", async () => {
+  const f = fixture();
+  let info = "rateLimitExceeded";
+  f.respond((frame, socket) => {
+    if (frame.method !== "thread/turns/list") return f.original(frame, socket);
+    socket.receive({ id: frame.id, error: { code: -32000, message: "slow down", data: { codexErrorInfo: info } } } as never);
+    return undefined;
+  });
+  const polled = await f.client.poll(f.access).catch(error => error);
+  expect(polled).toBeInstanceOf(HostedRpcRefusal);
+  expect({ category: polled.category, refusal: polled.refusal }).toEqual({ category: "account-limit", refusal: "account-limit" });
+  const watched = await f.client.readTranscript!({ ...f.access, before: null, limit: 10 }).catch(error => error);
+  expect(watched).toBeInstanceOf(HostedRateLimit);
+  expect({ message: watched.message, category: watched.category }).toEqual({ message: polled.message, category: polled.category });
+  info = "usageLimitExceeded";
+  expect(await f.client.readTranscript!({ ...f.access, before: null, limit: 10 }).catch(error => error)).toBeInstanceOf(HostedRpcRefusal);
 });

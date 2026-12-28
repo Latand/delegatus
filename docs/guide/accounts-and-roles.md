@@ -10,11 +10,13 @@ CLI versions Delegatus supports, and who agents commit as.
 Add as many Claude, Codex and Copilot accounts as you like, each with its own
 login.
 
-- **Where you see limits.** The sidebar's system block shows each account
-  with what is left of its weekly limit. **Windows + priority** lists every window:
-  five-hour and weekly for Claude and Codex, the monthly allowance for
-  Copilot, each with the share left and when it resets. Where you pick an
-  account for a launch, each account is a chip with its weekly percent left.
+- **Where you see limits.** In the sidebar’s System block, Claude and Codex
+  show the weekly share left. Press an account name for its five-hour and
+  weekly limits, or the percentage or bar for its chart. Press the Copilot
+  row for the active account’s monthly allowance. When Antigravity reports
+  an exhausted five-hour window, press its row for details. Each panel shows
+  the remaining share and the local reset time when available.
+  Where you pick an account for a launch, each account is a chip with its weekly percent left.
 - **Remove and Show Main again.** **Remove** takes any account out of
   Delegatus. For the engine's own default account it only forgets it, and
   **Show Main again** brings it back.
@@ -77,7 +79,11 @@ and others. The role registry decides which engine, model, effort and access
 each one uses, and a stage may override any of them. Read and change the table
 under **Agent mapping** in **Settings** (sidebar's ⋯ menu). The
 orchestrator seat and your own session read the same table, and can change
-it from a session.
+it from a session. With a project open, **Applies to** switches the table to
+**This project**: a row changed there holds for that project alone, until a last
+day if you set one, and **Clear** gives the row for all projects back. A change
+reaches every stage that starts after it, unless the stage names its own engine,
+model or effort.
 
 A stage whose role names an engine that is not connected is refused before
 any stage starts; [Getting started](getting-started.md#if-only-one-engine-is-connected)

@@ -13,6 +13,11 @@ sat in 50–55 s sleep/wait loops on long checks.
 
 # Agent activity tells the truth: working, waiting on a check, or idle N minutes
 
+> Since 2026-12-22 the conversation's rows are drawn by the timeline feed
+> ([conversation-rewrite](conversation-rewrite/README.md), `src/components/feed/timeline/`).
+> `FeedItem`, `ToolCard`, `CmdGroupCard`, `McpCallCard`, `LiveTurnRows` and
+> `TurnStatusBar` below are the parts it replaced. The bar under the feed is now the live point at the end of the line.
+
 Written against `main` at `a8e005428`. Every file:line below is on that commit.
 
 ## Summary

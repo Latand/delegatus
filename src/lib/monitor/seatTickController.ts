@@ -15,7 +15,8 @@ import { SeatTickWork, outsideSeatTickWork, seatTickMutation, seatTickWorkRemain
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import type { DeadlineScheduler } from "@/lib/deadline";
-import type { SeatTickInstructionLine } from "./seatTickInstructions";
+import { seatTickInstructionSections, type SeatTickInstructionLine } from "./seatTickInstructions";
+import { seatTickOrders, type SeatTickOrders } from "./seatTickOrders";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { seatMessageKeys } from "@/lib/orchestrator/seatDeliveryKeys";
 import { pendingAutonomyReports, autonomyActive } from "./autonomy";
@@ -355,13 +356,14 @@ function cardText(project: string, card: SeatTickCard, at: string, existing?: Bo
     host-recovery keep their monitor ref here as well. */
 function cardDetails(card: SeatTickCard): string {
   const fact = `${CARD_FACT_PREFIX} ${cardFact(card)}`;
-  if (card.kind === "disk-pressure" && card.cleanupReport) return `${fact}\n${DISK_CLEANER_CARD_MARKER}`;
+  if (card.kind === "disk-pressure" && card.cleanupReport) return [fact, DISK_CLEANER_CARD_MARKER, ...(card.cleanupReport === "success" ? [CLEAN_REPORT] : [])].join("\n");
   if (card.kind !== "auto-rotation" && card.kind !== "host-recovery") return fact;
   const marker = `${MONITOR_REF_PREFIX} ${card.ref}`;
   return [fact, card.record ? redactBounded(card.record, CARD_TEXT_LIMIT) : "", marker].filter(Boolean).join("\n\n");
 }
 
 const CARD_FACT_PREFIX = "monitor-fact:";
+const CLEAN_REPORT = "monitor-cleaner-success";
 const DISK_CLEANER_CARD_MARKER = "monitor-cleaner-report";
 
 /** Stable across checks and restarts, including after the create receipt expires.
@@ -380,7 +382,7 @@ function completedSeatTickCard(tasks: readonly BoardTask[], project: string, car
     if (task.status !== "done" || canonicalOrchestratorProject(task.project) !== project || taskMonitorRef(task) !== card.ref) return false;
     // A monitor-resolved condition can recur. A later board move replaces its
     // timestamp or names its actor, so a seat/operator dismissal still holds.
-    if (!task.statusBy && task.details?.split("\n").includes(`monitor-resolved-at: ${task.updatedAt}`)) return false;
+    if (card.kind !== "auto-rotation" && !task.statusBy && task.details?.split("\n").includes(`monitor-resolved-at: ${task.updatedAt}`)) return false;
     const fact = task.details?.match(/^monitor-fact: ([a-f0-9]{64})$/m)?.[1];
     if (fact) return fact === expected;
     // Legacy creates stored their occurrence identity in the receipt. Use it
@@ -466,14 +468,15 @@ export function ensureSeatTickCard(project: string, card: SeatTickCard, at: stri
       const previous = existing ?? state.tasks.findLast(task => canonicalOrchestratorProject(task.project) === project && taskMonitorRef(task) === card.ref);
       const text = cardText(project, card, at, previous);
       const details = cardDetails(card);
-      if (previous?.text === text && previous.details === details && (card.state !== "resolved" || previous.status === "done")) return unchanged;
+      const board = card.state === "resolved" && card.cleanupReport === "success" ? "hidden" : "shown";
+      if (previous?.text === text && previous.details === details && previous.board === board && (card.state !== "resolved" || previous.status === "done")) return unchanged;
       const created = previous ? null : createTask(state.tasks, { project, text, details, placement: "unplaced",
         clientRequestId: monitorClientRequestId(`${card.ref}:${project}`) }, state.recentCreates, { allowBoardOverflow: true });
       if (created && !created.ok) return { state: undefined, result: false };
       const id = previous?.id ?? (created?.ok ? created.task.id : null);
       if (!id) return { state: undefined, result: false };
       const patched = patchTask(created?.ok ? created.tasks : state.tasks, id,
-        { text, details, ...(card.state === "resolved" ? { status: "done" } : {}) }, at, { allowBoardOverflow: true });
+        { text, details, board, ...(card.state === "resolved" ? { status: "done" } : {}) }, at, { allowBoardOverflow: true });
       return patched.ok ? { state: { ...state, tasks: patched.tasks, recentCreates: created?.ok ? created.recentCreates : state.recentCreates }, result: true }
         : { state: undefined, result: false };
     }
@@ -481,8 +484,10 @@ export function ensureSeatTickCard(project: string, card: SeatTickCard, at: stri
       if (!existing) return unchanged;
       const resolvedAt = new Date().toISOString();
       const closed = patchTask(state.tasks, existing.id, { status: "done",
+        ...(card.kind === "disk-pressure" && existing.details?.split("\n").includes(CLEAN_REPORT) ? { board: "hidden" } : {}),
         details: `monitor-resolved-at: ${resolvedAt}\n\n${existing.details ?? ""}`.trim(),
       }, resolvedAt);
+      if (!closed.ok && card.kind === "auto-rotation") throw new Error(closed.error);
       return closed.ok
         ? { state: { tasks: closed.tasks, recentCreates: state.recentCreates }, result: true }
         : { state: absorbed ? state : undefined, result: false };
@@ -501,6 +506,7 @@ export function ensureSeatTickCard(project: string, card: SeatTickCard, at: stri
       if (card.kind === "check-errors" && existing.details?.split("\n").includes(details)) return unchanged;
       if (existing.text === text && existing.details === details) return unchanged;
       const updated = patchTask(state.tasks, existing.id, { text, details });
+      if (!updated.ok && card.kind === "auto-rotation") throw new Error(updated.error);
       return updated.ok
         ? { state: { tasks: updated.tasks, recentCreates: state.recentCreates }, result: true }
         /* The condition is on the board either way; only its wording is stale. */
@@ -516,6 +522,7 @@ export function ensureSeatTickCard(project: string, card: SeatTickCard, at: stri
         && taskMonitorRef(task) === card.ref);
       if (completed) {
         const reopened = patchTask(state.tasks, completed.id, { status: "inbox", text, details });
+        if (!reopened.ok && card.kind === "auto-rotation") throw new Error(reopened.error);
         return reopened.ok
           ? { state: { tasks: reopened.tasks, recentCreates: state.recentCreates }, result: true }
           : { state: absorbed ? state : undefined, result: false };
@@ -528,7 +535,8 @@ export function ensureSeatTickCard(project: string, card: SeatTickCard, at: stri
       placement: "unplaced",
       // New facts have independent receipts even while a completed fact's receipt remains.
       clientRequestId: monitorClientRequestId(`${card.ref}:${project}:${cardFact(card)}`),
-    }, state.recentCreates, { allowBoardOverflow: card.ref === "seat-recovery-blocked" });
+    }, state.recentCreates, { allowBoardOverflow: true });
+    if (!created.ok && card.kind === "auto-rotation") throw new Error(created.error);
     if (!created.ok) return { state: absorbed ? state : undefined, result: false };
     if (created.replay) return unchanged;
     return { state: { tasks: created.tasks, recentCreates: created.recentCreates }, result: true };
@@ -672,16 +680,18 @@ function wakeClientMessageId(
   project: string,
   seatEpoch: number,
   verdict: SeatTickVerdict,
-  context: { fingerprint: string; lastWakeAt: string | null; monitorPrompt: string | null; operatorInstructions: string | null; instructionLines?: SeatTickInstructionLine[]; instructionReview?: string; releasedWake?: SeatTickProjectState["releasedWake"] },
+  context: { fingerprint: string; lastWakeAt: string | null; monitorPrompt: string | null; operatorInstructions: string | null; instructionLines?: SeatTickInstructionLine[]; instructionReview?: string; orders?: readonly string[]; releasedWake?: SeatTickProjectState["releasedWake"] },
 ): string {
   const shape = verdict.kind === "wake"
     ? verdict.reasons.map((reason) => reason.kind).sort().join(",")
     : "proposal";
   // Fold instructions into the fixed-size board digest so edits change the
   // payload identity without lengthening a key already near the runtime bound.
-  const fingerprint = context.operatorInstructions
+  const instructed = context.operatorInstructions
     ? crypto.createHash("sha512").update(JSON.stringify([context.fingerprint, context.operatorInstructions, context.instructionLines, ...(context.instructionReview ? [context.instructionReview] : [])])).digest("hex").slice(0, context.fingerprint.length)
     : context.fingerprint;
+  const fingerprint = context.orders?.length
+    ? crypto.createHash("sha512").update(JSON.stringify([instructed, context.orders])).digest("hex").slice(0, context.fingerprint.length) : instructed;
   const agenda = verdict.kind === "wake" ? verdict.items.filter(item => item.kind === "agenda").map(item => item.itemVersion) : [];
   const agendaSignature = agenda.length ? ":" + crypto.createHash("sha256").update(JSON.stringify(agenda)).digest("hex").slice(0, 16) : "";
   return boundedWakeIdentity(`${seatMessageKeys.tick}${project}:${seatEpoch}:${context.lastWakeAt ?? "first"}:${shape}:${fingerprint}`
@@ -1805,7 +1815,7 @@ function wakeDeliveryPolicy(project: string, commit: import("./types").SeatTickW
     : { origin: delegatusMessageOrigin("seat-tick", project), policy: "context-or-queue" as const };
 }
 
-function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdict, { kind: "wake" | "proactive" }>, issues: readonly ProposalIssue[] = [], snapshotAt = new Date(input.now).toISOString()) {
+function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdict, { kind: "wake" | "proactive" }>, issues: readonly ProposalIssue[] = [], snapshotAt = new Date(input.now).toISOString(), orders?: SeatTickOrders) {
   const autonomyShown = autonomyActive(input.settings.autonomy, input.now) ? `${input.settings.autonomy!.startedAt}:${input.settings.autonomy!.updatedAt}` : undefined;
   const turboShown = turboShownRevision(input.settings.turbo, input.now);
   const noteShown = seatTickNoteRevision(input.settings.monitorPrompt);
@@ -1814,7 +1824,9 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
   const renderedVerdict = verdict.kind === "wake" ? { ...verdict, items: withChildFinalMessages(verdict.items) } : verdict;
   const urgent = renderedVerdict.kind === "wake" ? renderedVerdict.urgentLegatus : undefined;
   const payload = urgent && renderedVerdict.kind === "wake"
-    ? { items: renderedVerdict.items, text: `A queued message from Legatus.\n\nItems:\n${renderedVerdict.items.map(renderedSeatTickBullet).join("\n")}` }
+    ? { items: renderedVerdict.items, text: [`A queued message from Legatus.\n\nItems:\n${renderedVerdict.items.map(renderedSeatTickBullet).join("\n")}`,
+      // What stands for every wake stands for this one: the seat acts on the message under the same orders.
+      ...seatTickInstructionSections({ reason: input.settings.reason, instructionLines: input.settings.instructionLines, orders: orders?.lines }).map(line => redactMonitorText(line))].join("\n") }
     : verdict.kind === "wake" ? seatTickWakePayload({
       autonomy: input.settings.autonomy,
       autonomyUnchanged: !!autonomyShown && input.state.autonomyShown === autonomyShown,
@@ -1851,6 +1863,7 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
       operatorInstructions: input.settings.reason,
       instructionLines: input.settings.instructionLines,
       instructionReview: input.instructionReview,
+      orders: orders?.lines,
       monitorPrompt: input.settings.monitorPrompt,
       monitorPromptUnchanged,
       mandateCarriesContract: input.seat?.mandateCarriesTickContract === true,
@@ -1869,11 +1882,13 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
       operatorInstructions: input.settings.reason,
       instructionLines: input.settings.instructionLines,
       instructionReview: input.instructionReview,
+      orders: orders?.lines,
       monitorPrompt: input.settings.monitorPrompt,
       monitorPromptUnchanged,
       mandateCarriesContract: input.seat?.mandateCarriesTickContract === true,
     }) };
-  const text = payload.text;
+  const refusal = input.state.autoRotation?.wakeRefusal;
+  const text = refusal ? `Automatic rotation notice refused: ${refusal}\n\n${payload.text}` : payload.text;
   if (renderedVerdict.kind === "wake") {
     renderedVerdict.deferred += renderedVerdict.items.length - payload.items.length;
     if (renderedVerdict.catchUp && payload.items.length < renderedVerdict.items.length) {
@@ -1890,16 +1905,18 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
     eventsThrough: urgent ? input.state.eventsThrough ?? 0 : input.events.at(-1)?.seq ?? input.state.eventsThrough ?? 0,
     terminalChildren,
     ...(urgent ? {} : { noteShown }),
+    ...(orders?.shown ? { ordersShown: orders.shown } : {}),
     ...(!urgent && autonomyShown ? { autonomyShown } : {}),
     ...(!urgent && turboShown ? { turboShown } : {}),
     ...(verdict.kind === "wake" && verdict.reasons.some(reason => reason.kind === "autonomy-ended") ? { autonomySummaryFor: pendingAutonomyReports(input.settings, input.now)[0]?.startedAt } : {}),
     bridgeReports: input.reports?.bridgeReports === true,
     reportCoverage: input.reports ? { ...input.reports, acknowledgedOutcomeKeys: input.state.reportsAcknowledged } : undefined,
-    reportRequest: !urgent && renderedVerdict.kind === "wake" && !renderedVerdict.catchUp
-      ? seatTickReportRequest(input, input.state, renderedVerdict.items) : undefined,
+    reportRequest: !urgent && verdict.kind === "wake" && !verdict.catchUp
+      ? seatTickReportRequest(input, input.state, verdict.items) : undefined,
     priorReportKeys: input.state.reportsOwed?.map(entry => entry.key),
     frozenText: text,
   });
+  if (refusal) commit!.rotationRefusalShown = refusal;
   return { text, commit: commit!, renderedVerdict };
 }
 
@@ -2833,7 +2850,7 @@ async function check(
       const verdict = seatTickDecision(input).verdict;
       if (!input.seat || input.seat.seatEpoch !== wake.seatEpoch || input.seat.conversationId !== wake.conversationId
         || (verdict.kind !== "wake" && verdict.kind !== "proactive")) return null;
-      const { text, commit } = alarmPayload(input, verdict, issues);
+      const { text, commit } = alarmPayload(input, verdict, issues, undefined, seatTickOrders(sources, input.project, input.seat.conversationId, input.state.ordersShown));
       return { text, commit };
     },
     mayDispatch: async wake => {
@@ -3125,8 +3142,11 @@ async function check(
     /* The note is shown in full only when this seat's last landed wake did not
        already carry this exact text (#2030). The row is the epoch-scoped one,
        so a successor's first wake still carries it. */
+    const orders = seatTickOrders(sources, input.project, input.seat.conversationId, state.ordersShown);
     const clientMessageId = wakeClientMessageId(input.project, input.seat.seatEpoch, verdict, {
-      fingerprint: input.changeFingerprint,
+      fingerprint: state.autoRotation?.wakeRefusal
+        ? crypto.createHash("sha256").update(JSON.stringify([input.changeFingerprint, state.autoRotation.wakeRefusal])).digest("hex")
+        : input.changeFingerprint,
       lastWakeAt: input.state.lastWakeAt,
       releasedWake: input.state.releasedWake ?? null,
       /* The same row the message below reads its prompt from, read once: the
@@ -3135,11 +3155,12 @@ async function check(
       operatorInstructions: input.settings.reason,
       instructionLines: input.settings.instructionLines,
       instructionReview: input.instructionReview,
+      orders: orders?.lines,
       monitorPrompt: input.settings.monitorPrompt,
     });
     state = { ...state, wakeDecidedSince: state.wakeDecidedSince ?? state.outstandingWake?.preparedAt ?? at };
     const payloadVerdict = verdict;
-    const { text, commit, renderedVerdict } = withViewerOperation("seat-tick.payload", () => alarmPayload({ ...input, state }, payloadVerdict, proposalIssues, new Date(gathered.now).toISOString()));
+    const { text, commit, renderedVerdict } = withViewerOperation("seat-tick.payload", () => alarmPayload({ ...input, state }, payloadVerdict, proposalIssues, new Date(gathered.now).toISOString(), orders));
     verdict = renderedVerdict;
 
     /* The prompt above came off the settings row this check read, not out of

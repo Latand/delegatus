@@ -1,6 +1,8 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { instanceCpuPrioritySource } from "../src/lib/runtime/cpuAdmissionScope";
+import { cpuPriorityEnv } from "../src/lib/runtime/cpuPriority";
 import { bindMergerContract } from "../src/lib/pipelines/mergerContract.fixture";
 import { isolatedEnvironment } from "./local-gate";
 import { commandRunner, git, type RunState } from "./merge-batch";
@@ -49,6 +51,7 @@ export {};
 
   const contract = await bindMergerContract(lane, `merge-batch-stage-${f.root.split("/").at(-1)}`, {
     ...isolatedEnvironment(join(f.root, "isolated"), process.env), TMPDIR: f.root, PATH: `${bin}:${process.env.PATH}`,
+    ...cpuPriorityEnv(instanceCpuPrioritySource([])),
     DELEGATUS_AGENT_CPU: "off", LLV_GATE_BUN: passing, LLV_GATE_LOCK_DIR: join(f.root, "gate-locks"),
   });
   cleanups.push(() => rmSync(contract.receipt, { recursive: true, force: true }));

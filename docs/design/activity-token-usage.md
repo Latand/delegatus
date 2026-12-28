@@ -346,6 +346,106 @@ seat's turns by the author of each turn's opening message is deferred.
    transcripts on disk (§1.5), the backfill has none.
 10. **Remote hosts.** Token rows are this host's only (`host = ''`). Linked
    installs do not send them (Deferred), so nothing arrives twice.
+11. **Claude Cloud (#5492).** A cloud session leaves no transcript here. The
+    poll that settles a lane's stage (its turn completed or failed, or the
+    session ended) also takes `modelUsage` from the session's newest `result`
+    event that reports any, with no extra provider request. It is per model and
+    cumulative for the session; the field names are the Agent SDK's
+    `ModelUsage` type (`inputTokens`, `cacheReadInputTokens`,
+    `cacheCreationInputTokens` with its optional one-hour share,
+    `outputTokens` with optional `thinkingTokens`). No real cloud values had
+    been read when this was built. `usage_cloud_sessions` keeps the total
+    already counted per session and model, for as long as the days that hold
+    it (25 months), so only growth is added, filed under the hour the session
+    was first counted: a repeat, a restart or a retry that re-attaches adds
+    nothing, and a larger later total replaces the figure. The figure is always
+    one whole reading, the one with the most tokens: a smaller later one changes
+    nothing, and one that moved tokens between kinds moves them here too, so
+    kinds are never mixed from two readings. The reads of the
+    final message and the diff that follow the poll pass the newest total they
+    see through the same step, again with no extra request. Each session and
+    model is one request, because a session does not report how many responses
+    it made. A missing, all-zero or malformed entry counts nothing. The rows
+    carry the lane's project, role, pipeline, stage and account, so per-task
+    spend follows; the member is the lane creator's. A store that cannot take
+    the write is reported in the log and the stage goes on. The page says from
+    which day Claude Cloud is counted (`usage_meta.claude_cloud_from`), and
+    that Codex Cloud is not counted wherever rule 12 offers no estimate. Not
+    counted: sessions settled before that day, and a session Delegatus stops
+    watching before its turn ends (a time limit never retried, abandoned
+    custody, turns a person adds afterwards).
+12. **Codex outside this machine (#5492).** Nothing names what one Codex Cloud
+    thread spent: `account/usage/read` with a `threadId` answered
+    `threadUsage: null` for four finished cloud threads and a local one
+    (codex-cli 0.178.0, two accounts, no model turn). Without a thread id it
+    answers the account's totals per day (`dailyUsageBuckets`, optional and
+    nullable in the schema, `startDate` a string). The Tokens tab therefore
+    shows, per Codex account and day, **the account's total minus the Codex
+    tokens counted here for that account**, as an estimate kept apart from
+    every total, list and chart. It belongs to no project or task.
+    - *Days* are UTC. The schema names no zone; Codex's own usage screen reads
+      `startDate` as `YYYY-MM-DD` against the UTC date. The local side is
+      summed from `usage_hours` by UTC day, on Codex's own basis (input with
+      its cached part, and output), whatever zone the page uses.
+    - *Threshold*: a difference is shown when it is **over 25 % of the local
+      count and at least 100,000 tokens**, and then whole. On days without
+      cloud work the account total ran 1–8 % above the local sum, one day ran
+      24 % below with no known cause, and a day of cloud builds ran 61 % above.
+      The floor keeps a near-empty day's few thousand tokens from reading as
+      work. A negative difference shows nothing.
+    - *Which days*: after the day counting began, within the 92 days of hourly
+      rows, and read to their end (`activity_hosts.covered_until`). A day with
+      no local row counts the whole total. A preset (Today, 7 days) counts back
+      from the current UTC date whatever day the page's zone is on; dates
+      picked by hand are read as the UTC dates of the same name. A day is final
+      only when the account was read after that day ended, so the current day
+      never is, and yesterday is not until the first read after midnight UTC. A
+      day the provider sent nothing for is counted as missing on the card,
+      unlike a day it reports as zero; an account with every day missing reads
+      as not counted. A compared day that is not final and shows no difference
+      is named under the account, so a lagging total does not read as "nothing
+      outside". While transcripts are still being read the card says the
+      figures may be too high.
+    - *Accounts*: a home's local tokens are taken off the login known to have
+      spent them and off no other, also after that home changed its login or
+      was removed. Tokens whose login is not known (an unknown account, a home
+      removed before its login was seen, a login that cannot be named, the UTC
+      day one login replaced another) are taken off nobody, and every login
+      they may belong to says that its figures may be too high. Two homes are
+      one login only when their `auth.json` names the same user of the same
+      account: their local tokens are summed and one row names both, also when
+      one of them could not be read. For each day the latest reading gives both
+      the total and whether it is final. Equal totals join nothing. A login
+      that cannot be named stays apart, and where another account spent tokens
+      here the card says the figures may be too high.
+    - *A login replaced in place*: the held totals and a read under way are
+      dropped at once. `activity/codex-logins.json` keeps, per account key,
+      digests of the login last seen and of the ones it replaced while their
+      hourly rows last, with the time of each change, so a restart and a
+      removed account keep the owner. Up to and including the UTC day of the
+      change the new login is not compared in that home. A change made before
+      the first digest was written, or while the Tokens tab was not opened, is
+      seen late or not at all.
+    - *Who*: the owner or solo operator, on the view of all projects and
+      members with no role or model filter. Nobody else's request reads an
+      account.
+    - *Reading*: `account/usage/read` over the app-server connection the
+      account limits use, behind the page's 60-second refresh and never in the
+      answer's way: a request serves what is held and starts the stale reads. A
+      read is kept 10 minutes, a failed one is retried after 5, each ends after
+      20 seconds, and the CLI's version probe does not hold the event loop.
+      Nothing about an account is logged, and only the login digests above are
+      stored. A bucket dated on a day that does not exist fails that account's
+      read alone. `LLV_ACCOUNT_QUOTA_DISABLED=1` turns it off with the other
+      probes. An account that was not read says Codex Cloud is not counted; the
+      others keep their figures.
+    - *Limits*: the difference also holds other devices and installs on the
+      account, and anything this host spends without writing a transcript. It
+      misses cloud work smaller than the threshold on a busy day, and days whose
+      transcripts were deleted before they were counted make it too high.
+      Whether the provider totals one user or a whole shared workspace is not
+      known; two users of one workspace are treated as two logins. The first
+      answer after a restart has no figure.
 
 ## 5. Aggregation store
 
@@ -574,6 +674,7 @@ interface ActivityTokensResponse {
     engines: Array<{ engine: "claude" | "codex" | "copilot" | "openclaw"; read: boolean }>;
     unrecorded: Array<"claude-compaction">;
     memberRule: "launch-chain";
+    claudeCloudFrom: number | null; // §4 rule 11
     daysZone?: { zone: string; before: string };
   };
   totals: TokenCounts;
@@ -582,6 +683,11 @@ interface ActivityTokensResponse {
   /** Top 12 by total, then one row keyed "other". */
   list: Array<{ key: string; name: string | null; counts: TokenCounts }>;
   previous?: { from: string; to: string; totals: TokenCounts };
+  /** §4 rule 12: UTC days; null when no account total was read or the view is narrowed. */
+  codexOutside: { from: string; to: string; minShare: number; minTokens: number;
+    accounts: Array<{ keys: string[]; names: string[];
+      days: Array<{ date: string; tokens: number; final: boolean }> | null;
+      missing: number; provisional: string[]; ambiguous: boolean }> } | null;
 }
 ```
 
@@ -601,6 +707,8 @@ message text or email, the same promise `/api/activity` makes
   `canChoose`: the owner, or a solo host's operator (`route.ts:32`).
   Anyone else naming them gets `403 activity_member_forbidden`, the existing
   code (`src/lib/activity/report.ts:135`).
+- The Codex estimate (§4 rule 12) is a whole account's figure and needs
+  `canChoose` too, and no workspace scope.
 - The server enforces this in the route; the client hides the controls only
   as a courtesy.
 
@@ -882,6 +990,12 @@ Rendered: the chosen variant's states in the board-geometry driver case (§9.6).
 | Ukrainian, light and dark, 1440 and 390, frames from a real route against fixtures in isolated state | §9.1, §9.6 |
 
 ## Deferred — not currently justified
+
+- **Codex Cloud tokens per task.** The per-thread read (`account/usage/read`
+  with `threadId`) answered nothing for cloud threads, so only the account's
+  daily estimate of §4 rule 12 exists.
+- **Backfill of Claude Cloud sessions settled before §4 rule 11, and cloud
+  agent time.**
 
 - **Tokens from linked installs.** Remote hosts send no activity records yet
   (`docs/design/linked-seats-and-activity.md` §2). The tables carry `host` so a

@@ -39,6 +39,7 @@ import { runtimeHostClient, readRuntimeSession, type RuntimeHostClient, type Run
 import {
   RUNTIME_DELIVERY_DISCARDED_REASON,
   normalizeRuntimeDeliveryFailure,
+  pristineJournalAdmission,
   type RuntimeDeliveryMode,
   type RuntimeDeliveryFailure,
   type RuntimeOperationReceipt,
@@ -175,12 +176,6 @@ const DELIVERED_RECEIPT_STATUSES: ReadonlySet<RuntimeReceiptStatus> = new Set<Ru
   "delivered",
   "turn-started",
   "steered",
-]);
-
-/** Receipt statuses the journal will still act on. */
-const OPEN_RECEIPT_STATUSES: ReadonlySet<RuntimeReceiptStatus> = new Set<RuntimeReceiptStatus>([
-  "pending",
-  "queued",
 ]);
 
 export type SendReceiptState = "delivered" | "failed" | "in-flight";
@@ -574,6 +569,7 @@ export async function confirmJournalDelivery(
   operationId: string,
   evidence?: ConfirmedSendEvidence | null,
   options?: RuntimeWriteOptions,
+  onUncommitted?: () => void,
 ): Promise<{
   operationId: string; verdict: JournalVerdict; route: DeliveryRoute | null;
 } | null> {
@@ -584,6 +580,12 @@ export async function confirmJournalDelivery(
     });
   } catch {
     result = await client.operationStatus(operationId, { timeoutMs: options?.timeoutMs, signal: options?.signal, currentRetryLeaf: true });
+    // A readback of the prior failure after a transport error leaves the
+    // confirmation owed. Discard and migration cancellation are final.
+    const receipt = result?.receipt;
+    if (receipt && !DELIVERED_RECEIPT_STATUSES.has(receipt.status)
+      && receipt.reason !== SEND_DISCARDED_REASON
+      && !receipt.reason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX)) onUncommitted?.();
   }
   const verdict = journalVerdict(result?.receipt.status ?? null, result?.receipt.reason, result?.receipt.primaryFailure);
   return result && verdict && (verdict.state === "delivered" || result.receipt.reason === SEND_DISCARDED_REASON)
@@ -639,11 +641,6 @@ async function fenceOperation(
     }
     throw error;
   }
-}
-
-function pristineJournalAdmission(receipt: RuntimeOperationReceipt): boolean {
-  return OPEN_RECEIPT_STATUSES.has(receipt.status) && receipt.revision === 1
-    && receipt.deliveryUnverified !== true && receipt.reason !== "delivery-auto-retry";
 }
 
 /**
@@ -1576,7 +1573,13 @@ async function settleSendReceipt(
          only an unverified ending is a fence, so nothing calls a resend safe. */
       if (hostResumeUnderWay(registry, current, subject, ports)) {
         registry.recordDeliveryOutcome(row.id, "failed", SEND_UNSETTLEABLE_REASON, "unverified");
-      } else registry.recordDeliveryOutcome(row.id, "failed", SEND_LOST_REASON, "lost");
+        return true;
+      }
+      const migration = current.conversations[resolveConversationAlias(current, row.conversationId)]?.migration;
+      const switchHeld = row.state === "held" && migration && row.fencedBy === migration.operationId;
+      registry.recordDeliveryOutcome(row.id, "failed", SEND_LOST_REASON, "lost", null, switchHeld ? {
+        status: "failed", reason: `Not delivered. An account switch blocked the send (${heldWaitReason(current, row)}).`,
+      } : undefined);
       return true;
     });
     ports.assertActive?.();

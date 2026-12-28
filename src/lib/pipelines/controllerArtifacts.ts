@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { brokenGitMetadataMessage, gitMetadataState, namesBrokenGitMetadata } from "@/lib/git/unfinishedRepository";
 import { realExec, type ExecPort, type ExecResult } from "@/lib/workflows/provision";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 
@@ -81,7 +82,8 @@ async function protectControllerArtifactIndex(worktreeDir: string, exec: ExecPor
   // One monotonic deadline covers every probe and backoff in this inspection.
   // A restart starts a new inspection; no pending retry escapes this call.
   const deadline = timing.now() + INSPECTION_DEADLINE_MS;
-  const env = { ...process.env, GIT_LITERAL_PATHSPECS: "1" };
+  // The refusals below are told apart by Git's own words, so ask in one language.
+  const env = { ...process.env, LC_ALL: "C", GIT_LITERAL_PATHSPECS: "1" };
   const git = async (args: string[], cwd = root, literalPaths = true, controllerPathsOnly = false) => withViewerOperation("pipelines.controller-artifacts", async () => {
     let result: ExecResult = { code: null, stdout: "", stderr: "inspection has not started" };
     for (let attempt = 1; ; attempt++) {
@@ -128,11 +130,22 @@ async function protectControllerArtifactIndex(worktreeDir: string, exec: ExecPor
   const top = (await git(["rev-parse", "--show-toplevel"]));
   if (top.status !== 0) {
     // Plain spawn directories and unit fixtures need no Git index protection.
-    // An existing Git entry with broken metadata must not bypass the fence.
-    if (fs.existsSync(path.join(root, ".git"))) throw gitRefusal("cannot inspect the private controller artifact Git index", top);
-    return;
+    // An init that never finished holds no index either, and a later init finds
+    // every handoff already ignored. Other broken metadata must not bypass the fence.
+    if (await gitMetadataState(path.join(root, ".git")) !== "may-hold-history") return;
+    if (namesBrokenGitMetadata(top.stderr)) throw gitRefusal(await brokenGitMetadataMessage(root), top);
+    throw gitRefusal(`cannot inspect the private controller artifact Git index in ${root}`, top);
   }
   const repo = fs.realpathSync(top.stdout.trim());
+  const own = path.join(root, ".git");
+  if (repo !== fs.realpathSync(root) && fs.lstatSync(own, { throwIfNoEntry: false })?.isDirectory()
+    && await gitMetadataState(own) === "may-hold-history") {
+    // Git skips a broken .git directory and answers for a repository above it.
+    // That answer says nothing about the index this folder may still hold.
+    const answered = await git(["rev-parse", "--absolute-git-dir"]);
+    if (answered.status !== 0) throw gitRefusal(`cannot inspect the private controller artifact Git index in ${root}`, answered);
+    if (fs.realpathSync(answered.stdout.trim()) !== fs.realpathSync(own)) throw new Error(await brokenGitMetadataMessage(root));
+  }
   const physicalDirectory = path.join(fs.realpathSync(root), CONTROLLER_ARTIFACT_DIRECTORY);
   const relative = path.relative(repo, physicalDirectory).split(path.sep).join("/");
   if (relative.startsWith("../") || path.isAbsolute(relative)) {

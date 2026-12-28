@@ -1139,12 +1139,14 @@ test.skipIf(!binary).each([
    "[Request interrupted by user for tool use]" ahead of the next message. An
    ordinary operator send to that running turn must leave the call alone and
    reach the model as the next user message. */
-test.skipIf(!binary).each(["legacy", "contained", "contained-seat", "native", "native-adjacent", "native-seat", "native-seat-adjacent", "native-ambiguous"])("installed Claude keeps a running tool call when the operator sends to the busy turn (admission: %s)", async (admission) => {
+test.skipIf(!binary).each(["legacy", "contained", "contained-seat", "native", "native-adjacent", "native-seat", "native-seat-adjacent", "native-ambiguous", "native-ambiguous-transcript"])("installed Claude keeps a running tool call when the operator sends to the busy turn (admission: %s)", async (admission) => {
   const nativeEvidence = admission !== "legacy";
   const enabled = admission.startsWith("native");
   const seat = admission.includes("seat");
   const adjacent = admission.endsWith("adjacent");
-  const ambiguous = admission === "native-ambiguous";
+  const ambiguous = admission.startsWith("native-ambiguous");
+  // The broker can read this transcript, whose records prove both follow-ups.
+  const transcript = admission === "native-ambiguous-transcript";
   const containedSeat = admission === "contained-seat";
   const observations: unknown[] = [];
   const imageBytes = Buffer.from(fixturePng, "base64");
@@ -1196,6 +1198,7 @@ test.skipIf(!binary).each(["legacy", "contained", "contained-seat", "native", "n
   };
   try {
     host = await ClaudeStreamBrokerHost.start({ binary, cwd: directory, nativeQueuedSend: enabled,
+      ...(transcript ? { claudeProjectsDir: path.join(config, "projects") } : {}),
       env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory, XDG_CONFIG_HOME: path.join(directory, "config"),
         LLV_STATE_DIR: path.join(directory, "state"), NODE_ENV: "test" },
       tools: ["Bash"], model: "fixture-model", requestTimeoutMs: ambiguous ? 5_000 : 20_000, deliveryLedger: ledger, readImage: () => imageBytes, readTranscript: () => [],
@@ -1307,6 +1310,15 @@ test.skipIf(!binary).each(["legacy", "contained", "contained-seat", "native", "n
       // when the confirmation budget ends, which the fixture brings forward.
       await wait(() => results.length === 1 && !host!.supportsQueuedSend);
       const followUps = [extra.operationId, quick!.operationId];
+      if (transcript) {
+        await wait(() => followUps.every(id => journal.operationResult(id)?.receipt.status === "delivered"));
+        expect(followUps.map(id => journal.operationResult(id)?.receipt.turnId)).toEqual([incumbent.operationId, incumbent.operationId]);
+        expect(ledger.load(host.identity.sessionId).slice(1).map(row => row.delivered)).toEqual([false, false]);
+        await queue.drain();
+        expect(wireInputs.filter(frame => frame.type === "user")).toHaveLength(3);
+        observe("confirmed from the transcript");
+        return;
+      }
       expect(followUps.map(id => journal.operationResult(id)?.receipt.status)).toEqual(["delivering", "delivering"]);
       const port = host as unknown as { armDeliveryConfirmation(id: string, timeoutMs: number): void;
         pendingDeliveries: Map<string, { timer: ReturnType<typeof setTimeout> | null }> };

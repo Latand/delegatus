@@ -53,7 +53,7 @@ try {
       if (mode === "references-error") throw new Error("references-unavailable");
       return mode !== "references-held";
     },
-    taskReferences: () => mode === "task-held",
+    taskReferences: mode === "task-held" ? () => true : undefined,
     ...(pass ? { mode: "on", cleaner: { id: pass, allowed: () => true, journal: cleanerJournal(pass, "evidence"), processClear: () => true } } : {}),
   });
   process.stdout.write(JSON.stringify(report));

@@ -128,11 +128,12 @@ const viewport: Pick<ReturnPoint, "mode" | "camera" | "focusedPath"> = {
   focusedPath: "/tmp/what-i-was-reading.jsonl",
 };
 
-function mount(fetchFn: typeof fetch, surfaceVisible?: () => boolean, refusalTtlMs?: number): { current: AttentionOffersHandle | null } {
+function mount(fetchFn: typeof fetch, surfaceVisible?: () => boolean, refusalTtlMs?: number, recordsOnly = false): { current: AttentionOffersHandle | null } {
   const box: { current: AttentionOffersHandle | null } = { current: null };
   function Harness() {
     box.current = useAttentionOffers({
-      deviceId: DEVICE,
+      deviceId: recordsOnly ? null : DEVICE,
+      recordsOnly,
       captureViewport: () => viewport,
       fetchFn,
       pollMs: 100_000,
@@ -318,6 +319,29 @@ test("a handoff with nowhere to land closes the request rather than reporting an
   /* The operator pressed a control and the view stayed put; the surface says so
      on the same band a refusal uses. */
   expect(handle.current!.refusal).toEqual({ requestId: "attention_1", reason: "lost-target", state: null });
+});
+
+test.each([false, true])("a refused poll consumes its body without applying the view (records only %s)", async recordsOnly => {
+  let cancelled = false;
+  const response = new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(JSON.stringify(view("offered"))));
+      controller.close();
+    },
+    cancel() { cancelled = true; },
+  }), { status: 503 });
+  const calls: string[] = [];
+  const fetchFn = (async (url: string) => {
+    calls.push(url);
+    return response;
+  }) as unknown as typeof fetch;
+  const handle = mount(fetchFn, undefined, undefined, recordsOnly);
+  await settle();
+  expect(calls).toEqual([recordsOnly ? "/api/attention?records=only" : `/api/attention?deviceId=${DEVICE}`]);
+  expect(response.bodyUsed).toBe(true);
+  expect(cancelled).toBe(false);
+  expect(handle.current!.offer).toBeNull();
+  expect(handle.current!.refusal).toBeNull();
 });
 
 test("a server that cannot be reached is not a refusal", async () => {

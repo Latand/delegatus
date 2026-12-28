@@ -13,7 +13,7 @@ import { hardenedRedact } from "@/lib/view/compactText";
 
 import { MCP_MAX_REQUEST_BODY_BYTES, MCP_MAX_TOOL_INPUT_ELEMENTS } from "../inputLimits";
 import {
-  isMutatingMcpTool, MCP_HTTP_CLIENT_ID, MCP_TOOL_NAMES, mcpTextResultClient, registerViewerMcpTools, viewerMcpInstructions,
+  isMutatingMcpTool, MCP_HTTP_CLIENT_ID, MCP_TOOL_NAMES, mcpTextResultClient, registerViewerMcpTools, TEXT_ONLY_MCP_TOOL_NAMES, viewerMcpInstructions,
   type McpToolName, type McpToolResult, type McpToolService,
 } from "../server";
 import { ACTIONS, ActionRefusal, callAction, isAction, type ActionName, type ActionPorts } from "./actions";
@@ -30,7 +30,8 @@ import { callObserverTool, ObserverRefusal, OBSERVER_TOOL_NAMES, type ObserverPr
  * `delegatus.act` grant adds only the actions in ./actions. An explicit
  * `delegatus.manage` grant serves those and the whole Delegatus MCP registry
  * (`registerViewerMcpTools`), through the same tool service `/api/mcp` uses, so
- * a tool added there appears here. Each call runs as the consenting member
+ * a tool added there appears here. `show_visual` alone does not: it draws in a
+ * Delegatus conversation, and these clients have a window of their own. Each call runs as the consenting member
  * (`McpHttpCaller.oauthMember`): never a conversation or a seat, so tools that
  * need one answer their own refusal; the owner acts with installation reach
  * and any other member within their workspaces (`withWorkspaceMcpFence`).
@@ -151,7 +152,7 @@ function managementInstructions(): string {
   return `${PRODUCT_NAME}, connected through OAuth: every call acts as the person who approved this connection, with their rights `
     + "(the owner everywhere, another member in their workspaces). No conversation or orchestrator seat stands behind these calls, "
     + "so stage and seat tools refuse. Start with list_projects or list_tasks. Mutations take a clientRequestId; repeat the same key to "
-    + `learn what became of a call whose answer was lost.\n\n${viewerMcpInstructions()}`;
+    + `learn what became of a call whose answer was lost.\n\n${viewerMcpInstructions(undefined, false)}`;
 }
 
 function observerServer(principal: ObserverPrincipal, toolSources: ObserverSources, onCall: (name: string, outcome: "ok" | "refused" | "failed", ms: number) => void, manage: boolean, act: boolean): McpServer {
@@ -352,7 +353,7 @@ export async function handleObserverMcpRequest(request: Request): Promise<Respon
       try { service = await viewerService(); }
       catch { denied("service_unavailable"); return refusal(503, -32002, `The ${PRODUCT_NAME} tool service is not available yet; retry the call.`, { "retry-after": "1" }); }
       if (act) registerActions(server, call, tokenHash, service, request.signal);
-      else registerViewerMcpTools(server, managedService(service, call), MCP_TOOL_NAMES,
+      else registerViewerMcpTools(server, managedService(service, call), TEXT_ONLY_MCP_TOOL_NAMES,
         mcpTextResultClient(request.headers.get("user-agent")?.split("/", 1)[0]));
     }
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true, maxRequestBodySize: MCP_MAX_REQUEST_BODY_BYTES });

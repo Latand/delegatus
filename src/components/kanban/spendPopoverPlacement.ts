@@ -21,7 +21,9 @@
  * band between two controls is found where one stands. Header text or a
  * neighbouring card's text is covered only when no place avoids them all; a
  * control never is, unless no place avoids every control, when the place that
- * covers the fewest wins. A place that leaves a line of the card's own text
+ * covers the fewest wins. Before that is accepted, or the card is scrolled, the
+ * compact bubble is also tried at the exact width of the gaps the controls
+ * above the card leave (see `spendGaps`). A place that leaves a line of the card's own text
  * cut at its edge is widened or lowered to take the whole line. The geometry
  * is pure so a test can drive it with boxes; the page supplies the text and
  * control boxes it measured.
@@ -38,7 +40,11 @@ export interface SpendPlacementInput {
   avoid?: readonly Box[];
   /** Whether the bubble has a compact arrangement to offer when its normal one is taller than the room. */
   compactable?: boolean;
+  /** Gaps above the card, from `spendGaps`: the compact bubble is offered at exactly their width too. */
+  gaps?: readonly SpendGap[];
 }
+/** A gap between controls above the card, held from the card's left edge so it moves with the card. */
+export interface SpendGap { left: number; width: number }
 /** A place's name: «over» is the first choice, the others say how they differ; a compact place ends in «-compact». */
 export type SpendKind = string;
 /** `maxWidth` is what the bubble is asked to take; `width` and `height` are what it measured at that. */
@@ -59,6 +65,9 @@ const SWEEP_PX = 8;
 const TOUCH = 5 * EDGE;
 /** What a compact place's name ends in. */
 export const COMPACT_SUFFIX = "-compact";
+/** What the name of a place fitted to a gap begins with. */
+const GAP_PREFIX = "above-gap-";
+export const inGap = (kind: SpendKind) => kind.startsWith(GAP_PREFIX);
 
 /** Area of the overlap of two boxes. */
 export function overlapArea(a: Box, b: Box): number {
@@ -177,6 +186,8 @@ export function spendCandidates(input: SpendPlacementInput, measure: (maxWidth: 
       /* The same below the card. */
       along(card.left - width + TOUCH, card.right - TOUCH).forEach((x, step) => place(`below-at-${step}`, x, card.bottom, w));
     }
+    /* Above the card, as wide as a gap the controls there leave. */
+    if (compact) for (const gap of input.gaps ?? []) place(`${GAP_PREFIX}${gap.left}`, card.left + gap.left, card.top, gap.width, false, true);
     /* Beside the card, slid down it: between two rows of the neighbouring column's controls there is room a fixed place misses. */
     for (const [name, space, edge, anchorRight] of [["right", right, card.right, false], ["left", left, card.left, true]] as const) {
       for (const w of widthsIn(space)) {
@@ -204,6 +215,32 @@ export function spendCandidates(input: SpendPlacementInput, measure: (maxWidth: 
   /* Nothing fits whole: keep out of the seat all the same, and run past the board's far edge. */
   const rest = [...compact, ...normal].filter(c => (input.avoid ?? []).every(box => overlapArea(boxOf(c), box) === 0));
   return rest.length ? rest : [...compact, ...normal];
+}
+
+/**
+ * The gaps above the card that `obstacles` leave free, for each height the
+ * compact places measured. The widths of COMPACT_LADDER step over a gap that is
+ * a few pixels narrower than one of them and still wide enough for the rows, so
+ * a caller that found no clean place offers the bubble at these widths too.
+ */
+export function spendGaps(candidates: readonly SpendCandidate[], obstacles: readonly Box[], frame: SpendFrame): SpendGap[] {
+  const { card, area } = frame;
+  const heights = new Set(candidates.filter(c => c.kind.endsWith(COMPACT_SUFFIX)).map(c => c.height));
+  const gaps = new Map<string, SpendGap>();
+  for (const height of [...heights].sort((a, b) => a - b)) {
+    const top = clamp(card.top - height, area.top, area.bottom - height);
+    const band = { left: area.left, top, right: area.right, bottom: top + height };
+    const blocking = obstacles.filter(box => overlapArea(band, box) > 0).sort((a, b) => a.left - b.left);
+    let from = area.left;
+    for (const until of [...blocking, { left: area.right, right: area.right }]) {
+      const left = Math.ceil(from - card.left);
+      const width = Math.floor(until.left - card.left) - left;
+      const touches = left < card.right - card.left - TOUCH && left + width > TOUCH;
+      if (touches && width >= COMPACT_MIN_WIDTH && width <= COMPACT_MAX_WIDTH) gaps.set(`${left}:${width}`, { left, width });
+      from = Math.max(from, until.right);
+    }
+  }
+  return [...gaps.values()];
 }
 
 export interface WindowText {

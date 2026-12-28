@@ -911,8 +911,9 @@ test.each([
   const outage = scenario.startsWith("transcript-outage");
   const invalidated = scenario === "reservation-threshold" || scenario === "reservation-unbound";
   const stillborn = scenario === "stillborn" || scenario === "dead-lineage";
-  const noSpare = scenario === "no-candidate" || scenario === "unattributed-no-spare" || scenario === "transcript-outage-no-spare";
+  // A fallback-only account with room never takes a seat, so this one parks too.
   const fallbackOnly = kind === "project" && scenario === "weekly";
+  const noSpare = fallbackOnly || scenario === "no-candidate" || scenario === "unattributed-no-spare" || scenario === "transcript-outage-no-spare";
   const manualFrozen = scenario.startsWith("manual-frozen");
   // The spawn admission reserves the launch, then its late guard refuses and
   // hands back dispatch custody with nothing queued (aged: on every replay).
@@ -957,7 +958,7 @@ test.each([
       sample(best!, noSpare || fallbackOnly || scenario === "partial-wait" ? 100 : 15, 85, (scenario === "stale-spares" || lateCut) ? NOW - 10 * MINUTE : NOW),
       sample(alternate!, 40, scenario === "no-candidate" || fallbackOnly ? 100 : noSpare || scenario === "partial-wait" ? 95 : 10,
         (scenario === "stale-spares" || lateCut) ? NOW - 10 * MINUTE : NOW),
-      sample(reserve!, bound && !noSpare && !waitForSpare ? 0 : 100, 10),
+      sample(reserve!, bound && (fallbackOnly || !noSpare) && !waitForSpare ? 0 : 100, 10),
       sample(outside!, bound ? 0 : 100, 10),
       // Every account must be known exhausted before a reset can be named.
       scenario === "no-candidate" ? sample(aged!, 0, 100) : sample(aged!, 0, 0, NOW - 10 * MINUTE),
@@ -1187,7 +1188,20 @@ test.each([
         return;
       }
       expect(orchestratorSeatFor(project).pending?.intent).toMatchObject({ clientRequestId: strandedKey, error: null });
+      // The target's session reset passes after its last reading, so its room
+      // is unknown and nothing is dispatched. The reservation, the unanswered
+      // request and the queued input all wait for the next reading.
       setSystemTime(NOW + MINUTE);
+      await tick();
+      expect(strandedCalls).toHaveLength(2);
+      expectWaiting("No allowed account has verified capacity below 95%", true);
+      expect(registry.spawnReceiptForClientAttempt(strandedKey)).toMatchObject({ state: "starting", error: null });
+      expect(orchestratorSeatFor(project).pending?.intent).toMatchObject({ clientRequestId: strandedKey, error: null });
+      expect(readSeatQuotaObligation(project)?.state).toBe("owed");
+      expect(registry.heldDeliveryById(queued.id)?.state).toBe("assigned");
+      const reread = sample(alternate!, 40, 0, NOW + MINUTE);
+      reread.limits!.session!.resetsAt = (NOW + 61 * MINUTE) / 1000;
+      registry.recordQuotaObservations([reread]);
       await tick();
       // Inside the bound the tick replays its own key, which re-admits the
       // target and is refused again; nothing retires the reservation.
@@ -1345,7 +1359,7 @@ test.each([
       }
       return;
     }
-    const target = scenario === "manual" || scenario === "manual-cut" || manualFrozen ? best : fallbackOnly ? reserve : alternate;
+    const target = scenario === "manual" || scenario === "manual-cut" || manualFrozen ? best : alternate;
     const failedManual = scenario === "manual-failed" || scenario === "manual-cut-failed";
     if (failedManual) {
       const failed = orchestratorSeatFor(project).history.find(({ seat }) => seat.intent.clientRequestId === "fixture-manual-rotation");

@@ -1,3 +1,5 @@
+import { fakeAudioSession } from "@/test-helpers/audioSession";
+import { configureLockScreenForTests, playCue, resetAppAudioForTests, unlockAudioOnGesture } from "@/lib/audio/app";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -92,6 +94,47 @@ async function setRange(node: HTMLInputElement, value: string) {
     props.onChange({ target: node, currentTarget: node });
   });
 }
+
+test("audio session of the first touch, repeated menu opens, cue and mute", async () => {
+  const { session, changes, restore } = fakeAudioSession();
+  const starts: string[] = [];
+  let elements = 0;
+  Object.defineProperty(dom.navigator, "userAgent", { configurable: true, value: "iPhone" });
+  Object.assign(dom, { AudioContext: class {
+    state = "suspended";
+    constructor() { starts.push("create " + session.type); }
+    async resume() { starts.push("resume " + session.type); }
+  } });
+  configureLockScreenForTests({ hidden: () => false, createElement: () => { elements++; return null; } });
+  const stop = unlockAudioOnGesture();
+  try {
+    await render();
+    const tap = () => window.dispatchEvent(new dom.Event("pointerdown") as never);
+    tap();
+    expect(starts).toEqual(["create ambient", "resume ambient"]);
+    await openPanel();
+    expect(find("cue-volume")).toBeTruthy();
+    expect(session.type).toBe("ambient");
+    const count = starts.length;
+    playCue({ cue: "step", eventId: "preview", preview: true });
+    expect(starts.slice(count)).toEqual(["resume ambient"]);
+    await openPanel();
+    expect(find("cue-volume")).toBeNull();
+    await click(host.querySelector("button[aria-pressed]")!);
+    tap();
+    await openPanel();
+    expect(find("cue-volume")).toBeTruthy();
+    expect(playCue({ cue: "step", eventId: "muted", preview: true })).toBe("disabled");
+    expect(changes).toEqual(["auto", "ambient"]);
+    expect(elements).toBe(0);
+  } finally {
+    stop();
+    resetAppAudioForTests();
+    Reflect.deleteProperty(dom, "AudioContext");
+    Reflect.deleteProperty(dom.navigator, "userAgent");
+    restore();
+  }
+});
 
 describe("the master switch governs all product audio", () => {
   test("muting and unmuting is written to this device only", async () => {

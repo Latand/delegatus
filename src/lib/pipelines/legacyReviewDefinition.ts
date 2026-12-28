@@ -55,6 +55,8 @@ export type LegacyReviewConversionContext = {
   graphError?: (stages: PipelineStage[]) => string | null;
   /** The registry the fix stage's runtime resolves against; the install's own by default. */
   roleLookup?: PipelineRoleLookup | null;
+  /** The project whose role rows the fix stage reads. */
+  project?: string;
 };
 
 export type LegacyReviewRefusalCode =
@@ -257,7 +259,7 @@ export function previewLegacyReviewConversion(
     role: fixerRole(source),
     ...(source.access !== undefined ? { access: source.access } : {}),
   };
-  const resolved = resolvePipelineRole(fixerInput, "run", context.roleLookup === undefined ? pipelineRoleLookup : context.roleLookup);
+  const resolved = resolvePipelineRole(fixerInput, "run", context.roleLookup === undefined ? pipelineRoleLookup : context.roleLookup, context.project);
   if (!resolved.role) {
     refusals.push({ code: "fixer-role", message: `the fix stage's role does not resolve: ${resolved.error ?? "unknown error"}` });
     return refuse(stageId, reviewLimit, candidateIds);
@@ -415,12 +417,13 @@ export function convertNewLegacyReviewStages(
   preserved: ReadonlyMap<string, PipelineStage> | undefined,
   graphError: (stages: PipelineStage[]) => string | null,
   roleLookup?: PipelineRoleLookup | null,
+  project = "",
 ): { stages: PipelineStage[] } & NewLegacyReviewOutcome {
   let current = stages;
   const outcome: NewLegacyReviewOutcome = { convertedStages: [], legacyReview: [] };
   const added = stages.filter((stage) => isLegacyReviewLoopStage(stage) && !preserved?.has(stage.id)).map((stage) => stage.id);
   for (const stageId of added) {
-    const preview = previewLegacyReviewConversion({ stages: current, runs: [] }, { stageId }, { graphError, ...(roleLookup !== undefined ? { roleLookup } : {}) });
+    const preview = previewLegacyReviewConversion({ stages: current, runs: [] }, { stageId }, { graphError, project, ...(roleLookup !== undefined ? { roleLookup } : {}) });
     if (preview.ok) {
       current = preview.stages;
       outcome.convertedStages.push({ reviewer: stageId, fixer: preview.fixerStageId });

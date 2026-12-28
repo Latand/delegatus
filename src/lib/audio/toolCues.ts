@@ -37,13 +37,11 @@ function requestFor(event: ToolEvent, conversation: string, pan: number): CueReq
   return { cue: "typing", eventId: `tool:${conversation}:${event.id}`, pan };
 }
 
-/** Walks every tool event in one feed snapshot, folded command groups
-    included: the live trailing group is where an active call usually sits. */
+/** Walks every tool event in one feed snapshot. */
 function eachToolEvent(items: readonly FeedEntry[], visit: (event: ToolEvent) => void): void {
   for (const entry of items) {
     const item = entry.item;
     if (item.kind === "tool") visit(item);
-    else if (item.kind === "cmd-group") for (const call of item.calls) visit(call);
   }
 }
 

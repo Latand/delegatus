@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { HeldDelivery } from "@/lib/accounts/migration/contracts";
 import { deliveryRequestDigest, type DeliveryOperationOwner } from "@/lib/agent/registry";
 import { defaultRegistrySqliteFilename, resolveRegistryBackend } from "@/lib/agent/registryBackendIdentity";
-import type { RuntimeOperationReceipt, RuntimeSendCommand } from "./contracts";
+import { pristineJournalAdmission, type RuntimeOperationReceipt, type RuntimeSendCommand } from "./contracts";
 import { runtimeJournalPath } from "./deploymentLedger";
 import { canonicalNativeQueueProof, handOffRequestText, type NativeQueueRecord } from "./nativeQueueContracts";
 import { sameMessageOrigin } from "./messageOrigin";
@@ -133,8 +133,18 @@ export function withOperatorJournal<T>(filename: string, read: (facts: (owner: D
         if (receipt.status === "rejected" && receipt.revision === 1 && row.effect === null
           && (!send || receipt.deliveryUnverified === false))
           return { refusal: "rejected" };
-        if (receipt.revision === 2 && receipt.status === "failed" && receipt.reason === SEND_LOST_REASON
-          && row.effect === "completed" && row.initial) {
+        if (receipt.status === "failed" && receipt.reason === SEND_LOST_REASON && row.effect === "completed" && row.initial) {
+          if (receipt.revision === 3 && kind === "send") {
+            // Verify the sole intervening event independently of the final reason.
+            const wait = journal.query<{ payload_json: string }, [string, string]>(`
+              SELECT payload_json FROM events WHERE scope = ? AND revision = 2 AND operation_id = ?
+                AND kind = 'receipt' AND producer_kind = 'runtime-effect'
+            `).get(`operation:${id}`, id);
+            if (!wait) return { closed: true };
+            const prior: RuntimeOperationReceipt = JSON.parse(wait.payload_json);
+            if (prior.revision !== 2 || prior.operationId !== id || prior.conversationId !== receipt.conversationId
+              || prior.admittedAt !== receipt.admittedAt || !pristineJournalAdmission(prior)) return { closed: true };
+          } else if (receipt.revision !== 2) return { closed: true };
           const first: RuntimeOperationReceipt = JSON.parse(row.initial);
           if (first.revision === 1 && first.admittedAt === receipt.admittedAt && first.operationId === id && first.conversationId === receipt.conversationId && first.kind === kind
             && first.idempotencyKey === receipt.idempotencyKey && (first.status === "pending" || first.status === "queued")

@@ -10,6 +10,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createViewerMcpServer } from "./server";
 import { viewerMcpBindings, productionDomainDependencies } from "./bindings";
 import { openOwnerServiceTools } from "../externalRelay/ownerServiceTools";
+import { prepareInboundMedia } from "../externalRelay/mediaInput";
 import { createToolResultMedia } from "../externalRelay/toolResultMedia";
 import { ownerRequest } from "../externalRelay/toolLoop.fixture";
 import { destinationRelay, destinationTarget } from "../externalRelay/ownerDestination.fixture";
@@ -21,7 +22,7 @@ import path from "node:path";
 const mediaRef = (i = 1) => `media_${i.toString(16).padStart(32, "0")}`;
 const clock = Date.parse("2026-10-19T12:00:00Z");
 
-async function mediaSession(clientName = "codex-mcp-client", change: Record<string, unknown> = {}, count = 1, downloadFailure: boolean | string = false, options: { deadlineMs?: number; waitDownload?: Promise<void>; downloadStarted?: () => void; paddedImage?: boolean; firstUnavailable?: boolean; nativeContext?: boolean; nativeAttribution?: boolean; seedCase?: keyof typeof avatarSeeds.examples; expireBeforeSerialization?: boolean; unbindBeforeSerialization?: boolean; forwarded?: boolean } = {}) {
+async function mediaSession(clientName = "codex-mcp-client", change: Record<string, unknown> = {}, count = 1, downloadFailure: boolean | string = false, options: { deadlineMs?: number; waitDownload?: Promise<void>; downloadStarted?: () => void; paddedImage?: boolean; firstUnavailable?: boolean; declaredAlbum?: boolean; mapMedia?: (items: Record<string, unknown>[], args: Record<string, unknown>) => unknown[]; nativeContext?: boolean; nativeAttribution?: boolean; seedCase?: keyof typeof avatarSeeds.examples; expireBeforeSerialization?: boolean; unbindBeforeSerialization?: boolean; forwarded?: boolean } = {}) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "owner-mcp-media-"));
   let png = await (await import("sharp")).default({ create: { width: 2, height: 3, channels: 3, background: "red" } }).png().toBuffer();
   if (options.paddedImage) png = Buffer.concat([png, Buffer.alloc(1024 * 1024 - png.length)]);
@@ -29,6 +30,8 @@ async function mediaSession(clientName = "codex-mcp-client", change: Record<stri
   const readTool = sample ? "get_profile_photo" : "get_media";
   let now = clock, downloads = 0, allowed = true;
   let ackWait: Promise<void> | undefined, ackEntered: (() => void) | undefined;
+  const photo = (index: number) => ({ ref: mediaRef(index), kind: "photo" as const, availability: "ready" as const,
+    mime_type: "image/png", byte_size: png.length, expires_at: "2026-10-19T12:10:00Z" });
   const posts: Record<string, unknown>[] = [];
   const relayServer = await startTestRelay(async (req, body) => {
     if (req.url?.includes("/media/")) {
@@ -38,10 +41,12 @@ async function mediaSession(clientName = "codex-mcp-client", change: Record<stri
     }
     const call = body as Record<string, unknown>; posts.push(call);
     if (sample && call.tool !== readTool) return { body: { ...sample.result, call_id: call.call_id, tool: call.tool } };
+    const args = call.arguments as Record<string, unknown>;
+    const items = Array.from({ length: count }, (_, i) => ({ ...photo(i + 1), ...change,
+      ...(options.firstUnavailable && i === 0 ? { availability: "missing" } : {}) })).map(item => change.frame ? { file: item } : item);
     return { body: { call_id: call.call_id, tool: call.tool, status: "ok", effect: call.tool === readTool ? "read" : "action",
       truncated: false, replayed: false, delivered: false, calls_remaining: 16 - posts.length,
-      output: (call.arguments as Record<string, unknown>)?.longOutput ? "\\".repeat(15_900) : call.tool === readTool ? JSON.stringify({ ...(sample?.avatar_result ?? {}), [change.frame ? "selected_frames" : "media"]: Array.from({ length: count }, (_, i) => ({ ref: mediaRef(i + 1), kind: "photo",
-        availability: "ready", mime_type: "image/png", byte_size: png.length, expires_at: "2026-10-19T12:10:00Z", ...change, ...(options.firstUnavailable && i === 0 ? { availability: "missing" } : {}) })).map(item => change.frame ? { file: item } : item) }) : "Generated" } };
+      output: args?.longOutput ? "\\".repeat(15_900) : call.tool === readTool ? JSON.stringify({ ...(sample?.avatar_result ?? {}), [change.frame ? "selected_frames" : "media"]: options.mapMedia?.(items, args) ?? items }) : "Generated" } };
   });
   const request = ownerRequest("mcp_media");
   const { richRequest } = await import("../externalRelay/rich.fixture");
@@ -52,8 +57,13 @@ async function mediaSession(clientName = "codex-mcp-client", change: Record<stri
   const target = destinationTarget(request.target_id, true);
   const relay = { ...destinationRelay([target]), api_base: `${relayServer.origin}/v1` };
   const abort = new AbortController();
-  const media = createToolResultMedia(relay, request, directory, { signal: abort.signal, deadlineAt: clock + (options.deadlineMs ?? 600_000), now: () => now,
-    authorize: () => { if (!allowed) throw new Error("revoked"); } });
+  if (options.declaredAlbum) {
+    request.input.conversation.find(message => message.id === request.input.respond_to)!.media = Array.from({ length: 10 }, (_, i) => photo(i + 11));
+  }
+  const downloadOptions = { signal: abort.signal, deadlineAt: clock + (options.deadlineMs ?? 600_000), now: () => now,
+    authorize: () => { if (!allowed) throw new Error("revoked"); } };
+  const inbound = options.declaredAlbum ? await prepareInboundMedia(relay, request, directory, downloadOptions) : undefined;
+  const media = createToolResultMedia(relay, request, directory, downloadOptions, inbound);
   const adapter = openOwnerServiceTools(relay, target, request, [], { signal: abort.signal, deadlineAt: clock + 600_000, ack: async () => { ackEntered?.(); await ackWait; return true; }, lose: () => {} },
     { now: () => now }, () => allowed, media);
   adapter.bindConversation("conversation_media");
@@ -140,9 +150,66 @@ test("real binding caps an answer and request at ten attempts, including cached 
   try {
     const result = await f.call();
     expect((result.content as { type: string }[]).filter(item => item.type === "image")).toHaveLength(10);
-    expect(JSON.stringify(result)).toContain("too_large");
+    expect(JSON.stringify(result)).toContain("image count");
+    expect(JSON.stringify(result)).not.toContain("too_large");
     expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(14 * 1024 * 1024);
     await f.call("get_media", { page: 2 }); expect(f.downloads()).toBe(10);
+  } finally { await f.close(); }
+});
+
+test.each(["missing", "too_large"])("a ref-less %s before ten ready photos still exhausts the request allowance", async availability => {
+  const f = await mediaSession("sdk-client", {}, 11, false, {
+    mapMedia: (items, args) => args.page === 2 ? [items[10], items[0]]
+      : args.page === 3 ? [items[9], items[9]] : [{ kind: "photo", availability }, ...items.slice(0, 10)],
+  });
+  try {
+    const read = async (page: number) => {
+      const reply = await f.call("get_media", { page });
+      return JSON.parse((reply.content as { text: string }[])[0]!.text).results[0];
+    };
+    const first = await read(1);
+    expect(first.media_notes).toEqual([`Image unavailable: ${availability}.`, ...Array(9).fill("Image attached."), expect.stringContaining("image count")]);
+    expect(first.media_images).toEqual(Array.from({ length: 9 }, (_, i) => ({ ref: mediaRef(i + 1), image_index: i })));
+    expect(f.downloads()).toBe(9);
+    expect(f.media.seedRefs.has(mediaRef(10))).toBe(false);
+    const next = await read(2);
+    expect(next.media_notes).toEqual([expect.stringContaining("request_image_limit"), "Image attached."]);
+    expect(next.media_images).toEqual([{ ref: mediaRef(1), image_index: 0 }]);
+    expect(f.downloads()).toBe(9);
+    expect(f.media.seedRefs.has(mediaRef(11))).toBe(false);
+    const repeated = await read(3);
+    expect(repeated.media_notes).toEqual(["Image attached.", "Image attached."]);
+    expect(repeated.media_images).toEqual(Array(2).fill({ ref: mediaRef(10), image_index: 0 }));
+    expect(f.downloads()).toBe(10);
+    expect(f.media.seedRefs.has(mediaRef(10))).toBe(true);
+  } finally { await f.close(); }
+});
+
+test("fresh and cached MCP batches explain the preview cap and keep omitted seeds available", async () => {
+  const f = await mediaSession("sdk-client", {}, 11, false, {
+    declaredAlbum: true,
+    mapMedia: (items, args) => args.page === 1 ? [items[10], ...items.slice(0, 9)] : [items[9]],
+  });
+  try {
+    const calls = [1, 2].map(page => ({ tool: "get_media", arguments: { page } }));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const reply = await f.client.callTool({ name: "relay_service_tools", arguments: { op: "call", calls } });
+      const content = reply.content as { type: string; text: string }[];
+      expect(content.filter(block => block.type === "image")).toHaveLength(10);
+      const [album, last] = JSON.parse(content[0]!.text).results;
+      expect(album.media_notes).toEqual(["Image supplied as inbound media.", ...Array(9).fill("Image attached.")]);
+      expect(album.media_images).toEqual([11, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((id, image_index) => ({ ref: mediaRef(id), image_index })));
+      expect(last.media_images).toEqual([]);
+      expect(last.media_notes).toEqual(["Image preview omitted: maximum 10 previews per answer."]);
+      expect(f.media.seedRefs.has(mediaRef(10))).toBe(true);
+    }
+    expect(f.posts).toHaveLength(2);
+    const smaller = await f.call("get_media", { page: 3 });
+    expect(smaller.content).toHaveLength(2);
+    expect(JSON.parse((smaller.content as { text: string }[])[0]!.text).results[0]).toMatchObject({
+      media_images: [{ ref: mediaRef(10), image_index: 0 }], media_notes: ["Image attached."],
+    });
+    expect(f.downloads()).toBe(20);
   } finally { await f.close(); }
 });
 
@@ -170,6 +237,34 @@ test("cached image answers respect current expiry", async () => {
   const f = await mediaSession();
   try { await f.call(); f.advance(); expect((await f.call()).content).toHaveLength(1); }
   finally { await f.close(); }
+});
+
+test("cached MCP replies retain sibling refusals and overflow when one preview expires during the lease", async () => {
+  const f = await mediaSession("sdk-client", {}, 2, false, {
+    mapMedia: ([first, second]) => [
+      { kind: "photo", availability: "missing", reason: "request_image_limit" },
+      { ...first, expires_at: new Date(clock + 100).toISOString() },
+      { kind: "photo", availability: "too_large" }, second,
+      ...Array(7).fill({ kind: "photo", availability: "missing" }),
+    ],
+  });
+  try {
+    const initial = await f.call();
+    expect(initial.content).toHaveLength(3);
+    const before = JSON.parse((initial.content as { text: string }[])[0]!.text).results[0];
+    expect(before.media_notes).toEqual([
+      expect.stringContaining("request_image_limit"), "Image attached.", "Image unavailable: too_large.", "Image attached.",
+      ...Array(6).fill("Image unavailable: missing."), expect.stringContaining("image count"),
+    ]);
+    f.advance(200);
+    const cached = await f.call();
+    expect(cached.content).toHaveLength(2);
+    const after = JSON.parse((cached.content as { text: string }[])[0]!.text).results[0];
+    expect(after.media_images).toEqual([{ ref: mediaRef(2), image_index: 0 }]);
+    expect(after.media_notes).toEqual(before.media_notes.with(1, "Image unavailable: media_unavailable."));
+    expect(f.posts).toHaveLength(1);
+    expect(f.downloads()).toBe(2);
+  } finally { await f.close(); }
 });
 
 test("video frames are visible but explicitly refused as image seeds", async () => {

@@ -22,7 +22,10 @@ type PipelinePorts = import("@/lib/pipelines/engine").PipelinePorts;
 type SpawnInput = Parameters<PipelinePorts["spawnAgent"]>[0];
 
 registerPipelineTick(async () => {});
-afterAll(() => fs.rmSync(process.env.LLV_STATE_DIR!, { recursive: true, force: true }));
+afterAll(async () => {
+  await (await import("@/lib/links/taskPageWorker")).shutdownTaskPageWorker();
+  fs.rmSync(process.env.LLV_STATE_DIR!, { recursive: true, force: true });
+});
 
 const HEAD = "48c739bbcc87b3244aee7fb0e2d1b3f8e312548f";
 const PROJECT = "role-memory-trial";

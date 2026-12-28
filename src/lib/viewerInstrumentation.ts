@@ -159,6 +159,7 @@ interface CurrentReleaseControllerLoaders {
   loadVoiceTimers?: () => Promise<{ startVoiceTimers: () => void }>;
   loadSelfUpdateAuto?: () => Promise<{ startSelfUpdateAuto: () => Promise<void> | void }>;
   loadCloudEnvironmentController?: () => Promise<{ startCloudEnvironmentController: () => void }>;
+  loadProjectStart?: () => Promise<{ startProjectController: () => void }>;
 }
 
 interface ViewerRuntimeActivationSteps {
@@ -523,6 +524,7 @@ export async function startCurrentReleaseControllers(
     loadVoiceTimers: () => import("@/lib/voiceCompanion/voiceTimersServer"),
     loadSelfUpdateAuto: () => import("@/lib/selfUpdate/auto"),
     loadCloudEnvironmentController: () => import("@/lib/projects/cloudEnvironmentController"),
+    loadProjectStart: () => import("@/lib/projects/start"),
   },
   options: { beforeSeatTick?: Promise<unknown>; onStep?: () => void } = {},
 ): Promise<void> {
@@ -556,6 +558,8 @@ export async function startCurrentReleaseControllers(
   }
   const { startFlowPipelineController } = await loaded(loaders.loadFlowPipelineController());
   startFlowPipelineController();
+  try { (await loaded(loaders.loadProjectStart?.()))?.startProjectController(); }
+  catch { console.error("[project start] controller unavailable"); }
   try { (await loaded(loaders.loadCloudEnvironmentController?.()))?.startCloudEnvironmentController(); }
   catch { console.error("[cloud environments] preparation controller unavailable"); }
   /* The shared Telegram connector dies with the viewer container it is a child
@@ -1436,6 +1440,9 @@ export async function registerViewerRuntime(): Promise<void> {
                 () => adoptStructuredHostsAtStartup({ assertActive: assertStartupActive, signal: startupAbort.signal, deploymentHandoff: handoff }),
                 console.error, { waitUntilReady: true, signal: startupAbort.signal },
               );
+              void import("@/lib/runtime/structuredDeliveryController")
+                .then(({ reconcileOlderFailedDeliveries }) => reconcileOlderFailedDeliveries(assertStartupActive))
+                .catch(error => console.error("[structured hosts] historical delivery reconciliation failed", error));
             });
             void startup.catch((error) => console.error("[structured hosts] background startup aborted", error));
           }

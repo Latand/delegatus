@@ -396,4 +396,17 @@ export const PHONE_VOICE_CSS = `
 .pvc-row[data-tone="primary"] svg { color: inherit; }
 .pvc-slot { position: absolute; width: 52px; height: 52px; border-radius: 50%; border: 2px dashed color-mix(in srgb, var(--color-accent) 70%, transparent); background: color-mix(in srgb, var(--color-accent) 10%, transparent); pointer-events: none; }
 .pvc-slot[data-near] { border-style: solid; background: color-mix(in srgb, var(--color-accent) 24%, transparent); }
+/* In the conversation's row over the field: no box, no shadow, nothing over the page. */
+.pvc-docked, .pvc-sheet { position: static; transform: none; will-change: auto; pointer-events: auto; }
+.pvc-docked { display: flex; flex: 1 1 0; min-width: 0; }
+.pvc-docked > button { display: inline-flex; align-items: center; gap: 8px; min-width: 44px; max-width: 100%; height: 44px; padding: 0 8px 0 0; border: 0; background: none; color: var(--color-secondary); cursor: pointer; }
+.pvc-face { flex: none; position: relative; display: inline-flex; width: 30px; height: 30px; align-items: center; justify-content: center; }
+.pvc-docked .pvc-dot { width: 10px; height: 10px; border-color: var(--color-canvas); }
+.pvc[data-phase="offline"]:not([data-starting]).pvc-docked .pvc-dot { display: none; }
+.pvc-said { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-ui); line-height: 18px; text-align: left; }
+.pvc-docked[data-voice-said="notice"] .pvc-said { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; color: var(--color-primary); }
+.fld-top[data-grip] .pvc-said { display: none !important; }
+@media (max-width: 359px) { .pvc-docked:not([data-voice-said="notice"]) .pvc-said { display: none; } }
+.pvc-sheet > .pvc-status { padding: 0 16px 6px; }
+.pvc-sheet > .pvc-mic { padding: 0 16px 6px; }
 `;

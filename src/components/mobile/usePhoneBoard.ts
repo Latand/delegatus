@@ -9,12 +9,16 @@ import type { SeatRefs } from "@/lib/tasks/groupHide";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { TaskWorkflowProjection } from "@/components/tasks/taskWorkflowModel";
 
+import { useOpenedOlderTasks } from "./phoneOpenedOlder";
+
 /*
  * The phone's board model, read by the status columns (#2072 slice 4) and the
  * task screen (slice 5) alike: the desktop's bands (`useBands`) and model
  * (`buildKanbanModel`) over the stored tasks with this device's edits drawn
  * ahead of the poll. A task opened from a card is the same card on its
  * screen: the same pipelines, members and earlier attempts, in the same order.
+ * An older finished task opened from the Hidden tasks sheet stands as its card
+ * on both, for this document (`phoneOpenedOlder`).
  */
 
 /** The desktop's optimistic task mutations, one set the phone's screens share
@@ -45,10 +49,11 @@ export function usePhoneBoardModel(input: PhoneBoardInput, mutations: Pick<TaskM
      ages, and a per-second clock would rebuild every card each tick. */
   const modelNow = Math.floor(input.now / 15) * 15;
   const { pipelines, files, flows, seatRefs, cardFilter } = input;
+  const opened = useOpenedOlderTasks(input.project);
   const buildKanbanModel = useMemo(() => createKanbanModel(), []);
   const model = useMemo(
-    () => buildKanbanModel({ bands, tasks: allTasks, pipelines, projection, files, flows, statusOverrides: statuses, seat: seatRefs, cardFilter, now: modelNow }),
-    [buildKanbanModel, bands, allTasks, pipelines, projection, files, flows, statuses, seatRefs, cardFilter, modelNow],
+    () => buildKanbanModel({ bands, tasks: allTasks, pipelines, projection, files, flows, statusOverrides: statuses, seat: seatRefs, cardFilter, opened, now: modelNow }),
+    [buildKanbanModel, bands, allTasks, pipelines, projection, files, flows, statuses, seatRefs, cardFilter, opened, modelNow],
   );
   return { model, projection, allTasks, modelNow };
 }

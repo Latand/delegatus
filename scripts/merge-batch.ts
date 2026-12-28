@@ -3,9 +3,10 @@ import { execFileSync, spawn } from "node:child_process";
 import { closeSync, fsyncSync, existsSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync, renameSync, mkdirSync, rmSync, unlinkSync, lstatSync, rmdirSync, symlinkSync } from "node:fs";
 import { openGateRecording, publishGateExit } from "./gate-wait";
 import { GATE_CHECK_ROOT_ENV } from "../src/lib/runtime/gateCheckRecord";
+import { cpuPriorityFromEnv } from "../src/lib/runtime/cpuPriority";
 import { configuredGateLockDirectory } from "../src/lib/runtime/cpuAdmission";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { MERGE_BATCH_BRANCH_PREFIX, mergeBatchTitle } from "../src/lib/forge/mergeBatchTitle";
 import { recordWorktreeProvenance } from "../src/lib/pipelines/worktreeProvenance";
@@ -536,12 +537,18 @@ function gateCannotRun(gate: Gate, result: CommandResult): boolean {
 
 export const commandRunner: CommandRunner = (cwd, args, env = process.env) => new Promise((done, reject) => {
   const child = spawn(args[0]!, args.slice(1), { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
-  let output = "";
-  const append = (chunk: Buffer) => { output = (output + chunk.toString()).slice(-1024 * 1024); };
-  child.stdout.on("data", append);
-  child.stderr.on("data", append);
+  let output = "", stdout = "";
+  const append = (current: string, chunk: Buffer) => (current + chunk.toString()).slice(-1024 * 1024);
+  // Keep the combined log for failures and gates. A gh warning can split
+  // even a single URL or JSON document across stdout chunks.
+  const github = args[0] === "gh";
+  child.stdout.on("data", chunk => {
+    output = append(output, chunk);
+    if (github) stdout = append(stdout, chunk);
+  });
+  child.stderr.on("data", chunk => { output = append(output, chunk); });
   child.on("error", reject);
-  child.on("close", (code) => done({ code: code ?? 1, output }));
+  child.on("close", code => done({ code: code ?? 1, output: github && code === 0 ? stdout : output }));
 });
 
 /** Every gate command runs inside one machine-wide slot, CPU-pressure
@@ -591,6 +598,15 @@ function prepareCorpusPath(cwd: string, path: string, createdDirectories: string
   return current;
 }
 
+function batchReference(repository: string, url: string) {
+  const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)$/.exec(url);
+  const number = Number(match?.[2]);
+  if (match?.[1]?.toLowerCase() !== repository.toLowerCase() || !Number.isSafeInteger(number)) {
+    throw new Error("Invalid batch PR URL");
+  }
+  return { number, url: `https://github.com/${repository}/pull/${number}` };
+}
+
 const PR_FIELDS = "number,title,body,state,isDraft,baseRefName,headRefOid,headRefName,headRepository,reviewDecision";
 const BATCH_FIELDS = "number,url,state,baseRefName,headRefName,headRefOid,mergeStateStatus,statusCheckRollup,mergeCommit,reviewDecision";
 
@@ -629,7 +645,9 @@ function reviewVotes(decision: unknown, raw: string, head?: string) {
 // Private projection of the seat's project-scoped reads. An explicit empty
 // owner differs from a missing lookup. Never infer a review from queue state.
 type LaneAttempt = { state: string; verdict: string | null; provenance?: string | null };
+type MergeHolder = NonNullable<import("../src/lib/pipelines/types").Pipeline["mergeHeldBy"]>;
 type Lane = {
+  mergeHeldBy?: MergeHolder;
   id: string; ownerId: string; repository: string; number: number; branch: string;
   state?: string; lastPassedCommit?: string;
   // Only an explicit null certifies that the graph defines no review stage.
@@ -651,7 +669,40 @@ function laneCoversHead(lane: Lane, head: string): boolean {
     && !!review.stageId && activation.stageId === review.stageId && Number.isSafeInteger(review.n) && activation.attempt === review.n;
 }
 
-export type LaneSnapshot = { repository: string; pulls: Record<number, { held: boolean; owner: Lane | null }> };
+export type LaneSnapshot = { repository: string; pulls: Record<number, { held: boolean; mergeHeldBy: MergeHolder | null; owner: Lane | null }> };
+
+/** The stage launch pins the serving instance's SQLite database even when
+ * the shell's own LLV_STATE_DIR is an empty sandbox. Independent mergers
+ * can supply the same installation binding as the publication gate. */
+function liveBatchHolds(repository: string, numbers: number[]): Set<number> {
+  if (!numbers.length) return new Set();
+  if (!numbers.every(number => Number.isSafeInteger(number) && number > 0)) throw new Error("Invalid or changing open PR list");
+  const database = cpuPriorityFromEnv().database;
+  const managed = process.env.LLV_STAGE_GIT_RECEIPT || process.env.LLV_SPAWN_CAPABILITY;
+  const directory = database ? dirname(database) : process.env.LLV_GATE_STATE_DIR ?? (managed ? undefined : process.env.LLV_STATE_DIR);
+  if (!directory || !isAbsolute(directory) || (database && basename(database) !== "state.sqlite")) {
+    throw new Error("Missing live merge hold authority");
+  }
+  try {
+    const raw = execFileSync(process.execPath, [join(import.meta.dir, "merge-batch-holds.ts"), repository, ...numbers.map(String)], {
+      env: { ...process.env, DELEGATUS_STATE_DIR: undefined, LLV_STATE_OWNER: "tool", LLV_STATE_DIR: directory },
+      encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
+    });
+    const result: unknown = JSON.parse(raw);
+    if (Array.isArray(result) && result.every(number => numbers.includes(number))) return new Set(result);
+  } catch { /* No verified answer, no forge write. */ }
+  throw new Error("Cannot verify live merge holds");
+}
+
+function batchHold(snapshot: LaneSnapshot, number: number): string | null {
+  const evidence = snapshot.pulls[number];
+  if (typeof evidence?.held !== "boolean" || evidence.owner === undefined) throw new Error("Missing lane lookup for #" + number);
+  if (evidence.held) return "live merge or refresh";
+  if (evidence.owner?.mergeHeldBy || evidence.mergeHeldBy) return "merge held";
+  // A snapshot predating explicit holds cannot attest to a predecessor's release.
+  if (evidence.mergeHeldBy !== null) throw new Error("Missing merge hold lookup for #" + number);
+  return null;
+}
 type Picked = { number: number; head: string; branch: string; source: "lane" | "approval"; lane?: string };
 type Handoff = { diagnostic?: string; number: number; head: string; lane?: string; action: "integration" | "fix"; reason: string };
 export type Selection = {
@@ -863,10 +914,9 @@ export class MergeBatch {
 
   private async eligibility(snapshot: LaneSnapshot, view: PrView, required: RequiredCheck[]): Promise<Picked | string> {
     const { number, headRefOid: head, headRefName: branch } = view;
-    const evidence = snapshot.pulls[number];
-    if (typeof evidence?.held !== "boolean" || evidence.owner === undefined) throw new Error("Missing lane lookup for #" + number);
-    if (evidence.held) return "live merge or refresh";
-    const lane = evidence.owner;
+    const hold = batchHold(snapshot, number);
+    if (hold) return hold;
+    const lane = snapshot.pulls[number]!.owner;
     if (lane !== null && (!lane.id || lane.id !== lane.ownerId || lane.repository !== snapshot.repository
       || lane.number !== number || lane.branch !== "refs/heads/" + branch)) throw new Error("Unverified delivery owner for #" + number);
     const votes = await this.votes(snapshot.repository, number, view.reviewDecision, head);
@@ -895,6 +945,7 @@ export class MergeBatch {
         + "pullRequests(first:100,after:$endCursor,states:OPEN,baseRefName:\"main\") { nodes { number state isDraft baseRefName headRefName headRefOid reviewDecision } pageInfo { hasNextPage endCursor } } } }",
       "--jq", ".data.repository.pullRequests.nodes[] | @json"]);
     const views = raw.split("\n").filter(Boolean).map(line => JSON.parse(line) as PrView).sort((a, b) => a.number - b.number);
+    const held = liveBatchHolds(repository, views.map(view => view.number));
     const seen = new Set<number>();
     const excluded: Selection["excluded"] = [];
     const candidates: Picked[] = [];
@@ -909,6 +960,7 @@ export class MergeBatch {
       const pin = limit?.find(pair => pair.number === number);
       const result = limit && !pin ? "outside scope" : pin && !view.headRefOid.startsWith(pin.reviewed) ? "head moved"
         : view.headRefName.startsWith(MERGE_BATCH_BRANCH_PREFIX) ? "batch branch"
+        : held.has(number) ? "merge held"
         : await this.eligibility(snapshot, view, required);
       if (typeof result === "string") excluded.push({ number, reason: result });
       else {
@@ -960,8 +1012,15 @@ export class MergeBatch {
           }
         };
         await verify(true);
+        if (liveBatchHolds(repository, [candidate.number]).size || batchHold(this.lanes(repository), candidate.number)) {
+          throw new Error("Draft eligibility changed, reselect #" + candidate.number);
+        }
         await this.gh(["pr", "ready", String(candidate.number), "--repo", repository]);
         await verify(false);
+      }
+      const latest = this.lanes(repository);
+      for (const pr of candidates) {
+        if (batchHold(latest, pr.number)) throw new Error("Eligibility changed, reselect #" + pr.number);
       }
       writeFileSync(this.stateFile + ".selection", JSON.stringify(result), { mode: 0o600 });
     }
@@ -996,6 +1055,18 @@ export class MergeBatch {
         .map(entry => entry.diagnostic!))];
       const diagnostic = diagnostics.length ? diagnostics.join("\n") : undefined;
       routes.push({ number: row.number, head: row.head, lane, action, reason: row.detail, diagnostic });
+    }
+  }
+
+  private assertReleased(state: RunState, repository: string) {
+    // Automatic batches always use selection. A manual run can also carry
+    // trusted evidence and must respect it when present.
+    const members = state.rows.filter(row => row.status === "clean");
+    const held = liveBatchHolds(repository, members.map(row => row.number));
+    const snapshot = state.selected || existsSync(join(dirname(this.stateFile), "merge-batch-lanes.json"))
+      ? this.lanes(repository) : null;
+    for (const row of members) {
+      if (held.has(row.number) || (snapshot && batchHold(snapshot, row.number))) throw new Error("Eligibility changed, reselect #" + row.number);
     }
   }
 
@@ -1072,6 +1143,7 @@ export class MergeBatch {
     }
     if (selected && state.rows.some(row => row.status !== "clean")) throw new Error("Reviewed head changed, reselect");
     if (selected) await this.checkSelected(state, selected.repository);
+    else if (existsSync(join(dirname(this.stateFile), "merge-batch-lanes.json"))) this.assertReleased(state, await this.repository());
     await this.rebuild(state);
     return state;
   }
@@ -1124,6 +1196,7 @@ export class MergeBatch {
       row.status = "clean"; row.detail = "";
     }
     state.tip = git(state.work, ["rev-parse", "HEAD"]);
+    if (state.selected) this.assertReleased(state, state.selected.repository);
     this.routeExclusions(state);
     delete state.building;
     if (previousMembers && !sameMembership(previousMembers, membershipOf(state))) this.revalidate(state);
@@ -1740,6 +1813,22 @@ export class MergeBatch {
     }
   }
 
+  private async existingBatch(state: RunState, repository: string) {
+    const rows = JSON.parse(await this.gh(["pr", "list", "--repo", repository, "--head", state.branch,
+      "--base", "main", "--state", "open", "--limit", "2",
+      "--json", "number,url,state,baseRefName,headRefName,headRefOid,isCrossRepository"]));
+    if (Array.isArray(rows) && rows.length === 0) return null;
+    const pr = rows?.[0];
+    if (!Array.isArray(rows) || rows.length !== 1 || pr?.state !== "OPEN" || pr.isCrossRepository !== false
+      || pr.baseRefName !== "main" || pr.headRefName !== state.branch || pr.headRefOid !== state.tip
+      || typeof pr.url !== "string") {
+      throw new Error("Cannot verify existing batch PR");
+    }
+    const reference = batchReference(repository, pr.url);
+    if (pr.number !== reference.number) throw new Error("Cannot verify existing batch PR");
+    return reference;
+  }
+
   private async publish(state: RunState, repository: string): Promise<boolean> {
     this.assertCandidate(state);
     this.requireGate(state);
@@ -1756,8 +1845,10 @@ export class MergeBatch {
     if (await this.refresh(state)) return false;
     this.assertCandidate(state);
     await this.checkSelected(state, repository);
+    this.assertReleased(state, repository);
     this.requireGate(state);
     this.assertTip(state);
+    const recovering = !!state.published && !state.batch;
     const push = ["push", ...(state.published ? [`--force-with-lease=refs/heads/${state.branch}:${state.published}`] : []),
       "origin", `${state.tip}:refs/heads/${state.branch}`];
     // Main's trusted scanner has already checked the exact candidate and body.
@@ -1773,12 +1864,16 @@ export class MergeBatch {
     await this.assertMachineForgePrincipal(repository);
     if (await this.refresh(state)) return false;
     this.assertCandidate(state);
-    if (!state.batch) {
-      const url = (await this.gh(["pr", "create", "--base", "main", "--head", state.branch, "--title", title, "--body-file", bodyFile])).trim();
-      if (!/^https:\/\/[^\s]+\/pull\/[1-9]\d*$/.test(url)) throw new Error("Invalid batch PR URL");
-      state.batch = { number: Number(url.split("/").at(-1)), url };
-    } else {
+    // A previous create may have succeeded before its response was saved.
+    if (recovering) state.batch = await this.existingBatch(state, repository);
+    this.assertReleased(state, repository);
+    if (state.batch) {
       await this.gh(["pr", "edit", String(state.batch.number), "--title", title, "--body-file", bodyFile]);
+    } else {
+      const output = await this.gh(["pr", "create", "--base", "main", "--head", state.branch, "--title", title, "--body-file", bodyFile]);
+      const urls = output.split("\n").map(line => line.trim()).filter(line => /^https?:\/\//i.test(line));
+      if (urls.length !== 1) throw new Error("Invalid batch PR URL");
+      state.batch = batchReference(repository, urls[0]!);
     }
     this.save(state);
     return true;
@@ -2044,6 +2139,7 @@ export class MergeBatch {
         // The patch chain was verified before the read and is immutable at
         // this SHA. Only the local checkout can have changed during the await.
         this.assertTip(state);
+        this.assertReleased(state, repository);
         state.mergeIntent = state.tip; this.save(state);
         try {
           await this.gh(["api", `repos/${repository}/pulls/${state.batch!.number}/merge`, "--hostname", "github.com",

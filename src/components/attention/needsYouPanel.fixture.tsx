@@ -88,6 +88,7 @@
  *   &asks=one             with `scenario=stops`: one form beside five stopped
  *                         lanes and no request; answering it takes it away
  */
+import { viewBus } from "@/hooks/viewPresenceBus";
 import { applyAttentionEvent, offerStatusForDevice, returnControlIsLive, type AttentionEvent } from "@/lib/attention/machine";
 import type { AttentionRequestV1 } from "@/lib/attention/types";
 import { createRoot } from "react-dom/client";
@@ -96,7 +97,7 @@ import { ruleReports } from "@/lib/monitor/ruleReports";
 import type { HeldDelivery } from "@/lib/accounts/migration/contracts";
 import type { BoardTask } from "@/lib/tasks/types";
 import { Viewer } from "@/components/Viewer";
-import { FeedItem } from "@/components/feed/FeedItem";
+import { TimelineItem } from "@/components/feed/timeline/Timeline";
 import { OrchestratorDock } from "@/components/orchestrator/OrchestratorDock";
 import { applyBoardMutations, type BoardMutationV1 } from "@/lib/board/mutations";
 import type { DismissalSubjectRequest } from "@/lib/attention/dismissalTypes";
@@ -723,6 +724,26 @@ function tickAnswer(project: string) {
   };
 }
 let agentAsk: AttentionRequestV1 | null = null;
+/* Hold the poll with the request already in it while the reader changes screens. */
+const writing = params.get("writing");
+const reply = Promise.withResolvers<void>();
+const catalog = Promise.withResolvers<void>();
+const delayed = params.get("catalog");
+const attention = {
+  filesWaiting: false,
+  releaseFiles: catalog.resolve,
+  project: () => viewBus.getContext().project,
+  reader: voice,
+  target: writing === "other" ? plan : prose,
+  get conversationId() { return idOf(this.target); },
+  waiting: false,
+  release: reply.resolve,
+};
+export type WritingWindow = typeof window & { attention: typeof attention; __fixtureRaise: boolean; __fixtureAsk?: string[] };
+if (writing) {
+  setKanbanCardsOpenByDefault(true);
+  Object.assign(window, { attention });
+}
 /* What Legatus said in its chat: the operator's ask, then its answers, in the transcript's own lines. */
 function legatusTranscript(): string {
   const line = (secondsAgo: number, body: Record<string, unknown>) => JSON.stringify({ timestamp: iso(secondsAgo), ...body });
@@ -987,8 +1008,14 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (method !== "GET") fixtureWrites.push({ method, path: url.pathname });
   if (url.pathname === "/api/task-icons") return serverFetch(url.pathname + url.search);
   if (url.pathname === "/api/files") {
+    const pinned = url.searchParams.get("path") === attention.target;
+    if (delayed === "loading" || (delayed === "pinned" && pinned)) {
+      attention.filesWaiting = true;
+      await catalog.promise;
+    }
     return json({
-      files, projectCatalog: Object.values(KEYS).map((project) => ({ project, conversations: files.filter((entry) => entry.project === project).length, smt: now - 20 })),
+      files: delayed === "pinned" && !pinned ? files.filter(file => file.path !== attention.target) : files,
+      projectCatalog: Object.values(KEYS).map((project) => ({ project, conversations: files.filter((entry) => entry.project === project).length, smt: now - 20 })),
       projectDisplayNames: NAMES, flows: [], pipelines, workflows: [], tasks, workLinks: { pipelines: {}, tasks: {} }, systemHealth: {},
       ...(seatDecisions.length ? { seatDecisions } : {}),
       ...(STOPS ? { secretRequestNotices: secretRequests.map(({ id, project, createdAt, expiresAt, destination }) => ({ id, project, createdAt, expiresAt, target: secretTarget(destination.path, destination.key) })) } : {}),
@@ -1106,10 +1133,17 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const at = new Date();
     if (!agentAsk && (window as unknown as { __fixtureRaise?: boolean }).__fixtureRaise) agentAsk = {
       id: "attention_fixture", createdAt: at.toISOString(), requestedBy: { rootId: "root-fixture" }, origin: "root-agent",
-      target: { kind: "conversation", path: prose }, frameAtCreation: { project: D, rect: { x: 0, y: 0, w: 0, h: 0 }, boardRevision: null },
-      intent: "open", zoom: "inspect", reason: say("Експорт звітів готовий до перегляду", "The report export is ready to look at"), state: "accepted", stateChangedAt: at.toISOString(),
-      expiresAt: new Date(at.getTime() + 600_000).toISOString(), offeredTo: device ? [device] : [], ...(device ? { acknowledgedBy: device, acceptedVia: "auto-follow" } : {}), returnPoints: [], revision: 1,
+      target: { kind: "conversation", path: attention.target }, frameAtCreation: { project: attention.target === plan ? S : D, rect: { x: 0, y: 0, w: 0, h: 0 }, boardRevision: null },
+      intent: "open", zoom: "inspect", reason: say("Експорт звітів готовий до перегляду", "The report export is ready to look at"), stateChangedAt: at.toISOString(),
+      expiresAt: new Date(at.getTime() + 600_000).toISOString(), returnPoints: [], revision: 1,
+      ...(writing && writing !== "directed"
+        ? { state: "pending", delivery: "notice", offeredTo: [] }
+        : { state: "accepted", offeredTo: device ? [device] : [], ...(device ? { acknowledgedBy: device, acceptedVia: "auto-follow" } : {}) }),
     };
+    if (writing && agentAsk && url.pathname === "/api/attention") {
+      attention.waiting = true;
+      await reply.promise;
+    }
     if (url.pathname === "/api/attention/attention_fixture" && method === "POST" && agentAsk) {
       const event = JSON.parse(String(init?.body)) as AttentionEvent;
       const outcome = applyAttentionEvent(agentAsk, event, { now: at });
@@ -1161,12 +1195,12 @@ try {
 if (!OVERVIEW && !location.hash) location.hash = `#p=${D}`;
 
 /* A message another conversation received, as its feed draws it. */
-const received = (peer: string, text: string) => ({ kind: "tmsg" as const, ts: iso(3 * MIN), dir: "in" as const, peer, summary: "", text, internal: true });
+const received = (peer: string, text: string) => ({ kind: "tmsg" as const, ts: iso(3 * MIN), peer, summary: "", text, internal: true });
 function LegatusSurface({ surface }: { surface: string }) {
   if (surface === "feed") return (
     <main className="mx-auto flex max-w-3xl flex-col p-3" data-legatus-surface="feed">
-      <div data-from="legatus"><FeedItem item={received("legatus", say("Перенеси нічний деплой на ранок: пам’ять вище цілі.", "Move the night deploy to the morning: memory is above the target."))} /></div>
-      <div data-from="orchestrator"><FeedItem item={received("orchestrator", say("Лейн ліміту задач чекає на ваше ревʼю.", "The task limit lane waits on your review."))} /></div>
+      <div data-from="legatus"><TimelineItem item={received("legatus", say("Перенеси нічний деплой на ранок: пам’ять вище цілі.", "Move the night deploy to the morning: memory is above the target."))} /></div>
+      <div data-from="orchestrator"><TimelineItem item={received("orchestrator", say("Лейн ліміту задач чекає на ваше ревʼю.", "The task limit lane waits on your review."))} /></div>
     </main>
   );
   const project = surface === "dock-project" ? D : LEGATUS_KEY;

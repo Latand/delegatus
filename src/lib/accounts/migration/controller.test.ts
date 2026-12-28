@@ -11,7 +11,7 @@ import { emptyLaunchProfile, type SuccessorProviderPort } from "./contracts";
 import { QuotaController, type QuotaProbePort } from "./quotaController";
 
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "llv-account-controller-"));
-const { AccountMigrationController, createMigrationDeliveryPort, pollAccountMigrationInventory, pollAccountQuota, reconcileAccountMigrationCycle,
+const { AccountMigrationController, createMigrationDeliveryPort, pollAccountMigrationInventory, pollAccountQuota, QUOTA_STUCK_MS, reconcileAccountMigrationCycle,
   startAccountMigrationController } = await import("./controller");
 
 afterAll(() => {
@@ -185,6 +185,26 @@ test("quota observations keep advancing for Claude and Codex while inventory is 
   } finally {
     capture.mockRestore(); stop(); inventoryRelease.resolve(); await inventoryPass; registry.close();
   }
+});
+
+test("a quota read that never settles ends the worker once it is stuck, and a slow one does not", async () => {
+  const registry = new AgentRegistry(path.join(stateDir, "quota-stuck.json"));
+  let unsettled = 0;
+  let ticks = 0;
+  const stuck: number[] = [];
+  let scheduled!: () => void;
+  const stop = pollAccountQuota(registry, { unsettledForMs: () => unsettled, tick: async () => { ticks++; } },
+    run => { scheduled = run; return () => {}; }, undefined, ms => { stuck.push(ms); });
+  const poll = async () => { scheduled(); await new Promise<void>(resolve => setImmediate(resolve)); };
+  try {
+    await poll();
+    unsettled = QUOTA_STUCK_MS - 1;
+    await poll();
+    expect({ ticks, stuck }).toEqual({ ticks: 8, stuck: [] });
+    unsettled = QUOTA_STUCK_MS;
+    await poll();
+    expect({ ticks, stuck }).toEqual({ ticks: 8, stuck: [QUOTA_STUCK_MS] });
+  } finally { stop(); registry.close(); }
 });
 
 // The quota sidecar inherits the Viewer's environment, including the switch

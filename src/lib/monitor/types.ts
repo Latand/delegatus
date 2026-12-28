@@ -968,6 +968,7 @@ export interface SeatTickPolicy {
  * from anything else would credit the seat with a different message.
  */
 export interface SeatTickWakeCommit {
+  rotationRefusalShown?: string;
   urgentLegatus?: { project: string; conversationId: string; senderEpoch?: number };
   responseBoundMs?: number;
   formPage?: SeatTickFormPage;
@@ -1016,6 +1017,8 @@ export interface SeatTickWakeCommit {
       wake shows the note again unless the seat actually received it. Absent
       on a plan written before this field existed, which records nothing. */
   noteShown?: string | null;
+  /** The list of the operator's orders shown whole, by version and compaction (seatTickOrders.ts). */
+  ordersShown?: string;
   /** Episode whose end-report request reached this seat. */
   autonomySummaryFor?: string;
   /** Revision of the autonomy rules shown in this seat epoch. */
@@ -1453,6 +1456,8 @@ export interface SeatTickProjectState {
    * successor's first wake shows the note it never received.
    */
   noteShown?: string | null;
+  /** The list of the operator's orders shown whole, by version and compaction (seatTickOrders.ts). */
+  ordersShown?: string;
   /** Episode whose end-report request reached this seat. */
   autonomySummaryFor?: string;
   /** Revision of the autonomy rules shown in this seat epoch. */
@@ -1659,7 +1664,7 @@ export interface SeatTickCard {
   kind: "no-seat" | "retry-guard" | "tick-settings" | "source-unreadable" | "wake-unresolved" | "check-errors" | "mcp-unavailable" | "auth-failed" | "auto-rotation" | "host-recovery" | "disk-pressure" | "memory-pressure";
   detail: string;
   /** Update a disk warning with the cleaner's durable completion report. */
-  cleanupReport?: boolean;
+  cleanupReport?: "success" | "incomplete";
   /**
    * Whether the condition still holds.
    *

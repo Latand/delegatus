@@ -135,7 +135,7 @@ function completedLane(id: string): Pipeline {
   } as unknown as Pipeline;
 }
 
-test.each(["released", "replaced", "lost-reply"] as const)("a deferred review-pass refresh handles %s", async scenario => {
+test.each(["released", "replaced", "advanced", "rescheduled", "lost-reply"] as const)("a deferred review-pass refresh handles %s", async scenario => {
   resetAutoMergeForTests();
   const { ensureStagePullRequest } = await import("@/lib/pipelines/stagePullRequest");
   const lane = missingPrLane("deferred-review-pass");
@@ -168,6 +168,11 @@ test.each(["released", "replaced", "lost-reply"] as const)("a deferred review-pa
     if (command === "gh" && args[0] === "pr" && args[1] === "view") {
       if (!available) return { code: 1, stdout: "", stderr: "forge unavailable" };
       calls.push("view");
+      if (scenario === "rescheduled") {
+        const current = loadPipelines();
+        current.find(row => row.id === lane.id)!.delivery!.pendingPullRequestRefresh!.nextAttemptAt = iso(T0 + 300_000);
+        savePipelines(current);
+      }
       if (scenario === "replaced" && !takeoverStarted) {
         takeoverStarted = true;
         const takeover = await takeoverPipelineDelivery("new-review-owner", lane.id, epoch, "continue delivery", null);
@@ -205,23 +210,33 @@ test.each(["released", "replaced", "lost-reply"] as const)("a deferred review-pa
         repoDir: released.repoDir, stages: released.stages, srcPath: null, srcConversationId: null, now: iso(T0) });
       assignPipelineDelivery(comparison, target, true);
       savePipelines([released, comparison]);
+    } else if (scenario === "advanced") {
+      released.lastPassedCommit = "c".repeat(40);
+      savePipelines([released]);
     }
     available = true;
-    const ports = productionAutoMergePorts({ now: () => T0, loadPipelines, exec, cachedState: () => null,
+    let now = T0;
+    const ports = productionAutoMergePorts({ now: () => now, loadPipelines, exec, cachedState: () => null,
       pullRequestOf: () => ({ repository: REPO, number: target.pr }),
       setting: () => ({ enabled: false, changedAt: null, changedBy: null }), log: () => undefined,
       run: async () => { throw new Error("unexpected merge read"); } });
     await sweepAutoMerge(ports);
     const rows = loadPipelines();
     const pending = rows.find(row => row.id === lane.id)!.delivery!.pendingPullRequestRefresh;
-    if (scenario === "replaced") {
-      expect(rows.find(row => row.id === "new-review-owner")!.delivery).toMatchObject({ active: true, epoch: epoch + 1 });
-      expect(calls).toEqual(["view"]);
-      expect(body).toBe(original);
-      expect(pending).toEqual(released.delivery!.pendingPullRequestRefresh);
+    now += 60_000;
+    await sweepAutoMerge(ports);
+    if (scenario === "rescheduled") {
+      expect(pending).toEqual({ ...released.delivery!.pendingPullRequestRefresh!, nextAttemptAt: iso(T0 + 300_000) });
     } else {
       expect(pending).toBeUndefined();
-      await sweepAutoMerge(ports);
+    }
+    if (scenario === "replaced") {
+      expect(rows.find(row => row.id === "new-review-owner")!.delivery).toMatchObject({ active: true, epoch: epoch + 1 });
+    }
+    if (scenario === "replaced" || scenario === "advanced" || scenario === "rescheduled") {
+      expect(calls).toEqual(scenario === "advanced" ? [] : ["view"]);
+      expect(body).toBe(original);
+    } else {
       expect(calls).toEqual(["view", "patch", "view"]);
       expect(body).toBe(refreshed);
     }
@@ -551,6 +566,81 @@ describe("global merge admission", () => {
     } finally { fs.rmSync(fixture.directory, { recursive: true, force: true }); }
   });
 
+  test.each(["admission", "checks"] as const)("ambiguous links at %s prevent a Git-only push", async phase => {
+    resetAutoMergeForTests();
+    const fixture = gitOnlyFixture("linked-while-checking");
+    try {
+      const links: Pipeline["workLinks"] = [11, 12].map(number => ({
+        repository: REPO, number, kind: "pr", addedAt: iso(T0), addedBy: "operator",
+      }));
+      if (phase === "admission") fixture.lane.workLinks = links;
+      savePipelines([fixture.lane]);
+      const evidence = gitOnlyHostedEvidence(fixture.head);
+      const ports = productionAutoMergePorts({ loadPipelines, now: () => T0, cachedState: () => null,
+        setting: () => ({ enabled: true, changedAt: iso(T0 - 7_200_000), changedBy: "operator" }),
+        run: async args => {
+          const result = await evidence(args);
+          if (phase === "checks" && args[1]?.endsWith("/statuses")) {
+            savePipelines([{ ...loadPipelines()[0]!, workLinks: links }]);
+          }
+          return result;
+        } });
+      await sweepAutoMerge(ports);
+      const current = loadPipelines()[0]!;
+      expect(current.workLinks).toHaveLength(2);
+      expect(current.merge?.state).not.toBe("merged");
+      expect(fixture.git(fixture.bare, "--git-dir", fixture.bare, "rev-parse", "refs/heads/main")).toBe(fixture.base);
+    } finally { fs.rmSync(fixture.directory, { recursive: true, force: true }); }
+  });
+
+  test("a linked draft refuses Git fallback after a failed read and a restart with legacy state", async () => {
+    resetAutoMergeForTests();
+    const snapshot = process.env.LINKED_DRAFT_FIXTURE;
+    const fixture = snapshot ? null : gitOnlyFixture("linked-draft");
+    try {
+      const row: Pipeline = fixture?.lane ?? JSON.parse(fs.readFileSync(snapshot!, "utf8"));
+      row.delivery!.target.pr = 17;
+      savePipelines([row]);
+      let clock = T0 + (snapshot ? MERGE_POLL_MS : 0), views = 0, writes = 0;
+      const evidence = gitOnlyHostedEvidence(row.lastPassedCommit);
+      const ports = productionAutoMergePorts({ loadPipelines, now: () => clock,
+        pullRequestOf: () => ({ repository: REPO, number: 17 }), cachedState: () => null,
+        setting: () => ({ enabled: true, changedAt: iso(T0 - 7_200_000), changedBy: "operator" }),
+        write: async () => { writes++; throw new Error("refused"); },
+        run: async args => {
+          if (args[1]?.includes("/reviews")) return "";
+          if (args[0] !== "pr" || args[1] !== "view") return evidence(args);
+          views++;
+          if (!snapshot) throw Object.assign(new Error("forge unavailable"), { code: "ECONNREFUSED" });
+          return JSON.stringify({ state: "OPEN", isDraft: true, headRefOid: row.lastPassedCommit,
+            baseRefName: "main", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN",
+            statusCheckRollup: [{ __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }] });
+        } });
+      await sweepAutoMerge(ports);
+      if (!fixture) {
+        clock += MERGE_POLL_MS;
+        await sweepAutoMerge(ports);
+        expect(views).toBe(1);
+        expect(writes).toBe(0);
+        expect(loadPipelines()[0]!.merge).toMatchObject({ state: "blocked", reason: MERGE_REASONS.draft });
+        expect(loadPipelines()[0]!.merge?.gitOnly).toBeUndefined();
+        return;
+      }
+      const saved = loadPipelines()[0]!;
+      expect(saved.merge).toMatchObject({ state: "queued", readFailures: 1, prNumber: 17 });
+      expect(saved.merge?.gitOnly).toBeUndefined();
+      const file = path.join(fixture.directory, "legacy.json");
+      fs.writeFileSync(file, JSON.stringify({ ...saved, merge: { ...saved.merge, gitOnly: true } }));
+      const child = Bun.spawn([process.execPath, "test", "--timeout=60000", import.meta.path, "-t", "a linked draft refuses Git fallback"], {
+        env: { ...process.env, LINKED_DRAFT_FIXTURE: file }, stdout: "pipe", stderr: "pipe",
+      });
+      const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+      expect(code, out + err).toBe(0);
+      expect(err).toContain("1 pass");
+      expect(fixture.git(fixture.bare, "--git-dir", fixture.bare, "rev-parse", "refs/heads/main")).toBe(fixture.base);
+    } finally { if (fixture) fs.rmSync(fixture.directory, { recursive: true, force: true }); }
+  });
+
   test("a linked PR cannot land without exact-head hosted check evidence", async () => {
     resetAutoMergeForTests();
     setMergeOnReview(PROJECT, true, "operator", iso(T0 - 7_200_000));
@@ -571,7 +661,8 @@ describe("global merge admission", () => {
         clock += MERGE_POLL_MS;
       }
       expect(forgeReads).toBeGreaterThan(0);
-      expect(loadPipelines()[0]!.merge).toMatchObject({ state: "blocked", gitOnly: true });
+      expect(loadPipelines()[0]!.merge).toMatchObject({ state: "queued", readFailures: 3, nextReadAt: iso(T0 + 7 * MERGE_POLL_MS) });
+      expect(loadPipelines()[0]!.merge?.gitOnly).toBeUndefined();
       expect(fixture.git(fixture.bare, "--git-dir", fixture.bare, "rev-parse", "refs/heads/main")).toBe(fixture.base);
       expect(loadTasks().find(task => task.id === taskId)?.status).not.toBe("done");
     } finally { fs.rmSync(fixture.directory, { recursive: true, force: true }); }
@@ -738,10 +829,11 @@ process.exit(1);
         await sweepTaskFinishes(ports);
         clock += MERGE_POLL_MS;
       }
-      expect(loadPipelines()[0]!.merge).toMatchObject({ state: "blocked", gitOnly: true });
+      expect(loadPipelines()[0]!.merge).toMatchObject({ state: "queued", readFailures: 3, nextReadAt: iso(T0 + 7 * MERGE_POLL_MS) });
+      expect(loadPipelines()[0]!.merge?.gitOnly).toBeUndefined();
       expect(fixture.git(upstream, "--git-dir", upstream, "rev-parse", "refs/heads/main")).toBe(fixture.base);
       expect(fixture.git(fixture.bare, "--git-dir", fixture.bare, "rev-parse", "refs/heads/main")).toBe(fixture.base);
-      expect(loadPipelines()[0]!.merge).toMatchObject({ state: "blocked", repository: "upstream/widgets", gitOnly: true,
+      expect(loadPipelines()[0]!.merge).toMatchObject({ state: "queued", repository: "upstream/widgets", prNumber: 17,
         reviewedHead: fixture.head });
       expect(loadTasks().find(task => task.id === taskId)?.status).not.toBe("done");
     } finally { fs.rmSync(fixture.directory, { recursive: true, force: true }); }
@@ -898,6 +990,62 @@ process.exit(1);
     expect(JSON.parse(output)).toEqual([["missed-admission", HEAD]]);
   });
 
+  test("a hold during a queued PR read survives reload and release starts a fresh check", async () => {
+    resetAutoMergeForTests();
+    setMergeOnReview(PROJECT, true, "operator", iso(T0 - 7_200_000));
+    const lane = completedLane("hold-queued");
+    savePipelines([lane]);
+    let clock = T0;
+    const toggle = (mergeHold: boolean) => patchPipeline(lane.id, { action: "set-merge-hold", mergeHold },
+      { ...defaultPipelinePorts(), now: () => iso(clock) }, { kind: "operator" });
+    let holdDuringRead = false;
+    const writes: string[] = [];
+    const ports = productionAutoMergePorts({
+      now: () => clock, loadPipelines: loadPipelinesForList, cachedState: () => null,
+      pullRequestOf: () => ({ repository: REPO, number: 7 }), log: () => undefined,
+      run: async args => {
+        if (args[0] === "pr" && args[1] === "view") {
+          if (holdDuringRead) {
+            holdDuringRead = false;
+            await toggle(true);
+          }
+          return JSON.stringify({ state: writes.length ? "MERGED" : "OPEN", isDraft: false, headRefOid: HEAD, baseRefName: "main",
+            mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", statusCheckRollup: [{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }] });
+        }
+        if (args[1]?.includes("/reviews")) return "";
+        if (args[1]?.includes("/branches/")) return "[]";
+        if (args[0] === "repo") return JSON.stringify({ squashMergeAllowed: true });
+        throw new Error("unexpected forge read");
+      },
+      write: async args => { writes.push(args[1]!); return ""; },
+    });
+    await sweepAutoMerge(ports);
+    const queued = loadPipelines()[0]!.merge!;
+    expect(queued.state).toBe("waiting-checks");
+    clock += MERGE_SETTLE_MS;
+    holdDuringRead = true;
+    await sweepAutoMerge(ports);
+    const held = loadPipelines()[0]!;
+    expect(held.mergeHeldBy).toBe("operator");
+    expect(held.merge).toEqual({ ...queued, updatedAt: iso(clock) });
+    expect((await patchPipeline(lane.id, { action: "retry-merge" })).status).toBe(409);
+    clock += 4 * 24 * 60 * 60_000;
+    await sweepAutoMerge(ports);
+    expect(loadPipelines()[0]).toEqual(held);
+    expect(writes).toEqual([]);
+    expect(await archiveSettledPipelines(clock)).toBe(0);
+    expect((await toggle(false)).error).toBeUndefined();
+    expect(await archiveSettledPipelines(clock)).toBe(0);
+    expect(loadPipelines()[0]!.mergeHeldBy).toBeUndefined();
+    await sweepAutoMerge(ports);
+    expect(writes).toEqual([]);
+    clock += MERGE_SETTLE_MS;
+    await sweepAutoMerge(ports);
+    expect(writes).toEqual(["merge"]);
+    expect(loadPipelines()[0]!.merge?.state).toBe("merged");
+    expect((await toggle(true)).status).toBe(409);
+  });
+
   test("retry-merge creates a missing record for a completed eligible lane and preserves it on a duplicate retry", async () => {
     resetAutoMergeForTests();
     setMergeOnReview(PROJECT, true, "operator", iso(T0 - 7_200_000));
@@ -1033,7 +1181,9 @@ process.exit(1);
     await sweepAutoMerge(ports);
     expect(loadPipelines().find(lane => lane.id === "exception-lane")!.merge).toBeUndefined();
     expect(loadPipelines().find(lane => lane.id === "peer-lane")!.merge?.reviewedHead).toBe(HEAD);
-    expect(logs).toContainEqual(["[auto merge] exception-lane: admission failed; will retry next sweep", failure]);
+    await sweepAutoMerge(ports);
+    const failures = logs.filter(([message]) => message.includes("exception-lane") && message.includes(failure.message));
+    expect(failures).toHaveLength(1);
     ports.mutate = mutate;
     await sweepAutoMerge(ports);
     expect(loadPipelines().find(lane => lane.id === "exception-lane")!.merge?.reviewedHead).toBe(HEAD);
@@ -2554,6 +2704,110 @@ test.each(["queued", "checking", "waiting-checks", "updating", "refreshing", "bl
     expect(JSON.parse(out)).toMatchObject({ state: "cancelled", reason: "Lane is closed", nextReadAt: null });
   });
 
+
+for (const change of ["takeover", "a new claim", "a verified rename", "a claim using the old name", "a rename with a queued merge", "a manual reference"] as const) {
+  test.each([false, true])(`a PR hold survives ${change} (draft %s) until the original lane releases it`, async draft => {
+    resetAutoMergeForTests();
+    savePipelines([]);
+    const oldOwner = change === "a verified rename" || change === "a rename with a queued merge";
+    const oldName = "acme/former";
+    const { emptyRepositoryEntry, updateForgeCache } = await import("./cache");
+    if (oldOwner || change === "a claim using the old name") {
+      updateForgeCache(cache => { delete cache.repositories[oldName]; });
+    }
+    const target = { ...missingPrLane("held-original").delivery!.target, pr: 7 };
+    if (oldOwner) target.remote = `https://github.com/${oldName}.git`;
+    const original = claimedLane("held-original", target);
+    original.publishedCommit = HEAD;
+    if (change === "a rename with a queued merge") {
+      const admission = mergeAdmission(original, T0, productionAutoMergePorts({
+        loadPipelines,
+        setting: () => ({ enabled: true, changedBy: "operator", changedAt: iso(T0 - 7_200_000) }),
+      }));
+      if (!("merge" in admission)) throw new Error(admission.reason);
+      original.merge = admission.merge;
+      expect(original.merge.repository).toBe(oldName);
+    }
+    savePipelines([original]);
+    let clock = T0;
+    const toggle = (mergeHold: boolean) => patchPipeline(original.id, { action: "set-merge-hold", mergeHold },
+      { ...defaultPipelinePorts(), now: () => iso(clock) }, { kind: "operator" });
+    expect((await toggle(true)).error).toBeUndefined();
+    if (oldOwner || change === "a claim using the old name") {
+      updateForgeCache(cache => { cache.repositories[oldName] = { ...emptyRepositoryEntry(), canonical: REPO }; });
+    }
+    const upstream = change === "a claim using the old name" ? oldName : REPO;
+    const successor = claimedLane("current-owner", { ...target, remote: `https://github.com/${upstream}.git` });
+    if (change === "takeover") {
+      const comparison = buildPipeline({ id: successor.id, task: original.task, project: PROJECT, repoDir: original.repoDir,
+        stages: original.stages, srcPath: null, srcConversationId: null, now: iso(T0) });
+      assignPipelineDelivery(comparison, target, true);
+      savePipelines([...loadPipelines(), comparison]);
+      const taken = await takeoverPipelineDelivery(comparison.id, original.id, original.delivery!.epoch, "continue delivery", null);
+      expect(taken.error).toBeUndefined();
+      successor.delivery = taken.pipeline!.delivery;
+    }
+    successor.baseBranch = "main";
+    successor.publishedCommit = HEAD;
+    successor.runs[1]!.attempts[0]!.reviewHeadSha = HEAD;
+    const rows = [loadPipelines().find(row => row.id === original.id)!, successor];
+    if (change === "a manual reference") {
+      const draftLane = buildPipeline({ id: "reference", state: "draft", task: original.task, project: PROJECT, repoDir: original.repoDir,
+        stages: original.stages, srcPath: null, srcConversationId: null, now: iso(T0) });
+      assignPipelineDelivery(draftLane, { repository: PROJECT, remote: target.remote, branch: "refs/heads/reference" });
+      draftLane.mergeHeldBy = "creator";
+      draftLane.workLinks = [{ kind: "pr", repository: REPO, number: 7, addedAt: iso(T0), addedBy: "operator" }];
+      rows.push(draftLane);
+    }
+    savePipelines(rows);
+    expect(successor.delivery!.epoch).toBe(original.delivery!.epoch + 1);
+    const writes: string[] = [];
+    let isDraft = draft;
+    const ports = productionAutoMergePorts({
+      now: () => clock, loadPipelines: loadPipelinesForList, cachedState: () => null, log: () => {},
+      setting: () => ({ enabled: true, changedAt: iso(T0 - 7_200_000), changedBy: "operator" }),
+      run: async args => {
+        const check = { __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" };
+        const view = { state: writes.includes("merge") ? "MERGED" : "OPEN", isDraft, headRefOid: HEAD, baseRefName: "main",
+          mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", statusCheckRollup: [check] };
+        if (args[1] === "graphql") return JSON.stringify({ data: { repository: { pullRequest: {
+          ...view, baseRef: { target: { oid: original.baseRef } }, commits: { nodes: [{ commit: { oid: HEAD,
+            statusCheckRollup: { contexts: { nodes: [check], totalCount: 1, pageInfo: { hasNextPage: false } } } } }] },
+        } } } });
+        if (args[0] === "pr" && args[1] === "view") return JSON.stringify(view);
+        if (args[1]?.includes("/reviews")) return "";
+        if (args[1]?.includes("/rules/branches/")) return "[]";
+        if (args[1]?.includes("/branches/")) return JSON.stringify([{ context: "ci", app_id: null }]);
+        if (args[0] === "repo") return JSON.stringify({ squashMergeAllowed: true });
+        throw new Error("unexpected forge read");
+      },
+      write: async (args, _repo, guard) => {
+        guard?.();
+        writes.push(args[1]!);
+        if (args[1] === "ready") isDraft = false;
+        return "";
+      },
+    });
+    const pass = async () => { await sweepAutoMerge(ports); clock += MERGE_SETTLE_MS + MERGE_POLL_MS; };
+    await pass();
+    await pass();
+    expect(writes).toEqual([]);
+    expect(loadPipelines().find(row => row.id === successor.id)?.merge).toBeUndefined();
+    expect((await patchPipeline(successor.id, { action: "retry-merge" })).status).toBe(409);
+    clock += 4 * 24 * 60 * 60_000;
+    expect(await archiveSettledPipelines(clock)).toBe(0);
+    expect((await toggle(false)).error).toBeUndefined();
+    expect(loadPipelines().find(row => row.id === successor.id)?.mergeReleasedAt).toBe(iso(clock));
+    expect(await archiveSettledPipelines(clock)).toBe(0);
+    await pass();
+    await pass();
+    expect(writes).toEqual(draft ? ["ready", "merge"] : ["merge"]);
+    expect(loadPipelines().find(row => row.id === successor.id)?.merge?.state).toBe("merged");
+    if (change === "a manual reference") {
+      expect(loadPipelines().find(row => row.id === "reference")).toMatchObject({ state: "draft", mergeHeldBy: "creator" });
+    }
+  });
+}
 
 test("delivery takeover withdraws the old queue entry in the ownership transaction", async () => {
   savePipelines([]);

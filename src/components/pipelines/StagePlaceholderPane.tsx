@@ -1,4 +1,5 @@
 "use client";
+import { LaneReadNotice } from "@/components/kanban/FullRecordReader";
 import { AgentMemoryCapNote } from "@/components/AgentMemoryCapNote";
 
 import { Check, ChevronLeft, ChevronRight, Loader2, SlidersHorizontal } from "lucide-react";
@@ -269,7 +270,7 @@ export function StagePlaceholderPane({ slot, interactive, flow = false }: { slot
   const observedEffort = effectiveEffort ? effortTierLabel(t, effectiveEffort) : t("groupOverride.effortDefault");
   const runtimePending = runtime.model !== effectiveModel || runtime.effort !== effectiveEffort;
   const previewPreviousOutput = "[The previous stage output will be inserted here]";
-  const promptPreview = renderStagePrompt(pipeline, stage, stage.effectiveRole, previewPreviousOutput);
+  const promptPreview = pipeline.omitted ? null : renderStagePrompt(pipeline, stage, stage.effectiveRole, previewPreviousOutput);
 
   return (
     <section
@@ -433,7 +434,7 @@ export function StagePlaceholderPane({ slot, interactive, flow = false }: { slot
         </div>
         <div className="ml-auto max-w-[88%] min-h-0 overflow-hidden rounded-[14px] rounded-br-[4px] bg-accent/10 px-3 py-2.5 text-ui leading-5 text-primary shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_18%,transparent)]">
           <p className="mb-1 text-caption font-bold uppercase tracking-wide text-accent">{t("pipelineSlot.promptLabel")}</p>
-          <p className="line-clamp-[12] whitespace-pre-wrap break-words">{promptPreview}</p>
+          {promptPreview === null ? <LaneReadNotice id={pipeline.id} /> : <p className="line-clamp-[12] whitespace-pre-wrap break-words">{promptPreview}</p>}
         </div>
         <div className="mt-auto pt-3 text-center text-ui leading-5 text-muted">{hint}</div>
       </div>

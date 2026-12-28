@@ -1,11 +1,11 @@
-import { expect, test, patchPipeline, path, spyOn } from "./engine.fixture";
+import { expect, test, patchPipeline, path } from "./engine.fixture";
 import { spawnSync } from "node:child_process";
 import { pipelineStageRead } from "@/lib/mcp/compactAnswers";
 import { StateSnapshotChangedError, injectStateWriteFaultForTests } from "@/lib/state/sqliteStateStore";
 import { CLOUD_CODEX_TURN_LIMIT_MS, isCloudStageAttempt, type CloudTaskObservation } from "./cloudStage";
 import { createHostedCloudStageClient } from "./cloudHostedClient";
 import { HostedCloudError, HostedSessionTimeout } from "./cloudHostedErrors";
-import { taskId, taskUrl, lane, attempt, fixture, step, submitted } from "./engine.cloud.fixture";
+import { armedDeadlines, type Deadlines, taskId, taskUrl, lane, attempt, fixture, step, submitted } from "./engine.cloud.fixture";
 
 // #4773: a Codex Cloud turn that is still running is observed, not parked, and a
 // failed read of it is retried on the same task.
@@ -108,25 +108,6 @@ test("a remote failure past the limit keeps its own reason", async () => {
   expectParked(f, "Cloud environment setup failed");
   expect(attempt().cloud!.failureConfirmed).toBe(true);
 });
-
-/** Record the 30 second deadlines as they are armed, so a case can expire the
- * one over its own read without waiting for it. */
-function armedDeadlines() {
-  const armed: (() => void)[] = [], realTimer = globalThis.setTimeout;
-  const timer = spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, ms: number) => {
-    if (ms === 30_000) armed.push(callback);
-    return realTimer(callback, ms);
-  }) as typeof setTimeout);
-  return {
-    /** Settles once the read's own signal has aborted. */
-    expire: (signal: AbortSignal) => new Promise<never>((_, reject) => {
-      signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-      while (!signal.aborted && armed.length) armed.pop()!();
-    }),
-    restore: () => timer.mockRestore(),
-  };
-}
-type Deadlines = ReturnType<typeof armedDeadlines>;
 
 const transients: [string, string, (f: Held, deadlines: Deadlines) => void][] = [
   ["handshake failed", "Codex Cloud handshake failed", f => { f.state.fault = () => { throw new HostedCloudError("Codex Cloud handshake failed", "unavailable"); }; }],
