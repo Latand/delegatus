@@ -34,9 +34,7 @@ import { isCardHandle, startCardGesture } from "./cardDrag";
 import { kanbanColumnTracks, kanbanLayoutModeBeside, type KanbanLayoutMode } from "./kanbanLayout";
 import { KanbanColumnsSkeleton } from "@/components/skeletons";
 import { reachLineText, useServerReach } from "@/hooks/serverReach";
-import { useKanbanSeat } from "./kanbanSeatStore";
-import { resolveSeatFile, seatLivenessOf } from "@/components/orchestrator/seatState";
-import { useSeatSurface } from "@/components/orchestrator/useSeatSurface";
+import { useKanbanSeat, useSeatSignal } from "./kanbanSeatStore";
 import { useKanbanWide, type KanbanWideState } from "./kanbanWideStore";
 import { changeColumnWidth, COLUMN_LAYOUT_END } from "./columnLayoutAnimation";
 import { DWELL_CUE_MS, useColumnDwell } from "./useColumnDwell";
@@ -483,17 +481,11 @@ export function KanbanBoard(props: KanbanBoardProps) {
   /* The orchestrator seat sits above the columns or, docked at the side,
      between the rail and them (#1841): one choice per browser. */
   const seatFrame = useKanbanSeat(project);
-  /* Whether the seat is idle between turns with its host alive, read once from
-     the same seat state its head reads, for every desktop surface that names
-     the seat (its reader header and its open-agents entry): they say «waiting»
-     where the head does, and «done» nowhere. */
-  const seatFileForState = useMemo(
-    () => resolveSeatFile({ files, conversationId: seatRefs?.conversationIds[0] ?? null, seatPath: seatRefs?.paths[0] ?? null, currentPath: null }),
-    [files, seatRefs],
-  );
-  const seatSurfaceForState = useSeatSurface(seatFileForState);
-  const seatIdle = seatFileForState !== null
-    && seatLivenessOf({ file: seatFileForState, surface: seatSurfaceForState, incumbent: null, hostLive: false }) === "waiting";
+  /* The panel already reconciles the transcript with the fresh incumbent.
+     A rotation must never lend the previous conversation's wait to its successor. */
+  const seatSignal = useSeatSignal(project);
+  const waitingSeat = seatSignal?.conversationId === seatRefs?.conversationIds[0] ? seatSignal?.conversationId : undefined;
+  const seatWait = seatSignal?.waitingFor;
   const wideColumns = useKanbanWide();
   /* One column holds the wide share (#1841): Assigned, or the shelf the
      operator widened. Tabs already show one column at full width. */
@@ -697,12 +689,17 @@ export function KanbanBoard(props: KanbanBoardProps) {
       const file = owner?.file ?? filesByIdentity.get(reader.key) ?? filesByPath.get(reader.path) ?? lastSeenFiles.current.get(reader.key);
       if (!file) return [];
       const card = owner ? cardsById.get(owner.cardId) : undefined;
+      const wait = waitingSeat && (file.conversationId === waitingSeat || (!file.conversationId && file.path === seatRefs?.paths[0]))
+        ? seatWait : undefined;
       return [{
         readerKey: reader.key,
         file,
         inSheet: sheetSlots.has(reader.key),
         owner: owner && card ? stableOwner(reader.key, { cardId: card.id, cardTitle: card.titlePending ? t("kanban.untitled") : card.title, stage: owner.stage }) : null,
-        ...(isCurrentSeatConversation(seatRefs, file) ? { seat: true, seatWaiting: seatIdle, ...(seatPlaceholder?.key === reader.key ? { composerPlaceholder: seatPlaceholder.text } : {}) } : {}),
+        ...(isCurrentSeatConversation(seatRefs, file) ? {
+          seat: true, seatWaiting: wait === "task", decisionWaiting: wait === "decision",
+          ...(seatPlaceholder?.key === reader.key ? { composerPlaceholder: seatPlaceholder.text } : {}),
+        } : {}),
         ...(owner?.stage && stageAsksOperator(owner.stage.pipeline, owner.stage.stage.id) ? { composerPlaceholder: t("kanban.stages.answerPlaceholder") } : {}),
         /* The window is the operator's conversation window: the agent in its
            reader takes the one composer from any other place of the same
@@ -726,7 +723,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
       }
     }
     return views;
-  }, [openReaders, owners, filesByIdentity, filesByPath, cardsById, t, shownState, sheetSlots, sheetSummary, sheetPanes, seatRefs, seatPlaceholder, seatIdle]);
+  }, [openReaders, owners, filesByIdentity, filesByPath, cardsById, t, shownState, sheetSlots, sheetSummary, sheetPanes, seatRefs, seatPlaceholder, waitingSeat, seatWait]);
   useEffect(() => {
     for (const view of readerViews) lastSeenFiles.current.set(view.readerKey, view.file);
   }, [readerViews]);

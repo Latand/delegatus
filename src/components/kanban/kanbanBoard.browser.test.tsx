@@ -57696,3 +57696,64 @@ describe("Codex sign-in reasons", () => {
     } finally { await browser.close(); server.stop(); }
   }, 180_000);
 });
+
+describe("shared conversation words", () => {
+  browserTest("the seat, chat header and open agents agree across widths", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "conversation-words");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(path.resolve(".artifacts/conversation-words"));
+    const browser = await chromium.launch(LAUNCH);
+    const cases = {
+      waiting: "orchPanel.badgeWaiting", working: "kanban.memberState.working", checking: "cardStatus.checking",
+      question: "kanban.memberState.waiting", stalled: "kanban.memberState.stalled", limit: "kanban.memberState.limit", reset: "kanban.memberState.limit",
+    } as const;
+    const failures: string[] = [];
+    try {
+      for (const width of [390, 900, 1440]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const phone = width === 390;
+        for (const [state, key] of Object.entries(cases)) {
+          const label = `${state}-${width}-${lang}-${theme}`;
+          const word = translate(lang, key);
+          const host = state === "waiting" ? "1044" : "running";
+          const url = `${server.base}?scenario=seat-head&seathost=${host}&seat-reading=${state}`;
+          const { context, page, pageErrors } = await openFixture(browser, url, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 1, new Date("2026-09-10T12:00:00Z"));
+          try {
+            const check = async (target: Locator, surface: string) => {
+              await target.waitFor({ timeout: 10000 });
+              await target.filter({ hasText: word }).waitFor({ timeout: 2500 }).catch(() => {});
+              const phrase = (await target.innerText()).trim();
+              const lines = await ink(target);
+              if (!phrase.startsWith(word) || !lines.length || lines.some(line => line.clipped || line.covered)) {
+                failures.push(`${label} ${surface}: ${phrase} expected ${word} ${JSON.stringify(lines)}`);
+              }
+              if (phone && state === "working" && !/\d+:\d\d/.test(phrase)) failures.push(`${label} missing timer`);
+              if (phone && state === "checking" && phrase !== word) failures.push(`${label} extra timer`);
+              if (phone && state === "reset" && !/Main.*13:00/.test(phrase)) failures.push(`${label} missing reset`);
+              if (surface === "reader" && ["question", "stalled", "waiting"].includes(state) && !/\d/.test(phrase)) failures.push(`${label} missing age`);
+            };
+            const show = page.locator(phone ? "[data-mobile2-seat-open]" : "[data-kanban-seat] [data-seat-window]").first();
+            await show.waitFor({ timeout: 15000 });
+            await page.evaluate(() => document.fonts.ready);
+            const toast = page.locator("[data-attention-toast-dismiss]").first();
+            if (await toast.isVisible()) await toast.click();
+            await check(page.locator(phone ? "[data-mobile2-seat-card] [data-mobile2-seat-badge]" : "[data-kanban-seat] [data-orchestrator-badge]").first(), "seat");
+            if (phone) await page.screenshot({ path: path.join(out, `${label}-board.png`) });
+            await show.click({ timeout: 5000 });
+            const header = page.locator(phone ? "[data-mobile2-chat-state]" : '[data-agent-window] [data-kanban-reader="conversation_orchestrator"] .ch-state').first();
+            await check(header, "reader");
+            if (!phone) {
+              const rail = page.locator('[data-open-agent="conversation_orchestrator"] [data-open-agent-jump]').first();
+              if (!(await rail.getAttribute("title", { timeout: 3000 }))?.includes(word)) failures.push(`${label} rail`);
+            }
+            await page.screenshot({ path: path.join(out, `${label}.png`) });
+            if (pageErrors.length) failures.push(`${label} ${pageErrors.join(" ")}`);
+          } catch (error) {
+            failures.push(`${label} ${String(error).slice(0, 400)}`);
+          } finally { await context.close(); }
+        }
+      }
+      if (failures.length) throw new Error(failures.join("\n"));
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); }
+  }, 600_000);
+});

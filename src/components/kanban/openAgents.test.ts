@@ -35,6 +35,7 @@ test("an idle seat is waiting in the open agents, in the quiet tone, and never d
 test("the open-agents word for the idle seat is the seat head's word, not «needs you»", () => {
   const word = (entry: ReturnType<typeof stateOf>) => rowStateWord(t, { key: entry.state, activity: entry.activity, badge: entry.badge });
   expect(word(stateOf(view({ seat: true, seatWaiting: true })))).toBe("orchPanel.badgeWaiting");
+  expect(word(stateOf(view({ seat: true, decisionWaiting: true })))).toBe("kanban.memberState.waiting");
   expect(word(stateOf(view({ seat: true })))).toBe("kanban.memberState.done");
 });
 

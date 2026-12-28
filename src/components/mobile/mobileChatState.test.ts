@@ -4,7 +4,7 @@ import type { Pipeline } from "@/lib/pipelines/types";
 import { translate } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
 
-import { mobileRowState, rowStateWord } from "./mobileBoardModel";
+import { mobileRowState, rowStateWord, statePhrase } from "./mobileBoardModel";
 import { CHAT_STATE_PRECEDENCE, chatState, chatStateBits, stagePosition, type ChatStateKey } from "./mobileChatState";
 
 /*
@@ -119,8 +119,42 @@ test("the limit phrase names the account and its reset, and falls back when the 
   const withReset = chatStateBits(t, SIGNAL.limit(base()), { nowMs: NOW_MS });
   expect(withReset.phrase).toContain("account=Main");
   const noReset = chatStateBits(t, { ...base(), rateLimit: { accountId: null, resetAt: null } as FileEntry["rateLimit"] }, { nowMs: NOW_MS });
-  expect(noReset.phrase).toBe("mobile2.chat.stateLimit");
+  expect(noReset.phrase).toBe("kanban.memberState.limit");
 });
+
+for (const locale of ["en", "uk"] as const) {
+  const local = (key: Parameters<typeof translate>[1], vars?: Record<string, string | number>) => translate(locale, key, vars);
+  test(`${locale}: a request, quiet wait, stall and limit keep the reader word and their details`, () => {
+    const read = (file: FileEntry) => chatStateBits(local, file, { nowMs: NOW_MS, seatWaiting: true });
+    const age = local("time.agoMin", { n: 2 });
+    expect(read(SIGNAL.waiting(base()))).toMatchObject({
+      phrase: `${local("kanban.memberState.waiting")} · ${age}`, badge: local("mobile2.chat.badgeQuestion"), tone: "warning",
+    });
+    expect(read(base())).toMatchObject({ phrase: `${local("orchPanel.badgeWaiting")} · ${age}`, badge: null, tone: "neutral" });
+    expect(read(SIGNAL.stalled(base())).phrase).toBe(`${local("kanban.memberState.stalled")} · ${local("time.agoSec", { n: 60 })}`);
+    const limit = { source: "account" as const, window: null, resetAt: null, accountId: null };
+    expect(read({ ...base(), rateLimit: limit }).phrase).toBe(local("kanban.memberState.limit"));
+    expect(read({ ...base(), rateLimit: { ...limit, accountId: "Main" } }).phrase).toBe(`${local("kanban.memberState.limit")} · Main`);
+    for (const accountId of [null, "Main"]) {
+      const phrase = read({ ...base(), rateLimit: { ...limit, accountId, resetAt: NOW_S + 3600 } }).phrase;
+      expect(phrase).toStartWith(local("kanban.memberState.limit"));
+      expect(phrase).toMatch(/\d{2}:\d{2}/);
+      if (accountId) expect(phrase).toContain(accountId);
+    }
+  });
+
+  test(`${locale}: a check replaces the working clock on the chip and in chat`, () => {
+    for (const checking of [true, false]) {
+      const file: FileEntry = { ...base(), proc: "running", activity: "live", lastTurn: { startedAt: NOW_MS - 134000, endedAt: null },
+        agentActivity: { lastRecordAt: NOW_MS, checking } };
+      const row = mobileRowState(file, NOW_S, { seatWaiting: true });
+      const expected = checking ? local("cardStatus.checking") : `${local("kanban.memberState.working")} 2:14`;
+      expect(statePhrase(local, row, NOW_S)).toBe(expected);
+      expect(chatStateBits(local, file, { nowMs: NOW_MS, seatWaiting: true }).phrase).toBe(expected);
+      expect(expected).toStartWith(rowStateWord(local, row));
+    }
+  });
+}
 
 /* ── `stage k/n` on the CURRENT stage (§4.2, §3.2) ───────────────────────── */
 
@@ -191,7 +225,7 @@ test("a host stopped after its turn settled is the finished conversation it is, 
   expect(dead.key).toBe("killed");
   /* Lost mid-turn reads quietly too: the word says it, the colour does not alarm. */
   expect(dead.tone).toBe("neutral");
-  expect(dead.phrase).toMatch(/^mobile2\.chat\.stateKilledAge\(age=/);
+  expect(dead.phrase).toBe("kanban.memberState.killed · time.agoMin(n=2)");
   expect(translate("en", "mobile2.chat.stateKilledAge", { age: "14m ago" })).toBe("stopped · 14m ago");
   expect(translate("en", "mobile2.chat.stateKilledAge", { age: "14m ago" })).not.toMatch(/queue/);
 });
@@ -240,11 +274,10 @@ test("an open decision turns a finished turn into «waiting», and leaves every 
   expect(chatState(base(), withDecision)).toBe("waiting");
   expect(chatState(SIGNAL.returned(base()), withDecision)).toBe("waiting");
   for (const key of ["killed", "stalled", "limit", "held", "working"] as const) expect(chatState(SIGNAL[key](base()), withDecision)).toBe(key);
-  /* The age is read from the clock the phone shows, so the words are what is pinned. */
   expect(chatStateBits(t, base(), withDecision)).toMatchObject({ key: "waiting", tone: "warning" });
-  expect(chatStateBits(t, base(), withDecision).phrase).toMatch(/^waiting · /);
+  expect(chatStateBits(t, base(), withDecision).phrase).toBe("needs you · 2m ago");
   const uk = (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) => translate("uk", key, params);
-  expect(chatStateBits(uk, base(), withDecision).phrase).toMatch(/^чекає · /);
+  expect(chatStateBits(uk, base(), withDecision).phrase).toBe("чекає на вас · 2 хв тому");
 });
 
 /* ── one mapping with the desktop (the same agent reads the same word) ──── */

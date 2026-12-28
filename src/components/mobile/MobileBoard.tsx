@@ -15,14 +15,13 @@ import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { seatRole } from "@/lib/roleFrames";
 import { seatKey } from "@/lib/seatWords";
-import { formatResetClock } from "../rateLimit";
-import { clockDuration, humanizeDuration } from "../turnDuration";
+import { humanizeDuration } from "../turnDuration";
 import { fileModelLabel, fmtAgeWith } from "../utils";
 
 import {
   buildMobileBoard,
   catalogContinuation,
-  quietStatePhrase,
+  statePhrase,
   type MobileBoardConversation,
   type MobileBoardModel,
   type MobileBoardPipelineRow,
@@ -118,43 +117,7 @@ export function startedRepeatsStateAge(t: TFunction, state: MobileRowState, laun
   return fmtAgeWith(t, Math.max(0, now - launchedAt)) === fmtAgeWith(t, state.seconds ?? 0);
 }
 
-/** The state phrase of a row, in the operator's words. It never truncates.
-    `now` dates the limit's reset — today's shows the hour, a later one the day
-    with it — so the row reads «Main resets 16:40» (README §4.2). */
-export function statePhrase(t: TFunction, state: MobileRowState, now: number): string {
-  const seconds = state.seconds ?? 0;
-  switch (state.key) {
-    case "killed":
-      /* The age the model computes, like every neighbour; and nothing about a
-         queue — a killed row never measured one (#1487). */
-      return t("mobile2.board.killedAge", { age: fmtAgeWith(t, seconds) });
-    case "stalled":
-      return t("mobile2.board.stalled", { age: fmtAgeWith(t, seconds) });
-    case "limit": {
-      /* The wall the operator is actually waiting on is WHEN it lifts, and on
-         which account. A read that names neither still says the row is at a
-         limit — the badge beside it says «limit» either way. */
-      if (state.resetAt === null) return state.account ? t("mobile2.board.limitAccount", { account: state.account }) : t("mobile2.board.limit");
-      const resets = formatResetClock(state.resetAt, now);
-      return state.account
-        ? t("mobile2.board.limitAccountResets", { account: state.account, time: resets })
-        : t("mobile2.board.limitResets", { time: resets });
-    }
-    case "held":
-      return t("mobile2.board.heldQueued", { count: state.held });
-    case "waiting":
-      /* The chat bar's phrase and age, whole: a quiet state's seconds are noise (the bar reads «waiting · 17m ago»). */
-      return state.badge === null
-        ? quietStatePhrase(t, state.key, fmtAgeWith(t, seconds))
-        : t("mobile2.chat.stateWaiting", { age: fmtAgeWith(t, seconds) });
-    case "working":
-      return state.seconds === null ? t("mobile2.board.workingNow") : t("mobile2.board.workingFor", { elapsed: clockDuration(seconds) });
-    case "returned":
-      return t("mobile2.board.returned", { age: fmtAgeWith(t, seconds) });
-    case "done":
-      return quietStatePhrase(t, state.key, fmtAgeWith(t, seconds));
-  }
-}
+export { statePhrase };
 
 export const BADGE_LABEL = {
   question: "mobile2.board.badgeQuestion",

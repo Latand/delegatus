@@ -746,13 +746,14 @@ test("the seat's own conversation reaches the seat from the menu's first row (§
 
 /* The orchestrator's conversation on the phone: the bar names the role, whole; the account stays under ⋯; the field
    asks what to do in the project, as the desktop does; and a finished turn with a decision form open reads «waiting». */
-async function mountSeatConversation(): Promise<FileEntry> {
+async function mountSeatConversation(over: Partial<FileEntry> = {}): Promise<FileEntry> {
   const seatFile = entry({
     path: "/orchestrator.jsonl",
     title: "Run the demo board",
     conversationId: "conv-seat",
     activity: "idle",
     mtime: Math.floor(Date.now() / 1000) - 30,
+    ...over,
   });
   seatBody = {
     seat: {
@@ -774,6 +775,12 @@ async function mountSeatConversation(): Promise<FileEntry> {
   return seatFile;
 }
 
+test("opening a hosted seat directly reads a confirmed wait even without a transcript boundary", async () => {
+  incumbentBody = { project: "demo", designated: true, conversationId: "conv-seat", liveness: { hostState: "alive", lifecycle: "waiting" } };
+  await mountSeatConversation({ proc: "running", pid: 13, lastTurn: null });
+  expect(metaState()).toMatch(/^waiting · /);
+});
+
 test("the seat's conversation names the role without the account tag, asks what to do in the project, and waits while a form is open", async () => {
   const { publishPrototypeNotices, resetPrototypeReviewStoreForTests } = await import("../prototypeReview/prototypeReviewStore");
   resetPrototypeReviewStoreForTests();
@@ -788,7 +795,7 @@ test("the seat's conversation names the role without the account tag, asks what 
     /* A decision form of this project is open. */
     flushSync(() => publishPrototypeNotices([{ id: "pr_1", reviewId: "pr_1", title: "What should I do first?", roundTitle: "What should I do first?", project: "demo", undelivered: false } as never]));
     await settle();
-    expect(metaState()).toMatch(/^waiting/);
+    expect(metaState()).toMatch(/^needs you · /);
   } finally {
     resetPrototypeReviewStoreForTests();
   }

@@ -121,10 +121,10 @@ for (const locale of ["en", "uk"] as Locale[]) {
     expect(el.getAttribute("data-mobile2-state-phrase")).toBe("neutral");
   });
 
-  test(`${locale}: an open decision form keeps the seat's waiting word with its own tone on both surfaces`, () => {
+  test(`${locale}: an open decision form asks the operator on both surfaces`, () => {
     setLocale(locale);
     for (const el of [phrase(switcher({ seatWaiting: true, decisionWaiting: true })), phrase(menu({ seatWaiting: true, decisionWaiting: true }))]) {
-      expect(el.textContent!.startsWith(waitingWord())).toBe(true);
+      expect(el.textContent!.startsWith(translate(locale, "kanban.memberState.waiting") + " · ")).toBe(true);
       expect(el.getAttribute("data-mobile2-state-phrase")).toBe("warning");
     }
   });

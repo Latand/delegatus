@@ -116,7 +116,7 @@ export function seatCardView(
        and it would drop the duration the phrase carries. The conversation
        vocabulary already draws the same distinction (`CONVERSATION_STATE_TONE`
        has both `working` and `waiting`), so nothing is lost by deferring to it. */
-    badge: (view.state === "live" || view.state === "waiting") && view.tap === "conversation" ? "conversation" : "state",
+    badge: (view.state === "live" || view.state === "waiting" || view.state === "stalled") && view.tap === "conversation" ? "conversation" : "state",
   };
 }
 

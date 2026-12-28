@@ -921,6 +921,23 @@ if (SEAT_HOST_IDLE !== null) {
   });
 }
 
+/* Keep the incumbent's waiting answer fixed while the transcript changes. */
+const seatReading = new URLSearchParams(location.search).get("seat-reading");
+if (seatReading === "waiting") {
+  Object.assign(orchestrator, { activity: "idle", lastTurn: null, authoritativeTurn: undefined, mtime: now - 1044 });
+} else if (seatReading === "checking") {
+  orchestrator.agentActivity = { checking: true, lastRecordAt: (now - 30) * 1000, check: "unit tests" };
+} else if (seatReading === "question") {
+  orchestrator.pendingQuestion = {
+    kind: "question", toolUseId: "seat-export", transcriptPath: orchestrator.path, pid: 4401, askedAt: iso(30),
+    questions: [{ question: L("Include column names?", "Додати назви стовпців?"), header: "CSV", multiSelect: false, options: [] }],
+  };
+} else if (seatReading === "stalled") {
+  Object.assign(orchestrator, { activity: "stalled", mtime: now - 60 });
+} else if (seatReading === "limit" || seatReading === "reset") {
+  orchestrator.rateLimit = { source: "account", window: "session", accountId: seatReading === "reset" ? "Main" : null, resetAt: seatReading === "reset" ? now + 3600 : null };
+}
+
 /* `&undelivered=N` (2026-10-11): the seat's composer holds N sends the host refused, the newest one
    with its arrival unconfirmed, so the undelivered chip and its list can be measured in the seat; and
    t-export's implementer runs on a structured host mid-turn, so its agent window shows the agent's
@@ -6058,7 +6075,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       ...(WORKER_SCENE ? { workers: { running: workerRunning, runningMachine: 19, limit: workerProject ?? workerMachine, source: workerSource(), machine: workerMachine } } : {}),
       project: PROJECT, designated: true, conversationId: orchestrator.conversationId, predecessorConversationId: null,
       engine: "claude", model: "claude-opus-4-5-1m", effort: "high", accountId: "primary", cwd: "/repo/atlas", transcriptPath: orchestrator.path,
-      liveness: { lifecycle: "running", hostState: "alive", silentForMs: 1_000 },
+      liveness: { lifecycle: seatReading ? "waiting" : "running", hostState: "alive", silentForMs: 1_000 },
       context: SEAT_UNCONFIRMED
         ? { tokens: 1_249, limit: 1_000_000, percent: 0, estimated: true, basis: "CLI post-compaction estimate; awaiting provider usage" }
         : { tokens: 520_825, limit: 1_000_000, percent: 52, estimated: false, basis: "" },

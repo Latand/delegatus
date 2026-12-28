@@ -1,6 +1,5 @@
-import { hostGoneWorkExpired } from "@/components/turnDuration";
 import { fileAgentActivity, type AgentActivity } from "@/lib/lifecycle/agentActivity";
-import { getLocale, translate, type Locale, type TFunction } from "@/lib/i18n";
+import type { TFunction } from "@/lib/i18n";
 import { accountIdFromPath } from "@/lib/accounts/badge";
 import { activeCardMigration } from "@/lib/accounts/migration";
 import { laneRouteNow } from "@/lib/attention/routeTypes";
@@ -15,7 +14,9 @@ export { pipelineHiddenFromBoard } from "@/lib/pipelines/laneMovement";
 import { attentionReason, buildAttentionQueue, heldStuckDelivery, reasonAsksOperator, stalledAttention, type ConversationReason } from "../attention";
 import { pipelineNeedsYou } from "../pipelines/pipelineBlockModel";
 import { isAuxTask, isChildConversation, isConversation, isSubagent, projectKey } from "../projectModel";
-import { turnIsRunning, turnLeftOpen } from "../turnDuration";
+import { formatResetClock } from "../rateLimit";
+import { clockDuration, hostGoneWorkExpired, turnIsRunning, turnLeftOpen } from "../turnDuration";
+import { fmtAgeWith } from "../utils";
 import { workingSince } from "../workingSince";
 
 /*
@@ -220,10 +221,33 @@ export function rowStateWord(t: TFunction, row: { key: string; activity?: Mobile
   return t(`kanban.memberState.${row.key as MobileRowStateKey}`);
 }
 
-/** The quiet conversation and the hosted seat use the reader's word, followed by the phone's age. */
-export function quietStatePhrase(t: TFunction, key: "done" | "waiting", age: string): string {
-  const word = rowStateWord(t, { key, badge: null });
-  return age ? `${word} · ${age}` : word;
+/** The seat chip, board and conversation use the reader's word. Keep the
+    clock next to it only when it describes that state. */
+export function statePhrase(t: TFunction, row: MobileRowState, now: number, ageSeconds = row.seconds): string {
+  const word = rowStateWord(t, row);
+  if (row.activity === "checking") return word;
+  if (row.activity === "idle") {
+    return `${word} ${t("cardStatus.idleMinutes", { n: Math.floor((row.seconds ?? 0) / 60) })}`;
+  }
+  switch (row.key) {
+    case "limit": {
+      const account = row.account;
+      if (row.resetAt === null || !Number.isFinite(new Date(row.resetAt * 1000).getTime())) {
+        return account ? `${word} · ${account}` : word;
+      }
+      const time = formatResetClock(row.resetAt, now);
+      const reset = account ? t("mobile2.board.limitAccountResets", { account, time }) : t("mobile2.board.limitResets", { time });
+      return `${word} · ${reset}`;
+    }
+    case "held":
+      return t("mobile2.chat.stateHeldQueued", { count: row.held });
+    case "working":
+      return row.seconds === null ? word : `${word} ${clockDuration(row.seconds)}`;
+    default: {
+      const age = ageSeconds === null ? "" : fmtAgeWith(t, ageSeconds);
+      return age ? `${word} · ${age}` : word;
+    }
+  }
 }
 
 /**
