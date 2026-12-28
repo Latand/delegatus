@@ -327,7 +327,7 @@ function retireStructuredDeliveryPublication(): void {
 }
 
 function entryForHost(registry: AgentRegistry, adopted: StructuredDeliveryHost): AgentRegistryEntry | null {
-  return registry.readOnlySnapshot().entries[sessionKeyId(adopted.key)] ?? null;
+  return registry.hostEntry(adopted.key);
 }
 
 function conversationIdForEntry(registry: AgentRegistry, entry: AgentRegistryEntry): string | null {
@@ -2610,6 +2610,7 @@ export async function bindStructuredDeliveryQueue(
     const observable = item.host as ObservableEngineHost;
     let deliveryState = deliveryStateKey(initialState);
     let projectedState = hostProjectionKey(initialState);
+    let tail: { projection: string; cursors: number[] } | null = null;
     // A published host owns this ongoing projection work through its persisted
     // writer claim, which is checked again by each durable write.
     const unsubscribe = observable.onStateChange((state) => withoutOperationLease(() => {
@@ -2626,15 +2627,36 @@ export async function bindStructuredDeliveryQueue(
         if (publicationConversationId) wakeRecordedChecks(undefined, true, publicationConversationId);
       }
       const nextProjectedState = hostProjectionKey(state);
+      if (!tail && nextProjectedState === projectedState) return;
+      // Cursor advances can outrun a journal append. Only the cursor in the
+      // producer key differs between equivalent publications. Keep those
+      // retry opportunities in order without pinning a health report and a
+      // promise chain for every delta. A different projection seals this run.
+      if (tail?.projection === nextProjectedState) {
+        tail.cursors.push(state.eventCursor);
+        return;
+      }
+      const batch = { projection: nextProjectedState, cursors: [state.eventCursor] };
+      tail = batch;
       const previous = publishChains.get(key) ?? Promise.resolve();
-      const next = previous
-        .then(async () => {
-          if (nextProjectedState !== projectedState) {
-            await publishHostState(client, registry, item, state);
-            projectedState = nextProjectedState;
+      const next: Promise<void> = previous.then(async () => {
+        try {
+          if (batch.projection === projectedState) return;
+          // The iterator also sees cursors added during a failed append.
+          for (const eventCursor of batch.cursors) {
+            try {
+              await publishHostState(client, registry, item, eventCursor === state.eventCursor ? state : { ...state, eventCursor });
+              projectedState = batch.projection;
+              return;
+            } catch {
+              controllerDiagnosticError("[structured delivery] host state sync failed");
+            }
           }
-        })
-        .catch(() => { controllerDiagnosticError("[structured delivery] host state sync failed"); });
+        } finally {
+          if (tail === batch) tail = null;
+          if (publishChains.get(key) === next) publishChains.delete(key);
+        }
+      });
       publishChains.set(key, next);
     }));
     const entry = entryForHost(registry, item);
