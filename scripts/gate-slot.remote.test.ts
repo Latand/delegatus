@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { publicationDeadlineKind, publicationFrozenInstallFailure } from "../src/lib/pipelines/publication";
 import { createHookFixture } from "./local-gate.fixture";
 import { fixture, until } from "./gate-slot.queue.fixture";
 
@@ -121,6 +122,58 @@ test.skipIf(process.platform !== "linux")("six waiting dg-run clients leave six 
   } finally { await f.close(); }
 }, 60_000);
 
+test.skipIf(process.platform !== "linux")("namespace drain follows only the guardian of a live exempt runner", async () => {
+  const f = remoteFixture();
+  try {
+    f.db.exec("UPDATE admission SET last = 1");
+    // Exercise the wrapper's no-manager dispatch and real procfs ancestry.
+    // Stand in for the delegated cgroup on runners without a writable one.
+    const wrapper = path.join(f.dir, "gate-slot.sh"), runner = path.join(f.dir, "owned-runner.ts");
+    fs.copyFileSync(gate, wrapper);
+    fs.symlinkSync(path.join(import.meta.dir, "cpu-admission.ts"), path.join(f.dir, "cpu-admission.ts"));
+    fs.writeFileSync(path.join(f.dir, "systemctl"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    fs.writeFileSync(runner, `
+      import fs from "node:fs";
+      const file = process.env.BARRIER;
+      if (process.argv[2] === "--namespace-guardian") {
+        fs.writeFileSync(file + ".ready", "");
+        while (!fs.existsSync(file + ".end")) await Bun.sleep(10);
+        process.exit(0);
+      }
+      if (process.argv[2] !== "--namespace") process.exit(2);
+      const guardian = Bun.spawn([process.execPath, import.meta.path, "--namespace-guardian", file + ".json"],
+        { env: { ...process.env, BARRIER: file + ".guardian" } });
+      while (!fs.existsSync(file + ".guardian.ready")) {
+        if (guardian.exitCode !== null) process.exit(3);
+        await Bun.sleep(10);
+      }
+      const code = await Bun.spawn(process.argv.slice(3)).exited;
+      fs.writeFileSync(file + ".guardian.end", "");
+      await guardian.exited;
+      process.exit(code);
+    `);
+    const remote = f.start("remote", ["bash", wrapper, "dg-run", "--", "true"], f.dir, { LLV_SIGNAL_SANDBOX: "{}" });
+    await remote.started();
+    expect(f.active()).toBe(0);
+    expect(f.count()).toBe(0);
+    const unrelated = f.start("other", [process.execPath, runner, "--namespace-guardian", path.join(f.dir, "remote.json")]);
+    await unrelated.started();
+    const log = path.join(f.dir, "local.log");
+    const local = f.start("local", ["bash", "-c", 'exec "$@" 2>"$BARRIER.log"', "local", ...f.command("started")],
+      undefined, { LLV_GATE_PUBLICATION_ADMIT_BY: String(Date.now() + 20_000) });
+    await until(() => fs.existsSync(log) && fs.readFileSync(log, "utf8").includes("Waiting for legacy heavy commands to drain"));
+    expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT!)).toBe(false);
+    unrelated.release();
+    expect(await unrelated.child.exited).toBe(0);
+    await until(() => local.child.exitCode !== null, 10_000);
+    expect(await local.child.exited, fs.readFileSync(log, "utf8")).toBe(0);
+    expect(fs.readFileSync(f.env.CPU_QUEUE_OUTPUT!, "utf8")).toBe("started\n");
+    expect(remote.child.exitCode).toBeNull();
+    remote.release();
+    expect(await remote.child.exited, await remote.output).toBe(23);
+  } finally { await f.close(); }
+}, 60_000);
+
 test.skipIf(process.platform !== "linux").each(["stage", "commit", "step", "types", "push", "recorded", "mixed"])(
   "%s keeps local admission limited to steps that run here", async kind => {
     const f = remoteFixture();
@@ -154,6 +207,90 @@ test.skipIf(process.platform !== "linux").each(["stage", "commit", "step", "type
       if (kind === "types" || kind === "push" || kind === "mixed") expect(await job.output).toContain("test machine receipt");
     } finally { await f.close(); }
   }, 60_000);
+
+test.skipIf(process.platform !== "linux").each(["frozen install", "supply chain", "admitted failure"])(
+  "routed publication distinguishes CPU expiry from a check refusal (%s)", async kind => {
+    const f = remoteFixture();
+    try {
+      const { hook, settings } = f.checkout("package.json");
+      const failed = kind === "admitted failure";
+      if (failed) {
+        // Even the helper's exact diagnostic and exit code can come from
+        // an admitted command. Its failure must still stop publication.
+        const shim = hook.writablePath("shims/bun");
+        fs.writeFileSync(shim, fs.readFileSync(shim, "utf8").replace("#!/bin/bash", `#!/bin/bash
+if [[ $1 == install ]]; then
+  echo "gate-slot: publication CPU admission expired before checks started" >&2
+  exit 76
+fi`));
+        hook.git("commit", "-qam", "exercise install failure");
+      }
+      const clock = path.join(f.dir, "clock.ts"), bun = path.join(f.dir, "gate-bun");
+      const expire = path.join(f.dir, "expire");
+      fs.writeFileSync(clock, `import fs from "node:fs";
+        const now = Date.now;
+        Date.now = () => fs.existsSync(${JSON.stringify(expire)}) ? Number(process.env.LLV_GATE_PUBLICATION_ADMIT_BY) : now();`);
+      fs.writeFileSync(bun, `#!/bin/bash
+if [[ $2 == --wait ]]; then exec "$HOOK_BUN" --preload "${clock}" "$@"; fi
+exec "$HOOK_BUN" "$@"
+`, { mode: 0o755 });
+      const hold = async () => {
+        const busy = f.start("busy", ["flock", path.join(f.dir, "llv-heavy-gate.slot1.lock"), f.client, "--", "true"]);
+        await busy.started();
+      };
+      if (kind === "frozen install") await hold();
+      const job = f.start("plan", [process.execPath, "scripts/local-gate.ts", "pre-push", "--publication-prepare"], hook.dir, {
+        ...settings, LLV_GATE_SLOTS: "1", LLV_GATE_BUN: bun,
+        LLV_GATE_PUBLICATION_RECEIPT: hook.writablePath(".git/receipt"), LLV_GATE_PUBLICATION_ID: "operation",
+        LLV_GATE_PUBLICATION_EPOCH: "1", LLV_GATE_PUBLICATION_FENCE: "fixture", LLV_GATE_PUBLICATION_REF: "refs/heads/main",
+        LLV_GATE_PUBLICATION_REMOTE_HEAD: "0".repeat(40), LLV_GATE_PUSH_HEAD: hook.git("rev-parse", "HEAD").toString().trim(),
+      });
+      if (kind === "supply chain") {
+        await job.started();
+        await hold();
+        job.release();
+      }
+      if (!failed) {
+        await until(() => f.count() > 0 || job.child.exitCode !== null, 15_000);
+        if (!f.count()) throw new Error(await job.output);
+        fs.writeFileSync(expire, "");
+      }
+      const code = await job.child.exited, output = await job.output;
+      expect(code, output).toBe(failed ? 1 : 76);
+      expect(output).toContain("publication CPU admission expired before checks started");
+      expect(publicationDeadlineKind(output)).toBe(failed ? null : "admission");
+      expect(publicationFrozenInstallFailure(output)).toBe(failed);
+      expect(publicationDeadlineKind(output + "\npre-push: types: failed (1)")).toBeNull();
+      expect(publicationDeadlineKind(output + "\nowned runner: portable cleanup failed: fixture")).toBeNull();
+      expect(publicationDeadlineKind(output + "\npre-push: bash failed (76); gate failed")).toBeNull();
+      expect(f.count()).toBe(0);
+      expect(f.active()).toBe(0);
+    } finally { await f.close(); }
+  }, 60_000);
+
+test.skipIf(process.platform !== "linux")("check-step refuses a route change across cleanup bootstrap before any local ticket", async () => {
+  const f = remoteFixture();
+  try {
+    const { hook, settings } = f.checkout();
+    const preload = path.join(f.dir, "route.ts");
+    fs.writeFileSync(preload, `
+      import fs from "node:fs";
+      if (process.env.LLV_GATE_SANDBOX_RECORD && process.argv[2] === "check-step") {
+        fs.unlinkSync(process.env.LLV_GATE_RUNNER_CONFIG);
+      }
+    `);
+    f.db.exec("CREATE TABLE seen (key TEXT); CREATE TRIGGER capture AFTER INSERT ON tickets BEGIN INSERT INTO seen VALUES (NEW.key); END");
+    const job = f.start("types", [process.execPath, "--preload", preload, "scripts/local-gate.ts", "check-step", "types"],
+      hook.dir, settings);
+    job.release();
+    expect(await job.child.exited, await job.output).toBe(75);
+    expect(await job.output).toContain("routing changed before the plan started");
+    expect(fs.existsSync(settings.LLV_GATE_RUNNER_CONFIG!)).toBe(false);
+    expect(f.db.query("SELECT key FROM seen").all()).toEqual([]);
+    expect(fs.existsSync(hook.env.HOOK_LOG!)).toBe(false);
+    expect(job.ready()).toBe(false);
+  } finally { await f.close(); }
+}, 60_000);
 
 test.skipIf(process.platform !== "linux")("a mixed shell holds a place and lookalikes must pass local admission", async () => {
   const f = remoteFixture();

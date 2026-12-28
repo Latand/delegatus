@@ -592,7 +592,23 @@ function legacyLinuxGateRunning(queue: CpuAdmissionQueue): boolean {
           return serviceCouldUsePool(base, argv[1]!, argv[3]!);
         }
       }
-      if (script === "owned-runner.ts" && isHookRunner(argv, base)) return false;
+      if (script === "owned-runner.ts" && argv[2] === "--namespace-guardian") {
+        // runSandboxGate starts its guardian directly, in the owner's scope,
+        // before moving the payload into a child cgroup. Follow the kernel
+        // PPID in this proc view, never a PID supplied by the workload.
+        if (!samePool(readEnvironment(base)("LLV_GATE_LOCK_DIR"), true)) return false;
+        const parent = path.join(proc, fields[1]!);
+        const launch = readArgv(parent);
+        if (argv.length === 4 &&
+          (launch[2] === "--namespace" || !launch[2]?.startsWith("--")) &&
+          path.basename(launch[1] ?? "") === script &&
+          fs.readlinkSync(path.join(parent, "exe")) === fs.readlinkSync(path.join(base, "exe")) &&
+          fs.realpathSync(path.resolve(readCwd(parent)(), launch[1]!)) === fs.realpathSync(argv[1]!) &&
+          fs.readFileSync(path.join(parent, "cgroup"), "utf8") === fs.readFileSync(path.join(base, "cgroup"), "utf8") &&
+          isHookRunner(launch, parent) && !["Z", "X", "x"].includes(readStat(parent)[0]!) &&
+          readStat(base)[1] === fields[1]) return false;
+        return true;
+      } else if (script === "owned-runner.ts" && isHookRunner(argv, base)) return false;
       if (script === "test-child-guardian.ts") {
         const runner = JSON.parse(argv[3]!);
         if (String(runner.pid) === fields[1] && runner.bootEpoch === epoch && cpuOwnerStatus(runner) === "alive") {
