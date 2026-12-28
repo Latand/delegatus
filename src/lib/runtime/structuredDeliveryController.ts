@@ -2609,6 +2609,7 @@ export async function bindStructuredDeliveryQueue(
     if (launchId && !ownsLaunchWriter()) throw new Error("staged launch writer changed before host registration");
     const observable = item.host as ObservableEngineHost;
     let deliveryState = deliveryStateKey(initialState);
+    let awaitingAnswer = initialState.status === "attention";
     let projectedState = hostProjectionKey(initialState);
     // A published host owns this ongoing projection work through its persisted
     // writer claim, which is checked again by each durable write.
@@ -2622,7 +2623,9 @@ export async function bindStructuredDeliveryQueue(
         requestDrain();
         /* The recipient's own messages do not wait for the general pass, which
            lists every conversation and may be running already. */
-        if (publicationConversationId && state.status === "idle") wakeRecipient(publicationConversationId);
+        const resumed = awaitingAnswer && state.status === "active" && item.host.acceptsInputDuringTurn;
+        awaitingAnswer = state.status === "attention";
+        if (publicationConversationId && (state.status === "idle" || resumed)) wakeRecipient(publicationConversationId);
         if (publicationConversationId) wakeRecordedChecks(undefined, true, publicationConversationId);
       }
       const nextProjectedState = hostProjectionKey(state);

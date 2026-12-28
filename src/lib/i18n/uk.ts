@@ -5291,6 +5291,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "delivery.wait.interrupting": "зупиняє хід агента, щоб передати це",
   "delivery.wait.interrupt-reconciling": "хід триває далі; перевіряємо запис агента і зупиняємо знову",
   "delivery.wait.awaiting-host": "чекає на повернення вікна агента",
+  "delivery.wait.awaiting-orchestrator": "чекає, поки оркестратор завершить хід",
   "delivery.wait.recovering-host": "запускає вікно агента",
   "delivery.wait.recovery-contended": "запуск вікна агента чекає за іншою зміною",
   "delivery.wait.evidence-unreadable": "стан доставки не вдалося прочитати; пробуємо ще раз",

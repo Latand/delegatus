@@ -5343,6 +5343,7 @@ export const en = {
   "delivery.wait.interrupting": "stopping the agent’s turn to hand this over",
   "delivery.wait.interrupt-reconciling": "the turn kept running; checking the agent’s record and stopping it again",
   "delivery.wait.awaiting-host": "waiting for the agent’s window to come back",
+  "delivery.wait.awaiting-orchestrator": "waiting for the orchestrator to finish its turn",
   "delivery.wait.recovering-host": "starting the agent’s window",
   "delivery.wait.recovery-contended": "starting the agent’s window waits behind another change",
   "delivery.wait.evidence-unreadable": "the delivery state could not be read; trying again",

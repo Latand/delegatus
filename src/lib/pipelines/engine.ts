@@ -544,9 +544,12 @@ export interface PipelinePorts {
   conversationRestartSurvivor?(conversationId: string, transcriptPath: string): boolean;
   /** Stops the conversation's orphaned stage host (its owner process gone, its
       engine still running) through the same identity-fenced ladder and grace
-      a delivery uses. `grace` and `refused` carry the time the stop is due. */
+      a delivery uses. A protected host can be in grace with no known
+      deadline while its work cannot be verified. */
   stopOrphanedStageHost?(conversationId: string): Promise<
-    { state: "not-orphaned" | "stopped" } | { state: "grace" | "refused"; until: number; detail: string }>;
+    | { state: "not-orphaned" | "stopped" }
+    | { state: "grace"; until: number | null; detail: string }
+    | { state: "refused"; until: number; detail: string }>;
   /** How the conversation's recorded host ended, in one clause, when the host
       recorded it (#2790). Null for a running host and for one that recorded none. */
   conversationHostEnded?(conversationId: string, launchId?: string | null): string | null;
@@ -3317,9 +3320,8 @@ export function defaultPipelinePorts(
           detail: "the host's restart cut evidence is still being decided" };
       }
       const { stopOrphanedStructuredHost } = await import("@/lib/runtime/registry");
-      const stop = await stopOrphanedStructuredHost(registry, key, { admittedAt: null, now: Date.now,
+      return stopOrphanedStructuredHost(registry, key, { admittedAt: null, now: Date.now,
         graceMs: ORPHANED_HOST_IN_FLIGHT_GRACE_MS, refusedHoldMs: ORPHANED_HOST_STOP_REFUSED_HOLD_MS });
-      return stop.state === "grace" || stop.state === "refused" ? { state: stop.state, until: stop.until, detail: stop.detail } : { state: stop.state };
     },
     conversationRestartSurvivor: (conversationId, transcriptPath) => {
       const conversation = registry.conversation(conversationId as ViewerConversationId);
@@ -9589,8 +9591,8 @@ function isRestoreDeliveryTimeoutPark(pipeline: Pipeline, stageId: string, attem
  * gone, so nothing can write to it, and a send to the parked attempt is
  * refused once it stops because the attempt settled. Recorded 2026-12-17:
  * that left no way forward for five minutes. Retry-stage therefore stops the
- * orphan itself once its grace is over, and before that answers with the time
- * it is stopped. Null when the host is no orphan.
+ * orphan itself once its grace is over, and before that reports the reason
+ * and any known deadline. Null when the host is no orphan.
  */
 async function orphanedStageHostRetry(conversationId: string, ports: PipelinePorts): Promise<PipelinePatchResult | "stopped" | null> {
   let stop: Awaited<ReturnType<NonNullable<PipelinePorts["stopOrphanedStageHost"]>>> | undefined;
@@ -9598,6 +9600,8 @@ async function orphanedStageHostRetry(conversationId: string, ports: PipelinePor
   catch (error) { return { error: `the failed attempt's orphaned stage host could not be stopped: ${redactBounded(String(error), 300)}; retry was cancelled`, status: 409 }; }
   if (!stop || stop.state === "not-orphaned") return null;
   if (!("until" in stop)) return "stopped";
+  if (stop.until === null) return { status: 409,
+    error: `the failed attempt's stage host lost its owner (${stop.detail}); retry-stage is blocked until the host can be stopped` };
   const at = new Date(stop.until).toISOString();
   return { status: 409, error: stop.state === "grace"
     ? `the failed attempt's stage host lost its owner and still runs work (${stop.detail}); it can still call stage_report, and retry-stage is accepted from ${at}`
@@ -9667,7 +9671,9 @@ async function stopQuietSurvivor(pipeline: Pipeline, stage: PipelineStage, attem
     const stop = await ports.stopOrphanedStageHost?.(attempt.conversationId!);
     if (!stop || stop.state === "not-orphaned") return;
     if (!("until" in stop)) { ports.scheduleTick?.(1_000); return; }
-    detail = `the agent of stage ${stage.id} outlived the restart without its Viewer; its engine is stopped at ${new Date(stop.until).toISOString()} and the conversation continues (${stop.detail})`;
+    detail = stop.until === null
+      ? `the agent of stage ${stage.id} outlived the restart without its Viewer; no stop time is known (${stop.detail})`
+      : `the agent of stage ${stage.id} outlived the restart without its Viewer; its engine is stopped at ${new Date(stop.until).toISOString()} and the conversation continues (${stop.detail})`;
   } catch (error) { detail = `the agent of stage ${stage.id} outlived the restart and could not be stopped: ${redactBounded(String(error), 300)}`; }
   if (pipeline.stateDetail === detail) return;
   pipeline.stateDetail = detail;

@@ -2738,7 +2738,7 @@ else if (root && (requested === "long-history" || requested === "codex-history")
 else if (root && requested === "own-message-steps") mountOwnMessageSteps(root);
 else if (root && requested === "restart-delivery") {
   const state = params.get("state");
-  const waiting = state === "waiting";
+  const waiting = state === "waiting" || state === "orphan";
   const delivered = state === "delivered";
   const key = "restart-message";
   const operationId = lifeOperationId(key);
@@ -2776,7 +2776,7 @@ else if (root && requested === "restart-delivery") {
       return Response.json({ error: "fixture" }, { status: 409 });
     }
     if (url.pathname !== "/api/runtime/delivery-progress") return transport(input, init);
-    const delivery = waiting ? { state: "accepted", wait: "recovering-host" }
+    const delivery = waiting ? { state: "accepted", wait: state === "orphan" ? "awaiting-orchestrator" : "recovering-host" }
       : delivered ? { state: "confirmed", proof: "codex-rollout" } : { state: "lost", proof: state === "unclaimed" ? "reservation-fence" : "rejected" };
     return Response.json({ operatorMessages: url.searchParams.getAll("submissionId").map((submissionId, i) => ({
       conversationId: LIFE_CARD, submissionId, operationId: url.searchParams.getAll("operationId")[i], ...delivery,

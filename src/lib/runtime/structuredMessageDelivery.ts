@@ -54,7 +54,7 @@ import {
 } from "./contracts";
 import { republishStructuredDeliveryHost } from "./structuredDeliveryController";
 import { admitAgentInput } from "./telegramAuthority";
-import { deadStageHostReason, recoverDeadStructuredConversation, StructuredOrphanGraceError, StructuredOrphanStopRefusedError, StructuredRecoveryHeldForUpdateError, StructuredResumeUnpublishedError } from "./structuredRecovery";
+import { deadStageHostReason, recoverDeadStructuredConversation, waitingForOrchestrator, StructuredOrphanGraceError, StructuredOrphanStopRefusedError, StructuredRecoveryHeldForUpdateError, StructuredResumeUnpublishedError } from "./structuredRecovery";
 import { STAGE_ATTEMPT_SETTLED_CODE, StageAttemptSettledError } from "./stageGitEnvironment";
 import { runtimeImageCapability, runtimeImageRefsForUploads, runtimeImageStore, type RuntimeImageUpload } from "./runtimeImageStore";
 import { admitRuntimeImagePayload } from "./runtimeImageAdmission";
@@ -1043,7 +1043,7 @@ async function recoverReclaimedMessage(
        recovered; its own message says what it waits for. */
     const orphanWait = error instanceof StructuredOrphanGraceError || error instanceof StructuredOrphanStopRefusedError;
     recordAdmissionWait(progress, registry, reservation, {
-      reason: orphanWait ? "recovering-host" : "awaiting-host",
+      reason: waitingForOrchestrator(error) ? "awaiting-orchestrator" : orphanWait ? "recovering-host" : "awaiting-host",
       detail: orphanWait ? error.message : `starting a host failed: ${error instanceof Error ? error.message : String(error)}`,
     });
     requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);
@@ -1392,8 +1392,10 @@ async function deliverHeldAttempt(
          refused stop holds the send to its own bound. Nothing was dispatched;
          the send waits for that stop instead of spending its attempts. */
       if (error instanceof StructuredOrphanGraceError || error instanceof StructuredOrphanStopRefusedError && error.holding) {
-        return { ...heldForRetry(failure, "recovering-host"), orphanStop: true };
+        return { ...heldForRetry(failure, waitingForOrchestrator(error) ? "awaiting-orchestrator" : "recovering-host"), orphanStop: true };
       }
+      if (error instanceof StructuredOrphanStopRefusedError && error.protectedSeat)
+        return { outcome: "rejected", cause: failure };
       return heldForRetry(failure);
     }
   }
@@ -1934,7 +1936,7 @@ export async function enqueueStructuredMessage(
      duplicated work against the blob store for bytes that are already there
      under the same content address. */
   let publishedImages = false;
-  const admitDurably = () => withAdmissionSection(admissionKey, async () => {
+  const admitDurably = (recovering = false) => withAdmissionSection(admissionKey, async () => {
     const replay = registry.preflightDeliveryReservation(
       conversation.id,
       content.content.text,
@@ -1970,6 +1972,9 @@ export async function enqueueStructuredMessage(
         content.contentDigest,
         commandInput(request, conversation.engine),
         { admissionGuard: request.admissionGuard,
+          // The orphan can exit before the recovery call or the first drain.
+          // Commit ownership of this resume with the message itself.
+          recoveryIntent: recovering && request.kind !== "inject" ? "reclaimed-host" : null,
           ...(needsAccountReseat && request.kind !== "inject" ? { reseatToActiveAccount: { launchId: request.launchId } } : {}) },
         request.admissionGuardAsync,
       );
@@ -2115,7 +2120,7 @@ export async function enqueueStructuredMessage(
        closure, lock included, so the payload that survives a failed resume is
        the whole message rather than the half of it that needed no bytes. */
     try {
-      recoveryReservation = await admitDurably();
+      recoveryReservation = await admitDurably(true);
     } catch (error) {
       return deliveryFailure(error);
     }
@@ -2170,7 +2175,7 @@ export async function enqueueStructuredMessage(
       if (!recoveryReservation) return ownershipUnavailable("reclaimed");
       /* Accepted, and its resume failed: the drain retries it. */
       recordAdmissionWait(progress, registry, recoveryReservation, {
-        reason: "awaiting-host",
+        reason: waitingForOrchestrator(error) ? "awaiting-orchestrator" : "awaiting-host",
         detail: `starting a host failed: ${error instanceof Error ? error.message : String(error)}`,
       });
       requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);

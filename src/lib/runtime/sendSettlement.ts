@@ -1,5 +1,5 @@
 import { relayBinding, relayPayload } from "@/lib/monitor/legatusRelay";
-import { protectsSeatRecipient } from "./orphanedHost";
+import { protectsSeatRecipient, structuredHostOrphaned } from "./orphanedHost";
 import { relaySeatRevocation } from "@/lib/orchestrator/seatStore";
 import fs from "node:fs";
 import { checkpointControlFacts, hostControlFactsFromHealth, matchesControlTransport, runtimeControlFacts } from "@/lib/agentState/control";
@@ -166,6 +166,12 @@ export function operatorResumeDeadline(note: DeliveryProgressRecord | null | und
   if (start === null) return null;
   const resumed = start < performance.timeOrigin
     || (note && (isHostResumePhase(note.waitReason) || note.phaseHistory?.some(step => isHostResumePhase(step.phase))));
+  // Leave the ordinary handover window after a proven orphan wait. A
+  // registration alone still expires fifteen minutes from acceptance.
+  const observed = parseTime(note?.orchestratorWaitAt);
+  if (note && observed !== null && observed >= start && !note.terminal) {
+    return Math.max(start + OPERATOR_RESUME_LIMIT_MS, observed + SEND_SETTLEMENT_WINDOW_MS);
+  }
   return resumed ? start + OPERATOR_RESUME_LIMIT_MS : null;
 }
 
@@ -292,7 +298,7 @@ export interface SendSettlementPorts {
   readMs?: number;
   /** The progress records a settled receipt is mirrored into; the Viewer's
       own store by default, and none in a process that holds none. */
-  progress?: (Pick<DeliveryProgressSink, "settle"> & Partial<Pick<DeliveryProgressSink, "get" | "deadline">>) | null;
+  progress?: (Pick<DeliveryProgressSink, "settle"> & Partial<Pick<DeliveryProgressSink, "get" | "deadline" | "note">>) | null;
 }
 
 function settlementProgress(ports: SendSettlementPorts, operationId: string): DeliveryProgressRecord | null {
@@ -718,6 +724,36 @@ function recipientTranscriptVersion(file: RegistryFile, conversationId: ViewerCo
   } catch { return "unreadable"; }
 }
 
+/** Polling may have stopped before the first wait note, or the host's last
+ * checkpoint may predate the turn. Only this operation's current, surviving
+ * seat can extend an expired registration window. */
+export async function protectedOrphanWorking(operationId: string, registry = agentRegistry(), readMs = SEND_SETTLEMENT_READ_MS): Promise<boolean> {
+  const snapshot = () => registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
+  const file = snapshot();
+  const row = retryAttemptOwner(file, operationId) ?? deliveryForOperation(file, operationId);
+  if (!row) return false;
+  const conversation = file.conversations[resolveConversationAlias(file, row.conversationId)];
+  const generation = conversation?.generations.at(-1);
+  if (!conversation || !generation) return false;
+  const engine = conversation.engine;
+  const entry = file.entries[sessionKeyId({ engine, sessionId: generation.id })];
+  const host = entry?.structuredHost;
+  if (!host?.process || entry.artifactPath !== generation.path || (engine !== "claude" && engine !== "codex")
+    || !structuredHostOrphaned(entry) || !protectsSeatRecipient(file)) return false;
+  const version = recipientTranscriptVersion(file, row.conversationId);
+  const proof = await readEvidenceWithin(async () => {
+    if (host.pendingAttention.length) return true;
+    const { readTranscriptCutEvidence } = await import("./liveness");
+    const work = await readTranscriptCutEvidence(engine, generation.path);
+    return work.verified && work.turn === "busy";
+  }, readMs, "orchestrator turn evidence is unavailable");
+  const current = snapshot();
+  return proof.readable && proof.value && processIdentityStatus(host.process) === "alive"
+    && recipientObservation(current) === recipientObservation(file)
+    && recipientTranscriptVersion(current, row.conversationId) === version
+    && protectsSeatRecipient(current) && sendReceiptFor(current, operationId)?.state === "in-flight";
+}
+
 /** Whether a send whose recipient cannot be read now was waiting for that
  * recipient's turn when it last could be, and the recipient still runs. A read
  * that failed does not show the turn ended, so the send stays pending for the
@@ -737,7 +773,15 @@ async function recipientStillWorking(
   client: RuntimeHostClient | null, ports: SendSettlementPorts,
 ): Promise<boolean> {
   const now = (ports.now ?? Date.now)();
-  if (subject.resumeDeadline !== null || (ports.absoluteDeadline !== undefined && now >= ports.absoluteDeadline)) return false;
+  if (ports.absoluteDeadline !== undefined && now >= ports.absoluteDeadline) return false;
+  if (subject.resumeDeadline !== null) {
+    if (now < subject.resumeDeadline || !await protectedOrphanWorking(subject.operationId, registry, ports.readMs)) return false;
+    ports.assertActive?.();
+    if (ports.absoluteDeadline !== undefined && (ports.now ?? Date.now)() >= ports.absoluteDeadline) return false;
+    const progress = ports.progress === undefined ? ownedDeliveryProgressStore() : ports.progress;
+    progress?.note?.(subject.operationId, subject.conversationId, { waitReason: "awaiting-orchestrator", progressed: true });
+    return true;
+  }
   const accepted = parseTime(subject.acceptedAt);
   if (accepted !== null && now < accepted + (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS)) return false;
   const conversation = registry.conversation(subject.conversationId);
@@ -761,6 +805,7 @@ async function recipientStillWorking(
       // A surviving stdio engine can keep working without its old Viewer's
       // stream. Its fresh native work renews the wait without replacing it.
       if (protectsSeatRecipient(file)) {
+        if (structuredHostOrphaned(entry)) return protectedOrphanWorking(subject.operationId, registry, ports.readMs);
         if (entry.structuredHost.activeTurnRef) return true;
         if (conversation.engine === "claude") {
           const { verifiedBackgroundWork } = await import("@/lib/pipelines/backgroundTasks");
@@ -885,12 +930,17 @@ function settlementSubjectForRow(
     && (Boolean(conversation?.switchHold)
       || ("state" in row && row.state === "held" && conversation?.migration?.phase === "failed-recoverable")
       || retainedFailedSwitch);
+  // A later send cannot claim ahead of the head, so its assignment time
+  // does not move when the whole queue waits on the same seat.
+  const assigned = "state" in row ? acceptedAtOf(row) : row.createdAt;
+  const observed = retainedProgress?.operationId === row.command.operationId && !retainedProgress.terminal
+    ? retainedProgress.orchestratorWaitAt : undefined;
   return {
     operationId: row.command.operationId,
     kind: row.command.kind,
     conversationId: row.conversationId,
     acceptedAt: failedSwitch ? reservation?.createdAt ?? row.createdAt
-      : "state" in row ? acceptedAtOf(row) : row.createdAt,
+      : observed && Date.parse(observed) > Date.parse(assigned) ? observed : assigned,
     resumeDeadline: !failedSwitch && row.command.kind === "send" && row.command.origin?.kind === "operator"
       ? operatorResumeDeadline(retainedProgress, row.createdAt) : null,
     settleable: "state" in row ? SETTLEABLE_DELIVERY_STATES.has(row.state) : row.terminalState === null,
@@ -1198,7 +1248,7 @@ export function settlementDeadlineForRow(
   const source = "owner" in row ? row.owner : row.delivery;
   const conversation = registry.conversation(source.conversationId);
   const file = registry.deliverySnapshotForOperation(source.command.operationId);
-  const subject = settlementSubjectForRow(source, conversation, file);
+  const subject = settlementSubjectForRow(source, conversation, file, { registry });
   if (!subject.settleable) return null;
   const acceptedAt = parseTime(subject.acceptedAt);
   if (acceptedAt === null) return null;

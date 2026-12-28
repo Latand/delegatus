@@ -139,6 +139,7 @@ function openAttempt(registry: AgentRegistry, attempt: Attempt, progress?: Deliv
     && progress.originalKey === source.clientMessageId && progress.kind === source.command.kind
     && Date.parse(progress.updatedAt) >= Date.parse(source.createdAt)) {
     if (progress.terminal) return unknown;
+    if (progress.waitReason === "awaiting-orchestrator") return { state: "accepted", wait: progress.waitReason };
     if (progress.waitReason === "recovering-host") return { state: "accepted", wait: "recovering-host" };
     if (progress.waitReason === "awaiting-turn" && !progress.stalledSince
       && !progress.wakeLostAt && Date.parse(progress.updatedAt) <= Date.now()

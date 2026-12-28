@@ -873,3 +873,213 @@ for (const written of [false, true]) {
     } finally { active.close(); }
   });
 }
+
+for (const [sender, stop] of [
+  ["agent", "retry"], ["operator", "exit"], ["agent", "expired"], ["operator", "cold"],
+  ["operator", "lag"], ["agent", "missing"], ["operator", "direct exit"], ["agent", "late admission"],
+  ["agent", "claimed"], ["agent", "journaled"],
+] as const) {
+  test(`restart with an orphaned seat and ${sender} sends (${stop})`, async () => {
+    const { captureProcessIdentity } = await import("@/lib/processIdentity");
+    const { ownFixtureTree, stopFixtureTree } = await import("@/lib/testing/fixtureProcess");
+    const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
+    const { drainHeldDeliveries } = await import("@/lib/accounts/migration/coordinator");
+    const { structuredContentDigest } = await import("./structuredContent");
+    const { createMigrationDeliveryPort } = await import("@/lib/accounts/migration/deliveryPort");
+    const active = fixture("claude", "sqlite");
+    const { registry, recipient, client, progress } = active;
+    const { conversationId, generationId, transcriptPath } = recipient;
+    const child = () => ownFixtureTree(spawnChild(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }));
+    const engine = child();
+    const viewer = child();
+    const project = `seat-replay-${sender}-${stop.replaceAll(" ", "-")}`;
+    const clock = (minutes: number) => setSystemTime(boot + 1 + minutes * minute);
+    let refused = false;
+    let resumed = 0;
+    const recover = (request: Parameters<typeof recoverDeadStructuredConversation>[0]) =>
+      recoverDeadStructuredConversation(request, {
+        registry, client, transportAvailable: () => true, park: () => null, deliverCutNotice: async () => {},
+        orphanStop: { graceMs: 200, deadlineMs: 3000, protectedPids: () => {
+          if (refused && stop !== "expired") return new Set<number>();
+          refused = true;
+          return new Set([engine.pid!]);
+        } },
+        resolveAccount: () => ({ engine: "claude", accountId: "fixture-account", kind: "legacy",
+          home: isolated, transcriptRoot: isolated, env: { NODE_ENV: "test" } }),
+        spawn: async input => { resumed++; return active.published(input); },
+      });
+    const dependencies = {
+      enabled: () => true, registry: () => registry, client: () => client, kick: () => {}, progress, recover,
+      republish: async () => false, requestMigrationTick: () => {},
+    };
+    const port = createMigrationDeliveryPort({
+      progress, structuredDelivery: request => deliverHeldStructuredMessage(request, dependencies),
+    });
+    const drain = () => drainHeldDeliveries(conversationId, port, registry, { orphanedDeliveryReason: () => "no host owns this conversation" });
+    const send = (text: string) => {
+      const id = `${project}-${text}`;
+      registry.holdDelivery(conversationId, text, id, "text", [], structuredContentDigest({ text, images: [] }),
+        { operationId: id, kind: "send", origin: sender === "operator" ? { kind: "operator" }
+          : { kind: "agent", role: "worker", conversationId: active.sender.conversationId } });
+      return id;
+    };
+    try {
+      clock(0);
+      beginOrchestratorSeatIntent({ project, clientRequestId: project, mandate: "coordinate work", mode: "existing" });
+      completeOrchestratorSeatIntent({ project, clientRequestId: project, conversationId, path: transcriptPath });
+      recipient.publish("hosted");
+      const entry = registry.hostEntry({ engine: "claude", sessionId: generationId })!;
+      registry.upsert({ ...entry, status: "live", claimOwner: `structured-host:${JSON.stringify(captureProcessIdentity(viewer.pid!))}`,
+        structuredHost: { ...entry.structuredHost!, process: captureProcessIdentity(engine.pid!), activeTurnRef: stop === "lag" || stop === "missing" ? null : "open" } });
+      const append = (message: object) => fs.appendFileSync(transcriptPath, JSON.stringify({
+        type: "assistant", timestamp: new Date().toISOString(), message: { role: "assistant", model: "claude", ...message },
+      }) + "\n");
+      append({ stop_reason: "tool_use", content: [{ type: "tool_use", id: "work", name: "Read", input: {} }] });
+      await stopFixtureTree(viewer);
+      active.journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+        conversationId, sessionKey: entry.key, hostKind: "claude-broker", host: "dead", turn: "idle",
+        provenance: "structured", artifactPath: transcriptPath } });
+      if (stop === "missing") {
+        fs.writeFileSync(transcriptPath, "broken record\n");
+        const id = send("unreadable");
+        for (const t of [0, 2, 4, 6, 8, 10, 62, 124]) {
+          clock(t);
+          await settleDueSends(active.ports);
+          await drain();
+          if (t >= 10) expect(active.receipt(id)).toMatchObject({ state: "failed", reason: expect.stringContaining("cannot be read") });
+        }
+        expect(engine.exitCode).toBeNull();
+        expect(engine.signalCode).toBeNull();
+        expect(registry.openDeliveries(conversationId)).toHaveLength(0);
+        expect(active.received).toEqual([]);
+        return;
+      }
+      if (stop === "direct exit" || stop === "late admission") {
+        const direct = async (text: string) => {
+          const id = project + "-" + text;
+          const result = await enqueueStructuredMessage({
+            path: transcriptPath, conversationId, clientMessageId: id, operationId: id, text, hasImages: false,
+            ...(sender === "operator" ? { origin: { kind: "operator" as const }, policy: "interrupt-active" as const }
+              : { origin: { kind: "agent" as const, role: "worker" as const, conversationId: active.sender.conversationId },
+                policy: "steer-or-queue" as const }),
+          }, dependencies);
+          expect(result).toMatchObject({ ok: true, outcome: "held" });
+          const operation = result!.operationId!;
+          expect(registry.openDeliveries(conversationId).find(row => row.command.operationId === operation)?.recoveryIntent)
+            .toBe("reclaimed-host");
+          return operation;
+        };
+        const first = await direct("first");
+        if (stop === "late admission") await drain();
+        clock(1);
+        const second = await direct("second");
+        append({ stop_reason: "end_turn", content: [{ type: "text", text: "Done." }] });
+        await stopFixtureTree(engine);
+        recipient.publish("dead");
+        clock(2);
+        for (let pass = 0; pass < 5; pass++) { await drain(); await active.drain(); }
+        expect(active.received).toEqual(["first", "second"]);
+        for (const id of [first, second]) expect(await resolveSendReceipt(id, active.ports)).toMatchObject({ state: "delivered" });
+        return;
+      }
+      if (stop === "cold") clock(-1);
+      const first = send("first");
+      if (stop === "cold") {
+        clock(16);
+        expect(progress.get(first)).toBeNull();
+        await drain();
+        expect(active.receipt(first)).toMatchObject({ state: "in-flight" });
+        expect(progress.get(first)?.waitReason).toBe("awaiting-orchestrator");
+        return;
+      }
+      await drain();
+      clock(11);
+      const second = send("second");
+      await drain();
+      expect(active.receipt(first)).toMatchObject({ state: "in-flight" });
+      clock(16);
+      await settleDueSends(active.ports);
+      expect(active.receipt(first)).toMatchObject({ state: "in-flight" });
+      // The operator case also loses a complete polling window.
+      if (sender === "operator") clock(27);
+      if (stop === "lag") append({ stop_reason: "tool_use", content: [{ type: "tool_use", id: "fresh", name: "Read", input: {} }] });
+      // A replacement process must reach the same verdict from the saved
+      // admission and progress alone, before its first recovery pass.
+      expect(progress.flush()).toBe(true);
+      const successor = spawnSync(process.execPath, ["--eval", `
+        const { AgentRegistry } = await import(${moduleUrl("../agent/registry.ts")});
+        const { resolveSendReceipt } = await import(${moduleUrl("./sendSettlement.ts")});
+        const registry = new AgentRegistry(${JSON.stringify(active.registryPath)}, undefined, undefined, { sqliteMode: "sqlite" });
+        const receipt = await resolveSendReceipt(${JSON.stringify(first)}, { registry, client: null, now: () => ${Date.now()} });
+        console.log("RECEIPT", receipt.state);
+        registry.close();
+      `], { encoding: "utf8", timeout: 30_000 });
+      expect(successor.status, successor.stderr).toBe(0);
+      expect(successor.stdout).toContain("RECEIPT in-flight");
+      await settleDueSends(active.ports);
+      await drain();
+      expect(await resolveSendReceipt(first, active.ports)).toMatchObject({ state: "in-flight" });
+      expect(active.received).toEqual([]);
+      for (const id of [first, second]) expect(progress.get(id)?.waitReason).toBe("awaiting-orchestrator");
+      if (sender === "operator") {
+        expect(await operatorMessageDelivery(registry, [{ operationId: first }, { operationId: second }])).toMatchObject([
+          { state: "accepted", wait: "awaiting-orchestrator" }, { state: "accepted", wait: "awaiting-orchestrator" },
+        ]);
+      }
+      append({ stop_reason: "end_turn", content: [{ type: "text", text: "Done." }] });
+      await drain();
+      expect(refused).toBe(true);
+      expect(resumed).toBe(0);
+      if (stop === "expired") {
+        clock(18);
+        await drain();
+        expect(active.receipt(first)).toMatchObject({ state: "failed", reason: expect.stringContaining("could not be stopped") });
+        expect(resumed).toBe(0);
+        expect(active.received).toEqual([]);
+        return;
+      }
+      if (stop === "claimed") {
+        const row = registry.openDeliveries(conversationId).find(item => item.command.operationId === first)!;
+        expect(registry.beginDeliveryAttempt(row.id, generationId)?.state).toBe("delivery-uncertain");
+        expect(active.journal.operationResult(first)).toBeNull();
+      }
+      if (stop === "exit" || stop === "claimed" || stop === "journaled") {
+        // The orphan exits before the next drain, leaving no owner or pending launch.
+        await stopFixtureTree(engine);
+        recipient.publish("dead");
+      }
+      clock(sender === "operator" ? 28 : 17);
+      await drain();
+      expect(resumed).toBe(1);
+      if (stop === "claimed") expect(active.journal.operationResult(second)).toBeNull();
+      if (stop === "journaled") {
+        const row = registry.openDeliveries(conversationId).find(item => item.command.operationId === first)!;
+        const claimed = registry.beginDeliveryAttempt(row.id, generationId)!;
+        await port.deliver({ delivery: claimed, path: transcriptPath, clientMessageId: claimed.clientMessageId! });
+        expect(active.journal.operationResult(first)?.receipt.status).toBe("queued");
+        const read = client.operationStatus;
+        client.operationStatus = async (id, options) => {
+          const result = await read(id, options);
+          return id === first && result
+            ? { ...result, receipt: { ...result.receipt, idempotencyKey: "unrelated" } } : result;
+        };
+        try {
+          await drain();
+          expect(active.journal.operationResult(second)).toBeNull();
+        } finally { client.operationStatus = read; }
+        await drain();
+        expect(active.journal.operationResult(second)).not.toBeNull();
+      }
+      for (let pass = 0; pass < 4; pass++) {
+        await drain();
+        await active.drain();
+        for (const id of [first, second]) await resolveSendReceipt(id, active.ports);
+      }
+      expect(active.received).toEqual(["first", "second"]);
+      for (const id of [first, second]) expect(active.receipt(id)).toMatchObject({ state: "delivered" });
+    } finally {
+      active.close();
+      for (const proc of [viewer, engine]) if (proc.exitCode === null && proc.signalCode === null) await stopFixtureTree(proc);
+    }
+  });
+}

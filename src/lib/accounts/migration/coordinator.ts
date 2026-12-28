@@ -41,7 +41,7 @@ import { durableSemanticTitle } from "@/lib/title";
 import type { BoardProjectStateV1 } from "@/lib/view/types";
 import { isStructuredDeliveryControllerUnavailable } from "@/lib/runtime/structuredDeliveryController";
 import { ownedDeliveryProgressStore } from "@/lib/runtime/deliveryProgress";
-import { operatorResumeDeadline, resumingHere, SEND_LOST_REASON, SEND_SETTLEMENT_WINDOW_MS } from "@/lib/runtime/sendSettlement";
+import { operatorResumeDeadline, protectedOrphanWorking, resumingHere, SEND_LOST_REASON, SEND_SETTLEMENT_WINDOW_MS } from "@/lib/runtime/sendSettlement";
 
 export { INVENTORY_PAGE_SIZE } from "@/lib/scanner/inventoryCatalog";
 // SQLite delivery writers probe every 5 ms. An immediate yield alone can
@@ -87,6 +87,7 @@ export interface HeldDeliveryDeferral {
   /** Waiting for an orphaned host's stop, whose grace and refused-stop hold
       bound it: the attempt claimed for this pass is given back. */
   orphanStop?: true;
+  waitReason?: DeliveryWaitReason;
 }
 
 /** A payload the host cannot take, refused before any command (Note 2). */
@@ -1460,12 +1461,18 @@ export async function drainHeldDeliveries(
   }
   // Only a matching runtime receipt frees a still-uncertain predecessor.
   // This page's proof is discarded on exit and re-read after a restart.
-  const admitted = conversation.migration?.phase === "rolled-back" ? new Set<string>() : undefined;
+  const admitted = conversation.migration?.phase === "rolled-back" || candidates.some(item => item.recoveryIntent === "reclaimed-host")
+    ? new Set<string>() : undefined;
+  let seatWait = false;
   await forEachCooperatively(candidates, async (item) => {
     const reconciling = item.state === "delivery-uncertain";
     if (reconciling && !delivery.reconcileUncertain) return;
     if (!reconciling && (item.state !== "assigned" || item.generationId !== current.id)) return;
     const operationId = item.command.operationId;
+    if (seatWait && !reconciling) {
+      delivery.wait?.({ delivery: item, registry, reason: "awaiting-orchestrator" });
+      return;
+    }
     if (item.payloadKind !== "text" && item.payloadKind !== "runtime-images") {
       /* Refused for the lock: it stays, and the next pass fails it. */
       await offLoop(registry, "delivery.settle", operationId,
@@ -1478,7 +1485,11 @@ export async function drainHeldDeliveries(
     // Do not spend the attempt budget polling a resume already in progress.
     // The original request or the next drain will claim it after publication.
     const operator = !reconciling && item.command.origin?.kind === "operator" && item.command.kind === "send";
-    const deadline = operator ? operatorResumeDeadline(ownedDeliveryProgressStore()?.getKeyed(operationId), item.createdAt) : null;
+    const note = ownedDeliveryProgressStore()?.getKeyed(operationId);
+    let deadline = operator ? operatorResumeDeadline(note, item.createdAt) : null;
+    const now = (options.now ?? Date.now)();
+    if (deadline !== null && now >= deadline && await protectedOrphanWorking(operationId, registry))
+      deadline = now + SEND_SETTLEMENT_WINDOW_MS;
     const expired = () => deadline !== null && (options.now ?? Date.now)() >= deadline;
     if (operator && !expired() && resumingHere(conversationId)) return;
     /* #1709: a claim and its delivery run in the conversation's actuation section, like every other actuator's.
@@ -1540,19 +1551,24 @@ export async function drainHeldDeliveries(
             const priorDeferralCause = settled.error === "delivery started; recovery requires an explicit outcome"
               ? null
               : settled.error;
-            const cause = priorDeferralCause ?? (typeof outcome === "object" ? outcome.cause : null);
-            const failure = cause ? unactuatedFailure(settled, cause, (options.now ?? Date.now)(), deadline) : null;
+            seatWait = typeof outcome === "object" && outcome.orphanStop === true && outcome.waitReason === "awaiting-orchestrator";
+            // The orphan wait belongs to progress. Leaving it as a failure
+            // on the reservation would fail the successful resume's bare hold.
+            const cause = seatWait ? null : priorDeferralCause ?? (typeof outcome === "object" ? outcome.cause : null);
+            const lastProof = Date.parse(note?.orchestratorWaitAt ?? "");
+            const failureDeadline = deadline ?? (Number.isFinite(lastProof) ? lastProof + SEND_SETTLEMENT_WINDOW_MS : null);
+            const failure = cause ? unactuatedFailure(settled, cause, (options.now ?? Date.now)(), failureDeadline) : null;
             /* Either write refused for the lock leaves the send claimed and
                `delivery-uncertain`, reconciled under its original key (Note 1). */
             if (failure) await offLoop(registry, "delivery.settle", operationId, () => registry.recordDeliveryOutcome(settled.id, "failed", failure, "lost"));
             else {
               /* The orphan's grace (three minutes) outlasts twelve back-to-back
                  passes: counting each against the attempt limit failed sends
-                 before the orphan could be stopped. The settlement window above
-                 still bounds the wait. */
+                 before the orphan could be stopped. A protected seat retries
+                 under the stop guard until its turn ends. */
               const refund = typeof outcome === "object" && outcome.orphanStop === true;
               await offLoop(registry, "delivery.requeue", operationId,
-                () => registry.requeueUnactuatedDelivery(settled.id, cause ?? undefined, refund));
+                () => registry.requeueUnactuatedDelivery(settled.id, cause ?? undefined, refund, seatWait));
             }
           }
         }

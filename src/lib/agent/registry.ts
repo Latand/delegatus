@@ -15412,11 +15412,13 @@ export class AgentRegistry {
       // A restart can lose the actuation section between a released claim
       // and its journal admission. Recovery may spend a pass resuming the
       // host. Keep the claim in order until the journal or settlement speaks.
-      if (conversation.migration?.phase === "rolled-back") {
+      const orderedRecovery = conversation.migration?.phase === "rolled-back" || delivery.recoveryIntent === "reclaimed-host";
+      if (orderedRecovery || admitted) {
         for (const identity of identities) {
           for (const key of registryOpenDeliveryKeys(file, identity, ["delivery-uncertain"], "", 100)) {
             const earlier = file.heldDeliveries[key]!;
-            if (earlier.generationId === generationId && compareDeliveryAdmission(earlier, delivery) < 0
+            if ((orderedRecovery || earlier.recoveryIntent === "reclaimed-host")
+              && earlier.generationId === generationId && compareDeliveryAdmission(earlier, delivery) < 0
               && !admitted?.has(earlier.command.operationId)) return null;
           }
         }
@@ -16160,12 +16162,22 @@ export class AgentRegistry {
 
   /** `refundAttempt`: the pass that claimed it only waited for a bounded
       orphan stop, so its claim does not count toward the attempt limit. */
-  requeueUnactuatedDelivery(id: string, cause?: string, refundAttempt = false): HeldDelivery {
+  requeueUnactuatedDelivery(id: string, cause?: string, refundAttempt = false, seatWait = false): HeldDelivery {
     return this.mutate((file) => {
       const delivery = file.heldDeliveries[id];
       if (!delivery) throw new Error("held delivery is unknown");
       const claimed = delivery.state === "delivery-uncertain";
+      const generation = delivery.generationId;
       const retained = placeDeliveryForRetryInFile(file, delivery, true);
+      // Recovery owns the assigned queue through the gap between retiring
+      // this orphan and publishing its successor. Preserve that intent in
+      // the same write as the requeue, including sends behind the head.
+      if (seatWait && claimed && retained.state === "assigned" && retained.generationId === generation) {
+        for (const key of registryOpenDeliveryKeys(file, retained.conversationId, ["assigned"], "", 100)) {
+          const pending = file.heldDeliveries[key]!;
+          if (pending.generationId === retained.generationId) pending.recoveryIntent = "reclaimed-host";
+        }
+      }
       if (refundAttempt && claimed && delivery.attempts > 0 && (retained.state === "assigned" || retained.state === "held")) {
         delivery.attempts -= 1;
       }

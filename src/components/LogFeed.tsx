@@ -1688,6 +1688,10 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
       }
       else rows.push(...tailOutbox.filter((entry) => waits(entry) === (section === "waiting")).flatMap(tailMessage));
     }
+    // Both merges must agree about the turn. A browser clock can be ahead
+    // of the reply to its prompt or behind the work a follow-up waits for.
+    const pendingAt = (entry: OutboxEntry, waiting?: boolean) =>
+      waiting ? Infinity : Math.min(entry.at, turnStartedAt ?? Infinity);
     if (liveTail.handoff.pending.length || liveTail.handoff.bindings.size) {
       const rowInstants = new Map<string, number | null>();
       for (const entry of visibleItems) {
@@ -1700,10 +1704,7 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
           engine: file?.engine === "codex" ? "codex" : file?.engine === "copilot" ? "copilot" : file?.engine === "antigravity" ? "antigravity" : "claude",
           ...(live.itemId ? { sourceId: live.itemId } : {}) },
       }), row => row.kind === "message"
-        /* What the agent writes meanwhile stands above a waiting message. With
-           no record yet a message has only this browser's clock, and one that
-           waits for no turn was sent before the running one began. */
-        ? row.waiting ? Infinity : row.canonical?.at ?? (row.entry ? Math.min(row.entry.at, turnStartedAt ?? Infinity) : rowInstants.get(row.anchorKey ?? row.key) ?? null)
+        ? row.canonical?.at ?? (row.entry ? pendingAt(row.entry, row.waiting) : rowInstants.get(row.anchorKey ?? row.key) ?? null)
         : row.kind === "delta" ? row.instant ?? null
           : row.kind === "item" ? transcriptInstant(row.item)
             : row.kind === "deputy" ? Date.parse(row.deputy.startedAt) : null,
@@ -1718,7 +1719,7 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
     const pending: { row: ConversationRow; at: number }[] = [];
     rows = rows.filter(row => {
       if (row.kind !== "message" || row.canonical || !row.entry || row.entry.launchOwned) return true;
-      pending.push({ row, at: row.entry.at });
+      pending.push({ row, at: pendingAt(row.entry, row.waiting) });
       return false;
     });
     for (const receipt of receiptRows) {
@@ -1730,9 +1731,12 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
     let next = 0;
     for (const row of rows) {
       const at = row.kind === "message" ? row.entry?.at ?? row.canonical?.sentAt ?? row.canonical?.at
-        : row.kind === "item" && row.record ? messageInstant(row.record)
+        : row.kind === "item" ? row.record ? messageInstant(row.record) : transcriptInstant(row.item)
         : row.kind === "delta" ? row.instant : null;
-      while (at != null && next < pending.length && pending[next]!.at < at) merged.push(pending[next++]!.row);
+      const live = row.kind === "delta" || (row.kind === "item" && !!row.live);
+      while (at != null && next < pending.length && (pending[next]!.at < at || (live && pending[next]!.at === at))) {
+        merged.push(pending[next++]!.row);
+      }
       merged.push(row);
     }
     while (next < pending.length) merged.push(pending[next++]!.row);

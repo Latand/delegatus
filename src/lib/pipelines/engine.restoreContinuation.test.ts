@@ -1262,7 +1262,7 @@ test("retry-stage stops an idle orphaned stage host and goes through", async () 
   } finally { await r.f.end(); }
 });
 
-test.each(["grace", "refused"] as const)("retry-stage names when an orphaned stage host in its %s is stopped", async state => {
+test.each(["grace", "refused", "undated grace"] as const)("retry-stage explains an orphaned stage host in %s", async state => {
   const r = await restoredStage();
   try {
     const lane = await parkAtRestoreDeliveryDeadline(r);
@@ -1270,13 +1270,20 @@ test.each(["grace", "refused"] as const)("retry-stage names when an orphaned sta
     const stops: string[] = [];
     r.ports.stopOrphanedStageHost = async conversationId => {
       stops.push(conversationId);
+      if (state === "undated grace") return { state: "grace", until: null, detail: "unverified turn" };
       return { state, until, detail: state === "grace" ? "background work (background task b1)" : "a pending stop owns the row" };
     };
     const retry = await patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, r.ports);
     expect(retry.status).toBe(409);
     const error = String(retry.error);
-    expect(error).toContain(new Date(until).toISOString());
-    expect(error).toContain(state === "grace" ? "retry-stage is accepted from" : "retry-stage again from");
+    if (state === "undated grace") {
+      expect(error).toContain("unverified turn");
+      expect(error).not.toContain("1970-");
+      expect(error).not.toContain("from ");
+    } else {
+      expect(error).toContain(new Date(until).toISOString());
+      expect(error).toContain(state === "grace" ? "retry-stage is accepted from" : "retry-stage again from");
+    }
     expect(stops).toEqual([r.f.attempt.conversationId!]);
     const after = loadPipelines()[0]!;
     expect(after.state).toBe("needs_decision");
