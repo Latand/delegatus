@@ -647,7 +647,7 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
           return miss("inventory_deferred", walk.bytes, `a checkout's link inventory was not finished: ${attemptTempFailureDetail(error)}`, started + MINUTE);
         }
         const code = (error as NodeJS.ErrnoException).code;
-        if (code === "ENOENT" || code === "EACCES" || code === "EPERM") return miss("checkout_unreadable", walk.bytes, `a process's checkout could not be read: ${attemptTempFailureDetail(error)}`);
+        if (code === "ENOENT" || code === "EACCES" || code === "EPERM" || code === "EILSEQ") return miss("checkout_unreadable", walk.bytes, `a process's checkout could not be read: ${attemptTempFailureDetail(error)}`);
         throw error;
       }
       if (!clear) return miss(hold.code === "process_reference" ? "live_reference" : `reference_${hold.code}`, walk.bytes, describeHold("live_reference"));

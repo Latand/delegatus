@@ -2,6 +2,7 @@ import { attemptTempRemaining, sweepMonotonicNow } from "./attemptTempDeadline";
 import { reclaimOverCapScratch, type OverCapReport } from "./attemptTempOverCap";
 import { FileTransactionBusyError, sweepAdmissionDecisions, sweepClaimRefusal, sweepLegacyRefusal } from "@/lib/state/fileTransaction";
 import { statePath } from "@/lib/configDir";
+import { CheckoutChangeFeed } from "./checkoutChangeFeed";
 import { attemptScratchSpace, attemptTempEffectiveCapBytes, AttemptTempStore, skippedExpiryPage, sweepAttemptTemps,
   type AttemptTempAuthority, type AttemptTempOwner, type AttemptTempState, type AttemptTempSweepOptions } from "./attemptTempRetention";
 import { laneRetentionFacts, pipelineChangeSource, pipelineRecordReader, type LaneRetentionFacts } from "@/lib/pipelines/store";
@@ -354,6 +355,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     if (!stateDatabaseBusy(error)) { interrupt("failed"); throw error; }
     return interrupt("busy");
   }
+  const checkoutFeed = CheckoutChangeFeed.open();
   try {
     let backfill: Awaited<ReturnType<typeof backfillAttemptTempRetention>> = { checked: 0, updated: 0 };
     let cleanupChildCpuSeconds = 0;
@@ -382,7 +384,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     const options: AttemptTempSweepOptions = {
       runBudgetMs: attemptTempRemaining(ROOT_BUDGET_MS),
       state: recordingAttemptTempState(store), authority: attemptScratchAuthority, evidenceAuthority: attemptTempAuthority,
-      requireExpired: true, scheduledOnly: true, mode, ...ports, checkoutReads, checkoutProgress: store,
+      requireExpired: true, scheduledOnly: true, mode, ...ports, checkoutReads, checkoutProgress: store, checkoutFeed,
       rootInUse: scratchRootUseCheck(),
       accountCpuSeconds,
       prepare: async rootRemaining => {
@@ -454,7 +456,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     const rootTimeLeft = () => attemptTempRemaining(Math.max(0, ROOT_BUDGET_MS - (sweepMonotonicNow() - rootsStarted)));
     const reclaim = async (capBytes: number, leads: boolean): Promise<OverCapReport | null> => {
       try {
-        return await reclaimOverCapScratch(store, { mode, scan: ports.scan, references: ports.references, checkoutReads, checkoutProgress: store,
+        return await reclaimOverCapScratch(store, { mode, scan: ports.scan, references: ports.references, checkoutReads, checkoutProgress: store, checkoutFeed,
           availableBytes: ports.availableBytes, totalBytes: ports.totalBytes, capBytes, configuredCapBytes,
           runBudgetMs: Math.min(rootTimeLeft(), leads ? ROOT_BUDGET_MS - EXPIRY_RESERVE_MS : ROOT_BUDGET_MS), leads,
           scratchAuthority: attemptScratchAuthority,
@@ -537,6 +539,13 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     };
     const live = totals("live"), evidence = totals("evidence"), operator = totals("operator"), other = totals("held");
     const deferred = totals("deferred"), failed = totals("failed");
+    // Every root this tick kept, on either path, by outcome and named reason.
+    const keptReasons: Record<string, Record<string, { count: number; bytes: number }>> = {};
+    for (const row of registered) {
+      if (row.disposition === "removed" || row.reasonCode === "root_missing") continue;
+      const kept = (keptReasons[row.disposition] ??= {})[row.reasonCode] ??= { count: 0, bytes: 0 };
+      kept.count++; kept.bytes += row.bytes;
+    }
     const uncertain = new Set(["allocation_incomplete", "process_scan_unverified", "checkout_unreadable", "operator_permissions",
       "proof_unavailable", "recovery_owner_unknown"]);
     const observationErrors = registered.filter(row => uncertain.has(row.reasonCode)).length
@@ -562,7 +571,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
       reclaimedBytes: roots.reclaimedBytes + (overCap?.reclaimedBytes ?? 0), rebound: roots.rebound + (overCap?.rebound ?? 0),
       bytes, overCapBytes: Math.max(0, bytes - roots.capBytes), unexaminedBytes: Math.max(0, bytes - accounted),
       expiryPage: { checked: roots.checked, removed: roots.removed, removedBytes: roots.removedBytes },
-      overCap, cleanup, unregistered,
+      expiredRemaining: store.expiredRemaining(Date.now()), keptReasons, overCap, cleanup, unregistered,
       retention: { ...store.retention(Date.now(), options.retentionMs), scratchPeriodDays: ATTEMPT_SCRATCH_RETENTION_MS / 86400000,
         evidencePeriodDays: FINISHED_LANE_RETENTION_MS / 86400000 } };
     const condition: TickCondition = { mode, overCap: report.overCapBytes > 0, ...(report.lowSpace ? { lowSpace: true } : {}),
@@ -585,8 +594,12 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
         + (history ? `Last pass ${history.ended === "complete" ? "completed" : "ended when pressure cleared"} in ${minutes(history.durationMs)} over ${history.ticks} ticks, `
           + `${history.visited} visits, ${history.removed} roots removed (${gb(history.removedBytes)}), on ${new Date(history.endedAt).toISOString()}. ` : "")
         + (full && last?.ended !== "complete" ? `Last full pass completed in ${minutes(full.durationMs)} over ${full.ticks} ticks. ` : "");
-      const kept = Object.entries(overCap?.held ?? {}).sort((a, b) => b[1].bytes - a[1].bytes || a[0].localeCompare(b[0]))
+      const reasons = (rows: Record<string, { count: number; bytes: number }>) => Object.entries(rows)
+        .sort((a, b) => b[1].bytes - a[1].bytes || b[1].count - a[1].count || a[0].localeCompare(b[0]))
         .map(([code, row]) => `${row.count} ${code} (${gb(row.bytes)})`).join(", ");
+      const kept = reasons(overCap?.held ?? {});
+      const label: Record<string, string> = { live: "held live", evidence: "held by evidence", operator: "held for the operator", held: "other holds" };
+      const keptText = Object.entries(keptReasons).map(([kind, rows]) => `${label[kind] ?? kind}: ${reasons(rows)}`).join("; ");
       const overCapState = !overCap ? "" : overCap.ended === "cleared" ? (mode === "dry-run" ? "the preview reached the cap" : "reclaim reached its target")
         : overCap.ended === "budget" ? "the next tick continues from here" : "the scheduled round ended";
       const overCapText = !overCap ? "" : `Over-cap reclaim started ${gb(overCap.startBytes)} against a cap of ${gb(overCap.capBytes)}, visited ${overCap.checked} roots oldest finish first and `
@@ -595,7 +608,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
         + `${overCap.absent ? `; ${overCap.absent} directories already gone no longer count` : ""}`
         + `${kept ? `. Kept: ${kept}` : ""}. `;
       const pathText = `expiry page ${roots.removed} roots (${gb(roots.removedBytes)}), over-cap reclaim ${overCap?.removed ?? 0} roots (${gb(overCap?.removedBytes ?? 0)})`;
-      const u = report.unregistered;
+      const u = report.unregistered, expired = report.expiredRemaining;
       const unregisteredText = u ? unregisteredScratchSummary(u, mode, gb) : "";
       const summary = `Attempt scratch tick ${status} in ${report.durationMs} ms. ${observationErrors} incomplete observations. `
         + (legacy ? `Alarm legacy_lock_unproven: claim ${legacy.claim} (${legacy.gap}). ${legacy.recovery} ` : "")
@@ -606,19 +619,23 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
         + `budget deferred ${gb(report.deferredBytes)}; held live ${gb(report.liveHeldBytes)}; held by evidence ${gb(report.evidenceHeldBytes)}; `
         + `held for the operator ${gb(report.operatorHeldBytes)}; other holds ${gb(report.otherHeldBytes)}; failed ${gb(report.failedBytes)}; outside this page ${gb(report.unexaminedBytes)}. `
         + `${report.blocked.roots} roots in the ledger (${gb(report.blocked.bytes)}) hold directories this user cannot remove; they are listed under "blocked". `
+        + `${expired.roots} expired roots remain (${gb(expired.bytes)}), ${expired.waiting} of them waiting for a retry. `
         + `automatic copies reclaimed ${gb(copies.removedBytes)}; unattributed copies retained ${gb(copies.unattributed.bytes)}; `
         + `${copies.sourceAttributed} legacy copies matched registered scratch this tick. `
+        + `${keptText ? `Reasons this tick: ${keptText}. ` : ""}`
         + "Hold categories describe this page; unexamined allocation still needs classification.";
       const at = new Date(Date.now()).toISOString();
       writeJsonDurably(file, { at, bytesMeasuredAt: at, condition, summary, ...report });
       if (noteworthy) console.log(`[attempt temp] ${status}, ${observationErrors} incomplete observations, ${mode === "dry-run" ? "would remove" : "removed"} ${report.removed} directories, ${report.removedBytes} bytes `
         + `(expiry page ${roots.removed} directories, ${roots.removedBytes} bytes; over-cap reclaim ${overCap?.removed ?? 0} directories, ${overCap?.removedBytes ?? 0} bytes${overCap ? `, ${overCap.checked} visited, ${overCap.ended}${kept ? `, kept ${kept}` : ""}` : ""}); `
+        + `${expired.roots} expired roots remain (${expired.bytes} bytes), ${expired.waiting} waiting for a retry; `
         + (report.rebound ? `${report.rebound} roots bound again after a device renumber; ` : "")
         + `${report.deferred} budget deferred (${report.deferredBytes} bytes); ${report.liveHeld} held live (${report.liveHeldBytes} bytes); `
         + `${report.evidenceHeld} held by evidence (${report.evidenceHeldBytes} bytes); ${report.operatorHeld} held for the operator (${report.operatorHeldBytes} bytes); `
         + `${report.held - report.liveHeld - report.evidenceHeld - report.operatorHeld} other holds (${report.otherHeldBytes} bytes); `
         + `${report.errors + copies.errors} errors (${report.failedBytes} root bytes); ${report.unexaminedBytes} bytes outside this page; ${report.overCapBytes} measured bytes over cap; `
         + `${copies.removed} automatic copies removed, ${copies.unattributed.count} unattributed copies retained`
+        + (keptText ? `; reasons: ${keptText}` : "")
         + (pass ? `; pass ${pass.position}/${pass.total} roots, ${pass.ticks} ticks, ${pass.removed} roots (${pass.removedBytes} bytes) removed this pass${pass.ended ? `, ${pass.ended}` : ""}` : "")
         + (history ? `; last pass ${history.ended} in ${history.durationMs} ms over ${history.ticks} ticks, ${history.removed} roots (${history.removedBytes} bytes) removed` : "")
         + (full ? `; last full pass ${full.durationMs} ms` : "")
@@ -630,5 +647,5 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
       return interrupt(attemptTempRemaining() <= 0 ? "budget" : "busy");
     interrupt("failed");
     throw error;
-  } finally { store.close(); }
+  } finally { checkoutFeed?.close(); store.close(); }
 }

@@ -280,6 +280,9 @@ attempts, process references, checkout links, sockets and container mounts remai
 deletion fences. An ended stage alone cannot prove an idle producer checkout
 has stopped using its scratch: its link inventory is still necessary. All
 asynchronous observations are revalidated at quarantine and deletion dispatch.
+Consumer checkouts are followed through one change feed per tick, so that
+revalidation costs what changed since the last read; see
+`docs/verification/attempt-temp-retention.md`.
 
 A bounded largest-due prefix now leads pressure selection; ordinary pages also
 prefer recorded allocation. The remaining pressure cursor is durable, ordered
