@@ -462,11 +462,12 @@ export async function ownerRelayAuthorizedAsync(relayId: string, targetId: strin
 }
 
 /** Recovery retains the original owner launch's authority, across processes. */
-export function ownerRelaySpawnAuthorized(clientAttemptId: string | null | undefined): boolean {
-  if (!clientAttemptId?.startsWith("relay-owner-")) return true;
+export function ownerRelaySpawnAuthorized(clientAttemptId: string | null | undefined, contextDirectory?: string): boolean {
+  if (!clientAttemptId?.startsWith("relay-owner-")) return contextDirectory === undefined;
   try {
     const ledger = JSON.parse(fs.readFileSync(externalRelayFile("runs"), "utf8")) as RunLedger;
     const run = ledger.runs.find(row => row.ownerTurn?.clientAttemptId === clientAttemptId);
+    if (contextDirectory !== undefined && run?.runDir !== contextDirectory) return false;
     return !!run && !run.ownerTurn?.prototype && !!run.ownerIdentity && procBackend.processIdentity(run.ownerPid) === run.ownerIdentity
       && ownerRelayAuthorized(run.relayId, run.targetId, run.requestId);
   } catch { return false; }
@@ -529,7 +530,7 @@ export function ownerLegatusCompletionAuthorized(relay: PairedRelay, targetId: s
 /** A queued continuation remains bound to its durable owner turn after the
  * request callback has returned. Check the operation and conversation at each
  * delivery boundary; the in-memory admission callback is only an early guard. */
-export function ownerRelayOperationAuthorized(operationId: string, conversationId: string, clientMessageId = operationId): boolean {
+export function ownerRelayOperationAuthorized(operationId: string, conversationId: string, clientMessageId = operationId, contextDirectory?: string): boolean {
   if (isLegatusHandoffKey(operationId) || isLegatusHandoffKey(clientMessageId))
     return operationId === clientMessageId && ownerLegatusDispatchAuthorized(operationId, conversationId);
   if (!operationId.startsWith("relay-owner-")) return true;
@@ -537,6 +538,7 @@ export function ownerRelayOperationAuthorized(operationId: string, conversationI
     const ledger = JSON.parse(fs.readFileSync(externalRelayFile("runs"), "utf8")) as RunLedger;
     const run = ledger.runs.find(row => row.ownerTurn?.continuation?.operationId === operationId
       && row.conversationId === conversationId);
+    if (contextDirectory !== undefined && run?.runDir !== contextDirectory) return false;
     const continuation = run?.ownerTurn?.continuation;
     if ((continuation?.retryOfOperationId || continuation?.quota) && (!Number.isFinite(Date.parse(continuation.deadlineAt ?? ""))
       || Date.now() >= Date.parse(continuation.deadlineAt!))) return false;

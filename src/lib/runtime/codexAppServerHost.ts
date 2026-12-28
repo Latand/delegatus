@@ -1115,7 +1115,7 @@ function rolloutDeliveryReceipt(
   let payloadMatches = false;
   if (delivery.payloadKind === "content") {
     payloadMatches = delivery.payloadDigest === entry.contentDigest;
-  } else if (delivery.payloadKind === "text") {
+  } else if (delivery.payloadKind === "text" && !entry.expandedOwnerContext) {
     payloadMatches = delivery.payloadDigest === createHash("sha256")
       .update(entry.text ?? entry.content?.text ?? "")
       .digest("hex");
@@ -2453,7 +2453,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     let reject!: (error: unknown) => void;
     const promise = new Promise<DeliveryReceipt>((fulfill, fail) => { resolve = fulfill; reject = fail; });
     this.sendingDeliveries.set(normalized.id, { contentDigest: normalized.contentDigest, promise });
-    void this.sendOnce(normalized, firstDispatch, authorizeDispatch, observeTiming)
+    void this.sendOnce(normalized, firstDispatch, authorizeDispatch, observeTiming, entry.expandedOwnerContext)
       .then(receipt => this.eventSync.acknowledge(receipt)).then(resolve, reject);
     try {
       return await promise;
@@ -2464,7 +2464,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     }
   }
 
-  private async sendOnce(entry: QueueEntry, firstDispatch?: FirstDispatchEvidence, authorizeDispatch?: () => void, observeTiming?: DeliveryTimingObserver): Promise<DeliveryReceipt> {
+  private async sendOnce(entry: QueueEntry, firstDispatch?: FirstDispatchEvidence, authorizeDispatch?: () => void, observeTiming?: DeliveryTimingObserver, expandedOwnerContext = false): Promise<DeliveryReceipt> {
     const mark = (name: DeliveryTimingMark) => { try { observeTiming?.(name); } catch { /* Observation only. */ } };
     if (this.dead || this.releasing || this.released || !this.writerFenceAllowsActuation()) {
       return { outcome: "rejected", reason: "dead-host" };
@@ -2485,14 +2485,14 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     /* Videos the message names: the Video Understanding instruction, or key
        frames, audio and a note (videoInput.ts). After the marked text, so the
        marker stays first; the digest then proves the payload. */
-    const video = await this.videoInputItems(normalized.content.text);
+    const video = expandedOwnerContext ? [] : await this.videoInputItems(normalized.content.text);
     const input = [
       ...normalized.content.images.map((image) => ({ type: "localImage", path: this.resolveImagePath(image) })),
       {
         type: "text",
         text: await encodeCodexStructuredUserText(
           normalized.content.text,
-          normalized.content.images.length > 0 || video.length > 0 ? normalized.contentDigest : undefined,
+          expandedOwnerContext || normalized.content.images.length > 0 || video.length > 0 ? normalized.contentDigest : undefined,
           /* Persist the selected card before dispatch; the rollout carries
              its immutable handle for tools and the transcript badge. */
           normalized.selectedContext,

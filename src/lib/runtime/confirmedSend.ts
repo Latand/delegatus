@@ -1,3 +1,5 @@
+import { ownerContextReference } from "@/lib/externalRelay/ownerContext";
+import { structuredContentDigest } from "./structuredContent";
 import fs from "node:fs";
 import { MIGRATION_DELIVERY_CANCELLATION_PREFIX } from "@/lib/accounts/migration/intentLiveness";
 import { verifyBatchMembership } from "./inboxBatch";
@@ -36,6 +38,14 @@ export interface ConfirmationPage {
   transcripts: Map<string, Promise<import("./claudeStreamBrokerHost").ClaudeTranscriptUser[] | null>>;
 }
 
+// The journal retains the compact envelope. Only a matching admission
+// can name the full payload the engine actually received.
+function recipientDigest(owner: DeliveryOperationOwner, text: string | null | undefined) {
+  if (!text || owner.batchId) return owner.contentDigest;
+  const ref = ownerContextReference(owner.command.operationId, text);
+  return ref && structuredContentDigest({ text, images: [] }) === owner.contentDigest ? ref.contentDigest : owner.contentDigest;
+}
+
 /** Positive recipient evidence for one admitted operation. Canonical UUIDs are
  * durably allocated before reporting delivery unless only observing an existing
  * allocation. Absence, unreadable history and a different key prove nothing;
@@ -62,8 +72,9 @@ async function legacyConfirmedSend(file: RegistryFile, operationId: string, cons
       const text = owner.evidenceText ?? delivery?.text;
       if (text === undefined || text === null) return false;
       const { readCodexConfirmedDelivery } = await import("./codexAppServerHost");
+      const digest = recipientDigest(owner, text);
       return Boolean(await readCodexConfirmedDelivery(generation.path, {
-        id: operationId, text, contentDigest: owner.contentDigest ?? undefined,
+        id: operationId, text, contentDigest: digest ?? undefined, expandedOwnerContext: digest !== owner.contentDigest,
       }));
     }
     if (conversation.engine !== "claude") return false;
@@ -71,9 +82,10 @@ async function legacyConfirmedSend(file: RegistryFile, operationId: string, cons
     const ledger = preloaded?.ledger ?? new FileClaudeDeliveryLedger();
     let states = preloaded?.states ?? ledger.load(generation.id);
     const entryId = owner.batchId ?? operationId;
+    const digest = recipientDigest(owner, owner.evidenceText ?? delivery?.text);
     const matches = (state: typeof states[number]) => state.entry.id === entryId
       && (owner.batchId ? verifyBatchMembership(state.entry, operationId, owner.contentDigest)
-        : state.entry.contentDigest === owner.contentDigest);
+        : state.entry.contentDigest === digest);
     let target = states.find(matches);
     if (!target) return false;
     const entryDigest = target.entry.contentDigest;
@@ -217,7 +229,7 @@ export async function readConfirmedSendEvidence(file: RegistryFile, operationId:
         target = durable.find(state => state.entry.id === (owner.batchId ?? operationId));
         if (!target?.native || target.nativeUnverified || target.nativeNoWrite) return null;
         if (owner.batchId ? !verifyBatchMembership(target.entry, operationId, owner.contentDigest)
-          : target.entry.contentDigest !== owner.contentDigest) return null;
+          : target.entry.contentDigest !== recipientDigest(owner, owner.evidenceText ?? file.heldDeliveries[owner.deliveryId]?.text)) return null;
         const proof = target.nativeResult;
         if (!proof && target.delivered && target.nativeConsumed?.turnId) return {
           source: "claude-native-input", turnId: target.nativeConsumed.turnId,

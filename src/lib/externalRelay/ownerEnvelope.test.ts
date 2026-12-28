@@ -162,8 +162,9 @@ test("tool-table reduction is compared against history trimming, and history the
   let prepared: ReturnType<typeof prepareOwnerPrompt>;
   try { prepared = prepareOwnerPrompt(r, owner, 1, { clock: relayClock(Date.parse(at), "Europe/Kyiv") }); }
   finally { observed.mockRestore(); }
-  // The inline budget with the clock, then the same budget without it.
-  expect(budgets).toHaveLength(2);
+  // Native delivery needs only the first budget. Measure the inline alternative separately.
+  expect(budgets).toHaveLength(1);
+  budgets.push({ prompt: prepareOwnerPrompt(r, owner, 1, { clock: relayClock(Date.parse(at), "Europe/Kyiv"), inlineOnly: true }).prompt });
   const [withClock, withoutClock] = budgets.map(budget => ({ rows: section(budget.prompt, "conversation") as typeof r.input.conversation,
     cuts: section(budget.prompt, "relay_context_budget") as RelayPromptCuts, bytes: Buffer.byteLength(budget.prompt) }));
   console.info("Tool table history comparison", { withClock: { bytes: withClock!.bytes, rows: withClock!.rows.length, cuts: withClock!.cuts },
@@ -224,7 +225,10 @@ test("owner context discloses omitted documents and retains the explicit reply's
   r.input.short_term_memory = "Remember the discussion.";
   const requiredDocument = { title: "Quoted document", message_id: "quote", text: "The decision was recorded here." };
   r.input.documents = [requiredDocument, { title: "Optional document", text: "x".repeat(16000) }];
-  const prepared = prepareOwnerPrompt(r, ownerTierFor(target, r)!, 1);
+  const owner = ownerTierFor(target, r)!;
+  const native = prepareOwnerPrompt(r, owner, 1);
+  expect(section(native.context!, "documents")).toEqual(r.input.documents);
+  const prepared = prepareOwnerPrompt(r, owner, 1, { inlineOnly: true });
   assertStructuredTextEnvelope(prepared.prompt);
   expect(section(prepared.prompt, "documents")).toEqual([requiredDocument]);
   expect(section(prepared.prompt, "short_term_memory")).toBe(r.input.short_term_memory!);
@@ -590,7 +594,7 @@ test(`${mode} context fallback budgets the actual escaped run-directory path`, a
       observe: async () => ({ state: "ended", finalText: relayReply("done") }), stop: async () => {}, pollMs: 1,
     } }).done;
   expect(done.status).toBe("done");
-  expect(dispatchedPrompt).toContain("Read the context file for the full framing");
+  assertStructuredTextEnvelope(dispatchedPrompt);
   expect(section(dispatchedPrompt, "owner_request")).toMatchObject({ text: owner.text });
   const preparedContext = prepared.context;
   if (typeof preparedContext !== "string") throw new Error("context fallback did not prepare its full file contents");

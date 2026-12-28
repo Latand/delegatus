@@ -14,6 +14,7 @@ import { processIdentityProvenDead, sameRecordedProcessIdentity } from "@/lib/pr
 import { SessionHostMetadata, SESSION_HOST_ACTIVE_FROM, SESSION_HOST_INACTIVE_FROM, SESSION_HOST_TERMINAL, SESSION_HOST_EXPIRY } from "./journalSessionMetadata";
 import { IdleLiveTurnCompaction, installEntityWriteSchema, liveTurnStillOpen, markOwnSessionEvents } from "./journalEntityWrites";
 import { nativeReceipt, otherAntigravityProducer, observeHandoffTurnEnd, observeHandoffWriter, recoverHandoffWriterWork, type HandoffWriterWork } from "./handoffWriterWork";
+import { ownerContextReference } from "@/lib/externalRelay/ownerContext";
 import { NativeQueueJournal } from "./nativeQueueJournal";
 import type { NativeQueueCommand, NativeQueueCompactedProof, NativeQueueCompactedSettlement, NativeQueueRecord, NativeQueueTransition } from "@/lib/runtime/nativeQueueContracts";
 import { parseRuntimeCommand } from "@/lib/runtime/commands";
@@ -1132,6 +1133,9 @@ export class RuntimeJournal {
   private nativeCommandAtAdmission(command: RuntimeOperationCommand, operationId: string): NativeQueueCommand | null {
     if (command.kind === "native-queue") return { ...command, operationId };
     if (command.kind !== "send" || command.policy !== "queue" || command.onlyIfIdle) return null;
+    // Keep file-backed turns in the Viewer queue. Codex's prepared
+    // native input would put the entire file back on the bounded socket.
+    if (ownerContextReference(operationId, command.text)) return null;
     const session = this.entity<RuntimeSession>("session", command.conversationId);
     if (session?.host !== "hosted" || !session.capabilities.nativeQueue || session.hostKind !== "codex-app-server") return null;
     return { kind: "native-queue", action: "add", conversationId: command.conversationId, operationId,

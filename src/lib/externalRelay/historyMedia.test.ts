@@ -316,12 +316,12 @@ for (const role of ["owner", "group"] as const) for (const engine of ["claude", 
     } finally { await f.close(); }
   }, 30_000);
 
-for (const engine of ["claude", "codex"] as const) for (const contextFile of [false, true])
-  test(`owner/${engine}: trimmed ${contextFile ? "file" : "inline"} history retains photo rows and cursor through reset`, async () => {
+for (const engine of ["claude", "codex"] as const) for (const mandatoryOverflow of [false, true])
+  test(`owner/${engine}: ${mandatoryOverflow ? "mandatory" : "optional"} history overflow retains photo rows and cursor through reset`, async () => {
     const f = await runnerCase("owner", engine, "valid", true);
     f.raw.input.conversation[1]!.text = "A".repeat(15000);
     f.raw.input.conversation[2]!.text = "B".repeat(15000);
-    if (contextFile) {
+    if (mandatoryOverflow) {
       f.raw.input.instructions = "C".repeat(16000);
       f.raw.input.owner_instructions = "D".repeat(16000);
     } else {
@@ -333,8 +333,8 @@ for (const engine of ["claude", "codex"] as const) for (const contextFile of [fa
     const rows = (prompt: string) => JSON.parse(prompt.split("<conversation>\n")[1]!.split("\n</conversation>")[0]!) as ExternalRelayRequest["input"]["conversation"];
     const assertLinks = (prompt: string, context?: string) => {
       expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES);
-      expect(prompt.includes("<relay_context_file>")).toBe(contextFile);
-      const sent = rows(contextFile ? context! : prompt);
+      expect(prompt.includes("<relay_context_file>")).toBe(true);
+      const sent = rows(context!);
       for (const message of f.raw.input.conversation) {
         const row = sent.find(row => row.id === message.id)!;
         expect(row).toBeDefined();
@@ -343,9 +343,7 @@ for (const engine of ["claude", "codex"] as const) for (const contextFile of [fa
         expect(row.sent_at).toBe(message.sent_at);
         expect(row.reply_to).toBe(message.reply_to);
       }
-      expect(sent.find(row => row.id === "message_1")!.text).toBe(contextFile
-        ? f.raw.input.conversation.find(message => message.id === "message_1")!.text
-        : "[Earlier text omitted; attachments retained]");
+      expect(sent.find(row => row.id === "message_1")!.text).toBe(f.raw.input.conversation.find(message => message.id === "message_1")!.text);
     };
     try {
       requestSchema.parse(f.raw);
@@ -360,7 +358,7 @@ for (const engine of ["claude", "codex"] as const) for (const contextFile of [fa
       expect(f.downloads.slice(first.length).filter(ref => first.includes(ref))).toEqual([]);
       expect(f.downloads).toEqual(first);
       assertLinks(f.prompts[0]!, f.contexts[0]);
-      expect(firstSeen).toEqual(expect.arrayContaining(f.raw.input.conversation.filter(message => !contextFile || message.media?.length).map(message => message.id)));
+      expect(firstSeen).toEqual(expect.arrayContaining(f.raw.input.conversation.filter(message => message.media?.length).map(message => message.id)));
       next.request_id = "history_trim_third";
       expect((await f.run(next))?.outcome).toBe("answered");
       expect(f.downloads).toEqual(first);

@@ -55,15 +55,16 @@ function longReplyRequest() {
   return { request, parent, current };
 }
 
-test("structured owner prompt builders fit escaped history while preserving the new message and direct reply", async () => {
+test("inline-only owner prompts fit escaped history while preserving the new message and direct reply", async () => {
   const { ownerRunPrompt, ownerContinuationPrompt, ownerInitialCursor } = await import("./ownerRun");
   const { request, parent, current } = longReplyRequest();
   const original = JSON.stringify(request);
   const record = { seen: [], staticDigest: null } as unknown as RelayConversation;
   const owner = { messageId: current.id, text: current.text, requestText: null };
-  const prompts = [ownerRunPrompt(request, owner, 1),
-    ownerRunPrompt(request, owner, 1, answerPrompt(request, "codex")),
-    ownerContinuationPrompt(request, owner, 1, record).prompt];
+  const inline = { inlineOnly: true };
+  const prompts = [ownerRunPrompt(request, owner, 1, inline),
+    ownerRunPrompt(request, owner, 1, { ...inline, optional: answerPrompt(request, "codex") }),
+    ownerContinuationPrompt(request, owner, 1, record, inline).prompt];
   for (const prompt of prompts) {
     expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES);
     const messages = section(prompt, "conversation") as OwnerPromptMessage[];
@@ -71,11 +72,11 @@ test("structured owner prompt builders fit escaped history while preserving the 
     expect(messages.find(message => message.id === parent.id)).toEqual(promptConversationMessage(parent));
     expect(messages.length).toBeLessThan(request.input.conversation.length);
   }
-  const initial = ownerRunPrompt(request, owner, 1);
+  const initial = prompts[0]!;
   expect(section(initial, "owner_reply_context")).toEqual({ message_id: parent.id, reply_to: parent.reply_to, earlier_request: null });
   expect(initial.match(/https:\/\/example\.test\/report/g)).toHaveLength(1);
   const sent = section(initial, "conversation") as OwnerPromptMessage[];
-  const cursor = ownerInitialCursor(request, owner, 1);
+  const cursor = ownerInitialCursor(request, owner, 1, inline);
   const originals = new Map(request.input.conversation.map(message => [message.id, message]));
   const complete = sent.filter(message => message.text === originals.get(message.id)?.text);
   expect(cursor.seen).toEqual([...new Set([...complete.map(message => message.id), current.id])]);
@@ -84,7 +85,7 @@ test("structured owner prompt builders fit escaped history while preserving the 
   expect(cursor.seen).not.toContain(omitted.id);
   const next = { ...current, id: "reply-to-omitted", reply_to: omitted.id };
   const followup = { ...request, input: { ...request.input, respond_to: next.id, conversation: [omitted, next] } };
-  const continued = ownerContinuationPrompt(followup, { ...owner, messageId: next.id }, 1, { seen: cursor.seen, staticDigest: cursor.digest }).prompt;
+  const continued = ownerContinuationPrompt(followup, { ...owner, messageId: next.id }, 1, { seen: cursor.seen, staticDigest: cursor.digest }, inline).prompt;
   expect((section(continued, "conversation") as typeof sent).find(message => message.id === omitted.id)).toEqual(promptConversationMessage(omitted));
   expect(JSON.stringify(request)).toBe(original);
 });

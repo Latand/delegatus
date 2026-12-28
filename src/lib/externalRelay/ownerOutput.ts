@@ -1,3 +1,4 @@
+import { mentionsOwnerContext } from "./ownerContext";
 import { hardenedRedact } from "@/lib/view/compactText";
 import { redactStructuredText, sensitiveKey } from "@/lib/reviewHistory/redaction";
 import { redactMonitorText } from "@/lib/monitor/redact";
@@ -44,7 +45,7 @@ export function scrubOwnerOutput(text: string, credentials: readonly string[] = 
   for (const value of forms) clean = clean.split(value).join("[redacted]");
   // Check known values before any pattern can cut an encoded value into parts.
   const decoded = decodeSensitiveText(clean, false, undefined, true);
-  if (decoded.error || forms.some(value => decoded.text.includes(value))
+  if (decoded.error || mentionsOwnerContext(decoded.text) || forms.some(value => decoded.text.includes(value))
     || knownProviderSecretOffset(decoded.text) >= 0) return "[redacted]";
   // A raw pattern may match only a suffix of an encoded credential. Require
   // its result to agree with redacting the original decoded input in full.

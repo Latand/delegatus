@@ -23,6 +23,13 @@ test("relay_answer binds a live owner conversation, replaces parts and closes af
   const file=path.join(handoff,"report.md");fs.writeFileSync(file,"# Report");
   const entry=openOwnerAnswer(relay.id,request,root,["private-credential"],()=>true);
   try {
+    const context = `owner-context-${"0".repeat(36)}.txt`;
+    const privateFile = path.join(handoff, context);
+    fs.writeFileSync(privateFile, "fixture");
+    for (const attachment of [{ path: privateFile, filename: "note.txt" }, { path: file, filename: context }]) {
+      await expect(relayAnswerOp("conversation_owner_parts", { attachments: [{ ...attachment, kind: "document" }] }))
+        .rejects.toMatchObject({ code: "invalid_answer_parts" });
+    }
     expect(entry.parts().format).toBe("rich_markdown");
     expect(await relayAnswerOp("conversation_other",{format:"rich_markdown"})).toBeNull();
     expect(await relayAnswerOp("conversation_owner_parts",{format:"rich_markdown",buttons:[[{text:"Open",url:"https://example.com/"}]]})).toMatchObject({format:"rich_markdown",buttons:[[{text:"Open"}]]});
