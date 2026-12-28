@@ -127,25 +127,13 @@
     "desktop-1440-en-viewer": {
       "position": "2 / 7",
       "caption": "after-swap-phone-390.png",
-      "detail": "· Verify · attempt 2 · 3m ago",
+      "detail": "Verify · attempt 2 · 3m ago",
       "captionClipped": false,
       "detailClipped": false,
       "buttons": [
         [
-          38,
-          26
-        ],
-        [
-          45,
-          27
-        ],
-        [
-          38,
-          26
-        ],
-        [
-          38,
-          26
+          44,
+          44
         ]
       ]
     },
@@ -273,29 +261,17 @@
       "inView": true,
       "focused": true,
       "button": [
-        64,
+        65,
         44
       ]
     },
     "phone-390-en-viewer": {
       "position": "2 / 7",
       "caption": "after-swap-phone-390.png",
-      "detail": "· Verify · attempt 2 · 3m ago",
+      "detail": "Verify · attempt 2 · 3m ago",
       "captionClipped": false,
       "detailClipped": false,
       "buttons": [
-        [
-          44,
-          44
-        ],
-        [
-          45,
-          44
-        ],
-        [
-          44,
-          44
-        ],
         [
           44,
           44
@@ -429,25 +405,13 @@
     "desktop-1440-uk-viewer": {
       "position": "2 / 7",
       "caption": "after-swap-phone-390.png",
-      "detail": "· Verify · спроба 2 · 3 хв тому",
+      "detail": "Verify · спроба 2 · 3 хв тому",
       "captionClipped": false,
       "detailClipped": false,
       "buttons": [
         [
-          38,
-          26
-        ],
-        [
-          45,
-          27
-        ],
-        [
-          38,
-          26
-        ],
-        [
-          38,
-          26
+          44,
+          44
         ]
       ]
     },
@@ -575,29 +539,17 @@
       "inView": true,
       "focused": true,
       "button": [
-        65,
+        66,
         44
       ]
     },
     "phone-390-uk-viewer": {
       "position": "2 / 7",
       "caption": "after-swap-phone-390.png",
-      "detail": "· Verify · спроба 2 · 3 хв тому",
+      "detail": "Verify · спроба 2 · 3 хв тому",
       "captionClipped": false,
       "detailClipped": false,
       "buttons": [
-        [
-          44,
-          44
-        ],
-        [
-          45,
-          44
-        ],
-        [
-          44,
-          44
-        ],
         [
           44,
           44

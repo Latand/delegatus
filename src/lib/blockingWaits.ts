@@ -27,6 +27,7 @@ export type BlockingWaitSite =
   | "registry-lock-async"
   | "state-lease"
   | "state-write-lock"
+  | "state-write-step"
   | "snapshot-collect"
   | "snapshot-serialize"
   | "snapshot-transfer"
@@ -188,6 +189,7 @@ export const KNOWN_FILE_TRANSACTION_WAIT_LABELS: ReadonlySet<string> = new Set([
   "telegram.review-post",
   "operator.settings",
   "operator.worker-limit",
+  "roles.project-rows",
   "state.hot-authority",
   "state.retirement-guard",
   "state.disk-pressure",
@@ -234,6 +236,7 @@ export const KNOWN_FILE_TRANSACTION_WAIT_LABELS: ReadonlySet<string> = new Set([
   "lifecycle-journal.json",
   "operator-settings.json",
   "worker-limit.json",
+  "role-project-rows.json",
   "project-settings.json",
   "tasks-row-preparation.json",
   "disk-pressure.json",
@@ -475,7 +478,7 @@ export function recordBlockingWait(input: {
     deferWaitLog(sample);
     return;
   }
-  if (sample.durationMs >= (sample.site === "state-write-lock" || sample.site === "state-lease" || sample.site === "file-transaction" ? 50 : BLOCKING_WAIT_LOG_MS) || (sample.site === "state-write-lock" && sample.refused)) {
+  if (sample.durationMs >= (sample.site === "state-write-lock" || sample.site === "state-lease" || sample.site === "file-transaction" ? 50 : BLOCKING_WAIT_LOG_MS) || ((sample.site === "state-write-lock" || sample.site === "state-write-step") && sample.refused)) {
     writeWaitLog(sample);
   }
 }

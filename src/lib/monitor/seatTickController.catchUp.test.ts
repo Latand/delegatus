@@ -238,7 +238,7 @@ test("one catch-up crosses the ready-child page and projection limits", async ()
   expect(later.sent).toHaveLength(0);
 }, 60_000);
 
-test("one child ledger gap cannot release a partial catch-up while other snapshot tickets remain", async () => {
+test("unread child ledgers never hold the catch-up wake, and every outcome behind them reaches a later wake", async () => {
   const Clock = Date;
   globalThis.Date = new Proxy(Clock, {
     construct(target, args) { return Reflect.construct(target, args.length ? args : [NOW]); },
@@ -262,33 +262,159 @@ test("one child ledger gap cannot release a partial catch-up while other snapsho
     return child;
   });
   f.seed({ lastCheckAt: FROM, lastWakeAt: FROM, lastProposalAt: AT, unreachableSince: FROM });
-  const rig = childRig(f);
-  let deliveredAt = 0;
-  let persistedPollCutoff: number | null = null;
-  for (let pass = 0; pass < 20 && rig.sent.length === 0; pass++) {
-    const result = await runSeatTickCheck(f.project, rig.deps);
-    if (result?.delivery?.outcome === "delivered") deliveredAt = pass + 1;
-    persistedPollCutoff = new SeatTickAccounting(f.row().accounting!.filename, f.project).row()?.catchUpPollThrough ?? persistedPollCutoff;
+  const messages: string[] = [];
+  const seen = new Set<string>();
+  const outcomes = (status: "owed" | "acknowledged") => new SeatTickAccounting(f.row().accounting!.filename, f.project).collection.snapshot()
+    .flatMap(row => row.kind === "outcome" && row.status === status ? [row] : []);
+  for (let pass = 0; pass < 60; pass++) {
+    const rig = childRig(f, { now: NOW + pass * 5 * MINUTE });
+    await runSeatTickCheck(f.project, rig.deps);
+    messages.push(...rig.sent.map(message => message.text));
+    for (const row of outcomes("acknowledged")) {
+      if (seen.has(row.identity)) continue;
+      seen.add(row.identity);
+      expect(rig.sent[0]!.text).toContain(row.input.conversationId);
+    }
+    if (pass === 0) {
+      expect(rig.sent).toHaveLength(1);
+      expect(messages[0]).toContain(`Catch-up manifest catch-up:7:${FROM}`);
+      expect(messages[0]).toContain("could not be read to the end");
+      expect(f.row().unreachableSince).toBeNull();
+    }
+    if (seen.size === 140) break;
   }
-  expect(deliveredAt).toBeGreaterThan(1);
-  expect(persistedPollCutoff).not.toBeNull();
-  expect(rig.sent).toHaveLength(1);
-  const text = rig.sent[0]!.text;
-  expect(text).toContain(`Catch-up manifest catch-up:7:${FROM}`);
-  for (const child of children) expect(text).toContain(child.id);
-  const accounting = new SeatTickAccounting(f.row().accounting!.filename, f.project);
-  const acknowledged = accounting.collection.snapshot().flatMap(row => row.kind === "outcome" && row.status === "acknowledged" ? [row] : []);
-  expect(acknowledged).toHaveLength(140);
-  expect(acknowledged.filter(row => row.tuple.some(value => value.startsWith("second-")))).toHaveLength(70);
-  expect(deliveredAt).toBeGreaterThan(5);
-  expect(f.row().unreachableSince).toBeNull();
-  const later = childRig(f, { now: NOW + 61 * MINUTE });
-  await runSeatTickCheck(f.project, later.deps);
-  expect(later.sent).toHaveLength(1);
-  expect(later.sent[0]!.text).not.toContain("first-");
-  expect(later.sent[0]!.text).not.toContain("second-");
-  expect(later.sent[0]!.text).not.toContain(`Catch-up manifest catch-up:7:${FROM}`);
+  expect(outcomes("acknowledged")).toHaveLength(140);
+  expect(outcomes("owed")).toHaveLength(0);
+  for (const child of children) expect(messages.some(text => text.includes(child.id))).toBe(true);
+  expect(messages.filter(text => text.includes("Catch-up manifest"))).toHaveLength(1);
 }, 60_000);
+
+/** Five owed outcomes for each child, as a long-lived seat accumulates them.
+    The first `passedOver` children were an earlier seat's: no wake to this one
+    ever names them, and they stand at the head of the queue. */
+function backlogFixture(name: string, count = 204, passedOver = 0) {
+  const f = childFixture(name);
+  Object.assign(f.seat, { designatedAt: new Date(Date.parse(AT) + 60 * MINUTE).toISOString() });
+  const children = Array.from({ length: count }, (_, index) => f.spawn({ title: `held worker ${index}`, turn: "terminal", terminalAt: AT }));
+  f.seed({ lastWakeAt: FROM, lastProposalAt: AT, unreachableSince: AT, unreachableBacklogSince: FROM });
+  const accounting = new SeatTickAccounting(f.row().accounting!.filename, f.project);
+  accounting.owner(f.seat.conversationId, 7);
+  const owner = accounting.owner(f.seat.conversationId, 7);
+  const edges = f.registry.readOnlySnapshot().lineageEdges;
+  const rows = children.map((child, index) => {
+    const [rowKey, edge] = Object.entries(edges).find(([, value]) => value.childConversationId === child.id)!;
+    return accounting.child(rowKey, f.seat.conversationId, edge.evidence.launchId!, { conversationId: child.id, title: `held worker ${index}`,
+      status: "terminal", outcome: "finished", terminalAt: AT, activity: null } as never);
+  });
+  accounting.discovery(owner, rows.map(child => ({ child })));
+  for (let index = 0; index < count; index++) {
+    const child = accounting.get(rows[index]!.key);
+    if (child?.kind !== "child") throw new Error("fixture child missing");
+    if (index < passedOver) child.harvestedEpoch = 6;
+    accounting.ingest(child, accounting.source(child, "claude", `backlog-${index}`),
+      Array.from({ length: 5 }, (_, turn) => ({ turnId: `turn-${index}-${turn}`, status: "completed" as const, endOffset: turn + 1 })) as never);
+  }
+  const outcomes = (status: "owed" | "acknowledged") => accounting.collection.snapshot()
+    .flatMap(row => row.kind === "outcome" && row.status === status ? [row] : []);
+  expect(outcomes("owed")).toHaveLength(count * 5);
+  return { f, children, outcomes };
+}
+
+/** A check whose every registry projection takes `ms` of its own clock. */
+function slowProjections(rig: ReturnType<typeof childRig>, ms: number) {
+  let clock = 0, next = 0;
+  const timers = new Map<number, { at: number; run: () => void }>();
+  Object.assign(rig.deps, { workBudgetMs: 75_000, workClock: () => clock, workScheduler: {
+    setTimeout: (run: () => void, delay: number) => { timers.set(++next, { at: clock + delay, run }); return next; },
+    clearTimeout: (id: number) => { timers.delete(id); },
+  } });
+  const registry = rig.deps.sources!.registry;
+  rig.deps.sources!.registry = () => {
+    const port = registry();
+    return { ...port, pageSeatChildren: (...args: Parameters<typeof port.pageSeatChildren>) => {
+      clock += ms;
+      for (const [id, timer] of timers) if (timer.at <= clock) { timers.delete(id); timer.run(); }
+      return port.pageSeatChildren(...args);
+    } } as never;
+  };
+  return () => clock;
+}
+
+test("catch-up over 1,020 ready outcomes on slow projections sends the wake inside the check budget", async () => {
+  const { f, outcomes } = backlogFixture("catch-up-slow-backlog");
+  const rig = childRig(f);
+  const clock = slowProjections(rig, 500);
+  const result = await runSeatTickCheck(f.project, rig.deps);
+  expect(result).toMatchObject({ verdict: "wake", delivery: { outcome: "delivered" } });
+  expect(clock()).toBeLessThan(50_000);
+  expect(rig.sent).toHaveLength(1);
+  expect(rig.sent[0]!.text).toContain("more finished-child outcomes remain queued");
+  const shown = outcomes("acknowledged");
+  expect(shown.length).toBeGreaterThan(0);
+  expect(shown.length + outcomes("owed").length).toBeGreaterThanOrEqual(1020);
+  for (const row of shown) expect(rig.sent[0]!.text).toContain(row.input.conversationId);
+  expect(f.row().unreachableSince).toBeNull();
+}, 60_000);
+
+test("repeated checks work a catch-up backlog off, past outcomes this seat is never shown", async () => {
+  const { f, children, outcomes } = backlogFixture("catch-up-remainder", 80, 24);
+  const seen = new Set<string>();
+  const manifests: string[] = [];
+  let checks = 0;
+  for (; checks < 400; checks++) {
+    const rig = childRig(f, { now: f.now + checks * 5 * MINUTE });
+    await runSeatTickCheck(f.project, rig.deps);
+    manifests.push(...rig.sent.map(message => message.text).filter(text => text.includes("Catch-up manifest")));
+    for (const row of outcomes("acknowledged")) {
+      if (seen.has(row.identity)) continue;
+      seen.add(row.identity);
+      expect(rig.sent[0]!.text).toContain(row.input.conversationId);
+    }
+    if (children.slice(24).every(child => !outcomes("owed").some(row => row.input.conversationId === child.id))) break;
+  }
+  expect(checks).toBeLessThan(400);
+  expect(manifests).toHaveLength(1);
+  const passed = new Set(children.slice(0, 24).map(child => child.id));
+  const owed = outcomes("owed");
+  expect(owed.length).toBeGreaterThanOrEqual(120);
+  expect(owed.every(row => passed.has(row.input.conversationId as never))).toBe(true);
+  expect([...outcomes("acknowledged")].some(row => passed.has(row.input.conversationId as never))).toBe(false);
+}, 240_000);
+
+test("a catch-up restarted before every check still reaches the outcome behind 395 others and ends", async () => {
+  const { f, children, outcomes } = backlogFixture("catch-up-restarts", 80, 79);
+  // Each check is a new process, so only what the last one stored can carry over.
+  const script = path.join(f.dir, "restart.test.ts");
+  const report = path.join(f.dir, "restart.json");
+  fs.writeFileSync(script, `import { test } from "bun:test";
+    const x = await import(${JSON.stringify(path.join(import.meta.dir, "seatTickController.fixture.ts"))});
+    test("one check", async () => {
+      const registry = new x.AgentRegistry(${JSON.stringify(path.join(f.dir, "agent-registry.json"))}, () => false, undefined, { sqliteMode: "sqlite" });
+      const rig = x.harness({ seat: ${JSON.stringify(f.seat)}, registry, stateFile: ${JSON.stringify(f.stateFile)}, now: ${f.now} });
+      const result = await x.runSeatTickCheck(${JSON.stringify(f.project)}, rig.deps);
+      await Bun.write(${JSON.stringify(report)}, JSON.stringify({ detail: result.detail, texts: rig.sent.map(message => message.text) }));
+    });`);
+  const sent: string[][] = [];
+  for (let restart = 0; restart < 4; restart++) {
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(process.execPath, ["test", script], { env: { ...process.env }, stdio: ["ignore", "pipe", "pipe"] });
+      let output = "";
+      child.stdout.on("data", chunk => { output += chunk; }); child.stderr.on("data", chunk => { output += chunk; });
+      child.on("error", reject); child.on("close", code => code === 0 ? resolve() : reject(new Error(output)));
+    });
+    const result = JSON.parse(fs.readFileSync(report, "utf8"));
+    // Discovery is still paging lineage here, which a check with nothing owed reports.
+    expect(result.detail ?? "").not.toContain("canceled");
+    sent.push(result.texts);
+  }
+  expect(sent.map(texts => texts.length)).toEqual([0, 0, 0, 1]);
+  expect(sent[3]![0]).toContain(children[79]!.id);
+  expect(f.row().unreachableSince).toBeNull();
+  expect(outcomes("acknowledged").every(row => row.input.conversationId === children[79]!.id)).toBe(true);
+  expect(outcomes("acknowledged").length).toBeGreaterThan(0);
+  // Passed over is still owed: none of them was ever acknowledged.
+  expect(outcomes("owed").filter(row => row.input.conversationId !== children[79]!.id).length).toBeGreaterThanOrEqual(395);
+}, 120_000);
 
 test.each(["dead", "healthy"] as const)("a legacy dead-seat row catches up its entire pre-upgrade backlog window with %s MCP", async health => {
   const rig = recoveryRig({ state: { ...OVERDUE, lastWakeAt: FROM },

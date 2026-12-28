@@ -1,7 +1,9 @@
 import { DurableObject, type DurableObjectState } from "cloudflare:workers";
+import { withMedia } from "./media";
 import { StatsCore, type StatsSettings } from "./stats/store";
+import worker from "./worker";
 
-export { default } from "./worker";
+export default withMedia(worker);
 
 export class StatsStore extends DurableObject<StatsSettings> {
   readonly #core: StatsCore;

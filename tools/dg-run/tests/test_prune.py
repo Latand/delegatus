@@ -29,6 +29,8 @@ def load_serve(release):
 
 
 class PruneBase(unittest.TestCase):
+    settings = {}
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -37,7 +39,7 @@ class PruneBase(unittest.TestCase):
         release.mkdir()
         for name in ("serve.py", "wire.py"):
             shutil.copy2(SOURCE / name, release / name)
-        (release / "runner.json").write_text(json.dumps({"host": "test-runner", "account": "test-account"}))
+        (release / "runner.json").write_text(json.dumps({"host": "test-runner", "account": "test-account", **self.settings}))
         self.serve = load_serve(release)
         self.root = base / "state"
         for name in ("jobs", "locks", "cache", "waiting", "granted"):
@@ -150,6 +152,17 @@ class Prune(PruneBase):
         self.assertFalse(old.exists())
         self.assertTrue(fresh.is_dir())
         self.assertEqual(len(args), 2)
+
+
+class ConfiguredLifetime(PruneBase):
+    settings = {"idle_hours": 48}
+
+    def test_idle_hours_from_runner_json_decide(self):
+        recent = self.cache(PROJECT_A, 48 * HOUR - 1)
+        idle = self.cache(PROJECT_B, 48 * HOUR + 1)
+        self.assertEqual(self.serve.prune(), 1)
+        self.assertTrue(recent.is_dir())
+        self.assertFalse(idle.exists())
 
 
 class JobTouchesCache(PruneBase):

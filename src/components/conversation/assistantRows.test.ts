@@ -4,7 +4,10 @@ import type { RuntimeLiveTurn } from "@/lib/runtime/liveTurn";
 import { appendRuntimeLiveTurnDelta, projectRuntimeLiveTurnItem } from "@/lib/runtime/liveTurn";
 import { mergeAssistantRows, projectAssistantHandoff, retainedAssistantItems } from "./assistantRows";
 import { runtimeLiveTurnItems } from "@/lib/runtime/liveTurn";
-import { liveTurnTail } from "./LiveTurnRows";
+import type { RuntimeLiveTurnItem } from "@/lib/runtime/liveTurn";
+
+/** Every reply is accounted for once: drawn, or counted among the earlier ones. */
+const accounted = (items: readonly RuntimeLiveTurnItem[]) => items.reduce((sum, item) => sum + (item.omittedItems ?? 1), 0);
 
 const later: FeedEntry = { key: "later", anchorKey: "row:1:0", item: {
   kind: "user", ts: "2026-10-02T10:00:05Z", text: "Next request",
@@ -28,7 +31,7 @@ test("a parser reset for a filter keeps the answer binding on its own transcript
     { type: "assistant", timestamp: "2026-10-02T10:00:01Z", message: { id: "answer", content: [{ type: "text", text: "The answer" }] } },
     { type: "user", timestamp: "2026-10-02T10:00:05Z", message: { content: "Next answer request" } },
   ].map(value => JSON.stringify(value));
-  const parse = (lineFilter: string) => createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter }).feed(lines, 0, false).items;
+  const parse = (lineFilter: string) => createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter }).feed(lines, 0).items;
   const initial = parse("");
   const state = projectAssistantHandoff(null, live("awaiting-echo", null), initial, claims);
   expect(state.pending).toEqual([]);
@@ -158,7 +161,7 @@ test.each(["A cited answer", "VERDICT: APPROVE\n\nThe implementation passes."])(
   const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
   const record = (id: string, timestamp: string) => JSON.stringify({ type: "response_item", timestamp,
     payload: { type: "message", id, role: "assistant", content: [{ type: "output_text", text }] } });
-  const feed = session.feed([record("split-answer", "2026-10-02T10:00:01Z"), record("next-answer", "2026-10-02T10:01:01Z")], 0, false).items;
+  const feed = session.feed([record("split-answer", "2026-10-02T10:00:01Z"), record("next-answer", "2026-10-02T10:01:01Z")], 0).items;
   let state = projectAssistantHandoff(null, stream, [], claims);
   const original = state.pending[0].key;
   state = projectAssistantHandoff(state, null, feed, new Set(["split-answer"]));
@@ -191,7 +194,7 @@ test("a clipped idless stream adopts its complete canonical answer after missed 
   expect(text.endsWith(stream.items![0].text)).toBe(true);
   const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
   const feed = session.feed([JSON.stringify({ type: "response_item", timestamp: "2026-10-02T10:00:01Z",
-    payload: { type: "message", id: "clipped-answer", role: "assistant", content: [{ type: "output_text", text }] } })], 0, false).items;
+    payload: { type: "message", id: "clipped-answer", role: "assistant", content: [{ type: "output_text", text }] } })], 0).items;
   let state = projectAssistantHandoff(null, stream, [], claims);
   const original = state.pending[0].key;
   state = projectAssistantHandoff(state, null, feed, new Set(["clipped-answer"]), "unknown");
@@ -206,7 +209,7 @@ test("a clipped identified completion suppresses its event-first full-text mirro
   expect(completed.items![0].omittedChars).toBeGreaterThan(0);
   const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
   const feed = session.feed([JSON.stringify({ type: "event_msg", timestamp: "2026-10-02T10:00:01Z",
-    payload: { type: "agent_message", message: text } })], 0, false).items;
+    payload: { type: "agent_message", message: text } })], 0).items;
   const state = projectAssistantHandoff(null, completed, feed, claims);
   expect(state.pending).toHaveLength(1);
   expect(state.hiddenEchoes.size).toBe(1);
@@ -234,9 +237,7 @@ test.each([true, false])("folded transport descriptors count retained replies on
     state = projectAssistantHandoff(state, live, [], claims);
   }
   const descriptors = runtimeLiveTurnItems(live);
-  const tail = liveTurnTail(retainedAssistantItems(state, live, descriptors.filter(item => item.tool || !item.text.trim())));
-  expect(tail.rows).toHaveLength(8);
-  expect(tail.earlier).toBe(542);
+  expect(accounted(retainedAssistantItems(state, live, descriptors.filter(item => item.tool || !item.text.trim())))).toBe(550);
   live = projectRuntimeLiveTurnItem(live, "lagging-turn", { type: "assistant", uuid: "omitted-batch",
     message: { content: [], omittedToolCalls: 10 } }, "completed", new Date(1760000001000).toISOString());
   state = projectAssistantHandoff(state, live, [], claims);
@@ -275,9 +276,7 @@ test("a fresh runtime window keeps old cached replies separate from its own unse
   state = projectAssistantHandoff(state, fresh, [], claims);
   const retained = retainedAssistantItems(state, fresh, runtimeLiveTurnItems(fresh).filter(item => item.tool || !item.text.trim()))
     .sort((a, b) => Date.parse(a.startedAt ?? "") - Date.parse(b.startedAt ?? ""));
-  const tail = liveTurnTail(retained);
-  expect(tail.rows).toHaveLength(8);
-  expect(tail.earlier).toBe(552);
+  expect(accounted(retained)).toBe(560);
 });
 
 
@@ -317,7 +316,7 @@ test.each(["message-only", "envelope-id"])("Claude assistant identifiers adopt c
     message: { id: "message-only-id", content: [{ type: "text", text: "The answer" }] } };
   const completed = projectRuntimeLiveTurnItem(null, "claude-turn", record, "completed", timestamp)!;
   const session = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
-  const feed = session.feed([JSON.stringify(record)], 0, false).items;
+  const feed = session.feed([JSON.stringify(record)], 0).items;
   let state = projectAssistantHandoff(null, completed, [], claims);
   const original = state.pending[0].key;
   state = projectAssistantHandoff(state, completed, [...feed, later], claims);
@@ -339,13 +338,13 @@ test.each([{ texts: ["First occurrence", "Second occurrence"] }, { texts: ["Repe
   const second = state.pending[1].key;
   const session = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
   const record = (text: string) => JSON.stringify({ type: "assistant", timestamp, message: { content: [{ type: "text", text }] } });
-  const canonicalFirst = session.feed([record(texts[0])], 0, false).items;
+  const canonicalFirst = session.feed([record(texts[0])], 0).items;
   state = projectAssistantHandoff(state, first, canonicalFirst, claims);
   expect(state.pending).toHaveLength(1);
   expect(rows([...canonicalFirst], state).map(row => row.key)).toEqual([original, second]);
   state = projectAssistantHandoff(state, first, canonicalFirst, claims);
   expect(state.pending).toHaveLength(1);
-  const canonicalBoth = session.feed(texts.map(record), 0, false).items;
+  const canonicalBoth = session.feed(texts.map(record), 0).items;
   state = projectAssistantHandoff(state, first, canonicalBoth, claims);
   expect(state.pending).toEqual([]);
   expect(rows([...canonicalBoth], state).map(row => row.key)).toEqual([original, second]);
@@ -359,7 +358,7 @@ test("growing deltas do not evict a carried canonical reply's retirement", () =>
   const timestamp = "2026-10-02T10:00:00Z";
   let live = projectRuntimeLiveTurnItem(null, "canonical-turn", { type: "assistant", message: { content: [{ type: "text", text: "Already canonical answer" }] } }, "completed", timestamp)!;
   const session = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
-  const feed = session.feed([JSON.stringify({ type: "assistant", timestamp, message: { content: [{ type: "text", text: "Already canonical answer" }] } })], 0, false).items;
+  const feed = session.feed([JSON.stringify({ type: "assistant", timestamp, message: { content: [{ type: "text", text: "Already canonical answer" }] } })], 0).items;
   let state = projectAssistantHandoff(null, live, feed, claims);
   expect(state.pending).toEqual([]);
   live = appendRuntimeLiveTurnDelta(live, "subsequent-turn", "New answer ", "2026-10-02T10:01:00Z")!;
@@ -376,7 +375,7 @@ test.each([true, false])("timestamp-free legacy echo preserves canonical source 
   const feed = session.feed([
     JSON.stringify({ type: "assistant", ...(dated ? { timestamp: "2026-10-02T10:00:00Z" } : {}), message: { content: [{ type: "text", text: "Observed answer" }] } }),
     JSON.stringify({ type: "user", ...(dated ? { timestamp: "2026-10-02T10:00:05Z" } : {}), message: { content: "Next request" } }),
-  ], 0, false).items;
+  ], 0).items;
   let state = projectAssistantHandoff(null, { turnId: "legacy-turn", text: "Observed answer" }, [], claims);
   state = projectAssistantHandoff(state, null, feed, claims);
   expect(rows([...feed], state).map(row => "text" in row.item ? row.item.text : "")).toEqual(["Observed answer", "Next request"]);
@@ -389,7 +388,7 @@ test("bounded structured review text still claims its full streamed occurrence",
   const stream = appendRuntimeLiveTurnDelta(null, "long-review-turn", text, "2026-10-02T10:00:00Z")!;
   const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
   const response = JSON.stringify({ type: "response_item", timestamp: "2026-10-02T10:00:01Z", payload: { type: "message", id: "long-review-answer", role: "assistant", content: [{ type: "output_text", text }] } });
-  const feed = session.feed([response], 0, false).items;
+  const feed = session.feed([response], 0).items;
   expect(feed[0].item.kind).toBe("review");
   expect((feed[0].item as { raw: string }).raw.length).toBeLessThan(text.length);
   let state = projectAssistantHandoff(null, stream, [], claims);
@@ -397,8 +396,8 @@ test("bounded structured review text still claims its full streamed occurrence",
   state = projectAssistantHandoff(state, null, feed, new Set(["long-review-answer"]));
   expect(state.pending).toEqual([]);
   expect(rows([...feed], state).map(row => row.key)).toEqual([original]);
-  const mirrored = session.feed([response, JSON.stringify({ type: "event_msg", timestamp: "2026-10-02T10:00:01.500Z", payload: { type: "agent_message", message: text } })], 0, false).items;
-  const eventFirst = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" }).feed([JSON.stringify({ type: "event_msg", timestamp: "2026-10-02T10:00:01Z", payload: { type: "agent_message", message: text } }), response], 0, false).items;
+  const mirrored = session.feed([response, JSON.stringify({ type: "event_msg", timestamp: "2026-10-02T10:00:01.500Z", payload: { type: "agent_message", message: text } })], 0).items;
+  const eventFirst = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" }).feed([JSON.stringify({ type: "event_msg", timestamp: "2026-10-02T10:00:01Z", payload: { type: "agent_message", message: text } }), response], 0).items;
   expect(projectAssistantHandoff(null, stream, mirrored, claims).pending).toEqual([]);
   expect(projectAssistantHandoff(null, stream, eventFirst, claims).pending).toEqual([]);
 });
@@ -407,7 +406,7 @@ test("folded identical replies preserve new keys and exclude canonical ownership
   const timestamp = "2026-10-02T10:00:00Z";
   let live = projectRuntimeLiveTurnItem(null, "folded-repeat-turn", { type: "agentMessage", text: "Repeated answer" }, "completed", timestamp)!;
   const session = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
-  const canonical = session.feed([JSON.stringify({ type: "assistant", timestamp, message: { content: [{ type: "text", text: "Repeated answer" }] } })], 0, false).items;
+  const canonical = session.feed([JSON.stringify({ type: "assistant", timestamp, message: { content: [{ type: "text", text: "Repeated answer" }] } })], 0).items;
   let state = projectAssistantHandoff(null, live, canonical, claims);
   expect(state.pending).toEqual([]);
   for (let index = 1; index < 550; index++) {
@@ -418,9 +417,7 @@ test("folded identical replies preserve new keys and exclude canonical ownership
   expect(state.sequence).toBe(550);
   const retained = retainedAssistantItems(state, live, runtimeLiveTurnItems(live).filter(item => item.tool || !item.text.trim()))
     .sort((a, b) => Date.parse(a.startedAt ?? "") - Date.parse(b.startedAt ?? ""));
-  const tail = liveTurnTail(retained);
-  expect(tail.rows).toHaveLength(8);
-  expect(tail.earlier).toBe(541);
+  expect(accounted(retained)).toBe(549);
 });
 
 
@@ -433,11 +430,11 @@ test("an empty budgeted wire body cannot claim another answer's canonical record
   expect(runtimeLiveTurnItems(second)[0].text).toBe("");
   const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
   const record = (id: string, text: string, timestamp: string) => JSON.stringify({ type: "response_item", timestamp, payload: { type: "message", id, role: "assistant", content: [{ type: "output_text", text }] } });
-  const following = session.feed([record("later-answer", laterBody, "2026-10-02T10:00:01Z")], 0, false).items;
+  const following = session.feed([record("later-answer", laterBody, "2026-10-02T10:00:01Z")], 0).items;
   state = projectAssistantHandoff(state, second, following, new Set(["later-answer"]));
   expect(state.pending.map(answer => answer.live.text)).toEqual(["Earlier answer"]);
   expect(state.pending[0].key).toBe(original);
-  const both = session.feed([record("later-answer", laterBody, "2026-10-02T10:00:01Z"), record("earlier-answer", "Earlier answer", "2026-10-02T10:00:00Z")], 0, false).items;
+  const both = session.feed([record("later-answer", laterBody, "2026-10-02T10:00:01Z"), record("earlier-answer", "Earlier answer", "2026-10-02T10:00:00Z")], 0).items;
   state = projectAssistantHandoff(state, second, both, new Set(["later-answer", "earlier-answer"]));
   expect(state.pending).toEqual([]);
   expect(state.bindings.get(both.at(-1)!.key)?.key).toBe(original);
@@ -451,7 +448,7 @@ test.each([240_009, 24_009])("a missed completion adopts its capped or redacted 
   const original = state.pending[0].key;
   const parser = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
   const feed = parser.feed([JSON.stringify({ type: "response_item", timestamp: "2026-10-02T10:00:01Z",
-    payload: { type: "message", id: "blob-answer", role: "assistant", content: [{ type: "output_text", text: answer }] } })], 0, false).items;
+    payload: { type: "message", id: "blob-answer", role: "assistant", content: [{ type: "output_text", text: answer }] } })], 0).items;
   expect(feed[0].item.kind).toBe("blob");
   if (feed[0].item.kind === "blob") {
     expect(feed[0].item.text.length).toBeLessThanOrEqual(200_000);

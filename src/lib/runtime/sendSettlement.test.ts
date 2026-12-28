@@ -809,6 +809,24 @@ test("an accepted send that the journal delivered reconciles rather than being r
   }
 });
 
+test.each([{ claimed: false }, { claimed: true }])("window wait preserves settlement evidence (claimed $claimed)", async ({ claimed }) => {
+  const now = Date.parse("2026-01-01T00:00:00Z");
+  setSystemTime(now);
+  const active = fixture("window-settlement", { engine: "claude", now: () => now, journalNow: () => now });
+  try {
+    const { operationId } = acceptSend(active);
+    if (claimed) active.journal.transitionOperation(operationId, "delivering");
+    active.journal.transitionOperation(operationId, "queued", { reason: "input-window-full" },
+      { fromStatuses: [claimed ? "delivering" : "queued"] });
+    const answer = await resolveSendReceipt(operationId, {
+      registry: active.registry, client: active.client, now: () => now + SETTLEMENT_WINDOW_MS + 1,
+    });
+    expect(answer).toMatchObject({ state: "failed", duplicateRisk: claimed,
+      reason: claimed ? SEND_UNVERIFIED_REASON : SEND_LOST_REASON, resend: claimed ? "verify-first" : "safe" });
+    expect(active.journal.effectBatch(100, ["runtime.send"])).toEqual([]);
+  } finally { active.close(); setSystemTime(); }
+});
+
 test("a dropped send settles as failed, and the fence stops the queue from delivering it afterwards", async () => {
   const active = fixture("dropped");
   try {
@@ -1365,7 +1383,7 @@ test("a journal that answers reads and refuses the fence still ends the send, an
       () => host,
     ).drain();
     expect(received).toEqual([]);
-    expect(active.journal.operationResult(operationId)?.receipt.status).toBe("uncertain");
+    expect(active.journal.operationResult(operationId)?.receipt.status).toBe("failed");
     expect(receiptOf(active, operationId)?.resend).toBe("verify-first");
   } finally {
     active.close();
@@ -1677,7 +1695,7 @@ test("permanent runtime loss then recovery ends in one terminal receipt and no l
       () => afterRecovery.host,
     ).drain();
     expect(afterRecovery.received).toEqual([]);
-    expect(active.journal.operationResult(operationId)?.receipt.status).toBe("uncertain");
+    expect(active.journal.operationResult(operationId)?.receipt.status).toBe("failed");
     expect(await active.journal.effectBatch(100, ["runtime.send"])).toEqual([]);
 
     /* And the answer the caller already holds is still the answer, with the

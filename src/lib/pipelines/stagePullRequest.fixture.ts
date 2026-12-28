@@ -1,7 +1,7 @@
 import { expect } from "bun:test";
 import { engineForgeWriteEnv } from "@/lib/git/agentForgeCredentials";
 import type { ExecPort } from "@/lib/workflows/provision";
-import { fs, path, realExec, engineModule, tickPipelines, loadPipelines, savePipelines, finishReported, realWorktreeLane } from "./engine.fixture";
+import { fs, path, realExec, engineModule, tickPipelines, loadPipelines, savePipelines, seedLegacyTerminalRecheck, finishReported, realWorktreeLane } from "./engine.fixture";
 
 
 const REMOTE = "https://github.com/example/widgets.git";
@@ -9,12 +9,12 @@ const REMOTE = "https://github.com/example/widgets.git";
 const isBodyPatch = (args: string[]) => args[0] === "api" && args[1] === "-X" && args[2] === "PATCH";
 
 
-async function fixture(task?: string, reviewBudget = false) {
+async function fixture(task?: string, reviewBudget = false, mergeHold?: boolean) {
   const f = await realWorktreeLane("stage-pr", [
     { id: "build", kind: "run", role: { roleId: "builder" }, access: "read-write", prompt: "Build", next: "review" },
     { id: "review", kind: "run", role: { roleId: "reviewer" }, access: "read-only", prompt: "Review", next: null,
       ...(reviewBudget ? { onFail: { to: "build", maxRounds: 1 } } : {}) },
-  ], "remote-branch", false, false, { task: task ?? "stage-pr" });
+  ], "remote-branch", false, false, { task: task ?? "stage-pr", mergeHold });
   const p = loadPipelines().find(p => p.id === f.id)!;
   p.delivery!.target.remote = REMOTE; savePipelines([p]);
   const calls: string[][] = [];
@@ -108,6 +108,24 @@ async function finalBudgetFixFixture() {
     await f.commit();
     return f;
   } catch (error) { f.close(); throw error; }
+}
+
+
+async function startLegacyRecheck(f: Awaited<ReturnType<typeof finalBudgetFixFixture>>) {
+  seedLegacyTerminalRecheck();
+  // Let the controller launch the fourth conversation as review attempt two.
+  // Suppress migration of the pending cursor only until that launch.
+  const lane = loadPipelines().find(row => row.id === f.id)!;
+  const edge = lane.stages.find(stage => stage.id === "review")!.onFail!;
+  const previous = edge.onExhausted;
+  edge.onExhausted = "stop-after-fix";
+  savePipelines([lane]);
+  await tickPipelines([], f.h.ports);
+  const started = loadPipelines().find(row => row.id === f.id)!;
+  const restored = started.stages.find(stage => stage.id === "review")!.onFail!;
+  if (previous === undefined) delete restored.onExhausted;
+  else restored.onExhausted = previous;
+  savePipelines([started]);
 }
 
 
@@ -205,4 +223,4 @@ async function inspectionFixture(mode: "timeout" | "empty" | "signal" | "spawn" 
   return { ...f, checks: () => checks, sends, advance: (ms: number) => { clock += ms; }, recover: () => { recover = true; }, adopt: () => { adopt = true; } };
 }
 
-export { REMOTE, isBodyPatch, fixture, originalBudgetBody, fixSummary, finalBudgetFixFixture, withoutGitProof, publishedHeadFixture, forkFixture, unsafeSummary, publicSummary, rewritingFixture, inspectionFixture };
+export { REMOTE, isBodyPatch, fixture, originalBudgetBody, fixSummary, finalBudgetFixFixture, startLegacyRecheck, withoutGitProof, publishedHeadFixture, forkFixture, unsafeSummary, publicSummary, rewritingFixture, inspectionFixture };

@@ -440,23 +440,33 @@ the whole board.
 | Symptom (message in the UI)                              | Cause                                                            | Fix                                                                 |
 | -------------------------------------------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------- |
 | "no microphone access"                                   | Browser denied microphone permission.                           | Grant mic permission for the site and retry.                        |
-| "Final words were not received…"                         | The live drain deadline expired or batch recovery failed.      | Review the preserved draft and inspect the server diagnostics.      |
-| "Dictation stopped: the audio buffer filled…"             | Uncommitted audio reached the bounded recovery limit.          | Review the recovered text and start another dictation to continue.  |
-| "silence — nothing recognized"                           | Recording contained no recognisable speech.                     | Speak up / check the mic; the input-level meter should move.        |
-| "audio too large (16 MB limit)"                          | Upload exceeded the 16 MB cap.                                  | Record a shorter clip; the one-hour auto-stop and the byte limit apply independently. |
-| Error mentioning `scripts/setup-whisper.sh`              | Local backend selected but the whisper venv/Python is missing.  | Run `scripts/setup-whisper.sh`.                                     |
-| "faster-whisper missing…"                                | The venv exists but `faster-whisper` is not installed in it.    | Re-run `scripts/setup-whisper.sh`.                                  |
-| `open() got an unexpected keyword argument 'metadata_errors'` | faster-whisper 1.2.1 passes an argument removed in PyAV 19. | Re-run `scripts/setup-whisper.sh` to install the committed pins, including PyAV 18.1.0, and pass the transcription smoke step. |
-| "no Codex ChatGPT token (~/.codex/auth.json)…"           | ChatGPT backend selected but no Codex login found.              | Log in with Codex, then retry.                                      |
-| "ChatGPT token expired…"                                 | The stored Codex token is stale.                                | Open Codex so it refreshes the token, then retry.                   |
-| "no ElevenLabs key…"                                     | ElevenLabs backend selected but no key found.                   | Add it in Settings → Keys, or set `ELEVENLABS_API_KEY`.             |
-| "missing Soniox key…"                                    | Soniox backend selected but no key found.                       | Add it in Settings → Keys, or set `SONIOX_API_KEY`.                 |
+| "Transcription failed (HTTP 429)." | The service is rate limiting requests. | Wait before retrying the saved recording. |
+| "Transcription failed (HTTP 502)." | A backend failed without a more specific safe reason. | Check backend availability. For local dictation, verify the Whisper installation with `scripts/setup-whisper.sh`. |
+| "The transcription service returned an invalid response." | The response contained an error or lacked valid transcript text. | Review the draft and retry the saved recording. |
+| "Dictation stopped: the audio buffer filled…" | Uncommitted audio reached the bounded recovery limit. | Review the recovered text and start another dictation. |
+| "No speech was recognized." | The service returned no words for the recording or an outstanding partial. | Check the microphone level. Saved audio stays available for retry or deletion. |
+| "Transcription failed (HTTP 413)." | Upload exceeded the 16 MB cap. | Record a shorter clip. The one-hour auto-stop and the byte limit apply independently. |
+| "Sign in to ChatGPT again." | The Codex login is missing or expired. | Sign in with Codex, then retry. |
+| "The transcription API key is missing." | The selected service requires a key. | Add the key in Settings → Keys. |
 | "Soniox token: HTTP 401"                                 | The key was rejected when minting the temporary key.            | Check the key; live mode stays off and dictation falls back to batch. |
 | "live transcription is only available with the elevenlabs or soniox backend" | Live token requested while another backend is active. | Expected — the client falls back to batch automatically.            |
 | "OpenAI live transcription unavailable"                  | The client secret could not be minted (key rejected, network).  | Dictation records and transcribes through batch; check the key in Settings → Keys. |
 
-The batch HTTP API returns provider errors such as `ElevenLabs STT: HTTP 401 …`
-and `Soniox STT: upload: HTTP 402 …`. The composer reports a missing tail on a
-failed recovery and preserves the confirmed draft. The server's bounded
+ChatGPT and local transcription use a temporary file with an extension chosen
+from the resolved audio MIME type. The composer records PCM16 WAV, which gets
+a `.wav` file. If the multipart parser drops the type, the server looks up
+the filename extension among known audio formats. It removes the temporary
+file after the attempt.
+
+The batch route keeps provider diagnostics private. On failure, the composer
+shows a localized reason or HTTP status, keeps the displayed words in the draft
+and cancels voice send. The newest saved recording is offered first. Retry
+replaces an unchanged partial at its original position. If the position is
+unknown or an edit disturbed the original span, it appends the recovered text.
+While a partial still awaits review, a later voice send adds the new words to
+the draft and leaves it for manual sending. If the browser cannot read saved
+audio, the notice explains the read failure and keeps retry and delete available.
+
+The server's bounded
 [diagnostic records](design/dictation-recovery.md) distinguish token, connection,
 drain and batch outcomes without retaining audio or recognized text.

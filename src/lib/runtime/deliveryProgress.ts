@@ -373,8 +373,13 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
     // A live turn can extend an ordinary wait. A failed switch has its own
     // fixed bound from admission and remains authoritative across retries.
     if (current.deadlinePolicy === "failed-switch" && policy !== "failed-switch") return;
-    if (policy !== "failed-switch" && current.deadlinePolicy === "turn-boundary" && current.deadlineAt && deadlineAt
-      && Date.parse(current.deadlineAt) > Date.parse(deadlineAt)) return;
+    /* A renewed boundary stands until it passes. The in-turn ceiling falls
+       later, but it lasts only while a look sees the turn: written over the
+       boundary it left nothing once the turn ended, and the settlement sweep
+       closed the message before the queue could hand it over. */
+    const boundary = current.deadlinePolicy === "turn-boundary" && current.deadlineAt ? Date.parse(current.deadlineAt) : null;
+    if (policy !== "failed-switch" && boundary !== null && deadlineAt
+      && (boundary > Date.parse(deadlineAt) || (policy !== "turn-boundary" && boundary > this.now()))) return;
     this.put({ ...current, deadlineAt, deadlinePolicy: policy, updatedAt: new Date(this.now()).toISOString() });
   }
 

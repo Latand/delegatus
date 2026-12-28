@@ -123,6 +123,56 @@ export function cpuSettings(env: Readonly<Record<string, string | undefined>> = 
   };
 }
 
+/**
+ * Tasks one agent scope may hold. An agent's own CLI, its MCP servers and its
+ * shells run 15–230 tasks (2026-12-19, 34 live scopes); a full pre-push in
+ * the scope peaked at 189 and its gate cap is 768 (scripts/gate-tasks.ts).
+ * 1,024 keeps that room and stops a fork loop at a thousand processes instead
+ * of the user manager's default, which let one scope reach 2,515 spinning
+ * children on 2026-12-19.
+ */
+export const AGENT_SCOPE_TASKS_MAX = 1024;
+
+/** The two runaway bounds every agent scope carries, whatever its placement. */
+export interface AgentScopeLimits {
+  /** Kernel pids.max for the scope; null leaves the user manager's default. */
+  tasksMax: number | null;
+  /** CPU ceiling in percent of one CPU for a scope that placement leaves
+      without a quota; null leaves it unbounded. */
+  cpuQuotaPercent: number | null;
+}
+
+/**
+ * The runaway bounds for an agent scope. They are independent of placement:
+ * `DELEGATUS_AGENT_CPU=off` turns weights, slices and work quotas off, and
+ * still leaves one scope unable to take more than the machine's aggregate
+ * work budget (three quarters of the CPUs) or more than 1,024 tasks.
+ * `DELEGATUS_AGENT_SCOPE_CPU_QUOTA` and `DELEGATUS_AGENT_TASKS_MAX` override
+ * each bound; `off` removes it.
+ */
+export function agentScopeLimits(env: Readonly<Record<string, string | undefined>> = process.env, cpus = onlineCpuCount()): AgentScopeLimits {
+  const tasks = delegatusSetting(env, "AGENT_TASKS_MAX");
+  const quota = delegatusSetting(env, "AGENT_SCOPE_CPU_QUOTA");
+  let tasksMax: number | null = AGENT_SCOPE_TASKS_MAX;
+  if (tasks?.trim() === "off") tasksMax = null;
+  else if (tasks !== undefined && tasks !== "") {
+    const parsed = /^\d+$/.test(tasks.trim()) ? Number(tasks.trim()) : NaN;
+    if (Number.isSafeInteger(parsed) && parsed >= 64) tasksMax = parsed;
+    else diagnostic("DELEGATUS_AGENT_TASKS_MAX", `Invalid DELEGATUS_AGENT_TASKS_MAX (an integer of at least 64, or off); using ${AGENT_SCOPE_TASKS_MAX}.`);
+  }
+  const fallback = workAggregateCpuQuota(cpus);
+  const cpuQuotaPercent = quota?.trim() === "off" ? null
+    : Math.max(100, percent(quota, fallback, "DELEGATUS_AGENT_SCOPE_CPU_QUOTA"));
+  return { tasksMax, cpuQuotaPercent };
+}
+
+/** `systemd-run -p` arguments for the runaway bounds. A work quota from
+    placement is stricter than the ceiling and replaces it. */
+export function agentScopeLimitProperties(limits: AgentScopeLimits, placementQuotaPercent: number | null | undefined): string[] {
+  return [...(limits.tasksMax === null ? [] : ["-p", `TasksMax=${limits.tasksMax}`]),
+    ...(limits.cpuQuotaPercent === null || placementQuotaPercent != null ? [] : ["-p", `CPUQuota=${limits.cpuQuotaPercent}%`])];
+}
+
 /** `systemd-run -p` arguments for one scope. */
 export function cpuScopeProperties(plan: Pick<AgentCpuPlan, "weight" | "quotaPercent" | "periodMs">): string[] {
   return ["-p", `CPUWeight=${plan.weight}`,

@@ -253,6 +253,7 @@ async function savedFailure(error: string, root: string): Promise<string> {
   const { spawnStructuredConversation } = await import("@/lib/runtime/structuredSpawn");
   const { assertViewerMcpTools } = await import("@/lib/runtime/viewerMcpLaunch");
   const { redactCodexHostDiagnostic } = await import("@/lib/runtime/codexAppServerHost");
+  const { DELIVERY_REASON_LIMIT } = await import("@/lib/runtime/contracts");
   const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const journal = new RuntimeJournal(path.join(root, "runtime.sqlite"), { structuredHosts: true });
   const client = {
@@ -280,7 +281,7 @@ async function savedFailure(error: string, root: string): Promise<string> {
     try {
       const receipt = reopened.spawnReceipt(begun.receipt.launchId)!;
       expect(receipt.state).toBe("failed");
-      expect(receipt.error!.length).toBeLessThanOrEqual(500);
+      expect(receipt.error!.length).toBeLessThanOrEqual(DELIVERY_REASON_LIMIT);
       return receipt.error!;
     } finally { reopened.close(); }
   } finally { registry.close(); journal.close(); }

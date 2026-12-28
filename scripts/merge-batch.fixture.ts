@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { report, git, MergeBatch, commandRunner, type CommandRunner, type LaneSnapshot } from "./merge-batch";
 
+import { loadPipelines } from "../src/lib/pipelines/store";
 import type { TestRun, TestSite } from "./local-gate-tests";
 
 export const site = (name: string, file = "example.test.ts"): TestSite => ({ file, suite: "suite", name, kind: "test", occurrence: 0 });
@@ -29,7 +30,25 @@ export function successfulCommand(args: string[]) {
   return args[2] === "bun" && args[3] === "test" ? testResult(args[4]!.replace(/^\.\//, "")) : { code: 0, output: "" };
 }
 
+const GIT_IDENTITY = ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"];
+let callerIdentity: [string, string | undefined][] | undefined;
+
+/** Git prefers these variables to the fixture repository's own user.name and user.email. */
+function clearCallerIdentity() {
+  callerIdentity ??= GIT_IDENTITY.map(key => [key, process.env[key]]);
+  for (const key of GIT_IDENTITY) delete process.env[key];
+}
+
+function restoreCallerIdentity() {
+  for (const [key, value] of callerIdentity ?? []) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  callerIdentity = undefined;
+}
+
 export function fixture() {
+  clearCallerIdentity();
   const root = fixtureRoot("merge-batch-test-");
   const remote = join(root, "origin.git"), repo = join(root, "repo");
   mkdirSync(repo);
@@ -84,6 +103,7 @@ export const isBatchMerge = (args: string[]) => args[0] === "api" && args[1]?.en
 
 export function landingFixture(mode: "green" | "attributed" | "unknown" | "privacy-file" | "behind" | "lost-response" = "green", runOverride?: CommandRunner,
   setupRun?: (data: ReturnType<typeof fixture>) => CommandRunner) {
+  loadPipelines(); // Initialize the isolated registry the live hold reader requires.
   const f = fixture();
   const stateFile = join(f.root, "merge-batch.json");
   const calls: string[][] = [];
@@ -100,7 +120,7 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
   const evidence = () => {
     for (const [number, view] of f.views) {
       view.statusCheckRollup ??= [{ name: "privacy", status: "COMPLETED", conclusion: "SUCCESS" }];
-      lanes.pulls[number] = { held: false, owner: { id: "lane-" + number, ownerId: "lane-" + number,
+      lanes.pulls[number] = { held: false, mergeHeldBy: null, owner: { id: "lane-" + number, ownerId: "lane-" + number,
         repository: lanes.repository, number, branch: "refs/heads/" + view.headRefName,
         review: { state: "passed", verdict: "pass", provenance: String(view.headRefOid) } } };
     }
@@ -387,6 +407,7 @@ export function fixtureRoot(prefix: string) {
 }
 
 export function cleanupBatchFixtures() {
+  restoreCallerIdentity();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 }
 

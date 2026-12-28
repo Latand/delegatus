@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, mkdirSync, openSync, promises as fs, type BigIntStats } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, promises as fs, rmdirSync, unlinkSync, type BigIntStats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { createDependencyScratch, dependencyScratchPath, dependencyScratchPrefix, publishNoReplace, recoverDependencyScratch, resumeDependencyScratch } from "./dependencyScratch";
@@ -42,16 +42,54 @@ async function entry(file: string): Promise<BigIntStats | null> {
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
 }
 
-async function fileBytes(file: string, limit: number): Promise<Buffer> {
+const sameFile = (left: BigIntStats, right?: BigIntStats) => right?.isFile()
+  && left.dev === right.dev && left.ino === right.ino && left.ctimeNs === right.ctimeNs;
+
+async function fileBytes(file: string, limit: number, expected?: BigIntStats): Promise<Buffer> {
   const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
-    const stat = await handle.stat();
-    if (!stat.isFile() || stat.size > limit) throw new UnverifiedPrivateInstall();
-    const buffer = Buffer.alloc(stat.size + 1);
+    const stat = await handle.stat({ bigint: true });
+    if (!stat.isFile() || stat.size > BigInt(limit) || (expected && !sameFile(expected, stat))) throw new UnverifiedPrivateInstall();
+    const size = Number(stat.size);
+    const buffer = Buffer.alloc(size + 1);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    if (bytesRead !== stat.size) throw new UnverifiedPrivateInstall();
+    if (bytesRead !== size) throw new UnverifiedPrivateInstall();
     return buffer.subarray(0, bytesRead);
   } finally { await handle.close(); }
+}
+
+async function removeLegacyScratchInputs(scratch: string, root: BigIntStats, files: Array<[string, Buffer]>, permit: () => Promise<void>) {
+  const matching: Array<[string, BigIntStats]> = [];
+  for (const [name, value] of files) {
+    if (!sameDirectory(root, await entry(scratch))) return;
+    const file = path.join(scratch, name);
+    try {
+      const before = await entry(file);
+      if (!before?.isFile() || before.size !== BigInt(value.length)) continue;
+      if ((await fileBytes(file, value.length, before)).equals(value)) matching.push([file, before]);
+    } catch (error) {
+      if (!(error instanceof UnverifiedPrivateInstall) && !workspacePathChanged(error)) throw error;
+    }
+  }
+  await permit();
+  const statNow = (file: string) => lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  const stillOwned = () => {
+    const current = statNow(scratch);
+    return current?.birthtimeNs === root.birthtimeNs && sameDirectory(root, current ?? null);
+  };
+  // Admission can wait while the checkout changes. Recheck each entry as we remove it.
+  for (const [file, before] of matching) {
+    if (!stillOwned()) return;
+    if (sameFile(before, statNow(file))) {
+      try { unlinkSync(file); }
+      catch (error) { if (!workspacePathChanged(error)) throw error; }
+    }
+  }
+  if (!stillOwned()) return;
+  try { rmdirSync(scratch); }
+  catch (error) {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+  }
 }
 
 async function supportsNoReplacePublish(directory: string): Promise<boolean> {
@@ -420,13 +458,9 @@ export async function preparePrivateDependencies(repository: string, checkout: s
                 await ports.receipt({ claim: priorIntent.claim, inputs: selected.digest, device: priorIntent.device,
                   inode: priorIntent.inode, mode: "staged" });
                 if (!previous) {
-                  // The legacy receipt proves only the staged modules directory.
-                  await permit("private-cleanup");
-                  if (sameDirectory(priorRoot, await entry(priorScratch))) {
-                    await fs.rmdir(priorScratch).catch(error => {
-                      if (!["ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
-                    });
-                  }
+                  // The legacy receipt proves the staged modules, and the
+                  // installer copied the selected inputs into the same scratch.
+                  await removeLegacyScratchInputs(priorScratch, priorRoot, selected.files, () => permit("private-cleanup"));
                 }
                 return true;
               }

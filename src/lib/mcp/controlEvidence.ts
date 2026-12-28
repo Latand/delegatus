@@ -113,15 +113,23 @@ export class ControlEvidenceStore {
 }
 
 /** Durability and fsync run off the serving loop. Admission waits for one ack
- * under a deadline; a dead or stalled writer refuses new work without leaving
- * a lock or an unbounded message queue on the Viewer. */
+ * under a deadline; a dead or stalled writer refuses the calls it was holding,
+ * without leaving a lock or an unbounded message queue on the Viewer, and the
+ * next call starts a fresh writer on the same file. */
 export class AsyncControlEvidenceStore {
-  private readonly worker: Worker;
+  private worker: Worker | null;
   private readonly pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   private sequence = 0;
-  private failed = false;
-  constructor(readonly filename: string, prepare = mayRunStateStartupMutation(path.dirname(filename)), private readonly timeoutMs = 15_000) {
+  private closing = false;
+  private prepared = false;
+  constructor(readonly filename: string, private readonly prepare = mayRunStateStartupMutation(path.dirname(filename)), private readonly timeoutMs = 15_000) {
     if (prepare) assertStateStartupMutation(path.dirname(filename), "prepare MCP HTTP evidence");
+    this.worker = this.start();
+  }
+  private start(): Worker {
+    // A replacement opens the file its predecessor prepared. Preparing again
+    // would move the coverage floor past requests already on their way.
+    const prepare = this.prepare && !this.prepared;
     const source = `
       const fs = require('node:fs'), path = require('node:path');
       const { parentPort, workerData } = require('node:worker_threads');
@@ -148,31 +156,34 @@ export class AsyncControlEvidenceStore {
           parentPort.postMessage({key,value});
         } catch (error) { parentPort.postMessage({key,error:String(error.message).slice(0,200)}); }
       });`;
-    this.worker = new Worker(source, { eval: true, workerData: { filename, prepare } });
-    this.worker.on("message", ({ key, value, error }: { key: number; value: unknown; error?: string }) => {
+    const worker = new Worker(source, { eval: true, workerData: { filename: this.filename, prepare } });
+    worker.on("message", ({ key, value, error }: { key: number; value: unknown; error?: string }) => {
       const pending = this.pending.get(key);
       if (!pending) return;
       this.pending.delete(key); clearTimeout(pending.timer);
-      if (error) pending.reject(new Error(error)); else pending.resolve(value);
+      if (error) pending.reject(new Error(error)); else { this.prepared = true; pending.resolve(value); }
     });
-    const fail = () => {
-      this.failed = true;
-      for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(new Error("MCP HTTP evidence writer unavailable")); }
-      this.pending.clear();
-    };
-    this.worker.on("error", fail); this.worker.on("exit", fail); this.worker.unref();
+    const lost = () => this.retire(worker, "MCP HTTP evidence writer unavailable");
+    worker.on("error", lost); worker.on("exit", lost); worker.unref();
+    return worker;
+  }
+  /** Ends one writer and the calls it held. An event from a writer that was
+   * already replaced says nothing about its successor. */
+  private retire(worker: Worker, reason: string): void {
+    if (this.worker !== worker) return;
+    this.worker = null;
+    for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(new Error(reason)); }
+    this.pending.clear();
+    void worker.terminate();
   }
   private call(method: string, args: unknown[], timeoutMs = this.timeoutMs): Promise<unknown> {
-    if (this.failed || this.pending.size >= 256) return Promise.reject(new Error("MCP HTTP evidence writer unavailable"));
+    if (this.closing || this.pending.size >= 256) return Promise.reject(new Error("MCP HTTP evidence writer unavailable"));
+    const worker = this.worker ??= this.start();
     const key = ++this.sequence;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.failed = true;
-        for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(new Error("MCP HTTP evidence writer deadline exceeded")); }
-        this.pending.clear(); void this.worker.terminate();
-      }, timeoutMs);
+      const timer = setTimeout(() => this.retire(worker, "MCP HTTP evidence writer deadline exceeded"), timeoutMs);
       this.pending.set(key, { resolve, reject, timer });
-      this.worker.postMessage({ key, method, args });
+      worker.postMessage({ key, method, args });
     });
   }
   async ready(): Promise<void> { await this.call("ready", [], Math.max(1500, this.timeoutMs)); }
@@ -181,7 +192,13 @@ export class AsyncControlEvidenceStore {
   async abandon(id: string, nonce: string): Promise<void> { await this.call("abandon", [id, nonce]); }
   async closed(id: string, read: number, written: number): Promise<void> { await this.call("closed", [id, read, written]); }
   async event(id: string, event: "start" | "response" | "close" | "error", read = 0, written = 0, code?: string, route?: string): Promise<void> { await this.call("event", [id, event, read, written, code, route]); }
-  async close(): Promise<void> { this.failed = true; await this.worker.terminate(); }
+  async close(): Promise<void> {
+    this.closing = true;
+    const worker = this.worker;
+    if (!worker) return;
+    this.retire(worker, "MCP HTTP evidence writer unavailable");
+    await worker.terminate();
+  }
 }
 
 const stores = globalThis as typeof globalThis & { __mcpControlEvidence?: Map<string, AsyncControlEvidenceStore> };

@@ -445,6 +445,19 @@ test("a busy error raised after the successor reservation exists settles failed 
   }
 });
 
+test("a refused recovery keeps its whole reason, up to a bound", async () => {
+  const refusal = `structured resume host claim is unavailable: agent-scope; fixture.scope holds 5 processes: ${"pid 101 (3h4m) worker; ".repeat(25)}`.trim();
+  expect(refusal.length).toBeGreaterThan(600);
+  for (const [message, kept] of [[refusal, refusal], ["x".repeat(5_000), "x".repeat(1_100)]] as const) {
+    const tracked = trackedQueue({ effect: sendEffect("operation-named-refusal"), host: () => null, recover: async () => { throw new Error(message); } });
+    await tracked.queue.drain();
+    const [, status, reason] = tracked.transitions.at(-1)!;
+    expect(status).toBe("failed");
+    expect(reason).toStartWith(`structured host recovery failed: ${kept}`);
+    expect(reason!.length).toBeLessThanOrEqual(1_200);
+  }
+});
+
 test("contention that outlasts its attempts settles failed after a bounded, spaced series, with or without a dead host", async () => {
   for (const shape of ["missing", "dead"] as const) {
     const startedAt = Date.now();

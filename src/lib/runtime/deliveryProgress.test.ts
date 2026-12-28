@@ -1116,6 +1116,23 @@ test("a renewed turn deadline survives a process restart and a stale admission c
   expect(Date.parse(record.deadlineAt!)).toBe(now + 100 * 60_000);
 });
 
+test("the in-turn ceiling does not replace a renewed turn deadline until that deadline has passed", () => {
+  let clock = Date.parse("2026-11-01T12:00:00Z");
+  const store = new DeliveryProgressStore(null, () => clock, noTimer);
+  const at = (minutes: number) => new Date(clock + minutes * 60_000).toISOString();
+  store.note("turn-bound-message", "conversation_turn_bound", { waitReason: "awaiting-turn" });
+  store.deadline("turn-bound-message", at(10), "turn-boundary");
+  const renewed = at(10);
+  // A sweep that sees the turn, then one that no longer does.
+  store.deadline("turn-bound-message", at(50), "in-turn-ceiling");
+  store.deadline("turn-bound-message", at(-1), "settlement-window");
+  expect(store.get("turn-bound-message")).toMatchObject({ deadlineAt: renewed, deadlinePolicy: "turn-boundary" });
+  clock += 11 * 60_000;
+  store.deadline("turn-bound-message", at(39), "in-turn-ceiling");
+  expect(store.get("turn-bound-message")).toMatchObject({ deadlineAt: at(39), deadlinePolicy: "in-turn-ceiling" });
+  store.close();
+});
+
 test("a failed-switch deadline remains fixed when a later retry writes a turn deadline", () => {
   const now = Date.parse("2026-11-02T12:00:00Z");
   const store = new DeliveryProgressStore(path.join(root, "failed-switch-deadline.sqlite"), () => now, noTimer);

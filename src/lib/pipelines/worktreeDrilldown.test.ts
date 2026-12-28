@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { recordWorktreeSweep, type SweptPipeline, type WorktreeSweepReport } from "./worktreeSweep";
-import { readWorktreePage, relativeCheckout, WorktreePageError } from "./worktreeDrilldown";
+import { readWorktreePage, recordWorktreeDrilldown, relativeCheckout, WorktreePageError } from "./worktreeDrilldown";
 
 const at = "2026-10-23T10:00:00.000Z";
 const observedAt = "2026-10-22T09:00:00.000Z";
@@ -226,4 +226,108 @@ test.each(["missing-row", "invalid-row", "invalid-meta"])("a damaged %s projecti
     if (damage === "invalid-meta") db.exec("UPDATE snapshot SET total = -1");
   } finally { db.close(); }
   rejects(null, 503, "unavailable");
+});
+
+const leftovers = () => fs.readdirSync(root).filter(name => name.startsWith(".worktree-drilldown-")).sort();
+const abandon = (name: string, ageMs = 0) => {
+  const directory = path.join(root, name);
+  fs.mkdirSync(directory);
+  fs.writeFileSync(path.join(directory, "snapshot.sqlite-journal"), "unfinished");
+  const changed = new Date(Date.now() - ageMs);
+  fs.utimesSync(directory, changed, changed);
+};
+const DAY = 24 * 60 * 60_000;
+
+/** A real writer stopped after its rows are committed and before its rename. */
+async function heldWriter() {
+  const marker = path.join(root, "writer-held"), release = path.join(root, "writer-release");
+  const child = spawn(process.execPath, ["--eval", `
+    import fs from "node:fs";
+    import { recordWorktreeDrilldown } from ${JSON.stringify(path.join(import.meta.dir, "worktreeDrilldown.ts"))};
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      fs.writeFileSync(${JSON.stringify(marker)}, "held");
+      while (!fs.existsSync(${JSON.stringify(release)})) Bun.sleepSync(5);
+      rename(from, to);
+    };
+    recordWorktreeDrilldown(${JSON.stringify(report(3))});
+  `], { env: process.env, stdio: ["ignore", "ignore", "inherit"] });
+  const exited = new Promise<number | null>(resolve => child.once("exit", resolve));
+  while (!fs.existsSync(marker)) {
+    if (child.exitCode !== null) throw new Error(`writer exited early with ${child.exitCode}`);
+    await Bun.sleep(5);
+  }
+  const [name] = leftovers();
+  return { name: name!, exited, release: () => fs.writeFileSync(release, ""),
+    kill: () => { child.kill("SIGKILL"); return exited; } };
+}
+
+test("the next sweep removes the directory of a writer killed before its rename", async () => {
+  const writer = await heldWriter();
+  try {
+    expect(fs.existsSync(path.join(root, writer.name, "snapshot.sqlite"))).toBe(true);
+  } finally { await writer.kill(); }
+  fs.unlinkSync(path.join(root, "writer-held"));
+  expect(fs.readdirSync(root)).toEqual([writer.name]);
+  recordWorktreeDrilldown(report(2));
+  expect(fs.readdirSync(root)).toEqual(["worktree-drilldown.sqlite"]);
+  expect(readWorktreePage(null).total).toBe(2);
+}, 30_000);
+
+test("a live writer in another process keeps its directory at any age and still publishes", async () => {
+  const writer = await heldWriter();
+  try {
+    const old = new Date(Date.now() - 30 * DAY);
+    fs.utimesSync(path.join(root, writer.name), old, old);
+    recordWorktreeDrilldown(report(2));
+    expect(leftovers()).toEqual([writer.name]);
+    expect(readWorktreePage(null).total).toBe(2);
+    writer.release();
+    expect(await writer.exited).toBe(0);
+    expect(leftovers()).toEqual([]);
+    expect(readWorktreePage(null).total).toBe(3);
+  } finally { await writer.kill(); }
+}, 30_000);
+
+test("recorded owners: a reused pid is dead; another PID namespace and an unreadable record are kept", async () => {
+  const writer = await heldWriter();
+  await writer.kill();
+  const [, , bootEpoch] = JSON.parse(Buffer.from(writer.name.slice(".worktree-drilldown-".length, -7), "base64url").toString()) as [number, string, string];
+  const named = (pid: number, start: string, boot: string | null) =>
+    `.worktree-drilldown-${Buffer.from(JSON.stringify([pid, start, boot])).toString("base64url")}.AAAAAA`;
+  const reused = named(process.pid, `${process.pid}:0`, bootEpoch);
+  const kept = [named(2_000_000_000, "2000000000:1", null), ".worktree-drilldown-bm90IGpzb24.AAAAAA"];
+  if (process.platform === "linux") kept.push(named(2_000_000_000, "2000000000:1", bootEpoch.replace(/\[\d+\]$/, "[1]")));
+  for (const name of [reused, ...kept]) abandon(name, 30 * DAY);
+  recordWorktreeDrilldown(report(1));
+  expect(leftovers()).toEqual([...kept].sort());
+}, 30_000);
+
+test("an unrecorded leftover is removed after a day; other names and symbolic links stay untouched", () => {
+  const outside = path.join(root, "outside");
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, "keep"), "kept");
+  fs.symlinkSync(outside, path.join(root, ".worktree-drilldown-Linked"), "junction");
+  abandon(".worktree-drilldown-OldOne", DAY + 60_000);
+  abandon(".worktree-drilldown-Recent", DAY - 60_000);
+  abandon(".worktree-drilldown-notes-kept", 30 * DAY);
+  abandon(".worktree-drilldowns-OldOne", 30 * DAY);
+  recordWorktreeDrilldown(report(1));
+  expect(fs.readdirSync(root).sort()).toEqual([".worktree-drilldown-Linked", ".worktree-drilldown-Recent", ".worktree-drilldown-notes-kept",
+    ".worktree-drilldowns-OldOne", "outside", "worktree-drilldown.sqlite"].sort());
+  expect(fs.readFileSync(path.join(outside, "keep"), "utf8")).toBe("kept");
+});
+
+test("a failed removal stops neither the next one nor the new snapshot", () => {
+  abandon(".worktree-drilldown-Stuck1", 2 * DAY);
+  abandon(".worktree-drilldown-Zlast1", 2 * DAY);
+  const remove = fs.rmSync;
+  const guard = spyOn(fs, "rmSync").mockImplementation((target, options) => {
+    if (String(target).endsWith("Stuck1")) throw new Error("removal refused");
+    remove(target, options);
+  });
+  try { recordWorktreeDrilldown(report(2)); }
+  finally { guard.mockRestore(); }
+  expect(leftovers()).toEqual([".worktree-drilldown-Stuck1"]);
+  expect(readWorktreePage(null).total).toBe(2);
 });

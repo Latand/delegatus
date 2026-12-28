@@ -1,9 +1,18 @@
-import { expect, test, fs, path, tickPipelines, createPipelineFromRequest, savePipelines, pipelineRevision, rawPatchPipeline, entry } from "./engine.fixture";
+import { expect, test, fs, path, tickPipelines, createPipelineFromRequest, savePipelines, pipelineRevision, rawPatchPipeline, entry, engineModule, finishReported } from "./engine.fixture";
 import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { OPERATOR_PAUSE_RESUME_ACTOR } from "@/lib/pauseResumeActor";
+import { captureProcessIdentity } from "@/lib/processIdentity";
 import { current, fixture, stages, isolatePublicationGit } from "./publicationRecovery.fixture";
 
 isolatePublicationGit();
+
+/** A live process an earlier stop could not end. `end` waits for its exit. */
+function survivor(verifiable = true) {
+  const child = Bun.spawn(["sleep", "600"], { stdout: "ignore", stderr: "ignore" });
+  const identity = captureProcessIdentity(child.pid);
+  return { pid: child.pid, end: async () => { child.kill("SIGKILL"); await child.exited; },
+    record: { survivors: [verifiable ? identity : { ...identity, startIdentity: null }], error: "could not end the producer", recordedAt: "2026-12-23T00:00:00.000Z" } };
+}
 
 test("a passed replacement's custody refusal can be answered without resetting its checkout", async () => {
   const f = await fixture();
@@ -295,3 +304,406 @@ test.each(["status", "branch", "head"])("a producer repair head raced at its fin
     expect(repaired).not.toBe(accepted);
   } finally { f.close(); }
 });
+
+/** Park a replacement attempt that rewrote the work a lost attempt left behind.
+ * "prefix" publishes one commit first; "unpublished" leaves the branch absent. */
+async function rewrittenCustodyPark(f: Awaited<ReturnType<typeof fixture>>, shape: "amended" | "amended-new-branch" | "rebased") {
+  const initial = current();
+  const remoteRef = initial.delivery!.target.branch;
+  const published = shape === "amended" ? await f.commit("published prefix") : null;
+  if (published) await f.git(f.repo, "push", "origin", `${published}:${remoteRef}`);
+  const replaced = await f.commit("unpublished work");
+  const lost = initial.runs[0]!.attempts[0]!;
+  f.h.durableTurns.set(lost.agentPath!, { turn: "busy", message: null, lastRecordAt: Date.parse(lost.startedAt!) + 1 });
+  f.h.advanceWallClock(600_000);
+  f.h.ports.conversationTurnInterrupted = async () => "dead";
+  await tickPipelines([entry(lost.agentPath!)], f.h.ports);
+  await tickPipelines([], f.h.ports);
+  const row = current();
+  expect(row.runs[0]!.attempts[1]!.restartContext).toMatchObject({ previousAttempt: 1, cause: "host-lost" });
+  row.lastPassedCommit = replaced;
+  row.publishedCommit = published;
+  savePipelines([row]);
+  if (shape === "rebased") {
+    fs.writeFileSync(path.join(f.repo, "main.txt"), "main moved\n");
+    await f.git(f.repo, "add", "main.txt"); await f.git(f.repo, "commit", "-m", "main moved");
+    await f.git(f.repo, "push", "origin", "main");
+    await f.git(f.lane(), "fetch", "origin", "main");
+    await f.agentGit(f.lane(), "rebase", "origin/main");
+  } else {
+    fs.writeFileSync(path.join(f.lane(), "file.txt"), "revised unpublished work\n");
+    await f.agentGit(f.lane(), "add", "file.txt");
+    await f.agentGit(f.lane(), "commit", "--amend", "--no-edit");
+  }
+  const head = await f.git(f.lane(), "rev-parse", "HEAD");
+  expect(head).not.toBe(replaced);
+  // The delivery repository is local, so there is no forge to list pull requests.
+  f.h.ports.exec = (command, args, cwd, env, options) => command === "gh" && args[0] === "pr" && args[1] === "list"
+    ? Promise.resolve({ code: 0, stdout: "[]", stderr: "" }) : f.execute(command, args, cwd, env, options);
+  const worker = row.runs[0]!.attempts[1]!;
+  const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Rewrote the unpublished commit." },
+    { kind: "agent", role: "builder", conversationId: worker.conversationId! }, f.h.ports);
+  expect(report.error).toBeUndefined();
+  await tickPipelines([finishReported(f.h, worker.agentPath!, "pass", "Rewrote the unpublished commit.")], f.h.ports);
+  const parked = current();
+  expect(parked).toMatchObject({ state: "needs_decision", lastPassedCommit: replaced, publishedCommit: published });
+  expect(parked.stateDetail).toContain(`settling the stage push: commit ${head} dropped the attempt's starting history`);
+  expect(parked.runs[0]!.attempts[1]!.report?.provenance).toMatchObject({ head });
+  const remoteTip = async () => (await f.git(f.lane(), "ls-remote", "origin", remoteRef)).split(/\s+/)[0] || null;
+  expect(await remoteTip()).toBe(published);
+  // The park retired the stage's commit binding. Later work in the lane
+  // checkout belongs to whoever answers the park.
+  const laneGit = async (...args: string[]) => {
+    const result = await f.execute("git", args, f.lane());
+    expect(result.code, result.stderr).toBe(0);
+    return result.stdout.trim();
+  };
+  const publish = (acceptedSha: string) =>
+    rawPatchPipeline(parked.id, { action: "publish", acceptedSha }, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR);
+  return { parked, head, replaced, published, remoteRef, remoteTip, laneGit, publish };
+}
+
+test.each(["amended", "amended-new-branch", "rebased"] as const)(
+  "a reviewed head that rewrote unpublished commits is accepted in place and published (%s)", async shape => {
+    const f = await fixture();
+    try {
+      const { parked, head, replaced, remoteTip, publish } = await rewrittenCustodyPark(f, shape);
+      expect((await rawPatchPipeline(parked.id, { action: "publish", acceptedSha: head }, f.h.ports,
+        { kind: "agent", role: "builder", conversationId: "conversation_other" })).status).toBe(403);
+      expect(current()).toEqual(parked);
+      expect((await publish(head)).error).toBeUndefined();
+      expect(current()).toMatchObject({ state: "running", lastPassedCommit: head });
+      expect(current().delivery!.journal.at(-1)).toMatchObject({ kind: "recovery",
+        reason: expect.stringContaining(`accepted reviewed head ${head} in place of ${replaced} after commit custody was refused:`) });
+      await tickPipelines([], f.h.ports);
+      expect(current()).toMatchObject({ lastPassedCommit: head, publishedCommit: head, cursor: { stageId: "review" } });
+      expect(await remoteTip()).toBe(head);
+      const attempts = current().runs[0]!.attempts;
+      expect(attempts).toHaveLength(2);
+      expect(attempts[1]!.report).toEqual(parked.runs[0]!.attempts[1]!.report);
+      expect(attempts[1]!.verdict).toEqual(parked.runs[0]!.attempts[1]!.verdict);
+    } finally { f.close(); }
+  }, 30_000);
+
+test("a reviewed commit made outside the attempt's worktree is accepted in place and published", async () => {
+  const f = await fixture();
+  try {
+    const outside = path.join(f.root, "outside");
+    await f.git(f.lane(), "worktree", "add", "--detach", outside, "HEAD");
+    fs.writeFileSync(path.join(outside, "file.txt"), "made elsewhere\n");
+    await f.git(outside, "add", "file.txt"); await f.git(outside, "-c", "core.hooksPath=", "commit", "-m", "made elsewhere");
+    const head = await f.git(outside, "rev-parse", "HEAD");
+    await f.git(f.lane(), "merge", "--ff-only", head);
+    await f.finish();
+    const parked = current();
+    expect(parked.state).toBe("needs_decision");
+    expect(parked.stateDetail).toContain(`commit ${head} was not created in the attempt worktree`);
+    f.h.ports.conversationTurnInterrupted = async () => "dead";
+    const accepted = await rawPatchPipeline(parked.id, { action: "publish", acceptedSha: head }, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR);
+    expect(accepted.error).toBeUndefined();
+    await tickPipelines([], f.h.ports);
+    expect(current()).toMatchObject({ lastPassedCommit: head, publishedCommit: head, cursor: { stageId: "review" } });
+    expect(await f.git(f.remote, "rev-parse", parked.delivery!.target.branch)).toBe(head);
+    expect(current().runs[0]!.attempts[0]!.verdict).toEqual(parked.runs[0]!.attempts[0]!.verdict);
+  } finally { f.close(); }
+}, 30_000);
+
+test.each(["diverged", "rewound", "dirty", "replaced", "unknown", "unreadable"] as const)(
+  "a rewritten head is refused with an action that works (%s)", async shape => {
+    const f = await fixture();
+    try {
+      const { parked, head, replaced, published, remoteRef, remoteTip, laneGit, publish } = await rewrittenCustodyPark(f, "amended");
+      let kept = published!;
+      let named = head;
+      if (shape === "diverged") {
+        // Another checkout published a commit this worktree has never seen.
+        const other = path.join(f.root, "other-clone");
+        await f.git(f.root, "clone", "--quiet", f.remote, other);
+        await f.git(other, "fetch", "origin", remoteRef); await f.git(other, "checkout", "--detach", "FETCH_HEAD");
+        fs.writeFileSync(path.join(other, "other.txt"), "independent delivery work\n");
+        await f.git(other, "add", "other.txt"); await f.git(other, "commit", "-m", "independent delivery work");
+        kept = await f.git(other, "rev-parse", "HEAD");
+        await f.git(other, "push", "origin", `${kept}:${remoteRef}`);
+      } else if (shape === "rewound") {
+        // The branch lost a commit the lane recorded as published, and the
+        // rewritten head omits it too.
+        await laneGit("reset", "--hard", `${published}^`);
+        fs.writeFileSync(path.join(f.lane(), "file.txt"), "rewrite without the published commit\n");
+        await laneGit("add", "file.txt"); await laneGit("commit", "-m", "rewrite from the base");
+        named = await f.git(f.lane(), "rev-parse", "HEAD");
+        await f.git(f.remote, "update-ref", remoteRef, `${published}^`);
+      } else if (shape === "dirty") fs.writeFileSync(path.join(f.lane(), "unsaved.txt"), "keep\n");
+      else if (shape === "replaced") named = replaced;
+      else if (shape === "unknown") named = "f".repeat(40);
+      const exec = f.h.ports.exec;
+      if (shape === "unreadable") f.h.ports.exec = (command, args, cwd, env, options) => args.includes("ls-remote")
+        ? Promise.resolve({ code: 128, stdout: "", stderr: "fatal: the remote end hung up" }) : exec(command, args, cwd, env, options);
+      const before = current();
+      const tip = await f.git(f.remote, "rev-parse", remoteRef);
+      const refused = await publish(named);
+      expect(refused.status).toBe(409);
+      expect(refused.error).toContain({ diverged: `merge ${kept} into the lane worktree`, rewound: `merge ${published} into the lane worktree`,
+        dirty: "commit or discard them before retrying", replaced: `acceptedSha=${head}`, unknown: `acceptedSha=${head}`,
+        unreadable: "repeat publish" }[shape]);
+      expect(current()).toEqual(before);
+      expect(await f.git(f.remote, "rev-parse", remoteRef)).toBe(tip);
+
+      // Follow the refusal's own instruction.
+      let recovered = head;
+      if (shape === "diverged" || shape === "rewound") {
+        const target = shape === "diverged" ? kept : published!;
+        await laneGit("merge", "--no-edit", "-X", "ours", target);
+        recovered = await f.git(f.lane(), "rev-parse", "HEAD");
+      } else if (shape === "dirty") fs.rmSync(path.join(f.lane(), "unsaved.txt"));
+      else if (shape === "unreadable") f.h.ports.exec = exec;
+      expect((await publish(recovered)).error).toBeUndefined();
+      await tickPipelines([], f.h.ports);
+      expect(current()).toMatchObject({ lastPassedCommit: recovered, publishedCommit: recovered, cursor: { stageId: "review" } });
+      expect(await remoteTip()).toBe(recovered);
+      expect(await f.git(f.remote, "merge-base", kept, recovered)).toBe(kept);
+      expect(current().runs[0]!.attempts[1]!.report).toEqual(parked.runs[0]!.attempts[1]!.report);
+    } finally { f.close(); }
+  }, 30_000);
+
+for (const action of ["publish", "resolve-decision"] as const) {
+  test.each([["still running", 2], ["cannot be verified", 1]] as const)(
+    `a custody park refuses ${action} while a process of an unfinished stop %s (attempt %i)`, async (status, attempt) => {
+      const left = survivor(status === "still running");
+      const f = await fixture();
+      try {
+        const { parked, head, published, remoteTip, publish } = await rewrittenCustodyPark(f, "amended");
+        const row = current(); row.runs[0]!.attempts[attempt - 1]!.unresolvedTermination = left.record; savePipelines([row]);
+        const held = current();
+        const act = () => action === "publish" ? publish(head) : rawPatchPipeline(parked.id, { action, clientRequestId: "survivor",
+          answer: "Continue from the reviewed branch.", expectedStageId: "build", expectedAttempt: 2,
+          expectedRevision: pipelineRevision(held) }, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR);
+        const refused = await act();
+        expect(refused.status).toBe(409);
+        expect(refused.error).toContain(`pid ${left.pid} ${status === "still running" ? "is " : ""}${status}; repeat this action once those processes have ended`);
+        expect(current()).toEqual(held);
+        expect(await remoteTip()).toBe(published);
+
+        await left.end();
+        expect((await act()).error).toBeUndefined();
+        if (action === "resolve-decision") expect(current().runs[0]!.attempts).toHaveLength(3);
+        else {
+          await tickPipelines([], f.h.ports);
+          expect(current()).toMatchObject({ lastPassedCommit: head, publishedCommit: head, cursor: { stageId: "review" } });
+          expect(await remoteTip()).toBe(head);
+        }
+      } finally { await left.end(); f.close(); }
+    }, 30_000);
+}
+
+test.each(["publication", "park", "creator", "delivery", "survivor"] as const)("a rewritten head is not accepted when the %s changed during its verification", async changed => {
+  const left = changed === "survivor" ? survivor() : null;
+  const f = await fixture();
+  try {
+    const { parked, head } = await rewrittenCustodyPark(f, "amended");
+    const creator = { kind: "agent", role: "orchestrator", conversationId: "conversation_creator" } as const;
+    savePipelines([{ ...parked, srcConversationId: creator.conversationId }]);
+    const exec = f.h.ports.exec;
+    let raced = false;
+    f.h.ports.exec = async (command, args, cwd, env, options) => {
+      const result = await exec(command, args, cwd, env, options);
+      if (args.includes("ls-remote") && !raced) {
+        raced = true;
+        const row = current();
+        // Queued after the producer read: only the check inside the lease sees it.
+        let asked = 0;
+        if (changed === "delivery") f.h.ports.conversationDeliveryOutstanding = () => ++asked > 1;
+        else if (left) row.runs[0]!.attempts[1]!.unresolvedTermination = left.record;
+        else if (changed === "publication") row.publishedCommit = "a".repeat(40);
+        else if (changed === "creator") row.srcConversationId = "conversation_successor";
+        else row.stateDetail = "settling the stage push: another refusal";
+        savePipelines([row]);
+      }
+      return result;
+    };
+    const lastPassed = current().lastPassedCommit;
+    expect(await rawPatchPipeline(parked.id, { action: "publish", acceptedSha: head }, f.h.ports, creator)).toMatchObject(changed === "creator"
+      ? { status: 403, error: expect.stringContaining("can repeat publish") }
+      : { status: 409, error: expect.stringContaining(changed === "delivery" ? "repeat this action after that turn ends"
+        : changed === "survivor" ? "repeat this action once those processes have ended" : "read it again") });
+    expect(raced).toBe(true);
+    expect(current()).toMatchObject({ state: "needs_decision", lastPassedCommit: lastPassed });
+  } finally { await left?.end(); f.close(); }
+}, 30_000);
+
+for (const action of ["resolve-decision", "publish"] as const) {
+  test.each(["ended", "idle", "gone", "expired", "dead-background", "conflict-ended", "running", "queued", "background", "recent", "conflict"] as const)(
+    `a custody park admits ${action} only once the producer turn is over (%s)`, async producer => {
+      const f = await fixture();
+      try {
+        const { parked, head, published, remoteTip, publish } = await rewrittenCustodyPark(f, "amended");
+        const reportedAt = Date.parse(parked.runs[0]!.attempts[1]!.report!.at);
+        const held = ["running", "queued", "background", "recent", "conflict"].includes(producer);
+        // Two hosts claiming one conversation also read as inactive, with no
+        // interruption answer. Only a finished turn releases that park early.
+        const conflict = producer.startsWith("conflict");
+        const dead = producer === "gone" || producer === "dead-background";
+        f.h.setConversationActive(producer === "running" ? true : dead || conflict ? false : null);
+        f.h.ports.conversationTurnInterrupted = async () => producer === "idle" ? "idle" : dead ? "dead" : null;
+        if (producer === "queued") f.h.ports.conversationDeliveryOutstanding = () => true;
+        // The gone host is released inside the window, by its death alone.
+        const finished = producer === "ended" || producer === "conflict-ended";
+        if (!finished && producer !== "gone" && producer !== "conflict") f.h.advanceWallClock(20 * 60_000);
+        const now = Date.parse(f.h.ports.now());
+        if (!finished) f.h.ports.durableTurnEvidence = async () => producer === "recent" || producer === "gone"
+          ? { turn: "busy", message: { text: "still working", ts: now - 1_000 }, lastRecordAt: now - 1_000 }
+          : producer.endsWith("background") ? { turn: "terminal", message: { text: "reported", ts: reportedAt }, lastRecordAt: reportedAt,
+            backgroundTasks: [{ id: "custody-background", kind: "command", startedAt: reportedAt - 1_000, expiresAt: null }] }
+          : null;
+        const act = () => action === "publish" ? publish(head) : rawPatchPipeline(parked.id, { action, clientRequestId: `custody-${producer}`,
+          answer: "Continue from the reviewed branch.", expectedStageId: "build", expectedAttempt: 2,
+          expectedRevision: pipelineRevision(parked) }, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR);
+        const result = await act();
+        if (held) {
+          expect(result).toMatchObject({ status: 409, error: expect.stringContaining("producer repair turn may still be running or queued") });
+          expect(current()).toEqual(parked);
+          // The refusal asks to repeat the action after that turn ends.
+          f.h.setConversationActive(false);
+          f.h.ports.conversationTurnInterrupted = async () => "dead";
+          f.h.ports.conversationDeliveryOutstanding = () => false;
+          expect((await act()).error).toBeUndefined();
+        } else expect(result.error).toBeUndefined();
+        const attempts = current().runs[0]!.attempts;
+        expect(attempts).toHaveLength(action === "publish" ? 2 : 3);
+        expect(attempts[1]!.report).toEqual(parked.runs[0]!.attempts[1]!.report);
+        expect(attempts[1]!.verdict).toEqual(parked.runs[0]!.attempts[1]!.verdict);
+        expect(current().lastPassedCommit).toBe(action === "publish" ? head : parked.lastPassedCommit);
+        expect(await f.git(f.lane(), "rev-parse", "HEAD")).toBe(head);
+        expect(await remoteTip()).toBe(published);
+      } finally { f.close(); }
+    }, 30_000);
+}
+
+test.each(["amended", "dirtied"] as const)("a head %s during the remote read is refused in its custody park", async change => {
+  const f = await fixture();
+  try {
+    const { parked, head, published, remoteTip, laneGit, publish } = await rewrittenCustodyPark(f, "amended");
+    const exec = f.h.ports.exec;
+    let raced = false;
+    f.h.ports.exec = async (command, args, cwd, env, options) => {
+      const result = await exec(command, args, cwd, env, options);
+      if (args.includes("ls-remote") && !raced) {
+        raced = true;
+        fs.writeFileSync(path.join(f.lane(), "file.txt"), "changed behind the first check\n");
+        if (change === "amended") {
+          await laneGit("add", "file.txt"); await laneGit("commit", "--amend", "--no-edit");
+        }
+      }
+      return result;
+    };
+    const refused = await publish(head);
+    expect(raced).toBe(true);
+    if (change === "dirtied") await laneGit("checkout", "--", "file.txt");
+    const now = await f.git(f.lane(), "rev-parse", "HEAD");
+    expect(refused).toMatchObject({ status: 409,
+      error: expect.stringContaining(change === "amended" ? `acceptedSha=${now}` : "uncommitted changes") });
+    expect(current()).toEqual(parked);
+    expect(await remoteTip()).toBe(published);
+
+    expect((await publish(now)).error).toBeUndefined();
+    await tickPipelines([], f.h.ports);
+    expect(current()).toMatchObject({ lastPassedCommit: now, publishedCommit: now, cursor: { stageId: "review" } });
+    expect(await remoteTip()).toBe(now);
+  } finally { f.close(); }
+}, 30_000);
+
+test.each(["running", "paused", "extra commit", "amended", "failed"] as const)(
+  "a refused acceptedSha outside a custody park names an action the lane takes (%s)", async shape => {
+    const f = await fixture();
+    try {
+      const parkedPublication = shape === "extra commit" || shape === "amended";
+      const id = current().id;
+      const patch = (request: Parameters<typeof rawPatchPipeline>[1]) => rawPatchPipeline(id, request, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR);
+      await f.commit("implementation");
+      if (parkedPublication) {
+        f.refuse();
+        const row = current(); row.publicationProducerRepairs = 2; savePipelines([row]);
+        await f.finish();
+        expect(current().stateDetail).toContain("publishing the passed stage:");
+        fs.writeFileSync(path.join(f.lane(), "file.txt"), "later work\n");
+        for (const args of [["add", "file.txt"], ["commit", ...(shape === "amended" ? ["--amend", "--no-edit"] : ["-m", "later work"])]]) {
+          const made = await f.execute("git", args, f.lane());
+          expect(made.code, made.stderr).toBe(0);
+        }
+      } else if (shape === "failed") {
+        await tickPipelines([f.h.finish("/codex/stage-1.jsonl", "fail", "one check is still red")], f.h.ports);
+        expect(current()).toMatchObject({ state: "needs_decision", runs: [{ attempts: [{ state: "failed" }] }, {}] });
+      } else if (shape === "paused") expect((await patch({ action: "pause" })).error).toBeUndefined();
+      const head = await f.git(f.lane(), "rev-parse", "HEAD");
+      const before = current();
+      const next = parkedPublication ? "use resolve-decision" : shape === "failed" ? "use retry-stage"
+        : shape === "paused" ? "use resume" : "wait for the stage";
+      // A failed builder can publish its real HEAD for continuation only.
+      for (const acceptedSha of shape === "failed" ? ["f".repeat(40)] : ["f".repeat(40), head]) {
+        const refused = await patch({ action: "publish", acceptedSha });
+        expect(refused.status).toBe(409);
+        expect(refused.error).toContain(next);
+        expect(refused.error).not.toContain("publish acceptedSha=");
+        expect(refused.error).not.toContain("omit acceptedSha");
+      }
+      expect(current()).toEqual(before);
+
+      if (parkedPublication) {
+        expect((await patch({ action: "resolve-decision", clientRequestId: "follow-refused-head", answer: "Continue from the current head.",
+          expectedStageId: "build", expectedAttempt: 1, expectedRevision: pipelineRevision(before) })).error).toBeUndefined();
+        expect(current().runs[0]!.attempts).toHaveLength(2);
+        expect(await f.git(f.lane(), "rev-parse", "HEAD")).toBe(head);
+      } else {
+        if (shape === "paused") expect((await patch({ action: "resume" })).error).toBeUndefined();
+        if (shape === "failed") {
+          // Follow the stale-SHA hint directly, while this local commit is unpublished.
+          expect(before.publishedCommit).not.toBe(head);
+          expect((await patch({ action: "retry-stage" })).error).toBeUndefined();
+          await tickPipelines([], f.h.ports);
+          expect(current().runs[0]!.attempts).toHaveLength(2);
+        }
+        await f.finish(shape === "failed" ? 2 : 1);
+        expect(current()).toMatchObject({ lastPassedCommit: head, publishedCommit: head, cursor: { stageId: "review" } });
+      }
+    } finally { f.close(); }
+  }, 30_000);
+
+test("the owner can publish a failed local builder's continuation before retrying", async () => {
+  const f = await fixture();
+  try {
+    const head = await f.commit("implementation");
+    await tickPipelines([f.h.finish("/codex/stage-1.jsonl", "fail", "one check is still red")], f.h.ports);
+    const before = current();
+    const patch = (request: Parameters<typeof rawPatchPipeline>[1]) => rawPatchPipeline(before.id, request, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR);
+    const publish = { action: "publish" as const, acceptedSha: head };
+    expect((await patch({ ...publish, publicationRetryChallenge: "0".repeat(64) })).status).toBe(409);
+    expect(current()).toEqual(before);
+    expect((await patch(publish)).error).toBeUndefined();
+    expect(current().delivery!.operation!.origin).toMatchObject({ source: "owner-action", actor: OPERATOR_PAUSE_RESUME_ACTOR });
+    await tickPipelines([], f.h.ports);
+    expect(current()).toMatchObject({ state: "needs_decision", lastPassedCommit: before.lastPassedCommit, publishedCommit: head });
+    expect(current().runs[0]!.attempts[0]!.verdict).toEqual(before.runs[0]!.attempts[0]!.verdict);
+    expect((await patch({ action: "retry-stage" })).error).toBeUndefined();
+    await tickPipelines([], f.h.ports);
+    expect(current().runs[0]!.attempts).toHaveLength(2);
+    await f.finish(2);
+    expect(current()).toMatchObject({ lastPassedCommit: head, publishedCommit: head, cursor: { stageId: "review" } });
+  } finally { f.close(); }
+}, 30_000);
+
+test("a refused acceptedSha on a failed stage that committed nothing names the passed commit, which publishes", async () => {
+  const f = await fixture();
+  try {
+    await tickPipelines([f.h.finish("/codex/stage-1.jsonl", "fail", "nothing to change")], f.h.ports);
+    const parked = current();
+    const passed = parked.lastPassedCommit;
+    expect(await f.git(f.lane(), "rev-parse", "HEAD")).toBe(passed);
+    const patch = (request: Parameters<typeof rawPatchPipeline>[1]) => rawPatchPipeline(parked.id, request, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR);
+    const refused = await patch({ action: "publish", acceptedSha: "f".repeat(40) });
+    expect(refused).toMatchObject({ status: 409, error: expect.stringContaining("omit acceptedSha to publish the passed commit") });
+    expect(current()).toEqual(parked);
+    expect((await patch({ action: "publish" })).error).toBeUndefined();
+    await tickPipelines([], f.h.ports);
+    expect(current().publishedCommit).toBe(passed);
+    expect(await f.git(f.remote, "rev-parse", parked.delivery!.target.branch)).toBe(passed);
+  } finally { f.close(); }
+}, 30_000);

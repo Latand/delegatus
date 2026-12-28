@@ -246,7 +246,9 @@ test("a conversation launched on the pinned Sonnet 5.5 id observes that id, so i
   /* The alias launch and a dated transcript id still read as the family alias. */
   expect(observedModelId({ ...claudeFile, model: "claude-sonnet-5-5-20260928", launchModel: "sonnet" })).toBe("claude-sonnet-5-5");
   expect(launchedModelId({ ...claudeFile, model: "claude-sonnet-5-5-20260928", launchModel: "sonnet" })).toBe("sonnet");
-  expect(observedModelId({ ...claudeFile, model: "claude-opus-5-5", launchModel: undefined })).toBe("opus");
+  /* Opus 5.5 is a pinned (retired) row since Opus 5.6 shipped, so it observes itself. */
+  expect(observedModelId({ ...claudeFile, model: "claude-opus-5-5", launchModel: undefined })).toBe("claude-opus-5-5");
+  expect(observedModelId({ ...claudeFile, model: "claude-opus-5-6", launchModel: "claude-opus-5-6" })).toBe("claude-opus-5-6");
 });
 
 /* Ultra (2026-10-26): ultrafast is a named tier `fast` cannot say, so it rides the

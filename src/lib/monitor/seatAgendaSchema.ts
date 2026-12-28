@@ -36,15 +36,32 @@ const retire = `UPDATE seat_agenda SET pending = 0
   WHERE ref = ${id(previous)} AND kind = 'legatus-question' AND pending = 1`;
 
 const existing = waitingForm("candidate");
+const questionForm = (form: string) => `json_array_length(${form}, '$.questions') > 0
+    AND json_array_length(${form}, '$.variants') = 0
+    AND json_extract(${form}, '$.nativeAssociation') IS NULL`;
+
+/** Match the current stored form by key before applying the candidate limit.
+ * The reader still checks live authority, dismissals and approval policy. */
+export const agendaQuestionCandidateSql = `EXISTS (
+  SELECT 1 FROM state_rows AS candidate
+  WHERE candidate.collection = CASE WHEN agenda.task_id IS NULL THEN 'seat-decisions' ELSE 'tasks' END
+    AND candidate.row_key = coalesce('t:' || agenda.task_id, agenda.ref)
+    AND ${id(existing)} = agenda.ref
+    AND ${questionForm(`(${existing})`)}
+)`;
+
 export const requeueWaitingLegatusFormsSql = `INSERT INTO seat_agenda(id, kind, target, source_project, ref, task_id, text)
   SELECT 'legatus-question:' || ${id(existing)} || ':' || ?1, 'legatus-question', '', json_extract(candidate.value_json, '$.project'),
     ${id(existing)}, json_extract((${existing}), '$.taskId'), ''
   FROM state_rows AS candidate
   WHERE candidate.collection IN ('seat-decisions', 'tasks') AND ${id(existing)} IS NOT NULL
-    AND json_array_length((${existing}), '$.questions') > 0
-    AND json_array_length((${existing}), '$.variants') = 0
-    AND json_extract((${existing}), '$.nativeAssociation') IS NULL
+    AND ${questionForm(`(${existing})`)}
   ON CONFLICT(id) DO NOTHING`;
+
+export const retireSupersededLegatusFormsSql = `UPDATE seat_agenda SET pending = 0
+  WHERE target = '' AND kind = 'legatus-question' AND pending = 1
+    AND id != 'legatus-question:' || ref || ':' || ?1
+    AND EXISTS (SELECT 1 FROM seat_agenda AS current WHERE current.id = 'legatus-question:' || seat_agenda.ref || ':' || ?1)`;
 
 const legatusOutboxTable = `CREATE TABLE IF NOT EXISTS legatus_outbox (
   operation TEXT PRIMARY KEY, client_key TEXT NOT NULL, text TEXT, failure TEXT

@@ -825,3 +825,110 @@ test.each([
   expect(fs.readFileSync(path.join(external, ".gitignore"), "utf8")).toBe(original);
   expect(fs.readdirSync(external).sort()).toEqual(boundary === "legacy ignore" ? [".gitignore", "pipeline-stage-inputs"] : [".gitignore"]);
 });
+
+/** A folder whose `.git` exists although Git has no repository there yet. */
+function folder(name: string, build: (gitDir: string) => void) {
+  const cwd = path.join(root, name);
+  const gitDir = path.join(cwd, ".git");
+  fs.mkdirSync(cwd);
+  build(gitDir);
+  fs.writeFileSync(path.join(cwd, "source.txt"), "worker source\n");
+  const git = (...args: string[]) => {
+    const result = spawnSync("git", ["-c", "user.name=Fixture", "-c", "user.email=noreply@example.invalid", "-c", "commit.gpgSign=false", ...args], { cwd, encoding: "utf8" });
+    if (result.status !== 0) throw new Error(result.stderr || result.stdout);
+    return result.stdout.trim();
+  };
+  return { cwd, gitDir, git };
+}
+const abortedInit = (gitDir: string) => {
+  for (const directory of ["info", "hooks", "refs/heads", "refs/tags"]) fs.mkdirSync(path.join(gitDir, directory), { recursive: true });
+  fs.writeFileSync(path.join(gitDir, "config"), "[core]\n\trepositoryformatversion = 0\n");
+  fs.writeFileSync(path.join(gitDir, "description"), "Unnamed repository\n");
+  fs.writeFileSync(path.join(gitDir, "info", "exclude"), "# local excludes\n");
+  fs.writeFileSync(path.join(gitDir, "hooks", "pre-commit.sample"), "#!/bin/sh\n");
+};
+const unfinished: Record<string, (gitDir: string) => void> = {
+  empty: gitDir => fs.mkdirSync(gitDir),
+  "aborted init": abortedInit,
+  "objects without HEAD": gitDir => { abortedInit(gitDir); fs.mkdirSync(path.join(gitDir, "objects", "pack"), { recursive: true }); },
+  "killed init": gitDir => { abortedInit(gitDir); fs.writeFileSync(path.join(gitDir, "HEAD.lock"), ""); },
+};
+
+test.each(Object.keys(unfinished).flatMap(state => (["structured", "pipeline"] as const).map(kind => ({ state, kind }))))(
+  "$kind composition in a folder with an unfinished .git ($state) stays private once git init completes it", async ({ state, kind }) => {
+    const { cwd, gitDir, git } = folder(`unfinished-${state.replaceAll(" ", "-")}-${kind}`, unfinished[state]!);
+    // An earlier release's handoff, written beside the private directory.
+    fs.mkdirSync(path.join(cwd, CONTROLLER_ARTIFACT_DIRECTORY), { recursive: true });
+    fs.writeFileSync(path.join(cwd, CONTROLLER_ARTIFACT_DIRECTORY, "old.md"), "PRIVATE_LEGACY_SENTINEL\n");
+    const before = fs.readdirSync(gitDir).sort();
+    await composeSmall(kind, cwd);
+    const large = await compose(kind, cwd);
+    expect(large.delivered).toContain(path.join(CONTROLLER_ARTIFACT_DIRECTORY, "private"));
+    expect(fs.readdirSync(gitDir).sort()).toEqual(before);
+    fs.rmSync(path.join(gitDir, "HEAD.lock"), { force: true });
+    git("init", "-q", "-b", "main");
+    git("add", "-A");
+    git("commit", "-q", "-m", "first");
+    expect(git("ls-tree", "-r", "--name-only", "HEAD")).toBe("source.txt");
+  });
+
+const broken: Record<string, (gitDir: string) => void> = {
+  "an object": gitDir => { abortedInit(gitDir); fs.mkdirSync(path.join(gitDir, "objects", "ab"), { recursive: true }); fs.writeFileSync(path.join(gitDir, "objects", "ab", "c".repeat(38)), "x"); },
+  "a ref": gitDir => { abortedInit(gitDir); fs.writeFileSync(path.join(gitDir, "refs", "heads", "main"), "a".repeat(40)); },
+  "packed refs": gitDir => { abortedInit(gitDir); fs.writeFileSync(path.join(gitDir, "packed-refs"), "# pack-refs\n"); },
+  "an index": gitDir => { abortedInit(gitDir); fs.writeFileSync(path.join(gitDir, "index"), "DIRC"); },
+  "a HEAD": gitDir => { abortedInit(gitDir); fs.writeFileSync(path.join(gitDir, "HEAD"), "broken\n"); },
+  "a gitdir file pointing nowhere": gitDir => fs.writeFileSync(gitDir, "gitdir: /nonexistent/repository/.git/worktrees/gone\n"),
+  "a link pointing nowhere": gitDir => fs.symlinkSync("/nonexistent/repository/.git", gitDir),
+};
+
+test.each(Object.keys(broken))("a .git holding %s refuses the launch, names the folder and its repair, and writes nothing", async (state) => {
+  const { cwd, gitDir } = folder(`broken-${state.replaceAll(" ", "-")}`, broken[state]!);
+  let command: string | undefined;
+  for (const inspect of [() => composeStructuredFirstMessage("small message", cwd), () => prepareControllerArtifactDirectory(cwd)]) {
+    const error = await inspect().then(() => null, (cause: Error) => cause);
+    // The durable launch refusal keeps 500 characters.
+    command = error?.message.slice(0, 500).match(/mv '.*' '.*\.git-backup'/)?.[0];
+    expect(command).toBe(`mv '${gitDir}' '${cwd}.git-backup'`);
+  }
+  expect(fs.readdirSync(cwd).sort()).toEqual([".git", "source.txt"]);
+  // The named command is enough on its own, and it keeps what was there.
+  expect(spawnSync("sh", ["-c", command!]).status).toBe(0);
+  expect(fs.lstatSync(`${cwd}.git-backup`, { throwIfNoEntry: false })).toBeDefined();
+  expect(await composeStructuredFirstMessage("small message", cwd)).toBe("small message");
+});
+
+test("a broken .git inside another repository is refused although Git resolves the outer one", async () => {
+  const { repo, git } = repository("outer-of-broken");
+  const inner = path.join(repo, "inner");
+  fs.mkdirSync(inner);
+  broken["an index"]!(path.join(inner, ".git"));
+  await expect(composeStructuredFirstMessage("small message", inner)).rejects.toThrow(`mv '${path.join(inner, ".git")}'`);
+  // An unfinished one is protected by the outer repository and by its own ignore files.
+  const fresh = path.join(repo, "fresh");
+  fs.mkdirSync(fresh);
+  abortedInit(path.join(fresh, ".git"));
+  await compose("structured", fresh);
+  fs.writeFileSync(path.join(fresh, "source.txt"), "worker source\n");
+  git("add", "-A");
+  expect(git("diff", "--cached", "--name-only")).not.toContain(CONTROLLER_ARTIFACT_DIRECTORY);
+});
+
+test("a repository Git refuses for another reason keeps Git's own advice and is never told to move .git", async () => {
+  const { repo } = repository("dubious-ownership");
+  const error = await prepareControllerArtifactDirectory(repo, async () => ({ code: 128, stdout: "",
+    stderr: "fatal: detected dubious ownership in repository\n\tgit config --global --add safe.directory /fixture\n" })).then(() => null, (cause: Error) => cause);
+  expect(error?.message).toContain(repo);
+  expect(error?.message).toContain("safe.directory");
+  expect(error?.message).not.toContain("mv ");
+});
+
+test("the repair command survives a quote in the folder name and never replaces an earlier backup", async () => {
+  const { cwd } = folder("owner's work", broken["an index"]!);
+  fs.mkdirSync(`${cwd}.git-backup`);
+  const error = await composeStructuredFirstMessage("small message", cwd).then(() => null, (cause: Error) => cause);
+  expect(spawnSync("sh", ["-c", error!.message.match(/mv '.*'/)![0]]).status).toBe(0);
+  expect(fs.readdirSync(`${cwd}.git-backup`)).toEqual([]);
+  expect(fs.readFileSync(path.join(`${cwd}.git-backup-2`, "index"), "utf8")).toBe("DIRC");
+  expect(await composeStructuredFirstMessage("small message", cwd)).toBe("small message");
+});

@@ -56,6 +56,12 @@ function fixture(shared = false, writerDeadlineMs?: number) {
   return { root, registry, sqliteFilename, artifactPath, profile, seed };
 }
 
+/** A loop that waits for the lock synchronously stalls for the whole hold. The
+ * bound is half of it, so a busy machine that skips the process for a moment
+ * stays apart from that stall. */
+const HOLD_MS = 600;
+const STALL_BOUND_MS = HOLD_MS / 2;
+
 /** The child releases independently, so a synchronous regression cannot deadlock
  * its own release timer. Include the timer after recovery in the measurement. */
 async function held<T>(f: ReturnType<typeof fixture>, operation: () => Promise<T>, revoke?: () => void): Promise<T> {
@@ -65,7 +71,7 @@ async function held<T>(f: ReturnType<typeof fixture>, operation: () => Promise<T
   let pulse: ReturnType<typeof setInterval> | undefined;
   resetBlockingWaitsForTests(() => {});
   try {
-    await holder.hold(180);
+    await holder.hold(HOLD_MS);
     const start = performance.now();
     let previousTick = start;
     let maxGap = 0;
@@ -84,9 +90,9 @@ async function held<T>(f: ReturnType<typeof fixture>, operation: () => Promise<T
     await new Promise<void>(resolve => setTimeout(resolve, 5));
     maxGap = Math.max(maxGap, performance.now() - previousTick);
     console.info(`[registry serving timer] first=${sample.elapsed.toFixed(2)} ms maxGap=${maxGap.toFixed(2)} ms`);
-    expect(maxGap).toBeLessThan(50);
+    expect(maxGap).toBeLessThan(STALL_BOUND_MS);
     if (!revoke) expect(sample.pending).toBe(true);
-    expect(sample.elapsed).toBeLessThan(50);
+    expect(sample.elapsed).toBeLessThan(STALL_BOUND_MS);
     expect(blockingWaitDiagnostics().sites["registry-lock"]).toBeUndefined();
     expect(blockingWaitDiagnostics().sites["registry-revision-retry"]).toBeUndefined();
     if ("error" in result) throw result.error;

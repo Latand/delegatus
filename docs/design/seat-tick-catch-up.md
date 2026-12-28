@@ -26,18 +26,35 @@ its plan, measured from the backlog watermark. An older already-admitted wake
 keeps its immutable payload and preserves a long gap for the next fresh
 catch-up. A gap exceeding the configured wake interval becomes a catch-up.
 
-The catch-up gathers all retained, actionable held outcomes through its snapshot:
+The catch-up gathers retained, actionable held outcomes through its snapshot:
 own lanes, deployments, maintenance, lifecycle events and ready child outcomes.
 The ordinary 20-lane, five-deploy, three-maintenance, event-page and agenda limits
-continue to apply to ordinary wakes. Catch-up ready tickets are read in pages
-of 64, yielding between pages and stopping at the captured ticket sequence.
-Unfinished child discovery or ledger reads continue on subsequent checks before
-the catch-up is sent. An unreadable source is named as a gap; no outcome is
-invented for it. Historical routine events retain the existing eligibility rules.
+continue to apply to ordinary wakes. Ready child outcomes are the exception to
+"all": one check projects at most 100 of them and stops after ten seconds or a
+quarter of what is left of its budget. A queue walked whole can outrun the
+check, and only a landed wake ends the outage, so every later check would start
+again from zero. Child discovery, ledger reads and ready outcomes the check did
+not reach never hold the wake back. The wake says that more remain, they stay
+owed, and later wakes carry them from the ordinary ready page.
+
+The ready queue is its own durable position. A landed wake removes the outcomes
+it showed. When more wait behind the page, an outcome this seat is never shown
+(another seat's, too old, or covered by a completion notice) moves to the tail,
+still owed, so it cannot block the ones behind it. An unreadable source is named
+as a gap; no outcome is invented for it. Historical routine events retain the
+existing eligibility rules.
+
+Attempts retired from the wake fence are asked about after the check has decided
+and sent its own wake: at most three per check within 15 seconds, continuing
+behind the one asked last (`retiredWakeCursor`). An attempt retired for seven
+days whose holder still proves nothing is released with a `retention-expired`
+journal line. That line rests on age: arrival stays unknown and nothing is
+credited. A payload its holder still has, an active dispatch and an urgent
+Legatus item are never released this way.
 
 Each catch-up item includes its source time, or explicitly says the time is
-unavailable. Child transcript bodies are omitted. The catch-up carries its
-complete compact agenda in one delivery; the ordinary 4,000-character renderer
+unavailable. Child transcript bodies are omitted. The catch-up carries the
+compact agenda it gathered in one delivery; the ordinary 4,000-character renderer
 limit applies to ordinary wakes. Catch-up size scales with held changed work.
 This change claims no performance improvement.
 

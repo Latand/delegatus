@@ -35,6 +35,16 @@ export function operationConversation(registry: AgentRegistry, id: string): stri
   return conversation && resolveConversationAlias(snapshot, conversation);
 }
 
+/** The words an operation was admitted with, in full. The runtime journal
+ * keeps only a bounded summary of them on its receipts. Null when the registry
+ * no longer holds them (a discarded send gives its words up). */
+export function operationText(registry: AgentRegistry, id: string): string | null {
+  if (!id || Object.hasOwn(Object.prototype, id)) return null;
+  const snapshot = registry.deliverySnapshotForOperation(id, { recipientEvidence: true });
+  const held = Object.values(snapshot.heldDeliveries).find(d => d.command.operationId === id);
+  return (snapshot.deliveryOperationOwners[id]?.evidenceText ?? held?.text) || null;
+}
+
 function submission(registry: AgentRegistry, ref: OperatorMessageReference): Submission | null {
   const byId = ref.operationId ? registry.deliverySnapshotForOperation(ref.operationId, { recipientEvidence: true }) : null;
   const source = byId && ref.operationId ? byId.deliveryOperationOwners[ref.operationId]

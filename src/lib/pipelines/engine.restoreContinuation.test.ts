@@ -21,6 +21,14 @@ async function saveFromPeerProcess(lane: ReturnType<typeof loadPipelines>[number
   expect(stdout).toBe("");
 }
 
+/** The three delivery windows of one continuation, each ending in a tick. */
+async function exhaustRestoreWindows(r: { advance: (ms: number) => void; ports: PipelinePorts }) {
+  for (let window = 1; window <= 3; window++) {
+    r.advance(WAIT);
+    await tickPipelines([], r.ports);
+  }
+}
+
 async function restoredStage(toolResultOffset?: number) {
   const h = harness();
   return restoreStageTranscript(h, await idleStageHostFixture(h), toolResultOffset);
@@ -77,7 +85,7 @@ function restoreStageTranscript(h: ReturnType<typeof harness>, f: Awaited<Return
   };
 }
 
-async function tickFromFreshController(r: Awaited<ReturnType<typeof restoredStage>>, cutAt = r.cutAt) {
+async function tickFromFreshController(r: Awaited<ReturnType<typeof restoredStage>>, cutAt = r.cutAt, surviving = false) {
   const probe = path.join(path.dirname(r.f.transcriptPath), "restore-probe.ts");
   const moduleUrl = (file: string) => new URL(file, import.meta.url).href;
   fs.writeFileSync(probe, `
@@ -85,7 +93,10 @@ async function tickFromFreshController(r: Awaited<ReturnType<typeof restoredStag
     import { loadPipelines } from ${JSON.stringify(moduleUrl("./store.ts"))};
     import { durableStageTurnEvidence } from ${JSON.stringify(moduleUrl("./durableEvidence.ts"))};
     import { registerPipelineTick } from ${JSON.stringify(moduleUrl("./controllerSignal.ts"))};
+    import { AgentRegistry, setAgentRegistryForTests } from ${JSON.stringify(moduleUrl("../agent/registry.ts"))};
     registerPipelineTick(async () => {});
+    const surviving = ${surviving};
+    if (surviving) setAgentRegistryForTests(new AgentRegistry(${JSON.stringify(r.f.registry.filename)}, undefined, undefined, { sqliteMode: "off" }));
     const lane = loadPipelines()[0];
     const attempt = lane.runs[0].attempts[0];
     const keys = [];
@@ -97,7 +108,7 @@ async function tickFromFreshController(r: Awaited<ReturnType<typeof restoredStag
       sourcePathAllowed: () => true,
       spawnReceipt: () => null, accountExhausted: () => false, allowedAccountIds: () => null,
       conversationOutOfMemory: async () => null,
-      conversationAgentActive: async () => null, conversationTurnInterrupted: async () => "idle",
+      conversationAgentActive: async () => surviving ? false : null, conversationTurnInterrupted: async () => surviving ? "dead" : "idle",
       conversationRestartCutHeld: () => false, conversationInterruption: () => null,
       conversationRestartCut: () => ({recordedAt: ${JSON.stringify(cutAt)}}),
       conversationOperatorStopped: async () => false, conversationDeliveryOutstanding: () => false,
@@ -428,8 +439,7 @@ test("a pending delivery holds the restore continuation and cannot spend a secon
     await tickPipelines([], r.ports);
     expect(r.sends).toHaveLength(1);
     r.setCompleted(false);
-    r.advance(WAIT);
-    await tickPipelines([], r.ports);
+    await exhaustRestoreWindows(r);
     expect(r.sends).toHaveLength(1);
     expect(loadPipelines()[0]!.state).toBe("needs_decision");
   } finally { await r.f.end(); }
@@ -441,8 +451,7 @@ async function parkAtRestoreDeliveryDeadline(r: Awaited<ReturnType<typeof restor
   savePipelines([lane]);
   await tickPipelines([], r.ports);
   r.setCompleted(false);
-  r.advance(WAIT);
-  await tickPipelines([], r.ports);
+  await exhaustRestoreWindows(r);
   const parked = loadPipelines()[0]!;
   expect(parked.state).toBe("needs_decision");
   expect(parked.stateDetail).toContain("continuation delivery did not complete before its deadline");
@@ -456,7 +465,7 @@ async function parkAtRestoreDeliveryDeadline(r: Awaited<ReturnType<typeof restor
 
 test.each(["original", "replacement", "paused replacement", "pre-upgrade resume", "unknown host identity",
   "unknown host identity on dead row", "cleared live host", "cleared unverifiable host"] as const)
-("the resumed conversation reports its saved output after retry and decision refuse (%s)", async scenario => {
+("the resumed conversation reports its saved output after retry refuses (%s)", async scenario => {
   const output = "design.md";
   const fixture = await realWorktreeLane("restore-design-output", [
     { id: "design", kind: "run", role: { roleId: "architect" }, engine: "claude", access: "read-only",
@@ -550,11 +559,6 @@ test.each(["original", "replacement", "paused replacement", "pre-upgrade resume"
     expect(afterRetry.stateDetail).toBe(lane.stateDetail);
     expect(afterRetry.cursor).toEqual(beforeRetry.cursor);
     expect(afterRetry.runs).toEqual(beforeRetry.runs);
-    const answer = await patchPipeline(lane.id, { action: "resolve-decision", ...guard,
-      answer: "Continue", clientRequestId: "answer-restore-timeout", expectedRevision: pipelineRevision(loadPipelines()[0]!) },
-      r.ports, { kind: "operator" });
-    expect(answer).toMatchObject({ status: 409, error: expect.stringContaining("needs_decision verdict") });
-
     if (scenario === "original") resume();
     expect(await fixture.git(fixture.worktree, "status", "--porcelain", "--", output)).toBe("?? design.md");
     r.advance(1_000);
@@ -626,8 +630,49 @@ test.each(["gone", "gone on dead row", "cleared host exits", "unknown at reset",
   } finally { await r.f.end(); }
 });
 
+test.each(["pass", "fail", "needs_decision"] as const)(
+  "a restart continuation that re-hosted the stage still settles it with its own late %s", async verdict => {
+    const r = await restoredStage();
+    try {
+      const lane = await parkAtRestoreDeliveryDeadline(r);
+      const attempt = lane.runs[0]!.attempts[0]!;
+      // Delivering the continuation resumes the same session under its own host operation.
+      r.f.registry.upsert({ ...r.f.row(), structuredHostOperationId: "operation-restart-continuation" });
+      expect(r.ports.spawnReceipt(attempt.launchId!)).toMatchObject({ state: "completed", currentGeneration: false,
+        conversationId: attempt.conversationId, sessionId: attempt.sessionId });
+      const says = (text: string, stop: string | null) => {
+        r.advance(1_000);
+        r.records.push({ type: "assistant", timestamp: r.ports.now(), message: { role: "assistant", model: "claude-test",
+          stop_reason: stop, content: [{ type: "text", text }] } });
+        r.write();
+      };
+      r.advance(17 * 60_000);
+      r.setCompleted(true);
+      r.setActive();
+      says("The review is finished.", null);
+      const report = await engineModule.reportStageCompletion({ verdict, summary: "Finished after the restart.",
+        ...(verdict === "pass" ? {} : { findings: [{ severity: "P1", text: "What the late report found" }] }) },
+        { kind: "agent", role: "builder", conversationId: attempt.conversationId! }, r.ports);
+      expect(report.error).toBeUndefined();
+      expect(report).toMatchObject({ attempt: 1, report: { verdict: { status: verdict } } });
+      expect(loadPipelines()[0]).toMatchObject({ state: "running", stateDetail: null });
+      says("Reported.", "end_turn");
+      r.ports.conversationAgentActive = async () => false;
+      await tickPipelines([], r.ports);
+      await tickPipelines([], r.ports);
+      const settled = loadPipelines()[0]!;
+      expect(settled.runs[0]!.attempts).toHaveLength(1);
+      expect(settled.runs[0]!.attempts[0]).toMatchObject({ conversationId: attempt.conversationId, verdict: { status: verdict },
+        state: verdict === "pass" ? "passed" : verdict === "fail" ? "failed" : "needs_decision" });
+      expect(settled.state).toBe(verdict === "pass" ? "completed" : "needs_decision");
+      expect(r.sends).toHaveLength(1);
+      expect(r.h.calls.filter(call => call.startsWith("stop-host:"))).toEqual([]);
+    } finally { await r.f.end(); }
+  },
+);
+
 test.each(["legacy timeout", "successor", "other park", "generation changed during report"] as const)(
-  "a resumed report checks the persisted restore timeout and current owner (%s)", async scenario => {
+  "a resumed report is accepted for any controller park of its current owner (%s)", async scenario => {
     const r = await restoredStage();
     try {
       const lane = await parkAtRestoreDeliveryDeadline(r);
@@ -636,7 +681,7 @@ test.each(["legacy timeout", "successor", "other park", "generation changed duri
       if (scenario === "legacy timeout") {
         attempt.error = lane.stateDetail = "Claude stage build restart continuation 1 of 3 stopped: continuation delivery did not complete before its deadline; inspect background command outputs and retry-stage to continue";
       } else if (scenario === "successor") {
-        run.attempts.push({ ...attempt, n: 2, conversationId: "conversation_replacement", state: "running" });
+        run.attempts.push({ ...attempt, n: 2, conversationId: "conversation_replacement", state: "running", accounting: undefined });
       } else if (scenario === "other park") {
         attempt.error = lane.stateDetail = "An operator decision is required.";
       } else {
@@ -646,7 +691,7 @@ test.each(["legacy timeout", "successor", "other park", "generation changed duri
       const before = loadPipelines();
       const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Design complete." },
         { kind: "agent", role: "builder", conversationId: attempt.conversationId! }, r.ports);
-      if (scenario === "legacy timeout") {
+      if (scenario === "legacy timeout" || scenario === "other park") {
         expect(report.report?.verdict.status).toBe("pass");
       } else {
         expect(report).toMatchObject({ status: 409, code: "STAGE_REPORT_SETTLED" });
@@ -662,11 +707,10 @@ test.each(["missing", "failed"] as const)("%s delivery proof cannot admit a seco
     await tickPipelines([], r.ports);
     if (proof === "missing") delete r.ports.conversationDeliveryCompleted;
     else r.ports.conversationDeliveryCompleted = () => { throw new Error("receipt read refused"); };
-    r.advance(WAIT);
-    await tickPipelines([], r.ports);
+    await exhaustRestoreWindows(r);
     expect(r.sends).toHaveLength(1);
     expect(loadPipelines()[0]!.state).toBe("needs_decision");
-    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.restoreContinuation?.count).toBe(1);
+    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.restoreContinuation?.count).toBe(3);
   } finally { await r.f.end(); }
 });
 
@@ -685,9 +729,9 @@ test.each(["refused", "lost ACK", "exception"] as const)("a %s continuation reus
     expect(keys).toHaveLength(2);
     expect(new Set(keys).size).toBe(1);
     expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.restoreContinuation?.count).toBe(1);
-    r.advance(WAIT);
-    await tickPipelines([], r.ports);
-    expect(keys).toHaveLength(2);
+    await exhaustRestoreWindows(r);
+    // Offered again in each window, always as the same one delivery.
+    expect(new Set(keys).size).toBe(1);
     expect(loadPipelines()[0]!.state).toBe("needs_decision");
   } finally { await r.f.end(); }
 });
@@ -713,6 +757,59 @@ test("a genuine running turn is never prompted or expired by restore recovery", 
     expect(r.sends).toHaveLength(0);
     expect(loadPipelines()[0]!.state).toBe("running");
     expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+  } finally { await r.f.end(); }
+});
+
+test("a surviving Claude process can report after the restart delivery deadline", async () => {
+  const r = await restoredStage();
+  try {
+    // The restart saw an open turn, then attempted delivery before the
+    // surviving process could publish another transcript record.
+    r.ports.resumeSeveredTurn = async () => false;
+    await tickPipelines([], r.ports);
+    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.restoreContinuation?.count).toBe(1);
+    const owner = spawn("sleep", ["300"], { stdio: "ignore" });
+    const exited = new Promise(resolve => owner.once("exit", resolve));
+    const { captureProcessIdentity } = await import("@/lib/processIdentity");
+    const oldOwner = captureProcessIdentity(owner.pid!);
+    owner.kill();
+    await exited;
+    r.f.registry.agentStateWrite(file => {
+      file.entries[`claude:${r.f.key.sessionId}`]!.claimOwner = `structured-host:${JSON.stringify(oldOwner)}`;
+    });
+    Object.assign(r.ports, { conversationRestartSurvivor: defaultPipelinePorts().conversationRestartSurvivor });
+    r.ports.conversationAgentActive = async () => false;
+    r.ports.conversationTurnInterrupted = async () => "dead";
+    r.advance(WAIT + 1000);
+    const restarted = await tickFromFreshController(r, r.cutAt, true);
+    expect(restarted.result).toMatchObject({ state: "running", keys: [] });
+    const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Work and checks completed" },
+      { kind: "agent", role: "builder", conversationId: r.f.attempt.conversationId! }, r.ports);
+    expect(report).toHaveProperty("report.verdict.status", "pass");
+    r.advance(1000);
+    r.records.push({ type: "assistant", timestamp: r.ports.now(), message: { role: "assistant", model: "claude-test",
+      stop_reason: "end_turn", content: [{ type: "text", text: "Work and checks completed." }] } });
+    r.write();
+    await tickPipelines([], r.ports);
+    const [attempt] = loadPipelines()[0]!.runs[0]!.attempts;
+    expect(attempt!.verdict?.status).toBe("pass");
+    expect(r.h.spawnInputs).toHaveLength(1);
+    expect(r.h.calls.filter(call => call.startsWith("stop-host:"))).toEqual([]);
+  } finally { await r.f.end(); }
+});
+
+test("the native Claude verdict settles across a restart with stale open scan and journal rows", async () => {
+  const r = await restoredStage();
+  try {
+    r.setActive();
+    r.advance(1000);
+    r.records.push({ type: "assistant", timestamp: r.ports.now(), message: { role: "assistant", model: "claude-test",
+      stop_reason: "end_turn", content: [{ type: "text", text: 'Committed.\n\n```json\n{"status":"pass"}\n```' }] } });
+    r.write();
+    await tickPipelines([{ ...entry(r.f.transcriptPath), activity: "live" }], r.ports);
+    const [attempt] = loadPipelines()[0]!.runs[0]!.attempts;
+    expect(attempt!.verdict?.status).toBe("pass");
+    expect(r.sends).toHaveLength(0);
   } finally { await r.f.end(); }
 });
 
@@ -929,8 +1026,7 @@ test.each(["unreadable", "partial history"] as const)("%s evidence refuses deliv
     r.ports.durableTurnEvidence = async () => cause === "unreadable" ? null
       : { turn: "busy", message: null, lastAgentEventAt: Date.parse(r.cutAt) - 1000, promptHistoryComplete: false };
     await tickPipelines([], r.ports);
-    r.advance(WAIT);
-    await tickPipelines([], r.ports);
+    await exhaustRestoreWindows(r);
     expect(r.sends).toHaveLength(0);
     expect(loadPipelines()[0]!.state).toBe("needs_decision");
     expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
@@ -1033,4 +1129,236 @@ test.each(["no input", "plain", "queued", "undated"] as const)("large restore hi
     expect(r.sends).toHaveLength(shape === "no input" ? 1 : 0);
     if (shape !== "no input") expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.restoreContinuation?.acceptedAt).toBeUndefined();
   } finally { await r.f.end(); }
+});
+
+/* Recorded 2026-12-17: a Viewer restart left a fix stage's Claude engine
+   running with its owner gone. The engine had ended its turn a minute before
+   the cut to wait on its own background checks. A continuation was reserved
+   and never admitted, and the lane parked at its three minute deadline; 52 s
+   later the engine resumed on a background notification, worked on, ended its
+   turn waiting again and would have reported. */
+test("a surviving engine idle at the cut resumes after the delivery deadline and settles the same attempt", async () => {
+  const r = await restoredStage();
+  try {
+    const stamp = (offset: number) => new Date(Date.parse(r.cutAt) + offset).toISOString();
+    r.records.splice(0, r.records.length,
+      { type: "user", timestamp: stamp(-120_000), message: { role: "user", content: "Apply the review finding" } },
+      { type: "assistant", timestamp: stamp(-90_000), message: { role: "assistant", model: "claude-test", content: [
+        { type: "tool_use", id: "privacy-gate", name: "Bash", input: { command: "check", run_in_background: true } }] } },
+      { type: "user", timestamp: stamp(-89_000), message: { role: "user", content: [
+        { type: "tool_result", tool_use_id: "privacy-gate", content: "Command running in background with ID: privacy-gate." }] } },
+      { type: "assistant", timestamp: stamp(-62_000), message: { role: "assistant", model: "claude-test", stop_reason: "end_turn",
+        content: [{ type: "text", text: "Privacy gate and driver are both running; waiting." }] } });
+    r.write();
+    const refusals: string[] = [];
+    r.ports.resumeSeveredTurn = async input => {
+      if (input.continuationAllowed && !await input.continuationAllowed()) return false;
+      input.onRefused?.("automatic continuation unavailable: recipient host is hosted and has no writer claim");
+      refusals.push(input.clientMessageId);
+      return false;
+    };
+    await tickPipelines([], r.ports);
+    const reserved = loadPipelines()[0]!.runs[0]!.attempts[0]!.restoreContinuation!;
+    // The persisted record of the incident: count 1, reserved, never accepted.
+    expect(reserved).toMatchObject({ count: 1, cutAt: r.cutAt, clientMessageId: expect.stringMatching(/^stage-restore-.+-1$/),
+      deadline: stamp(WAIT) });
+    expect(reserved).not.toHaveProperty("acceptedAt");
+    expect(refusals).toHaveLength(1);
+
+    // The restart left the engine running while its recorded owner is gone.
+    const owner = spawn("sleep", ["300"], { stdio: "ignore" });
+    const exited = new Promise(resolve => owner.once("exit", resolve));
+    const { captureProcessIdentity } = await import("@/lib/processIdentity");
+    const oldOwner = captureProcessIdentity(owner.pid!);
+    owner.kill();
+    await exited;
+    r.f.registry.agentStateWrite(file => {
+      file.entries[`claude:${r.f.key.sessionId}`]!.claimOwner = `structured-host:${JSON.stringify(oldOwner)}`;
+    });
+    Object.assign(r.ports, { conversationRestartSurvivor: defaultPipelinePorts().conversationRestartSurvivor });
+    r.ports.conversationAgentActive = async () => false;
+    r.ports.conversationTurnInterrupted = async () => "dead";
+
+    const parkedOrReplaced = () => {
+      const lane = loadPipelines()[0]!;
+      return { state: lane.state, attempts: lane.runs[0]!.attempts.length, error: lane.runs[0]!.attempts[0]!.error };
+    };
+    r.advance(WAIT + 2_000);
+    await tickPipelines([], r.ports);
+    expect(parkedOrReplaced()).toEqual({ state: "running", attempts: 1, error: null });
+
+    // 52 s after the deadline a background notification resumes the engine.
+    r.advance(52_000);
+    r.records.push({ type: "user", timestamp: r.ports.now(), origin: "task-notification", promptSource: "system", queueTranscriptOnly: true,
+      message: { role: "user", content: "<task-notification><task-id>driver</task-id><status>completed</status></task-notification>" } });
+    r.advance(1_000);
+    r.records.push({ type: "assistant", timestamp: r.ports.now(), message: { role: "assistant", model: "claude-test",
+      content: [{ type: "text", text: "The driver has started on the runner." }] } });
+    r.write();
+    await tickPipelines([], r.ports);
+    expect(parkedOrReplaced()).toEqual({ state: "running", attempts: 1, error: null });
+
+    // It ends that turn waiting on a new background check: nothing is owed now.
+    r.advance(5 * 60_000);
+    r.records.push({ type: "assistant", timestamp: r.ports.now(), message: { role: "assistant", model: "claude-test", stop_reason: "end_turn",
+      content: [{ type: "text", text: "The privacy gate is running on the merged head. I'll report when it finishes." }] } });
+    r.write();
+    await tickPipelines([], r.ports);
+    expect(parkedOrReplaced()).toEqual({ state: "running", attempts: 1, error: null });
+    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.restoreContinuation).toBeUndefined();
+
+    r.advance(10 * 60_000);
+    const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Fix committed and checks passed" },
+      { kind: "agent", role: "builder", conversationId: r.f.attempt.conversationId! }, r.ports);
+    expect(report).toHaveProperty("report.verdict.status", "pass");
+    r.advance(1_000);
+    r.records.push({ type: "assistant", timestamp: r.ports.now(), message: { role: "assistant", model: "claude-test",
+      stop_reason: "end_turn", content: [{ type: "text", text: "Fix committed and checks passed." }] } });
+    r.write();
+    await tickPipelines([], r.ports);
+    const [attempt, ...others] = loadPipelines()[0]!.runs[0]!.attempts;
+    expect(others).toEqual([]);
+    expect(attempt!.verdict?.status).toBe("pass");
+    // One restart continuation, never a second one past the survivor's deadline.
+    expect(refusals.filter(key => key.startsWith("stage-restore-"))).toEqual([reserved.clientMessageId]);
+    expect(r.h.spawnInputs).toHaveLength(1);
+    expect(r.f.signals).toEqual([]);
+    expect(r.h.calls.filter(call => call.startsWith("stop-host:"))).toEqual([]);
+  } finally { await r.f.end(); }
+});
+
+/* Recorded 2026-12-17: retry-stage refused a parked attempt for its live
+   host, while a send to that conversation was refused because the attempt
+   had settled. The host was an orphan nobody could write to, and for five
+   minutes neither operation could go through. */
+async function orphanTheStageHost(r: Awaited<ReturnType<typeof restoredStage>>) {
+  const owner = spawn("sleep", ["300"], { stdio: "ignore" });
+  const exited = new Promise(resolve => owner.once("exit", resolve));
+  const { captureProcessIdentity } = await import("@/lib/processIdentity");
+  const oldOwner = captureProcessIdentity(owner.pid!);
+  owner.kill();
+  await exited;
+  r.f.registry.agentStateWrite(file => {
+    file.entries[`claude:${r.f.key.sessionId}`]!.claimOwner = `structured-host:${JSON.stringify(oldOwner)}`;
+  });
+}
+
+test("retry-stage stops an idle orphaned stage host and goes through", async () => {
+  const r = await restoredStage();
+  try {
+    const lane = await parkAtRestoreDeliveryDeadline(r);
+    const request = { action: "retry-stage" as const, expectedStageId: "build", expectedAttempt: 1 };
+    // While its owner lives, the live host keeps the refusal it always had.
+    r.ports.stopOrphanedStageHost = defaultPipelinePorts().stopOrphanedStageHost;
+    expect(await patchPipeline(lane.id, request, r.ports)).toMatchObject({ status: 409, error: expect.stringContaining("call stage_report") });
+    expect(await r.ports.conversationHostProcess!(r.f.attempt.conversationId!, { requireProcessEvidence: true }))
+      .toEqual({ state: "alive", pid: r.f.hostPid });
+
+    await orphanTheStageHost(r);
+    const retry = await patchPipeline(lane.id, request, r.ports);
+    expect(retry.error).toBeUndefined();
+    expect(loadPipelines()[0]).toMatchObject({ state: "running", cursor: { state: "pending" } });
+    expect((await r.ports.conversationHostProcess!(r.f.attempt.conversationId!, { requireProcessEvidence: true }))!.state).toBe("gone");
+  } finally { await r.f.end(); }
+});
+
+test.each(["grace", "refused"] as const)("retry-stage names when an orphaned stage host in its %s is stopped", async state => {
+  const r = await restoredStage();
+  try {
+    const lane = await parkAtRestoreDeliveryDeadline(r);
+    const until = Date.parse(r.cutAt) + 10 * 60_000;
+    const stops: string[] = [];
+    r.ports.stopOrphanedStageHost = async conversationId => {
+      stops.push(conversationId);
+      return { state, until, detail: state === "grace" ? "background work (background task b1)" : "a pending stop owns the row" };
+    };
+    const retry = await patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, r.ports);
+    expect(retry.status).toBe(409);
+    const error = String(retry.error);
+    expect(error).toContain(new Date(until).toISOString());
+    expect(error).toContain(state === "grace" ? "retry-stage is accepted from" : "retry-stage again from");
+    expect(stops).toEqual([r.f.attempt.conversationId!]);
+    const after = loadPipelines()[0]!;
+    expect(after.state).toBe("needs_decision");
+    expect(after.cursor).toEqual(lane.cursor);
+    expect(r.f.signals).toEqual([]);
+  } finally { await r.f.end(); }
+});
+
+/* Recorded 2026-12-17 (lane 7228da83, fix2 attempt 1): the restarted host
+   wrote the CLI's transcript-only task notification and waited for a prompt.
+   The continuation was reserved, and the queue asked the stage once more just
+   before running it. That question counted the continuation's own assigned
+   reservation as a newer delivery, so it cancelled itself ("automatic
+   continuation cancelled after newer stage activity"), the deadline parked the
+   attempt, and its live host kept the stage. Every restart continuation that
+   reached the queue since 2026-11-26 ended this way. */
+test.each(["its own reservation", "another delivery"] as const)
+("a restart continuation the queue re-checks after reserving it counts only %s as outstanding", async pending => {
+  const r = await restoredStage();
+  const { RuntimeJournal } = await import("@/runtime-host/journal");
+  const { enqueueStructuredMessage } = await import("@/lib/runtime/structuredMessageDelivery");
+  const { delegatusMessageOrigin } = await import("@/lib/runtime/agentMessageAuthor");
+  type RuntimeHostClient = import("@/lib/runtime/client").RuntimeHostClient;
+  const journal = new RuntimeJournal(path.join(path.dirname(r.f.transcriptPath), "delivery.sqlite"), { structuredHosts: true });
+  journal.append({ scope: { type: "session", id: r.f.attempt.conversationId! }, kind: "session-status", payload: {
+    conversationId: r.f.attempt.conversationId, sessionKey: r.f.key, hostKind: "claude-broker", host: "hosted", turn: "idle",
+    activeTurnId: null, attentionIds: [], provenance: "structured", artifactPath: r.f.transcriptPath,
+    writerClaim: "fixture:1", capabilities: { steer: false, structuredAttention: true },
+  } });
+  let deliveries = 0;
+  let otherArrived = false;
+  const client = {
+    readSession: async () => journal.readSession({ conversationId: r.f.attempt.conversationId! }),
+    operationStatus: async (id: string) => journal.operationResult(id),
+    command: async (command: Parameters<RuntimeHostClient["command"]>[0]) => {
+      let result = journal.executeOperation(command);
+      if (result.receipt.status === "queued") {
+        result = journal.transitionOperation(result.operationId, "delivering");
+        if (result.receipt.status === "delivering") { deliveries++; result = journal.transitionOperation(result.operationId, "delivered"); }
+      }
+      return result;
+    },
+  } as unknown as RuntimeHostClient;
+  // The production view, over the registry the queue writes its reservation to.
+  r.ports.conversationDeliveryOutstanding = (conversationId, except) =>
+    otherArrived || defaultPipelinePorts().conversationDeliveryOutstanding!(conversationId, except);
+  let refusal: string | null = null;
+  r.ports.resumeSeveredTurn = async input => {
+    const result = await enqueueStructuredMessage({ path: input.transcriptPath, conversationId: input.conversationId,
+      clientMessageId: input.clientMessageId, text: input.text, policy: input.policy,
+      origin: delegatusMessageOrigin("pipeline", input.project, input.cwd), ...(input.cohortAt ? { cohortAt: input.cohortAt } : {}) }, {
+      enabled: () => true, registry: () => r.f.registry, client: () => client, kick: () => {},
+      idleContinuationAllowed: async () => {
+        // In the control, a different send lands once this one is reserved.
+        if (pending === "another delivery"
+          && r.f.registry.deliveryAdmissionForKey(input.conversationId, input.clientMessageId).outcome === "admitted") otherArrived = true;
+        return await input.continuationAllowed!();
+      },
+    });
+    if (result?.ok) r.sends.push(input); else refusal = result?.error ?? null;
+    return result?.ok === true;
+  };
+  try {
+    await tickPipelines([], r.ports);
+    const attempt = loadPipelines()[0]!.runs[0]!.attempts[0]!;
+    const admission = r.f.registry.deliveryAdmissionForKey(attempt.conversationId!, attempt.restoreContinuation!.clientMessageId);
+    if (pending === "its own reservation") {
+      expect(refusal).toBeNull();
+      expect(deliveries).toBe(1);
+      expect(admission).toMatchObject({ outcome: "admitted", state: "delivered" });
+      expect(attempt.restoreContinuation!.acceptedAt).toBeDefined();
+      // Past the deadline the same attempt is still working, not parked.
+      r.advance(WAIT + 1_000);
+      await tickPipelines([], r.ports);
+      const lane = loadPipelines()[0]!;
+      expect(lane.state).toBe("running");
+      expect(lane.runs[0]!.attempts).toHaveLength(1);
+      expect(lane.runs[0]!.attempts[0]!.error ?? null).toBeNull();
+    } else {
+      expect(deliveries).toBe(0);
+      expect(admission).toMatchObject({ outcome: "admitted", state: "failed" });
+      expect(attempt.restoreContinuation!.acceptedAt).toBeUndefined();
+    }
+  } finally { journal.close(); await r.f.end(); }
 });

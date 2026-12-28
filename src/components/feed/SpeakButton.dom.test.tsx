@@ -1,3 +1,4 @@
+import { fakeAudioSession } from "@/test-helpers/audioSession";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { Window } from "happy-dom";
 import { createRoot, type Root } from "react-dom/client";
@@ -163,7 +164,7 @@ async function mount(text: string): Promise<{ button: HTMLButtonElement; root: R
 /** The Speak control inside the feed markup that carries the rendered answer. */
 async function mountInFeed(text: string): Promise<{ button: HTMLButtonElement; root: Root; host: HTMLDivElement; body: HTMLElement }> {
   const host = document.createElement("div");
-  host.setAttribute("data-feed-kind", "prose");
+  host.setAttribute("data-feed-kind", "answer");
   document.body.append(host);
   const controls = document.createElement("div");
   controls.setAttribute("data-tts-message", "");
@@ -307,6 +308,29 @@ test("a left click starts synthesis at once, with no dialog in between", async (
   flushSync(() => { other.root.unmount(); });
   view.host.remove();
   other.host.remove();
+});
+
+test("audio session covers read-aloud unlock, finish and refusal", async () => {
+  globalThis.fetch = mock(async (_input: unknown, init?: RequestInit) =>
+    init?.method ? pcmResponse() : Response.json(backendInfo)) as unknown as typeof fetch;
+  const { session, changes, restore } = fakeAudioSession();
+  const starts: string[] = [];
+  globalThis.AudioContext = class extends FakeContext {
+    constructor() { super(); starts.push(session.type); }
+    override async resume() {
+      if (starts.length > 1) throw new Error("blocked");
+      await super.resume();
+    }
+  } as unknown as typeof AudioContext;
+  const view = await mount("Read aloud.");
+  try {
+    await speak(view);
+    expect(starts).toEqual(["playback"]);
+    await playToEnd();
+    expect(session.type).toBe("ambient");
+    await speak(view);
+    expect(changes).toEqual(["auto", "playback", "ambient", "playback", "ambient"]);
+  } finally { flushSync(() => view.root.unmount()); restore(); }
 });
 
 test("a second click cancels pending synthesis and ignores its stale response", async () => {

@@ -121,7 +121,6 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/accounts/claude/limits` | POST | owner |
 | `/api/accounts/claude/login/[operationId]` | DELETE | owner |
 | `/api/accounts/claude/login/[operationId]/input` | POST | owner |
-| `/api/accounts/claude/policy` | PATCH | owner |
 | `/api/accounts/claude/terminal` | POST | owner |
 | `/api/accounts/cli` | GET | owner |
 | `/api/accounts/codex` | DELETE, POST | owner |
@@ -340,6 +339,7 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/tts` | GET, POST | owner |
 | `/api/tts/backend` | GET, POST | owner |
 | `/api/tts/voices` | GET | owner |
+| `/api/view/phone-open` | POST | team |
 | `/api/view/presence` | POST | owner |
 | `/api/view/typing-latency` | POST | owner |
 | `/api/voice-companion/calls` | GET | owner |

@@ -6,6 +6,7 @@ import path from "node:path";
 import { deepFreeze } from "@/lib/deepFreeze";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { readAttribution, type ReadTotals } from "@/lib/readAttribution";
+import { setLegacyDocumentWriteHookForTests } from "@/lib/state/legacyDocumentStore";
 import { TASKS_FILE, loadTasksForList, mutateTasks } from "@/lib/tasks/store";
 import { loadPipelinesForList } from "@/lib/pipelines/store";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -13,15 +14,13 @@ import { closeAgentRegistryForTests } from "@/lib/agent/registry";
 import { resetPresenceForTest, upsertPresence } from "@/lib/view/presenceStore";
 import type { PresencePayloadV1 } from "@/lib/view/types";
 
-import { AttentionValidationError, readAttentionFile } from "./store";
+import { AttentionValidationError, mutateAttention, readAttentionFile } from "./store";
 import {
-  ATTENTION_ARRIVAL_TIMEOUT_MS,
   answerAttentionRequest,
   attentionForDevice,
   attentionNotices,
   attentionRecordsForSurface,
   autoFollowEligible,
-  awaitAttentionArrival,
   noticeCapableViewOpen,
   raiseAttentionRequest,
   resolveDirectedAttentionDevice,
@@ -226,6 +225,60 @@ test("reading sweeps the clock, so an unacknowledged request cannot linger as a 
   expect(view.offer).toBeNull();
   /* Reported exactly once: the caller writes one conversation line per id. */
   expect(attentionForDevice(DEVICE, { now: later(OFFER_TTL_MS + 1) }).expired).toEqual([]);
+});
+
+test("a competing poll between the snapshot and the lease consumes the report only once", () => {
+  raise();
+  const now = later(OFFER_TTL_MS);
+  let reported: string[] = [];
+  setLegacyDocumentWriteHookForTests(collection => {
+    if (collection !== "attention") return;
+    setLegacyDocumentWriteHookForTests(null);
+    reported = attentionForDevice(DEVICE, { now }).expired;
+    raiseAttentionRequest({
+      origin: "operator", target: { kind: "task", taskId: "review" },
+      frameAtCreation: frame, intent: "show", reason: "Read the task.",
+    }, { now, id: "replacement" });
+  });
+  try {
+    const view = attentionForDevice(DEVICE, { now });
+    expect(reported).toEqual(["attention_1"]);
+    expect(view.expired).toEqual([]);
+    expect(view.live.map(entry => entry.request.id)).toEqual(["replacement"]);
+  } finally {
+    setLegacyDocumentWriteHookForTests(null);
+  }
+});
+
+test("history trimming waits for both devices to collect a batch of expiries", () => {
+  const { request } = raise({ origin: "operator", offeredTo: [DEVICE, "second"] });
+  const ids = Array.from({ length: 51 }, (_, index) => "entry-" + index);
+  mutateAttention(() => ({ requests: ids.map(id => ({ ...request, id })), result: null }), { now: T0 });
+  const now = later(OFFER_TTL_MS);
+  for (const device of [DEVICE, "second"]) {
+    expect(attentionForDevice(device, { now }).expired).toEqual(ids);
+    expect(attentionForDevice(device, { now }).expired).toEqual([]);
+  }
+  expect(readAttentionFile().requests).toHaveLength(50);
+});
+
+test("a burst of pending reports can extend history by at most another 50 rows", () => {
+  const { request } = raise({ origin: "operator", offeredTo: [DEVICE, "second", "third"] });
+  const ids = Array.from({ length: 120 }, (_, index) => "entry-" + index);
+  mutateAttention(() => ({ requests: ids.map(id => ({ ...request, id })), result: null }), { now: T0 });
+  const now = later(OFFER_TTL_MS);
+  expect(attentionForDevice(DEVICE, { now }).expired).toEqual(ids);
+  expect(readAttentionFile().requests).toHaveLength(100);
+  const before = later(2 * OFFER_TTL_MS - 1);
+  expect(attentionForDevice("second", { now: before }).expired).toEqual(ids.slice(-100));
+  expect(attentionForDevice("second", { now: before }).expired).toEqual([]);
+  expect(readAttentionFile().requests).toHaveLength(100);
+  // The next write at the boundary prunes the extra rows even if still owed.
+  const boundary = later(2 * OFFER_TTL_MS);
+  mutateAttention(file => ({ requests: file.requests, result: null }), { now: boundary });
+  expect(readAttentionFile().requests).toHaveLength(50);
+  expect(attentionForDevice("third", { now: boundary }).expired).toEqual(ids.slice(-50));
+  expect(attentionForDevice("third", { now: boundary }).expired).toEqual([]);
 });
 
 test("the root identity is resolved server-side, never taken from the caller", () => {
@@ -494,73 +547,6 @@ test("a directed handoff must name its device", () => {
   expect(() => raise({ directedAt: "" })).toThrow(AttentionValidationError);
 });
 
-test("the arrival wait resolves once the view lands, with the return point already captured", async () => {
-  raise({ directedAt: DEVICE });
-  const landing = setTimeout(() => {
-    answerAttentionRequest("attention_1", { kind: "arrive", deviceId: DEVICE, returnPoint: whereIWas, resolution: "exact" });
-  }, 20);
-  try {
-    const outcome = await awaitAttentionArrival("attention_1", { pollMs: 5, timeoutMs: 1_000 });
-
-    expect(outcome.kind).toBe("arrived");
-    if (outcome.kind === "arrived") {
-      expect(outcome.request.state).toBe("following");
-      expect(outcome.request.returnPoints).toEqual([whereIWas]);
-    }
-  } finally {
-    clearTimeout(landing);
-  }
-});
-
-test("an arrival the operator already returned from still counts as the arrival it was", async () => {
-  raise({ directedAt: DEVICE });
-  answerAttentionRequest("attention_1", { kind: "arrive", deviceId: DEVICE, returnPoint: whereIWas, resolution: "exact" });
-  answerAttentionRequest("attention_1", { kind: "return", deviceId: DEVICE, via: "control" });
-
-  const outcome = await awaitAttentionArrival("attention_1", { pollMs: 5, timeoutMs: 50 });
-
-  expect(outcome.kind).toBe("arrived");
-  if (outcome.kind === "arrived") expect(outcome.request.state).toBe("returned");
-});
-
-test("a handoff nobody completes is closed as lost within its bound — nothing is left to navigate later", async () => {
-  raise({ directedAt: DEVICE });
-
-  const outcome = await awaitAttentionArrival("attention_1", { pollMs: 5, timeoutMs: 40 });
-
-  expect(outcome).toMatchObject({ kind: "failed", code: "HANDOFF_TIMEOUT" });
-  const stored = readAttentionFile().requests[0]!;
-  expect(stored.state).toBe("expired");
-  expect(stored.expiredCause).toBe("lost");
-  /* Closed means closed: a later arrive is refused, so no poll can turn the
-     failure the caller was told into a surprise navigation. */
-  expect(answerAttentionRequest("attention_1", { kind: "arrive", deviceId: DEVICE, returnPoint: whereIWas, resolution: "exact" }).ok).toBe(false);
-});
-
-test("a view that found nowhere to land is an explicit lost target", async () => {
-  raise({ directedAt: DEVICE });
-  answerAttentionRequest("attention_1", { kind: "abandon", deviceId: DEVICE });
-
-  const outcome = await awaitAttentionArrival("attention_1", { pollMs: 5, timeoutMs: 200 });
-
-  expect(outcome).toMatchObject({ kind: "failed", code: "TARGET_LOST" });
-});
-
-test("an aborted wait closes the request rather than leaving it in flight", async () => {
-  raise({ directedAt: DEVICE });
-  const controller = new AbortController();
-  controller.abort();
-
-  const outcome = await awaitAttentionArrival("attention_1", { pollMs: 5, timeoutMs: 5_000, signal: controller.signal });
-
-  expect(outcome).toMatchObject({ kind: "failed", code: "HANDOFF_ABORTED" });
-  expect(readAttentionFile().requests[0]!.state).toBe("expired");
-});
-
-test("the default wait stays far inside the MCP transport's own deadline", () => {
-  expect(ATTENTION_ARRIVAL_TIMEOUT_MS).toBeLessThan(30_000);
-});
-
 /* ── The phone's notices (docs/design/needs-attention.md §6) ─────────────── */
 
 test("only a phone open: a notice-capable view, and no view a handoff could move", () => {
@@ -596,6 +582,7 @@ test("the phone reads the root agent's recent requests as notices, newest first,
   /* The second superseded the first: one root, one speaker. */
   expect(notices[0]).toEqual({
     id: "attention_2",
+    project: frame.project,
     reason: "The lane needs a decision.",
     target: { kind: "pipeline", pipelineId: "lane-1" },
     contextLabel: "review stage",

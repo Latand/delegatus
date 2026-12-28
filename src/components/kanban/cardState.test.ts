@@ -45,6 +45,15 @@ function card(pipelines: Pipeline[], extra: Partial<KanbanCard> = {}): KanbanCar
   } as unknown as KanbanCard;
 }
 
+test("the summary names the holder only when the lane status is out of view", () => {
+  const held = lane("wait", "completed", { cursor: null, mergeHeldBy: "project seat" });
+  const state = cardState(card([held]), NOW / 1000)!;
+  for (const t of [en, uk]) {
+    expect(cardStateText(t, state, clock)).toBe(t("pipelineBlock.merge.heldSeat"));
+    expect(cardStateText(t, state, clock, true)).toBe(t("kanban.motion.waiting"));
+  }
+});
+
 test("a stop routed to the seat is the orchestrator's, in plain words, and offers no «Answer»", () => {
   const state = cardState(card([routed(lane("commit", "needs_decision"), "seat")]), NOW / 1000)!;
   expect(state.owner).toBe("seat");

@@ -1,7 +1,7 @@
-import { AUTO_BALANCE_FRESH_MS, AUTO_BALANCE_THRESHOLD, codexSignOutConfirmed, codexWindowsAreLive, gatingWindows, quotaWindowTime } from "./migration/quotaPolicy";
+import { AUTO_BALANCE_FRESH_MS, AUTO_BALANCE_THRESHOLD, codexSignOutConfirmed, codexWindowsAreLive, gatingWindows, quotaWindowTime, quotaWindowExpired } from "./migration/quotaPolicy";
 import type { DurableQuotaObservation } from "./migration/contracts";
 import type { LimitWindow } from "@/lib/types";
-import { accountHasSpendableCredits, accountCreditGuardBlock } from "./creditPolicy";
+import { accountHasSpendableCredits, accountCreditGuardBlock, codexAccountSpendsCredits } from "./creditPolicy";
 import { currentObservation, liveFreshObservation } from "./accountProjection";
 
 const FRESH_QUOTA_MS = AUTO_BALANCE_FRESH_MS;
@@ -32,15 +32,16 @@ function validReset(window: LimitWindow): boolean {
   return window.resetsAt === null || (Number.isSafeInteger(window.resetsAt) && window.resetsAt >= 0 && window.resetsAt <= 8.64e12);
 }
 
-/** A successor needs verified headroom in both general windows and any
- * reported model-specific window. */
+/** A successor needs a verified weekly window. The provider leaves the session
+ * window out while no session runs, so an absent one is no gap; every window it
+ * did report, the model-specific one included, must be live, fresh and valid. */
 export function seatQuotaUsedPercent(sample: DurableQuotaObservation | undefined, now: number, model?: string | null): number | null {
-  if (!sample?.limits?.session || !sample.limits.weekly || !liveFreshObservation(sample, now)) return null;
+  if (!sample?.limits?.weekly || !liveFreshObservation(sample, now)) return null;
   const observedAt = Date.parse(sample.observedAt);
   const windows = gatingWindows(sample.engine, sample.limits, model).flatMap(({ value }) => value ? [value] : []);
   if (!windows.length || windows.some(window => {
     const age = now - quotaWindowTime(window, observedAt);
-    return !validWindow(window) || (window.source ?? "live") !== "live" || !(age >= 0 && age <= FRESH_QUOTA_MS);
+    return !validWindow(window) || quotaWindowExpired(window, now, observedAt) || (window.source ?? "live") !== "live" || !(age >= 0 && age <= FRESH_QUOTA_MS);
   })) return null;
   return Math.max(...windows.map(window => window.usedPercent));
 }
@@ -55,7 +56,7 @@ export function seatQuotaFreshWindows(sample: DurableQuotaObservation | undefine
     if (!value) return [];
     const observedAt = quotaWindowTime(value, Date.parse(sample.observedAt));
     const age = now - observedAt;
-    return validWindow(value) && (value.source ?? sample.provenance.source) === "live"
+    return validWindow(value) && !quotaWindowExpired(value, now, observedAt) && (value.source ?? sample.provenance.source) === "live"
       && age >= 0 && age <= FRESH_QUOTA_MS ? [{ window, observedAt, usedPercent: value.usedPercent }] : [];
   });
 }
@@ -105,7 +106,10 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
       const age = now - quotaWindowTime(value, observedAt);
       const recent = (source === "live" || source === "transcript") && age >= 0 && age <= FRESH_QUOTA_MS;
       const window = validReset(value) ? value : { ...value, resetsAt: null };
-      if (codex) return recent ? [window] : [];
+      if (codex) {
+        const capturedAt = source === "transcript" ? observation.limits?.capturedAt : null;
+        return recent && !quotaWindowExpired(window, now, capturedAt ? capturedAt * 1_000 : observedAt) ? [window] : [];
+      }
       // A passed reset expires evidence captured before the reset. A fresh
       // provider reading taken after it can still report the window as spent.
       const sampleAt = quotaWindowTime(value, observedAt);
@@ -145,6 +149,7 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   if (!windows.length || windows.some(window => !validWindow(window))) {
     return reached ? { kind: "exhausted", resetsAt: null } : { kind: "unknown" };
   }
+  if (!reached && (codex || observation.engine === "claude") && windows.some(window => quotaWindowExpired(window, now, observedAt))) return { kind: "unknown" };
   if (observation.engine === "claude" && !reached && windows.some(window => {
     const age = now - quotaWindowTime(window, observedAt);
     return (window.source ?? observation.provenance.source) !== "live" || !(age >= 0 && age <= FRESH_QUOTA_MS)
@@ -183,15 +188,19 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
  * hold compares `observedAt` with the reading that confirmed the hold, so an
  * aged copy of that reading never counts as new evidence of capacity. An
  * exhausted reading whose named reset has passed while it is still fresh keeps
- * that reset here, so a hold built from it ends at once.
+ * that reset here, so a hold built from it ends at once. `paidBalance` says
+ * whether work on the account could spend a paid balance nobody approved, and
+ * is absent when the reading carries no balance.
  */
 export function accountQuotaVerdict(observations: DurableQuotaObservation[], accountId: string, now = Date.now(),
-  model?: string | null): { capacity: Capacity["kind"]; resetsAt: number | null; observedAt: string | null } {
+  model?: string | null): { capacity: Capacity["kind"]; resetsAt: number | null; observedAt: string | null; paidBalance?: boolean } {
   const observation = observations.find((item) => item.accountId === accountId);
   const verdict = capacity(observation, now, model);
+  const credits = observation?.engine === "codex" ? observation.limits?.credits : undefined;
   return { capacity: verdict.kind, resetsAt: verdict.kind === "exhausted" ? verdict.resetsAt ?? verdict.passedResetsAt ?? null : null,
     observedAt: verdict.kind === "exhausted" && verdict.observedAt !== undefined
-      ? new Date(verdict.observedAt).toISOString() : observation?.observedAt ?? null };
+      ? new Date(verdict.observedAt).toISOString() : observation?.observedAt ?? null,
+    ...(credits ? { paidBalance: credits.hasCredits && !codexAccountSpendsCredits(accountId) } : {}) };
 }
 
 /**

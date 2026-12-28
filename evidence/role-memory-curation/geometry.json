@@ -24,53 +24,58 @@
           {
             "left": 903.921875,
             "right": 914.15625,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 914.15625,
             "right": 995.34375,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 914.15625,
             "right": 995.34375,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 995.34375,
             "right": 1005.578125,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 1005.578125,
             "right": 1068.21875,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 995.34375,
             "right": 1005.578125,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 1005.578125,
             "right": 1068.21875,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           }
         ],
         "body": {
           "left": 567,
           "right": 1068.21875,
-          "top": 221,
-          "bottom": 256
+          "top": 224,
+          "bottom": 259
         },
         "removeLeft": 1239
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 741.796875,
+        "restoreLeft": 1219.546875
       },
       "cards": [],
       "recurringTasks": 3,
@@ -101,53 +106,58 @@
           {
             "left": 903.921875,
             "right": 914.15625,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 914.15625,
             "right": 995.34375,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 914.15625,
             "right": 995.34375,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 995.34375,
             "right": 1005.578125,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 1005.578125,
             "right": 1068.21875,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 995.34375,
             "right": 1005.578125,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 1005.578125,
             "right": 1068.21875,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           }
         ],
         "body": {
           "left": 567,
           "right": 1068.21875,
-          "top": 221,
-          "bottom": 256
+          "top": 224,
+          "bottom": 259
         },
         "removeLeft": 1239
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 741.796875,
+        "restoreLeft": 1219.546875
       },
       "cards": [],
       "recurringTasks": 3,
@@ -178,65 +188,70 @@
           {
             "left": 767.921875,
             "right": 778.15625,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 778.15625,
             "right": 859.34375,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 778.15625,
             "right": 859.34375,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 859.34375,
             "right": 869.578125,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 869.578125,
             "right": 902.171875,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 431,
             "right": 457.84375,
-            "top": 258,
-            "bottom": 270
+            "top": 261,
+            "bottom": 273
           },
           {
             "left": 859.34375,
             "right": 869.578125,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 869.578125,
             "right": 902.171875,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 431,
             "right": 457.84375,
-            "top": 258,
-            "bottom": 270
+            "top": 261,
+            "bottom": 273
           }
         ],
         "body": {
           "left": 431,
           "right": 927,
-          "top": 221,
-          "bottom": 272
+          "top": 224,
+          "bottom": 275
         },
         "removeLeft": 935
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 605.796875,
+        "restoreLeft": 915.546875
       },
       "cards": [],
       "recurringTasks": 3,
@@ -267,65 +282,234 @@
           {
             "left": 767.921875,
             "right": 778.15625,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 778.15625,
             "right": 859.34375,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 778.15625,
             "right": 859.34375,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 859.34375,
             "right": 869.578125,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 869.578125,
             "right": 902.171875,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 431,
             "right": 457.84375,
-            "top": 258,
-            "bottom": 270
+            "top": 261,
+            "bottom": 273
           },
           {
             "left": 859.34375,
             "right": 869.578125,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 869.578125,
             "right": 902.171875,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 431,
             "right": 457.84375,
-            "top": 258,
-            "bottom": 270
+            "top": 261,
+            "bottom": 273
           }
         ],
         "body": {
           "left": 431,
           "right": 927,
-          "top": 221,
-          "bottom": 272
+          "top": 224,
+          "bottom": 275
         },
         "removeLeft": 935
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 605.796875,
+        "restoreLeft": 915.546875
+      },
+      "cards": [],
+      "recurringTasks": 3,
+      "revertedVersion": true,
+      "returnedRule": true,
+      "undoSkippedLaterWrites": true
+    },
+    {
+      "lang": "en",
+      "width": 440,
+      "scheme": "light",
+      "frame": "variant-1-440-en-light-history.png",
+      "archiveFrame": "variant-1-440-en-light-archive.png",
+      "undoneFrame": "variant-1-440-en-light-undone.png",
+      "geometry": {
+        "width": 440,
+        "overflow": 0,
+        "sections": [
+          {
+            "kind": "role",
+            "overflow": 0
+          }
+        ]
+      },
+      "provenance": {
+        "overflow": 0,
+        "textRects": [
+          {
+            "left": 366.921875,
+            "right": 373.953125,
+            "top": 282.5,
+            "bottom": 294.5
+          },
+          {
+            "left": 30,
+            "right": 111.1875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 30,
+            "right": 111.1875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 111.1875,
+            "right": 121.421875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 121.421875,
+            "right": 184.0625,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 111.1875,
+            "right": 121.421875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 121.421875,
+            "right": 184.0625,
+            "top": 298.5,
+            "bottom": 310.5
+          }
+        ],
+        "body": {
+          "left": 30,
+          "right": 380,
+          "top": 244.5,
+          "bottom": 312.5
+        },
+        "removeLeft": 388
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 204.796875,
+        "restoreLeft": 376.546875
+      },
+      "cards": [],
+      "recurringTasks": 3,
+      "revertedVersion": true,
+      "returnedRule": true,
+      "undoSkippedLaterWrites": true
+    },
+    {
+      "lang": "en",
+      "width": 440,
+      "scheme": "dark",
+      "frame": "variant-1-440-en-dark-history.png",
+      "archiveFrame": "variant-1-440-en-dark-archive.png",
+      "undoneFrame": "variant-1-440-en-dark-undone.png",
+      "geometry": {
+        "width": 440,
+        "overflow": 0,
+        "sections": [
+          {
+            "kind": "role",
+            "overflow": 0
+          }
+        ]
+      },
+      "provenance": {
+        "overflow": 0,
+        "textRects": [
+          {
+            "left": 366.921875,
+            "right": 373.953125,
+            "top": 282.5,
+            "bottom": 294.5
+          },
+          {
+            "left": 30,
+            "right": 111.1875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 30,
+            "right": 111.1875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 111.1875,
+            "right": 121.421875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 121.421875,
+            "right": 184.0625,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 111.1875,
+            "right": 121.421875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 121.421875,
+            "right": 184.0625,
+            "top": 298.5,
+            "bottom": 310.5
+          }
+        ],
+        "body": {
+          "left": 30,
+          "right": 380,
+          "top": 244.5,
+          "bottom": 312.5
+        },
+        "removeLeft": 388
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 204.796875,
+        "restoreLeft": 376.546875
       },
       "cards": [],
       "recurringTasks": 3,
@@ -354,55 +538,60 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 61.8125,
-            "right": 72.046875,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 65.8125,
+            "right": 76.046875,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 72.046875,
-            "right": 153.234375,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 76.046875,
+            "right": 157.234375,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 72.046875,
-            "right": 153.234375,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 76.046875,
+            "right": 157.234375,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 153.234375,
-            "right": 163.46875,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 157.234375,
+            "right": 167.46875,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 163.46875,
-            "right": 226.109375,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 167.46875,
+            "right": 230.109375,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 153.234375,
-            "right": 163.46875,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 157.234375,
+            "right": 167.46875,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 163.46875,
-            "right": 226.109375,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 167.46875,
+            "right": 230.109375,
+            "top": 298.5,
+            "bottom": 310.5
           }
         ],
         "body": {
-          "left": 26,
-          "right": 334,
-          "top": 241.5,
-          "bottom": 309.5
+          "left": 30,
+          "right": 330,
+          "top": 244.5,
+          "bottom": 312.5
         },
-        "removeLeft": 342
+        "removeLeft": 338
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 204.796875,
+        "restoreLeft": 326.546875
       },
       "cards": [],
       "recurringTasks": 3,
@@ -431,55 +620,224 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 61.8125,
-            "right": 72.046875,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 65.8125,
+            "right": 76.046875,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 72.046875,
-            "right": 153.234375,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 76.046875,
+            "right": 157.234375,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 72.046875,
-            "right": 153.234375,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 76.046875,
+            "right": 157.234375,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 153.234375,
-            "right": 163.46875,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 157.234375,
+            "right": 167.46875,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 163.46875,
-            "right": 226.109375,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 167.46875,
+            "right": 230.109375,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 153.234375,
-            "right": 163.46875,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 157.234375,
+            "right": 167.46875,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 163.46875,
-            "right": 226.109375,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 167.46875,
+            "right": 230.109375,
+            "top": 298.5,
+            "bottom": 310.5
           }
         ],
         "body": {
-          "left": 26,
-          "right": 334,
-          "top": 241.5,
-          "bottom": 309.5
+          "left": 30,
+          "right": 330,
+          "top": 244.5,
+          "bottom": 312.5
         },
-        "removeLeft": 342
+        "removeLeft": 338
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 204.796875,
+        "restoreLeft": 326.546875
+      },
+      "cards": [],
+      "recurringTasks": 3,
+      "revertedVersion": true,
+      "returnedRule": true,
+      "undoSkippedLaterWrites": true
+    },
+    {
+      "lang": "en",
+      "width": 320,
+      "scheme": "light",
+      "frame": "variant-1-320-en-light-history.png",
+      "archiveFrame": "variant-1-320-en-light-archive.png",
+      "undoneFrame": "variant-1-320-en-light-undone.png",
+      "geometry": {
+        "width": 320,
+        "overflow": 0,
+        "sections": [
+          {
+            "kind": "role",
+            "overflow": 0
+          }
+        ]
+      },
+      "provenance": {
+        "overflow": 0,
+        "textRects": [
+          {
+            "left": 146.375,
+            "right": 156.609375,
+            "top": 313,
+            "bottom": 325
+          },
+          {
+            "left": 156.609375,
+            "right": 237.796875,
+            "top": 313,
+            "bottom": 325
+          },
+          {
+            "left": 156.609375,
+            "right": 237.796875,
+            "top": 313,
+            "bottom": 325
+          },
+          {
+            "left": 237.796875,
+            "right": 244.828125,
+            "top": 313,
+            "bottom": 325
+          },
+          {
+            "left": 30,
+            "right": 92.640625,
+            "top": 329,
+            "bottom": 341
+          },
+          {
+            "left": 237.796875,
+            "right": 244.828125,
+            "top": 313,
+            "bottom": 325
+          },
+          {
+            "left": 30,
+            "right": 92.640625,
+            "top": 329,
+            "bottom": 341
+          }
+        ],
+        "body": {
+          "left": 30,
+          "right": 260,
+          "top": 259,
+          "bottom": 343
+        },
+        "removeLeft": 268
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 204.796875,
+        "restoreLeft": 256.546875
+      },
+      "cards": [],
+      "recurringTasks": 3,
+      "revertedVersion": true,
+      "returnedRule": true,
+      "undoSkippedLaterWrites": true
+    },
+    {
+      "lang": "en",
+      "width": 320,
+      "scheme": "dark",
+      "frame": "variant-1-320-en-dark-history.png",
+      "archiveFrame": "variant-1-320-en-dark-archive.png",
+      "undoneFrame": "variant-1-320-en-dark-undone.png",
+      "geometry": {
+        "width": 320,
+        "overflow": 0,
+        "sections": [
+          {
+            "kind": "role",
+            "overflow": 0
+          }
+        ]
+      },
+      "provenance": {
+        "overflow": 0,
+        "textRects": [
+          {
+            "left": 146.375,
+            "right": 156.609375,
+            "top": 313,
+            "bottom": 325
+          },
+          {
+            "left": 156.609375,
+            "right": 237.796875,
+            "top": 313,
+            "bottom": 325
+          },
+          {
+            "left": 156.609375,
+            "right": 237.796875,
+            "top": 313,
+            "bottom": 325
+          },
+          {
+            "left": 237.796875,
+            "right": 244.828125,
+            "top": 313,
+            "bottom": 325
+          },
+          {
+            "left": 30,
+            "right": 92.640625,
+            "top": 329,
+            "bottom": 341
+          },
+          {
+            "left": 237.796875,
+            "right": 244.828125,
+            "top": 313,
+            "bottom": 325
+          },
+          {
+            "left": 30,
+            "right": 92.640625,
+            "top": 329,
+            "bottom": 341
+          }
+        ],
+        "body": {
+          "left": 30,
+          "right": 260,
+          "top": 259,
+          "bottom": 343
+        },
+        "removeLeft": 268
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 204.796875,
+        "restoreLeft": 256.546875
       },
       "cards": [],
       "recurringTasks": 3,
@@ -510,53 +868,58 @@
           {
             "left": 909.84375,
             "right": 920.078125,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 920.078125,
             "right": 1002.390625,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 920.078125,
             "right": 1002.390625,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 1002.390625,
             "right": 1012.625,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 1012.625,
             "right": 1061.203125,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 1002.390625,
             "right": 1012.625,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 1012.625,
             "right": 1061.203125,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           }
         ],
         "body": {
           "left": 567,
           "right": 1061.203125,
-          "top": 221,
-          "bottom": 256
+          "top": 224,
+          "bottom": 259
         },
         "removeLeft": 1239
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 738.53125,
+        "restoreLeft": 1195.875
       },
       "cards": [],
       "recurringTasks": 3,
@@ -587,53 +950,58 @@
           {
             "left": 909.84375,
             "right": 920.078125,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 920.078125,
             "right": 1002.390625,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 920.078125,
             "right": 1002.390625,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 1002.390625,
             "right": 1012.625,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 1012.625,
             "right": 1061.203125,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 1002.390625,
             "right": 1012.625,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 1012.625,
             "right": 1061.203125,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           }
         ],
         "body": {
           "left": 567,
           "right": 1061.203125,
-          "top": 221,
-          "bottom": 256
+          "top": 224,
+          "bottom": 259
         },
         "removeLeft": 1239
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 738.53125,
+        "restoreLeft": 1195.875
       },
       "cards": [],
       "recurringTasks": 3,
@@ -664,53 +1032,58 @@
           {
             "left": 773.84375,
             "right": 784.078125,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 784.078125,
             "right": 866.390625,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 784.078125,
             "right": 866.390625,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 866.390625,
             "right": 876.625,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 876.625,
             "right": 925.203125,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 866.390625,
             "right": 876.625,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 876.625,
             "right": 925.203125,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           }
         ],
         "body": {
           "left": 431,
           "right": 925.203125,
-          "top": 221,
-          "bottom": 256
+          "top": 224,
+          "bottom": 259
         },
         "removeLeft": 935
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 602.53125,
+        "restoreLeft": 891.875
       },
       "cards": [],
       "recurringTasks": 3,
@@ -741,53 +1114,222 @@
           {
             "left": 773.84375,
             "right": 784.078125,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 784.078125,
             "right": 866.390625,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 784.078125,
             "right": 866.390625,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 866.390625,
             "right": 876.625,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 876.625,
             "right": 925.203125,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 866.390625,
             "right": 876.625,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           },
           {
             "left": 876.625,
             "right": 925.203125,
-            "top": 242,
-            "bottom": 254
+            "top": 245,
+            "bottom": 257
           }
         ],
         "body": {
           "left": 431,
           "right": 925.203125,
-          "top": 221,
-          "bottom": 256
+          "top": 224,
+          "bottom": 259
         },
         "removeLeft": 935
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 602.53125,
+        "restoreLeft": 891.875
+      },
+      "cards": [],
+      "recurringTasks": 3,
+      "revertedVersion": true,
+      "returnedRule": true,
+      "undoSkippedLaterWrites": true
+    },
+    {
+      "lang": "uk",
+      "width": 440,
+      "scheme": "light",
+      "frame": "variant-1-440-uk-light-history.png",
+      "archiveFrame": "variant-1-440-uk-light-archive.png",
+      "undoneFrame": "variant-1-440-uk-light-undone.png",
+      "geometry": {
+        "width": 440,
+        "overflow": 0,
+        "sections": [
+          {
+            "kind": "role",
+            "overflow": 0
+          }
+        ]
+      },
+      "provenance": {
+        "overflow": 0,
+        "textRects": [
+          {
+            "left": 372.84375,
+            "right": 379.875,
+            "top": 282.5,
+            "bottom": 294.5
+          },
+          {
+            "left": 30,
+            "right": 112.3125,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 30,
+            "right": 112.3125,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 112.3125,
+            "right": 122.546875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 122.546875,
+            "right": 171.125,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 112.3125,
+            "right": 122.546875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 122.546875,
+            "right": 171.125,
+            "top": 298.5,
+            "bottom": 310.5
+          }
+        ],
+        "body": {
+          "left": 30,
+          "right": 380,
+          "top": 244.5,
+          "bottom": 312.5
+        },
+        "removeLeft": 388
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 201.53125,
+        "restoreLeft": 352.875
+      },
+      "cards": [],
+      "recurringTasks": 3,
+      "revertedVersion": true,
+      "returnedRule": true,
+      "undoSkippedLaterWrites": true
+    },
+    {
+      "lang": "uk",
+      "width": 440,
+      "scheme": "dark",
+      "frame": "variant-1-440-uk-dark-history.png",
+      "archiveFrame": "variant-1-440-uk-dark-archive.png",
+      "undoneFrame": "variant-1-440-uk-dark-undone.png",
+      "geometry": {
+        "width": 440,
+        "overflow": 0,
+        "sections": [
+          {
+            "kind": "role",
+            "overflow": 0
+          }
+        ]
+      },
+      "provenance": {
+        "overflow": 0,
+        "textRects": [
+          {
+            "left": 372.84375,
+            "right": 379.875,
+            "top": 282.5,
+            "bottom": 294.5
+          },
+          {
+            "left": 30,
+            "right": 112.3125,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 30,
+            "right": 112.3125,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 112.3125,
+            "right": 122.546875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 122.546875,
+            "right": 171.125,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 112.3125,
+            "right": 122.546875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 122.546875,
+            "right": 171.125,
+            "top": 298.5,
+            "bottom": 310.5
+          }
+        ],
+        "body": {
+          "left": 30,
+          "right": 380,
+          "top": 244.5,
+          "bottom": 312.5
+        },
+        "removeLeft": 388
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 201.53125,
+        "restoreLeft": 352.875
       },
       "cards": [],
       "recurringTasks": 3,
@@ -816,55 +1358,60 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 61.8125,
-            "right": 72.046875,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 84.984375,
+            "right": 95.21875,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 72.046875,
-            "right": 154.359375,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 95.21875,
+            "right": 177.53125,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 72.046875,
-            "right": 154.359375,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 95.21875,
+            "right": 177.53125,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 154.359375,
-            "right": 164.59375,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 177.53125,
+            "right": 187.765625,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 164.59375,
-            "right": 213.171875,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 187.765625,
+            "right": 236.34375,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 154.359375,
-            "right": 164.59375,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 177.53125,
+            "right": 187.765625,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 164.59375,
-            "right": 213.171875,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 187.765625,
+            "right": 236.34375,
+            "top": 298.5,
+            "bottom": 310.5
           }
         ],
         "body": {
-          "left": 26,
-          "right": 334,
-          "top": 241.5,
-          "bottom": 309.5
+          "left": 30,
+          "right": 330,
+          "top": 244.5,
+          "bottom": 312.5
         },
-        "removeLeft": 342
+        "removeLeft": 338
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 201.53125,
+        "restoreLeft": 302.875
       },
       "cards": [],
       "recurringTasks": 3,
@@ -893,55 +1440,248 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 61.8125,
-            "right": 72.046875,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 84.984375,
+            "right": 95.21875,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 72.046875,
-            "right": 154.359375,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 95.21875,
+            "right": 177.53125,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 72.046875,
-            "right": 154.359375,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 95.21875,
+            "right": 177.53125,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 154.359375,
-            "right": 164.59375,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 177.53125,
+            "right": 187.765625,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 164.59375,
-            "right": 213.171875,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 187.765625,
+            "right": 236.34375,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 154.359375,
-            "right": 164.59375,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 177.53125,
+            "right": 187.765625,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 164.59375,
-            "right": 213.171875,
-            "top": 295.5,
-            "bottom": 307.5
+            "left": 187.765625,
+            "right": 236.34375,
+            "top": 298.5,
+            "bottom": 310.5
           }
         ],
         "body": {
-          "left": 26,
-          "right": 334,
-          "top": 241.5,
-          "bottom": 309.5
+          "left": 30,
+          "right": 330,
+          "top": 244.5,
+          "bottom": 312.5
         },
-        "removeLeft": 342
+        "removeLeft": 338
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 201.53125,
+        "restoreLeft": 302.875
+      },
+      "cards": [],
+      "recurringTasks": 3,
+      "revertedVersion": true,
+      "returnedRule": true,
+      "undoSkippedLaterWrites": true
+    },
+    {
+      "lang": "uk",
+      "width": 320,
+      "scheme": "light",
+      "frame": "variant-1-320-uk-light-history.png",
+      "archiveFrame": "variant-1-320-uk-light-archive.png",
+      "undoneFrame": "variant-1-320-uk-light-undone.png",
+      "geometry": {
+        "width": 320,
+        "overflow": 0,
+        "sections": [
+          {
+            "kind": "role",
+            "overflow": 0
+          }
+        ]
+      },
+      "provenance": {
+        "overflow": 0,
+        "textRects": [
+          {
+            "left": 146.375,
+            "right": 156.609375,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 156.609375,
+            "right": 238.921875,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 156.609375,
+            "right": 238.921875,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 238.921875,
+            "right": 249.15625,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 249.15625,
+            "right": 254.4375,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 30,
+            "right": 70.109375,
+            "top": 339.5,
+            "bottom": 351.5
+          },
+          {
+            "left": 238.921875,
+            "right": 249.15625,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 249.15625,
+            "right": 254.4375,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 30,
+            "right": 70.109375,
+            "top": 339.5,
+            "bottom": 351.5
+          }
+        ],
+        "body": {
+          "left": 30,
+          "right": 260,
+          "top": 269.5,
+          "bottom": 353.5
+        },
+        "removeLeft": 268
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 201.53125,
+        "restoreLeft": 232.875
+      },
+      "cards": [],
+      "recurringTasks": 3,
+      "revertedVersion": true,
+      "returnedRule": true,
+      "undoSkippedLaterWrites": true
+    },
+    {
+      "lang": "uk",
+      "width": 320,
+      "scheme": "dark",
+      "frame": "variant-1-320-uk-dark-history.png",
+      "archiveFrame": "variant-1-320-uk-dark-archive.png",
+      "undoneFrame": "variant-1-320-uk-dark-undone.png",
+      "geometry": {
+        "width": 320,
+        "overflow": 0,
+        "sections": [
+          {
+            "kind": "role",
+            "overflow": 0
+          }
+        ]
+      },
+      "provenance": {
+        "overflow": 0,
+        "textRects": [
+          {
+            "left": 146.375,
+            "right": 156.609375,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 156.609375,
+            "right": 238.921875,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 156.609375,
+            "right": 238.921875,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 238.921875,
+            "right": 249.15625,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 249.15625,
+            "right": 254.4375,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 30,
+            "right": 70.109375,
+            "top": 339.5,
+            "bottom": 351.5
+          },
+          {
+            "left": 238.921875,
+            "right": 249.15625,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 249.15625,
+            "right": 254.4375,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 30,
+            "right": 70.109375,
+            "top": 339.5,
+            "bottom": 351.5
+          }
+        ],
+        "body": {
+          "left": 30,
+          "right": 260,
+          "top": 269.5,
+          "bottom": 353.5
+        },
+        "removeLeft": 268
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 201.53125,
+        "restoreLeft": 232.875
       },
       "cards": [],
       "recurringTasks": 3,

@@ -134,8 +134,8 @@ function toolRow(id: string, ts: string, status: "run" | "ok" | "err" = "ok"): F
     anchorKey: `row:${id}:0`,
     key: id,
     item: {
-      kind: "tool", id, ts, srcCall: 1, family: "shell", tool: "Bash", icon: "shell", summary: "git status",
-      chips: [], status, statusLabel: status, outputPreview: "", outputTruncated: false, open: false,
+      kind: "tool", id, ts, srcCall: 1, family: "shell", tool: "Bash",
+      status, outputPreview: "", outputTruncated: false,
     },
   } as FeedEntry;
 }
@@ -172,23 +172,8 @@ test("issue 1100: a live tool row is claimed by the canonical tool row carrying 
     .toEqual(["toolu_b"]);
 });
 
-test("issue 1100: a folded tool run claims every member call, and the #674 fence retires a stale tool row", () => {
-  const group: FeedEntry = {
-    anchorKey: "group:5:0",
-    key: "g5",
-    item: {
-      kind: "cmd-group",
-      ids: ["toolu_1", "toolu_2"],
-      calls: [toolRow("toolu_1", "2026-08-23T08:30:01.000Z").item, toolRow("toolu_2", "2026-08-23T08:30:02.000Z").item],
-      t0: "2026-08-23T08:30:01.000Z",
-      t1: "2026-08-23T08:30:02.000Z",
-      byTool: { Bash: 2 },
-      okCount: 2,
-      errCount: 0,
-      hasErr: false,
-      active: true,
-    },
-  } as FeedEntry;
+test("issue 1100: every settled call claims its live row, and the #674 fence retires a stale tool row", () => {
+  const settled = [toolRow("toolu_1", "2026-08-23T08:30:01.000Z"), toolRow("toolu_2", "2026-08-23T08:30:02.000Z")];
   const prose: FeedEntry = {
     anchorKey: "row:9:0",
     key: "9",
@@ -207,18 +192,18 @@ test("issue 1100: a folded tool run claims every member call, and the #674 fence
       liveTool("toolu_fresh", "2026-08-23T08:30:12.000Z"),
     ],
   };
-  publishCanonicalAssistantClaims("conversation-group", [group, prose]);
+  publishCanonicalAssistantClaims("conversation-group", [...settled, prose]);
   expect([...readCanonicalAssistantClaims("conversation-group")]).toEqual(["toolu_1", "toolu_2", "uuid-later"]);
-  expect(visibleRuntimeLiveTurnItems(live, [group, prose], readCanonicalAssistantClaims("conversation-group"), "running").map((item) => item.itemId))
+  expect(visibleRuntimeLiveTurnItems(live, [...settled, prose], readCanonicalAssistantClaims("conversation-group"), "running").map((item) => item.itemId))
     .toEqual(["toolu_fresh"]);
 });
 
 
-test("reasoning group claims every member and immutably retains supplied text in source order", () => {
+test("every thought claims its own live text and immutably retains it in source order", () => {
   const records = Array.from({ length: 20 }, (_, i) => JSON.stringify({ type: "event_msg", payload: {
     type: "item_completed", item: { type: "Reasoning", id: `member-${i}`, summary_text: [], raw_content: [] },
   } }));
-  const feed = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" }).feed(records, 0, false).items;
+  const feed = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" }).feed(records, 0).items;
   const live: RuntimeLiveTurn = { turnId: "turn-reasoning", text: "", items: [
     { itemId: "member-12", text: "Actual supplied summary", phase: "awaiting-echo", startedAt: null, completedAt: null },
     { itemId: "unrelated", text: "Other response", phase: "awaiting-echo", startedAt: null, completedAt: null },
@@ -226,13 +211,9 @@ test("reasoning group claims every member and immutably retains supplied text in
   const before = JSON.stringify(feed);
   const enriched = enrichCanonicalReasoning(feed, live);
   expect(JSON.stringify(feed)).toBe(before);
-  expect(enriched).toHaveLength(1);
-  expect(enriched[0].key).toBe(feed[0].key);
-  expect(enriched[0].anchorKey).toBe(feed[0].anchorKey);
-  const item = enriched[0].item;
-  if (item.kind !== "think") throw new Error("expected reasoning");
-  expect(item.members?.[12]).toMatchObject({ sourceId: "member-12", text: "Actual supplied summary", availability: "available" });
-  expect(item.text).toBe("Actual supplied summary");
+  expect(enriched.map(({ key, anchorKey }) => [key, anchorKey])).toEqual(feed.map(({ key, anchorKey }) => [key, anchorKey]));
+  expect(enriched[12]!.item).toMatchObject({ sourceId: "member-12", text: "Actual supplied summary", availability: "available" });
+  expect(enriched.filter(({ item }) => item.kind === "think" && item.text)).toHaveLength(1);
   expect(enrichCanonicalReasoning(feed, null, enriched)).toEqual(enriched);
   expect(visibleRuntimeLiveTurnItems(live, enriched).map((item) => item.itemId)).toEqual(["unrelated"]);
   publishCanonicalAssistantClaims("reasoning-claims", enriched);
@@ -242,19 +223,19 @@ test("reasoning group claims every member and immutably retains supplied text in
 });
 
 test("supplied reasoning streaming text renders once; native text and other item kinds remain authoritative", () => {
-  const member = { sourceId: "reason", anchorKey: "row:1:0", text: "", availability: "unavailable" as const };
-  const feed: FeedEntry[] = [{ key: "1", anchorKey: "row:1:0", item: { kind: "think", text: "", members: [member] } }];
+  const thought = { kind: "think", sourceId: "reason", text: "", availability: "unavailable" } as const;
+  const feed: FeedEntry[] = [{ key: "1", anchorKey: "row:1:0", item: thought }];
   const live: RuntimeLiveTurn = { turnId: "turn", text: "", items: [
     { itemId: "reason", text: "Real delta", phase: "streaming", startedAt: null, completedAt: null },
   ] };
   const enriched = enrichCanonicalReasoning(feed, live);
   expect(visibleRuntimeLiveTurnItems(live, enriched, undefined, "running")).toEqual([]);
-  const native: FeedEntry[] = [{ ...feed[0], item: { kind: "think", text: "Native summary", members: [{ ...member, text: "Native summary", availability: "available" }] } }];
+  const native: FeedEntry[] = [{ ...feed[0], item: { ...thought, text: "Native summary", availability: "available" } }];
   expect(enrichCanonicalReasoning(native, live, enriched)).toBe(native);
   expect(visibleRuntimeLiveTurnItems(live, native, undefined, "running")).toEqual([]);
   const prose: FeedEntry[] = [{ key: "1", anchorKey: "row:1:0", item: { kind: "prose", sourceId: "reason", text: "", ts: null, engine: "codex" } }];
   expect(enrichCanonicalReasoning(prose, live)).toBe(prose);
-  const moved: FeedEntry[] = [{ ...feed[0], item: { kind: "think", text: "", members: [{ ...member, anchorKey: "row:99:0" }] } }];
+  const moved: FeedEntry[] = [{ ...feed[0], anchorKey: "row:99:0" }];
   expect(enrichCanonicalReasoning(moved, null, enriched)).toBe(moved);
 });
 
@@ -281,7 +262,7 @@ test("a settled code-mode exec claims the live view_image rows of the files it v
       view("exec-view-c", "/w/shot.png", "2026-09-20T10:00:09.000Z"),
     ],
   };
-  const feedOf = (lines: string[]) => createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" }).feed(lines, 0, false).items;
+  const feedOf = (lines: string[]) => createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" }).feed(lines, 0).items;
   const ids = (feed: readonly FeedEntry[]) => visibleRuntimeLiveTurnItems(live, feed, undefined, "running").map((item) => item.itemId);
 
   /* While the exec runs, every live view shows. */

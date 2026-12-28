@@ -184,26 +184,31 @@ const NEWEST_DEPLOYMENT_FIRST = `
  * from it told an orchestrator that production had rolled back while the four
  * newest deploys had all succeeded (#1262), which invites a rollback hunt
  * against a healthy production. Both reads now order by
- * {@link NEWEST_DEPLOYMENT_FIRST}; this one asks the store for exactly one
- * record, so only that record has to be readable: a corrupt row further down
- * the ledger is not this answer.
+ * {@link NEWEST_DEPLOYMENT_FIRST}. The tick also needs a small projection
+ * window from this same read. A corrupt older status cannot invalidate the
+ * newest one, and callers asking only for the latest still decode one row.
  */
 export function latestLedgerDeployment(
   env: NodeJS.ProcessEnv = process.env,
-): DeploymentLedgerRead<ViewerDeploymentStatus | null> {
-  let checkout: ViewerDeploymentStatus | null;
-  try { checkout = checkoutDeployments(env.LLV_STATE_DIR ? join(env.LLV_STATE_DIR, "self-update") : statePath("self-update")).at(-1) ?? null; }
+  includeRecent = false,
+): DeploymentLedgerRead<ViewerDeploymentStatus | null> & { recent?: ViewerDeploymentStatus[] } {
+  const limit = includeRecent ? 20 : 1;
+  let checkout: ViewerDeploymentStatus[];
+  try { checkout = checkoutDeployments(env.LLV_STATE_DIR ? join(env.LLV_STATE_DIR, "self-update") : statePath("self-update")).slice(-limit).reverse(); }
   catch { return unreadable(); }
+  const last = checkout[0] ?? null;
   const db = openLedger(env);
-  if (!db) return checkout ? { state: "ok", value: checkout } : unreadable();
+  if (!db) return last ? { state: "ok", value: last, ...(includeRecent ? { recent: checkout } : {}) } : unreadable();
   try {
     prepareDeploymentTimes(db);
-    const row = db.query<{ id: string; state_json: string }, [string]>(
-      `SELECT id, state_json FROM entities WHERE kind = ?${NEWEST_DEPLOYMENT_FIRST} LIMIT 1`,
-    ).get("deployment");
-    if (!row) return { state: "ok", value: checkout };
-    const status = deploymentStatus(row.state_json, row.id, db);
-    return status ? { state: "ok", value: checkout && Date.parse(checkout.createdAt) > Date.parse(status.createdAt) ? checkout : status } : unreadable();
+    const rows = db.query<{ id: string; state_json: string }, [string, number]>(
+      `SELECT id, state_json FROM entities WHERE kind = ?${NEWEST_DEPLOYMENT_FIRST} LIMIT ?`,
+    ).all("deployment", limit);
+    const statuses = rows.map(row => deploymentStatus(row.state_json, row.id, db));
+    const newest = statuses[0];
+    if (newest === null) return unreadable();
+    const value = !newest || (last && Date.parse(last.createdAt) > Date.parse(newest.createdAt)) ? last : newest;
+    return { state: "ok", value, ...(includeRecent ? { recent: [...checkout, ...statuses.filter(row => row !== null)] } : {}) };
   } catch {
     return unreadable();
   } finally {

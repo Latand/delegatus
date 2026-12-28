@@ -337,8 +337,8 @@ a lot to say … prefer a short spoken summary with an offer to go deeper"
   records nothing: "A spoken choice on a review is recorded only in the review form"
   (`sessionConfig.ts:17`; `voice-prototype-review-flow.md` §2.9).
 - **`request_attention`.**
-  - It moves the operator's view, or on a phone shows a notice
-    (`src/lib/mcp/server.ts:4033`).
+  - It shows a notice and never moves the operator's view
+    (`docs/design/needs-attention.md` §6).
   - It plays `your-move` (`src/components/attention/AttentionHost.tsx:341`).
   - It has no Telegram path, and it never reaches the voice (searched
     `src/lib/attention`, `src/lib/telegram`, `src/lib/voiceCompanion`).

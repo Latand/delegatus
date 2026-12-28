@@ -31,14 +31,20 @@ function readInstallId(): string | null {
   } catch { return null; }
 }
 
-/** The linked projects of every live link, and this install's identity. */
-export function linkedContext(): LinkedContext {
+/** Everything `linkedContext` is read from, or null when nothing can be linked. */
+export function linkedContextSignature(): string | null {
   const shared = stat(linkFile("shared"));
   const selfStat = stat(statePath("links/self.json"));
   // Nothing shared and no identity: no project can be linked, and no row can
   // name another machine this install could know.
-  if (shared === "-" && selfStat === "-") return EMPTY;
-  const signature = [statePath(), shared, selfStat, stat(linkFile("peers")), stat(linkFile("grants")), projectStoreSignature("project-remotes.json"), boardLinksRevision()].join("|");
+  if (shared === "-" && selfStat === "-") return null;
+  return [statePath(), shared, selfStat, stat(linkFile("peers")), stat(linkFile("grants")), projectStoreSignature("project-remotes.json"), boardLinksRevision()].join("|");
+}
+
+/** The linked projects of every live link, and this install's identity. */
+export function linkedContext(): LinkedContext {
+  const signature = linkedContextSignature();
+  if (signature === null) return EMPTY;
   if (cached?.signature === signature) return cached.context;
   const installId = readInstallId();
   const local = new Set(sharedProjects().map((project) => project.key));

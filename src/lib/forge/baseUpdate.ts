@@ -60,7 +60,7 @@ export async function planBaseUpdate(request: BaseUpdateRequest, exec: ExecPort 
   if (merged.code === 1) return { kind: "conflict" };
   const tree = merged.stdout.trim().split("\n")[0] ?? "";
   if (merged.code !== 0 || !SHA.test(tree)) throw refused("merge-tree", merged);
-  const identity = await repositoryCommitIdentity(request.repoDir, exec, undefined, "lane");
+  const identity = await repositoryCommitIdentity(request.repoDir, exec, undefined, "lane", request.remote);
   if (identity.refusal) return { kind: "refused", reason: identity.refusal };
   const date = `@${seconds} +0000`;
   const made = await git(["-c", "commit.gpgsign=false", "commit-tree", tree, "-p", request.head, "-p", request.base,

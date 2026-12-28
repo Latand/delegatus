@@ -17,7 +17,7 @@ const at = (delta = 0) => new Date(NOW + delta).toISOString();
 const WHY = "Review found a missing combination in rendered evidence.";
 const RULE = "For rendered changes, measure every supported width, theme and language before review.";
 // The fixture rules must cross the 125% emergency archive threshold.
-const BUDGET_PRESSURE_LESSONS = 64;
+const BUDGET_PRESSURE_LESSONS = 86;
 let root: string;
 let previous: string | undefined;
 beforeEach(() => {

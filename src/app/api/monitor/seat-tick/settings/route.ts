@@ -7,6 +7,7 @@ import { callerConversationId, operatorBrowserRequest } from "@/lib/agent/operat
 import {
   changeSeatTickSettings,
   legatusSettingsActor,
+  seatNotesIn,
   seatTickSettingsActorCanReach,
   type SeatTickSettingsActor,
   type SeatTickSettingsChange,
@@ -16,6 +17,10 @@ import { kickTurbo, turboAnswer, turboChangeContext, type TurboAnswer } from "@/
 import { turboNeedsPlan, type TurboChangeContext } from "@/lib/monitor/turbo";
 import { activeOrchestratorSeats, canonicalOrchestratorProject, orchestratorSeatFor } from "@/lib/orchestrator/seats";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { panelOrders, strikeOrdersOf } from "@/lib/decisions/orderReads";
+import { statePath } from "@/lib/configDir";
+import { ChatDecisionRefusal } from "@/lib/decisions/chatDecision";
+import { stateTransactionAsync } from "@/lib/state/sqliteStateStore";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import type { ApiError } from "@/lib/types";
 
@@ -112,8 +117,11 @@ async function readAnswer(req: NextRequest, project: string, changed: boolean, a
   if (req.nextUrl.searchParams.get("view") === "summary") {
     return seatTickSettingsAnswer(project, changed, actor, { summary: true });
   }
-  return withTurbo(await seatTickSettingsAnswerCooperatively(project, changed, actor, req.signal), req.method === "GET" && req.nextUrl.searchParams.get("turboPreview") === "1");
+  const answer = { ...await seatTickSettingsAnswerCooperatively(project, changed, actor, req.signal), orders: panelOrders(project) };
+  return withTurbo(answer, req.method === "GET" && req.nextUrl.searchParams.get("turboPreview") === "1");
 }
+
+const strikeAlone = (strike: ReturnType<typeof strikeOrdersOf>) => stateTransactionAsync(statePath("state.sqlite"), "operator-orders.strike", strike);
 
 export async function GET(req: NextRequest): Promise<NextResponse<SeatTickSettingsAnswer | ApiError>> {
   const project = projectFrom(req.nextUrl.searchParams.get("project"));
@@ -202,8 +210,19 @@ export async function PUT(req: NextRequest): Promise<NextResponse<SeatTickSettin
       }
       change.removeSeatNotes = body.removeSeatNotes as SeatTickSettingsChange["removeSeatNotes"];
     }
+    const struck = body.strikeOrders;
+    if (struck !== undefined) {
+      if (actor.kind !== "gateway" || !operatorBrowserRequest(req) || req.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)) {
+        return NextResponse.json({ error: "only the operator browser can strike out orders" }, { status: 403 });
+      }
+      if (!Array.isArray(struck) || !struck.length || struck.length > 200 || struck.some(id => typeof id !== "string")) {
+        return NextResponse.json({ error: "strikeOrders must be a list of order ids" }, { status: 400 });
+      }
+    }
+    const strike = struck === undefined ? undefined : strikeOrdersOf(project, struck as string[], new Date().toISOString());
     if (Object.keys(change).length === 0) {
-      const answer = await readAnswer(req, project, false, actor);
+      if (strike) await strikeAlone(strike);
+      const answer = await readAnswer(req, project, strike !== undefined, actor);
       if (!seatTickSettingsActorCanReach(actor, project)) return scopeRefusal();
       return NextResponse.json(answer, { headers: NO_STORE });
     }
@@ -225,8 +244,11 @@ export async function PUT(req: NextRequest): Promise<NextResponse<SeatTickSettin
       try { turbo = turboChangeContext(project); }
       catch (error) { return NextResponse.json({ error: `the project's account bindings are unreadable: ${error instanceof Error ? error.message : "unknown"}` }, { status: 503 }); }
     }
-    const applied = changeSeatTickSettings(project, change, { at: new Date().toISOString(), actor, instructionActor, ...(turbo ? { turbo } : {}) });
+    /* One transaction, unless the settings were moved out of the state database. */
+    const besideSettings = seatNotesIn(statePath("state.sqlite"));
+    const applied = changeSeatTickSettings(project, change, { at: new Date().toISOString(), actor, instructionActor, ...(turbo ? { turbo } : {}) }, undefined, besideSettings ? strike : undefined);
     if (!applied.ok) return applied.code === "workspace_forbidden" ? scopeRefusal() : NextResponse.json({ error: applied.error }, { status: 400 });
+    if (strike && !besideSettings) await strikeAlone(strike);
     if (change.release) releaseControlChange(project, change.release, actor, applied.settings.updatedAt!);
     /* The switch runs off the request path; the answer returns at once. */
     if (change.turbo !== undefined) void kickTurbo(project);
@@ -235,6 +257,7 @@ export async function PUT(req: NextRequest): Promise<NextResponse<SeatTickSettin
     if (!seatTickSettingsActorCanReach(actor, project)) return scopeRefusal();
     return NextResponse.json({ ...answer, ...(applied.notes ? { notes: applied.notes } : {}) }, { headers: NO_STORE });
   } catch (error) {
+    if (error instanceof ChatDecisionRefusal) return NextResponse.json({ error: error.message }, { status: 409 });
     return NextResponse.json({ error: error instanceof Error ? error.message : "seat tick settings could not be written" }, { status: 500 });
   }
 }

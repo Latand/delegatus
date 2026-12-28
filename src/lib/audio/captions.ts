@@ -12,7 +12,8 @@ import type { EventSoundId } from "./synth";
  *
  * A caption is pushed where the sound actually starts (`cuePlayer`), never at
  * request time: a muted, quiet, blocked, dropped or superseded request plays
- * nothing and so shows nothing.
+ * nothing and so shows nothing. The one exception is a caption marked
+ * `evenSilent`.
  */
 
 /** What the sound announced; the stack maps it to one line per language. */
@@ -39,6 +40,10 @@ export interface CueCaption {
   stage?: Pick<PipelineStage, "id" | "kind" | "role">;
   pr?: number;
   target: CaptionTarget | null;
+  /** Shown even when its sound cannot be heard: the caption is the message itself (an agent's request). */
+  evenSilent?: boolean;
+  /** Stays longer than {@link VISIBLE_MS}. */
+  visibleMs?: number;
 }
 
 /** How long a toast stays when nobody holds it, ms. */
@@ -90,7 +95,7 @@ interface Slot {
   item: SoundCaptionItem;
   /** When it leaves; null while held. */
   deadline: number | null;
-  /** What was left when the hold began (VISIBLE_MS for one pushed during a hold). */
+  /** What was left when the hold began (its whole stay for one pushed during a hold). */
   remaining: number;
 }
 
@@ -166,7 +171,8 @@ export function createSoundCaptionStore(options: SoundCaptionStoreOptions = {}):
     push({ sound, batch, captions }) {
       syncHidden();
       const item: SoundCaptionItem = { id: ++sequence, sound, n: batch, captions };
-      slots.push({ item, deadline: held() ? null : timers.now() + VISIBLE_MS, remaining: VISIBLE_MS });
+      const stay = Math.max(VISIBLE_MS, ...captions.map((caption) => caption.visibleMs ?? 0));
+      slots.push({ item, deadline: held() ? null : timers.now() + stay, remaining: stay });
       if (slots.length > MAX_CAPTIONS) slots = slots.slice(slots.length - MAX_CAPTIONS);
       publish();
       rearm();
@@ -242,7 +248,12 @@ export function removeSoundCaption(id: number): void {
   soundCaptionStore().remove(id);
 }
 export function clearSoundCaptions(): void {
-  soundCaptionStore().clear();
+  /* Muting retires ordinary sound captions. An agent request has its
+     own lifetime even when sound is switched off mid-message. */
+  const stack = soundCaptionStore();
+  for (const item of stack.snapshot()) {
+    if (!item.captions.some(caption => caption.evenSilent)) stack.remove(item.id);
+  }
 }
 export function subscribeSoundCaptions(listener: () => void): () => void {
   return soundCaptionStore().subscribe(listener);

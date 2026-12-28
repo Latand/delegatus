@@ -36,15 +36,21 @@ export function compareErrors(base: readonly LintSite[], head: readonly LintSite
 /** Only selected, surviving files are linted. Both versions use the installed
  * rules and the same original path/config; no checkout or source write occurs.
  * Tool/config crashes propagate instead of becoming baseline diagnostics.
+ * With `tree`, a file whose checkout text differs is linted as that tree holds it.
  */
-export async function lintChanges(root: string, base: string, selected: readonly string[]) {
+export async function lintChanges(root: string, base: string, selected: readonly string[], tree?: string) {
   const files = [...new Set(selected.map(file => {
     const relative = path.relative(root, path.resolve(root, file));
     if (!relative || relative.startsWith("../") || path.isAbsolute(relative)) throw new Error("lint path outside repository");
     return relative;
-  }))].filter(file => existsSync(path.join(root, file)) && statSync(path.join(root, file)).isFile());
+  }))].filter(file => tree || existsSync(path.join(root, file)) && statSync(path.join(root, file)).isFile());
   if (!files.length) return compareErrors([], []);
   const git = (args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
+  const committed = new Map<string, string>();
+  if (tree) for (const file of files) {
+    const text = git(["show", `${tree}:${file}`]);
+    if (!existsSync(path.join(root, file)) || readFileSync(path.join(root, file), "utf8") !== text) committed.set(file, text);
+  }
   // ESLint owns content/config invalidation; dependency inputs also select a
   // separate cache. Base text is always linted afresh with the same rules.
   const fingerprint = createHash("sha256").update(ESLint.version);
@@ -74,14 +80,15 @@ export async function lintChanges(root: string, base: string, selected: readonly
   console.log(cacheable
     ? "eslint: native content cache enabled; unchanged content, configuration and dependency inputs reuse head diagnostics; base text stays fresh"
     : "eslint: native content cache unavailable; linting fresh");
-  const selectedPaths = files.map(file => `./${file}`);
+  const selectedPaths = files.filter(file => !committed.has(file)).map(file => `./${file}`);
   let results: ESLint.LintResult[];
-  try { results = await eslint.lintFiles(selectedPaths); }
+  try { results = selectedPaths.length ? await eslint.lintFiles(selectedPaths) : []; }
   catch (error) {
     if (!cacheable || !["EACCES", "EROFS", "ENOSPC", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
     console.log("eslint: native cache I/O failed; repeating head lint without the cache");
     results = await new ESLint({ cwd: root, warnIgnored: false }).lintFiles(selectedPaths);
   }
+  for (const [file, text] of committed) results.push(...await eslint.lintText(text, { filePath: path.join(root, file), warnIgnored: false }));
   const head = results
     .flatMap(result => result.messages.map(message => ({ ...message, file: path.relative(root, result.filePath) })));
   try { if (existsSync(cacheLocation) && statSync(cacheLocation).size > 4 * 1024 * 1024) rmSync(cacheLocation, { force: true }); }
@@ -102,9 +109,10 @@ export async function lintChanges(root: string, base: string, selected: readonly
 
 if (import.meta.main) {
   try {
-    const [, , flag, base, ...files] = process.argv;
-    if (flag !== "--base" || !base || !files.length) throw new Error("usage: eslint-changes.ts --base <merge-base> <files...>");
-    const result = await lintChanges(process.cwd(), base, files);
+    const [, , flag, base, ...rest] = process.argv;
+    const [tree, files] = rest[0] === "--tree" ? [rest[1], rest.slice(2)] : [undefined, rest];
+    if (flag !== "--base" || !base || !files.length) throw new Error("usage: eslint-changes.ts --base <merge-base> [--tree <tree>] <files...>");
+    const result = await lintChanges(process.cwd(), base, files, tree);
     console.log(`${result.introduced.length} errors introduced by this change`);
     console.log(`${result.baseErrors} errors already on the base in files with head errors (not blocking)`);
     for (const site of result.introduced) console.error(`${site.file}:${site.line}:${site.column} ${site.ruleId ?? "parse-error"}: ${diagnosticMessage(site.message)}`);

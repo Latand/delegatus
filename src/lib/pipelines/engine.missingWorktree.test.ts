@@ -1,6 +1,6 @@
-import { expect, test, fs, path, spawn, stopFixtureProcess, realWorktreeLane, tickPipelines, loadPipelines, savePipelines, patchPipeline } from "./engine.fixture";
+import { defaultPipelinePorts, expect, test, fs, path, spawn, stopFixtureProcess, realWorktreeLane, tickPipelines, loadPipelines, savePipelines, patchPipeline } from "./engine.fixture";
 
-test.each(["deleted", "removed", "resume", "retry", "missing-ref", "held-branch", "locked", "held-at-refusal", "locked-at-refusal", "held-reappeared", "locked-reappeared", "reappeared", "reappeared-at-refusal", "symlink-reappeared", "present-dirty", "wrong-at-list", "wrong-at-first-ref", "wrong-at-second-ref", "foreign-at-refusal"] as const)(
+test.each(["deleted", "removed", "resume", "retry", "occupied", "peer", "missing-ref", "held-branch", "locked", "held-at-refusal", "locked-at-refusal", "held-reappeared", "locked-reappeared", "reappeared", "reappeared-at-refusal", "symlink-reappeared", "present-dirty", "wrong-at-list", "wrong-at-first-ref", "wrong-at-second-ref", "foreign-at-refusal"] as const)(
   "activation handles a %s lane checkout before dependency setup", async shape => {
     const f = await realWorktreeLane("missing-checkout", [
       { id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Build", next: null },
@@ -8,9 +8,11 @@ test.each(["deleted", "removed", "resume", "retry", "missing-ref", "held-branch"
     try {
       const lane = loadPipelines()[0]!;
       // An unpublished commit is newer than the last accepted stage head.
-      fs.writeFileSync(path.join(f.worktree, "retained.txt"), "unpublished work\n");
-      await f.git(f.worktree, "add", "retained.txt");
-      await f.git(f.worktree, "commit", "-m", "unpublished work");
+      if (shape !== "resume") {
+        fs.writeFileSync(path.join(f.worktree, "retained.txt"), "unpublished work\n");
+        await f.git(f.worktree, "add", "retained.txt");
+        await f.git(f.worktree, "commit", "-m", "unpublished work");
+      }
       const head = await f.git(f.repo, "rev-parse", `refs/heads/${lane.branch}`);
       // Model a persisted lane awaiting activation, after provisioning.
       const previous = lane.runs[0]!.attempts[0]!;
@@ -27,11 +29,13 @@ test.each(["deleted", "removed", "resume", "retry", "missing-ref", "held-branch"
       fs.mkdirSync(path.join(f.repo, "node_modules"));
       if (shape === "present-dirty") {
         fs.writeFileSync(path.join(f.worktree, "retained.txt"), "dirty work\n");
-      } else if (["removed", "resume", "retry", "held-branch", "missing-ref"].includes(shape)) {
+      } else if (["removed", "resume", "retry", "occupied", "peer", "held-branch", "missing-ref"].includes(shape)) {
         await f.git(f.repo, "worktree", "remove", f.worktree);
       } else {
         fs.rmSync(f.worktree, { recursive: true });
       }
+      if (shape === "occupied") fs.mkdirSync(f.worktree);
+      if (shape === "peer") await f.git(f.repo, "worktree", "add", "-b", "other-owner", f.worktree, lane.baseRef);
       const holder = path.join(f.root, "holder");
       let peerGitDir: string | undefined;
       let peerIndex: Buffer | undefined;
@@ -49,7 +53,7 @@ test.each(["deleted", "removed", "resume", "retry", "missing-ref", "held-branch"
         fs.writeFileSync(path.join(holder, "sentinel.tmp"), "peer checkout remains owned\n");
       }
       if (shape === "locked") await f.git(f.repo, "worktree", "lock", f.worktree);
-      f.h.ports.worktreePresent = dir => fs.existsSync(dir);
+      f.h.ports.worktreePresent = defaultPipelinePorts().worktreePresent;
       if (["held-at-refusal", "locked-at-refusal", "held-reappeared", "locked-reappeared", "reappeared", "reappeared-at-refusal", "symlink-reappeared", "wrong-at-list", "wrong-at-first-ref", "wrong-at-second-ref", "foreign-at-refusal"].includes(shape)) {
         const exec = f.h.ports.exec;
         let restored = false;
@@ -108,18 +112,19 @@ test.each(["deleted", "removed", "resume", "retry", "missing-ref", "held-branch"
       }
       await tickPipelines([], f.h.ports);
       const current = loadPipelines()[0]!;
-      if (["deleted", "removed", "resume", "retry", "missing-ref", "held-branch", "locked", "held-at-refusal", "locked-at-refusal", "held-reappeared", "locked-reappeared", "symlink-reappeared", "wrong-at-list", "wrong-at-first-ref", "wrong-at-second-ref", "foreign-at-refusal"].includes(shape)) {
+      if (["deleted", "occupied", "peer", "missing-ref", "held-branch", "locked", "held-at-refusal", "locked-at-refusal", "held-reappeared", "locked-reappeared", "symlink-reappeared", "wrong-at-list", "wrong-at-first-ref", "wrong-at-second-ref", "foreign-at-refusal"].includes(shape)) {
         expect(current.state).toBe("needs_decision");
         expect(current.stateDetail).toContain(`lane worktree is missing at ${f.worktree}`);
         expect(current.stateDetail).toContain(shape === "deleted" ? "restore the registered checkout"
-          : shape === "removed" || shape === "resume" || shape === "retry" ? "restore the checkout from that branch"
           : shape === "missing-ref" ? "restore the local branch"
           : shape === "locked" || shape === "locked-at-refusal" || shape === "locked-reappeared" ? "resolve the lock"
           : shape === "held-branch" || shape === "held-at-refusal" || shape === "held-reappeared" || shape === "symlink-reappeared" ? "release the branch"
           : "checkout appeared during recovery");
         expect(current.stateDetail).not.toContain("check ignored");
         expect(f.h.spawnInputs).toHaveLength(before);
-        expect(fs.existsSync(f.worktree)).toBe(shape.startsWith("wrong-") || shape === "foreign-at-refusal" || shape === "held-reappeared" || shape === "locked-reappeared" || shape === "symlink-reappeared");
+        if (shape === "occupied") expect(fs.readdirSync(f.worktree)).toEqual([]);
+        if (shape === "peer") expect(await f.git(f.worktree, "branch", "--show-current")).toBe("other-owner");
+        expect(fs.existsSync(f.worktree)).toBe(shape === "peer" || shape === "occupied" || shape.startsWith("wrong-") || shape === "foreign-at-refusal" || shape === "held-reappeared" || shape === "locked-reappeared" || shape === "symlink-reappeared");
         if (shape === "symlink-reappeared") {
           expect(fs.lstatSync(f.worktree).isSymbolicLink()).toBe(true);
           expect(peerIndex).toEqual(fs.readFileSync(path.join(peerGitDir!, "index")));
@@ -138,12 +143,14 @@ test.each(["deleted", "removed", "resume", "retry", "missing-ref", "held-branch"
         }
         if (shape === "held-branch" || shape === "held-at-refusal") expect(await f.git(holder, "rev-parse", "HEAD")).toBe(head);
       } else {
-        expect(current.stateDetail || null).toBe(null);
+        expect(current.state).toBe("running");
+        expect(current.stateDetail || null).toBe(shape === "resume" ? "resumed by operator" : null);
         expect(current.runs[0]!.attempts.at(-1)!.state).toBe("running");
         expect(f.h.spawnInputs).toHaveLength(before + 1);
         expect(await f.git(f.worktree, "branch", "--show-current")).toBe(lane.branch);
         expect(await f.git(f.worktree, "rev-parse", "HEAD")).toBe(head);
-        expect(fs.readFileSync(path.join(f.worktree, "retained.txt"), "utf8"))
+        if (shape === "resume") expect(head).toBe(lane.baseRef);
+        else expect(fs.readFileSync(path.join(f.worktree, "retained.txt"), "utf8"))
           .toBe(shape === "present-dirty" || shape === "reappeared" ? "dirty work\n" : "unpublished work\n");
         if (shape === "reappeared-at-refusal")
           expect(fs.readFileSync(path.join(f.worktree, "sentinel.tmp"), "utf8")).toBe("owned by the recreated checkout\n");
@@ -157,7 +164,7 @@ test.each(["deleted", "removed", "resume", "retry", "missing-ref", "held-branch"
   }, 30_000,
 );
 
-test.each(["identity", "ref", "listing"] as const)(
+test.each(["identity", "ref", "listing", "add", "staged-listing"] as const)(
   "pausing activation after recovery %s retains custody without dispatch", async boundary => {
     const f = await realWorktreeLane("recovery-paused", [
       { id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Build", next: null },
@@ -176,11 +183,13 @@ test.each(["identity", "ref", "listing"] as const)(
       const exec = f.h.ports.exec;
       const before = f.h.spawnInputs.length;
       let paused = false;
+      let listings = 0;
       f.h.ports.exec = async (...input) => {
         const result = await exec(...input);
         const args = input[1];
         const matches = boundary === "identity" ? args[0] === "-C" : boundary === "ref" ? args[0] === "rev-parse" && args[1] === "--verify"
-          : args[0] === "worktree" && args[1] === "list";
+          : boundary === "add" ? args[0] === "worktree" && args[1] === "add"
+          : args[0] === "worktree" && args[1] === "list" && ++listings === (boundary === "listing" ? 1 : 2);
         if (!paused && matches) {
           paused = true;
           const current = loadPipelines()[0]!;
@@ -192,6 +201,7 @@ test.each(["identity", "ref", "listing"] as const)(
       };
       await tickPipelines([], f.h.ports);
       expect(paused).toBe(true);
+      expect(await f.git(f.repo, "worktree", "list", "--porcelain")).not.toContain(".lane-recovery-");
       expect(loadPipelines()[0]!.state).toBe("paused");
       expect(f.h.spawnInputs).toHaveLength(before);
       expect(fs.existsSync(f.worktree)).toBe(false);
@@ -243,8 +253,7 @@ for (const shape of ["deleted-tip", "other-stale-registration", "other-locked-re
         if (shape !== "other-present-registration") fs.renameSync(other, parkedOther);
       }
       // A deleted directory retains its registration and must now refuse.
-      // An absent lane refuses without disturbing unavailable peers; after an
-      // external restore, retry resumes at the retained branch tip.
+      // A removed lane rebuilds without disturbing unavailable peers.
       if (shape === "deleted-tip") fs.rmSync(f.worktree, { recursive: true });
       else await f.git(f.repo, "worktree", "remove", f.worktree);
       f.h.ports.worktreePresent = dir => fs.existsSync(dir);
@@ -272,14 +281,6 @@ for (const shape of ["deleted-tip", "other-stale-registration", "other-locked-re
         expect(await f.git(f.repo, "rev-parse", `refs/heads/${lane.branch}`)).toBe(tip);
         return;
       }
-      expect(current.state).toBe("needs_decision");
-      expect(current.stateDetail).toContain("restore the checkout from that branch");
-      expect(f.h.spawnInputs).toHaveLength(before);
-      expect(fs.existsSync(f.worktree)).toBe(false);
-      expect(await f.git(f.repo, "rev-parse", `refs/heads/${lane.branch}`)).toBe(tip);
-      await f.git(f.repo, "worktree", "add", f.worktree, lane.branch);
-      expect((await patchPipeline(lane.id, { action: "retry-stage" }, f.h.ports)).error).toBeUndefined();
-      await tickPipelines([], f.h.ports);
       expect(loadPipelines()[0]!.state).toBe("running");
       expect(loadPipelines()[0]!.runs[0]!.attempts.at(-1)!.state).toBe("running");
       expect(f.h.spawnInputs).toHaveLength(before + 1);
@@ -420,7 +421,7 @@ test("independent recovery probe: registration changes owner after final ref rea
   }
 }, 30_000);
 
-// Recovery must never enter native add. Positive controls then drive real Git
+// Recovery must never run native add at the recorded path. Positive controls then drive real Git
 // through the original lstat race and the later metadata mkdir race. The latter
 // proves that ordinary add can destroy a peer's pointer and tracked work.
 test.skipIf(process.platform !== "linux" || !Bun.which("cc")).each(["removed", "deleted", "foreign-branch", "detached", "late-peer"] as const)(
@@ -499,6 +500,12 @@ int lstat64(const char *p, struct stat64 *buf) {
       f.h.ports.exec = async (...input) => {
         const args = input[1];
         if (args[0] !== "worktree" || args[1] !== "add") return exec(...input);
+        if (!args.includes(f.worktree)) {
+          // A peer wins the destination while Git prepares the private copy.
+          const result = await exec(...input);
+          fs.mkdirSync(f.worktree);
+          return result;
+        }
         const child = spawn(nativeGit, args, {
           cwd: input[2], env: { ...process.env, ...input[3], LD_PRELOAD: library,
             ...(shape === "late-peer" ? { NATIVE_METADATA_TARGET: path.join(".git", "worktrees", path.basename(f.worktree)) } : { NATIVE_TARGET: f.worktree }) },
@@ -546,8 +553,14 @@ int lstat64(const char *p, struct stat64 *buf) {
       expect(loadPipelines()[0]!.stateDetail).toContain(shape === "removed" || shape === "late-peer"
         ? "restore the checkout from that branch" : "restore the registered checkout");
       expect(f.h.spawnInputs).toHaveLength(before);
-      expect(fs.existsSync(f.worktree)).toBe(false);
-      if (shape !== "removed" && shape !== "late-peer") expect(metadata(gitDir)).toEqual(preserved);
+      if (shape === "removed" || shape === "late-peer") {
+        expect(fs.readdirSync(f.worktree)).toEqual([]);
+        expect(await f.git(f.repo, "worktree", "list", "--porcelain")).not.toContain(".lane-recovery-");
+        fs.rmdirSync(f.worktree);
+      } else {
+        expect(fs.existsSync(f.worktree)).toBe(false);
+        expect(metadata(gitDir)).toEqual(preserved);
+      }
       // This control is deliberately outside activation and only in the fixture.
       const control = await f.h.ports.exec("git", ["worktree", "add", "--", f.worktree, lane.branch], f.repo,
         undefined, { signal: new AbortController().signal });

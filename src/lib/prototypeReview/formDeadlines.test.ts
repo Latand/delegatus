@@ -19,6 +19,8 @@ import { APP_CONNECT_QUESTION } from "@/lib/forge/appConnectForm";
 import { issueReportApprovalForm, ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
 import { GET as decisionLogGET } from "@/app/api/legatus/decisions/route";
 import { POST as minePOST } from "@/app/api/legatus/decisions/[id]/mine/route";
+import { amendRevisions, cloneLegatusAnswers, clonedReview, count, resetDecisionTables } from "@/lib/decisions/decisions.fixture";
+import { legatusLogCutoff, legatusLogPage } from "@/lib/decisions/legatusLog";
 import { decisionsPOST } from "./http";
 import { prototypeWorld, type PrototypeWorld } from "./world";
 import { decidePrototype, prototypeDelivery } from "./decision";
@@ -78,7 +80,7 @@ beforeEach(async () => {
   clearSeatRoundsForTests();
   clearFormDeadlinesForTests();
   const db = new Database(path.join(STATE(), "state.sqlite"));
-  try { db.exec("DELETE FROM legatus_decision_log; DELETE FROM legatus_decision_marks;"); } finally { db.close(); }
+  try { resetDecisionTables(db); } finally { db.close(); }
   installSwitch(true);
   sent.length = 0;
   send = spyOn(prototypeDelivery, "send").mockImplementation(async decision => { sent.push(structuredClone(decision)); return { state: "sent" }; });
@@ -191,6 +193,17 @@ test("only a form Legatus can settle with recommendations alone qualifies for a 
   fs.writeFileSync(path.join(STATE(), "operator-settings.json"), "{not json");
   expect(await refusal(setDeadline(form.id, 30))).toMatchObject({ message: expect.stringContaining("switch-off") });
   expect(readFormDeadline(form.id)).toBeNull();
+});
+
+test("a question Legatus asked the operator refuses its direct answer and still takes the recommendation at its deadline", async () => {
+  const clock = fakeClock();
+  const own = await publishPrototype({ clientRequestId: "own-question", title: "Legatus asks the operator", questions }, null, { conversationId: LEGATUS }, PROJECT);
+  expect(() => decidePrototype({ kind: "legatus", conversationId: LEGATUS, authorize() {} }, null,
+    { reviewId: own.id, chosen: [], comment: "", skip: true }, world)).toThrow("Legatus cannot decide this form");
+  await setDeadline(own.id, 5);
+  clock.advance(5 * MINUTE);
+  expect(await fireFormDeadline(own.id, { ...clock.ports, deliver: async () => {} })).toBe("decided");
+  expect(findPrototypeRound(null, own.id)?.decision?.decidedBy).toMatchObject({ kind: "legatus", via: "deadline" });
 });
 
 test("a task can reuse a seat approval question ID for direct and timed recommendations", async () => {
@@ -501,6 +514,9 @@ test("the Legatus log is operator-only, newest first, bounded, marks deadline de
   expect(adopted).toEqual({ id: first.id, decidedBy: { kind: "legatus", conversationId: LEGATUS, via: "deadline" }, mine: { at: new Date(NOW + 6 * MINUTE).toISOString(), by: { kind: "operator" } } });
   clock.advance(MINUTE);
   expect(await (await mine(first.id)).json()).toEqual(adopted);
+  // The release before reads its own mark after a rollback, once per decision.
+  { using db = new Database(path.join(STATE(), "state.sqlite"));
+    expect(db.query("SELECT review_id, mine_at AS at, mine_by AS by FROM legatus_decision_marks").all()).toEqual([{ review_id: first.id, at: adopted.mine.at, by: JSON.stringify(adopted.mine.by) }]); }
   const read = (await (await log()).json()).decisions;
   expect(read.find((row: { reviewId: string }) => row.reviewId === first.id)).toMatchObject({ mine: adopted.mine, decidedBy: { kind: "legatus" } });
   expect(read.find((row: { reviewId: string }) => row.reviewId === second.id)?.mine).toBeUndefined();
@@ -510,27 +526,26 @@ test("the Legatus log is operator-only, newest first, bounded, marks deadline de
     lessons: [{ scope: "project", rule: "Ship small changes on Fridays.", why: "Rollbacks stay cheap." }] });
   const ruleId = lesson.left[0]!.id;
   using db = new Database(path.join(STATE(), "state.sqlite"));
-  db.query("UPDATE legatus_decision_log SET author = ? WHERE review_id = ?").run(JSON.stringify({ kind: "legatus", conversationId: LEGATUS, ruleId }), second.id);
+  amendRevisions(db, `cited_rule_id = '${ruleId}'`, second.id);
   expect((await (await log("?limit=1")).json()).decisions[0]).toMatchObject({ reviewId: second.id, rule: { id: ruleId, text: "Ship small changes on Fridays.", at: AT, state: "active" } });
   expect(await (await mine(second.id)).json()).toMatchObject({ rule: { id: ruleId, kept: true } });
   expect(roleMemoryCollection()!.get(`r:${ruleId}`)).toMatchObject({ keptByOperatorAt: new Date(NOW + 7 * MINUTE).toISOString() });
 
-  // Bounds: 2,000 rows, then the oldest leave; reads stop at 90 days.
-  db.query(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
-    INSERT INTO legatus_decision_log SELECT 'pr_' || printf('%032d', i), ?, project, task_id, subject, author, answers, questions
-    FROM n, legatus_decision_log WHERE review_id = ?`).run(new Date(NOW - 2 * MINUTE).toISOString(), first.id);
-  const oldest = `pr_${"1".padStart(32, "0")}`;
-  expect(await (await mine(oldest)).json()).toMatchObject({ id: oldest });
+  // Bounds: the log shows the newest 2,000 answers, and only those can be adopted; reads stop at 90 days.
+  cloneLegatusAnswers(db, 1_999, { at: new Date(NOW - 2 * MINUTE).toISOString(), project: PROJECT, conversationId: LEGATUS });
+  const shown = () => legatusLogPage(db, legatusLogCutoff(Date.now()), undefined, 5_000).length;
+  expect(shown()).toBe(2_000);
+  expect((await mine(clonedReview(1))).status).toBe(404);
+  expect(await (await mine(clonedReview(2))).json()).toMatchObject({ id: clonedReview(2) });
   const third = await seatForm("Third logged");
   await setDeadline(third.id, 5);
   clock.advance(5 * MINUTE);
   await clock.elapse();
-  expect(db.query<{ total: number }, []>("SELECT COUNT(*) AS total FROM legatus_decision_log").get()).toEqual({ total: 2000 });
+  expect(shown()).toBe(2_000);
   expect((await (await log("?limit=100")).json()).decisions[0]).toMatchObject({ reviewId: third.id });
-  // The trim took the oldest rows, the marked one among them; the next mark drops its orphan.
-  expect(db.query("SELECT 1 FROM legatus_decision_log WHERE review_id = ?").get(oldest)).toBeNull();
-  expect(await (await mine(`pr_${"2000".padStart(32, "0")}`)).json()).toMatchObject({ id: `pr_${"2000".padStart(32, "0")}` });
-  expect(db.query<{ total: number }, []>("SELECT COUNT(*) AS total FROM legatus_decision_marks WHERE review_id NOT IN (SELECT review_id FROM legatus_decision_log)").get()).toEqual({ total: 0 });
+  expect((await mine(clonedReview(2))).status).toBe(404);
+  // The table keeps what the log no longer shows.
+  expect(db.query("SELECT source FROM operator_decision_revisions WHERE decision_id = ? ORDER BY answered_at").all(`form:${clonedReview(2)}/place`)).toEqual([{ source: "form" }, { source: "adoption" }]);
   setSystemTime(new Date(NOW + 91 * 24 * 60 * MINUTE));
   expect(await (await log()).json()).toEqual({ decisions: [], nextBefore: null });
 });
@@ -558,8 +573,9 @@ test("the Legatus log names the card, says whether Legatus took the recommended 
 
   // A logged choice that is not the form's recommendation never reads as one.
   using db = new Database(path.join(STATE(), "state.sqlite"));
-  db.query("UPDATE legatus_decision_log SET answers = ? WHERE review_id = ?").run(JSON.stringify([
-    { questionId: "place", options: [1] }, { questionId: "scope", options: [0, 1] }, { questionId: "timing", options: [] }]), seat.id);
+  amendRevisions(db, `choice_json = '["New window"]'`, seat.id, "place");
+  amendRevisions(db, `choice_json = '["Desktop","Phone"]'`, seat.id, "scope");
+  amendRevisions(db, "choice_json = '[]'", seat.id, "timing");
   expect((await row(seat.id)).chosen).toMatchObject([{ labels: ["New window"], recommended: false }, { labels: ["Desktop", "Phone"], recommended: false },
     { labels: [], recommended: false }]);
 
@@ -746,7 +762,7 @@ test("a switch write from another process lands wholly before or after the timer
   expect(await refusalOf(restore(restoreForm.id))).toMatchObject({ status: 409, message: expect.stringContaining("switch-off") });
 });
 
-test("the decision log and «It's mine» share one 90-day window, and a quiet installation drops expired rows and their marks", async () => {
+test("the decision log and «It's mine» share one 90-day window, and the table keeps the answer and its adoption after it", async () => {
   const clock = fakeClock();
   const form = await seatForm("Retained");
   await setDeadline(form.id, 5);
@@ -758,27 +774,33 @@ test("the decision log and «It's mine» share one 90-day window, and a quiet in
   const mine = (id: string) => minePOST(operatorGET(`/api/legatus/decisions/${id}/mine`, "POST"), { params: Promise.resolve({ id }) });
   const DAYS_90 = 90 * 24 * 60 * MINUTE;
   using db = new Database(path.join(STATE(), "state.sqlite"));
-  const rows = () => db.query<{ log: number; marks: number }, []>("SELECT (SELECT COUNT(*) FROM legatus_decision_log) AS log, (SELECT COUNT(*) FROM legatus_decision_marks) AS marks").get();
+  const kept = () => count(db, "operator_decision_revisions");
 
   // At the cutoff both still answer.
   setSystemTime(new Date(Date.parse(decidedAt) + DAYS_90));
   expect(await log()).toEqual([form.id]);
   expect((await mine(form.id)).status).toBe(200);
-  expect(rows()).toEqual({ log: 1, marks: 1 });
-  // One millisecond later both refuse, and the adoption attempt drops the row and its mark.
+  expect(kept()).toBe(2 * questions.length);
+  // One millisecond later both refuse, and nothing is removed.
   setSystemTime(new Date(Date.parse(decidedAt) + DAYS_90 + 1));
   expect(await log()).toEqual([]);
   expect((await mine(form.id)).status).toBe(404);
-  expect(rows()).toEqual({ log: 0, marks: 0 });
+  expect(kept()).toBe(2 * questions.length);
+});
 
-  // With no decision and no adoption after it, the clock's hourly pass drops an expired row and its mark.
-  db.query("INSERT INTO legatus_decision_log SELECT 'pr_' || printf('%032d', 1), ?, 'p', NULL, 's', '{\"kind\":\"legatus\",\"conversationId\":\"c\"}', '[]', '[]'").run(new Date(NOW).toISOString());
-  db.query("INSERT INTO legatus_decision_marks VALUES (?, ?, ?)").run(`pr_${"1".padStart(32, "0")}`, AT, JSON.stringify({ kind: "operator" }));
-  await resetFormDeadlineClockForTests();
-  installSwitch(false);
-  const quiet = fakeClock();
-  quiet.advance(DAYS_90 + MINUTE);
-  startFormDeadlineClock(quiet.ports);
-  expect(await quiet.elapse()).toEqual([]);
-  expect(rows()).toEqual({ log: 0, marks: 0 });
+test("an answer the operator already replaced has nothing of Legatus's left to adopt", async () => {
+  const clock = fakeClock();
+  const form = await seatForm("Replaced before adoption");
+  await setDeadline(form.id, 5);
+  startFormDeadlineClock(clock.ports);
+  clock.advance(5 * MINUTE);
+  await clock.elapse();
+  clock.advance(MINUTE);
+  expect((await operatorPOST({ project: PROJECT, reviewId: form.id, chosen: [], comment: "",
+    answers: questions.map(question => ({ questionId: question.id, options: [1] })) })).status).toBe(200);
+  clock.advance(MINUTE);
+  const response = await minePOST(operatorGET(`/api/legatus/decisions/${form.id}/mine`, "POST"), { params: Promise.resolve({ id: form.id }) });
+  expect(response.status).toBe(409);
+  using db = new Database(path.join(STATE(), "state.sqlite"));
+  expect(db.query("SELECT 1 FROM operator_decision_revisions WHERE source = 'adoption'").all()).toEqual([]);
 });

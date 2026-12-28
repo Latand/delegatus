@@ -78,6 +78,13 @@ const portMethodIdentities = new WeakMap<object, object>();
 /** Identity for caches and executor selection; dispatch still uses the guarded port. */
 export const operationPortIdentity = (method: object): object => portMethodIdentities.get(method) ?? method;
 
+/** Wrap one port method for a caller; caches keyed by its identity still see the original. */
+export function observedPortMethod<A extends unknown[], R>(value: (...args: A) => R, observe: () => void): (...args: A) => R {
+  const method = (...args: A) => { observe(); return value(...args); };
+  portMethodIdentities.set(method, operationPortIdentity(value));
+  return method;
+}
+
 /** Preserve synchronous ports and stable function identities on each proxy. */
 export function leasedOperationPorts<T extends object>(ports: T): T {
   if (!context.getStore()) return ports;

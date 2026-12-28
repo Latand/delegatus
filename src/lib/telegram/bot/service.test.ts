@@ -758,6 +758,69 @@ test("MP4 uses video rights and streams with the same caption and receipt across
   expect(transport.callsOf("sendDocument")).toHaveLength(0);
 });
 
+test.each([
+  ["a video", "clip.mp4", "sendVideo", { video: { file_id: "v" } }, "video"],
+  ["a document", "clip.mp4", "sendVideo", { document: { file_id: "d" } }, "document"],
+  ["an animation, which also carries document", "clip.mp4", "sendVideo", { animation: { file_id: "a" }, document: { file_id: "a" } }, "animation"],
+  ["nothing named", "clip.mp4", "sendVideo", {}, "video"],
+  ["a document", "summary.pdf", "sendDocument", { document: { file_id: "d" } }, "document"],
+  ["a video", "summary.pdf", "sendDocument", { video: { file_id: "v" } }, "video"],
+  ["nothing named", "summary.pdf", "sendDocument", {}, "document"],
+] as const)("a file that came back as %s (%s by %s) reads back under that kind", async (_label, name, method, media, kind) => {
+  await allowedTeam();
+  const file = documentFile(path.join(HANDOFF, name), method === "sendVideo" ? mp4 : "%PDF-1.7\n%fixture\n");
+  transport.script(method, ok({ message_id: 95, date: T0 + 100, ...media }));
+  await sendDocument({ path: file });
+  expect(service.readMessages({ chat: "team-reports" }).messages[0]).toMatchObject({ messageId: 95, direction: "out", kind, filename: name });
+});
+
+test("an MP4 stored as a document before this rule stays readable and unchanged", async () => {
+  await allowedTeam();
+  const store = productionTelegramBotDependencies().openStore();
+  try {
+    store.claimSend("document:conversation_writer", "earlier", String(TEAM.id), NOW);
+    store.completeSend({ callerKey: "document:conversation_writer", clientRequestId: "earlier", chatId: String(TEAM.id), conversationId: "conversation_writer", now: NOW,
+      sent: [{ messageId: 60, date: T0 + 50, text: null, replyToMessageId: null, topicId: null, kind: "document", filename: "earlier.mp4" }] });
+  } finally { store.close(); }
+  transport.script("sendVideo", ok({ message_id: 95, date: T0 + 100, video: { file_id: "v" } }));
+  const file = documentFile(path.join(HANDOFF, "clip.mp4"), mp4);
+  await sendDocument({ path: file });
+  expect(await service.sendDocument({ conversationId: "conversation_writer", clientRequestId: "earlier", chat: "team-reports", document: { path: file } }))
+    .toMatchObject({ alreadySent: true, messageIds: [60] });
+  expect(service.readMessages({ chat: "team-reports" }).messages.slice(0, 2)).toMatchObject([
+    { messageId: 95, kind: "video", filename: "clip.mp4" }, { messageId: 60, kind: "document", filename: "earlier.mp4" }]);
+});
+
+test("a photo and each album item read back as what Telegram made of them", async () => {
+  await allowedTeam();
+  const image = { path: await validImage("made-of.jpg", "jpeg"), caption: "" };
+  const send = (clientRequestId: string, count: number) => service.sendMedia({ conversationId: "conversation_writer", clientRequestId, chat: "team-reports", images: Array(count).fill(image) });
+  transport.script("sendPhoto", ok({ message_id: 70, date: T0 + 100, photo: [{ file_id: "p" }] }), ok({ message_id: 71, date: T0 + 101, document: { file_id: "d" } }));
+  await send("as-photo", 1);
+  await send("as-document", 1);
+  transport.script("sendMediaGroup", ok([{ message_id: 72, date: T0 + 102, photo: [{ file_id: "p" }] },
+    { message_id: 73, date: T0 + 103, document: { file_id: "d" } }, { message_id: 74, date: T0 + 104 }]));
+  await send("album", 3);
+  expect(service.readMessages({ chat: "team-reports" }).messages.slice(0, 5).map(message => [message.messageId, message.kind]))
+    .toEqual([[74, "photo"], [73, "document"], [72, "photo"], [71, "document"], [70, "photo"]]);
+});
+
+test("a retried legacy media claim that came back as a document stays apart from a text under the same key", async () => {
+  await allowedTeam();
+  const store = productionTelegramBotDependencies().openStore();
+  try {
+    store.claimSend("conversation_writer", "media:legacy", String(TEAM.id), NOW);
+    store.failSend("conversation_writer", "media:legacy", "telegram_failed", []);
+  } finally { store.close(); }
+  transport.script("sendPhoto", ok({ message_id: 80, date: T0 + 100, document: { file_id: "d" } }));
+  const photo = { conversationId: "conversation_writer", clientRequestId: "legacy", chat: "team-reports", images: [{ path: await validImage("legacy.jpg", "jpeg"), caption: "" }] };
+  expect(await service.sendMedia(photo)).toMatchObject({ messageIds: [80], alreadySent: false });
+  transport.script("sendMessage", ok({ message_id: 81, date: T0 + 101 }));
+  expect(await service.send({ conversationId: "conversation_writer", clientRequestId: "media:legacy", chat: "team-reports", text: "x" }))
+    .toMatchObject({ messageIds: [81], alreadySent: false });
+  expect(await service.sendMedia(photo)).toMatchObject({ messageIds: [80], alreadySent: true });
+});
+
 test("MP4 requires a signature and matching type, keeps caption guards and skips the text scan up to 20 MiB", async () => {
   await allowedTeam();
   const file = documentFile(path.join(HANDOFF, "clip.mp4"), "ftyp in the wrong position");

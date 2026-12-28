@@ -192,7 +192,9 @@ function writeMirror(sessions: Iterable<StoredViewSession>, now: number): void {
     sessions: [...sessions],
   };
   try {
-    writeJsonDurably(presenceFile(), file);
+    // No disk sync: every browser heartbeat rewrites this mirror, sessions
+    // expire within minutes, and the reader discards a torn file.
+    writeJsonDurably(presenceFile(), file, { sync: false });
   } catch {
     /* A presence mirror that cannot be written must never fail the heartbeat
        the operator's browser is sending, nor the snapshot someone is reading.

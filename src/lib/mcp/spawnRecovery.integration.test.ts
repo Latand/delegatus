@@ -15,6 +15,10 @@ import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { executeSpawnRequest, fenceSpawnAdmissionRejection, type SpawnCommandDependencies } from "@/lib/agent/spawnCommand";
 import { AccountAdmissionChangedError } from "@/lib/accounts/accountMutation";
 import { resolveSpawnLineage } from "@/lib/agent/spawnParent";
+import { classifySpawnResponse } from "@/components/draftSpawn";
+import { soloBrowserSession } from "@/lib/agent/operatorSession";
+import { executeOrchestratorSeatRequest } from "@/lib/orchestrator/seatCommand";
+import { orchestratorSeatFor } from "@/lib/orchestrator/seats";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { projectForCwd } from "@/lib/scanner/describe";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -932,5 +936,98 @@ test("the account-change fence refuses a late reservation, and a reservation tha
     expect(readSpawnAdmissionFence(admittedKey)).toBeNull();
   } finally {
     harness.close();
+  }
+});
+
+test.each([undefined, "builder"])("a launch refused for a broken .git answers not executed with the repair, and a retry after it launches (role=%p)", async (role) => {
+  const harness = accountChangeHarness(`broken-git-${role ?? "plain"}`);
+  try {
+    harness.state.accountChanged = false;
+    const args = { ...harness.args, ...(role ? { role } : {}) };
+    const gitDir = path.join(args.cwd, ".git");
+    fs.mkdirSync(path.join(gitDir, "refs", "heads"), { recursive: true });
+    fs.writeFileSync(path.join(gitDir, "refs", "heads", "main"), "a".repeat(40));
+    const refused = await harness.live.callTool("spawn_agent", args);
+    expect(refused).toMatchObject({
+      ok: false, code: "not_executed", retryable: true, replayed: false,
+      details: { outcome: "not-executed", evidence: "spawn-admission-fence", nextAction: "new-request-permitted" },
+    });
+    expect(JSON.stringify(refused)).toContain(`mv '${gitDir}' '${args.cwd}.git-backup'`);
+    expect(JSON.stringify(refused)).not.toContain("execution remains possible");
+    expect(harness.registry.readOnlySnapshot().receipts).toEqual({});
+    expect(await harness.live.callTool("spawn_agent", { ...args, recoveryOnly: true })).toMatchObject({ code: "not_executed", replayed: true });
+    expect(harness.state).toMatchObject({ dispatches: 1, launches: 0 });
+
+    // The refused request arriving late reserves nothing, even once repaired.
+    fs.rmSync(path.join(gitDir, "refs", "heads", "main"));
+    const late = await executeSpawnRequest(new NextRequest("http://127.0.0.1:8898/api/spawn", {
+      method: "POST", headers: harness.dispatched[0]!.headers, body: harness.dispatched[0]!.body,
+    }), harness.dependencies);
+    expect(late.status).toBe(422);
+    expect(harness.registry.readOnlySnapshot().receipts).toEqual({});
+
+    // The folder now holds an unfinished .git, which a new request launches in.
+    expect(await harness.live.callTool("spawn_agent", { ...args, clientRequestId: `broken-git-retry-${role ?? "plain"}` }))
+      .toMatchObject({ ok: true, replayed: false });
+    expect(Object.keys(harness.registry.readOnlySnapshot().receipts)).toHaveLength(1);
+  } finally {
+    harness.close();
+  }
+});
+
+test("a caller that replays its own attempt key keeps the key after a broken .git refusal", async () => {
+  const cwd = fs.mkdtempSync(path.join(sandbox, "broken-git-replay-"));
+  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  try {
+    fs.writeFileSync(path.join(cwd, ".git"), "gitdir: /nonexistent/worktrees/gone\n");
+    const body = { engine: "codex", cwd, prompt: "Inspect the export result", title: "Export result review", clientAttemptId: "broken_git_direct_replay" };
+    const refused = await executeSpawnRequest(routeRequest("/api/spawn", body), spawnDependencies(registry, cwd));
+    expect(refused.status).toBe(422);
+    const answer = await refused.json();
+    expect(answer.error).toContain(cwd);
+    // The new-agent card keeps its draft and offers the launch again.
+    expect(classifySpawnResponse(refused.status, refused.ok, answer)).toEqual({ kind: "failed-preflight", message: answer.error });
+    expect(readSpawnAdmissionFence(body.clientAttemptId)).toBeNull();
+    fs.rmSync(path.join(cwd, ".git"));
+    expect((await executeSpawnRequest(routeRequest("/api/spawn", body), spawnDependencies(registry, cwd))).status).toBe(202);
+  } finally {
+    registry.close();
+  }
+});
+
+test("a seat launches in a folder with an unfinished .git, and a broken one is refused as not started", async () => {
+  const cwd = fs.mkdtempSync(path.join(sandbox, "seat-git-"));
+  const registry = new AgentRegistry(path.join(sandbox, "seat-git-registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const designate = (project: string, clientRequestId: string) => executeOrchestratorSeatRequest(
+    { project, mandate: "Run the board.", clientRequestId, engine: "claude", model: "opus", cwd },
+    {
+      resolveProject: name => ({ project: name, displayName: name }),
+      spawn: async body => {
+        const response = await executeSpawnRequest(new NextRequest("http://127.0.0.1/api/spawn", {
+          method: "POST", headers: { origin: "http://127.0.0.1", host: "127.0.0.1", "sec-fetch-site": "same-origin",
+            cookie: `llv_operator=${soloBrowserSession()}`, "content-type": "application/json" }, body: JSON.stringify(body),
+        }), spawnDependencies(registry, cwd));
+        return { status: response.status, body: await response.json() };
+      },
+      deliver: async () => ({ ok: true, outcome: "delivered" }), conversationTarget: () => null,
+      summarizeHandoffs: async () => ({ kind: "fallback", reason: "unavailable" }),
+      launchSettlement: () => ({ kind: "unknown" }), stampRegistryIdentity: () => {},
+      runtimeIdentity: () => ({ engine: "claude", model: "opus" }), resolvedConversation: () => null,
+      now: () => "2026-12-24T09:00:00.000Z",
+    });
+  try {
+    const ref = path.join(cwd, ".git", "refs", "heads", "main");
+    fs.mkdirSync(path.dirname(ref), { recursive: true });
+    fs.writeFileSync(ref, "a".repeat(40));
+    expect(await designate("broken-git", "seat_broken_git"))
+      .toMatchObject({ status: 422, body: { admission: "refused", error: expect.stringContaining(`mv '${path.join(cwd, ".git")}'`) } });
+    expect(registry.readOnlySnapshot().receipts).toEqual({});
+
+    fs.rmSync(ref);
+    expect((await designate("unfinished-git", "seat_unfinished_git")).status).toBe(202);
+    expect(orchestratorSeatFor("unfinished-git").active?.conversationId)
+      .toBe(registry.spawnReceiptForClientAttempt("seat_unfinished_git")!.conversationId);
+  } finally {
+    registry.close();
   }
 });

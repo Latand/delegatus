@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import type { FileEntry } from "@/lib/types";
 
-import { FeedItem } from "./FeedItem";
+import { TimelineItem } from "@/components/feed/timeline/Timeline";
 import { buildFeed } from "./parse";
 
 const codexFile = {
@@ -13,7 +13,7 @@ const codexFile = {
   activity: "recent",
 } as FileEntry;
 
-test("the canonical voice persona developer item is first and renders through the system card", () => {
+test("the canonical voice persona developer item is first and renders as one closed system line", () => {
   const persona = "Your name is Alik. Speak the operator's language.";
   const lines = [
     JSON.stringify({
@@ -44,9 +44,10 @@ test("the canonical voice persona developer item is first and renders through th
 
   const first = feed.items[0];
   if (!first) throw new Error("voice persona feed item missing");
-  const html = renderToStaticMarkup(<FeedItem item={first} />);
-  expect(html).toContain("<details");
+  const html = renderToStaticMarkup(<TimelineItem item={first} />);
+  /* One closed line that names it; never the operator's own words. */
+  expect(html).toContain('data-notice="system"');
+  expect(html).toContain('aria-expanded="false"');
   expect(html).toContain("developer");
-  expect(html).toContain("Your name is Alik.");
-  expect(html).toContain("Speak the operator&#x27;s language.");
+  expect(html).not.toContain("data-user-bubble");
 });

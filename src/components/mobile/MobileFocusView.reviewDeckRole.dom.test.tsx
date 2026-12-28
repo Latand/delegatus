@@ -14,7 +14,7 @@ import type { MobileScreen } from "@/components/mobile/mobileNav";
 /*
  * Role avatars on the phone (docs/design/role-avatars.md §10): a review deck's
  * bar wears the reviewer's costume, and so must every answer under it. The deck
- * body is replaced by a stand-in that draws one real FeedItem answer, so what
+ * body is replaced by a stand-in that draws one real timeline answer, so what
  * this checks is the role scope MobileFocusView hands the deck.
  */
 
@@ -30,10 +30,10 @@ mock.module("@/hooks/useRuntime", () => ({
 }));
 
 const normalize = (query: string) => String(query).replace(/\s+/g, "");
-const { FeedItem } = await import("@/components/feed/FeedItem");
+const { TimelineItem } = await import("@/components/feed/timeline/Timeline");
 mock.module("@/components/flows/RoundDeck", () => ({
   RoundDeck: () => (
-    <FeedItem item={{ kind: "prose", ts: "2026-09-02T13:43:07Z", engine: "claude", text: "Round one reads clean." } as never} />
+    <TimelineItem item={{ kind: "prose", ts: "2026-09-02T13:43:07Z", engine: "claude", text: "Round one reads clean." } as never} />
   ),
 }));
 
@@ -173,7 +173,7 @@ test("the review deck's answers wear the reviewer's costume under the bar's (rol
   await settle();
 
   expect(dom.document.querySelector('[data-mobile2-open="switch"] [data-role-avatar="reviewer"]')).not.toBeNull();
-  const answers = [...dom.document.querySelectorAll("[data-mobile-message-header]")];
+  const answers = [...dom.document.querySelectorAll("[data-answer]")];
   expect(answers.length).toBeGreaterThan(0);
   for (const header of answers) {
     const avatar = header.querySelector('[data-role-avatar="reviewer"]');

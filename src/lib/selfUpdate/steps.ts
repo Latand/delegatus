@@ -219,6 +219,14 @@ export function releaseBuilt(dir: string, sha: string): boolean {
   return builtRevision(dir) === sha && existsSync(join(dir, ".next", "BUILD_ID"));
 }
 
+/** Whether a deploy from `checkout` made this release: the directory is named by
+ * the commit it holds, and the checkout's own registration and the release's
+ * pointer name each other. */
+export async function releaseRegisteredBy(dir: string, sha: string, checkout: string, git: typeof runGit = runGit): Promise<boolean> {
+  try { return basename(dir) === sha.slice(0, 12) && (await releaseIdentity(dir, checkout, git)).sha === sha; }
+  catch { return false; }
+}
+
 /** Restore only missing tracked paths left by an interrupted removal. */
 export async function prepareExistingRelease(dir: string, checkout?: string, git: typeof runGit = runGit, signal?: AbortSignal): Promise<string | null> {
   signal?.throwIfAborted();

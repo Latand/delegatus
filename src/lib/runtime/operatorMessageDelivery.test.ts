@@ -13,7 +13,7 @@ import { runtimeJournalPath } from "./deploymentLedger";
 import { composeBatch } from "./inboxBatch";
 import { operatorMessageDelivery } from "./operatorMessageDelivery";
 import { SEND_LOST_REASON } from "./sendSettlement";
-import { structuredContent } from "./structuredContent";
+import { structuredContent, structuredContentDigest } from "./structuredContent";
 
 const at = "2026-12-10T12:00:00Z";
 const input = structuredContent("Check the queue", []);
@@ -182,6 +182,18 @@ test("both lookups survive reservation compaction and reopening, deny mismatches
   })).toMatchObject([{ state: "unknown" }]);
 });
 
+test("the text read answers an agent's whole message, and nothing for an operation it does not know", async () => {
+  const { id: conversationId } = registry.ensureConversation("claude", history, null);
+  const words = "A long report. ".repeat(40);
+  const held = registry.holdDelivery(conversationId, words, "key-agent", "text", [], structuredContentDigest({ text: words, images: [] }), {
+    operationId: "from-agent", origin: { kind: "agent" }, policy: "queue",
+  });
+  registry.recordDeliveryOutcome(held.id, "failed", "fixture receipt unreadable", "unverified");
+  const texts = async (params: string) => (await (await get(params)).json()).texts;
+  expect(await texts("operationId=from-agent&operationId=unrecorded&text=1")).toEqual([{ operationId: "from-agent", text: words }]);
+  expect(await texts("operationId=from-agent")).toBeUndefined();
+});
+
 test("only an actual admission refusal or a closed pristine journal effect proves loss", async () => {
   const journal = new RuntimeJournal(runtimeJournalPath(), { structuredHosts: true, now: () => Date.parse(at) });
   const admit = (id: string) => {
@@ -197,6 +209,18 @@ test("only an actual admission refusal or a closed pristine journal effect prove
       sessionKey: { engine: "codex", sessionId }, hostKind: "codex-app-server", host: "hosted", turn: "idle",
       activeTurnId: null, provenance: "structured",
     } });
+    for (const id of ["waiting", "claimed"]) {
+      admit(id);
+      if (id === "waiting") {
+        journal.transitionOperation(id, "queued", { reason: "input-window-full" }, { fromStatuses: ["queued"] });
+      } else {
+        journal.transitionOperation(id, "delivering");
+      }
+      journal.transitionOperation(id, "failed", { reason: SEND_LOST_REASON });
+    }
+    expect(await read("waiting", "claimed")).toMatchObject([
+      { state: "lost", proof: "journal-fence" }, { state: "unknown" },
+    ]);
     for (const id of ["first", "second", "raced", "late"]) {
       admit(id);
       if (id === "raced" || id === "late") {

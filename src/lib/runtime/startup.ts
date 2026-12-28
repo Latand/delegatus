@@ -18,6 +18,7 @@ import { ORPHAN_FOLLOW_UP_DELAYS_MS, surfaceOrphanedHosts, orphanedHostAlarmKeys
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
+import { launchedWorkerFromRecords } from "@/lib/agent/launchedWorker";
 import { operatorDecisionFormsRequired } from "@/lib/orchestrator/operatorDecisionForms";
 import { learnedRulesForLaunchProfile, memoryStartIdentity, roleMemoryProfileForIdentity } from "@/lib/memory/roleLaunch";
 import type { MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
@@ -96,14 +97,18 @@ import { STRUCTURED_DELIVERY_TIMING } from "./structuredDeliveryQueue";
 import { delegatusOriginForRecipient } from "./agentMessageAuthor";
 import { claudeHostLaunchPaths, materializeOwnedStructuredHostAccess, tempOwnerForConversation, recoverPendingStructuredSpawns, structuredHostAccessPolicy, structuredHostCell, prepareDiskCleanerHost } from "./structuredSpawn";
 import { backgroundWorkAwaitedAtCut, conversationTurnLiveness, engineRecordSince, hostTurnReading, readTranscriptEvidence, restartCutDecision, transcriptCutEvidenceFromRecords, transcriptEvidenceFromRecords, type EngineRecordState, type TranscriptCutEvidence, type TranscriptEventKind, type TurnLivenessDependencies } from "./liveness";
-import { hostTurnRecordIdentity, hostTurnRecordModifiedAt, readHostTurnRecord } from "./eventStore";
-import { holdRestartCutRow, releaseRestartCutRow, setRestartCutHeldRows } from "./restartCutHold";
+import { drainRuntimeEventSyncs, hostTurnRecordIdentity, hostTurnRecordModifiedAt, readHostTurnRecord } from "./eventStore";
+import type { CutIdentity } from "@/lib/selfUpdate/protectedWorkInventory";
+import { holdRestartCutRow, recordRestartCutRecognition, releaseRestartCutRow, setRestartCutHeldRows } from "./restartCutHold";
 import { markStructuredHostStartupProgress, type StructuredHostStartupPhase } from "./startupStatus";
 import { startupDiagnostic } from "../startupDiagnostics";
 import { launchServiceTier } from "./codexTurnProfile";
-import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH } from "./telegramConnectorEnv";
+import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, type TelegramGrantCheck } from "./telegramConnectorEnv";
+import { carryCutTurn, telegramWithheld, turnHasTeammateInput } from "./telegramAuthority";
 import {
+  interruptionBackgroundDescriptions,
   interruptionContinuationText,
+  ORPHAN_STOP_BOUNDARY,
   interruptionObligationDirectory,
   interruptionObligationStore,
   InterruptionJournalBusyError,
@@ -131,7 +136,9 @@ let retryAdoptedHosts: AdoptedStructuredHost[] = [];
 let deferredAdoptionLogged = false;
 type RecipientStartupAuthority = Required<Pick<import("./structuredRecovery").StructuredRecoveryRequest,
   "admissionGuard" | "authorityGuard" | "acceptSuccessorClaim">> & {
-    refreshForRetry: () => Promise<void>;
+    /** Renews a refused proof once the startup pass has moved on, or at
+        once with `force` while that pass is stuck. */
+    refreshForRetry: (options?: { force?: boolean }) => Promise<void>;
   };
 type StartupPassState = {
   restartCutObservations?: Map<string, { owner: string; at: number; transcript: string; workAt: number | null }>;
@@ -1286,6 +1293,9 @@ function interruptionObligationDischarge(
   /* A stage's cut is its controller's to answer with one fresh attempt,
      whoever recorded it: a continuation would resume the attempt it replaces. */
   if (interruptionStageOf(snapshot.memberships, conversationId)) return STAGE_CUT_RESOLUTION;
+  /* This one reports work that was cut; a letter delivered since says nothing
+     about it. */
+  if (obligation.boundary === ORPHAN_STOP_BOUNDARY) return null;
   /* The conversation's deliveries by index, under every id that resolves to
      it; walking every retained delivery per obligation held the event loop
      for most of a second each (#2761). */
@@ -1416,7 +1426,7 @@ function dischargeInterruptionObligations(
  * replay after an unknown outcome, and a successor boot all converge on one
  * reservation; the queue answers a repeat with the delivery it already made.
  */
-async function deliverInterruptionContinuations(
+export async function deliverInterruptionContinuations(
   registry: AgentRegistry,
   client: RuntimeHostClient,
   admit: StartupInterruptionAdmission,
@@ -1487,15 +1497,18 @@ async function deliverInterruptionContinuations(
     const conversation = snapshot.conversations[registry.canonicalConversationId(obligation.conversationId)];
     const generation = conversation?.generations.at(-1);
     if (!conversation || !generation) return;
+    const teammate = carryCutTurn(id => registry.conversation(id as ViewerConversationId), conversation.id, obligation.id);
     const result = await enqueueStructuredMessage({
       path: generation.path,
       conversationId: conversation.id,
       clientMessageId: obligation.id,
-      text: interruptionContinuationText(obligation, checkout?.batch ? path.join(checkout.batch.directory, "tmp") : undefined),
+      text: interruptionContinuationText(obligation, checkout?.batch ? path.join(checkout.batch.directory, "tmp") : undefined,
+        await interruptionBackgroundDescriptions(obligation)),
       ...(checkout && merger ? { operationId: checkoutMergerOperationId(checkout), policy: "queue" as const,
         ...(checkout.admissionProof === "fresh-cut-v1" ? { freshCheckoutCutAdmission: true as const } : {}) } : {}),
       images: [],
-      origin: delegatusOriginForRecipient(snapshot, conversation.id, RECOVERY_NOTICE_ORIGIN.role ?? "runtime-host"),
+      origin: { ...delegatusOriginForRecipient(snapshot, conversation.id, RECOVERY_NOTICE_ORIGIN.role ?? "runtime-host"),
+        ...(teammate ? { teammate: true as const } : {}) },
       admissionGuard: checkoutAuthority,
       recoveryAuthorityGuard: checkoutAuthority,
     }, {
@@ -1669,6 +1682,11 @@ async function rowsTheNudgeNeverAnswers(
   return answered;
 }
 
+function codexTurnInterrupted(conversation: RegistryFile["conversations"][string], entry: AgentRegistryEntry | undefined, running: boolean): boolean {
+  return conversation.turn.state === "busy"
+    || (conversation.turn.state === "unknown" && (Boolean(entry?.structuredHost?.activeTurnRef) || running));
+}
+
 function interruptedCodexContinuationOperationId(sessionId: string, claimEpoch: number): string {
   return `${INTERRUPTED_CODEX_CONTINUATION_OPERATION_PREFIX}-${sessionId}-${claimEpoch}`;
 }
@@ -1695,10 +1713,8 @@ async function interruptedCodexConversations(
        inherited from whoever wrote it last, so it says that just as loudly for
        a turn that ended hours ago (#1281). No current evidence, no nudge. */
     if (unreadableTranscriptHostKeys.has(sessionKeyId(key))) return [];
-    const interrupted = conversation.turn.state === "busy"
-      || (conversation.turn.state === "unknown"
-        && (Boolean(entry?.structuredHost?.activeTurnRef)
-          || runtimeRunningConversationIds.has(resolveConversationAlias(snapshot, conversation.id))));
+    const interrupted = codexTurnInterrupted(conversation, entry,
+      runtimeRunningConversationIds.has(resolveConversationAlias(snapshot, conversation.id)));
     return interrupted && entry?.structuredHost && shouldAdopt(entry)
       ? [[sessionKeyId(key), conversation.id] as const]
       : [];
@@ -1740,7 +1756,8 @@ async function enqueueInterruptedCodexContinuations(
       const entry = startupHostSnapshot(registry, item.key).entries[key];
       if (!entry) throw new Error(`adopted Codex registry row disappeared: ${key}`);
       const operationId = interruptedCodexContinuationOperationId(item.key.sessionId, entry.claimEpoch);
-      const origin = delegatusOriginForRecipient(registry.livenessConversationSnapshot(conversationId), conversationId, RECOVERY_NOTICE_ORIGIN.role ?? "runtime-host");
+      const origin = { ...delegatusOriginForRecipient(registry.livenessConversationSnapshot(conversationId), conversationId, RECOVERY_NOTICE_ORIGIN.role ?? "runtime-host"),
+        ...(turnHasTeammateInput(id => registry.conversation(id as ViewerConversationId), conversationId) ? { teammate: true as const } : {}) };
       const existing = existingByKey.get(key);
       if (existing) {
         if (existing.receipt.status === "failed" || existing.receipt.status === "rejected") {
@@ -3097,7 +3114,9 @@ export async function pipelineStartupTargetDeferred(registry: AgentRegistry, id:
 }
 
 export interface StructuredStartupDependencies {
-  deploymentHandoff?: { onCut: (cut: InterruptionObligation) => void; close: (complete: boolean) => void };
+  /** The deployment this process succeeds. It is sealed once every row has been
+      asked for its cut; a row still undecided is named on its own. */
+  deploymentHandoff?: { onCut: (cut: InterruptionObligation) => void; onUnresolved: (row: CutIdentity) => void; close: (complete: boolean) => void };
   signal?: AbortSignal;
   /** Release retirement stops at awaited phase boundaries. */
   assertActive?: () => void;
@@ -3142,11 +3161,17 @@ export interface StructuredStartupDependencies {
  * launch's whole wait, and a grant withdrawn inside that wait refuses the
  * start the way it does on every other launch.
  */
-export function startupTelegramGrantCheck(registry: Pick<AgentRegistry, "readOnlySnapshot"> & Partial<Pick<AgentRegistry, "startupHostSnapshot">>, entry: AgentRegistryEntry): (() => void) | undefined {
+export function startupTelegramGrantCheck(registry: Pick<AgentRegistry, "readOnlySnapshot"> & Partial<Pick<AgentRegistry, "startupHostSnapshot" | "conversation">>, entry: AgentRegistryEntry, conversationId?: string, resumesTurn = false): TelegramGrantCheck | undefined {
   if (!entry.launchProfile?.mcpServers.includes("telegram")) return undefined;
+  const lookup = (id: string) => registry.conversation?.(id as ViewerConversationId) ?? null;
   return () => {
     const current = (registry.startupHostSnapshot?.(entry.key) ?? registry.readOnlySnapshot()).entries[sessionKeyId(entry.key)];
     if (!current?.launchProfile?.mcpServers.includes("telegram")) throw new Error(TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH);
+    /* A turn the generic Codex nudge resumes has no cut record to carry its
+       authority. Once per start: a message sent while this waits is newer. */
+    if (resumesTurn && conversationId) carryCutTurn(lookup, conversationId);
+    resumesTurn = false;
+    if (telegramWithheld(lookup, conversationId)) return "withheld";
   };
 }
 
@@ -3386,9 +3411,11 @@ async function prepareStructuredStartupRecipientOnce(
   finally { clearTimeout(timer); signal.removeEventListener("abort",onAbort); }
   check();
   prepared = true;
-  return { refreshForRetry: async () => {
+  return { refreshForRetry: async ({ force = false } = {}) => {
     const next = startupPassState(registry).recipientAttempt;
-    if (next === attempt) return;
+    // A census that never converges never starts a new attempt; the caller
+    // bounds how often it forces a fresh proof for the same recipient.
+    if (next === attempt && !force) return;
     const registration = structuredDeliveryRegistration(registry, key);
     const sameRecipient = () => {
       signal.throwIfAborted(); dependencies.assertActive?.();
@@ -3487,7 +3514,6 @@ function startStructuredHostPass(
       return withStartupRowScope(registry, isolatedRowRetry ? resumeDeferred : null, () => withStartupWork(work, () =>
         adoptStructuredHostsPass({ ...dependencies, registry, client }, resumeDeferred, admitHeldPendingWork, isolatedRowRetry, dependencies, checkpoint, work, retained)));
     }));
-    if (!isolatedRowRetry && !deferredStartup) dependencies.deploymentHandoff?.close(true);
     if (current.checkpoint === checkpoint) current.checkpoint = undefined;
     current.generation = generation;
     // A scoped retry can finish while the first full startup is backed off.
@@ -3784,6 +3810,27 @@ async function adoptStructuredHostsPass(
      the re-probe decides them or reaches its cap. */
   for (const key of heldHostKeys) holdRestartCutRow(key, { admitPendingWork: admitHeldPendingWork });
   const stamps = recognition.stamps;
+  const nameUnresolvedRow = (key: string) => {
+    const entry = recoveryBoundarySnapshot.entries[key];
+    const conversation = registryConversationsForEntryKey(recoveryBoundarySnapshot, key).find(row =>
+      !row.supersededBy && row.generations.at(-1)?.id === entry?.key.sessionId);
+    if (!dependencies.deploymentHandoff || !entry || !conversation) return;
+    const conversationId = registry.canonicalConversationId(conversation.id);
+    const stage = interruptionStageOf(recoveryBoundarySnapshot.memberships, conversationId);
+    dependencies.deploymentHandoff.onUnresolved({
+      conversationId, hostKey: key, stage, owner: stage ? "pipeline controller" : "structured startup",
+      process: entry.structuredHost?.process ?? null, claimEpoch: stamps.get(key)?.claimEpoch ?? entry.claimEpoch,
+      turnRef: entry.structuredHost?.activeTurnRef ?? null,
+      // The census reads idle the same way: only an idle row may settle without a cut.
+      watching: conversation.turn.state !== "busy" && !entry.structuredHost?.activeTurnRef,
+    });
+  };
+  /* Every cut this restart made is on file here. What follows (memberships,
+     adoption, delivery receipts, rows left for a re-probe) decides none, so the
+     deployment's handoff is sealed now and only undecided rows stay open. */
+  for (const key of [...heldHostKeys, ...checkout.waiting]) nameUnresolvedRow(key);
+  recordRestartCutRecognition(resumeDeferred, checkout.waiting);
+  if (!resumeDeferred) dependencies.deploymentHandoff?.close(true);
   const self = captureProcessIdentity(process.pid);
   const withdrawMovedProposals = (key: string, stamp: RestartCutStamp): void => {
     withdrawRestartCutProposals(
@@ -3817,6 +3864,7 @@ async function adoptStructuredHostsPass(
     withdrawMovedProposals(key, stamp);
     heldHostKeys.add(key);
     holdRestartCutRow(key, { admitPendingWork: admitHeldPendingWork });
+    nameUnresolvedRow(key);
     return true;
   };
   const controllerBoundEarly = client !== null;
@@ -4101,6 +4149,14 @@ async function adoptStructuredHostsPass(
     interruptedHostKeys.clear();
     for (const obligation of currentInterruptions) if (obligation.state === "owed") interruptedHostKeys.add(obligation.hostKey);
     const adoptionCandidates = rows.filter(entry => entry.structuredHost && shouldAdopt(entry));
+    /* Before any host starts: a continuation runs with the authority of the
+       turn it resumes. A message sent since the cut keeps its own; the cut
+       waits for it, and is asked again if it still owes a continuation. */
+    const lookup = (id: string) => registry.conversation(id as ViewerConversationId);
+    for (const row of new Map(currentInterruptions.map(item => [registry.canonicalConversationId(item.conversationId), item])).values()) {
+      if (row.reason !== "account-guard" && !newerInterruptionMessages(registry, row, registry.livenessConversationSnapshot(row.conversationId), signals.admittedMessages)
+        .some(message => message.pending || message.delivered)) carryCutTurn(lookup, row.conversationId, row.id);
+    }
     /* Nothing is launched that this pass cannot hand to a delivery controller.
        `controllerBoundEarly` is exactly "this pass has a runtime client", and it
        is also the condition on the claim assertion below — so without one, the
@@ -4257,7 +4313,7 @@ async function adoptStructuredHostsPass(
         // policy. Rotating its token would strand every tool call after adoption.
         if (entry.structuredHost?.process && verifiedCodexSocketOwner({ endpoint: entry.structuredHost.endpoint, process: entry.structuredHost.process })) {
           return { cwd: entry.cwd, codexHome: owner?.home, memoryCell, omitSkillsInstructions, ...(launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}), env: stageEnvironment,
-            mcpServers: launchProfile?.mcpServers ?? ["viewer"], plugins: launchProfile?.plugins ?? [] };
+            mcpServers: launchProfile?.mcpServers ?? ["viewer"], validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id), plugins: launchProfile?.plugins ?? [] };
         }
         const capability = (await registry.deliveryWriteOrBusy({ label: "registry.rotateSpawnCapabilityForPath" }, registry.rotateSpawnCapabilityForPath.bind(registry, entry.artifactPath)));
         const access = await materializeOwnedStructuredHostAccess(
@@ -4278,6 +4334,7 @@ async function adoptStructuredHostsPass(
           approvalPolicy: launchProfile?.permissionMode ?? undefined,
           allowSubagents: launchProfile?.allowSubagents ?? false,
           operatorDecisionForms: operatorDecisionFormsRequired(conversation?.agentRole, entry.artifactPath),
+          launchedWorker: launchedWorkerFromRecords(conversation, null, entry.artifactPath),
           cleanMemory: launchProfile?.cleanMemory === true,
           omitSkillsInstructions,
           nativeMemoryEnabled,
@@ -4285,7 +4342,9 @@ async function adoptStructuredHostsPass(
           developerInstructions: await learnedRulesForLaunchProfile(launchProfile, { engine: "codex", ...memoryStartIdentity(registry, conversation.id), cwd: entry.cwd, home: owner?.home, env: access.env, nativeMemoryEnabled }, receipt => { memoryDelivery = receipt; }),
           memoryDelivery,
           mcpServers: launchProfile?.mcpServers ?? ["viewer"],
-          validateTelegramGrant: startupTelegramGrantCheck(registry, entry),
+          validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id,
+            !interruptionHostKeys.has(sessionKeyId(entry.key)) && !recognition.settled.has(sessionKeyId(entry.key))
+              && codexTurnInterrupted(conversation, entry, signals.hostedRunningConversationIds.has(conversation.id))),
           /* Re-adoption replays the durable grant (issue #687) — a session never
              gains or loses Computer Use by being picked up again at startup. */
           plugins: launchProfile?.plugins ?? [],
@@ -4353,7 +4412,7 @@ async function adoptStructuredHostsPass(
             memoryStartIdentity(registry, conversation.id),
             () => tempOwnerForConversation(registry, conversation.id, sessionKeyId(entry.key), guard.LLV_STAGE_GIT_RECEIPT),
           ),
-          validateTelegramGrant: startupTelegramGrantCheck(registry, entry),
+          validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id),
         };
         /* A transcript no live account answers for — a retired account's rows,
            say — gets no config dir, so no `--mcp-config` is written and the
@@ -4606,10 +4665,11 @@ async function adoptStructuredHostsPass(
         registry, store, store.list().filter(row => readIds.has(row.id) && eligibleInterruption(row)),
         orchestratorSeats(), latestMessages, pipelineEvidence.settled,
       ));
-      const continuationSnapshot = owedInterruptions.some(obligation => obligation.state === "owed")
-        ? await preparedStartupSnapshot(registry) : undefined;
       const readyInterruptions = owedInterruptions.filter(obligation => {
-        if (obligation.state !== "owed" || !newerInterruptionMessages(registry, obligation, continuationSnapshot!, latestMessages).some(message => message.pending)) return true;
+        if (obligation.state !== "owed") return true;
+        const snapshot = typeof registry.livenessConversationSnapshot === "function"
+          ? registry.livenessConversationSnapshot(obligation.conversationId) : startupSnapshot(registry);
+        if (!newerInterruptionMessages(registry, obligation, snapshot, latestMessages).some(message => message.pending)) return true;
         waitingContinuationHostKeys.add(obligation.hostKey);
         return false;
       });
@@ -5133,6 +5193,7 @@ export async function releaseStructuredHostsForViewerDemotion(
       failures.push(error);
     }
   }
+  try { await drainRuntimeEventSyncs(); } catch (error) { failures.push(error); }
   if (failures.length) throw new AggregateError(failures, "structured hosts did not all cross the release boundary");
   startupPasses.delete(agentRegistry());
 }

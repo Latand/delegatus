@@ -2,13 +2,14 @@ import { controllerCommitIdentityEnv } from "./controllerCommitIdentity";
 import { agentHistoryGuardEnv, type AgentEnvironment } from "./agentHistoryGuard";
 import { agentForgeWriteEnv } from "./agentForgeCredentials";
 import { agentLessonPublicationEnv } from "@/lib/memory/roleStore";
-import { DELEGATUS_COAUTHOR, REPOSITORY_IDENTITY, validRepositoryAuthorName, type RepositoryCommitIdentity } from "./repositoryCommitIdentity";
+import { COMMIT_CONFIG_REFUSAL, DELEGATUS_COAUTHOR, REPOSITORY_IDENTITY, validConfiguredIdentity, validRepositoryAuthorName, type RepositoryCommitIdentity } from "./repositoryCommitIdentity";
 import { COMMIT_ACCOUNT_REFUSAL, isOwnerNoreplyAddress } from "./forgeCommitAccount";
 import { GATE_CHECK_LAUNCH_ROOT_ENV, GATE_CHECK_ROOT_ENV, GATE_CHECK_ROOT_IDENTITY_ENV } from "../runtime/gateCheckRecord";
 import type { GateCheckRoot } from "../runtime/gateCheckTool";
 import { installedGateAdmissionEnv } from "../runtime/agentSignalSandbox";
 import path from "node:path";
 import { appDirIn } from "../../../bin/appDir.mjs";
+import { PACKAGE_CACHE_KEYS } from "@/lib/packageCacheEnv";
 
 /** Publication settings belong to the launching process, before child-env
     filtering. Git identity variables from that process never choose an agent's
@@ -20,12 +21,15 @@ export function agentPublicationIdentityEnv(source: AgentEnvironment): Record<st
     catch { throw new Error("Invalid repository Git identity (values withheld)"); }
     const name = repository?.env?.GIT_AUTHOR_NAME, email = repository?.env?.GIT_AUTHOR_EMAIL;
     const defaults = controllerCommitIdentityEnv();
-    const refused = repository?.refusal === COMMIT_ACCOUNT_REFUSAL;
+    const refused = repository?.refusal === COMMIT_ACCOUNT_REFUSAL || repository?.refusal === COMMIT_CONFIG_REFUSAL;
+    const configured = repository?.configured === true;
     if (repository?.policy !== "repository"
       || (repository.coauthor !== undefined && repository.coauthor !== DELEGATUS_COAUTHOR)
       || (repository.refusal !== undefined && !refused)
+      || (repository.configured !== undefined && (!configured || refused))
       || typeof name !== "string" || typeof email !== "string"
       || (refused ? name !== defaults.GIT_AUTHOR_NAME || email !== defaults.GIT_AUTHOR_EMAIL || repository.coauthor !== undefined
+        : configured ? !validConfiguredIdentity(name) || !validConfiguredIdentity(email)
         : !validRepositoryAuthorName(name) || !isOwnerNoreplyAddress(email))
       || repository.env.GIT_COMMITTER_NAME !== name || repository.env.GIT_COMMITTER_EMAIL !== email) {
       throw new Error("Invalid repository Git identity (values withheld)");
@@ -37,6 +41,7 @@ export function agentPublicationIdentityEnv(source: AgentEnvironment): Record<st
       refusal: repository.refusal,
       omitCoauthor: DELEGATUS_COAUTHOR,
       verifyCommitter: true,
+      offGitHub: configured,
       settingFile: settingsState ? path.join(settingsState, "operator-settings.json") : undefined,
     });
     return { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email,
@@ -70,10 +75,11 @@ export function agentPublicationIdentityEnv(source: AgentEnvironment): Record<st
   };
 }
 
-export function agentCodexPublicationPolicy(policy: unknown, source: AgentEnvironment, gateRoot?: GateCheckRoot | null): Record<string, unknown> {
+export function agentCodexPublicationPolicy(policy: unknown, source: AgentEnvironment, gateRoot?: GateCheckRoot | null,
+  cacheEnvironment: AgentEnvironment = source): Record<string, unknown> {
   const identity = agentPublicationIdentityEnv(source);
-  const packageCaches = Object.fromEntries(["BUN_INSTALL_CACHE_DIR", "UV_CACHE_DIR", "GOMODCACHE"]
-    .flatMap(key => source[key] === undefined ? [] : [[key, source[key]]]));
+  const packageCaches = Object.fromEntries(PACKAGE_CACHE_KEYS
+    .flatMap(key => cacheEnvironment[key] === undefined ? [] : [[key, cacheEnvironment[key]]]));
   const shellBindings = source.LLV_GATE_CPU_PRIORITY_SOURCE === undefined
     ? {} : { LLV_GATE_CPU_PRIORITY_SOURCE: source.LLV_GATE_CPU_PRIORITY_SOURCE };
   const storage = Object.fromEntries(["TMPDIR", "LLV_EVIDENCE_DIR"].flatMap(key => source[key] === undefined ? [] : [[key, source[key]]]));

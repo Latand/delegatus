@@ -6,7 +6,7 @@ import { ENGINE_MODELS } from "@/lib/agent/models";
 import { mergeRoleDefinitions } from "@/lib/roles/store";
 import type { RoleEngine } from "@/lib/roles/types";
 import { installActEnv } from "@/test-helpers/actEnv";
-import { installOnboardingDom, jsonResponse, settle } from "@/test-helpers/onboardingDom";
+import { installOnboardingDom, jsonResponse, settle, typeInto } from "@/test-helpers/onboardingDom";
 
 import type { EngineStatus } from "./AgentMappingTable";
 
@@ -550,4 +550,61 @@ test("a stale or aged limits reading draws no headroom on any row; a current one
       }
     }
   } finally { setSystemTime(); }
+});
+
+/* One project's table: its own rows over the machine's, written with the project's key. */
+test("a project's own row says so, names what all projects run, keeps its last day across an edit, and clears", async () => {
+  type Row = { engine: RoleEngine; model: string; effort: string };
+  const rows: Record<string, Row & { until: string | null }> = {};
+  const machine: Row = { engine: "claude", model: "opus", effort: "high" };
+  const answer = () => jsonResponse({ schemaVersion: 2, project: "atlas", projectRows: rows, resets: [], roles: catalog("claude").map((shipped) => {
+    const role = shipped.id === "builder" ? { ...shipped, config: machine, shipped: { config: machine } } : shipped;
+    const own = rows[role.id];
+    return own ? { ...role, config: { engine: own.engine, model: own.model, effort: own.effort } } : role;
+  }) });
+  dom.setRoute((url, init) => {
+    if (!url.includes("/api/roles")) return undefined;
+    if (init?.method === "PUT") {
+      const body = JSON.parse(String(init.body)) as { until?: string | null; overrides: Record<string, { config: Row | null }> };
+      for (const [id, { config }] of Object.entries(body.overrides)) if (config) rows[id] = { ...config, until: body.until ?? null }; else delete rows[id];
+    }
+    return answer();
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  mounted = { root, host };
+  await act(async () => root.render(<AgentMappingTable project="atlas" statuses={{ claude: { connected: false, account: null }, codex: ready }} layout="table" onConnect={() => {}} />));
+  await act(async () => { await settle(); });
+  expect(dom.calls[0]!.url).toContain("project=atlas");
+  /* Nothing is the project's own yet, and the move for a signed-out engine belongs to the machine's table. */
+  expect(host.querySelector("[data-mapping-own], [data-mapping-banner], [data-mapping-reset]")).toBeNull();
+
+  const puts = () => dom.calls.filter((call) => call.method === "PUT").map((call) => call.body as { project: string; until?: string | null; overrides: Record<string, { config: Row | null }> });
+  await act(async () => { segment(host, "builder", "codex").click(); await settle(); });
+  expect(puts()).toMatchObject([{ project: "atlas", until: null, overrides: { builder: { config: { engine: "codex" } } } }]);
+  const own = () => host.querySelector("[data-mapping-own='builder']");
+  expect(own()!.textContent).toContain("Opus");
+  expect(host.querySelectorAll("[data-mapping-own]")).toHaveLength(1);
+
+  const day = () => host.querySelector<HTMLInputElement>("[data-mapping-until='builder']")!;
+  const type = async (value: string) => { await act(async () => { typeInto(day(), value); await settle(); }); };
+  /* A year still being typed reads as a day long gone, and writes nothing. */
+  await type("0002-01-31");
+  expect(puts()).toHaveLength(1);
+  await type("2099-01-31");
+  expect(puts()).toHaveLength(2);
+  /* The row holds through that whole day, here. */
+  expect(puts()[1]!.until).toBe(new Date(2099, 1, 1).toISOString());
+  await act(async () => { day().dispatchEvent(new Event("focusout", { bubbles: true })); await settle(); });
+  expect(day().value).toBe("2099-01-31");
+
+  const effort = host.querySelectorAll<HTMLSelectElement>("[data-mapping-row='builder'] select")[1]!;
+  await act(async () => { effort.value = "low"; effort.dispatchEvent(new Event("change", { bubbles: true })); await settle(); });
+  expect(puts()[2]).toMatchObject({ until: puts()[1]!.until, overrides: { builder: { config: { effort: "low" } } } });
+
+  await act(async () => { (host.querySelector("[data-mapping-clear='builder']") as HTMLElement).click(); await settle(); });
+  expect(puts()[3]).toEqual({ project: "atlas", overrides: { builder: { config: null } } });
+  expect(own()).toBeNull();
+  expect(segment(host, "builder", "claude").getAttribute("aria-checked")).toBe("true");
 });

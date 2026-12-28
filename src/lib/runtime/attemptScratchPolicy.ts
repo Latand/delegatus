@@ -1,6 +1,8 @@
 import { laneFinish } from "@/lib/pipelines/laneFinish";
 import type { Pipeline } from "@/lib/pipelines/types";
 
+export const TERMINAL_SCRATCH_GRACE_MS = 15 * 60_000;
+
 /** Unreleased scratch. The extra millisecond gives a strict age boundary. */
 export const ATTEMPT_SCRATCH_RETENTION_MS = 24 * 60 * 60_000;
 export const ATTEMPT_SCRATCH_EXPIRY_OFFSET_MS = ATTEMPT_SCRATCH_RETENTION_MS + 1;
@@ -17,6 +19,13 @@ export function attemptScratchExpiry(pipeline: Pipeline, owner: { launchId: stri
   const run = pipeline.runs.find(run => run.attempts.some(attempt => attempt.launchId === owner.launchId));
   const current = run?.attempts.find(attempt => attempt.launchId === owner.launchId);
   if (current && (current.activation || current.unresolvedTermination || current.state === "running" || current.state === "spawning")) return null;
+  // The host cleanup callback can be lost. Once the whole lane settles,
+  // its last terminal event supplies the clock even without that callback.
+  // Keep the legacy deadline for roots without a matching stage launch.
+  if (finish?.finished && (current || pipeline.runs.some(run => run.attempts.some(attempt =>
+    attempt.retiredLaunches?.some(launch => launch.launchId === owner.launchId))))) {
+    return finish.finishedAt + TERMINAL_SCRATCH_GRACE_MS;
+  }
   // A comparison takeover can reactivate the publication cursor on an
   // already passed attempt. The cursor retains it until it advances again.
   // A passed attempt can be reopened while its stage cursor is active. A

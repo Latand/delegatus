@@ -342,7 +342,10 @@ test("the 390px draft inherits its directory and exposes a 44px launch target", 
     expect(directoryValue()).toBe(`/home/user/Projects/${project}`);
     const launch = dom.document.querySelector('[data-mobile2-send]') as unknown as HTMLElement;
     expect(launch).not.toBeNull();
-    expect(launch.className).toContain("h-11");
+    /* The phone's field gives Send its size in field.css. */
+    expect(launch.matches(".fld[data-phone] .fld-send")).toBe(true);
+    const fieldCss = await Bun.file(new URL("../composer/field.css", import.meta.url)).text();
+    expect(/\.fld\[data-phone\] \.fld-send \{([^}]*)\}/.exec(fieldCss)?.[1]).toContain("min-width: 44px; height: 44px;");
   } finally {
     windowWithMatchMedia.matchMedia = previousMatchMedia;
     (dom as unknown as { innerWidth: number }).innerWidth = previousInnerWidth;

@@ -1,6 +1,5 @@
 import { HistoryIds, type CodexHistory } from "./codexHistory";
 import { translate, type Locale } from "@/lib/i18n";
-import type { ToolEvent } from "./parse";
 import type { FeedEngine } from "./tools";
 
 /* Context tokens per tool call (docs/design/tool-call-tokens.md). Pure: the
@@ -74,24 +73,6 @@ export function contextTokenBand(n: number): ContextTokenBand {
   if (n >= 10_000) return 2;
   if (n >= 1_000) return 1;
   return 0;
-}
-
-/** The sum over a group's settled calls. Undefined when none has a number;
-    measured only when every settled call is measured. */
-export function sumContextTokens(events: readonly Pick<ToolEvent, "status" | "contextTokens">[]): ContextTokens | undefined {
-  let n = 0;
-  let any = false;
-  let exact = true;
-  for (const event of events) {
-    if (event.status === "run") continue;
-    const value = event.contextTokens;
-    if (value) {
-      n += value.n;
-      any = true;
-    }
-    if (value?.basis !== "measured") exact = false;
-  }
-  return any ? { n, basis: exact ? "measured" : "estimate" } : undefined;
 }
 
 const NUMBER_LOCALE: Record<Locale, string> = { en: "en-US", uk: "uk-UA" };

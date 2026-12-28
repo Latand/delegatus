@@ -13,7 +13,8 @@
  * its host was idle and deliverable.
  *
  * This pass is the coordinator's delivery half only: it never advances,
- * creates, rolls back or cleans up a switch (`deliveryOnly`).
+ * creates or cleans up a switch. It can release an unstarted automatic
+ * switch whose held messages still belong to the current generation.
  */
 import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";

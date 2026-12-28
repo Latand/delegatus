@@ -1,10 +1,14 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, jest, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import type WebSocket from "ws";
-import { createHostedCloudStageClient, CloudSubmissionNotStartedError, type HostedCloudDependencies } from "./cloudHostedClient";
+import { DIFF_CHUNK_BYTES, createHostedCloudStageClient, CloudSubmissionNotStartedError, hostedCloudPrincipal, type HostedCloudDependencies } from "./cloudHostedClient";
+import { HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, HostedRpcRefusal } from "./cloudHostedErrors";
+import { createCloudTranscriptReader } from "./cloudTranscript";
+import type { Pipeline } from "./types";
 import type { CloudTaskAccess, CloudStageClient } from "./cloudStage";
-import { CLOUD_STAGE_TIMEOUT_MS } from "./cloudStage";
+import { CLOUD_SAVE_COMMAND_MS, CLOUD_STAGE_TIMEOUT_MS } from "./cloudStage";
 import { RoleMemoryRefusal } from "@/lib/memory/roleStore";
 import { deadlineChild, deadlineReport, heldCloudAcknowledgement, superviseCloudDeadline } from "./fixtures/cloudDeadline";
 
@@ -63,6 +67,7 @@ function fixture(overrides: Partial<HostedCloudDependencies> = {}) {
   const original = handle;
   return { client, access, input, frames, fetches, sockets, abort, original,
     authCalls: () => authCalls, supersede: () => { current = false; },
+    current: () => handle,
     respond: (fn: typeof handle) => { handle = fn; } };
 }
 
@@ -378,10 +383,10 @@ test.each(["inProgress", "completed", "unknown"])("%s with a valid error never c
   await expect(f.client.poll(f.access)).rejects.toThrow("Codex Cloud");
 });
 
-test.each(["readFinalMessage", "readDiff"] as const)("%s refuses a failed turn without emitting its credential-bearing payload", async method => {
+test("readFinalMessage refuses a failed turn without emitting its credential-bearing payload", async () => {
   const f = fixture();
   f.respond((frame, socket) => frame.method === "thread/turns/list" ? { data: [{ ...turn, status: "failed", error: { message: "fixture-auth", additionalDetails: "raw-payload" } }] } : f.original(frame, socket));
-  const error = await f.client[method](f.access).then(() => "unexpected success", error => error.message);
+  const error = await f.client.readFinalMessage(f.access).then(() => "unexpected success", error => error.message);
   expect(error).toBe("Codex Cloud turn is not completed");
   expect(error).not.toContain("fixture-auth");
   expect(error).not.toContain("raw-payload");
@@ -463,24 +468,76 @@ test.each(["success", "foreign", "missing", "changed-head", "cursor"])("final me
   else await expect(f.client.readFinalMessage(f.access)).rejects.toThrow("Codex Cloud");
 });
 
-test.each(["success", "unicode", "invalid-utf8", "checksum", "chunk"])("chunked diff export verifies %s without launching a turn", async failure => {
+/** Answers the export's manifest and chunk commands for a compressed patch. */
+function exportedPatch(f: ReturnType<typeof fixture>, patch: Buffer, override: { sha256?: string; bytes?: number; packed?: Buffer; chunk?: string } = {}) {
+  const packed = override.packed ?? gzipSync(patch), sha256 = createHash("sha256").update(patch).digest("hex");
+  const offsets: number[] = [];
+  let commands = 0;
+  f.respond((frame, socket) => {
+    if (frame.method !== "command/exec") return f.original(frame, socket);
+    if (commands++ === 0) return { exitCode: 0, stderr: "", stdout: JSON.stringify({ bytes: override.bytes ?? patch.length, packed: packed.length, sha256: override.sha256 ?? sha256 }) };
+    const offset = Number(/f\.seek\((\d+)\)/.exec((frame.params!.command as string[])[2]!)![1]);
+    offsets.push(offset);
+    return { exitCode: 0, stderr: "", stdout: (override.chunk ?? packed.subarray(offset, offset + DIFF_CHUNK_BYTES).toString("base64")) + "\n" };
+  });
+  return { packed, offsets };
+}
+/** Incompressible enough to need many reads, and the same on every run. */
+const noisy = (lines: number) => Buffer.from(Array.from({ length: lines }, (_, i) => createHash("sha256").update(String(i)).digest("base64")).join("\n") + "\n");
+
+test.each(["success", "unicode", "invalid-utf8", "checksum", "chunk", "not-gzip", "oversized"])("chunked diff export verifies %s without launching a turn", async failure => {
   const f = fixture();
   const content = Buffer.from((failure === "unicode" ? "файл diff\n" : "fixture diff\n").repeat(600));
   const patch = failure === "invalid-utf8" ? Buffer.concat([content, Buffer.from([0xff])]) : content;
-  const checksum = createHash("sha256").update(patch).digest("hex");
-  let commands = 0;
-  f.respond((frame, socket) => {
-    if (frame.method === "command/exec") {
-      if (commands++ === 0) return { exitCode: 0, stdout: JSON.stringify({ bytes: patch.length, sha256: failure === "checksum" ? "b".repeat(64) : checksum }) };
-      const offset = (commands - 2) * 3072;
-      return { exitCode: 0, stdout: failure === "chunk" ? "bad" : patch.subarray(offset, offset + 3072).toString("base64") };
-    }
-    return f.original(frame, socket);
-  });
+  const exported = exportedPatch(f, patch, { ...(failure === "checksum" ? { sha256: "b".repeat(64) } : {}), ...(failure === "chunk" ? { chunk: "bad" } : {}),
+    ...(failure === "not-gzip" ? { packed: content } : {}), ...(failure === "oversized" ? { bytes: 10 } : {}) });
   if (["success", "unicode"].includes(failure)) expect(await f.client.readDiff(f.access)).toBe(patch.toString());
   else await expect(f.client.readDiff(f.access)).rejects.toThrow("Codex Cloud diff");
-  expect(commands).toBe(failure === "chunk" ? 2 : 4);
+  expect(exported.offsets).toEqual(failure === "not-gzip" ? [0, DIFF_CHUNK_BYTES] : [0]);
   expect(f.frames.some(frame => frame.method === "turn/start" || frame.method === "thread/resume")).toBe(false);
+});
+
+test("a diff over 2 MB arrives in compressed reads, each inside the output cap", async () => {
+  const f = fixture(), patch = noisy(50_000);
+  expect(patch.length).toBeGreaterThan(2 * 1024 * 1024);
+  const exported = exportedPatch(f, patch);
+  expect(await f.client.readDiff(f.access)).toBe(patch.toString());
+  expect(exported.offsets).toEqual(Array.from({ length: Math.ceil(exported.packed.length / DIFF_CHUNK_BYTES) }, (_, i) => i * DIFF_CHUNK_BYTES));
+  // Uncompressed 3,072-byte reads of the same patch would take over twice as many.
+  expect(exported.offsets.length).toBeLessThan(patch.length / 3072 / 2);
+  const commands = f.frames.filter(frame => frame.method === "command/exec");
+  expect(commands.every(frame => frame.params!.outputBytesCap === 8192 && frame.params!.timeoutMs === CLOUD_SAVE_COMMAND_MS)).toBe(true);
+  expect(Math.ceil(DIFF_CHUNK_BYTES / 3) * 4 + 1).toBeLessThanOrEqual(8192);
+});
+
+test.each(["progressing", "stalled"])("the export deadline restarts with each read: a %s transfer", async transfer => {
+  const stepMs = 2_000;
+  const f = fixture({ exportStepMs: stepMs });
+  const patch = noisy(3_000), packed = gzipSync(patch), sha256 = createHash("sha256").update(patch).digest("hex");
+  const chunks = Math.ceil(packed.length / DIFF_CHUNK_BYTES);
+  let commands = 0;
+  const openBeforeDeadline: boolean[] = [];
+  jest.useFakeTimers();
+  try {
+    f.respond((frame, socket) => {
+      if (frame.method !== "command/exec") return f.original(frame, socket);
+      const index = commands++;
+      // Every answer uses all but one millisecond of its own budget.
+      // Missing even one renewal expires the socket before the next answer.
+      jest.advanceTimersByTime(stepMs - 1);
+      openBeforeDeadline.push(socket.readyState === 1);
+      if (transfer === "stalled" && index === chunks) {
+        jest.advanceTimersByTime(1);
+        return undefined;
+      }
+      const stdout = index === 0 ? JSON.stringify({ bytes: patch.length, packed: packed.length, sha256 })
+        : packed.subarray((index - 1) * DIFF_CHUNK_BYTES, index * DIFF_CHUNK_BYTES).toString("base64");
+      return { exitCode: 0, stderr: "", stdout };
+    });
+    if (transfer === "stalled") await expect(f.client.readDiff(f.access)).rejects.toMatchObject({ category: "unavailable" });
+    else expect(await f.client.readDiff(f.access)).toBe(patch.toString());
+    expect(openBeforeDeadline).toEqual(Array(chunks + 1).fill(true));
+  } finally { jest.useRealTimers(); }
 });
 
 test("unsupported models and source-version configuration IDs are refused", async () => {
@@ -831,3 +888,177 @@ for (const selectedModel of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) {
     await expect(f.client.poll(access)).rejects.toThrow("resolved model mismatch");
   });
 }
+
+// #4797: a finished turn stays readable through the account after its hosted
+// container is gone; only commands sent to the container are refused.
+function offlineContainer(f: ReturnType<typeof fixture>) {
+  f.respond((frame, socket) => {
+    if (frame.method === "command/exec") { socket.receive({ id: frame.id, error: { code: -32602, message: offlineMessage } }); return; }
+    return f.original(frame, socket);
+  });
+}
+
+test("a final message is read from the thread record when the hosted container is offline", async () => {
+  const f = fixture();
+  offlineContainer(f);
+  expect(await f.client.readFinalMessage(f.access)).toEqual({ message: 'Verdict: pass\n```json\n{"status":"pass","findings":[]}\n```', model });
+  expect(f.frames.filter(frame => frame.method === "command/exec")).toHaveLength(1);
+});
+
+test.each([
+  { code: -32602, message: "environment registry connect returned 409 Conflict" },
+  { code: -32603, message: offlineMessage },
+])("an unproven container refusal still refuses the final message: $message", async error => {
+  const f = fixture();
+  f.respond((frame, socket) => {
+    if (frame.method === "command/exec") { socket.receive({ id: frame.id, error }); return; }
+    return f.original(frame, socket);
+  });
+  await expect(f.client.readFinalMessage(f.access)).rejects.toThrow("Codex Cloud");
+});
+
+test("a moved head still refuses the final message while the container is reachable", async () => {
+  const f = fixture();
+  f.respond((frame, socket) => frame.method === "command/exec" ? { exitCode: 0, stdout: "b".repeat(40) + "\n", stderr: "" } : f.original(frame, socket));
+  await expect(f.client.readFinalMessage(f.access)).rejects.toThrow("reviewed head changed");
+});
+
+test.each(["failed", "interrupted"])("the diff of a %s turn is still exported from its live container", async status => {
+  const f = fixture(), patch = Buffer.from("diff --git a/a b/a\n");
+  exportedPatch(f, patch);
+  const answer = f.current();
+  f.respond((frame, socket) => frame.method === "thread/turns/list"
+    ? { data: [{ ...turn, status, error: { message: "Provider failure" } }], nextCursor: null } : answer(frame, socket));
+  expect(await f.client.readDiff(f.access)).toBe(patch.toString());
+});
+
+/* ── The conversation window's read ── */
+
+const transcriptItems = (turnId: string, count: number) => Array.from({ length: count }, (_, index) => ({ turnId, startedAtMs: 1_000 * (index + 1), completedAtMs: 1_000 * (index + 1) + 500, item: { type: "agentMessage", id: `item-${index + 1}`, text: `step ${index + 1}` } }));
+function transcriptThread(f: ReturnType<typeof fixture>, turns: { id: string; status?: string; items: ReturnType<typeof transcriptItems> }[]) {
+  f.respond((frame, socket) => {
+    const params = frame.params ?? {};
+    if (frame.method === "thread/turns/list") return { data: [...turns].reverse().map(({ id, status }) => ({ id, model, status: status ?? "completed" })), nextCursor: null };
+    if (frame.method !== "thread/items/list") return f.original(frame, socket);
+    const all = [...turns.find(turn => turn.id === params.turnId)!.items].reverse(), from = Number(params.cursor ?? 0), limit = Number(params.limit);
+    return { data: all.slice(from, from + limit), nextCursor: from + limit < all.length ? String(from + limit) : null };
+  });
+}
+
+test.each(["inProgress", "completed", "failed"])("a transcript of a turn that is %s reads back through every turn to the start, with reads only", async status => {
+  const f = fixture();
+  transcriptThread(f, [{ id: "turn-part-1", items: transcriptItems("turn-part-1", 2) }, { id: turn.id, status, items: transcriptItems(turn.id, 5) }]);
+  const seen: string[] = [];
+  let before: string | null = null;
+  do {
+    const page = await f.client.readTranscript!({ ...f.access, before, limit: 3 });
+    seen.push(...page.entries.map(entry => entry.id)); before = page.before;
+  } while (before);
+  expect(seen).toEqual([5, 4, 3, 2, 1].map(n => `${turn.id}:item-${n}`).concat(["turn-part-1:item-2", "turn-part-1:item-1"]));
+  const methods = new Set(f.frames.filter(frame => frame.method).map(frame => frame.method!));
+  expect([...methods].sort()).toEqual(["initialize", "initialized", "thread/items/list", "thread/read", "thread/turns/list"]);
+  expect([...methods].some(method => method === "thread/resume" || method.startsWith("turn/") || method === "command/exec")).toBe(false);
+  expect(f.sockets.every(socket => socket.readyState === 3)).toBe(true);
+});
+
+test("a transcript entry carries the item's own times, and a page never asks for more than 100", async () => {
+  const f = fixture();
+  transcriptThread(f, [{ id: turn.id, items: transcriptItems(turn.id, 1) }]);
+  const page = await f.client.readTranscript!({ ...f.access, before: null, limit: 500 });
+  expect(page.entries).toEqual([{ id: `${turn.id}:item-1`, at: "1970-01-01T00:00:01.000Z", endedAt: "1970-01-01T00:00:01.500Z", payload: { type: "agentMessage", id: "item-1", text: "step 1" } }]);
+  expect(f.frames.find(frame => frame.method === "thread/items/list")!.params).toMatchObject({ limit: 100, sortDirection: "desc", turnId: turn.id });
+  expect(page.scrub("fixture-auth fixture-routing kept")).toBe("[redacted] [redacted] kept");
+});
+
+test("a running turn that lists nothing answers an empty page", async () => {
+  const f = fixture();
+  transcriptThread(f, [{ id: turn.id, status: "inProgress", items: [] }]);
+  expect(await f.client.readTranscript!({ ...f.access, before: null, limit: 100 })).toMatchObject({ entries: [], before: null });
+});
+
+test("a transcript under another sign-in is refused before the thread is read", async () => {
+  const f = fixture();
+  await expect(f.client.readTranscript!({ ...f.access, environmentPrincipal: "f".repeat(64), before: null, limit: 10 })).rejects.toBeInstanceOf(HostedLoginChanged);
+  expect(f.frames.some(frame => frame.method?.startsWith("thread/"))).toBe(false);
+  await f.client.readTranscript!({ ...f.access, environmentPrincipal: hostedCloudPrincipal({ token: "fixture-auth", account: "fixture-routing" }), before: null, limit: 10 });
+});
+
+test.each(["", "x", "[]", '["../other",null]', '["turn-fixture",""]', '["turn-fixture",7]'])("a transcript position the client did not write is refused: %s", async before => {
+  const f = fixture();
+  if (!before) return void expect((await f.client.readTranscript!({ ...f.access, before: null, limit: 10 })).before).toBeNull();
+  await expect(f.client.readTranscript!({ ...f.access, before, limit: 10 })).rejects.toThrow("transcript position invalid");
+  expect(f.frames.some(frame => frame.method === "thread/items/list")).toBe(false);
+});
+
+test.each([[{ "retry-after": "30" }, 30_000], [{}, null]] as const)("a refused handshake keeps its 429 wait for the window and its category for the engine: %o", async (headers, wait) => {
+  const f = fixture({ socket: () => {
+    const socket = Object.assign(new EventEmitter(), { readyState: 0, send() {}, terminate() { socket.emit("close"); } });
+    queueMicrotask(() => socket.emit("unexpected-response", {}, { statusCode: 429, headers, resume() {} }));
+    return socket as unknown as WebSocket;
+  } });
+  const error = await f.client.readTranscript!({ ...f.access, before: null, limit: 10 }).catch(error => error);
+  expect(error).toBeInstanceOf(HostedRateLimit);
+  expect(error.retryAfterMs).toBe(wait);
+  const polled = await f.client.poll(f.access).catch(error => error);
+  expect({ message: polled.message, category: polled.category }).toEqual({ message: "Codex Cloud handshake refused", category: "account-limit" });
+});
+
+test("a frame over the socket's byte limit is told apart from a lost socket, and both stay unavailable", async () => {
+  for (const [code, expected] of [["WS_ERR_UNSUPPORTED_MESSAGE_LENGTH", true], ["ECONNRESET", false]] as const) {
+    const f = fixture();
+    f.respond((frame, socket) => {
+      if (frame.method !== "thread/items/list") return f.original(frame, socket);
+      socket.emit("error", Object.assign(new Error("fixture"), { code }));
+      return undefined;
+    });
+    const error = await f.client.readTranscript!({ ...f.access, before: null, limit: 10 }).catch(error => error);
+    expect({ large: error instanceof HostedReplyTooLarge, category: error.category }).toEqual({ large: expected, category: "unavailable" });
+  }
+});
+
+test("an item-list throttle rests both transcript windows for its delay, or a minute", async () => {
+  for (const [error, wait] of [
+    [{ code: 429, message: "slow down", data: { retryAfterMs: 45_000 } }, 45_000],
+    [{ code: -32000, message: "slow down", data: { codexErrorInfo: "rateLimitExceeded", retry_after: 90 } }, 90_000],
+    [{ code: -32000, message: "slow down", data: { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } } } }, 60_000],
+    [{ code: -32000, message: "slow down", data: { code: "rateLimitExceeded" } }, 60_000],
+  ] as const) {
+    const f = fixture();
+    f.respond((frame, socket) => {
+      if (frame.method !== "thread/items/list") return f.original(frame, socket);
+      socket.receive({ id: frame.id, error } as never);
+      return undefined;
+    });
+    let clock = 1_000_000;
+    const lane = { id: "lane-1", project: "p", stages: [{ id: "review", kind: "run", runtime: "codex-cloud", effectiveRole: { model } }], closedAt: null, runs: [{ stageId: "review", attempts: [{ n: 1, state: "running", startedAt: "2026-11-01T00:00:00.000Z",
+      completedAt: null, effectiveRole: { model }, definition: { runtime: "codex-cloud" }, cloud: { phase: "polling", taskId: f.access.taskId, thread: f.access.thread, environmentId: f.access.environmentId, branch: f.access.branch, headSha } }] }] } as unknown as Pipeline;
+    const read = createCloudTranscriptReader({ pipeline: () => lane, client: () => f.client, account: () => f.access.account, now: () => clock });
+    const window = (limit: number) => read({ pipelineId: "lane-1", stageId: "review", attempt: 1, before: null, limit, signal: new AbortController().signal }).catch(error => error);
+    expect(await window(100)).toMatchObject({ code: "rate_limited", retryAfterMs: wait });
+    const asked = () => f.frames.filter(frame => frame.method === "thread/items/list").length;
+    clock += wait - 1;
+    expect(await window(30)).toMatchObject({ code: "rate_limited", retryAfterMs: 1 });
+    expect([asked(), f.sockets.length]).toEqual([1, 1]);
+    clock += 1;
+    await window(30);
+    expect(asked()).toBe(2);
+  }
+});
+
+test("a throttled RPC reads to the engine as it did, and a spent quota is no throttle", async () => {
+  const f = fixture();
+  let info = "rateLimitExceeded";
+  f.respond((frame, socket) => {
+    if (frame.method !== "thread/turns/list") return f.original(frame, socket);
+    socket.receive({ id: frame.id, error: { code: -32000, message: "slow down", data: { codexErrorInfo: info } } } as never);
+    return undefined;
+  });
+  const polled = await f.client.poll(f.access).catch(error => error);
+  expect(polled).toBeInstanceOf(HostedRpcRefusal);
+  expect({ category: polled.category, refusal: polled.refusal }).toEqual({ category: "account-limit", refusal: "account-limit" });
+  const watched = await f.client.readTranscript!({ ...f.access, before: null, limit: 10 }).catch(error => error);
+  expect(watched).toBeInstanceOf(HostedRateLimit);
+  expect({ message: watched.message, category: watched.category }).toEqual({ message: polled.message, category: polled.category });
+  info = "usageLimitExceeded";
+  expect(await f.client.readTranscript!({ ...f.access, before: null, limit: 10 }).catch(error => error)).toBeInstanceOf(HostedRpcRefusal);
+});

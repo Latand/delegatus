@@ -7,10 +7,9 @@ const store = globalThis as typeof globalThis & {
   __llvProjectKeySources?: Map<string, ReadonlySet<string>>;
   __llvProjectKeyDatabase?: {
     identity: string;
-    hotSignature: string;
-    hotProjects: ReadonlySet<string>;
-    archiveSignature: string | null;
-    archiveProjects: ReadonlySet<string>;
+    /** Each collection's own revision and keys: a pipeline save re-reads
+        pipeline rows, never the task list or the archive. */
+    collections: Map<string, { signature: string; projects: ReadonlySet<string> }>;
   };
 };
 
@@ -26,8 +25,8 @@ export function projectKeyIndexSnapshot(): ReadonlySet<string> {
   const keys = new Set<string>();
   for (const projects of sources().values()) for (const project of projects) keys.add(project);
   const filename = statePath("state.sqlite");
-  const hotCollections = ["tasks", "pipelines", "flows"] as const;
-  const revisions = readStateCollectionRevisions(filename, [...hotCollections, "pipelines_archive"]);
+  const collections = ["tasks", "pipelines", "flows", "pipelines_archive"] as const;
+  const revisions = readStateCollectionRevisions(filename, collections);
   let identity = "absent";
   try {
     const stat = fs.statSync(filename);
@@ -35,27 +34,18 @@ export function projectKeyIndexSnapshot(): ReadonlySet<string> {
   } catch { /* an uninitialized installation has no durable project rows */ }
   let cached = store.__llvProjectKeyDatabase;
   if (cached?.identity !== identity) {
-    cached = store.__llvProjectKeyDatabase = {
-      identity,
-      hotSignature: "",
-      hotProjects: new Set(),
-      archiveSignature: null,
-      archiveProjects: new Set(),
-    };
-  }
-  const hotSignature = hotCollections.map(key => revisions.get(key) ?? "-").join(":");
-  if (cached.hotSignature !== hotSignature) {
-    cached.hotProjects = new Set(readStateProjectKeys(filename, hotCollections));
-    cached.hotSignature = hotSignature;
-  }
-  const archiveSignature = String(revisions.get("pipelines_archive") ?? "-");
-  if (cached.archiveSignature !== archiveSignature) {
-    cached.archiveProjects = new Set(readStateProjectKeys(filename, ["pipelines_archive"]));
-    cached.archiveSignature = archiveSignature;
+    cached = store.__llvProjectKeyDatabase = { identity, collections: new Map() };
   }
   const canonical = projectAliasResolver();
-  for (const project of cached.hotProjects) keys.add(canonical(project));
-  for (const project of cached.archiveProjects) keys.add(canonical(project));
+  for (const collection of collections) {
+    const signature = String(revisions.get(collection) ?? "-");
+    let held = cached.collections.get(collection);
+    if (held?.signature !== signature) {
+      held = { signature, projects: new Set(readStateProjectKeys(filename, [collection])) };
+      cached.collections.set(collection, held);
+    }
+    for (const project of held.projects) keys.add(canonical(project));
+  }
   return keys;
 }
 

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 
-import { FeedItem } from "@/components/feed/FeedItem";
+import { TimelineItem } from "@/components/feed/timeline/Timeline";
 import { MessageProvenanceProvider, provenanceLookupFor } from "@/components/feed/messageProvenance";
 import { createFeedSession, type Item } from "@/components/feed/parse";
 import { ArtifactPreviewHost } from "@/components/preview/ArtifactPreviewHost";
@@ -68,7 +68,7 @@ function MemoryMessageCase({ outcome, codex, team, live }: { outcome: Outcome; c
     const line = JSON.stringify({ timestamp: "2026-10-01T12:00:00Z", type: "response_item",
       payload: { type: "message", role: "user", content: [{ type: "input_text", text: copy.ask }] } });
     const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-    return { turn: session.feed([line], 0, false).items.map(entry => entry.item).find(item => item.kind === "user")!, key: `native:${messageTextDigest(line)}` };
+    return { turn: session.feed([line], 0).items.map(entry => entry.item).find(item => item.kind === "user")!, key: `native:${messageTextDigest(line)}` };
   }, [codex, copy]);
   const answer: Item = { kind: "prose", ts: "2026-10-01T12:00:05Z", text: copy.answer, engine: codex ? "codex" : "claude" };
   const count = outcome === "three" ? 3 : outcome === "one" ? 1 : 0;
@@ -83,8 +83,8 @@ function MemoryMessageCase({ outcome, codex, team, live }: { outcome: Outcome; c
   return (
     <main data-memory-case={outcome} className="mx-auto w-full max-w-3xl p-4 text-primary">
       <MessageProvenanceProvider value={lookup}>
-        <FeedItem item={turn} />
-        <FeedItem item={answer} />
+        <TimelineItem item={turn} />
+        <TimelineItem item={answer} />
       </MessageProvenanceProvider>
       <ArtifactPreviewHost mobile={mobile} />
     </main>

@@ -1,5 +1,10 @@
 # Seat panel noise: launch-recovery text, the composer's effort, operator-irrelevant rows
 
+> Since 2026-12-22 the conversation's rows are drawn by the timeline feed
+> ([conversation-rewrite](conversation-rewrite/README.md), `src/components/feed/timeline/`).
+> `FeedItem`, `ToolCard`, `CmdGroupCard`, `McpCallCard`, `LiveTurnRows` and
+> `TurnStatusBar` below are the parts it replaced.
+
 ## Originating requirement
 
 Operator, 2026-09-29 ~21:10 UTC, in Ukrainian, about a screenshot of an
@@ -280,8 +285,8 @@ and the tests below reproduce both.
   - the pill mounts first on a row with `effort: null`, and a later poll brings `high`;
   - a rotation from a Codex seat whose stored draft is `{gpt id, low}`.
 
-  Every case → `Opus 5.5 · High` / `· Високі` (desktop) and `Opus 5.5 · high` (phone:
-  `tierWord` uses tier ids, `RuntimePill.tsx:106-108`).
+  Every case → `Opus 5.5 · High` / `· Високі` on the desktop and the phone (`reasoningTierLabel`;
+  the phone read `Opus 5.5 · high` until 2026-12-22).
 - Codex seat launched `high` → `<model> · High` under the same three sequences, with
   `fast` shown from the observed value.
 - Changing it still works as today:

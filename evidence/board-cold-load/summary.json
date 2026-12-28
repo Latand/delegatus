@@ -1,0 +1,462 @@
+{
+  "design": "docs/design/board-cold-load-summary.md",
+  "base": "e746be1410",
+  "head": "fd4df61877",
+  "frozenCopy": {
+    "files": {
+      "agent-registry.sqlite": "b29f47a38bd6",
+      "files-scan-snapshot.json": "e57e8f91bf96",
+      "state.sqlite": "e70482f1266b"
+    },
+    "rehashedAfterEveryRun": true,
+    "taskRows": 7058,
+    "activeLaneRows": 382
+  },
+  "server": {
+    "entry": "src/runtime-host/candidateStateRehearsal.ts",
+    "order": [
+      "base",
+      "candidate",
+      "base",
+      "candidate",
+      "base",
+      "candidate"
+    ],
+    "conditions": "private HOME, XDG and TMPDIR; LLV_STATE_DIR a per-run copy of the frozen state; control URL on a closed port; LLV_GATE_RUNNER=off; run through scripts/gate-slot.sh; started when the 1-minute load average was below 20 or after a 20-minute wait",
+    "base": {
+      "runs": [
+        {
+          "run": 1,
+          "started": "2026-12-01T17:02:39Z",
+          "loadBefore": "19.02 17.72 15.95",
+          "waitedForLoadS": 0,
+          "exit": 1
+        },
+        {
+          "run": 3,
+          "started": "2026-12-01T17:13:21Z",
+          "loadBefore": "19.00 21.79 20.07",
+          "waitedForLoadS": 0,
+          "exit": 1
+        },
+        {
+          "run": 5,
+          "started": "2026-12-01T17:19:41Z",
+          "loadBefore": "19.21 20.59 20.23",
+          "waitedForLoadS": 0,
+          "exit": 1
+        }
+      ],
+      "bodyBytes": {
+        "runs": [
+          61184954,
+          61184171,
+          61184001
+        ],
+        "p50": 61184171,
+        "max": 61184954
+      },
+      "gzipBytes": {
+        "runs": [
+          15897075,
+          15896987,
+          15896968
+        ],
+        "p50": 15896987,
+        "max": 15897075
+      },
+      "parseMs": {
+        "runs": [
+          269.6,
+          199.2,
+          142.2
+        ],
+        "p50": 199.2,
+        "max": 269.6
+      },
+      "tasks": {
+        "runs": [
+          6951,
+          6951,
+          6951
+        ],
+        "p50": 6951,
+        "max": 6951
+      },
+      "pipelines": {
+        "runs": [
+          252,
+          252,
+          252
+        ],
+        "p50": 252,
+        "max": 252
+      },
+      "coldBoardMs": {
+        "runs": [
+          63099,
+          46842,
+          34897
+        ],
+        "p50": 46842,
+        "max": 63099
+      },
+      "warmBoardMs": {
+        "runs": [
+          16777,
+          13889,
+          370
+        ],
+        "p50": 13889,
+        "max": 16777
+      },
+      "boardRows": {
+        "runs": [
+          1064,
+          1064,
+          1064
+        ],
+        "p50": 1064,
+        "max": 1064
+      }
+    },
+    "candidate": {
+      "runs": [
+        {
+          "run": 2,
+          "started": "2026-12-01T17:10:46Z",
+          "loadBefore": "19.06 24.27 20.47",
+          "waitedForLoadS": 300,
+          "exit": 1
+        },
+        {
+          "run": 4,
+          "started": "2026-12-01T17:17:50Z",
+          "loadBefore": "19.63 21.51 20.46",
+          "waitedForLoadS": 105,
+          "exit": 1
+        },
+        {
+          "run": 6,
+          "started": "2026-12-01T17:22:06Z",
+          "loadBefore": "19.64 20.71 20.34",
+          "waitedForLoadS": 30,
+          "exit": 1
+        }
+      ],
+      "bodyBytes": {
+        "runs": [
+          10432770,
+          10432625,
+          10432455
+        ],
+        "p50": 10432625,
+        "max": 10432770
+      },
+      "gzipBytes": {
+        "runs": [
+          2078330,
+          2078370,
+          2078338
+        ],
+        "p50": 2078338,
+        "max": 2078370
+      },
+      "parseMs": {
+        "runs": [
+          31.9,
+          29.4,
+          31.2
+        ],
+        "p50": 31.2,
+        "max": 31.9
+      },
+      "tasks": {
+        "runs": [
+          1576,
+          1576,
+          1576
+        ],
+        "p50": 1576,
+        "max": 1576
+      },
+      "pipelines": {
+        "runs": [
+          227,
+          227,
+          227
+        ],
+        "p50": 227,
+        "max": 227
+      },
+      "coldBoardMs": {
+        "runs": [
+          41243,
+          28003,
+          26206
+        ],
+        "p50": 28003,
+        "max": 41243
+      },
+      "warmBoardMs": {
+        "runs": [
+          12114,
+          203,
+          198
+        ],
+        "p50": 203,
+        "max": 12114
+      },
+      "boardRows": {
+        "runs": [
+          1064,
+          1064,
+          1064
+        ],
+        "p50": 1064,
+        "max": 1064
+      }
+    }
+  },
+  "phone": {
+    "driver": "src/components/mobile/issue1671Evidence.browser.test.tsx (cold summary)",
+    "base": {
+      "conditions": {
+        "viewport": "390x844",
+        "touch": true,
+        "locale": "uk",
+        "cpuThrottling": 4,
+        "network": {
+          "bytesPerSecond": 200000,
+          "latencyMs": 150,
+          "appliesAfter": "app shell load"
+        },
+        "readingsFrom": "release of the board read",
+        "browser": "149.0.7827.55"
+      },
+      "body": {
+        "decodedBytes": 61184171,
+        "gzipBytes": 15896998,
+        "tasks": 6951,
+        "omittedTasks": 0,
+        "projectTasks": 2598
+      },
+      "cold": {
+        "responseStartMs": {
+          "runs": [
+            66,
+            81,
+            67
+          ],
+          "p50": 67,
+          "max": 81
+        },
+        "transferEndMs": {
+          "runs": [
+            79779,
+            79783,
+            79744
+          ],
+          "p50": 79779,
+          "max": 79783
+        },
+        "parseMs": {
+          "runs": [
+            1119,
+            881,
+            595
+          ],
+          "p50": 881,
+          "max": 1119
+        },
+        "firstCardMs": {
+          "runs": [
+            85026,
+            84733,
+            82493
+          ],
+          "p50": 84733,
+          "max": 85026
+        },
+        "transferBytes": {
+          "runs": [
+            15897298,
+            15897298,
+            15897298
+          ],
+          "p50": 15897298,
+          "max": 15897298
+        }
+      },
+      "reload": {
+        "responseStartMs": {
+          "runs": [
+            16,
+            13,
+            14
+          ],
+          "p50": 14,
+          "max": 16
+        },
+        "transferEndMs": {
+          "runs": [
+            79745,
+            79707,
+            79700
+          ],
+          "p50": 79707,
+          "max": 79745
+        },
+        "parseMs": {
+          "runs": [
+            959,
+            670,
+            954
+          ],
+          "p50": 954,
+          "max": 959
+        },
+        "firstCardMs": {
+          "runs": [
+            84285,
+            82308,
+            82671
+          ],
+          "p50": 82671,
+          "max": 84285
+        },
+        "transferBytes": {
+          "runs": [
+            15897298,
+            15897298,
+            15897298
+          ],
+          "p50": 15897298,
+          "max": 15897298
+        }
+      }
+    },
+    "candidate": {
+      "conditions": {
+        "viewport": "390x844",
+        "touch": true,
+        "locale": "uk",
+        "cpuThrottling": 4,
+        "network": {
+          "bytesPerSecond": 200000,
+          "latencyMs": 150,
+          "appliesAfter": "app shell load"
+        },
+        "readingsFrom": "release of the board read",
+        "browser": "149.0.7827.55"
+      },
+      "body": {
+        "decodedBytes": 10432625,
+        "gzipBytes": 2078370,
+        "tasks": 1576,
+        "omittedTasks": 5375,
+        "projectTasks": 706
+      },
+      "cold": {
+        "responseStartMs": {
+          "runs": [
+            72,
+            68,
+            75
+          ],
+          "p50": 72,
+          "max": 75
+        },
+        "transferEndMs": {
+          "runs": [
+            10627,
+            10606,
+            10620
+          ],
+          "p50": 10620,
+          "max": 10627
+        },
+        "parseMs": {
+          "runs": [
+            118,
+            145,
+            125
+          ],
+          "p50": 125,
+          "max": 145
+        },
+        "firstCardMs": {
+          "runs": [
+            13635,
+            13115,
+            13610
+          ],
+          "p50": 13610,
+          "max": 13635
+        },
+        "transferBytes": {
+          "runs": [
+            2078670,
+            2078670,
+            2078670
+          ],
+          "p50": 2078670,
+          "max": 2078670
+        }
+      },
+      "reload": {
+        "responseStartMs": {
+          "runs": [
+            239,
+            232,
+            335
+          ],
+          "p50": 239,
+          "max": 335
+        },
+        "transferEndMs": {
+          "runs": [
+            399,
+            388,
+            493
+          ],
+          "p50": 399,
+          "max": 493
+        },
+        "parseMs": {
+          "runs": [
+            108,
+            106,
+            153
+          ],
+          "p50": 108,
+          "max": 153
+        },
+        "firstCardMs": {
+          "runs": [
+            2124,
+            1758,
+            2555
+          ],
+          "p50": 2124,
+          "max": 2555
+        },
+        "transferBytes": {
+          "runs": [
+            300,
+            300,
+            300
+          ],
+          "p50": 300,
+          "max": 300
+        }
+      }
+    }
+  },
+  "notes": [
+    "Every rehearsal run exited 1 on both sides only because the gate wrapper reported a surviving owned process after the report was written; every report says storage ok and board ok.",
+    "Warm board reads are bimodal on both sides (12-17 s in the first runs, 0.2-0.4 s later); the p50 is reported with the raw runs.",
+    "Phone readings are in ms from the release of the board's held read, after the app shell loaded unthrottled; a reload paints from the browser's saved catalog when the body fits its 24 MB cap.",
+    "Acceptance against the design: decoded and gzip sizes do not meet 1 MB; the candidate's cold first phone card p50 is above 5,000 ms; its reload first card p50 is below 5,000 ms; server cold and warm reads are below base p50."
+  ]
+}

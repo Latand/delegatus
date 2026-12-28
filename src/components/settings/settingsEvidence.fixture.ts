@@ -208,6 +208,22 @@ const MAPPING_ROLES = { schemaVersion: 2, revision: "rev-mapping", roles: ROLE_D
   const variants = ROLE_VARIANT_DEFAULTS[role.id as keyof typeof ROLE_VARIANT_DEFAULTS] as Record<string, unknown> | undefined;
   return { ...role, ...(variants ? { variants } : {}), promptPreview: role.promptScaffold, shipped: { config: role.config, promptScaffold: role.promptScaffold, ...(variants ? { variants } : {}) } };
 }) };
+/* The open project's own rows, kept as the server keeps them: a write sets or clears one, and the rest stay the machine's. */
+type ProjectRow = { engine: string; model: string; effort: string; until: string | null };
+const projectRows: Record<string, ProjectRow> = {};
+const projectRoles = (project: string) => ({ ...MAPPING_ROLES, project, projectRows, resets: [], roles: MAPPING_ROLES.roles.map((role) => {
+  const over = (row: string, config: unknown) => { const own = projectRows[row]; return own ? { engine: own.engine, model: own.model, effort: own.effort } : config; };
+  return { ...role, config: over(role.id, role.config), ...("variants" in role && role.variants ? { variants: Object.fromEntries(Object.entries(role.variants).map(([key, config]) => [key, over(`${role.id}:${key}`, config)])) } : {}) };
+}) });
+function writeProjectRoles(body: string): Response {
+  const { project, until = null, overrides } = JSON.parse(body) as { project: string; until?: string | null; overrides: Record<string, { config?: Omit<ProjectRow, "until"> | null; variants?: Record<string, Omit<ProjectRow, "until"> | null> }> };
+  const keep = (row: string, config: Omit<ProjectRow, "until"> | null) => { if (config) projectRows[row] = { ...config, until }; else delete projectRows[row]; };
+  for (const [id, entry] of Object.entries(overrides)) {
+    if (entry.config !== undefined) keep(id, entry.config);
+    for (const [variant, config] of Object.entries(entry.variants ?? {})) keep(`${id}:${variant}`, config);
+  }
+  return json(projectRoles(project));
+}
 const stale = (used: number) => ({ state: "stale", session: { usedPercent: used, resetsAt: Math.floor(NOW / 1000) + 3_600, windowMinutes: 300 }, weekly: { usedPercent: 99, resetsAt: Math.floor(NOW / 1000) + 86_400, windowMinutes: 10_080 }, tiers: [], checkedAt: iso(640) });
 const signedIn = (id: string, label: string, loginState: string, used: number) => ({ id, label, kind: "managed", authPresent: true, loginPending: false, loginState, attemptState: null, deviceAuth: null,
   auth: { state: "unknown", method: null, email: null, plan: "pro", checkedAt: iso(640) }, limits: stale(used), resetCredits: null, effective: null });
@@ -221,9 +237,10 @@ const AGY_MISSING = { cli: "missing", active: "default", accounts: [{ id: "defau
 const never = () => new Promise<Response>(() => {});
 const answered = SETTINGS_SCENE === "mapping-arrive" ? new Promise<void>((resolve) => window.addEventListener("mapping-answer", () => resolve(), { once: true })) : null;
 const onAnswer = (response: Response) => answered!.then(() => response.clone());
-function mappingRoute(url: URL, method: string): Promise<Response> | Response | null {
+function mappingRoute(url: URL, method: string, init?: RequestInit): Promise<Response> | Response | null {
   if (!SETTINGS_SCENE?.startsWith("mapping-")) return null;
-  if (url.pathname === "/api/roles") return json(MAPPING_ROLES);
+  if (url.pathname === "/api/roles" && method === "PUT") return writeProjectRoles(String(init?.body));
+  if (url.pathname === "/api/roles") { const project = url.searchParams.get("project"); return json(project ? projectRoles(project) : MAPPING_ROLES); }
   /* The section's Legatus row, on: the operator turned it on an hour and a half ago. */
   if (url.pathname === "/api/operator/settings" && method === "GET") return json({ ok: true, locale: null, timeZone: null, commitAttribution: null, legatus: { enabled: true, changedAt: iso(90), changedBy: { kind: "operator" } } });
   const accounts = () => SETTINGS_SCENE === "mapping-arrive" ? onAnswer(json({ claude: CLAUDE_CURRENT, codex: CODEX_SIGNED_IN, antigravity: AGY_MISSING, cliInstalls: {} }))
@@ -248,7 +265,7 @@ function mappingRoute(url: URL, method: string): Promise<Response> | Response | 
 
 export async function settingsEvidenceRoute(url: URL, method: string, init?: RequestInit): Promise<Response | null> {
   if (!SETTINGS_SCENE) return null;
-  const mapping = mappingRoute(url, method);
+  const mapping = mappingRoute(url, method, init);
   if (mapping) return mapping;
   const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
   const write = method !== "GET";

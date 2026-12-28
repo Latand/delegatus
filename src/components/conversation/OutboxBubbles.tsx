@@ -6,6 +6,8 @@ import { TriangleAlert } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { Loader2 } from "@/components/icons";
+import type { Picture } from "@/components/feed/items/pictures";
+import { TimelineBox } from "@/components/feed/timeline/surface";
 import { UserMessageRow } from "@/components/feed/UserMessageRow";
 import { useMessageProvenance } from "@/components/feed/messageProvenance";
 import { useMeAsSender } from "@/components/team/teamClient";
@@ -73,7 +75,7 @@ const ROW_ACTION = "min-h-11 shrink-0 rounded-full border border-border px-3 fon
     ghost treatment, so the two swap without moving a pixel of the row (see
     `actionStyles.ts`). */
 function affordanceClass(coarse: boolean): string {
-  return `composer-ghost inline-flex shrink-0 items-center justify-center rounded-[6px] border border-transparent text-muted hover:bg-sunken hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${coarse ? "h-11 w-11" : "p-1"}`;
+  return `tl-icon ${coarse ? "h-11 w-11" : ""}`;
 }
 
 /**
@@ -95,6 +97,10 @@ function affordanceClass(coarse: boolean): string {
  */
 export interface CanonicalMessage {
   text: string;
+  /** When the record says it was sent, as the feed orders it. */
+  at?: number | null;
+  /** The same for the clock on the row, where the order has no time to go by. */
+  sentAt?: number | null;
   selectedContext?: SelectedContextPreview | null;
 }
 
@@ -123,6 +129,8 @@ export function ConversationMessageRow({
   session = null,
   actions,
   readOnly = false,
+  at,
+  pictures,
 }: {
   /**
    * The local record of the submission. Present while the delivery is still
@@ -138,6 +146,9 @@ export function ConversationMessageRow({
   session?: OutboxSessionAxes | null;
   actions?: MessageRowActions;
   readOnly?: boolean;
+  at?: number | null;
+  /** The pictures of its record, drawn under its words. */
+  pictures?: readonly Picture[];
 }) {
   const coarse = useCoarsePointer();
   const [open, setOpen] = useState(false);
@@ -197,14 +208,13 @@ export function ConversationMessageRow({
   const below = row?.failure ? (
     <div
       data-outbox-failure={entry!.id}
-      className="mt-1 flex max-w-[86%] flex-wrap items-center justify-end gap-1.5 text-caption font-semibold"
+      className="mt-1 flex flex-wrap items-center gap-1.5 text-caption font-semibold"
     >
       <TriangleAlert className="h-3 w-3 shrink-0 text-danger" aria-hidden />
       <button
         type="button"
         data-outbox-reason
         aria-expanded={open}
-        title={row.failure.detail ?? undefined}
         onClick={() => setOpen((was) => !was)}
         className="min-w-0 whitespace-normal break-words text-left text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
       >
@@ -276,10 +286,10 @@ export function ConversationMessageRow({
        aside for it and the status is never written twice. */
     <div
       data-outbox-stalled={entry!.id}
-      className="mt-1 flex max-w-[86%] items-start justify-end gap-1.5 text-caption font-semibold text-warning"
+      className="mt-1 flex items-start gap-1.5 text-caption font-semibold text-warning"
     >
       <TriangleAlert className="mt-0.5 h-3 w-3 shrink-0" aria-hidden />
-      <span data-outbox-stalled-status className="min-w-0 whitespace-normal break-words text-right">{row.stalled}</span>
+      <span data-outbox-stalled-status className="min-w-0 whitespace-normal break-words">{row.stalled}</span>
     </div>
   ) : null;
   /* Everything the old receipt stack beside the composer used to say about
@@ -293,7 +303,7 @@ export function ConversationMessageRow({
       /* The whole evidence block is about ONE operation, and says so: an
          action read out of it can never be aimed at another delivery's. */
       {...(operationId ? { "data-operation": operationId } : {})}
-      className="mt-1 flex max-w-[86%] flex-col items-end gap-1 rounded-control border border-border bg-sunken/55 px-2 py-1 text-caption text-secondary"
+      className="mt-1 flex flex-col items-start gap-1 rounded-control border border-border bg-sunken/55 px-2 py-1 text-caption text-secondary"
     >
       {/* The transport's own words. `data-runtime-receipt-status` travels with
           them: it names WHAT this is — the delivery's own status sentence —
@@ -306,17 +316,17 @@ export function ConversationMessageRow({
           which reads as two problems. A cause the row already states in full
           prints no raw sentence at all. */}
       {!row.failure?.selfExplaining && !evidenceRepeats(row.transport, row.failure?.detail) ? (
-        <span data-outbox-transport data-runtime-receipt-status className="min-w-0 whitespace-normal break-words text-right">{row.transport}</span>
+        <span data-outbox-transport data-runtime-receipt-status className="min-w-0 whitespace-normal break-words">{row.transport}</span>
       ) : null}
       {row.failure?.detail ? (
-        <span data-outbox-raw data-runtime-receipt-status className="min-w-0 whitespace-normal break-words text-right text-muted">{row.failure.detail}</span>
+        <span data-outbox-raw data-runtime-receipt-status className="min-w-0 whitespace-normal break-words text-muted">{row.failure.detail}</span>
       ) : null}
       {entry.deliveryReceipt?.reason && !humanReceiptReasonKey(entry.deliveryReceipt.reason) && !row.failure?.selfExplaining
         && !evidenceRepeats(entry.deliveryReceipt.reason, row.failure?.detail)
         && !evidenceRepeats(entry.deliveryReceipt.reason, row.transport) ? (
-        <span className="min-w-0 whitespace-normal break-words text-right text-muted">{entry.deliveryReceipt.reason}</span>
+        <span className="min-w-0 whitespace-normal break-words text-muted">{entry.deliveryReceipt.reason}</span>
       ) : null}
-      <span className="flex flex-wrap items-center justify-end gap-1.5">
+      <span className="flex flex-wrap items-center gap-1.5">
         {/* Nothing here is routine status: these are the things an operator can
             DO about a delivery nobody has confirmed. Check status asks the
             runtime again under THIS message's original key — the row's own id —
@@ -364,6 +374,8 @@ export function ConversationMessageRow({
   return (
     <UserMessageRow
       text={text}
+      at={at ?? entry?.at ?? canonical?.at}
+      pictures={pictures}
       copyText={entry?.textAttachment ? entry.text : undefined}
       sender={sender}
       tone={entry?.intent === "context" ? "context" : undefined}
@@ -421,6 +433,8 @@ export function FeedMessageRow({
   session = null,
   actions,
   readOnly = false,
+  at,
+  pictures,
 }: {
   entry: OutboxEntry | null;
   canonical?: CanonicalMessage | null;
@@ -428,6 +442,9 @@ export function FeedMessageRow({
   session?: OutboxSessionAxes | null;
   actions?: MessageRowActions;
   readOnly?: boolean;
+  at?: number | null;
+  /** The pictures of its record, drawn under its words. */
+  pictures?: readonly Picture[];
 }) {
   const { t } = useLocale();
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -447,6 +464,8 @@ export function FeedMessageRow({
       session={session}
       actions={actions}
       readOnly={readOnly}
+      at={at}
+      pictures={pictures}
     />
   );
 }
@@ -499,7 +518,7 @@ export function OutboxBubblesView({
          through the transport is not one of them. */
       role="log"
       aria-live="polite"
-    >
+    ><TimelineBox>
       {entries.map((entry) => (
         <ConversationMessageRow
           key={entry.id}
@@ -511,7 +530,7 @@ export function OutboxBubblesView({
           actions={{ onCancel, onRetry, onClear, onEdit, onCheck, onRetryOperation, onDiscard }}
         />
       ))}
-    </div>
+    </TimelineBox></div>
   );
 }
 
