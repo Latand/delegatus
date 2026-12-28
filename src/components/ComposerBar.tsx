@@ -37,9 +37,8 @@ import { Z } from "@/components/layers";
  * (`setFieldText` maps the edited value back to the draft).
  */
 function ComposerTextarea({ composer, ...props }: Omit<React.TextareaHTMLAttributes<HTMLTextAreaElement>, "value" | "defaultValue" | "ref"> & { composer: UseComposerReturn }) {
-  const { subscribeText, getText, attachInput, autosize, dictation } = composer;
-  const draft = useSyncExternalStore(subscribeText, getText, getText);
-  const value = composeLiveField(draft, dictation.liveText);
+  const { subscribeText, getFieldValue, takeSpokenInsert, attachInput, autosize, dictation } = composer;
+  const value = useSyncExternalStore(subscribeText, getFieldValue, getFieldValue);
   const fieldRef = useRef<HTMLTextAreaElement | null>(null);
   const liveShown = useRef(false);
   const focusWatch = useRef<{ document: Document; stop: () => void } | null>(null);
@@ -60,20 +59,21 @@ function ComposerTextarea({ composer, ...props }: Omit<React.TextareaHTMLAttribu
     const el = fieldRef.current;
     const live = Boolean(dictation.liveText) || liveShown.current;
     liveShown.current = Boolean(dictation.liveText);
+    // Consume this transition even when the final words match the preview.
+    // The next partial can arrive on the same revision with a new caret.
+    const insert = takeSpokenInsert();
     if (!el || el.value === value) return;
     // Unfinished dictated words change while the operator may be editing the
     // draft in front of them: a caret inside the text both values share stays put.
-    const insert = composer.lastInsert.current;
-    const committed = insert?.revision === composer.draftRevision.current;
-    const editing = el.selectionStart !== el.selectionEnd || (committed && el.selectionEnd < insert.draftEnd);
-    const keep = (committed ? editing : live) && el.ownerDocument.activeElement === el
+    const editing = insert ? el.selectionStart !== el.selectionEnd || el.selectionEnd < insert.draftEnd : live;
+    const keep = editing && el.ownerDocument.activeElement === el
       && el.selectionEnd <= sharedPrefix(el.value, value)
       ? [el.selectionStart, el.selectionEnd, el.selectionDirection] as const : null;
-    const top = keep || ((live || committed) && readingBack(el)) ? el.scrollTop : null;
+    const top = keep || ((live || insert) && readingBack(el)) ? el.scrollTop : null;
     el.value = value;
     if (keep) el.setSelectionRange(...keep);
     if (top !== null) el.scrollTop = top;
-  }, [value, dictation.liveText, autosize.field, composer.lastInsert, composer.draftRevision]);
+  }, [value, dictation.liveText, autosize.field, takeSpokenInsert]);
   useLayoutEffect(() => {
     const el = fieldRef.current;
     const view = el?.ownerDocument.defaultView;

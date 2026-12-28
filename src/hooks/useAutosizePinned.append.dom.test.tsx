@@ -312,9 +312,12 @@ describe.each(["native", "measured"] as const)("a long draft in a field sized by
     expect(field.scrollTop).toBe(100);
   });
 
-  test.each(["drag", "End"])("%s without scrolling keeps following the end when the form shrinks", async gesture => {
+  test.each(["drag", "End", "wheel", "mouse"])("%s without scrolling keeps following the end when the form shrinks", async gesture => {
     const { field, send, drag, squeeze, notify, settle } = await open();
+    expect(field.scrollTop).toBe(210);
     if (gesture === "drag") await drag(field.scrollTop);
+    else if (gesture === "wheel") send("wheel", { deltaY: 30 });
+    else if (gesture === "mouse") send("pointerdown", { pointerType: "mouse" });
     else {
       send("keydown", { key: "End" });
       send("keyup", { key: "End" });
@@ -323,6 +326,22 @@ describe.each(["native", "measured"] as const)("a long draft in a field sized by
     notify();
     await settle();
     expect([field.scrollTop, readingBack(field)]).toEqual([228, false]);
+  });
+
+  test.each(["released drag", "wheel"])("the first scroll after a %s survives a tighter field", async gesture => {
+    const { field, send, squeeze, notify } = await open();
+    expect(field.scrollTop).toBe(210);
+    if (gesture === "wheel") send("wheel", { deltaY: -166 });
+    else { send("touchstart"); send("touchmove"); send("touchend"); }
+    field.scrollTop = 44;
+    await frame();
+    expect(field.scrollTop).toBe(44);
+    squeeze(42);
+    notify();
+    for (let i = 0; i < 2; i++) {
+      await frame();
+      expect([field.scrollTop, readingBack(field)]).toEqual([44, true]);
+    }
   });
 
   test("a replacement restores the end or the manual position through its first resize", async () => {

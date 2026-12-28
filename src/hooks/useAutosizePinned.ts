@@ -30,7 +30,7 @@ export interface AutosizePinnedOptions {
 interface Follow {
   interaction: number;
   composing: boolean;
-  manual: boolean;
+  gestureTop: number | null;
   top: number | null;
 }
 
@@ -38,7 +38,7 @@ const fields = new WeakMap<HTMLTextAreaElement, Follow>();
 function followOf(el: HTMLTextAreaElement): Follow {
   let state = fields.get(el);
   if (!state) {
-    state = { interaction: 0, composing: false, manual: false, top: null };
+    state = { interaction: 0, composing: false, gestureTop: null, top: null };
     fields.set(el, state);
   }
   return state;
@@ -56,24 +56,25 @@ export function readingBack(el: HTMLTextAreaElement): boolean {
 /** A replacement can have fewer lines, so its bottom may have moved. */
 export function restoreScroll(el: HTMLTextAreaElement, top: number, byHand: boolean) {
   const state = followOf(el);
-  state.manual = byHand;
+  state.gestureTop = byHand ? top : null;
   state.top = byHand ? top : null;
   el.scrollTop = !byHand && caretAtEnd(el.selectionStart, el.selectionEnd, el.value.length) ? SCROLL_END : top;
 }
 
 function readScroll(el: HTMLTextAreaElement, state: Follow) {
-  if (!state.manual) return;
+  if (state.gestureTop === null) return;
   const top = el.scrollTop;
+  // The old bottom can now be above the new one. An unchanged offset is
+  // still a stationary gesture, even if its first scroll arrives after lift.
+  if (top === state.gestureTop) return;
   state.top = top + el.clientHeight >= el.scrollHeight - 1 ? null : top;
-  if (state.top === null) state.manual = false;
+  state.gestureTop = state.top;
 }
 
 function watchField(el: HTMLTextAreaElement) {
   const state = followOf(el);
   const cancel = () => { state.interaction++; };
-  const scroll = () => { cancel(); state.manual = true; };
-  // A gesture at the limit can finish without a scroll event. Check it
-  // against the current bottom, before a picture changes the field's height.
+  const scroll = () => { cancel(); state.gestureTop ??= el.scrollTop; };
   const finish = () => readScroll(el, state);
   const on: [string, (event: Event) => void][] = [
     ["blur", cancel],
@@ -92,7 +93,7 @@ function watchField(el: HTMLTextAreaElement) {
     ["keyup", finish],
     ["compositionstart", () => { cancel(); state.composing = true; }],
     ["compositionend", () => { cancel(); state.composing = false; }],
-    ["input", () => { cancel(); state.manual = false; state.top = null; }],
+    ["input", () => { cancel(); state.gestureTop = null; state.top = null; }],
     // Momentum continues after touchend without another gesture.
     ["scroll", finish],
   ];
@@ -184,7 +185,7 @@ export function useAutosizePinned(
     const pin = { pinned, liveTail };
     const state = followOf(el);
     if (!el.value) {
-      state.manual = false;
+      state.gestureTop = null;
       state.top = null;
     }
     if (native.current?.element === el) {

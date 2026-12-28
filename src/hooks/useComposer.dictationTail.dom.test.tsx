@@ -258,6 +258,63 @@ test("OpenAI: the typed draft stays editable in the field while live words are s
   expect(submitted).toEqual([]); expect(composer.status).toBeNull();
 });
 
+test("the next partial keeps a new caret and accepts typing inside the previous utterance", async () => {
+  mount("openai", true);
+  type("abc");
+  await composer.dictation.start(); await tick();
+  const ws = Socket.latest!; ws.open();
+  const el = field();
+  el.focus();
+  phrase(); turn(ws, "first", "hello"); await settleReact();
+  expect(el.value).toBe("abc hello");
+  el.setSelectionRange(5, 5);
+  for (let i = 0; i < 4; i++) audio();
+  delta(ws, "second", "world"); await settleReact();
+  expect(el.value).toBe("abc hello world");
+  expect([el.selectionStart, el.selectionEnd]).toEqual([5, 5]);
+  type(el.value.slice(0, el.selectionStart) + "!" + el.value.slice(el.selectionEnd));
+  expect(draft()).toBe("abc h!ello");
+  expect(el.value).toBe("abc h!ello world");
+  composer.dictation.discard();
+});
+
+test.each(["partial", "commit", "changed preview"])("a spoken %s waits for the IME to finish the draft", async kind => {
+  mount("openai", true);
+  type("abc");
+  await composer.dictation.start(); await tick();
+  const ws = Socket.latest!; ws.open();
+  const el = field();
+  el.focus();
+  const send = (name: string) => flushSync(() => el.dispatchEvent(new dom.Event(name) as unknown as Event));
+  const preview = kind === "changed preview" ? " hel" : "";
+  if (preview) {
+    for (let i = 0; i < 4; i++) audio();
+    delta(ws, "first", "hel"); await settleReact();
+    expect(el.value).toBe("abc hel");
+    el.setSelectionRange(3, 3);
+  }
+  send("compositionstart");
+  el.value = "abcに" + preview;
+  el.setSelectionRange(4, 4);
+  send("input");
+  if (kind === "commit") { phrase(); turn(ws, "first", "hello"); }
+  else if (preview) delta(ws, "first", "lo");
+  else {
+    for (let i = 0; i < 4; i++) audio();
+    delta(ws, "first", "hello");
+  }
+  await settleReact();
+  expect([el.value, el.selectionStart, el.selectionEnd]).toEqual(["abcに" + preview, 4, 4]);
+  el.value = "abc日" + preview;
+  if (!preview) send("input");
+  expect(el.value).toBe("abc日" + preview);
+  send("compositionend");
+  await settleReact();
+  expect(el.value).toBe("abc日 hello");
+  expect(draft()).toBe(kind === "commit" ? "abc日 hello" : "abc日");
+  composer.dictation.discard();
+});
+
 test("live words and their commit keep a backward selection up to the draft boundary", async () => {
   mount("openai", true);
   flushSync(() => composer.setText("Typed first.   "));
