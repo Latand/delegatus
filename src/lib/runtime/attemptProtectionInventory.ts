@@ -31,9 +31,10 @@ export class AttemptProtectionInventory {
     this.db = openInventory(file);
     fs.chmodSync(file, 0o600);
     this.db.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-2048; CREATE TABLE IF NOT EXISTS binding(version TEXT); CREATE TABLE IF NOT EXISTS directories(file TEXT PRIMARY KEY, version TEXT, readable INTEGER); CREATE TABLE IF NOT EXISTS markers(file TEXT PRIMARY KEY, version TEXT NOT NULL, content BLOB); CREATE INDEX IF NOT EXISTS pending ON directories(file) WHERE version IS NULL");
+    this.db.exec("CREATE TABLE IF NOT EXISTS listings(file TEXT PRIMARY KEY, version TEXT NOT NULL, cursor TEXT NOT NULL)");
     const old = this.db.query<{ version: string }, []>("SELECT version FROM binding").get();
     if (old?.version !== binding) this.db.transaction(() => {
-      this.db.exec("DELETE FROM directories; DELETE FROM markers; DELETE FROM binding");
+      this.db.exec("DELETE FROM directories; DELETE FROM markers; DELETE FROM listings; DELETE FROM binding");
       this.db.query("INSERT INTO binding VALUES(?)").run(binding);
       this.db.query("INSERT INTO directories VALUES(?,NULL,NULL)").run(directory);
     })();
@@ -78,11 +79,23 @@ export class AttemptProtectionInventory {
     const file = this.db.query<{ file: string }, []>("SELECT file FROM directories WHERE version IS NULL ORDER BY file LIMIT 1").get()?.file;
     return file === undefined ? undefined : this.admitted(file);
   }
-  record(file: string, version: string, readable: boolean, children: readonly string[], markers: ReadonlyMap<string, ProtectionMarker>) {
+  listing(file: string, version: string) {
+    const row = this.db.query<{ version: string; cursor: string }, [string]>("SELECT version,cursor FROM listings WHERE file=?").get(this.admitted(file));
+    if (row && row.version !== version) throw new Error("attempt protection listing changed");
+    return row?.cursor;
+  }
+  /** A partial page advances the cookie with its children and markers.
+   * Keep the parent pending until the same generation reaches EOF. */
+  record(file: string, version: string, readable: boolean, children: readonly string[], markers: ReadonlyMap<string, ProtectionMarker>, cursor?: string) {
     this.db.transaction(() => {
       const insert = this.db.query("INSERT OR IGNORE INTO directories VALUES(?,NULL,NULL)");
       for (const child of children) insert.run(this.admitted(child));
-      this.db.query("INSERT OR REPLACE INTO directories VALUES(?,?,?)").run(this.admitted(file), version, Number(readable));
+      if (cursor === undefined) {
+        this.db.query("DELETE FROM listings WHERE file=?").run(this.admitted(file));
+        this.db.query("INSERT OR REPLACE INTO directories VALUES(?,?,?)").run(file, version, Number(readable));
+      } else {
+        this.db.query("INSERT OR REPLACE INTO listings VALUES(?,?,?)").run(this.admitted(file), version, cursor);
+      }
       const marker = this.db.query("INSERT OR REPLACE INTO markers VALUES(?,?,?)");
       for (const [file, row] of markers) marker.run(this.admitted(file), row.version, row.content ?? null);
     })();

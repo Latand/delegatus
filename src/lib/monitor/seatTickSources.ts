@@ -1884,7 +1884,8 @@ export function seatTickMachineLine(pressure: MemoryPressure | null, sweep: Seat
         : scratch.alarm === "sweep_claim_unverifiable" ? `, alarm ${scratch.alarm} (${scratch.alarmReason ?? "unknown"}): a sweep-journal claim could not be verified and every sweep admission waits behind it; the attempt-temp report names it`
           : "");
     lines.push(scratch.removed === undefined ? `${label}. Counts unavailable.`
-      : `${label}: ${scratch.removed} removed, ${scratch.held} held, ${scratch.deferred} deferred.`);
+      : `${label}: ${scratch.removed} removed, ${scratch.held} held, ${scratch.deferred} deferred.`
+        + (scratch.expired ? ` The ledger still lists ${scratch.expired.roots} expired roots (${(scratch.expired.bytes / 1e9).toFixed(2)} GB).` : ""));
   }
   return lines.join(" ");
 }
