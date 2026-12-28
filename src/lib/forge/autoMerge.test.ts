@@ -2223,6 +2223,45 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     expect([11, 12, 13].map(number => h.prs.get(number)!.isDraft)).toEqual([false, false, false]);
   });
 
+  test.each(["readiness", "policy"])("draft %s logs the real CLI reason once per change and backs off", async source => {
+    const { runGithubCliRead } = await import("./githubCli");
+    const bin = fs.mkdtempSync(path.join(sandbox, "draft-cli-"));
+    fs.writeFileSync(path.join(bin, "gh"), '#!/usr/bin/env bun\nconsole.error(process.env.DIAGNOSTIC); process.exit(1);\n', { mode: 0o700 });
+    const h = harness({ setting: { enabled: false }, required: ["ci"], rulesRefusal: source === "policy" && planRefusal,
+      lanes: draftLanes([11]), prs: [openPr(11, { isDraft: true })] });
+    let attempts = 0;
+    const run = async (args: string[]) => {
+      if (!(source === "policy" ? tipRead(args) : readinessRead(args))) return h.ports.run(args);
+      const diagnostic = ++attempts < 3 ? "dial tcp: ENETUNREACH" : "gh: access denied (HTTP 403)";
+      return runGithubCliRead(args, { timeout: 5000,
+        env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH, DIAGNOSTIC: diagnostic } });
+    };
+    const observed = [];
+    for (const step of [0, 30_000, 30_000, 60_000, 60_000]) {
+      h.advance(step);
+      await sweepAutoMerge({ ...h.ports, run });
+      observed.push(attempts);
+    }
+    expect(observed).toEqual([1, 1, 2, 2, 3]);
+    const errors = h.logs.filter(line => line.includes("draft-11: draft readiness failed"));
+    expect(errors).toHaveLength(2);
+    expect(errors[0]).toContain("ENETUNREACH");
+    expect(errors[1]).toContain("HTTP 403");
+    expect(errors.join(" ")).not.toContain("MergeReadiness");
+    expect(h.prs.get(11)!.isDraft).toBeTrue();
+    expect(h.writes).toEqual([]);
+  });
+
+  test("a draft timeout reports its limit without the echoed command", async () => {
+    const h = harness({ setting: { enabled: false }, lanes: draftLanes([11]), prs: [openPr(11, { isDraft: true })] });
+    await sweepAutoMerge({ ...h.ports, run: async args => {
+      if (readinessRead(args)) throw Object.assign(new Error("Command failed: gh " + args.join(" ")),
+        { killed: true, signal: "SIGTERM", timeoutMs: 1200 });
+      return h.ports.run(args);
+    } });
+    expect(h.logs.find(line => line.includes("draft-11: draft readiness failed"))).toContain("timed out: limit 1200 ms");
+  });
+
   test("a lane whose draft-readiness read failed is not read again inside its backoff", async () => {
     const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: draftLanes([11]),
       prs: [openPr(11, { isDraft: true })] });
@@ -2243,6 +2282,7 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
       observed.push(attempts);
     }
     expect(observed).toEqual([1, 1, 2, 2]);
+    expect(h.logs.filter(line => line.includes("draft-11: draft readiness failed"))).toHaveLength(1);
     expect(h.prs.get(11)!.isDraft).toBe(true);
     failing = false;
     h.advance(60_000);
@@ -3036,6 +3076,108 @@ describe("rollup reading", () => {
   });
 });
 
+test("a persistently unwritable head yields the single turn to a due peer", async () => {
+  const h = harness({ lanes: [lane("first"), lane("second"), lane("third")], prs: [openPr(11), openPr(12), openPr(13)] });
+  await h.sweep();
+  const before = h.merge("first")!.readAt;
+  const mutate = h.ports.mutate;
+  h.ports.mutate = (id, change) => id === "first" ? Promise.reject(new Error("retirement pending")) : mutate(id, change);
+  h.advance(MERGE_POLL_MS);
+  await h.sweep();
+  expect(h.merge("second")?.readAt).toBe(iso(h.now()));
+  expect(h.merge("third")?.readAt).toBeNull();
+  h.advance(MERGE_POLL_MS);
+  await h.run(MERGE_SETTLE_MS);
+  expect(h.merge("first")?.readAt).toBe(before);
+  expect(h.logs.filter(line => line.includes("first: lane failed: retirement pending"))).toHaveLength(1);
+  expect(h.merges().map(args => args[2])).toEqual(["12"]);
+  expect(h.merge("second")?.state).toBe("merged");
+});
+
+test("a lost reservation answer permits a peer poll while preserving merge custody", async () => {
+  const h = harness({ lanes: [lane("first"), lane("second")], prs: [openPr(11), openPr(12)] });
+  await h.sweep();
+  Object.assign(h.merge("second")!, { head: HEAD_A, lastChecks: ["ci"], headSeenAt: iso(T0) });
+  h.afterMutation(async row => {
+    if (row.id === "first" && row.merge?.state === "merging") throw new Error("reservation answer lost");
+  });
+  h.advance(MERGE_SETTLE_MS);
+  await h.sweep();
+  expect(h.merge("first")?.state).toBe("merging");
+  expect(h.merge("second")?.readAt).toBe(iso(h.now()));
+  expect(h.merges()).toEqual([]);
+});
+
+test.each(["queue", "capacity"])("an unresolved refresh at %s holds capacity while peers poll", async phase => {
+  const child = lane("child");
+  child.state = "provisioning";
+  child.refreshOf = { pipelineId: "parent", base: MAIN_1 };
+  child.cursor = { stageId: "refresh", state: "pending", input: null, activatedBy: null };
+  const peer = lane("peer");
+  peer.delivery = completedDelivery(peer);
+  const h = harness({ lanes: [peer, child], prs: [openPr(11, { mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" }), openPr(12)] });
+  let lookups = 0, starts = 0;
+  const ports = { ...h.ports, pullRequestOf: (row: Pipeline) => {
+    if (row.id === "child" && (++lookups > 1 || phase === "queue")) throw new Error("child lookup failed");
+    return h.ports.pullRequestOf(row);
+  }, startRefresh: async () => { starts++; return { error: "unexpected refresh" }; } };
+  for (let pass = 0; pass < 2; pass++) {
+    await sweepAutoMerge(ports);
+    expect(h.merge("peer")?.readAt).toBe(iso(h.now()));
+    expect(h.merge("peer")?.reason).toContain("capacity held by refresh child");
+    h.advance(MERGE_POLL_MS);
+  }
+  expect(starts).toBe(0);
+  expect(h.logs.filter(line => line.includes("child: lane failed: child lookup failed"))).toHaveLength(1);
+});
+
+test("a failing cancellation leaves its peer free and logs each failure reason once", async () => {
+  const h = harness({ lanes: [lane("stuck"), lane("peer")], prs: [openPr(11), openPr(12)] });
+  await h.sweep();
+  h.setSetting({ enabled: false });
+  const mutate = h.ports.mutate;
+  let failure: unknown = new Error("pipeline attempt retirement pending; retry after recovery");
+  h.ports.mutate = (id, change) => {
+    if (id === "stuck" && failure) throw failure;
+    return mutate(id, change);
+  };
+  const errors = () => h.logs.filter(line => line.includes("stuck:") && line.includes("failed"));
+  await h.sweep();
+  expect(h.merge("peer")?.state).toBe("cancelled");
+  expect(h.merge("stuck")?.state).not.toBe("cancelled");
+  await h.sweep();
+  expect(errors()).toHaveLength(1);
+  expect(errors()[0]).toContain("retirement pending");
+  failure = "changed reason\n" + "x".repeat(1000);
+  await h.sweep();
+  await h.sweep();
+  expect(errors()).toHaveLength(2);
+  expect(errors()[1]).toContain("changed reason");
+  expect(errors()[1]).not.toContain("\n");
+  expect(errors()[1]!.length).toBeLessThan(512);
+  const original = structuredClone(h.merge("stuck")!);
+  failure = null;
+  await h.sweep();
+  expect(h.merge("stuck")?.state).toBe("cancelled");
+  h.pipeline("stuck").merge = original;
+  failure = "changed reason\n" + "x".repeat(1000);
+  await h.sweep();
+  expect(errors()).toHaveLength(3);
+});
+
+test("a rejected queue note cannot stop the selected lane from polling", async () => {
+  const h = harness({ lanes: [lane("first"), lane("waiting")], prs: [openPr(11), openPr(12)] });
+  await h.sweep();
+  h.advance(MERGE_POLL_MS);
+  h.merge("waiting")!.reason = null;
+  const mutate = h.ports.mutate;
+  h.ports.mutate = (id, change) => id === "waiting" ? Promise.reject(new Error("note unavailable")) : mutate(id, change);
+  const before = h.merge("first")!.readAt;
+  await h.sweep();
+  expect(h.logs.some(line => line.includes("waiting:") && line.includes("note unavailable"))).toBeTrue();
+  expect(h.merge("first")!.readAt).not.toBe(before);
+});
+
 test("unchanged refusal reasons log once, changes log again, and departed hot lanes are evicted", async () => {
   let rows = deepFreeze([lane("reason-a"), lane("reason-b")]);
   const logs: string[] = [];
@@ -3079,7 +3221,10 @@ test("a restarted merge process reports its first refusal once with recreated sc
     const lanes = JSON.parse(process.env.MERGE_FIXTURE);
     const ports = () => productionAutoMergePorts({
       loadPipelines: () => lanes, now: () => ${T0},
-      setting: () => ({ enabled: false, changedAt: "${iso(T0)}", changedBy: "operator" }),
+      setting: project => {
+        if (project === "throws") throw new Error("setting unavailable");
+        return { enabled: false, changedAt: "${iso(T0)}", changedBy: "operator" };
+      },
       pullRequestOf: () => null, hasPublishedPrototype: () => false,
       run: async () => { throw new Error("unexpected forge read"); },
       mutate: async () => { throw new Error("unexpected row write"); },
@@ -3091,15 +3236,17 @@ test("a restarted merge process reports its first refusal once with recreated sc
   const observations: string[][] = [];
   for (let restart = 0; restart < 2; restart++) {
     const child = Bun.spawn([process.execPath, "-e", script], {
-      env: { ...process.env, MERGE_FIXTURE: JSON.stringify([lane("reason-restart")]) },
+      env: { ...process.env, MERGE_FIXTURE: JSON.stringify([lane("reason-restart"), { ...lane("error-restart"), project: "throws" }]) },
       stdout: "pipe", stderr: "pipe",
     });
     const [out, err, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     expect({ exit, err }).toEqual({ exit: 0, err: "" });
     observations.push(out.trim().split("\n"));
   }
-  expect(observations[0]).toHaveLength(1);
+  expect(observations[0]).toHaveLength(2);
   expect(observations[0]![0]).toContain("reason-restart: not admitted:");
+  expect(observations[0]![1]).toContain("error-restart:");
+  expect(observations[0]![1]).toContain("setting unavailable");
   expect(observations[1]).toEqual(observations[0]);
 });
 

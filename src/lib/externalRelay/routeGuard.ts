@@ -11,7 +11,7 @@ import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { isCurrentOperatorSeat } from "@/lib/orchestrator/managerAuthoritySources";
 import { isStagingMode } from "@/lib/staging";
 import { ExternalRelayError } from "./client";
-import { liveOwnerRelayConversation } from "./ownerAuthority";
+import { ownerRelayTurnOpen } from "./ownerAuthority";
 export const RELAY_CLONE_MCP_CALLER_HEADER = "x-delegatus-mcp-clone-caller";
 
 /** Recheck the designated seat or registered operator root against the live registry. */
@@ -106,7 +106,7 @@ export function guardOwnerHistoryRoute(request: NextRequest): NextResponse | nul
   if (origin) return origin;
   if (isStagingMode()) return NextResponse.json({ error: "staging" }, { status: 409 });
   const conversation = callerConversationId(request);
-  if (conversation) return liveOwnerRelayConversation(conversation)
+  if (conversation) return ownerRelayTurnOpen(conversation)
     ? NextResponse.json({ error: "Group history cannot be read while answering in Telegram.", code: "owner_history_refused" }, { status: 403 }) : null;
   return guardRelayRoute(request);
 }

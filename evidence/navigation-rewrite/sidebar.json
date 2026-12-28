@@ -5,8 +5,8 @@
    "frame": "accounts-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -15,8 +15,8 @@
    "frame": "accounts-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -25,8 +25,8 @@
    "frame": "accounts-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -35,8 +35,8 @@
    "frame": "accounts-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -45,7 +45,7 @@
    "frame": "accounts-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -55,7 +55,7 @@
    "frame": "accounts-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -65,7 +65,7 @@
    "frame": "accounts-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -75,8 +75,168 @@
    "frame": "accounts-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
+    "rows": 6
+   },
+   "main": 1200
+  },
+  {
+   "frame": "antigravity-1280-dark-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 290,
+    "systemHeight": 266,
+    "rows": 6
+   },
+   "main": 1040
+  },
+  {
+   "frame": "antigravity-1280-dark-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 290,
+    "systemHeight": 266,
+    "rows": 6
+   },
+   "main": 1040
+  },
+  {
+   "frame": "antigravity-1280-light-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 290,
+    "systemHeight": 266,
+    "rows": 6
+   },
+   "main": 1040
+  },
+  {
+   "frame": "antigravity-1280-light-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 290,
+    "systemHeight": 266,
+    "rows": 6
+   },
+   "main": 1040
+  },
+  {
+   "frame": "antigravity-1440-dark-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 438,
+    "systemHeight": 298,
+    "rows": 6
+   },
+   "main": 1200
+  },
+  {
+   "frame": "antigravity-1440-dark-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 438,
+    "systemHeight": 298,
+    "rows": 6
+   },
+   "main": 1200
+  },
+  {
+   "frame": "antigravity-1440-light-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 438,
+    "systemHeight": 298,
+    "rows": 6
+   },
+   "main": 1200
+  },
+  {
+   "frame": "antigravity-1440-light-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 438,
+    "systemHeight": 298,
+    "rows": 6
+   },
+   "main": 1200
+  },
+  {
+   "frame": "antigravity-connected-1280-dark-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 290,
+    "systemHeight": 266,
+    "rows": 6
+   },
+   "main": 1040
+  },
+  {
+   "frame": "antigravity-connected-1280-dark-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 290,
+    "systemHeight": 266,
+    "rows": 6
+   },
+   "main": 1040
+  },
+  {
+   "frame": "antigravity-connected-1280-light-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 290,
+    "systemHeight": 266,
+    "rows": 6
+   },
+   "main": 1040
+  },
+  {
+   "frame": "antigravity-connected-1280-light-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 290,
+    "systemHeight": 266,
+    "rows": 6
+   },
+   "main": 1040
+  },
+  {
+   "frame": "antigravity-connected-1440-dark-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 438,
+    "systemHeight": 298,
+    "rows": 6
+   },
+   "main": 1200
+  },
+  {
+   "frame": "antigravity-connected-1440-dark-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 438,
+    "systemHeight": 298,
+    "rows": 6
+   },
+   "main": 1200
+  },
+  {
+   "frame": "antigravity-connected-1440-light-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 438,
+    "systemHeight": 298,
+    "rows": 6
+   },
+   "main": 1200
+  },
+  {
+   "frame": "antigravity-connected-1440-light-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 438,
+    "systemHeight": 298,
     "rows": 6
    },
    "main": 1200
@@ -85,8 +245,8 @@
    "frame": "archive-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 2
    },
    "main": 1040
@@ -95,8 +255,8 @@
    "frame": "archive-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 2
    },
    "main": 1040
@@ -105,8 +265,8 @@
    "frame": "archive-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 2
    },
    "main": 1040
@@ -115,8 +275,8 @@
    "frame": "archive-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 2
    },
    "main": 1040
@@ -125,7 +285,7 @@
    "frame": "archive-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 2
    },
@@ -135,7 +295,7 @@
    "frame": "archive-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 2
    },
@@ -145,7 +305,7 @@
    "frame": "archive-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 2
    },
@@ -155,7 +315,7 @@
    "frame": "archive-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 2
    },
@@ -165,8 +325,8 @@
    "frame": "board-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -175,8 +335,8 @@
    "frame": "board-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -185,8 +345,8 @@
    "frame": "board-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -195,8 +355,8 @@
    "frame": "board-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -205,7 +365,7 @@
    "frame": "board-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 430,
+    "listHeight": 442,
     "systemHeight": 294,
     "rows": 16
    },
@@ -215,7 +375,7 @@
    "frame": "board-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 430,
+    "listHeight": 442,
     "systemHeight": 294,
     "rows": 16
    },
@@ -225,7 +385,7 @@
    "frame": "board-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 430,
+    "listHeight": 442,
     "systemHeight": 294,
     "rows": 16
    },
@@ -235,7 +395,7 @@
    "frame": "board-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 430,
+    "listHeight": 442,
     "systemHeight": 294,
     "rows": 16
    },
@@ -245,8 +405,8 @@
    "frame": "chart-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -255,8 +415,8 @@
    "frame": "chart-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -265,8 +425,8 @@
    "frame": "chart-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -275,8 +435,8 @@
    "frame": "chart-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -285,7 +445,7 @@
    "frame": "chart-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -295,7 +455,7 @@
    "frame": "chart-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -305,7 +465,7 @@
    "frame": "chart-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -315,7 +475,7 @@
    "frame": "chart-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -325,8 +485,8 @@
    "frame": "copilot-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -335,8 +495,8 @@
    "frame": "copilot-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -345,8 +505,8 @@
    "frame": "copilot-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -355,8 +515,8 @@
    "frame": "copilot-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -365,7 +525,7 @@
    "frame": "copilot-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 426,
+    "listHeight": 438,
     "systemHeight": 298,
     "rows": 6
    },
@@ -375,7 +535,7 @@
    "frame": "copilot-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 426,
+    "listHeight": 438,
     "systemHeight": 298,
     "rows": 6
    },
@@ -385,7 +545,7 @@
    "frame": "copilot-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 426,
+    "listHeight": 438,
     "systemHeight": 298,
     "rows": 6
    },
@@ -395,7 +555,7 @@
    "frame": "copilot-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 426,
+    "listHeight": 438,
     "systemHeight": 298,
     "rows": 6
    },
@@ -405,8 +565,8 @@
    "frame": "dot-form-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -415,8 +575,8 @@
    "frame": "dot-form-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -425,8 +585,8 @@
    "frame": "dot-form-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -435,8 +595,8 @@
    "frame": "dot-form-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -445,7 +605,7 @@
    "frame": "dot-form-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -455,7 +615,7 @@
    "frame": "dot-form-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -465,7 +625,7 @@
    "frame": "dot-form-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -475,7 +635,7 @@
    "frame": "dot-form-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -485,8 +645,8 @@
    "frame": "dot-quiet-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -495,8 +655,8 @@
    "frame": "dot-quiet-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -505,8 +665,8 @@
    "frame": "dot-quiet-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -515,8 +675,8 @@
    "frame": "dot-quiet-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -525,7 +685,7 @@
    "frame": "dot-quiet-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -535,7 +695,7 @@
    "frame": "dot-quiet-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -545,7 +705,7 @@
    "frame": "dot-quiet-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -555,7 +715,7 @@
    "frame": "dot-quiet-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -565,8 +725,8 @@
    "frame": "dot-stopped-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -575,8 +735,8 @@
    "frame": "dot-stopped-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -585,8 +745,8 @@
    "frame": "dot-stopped-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -595,8 +755,8 @@
    "frame": "dot-stopped-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -605,7 +765,7 @@
    "frame": "dot-stopped-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -615,7 +775,7 @@
    "frame": "dot-stopped-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -625,7 +785,7 @@
    "frame": "dot-stopped-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -635,7 +795,7 @@
    "frame": "dot-stopped-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -645,8 +805,8 @@
    "frame": "dot-working-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -655,8 +815,8 @@
    "frame": "dot-working-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -665,8 +825,8 @@
    "frame": "dot-working-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -675,8 +835,8 @@
    "frame": "dot-working-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -685,7 +845,7 @@
    "frame": "dot-working-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -695,7 +855,7 @@
    "frame": "dot-working-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -705,7 +865,7 @@
    "frame": "dot-working-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -715,7 +875,7 @@
    "frame": "dot-working-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -725,8 +885,8 @@
    "frame": "empty-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -735,8 +895,8 @@
    "frame": "empty-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -745,8 +905,8 @@
    "frame": "empty-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -755,8 +915,8 @@
    "frame": "empty-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -765,7 +925,7 @@
    "frame": "empty-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 0
    },
@@ -775,7 +935,7 @@
    "frame": "empty-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 0
    },
@@ -785,7 +945,7 @@
    "frame": "empty-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 0
    },
@@ -795,7 +955,7 @@
    "frame": "empty-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 0
    },
@@ -805,7 +965,7 @@
    "frame": "filter-chosen-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 376,
+    "listHeight": 388,
     "systemHeight": 168,
     "rows": 2
    },
@@ -815,7 +975,7 @@
    "frame": "filter-chosen-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 376,
+    "listHeight": 388,
     "systemHeight": 168,
     "rows": 2
    },
@@ -825,7 +985,7 @@
    "frame": "filter-chosen-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 376,
+    "listHeight": 388,
     "systemHeight": 168,
     "rows": 2
    },
@@ -835,7 +995,7 @@
    "frame": "filter-chosen-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 376,
+    "listHeight": 388,
     "systemHeight": 168,
     "rows": 2
    },
@@ -845,7 +1005,7 @@
    "frame": "filter-chosen-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 556,
+    "listHeight": 568,
     "systemHeight": 168,
     "rows": 2
    },
@@ -855,7 +1015,7 @@
    "frame": "filter-chosen-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 556,
+    "listHeight": 568,
     "systemHeight": 168,
     "rows": 2
    },
@@ -865,7 +1025,7 @@
    "frame": "filter-chosen-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 556,
+    "listHeight": 568,
     "systemHeight": 168,
     "rows": 2
    },
@@ -875,7 +1035,7 @@
    "frame": "filter-chosen-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 556,
+    "listHeight": 568,
     "systemHeight": 168,
     "rows": 2
    },
@@ -885,7 +1045,7 @@
    "frame": "filter-menu-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 376,
+    "listHeight": 388,
     "systemHeight": 168,
     "rows": 6
    },
@@ -895,7 +1055,7 @@
    "frame": "filter-menu-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 376,
+    "listHeight": 388,
     "systemHeight": 168,
     "rows": 6
    },
@@ -905,7 +1065,7 @@
    "frame": "filter-menu-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 376,
+    "listHeight": 388,
     "systemHeight": 168,
     "rows": 6
    },
@@ -915,7 +1075,7 @@
    "frame": "filter-menu-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 376,
+    "listHeight": 388,
     "systemHeight": 168,
     "rows": 6
    },
@@ -925,7 +1085,7 @@
    "frame": "filter-menu-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 556,
+    "listHeight": 568,
     "systemHeight": 168,
     "rows": 6
    },
@@ -935,7 +1095,7 @@
    "frame": "filter-menu-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 556,
+    "listHeight": 568,
     "systemHeight": 168,
     "rows": 6
    },
@@ -945,7 +1105,7 @@
    "frame": "filter-menu-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 556,
+    "listHeight": 568,
     "systemHeight": 168,
     "rows": 6
    },
@@ -955,7 +1115,7 @@
    "frame": "filter-menu-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 556,
+    "listHeight": 568,
     "systemHeight": 168,
     "rows": 6
    },
@@ -965,8 +1125,8 @@
    "frame": "header-menu-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -975,8 +1135,8 @@
    "frame": "header-menu-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -985,8 +1145,8 @@
    "frame": "header-menu-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -995,8 +1155,8 @@
    "frame": "header-menu-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1005,7 +1165,7 @@
    "frame": "header-menu-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1015,7 +1175,7 @@
    "frame": "header-menu-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1025,7 +1185,7 @@
    "frame": "header-menu-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1035,7 +1195,7 @@
    "frame": "header-menu-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1125,8 +1285,8 @@
    "frame": "keyboard-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1135,8 +1295,8 @@
    "frame": "keyboard-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1145,8 +1305,8 @@
    "frame": "keyboard-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1155,8 +1315,8 @@
    "frame": "keyboard-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1165,7 +1325,7 @@
    "frame": "keyboard-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1175,7 +1335,7 @@
    "frame": "keyboard-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1185,7 +1345,7 @@
    "frame": "keyboard-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1195,7 +1355,7 @@
    "frame": "keyboard-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1205,8 +1365,8 @@
    "frame": "loading-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -1215,8 +1375,8 @@
    "frame": "loading-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -1225,8 +1385,8 @@
    "frame": "loading-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -1235,8 +1395,8 @@
    "frame": "loading-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -1245,7 +1405,7 @@
    "frame": "loading-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 0
    },
@@ -1255,7 +1415,7 @@
    "frame": "loading-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 0
    },
@@ -1265,7 +1425,7 @@
    "frame": "loading-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 0
    },
@@ -1275,7 +1435,7 @@
    "frame": "loading-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 0
    },
@@ -1285,8 +1445,8 @@
    "frame": "memory-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1295,8 +1455,8 @@
    "frame": "memory-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1305,8 +1465,8 @@
    "frame": "memory-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1315,8 +1475,8 @@
    "frame": "memory-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1325,7 +1485,7 @@
    "frame": "memory-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 408,
+    "listHeight": 420,
     "systemHeight": 316,
     "rows": 6
    },
@@ -1335,7 +1495,7 @@
    "frame": "memory-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 408,
+    "listHeight": 420,
     "systemHeight": 316,
     "rows": 6
    },
@@ -1345,7 +1505,7 @@
    "frame": "memory-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 408,
+    "listHeight": 420,
     "systemHeight": 316,
     "rows": 6
    },
@@ -1355,8 +1515,168 @@
    "frame": "memory-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 408,
+    "listHeight": 420,
     "systemHeight": 316,
+    "rows": 6
+   },
+   "main": 1200
+  },
+  {
+   "frame": "new-agent-focus-1280-dark-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 290,
+    "systemHeight": 266,
+    "rows": 6
+   },
+   "main": 1040
+  },
+  {
+   "frame": "new-agent-focus-1280-dark-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 290,
+    "systemHeight": 266,
+    "rows": 6
+   },
+   "main": 1040
+  },
+  {
+   "frame": "new-agent-focus-1280-light-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 290,
+    "systemHeight": 266,
+    "rows": 6
+   },
+   "main": 1040
+  },
+  {
+   "frame": "new-agent-focus-1280-light-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 290,
+    "systemHeight": 266,
+    "rows": 6
+   },
+   "main": 1040
+  },
+  {
+   "frame": "new-agent-focus-1440-dark-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 464,
+    "systemHeight": 272,
+    "rows": 6
+   },
+   "main": 1200
+  },
+  {
+   "frame": "new-agent-focus-1440-dark-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 464,
+    "systemHeight": 272,
+    "rows": 6
+   },
+   "main": 1200
+  },
+  {
+   "frame": "new-agent-focus-1440-light-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 464,
+    "systemHeight": 272,
+    "rows": 6
+   },
+   "main": 1200
+  },
+  {
+   "frame": "new-agent-focus-1440-light-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 464,
+    "systemHeight": 272,
+    "rows": 6
+   },
+   "main": 1200
+  },
+  {
+   "frame": "new-agent-hover-1280-dark-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 290,
+    "systemHeight": 266,
+    "rows": 6
+   },
+   "main": 1040
+  },
+  {
+   "frame": "new-agent-hover-1280-dark-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 290,
+    "systemHeight": 266,
+    "rows": 6
+   },
+   "main": 1040
+  },
+  {
+   "frame": "new-agent-hover-1280-light-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 290,
+    "systemHeight": 266,
+    "rows": 6
+   },
+   "main": 1040
+  },
+  {
+   "frame": "new-agent-hover-1280-light-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 290,
+    "systemHeight": 266,
+    "rows": 6
+   },
+   "main": 1040
+  },
+  {
+   "frame": "new-agent-hover-1440-dark-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 464,
+    "systemHeight": 272,
+    "rows": 6
+   },
+   "main": 1200
+  },
+  {
+   "frame": "new-agent-hover-1440-dark-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 464,
+    "systemHeight": 272,
+    "rows": 6
+   },
+   "main": 1200
+  },
+  {
+   "frame": "new-agent-hover-1440-light-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 464,
+    "systemHeight": 272,
+    "rows": 6
+   },
+   "main": 1200
+  },
+  {
+   "frame": "new-agent-hover-1440-light-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 464,
+    "systemHeight": 272,
     "rows": 6
    },
    "main": 1200
@@ -1365,8 +1685,8 @@
    "frame": "new-project-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1375,8 +1695,8 @@
    "frame": "new-project-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1385,8 +1705,8 @@
    "frame": "new-project-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1395,8 +1715,8 @@
    "frame": "new-project-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1405,7 +1725,7 @@
    "frame": "new-project-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1415,7 +1735,7 @@
    "frame": "new-project-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1425,7 +1745,7 @@
    "frame": "new-project-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1435,7 +1755,7 @@
    "frame": "new-project-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1445,8 +1765,8 @@
    "frame": "new-project-folder-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1455,8 +1775,8 @@
    "frame": "new-project-folder-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1465,8 +1785,8 @@
    "frame": "new-project-folder-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1475,8 +1795,8 @@
    "frame": "new-project-folder-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1485,7 +1805,7 @@
    "frame": "new-project-folder-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1495,7 +1815,7 @@
    "frame": "new-project-folder-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1505,7 +1825,7 @@
    "frame": "new-project-folder-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1515,7 +1835,7 @@
    "frame": "new-project-folder-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1525,8 +1845,8 @@
    "frame": "on-overview-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -1535,8 +1855,8 @@
    "frame": "on-overview-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -1545,8 +1865,8 @@
    "frame": "on-overview-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -1555,8 +1875,8 @@
    "frame": "on-overview-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -1565,7 +1885,7 @@
    "frame": "on-overview-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 430,
+    "listHeight": 442,
     "systemHeight": 294,
     "rows": 16
    },
@@ -1575,7 +1895,7 @@
    "frame": "on-overview-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 430,
+    "listHeight": 442,
     "systemHeight": 294,
     "rows": 16
    },
@@ -1585,7 +1905,7 @@
    "frame": "on-overview-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 430,
+    "listHeight": 442,
     "systemHeight": 294,
     "rows": 16
    },
@@ -1595,7 +1915,7 @@
    "frame": "on-overview-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 430,
+    "listHeight": 442,
     "systemHeight": 294,
     "rows": 16
    },
@@ -1605,8 +1925,8 @@
    "frame": "row-hover-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1615,8 +1935,8 @@
    "frame": "row-hover-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1625,8 +1945,8 @@
    "frame": "row-hover-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1635,8 +1955,8 @@
    "frame": "row-hover-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1645,7 +1965,7 @@
    "frame": "row-hover-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1655,7 +1975,7 @@
    "frame": "row-hover-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1665,7 +1985,7 @@
    "frame": "row-hover-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1675,7 +1995,7 @@
    "frame": "row-hover-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1685,8 +2005,8 @@
    "frame": "row-menu-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1695,8 +2015,8 @@
    "frame": "row-menu-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1705,8 +2025,8 @@
    "frame": "row-menu-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1715,8 +2035,8 @@
    "frame": "row-menu-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -1725,7 +2045,7 @@
    "frame": "row-menu-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1735,7 +2055,7 @@
    "frame": "row-menu-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1745,7 +2065,7 @@
    "frame": "row-menu-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1755,7 +2075,7 @@
    "frame": "row-menu-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -1765,8 +2085,8 @@
    "frame": "search-found-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -1775,8 +2095,8 @@
    "frame": "search-found-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -1785,8 +2105,8 @@
    "frame": "search-found-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -1795,8 +2115,8 @@
    "frame": "search-found-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -1805,8 +2125,8 @@
    "frame": "search-found-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 377,
-    "systemHeight": 347,
+    "listHeight": 383,
+    "systemHeight": 353,
     "rows": 0
    },
    "main": 1200
@@ -1815,8 +2135,8 @@
    "frame": "search-found-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 377,
-    "systemHeight": 347,
+    "listHeight": 383,
+    "systemHeight": 353,
     "rows": 0
    },
    "main": 1200
@@ -1825,8 +2145,8 @@
    "frame": "search-found-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 377,
-    "systemHeight": 347,
+    "listHeight": 383,
+    "systemHeight": 353,
     "rows": 0
    },
    "main": 1200
@@ -1835,8 +2155,8 @@
    "frame": "search-found-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 377,
-    "systemHeight": 347,
+    "listHeight": 383,
+    "systemHeight": 353,
     "rows": 0
    },
    "main": 1200
@@ -1845,8 +2165,8 @@
    "frame": "search-nothing-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -1855,8 +2175,8 @@
    "frame": "search-nothing-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -1865,8 +2185,8 @@
    "frame": "search-nothing-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -1875,8 +2195,8 @@
    "frame": "search-nothing-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -1885,8 +2205,8 @@
    "frame": "search-nothing-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 377,
-    "systemHeight": 347,
+    "listHeight": 383,
+    "systemHeight": 353,
     "rows": 0
    },
    "main": 1200
@@ -1895,8 +2215,8 @@
    "frame": "search-nothing-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 377,
-    "systemHeight": 347,
+    "listHeight": 383,
+    "systemHeight": 353,
     "rows": 0
    },
    "main": 1200
@@ -1905,8 +2225,8 @@
    "frame": "search-nothing-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 377,
-    "systemHeight": 347,
+    "listHeight": 383,
+    "systemHeight": 353,
     "rows": 0
    },
    "main": 1200
@@ -1915,8 +2235,8 @@
    "frame": "search-nothing-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 377,
-    "systemHeight": 347,
+    "listHeight": 383,
+    "systemHeight": 353,
     "rows": 0
    },
    "main": 1200
@@ -1925,8 +2245,8 @@
    "frame": "search-open-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -1935,8 +2255,8 @@
    "frame": "search-open-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -1945,8 +2265,8 @@
    "frame": "search-open-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -1955,8 +2275,8 @@
    "frame": "search-open-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -1965,8 +2285,8 @@
    "frame": "search-open-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 377,
-    "systemHeight": 347,
+    "listHeight": 383,
+    "systemHeight": 353,
     "rows": 0
    },
    "main": 1200
@@ -1975,8 +2295,8 @@
    "frame": "search-open-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 377,
-    "systemHeight": 347,
+    "listHeight": 383,
+    "systemHeight": 353,
     "rows": 0
    },
    "main": 1200
@@ -1985,8 +2305,8 @@
    "frame": "search-open-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 377,
-    "systemHeight": 347,
+    "listHeight": 383,
+    "systemHeight": 353,
     "rows": 0
    },
    "main": 1200
@@ -1995,8 +2315,8 @@
    "frame": "search-open-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 377,
-    "systemHeight": 347,
+    "listHeight": 383,
+    "systemHeight": 353,
     "rows": 0
    },
    "main": 1200
@@ -2005,8 +2325,8 @@
    "frame": "short-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -2015,8 +2335,8 @@
    "frame": "short-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -2025,8 +2345,8 @@
    "frame": "short-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -2035,8 +2355,8 @@
    "frame": "short-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -2045,7 +2365,7 @@
    "frame": "short-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -2055,7 +2375,7 @@
    "frame": "short-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -2065,7 +2385,7 @@
    "frame": "short-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -2075,7 +2395,7 @@
    "frame": "short-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -2085,8 +2405,8 @@
    "frame": "start-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2095,8 +2415,8 @@
    "frame": "start-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2105,8 +2425,8 @@
    "frame": "start-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2115,8 +2435,8 @@
    "frame": "start-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2125,7 +2445,7 @@
    "frame": "start-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 16
    },
@@ -2135,7 +2455,7 @@
    "frame": "start-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 16
    },
@@ -2145,7 +2465,7 @@
    "frame": "start-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 16
    },
@@ -2155,7 +2475,7 @@
    "frame": "start-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 16
    },
@@ -2165,8 +2485,8 @@
    "frame": "start-agent-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2175,8 +2495,8 @@
    "frame": "start-agent-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2185,8 +2505,8 @@
    "frame": "start-agent-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2195,8 +2515,8 @@
    "frame": "start-agent-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2205,7 +2525,7 @@
    "frame": "start-agent-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 16
    },
@@ -2215,7 +2535,7 @@
    "frame": "start-agent-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 16
    },
@@ -2225,7 +2545,7 @@
    "frame": "start-agent-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 16
    },
@@ -2235,7 +2555,7 @@
    "frame": "start-agent-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 16
    },
@@ -2245,8 +2565,8 @@
    "frame": "start-pictures-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2255,8 +2575,8 @@
    "frame": "start-pictures-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2265,8 +2585,8 @@
    "frame": "start-pictures-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2275,8 +2595,8 @@
    "frame": "start-pictures-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2285,7 +2605,7 @@
    "frame": "start-pictures-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 16
    },
@@ -2295,7 +2615,7 @@
    "frame": "start-pictures-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 16
    },
@@ -2305,7 +2625,7 @@
    "frame": "start-pictures-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 16
    },
@@ -2315,7 +2635,7 @@
    "frame": "start-pictures-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 16
    },
@@ -2325,8 +2645,8 @@
    "frame": "start-project-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2335,8 +2655,8 @@
    "frame": "start-project-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2345,8 +2665,8 @@
    "frame": "start-project-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2355,8 +2675,8 @@
    "frame": "start-project-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2365,7 +2685,7 @@
    "frame": "start-project-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 16
    },
@@ -2375,7 +2695,7 @@
    "frame": "start-project-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 16
    },
@@ -2385,7 +2705,7 @@
    "frame": "start-project-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 16
    },
@@ -2395,9 +2715,89 @@
    "frame": "start-project-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 16
+   },
+   "main": 1200
+  },
+  {
+   "frame": "start-short-1280-dark-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 290,
+    "systemHeight": 266,
+    "rows": 6
+   },
+   "main": 1040
+  },
+  {
+   "frame": "start-short-1280-dark-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 290,
+    "systemHeight": 266,
+    "rows": 6
+   },
+   "main": 1040
+  },
+  {
+   "frame": "start-short-1280-light-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 290,
+    "systemHeight": 266,
+    "rows": 6
+   },
+   "main": 1040
+  },
+  {
+   "frame": "start-short-1280-light-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 290,
+    "systemHeight": 266,
+    "rows": 6
+   },
+   "main": 1040
+  },
+  {
+   "frame": "start-short-1440-dark-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 464,
+    "systemHeight": 272,
+    "rows": 6
+   },
+   "main": 1200
+  },
+  {
+   "frame": "start-short-1440-dark-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 464,
+    "systemHeight": 272,
+    "rows": 6
+   },
+   "main": 1200
+  },
+  {
+   "frame": "start-short-1440-light-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 464,
+    "systemHeight": 272,
+    "rows": 6
+   },
+   "main": 1200
+  },
+  {
+   "frame": "start-short-1440-light-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 464,
+    "systemHeight": 272,
+    "rows": 6
    },
    "main": 1200
   },
@@ -2405,8 +2805,8 @@
    "frame": "start-written-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2415,8 +2815,8 @@
    "frame": "start-written-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2425,8 +2825,8 @@
    "frame": "start-written-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2435,8 +2835,8 @@
    "frame": "start-written-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2445,7 +2845,7 @@
    "frame": "start-written-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 16
    },
@@ -2455,7 +2855,7 @@
    "frame": "start-written-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 16
    },
@@ -2465,7 +2865,7 @@
    "frame": "start-written-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 16
    },
@@ -2475,7 +2875,7 @@
    "frame": "start-written-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 16
    },
@@ -2485,8 +2885,8 @@
    "frame": "system-engines-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -2495,8 +2895,8 @@
    "frame": "system-engines-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -2505,8 +2905,8 @@
    "frame": "system-engines-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -2515,8 +2915,8 @@
    "frame": "system-engines-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -2525,7 +2925,7 @@
    "frame": "system-engines-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 404,
+    "listHeight": 416,
     "systemHeight": 320,
     "rows": 6
    },
@@ -2535,7 +2935,7 @@
    "frame": "system-engines-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 404,
+    "listHeight": 416,
     "systemHeight": 320,
     "rows": 6
    },
@@ -2545,7 +2945,7 @@
    "frame": "system-engines-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 404,
+    "listHeight": 416,
     "systemHeight": 320,
     "rows": 6
    },
@@ -2555,7 +2955,7 @@
    "frame": "system-engines-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 404,
+    "listHeight": 416,
     "systemHeight": 320,
     "rows": 6
    },
@@ -2565,7 +2965,7 @@
    "frame": "system-folded-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 507,
+    "listHeight": 519,
     "systemHeight": 37,
     "rows": 6
    },
@@ -2575,7 +2975,7 @@
    "frame": "system-folded-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 507,
+    "listHeight": 519,
     "systemHeight": 37,
     "rows": 6
    },
@@ -2585,7 +2985,7 @@
    "frame": "system-folded-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 507,
+    "listHeight": 519,
     "systemHeight": 37,
     "rows": 6
    },
@@ -2595,7 +2995,7 @@
    "frame": "system-folded-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 507,
+    "listHeight": 519,
     "systemHeight": 37,
     "rows": 6
    },
@@ -2605,7 +3005,7 @@
    "frame": "system-folded-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 687,
+    "listHeight": 699,
     "systemHeight": 37,
     "rows": 6
    },
@@ -2615,7 +3015,7 @@
    "frame": "system-folded-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 687,
+    "listHeight": 699,
     "systemHeight": 37,
     "rows": 6
    },
@@ -2625,7 +3025,7 @@
    "frame": "system-folded-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 687,
+    "listHeight": 699,
     "systemHeight": 37,
     "rows": 6
    },
@@ -2635,7 +3035,7 @@
    "frame": "system-folded-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 687,
+    "listHeight": 699,
     "systemHeight": 37,
     "rows": 6
    },
@@ -2645,8 +3045,8 @@
    "frame": "system-many-1000-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 273,
-    "systemHeight": 251,
+    "listHeight": 279,
+    "systemHeight": 257,
     "rows": 16
    },
    "main": 760
@@ -2655,8 +3055,8 @@
    "frame": "system-many-1000-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 273,
-    "systemHeight": 251,
+    "listHeight": 279,
+    "systemHeight": 257,
     "rows": 16
    },
    "main": 760
@@ -2665,8 +3065,8 @@
    "frame": "system-many-1000-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 273,
-    "systemHeight": 251,
+    "listHeight": 279,
+    "systemHeight": 257,
     "rows": 16
    },
    "main": 760
@@ -2675,8 +3075,8 @@
    "frame": "system-many-1000-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 273,
-    "systemHeight": 251,
+    "listHeight": 279,
+    "systemHeight": 257,
     "rows": 16
    },
    "main": 760
@@ -2685,8 +3085,8 @@
    "frame": "system-many-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2695,8 +3095,8 @@
    "frame": "system-many-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2705,8 +3105,8 @@
    "frame": "system-many-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2715,8 +3115,8 @@
    "frame": "system-many-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 16
    },
    "main": 1040
@@ -2725,8 +3125,8 @@
    "frame": "system-many-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 377,
-    "systemHeight": 347,
+    "listHeight": 383,
+    "systemHeight": 353,
     "rows": 16
    },
    "main": 1200
@@ -2735,8 +3135,8 @@
    "frame": "system-many-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 377,
-    "systemHeight": 347,
+    "listHeight": 383,
+    "systemHeight": 353,
     "rows": 16
    },
    "main": 1200
@@ -2745,8 +3145,8 @@
    "frame": "system-many-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 377,
-    "systemHeight": 347,
+    "listHeight": 383,
+    "systemHeight": 353,
     "rows": 16
    },
    "main": 1200
@@ -2755,8 +3155,8 @@
    "frame": "system-many-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 377,
-    "systemHeight": 347,
+    "listHeight": 383,
+    "systemHeight": 353,
     "rows": 16
    },
    "main": 1200
@@ -2765,8 +3165,8 @@
    "frame": "system-open-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -2775,8 +3175,8 @@
    "frame": "system-open-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -2785,8 +3185,8 @@
    "frame": "system-open-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -2795,8 +3195,8 @@
    "frame": "system-open-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -2805,8 +3205,8 @@
    "frame": "system-open-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 456,
-    "systemHeight": 268,
+    "listHeight": 442,
+    "systemHeight": 294,
     "rows": 6
    },
    "main": 1200
@@ -2815,8 +3215,8 @@
    "frame": "system-open-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 456,
-    "systemHeight": 268,
+    "listHeight": 442,
+    "systemHeight": 294,
     "rows": 6
    },
    "main": 1200
@@ -2825,8 +3225,8 @@
    "frame": "system-open-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 456,
-    "systemHeight": 268,
+    "listHeight": 442,
+    "systemHeight": 294,
     "rows": 6
    },
    "main": 1200
@@ -2835,8 +3235,8 @@
    "frame": "system-open-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 456,
-    "systemHeight": 268,
+    "listHeight": 442,
+    "systemHeight": 294,
     "rows": 6
    },
    "main": 1200
@@ -2845,8 +3245,8 @@
    "frame": "system-reopened-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -2855,8 +3255,8 @@
    "frame": "system-reopened-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -2865,8 +3265,8 @@
    "frame": "system-reopened-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -2875,8 +3275,8 @@
    "frame": "system-reopened-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -2885,8 +3285,8 @@
    "frame": "system-reopened-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 456,
-    "systemHeight": 268,
+    "listHeight": 442,
+    "systemHeight": 294,
     "rows": 6
    },
    "main": 1200
@@ -2895,8 +3295,8 @@
    "frame": "system-reopened-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 456,
-    "systemHeight": 268,
+    "listHeight": 442,
+    "systemHeight": 294,
     "rows": 6
    },
    "main": 1200
@@ -2905,8 +3305,8 @@
    "frame": "system-reopened-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 456,
-    "systemHeight": 268,
+    "listHeight": 442,
+    "systemHeight": 294,
     "rows": 6
    },
    "main": 1200
@@ -2915,8 +3315,8 @@
    "frame": "system-reopened-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 456,
-    "systemHeight": 268,
+    "listHeight": 442,
+    "systemHeight": 294,
     "rows": 6
    },
    "main": 1200
@@ -2925,8 +3325,8 @@
    "frame": "system-stale-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -2935,8 +3335,8 @@
    "frame": "system-stale-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -2945,8 +3345,8 @@
    "frame": "system-stale-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -2955,8 +3355,8 @@
    "frame": "system-stale-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -2965,7 +3365,7 @@
    "frame": "system-stale-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -2975,7 +3375,7 @@
    "frame": "system-stale-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -2985,7 +3385,7 @@
    "frame": "system-stale-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -2995,7 +3395,7 @@
    "frame": "system-stale-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -3005,8 +3405,8 @@
    "frame": "system-warned-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -3015,8 +3415,8 @@
    "frame": "system-warned-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -3025,8 +3425,8 @@
    "frame": "system-warned-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -3035,8 +3435,8 @@
    "frame": "system-warned-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -3045,7 +3445,7 @@
    "frame": "system-warned-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 408,
+    "listHeight": 420,
     "systemHeight": 316,
     "rows": 6
    },
@@ -3055,7 +3455,7 @@
    "frame": "system-warned-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 408,
+    "listHeight": 420,
     "systemHeight": 316,
     "rows": 6
    },
@@ -3065,7 +3465,7 @@
    "frame": "system-warned-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 408,
+    "listHeight": 420,
     "systemHeight": 316,
     "rows": 6
    },
@@ -3075,7 +3475,7 @@
    "frame": "system-warned-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 408,
+    "listHeight": 420,
     "systemHeight": 316,
     "rows": 6
    },
@@ -3085,8 +3485,8 @@
    "frame": "telegram-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -3095,8 +3495,8 @@
    "frame": "telegram-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -3105,8 +3505,8 @@
    "frame": "telegram-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -3115,8 +3515,8 @@
    "frame": "telegram-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 6
    },
    "main": 1040
@@ -3125,7 +3525,7 @@
    "frame": "telegram-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -3135,7 +3535,7 @@
    "frame": "telegram-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -3145,7 +3545,7 @@
    "frame": "telegram-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -3155,7 +3555,7 @@
    "frame": "telegram-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 6
    },
@@ -3165,7 +3565,7 @@
    "frame": "telegram-line-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 376,
+    "listHeight": 388,
     "systemHeight": 168,
     "rows": 6
    },
@@ -3175,7 +3575,7 @@
    "frame": "telegram-line-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 376,
+    "listHeight": 388,
     "systemHeight": 168,
     "rows": 6
    },
@@ -3185,7 +3585,7 @@
    "frame": "telegram-line-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 376,
+    "listHeight": 388,
     "systemHeight": 168,
     "rows": 6
    },
@@ -3195,7 +3595,7 @@
    "frame": "telegram-line-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 376,
+    "listHeight": 388,
     "systemHeight": 168,
     "rows": 6
    },
@@ -3205,7 +3605,7 @@
    "frame": "telegram-line-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 556,
+    "listHeight": 568,
     "systemHeight": 168,
     "rows": 6
    },
@@ -3215,7 +3615,7 @@
    "frame": "telegram-line-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 556,
+    "listHeight": 568,
     "systemHeight": 168,
     "rows": 6
    },
@@ -3225,7 +3625,7 @@
    "frame": "telegram-line-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 556,
+    "listHeight": 568,
     "systemHeight": 168,
     "rows": 6
    },
@@ -3235,7 +3635,7 @@
    "frame": "telegram-line-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 556,
+    "listHeight": 568,
     "systemHeight": 168,
     "rows": 6
    },
@@ -3245,8 +3645,8 @@
    "frame": "unreachable-1280-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -3255,8 +3655,8 @@
    "frame": "unreachable-1280-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -3265,8 +3665,8 @@
    "frame": "unreachable-1280-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -3275,8 +3675,8 @@
    "frame": "unreachable-1280-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 284,
-    "systemHeight": 260,
+    "listHeight": 290,
+    "systemHeight": 266,
     "rows": 0
    },
    "main": 1040
@@ -3285,7 +3685,7 @@
    "frame": "unreachable-1440-dark-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 0
    },
@@ -3295,7 +3695,7 @@
    "frame": "unreachable-1440-dark-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 0
    },
@@ -3305,7 +3705,7 @@
    "frame": "unreachable-1440-light-en",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 0
    },
@@ -3315,7 +3715,7 @@
    "frame": "unreachable-1440-light-uk",
    "rail": {
     "width": 240,
-    "listHeight": 452,
+    "listHeight": 464,
     "systemHeight": 272,
     "rows": 0
    },

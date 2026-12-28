@@ -941,8 +941,16 @@ function prepareBackup(database: StateDatabase, options: BackupOptions): BackupO
 
   const name = `${backupPrefix(database.name)}${stamp(now)}.sqlite`;
   const target = path.join(options.backupDirectory, name);
-  const partial = `${target}.${crypto.randomUUID()}.partial`;
+  // Leave room for the startup copy and SQLite sidecars on long state paths.
+  const partial = path.join(options.backupDirectory, `${database.name}.${crypto.randomUUID()}.partial`);
   return { state: "ready", source, partial, target, revision };
+}
+
+const SYNC_COPY = "copy.partial";
+
+function removeSyncPartial(directory: string): void {
+  removeTrio(path.join(directory, SYNC_COPY));
+  fs.rmdirSync(directory);
 }
 
 /** The two startup migrations need a synchronous copy before their next write.
@@ -953,18 +961,19 @@ export function backupDatabase(database: StateDatabase, options: BackupOptions):
     const plan = prepareBackup(database, options);
     if (plan.state !== "ready") return plan;
     lock = lockBackups(options.backupDirectory, "sync", true);
-    const fd = fs.openSync(plan.partial, "wx", 0o600);
+    // macOS SQLite rejects even an empty VACUUM INTO destination. Claim the
+    // unique name as a private directory so the copy is protected until chmod.
+    fs.mkdirSync(plan.partial, { mode: 0o700 });
+    const partial = path.join(plan.partial, SYNC_COPY);
     try {
-      fs.closeSync(fd);
       const source = observeSqlite(new (sqliteDatabase())(plan.source, { readonly: true }), "state-durability");
       try {
         source.exec("PRAGMA busy_timeout = 5000");
-        source.query("VACUUM INTO ?").run(plan.partial);
+        source.query("VACUUM INTO ?").run(partial);
       } finally { source.close(); }
-      return publishBackup(plan);
-    } catch (error) {
-      removeTrio(plan.partial);
-      throw error;
+      return publishBackup({ ...plan, partial });
+    } finally {
+      try { removeSyncPartial(plan.partial); } catch { /* The next sweep retries cleanup. */ }
     }
   } catch (error) {
     return { state: "failed", detail: errorText(error) };
@@ -1598,7 +1607,8 @@ function sweepStalePartials(backupDirectory: string, now: number): void {
     if (!owned && !/\.sqlite\.partial(-wal|-shm|-journal)?$/.test(name)) continue;
     const file = path.join(backupDirectory, name);
     try {
-      if (owned || now - fs.statSync(file).mtimeMs >= TEMP_SWEEP_MIN_AGE_MS) fs.rmSync(file, { force: true });
+      if (owned && name.endsWith(".partial") && fs.lstatSync(file).isDirectory()) removeSyncPartial(file);
+      else if (owned || now - fs.statSync(file).mtimeMs >= TEMP_SWEEP_MIN_AGE_MS) fs.rmSync(file, { force: true });
     } catch {
       /* Gone meanwhile. */
     }

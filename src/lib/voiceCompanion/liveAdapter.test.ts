@@ -1,3 +1,4 @@
+import { fakeAudioSession } from "@/test-helpers/audioSession";
 import { afterAll, afterEach, beforeEach, expect, jest, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -57,6 +58,24 @@ function fixture(extra: ConstructorParameters<typeof OfficialVoiceCompanionAdapt
   }, failContextOnce: () => { contextFailures = 1; }, failPolls: () => { pollsFail = true; }, healPolls: () => { pollsFail = false; }, get servedProject() { return servedProject; }, usage: (value: import("./contract").CompanionUsage) => { usage = value; }, push: (value: CompanionEvent) => serverEvents.push(value), advance: (ms: number) => { clock += ms; jest.advanceTimersByTime(ms); }, get callbacks() { return callbacks; }, get pollCount() { return pollCount; },
     get opens() { return opens; }, get closes() { return closes; }, get muted() { return muted; }, get interrupts() { return interrupts; } };
 }
+test("audio session covers the companion Talk tap and releases after failure or close", async () => {
+  const { session, changes, restore } = fakeAudioSession();
+  const taps: string[] = [];
+  const f = fixture({ cues: { ...countingCues().cues, prepare() { taps.push(session.type); } } });
+  const open = f.media.open;
+  try {
+    f.media.open = async () => { throw new Error("MICROPHONE_REFUSED"); };
+    await expect(f.adapter.start({ project: "fixture", locale: "uk" })).rejects.toThrow();
+    expect(session.type).toBe("ambient");
+    f.media.open = open;
+    await f.adapter.start({ project: "fixture", locale: "uk" });
+    expect(taps).toEqual(["play-and-record", "play-and-record"]);
+    expect(session.type).toBe("play-and-record");
+    await f.adapter.close();
+    expect(changes).toEqual(["auto", "play-and-record", "ambient", "play-and-record", "ambient"]);
+  } finally { await f.adapter.dispose(); restore(); }
+});
+
 test("media starts on request, mouth follows played output, microphone echo preserves playback, and awaited hangup releases media", async () => {
   const f = fixture();
   let state = INITIAL_COMPANION_STATE;

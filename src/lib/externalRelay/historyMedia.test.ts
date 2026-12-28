@@ -14,6 +14,7 @@ import type { OwnerRunPorts } from "./ownerRun";
 import { newTargetSettings, updateRelayStore, type PairedRelay } from "./store";
 import { readConversations, resetConversation } from "./conversations";
 import { setRelaySwitch } from "./switches";
+import { readAnswerRecord } from "./answers";
 import { startTestRelay } from "./testRelay";
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
 
@@ -114,6 +115,7 @@ async function runnerCase(role: Role, engine: "claude" | "codex" | "codex-cloud"
   const bytes = await (await import("sharp")).default({ create: { width: 2, height: 2, channels: 3, background: "red" } }).png().toBuffer();
   const raw = request(role, bytes.length);
   const downloads: string[] = [], completions: unknown[] = [], prompts: string[] = [], contexts: (string | undefined)[] = [];
+  const sends: unknown[] = [];
   const paths: string[] = [];
   const server = await startTestRelay((req, body) => {
     if (req.url?.includes("/media/")) {
@@ -124,6 +126,7 @@ async function runnerCase(role: Role, engine: "claude" | "codex" | "codex-cloud"
       return { raw: mode === "bad_bytes" ? Buffer.alloc(bytes.length) : bytes, headers: { "content-type": "image/png", "content-length": String(bytes.length) } };
     }
     if (req.url?.endsWith("/complete")) completions.push(body);
+    if (req.url?.endsWith("/send")) sends.push(body);
     return { body: { status: "ok" } };
   });
   const relay = paired(server.origin, engine);
@@ -173,7 +176,7 @@ else {const sid=a[a.indexOf(a.includes('--resume')?'--resume':'--session-id')+1]
     }
     return result;
   };
-  return { raw, downloads, completions, prompts, contexts, paths, run, cloudCalls: () => cloudCalls, ownerLaunches: () => ownerLaunches, close: server.close };
+  return { raw, relay, downloads, completions, sends, prompts, contexts, paths, run, cloudCalls: () => cloudCalls, ownerLaunches: () => ownerLaunches, close: server.close };
 }
 
 for (const role of ["group", "owner"] as const) for (const invocation of ["mention", "reply"] as const)
@@ -253,15 +256,27 @@ for (const role of ["owner", "group", "guest"] as const) for (const mode of ["ov
     if (mode === "overflow") f.raw.input.conversation[1]!.media = Array.from({ length: 8 }, (_, i) => photo(`extra_${i}`));
     if (mode === "unnegotiated") f.raw.features = ["requester_context", "relay_history_media"];
     if (mode === "no_history_feature") f.raw.features = ["requester_context", "relay_media_in"];
+    if (mode === "lease_lost" && role === "owner") {
+      f.raw.owner_delivery = { chat_id: -1000000000101, reply_to_message_id: 51, message_thread_id: null };
+    }
     try {
       const result = await f.run(f.raw);
       if (mode === "overflow" || mode === "unnegotiated" && role === "guest") expect(result).toMatchObject({ outcome: "declined", reason: "invalid_request" });
       else if (mode === "unnegotiated" || mode === "no_history_feature" || mode === "bad_bytes") expect(result).toMatchObject({ outcome: "answered", answer: { text: "Done." } });
-      else if (role === "owner") {
-        // Only persistent owner turns deliver owner-tier failure notices.
-        expect(result).toMatchObject({ outcome: "answered", answer: { text: "Your request could not be completed. Please try again." } });
-      } else if (mode === "lease_lost") expect(result).toBeNull();
-      else expect(result).toMatchObject({ outcome: "failed" });
+      else if (mode === "lease_lost") {
+        expect(result).toBeNull();
+        if (role === "owner") {
+          const receipt = readAnswerRecord(f.relay.id, f.raw.target_id, f.raw.request_id);
+          expect(receipt).toMatchObject({
+            state: "finished", outcome: "lease_lost", answer: null, delivery: null, finishedAt: expect.any(String),
+          });
+          expect(await f.run(f.raw)).toBeNull();
+          expect(readAnswerRecord(f.relay.id, f.raw.target_id, f.raw.request_id)).toEqual(receipt);
+          expect(f.ownerLaunches()).toBe(0);
+        }
+        expect(f.completions).toEqual([]);
+        expect(f.sends).toEqual([]);
+      } else expect(result).toMatchObject({ outcome: "failed" });
       expect(f.downloads.length).toBe(mode === "no_history_feature" ? role === "guest" ? 4 : 2 : mode === "bad_bytes" ? 4 : mode === "lease_lost" ? 1 : 0);
       if (mode === "no_history_feature") {
         expect(f.downloads).toEqual(role === "guest" ? ["photo_3", "photo_0", "photo_2", "photo_1"] : ["photo_3", "photo_0"]);

@@ -231,12 +231,13 @@ export async function whileRegistryWriterHeld<T>(
 export function sqliteRegistryFixture(
   prefix: string,
   options: RegistryLockFixtureOptions = {},
+  Registry = AgentRegistry,
 ): { registry: AgentRegistry; root: string; sqliteFilename: string; cleanup: () => void } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`));
   const filename = path.join(root, "registry.json");
   const sqliteFilename = path.join(root, "registry.sqlite");
   let progressClock = 0;
-  const registry = new AgentRegistry(filename, undefined, undefined, {
+  const registry = new Registry(filename, undefined, undefined, {
     sqliteMode: "sqlite",
     sqliteFilename,
     ...options,

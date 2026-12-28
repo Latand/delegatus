@@ -138,7 +138,6 @@ import { runClaimedRequest } from "./runner";
 import { readRunLedger, updateRelayStore, type PairedRelay } from "./store";
 import { relayReply, contextRequest } from "./request.fixture";
 import { startTestRelay } from "./testRelay";
-import { cloneReceipt } from "./clone.fixture";
 import { readAnswerRecord } from "./answers";
 import { requestSchema } from "./protocol";
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
@@ -477,7 +476,7 @@ test.each([
   } finally { select.mockRestore(); repository.close(); await server.close(); }
 });
 
-test("owner Cloud execution completes after heartbeat lease loss and delivers once", async () => {
+test("owner Cloud heartbeat lease loss cancels delivery without local fallback", async () => {
   let lost!: () => void;
   const leaseLost = new Promise<void>(resolve => { lost = resolve; });
   let received!: () => void, release!: () => void;
@@ -485,7 +484,7 @@ test("owner Cloud execution completes after heartbeat lease loss and delivers on
   let started!: () => void;
   const cloudStarted = new Promise<void>(resolve => { started = resolve; });
   const heartbeatReply = new Promise<void>(resolve => { release = resolve; });
-  const sends: unknown[] = [];
+  const deliveryRoutes: string[] = [];
   const heartbeat = spyOn(console, "info").mockImplementation((message, frame) => {
     // Resume Cloud after the runner's synchronous heartbeat handler returns.
     if (message === "External relay heartbeat" && frame.phase === "failed" && frame.status === 409 && frame.code === "lease_lost") queueMicrotask(lost);
@@ -496,7 +495,7 @@ test("owner Cloud execution completes after heartbeat lease loss and delivers on
       await heartbeatReply;
       return { status: 409, body: { error: { code: "lease_lost" } } };
     }
-    if (req.url?.endsWith("/send")) { sends.push(body); return { body: cloneReceipt() }; }
+    if (req.url?.endsWith("/send") || req.url?.endsWith("/complete")) deliveryRoutes.push(req.url);
     return { body: { status: "ok" } };
   });
   const relay: PairedRelay = { id: "owner_cloud_lease_lost", origin: server.origin, api_base: server.origin + "/v1", name: "Relay", description: "Relay", credential: "fixture",
@@ -527,9 +526,10 @@ test("owner Cloud execution completes after heartbeat lease loss and delivers on
     expect(cloudCalls).toBe(1);
     release();
     const result = await running;
-    expect(result).toMatchObject({ outcome: "answered", answer: { text: "Cloud owner answer" } });
-    expect(cloudCalls).toBe(1); expect(localCalls).toBe(0); expect(sends).toHaveLength(1);
-    expect(sends[0]).toMatchObject({ text: "Cloud owner answer", reply_to_message_id: 51 });
+    expect(result).toBeNull();
+    expect(cloudCalls).toBe(1); expect(localCalls).toBe(0); expect(deliveryRoutes).toEqual([]);
+    expect(readAnswerRecord(relay.id, request.target_id, request.request_id))
+      .toMatchObject({ state: "finished", outcome: "lease_lost", delivery: null, finishedAt: expect.any(String) });
   } finally { release(); heartbeat.mockRestore(); await server.close(); }
 });
 
@@ -553,7 +553,7 @@ test("owner Cloud trims duplicated optional history and sends one bounded turn",
   const base = contextRequest.input.conversation[0]!;
   const parent = { ...base, id: "direct-parent", text: "Direct parent must survive", sent_at: "2026-09-27T12:00:00Z" };
   const oldHistory = Array.from({ length: 20 }, (_, index) => ({ ...base, id: `old-${index}`, author: { ...base.author, self: true },
-    sent_at: `2026-09-${String(1 + index).padStart(2, "0")}T12:00:00Z`, text: "Old optional context ".repeat(120) }));
+    sent_at: `2026-09-${String(1 + index).padStart(2, "0")}T12:00:00Z`, text: "Old optional context ".repeat(90) }));
   const current = { ...base, id: "m1", text: "Hello", reply_to: parent.id, sent_at: "2026-09-28T12:00:00Z" };
   const request = { ...contextRequest, request_id: "owner_cloud_large_optional_history", input: { ...contextRequest.input,
     conversation: [parent, ...oldHistory, current], respond_to: current.id, request_text: current.text, tools: [],
@@ -834,6 +834,7 @@ for (const tier of ["owner", "member"]) for (const mode of ["disconnect", "crash
   test(`uncertain Cloud custody fences redelivery across process restart: ${tier}, ${mode}`, async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-custody-"));
     const env = isolatedEnvironment(root, checkEnvironment(process.env));
+    const lostOwnerLease = tier === "owner" && mode === "refused";
     const children: ReturnType<typeof spawn>[] = [];
     const start = (operation: string) => {
       const child = spawn(process.execPath, [path.join(import.meta.dir, "cloudCustody.fixture.ts"), operation, tier], {
@@ -847,6 +848,7 @@ for (const tier of ["owner", "member"]) for (const mode of ["disconnect", "crash
       return { child, exit, output: () => output, errors: () => errors };
     };
     try {
+      let terminalReceipt: unknown;
       const first = start(mode);
       if (mode === "crash" || mode === "completed") {
         await new Promise<void>((resolve, reject) => {
@@ -857,13 +859,24 @@ for (const tier of ["owner", "member"]) for (const mode of ["disconnect", "crash
         first.child.kill("SIGKILL"); await first.exit;
       } else {
         expect(await first.exit, first.errors()).toBe(0);
-        expect(JSON.parse(first.output().trim().split("\n").at(-1)!)).toMatchObject({ result: mode === "refused" ? { outcome: "answered" } : null, second: null, cloud: 1, local: 0, stops: 0,
-          rows: [{ requestId: "uncertain_custody", cloudExecution: mode === "refused" ? "completed" : "uncertain" }] });
+        const { receipt, ...initial } = JSON.parse(first.output().trim().split("\n").at(-1)!);
+        expect(initial).toEqual({
+          result: mode === "refused" && !lostOwnerLease ? expect.objectContaining({ outcome: "answered" }) : null,
+          second: null, cloud: 1, local: 0, stops: 0,
+          deliveries: mode === "refused" ? ["complete"] : [],
+          rows: lostOwnerLease ? [] : [{ requestId: "uncertain_custody", cloudExecution: mode === "refused" ? "completed" : "uncertain" }],
+        });
+        if (lostOwnerLease) {
+          expect(receipt).toEqual({ state: "finished", outcome: "lease_lost", delivery: null, finishedAt: expect.any(String) });
+          terminalReceipt = receipt;
+        }
       }
       const next = start("redeliver");
       expect(await next.exit, next.errors()).toBe(0);
-      expect(JSON.parse(next.output().trim().split("\n").at(-1)!)).toEqual({ result: null, second: null, cloud: 0, local: 0, stops: 0,
-        rows: [{ requestId: "uncertain_custody", cloudExecution: mode === "completed" || mode === "refused" ? "completed" : "uncertain" }] });
+      const { receipt, ...replay } = JSON.parse(next.output().trim().split("\n").at(-1)!);
+      expect(replay).toEqual({ result: null, second: null, cloud: 0, local: 0, stops: 0, deliveries: [],
+        rows: lostOwnerLease ? [] : [{ requestId: "uncertain_custody", cloudExecution: mode === "completed" || mode === "refused" ? "completed" : "uncertain" }] });
+      if (lostOwnerLease) expect(receipt).toEqual(terminalReceipt);
     } finally {
       for (const child of children) if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await new Promise(resolve => child.once("close", resolve)); }
       fs.rmSync(root, { recursive: true, force: true });

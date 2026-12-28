@@ -35,6 +35,18 @@ export function productionDiskPressureActions(): DiskPressureActions {
     },
     card: async (project, card, at) => {
       const { ensureSeatTickCard } = await import("@/lib/monitor/seatTickController");
+      if (card.cleanupReport && card.state === "open") {
+        // Recovery can win while the cleaner awaits this import. Only leave
+        // a standing card when its matching resolution is still owed.
+        const file = statePath("disk-pressure-actions.json");
+        return withFileTransactionAsync(file, "disk pressure notices", () => {
+          let notice: Notice | null = null;
+          try { notice = JSON.parse(fs.readFileSync(file, "utf8")); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+          const open = notice?.episode === card.instance && notice?.project === project;
+          return viewerReleaseOwnsTraffic() && ensureSeatTickCard(project, open ? card : { ...card, state: "resolved" }, at);
+        }, { waitMs: STATE_LOCK_WAIT_MS });
+      }
       return viewerReleaseOwnsTraffic() && ensureSeatTickCard(project, card, at);
     },
     report: (project, episode, body, at) => recordSeatStatusReport(project, `disk-pressure:${episode}`, body, at),
@@ -104,6 +116,9 @@ export async function reconcileDiskPressure(input: DiskPressure, ports: DiskPres
     const notice: Notice = prior ?? { project, episode: pressure.episode, card: false, report: false, lastSweepAt: 0 };
     const persist = () => writeJsonDurably(file, notice);
     const now = Date.parse(pressure.at);
+    // The automatic cleaner can open this episode's card before consumer
+    // measurements arrive. Recovery must close it even if no warning ran.
+    if (!prior) persist();
     if (!diskPressureWakeReady(pressure, now)) return;
     if (notice.card && notice.report && (!ports.cleaner || notice.cleanerTaskId)) return;
     const text = diskPressureNotice(pressure);

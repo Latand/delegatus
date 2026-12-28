@@ -9,7 +9,7 @@ import { withFileTransaction } from "@/lib/state/fileTransaction";
 import { orchestratorRevocations, orchestratorSeatFor, orchestratorSeatForOrUnknown, orchestratorSeatIdentityForConversation } from "@/lib/orchestrator/seats";
 import { agentRegistry, type RegistryConversation } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
-import { accountProjectBindings, allowedAccountIdsForProject, type BindingEngine } from "@/lib/accounts/projectBindings";
+import { accountProjectBindings, allowedAccountIdsForProject, fallbackAccountIdsForProject, type BindingEngine } from "@/lib/accounts/projectBindings";
 import { accountQuotaVerdict, seatQuotaFreshWindows, seatQuotaTriggerUsedPercent, seatQuotaUsedPercent, SEAT_QUOTA_ROTATION_PERCENT } from "@/lib/accounts/headlessSelection";
 import { liveFreshObservation } from "@/lib/accounts/accountProjection";
 import { listClaudeAccountsAsync } from "@/lib/accounts/claude";
@@ -324,11 +324,16 @@ export async function prepareSeatReplacementCapacityCheck(pending: OrchestratorS
       && receipt.engine === engine && receipt.accountId === target && receipt.membershipAdmitted !== false
       && (!launch.launchId || receipt.launchId === launch.launchId));
     const terminal = !!receipt && sameReceipt && receipt.state === "completed";
+    const bindings = accountProjectBindings();
+    const continuing = target && fence && ranking === "seat-recovery" && intent.clientRequestId.startsWith("seat-autorotate-")
+      && (engine === "claude" || engine === "codex") && fallbackAccountIdsForProject(project, engine, bindings).includes(target)
+      && registry.conversation(fence.conversationId as ViewerConversationId)?.generations.at(-1)?.accountId === target
+      ? { requestedId: target, incumbentId: target, requireCapacity: true } : {};
     const selection = !!target && (engine === "claude" || engine === "codex") && sameReceipt
       && (!receipt || !receipt.rejection && receipt.state !== "failed" && receipt.state !== "conflicted")
       && revision === accountsCollectionRevision()
       ? selectProjectAccount({ project, engine, model, now, ranking, unavailableIds,
-        accounts, observations: registry.quotaObservations(engine), bindings: accountProjectBindings() }) : null;
+        accounts, observations: registry.quotaObservations(engine), bindings, ...continuing }) : null;
     const eligible = selection?.kind === "available" && selection.accountId === target;
     // Only affirmative evidence ends a launch that already started: another
     // allowed account is the current pick, the target left the project's
@@ -338,7 +343,7 @@ export async function prepareSeatReplacementCapacityCheck(pending: OrchestratorS
     // again at the next settlement.
     const observations = engine === "claude" || engine === "codex" ? registry.quotaObservations(engine) : [];
     const allowed = !!target && (engine === "claude" || engine === "codex")
-      ? automaticSeatAccountIds({ project, engine, accounts: [{ id: target }], bindings: accountProjectBindings() }) : null;
+      ? automaticSeatAccountIds({ project, engine, accounts: [{ id: target }], bindings, ranking, ...continuing }) : null;
     const targetUsed = target ? seatQuotaUsedPercent(observations.find(item => item.accountId === target), now, model) : null;
     const affirmative = !eligible && !!target && (
       selection?.kind === "available" && selection.accountId !== null && selection.accountId !== target
