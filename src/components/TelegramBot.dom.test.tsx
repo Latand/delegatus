@@ -311,6 +311,24 @@ test("a folder lists as saved on the press, and a refusal puts the typed path ba
   } finally { live.restore(); }
 });
 
+test("the sender list distinguishes clones by choice and keeps a lost assignment clearable", async () => {
+  const clone = (choice: string, canPost = true) => ({
+    name: "Report clone", username: null, clone: { relay: "Relay", choice }, assigned: false, member: true,
+    status: null, canPost, canSendPhotos: false, canSendDocuments: false, canManageTopics: false, reason: null, checkedAt: null,
+  });
+  const here = chat({ bots: [clone("clone:a"), clone("clone:b"), clone("clone:c", false)], assignedBot: "clone:b" });
+  const lost = chat({ chatId: "-1000000000202", bots: [clone("clone:a")], assignedBot: "clone:b" });
+  const { section } = await mount(undefined, { connected: false, bot: null, chats: [here, lost] });
+  const select = () => section.querySelector<HTMLSelectElement>("[data-telegram-posts-as]")!;
+  await openChat(section, here.chatId);
+  expect([...select().options].map(option => option.value)).toEqual(["", "clone:a", "clone:b"]);
+  expect(select().value).toBe("clone:b");
+  await goBack(section);
+  await openChat(section, lost.chatId);
+  expect(select().value).toBe("clone:b");
+  expect([...select().options].filter(option => !option.disabled).map(option => option.value)).toEqual(["", "clone:a"]);
+});
+
 test("«Posts as» shows the choice at once and a refusal puts the stored sender back with the reason", async () => {
   const { useTelegramBot } = await import("@/hooks/useTelegramBot");
   const posting = (name: string, username: string) => ({ name, username, assigned: false, member: true, status: "member" as const, canPost: true, canSendPhotos: true, canSendDocuments: true, canManageTopics: false, reason: null, checkedAt: null });
@@ -335,7 +353,7 @@ test("«Posts as» shows the choice at once and a refusal puts the stored sender
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     await openChat(container, "-1000000000101");
     const select = () => container!.querySelector<HTMLSelectElement>("[data-telegram-posts-as]")!;
-    /* Only bots that may post and have a username; the choice is drawn before the answer. */
+    /* The choice is drawn before the answer. */
     expect([...select().options].map((option) => option.value)).toEqual(["", "report_test_bot", "second_test_bot"]);
     await act(async () => { select().value = "second_test_bot"; select().dispatchEvent(new dom.Event("change", { bubbles: true }) as unknown as Event); });
     expect(select().value).toBe("second_test_bot");

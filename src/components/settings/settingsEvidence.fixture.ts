@@ -59,6 +59,13 @@ const SCENES: Record<string, () => Record<string, unknown>> = {
   "telegram-none": () => none,
   "telegram-clone": () => ({ ...none, chats: [chat({ chatId: "-1000000000202", title: L("Atlas support", "Підтримка Atlas"), alias: "atlas-support", bots: [clone], lastDelivery: null, lastPostAt: null, lastPostBy: null }), chat({ chatId: "-1000000000707", title: L("Customer pilots", "Пілоти клієнтів"), alias: "customer-pilots", bots: [clone], lastDelivery: null, lastPostAt: null, lastPostBy: null })] }),
   "telegram-rest": () => connected(),
+  "telegram-posters": () => connected({ bots: [MAIN], chats: [chat({
+    bots: [{ ...clone, clone: { relay: "Celestia", choice: "clone:first" } },
+      { ...clone, name: "Orbit", clone: { relay: "Celestia", choice: "clone:second" } }, chatBot({})],
+    lastDelivery: { ...senderOk, refusals: [{ bot: { name: "Orbit", username: null }, clone: true,
+      code: "bot_not_in_chat", reason: L("The bot cannot access the chat", "Бот не має доступу до чату"), source: "send", at: iso(40) }] },
+    reports: [{ name: "Atlas" }],
+  })] }),
   "telegram-intake": () => connected({ chats: CHATS().map((row) => row.chatId === "-1000000000202" ? { ...row, intake: { enabled: true, lastReadAt: iso(1), reason: null } } : row) }),
   "telegram-intake-refused": () => connected({ chats: CHATS().map((row) => row.chatId === "-1000000000202" ? { ...row, intake: { enabled: true, lastReadAt: iso(14), reason: "rate_limited" } } : row) }),
   "telegram-rejected": () => connected({ receiving: "token_rejected", bots: [{ ...MAIN, tokenState: "rejected" }, SENDING] }),

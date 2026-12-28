@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { BotSelector, botRows, publicBot, publicRefusals, type PostingAuthority, type PostingBot, type PostingCapability } from "./multiBot";
-import { cloneInput, clonePayloadSupported, productionClonePosting, type ClonePostingPort } from "./clone";
+import { cloneChatView, cloneInput, clonePayloadSupported, productionClonePosting, type ClonePostingPort } from "./clone";
 import { TelegramBotError, cloneOutcomeText, sendFailure } from "./errors";
 export { TelegramBotError } from "./errors";
 import path from "node:path";
@@ -633,15 +633,24 @@ export class TelegramBotService {
     });
     return this.status();
   }
-  async assignBot(chatId: unknown, username: unknown): Promise<TelegramBotStatusPayload> {
-    const store = this.connectedStore();
+  async assignBot(chatId: unknown, choice: unknown): Promise<TelegramBotStatusPayload> {
+    const store = this.store();
     const chat = this.resolveChat(store, chatId);
-    const bot = username === null ? null : this.postingBots().find(b => b.username === username);
-    if (username !== null && !bot) throw new TelegramBotError("bad_request", "choose a connected bot");
     if (chat.type === "private") throw new TelegramBotError("bad_request", "private chats use the receiving bot");
+    const isClone = typeof choice === "string" && choice.startsWith("clone:");
+    const route = isClone ? await this.deps.clones?.route(chat.chatId, { choice }) : null;
+    const bot = choice === null || isClone ? null : this.postingBots().find(b => b.username === choice);
+    if (choice !== null && !bot && !route) throw new TelegramBotError("bad_request", "choose a connected bot");
     await outboundState(store.filename, true, db => {
       if (bot && !this.postingBots().some(b => b.id === bot.id)) throw new TelegramBotError("bad_request", "the bot was removed");
-      db.query("UPDATE chats SET assigned_bot=? WHERE chat_id=?").run(bot?.id ?? null, chat.chatId);
+      if (route) {
+        const view = cloneChatView(route);
+        if (!this.deps.clones?.valid(route, chat.chatId) || view.clone?.choice !== choice || view.canPost !== true)
+          throw new TelegramBotError("bad_request", "choose a connected bot");
+      }
+      const result = db.query("UPDATE chats SET assigned_bot=? WHERE chat_id=? AND type<>'private'")
+        .run(isClone ? choice : bot?.id ?? null, chat.chatId);
+      if (!result.changes) throw new TelegramBotError("chat_unknown", "no such chat");
     });
     return this.status();
   }
@@ -708,7 +717,7 @@ export class TelegramBotService {
       chats: store.chats().flatMap((chat) => {
         const visibility = chatVisibility(chat, bot);
         const posting = this.postingView(chat, bots);
-        if (!connected && !posting.bots.some(candidate => candidate.member !== false)) return [];
+        if (!connected && !posting.assignedBot && !posting.bots.some(candidate => candidate.member !== false)) return [];
         return [{
           ...posting,
           chatId: chat.chatId,
@@ -949,9 +958,11 @@ export class TelegramBotService {
     const targetKey = String(target);
     const knownTarget = store.resolveChat(targetKey)
       ?? (targetKey.startsWith("@") ? store.chats().find(chat => chat.username?.toLowerCase() === targetKey.slice(1).toLowerCase()) : null);
-    const clone = knownTarget?.postAllowed && knownTarget.alias && !store.assignedBot(knownTarget.chatId)
-      ? await this.deps.clones?.route(knownTarget.chatId) : null;
-    if (clone && knownTarget && this.deps.clones?.valid(clone, knownTarget.chatId)) {
+    const assignment = knownTarget && store.assignedBot(knownTarget.chatId);
+    const clone = knownTarget?.postAllowed && knownTarget.alias && (!assignment || assignment.startsWith("clone:"))
+      ? await this.deps.clones?.route(knownTarget.chatId, { choice: assignment ?? undefined }) : null;
+    if (clone && knownTarget && this.deps.clones?.valid(clone, knownTarget.chatId)
+      && (!assignment || cloneChatView(clone).clone?.choice === assignment)) {
       // Clone discovery has no Bot API answer for forum state. Keep that
       // coverage path, while refreshing the state when a local posting bot can
       // see this chat. A failed local lookup must not block clone-only saves.
@@ -964,7 +975,8 @@ export class TelegramBotService {
       }
       const current = store.chat(knownTarget.chatId);
       if (!current?.postAllowed || !current.alias) throw new TelegramBotError("chat_not_allowed", "posting permission changed; allow the chat in the Telegram panel first");
-      if (store.assignedBot(current.chatId)) throw new TelegramBotError("chat_not_allowed", "the chat's bot assignment changed; check the Telegram panel and retry");
+      if (store.assignedBot(current.chatId) !== assignment || !this.deps.clones.valid(clone, current.chatId))
+        throw new TelegramBotError("chat_not_allowed", "the chat's bot assignment changed; check the Telegram panel and retry");
       if (wanted !== null && wanted !== current.alias) {
         const outcome = store.setChatSettings(current.chatId, { alias: wanted, postAllowed: true });
         if (outcome === "alias_taken") throw new TelegramBotError("alias_taken", "another chat already has that alias");

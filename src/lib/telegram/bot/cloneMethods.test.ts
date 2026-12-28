@@ -93,6 +93,7 @@ beforeEach(async () => {
   relay.targets[0]!.answered_by = "install";
   directory = new CloneDirectory({ file: path.join(state, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
+    groupRoutes: chat => directory.groupRoutes(chat),
     supportsPublicationKind: route => directory.supportsPublicationKind(route),
     refreshAuthority: () => directory.refreshAuthoritySnapshot(),
     privateRefusal: () => directory.privateRefusal(),
@@ -750,6 +751,104 @@ test("a destination migrated during a clone request cannot use stale numeric per
   expect(store.chat(String(group.id))).toBeNull();
   expect(store.chat("-1000000000888")).toMatchObject({ alias: "reports", postAllowed: true });
 });
+async function twoClones() {
+  targetCatalog.targets.push({ ...targetCatalog.targets[0]!, target_id: "second", name: "Second clone" });
+  relay.targets.push({ ...relay.targets[0]!, id: "second", name: "Second clone" });
+  await service.discoverCloneChats();
+  const chat = service.status().chats.find(c => c.alias === "reports")!;
+  const choices = chat.bots!.flatMap(b => b.clone?.choice ?? []);
+  expect(new Set(choices).size).toBe(2);
+  return { id: chat.chatId, first: choices[0]!, second: choices[1]! };
+}
+
+test("a report, silent test and rich form use the selected target in a shared group", async () => {
+  const { id, second } = await twoClones();
+  await service.refresh();
+  const saved = await service.assignBot(id, second);
+  const chat = saved.chats.find(c => c.chatId === id)!;
+  expect(chat.assignedBot).toBe(second);
+  expect(chat.bots!.filter(b => b.canPost).map(b => [b.name, b.assigned])).toEqual([
+    ["Report clone", false], ["Second clone", true], ["Fixture bot", false],
+  ]);
+  expect(JSON.stringify(chat)).not.toContain(relay.id);
+  expect(JSON.stringify(chat)).not.toContain(relay.credential);
+  expect(store.assignedBot(id)).toBe(second);
+  await service.send({ ...common("report"), publicationKind: "report", text: "Report" });
+  await service.testPost("reports", "Test");
+  await service.sendRichMessage({ chat: "reports", clientRequestId: "form", message: { markdown: "Decision", images: [] } });
+  expect(sends.map(s => s.input.method)).toEqual(["sendMessage", "sendMessage", "sendRichMessage"]);
+  expect(sends[1]!.input.silent).toBe(true);
+  expect(relayRequests.filter(url => url?.endsWith("/send"))).toEqual(Array(3).fill("/api/relay/v1/targets/second/send"));
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
+  expect((await service.assignBot(id, null)).chats.find(c => c.chatId === id)?.assignedBot).toBeNull();
+  expect(await directory.route(id)).toBeNull();
+});
+
+test("two clones without a bot token can be assigned and verified by chat id", async () => {
+  fs.rmSync(telegramBotTokenPath(), { force: true });
+  const { id, first, second } = await twoClones();
+  expect((await service.assignBot(id, second)).connected).toBe(false);
+  expect(await service.addChat(id, "changed")).toMatchObject({ chat: "changed" });
+  expect(store.assignedBot(id)).toBe(second);
+  await service.assignBot(id, first);
+  await service.testPost("changed", "Test");
+  expect(relayRequests.filter(url => url?.endsWith("/send"))).toEqual(["/api/relay/v1/targets/fixture-clone/send"]);
+  await service.assignBot(id, null);
+  expect(store.assignedBot(id)).toBeNull();
+});
+
+test("an assignment requires current posting rights for that chat", async () => {
+  rights = cloneMethodRights({ can_send_messages: false });
+  const { id, second } = await twoClones();
+  for (const invalid of [second, "clone:missing", { choice: second }])
+    await expect(service.assignBot(id, invalid)).rejects.toMatchObject({ code: "bad_request" });
+  store.recordLookedUpChat({ ...group, id: -1000000000202 }, "member", new Date(now));
+  await expect(service.assignBot("-1000000000202", second)).rejects.toMatchObject({ code: "bad_request" });
+  store.recordLookedUpChat({ id: 700000101, type: "private" }, "member", new Date(now));
+  await expect(service.assignBot("700000101", second)).rejects.toMatchObject({ code: "bad_request" });
+  expect(store.assignedBot(id)).toBeNull();
+  expect(sends).toHaveLength(0);
+});
+
+test("a disabled choice cannot redirect to the other clone or silently allow a bot", async () => {
+  const { id, second } = await twoClones();
+  await service.assignBot(id, second);
+  relay.targets[1]!.enabled = false;
+  await expect(service.assignBot(id, second)).rejects.toMatchObject({ code: "bad_request" });
+  await expect(service.testPost("reports", "Test")).rejects.toMatchObject({ code: "chat_not_allowed" });
+  expect(service.status().chats.find(c => c.chatId === id)).toMatchObject({
+    assignedBot: second, lastDelivery: { state: "refused", refusals: [{ clone: true, source: "check" }] },
+  });
+  expect(sends).toHaveLength(0);
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
+});
+
+test("a proved refusal of the chosen clone keeps its name on the fallback delivery", async () => {
+  const { id, second } = await twoClones();
+  await service.assignBot(id, second);
+  answer = () => ({ status: 403, body: { error: { code: "chat_not_allowed", key_state: "unused" } } });
+  const { status } = await service.testPost("reports", "Test");
+  expect(status.chats.find(c => c.chatId === id)?.lastDelivery).toMatchObject({
+    state: "sent", bot: { name: "Fixture bot" }, refusals: [{ clone: true, bot: { name: "Second clone" }, code: "chat_not_allowed" }],
+  });
+  expect(sends).toHaveLength(1);
+  expect(bot.callsOf("sendMessage")).toHaveLength(1);
+});
+
+test("a change during route resolution stops the stale sender before dispatch", async () => {
+  const { id, second } = await twoClones();
+  await service.assignBot(id, second);
+  const route = port.route;
+  port.route = async (chat, options) => {
+    const found = await route(chat, options);
+    await service.assignBot(id, null);
+    return found;
+  };
+  await expect(service.testPost("reports", "Test")).rejects.toMatchObject({ code: "chat_not_allowed" });
+  expect(sends).toHaveLength(0);
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
+});
+
 test("cold text routing refuses a clone's explicit send denial without a bot fallback", async () => {
   rights = cloneMethodRights({ can_send_messages: false });
   await expect(service.send({ ...common("denied-clone-text"), text: "Fixture text" })).rejects.toMatchObject({ code: "chat_not_allowed" });
@@ -1103,9 +1202,12 @@ test.each([
   expect(bot.callsOf(resumeKinds[kind].botMethod)).toHaveLength(0);
 });
 
-test("a fresh Viewer process resumes the pending row its predecessor left", async () => {
+test("a fresh Viewer process resumes the exact chosen clone after reassignment", async () => {
+  const { id, first, second } = await twoClones();
+  await service.assignBot(id, second);
   const { recorded, before } = await pendingAfterLostAnswer("document", "resume-restart");
-  answer = receiptAnswer(160, true);
+  await service.assignBot(id, first);
+  answer = () => sends.length === before + 1 ? receiptAnswer(160, true)() : receiptAnswer(161, false)();
   const home = path.dirname(path.dirname(pdf));
   const script = `import {TelegramBotService,productionTelegramBotDependencies} from './src/lib/telegram/bot/service';
     import {FakeBotTransport} from './src/lib/telegram/bot/fakeTransport';
@@ -1113,14 +1215,18 @@ test("a fresh Viewer process resumes the pending row its predecessor left", asyn
     import {sendAsClone} from './src/lib/externalRelay/cloneSend';
     const data=JSON.parse(process.env.CLONE_FIXTURE_RESUME);
     const directory=new CloneDirectory({file:data.file,relays:()=>[data.relay],now:()=>data.now,origin:data.origin});
-    const port={route:(c,o)=>directory.route(c,o),peek:c=>directory.peek(c),valid:(r,c)=>directory.valid(r,c),
+    const port={route:(c,o)=>directory.route(c,o),peek:c=>directory.peek(c),groupRoutes:c=>directory.groupRoutes(c),valid:(r,c)=>directory.valid(r,c),
       supportsPublicationKind:r=>directory.supportsPublicationKind(r),refreshAuthority:()=>directory.refreshAuthoritySnapshot(),
       privateRefusal:()=>directory.privateRefusal(),discoverChats:()=>directory.discoverChats(),invalidate:(r,k)=>directory.invalidate(r,k),
       send:(r,i,o)=>sendAsClone(r.relay,r.targetId,i,{...o,deadline:Date.now()+10000})};
     const bot=new FakeBotTransport();
     const service=new TelegramBotService({...productionTelegramBotDependencies(),clones:port,transportFor:()=>bot,
       now:()=>new Date(data.now),documentEnvironment:()=>data.environment});
-    try { const result=await service.sendDocument(data.send); console.log(JSON.stringify({result,calls:bot.calls.length})); }
+    try {
+      const result=await service.sendDocument(data.send);
+      const test=await service.testPost("reports","After restart");
+      console.log(JSON.stringify({result,calls:bot.calls.length,assignment:test.status.chats.find(c=>c.alias==="reports").assignedBot}));
+    }
     catch(error) {console.log(JSON.stringify({code:error.code,calls:bot.calls.length}));}
     finally {await service.stopPublications();service['store']().close();}`;
   const child = ownFixtureChild(Bun.spawn([process.execPath, "-e", script], { env: { ...process.env, CLONE_FIXTURE_RESUME: JSON.stringify({
@@ -1131,9 +1237,12 @@ test("a fresh Viewer process resumes the pending row its predecessor left", asyn
   // Journal lines (a slow state lock, the clone-send outcome) are diagnostics, not errors.
   const unexpected = error.split("\n").filter(line => line.trim() && !/^\[(blocking-wait|relay [a-z-]+)\] /.test(line));
   expect({ exit, unexpected }).toEqual({ exit: 0, unexpected: [] });
-  expect(JSON.parse(output.trim().split("\n").at(-1)!)).toMatchObject({ result: { messageIds: [160], alreadySent: false }, calls: 0 });
-  expect(sends).toHaveLength(before + 1);
-  expect(sends.at(-1)!.input.client_key).toBe(recorded);
+  expect(JSON.parse(output.trim().split("\n").at(-1)!)).toMatchObject({ result: { messageIds: [160], alreadySent: false }, calls: 0, assignment: first });
+  expect(sends).toHaveLength(before + 2);
+  expect(sends.at(-2)!.input.client_key).toBe(recorded);
+  expect(relayRequests.filter(url => url?.endsWith("/send")).slice(-2)).toEqual([
+    "/api/relay/v1/targets/second/send", "/api/relay/v1/targets/fixture-clone/send",
+  ]);
   expect(store.sendRow("document:fixture-writer", "resume-restart")).toMatchObject({ state: "sent", messageIds: [160] });
 });
 

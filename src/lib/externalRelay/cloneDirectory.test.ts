@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { CloneDirectory, type CloneDirectoryPorts } from "./cloneDirectory";
+import { CloneDirectory, cloneChoice, cloneSenderIdentity, type CloneDirectoryPorts } from "./cloneDirectory";
 import { clonePairing, cloneTargets } from "./clone.fixture";
 import { mergeRelayTargets, readRelayStoreAsync, updateRelayStoreAsync } from "./store";
 import { startTestRelay } from "./testRelay";
@@ -37,6 +37,45 @@ test("active binding is covered once; pause, disable, unpair, foreign origin and
   const ambiguous = await fixture(() => { const body = cloneTargets(); body.targets.push({ ...body.targets[0]!, target_id: "other" }); return { body }; });
   expect(await ambiguous.directory.route(chat)).toBeNull();
 });
+test("shared group discovery keeps distinct eligible targets without changing automatic coverage", async () => {
+  const body = cloneTargets();
+  const first = body.targets[0]!;
+  first.chats.push(first.chats[0]!);
+  body.targets.push({ ...first, target_id: "another" }, { ...first, target_id: "inactive", active: false });
+  const f = await fixture(() => ({ body }));
+  const binding = f.relay.targets[0]!;
+  f.relay.targets.push({ ...binding, id: "another" }, { ...binding, id: "inactive" });
+  expect(await f.directory.discoverChats()).toEqual([{ chatId: chat, title: first.chats[0]!.title }]);
+  const routes = f.directory.groupRoutes(chat);
+  expect(routes.map(r => r.targetId)).toEqual([first.target_id, "another"]);
+  expect(f.directory.peek(chat)).toBeNull();
+  const choice = cloneChoice(cloneSenderIdentity(routes[1]!));
+  expect(await f.directory.route(chat, { choice })).toMatchObject({ targetId: "another" });
+  expect(await f.directory.route("-9999", { choice })).toBeNull();
+  expect(await f.directory.route(f.relay.owner.id, { choice })).toBeNull();
+  expect(f.directory.valid(routes[1]!, chat)).toBe(true);
+  f.relay.targets[1]!.enabled = false;
+  expect(f.directory.valid(routes[1]!, chat)).toBe(false);
+  expect(await f.directory.route(chat, { choice })).toBeNull();
+  expect(f.directory.groupRoutes(chat).map(r => r.targetId)).toEqual([first.target_id]);
+  expect(f.directory.peek(chat)).toBeNull();
+});
+
+test("matching targets on separate pairings keep distinct choices and cannot take over a removed pairing", async () => {
+  const f = await fixture(() => ({ body: cloneTargets() }));
+  const other = { ...f.relay, id: "other-pairing" };
+  f.ports.relays = () => [f.relay, other];
+  await f.directory.discoverChats();
+  const choices = f.directory.groupRoutes(chat).map(route => cloneChoice(cloneSenderIdentity(route)));
+  expect(new Set(choices).size).toBe(2);
+  expect((await f.directory.route(chat))?.relay.id).toBe(f.relay.id);
+  const choice = choices[1]!;
+  expect((await f.directory.route(chat, { choice }))?.relay.id).toBe(other.id);
+  f.ports.relays = () => [f.relay];
+  expect(await f.directory.route(chat, { choice })).toBeNull();
+  expect((await f.directory.route(chat))?.relay.id).toBe(f.relay.id);
+});
+
 test("both private recipients route to an active clone for service authorization", async () => {
   const f = await fixture(() => ({ body: cloneTargets() }));
   const route = await f.directory.route("700000101");

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { z } from "zod";
 import { statePath } from "@/lib/configDir";
@@ -19,7 +20,7 @@ const entrySchema = z.object({ relayId: z.string(), apiBase: z.string(), pairedA
   snapshot: snapshotSchema.nullable() });
 type Entry = z.infer<typeof entrySchema>;
 export interface CloneRoutePreference { relayId: string; targetId: string }
-export interface CloneRouteOptions { discoverFileCapabilities?: boolean; preferred?: CloneRoutePreference }
+export interface CloneRouteOptions { discoverFileCapabilities?: boolean; preferred?: CloneRoutePreference; choice?: string }
 export interface CloneRoute { id: string; relay: PairedRelay; targetId: string; chatId: string; name: string;
   preferred?: CloneRoutePreference; privateChat?: boolean;
   methodsFeature?: boolean; send?: CloneCapabilities | null; verifiedNoFileMethods?: boolean }
@@ -29,6 +30,8 @@ export function isCloneOwnerChat({ relay, chatId, privateChat }: CloneRoute): bo
 export function cloneSenderIdentity({ relay, targetId }: Pick<CloneRoute, "relay" | "targetId">): string {
   return `clone:${targetId}:${clonePairingIdentity(relay)}`;
 }
+/** Stable across restarts. Keep target ids and pairing fingerprints out of chat views. */
+export const cloneChoice = (senderId: string) => `clone:${createHash("sha256").update(senderId).digest("hex")}`;
 export const cloneRouteId = (relayId: string, targetId: string) => `clone:${relayId}:${targetId}`;
 export interface DiscoveredCloneChat { chatId: string; title: string }
 export interface CloneDirectoryPorts { file: string; relays(): PairedRelay[]; readRelays?(): Promise<PairedRelay[]>; now(): number; origin: string }
@@ -43,7 +46,7 @@ export class CloneDirectory {
   readonly #entries = new Map<string, Entry>();
   #pendingEntries: Entry[] = [];
   readonly #flights = new Map<string, Promise<void>>();
-  readonly #maps = new WeakMap<Snapshot, Map<string, Snapshot["targets"][number]>>();
+  readonly #maps = new WeakMap<Snapshot, Map<string, Snapshot["targets"]>>();
   #writing = Promise.resolve();
   #authorityRelays: PairedRelay[] = [];
   constructor(private readonly ports: CloneDirectoryPorts) {
@@ -153,21 +156,38 @@ export class CloneDirectory {
   private chatMap(snapshot: Snapshot) {
     let map = this.#maps.get(snapshot);
     if (map) return map;
-    map = new Map();
-    const ambiguous = new Set<string>();
+    map = new Map<string, Snapshot["targets"]>();
     for (const target of snapshot.targets) for (const chat of target.chats) {
       const id = String(chat.chat_id);
-      if (map.has(id) && map.get(id)!.target_id !== target.target_id) ambiguous.add(id);
-      else map.set(id, target);
+      const targets = map.get(id);
+      if (!targets) map.set(id, [target]);
+      else if (targets.at(-1) !== target) targets.push(target);
     }
-    for (const id of ambiguous) map.delete(id);
     this.#maps.set(snapshot, map);
     return map;
   }
-  private coveredTarget(chatId: string, refresh: boolean, preferred?: CloneRoutePreference) {
+  private *groupTargets(chatId: string, refresh: boolean, automatic: boolean) {
+    for (const relay of this.relays()) {
+      const snapshot = refresh ? this.schedule(relay) : this.snapshot(relay);
+      if (!snapshot?.supported) continue;
+      const targets = this.chatMap(snapshot).get(chatId);
+      // Automatic routing still skips an ambiguous pairing, even when one binding is disabled.
+      if (!targets || (automatic && targets.length !== 1)) continue;
+      for (const target of targets) {
+        if (target.active && relay.targets.some(t => t.id === target.target_id && t.enabled))
+          yield { relay, target, privateChat: false };
+      }
+    }
+  }
+  groupRoutes(chatId: string): CloneRoute[] {
+    return Array.from(this.groupTargets(chatId, true, false), covered =>
+      this.routeFromCoverage(covered, chatId, { relayId: covered.relay.id, targetId: covered.target.target_id }));
+  }
+  private coveredTarget(chatId: string, refresh: boolean, preferred?: CloneRoutePreference, choice?: string) {
     if (!/^-?[1-9]\d*$/.test(chatId) || !Number.isSafeInteger(Number(chatId))) return null;
-    const relays = this.relays();
     if (!chatId.startsWith("-")) {
+      if (choice) return null;
+      const relays = this.relays();
       for (const relay of this.privateRelays(relays, chatId, preferred)) {
         const snapshot = refresh ? this.schedule(relay) : this.snapshot(relay);
         if (!snapshot?.supported) continue;
@@ -183,11 +203,11 @@ export class CloneDirectory {
       }
       return null;
     }
-    for (const relay of relays) {
-      const snapshot = refresh ? this.schedule(relay) : this.snapshot(relay);
-      if (!snapshot?.supported) continue;
-      const target = this.chatMap(snapshot).get(chatId);
-      if (target?.active && relay.targets.some(t => t.id === target.target_id && t.enabled)) return { relay, target, privateChat: false };
+    for (const covered of this.groupTargets(chatId, refresh, !preferred && !choice)) {
+      const { relay, target } = covered;
+      if (preferred && (relay.id !== preferred.relayId || target.target_id !== preferred.targetId)) continue;
+      if (choice && cloneChoice(cloneSenderIdentity({ relay, targetId: target.target_id })) !== choice) continue;
+      return covered;
     }
     return null;
   }
@@ -199,10 +219,10 @@ export class CloneDirectory {
     // immutable private recipient can receive from the chosen sender.
     return owners.length ? owners : telegram;
   }
-  peek(chatId: string, preferred?: CloneRoutePreference): CloneRoute | null {
-    const covered = this.coveredTarget(chatId, true, preferred);
+  peek(chatId: string, preferred?: CloneRoutePreference, choice?: string): CloneRoute | null {
+    const covered = this.coveredTarget(chatId, true, preferred, choice);
     if (!covered) return null;
-    return this.routeFromCoverage(covered, chatId, preferred);
+    return this.routeFromCoverage(covered, chatId, choice ? { relayId: covered.relay.id, targetId: covered.target.target_id } : preferred);
   }
   private routeFromCoverage(covered: NonNullable<ReturnType<CloneDirectory["coveredTarget"]>>, chatId: string, preferred?: CloneRoutePreference): CloneRoute {
     const { relay, target, privateChat } = covered;
@@ -216,14 +236,19 @@ export class CloneDirectory {
     // A cold lookup has one five-second budget across pairings, not per pairing.
     const live = await this.refreshAuthority();
     const relays = chatId.startsWith("-") ? live : this.privateRelays(live, chatId, options.preferred);
-    if (!this.peek(chatId, options.preferred)) await Promise.all(relays.filter(r => !this.snapshot(r)).map(r => this.refresh(r)));
-    const route = this.peek(chatId, options.preferred);
+    const lookup = () => this.peek(chatId, options.preferred, options.choice);
+    let route = lookup();
+    if (!route) {
+      await Promise.all(relays.filter(r => !this.snapshot(r)).map(r => this.refresh(r)));
+      route = lookup();
+    }
     // The active pairing and its pinned API origin authorize descriptor
     // discovery; older pairing records may not store a features list.
     if (route && (options.discoverFileCapabilities || route.relay.features?.includes("clone_send_methods"))) {
       await this.#capabilities.refresh(route.relay, route.targetId, { descriptorOnly: route.privateChat });
+      return lookup();
     }
-    return this.peek(chatId, options.preferred);
+    return route;
   }
   privateRefusal(): string | null {
     const paired = this.#authorityRelays.filter(relay => relay.owner.namespace === "telegram");
@@ -248,14 +273,14 @@ export class CloneDirectory {
       }
     }
     const chats = new Map<string, DiscoveredCloneChat>();
-    for (const relay of relays) {
+    for (const relay of this.relays()) {
       const snapshot = this.snapshot(relay);
       if (!snapshot?.supported) continue;
       for (const target of snapshot.targets) {
         if (!target.active || !relay.targets.some(binding => binding.id === target.target_id && binding.enabled)) continue;
         for (const chat of target.chats) {
-          const chatId = String(chat.chat_id), route = this.peek(chatId);
-          if (route?.relay.id === relay.id && route.targetId === target.target_id) chats.set(chatId, { chatId, title: chat.title });
+          const chatId = String(chat.chat_id);
+          if (!chats.has(chatId)) chats.set(chatId, { chatId, title: chat.title });
         }
       }
     }

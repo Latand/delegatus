@@ -3167,6 +3167,21 @@ const SETTINGS_FRAMES: SettingsFrame[] = [
   }, defining: "[data-telegram-bot-row]", absent: /atlas_reports_bot/ },
   { surface: "telegram", name: "nine-bots", scene: "telegram-nine", section: "telegram", defining: '[data-telegram-sending-bot="atlas_sender_8_bot"]' },
   { surface: "telegram", name: "add-bot", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, "data-telegram-add-bot"), defining: "[data-telegram-add-bot-page] input[type=password]" },
+  { surface: "telegram", name: "chat-posters", scene: "telegram-posters", section: "telegram", steps: async (page) => {
+    await pressRow(page, 'data-telegram-chat-row="-1000000000101"');
+    const select = page.locator("[data-telegram-posts-as]");
+    await select.waitFor();
+    const options = await select.locator("option").allTextContents();
+    const lang = await page.evaluate(() => localStorage.getItem("llv_lang"));
+    const expected = [lang === "uk" ? "Автоматично" : "Automatic", "Nova", "Orbit", "Delegatus Atlas"];
+    if (JSON.stringify(options) !== JSON.stringify(expected)) throw new Error(`Unexpected senders: ${options.join(", ")}`);
+    await select.selectOption({ label: "Orbit" });
+    await page.waitForFunction(() => {
+      const field = document.querySelector<HTMLSelectElement>("[data-telegram-posts-as]");
+      return field?.value === "clone:second" && !field.disabled;
+    });
+    await page.locator('[data-telegram-delivery="clone-refused-fallback"]').waitFor();
+  }, defining: "[data-telegram-posts-as]" },
   { surface: "telegram", name: "chat-ok", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000101"'), defining: "[data-telegram-posts-as]" },
   { surface: "telegram", name: "chat-refused", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000303"'), defining: "[data-telegram-delivery='refused']", absent: /switch posting on|увімкніть дописи/ },
   { surface: "telegram", name: "chat-clone", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-chat-bot='Nova']" },

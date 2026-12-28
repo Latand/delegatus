@@ -9,7 +9,7 @@ import { outboundState, releaseUnsentClaim, type PublicationTarget } from "./out
 import type { ChatRow, TelegramBotStore } from "./store";
 import type { BotCallResult, BotTransport } from "./transport";
 import { cloneChatView, cloneSupportRefusal, cloneTransport, type ClonePostingPort } from "./clone";
-import { cloneSenderIdentity, type CloneRoute } from "@/lib/externalRelay/cloneDirectory";
+import { cloneChoice, cloneSenderIdentity, type CloneRoute } from "@/lib/externalRelay/cloneDirectory";
 import type { ClonePublicationKind } from "@/lib/externalRelay/clonePublication";
 
 export interface PostingAuthority {
@@ -246,9 +246,15 @@ export class BotSelector {
         canSendPhotos: fresh ? m.canSendPhotos : null, canSendDocuments: fresh ? m.canSendDocuments : null,
         canManageTopics: fresh ? m.canManageTopics : null, reason: b.tokenState === "rejected" ? "token_rejected" : fresh ? m.reason : null, checkedAt: m?.checkedAt ?? null };
     });
-    const clone = this.clones?.peek(chat.chatId);
-    if (clone) views.unshift(cloneChatView(clone));
-    return { bots: views, assignedBot: bots.find(b => b.id === saved.assigned_bot)?.username ?? null,
+    if (this.clones && chat.type !== "private" && this.clones.groupRoutes) {
+      views.unshift(...this.clones.groupRoutes(chat.chatId).map(route => cloneChatView(route, saved.assigned_bot)));
+    } else {
+      const clone = this.clones?.peek(chat.chatId);
+      if (clone) views.unshift(cloneChatView(clone, saved.assigned_bot));
+    }
+    const assignedBot = saved.assigned_bot?.startsWith("clone:") ? saved.assigned_bot
+      : bots.find(b => b.id === saved.assigned_bot)?.username ?? null;
+    return { bots: views, assignedBot,
       lastDelivery: saved.last_delivery ? parseSqliteJson(saved.last_delivery, db) as TelegramLastDelivery : null };
   }
 
@@ -318,7 +324,11 @@ export class BotSelector {
     const attempts: BotAttempt[] = [];
     const available = (bot: PostingBot) => bot.clone ? this.clones?.valid(bot.clone, chat.chatId) === true : this.bots().some(b => b.id === bot.id);
     const assignedBot = () => this.assignedBot(chat.chatId);
+    let initialAssignment: string | null | undefined;
     const authorize = (bot?: PostingBot, destination?: unknown) => {
+      if (!pinned && !authority?.senderId && initialAssignment !== undefined && chat.type !== "private"
+        && this.store.assignedBot(chat.chatId) !== initialAssignment)
+        throw new TelegramBotError("chat_not_allowed", "the chat's bot assignment changed; check the Telegram panel and retry");
       authorizePosting(bot, destination === undefined ? undefined : String(destination));
     };
     const fields = () => ({ ...(selected ? { sentBy: publicBot(selected) } : {}), ...(attempts.length ? { refusals: publicRefusals(attempts) } : {}) });
@@ -402,15 +412,20 @@ export class BotSelector {
         return result;
       }
       const assigned = await assignedBot();
+      initialAssignment = assigned;
+      // A pending send belongs to its original pairing even if the chat was reassigned.
+      const choice = chat.type === "private" ? undefined : authority?.senderId?.startsWith("clone:")
+        ? cloneChoice(authority.senderId) : assigned?.startsWith("clone:") ? assigned : undefined;
       // A resumed clone send keeps direct bots in reserve for a proven unsent key.
       const bots = this.orderedBots(chat, connected, assigned, retryBot).filter(bot => !authority?.senderId || authority.senderId === bot.id || resume);
       const candidates: Array<{ bot: PostingBot; checked?: boolean; membership?: Membership | null }> = bots.map(bot => ({ bot }));
       if (this.clones && (!authority?.senderId || authority.senderId.startsWith("clone:"))) {
         const publicationKind = chat.type === "private" ? authority?.publicationKind : undefined;
         const route = authority?.cloneRoute === undefined
-          ? await this.clones.route(chat.chatId, { discoverFileCapabilities: method !== "sendMessage" }) : authority.cloneRoute;
+          ? await this.clones.route(chat.chatId, { discoverFileCapabilities: method !== "sendMessage", choice }) : authority.cloneRoute;
         authorize(undefined, chat.chatId);
-        const usable = route && (!authority?.senderId || authority.senderId === cloneSenderIdentity(route)) && this.clones.valid(route, chat.chatId);
+        const usable = route && (!choice || choice === cloneChoice(cloneSenderIdentity(route)))
+          && (!authority?.senderId || authority.senderId === cloneSenderIdentity(route)) && this.clones.valid(route, chat.chatId);
         const reason = usable ? cloneSupportRefusal(route, caller, key, method, params, options?.partIndex ?? 0) : null;
         if (usable && reason) {
           clonePreflightRefusal = { route, reason };
@@ -456,7 +471,7 @@ export class BotSelector {
               });
             }, publicationKind, authority?.legacyReview, authority?.publicationFallbacks, authority?.publicationPlan) };
           candidates.unshift({ bot: clone, checked: true });
-        } else if (this.clones.hasPairing?.() ?? true) {
+        } else if (choice || (this.clones.hasPairing?.() ?? true)) {
           const destination = chat.alias ?? chat.chatId;
           const refusal = reason ?? (chat.type === "private" ? this.clones.privateRefusal?.() : null);
           await record({ id: route?.id ?? "clone:unavailable", name: route?.name ?? "Celestia", username: null },
@@ -574,7 +589,7 @@ export class BotSelector {
       let first: BotAttempt | undefined = attempts[0];
       // Surface the clone's file refusal after local file senders are exhausted.
       if (capability !== "canPost" && chat.type !== "private" && this.clones && (!authority?.senderId || authority.senderId.startsWith("clone:"))) {
-        const route = await this.clones.route(chat.chatId, { discoverFileCapabilities: true });
+        const route = await this.clones.route(chat.chatId, { discoverFileCapabilities: true, choice });
         if (route && this.clones.valid(route, chat.chatId)) {
           try {
             authorize(undefined, chat.chatId);
