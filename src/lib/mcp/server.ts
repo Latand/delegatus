@@ -159,6 +159,7 @@ export const MCP_TOOL_NAMES = [
   "conversation_deliverability",
   "conversation_messages",
   "deploy_exact_sha",
+  "close_deployment_work",
   "get_pipeline",
   "board_snapshot",
   "list_pipelines",
@@ -245,6 +246,7 @@ export const MUTATING_MCP_TOOL_NAMES = new Set<McpToolName>([
   "curate_rules",
   "link_task_to_pipeline",
   "deploy_exact_sha",
+  "close_deployment_work",
   "conversation_action",
   "conversation_migration",
   /* Digest polls advance a durable relay cursor, so their receipts must
@@ -370,6 +372,7 @@ const INTERRUPTED_RECOVERABLE_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolN
   // Deployment admission persists the key before starting work. A lost control
   // reply can therefore be reconciled through that same admission key.
   "deploy_exact_sha",
+  "close_deployment_work",
   "request_attention",
   // The Viewer owns the Telegram send claim. Re-dispatching this tool after
   // the MCP receipt store reopens lets that durable claim answer uncertain or
@@ -4459,7 +4462,7 @@ export function createMcpToolService(
              server's cause and whether the same call can succeed later. */
           const namedRefusal = error instanceof McpToolRefusal && typeof error.details.code === "string" && typeof error.details.retryable === "boolean"
             && (error instanceof McpUnadmittedRefusal || BOARD_READ_TOOLS.has(typedTool) || typedTool === "issue_report" || typedTool === "github_app_connect" || typedTool === "relay_clones" || typedTool === "link_check_address" || typedTool === "link_propose" || typedTool === "link_share_project" || typedTool === "message_receipt" || typedTool === "request_secret" || typedTool === "leave_lesson" || typedTool === "pipeline_action" || error.details.code === "cross_project_refused" || error.details.code === "workspace_forbidden"
-              || ["create_orchestrator", "rotate_orchestrator", "ask_orchestrator_in_parallel", "deploy_exact_sha", "legatus_decide", "set_form_deadline", "record_operator_decision"].includes(typedTool)
+              || ["create_orchestrator", "rotate_orchestrator", "ask_orchestrator_in_parallel", "deploy_exact_sha", "close_deployment_work", "legatus_decide", "set_form_deadline", "record_operator_decision"].includes(typedTool)
               || error.details.code === "CONVERSATION_NOT_FOUND" && error.details.retryable === false)
             ? { code: error.details.code, retryable: error.details.retryable } : null;
           const retiredRefusal = error instanceof McpToolRefusal
@@ -4774,6 +4777,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   operator_snapshot: "Read the bounded, secret-redacted Delegatus state currently visible to the operator.",
   list_tasks: "Accepts a project key, display name or repository folder in any letter case; omission uses the caller's existing board scope. List durable board tasks, newest updatedAt first, compact by default: id, project, status, first line of text, updatedAt, revision, pipelineIds, assignmentCount, detailsLength. Filter by status set, openOnly, updatedSince, ids, query and placement. Pages stop at the row limit or 24 KB (one explicit full record can exceed it). Follow nextCursor with the same filters, including after an empty page with a continuation. Partial answers name deferred fields in omissions. full:true reads complete records; compact:false restores the previous truncated-details projection. get_task reads one complete record; never write a truncated value back.",
   get_task: "Read one durable board task, including the whole agent-facing `details`.",
+  close_deployment_work: "Close one owed or given_up row in a settled checkout deployment with a reason. Copy deploymentId and rowId from deployment_status. Only the Delegatus project seat or operator session may close a row. A live or unverified captured process blocks closure. This changes only the record.",
   deployment_status: "Read Delegatus deployment or runtime operation status, or list recent deployments, newest first. `compact: true` answers each deployment as {deploymentId, phase, sha, terminal, startedAt, finishedAt, error}; without it, the full record. `kind: host-retirement` with project lets its designated seat and Delegatus-spawned workers read their own project. The server attributes your session; workers resolve their own spawn receipt automatically. Optional callerLaunchId selects an explicit receipt belonging to your session; a designated seat needs no receipt. This reads the latest durable sweep report, capped at 100 records and 100 examined subjects per page, at most 20 pages. Pass cursor unchanged with a fresh clientRequestId while hasMore. A changed report requires restarting pagination. Historical operation/PID identity and current ownership remain explicitly unknown where the authority does not record them; current registry identity is separate. `refusedByFlag` counts, across the whole sweep and every project, the flags behind each no-active-flags refusal, and a refused item names its own `flags`. No sweep or process control is triggered. Earlier individual refusals are not retained, so an absent target never proves completion.",
   resources: "Read system memory, session count/memory totals and Delegatus's own processes. full:true or compact:false includes complete session rows. freshness reports requestedAt, the system block's capturedAt and ageMs, the session table's sessionsCapturedAt, sessionsAgeMs and sessionsStale, the cache source, and refreshSucceeded (fresh:true only). A process with no observation yet answers within a second: freshness.pending is true with reason \"collecting\", the system block is current and the session table is empty until a later call; fresh:true waits for the collection instead. When the session collector failed, the rows come from an earlier capture: sessionsStale is true and every row carries stale:true with its capturedAt, so read them as history of what ran then. viewer lists the web server, runtime host and workers with their memory; it is not actionable, since nothing in it is an agent to kill. thermal holds this machine's thermal stop policy (sample, rolling-average, throttle and load1 stops, the critical temperature they derive from and the per-machine override) with one current reading; quote these numbers rather than your own. Launched agents delegate this read to the Viewer, over either transport. A legacy stdio client without a launch capability measures locally and returns viewer:null with viewerUnavailable \"not-the-viewer\".",
   conversation_migration: "Select an explicit account for a structured conversation, automatically reseat by quota, retry, roll back or cancel a migration, withdraw an unclaimed account switch, or send messages a failed switch held on the current account. Explicit selection uses the browser account picker's semantics and never substitutes another account.",
@@ -5629,6 +5633,12 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     cursor: z.string().min(1).optional()
       .describe("Opaque cursor from the preceding page. Pass it unchanged with an omitted or fresh clientRequestId for the next-older page while hasMore is true."),
   }).passthrough(),
+  close_deployment_work: z.object({
+    clientRequestId: clientRequestIdSchema,
+    deploymentId: entityIdSchema,
+    rowId: z.string().regex(/^work_[a-f0-9]{32}$/),
+    reason: z.string().trim().min(1).max(500),
+  }),
   deploy_exact_sha: z.object({
     clientRequestId: clientRequestIdSchema,
     /* #795: authority is the caller's server-attributed designated-seat

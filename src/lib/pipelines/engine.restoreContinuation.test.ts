@@ -428,6 +428,43 @@ test("loaded restore records can be changed without mutating the persisted budge
   } finally { await r.f.end(); }
 });
 
+test.each([true, false])("an active conversation can wait past delivery expiry (queued=%s)", async queued => {
+  const r = await restoredStage();
+  try {
+    await tickPipelines([], r.ports);
+    r.setCompleted(false);
+    r.setOutstanding(queued);
+    r.setActive();
+    r.advance(WAIT);
+    await tickPipelines([], r.ports);
+    expect(loadPipelines()[0]!.state).toBe("running");
+    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.restoreContinuation?.count).toBe(1);
+    // Losing the host restores the original deadline, even with a stale active reading.
+    r.ports.conversationTurnInterrupted = async () => "dead";
+    await exhaustRestoreWindows(r);
+    expect(loadPipelines()[0]!.state).toBe("needs_decision");
+    expect(r.sends).toHaveLength(1);
+  } finally { await r.f.end(); }
+});
+
+test.each(["alive", "gone"] as const)("a scheduled wakeup waits only on a live restored host (%s)", async state => {
+  const r = await restoredStage();
+  try {
+    await tickPipelines([], r.ports);
+    r.setCompleted(false);
+    r.advance(1000);
+    r.records.push({ type: "user", timestamp: r.ports.now(), toolUseResult: { scheduledFor: Date.parse(r.cutAt) + 10 * WAIT },
+      message: { role: "user", content: [{ type: "tool_result", tool_use_id: "wake", content: "Scheduled" }] } });
+    r.write();
+    r.ports.conversationHostProcess = async () => ({ state, pid: r.f.hostPid });
+    await exhaustRestoreWindows(r);
+    const lane = loadPipelines()[0]!;
+    expect(lane.state).toBe(state === "alive" ? "running" : "needs_decision");
+    if (state === "alive") expect(lane.runs[0].attempts[0].backgroundWait?.tasks[0].kind).toBe("wakeup");
+    expect(r.sends).toHaveLength(1);
+  } finally { await r.f.end(); }
+});
+
 test("a pending delivery holds the restore continuation and cannot spend a second send", async () => {
   const r = await restoredStage();
   try {
