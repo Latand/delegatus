@@ -1,6 +1,6 @@
 import { bindVoiceSession, releaseVoiceSession } from "./voiceViewBinding";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
-import type { ViewerMcpObservation, QueueEntry, DeliveryReceipt } from "./engineHost";
+import type { HostState, ViewerMcpObservation, QueueEntry, DeliveryReceipt } from "./engineHost";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -466,6 +466,62 @@ test("accepted native release evidence survives a registry writer failure", asyn
     admission.mockRestore();
     await f.cleanup();
   }
+});
+
+test.each(["success", "retry", "new writer"] as const)("host publication preserves transitions during cursor bursts (%s)", async scenario => {
+  const f = migrationDeliveryFixture();
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const attempts: string[] = [];
+  const append = f.client.append.bind(f.client);
+  f.client.append = async event => {
+    if (event.kind === "session-status" && event.payload.activeTurnId) {
+      attempts.push(event.producer!.eventKey!);
+      if (attempts.length === 1) {
+        started.resolve();
+        await resume.promise;
+      }
+      if (scenario !== "success" && attempts.length <= 2) throw new Error("append unavailable");
+    }
+    return append(event);
+  };
+  let notify!: (state: HostState) => void;
+  const host = Object.assign(f.host, { onStateChange(listener: typeof notify) {
+    notify = listener;
+    return () => {};
+  } });
+  const snapshots = spyOn(f.registry, "readOnlySnapshot");
+  try {
+    await bindStructuredDeliveryQueue([], { registry: f.registry, client: f.client, deferStartupWork: true,
+      watchdogIntervalMs: 0, hostlessSettleIntervalMs: 0, settlementSweepMs: 0 });
+    snapshots.mockClear();
+    const detach = await publishStructuredDeliveryHost({ key: f.key, host });
+    const initial = await host.health();
+    notify({ ...initial, eventCursor: 1 });
+    expect(structuredDeliveryHeapCounts().pendingPublishChains).toBe(0);
+    const send = (eventCursor: number, activeTurnRef: string) =>
+      notify({ ...initial, eventCursor, status: "active", activeTurnRef });
+    send(2, "first");
+    await started.promise;
+    send(3, "first");
+    send(4, "first");
+    send(5, "second");
+    send(6, "second");
+    send(7, "first");
+    expect(structuredDeliveryHeapCounts().pendingPublishChains).toBe(1);
+    if (scenario === "new writer") {
+      const current = f.registry.hostEntry(f.key)!;
+      f.registry.upsert({ ...current, claimEpoch: 2, claimOwner: "replacement",
+        structuredHost: { ...current.structuredHost!, writerClaimEpoch: 2 } });
+    }
+    resume.resolve();
+    await waitForHistory(() => structuredDeliveryHeapCounts().pendingPublishChains === 0);
+    const prefix = `structured-host:codex:${f.key.sessionId}:1:`;
+    const expected = scenario === "new writer" ? [2] : scenario === "retry" ? [2, 3, 4, 5, 7] : [2, 5, 7];
+    expect(attempts).toEqual(expected.map(cursor => `${prefix}${cursor}:active:${cursor === 5 ? "second" : "first"}:`));
+    await detach();
+    expect(snapshots).not.toHaveBeenCalled();
+  } finally { resume.resolve(); snapshots.mockRestore(); await f.cleanup(); }
 });
 
 test("structured host projection publishes a files revision for connected viewers", async () => {

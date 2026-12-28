@@ -5,7 +5,6 @@ import net from "node:net";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { Database } from "bun:sqlite";
-import { AgentRegistry } from "@/lib/agent/registry";
 import { ownFixtureChild } from "./ownedFixtureChildren";
 import { OwnedStdioClientTransport, capabilityAnswer, cleanupStdioFixtures, downstream, identifiedEnvironment, isolatedEnvironment, sandboxDir, startMcp, viewerBridge, type McpSession } from "./stdio.fixture";
 

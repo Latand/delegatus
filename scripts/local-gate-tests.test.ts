@@ -1,12 +1,28 @@
 import { appendOwnershipFailure, cliAt, compareTests, execFileSync, expect, fixture, gateTemporaryRoot, mkdirSync, observedJUnitFailures, parseReport, path, readFileSync, root, roots, runnerAbortIdentity, source, spawnSync, spyOn, symlinkSync, canRunProcessFixtures, processTest, test, type TestRun, type TestSite, writeFileSync } from "./local-gate-tests.fixture";
 import { chmodSync, existsSync, rmSync } from "node:fs";
 import { GATE_TASKS_MAX } from "./gate-tasks";
-import { BudgetExhausted, comparatorEnding, comparisonFileWorkers, comparisonPhaseBudgetMs, confirmedFileCleanup, confirmFailures } from "./local-gate-tests";
+import { BudgetExhausted, comparatorEnding, comparisonDeadlines, comparisonFileWorkers, comparisonPhaseBudgetMs, confirmationBudgetMs, confirmedFileCleanup, confirmFailures } from "./local-gate-tests";
 import { effectiveTestRunnerCap } from "./gate-test-slots";
 
-test("comparison phase allowance scales from 15 minutes up to 40", () => {
-  expect([1, 30, 31, 51, 102, 130, 1_000].map(comparisonPhaseBudgetMs))
-    .toEqual([15, 15, 16, 21, 33, 40, 40].map(minutes => minutes * 60_000));
+test("comparison phase allowance grows again above 400 files", () => {
+  expect([1, 30, 31, 51, 102, 130, 400, 401, 642, 1_000].map(comparisonPhaseBudgetMs))
+    .toEqual([15, 15, 16, 21, 33, 40, 40, 41, 101, 135].map(minutes => minutes * 60_000));
+});
+
+test("comparison reserves baseline time even when head reaches its deadline", () => {
+  const start = 12_345;
+  for (const [files, minutes] of [[400, 40], [401, 56], [642, 116], [1_000, 150]] as const) {
+    const { headUntil, comparisonDeadline } = comparisonDeadlines(start, files);
+    expect(comparisonDeadline - start).toBe(minutes * 60_000);
+    expect(comparisonDeadline - headUntil).toBe(files > 400 ? 15 * 60_000 : 0);
+  }
+});
+
+test("only a large batch may confirm failures beyond the ordinary rerun budget", () => {
+  const minutes = (value: number) => value * 60_000;
+  expect(confirmationBudgetMs(400, minutes(35))).toBe(minutes(5));
+  expect(confirmationBudgetMs(659, minutes(35))).toBe(minutes(35));
+  expect(confirmationBudgetMs(659, minutes(2))).toBe(minutes(5));
 });
 
 test("only an exhausted comparator budget returns no verdict", () => {
