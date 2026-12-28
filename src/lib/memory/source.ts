@@ -110,7 +110,8 @@ function sourceTransaction<T>(operation: () => T | Promise<T>) {
     let stat: fs.Stats;
     try { stat = fs.lstatSync(target); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
-    if (stat.isSymbolicLink() || (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1)) throw Error("memory source lock unavailable");
+    // A held lock is a hard link to its owner's queue entry, so it has two names until it is released.
+    if (stat.isSymbolicLink() || (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink > 2)) throw Error("memory source lock unavailable");
   }
   return withFileTransaction(file, "memory source busy", operation);
 }
