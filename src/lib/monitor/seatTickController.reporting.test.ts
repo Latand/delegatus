@@ -1,3 +1,4 @@
+import { spyOn } from "bun:test";
 import { OPEN_LANE, OVERDUE } from "./seatTickController.fixture";
 import { describe, expect, test, fs, path, spawn, SANDBOX, RESTORE, SESSIONS, reconcileSeatTick, runSeatTickCheck, startSeatTick, DEFAULT_SEAT_TICK_POLICY, defaultSeatTickSettings, readSeatTickState, writeSeatTickState, FileRuntimeEventStore, statePath, AgentRegistry, setAgentRegistryForTests, emptyLaunchProfile, PROJECT, NOW, MINUTE, pipelineRecord, harness, outstandingWake, childFixture, childRig, ago, agendaOf, idleWakeRig, finishIdleWorker } from "./seatTickController.fixture";
 import type { AgentLivenessRecord } from "./seatTickController.fixture";
@@ -105,6 +106,198 @@ describe("seat auto-rotation through production seams", () => {
       advance: (minutes: number) => { clock += minutes * MINUTE; }, refuse: (status: number) => { spawnStatus = status; },
       check: () => runSeatTickCheck(PROJECT, rig.deps), rotate: executeOrchestratorRotation };
   }
+  test("a refused notice survives another rotation and reaches the next wake", () => fixture(async f => {
+    const log = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      let reason = "board storage busy";
+      f.rig.deps.ensureCard = (_project, card) => {
+        if (card.kind === "auto-rotation") throw new Error(reason);
+        return true;
+      };
+      f.refuse(500);
+      await f.check();
+      await f.check();
+      const refusals = () => log.mock.calls.map(args => args.join(" ")).filter(line => line.includes("notice refused"));
+      expect(f.rig.sent.filter(message => message.text.includes("rotation notice refused") && message.text.includes(reason))).toHaveLength(1);
+      expect(f.state().autoRotation?.wakeRefusal).toBeUndefined();
+      expect(refusals()).toEqual([expect.stringContaining(reason)]);
+      reason = "board storage unavailable";
+      f.advance(60); f.refuse(200);
+      await f.check();
+      expect(f.spawns).toHaveLength(2);
+      expect(refusals()).toEqual([expect.stringContaining("board storage busy"), expect.stringContaining(reason)]);
+      delete f.rig.deps.ensureCard;
+      await f.check(); await f.check();
+      expect(f.reports()).toHaveLength(2);
+      expect(f.cards()).toHaveLength(2);
+      expect(f.cards().every(card => card.status === "done")).toBeTrue();
+    } finally { log.mockRestore(); }
+  }));
+  test("a refused report retries under its original key without repeating the card", () => fixture(async f => {
+    const bridge = await import("@/lib/bridge/service");
+    const report = spyOn(bridge, "recordManagerReport").mockReturnValue(null);
+    const log = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      f.refuse(500); await f.check();
+      expect(f.cards()).toHaveLength(1);
+      expect(f.state().autoRotation?.lastAttempt?.told).toMatchObject({ card: true, report: false });
+      f.advance(60); f.refuse(200); await f.check();
+      expect(f.spawns).toHaveLength(2);
+      expect(log.mock.calls.filter(args => args.join(" ").includes("report write refused"))).toHaveLength(1);
+    } finally { report.mockRestore(); log.mockRestore(); }
+    await f.check(); await f.check();
+    expect(f.reports().map(row => row.class).sort()).toEqual(["failed", "status"]);
+    expect(f.cards()).toHaveLength(2);
+    expect(f.cards().every(card => card.status === "done")).toBeTrue();
+  }));
+  test("a refused close retries only the close, including after a fresh process reads the receipt", () => fixture(async f => {
+    const calls: string[] = [];
+    let blocked = true;
+    f.rig.deps.ensureCard = (_project, card) => {
+      if (card.kind !== "auto-rotation") return true;
+      calls.push(card.state!);
+      return card.state !== "resolved" || !blocked;
+    };
+    await f.check();
+    const child = Bun.spawn([process.execPath, "-e", `
+      const { readSeatTickState } = await import("./src/lib/monitor/seatTickState");
+      console.log(JSON.stringify(readSeatTickState(process.argv[1]).autoRotation.lastAttempt.told));
+    `, PROJECT], { stdout: "pipe", stderr: "pipe" });
+    const [exit, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    expect(exit, err).toBe(0);
+    expect(JSON.parse(out)).toMatchObject({ report: true, card: false, opened: true });
+    blocked = false;
+    await f.check(); await f.check();
+    expect(calls).toEqual(["open", "resolved", "resolved"]);
+    expect(f.reports()).toHaveLength(1);
+  }));
+  test("a lost close receipt cannot reopen a queued success after restart", () => fixture(async f => {
+    await f.check();
+    const state = f.state(), attempt = state.autoRotation!.lastAttempt!;
+    expect(f.cards()[0]?.status).toBe("done");
+    writeSeatTickState(PROJECT, { ...state, autoRotation: { pendingNotices: [
+      { ...attempt, told: { report: true, card: false } },
+    ] } });
+    const child = Bun.spawn([process.execPath, "-e", `
+      import { readSeatTickState, writeSeatTickState } from "./src/lib/monitor/seatTickState";
+      import { ensureSeatTickCard } from "./src/lib/monitor/seatTickController";
+      import { runSeatAutoRotation } from "./src/lib/monitor/seatAutoRotation";
+      const project = process.argv[1];
+      await runSeatAutoRotation({ project, state: readSeatTickState(project), now: Number(process.argv[2]), settings: {} },
+        { seatFor: () => ({}) }, readSeatTickState, writeSeatTickState,
+        (project, card, at) => card.state === "open" && ensureSeatTickCard(project, card, at), undefined, {});
+    `, PROJECT, String(TS)], { stderr: "pipe" });
+    expect(await child.exited, await new Response(child.stderr).text()).toBe(0);
+    expect(f.cards().map(card => card.status)).toEqual(["done"]);
+  }));
+  test("a new refused occurrence with the same reason owes a fresh wake after recovery", () => fixture(async f => {
+    const log = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const refuse = () => { throw new Error("board offline"); };
+      f.rig.deps.ensureCard = refuse;
+      f.refuse(500); await f.check(); await f.check();
+      expect(f.rig.sent.filter(message => message.text.includes("board offline"))).toHaveLength(1);
+      expect(f.state().autoRotation?.wakeRefusal).toBeUndefined();
+      delete f.rig.deps.ensureCard;
+      await f.check();
+      expect(f.state().autoRotation?.lastAttempt?.told.card).toBeTrue();
+      f.rig.deps.ensureCard = refuse;
+      f.advance(60); f.refuse(200); await f.check();
+      expect(f.state().autoRotation?.lastAttempt?.state).toBe("rotated");
+      expect(f.state().autoRotation?.wakeRefusal).toContain("board offline");
+      expect(log.mock.calls.filter(args => args.join(" ").includes("notice refused"))).toHaveLength(1);
+    } finally { log.mockRestore(); }
+  }));
+  test("a delayed failure closes on delivery after disabling rotation", () => fixture(async f => {
+    const { writeSeatTickSettings } = await import("./seatTickSettings");
+    const { ensureSeatTickCard } = await import("./seatTickController");
+    f.rig.deps.ensureCard = (project, card, at) =>
+      !(card.kind === "auto-rotation" && card.state === "open") && ensureSeatTickCard(project, card, at);
+    f.refuse(500); await f.check();
+    writeSeatTickSettings(PROJECT, { ...f.settings(), autoRotate: { ...f.settings().autoRotate!, enabled: false } });
+    await f.check();
+    expect(f.cards()).toHaveLength(0);
+    delete f.rig.deps.ensureCard;
+    await f.check(); await f.check();
+    expect(f.cards().map(card => card.status)).toEqual(["done"]);
+    expect(f.state().autoRotation?.failureTold?.resolved).toBeTrue();
+  }));
+  test("an unwritten card cannot veto the next due rotation", () => fixture(async f => {
+    f.rig.deps.ensureCard = () => false;
+    f.refuse(500); await f.check();
+    f.advance(60); f.refuse(200); await f.check();
+    expect(f.spawns).toHaveLength(2);
+    expect(f.active().predecessorConversationId).toBe(f.original.conversationId);
+  }));
+  test("a seat rotation notice reaches a full board", () => fixture(async f => {
+    const { BOARD_TASKS_PER_PROJECT_LIMIT, createTask } = await import("@/lib/tasks/commands");
+    const { saveTasks } = await import("@/lib/tasks/store");
+    const seed = createTask([], { project: PROJECT, text: "Work", placement: "unplaced" }, [], { now: () => AT, id: () => "seed" });
+    if (!seed.ok) throw new Error(seed.error);
+    saveTasks(Array.from({ length: BOARD_TASKS_PER_PROJECT_LIMIT }, (_, index) => ({ ...seed.task, id: `work-${index}` })), statePath("tasks.json"));
+    await f.check();
+    expect(f.cards()).toHaveLength(1);
+    expect(f.cards()[0].status).toBe("done");
+  }));
+  test("an automatic rotation keeps the incumbent's fallback binding", () => fixture(async f => {
+    const { BINDINGS_SOURCE } = await import("@/lib/accounts/accountsStore");
+    const { seedAccountSource } = await import("@/lib/accounts/accountsStoreFixture");
+    seedAccountSource(BINDINGS_SOURCE, { schemaVersion: 1, bindings: [
+      { engine: "claude", accountId: f.account.id, project: PROJECT, createdAt: AT, fallback: true },
+    ] });
+    await f.check();
+    expect(f.spawns[0].accountId).toBe(f.account.id);
+    expect(f.state().autoRotation?.lastAttempt?.state).toBe("rotated");
+  }));
+  test.each([0, 1])("only successful disk reports leave the board after resolution (%i errors)", errors => fixture(async () => {
+    const { ensureSeatTickCard } = await import("./seatTickController");
+    const { diskCleanerCard } = await import("@/lib/cleaner/diskReport");
+    const { loadTasks } = await import("@/lib/tasks/store");
+    const { taskShowsOnBoard } = await import("@/lib/tasks/boardVisibility");
+    const pass = { id: "fixture-pass", project: PROJECT, episode: "pressure", mode: "on" as const, startedAt: TS, before: [],
+      finished: { at: TS, after: [], kept: [], removed: { evidence: 0, release: 0, "attempt-temp": 0 }, errors, uncertain: 0, incomplete: errors > 0 } };
+    const tasks = () => loadTasks(statePath("tasks.json"));
+    for (const episode of [null, "pressure"]) {
+      const card = diskCleanerCard({ ...pass, episode }, episode);
+      expect(ensureSeatTickCard(PROJECT, card, AT)).toBeTrue();
+      if (episode) {
+        expect(taskShowsOnBoard(tasks().at(-1)!, false, { now: TS })).toBeTrue();
+        expect(ensureSeatTickCard(PROJECT, { kind: "disk-pressure", ref: card.ref, instance: episode, state: "resolved", detail: "" }, AT)).toBeTrue();
+      }
+    }
+    expect(tasks()).toHaveLength(2);
+    for (const task of tasks()) {
+      expect(task.status).toBe("done");
+      expect(taskShowsOnBoard(task, false, { now: TS })).toBe(errors > 0);
+    }
+  }));
+  test.each(["error then success", "early recovery", "late delivery"])("cleanup during pressure retains the right records after %s", scenario => fixture(async () => {
+    const { diskCleanerCard } = await import("@/lib/cleaner/diskReport");
+    const { loadTasks } = await import("@/lib/tasks/store");
+    const { taskShowsOnBoard } = await import("@/lib/tasks/boardVisibility");
+    const { reconcileDiskPressure, productionDiskPressureActions } = await import("@/lib/state/diskPressureActions");
+    const ports = productionDiskPressureActions();
+    ports.project = async () => PROJECT;
+    ports.report = async () => { throw new Error("premature warning"); };
+    const pressure = { at: AT, episode: AT, consumers: [], volumes: [], warningBytes: 100, criticalBytes: 50 };
+    await reconcileDiskPressure(pressure, ports);
+    const deliver = (id: string, errors: number, at: number) => ports.card(PROJECT, diskCleanerCard({
+      id, project: PROJECT, episode: AT, mode: "on", startedAt: TS, before: [],
+      finished: { at, after: [], kept: [], removed: { evidence: 0, release: 0, "attempt-temp": 0 }, errors, uncertain: 0, incomplete: errors > 0 },
+    }, AT), new Date(at).toISOString());
+    const errors = scenario === "error then success";
+    if (errors) expect(await deliver("failed-pass", 1, TS)).toBeTrue();
+    const end = TS + (errors ? 120 * MINUTE : 10000);
+    if (scenario !== "late delivery") expect(await deliver("clean-pass", 0, end)).toBeTrue();
+    const now = end + 20000;
+    await reconcileDiskPressure({ ...pressure, at: new Date(now).toISOString(), episode: null }, ports);
+    if (scenario === "late delivery") expect(await deliver("clean-pass", 0, end)).toBeTrue();
+    const tasks = loadTasks(statePath("tasks.json"));
+    const visible = tasks.filter(task => taskShowsOnBoard(task, false, { now }));
+    if (errors) expect(visible.some(task => task.text.includes("failed-pass"))).toBeTrue();
+    expect(visible).toHaveLength(errors ? 1 : 0);
+    expect(tasks.find(task => task.text.includes("clean-pass"))?.status).toBe("done");
+  }));
   test("idle reported usage rotates through the normal command once, preserving handoff, lineage and project settings", () => fixture(async f => {
     const record = await f.check();
     expect(f.spawns).toHaveLength(1); const successor = f.active();
@@ -129,9 +322,16 @@ describe("seat auto-rotation through production seams", () => {
     for (let i = 0; i < 3; i++) { f.advance(5); await f.check(); }
     expect(f.spawns).toHaveLength(1); expect(f.cards()).toHaveLength(1); expect(f.reports()).toHaveLength(1);
   }));
-  test.each(["available", "spent before reservation", "spent after receipt"] as const)("context rotation through production spawn with capacity %s", capacity => fixture(async f => {
+  test.each(["available", "fallback", "unbound", "spent before reservation", "spent after receipt"] as const)("context rotation through production spawn with capacity %s", capacity => fixture(async f => {
     const { productionSpawnCommandDependencies: spawn } = await import("@/lib/agent/spawnCommand");
     const { productionSeatCommandDependencies } = await import("@/lib/orchestrator/seatCommand");
+    if (capacity === "fallback" || capacity === "unbound") {
+      const { BINDINGS_SOURCE } = await import("@/lib/accounts/accountsStore");
+      const { seedAccountSource } = await import("@/lib/accounts/accountsStoreFixture");
+      seedAccountSource(BINDINGS_SOURCE, { schemaVersion: 1, bindings: [
+        { engine: "claude", accountId: capacity === "fallback" ? f.account.id : "other", project: PROJECT, createdAt: AT, fallback: true },
+      ] });
+    }
     const original = { ...spawn };
     const env = { ...process.env };
     const { spyOn } = await import("bun:test");
@@ -198,7 +398,13 @@ describe("seat auto-rotation through production seams", () => {
     f.command.stampRegistryIdentity = () => {};
     try {
       const checked = await f.check();
-      if (capacity !== "available") {
+      if (capacity === "unbound") {
+        expect(f.state().autoRotation?.lastAttempt).toMatchObject({ state: "failed", error: expect.stringContaining("allowed claude accounts: other") });
+        expect(launched).toBeFalse();
+        expect(f.active().conversationId).toBe(f.original.conversationId);
+        return;
+      }
+      if (capacity !== "available" && capacity !== "fallback") {
         const reason = capacity === "spent before reservation" ? "no allowed claude account has capacity" : "no longer has verified, allowed quota capacity";
         expect(f.state().autoRotation?.lastAttempt).toMatchObject({ state: "failed", error: expect.stringContaining(reason) });
         expect(checked?.detail).toContain(reason);
@@ -221,7 +427,7 @@ describe("seat auto-rotation through production seams", () => {
       expect(f.active().predecessorConversationId).toBe(f.original.conversationId);
       expect(f.active().intent.launchId).toBeTruthy();
       expect(f.active().intent.error).toBeNull();
-      expect(f.registry.spawnReceiptForClientAttempt(f.active().intent.clientRequestId)?.state).toBe("completed");
+      expect(f.registry.spawnReceiptForClientAttempt(f.active().intent.clientRequestId)).toMatchObject({ state: "completed", accountId: f.account.id });
       expect(f.cards().every(card => card.status === "done")).toBe(true);
     } finally {
       await deferredWork?.catch(() => {});

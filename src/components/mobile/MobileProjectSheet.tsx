@@ -415,8 +415,8 @@ export function MobileProjectSheet({
               onSelect={() => { system.onOpenLegatus(); onClose(); }}
             />
             <MobileSheetRow
-              icon={<MessageSquarePlus className="h-[18px] w-[18px] text-accent" aria-hidden />}
-              label={<span className="text-secondary">{t("legatus.rail.newAgent")}</span>}
+              icon={<MessageSquarePlus className="h-[18px] w-[18px]" aria-hidden />}
+              label={t("legatus.rail.newAgent")}
               attrs={{ "data-mobile2-new-agent": "" }}
               onSelect={() => { system.onNewAgent(); onClose(); }}
             />

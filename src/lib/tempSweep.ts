@@ -1157,11 +1157,23 @@ export function attemptTempJournalPath(directory: string): string {
   return path.join(path.dirname(directory), `.delegatus-sweep-${createHash("sha256").update(directory).digest("hex")}.json`);
 }
 
-/** Recovery accepts only a direct, private scratch journal and its original
- * directory identity. Names and owner markers alone never grant authority. */
-export function readAttemptTempTrash(journal: string, scratch: string): { directory: string; trash: string; identity: string; uid: number } | null {
+/** Pin the actual parent across a claim, including when a stable ancestor
+ * alias is part of the registered (and hashed) directory name. */
+export function attemptParentBinding(directory: string): string | null {
+  const parent = path.dirname(directory);
+  const stat = fs.statSync(parent, { throwIfNoEntry: false });
+  if (!stat) {
+    if (fs.lstatSync(parent, { throwIfNoEntry: false })) throw new Error("attempt parent unavailable");
+    return null;
+  }
+  if (!stat.isDirectory()) throw new Error("attempt parent changed");
+  return `${stat.dev}:${stat.ino}:${fs.realpathSync(parent)}`;
+}
+
+function readAttemptIntent(journal: string, scratch: string, pinnedParent?: string) {
   try {
-    if (path.dirname(journal) !== scratch || fs.realpathSync(scratch) !== scratch) return null;
+    if (path.dirname(journal) !== scratch || (pinnedParent === undefined
+      ? fs.realpathSync(scratch) !== scratch : attemptParentBinding(journal) !== pinnedParent)) return null;
     const parent = fs.lstatSync(scratch), file = fs.lstatSync(journal);
     if (!parent.isDirectory() || parent.isSymbolicLink() || process.getuid && parent.uid !== process.getuid()
       || !file.isFile() || file.isSymbolicLink() || file.nlink !== 1 || file.size > 16384
@@ -1179,12 +1191,57 @@ export function readAttemptTempTrash(journal: string, scratch: string): { direct
       row = JSON.parse(buffer.subarray(0, used).toString("utf8"));
     } finally { fs.closeSync(fd); }
     if (typeof row.directory !== "string" || path.dirname(row.directory) !== scratch
-      || !/^llv-(?:read-only-stage|stage|stage-config)-[A-Za-z0-9._-]+$/.test(path.basename(row.directory))
       || journal !== attemptTempJournalPath(row.directory) || row.disposable !== true
       || typeof row.trash !== "string" || path.dirname(row.trash) !== scratch
       || !path.basename(row.trash).startsWith(`.delegatus-trash-${path.basename(row.directory)}-`)
       || typeof row.identity !== "string" || !/^\d+:\d+$/.test(row.identity)
-      || fs.lstatSync(row.directory, { throwIfNoEntry: false })) return null;
+      || row.uid !== parent.uid || fs.lstatSync(row.directory, { throwIfNoEntry: false })) return null;
+    return { row: row as { directory: string; trash: string; identity: string; uid: number; cleaner?: unknown }, file, parent };
+  } catch { return null; }
+}
+
+/** Only a settled sweep or a writer holding a dead owner's claim can cancel
+ * an empty intent. A native remover can rename the trash a second time.
+ * An unreadable recovery binding is never proof of empty trash. */
+export function retireEmptyAttemptJournal(directory: string, expectedIdentity?: string, expectedParent?: string | null): boolean {
+  const journal = attemptTempJournalPath(directory), parent = path.dirname(directory);
+  try {
+    const pinned = attemptParentBinding(directory);
+    if (expectedParent !== undefined && pinned !== expectedParent) return false;
+    if (!pinned) return true;
+    if (!fs.lstatSync(journal, { throwIfNoEntry: false })) {
+      // The intent may have been unlinked first. Older claims cannot
+      // distinguish their own native tombstone from another root's.
+      const prefix = `.delegatus-trash-${path.basename(directory)}-`;
+      const native = expectedIdentity ? `.delegatus-trash-claim-${expectedIdentity.replace(":", "-")}-` : ".delegatus-trash-claim-";
+      return !fs.lstatSync(directory, { throwIfNoEntry: false })
+        && !fs.readdirSync(parent).some(name => name.startsWith(prefix) || name.startsWith(native))
+        && !fs.lstatSync(journal, { throwIfNoEntry: false }) && attemptParentBinding(directory) === pinned;
+    }
+    const intent = readAttemptIntent(journal, parent, pinned);
+    if (!intent) return false;
+    const { row, file } = intent;
+    if (row.directory !== directory || row.cleaner !== undefined
+      || expectedIdentity !== undefined && expectedIdentity !== row.identity) return false;
+    const prefix = `.delegatus-trash-claim-${row.identity.replace(":", "-")}-`;
+    if (fs.lstatSync(row.trash, { throwIfNoEntry: false })
+      || fs.readdirSync(parent).some(name => name.startsWith(prefix))) return false;
+    if (fs.lstatSync(directory, { throwIfNoEntry: false }) || fs.lstatSync(row.trash, { throwIfNoEntry: false })) return false;
+    const current = fs.lstatSync(journal);
+    if (current.dev !== file.dev || current.ino !== file.ino || current.ctimeMs !== file.ctimeMs || current.nlink !== 1
+      || attemptParentBinding(directory) !== pinned) return false;
+    fs.unlinkSync(journal);
+    return true;
+  } catch { return false; }
+}
+
+/** Recovery accepts only a direct, private scratch journal and its original
+ * directory identity. Names and owner markers alone never grant authority. */
+export function readAttemptTempTrash(journal: string, scratch: string): { directory: string; trash: string; identity: string; uid: number } | null {
+  try {
+    const intent = readAttemptIntent(journal, scratch);
+    if (!intent || !/^llv-(?:read-only-stage|stage|stage-config)-[A-Za-z0-9._-]+$/.test(path.basename(intent.row.directory))) return null;
+    const { row, parent } = intent;
     let trashPath = row.trash;
     let trash = fs.lstatSync(trashPath, { throwIfNoEntry: false });
     if (!trash) {

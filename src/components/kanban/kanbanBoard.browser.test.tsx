@@ -27724,6 +27724,44 @@ describe("synced task card", () => {
   const OUT = process.env.SYNCED_TASK_OUT ?? path.join(os.homedir(), "Pictures/delegatus-review/synced-task");
   const REMOTE_IDS = ["t-rem-run", "t-rem-wait", "t-rem-old", "t-rem-done"];
 
+  browserTest("linked Waiting shows only operator requests on desktop and phone", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "linked-waiting");
+    fs.mkdirSync(out, { recursive: true });
+    const scratch = path.resolve(".artifacts/linked-waiting-fixture");
+    fs.mkdirSync(scratch, { recursive: true });
+    const server = await serveEvidenceFixture(scratch, undefined, { "/api/links/agents": feed("Stage", false) });
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const [width, lang, theme] of [[1440, "uk", "light"], [1440, "en", "dark"], [390, "uk", "dark"], [390, "en", "light"]] as const) {
+        const phone = width === 390;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=linked-waiting`,
+          { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
+        try {
+          if (!phone) await foldSeat(page);
+          for (const status of ["inbox", "blocked"] as const) {
+            if (phone) await page.locator(`[data-phone-kanban-tab="${status}"]`).click();
+            const column = page.locator(phone ? `[data-phone-kanban-column="${status}"]` : `.column[data-status="${status}"]`);
+            const row = (id: string) => column.locator(phone ? `[data-phone-card="task:${id}"]` : `.card[data-id="task:${id}"]`);
+            const peer = row(status === "inbox" ? "peer-open" : "peer-request");
+            const host = peer.locator(phone ? "[data-phone-card-host]" : "[data-remote-host]");
+            await host.waitFor({ timeout: 10000 });
+            expect(await host.innerText()).toContain("Stage");
+            if (status === "blocked") {
+              await row("local-request").waitFor();
+              if (!phone) expect(await peer.getAttribute("aria-label")).not.toContain(translate(lang, "proto.notice.ready"));
+              expect(await row("peer-open").count()).toBe(0);
+            }
+            if (phone || status === "blocked") {
+              await peer.scrollIntoViewIfNeeded();
+              await page.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-${phone ? status : "board"}.png`) });
+            }
+          }
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 180_000);
+
   /** What a local card draws, so the two phases can be compared: its size, its surface and its words. */
   const readLocal = (page: Page) => page.locator(card("t-search")).evaluate((node) => {
     const style = getComputedStyle(node);
@@ -38357,6 +38395,46 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     return text === say(key, params) ? [] : [`the dot says «${text}», not «${say(key, params)}»`];
   };
   const openStart = async (page: Page) => { await page.click("[data-rail-new-agent]"); await page.waitForSelector("[data-nav-window='new-agent']"); };
+  /** New agent is a row like the two under it: the box, the icon column and the words of Overview, and the look of the neighbour in the same state. */
+  const rowOfItsKind = (twin: "[data-rail-overview]" | "[data-rail-legatus]") => async (page: Page) => page.evaluate((twin) => {
+    const row = (selector: string) => document.querySelector<HTMLElement>(`[data-project-rail] ${selector}`)!;
+    const box = (selector: string) => {
+      const button = row(selector), icon = button.querySelector("svg")!, style = getComputedStyle(button), at = button.getBoundingClientRect(), mark = icon.getBoundingClientRect();
+      const words = document.createRange();
+      words.selectNodeContents([...button.childNodes].filter((node) => node.textContent!.trim())[0]!);
+      return { height: at.height, left: at.left, width: at.width, padding: style.padding, border: style.borderTopWidth, text: style.fontSize, line: style.lineHeight, words: words.getBoundingClientRect().left, icon: mark.left + mark.width / 2, mark: mark.width, ink: getComputedStyle(icon).color };
+    };
+    const look = (selector: string) => { const style = getComputedStyle(row(selector)); return { background: style.backgroundColor, colour: style.color, weight: style.fontWeight }; };
+    const wrong: string[] = [];
+    const same = (one: object, other: object, what: string) => { if (JSON.stringify(one) !== JSON.stringify(other)) wrong.push(`${what}: New agent ${JSON.stringify(one)}, its neighbour ${JSON.stringify(other)}`); };
+    same(box("[data-rail-new-agent]"), box("[data-rail-overview]"), "the row");
+    same(look("[data-rail-new-agent]"), look(twin), "the look");
+    const [first, second, third] = ["[data-rail-new-agent]", "[data-rail-overview]", "[data-rail-legatus]"].map((selector) => row(selector).getBoundingClientRect().top) as [number, number, number];
+    if (second <= first || third - second !== second - first) wrong.push(`the rows stand at ${first}, ${second}, ${third}`);
+    return wrong;
+  }, twin);
+  /** What the pointer and the keyboard's focus draw on New agent, they draw on Overview. */
+  const answersAlike = async (page: Page) => {
+    const drawn = (selector: string) => page.locator(`[data-project-rail] ${selector}`).evaluate((row) => { const style = getComputedStyle(row); return [style.backgroundColor, style.boxShadow, style.outlineStyle].join(" "); });
+    const wrong: string[] = [];
+    await page.mouse.move(700, 500);
+    await page.waitForTimeout(200);
+    const rest = await drawn("[data-rail-new-agent]");
+    const reach: [string, (selector: string) => Promise<void>][] = [
+      ["pointer", (selector) => page.hover(selector)],
+      ["focus", async (selector) => { await page.mouse.move(700, 500); await page.keyboard.press("Shift"); await page.locator(selector).focus(); }],
+    ];
+    for (const [way, act] of reach) {
+      await act("[data-rail-new-agent]");
+      await page.waitForTimeout(200);
+      const own = await drawn("[data-rail-new-agent]");
+      await act("[data-rail-overview]");
+      await page.waitForTimeout(200);
+      const other = await drawn("[data-rail-overview]");
+      if (own !== other || own === rest) wrong.push(`${way}: New agent draws ${own}, Overview ${other}, at rest ${rest}`);
+    }
+    return wrong;
+  };
   /** The shortages over the sessions stand on the heading's left edge, and neither the window nor the block speaks of weights or gives /tmp a reading. */
   const memoryWindow = async (page: Page) => {
     const { heading, lefts, meters, text } = await page.evaluate(() => {
@@ -38397,7 +38475,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
   const rows = (page: Page) => page.locator(`${RAIL} nav [data-rail-project]`).evaluateAll((all) => all.map((row) => row.getAttribute("data-rail-project")!));
 
   const STATES: readonly State[] = [
-    { name: "on-overview", query: "rail=many&railforms=1&railview=overview&load=calm", shows: "[data-rail-overview][aria-current='page']" },
+    { name: "on-overview", query: "rail=many&railforms=1&railview=overview&load=calm", shows: "[data-rail-overview][aria-current='page']", check: rowOfItsKind("[data-rail-legatus]") },
     {
       name: "board", query: "rail=many&railforms=1&load=calm", shows: "[data-rail-project='atlas'][aria-current='page']",
       check: async (page) => {
@@ -38413,7 +38491,9 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
         return [...(asks === 2 && told === 2 ? [] : [`${asks} projects ask, and Legatus says ${told}`]), ...(first!.length < asks ? [`${asks} projects ask and ${first!.length} stand above the line`] : []), ...(rest!.length ? [] : ["nothing stands under the line"])];
       },
     },
-    { name: "short", query: "rail=few", shows: "[data-rail-list-head]", check: async (page) => (await page.locator("[data-rail-search]").count() ? ["the magnifier stands beside a list that fits"] : []) },
+    { name: "short", query: "rail=few", shows: "[data-rail-list-head]", check: async (page) => [...await rowOfItsKind("[data-rail-legatus]")(page), ...(await page.locator("[data-rail-search]").count() ? ["the magnifier stands beside a list that fits"] : [])] },
+    { name: "new-agent-hover", query: "rail=few", shows: "[data-rail-new-agent]:hover", act: async (page) => { await page.hover("[data-rail-new-agent]"); }, check: answersAlike },
+    { name: "new-agent-focus", query: "rail=few", shows: "[data-rail-new-agent]:focus-visible", act: async (page) => { await page.locator("[data-rail-hide]").focus(); await page.keyboard.press("Tab"); } },
     {
       name: "row-hover", query: "rail=few", shows: "[data-rail-row-menu='harbor-docs']",
       act: async (page) => { await page.hover("[data-rail-project='harbor-docs']"); },
@@ -38519,7 +38599,8 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
       name: "telegram-line", query: "rail=few&railaccounts=1", shows: "[data-engine-panel='telegram'] [role='dialog']", window: "[data-engine-panel='telegram'] [role='dialog']",
       act: async (page) => { await page.click("[data-telegram-line]"); await page.waitForSelector("[data-engine-panel='telegram'] [role='dialog']"); },
     },
-    { name: "start", query: "rail=many&railview=overview", shows: "[data-nav-window='new-agent']", window: "[data-nav-window='new-agent']", act: openStart },
+    { name: "start", query: "rail=many&railview=overview", shows: "[data-nav-window='new-agent']", window: "[data-nav-window='new-agent']", act: openStart, check: rowOfItsKind("[data-rail-overview]") },
+    { name: "start-short", query: "rail=few&railview=overview", shows: "[data-nav-window='new-agent']", window: "[data-nav-window='new-agent']", act: openStart, check: rowOfItsKind("[data-rail-overview]") },
     {
       name: "start-project", query: "rail=many", shows: "[data-drop-menu]", window: "[data-drop-menu]",
       act: async (page) => { await openStart(page); await page.click("[data-pick='project']"); await page.waitForSelector("[data-drop-menu]"); },
@@ -54803,6 +54884,128 @@ describe("relay requester enrolment on the board", () => {
       fs.rmSync(build, { recursive: true, force: true });
     }
   }, 180_000);
+});
+
+describe("relay owner-tools switch in the pairing row", () => {
+  // clone-telegram-hands.md D0: the switch is read-only in the pairing row; an agent's proposal opens the owner's approval.
+  browserTest("shows the switch, an agent's open proposal and its approval at phone, tablet and desktop widths", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "relay-owner-tools");
+    fs.mkdirSync(out, { recursive: true });
+    const build = fs.mkdtempSync(path.join(os.tmpdir(), "owner-tools-board-"));
+    const server = await serveEvidenceFixture(build);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    const readings: { frame: string; width: number; lang: string; scheme: string; overflow: boolean; clipped: number; shortControls: number }[] = [];
+    try {
+      for (const width of [1440, 834, 390]) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const phone = width === 390;
+        const context = await browser.newContext({ viewport: { width, height: phone ? 844 : 900 }, colorScheme: scheme, reducedMotion: "reduce",
+          ...(phone ? { hasTouch: true, isMobile: true } : {}) });
+        try {
+          await context.addInitScript(locale => {
+            localStorage.setItem("llv_lang", locale);
+            const network = window.fetch.bind(window);
+            let fetcher = network;
+            Object.defineProperty(window, "fetch", { configurable: true, get: () => fetcher, set: (next: typeof fetch) => {
+              fetcher = ((input: RequestInfo | URL, init?: RequestInit) => {
+                const url = new URL(input instanceof Request ? input.url : String(input), location.origin);
+                return url.pathname.startsWith("/api/external-relay") ? network(input, init) : next(input, init);
+              }) as typeof fetch;
+            } });
+          }, lang);
+          const proposalId = "b".repeat(48), offProposalId = "c".repeat(48);
+          const expiresAt = "2030-10-01T08:10:00Z";
+          const target = { id: "fixture-clone", name: "Workshop clone", answered_by: "install", fallback: "none",
+            enabled: true, engine: "codex", model: "gpt-5.4", effort: null, project: null, concurrency: 1, hardCapMinutes: 30 };
+          const relay = { id: "fixture-relay", origin: "https://relay.example", name: "Chat relay", description: "",
+            owner: { namespace: "telegram", id: "owner", display_name: "Owner", handle: null }, pairedAt: "2026-12-10T08:00:00Z", paused: false, targets: [target] };
+          let ownerTools: { enabled: boolean; pending: null | { state: "on"; expiresAt: string; confirmationPath: string } } =
+            { enabled: false, pending: { state: "on", expiresAt, confirmationPath: `/#relay-owner-tools=${proposalId}` } };
+          const approvals: unknown[] = [];
+          await context.route("**/api/external-relay**", async route => {
+            const req = route.request();
+            const url = new URL(req.url());
+            const send = (json: unknown, status = 200) => route.fulfill({ status, json });
+            if (url.pathname === "/api/external-relay") return send({ relays: [relay], pending: [], ownerTools,
+              status: [{ id: relay.id, state: { state: "polling", lastOutcome: null, lastOutcomeAt: null, lastProgress: null }, running: {} }] });
+            if (url.pathname === "/api/external-relay/known") return send({ known: [] });
+            if (url.pathname !== "/api/external-relay/owner-tools") return send({}, 404);
+            if (req.method() === "POST") {
+              approvals.push(req.postDataJSON());
+              ownerTools = { enabled: true, pending: null };
+              return send({ state: "on", changed: true });
+            }
+            const asked = url.searchParams.get("proposal");
+            return asked === proposalId ? send({ state: "on", current: "off", proposer: "owner-relay", expiresAt })
+              : asked === offProposalId ? send({ state: "off", current: "on", proposer: "seat", expiresAt }) : send({ error: "confirmation_expired" }, 410);
+          });
+          const page = await context.newPage();
+          await page.goto(server.base);
+          await page.locator(phone ? "[data-mobile2-shell], [data-mobile-shell], [data-phone-card]" : "[data-kanban-board]").first().waitFor();
+          await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-external-relay-settings")));
+          const card = page.locator(`[data-external-relay="${relay.id}"]`);
+          const frame = async (name: string, shown = card) => {
+            const filename = `${width}-${lang}-${scheme}-${name}.png`;
+            const measurement = await shown.evaluate((element, phone) => {
+              const owned = "[data-external-relay-owner-tools-pending], [data-owner-tools-confirm]";
+              return {
+                overflow: [...element.querySelectorAll<HTMLElement>(owned)].some(node => node.scrollWidth > node.clientWidth + 1),
+                // No line of the owner-tools state or its proposal is cut or pushed past the viewport.
+                clipped: [...element.querySelectorAll("[data-external-relay-owner-tools], [data-external-relay-owner-tools-pending], [data-owner-tools-confirm] p")]
+                  .filter(node => node.scrollWidth > node.clientWidth + 1 || node.getBoundingClientRect().right > innerWidth + 0.5).length,
+                shortControls: phone ? [...element.querySelectorAll("[data-external-relay-owner-tools-pending] a, [data-owner-tools-confirm] button")]
+                  .filter(control => control.getBoundingClientRect().height < 44).length : 0,
+              };
+            }, phone);
+            expect(measurement).toEqual({ overflow: false, clipped: 0, shortControls: 0 });
+            await shown.screenshot({ path: path.join(out, filename) });
+            readings.push({ frame: filename, width, lang, scheme, ...measurement });
+          };
+          const state = card.locator("[data-external-relay-owner-tools]");
+          await state.waitFor();
+          expect(await state.getAttribute("data-external-relay-owner-tools")).toBe("off");
+          expect(await state.textContent()).toBe(translate(lang, "externalRelay.ownerTools.off"));
+          // Read-only: the pairing row offers no switch for owner tools.
+          expect(await card.locator("[role=switch][data-external-relay-owner-tools]").count()).toBe(0);
+          const pending = card.locator('[data-external-relay-owner-tools-pending="on"]');
+          expect((await pending.textContent())!.startsWith(translate(lang, "externalRelay.ownerTools.pendingOn", { time: "" }).split("·")[0]!.trim())).toBe(true);
+          await frame("1-pending");
+          const review = pending.locator("[data-external-relay-owner-tools-review]");
+          await (phone ? review.tap() : review.click());
+          const panel = page.locator("[data-owner-tools-proposal]");
+          const confirm = panel.locator('[data-owner-tools-confirm="on"]');
+          await confirm.waitFor();
+          expect(await panel.count()).toBe(1);
+          await confirm.getByText(translate(lang, "externalRelay.ownerTools.proposer.owner-relay"), { exact: true }).waitFor();
+          await confirm.getByText(translate(lang, "externalRelay.ownerTools.proposal.leadOn"), { exact: true }).waitFor();
+          expect(await confirm.locator("button").allTextContents()).toEqual([translate(lang, "common.cancel"), translate(lang, "externalRelay.ownerTools.proposal.on")]);
+          expect(approvals).toEqual([]);
+          await frame("2-approval", panel);
+          const approve = confirm.locator("[data-owner-tools-approve]");
+          await (phone ? approve.tap() : approve.click());
+          await panel.getByText(translate(lang, "externalRelay.ownerTools.savedOn"), { exact: true }).waitFor();
+          expect(approvals).toEqual([{ confirmed: true, proposalId }]);
+          await card.locator('[data-external-relay-owner-tools="on"]').waitFor({ timeout: 15_000 });
+          expect(await card.locator("[data-external-relay-owner-tools-pending]").count()).toBe(0);
+          await frame("3-approved");
+          // Turning them off names the same reach, from its own link.
+          await page.evaluate(id => { location.hash = `relay-owner-tools=${id}`; }, offProposalId);
+          const off = panel.locator('[data-owner-tools-confirm="off"]');
+          await off.getByText(translate(lang, "externalRelay.ownerTools.proposal.leadOff"), { exact: true }).waitFor();
+          await frame("4-turn-off", panel);
+          expect(approvals).toHaveLength(1);
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "rendered.json"), JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", readings }, null, 2) + "\n");
+      expect(readings).toHaveLength(48);
+    } finally {
+      await browser.close();
+      server.stop();
+      sockets.close();
+      fs.rmSync(build, { recursive: true, force: true });
+    }
+  }, 300_000);
 });
 
 describe("one set of hints and one row of controls: priority hints belong to the Inbox, the pane's «…» keeps its line, the command has one copy", () => {

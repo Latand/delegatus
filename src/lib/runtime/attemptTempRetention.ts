@@ -7,7 +7,7 @@ import type { Database } from "bun:sqlite";
 import { statePath } from "@/lib/configDir";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { withFileTransactionAsync, FileTransactionBusyError } from "@/lib/state/fileTransaction";
-import { attemptTempJournalPath, inspectTree, mountPointsUnder, sweepStaleTempDirs, resolvePhysicalPath, type ProcessScan } from "@/lib/tempSweep";
+import { attemptTempJournalPath, retireEmptyAttemptJournal, inspectTree, mountPointsUnder, sweepStaleTempDirs, resolvePhysicalPath, type ProcessScan } from "@/lib/tempSweep";
 import { DeletionPlan } from "@/lib/maintenance/deletionPlan";
 import { skippedProtectedReason } from "@/lib/maintenance/protectedPaths";
 import { checkoutMemoryCheckpoint, allocatedAttemptBytes, attemptReferencesClear, attemptTreeHold, attemptProcessReferencesClear, attemptProcessScanComplete, blockedSubtrees, inspectAttemptTree,
@@ -1282,6 +1282,12 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       };
       if (!pathCurrent(owner.directory)) { outcome(owner.directory, "held", bytes, "physical ancestry changed or protected", "root_ancestry_changed"); return; }
       if (stat && (!stat.isDirectory() || stat.isSymbolicLink() || `${stat.dev}:${stat.ino}` !== owner.identity)) { outcome(owner.directory, disposition, bytes, reason, reasonCode); return; }
+      // An empty quarantine cannot pass replay's directory eligibility check.
+      // Settle it before consulting recovery records that require a live inode.
+      if (!stat && options.mode !== "dry-run" && !cleaner && fs.lstatSync(attemptTempJournalPath(owner.directory), { throwIfNoEntry: false })) {
+        if (owner.pipelineId && hasAttemptRetirementClaim(owner.pipelineId)) await claim();
+        if (pathCurrent(owner.directory)) retireEmptyAttemptJournal(owner.directory, owner.identity);
+      }
       if (options.mode !== "dry-run") store.clearStaleTrashIntent(owner.directory, owner.identity);
       recoveredTrash = store.recoveredTrash(owner.directory);
       // Custody survives a missing namespace with zero allocation. A pending
@@ -1790,6 +1796,10 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         inspect: (_directory, settings) => ({ entries: 0, newestMs: 0, hold: settings?.mounts?.length ? "mount-boundary" : null }),
         currentScan: scan, now,
       });
+      // The native child can finish before its caller observes a deadline.
+      // Keep the failure diagnostic, but leave no empty intent to fence retries.
+      if (result.errors.length && options.mode !== "dry-run" && pathCurrent(owner.directory))
+        retireEmptyAttemptJournal(owner.directory, owner.identity);
       // No removal is in flight once the sweep returns. Cancel a refused
       // replay before releasing its claim so a permanent pin cannot fence
       // retry/reopen forever. Uncertain removals keep their recovery journal.

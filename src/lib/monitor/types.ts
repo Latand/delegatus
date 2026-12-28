@@ -968,6 +968,7 @@ export interface SeatTickPolicy {
  * from anything else would credit the seat with a different message.
  */
 export interface SeatTickWakeCommit {
+  rotationRefusalShown?: string;
   urgentLegatus?: { project: string; conversationId: string; senderEpoch?: number };
   responseBoundMs?: number;
   formPage?: SeatTickFormPage;
@@ -1663,7 +1664,7 @@ export interface SeatTickCard {
   kind: "no-seat" | "retry-guard" | "tick-settings" | "source-unreadable" | "wake-unresolved" | "check-errors" | "mcp-unavailable" | "auth-failed" | "auto-rotation" | "host-recovery" | "disk-pressure" | "memory-pressure";
   detail: string;
   /** Update a disk warning with the cleaner's durable completion report. */
-  cleanupReport?: boolean;
+  cleanupReport?: "success" | "incomplete";
   /**
    * Whether the condition still holds.
    *

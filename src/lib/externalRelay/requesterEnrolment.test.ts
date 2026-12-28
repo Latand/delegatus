@@ -29,7 +29,7 @@ import { relayCloneConversationAllowed } from "./routeGuard";
 import { contextRequest } from "./request.fixture";
 import { runClaimedRequest } from "./runner";
 import { procBackend } from "@/lib/proc";
-import { hasRequesterRelayCustody, liveOwnerRelayConversation } from "./ownerAuthority";
+import { hasRequesterRelayCustody, liveOwnerRelayConversation, ownerRelayTurnOpen } from "./ownerAuthority";
 import { externalRelayFile, readRelayStore, updateRelayStore, updateRunLedger, type PairedRelay, type RelayTargetSettings, type RunRecord } from "./store";
 import { trustedRequesterAuditFile } from "./trustedRequesterStore";
 import type { RelayRunEntry } from "./trustedRequesters";
@@ -456,8 +456,11 @@ test("MCP refuses a root conversation that holds an owner relay run or trusted r
     conversationId: root.conversation, ownerTurn: { clientAttemptId: `relay-owner-${requestId}`, ...(entry ? { entry } : {}) },
   });
   expect(await call(list)).toMatchObject({ ok: true });
+  const leaseEnded = run("lease_ended_run");
+  leaseEnded.ownerTurn!.leaseLoss = { at, delivery: null };
   const cases: [string, RunRecord, () => boolean][] = [
     ["owner run", run("live_owner_run"), () => liveOwnerRelayConversation(root.conversation)],
+    ["owner run after a lost lease", leaseEnded, () => ownerRelayTurnOpen(root.conversation)],
     ["requester custody", run("requester_custody", { id: "custody-entry", kind: "requester", tier: "requester", project, label: "Fixture requester" }),
       () => hasRequesterRelayCustody(root.conversation)],
   ];

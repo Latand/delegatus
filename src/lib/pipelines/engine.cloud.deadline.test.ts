@@ -20,7 +20,8 @@ import { taskId, stage, lane, attempt, fixture, provisionBeforeDispatch, step, s
 for (const expired of [false, true]) for (const size of [4_000, 70_000]) {
   const name = `the Cloud runtime enforces the remaining stage deadline: expired=${expired} size=${size}`;
   test(name, async () => {
-    const budgetMs = expired ? 12_123 : 90_123;
+    // Allow a slow thread start to reach the held acknowledgement before expiry.
+    const budgetMs = expired ? 25_123 : 90_123;
     if (!deadlineChild(name)) return superviseCloudDeadline(import.meta.path, name, expired, budgetMs);
     const { h } = await fixture({ accountId: "fixture", stages: [{ ...stage, role: { roleId: "builder" }, access: "read-write" }] });
     const record = await provisionBeforeDispatch(h);

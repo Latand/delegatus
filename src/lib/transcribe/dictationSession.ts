@@ -91,6 +91,8 @@ export interface DictationSessionCallbacks {
   /** `unrecognized` is the audio, in seconds, that no transcription accounted for when `text` is null. */
   done(text: string | null, issue?: DictationIssue, unrecognized?: number, failure?: BatchFailure): void;
   busy(): void;
+  /** Microphone released, even if transcription is still draining. */
+  inputStopped?(): void;
   /** True while a dropped connection or a failed segment upload is being retried. */
   reconnecting?(active: boolean): void;
   recognizing?(active: boolean): void;
@@ -498,6 +500,7 @@ export class DictationSession {
     this.trace.stoppedAt ??= Date.now();
     this.input.close();
     this.stream.getTracks().forEach(track => track.stop());
+    this.callbacks.inputStopped?.();
   }
   stop(): void {
     if (!this.active) return;

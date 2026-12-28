@@ -18,6 +18,8 @@ import {
   createResourcesReader,
   lastResourceBuildDiagnostic,
   parseResourcesFixture,
+  parsePersistedResourceObservation,
+  serializeResourceObservationForStorage,
   resetResourcesForTests,
   resourceWorkerFileHandoff,
   resourceWorkerFileSnapshot,
@@ -279,6 +281,49 @@ describe("the session table carries its own capture time (#2110)", () => {
     } finally {
       errors.mockRestore();
     }
+  });
+
+  test("a failed fresh read keeps memory live and recent sessions stale through polling until recovery", async () => {
+    let now = 1_000_000;
+    let fail = false;
+    const memory = () => ({ ramTotal: 10, ramAvailable: 4, swapTotal: 0, swapUsed: 0, capturedAt: new Date(now).toISOString() });
+    const reader = createResourcesReader(async () => {
+      if (fail) throw new Error("fixture collection failed");
+      return { system: memory(), sessions: [row] };
+    }, memory, () => now, () => diagnostic, { inProcess: true });
+    const first = await reader.read(true);
+    fail = true;
+    for (const fresh of [true, false, false]) {
+      now += 1_000;
+      const read = await reader.read(fresh);
+      expect(read.diagnostic).toMatchObject({ status: "failed", degradedReason: "collector-crash", fresh });
+      expect(read.payload).toMatchObject({ system: memory(), sessions: [row], sessionsStale: true,
+        sessionsCapturedAt: first.payload.sessionsCapturedAt });
+    }
+    fail = false;
+    now += 1_000;
+    await reader.read(true);
+    expect((await reader.read()).payload).toMatchObject({ system: memory(), sessionsStale: false,
+      sessionsCapturedAt: new Date(now).toISOString() });
+  });
+
+  test("a recent durable capture cannot establish this machine's state before revalidation", async () => {
+    const clock = { now: 1_000_000 };
+    const previous = { ramTotal: 99, ramAvailable: 10, swapTotal: 0, swapUsed: 0, capturedAt: new Date(clock.now).toISOString() };
+    let raw = "";
+    const writer = createResourcesReader(async () => ({ system: previous, sessions: [row] }), () => null,
+      () => clock.now, () => diagnostic, { inProcess: true, collectorId: "previous",
+        persist: observation => { raw = serializeResourceObservationForStorage(observation); return true; } });
+    await writer.read(true);
+    const initial = parsePersistedResourceObservation(raw);
+    expect(initial).not.toBeNull();
+    clock.now += 1_000;
+    const reader = inProcessReader({ clock, initial, build: () => ({ system: null, sessions: [] }) });
+    const cached = await reader.read(false, { waitMs: 1 });
+    expect(cached.diagnostic.cache.status).toBe("durable");
+    expect(cached.payload).toMatchObject({ system: null, sessions: [row], sessionsStale: true });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect((await reader.read()).payload).toMatchObject({ sessions: [], sessionsStale: false });
   });
 
   test("a durable capture from days ago is stale even before its revalidation fails", async () => {
