@@ -988,8 +988,8 @@ function writeRetainedRow<T extends { id: string }>(filename: string, record: T,
   } finally { writer.close(); }
 }
 
-function waitingLane(folder: string, id: string, offset = 0) {
-  return { ...activeBoardLane(folder, { id, project: OWN, offset }), state: "needs_decision" as const };
+function waitingLane(folder: string, id: string, offset = 0, task?: string) {
+  return { ...activeBoardLane(folder, { id, project: OWN, offset, task }), state: "needs_decision" as const };
 }
 
 test("an unreadable newer archive row consumes neither a page slot nor the open total", async () => {
@@ -1021,9 +1021,9 @@ test.each(["bootstrap", "journal replay"])("a closed hot copy with a cursor leav
 
 test("empty titles are readable in both stores for open and needs_decision", async () => {
   const h = await harness(); h.indexed();
-  savePipelines([{ ...waitingLane(h.folder, "hot", 1), task: "" }]);
+  savePipelines([waitingLane(h.folder, "hot", 1, "")]);
   const source = h.domain.pipelineSelectionSource!(true)!;
-  writeRetainedRow(source.filename, { ...waitingLane(h.folder, "archived"), task: "" }, "pipelines_archive");
+  writeRetainedRow(source.filename, waitingLane(h.folder, "archived", 0, ""), "pipelines_archive");
   for (const state of ["open", "needs_decision"]) {
     expect(await h.call("list_pipelines", { project: OWN, state }))
       .toMatchObject({ ok: true, total: 2, pipelines: [{ id: "hot" }, { id: "archived" }] });
@@ -1034,9 +1034,9 @@ test("PR matching follows the archived decision until a readable hot copy replac
   const h = await harness(); h.indexed();
   savePipelines([]);
   const source = h.domain.pipelineSelectionSource!(true)!;
-  const lane = waitingLane(h.folder, "waiting");
-  writeRetainedRow(source.filename, { ...lane, task: "Lane PR #2800" }, "pipelines_archive");
-  const replacement = { ...lane, task: "Lane PR #2801" };
+  const lane = waitingLane(h.folder, "waiting", 0, "Lane PR #2800");
+  writeRetainedRow(source.filename, lane, "pipelines_archive");
+  const replacement = waitingLane(h.folder, lane.id, 0, "Lane PR #2801");
   writeRetainedRow(source.filename, { ...replacement, taskIds: ["task_0", "task_0"] });
   const list = (query: string) => h.call("list_pipelines", { project: OWN, state: "open", query });
   const match = { ok: true, total: 1, pipelines: [{ id: lane.id }] };
