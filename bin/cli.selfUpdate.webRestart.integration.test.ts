@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, readFileSync, readlinkSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readlinkSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test } from "bun:test";
 import { captureProcessIdentity, processIdentityStatus } from "../src/lib/processIdentity";
@@ -531,7 +531,8 @@ test.skipIf(!["darwin", "linux"].includes(process.platform))("a service restart 
       : path.join(home, "Library/LaunchAgents/org.delegatus.server.plist");
     mkdirSync(path.dirname(file), { recursive: true });
     mkdirSync(path.join(fixture.checkout, "dist/standalone"), { recursive: true });
-    writeFileSync(path.join(fixture.checkout, "dist/standalone/server.js"), "");
+    const standalone = path.join(fixture.checkout, "dist/standalone/server.js");
+    writeFileSync(standalone, STUB_NEXT(false));
     writeFileSync(file, renderLoginService({ platform, root: fixture.checkout, bun: process.execPath,
       port: 9123, env: {}, home }));
     const managerPid = readRecord(fixture.state).launcher.pid;
@@ -561,7 +562,11 @@ test.skipIf(!["darwin", "linux"].includes(process.platform))("a service restart 
     renameSync(dotGit, hidden);
     try {
       expect(await runServiceCommand(["restart"], { root: fixture.checkout, host })).toBe(0);
-    } finally { renameSync(hidden, dotGit); }
+    } finally {
+      // The next checkout launch must select its original server.
+      unlinkSync(standalone);
+      renameSync(hidden, dotGit);
+    }
     expect(mutations).toEqual(platform === "linux" ? ["restart"] : ["bootout", "bootstrap"]);
     expect(running.output()).toContain("Service restart (configuration)");
     expect(existsSync(intent)).toBeFalse();
