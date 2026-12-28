@@ -11,6 +11,38 @@ rejected before execution. While the child is absent, `tools/list`
 uses the last successful list and `tools/call` returns an MCP tool result with
 `isError: true` and a retry instruction. The agent's MCP connection stays open.
 
+## Which launcher an agent starts
+
+A registered MCP configuration can name `bin/mcp-server.mjs` in the install
+root, and a self-update release never refreshes that checkout. When Delegatus
+runs from a release and the registered path belongs to the same install, the
+launch definition replaces that one argument with the release's own launcher
+(`withReleaseLauncher` in `src/lib/agent/spawnPolicy.ts`). The registered file,
+its command, environment and other arguments stay as written. Launchers of
+other installs, custom wrappers, npm installs without a self-update release and
+the container's published runtime are used as registered.
+
+A launcher inside a release reads its install id from its own path
+(`self-update/<installId>/releases/<release>`) and the install root from the
+supervisor's record, so it follows the same release pointer as the launcher in
+the install root. Release retention keeps a release while a running launcher
+names it.
+
+The launch deadline bounds only the first initialize. The launcher drops it
+after that, and the release's server also ignores it for a replayed initialize
+(`llv-reinitialize-…`), because a launcher from before that guard still passes
+it on. This repairs agents that already run such a launcher.
+
+After six failed initializations in a row the launcher stops restarting at the
+5-second ceiling. It keeps the pipe open, answers calls with the reason the
+server gave, and starts one more child on the next request (at most one per
+5 seconds) or after 60 seconds. One accepted initialize restores the normal
+pace.
+
+A release that starts serving logs one `[mcp launcher]` line when a registered
+configuration starts a launcher whose files differ from its own
+(`src/lib/mcp/registeredLauncher.ts`). It changes no configuration.
+
 ## Startup discovery
 
 The launching installation owns `LLV_STATE_DIR`, `XDG_CONFIG_HOME` and its

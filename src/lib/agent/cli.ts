@@ -29,7 +29,7 @@ import { grantedPlugins } from "./pluginAllowlist";
 import { claudePinnedModelId, normalizeClaudeLaunchModel } from "./models";
 import {
   applyClaudeSpawnPolicy, claudeSpawnPolicyPaths, viewerMcpHttpCodexEntry,
-  viewerMcpServerEntry, viewerMcpTransportForLaunch, viewerMcpHttpUrl, VIEWER_SPAWN_CAPABILITY_ENV,
+  viewerMcpServerEntry, viewerMcpTransportForLaunch, viewerMcpHttpUrl, withReleaseLauncher, VIEWER_SPAWN_CAPABILITY_ENV,
 } from "./spawnPolicy";
 import { explicitLaunchProfileSandbox, launchProfileCodexSandbox, launchProfileEngineReadOnly, type LaunchProfile } from "@/lib/accounts/migration/contracts";
 import { codexSubagentArgs } from "./codexSpawnPolicy";
@@ -368,7 +368,7 @@ function normalizedMcpServers(value: readonly string[] | undefined): string[] {
   return grantedMcpServers(value);
 }
 
-function configuredCodexMcpServers(home: string, cwd: string): string[] {
+function configuredCodexMcpServers(home: string, cwd: string): { name: string; transport?: unknown }[] {
   const env = withoutOperatorCredentials({ ...process.env, CODEX_HOME: home });
   // eslint-disable-next-line no-restricted-syntax -- Legacy terminal-launch MCP discovery invoked by serving launch controls.
   const listed = spawnSync(resolveCodexBinary(), ["-c", "features.plugins=false", "mcp", "list", "--json"], {
@@ -382,7 +382,7 @@ function configuredCodexMcpServers(home: string, cwd: string): string[] {
     try {
       const parsed = JSON.parse(listed.stdout) as unknown;
       if (Array.isArray(parsed) && parsed.every((server) => server && typeof server === "object" && typeof (server as { name?: unknown }).name === "string")) {
-        return parsed.map((server) => (server as { name: string }).name);
+        return parsed as { name: string; transport?: unknown }[];
       }
     } catch { /* fail closed below */ }
   }
@@ -425,7 +425,10 @@ function codexViewerMcpArgs(transport: "stdio" | "http", source: NodeJS.ProcessE
 
 function codexMcpRuntimeOverrides(home: string, cwd: string, allowlist: readonly string[]): { overrides: string[]; viewerMcpArgs: string } {
   const enabled = new Set(allowlist);
-  const configured = configuredCodexMcpServers(home, cwd);
+  const servers = configuredCodexMcpServers(home, cwd);
+  const configured = servers.map(server => server.name);
+  const registered = servers.find(server => server.name === "viewer")?.transport;
+  const launcher = registered && typeof registered === "object" ? withReleaseLauncher(registered as Record<string, unknown>) : registered;
   const overrides = [
     /* Plugin-contributed servers (computer-use, github, …) carry no
        `[mcp_servers.*]` block in config.toml, so a fabricated
@@ -439,6 +442,7 @@ function codexMcpRuntimeOverrides(home: string, cwd: string, allowlist: readonly
       const key = /^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name);
       return `mcp_servers.${key}.enabled=${enabled.has(name)}`;
     }),
+    ...(launcher !== registered ? [`mcp_servers.viewer.args=${JSON.stringify((launcher as { args: unknown }).args)}`] : []),
   ];
   return { overrides, viewerMcpArgs: configured.includes("viewer") ? "" : codexViewerMcpArgs("stdio") };
 }

@@ -97,6 +97,46 @@ test.each(["recover", "expired", "deadline", "backoff deadline", "unknown", "den
   },
 );
 
+test("a replayed initialize ignores a launch deadline that expired and still asks the Viewer", async () => {
+  const original = { ...process.env };
+  const input = new PassThrough(), output = new PassThrough();
+  const transport = new StdioServerTransport(input, output);
+  process.env[MCP_INITIALIZE_DEADLINE_ENV] = "2000";
+  process.env.LLV_SPAWN_CAPABILITY = "C".repeat(43);
+  process.env.LLV_VIEWER_CONTROL_URL = "http://127.0.0.1:1";
+  let revoked = false, checks = 0;
+  transport.onmessage = message => {
+    if ("id" in message && message.id !== undefined) void transport.send({ jsonrpc: "2.0", id: message.id, result: {} });
+  };
+  guardViewerMcpStartup(transport, async () => {
+    checks += 1;
+    return revoked ? new Response(null, { status: 403, headers: { [MCP_REFUSAL_HEADER]: "capability-unknown" } })
+      : Response.json({ result: { capabilities: { tools: {} } } });
+  });
+  const ask = async (id: string) => {
+    const reply = once(output, "data");
+    input.write(JSON.stringify({ jsonrpc: "2.0", id, method: "initialize" }) + "\n");
+    return JSON.parse(String((await reply)[0]));
+  };
+  try {
+    await transport.start();
+    revoked = true;
+    expect((await ask("llv-reinitialize-1-1")).error.message).toContain("HTTP 403, capability-unknown");
+    revoked = false;
+    expect((await ask("client-1")).error.message).toContain("exceeded the structured launch deadline");
+    expect(checks).toBe(1);
+    expect((await ask("llv-reinitialize-1-2")).result).toEqual({});
+    expect(checks).toBe(2);
+  } finally {
+    await transport.close();
+    input.destroy(); output.destroy();
+    for (const key of [MCP_INITIALIZE_DEADLINE_ENV, "LLV_SPAWN_CAPABILITY", "LLV_VIEWER_CONTROL_URL"]) {
+      if (original[key] === undefined) delete process.env[key];
+      else process.env[key] = original[key];
+    }
+  }
+});
+
 for (const mode of ["reset", "body-reset", "node-body-reset", "gateway", "revoked-after-reset", "malformed", "deadline", "deadline-in-backoff", "closed"] as const) {
   test(`established discovery handles ${mode} under one recovery deadline`, async () => {
     const original = { capability: process.env.LLV_SPAWN_CAPABILITY, origin: process.env.LLV_VIEWER_CONTROL_URL };

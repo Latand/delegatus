@@ -11,7 +11,7 @@ import { mcpHttpAccessToken, mcpHttpLoopbackBound, MCP_HTTP_ACCESS_HEADER, MCP_H
 import { stableMcpRuntimeRoot } from "@/runtime-host/mcpRuntimeRelease";
 import { MCP_INITIALIZE_DEADLINE_ENV } from "@/lib/mcp/initializeDeadline";
 
-import { viewerMcpStateContext } from "../../../bin/mcp-state-paths.mjs";
+import { installIdFor, releaseInstallId, viewerMcpStateContext } from "../../../bin/mcp-state-paths.mjs";
 
 import type { AgentEngine } from "./cli";
 import { grantedMcpServers } from "./mcpAllowlist";
@@ -139,9 +139,42 @@ export function viewerMcpServerEnv(source: McpEnvironment = process.env, overrid
   return env;
 }
 
+/** The launcher packaged with the code that is running: a checkout root, or
+ * the standalone server directory of a build. */
+export function packagedMcpLauncher(packageCwd = process.cwd()): string | null {
+  return [["bin"], ["..", "..", "bin"]].map(parts => path.resolve(packageCwd, ...parts, "mcp-server.mjs"))
+    .find(candidate => fs.existsSync(candidate)) ?? null;
+}
+
 /**
- * The Viewer server an agent launches when its account registers none. The
- * stable runtime comes first, as in `install-mcp.sh`: it lives under the home
+ * A registered stdio definition, starting this release's launcher when it
+ * names the install root this release was built for, or another of its
+ * releases. A release never refreshes the install root's files, so an entry
+ * written once would start that launcher for as long as the account exists.
+ * The account's own file stays as it is. Any other launcher is the operator's
+ * choice and is returned unchanged, and so is every entry when the running
+ * code is no self-update release.
+ */
+export function withReleaseLauncher(definition: JsonObject, packageCwd = process.cwd()): JsonObject {
+  const own = packagedMcpLauncher(packageCwd);
+  const installId = own && releaseInstallId(own);
+  if (!own || !installId || !Array.isArray(definition.args)) return definition;
+  const sameInstall = (value: unknown): boolean => {
+    if (typeof value !== "string" || !path.isAbsolute(value)
+      || path.basename(value) !== "mcp-server.mjs" || path.basename(path.dirname(value)) !== "bin") return false;
+    const root = path.dirname(path.dirname(value));
+    const roots = [root];
+    try { roots.push(fs.realpathSync(root)); } catch { /* A removed root is judged by its path. */ }
+    return releaseInstallId(value) === installId || roots.some(candidate => installIdFor(candidate) === installId);
+  };
+  return definition.args.some(sameInstall)
+    ? { ...definition, args: definition.args.map(value => sameInstall(value) ? own : value) } : definition;
+}
+
+/**
+ * The Viewer server an agent launches when its account registers none. A
+ * self-update release names its own launcher. Otherwise the stable runtime
+ * comes first, as in `install-mcp.sh`: it lives under the home
  * directory the Docker image mounts at the same path, so the agent CLI, which
  * runs on the host through the nsenter shim, can start it. The package's own
  * launcher (a checkout root, or the standalone server directory of the
@@ -153,9 +186,8 @@ export function viewerMcpServerEntry(
   source: McpEnvironment = process.env,
 ): ViewerMcpServerEntry {
   const stable = path.join(stableMcpRuntimeRoot(source), "bin", "mcp-server.mjs");
-  const direct = path.resolve(packageCwd, "bin", "mcp-server.mjs");
-  const fromStandalone = path.resolve(packageCwd, "..", "..", "bin", "mcp-server.mjs");
-  const launcher = [stable, direct, fromStandalone].find((candidate) => fs.existsSync(candidate));
+  const own = packagedMcpLauncher(packageCwd);
+  const launcher = own && releaseInstallId(own) || !fs.existsSync(stable) ? own : stable;
   if (!launcher) throw new Error(`Viewer MCP launcher could not be resolved from package cwd: ${packageCwd}`);
   return {
     command: "bun",
@@ -387,7 +419,7 @@ function claudeMcpServers(
        Viewer server — however it was registered — carries the real ones
        itself. Registered state paths cannot replace the launching install. */
     const pinned = name === "viewer"
-      ? { ...definition, env: viewerMcpServerEnv(process.env, record(definition.env) ?? {}) }
+      ? { ...withReleaseLauncher(definition), env: viewerMcpServerEnv(process.env, record(definition.env) ?? {}) }
       : definition;
     return [[name, pinned]];
   }));
