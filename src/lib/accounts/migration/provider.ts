@@ -30,6 +30,7 @@ import { importStateCollection, readStateImport, recordStateImportMirror, Sqlite
 import { assertStateMutationAllowed } from "@/lib/state/stateMutationBarrier";
 import { ClaudeStreamBrokerHost } from "@/lib/runtime/claudeStreamBrokerHost";
 import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
+import { assertCodexLaunchProfile, assertResumedCodexAccess, codexResumeReviewer } from "@/lib/runtime/codexLaunchAccess";
 import { CodexAppServerHost } from "@/lib/runtime/codexAppServerHost";
 import { StructuredHostAdoptionCleanupError } from "@/lib/runtime/engineHost";
 import { hasStructuredDeliveryHost, publishStructuredDeliveryHost, releaseStructuredDeliveryHost, requireStructuredDeliveryControllerPublication } from "@/lib/runtime/structuredDeliveryController";
@@ -238,7 +239,12 @@ export async function preflightCodexSource(
   } finally { assertOwner(); }
 }
 
-/** Pin only the source generation and host custody; progress counters may move. */
+function sourceAccess(profile?: LaunchProfile) {
+  return profile && [profile.cwd, profile.sandbox, profile.readOnly, profile.permissionMode, profile.allowSubagents,
+    profile.codexApprovalsReviewer, profile.ownerRelayHandoffOnly, profile.agentMemoryRoleParams?.mode];
+}
+
+/** Pin access and host custody. Inventory can still update the title and progress. */
 export function captureCodexSourceAuthority(
   registry: AgentRegistry,
   conversationId: ViewerConversationId,
@@ -249,7 +255,8 @@ export function captureCodexSourceAuthority(
     const current = snapshot.conversations[conversationId]?.generations.at(-1);
     const entry = snapshot.entries[sessionKeyId({ engine: "codex", sessionId: source.id })];
     if (!current || current.id !== source.id || current.path !== source.path || current.accountId !== source.accountId) return null;
-    return JSON.stringify([entry?.artifactPath, entry?.accountId, entry?.claimOwner, entry?.claimEpoch,
+    return JSON.stringify([sourceAccess(current.launchProfile), sourceAccess(entry?.launchProfile), entry?.structuredHostOperationId,
+      entry?.artifactPath, entry?.accountId, entry?.claimOwner, entry?.claimEpoch,
       entry?.host, entry?.structuredHost?.writerClaimEpoch, entry?.structuredHost?.endpoint, entry?.structuredHost?.process]);
   };
   const captured = read();
@@ -428,6 +435,7 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
   if (input.ownsOperation && !await input.ownsOperation()) return async () => {};
   input.assertCurrent?.();
   if (!structuredHostsEnabled()) return async () => {};
+  assertCodexLaunchProfile(input.profile);
   const key = sessionKey("codex", input.receipt.nativeId);
   if (!key) throw new Error("successor Codex thread identity is invalid");
   if (hasStructuredDeliveryHost(key)) return async () => { await releaseStructuredDeliveryHost(key); };
@@ -499,10 +507,7 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
     }
   };
 
-  const approvalPolicy = input.profile.permissionMode
-    && ["never", "on-request", "untrusted"].includes(input.profile.permissionMode)
-    ? input.profile.permissionMode
-    : undefined;
+  const approvalPolicy = input.profile.permissionMode ?? "never";
   let host: CodexAppServerHost | null = null;
   let stopPersistence = () => {};
   let unregister = async () => {};
@@ -556,6 +561,7 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
       ...access.codex,
       ...access.host,
       approvalPolicy,
+      approvalsReviewer: codexResumeReviewer(input.profile),
       initialEventCursor: claimed.structuredHost?.eventCursor,
       env: access.env,
       ...(memoryCell ? { memoryCell } : {}),
@@ -565,7 +571,7 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
         ? input.registry.diskCleanerReceiptForConversation(input.conversationId)
         : input.registry.spawnReceiptForHost(key);
       if (!cleanerReceipt) throw new Error("disk cleaner launch receipt is unavailable during account migration");
-      await prepareDiskCleanerHost({ engine: "codex", receipt: cleanerReceipt, spec: { cwd: input.profile.cwd, launchProfile: input.profile }, registry: input.registry }, access, options, cleanerReceipt);
+      await prepareDiskCleanerHost({ engine: "codex", receipt: cleanerReceipt, spec: { cwd: input.profile.cwd, launchProfile: input.profile }, registry: input.registry }, access, options, cleanerReceipt, true);
       assertAdoptionCurrent();
     }
     host = await CodexAppServerHost.adopt(input.receipt.nativeId, options);
@@ -1629,6 +1635,10 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
   constructor(private readonly dependencies: ProviderDependencies = defaultDependencies) {}
 
   async create(input: Parameters<SuccessorProviderPort["create"]>[0]): Promise<ProviderReceipt> {
+    if (input.engine === "codex") {
+      assertCodexLaunchProfile(input.source.launchProfile);
+      codexResumeReviewer(input.source.launchProfile);
+    }
     const target = this.dependencies.accounts.resolveSpawn(input.engine, input.targetAccountId);
     const source = assertRegisteredRoots(this.dependencies.accounts.resolveTranscriptOwner(input.engine, input.source.path), target, input.source.path);
     const assertCurrent = () => {
@@ -1654,6 +1664,10 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
 
   async verify(receipt: ProviderReceipt, input: Parameters<SuccessorProviderPort["verify"]>[1]): Promise<void> {
     input.assertCurrent?.();
+    if (input.engine === "codex") {
+      assertCodexLaunchProfile(input.launchProfile);
+      codexResumeReviewer(input.launchProfile);
+    }
     const target = this.dependencies.accounts.resolveSpawn(input.engine, input.targetAccountId);
     await validateMigrationTargetRoot(target, true);
     input.assertCurrent?.();
@@ -1694,6 +1708,10 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
   ): Promise<void> {
     if (input.ownsOperation && !await input.ownsOperation()) return;
     input.assertCurrent?.();
+    if (input.engine === "codex") {
+      assertCodexLaunchProfile(input.launchProfile);
+      codexResumeReviewer(input.launchProfile);
+    }
     const injectedPublisher = input.engine === "codex"
       ? this.dependencies.publishCodexHost
       : this.dependencies.publishClaudeHost;
@@ -2095,9 +2113,11 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
       const account = await targetClient.readAccount();
       if (!account.account) throw new MigrationTargetUnavailableError("not-authenticated", "target Codex account is not authenticated");
       assertLeaseOwned();
-      const approvalPolicy = profile.permissionMode && ["never", "on-request", "untrusted"].includes(profile.permissionMode)
-        ? profile.permissionMode
-        : null;
+      // Even the short-lived metadata client must not inherit target defaults.
+      const approvalPolicy = profile.permissionMode ?? "never";
+      const sandbox = profile.agentMemoryRoleParams?.mode === "disk" ? "read-only"
+        : launchProfileCodexSandbox(profile) ?? "danger-full-access";
+      const approvalsReviewer = codexResumeReviewer(profile);
       const resumed = await targetClient.resumeThread(fork.id, {
         ...skillsOptions(),
         path: copied.path,
@@ -2107,7 +2127,11 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
         fast: profile.fast,
         ...(profile.serviceTier ? { serviceTier: profile.serviceTier } : {}),
         approvalPolicy,
-        sandbox: launchProfileCodexSandbox(profile),
+        sandbox,
+        approvalsReviewer,
+        verifyAccess: response => assertResumedCodexAccess({
+          cwd: profile.cwd, sandbox, approvalPolicy, approvalsReviewer: approvalsReviewer ?? null, cleaner: false,
+        }, response),
         assertCurrent: assertLeaseOwned,
       });
       assertLeaseOwned();

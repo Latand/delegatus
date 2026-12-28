@@ -20,6 +20,7 @@ import type { FileEntry } from "@/lib/types";
 import {
   antigravityHostOptions,
   materializeStructuredHostAccess,
+  prepareDiskCleanerHost,
   startAntigravityStructuredHost,
   structuredHostAccessPolicy,
 } from "./structuredSpawn";
@@ -72,6 +73,56 @@ test.each([
     }
   },
 );
+
+test.each(["restricted", "unsandboxed"] as const)("disk cleaner successors keep the original %s decision", async mode => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "cleaner-successor-"));
+  const file = path.join(cwd, "registry.json");
+  const open = () => new AgentRegistry(file, undefined, undefined, { sqliteMode: "off" });
+  let registry = open();
+  const previous = process.env.LLV_CODEX_BINARY;
+  const probe = path.join(cwd, "probe");
+  const profile = emptyLaunchProfile({ cwd, sandbox: "restricted", readOnly: true, permissionMode: "never",
+    title: "Check disk usage", agentMemoryRoleParams: { mode: "disk" } });
+  const key = { engine: "codex" as const, sessionId: ["cccccccc", "cccc", "4ccc", "8ccc", "cccccccccccc"].join("-") };
+  const artifactPath = path.join(cwd, key.sessionId + ".jsonl");
+  const launch = registry.beginSpawnRequest({ engine: "codex", role: "cleaner", transport: "structured", cwd, launchProfile: profile });
+  if (launch.kind !== "created") throw new Error("cleaner reservation failed");
+  const prepare = async (receipt: typeof launch.receipt, successor: boolean) => {
+    const access = materializeStructuredHostAccess(structuredHostAccessPolicy(profile), { ...process.env }, null, cwd);
+    const options = { ...access.codex, cwd, env: access.env };
+    try {
+      await prepareDiskCleanerHost({ registry, engine: "codex", receipt, spec: { cwd, launchProfile: profile } },
+        access, options, receipt, successor);
+      return options;
+    } finally { access.cleanup(); }
+  };
+  try {
+    fs.writeFileSync(probe, "#!/bin/sh\nprintf cleaner-sandbox-ready\n", { mode: 0o700 });
+    process.env.LLV_CODEX_BINARY = mode === "restricted" ? probe : "/bin/false";
+    const initial = await prepare(launch.receipt, false);
+    expect(initial.sandbox).toBe(mode === "restricted" ? "workspace-write" : "danger-full-access");
+    registry.completeSpawn(launch.receipt.launchId, { key, artifactPath, cwd, accountId: "default",
+      status: "dead", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
+    registry.close();
+    registry = open();
+    const saved = registry.diskCleanerReceiptForConversation(launch.receipt.conversationId)!;
+    expect(saved.cleanerSandbox?.mode).toBe(mode);
+    const recovery = registry.beginSpawnRequest({ engine: "codex", cwd, transport: "structured", purpose: "resume-successor",
+      conversationId: saved.conversationId, origin: { kind: "successor" }, expectedArtifactPath: artifactPath, launchProfile: profile });
+    if (recovery.kind !== "created") throw new Error("cleaner recovery reservation failed");
+    process.env.LLV_CODEX_BINARY = mode === "restricted" ? "/bin/false" : probe;
+    for (const receipt of [saved, recovery.receipt]) {
+      if (mode === "restricted") await expect(prepare(receipt, true)).rejects.toThrow("original restricted sandbox is unavailable");
+      else expect((await prepare(receipt, true)).sandbox).toBe("danger-full-access");
+      expect(registry.spawnReceipt(receipt.launchId)?.cleanerSandbox).toEqual(saved.cleanerSandbox);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.LLV_CODEX_BINARY;
+    else process.env.LLV_CODEX_BINARY = previous;
+    registry.close();
+    fs.rmSync(cwd, { force: true, recursive: true });
+  }
+});
 
 test("legacy read-only launch profiles retain their pre-axis engine sandbox on adoption", () => {
   expect(structuredHostAccessPolicy({ readOnly: true, sandbox: null })).toBeTrue();

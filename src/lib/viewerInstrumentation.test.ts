@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Database } from "bun:sqlite";
 import { writeAuto, initialAuto } from "./selfUpdate/auto";
 import { writeDrain } from "./selfUpdate/drain";
 import { expect, test, spyOn } from "bun:test";
@@ -294,15 +295,33 @@ test("the release owner starts auto-update and the «Готово» sweep with t
   expect(started).toEqual(["auto", "pipeline", "cloud", "boards", "done", "revocations", "app-connect"]);
 });
 
-test.each([true, false])("pressure observation starts independently of cleanup with cleanup loader succeeds=%s", async succeeds => {
+for (const succeeds of [true, false]) test(`pressure observation starts independently of cleanup with cleanup loader succeeds=${succeeds}`, async () => {
+  const previous = process.env.LLV_STATE_DIR;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cleanup-startup-"));
+  process.env.LLV_STATE_DIR = root;
   const started: string[] = [];
-  await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, {
-    loadFlowPipelineController: async () => ({ startFlowPipelineController: () => {} }),
-    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }),
-    loadDiskPressureWatch: async () => ({ startDiskPressureWatch: () => { started.push("pressure"); } }),
-    loadTempSweep: async () => { if (!succeeds) throw new Error("cleanup unavailable"); return { startTempSweep: () => { started.push("temp"); } }; },
-  });
-  expect(started).toEqual(succeeds ? ["pressure", "temp"] : ["pressure"]);
+  try {
+    const { TemporaryDataStore } = await import("./runtime/temporaryDataStore");
+    const file = path.join(root, "temporary-data.sqlite");
+    new TemporaryDataStore(file).close();
+    using db = new Database(file);
+    db.exec("DROP INDEX candidates_due");
+    const ready = () => !!db.query("SELECT 1 FROM sqlite_master WHERE type='index' AND name='candidates_due'").get();
+    await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, {
+      loadFlowPipelineController: async () => ({ startFlowPipelineController: () => {} }),
+      loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }),
+      loadDiskPressureWatch: async () => ({ startDiskPressureWatch: () => { started.push("pressure"); } }),
+      loadTempSweep: async () => {
+        if (!succeeds) throw new Error("cleanup unavailable");
+        return { startTempSweep: () => { started.push(ready() ? "temp" : "missing index"); } };
+      },
+    });
+    expect(started).toEqual(succeeds ? ["pressure", "temp"] : ["pressure"]);
+    expect(ready()).toBe(succeeds);
+  } finally {
+    if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("an auto-update loader failure leaves the other controllers running", async () => {

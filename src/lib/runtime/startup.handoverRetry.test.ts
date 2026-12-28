@@ -46,7 +46,7 @@ function runtimeJournalClient(journal: RuntimeJournal): RuntimeHostClient {
 function passedOverRow(registry: AgentRegistry, directory: string, sessionId: string, status: "unhosted" | "dead", pendingAction: "handoff" | null) {
   const artifactPath = path.join(directory, `${sessionId}.jsonl`);
   fs.writeFileSync(artifactPath, `${JSON.stringify({ payload: { type: "user_message" }, timestamp: new Date().toISOString() })}\n`);
-  const launchProfile = emptyLaunchProfile({ cwd: directory });
+  const launchProfile = emptyLaunchProfile({ cwd: directory, readOnly: false });
   registry.reconcileConversations([{
     engine: "codex",
     path: artifactPath,

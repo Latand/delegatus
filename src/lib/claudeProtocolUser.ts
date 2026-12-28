@@ -161,9 +161,17 @@ export function isClaudeTurnWindowMeta(record: Record<string, unknown>): boolean
   return isClaudeInterruptSentinelText(text) || isCommandCaveatText(text) || isTaskNotificationText(text);
 }
 
+/** A task notice the CLI logged on resume without opening a provider turn.
+    Human input and delivered task notifications still open turns. */
+export function isClaudeTranscriptOnlyTaskNotice(record: Record<string, unknown>): boolean {
+  return record.type === "user" && record.queueTranscriptOnly === true && record.promptSource === "system"
+    && originKindOf(record) === "task-notification" && claudeUserText(rec(record.message).content).trimStart().startsWith("<task-notification>");
+}
+
 /** A native prompt opening. Tool output and harness metadata have UUIDs too;
  * those identities describe records inside an existing turn. */
 export function isClaudePrompt(record: Record<string, unknown>): boolean {
+  if (isClaudeTranscriptOnlyTaskNotice(record)) return false;
   const message = rec(record.message);
   // A delivered task notification requests another provider turn. Its UUID
   // is that background turn's opening, even though the work timer omits it.

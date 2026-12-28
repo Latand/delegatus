@@ -32,6 +32,7 @@ import { bindCodexHostPersistence, matchesStructuredHostCustody, reconcileDeadSt
 import { deliverOrphanedSeatCut } from "./orphanedSeatCut";
 import { forgetOrphanedHostGrace, ORPHANED_HOST_IN_FLIGHT_GRACE_MS, ORPHANED_HOST_STOP_REFUSED_HOLD_MS, structuredHostOrphaned } from "./orphanedHost";
 import { restartCutEvidenceHolds } from "./restartCutHold";
+import type { DeliveryWaitReason } from "./deliveryWaitReason";
 import { assertPipelineTurnAllowed } from "./accountCreditGuard";
 import { assertStageAttemptNotSettled, StageAttemptSettledError, stageGitEnvironment } from "./stageGitEnvironment";
 import { StructuredRecoveryContendedError } from "./structuredRecoveryContention";
@@ -53,6 +54,7 @@ import { cpuPriorityEnv } from "./cpuPriority";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
 import { CodexAppServerHost } from "./codexAppServerHost";
+import { codexHostLaunchProfile, codexReconnectAccess, codexResumeReviewer, CodexReconnectPolicyError } from "./codexLaunchAccess";
 import { claudeApiRequestHasTerminalReceipt } from "./claudeStreamBrokerHost";
 import { hostProviderRetryAt } from "@/lib/limitsThrottle";
 import { processLaunchedAt } from "./liveness";
@@ -127,11 +129,17 @@ export interface StructuredRecoveryRequest {
   admittedAt?: string;
 }
 
-/** No successor receipt exists yet; callers keep the original message queued. */
+/** Recovery is held before dispatch. Callers keep the original message queued. */
 export class StructuredRecoveryHeldForUpdateError extends Error {
-  constructor(message = "new autonomous recovery is held for the automatic update", options?: ErrorOptions) {
-    super(message, options);
+  /** What the message waits for, as its record and its bubble name it. */
+  readonly waitReason: Extract<DeliveryWaitReason, "update-handoff" | "restart-check" | "startup">;
+  constructor(
+    message = "new autonomous recovery is held for the automatic update",
+    options: ErrorOptions & { waitReason?: StructuredRecoveryHeldForUpdateError["waitReason"] } = {},
+  ) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = "StructuredRecoveryHeldForUpdateError";
+    this.waitReason = options.waitReason ?? "update-handoff";
   }
 }
 
@@ -140,7 +148,8 @@ export class StructuredRecoveryHeldForUpdateError extends Error {
     before then, whoever asks. The caller keeps its message queued. */
 function assertRestartCutEvidenceDecided(key: SessionKey): void {
   if (restartCutEvidenceHolds(sessionKeyId(key))) {
-    throw new StructuredRecoveryHeldForUpdateError("recovery is held until the conversation's restart cut evidence is decided");
+    throw new StructuredRecoveryHeldForUpdateError("recovery is held until the conversation's restart cut evidence is decided",
+      { waitReason: "restart-check" });
   }
 }
 
@@ -732,12 +741,16 @@ async function recoverCandidate(
                 () => registry.releaseStructuredHostClaim(current!.key, claim.claimOwner!, claim.claimEpoch));
             };
             try {
-              if (!registry.ownsStructuredHostClaim(current.key, claim.claimOwner, claim.claimEpoch)) {
-                throw new StructuredRecoverySupersededError();
-              }
+              const assertClaim = () => {
+                if (!registry.ownsStructuredHostClaim(current!.key, claim.claimOwner!, claim.claimEpoch)) {
+                  throw new StructuredRecoverySupersededError();
+                }
+              };
+              assertClaim();
               request.acceptSuccessorClaim?.(current.key);
               request.admissionGuard?.(current.key);
               authorize();
+              const reconnectAccess = codexReconnectAccess(registry, claim);
               const retainedProtocolVersion = claim.structuredHost.protocolVersion;
               host = await CodexAppServerHost.adopt(current.key.sessionId, {
                 omitSkillsInstructions: current.spec.launchProfile?.omitSkillsInstructions === true
@@ -751,11 +764,14 @@ async function recoverCandidate(
                 plugins: current.spec.launchProfile?.plugins ?? [],
                 env: { ...withoutUnsupportedApiCredentials(account.env),
                   ...await stageGitEnvironment(registry, current.conversationId, entry.structuredHostOperationId, current.spec.cwd) }, socketOwner,
-                assertCurrent: authorize,
+                reconnectAccess,
+                assertCurrent: () => { assertClaim(); authorize(); },
                 initialEventCursor: claim.structuredHost.eventCursor,
                 readProtocolVersion: () => retainedProtocolVersion ?? "unknown",
                 memoryCell: structuredHostCell(registry, "codex", sessionKeyId(current.key), current.conversationId),
               });
+              assertClaim();
+              authorize();
               await bindCodexHostPersistence(registry, current.key, host, claim.claimOwner, claim.claimEpoch);
               const owns = async () => {
                 authorize();
@@ -890,6 +906,14 @@ async function recoverCandidate(
       if (!current) return null;
     }
     if (!client) throw new Error("structured recovery runtime host is unavailable");
+    if (current.engine === "codex") {
+      const entry = registry.structuredRecoveryFacts(current.key).entries[sessionKeyId(current.key)];
+      if (!entry || entry.artifactPath !== current.path)
+        throw new CodexReconnectPolicyError("Cannot resume Codex without a saved launch for this conversation.");
+      current.spec.launchProfile = codexHostLaunchProfile(registry, entry, current.spec.launchProfile);
+      codexResumeReviewer(current.spec.launchProfile);
+      current.spec.cwd = current.spec.launchProfile.cwd;
+    }
     /* #1279: a resume whose conversation RECORDS an account continues on it —
        the session lives in that home and nothing is being chosen. A resume of a
        conversation that records none was choosing one, silently, from engine
@@ -1050,8 +1074,9 @@ async function recoverCandidate(
         && (!entry?.structuredHostOperationId || entry.structuredHostOperationId === launchId || entry.structuredHostOperationId === predecessorOperation)
         && !entry?.host && !entry?.claimOwner && !entry?.structuredHost?.process
         && !entry?.pendingAction && !(entry?.structuredTerminationSurvivors?.length)) {
-        /* The attempt settled after the check above: the same answer, by name. */
-        if (error instanceof StageAttemptSettledError) throw error;
+        /* The failed receipt ends this launch. A startup guard can still be
+           holding the original send while the interruption journal is busy. */
+        if (error instanceof StageAttemptSettledError || error instanceof StructuredRecoveryHeldForUpdateError) throw error;
         throw new StructuredResumeUnpublishedError(receipt.error ?? (error instanceof Error ? error.message : "host resume did not publish"));
       }
       throw error;
@@ -1086,7 +1111,10 @@ async function recoverCandidate(
       }
       throw error;
     }
-    (dependencies.requestDeliveryDrain ?? requestAccountMigrationTick)();
+    dependencies.requestDeliveryDrain?.();
+    /* Sends admitted while this host was registering wait in the registry,
+       and only this drain takes them from there. */
+    requestAccountMigrationTick();
     return {
       target: null,
       path: publishedPath,

@@ -40,7 +40,7 @@ import type { FileEntry } from "@/lib/types";
 import { durableSemanticTitle } from "@/lib/title";
 import type { BoardProjectStateV1 } from "@/lib/view/types";
 import { isStructuredDeliveryControllerUnavailable } from "@/lib/runtime/structuredDeliveryController";
-import { SEND_LOST_REASON, SEND_SETTLEMENT_WINDOW_MS } from "@/lib/runtime/sendSettlement";
+import { deliveryBoundaryDeadline, SEND_LOST_REASON, SEND_SETTLEMENT_WINDOW_MS } from "@/lib/runtime/sendSettlement";
 
 export { INVENTORY_PAGE_SIZE } from "@/lib/scanner/inventoryCatalog";
 // SQLite delivery writers probe every 5 ms. An immediate yield alone can
@@ -66,6 +66,7 @@ import {
   type TurnState,
   type ViewerConversationId,
 } from "./contracts";
+import { assertSameCodexAccess, codexHostLaunchProfile, CodexReconnectPolicyError } from "@/lib/runtime/codexLaunchAccess";
 import { captureCodexSourceAuthority, CodexForkOutcomeUnknownError, RegisteredSuccessorProvider, SourceOwnershipChangedError, SuccessorPendingError } from "./provider";
 import { MigrationTargetUnavailableError, safeProviderDiagnostic, sanitizeProviderError } from "./safeHistoryCopy";
 import { AUTO_BALANCE_COOLDOWN_MS } from "./quotaPolicy";
@@ -83,9 +84,9 @@ export interface MigrationPreview {
 export interface HeldDeliveryDeferral {
   outcome: "held";
   cause: string;
-  /** Waiting for an orphaned host's stop, whose grace and refused-stop hold
-      bound it: the attempt claimed for this pass is given back. */
-  orphanStop?: true;
+  waitReason?: DeliveryWaitReason;
+  /** A known pre-dispatch wait bounded by recovery or settlement. */
+  refundAttempt?: true;
 }
 
 /** A payload the host cannot take, refused before any command (Note 2). */
@@ -146,6 +147,7 @@ function offLoopOrBusy<T>(registry: AgentRegistry, label: string, operationId: s
 function unactuatedFailure(delivery: HeldDelivery, cause: string, now: number): string | null {
   const acceptedAt = Date.parse(delivery.createdAt);
   if (Number.isFinite(acceptedAt) && now - acceptedAt < SEND_SETTLEMENT_WINDOW_MS) return null;
+  if ((deliveryBoundaryDeadline(delivery.command.operationId) ?? 0) > now) return null;
   return `not delivered in ${Math.round(SEND_SETTLEMENT_WINDOW_MS / 60_000)} min: ${cause}`;
 }
 
@@ -453,6 +455,10 @@ async function inventory(
         effort: currentProfile?.effort ?? entry.effort ?? null,
         fast: currentProfile?.fast ?? null,
         permissionMode: currentProfile?.permissionMode ?? null,
+        allowSubagents: currentProfile?.allowSubagents ?? false,
+        codexApprovalsReviewer: currentProfile?.codexApprovalsReviewer,
+        ownerRelayHandoffOnly: currentProfile?.ownerRelayHandoffOnly,
+        agentMemoryRoleParams: currentProfile?.agentMemoryRoleParams,
         readOnly: currentProfile?.readOnly ?? null,
         sandbox: currentProfile?.sandbox ?? null,
         title: durableSemanticTitle(entry.title) ?? durableSemanticTitle(currentProfile?.title),
@@ -1159,6 +1165,15 @@ export async function advanceConversationMigration(
   }
   if (migration.phase === "rolled-back" || migration.phase === "failed-recoverable") return conversation;
   const successorProvider = isCopyOnly(provider) ? copyAdapter(provider) : provider;
+  const verifySourceAccess = (source: RegistryConversation["generations"][number]) => {
+    if (engine !== "codex" || successorProvider.virtualSource) return;
+    const entry = registry.hostEntry({ engine, sessionId: source.id });
+    if (entry) {
+      if (entry.artifactPath !== source.path) throw new CodexReconnectPolicyError();
+      assertSameCodexAccess(codexHostLaunchProfile(registry, entry), source.launchProfile);
+    }
+    assertSameCodexAccess(source.launchProfile, migration.successorLaunchProfile ?? source.launchProfile);
+  };
   let receipt: ProviderReceipt | null = migration.providerReceipt;
   try {
     if (migration.providerReceipt) {
@@ -1215,6 +1230,7 @@ export async function advanceConversationMigration(
         ?? conversation.generations.at(-1);
       if (!source) throw new Error("conversation has no source generation");
       if (!completeProviderTurnObservation(conversation, source, successorProvider.virtualSource === true, registry)) return await restoreCreationFence(conversation);
+      verifySourceAccess(source);
       if (!migration.successorLaunchProfile) {
         const starting = conversation;
         const startingSource = source;
@@ -1270,6 +1286,7 @@ export async function advanceConversationMigration(
     const source = conversation.generations.find((generation) => generation.id === migration.sourceGenerationId)
       ?? conversation.generations.at(-1);
     if (!source) throw new Error("conversation has no source generation");
+    verifySourceAccess(source);
     const successorProfile = migration.successorLaunchProfile
       ?? migrationSuccessorLaunchProfile(source.launchProfile);
     if (!receipt || receipt.operationId !== migration.operationId) throw new Error("persisted successor receipt operation does not match");
@@ -1417,7 +1434,9 @@ export async function advanceConversationMigration(
     });
     const safe = error instanceof CodexForkOutcomeUnknownError
       ? { message: "Codex fork outcome is awaiting recovery", code: "codex-fork-outcome-unknown" }
-      : sanitizeProviderError(error);
+      : error instanceof CodexReconnectPolicyError
+        ? { message: error.message, code: "codex-launch-access" }
+        : sanitizeProviderError(error);
     const failing = conversation;
     let failed: RegistryConversation;
     try {
@@ -1519,17 +1538,15 @@ export async function drainHeldDeliveries(
             const priorDeferralCause = settled.error === "delivery started; recovery requires an explicit outcome"
               ? null
               : settled.error;
-            const cause = priorDeferralCause ?? (typeof outcome === "object" ? outcome.cause : null);
+            // The restart check suspends even a cause recorded on an earlier pass.
+            const cause = typeof outcome === "object" && outcome.waitReason === "restart-check"
+              ? null : priorDeferralCause ?? (typeof outcome === "object" ? outcome.cause : null);
             const failure = cause ? unactuatedFailure(settled, cause, (options.now ?? Date.now)()) : null;
             /* Either write refused for the lock leaves the send claimed and
                `delivery-uncertain`, reconciled under its original key (Note 1). */
             if (failure) await offLoop(registry, "delivery.settle", operationId, () => registry.recordDeliveryOutcome(settled.id, "failed", failure, "lost"));
             else {
-              /* The orphan's grace (three minutes) outlasts twelve back-to-back
-                 passes: counting each against the attempt limit failed sends
-                 before the orphan could be stopped. The settlement window above
-                 still bounds the wait. */
-              const refund = typeof outcome === "object" && outcome.orphanStop === true;
+              const refund = typeof outcome === "object" && outcome.refundAttempt === true;
               await offLoop(registry, "delivery.requeue", operationId,
                 () => registry.requeueUnactuatedDelivery(settled.id, cause ?? undefined, refund));
             }

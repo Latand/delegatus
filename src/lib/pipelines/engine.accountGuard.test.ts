@@ -1,4 +1,4 @@
-import { expect, test, harness, create, createPipelineFromRequest, tickPipelines, loadPipelines, savePipelines, patchPipeline, providerRecoveryHarness, LIMITED_ACCOUNT, PASS_TEXT, AgentRegistry, path, fs } from "./engine.fixture";
+import { expect, test, harness, runningStructuredStage, entry, create, createPipelineFromRequest, tickPipelines, loadPipelines, savePipelines, patchPipeline, providerRecoveryHarness, LIMITED_ACCOUNT, PASS_TEXT, AgentRegistry, path, fs } from "./engine.fixture";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
 import { accountQuotaVerdict, selectHeadlessAccount } from "@/lib/accounts/headlessSelection";
 import { ProjectAccountRefusedError } from "@/lib/accounts/manager";
@@ -700,4 +700,68 @@ test("a stage moved to Claude before it starts launches on Claude with no Codex 
     expect(role).toMatchObject({ engine: "claude", model: "opus", effort: "high" });
     for (const key of ["serviceTier", "serviceTierSource", "preferredServiceTier"] as const) expect(role[key as keyof typeof role]).toBeUndefined();
   }
+});
+
+test("the usage guard names the queued stop's process and verifies exit before switching accounts", async () => {
+  const f = await fixture();
+  f.observations[0]!.limits!.weekly!.usedPercent = 100;
+  const launches = f.h.spawnInputs.length;
+  let alive = true;
+  const owner = f.attempt.conversationId!;
+  f.h.ports.stageHostTreeStillRunning = ids => alive && ids.includes(owner) ? `${owner}: engine process 4242` : null;
+  f.h.ports.stopStageAgent = async (_target, options) => alive
+    ? { outcome: "unconfirmed", operationId: options!.operationId!, detail: "kill queued" } : { outcome: "not-running" };
+  await tickPipelines([], f.h.ports);
+  expect(f.current().stateDetail).toContain(`${owner}: engine process 4242`);
+  expect(f.current().stateDetail).toContain("kill queued");
+  expect(f.h.spawnInputs).toHaveLength(launches);
+  expect(f.current().runs[0]!.attempts).toHaveLength(1);
+  alive = false;
+  await tickPipelines([], f.h.ports);
+  await tickPipelines([], f.h.ports);
+  expect(f.h.spawnInputs).toHaveLength(launches + 1);
+  expect(f.h.spawnInputs.at(-1)?.requestedAccountId).toBe("account-b");
+});
+
+test("a local Cloud fallback must exit before the successor reserves its launch", async () => {
+  const h = harness();
+  await runningStructuredStage(h);
+  const lane = loadPipelines()[0]!;
+  const prior = lane.runs[0]!.attempts[0]!;
+  prior.executionRuntime = "cloud-then-local";
+  prior.cloud = { phase: "failed", environmentId: "", branch: lane.branch, headSha: lane.lastPassedCommit,
+    deadlineAt: h.ports.now(), nextPollAt: h.ports.now(), polls: 0, taskId: null, taskUrl: null, model: null,
+    error: "Cloud unavailable", fallback: { at: h.ports.now(), reason: "Cloud unavailable" } };
+  savePipelines([lane]);
+  h.durableTurns.set(prior.agentPath!, { turn: "terminal", message: { text: PASS_TEXT, ts: 5_000_000 } });
+  h.setConversationActive(true);
+  await tickPipelines([entry(prior.agentPath!)], h.ports);
+  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.state).toBe("passed");
+
+  let alive = true;
+  h.ports.stageHostTreeStillRunning = ids => alive && ids.includes(prior.conversationId!) ? "local writer survives" : null;
+  h.ports.stopSettledStageWriter = async () => ({ outcome: "failed", error: "stop unconfirmed" });
+  const starts = h.spawnInputs.length;
+  const successor = () => loadPipelines()[0]!.runs[1]!.attempts[0]!;
+  await tickPipelines([], h.ports);
+  expect(successor()).toMatchObject({ state: "pending", launchId: null, priorWriterStops: [{ conversationId: prior.conversationId }] });
+  expect(h.spawnInputs).toHaveLength(starts);
+
+  // The writer can return after the pending check, just before reservation.
+  alive = false;
+  const spawn = h.ports.spawnAgent;
+  h.ports.spawnAgent = async (...args) => {
+    alive = true;
+    args[4]?.();
+    return spawn(...args);
+  };
+  await tickPipelines([], h.ports);
+  expect(alive).toBe(true);
+  expect(successor()).toMatchObject({ state: "pending", launchId: null });
+  expect(h.spawnInputs).toHaveLength(starts);
+  h.ports.spawnAgent = spawn;
+  alive = false;
+  await tickPipelines([], h.ports);
+  expect(successor()).toMatchObject({ state: "running", launchId: expect.any(String) });
+  expect(h.spawnInputs).toHaveLength(starts + 1);
 });

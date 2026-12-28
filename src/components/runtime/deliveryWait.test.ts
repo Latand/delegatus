@@ -8,8 +8,12 @@
  */
 import { expect, test } from "bun:test";
 
-import { DELIVERY_UNCERTAIN_MS, deliveryWaitFor, deliveryWaitText } from "./deliveryWait";
+import { DELIVERY_UNCERTAIN_MS, deliveryProgressText, deliveryWaitFor, deliveryWaitText } from "./deliveryWait";
 import { translate } from "@/lib/i18n";
+import { DeliveryProgressStore, readDeliveryProgress } from "@/lib/runtime/deliveryProgress";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 const t = (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) => translate("en", key, params);
 
@@ -24,6 +28,22 @@ const PAST_BOUND_MS = DELIVERY_UNCERTAIN_MS + 60_000;
 const PAST_BOUND_MIN = Math.round(PAST_BOUND_MS / 60_000);
 /** The longest wait in #1213's own table that ENDED IN A DELIVERY. */
 const LONGEST_ARRIVED_MS = 21 * 60_000;
+
+test.each(["en", "uk"] as const)("a message whose record was read back from the file still names the restart check (%s)", (locale) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-delivery-wait-"));
+  try {
+    const filename = path.join(directory, "progress.sqlite");
+    const store = new DeliveryProgressStore(filename, () => at(0), () => 0 as unknown as ReturnType<typeof setTimeout>);
+    store.note("held", "conversation", { waitReason: "restart-check" });
+    store.note("starting", "conversation", { waitReason: "startup" });
+    store.close();
+    const records = readDeliveryProgress(["held", "starting"], filename);
+    const localized = ((key, params) => translate(locale, key, params)) as Parameters<typeof deliveryProgressText>[0];
+    const shown = (id: string) => deliveryProgressText(localized, records.get(id)!, at(1_000), "1 s");
+    expect(shown("held")).toContain(translate(locale, "delivery.wait.restart-check"));
+    expect(shown("starting")).toContain(translate(locale, "delivery.wait.startup"));
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
 
 test("an attempt on the request path is transmitting, and says how long it has been", () => {
   expect(deliveryWaitFor({ status: "pending", ...BUSY, admittedAt: AT, nowMs: at(1_500) }))

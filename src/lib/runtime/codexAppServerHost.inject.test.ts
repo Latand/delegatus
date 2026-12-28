@@ -183,7 +183,8 @@ class InjectAppServer extends EventEmitter {
     if (method === "config/read") return this.respond(message.id, { config: { mcp_servers: {}, developer_instructions: this.accountInstructions } });
     if (method === "mcpServerStatus/list") return this.respond(message.id, { data: [{ name: "viewer", tools: { stage_report: {} } }], nextCursor: null });
     if (method === "thread/start" || method === "thread/resume") {
-      return this.respond(message.id, { thread: { id: this.threadId, path: this.rolloutPath, turns: [] } });
+      return this.respond(message.id, { cwd: params.cwd, runtimeWorkspaceRoots: [params.cwd],
+        approvalPolicy: "never", approvalsReviewer: "user", sandbox: { type: "readOnly", networkAccess: false }, thread: { id: this.threadId, path: this.rolloutPath, turns: [] } });
     }
     if (method === "thread/read") {
       return this.respond(message.id, { thread: { id: this.threadId, path: this.rolloutPath, turns: [] } });

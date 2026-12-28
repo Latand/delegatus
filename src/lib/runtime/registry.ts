@@ -2,7 +2,7 @@ import { recordedAgentScope, sameAgentScope, type AgentScopeIdentity } from "./a
 import { agentScopeBlockers, describeAgentScope, describeProcesses, recordReleasedAgentScope } from "./agentScopeLeftovers";
 import fs from "node:fs";
 import { orchestratorSeatStoreSignature } from "@/lib/orchestrator/seatStore";
-import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
+import { verifiedBackgroundWorkWhole } from "@/lib/pipelines/backgroundTasks";
 import { agentScopeProcesses, backgroundCommandSpareFor, type BackgroundCommandSpare } from "./backgroundCommandSpare";
 import { ORPHANED_HOST_REAP, recordHostStop, withHostStopOrigin } from "./hostExit";
 import { startupHostSnapshot, startupStructuredHostEntries } from "./startupSnapshot";
@@ -41,6 +41,7 @@ import {
 } from "@/lib/processIdentity";
 
 import { CodexAppServerHost, type CodexAppServerHostOptions } from "./codexAppServerHost";
+import { codexReconnectAccess } from "./codexLaunchAccess";
 import { ClaudeStreamBrokerHost, type ClaudeStreamBrokerHostOptions } from "./claudeStreamBrokerHost";
 import type { CopilotAcpHost } from "./copilotAcpHost";
 import type { AntigravityAcpHost } from "./antigravityAcpHost";
@@ -1015,7 +1016,7 @@ async function terminateVerifiedStructuredOrphan(
     if (!pathname) return false;
     let version: string;
     try { version = fileSignature(fs.statSync(pathname, { bigint: true })); } catch { return false; }
-    const background = await verifiedBackgroundWork(pathname, Date.now());
+    const background = await verifiedBackgroundWorkWhole(pathname, Date.now(), { budgetMs: ORPHAN_BACKGROUND_FOLD_BUDGET_MS });
     if (background.state !== "read" || background.names.length) return false;
     backgroundStands = current => {
       if (current?.artifactPath !== pathname) return false;
@@ -1316,6 +1317,11 @@ export type OrphanedStructuredHostStop =
       refusal of this orphan, which raises the alarm. */
   | { state: "refused"; detail: string; until: number; firstObserved: boolean };
 
+/** What one stop may spend reading an orphan's background work to its end, in
+    slices that each give the loop a turn. A transcript longer than one slice
+    otherwise reads as unreadable work, and an idle orphan is kept for it. */
+const ORPHAN_BACKGROUND_FOLD_BUDGET_MS = 10_000;
+
 /** Work an orphan may still finish on its own: an open turn, pending
     attention, or Claude background shells. Unreadable background evidence
     counts as work. Null when none is in flight. `turnEnded`: the caller has
@@ -1328,7 +1334,7 @@ async function orphanedHostInFlightWork(entry: AgentRegistryEntry, now: number, 
   if (host?.pendingAttention.length) return work("pending attention");
   if (entry.key.engine !== "claude") return null;
   if (!entry.artifactPath) return work("background work that cannot be read");
-  const background = await verifiedBackgroundWork(entry.artifactPath, now);
+  const background = await verifiedBackgroundWorkWhole(entry.artifactPath, now, { budgetMs: ORPHAN_BACKGROUND_FOLD_BUDGET_MS });
   if (background.state !== "read") return work(`background work that cannot be read (${background.reason})`);
   return background.names.length ? work(`background work (${background.names.join(", ")})`, background.names) : null;
 }
@@ -1724,18 +1730,32 @@ export async function adoptCodexRegistryHosts(
           return;
         }
         let custody: Awaited<ReturnType<typeof memberAdoptionCustody>> = null;
+        let connected: CodexAppServerHost | undefined;
         try {
           const memberCurrent = memberAdoptionGuard(registry, claimed);
           memberCurrent?.();
           const retainedProtocolVersion = claimed.structuredHost.protocolVersion;
+          const reconnectAccess = socketOwner ? codexReconnectAccess(registry, claimed) : undefined;
           const { memoryDelivery, ...preparedOptions } = await optionsFor(claimed);
           const options = {
             ...preparedOptions,
             initialEventCursor: claimed.structuredHost.eventCursor,
-            ...(socketOwner ? { socketOwner, readProtocolVersion: () => retainedProtocolVersion ?? "unknown" } : {}),
+            ...(socketOwner ? {
+              socketOwner,
+              reconnectAccess,
+              readProtocolVersion: () => retainedProtocolVersion ?? "unknown",
+            } : {}),
           };
           const previousGuard = options.assertCurrent;
-          if (memberCurrent) options.assertCurrent = () => { previousGuard?.(); memberCurrent(); };
+          if (socketOwner || memberCurrent) options.assertCurrent = () => {
+            previousGuard?.();
+            memberCurrent?.();
+            if (socketOwner) {
+              dependencies.assertActive?.();
+              if (!registry.ownsStructuredHostClaim(entry.key, claimed.claimOwner!, claimed.claimEpoch))
+                throw new Error("Codex reconnect writer claim changed");
+            }
+          };
           // Preparing memory can wait for state admission. Recheck both the
           // writer claim and admission before opening a new engine generation.
           const fresh = startupHostSnapshot(registry, entry.key, true);
@@ -1752,7 +1772,8 @@ export async function adoptCodexRegistryHosts(
           const host = await withStructuredSetupCustody(custody, () => dependencies.adoptHost
             ? dependencies.adoptHost(entry.key.sessionId, options)
             : CodexAppServerHost.adopt(entry.key.sessionId, options));
-          memberCurrent?.();
+          connected = host;
+          options.assertCurrent?.();
           const binding = await bindCodexHostPersistence(registry, entry.key, host, claimed.claimOwner!, claimed.claimEpoch,
             "unhosted", { onCheckpoint: custody?.checkpoint });
           if (!socketOwner) {
@@ -1763,7 +1784,11 @@ export async function adoptCodexRegistryHosts(
           adopted.push(item);
           dependencies.onAdopted?.(item);
         } catch (error) {
-          try { await custody?.cleanup(); } catch { /* live setup remains durably owned for reconciliation */ }
+          try {
+            if (socketOwner) await connected?.detachForViewerRestart();
+          } finally {
+            try { await custody?.cleanup(); } catch { /* live setup remains durably owned for reconciliation */ }
+          }
           if (error instanceof StructuredHostAdoptionCleanupError
             && error.host instanceof CodexAppServerHost) {
             try {

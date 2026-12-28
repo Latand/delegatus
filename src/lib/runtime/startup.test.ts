@@ -138,7 +138,7 @@ test.each([false, true])("startup socket adoption preserves skills policy (deleg
   const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const key = { engine: "codex" as const, sessionId: "skills-socket" };
   registry.upsert({ key, artifactPath: path.join(directory, "rollout.jsonl"), cwd: directory, accountId: null,
-    launchProfile: emptyLaunchProfile({ cwd: directory, omitSkillsInstructions: delegated, mcpServers: ["viewer"], plugins: [] }),
+    launchProfile: emptyLaunchProfile({ cwd: directory, readOnly: false, omitSkillsInstructions: delegated, mcpServers: ["viewer"], plugins: [] }),
     status: "idle", host: null, claimEpoch: 1, claimOwner: null, pendingAction: null,
     structuredHost: { kind: "codex-app-server", endpoint: `codex-unix:${socket}`, process: captureProcessIdentity(process.pid)!,
       eventCursor: 0, protocolVersion: "fixture", writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] } });
@@ -182,7 +182,7 @@ test.each(["codex", "claude"] as const)("legacy %s seat profiles receive the cur
   const conversation = registry.ensureConversation(engine, artifactPath, "managed");
   registry.upsert({
     key: { engine, sessionId }, artifactPath, cwd: directory, accountId: "managed",
-    launchProfile: emptyLaunchProfile({ cwd: directory }),
+    launchProfile: emptyLaunchProfile({ cwd: directory, readOnly: false }),
     status: "dead", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null,
   });
   registry.stampOrchestratorSeatIdentity({
@@ -239,7 +239,7 @@ test.each(["codex", "claude"] as const)("a replacement %s boot host can cite the
     now: "2026-11-25T10:00:00.000Z",
   }).left[0]!;
   registry.upsert({ ...registry.hostEntry(key)!, pendingAction: "handoff",
-    launchProfile: emptyLaunchProfile({ cwd: directory, learnedRules: { project, roleId: "legatus" } }) });
+    launchProfile: emptyLaunchProfile({ cwd: directory, readOnly: false, learnedRules: { project, roleId: "legatus" } }) });
   const identity = captureProcessIdentity(process.pid);
   const host = new FakeEngineHost(createFakeDeliveryLedger());
   const state = await host.health();
@@ -288,7 +288,7 @@ test.each(["codex", "claude"] as const)("startup keeps an undesignated pipeline 
   const selector = { project: "pipeline-project", roleId: "builder" };
   const begun = beginLegacySpawnFixture(registry, {
     engine, cwd: directory, role: "orchestrator", explicitProject: "pipeline-project",
-    launchProfile: emptyLaunchProfile({ cwd: directory, cleanMemory: true, learnedRules: selector }),
+    launchProfile: emptyLaunchProfile({ cwd: directory, readOnly: false, cleanMemory: true, learnedRules: selector }),
     memberships: [{ kind: "pipeline", containerId: "pipeline-run", role: "orchestrator", slot: "review:1",
       stageId: "review", stageOrder: 1, round: 1, parentConversationId: null }],
   });
@@ -356,7 +356,7 @@ test("startup publishes the structured controller before transcript refresh sett
     artifactPath,
     cwd: directory,
     accountId: null,
-    launchProfile: emptyLaunchProfile({ cwd: directory }),
+    launchProfile: emptyLaunchProfile({ cwd: directory, readOnly: false }),
     status: "idle",
     host: null,
     structuredHost: {
@@ -1083,7 +1083,7 @@ for (const { fence, phase } of [
   { fence: "none", phase: "refresh" },
 ] as const) test(`an explicit send recovers its recipient while unrelated startup ${phase} is still pending (${fence})`, async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-startup-recipient-recovery-"));
-  const { artifactPath, conversation, registry, sessionId } = structuredRestartFixture(directory, "codex", "unhosted");
+  const { artifactPath, conversation, registry, sessionId } = structuredRestartFixture(directory, "codex", fence === "cut" ? "live" : "unhosted");
   const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
   const client = runtimeJournalClient(journal);
   projectHostedRestart(journal, "codex", conversation.id, sessionId, directory, artifactPath);
@@ -1092,7 +1092,7 @@ for (const { fence, phase } of [
   const host = Object.assign(new ObservedDeliveryHost(ledger), { onStateChange: () => () => {} });
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  const { holdRestartCutRow, releaseRestartCutRow } = await import("./restartCutHold");
+  const { releaseRestartCutRow, restartCutEvidenceHolds } = await import("./restartCutHold");
   const hostKey = `codex:${sessionId}`;
   const oldStateDir = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = directory;
@@ -1119,6 +1119,9 @@ for (const { fence, phase } of [
     if (file === unrelated?.artifactPath) { entered.resolve(); await release.promise; }
     return readTail(file,...args);
   });
+  /* The held row's evidence is torn until the case repairs it. */
+  const whole = fs.readFileSync(artifactPath, "utf8");
+  if (fence === "cut") fs.appendFileSync(artifactPath, '{"type":"event_msg');
   let recoveries = 0;
   let startupFinished = false;
   let startup: Promise<unknown> | undefined;
@@ -1146,7 +1149,6 @@ for (const { fence, phase } of [
       },
       schedule: () => ({ unref() {} }),
       adopt: async () => {
-        if (fence === "cut") holdRestartCutRow(hostKey);
         if (phase === "adoption") { entered.resolve(); await release.promise; }
         return [];
       },
@@ -1167,7 +1169,11 @@ for (const { fence, phase } of [
     if (fence === "cut") {
       expect(recoveries).toBe(0);
       expect(ledger.writes).toHaveLength(0);
-      releaseRestartCutRow(hostKey);
+      expect(restartCutEvidenceHolds(hostKey)).toBeTrue();
+      expect(journal.operationResult("startup-recipient-send")?.receipt.status).toBe("queued");
+      /* The pass still runs and asks nothing twice: the message has its row
+         judged itself once the evidence reads whole. */
+      fs.writeFileSync(artifactPath, whole);
       await kickStructuredDeliveryQueue();
     }
     await Promise.race([host.sent.promise, Bun.sleep(1_000)]);
@@ -6311,6 +6317,42 @@ test("startup settles a delivered pipeline retry and collapses its rebooted pred
 });
 
 
+test("a receipt fence clears before any launch has a host key", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pending-fence-"));
+  const registry = new AgentRegistry(path.join(directory, "agent-registry.json"));
+  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
+  const scheduled: Array<() => void | Promise<void>> = [];
+  try {
+    const launches = ["fenced", "unrelated"].map(title => {
+      const begun = registry.beginSpawnRequest({ engine: "claude", cwd: directory, transport: "structured", accountId: null, launchProfile: { title } });
+      if (begun.kind !== "created") throw new Error(begun.kind);
+      expect(registry.releaseSpawnActuation(begun.receipt.launchId, begun.receipt.admissionOwner!).released).toBe(true);
+      return begun.receipt;
+    });
+    const states = () => launches.map(item => registry.readOnlySnapshot().receipts[item.launchId]!.state);
+    const deferred = new Set([launches[0]!.conversationId]);
+    await adoptStructuredHostsAtStartup({
+      registry, client: runtimeJournalClient(journal), refreshTranscriptState: async () => new Set(),
+      pipelineEvidence: () => ({ settled: new Set(), deferred }),
+      adopt: async () => [], adoptClaude: async () => [],
+      schedule: callback => { scheduled.push(callback); return {}; },
+    });
+    expect(structuredStartupDeferral()).toMatchObject({ hostKeys: [], fencedReceipts: 1 });
+    await scheduled.shift()!();
+    expect(states()).toEqual(["starting", "starting"]);
+    deferred.clear();
+    await scheduled.shift()!();
+    expect(states()).toEqual(["failed", "failed"]);
+    expect(structuredStartupDeferral()).toBeNull();
+    expect(scheduled).toHaveLength(0);
+  } finally {
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    journal.close();
+    registry.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("deferred pipeline evidence completes the pass with both engines retained, reconciles pending spawns outside the fence, and re-probes only the evidence until it moves (#1501)", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-startup-pipeline-deferred-"));
   const registry = new AgentRegistry(path.join(directory, "agent-registry.json"));
@@ -6684,7 +6726,7 @@ for (const engine of ["claude", "codex"] as const) for (const change of ["the gr
   fs.writeFileSync(artifactPath, JSON.stringify({ sessionId }) + "\n");
   /* A seat the operator started: the grant on its row is a real one. */
   const begun = beginLegacySpawnFixture(registry, { engine, cwd: directory, role: "orchestrator",
-    origin: { kind: "operator" }, launchProfile: { mcpServers: ["viewer", "telegram"] } });
+    origin: { kind: "operator" }, launchProfile: { readOnly: false, mcpServers: ["viewer", "telegram"] } });
   if (begun.kind !== "created") throw new Error("seat reservation failed");
   if (registry.settleSpawn(begun.receipt.launchId, { key: { engine, sessionId }, artifactPath, cwd: directory,
     accountId: "account", status: "idle", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null,

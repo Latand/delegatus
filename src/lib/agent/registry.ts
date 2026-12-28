@@ -353,6 +353,9 @@ export interface QueuedPinnedSpawn {
 }
 
 export interface SpawnReceipt {
+  /** Trusted seat admission. A restarted dispatcher must verify the same
+      designation before sending the launch's first message. */
+  seatMandate?: { project: string; seatEpoch: number; deadlineAt: number | null };
   /** A reservation becomes wakeable when its structured launch payload commits. */
   operatorLaunchWake?: { project: string; state: "reserved" | "pending" | "recorded" };
   /** Immutable invented-task custody, independent from editable membership. */
@@ -650,6 +653,7 @@ export interface DurableConversationMembership {
 export type DurableMembershipInput = Omit<DurableConversationMembership, "conversationId" | "createdAt">;
 
 export interface SpawnRequest {
+  seatMandate?: SpawnReceipt["seatMandate"];
   /** Project of a direct operator launch, attested by the Viewer. */
   operatorLaunchWakeProject?: string;
   engine: AgentEngine;
@@ -1611,7 +1615,10 @@ export function serviceTierForSpeed(tier: string | null | undefined, fast: boole
   return tier && fast === (tier !== "default" && tier !== "standard") ? tier : null;
 }
 
-function mergeResumeLaunchProfile(current: LaunchProfile, requested: LaunchProfile): LaunchProfile {
+function mergeResumeLaunchProfile(current: LaunchProfile, requested: LaunchProfile, replayCodexAccess: boolean): LaunchProfile {
+  // Structured Codex recovery supplies the original policy as a unit.
+  // Mixing a legacy readOnly launch with a later sandbox can grant shell access.
+  const inheritedAccess = replayCodexAccess ? requested : current;
   const tier = requested.serviceTier ?? current.serviceTier;
   /* A stage cap carries over unless the resume names one; an explicit null
      clears it back to the project and role defaults. */
@@ -1626,10 +1633,12 @@ function mergeResumeLaunchProfile(current: LaunchProfile, requested: LaunchProfi
     effort: requested.effort ?? current.effort,
     fast: requested.fast ?? current.fast,
     serviceTier: requested.fast == null ? tier : serviceTierForSpeed(tier, requested.fast),
-    permissionMode: requested.permissionMode ?? current.permissionMode,
-    readOnly: requested.readOnly ?? current.readOnly,
-    sandbox: requested.sandbox ?? current.sandbox ?? null,
-    allowSubagents: current.allowSubagents || requested.allowSubagents,
+    ...(inheritedAccess.codexApprovalsReviewer ? { codexApprovalsReviewer: inheritedAccess.codexApprovalsReviewer } : {}),
+    permissionMode: requested.permissionMode ?? inheritedAccess.permissionMode,
+    readOnly: requested.readOnly ?? inheritedAccess.readOnly,
+    sandbox: requested.sandbox ?? inheritedAccess.sandbox ?? null,
+    allowSubagents: inheritedAccess.allowSubagents || requested.allowSubagents,
+    ...(current.ownerRelayHandoffOnly || requested.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
     /* Clean once, clean for good: a resume never brings memory back. */
     ...(current.cleanMemory || requested.cleanMemory ? { cleanMemory: true } : {}),
     ...(current.omitSkillsInstructions || requested.omitSkillsInstructions ? { omitSkillsInstructions: true } : {}),
@@ -10120,7 +10129,8 @@ export class AgentRegistry {
       });
       const currentProfile = existingConversation?.generations.at(-1)?.launchProfile;
       const profile = input.purpose === "resume-successor" && currentProfile
-        ? mergeResumeLaunchProfile(currentProfile, requestedProfile)
+        ? mergeResumeLaunchProfile(currentProfile, requestedProfile, input.engine === "codex"
+          && input.transport === "structured" && !!input.expectedArtifactPath && input.launchProfile?.readOnly !== undefined)
         : requestedProfile;
       /* Reviewer/verifier conversations never regain native multi-agent
          tooling (#393): the sticky-true resume merge and any historically
@@ -10180,6 +10190,8 @@ export class AgentRegistry {
             && existing.engine === input.engine
             && existing.cwd === input.cwd
             && existing.transport === (input.transport ?? null)
+            && existing.seatMandate?.seatEpoch === input.seatMandate?.seatEpoch
+            && existing.seatMandate?.project === input.seatMandate?.project
             && existing.accountPin === (input.accountPin === true)
             && existing.explicitProject === explicitProject
             && (existing.supersedes?.conversationId ?? null) === supersedes
@@ -10309,6 +10321,7 @@ export class AgentRegistry {
           ? { operatorLaunchWake: { project: input.operatorLaunchWakeProject, state: "reserved" } } : {}),
         clientAttemptId: input.clientAttemptId ?? null,
         ...(purpose === "launch" && input.mcpDispatchId !== undefined ? { mcpDispatchId: input.mcpDispatchId } : {}),
+        ...(input.seatMandate ? { seatMandate: { ...input.seatMandate } } : {}),
         ...(input.scheduledCleanerRunId && input.scheduledCleanerRunId === input.clientAttemptId
           ? { scheduledCleanerRunId: input.scheduledCleanerRunId } : {}),
         requestDigest: input.requestDigest ?? null,
@@ -10359,6 +10372,10 @@ export class AgentRegistry {
         completionMode: null,
         error: rejection ? rejection.guidance : null,
         agentRole: childRole,
+        ...(purpose === "resume-successor" && conversationId && childRole === "cleaner" && profile.agentMemoryRoleParams?.mode === "disk"
+          ? { cleanerSandbox: registryReceiptsForConversation(file, conversationId).findLast(row =>
+            row.agentRole === "cleaner" && row.launchProfile.agentMemoryRoleParams?.mode === "disk"
+            && !["failed", "conflicted"].includes(row.state))?.cleanerSandbox } : {}),
         delegationDepth: childDepth,
         rejection,
         membershipAdmitted: false,
@@ -10819,6 +10836,9 @@ export class AgentRegistry {
         throw new Error("disk cleaner changed during sandbox probe");
       }
       assertMemberLaunchAllowed(receipt);
+      if (receipt.cleanerSandbox && !isDeepStrictEqual(receipt.cleanerSandbox, normalized)) {
+        throw new Error("disk cleaner sandbox decision changed");
+      }
       receipt.cleanerSandbox = normalized;
     }));
   }
@@ -10870,6 +10890,7 @@ export class AgentRegistry {
     entry: Omit<AgentRegistryEntry, "updatedAt">,
     completionMode: NonNullable<SpawnReceipt["completionMode"]>,
     finalize = true,
+    reviewer?: LaunchProfile["codexApprovalsReviewer"],
   ): SpawnSettlement {
     const receipt = file.receipts[launchId];
     if (!receipt) throw new Error("unknown spawn receipt");
@@ -10934,6 +10955,13 @@ export class AgentRegistry {
         this.mcpGrantPolicy,
       );
       receipt.queuedPinnedSpawn = null;
+    }
+
+    // A queued launch restores its spec just above. Record the choice that
+    // actually reached the process before copying the profile to either owner.
+    if (receipt.engine === "codex" && receipt.purpose === "launch" && receipt.launchProfile.allowSubagents
+      && receipt.launchProfile.permissionMode && receipt.launchProfile.permissionMode !== "never" && reviewer) {
+      receipt.launchProfile.codexApprovalsReviewer = reviewer;
     }
 
     // The structured launcher supplies the host's account at staging; the
@@ -11135,14 +11163,15 @@ export class AgentRegistry {
     return { kind: "settled", receipt: clone(receipt), entry: clone(full), conversation: clone(conversation) };
   }
 
-  stageStructuredSpawn(launchId: string, entry: Omit<AgentRegistryEntry, "updatedAt">): SpawnSettlement {
+  stageStructuredSpawn(launchId: string, entry: Omit<AgentRegistryEntry, "updatedAt">,
+    reviewer?: LaunchProfile["codexApprovalsReviewer"]): SpawnSettlement {
     return this.mutateHostExit(entry.key, (file) => {
       const paths = new Set([entry.artifactPath]);
       const signature = migrationReadinessSignature(file, entry.key.engine, paths);
       const staged = this.settleSpawnInFile(file, launchId, {
         ...entry,
         structuredHostOperationId: launchId,
-      }, "route-completed", false);
+      }, "route-completed", false, reviewer);
       advanceMigrationScopeRevision(file, entry.key.engine, signature, paths);
       return staged;
     });
@@ -12942,6 +12971,7 @@ export class AgentRegistry {
           permissionMode: generation.launchProfile.permissionMode ?? observation.launchProfile.permissionMode,
           readOnly: generation.launchProfile.readOnly ?? observation.launchProfile.readOnly,
           sandbox: generation.launchProfile.sandbox ?? observation.launchProfile.sandbox ?? null,
+          allowSubagents: generation.launchProfile.allowSubagents,
           mcpServers: generation.launchProfile.mcpServers,
           title: durableSemanticTitle(generation.launchProfile.title) ?? durableSemanticTitle(observation.launchProfile.title),
           project: observation.launchProfile.project ?? generation.launchProfile.project,
@@ -16123,8 +16153,7 @@ export class AgentRegistry {
     }, { deliveryOnly: true }));
   }
 
-  /** `refundAttempt`: the pass that claimed it only waited for a bounded
-      orphan stop, so its claim does not count toward the attempt limit. */
+  /** A bounded wait before dispatch can return its claim budget. */
   requeueUnactuatedDelivery(id: string, cause?: string, refundAttempt = false): HeldDelivery {
     return this.mutate((file) => {
       const delivery = file.heldDeliveries[id];

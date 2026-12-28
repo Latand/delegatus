@@ -11,6 +11,7 @@ import { engineMemoryOff } from "@/lib/memory/source";
 import { CodexSocketTransport, type CodexTransport, type CodexSocketOwner } from "./codexSocketTransport";
 import type { LaunchedWorker } from "@/lib/agent/launchedWorker";
 import { codexNativeToolPolicy } from "@/lib/agent/operatorQuestionPolicy";
+import { assertResumedCodexAccess, CodexReconnectPolicyError, newProcessCodexAccess, retainedCodexLaunchAccess, type CodexReconnectAccess } from "./codexLaunchAccess";
 import { memoryField, memoryKillText } from "./agentMemoryState";
 import type { AgentMemoryCell } from "./agentMemory";
 import { normalizeNativeQueueObservation } from "./nativeQueueContent";
@@ -239,6 +240,8 @@ export interface CodexAppServerHostOptions {
   assertCurrent?: () => void;
   /** Exact surviving owner admitted under the registry writer claim. */
   socketOwner?: CodexSocketOwner;
+  /** Durable authorization for the retained native generation. */
+  reconnectAccess?: CodexReconnectAccess;
   /** Test seam; production uses the reviewed native socket on current Codex. */
   persistentCallbacks?: boolean;
   serviceTier?: string;
@@ -284,6 +287,7 @@ export interface CodexAppServerHostOptions {
   forwardGitHubConfig?: boolean;
   releaseCleanup?: () => void;
   approvalPolicy?: string;
+  approvalsReviewer?: "user" | "auto_review";
   env?: NodeJS.ProcessEnv;
   requestTimeoutMs?: number;
   realtimeStartTimeoutMs?: number;
@@ -1150,14 +1154,19 @@ function rolloutConfirmedDelivery(
 
 /** Exceptional settlement reads the whole immutable evidence afresh. A rewrite
  * plus growth must not inherit a positive result from the incremental cache. */
-export async function readCodexConfirmedDelivery(pathname: string, entry: QueueEntry): Promise<DeliveryReceipt | null> {
+export async function readCodexConfirmedDelivery(pathname: string, entry: QueueEntry,
+  onVerifiedAbsence?: () => void): Promise<DeliveryReceipt | null> {
   try {
     const before = await fs.promises.stat(pathname);
     if (!before.isFile()) return null;
     const scanned = await scanRolloutStructuredUserDeliveries(pathname, before.size, rolloutFileIdentity(before), undefined);
     const after = await fs.promises.stat(pathname);
     if (!sameRolloutFile(after, { size: before.size, mtimeMs: before.mtimeMs, fileIdentity: rolloutFileIdentity(before) })) return null;
-    return rolloutDeliveryReceipt(entry, scanned.deliveries.get(codexDeliveryDedup(entry.id)));
+    const delivery = scanned.deliveries.get(codexDeliveryDedup(entry.id));
+    // Only a complete scan with no marker is a reusable negative. A marker
+    // can depend on a separately stored metadata record becoming readable.
+    if (!delivery && scanned.offset === before.size) onVerifiedAbsence?.();
+    return rolloutDeliveryReceipt(entry, delivery);
   } catch { return null; }
 }
 
@@ -1312,6 +1321,8 @@ function threadStatus(value: unknown): ThreadStatus | null {
 /** One app-server connection with durable callbacks and event replay. */
 export class CodexAppServerHost implements EngineHost, TierCapableHost {
   readonly identity: CodexThreadIdentity;
+  private launchReviewer?: "user" | "auto_review";
+  get approvalsReviewer() { return this.launchReviewer; }
   private gateCheckRoot: GateCheckRoot | null = null;
   private readonly gateCheckAbort = new AbortController();
   private readonly gateCheckRequests = new Map<string | number, { turnId: unknown; abort: AbortController }>();
@@ -1650,6 +1661,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     let toolPolicy: ReturnType<typeof codexNativeToolPolicy>;
     try {
       options.assertCurrent?.();
+      if (options.socketOwner && (!threadId || !options.reconnectAccess))
+        throw new CodexReconnectPolicyError("Codex reconnect launch access authorization is unavailable");
       features = options.socketOwner || options.allowSubagents === true ? [] : readCodexFeatures(binary, options.env ?? process.env);
       cleanupArgs = options.socketOwner ? [] : codexProcessCleanupArgs(options.codexHome);
       if (!options.socketOwner) {
@@ -1671,7 +1684,15 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     if (videoApp) { delete subagentFeatures.apps; delete subagentFeatures.connectors; }
     const featureArgs = codexAppServerFeatureArgs(subagentFeatures, features);
     const approvalPolicy = options.approvalPolicy ?? "never";
-    const approvalReviewer = codexApprovalReviewer(options.codexHome, options.allowSubagents === true, approvalPolicy);
+    const configured = threadId
+      ? options.socketOwner ? null : options.approvalsReviewer ?? (options.allowSubagents ? null : "user")
+      : codexApprovalReviewer(options.codexHome, options.allowSubagents === true, approvalPolicy);
+    const approvalReviewer = configured === "guardian_subagent" ? "auto_review" : configured;
+    if ((approvalReviewer !== null && approvalReviewer !== "user" && approvalReviewer !== "auto_review")
+      || (!options.socketOwner && approvalPolicy !== "never" && !approvalReviewer)) {
+      options.releaseCleanup?.();
+      throw new CodexReconnectPolicyError("Cannot establish the original Codex approval reviewer.");
+    }
     const args = [
       "-c", `agents.enabled=${options.allowSubagents === true}`,
       ...codexReviewerArgs(approvalReviewer),
@@ -1738,6 +1759,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       throw error;
     }
     const provisional = new CodexAppServerHost(child, { threadId: threadId ?? "pending", path: null }, options);
+    provisional.launchReviewer = approvalReviewer ?? undefined;
     provisional.videoAppLaunched = videoApp;
     // A reconnected process keeps the environment it was started with, which
     // the durable grant bounds and this run's check cannot change.
@@ -1789,8 +1811,13 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       }
       options.assertCurrent?.();
       if (options.serviceTier) assertCatalogOffersTier(provisional.modelCatalog, options.model, options.serviceTier, provisional.tierAccountHome);
-      const configRead = await provisional.rpc("config/read", { cwd: options.cwd, includeLayers: false }) as { config?: { shell_environment_policy?: unknown; developer_instructions?: unknown } };
+      const reconnectAccess = options.socketOwner ? options.reconnectAccess : undefined;
+      const configRead = await provisional.rpc("config/read", {
+        cwd: options.cwd,
+        includeLayers: !!reconnectAccess && ("permissionProfile" in reconnectAccess || reconnectAccess.approvalsReviewer === "sessionFlags"),
+      }) as { config?: { shell_environment_policy?: unknown; developer_instructions?: unknown } };
       options.assertCurrent?.();
+      if (reconnectAccess && !record(record(configRead)?.config)) throw new CodexReconnectPolicyError();
       const config = headlessCodexThreadConfig(
         configRead,
         options.allowSubagents === true,
@@ -1861,10 +1888,28 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         ...(typeof record(registeredViewer)?.command === "string" && viewer ? { mcp_servers: { viewer } } : {}),
         ...(options.omitSkillsInstructions ? { skills: config.skills } : {}),
       };
+      const retainedAccess = reconnectAccess
+        ? retainedCodexLaunchAccess(reconnectAccess, configRead, provisional.gateCheckRoot?.root)
+        : undefined;
+      // An already-loaded thread can be running tools or awaiting approvals.
+      // Some Codex pins restart an idle loaded thread on an override. Rejoin
+      // with the existing settings and check the authoritative resume reply.
+      const expectedAccess = retainedAccess ?? (threadId
+        ? newProcessCodexAccess(options, configRead, approvalPolicy, approvalReviewer) : undefined);
+      const loaded = retainedAccess && threadId ? await provisional.isThreadLoaded(threadId) : false;
+      options.assertCurrent?.();
+      const reconnectPolicy = retainedAccess && !loaded ? {
+        cwd: retainedAccess.cwd,
+        approvalPolicy: retainedAccess.approvalPolicy,
+        ...(retainedAccess.approvalsReviewer ? { approvalsReviewer: retainedAccess.approvalsReviewer } : {}),
+        ...("permissions" in retainedAccess ? { permissions: retainedAccess.permissions } : { sandbox: retainedAccess.sandbox }),
+      } : {};
       const result = threadId
-        ? await provisional.resumeThreadTolerantly(options.socketOwner ? { threadId, ...(Object.keys(reconnectConfig).length ? { config: reconnectConfig } : {}) } : {
+        ? await provisional.resumeThreadTolerantly(options.socketOwner ? {
+          threadId, ...reconnectPolicy, ...(Object.keys(reconnectConfig).length ? { config: reconnectConfig } : {}),
+        } : {
           threadId,
-          ...(options.cleanerDiskWorkspace ? { cwd: options.cwd } : {}),
+          cwd: options.cwd,
           ...(options.serviceTier ? { serviceTier: options.serviceTier } : {}),
           ...launchAccess,
           ...runInstructions,
@@ -1879,6 +1924,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
           ...runInstructions,
           config,
         });
+      options.assertCurrent?.();
+      if (expectedAccess) assertResumedCodexAccess(expectedAccess, result);
       const identity = threadFromResult(result, threadId ? "thread/resume" : "thread/start");
       if (threadId && options.cleanerDiskWorkspace) {
         const returnedCwd = stringField(record(record(result)?.thread), "cwd");
@@ -1939,6 +1986,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       } catch (cleanupError) {
         throw new StructuredHostAdoptionCleanupError(safeError(error), provisional, { cause: cleanupError });
       }
+      if (error instanceof CodexReconnectPolicyError) throw error;
       throw new Error(safeError(error));
     }
   }
@@ -2570,6 +2618,33 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       const turns = rolloutTurnsFromDisk(stringField(thread, "path") ?? this.identity.path);
       return { ...outer, thread: { ...thread, turns } };
     }
+  }
+
+  private async isThreadLoaded(threadId: string): Promise<boolean> {
+    const method = "thread/loaded/list";
+    const unavailable = () => new CodexReconnectPolicyError("Codex reconnect thread load state could not be verified");
+    if (!this.protocol.hasMethod("ClientRequest", method)) throw unavailable();
+    const deadline = Date.now() + this.requestTimeoutMs;
+    let cursor: string | undefined;
+    const seen = new Set<string>();
+    for (let page = 0; page < 32; page++) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      let reply: ReturnType<typeof record>;
+      try {
+        reply = record(await this.rpc(method, { limit: 100, ...(cursor ? { cursor } : {}) }, remaining));
+      } catch (error) {
+        if (error instanceof NativeQueueProtocolRefusal && error.code === -32601) throw unavailable();
+        throw error;
+      }
+      if (!Array.isArray(reply?.data) || reply.data.some(id => typeof id !== "string")) break;
+      if (reply.data.includes(threadId)) return true;
+      if (reply.nextCursor == null) return false;
+      if (typeof reply.nextCursor !== "string" || !reply.nextCursor || seen.has(reply.nextCursor)) break;
+      cursor = reply.nextCursor;
+      seen.add(cursor);
+    }
+    throw unavailable();
   }
 
   /** Delivery-scoped native evidence, with the established legacy hydration

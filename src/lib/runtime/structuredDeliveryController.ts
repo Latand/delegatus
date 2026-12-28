@@ -3,7 +3,7 @@ import { checkpointControlFacts, hostControlFactsFromHealth } from "@/lib/agentS
 import { controlProjectionForEntry } from "@/lib/agentState/controlStore";
 import { viewerMcpOwnerForEntry, type SeatTickConversation } from "@/lib/agent/registry";
 import { boardFor } from "@/lib/board/store";
-import { readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
+import { currentSeatLaunch, readOrchestratorSeatFileOrNull, SEAT_MANDATE_REFUSED } from "@/lib/orchestrator/seats";
 import { assertProjectStartLaunch, assertProjectStartSend } from "@/lib/projects/startAuthority";
 import { cancelSendFailureNotice, initializeSendFailureNotices, recordSendFailureNotice, sendFailureWarningSuppressed, sweepSendFailureNotices } from "./sendFailureNotice";
 import { recordedAgentScope, recordedScopeProcess, sameAgentScope } from "./agentScope";
@@ -63,6 +63,7 @@ import { actingOperation } from "@/lib/deliveryActuation";
 import { agentRegistry, MISSING_DELIVERY_TRANSCRIPT, terminalDeliveryPage, REGISTRY_WRITER_BUSY, RegistryWriterBusyError, resolveConversationAlias, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
 import { registryConversationsForEntryKey } from "@/lib/agent/sqliteRegistryStore";
 import { sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
+import { structuredClaimIdentity } from "@/lib/agent/structuredClaimIdentity";
 import { forEachStartupBatch } from "./startupWork";
 import { hostlessConversations, hostlessConversationEvidence } from "./hostlessRegistryEvidence";
 import { BRANCH_SHARED_HOST_ERROR, branchSharesRootHost } from "@/lib/conversation/branchControl";
@@ -73,6 +74,7 @@ import { isRuntimeHostTransportFailure, readRuntimeSession, runtimeHostClient, R
 import { runtimeHostKindForEngine, runtimeSettingsCapability, runtimeSteerCapability, type RuntimeEventInput, type RuntimeOperationReceipt, type RuntimeSession } from "./contracts";
 import { DELIVERY_NEVER_HANDED_OVER } from "./unverifiedDeliveryReasons";
 import { MissingDeliveryTranscript, readConfirmedSendEvidence, type ConfirmationPage } from "./confirmedSend";
+import { StartupReceiptProgress } from "./startupReceiptProgress";
 import { readEvidence } from "./evidence";
 import { normalizeViewerMcpObservation, type ViewerMcpObservation, StructuredDispatchDeferredError, StructuredSendRefusedError, type EngineHost, type HostState } from "./engineHost";
 import { StructuredDeliveryQueue, TEAMMATE_EDIT_HELD, TELEGRAM_HELD_FOR_OWNER, type StructuredDeliveryQueueTiming } from "./structuredDeliveryQueue";
@@ -385,6 +387,14 @@ function invalidateStagedHostFiles(client: RuntimeHostClient): void {
   });
 }
 
+function currentHostEntry(registry: AgentRegistry, conversationId: string): AgentRegistryEntry | null {
+  const conversation = registry.conversation(conversationId as ViewerConversationId);
+  const generation = conversation?.generations.at(-1);
+  return conversation && generation
+    ? registry.hostEntry({ engine: conversation.engine, sessionId: generation.id }) ?? null
+    : null;
+}
+
 function hostResolver(
   registry: AgentRegistry,
   hosts: ReadonlyMap<string, EngineHost>,
@@ -413,10 +423,7 @@ function structuredHostClaim(
   registry: AgentRegistry,
 ): (conversationId: string) => string | null {
   return (conversationId) => {
-    const conversation = registry.conversation(conversationId as `conversation_${string}`);
-    const generation = conversation?.generations.at(-1);
-    if (!conversation || !generation) return null;
-    const entry = registry.hostEntry({ engine: conversation.engine, sessionId: generation.id });
+    const entry = currentHostEntry(registry, conversationId);
     if (!entry?.claimOwner || !entry.structuredHost) return null;
     return `${entry.claimOwner}:${entry.structuredHost.writerClaimEpoch}`;
   };
@@ -583,6 +590,7 @@ async function projectLostTerminalAcknowledgement(
 
 type TerminalCandidate = ReturnType<typeof terminalDeliveryPage>[number];
 interface DeliveryHistory {
+  startup?: StartupReceiptProgress;
   pending: Map<string, TerminalCandidate>;
   ready?: () => void;
   scanned?: boolean;
@@ -671,7 +679,10 @@ async function reconcileTerminalDeliveries(
       page.push(next.value);
     }
     if (!page.length) break;
-    const evidencePage: ConfirmationPage = { assertActive: authorize, transcripts: new Map() };
+    const progress = deferred ? undefined : await history.startup?.page(client);
+    authorize();
+    const codexAbsent = new Set<string>();
+    const evidencePage: ConfirmationPage = { assertActive: authorize, transcripts: new Map(), codexAbsent };
     const outcomes = (await Promise.all(page.map(async (delivery) => {
       const { operationId } = delivery;
       try {
@@ -682,10 +693,13 @@ async function reconcileTerminalDeliveries(
         if (owner?.terminalReason === MISSING_DELIVERY_TRANSCRIPT) return null;
         if (deferred && (owner?.deliveryId !== delivery.id || owner.terminalState === "delivered"
           || (held && held.state !== "failed" && held.state !== "delivery-uncertain"))) return null;
+        const saved = await progress?.(snapshot, delivery.id, operationId);
+        authorize();
+        if (saved?.complete) return null;
         let evidence;
         let missing: MissingDeliveryTranscript | undefined;
         try {
-          evidence = held?.error !== SEND_DISCARDED_REASON
+          evidence = !saved?.sameRecipient && held?.error !== SEND_DISCARDED_REASON
             ? await readConfirmedSendEvidence(snapshot, operationId, true, evidencePage) : null;
         } catch (error) {
           if (!(error instanceof MissingDeliveryTranscript) || error.owner.deliveryId !== delivery.id) throw error;
@@ -727,7 +741,10 @@ async function reconcileTerminalDeliveries(
         });
         if (outcome && (delivery.state !== "failed" || outcome.state === "delivered"
           || outcome.error === SEND_DISCARDED_REASON || outcome.error === DELIVERY_NEVER_HANDED_OVER)) return outcome;
-        if (!missing) return null;
+        if (!missing) {
+          if (delivery.state === "failed" && outcome?.state === "failed") saved?.finish(codexAbsent.has(operationId));
+          return null;
+        }
         // An open or mismatched journal receipt cannot settle this attempt.
         // A successful lookup with no retained receipt supplies no proof.
         if ((result && !outcome) || !await missing.stillMissing(authorize)) {
@@ -1197,6 +1214,13 @@ export async function bindStructuredDeliveryQueue(
   };
   setSeatChannelNativeWithdrawal((conversationId, operationId) => withdrawNativeSeatMessage(conversationId, operationId, client, nativeQueueExecutor));
   const currentHostClaim = structuredHostClaim(registry);
+  const authorizeMandate = (operationId: string, conversationId: string) => {
+    if (!operationId.startsWith("spawn_message_")) return;
+    const receipt = registry.spawnReceipt(operationId.slice("spawn_message_".length));
+    if (receipt?.seatMandate && (receipt.conversationId !== conversationId || !currentSeatLaunch(receipt, nativeNow())))
+      throw new StructuredSendRefusedError(SEAT_MANDATE_REFUSED);
+    return receipt;
+  };
   const nativeQueueExecutor = new NativeQueueExecutor({
     client,
     writerClaim: currentHostClaim,
@@ -1217,6 +1241,7 @@ export async function bindStructuredDeliveryQueue(
       if (!legatusDispatchAllowed(operationId, origin, conversationId, registry)) throw new StructuredSendRefusedError(LEGATUS_ACCESS_CHANGED);
       assertTelegramFence(conversationId, origin);
       authorizeAccountDispatch(conversationId, operationId);
+      authorizeMandate(operationId, conversationId);
       recordTelegramTurn(conversationId, origin, hostResolver(registry, hosts)(conversationId)?.agentControlState?.().idle);
     },
     dispatchRefused: async (conversationId, operationId, reason) => {
@@ -1413,6 +1438,15 @@ export async function bindStructuredDeliveryQueue(
         return hostResolver(registry, hosts)(conversationId) === null
           && (startupPending || await pipelineDeferred(conversationId) && hostResolver(registry, hosts)(conversationId) === null);
       },
+      hostAwaitsRegistration: (conversationId) => {
+        if (hostResolver(registry, hosts)(conversationId)) return false;
+        const entry = currentHostEntry(registry, conversationId);
+        const owner = entry?.claimOwner ? structuredClaimIdentity(entry.claimOwner) : null;
+        const engineProcess = entry?.structuredHost?.process;
+        return Boolean(entry && owner && engineProcess && entry.status !== "dead" && entry.status !== "unhosted"
+          && sameRecordedProcessIdentity(captureProcessIdentity(process.pid), owner)
+          && processIdentityStatus(engineProcess) !== "dead");
+      },
       canRecoverDeferredTarget: async (conversationId) => (startupRecoveryReady || startupPending)
         && !await pipelineDeferred(conversationId),
       reconfigureCancelled: (effect) => registry.reconfigureCancelled(effect.conversationId as ViewerConversationId, effect.operationId),
@@ -1587,7 +1621,7 @@ export async function bindStructuredDeliveryQueue(
           throw new StructuredSendRefusedError(isLegatusHandoffKey(clientMessageId ?? operationId)
             ? LEGATUS_HANDOFF_REVOKED : "owner relay continuation authorization revoked");
         if (operationId.startsWith("spawn_message_")) {
-          const receipt = registry.spawnReceipt(operationId.slice("spawn_message_".length));
+          const receipt = authorizeMandate(operationId, conversationId);
           if (receipt) {
             try { assertProjectStartLaunch(receipt, registry); }
             catch { throw new StructuredSendRefusedError("project start launch authority changed"); }
@@ -2024,9 +2058,13 @@ export async function bindStructuredDeliveryQueue(
       }
       let startupAdmission: Pick<import("./structuredRecovery").StructuredRecoveryRequest,
         "admissionGuard" | "authorityGuard" | "acceptSuccessorClaim"> = {};
-      if (startupPending && !startupRecoveryReady) {
+      const hostKey = sessionKeyId({ engine: conversation.engine, sessionId: generation.id });
+      /* The pass can run for minutes after it held a row, and the held rows
+         are asked again only once it ends. A message waiting for one has that
+         row judged now, on its own. */
+      if (startupPending && (!startupRecoveryReady || restartCutEvidenceHolds(hostKey))) {
         if (!startupRecipientGuards.has(conversation.id) && startupRecipientGuards.size >= 256) {
-          throw new (await import("./structuredRecovery")).StructuredRecoveryHeldForUpdateError("recipient startup preparations are at capacity");
+          throw new (await import("./structuredRecovery")).StructuredRecoveryHeldForUpdateError("recipient startup preparations are at capacity", { waitReason: "startup" });
         }
         const { prepareStructuredStartupRecipient } = await import("./startup");
         const prepared = await prepareStructuredStartupRecipient(registry, conversation.id, undefined, admission.operationId);
@@ -2038,9 +2076,9 @@ export async function bindStructuredDeliveryQueue(
          the message stays queued and recovery is asked again. Recovery
          refuses the row itself for every other caller; this answers the
          queue before a transport or a candidate is even looked up. */
-      if (restartCutEvidenceHolds(sessionKeyId({ engine: conversation.engine, sessionId: generation.id }))) {
+      if (restartCutEvidenceHolds(hostKey)) {
         throw new (await import("./structuredRecovery")).StructuredRecoveryHeldForUpdateError(
-          "recovery is held until the conversation's restart cut evidence is decided",
+          "recovery is held until the conversation's restart cut evidence is decided", { waitReason: "restart-check" },
         );
       }
       const recover = dependencies.recover
@@ -3096,12 +3134,14 @@ export async function bindStructuredDeliveryQueue(
       }
       publishedFallbacks.clear();
       await phase("reconciling terminal delivery receipts");
+      history.startup ??= new StartupReceiptProgress();
       await reconcileTerminalDeliveries(registry, client, isCurrent, assertActive, history, failureCutoff());
       await phase("draining startup delivery queue");
       assertActive();
       startupPending = false;
       startupRecipientGuards.clear();
       await queue.drain();
+      if (isCurrent()) history.startup = undefined;
       if (isCurrent() && history.ready && history.pending.size) void state.reconcileOlderFailures?.(history.ready);
     });
     return completion;

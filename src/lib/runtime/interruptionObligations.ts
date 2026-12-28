@@ -633,8 +633,7 @@ export interface SubmittedContinuationOutcome {
   /** When it arrived or failed; null when no record of that moment is left. */
   at: string | null;
   resolution: string;
-  /** Neither the reservation nor its owner row is left: settled long enough ago
-      that retention dropped both. */
+  /** Neither the reservation nor a matching owner proves the outcome. */
   compacted: boolean;
 }
 
@@ -647,24 +646,32 @@ export interface SubmittedContinuationOutcome {
 export function submittedContinuationOutcome(
   obligation: Pick<InterruptionObligation, "id" | "conversationId" | "operationId">,
   snapshot: {
-    heldDeliveries: Record<string, Pick<HeldDelivery, "clientMessageId" | "conversationId" | "state" | "deliveredAt" | "error">>;
-    deliveryOperationOwners: Record<string, Pick<DeliveryOperationOwner, "terminalState" | "terminalReason" | "settledAt">>;
+    heldDeliveries: Record<string, Pick<HeldDelivery, "clientMessageId" | "conversationId" | "command" | "state" | "deliveredAt" | "error">>;
+    deliveryOperationOwners: Record<string, Pick<DeliveryOperationOwner, "conversationId" | "clientMessageId" | "terminalState" | "terminalReason" | "settledAt">>;
   },
   canonical: (conversationId: ViewerConversationId) => string,
 ): SubmittedContinuationOutcome | null {
   const reservation = Object.values(snapshot.heldDeliveries).find((delivery) =>
     delivery.clientMessageId === obligation.id
+      && (!obligation.operationId || delivery.command.operationId === obligation.operationId)
       && canonical(delivery.conversationId) === canonical(obligation.conversationId));
-  const owner = obligation.operationId ? snapshot.deliveryOperationOwners[obligation.operationId] : undefined;
+  const candidate = obligation.operationId ? snapshot.deliveryOperationOwners[obligation.operationId] : undefined;
+  const owner = candidate?.clientMessageId === obligation.id
+    && canonical(candidate.conversationId) === canonical(obligation.conversationId) ? candidate : undefined;
+  if (!reservation && !owner) {
+    // Retention can also drop refusals. Close the automatic recovery with
+    // an explicit unknown outcome so neither a success nor a retry is inferred.
+    return { state: "failed", at: null, compacted: true, resolution: "continuation delivery unverified: no matching delivery record remains" };
+  }
   const settled = reservation
     ? reservation.state === "delivered" || reservation.state === "failed" ? reservation.state : null
-    : owner?.terminalState ?? "delivered";
+    : owner?.terminalState ?? null;
   if (settled === null) return null;
   const at = reservation?.state === "delivered" ? reservation.deliveredAt ?? owner?.settledAt ?? null : owner?.settledAt ?? null;
   const resolution = settled === "failed"
     ? reservation?.error || owner?.terminalReason || "the continuation delivery failed"
-    : reservation || owner ? "delivered" : "delivered; its settled reservation was compacted";
-  return { state: settled, at, resolution, compacted: !reservation && !owner };
+    : "delivered";
+  return { state: settled, at, resolution, compacted: false };
 }
 
 /** Whether an existing obligation already covers the cut `input` describes.

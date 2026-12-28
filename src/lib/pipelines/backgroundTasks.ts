@@ -2,7 +2,8 @@ import { MeasuredCache } from "@/lib/cacheTelemetry";
 import fs from "node:fs";
 import readline from "node:readline";
 
-import { claudeUserText } from "@/lib/claudeProtocolUser";
+import { claudeUserText, isClaudePrompt, isClaudeTranscriptOnlyTaskNotice } from "@/lib/claudeProtocolUser";
+import { yieldToRuntime } from "@/lib/cooperative";
 import { numberValue, recordValue, stringValue } from "@/lib/scanner/json";
 
 type RecordLike = Record<string, unknown>;
@@ -55,6 +56,9 @@ export type RunningBackgroundTask = {
 /** The fold of a transcript's background-task records, in file order. */
 export type BackgroundTaskLedger = {
   running: Record<string, RunningBackgroundTask>;
+  /** A stopped shell is no longer live. Only restart recovery needs to know
+      that its transcript-only notice still awaits a provider response. */
+  restartStopped?: string[];
   /** Tasks that already reported, so a start record written after its own
       notification cannot reopen one. */
   ended: string[];
@@ -87,10 +91,10 @@ function recordTs(record: RecordLike): number {
     scan marker with this prefix that names no task. */
 const ORPHAN_SUMMARY_PREFIX = "__orphan_summary";
 
-function taskNotifications(text: string): Array<{ id: string; terminal: boolean; finished: boolean }> {
+function taskNotifications(text: string): Array<{ id: string; terminal: boolean; finished: boolean; stopped: boolean }> {
   const trimmed = text.trim();
   if (!trimmed.startsWith("<task-notification")) return [];
-  const found: Array<{ id: string; terminal: boolean; finished: boolean }> = [];
+  const found: Array<{ id: string; terminal: boolean; finished: boolean; stopped: boolean }> = [];
   for (const block of trimmed.matchAll(/<task-notification\b[^>]*>([\s\S]*?)<\/task-notification>/g)) {
     const body = block[1] ?? "";
     /* A Monitor's expiry is terminal for the watch even if the watched
@@ -98,9 +102,10 @@ function taskNotifications(text: string): Array<{ id: string; terminal: boolean;
     const terminal = /<status>\s*(?:completed|failed|killed|stopped)\s*<\/status>/i.test(body)
       || /\[Monitor expired after\s+\d+(?:\.\d+)?\s*[smh]\b/i.test(body);
     const finished = /<status>\s*(?:completed|failed)\s*<\/status>/i.test(body);
+    const stopped = /<status>\s*stopped\s*<\/status>/i.test(body);
     for (const match of body.matchAll(/<task-id>\s*([^<\s]+)\s*<\/task-id>/g)) {
       const id = match[1]!;
-      if (!id.startsWith(ORPHAN_SUMMARY_PREFIX)) found.push({ id, terminal, finished });
+      if (!id.startsWith(ORPHAN_SUMMARY_PREFIX)) found.push({ id, terminal, finished, stopped });
     }
   }
   return found;
@@ -132,10 +137,10 @@ export function backgroundTaskName(task: Pick<RunningBackgroundTask, "id" | "kin
     work a restart ended, by the names {@link verifiedBackgroundWork} gives. The
     fold reads the same sentence back as that work's end. */
 export function killedBackgroundWorkNotice(names: readonly string[], descriptions: readonly string[] = []): string {
-  return `Your turn had ended while ${KILLED_WORK_OPENING}${names.join(", ")}${KILLED_WORK_CLOSINGS[0]},`
-    + " so no completion notice will arrive. A background command was left running in place when nothing else held"
-    + " its old scope: read its output file or log, check whether its process still runs, and re-run it only if it"
-    + " ended without a result. A monitor or a scheduled wakeup ended with the process."
+  return `Your turn had ended while ${KILLED_WORK_OPENING}${names.join(", ")}${KILLED_WORK_CLOSINGS[0]}.`
+    + " A command the engine marked stopped on restart has ended and its completion notice will not arrive."
+    + " Other commands may still be running. Check each process and its output file or log before rerunning"
+    + " a command that ended without a result. Monitors and scheduled wakeups ended with the process."
     + (descriptions.length > 0 ? ` What they were: ${descriptions.join("; ")}.` : "");
 }
 
@@ -234,6 +239,10 @@ function end(ledger: BackgroundTaskLedger, id: string, ts: number, finished = fa
 export function foldBackgroundTaskRecord(ledger: BackgroundTaskLedger, record: RecordLike): BackgroundTaskLedger {
   const next: BackgroundTaskLedger = { ...ledger, running: { ...ledger.running }, taskStops: { ...ledger.taskStops } };
   const ts = recordTs(record);
+  if (next.restartStopped && (isClaudePrompt(record)
+    || record.type === "assistant" && record.isApiErrorMessage !== true && recordValue(record.message)?.model !== "<synthetic>")) {
+    delete next.restartStopped;
+  }
   if (record.type === "assistant") {
     for (const part of contentParts(record)) {
       if (part.type === "tool_use" && part.name === "ScheduleWakeup") {
@@ -302,6 +311,9 @@ export function foldBackgroundTaskRecord(ledger: BackgroundTaskLedger, record: R
   }
   const text = claudeUserText(recordValue(record.message)?.content);
   for (const notice of taskNotifications(text)) {
+    if (notice.stopped && isClaudeTranscriptOnlyTaskNotice(record) && next.running[notice.id]?.kind === "command") {
+      next.restartStopped = [...(next.restartStopped ?? []), backgroundTaskName(next.running[notice.id]!)].slice(-MAX_ENDED_IDS);
+    }
     if (notice.terminal) end(next, notice.id, ts, notice.finished);
   }
   const killed = killedBackgroundWork(text);
@@ -415,6 +427,8 @@ export function runningBackgroundTasks(
 /** Lines that can move the ledger; everything else is skipped unparsed. */
 const RELEVANT_LINE = /backgroundTaskId|task-notification|"taskId"|"task_id"|scheduledFor|"ScheduleWakeup"|No task found with ID:|background work you started was still running/i;
 const READ_CHUNK_BYTES = 1 << 20;
+/** Longer than every word RELEVANT_LINE looks for. */
+const RELEVANT_OVERLAP = 64;
 const MAX_CACHED_TRANSCRIPTS = 256;
 
 type CachedLedger = { dev: bigint; ino: bigint; offset: number; ledger: BackgroundTaskLedger };
@@ -455,7 +469,7 @@ export async function readBackgroundTaskLedger(transcriptPath: string, options: 
         continue;
       }
       for (const line of pending.subarray(0, lastNewline).toString("utf8").split("\n")) {
-        if (!RELEVANT_LINE.test(line)) continue;
+        if (!ledger.restartStopped && !RELEVANT_LINE.test(line)) continue;
         try {
           const record = JSON.parse(line) as unknown;
           if (record && typeof record === "object" && !Array.isArray(record)) ledger = foldBackgroundTaskRecord(ledger, record as RecordLike);
@@ -487,14 +501,14 @@ export async function readBackgroundTaskLedger(transcriptPath: string, options: 
     the work a transcript still holds, each named for the message that tells
     its agent the work went down with a restart. */
 export type VerifiedBackgroundWork =
-  | { state: "read"; names: string[] }
+  | { state: "read"; names: string[]; restartStopped?: string[] }
   | { state: "unreadable"; reason: string };
 
 interface PreviousBackgroundObservation { names: readonly string[]; observedAt: number }
 
 function verifiedNames(ledger: BackgroundTaskLedger, now: number, previous?: PreviousBackgroundObservation): VerifiedBackgroundWork {
   const names = new Set(pendingBackgroundTasks(ledger, now).map(backgroundTaskName));
-  if (!previous) return { state: "read", names: [...names] };
+  if (!previous) return { state: "read", names: [...names], ...(ledger.restartStopped && { restartStopped: ledger.restartStopped }) };
   for (const name of previous.names) {
     if (names.has(name)) continue;
     if (name === WAKEUP_NAME) {
@@ -523,9 +537,15 @@ interface VerifiedBackgroundRow {
   edge: Buffer;
   lastAccessMs: number;
   refusal?: string;
+  /** Inside a record longer than one read budget that has named no background
+      work so far: the last characters scanned, so a word split between two
+      reads is still seen. */
+  skipping?: string;
 }
 const verifiedVersion = (stat: fs.BigIntStats) => [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
 const INCOMPLETE_ROW_IDLE_TTL_MS = 5 * 60_000;
+const RECOVERY_PENDING = "background transcript recovery is pending";
+const RECOVERY_PENDING_CAPACITY = "background transcript recovery is pending cache capacity";
 export class VerifiedBackgroundWorkCache {
   private readonly rows = new Map<string, VerifiedBackgroundRow>();
   private readonly pending = new Map<string, Promise<void>>();
@@ -571,7 +591,7 @@ export class VerifiedBackgroundWorkCache {
             if (this.pending.has(key) || this.rows.get(key) !== row) continue;
             if (missing || nowMs - row.lastAccessMs >= INCOMPLETE_ROW_IDLE_TTL_MS) { abandoned = key; break; }
           }
-          if (!abandoned) return refused("background transcript recovery is pending cache capacity");
+          if (!abandoned) return refused(RECOVERY_PENDING_CAPACITY);
           this.rows.delete(abandoned);
         }
       }
@@ -602,15 +622,26 @@ export class VerifiedBackgroundWorkCache {
       let carry = Buffer.alloc(0);
       const buffer = Buffer.alloc(READ_CHUNK_BYTES);
       let refusal: string | undefined;
+      let skipping = cached?.skipping;
+      const oversized = "the transcript record exceeds the background read budget";
       while (offset < through && !refusal) {
         const read = await handle.read(buffer, 0, Math.min(READ_CHUNK_BYTES, through - offset), offset);
         if (read.bytesRead === 0) return refused("the transcript shrank under the read");
         offset += read.bytesRead;
-        const pending = carry.length ? Buffer.concat([carry, buffer.subarray(0, read.bytesRead)]) : buffer.subarray(0, read.bytesRead);
+        let chunk = buffer.subarray(0, read.bytesRead);
+        if (skipping !== undefined) {
+          const end = chunk.indexOf(0x0a);
+          const scanned: string = skipping + (end < 0 ? chunk : chunk.subarray(0, end)).toString("latin1");
+          if (RELEVANT_LINE.test(scanned)) { refusal = oversized; break; }
+          if (end < 0) { skipping = scanned.slice(-RELEVANT_OVERLAP); continue; }
+          skipping = undefined;
+          chunk = chunk.subarray(end + 1);
+        }
+        const pending = carry.length ? Buffer.concat([carry, chunk]) : chunk;
         const lastNewline = pending.lastIndexOf(0x0a);
         if (lastNewline < 0) { carry = Buffer.from(pending); continue; }
         for (const line of new TextDecoder("utf-8", { fatal: true }).decode(pending.subarray(0, lastNewline)).split("\n")) {
-          if (!RELEVANT_LINE.test(line)) continue;
+          if (!ledger.restartStopped && !RELEVANT_LINE.test(line)) continue;
           let record: unknown;
           try { record = JSON.parse(line); }
           catch { refusal = "the transcript holds a background work record that is not JSON"; break; }
@@ -626,8 +657,16 @@ export class VerifiedBackgroundWorkCache {
         carry = Buffer.from(pending.subarray(lastNewline + 1));
       }
       offset -= carry.length;
-      if (carry.length && through === size) refusal ??= "the transcript ends on an unterminated record";
-      if (offset === (cached?.offset ?? 0) && through < size) refusal ??= "the transcript record exceeds the background read budget";
+      if ((carry.length || skipping !== undefined) && through === size) refusal ??= "the transcript ends on an unterminated record";
+      if (offset === (cached?.offset ?? 0) && through < size && !refusal) {
+        /* One record fills the whole budget. An engine writes such records for
+           its own use (a request body with images), and one that names no
+           background work moves no ledger, whatever its length: it is scanned
+           to its end and passed over, as a short one is. */
+        const scanned = carry.toString("latin1");
+        if (RELEVANT_LINE.test(scanned)) refusal = oversized;
+        else { skipping = scanned.slice(-RELEVANT_OVERLAP); offset += carry.length; }
+      }
       const edge = Buffer.alloc(Math.min(256, offset));
       if (edge.length) {
         const read = await handle.read(edge, 0, edge.length, offset - edge.length);
@@ -635,8 +674,8 @@ export class VerifiedBackgroundWorkCache {
       }
       if (!await stable()) return refused("the transcript changed under the read");
       this.rows.delete(transcriptPath);
-      this.rows.set(transcriptPath, { version: before, offset, ledger, edge, lastAccessMs: nowMs, ...(refusal ? { refusal } : {}) });
-      return refusal ? refused(refusal) : offset < size ? refused("background transcript recovery is pending")
+      this.rows.set(transcriptPath, { version: before, offset, ledger, edge, lastAccessMs: nowMs, ...(refusal ? { refusal } : {}), ...(skipping !== undefined ? { skipping } : {}) });
+      return refusal ? refused(refusal) : offset < size ? refused(RECOVERY_PENDING)
         : verifiedNames(ledger, nowMs, previous);
     } catch (error) {
       return refused(`the transcript could not be read (${(error as NodeJS.ErrnoException).code ?? "unknown"})`);
@@ -646,4 +685,37 @@ export class VerifiedBackgroundWorkCache {
 const verifiedCache = new VerifiedBackgroundWorkCache();
 export async function verifiedBackgroundWork(transcriptPath: string, nowMs: number, previous?: PreviousBackgroundObservation): Promise<VerifiedBackgroundWork> {
   return verifiedCache.acquire(transcriptPath, nowMs, previous);
+}
+
+/** The transcript is still being folded, or waits for a cache row to fold it
+    in. Nothing is wrong with its records: reading on answers it. */
+export function backgroundRecoveryPending(work: VerifiedBackgroundWork): boolean {
+  return work.state === "unreadable" && (work.reason === RECOVERY_PENDING || work.reason === RECOVERY_PENDING_CAPACITY);
+}
+
+/* Readers that take one slice at a time can hold every row of the shared
+   cache for as long as they keep returning. A whole fold has rows of its own,
+   and gives each one up as soon as it reaches the end of the file. */
+const wholeFoldCache = new VerifiedBackgroundWorkCache();
+
+/** Folds a transcript to its end, slice by slice, within `budgetMs`. Each
+    slice keeps the cache's own read budget and gives the loop a turn before
+    the next, so a transcript of any length costs the memory and the loop time
+    one slice does. Out of budget it answers the pending refusal, and the next
+    call goes on from there. */
+export async function verifiedBackgroundWorkWhole(
+  transcriptPath: string,
+  nowMs: number,
+  options: { budgetMs?: number; assertActive?: () => void; read?: typeof verifiedBackgroundWork } = {},
+): Promise<VerifiedBackgroundWork> {
+  const read = options.read ?? ((file, at) => wholeFoldCache.acquire(file, at));
+  const until = performance.now() + (options.budgetMs ?? Infinity);
+  for (;;) {
+    const work = await read(transcriptPath, nowMs);
+    /* A full cache is another reader's to empty; waiting on it here would
+       spend the budget without folding anything. */
+    if (work.state === "read" || work.reason !== RECOVERY_PENDING || performance.now() >= until) return work;
+    await yieldToRuntime();
+    options.assertActive?.();
+  }
 }

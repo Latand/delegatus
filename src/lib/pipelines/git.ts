@@ -8,7 +8,7 @@ import { dependencyInstallFailure, prepareLockedDependencies } from "./lockedDep
 import { stateDir } from "@/lib/configDir";
 import { shortId } from "@/lib/shortIds";
 export { preparePipelineSetup } from "./setupRecipe";
-import { publicationEnvironmentFailure, publicationFailurePhase, publicationPrivacyConfigurationFault, publicationPrivacyRefusal } from "./publicationHistory";
+import { publicationEnvironmentFailure, publicationFailurePhase, publicationPrivacyCommitContent, publicationPrivacyConfigurationFault, publicationPrivacyRefusal } from "./publicationHistory";
 export { publicationFailurePhase } from "./publicationHistory";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -1954,6 +1954,76 @@ export async function publishedHistoryRefusal(pipeline: Pipeline, accepted: stri
   return null;
 }
 
+/** The reviewed replacement is one commit on the original boundary or
+ * its published base-branch successor. A squash also preserves the exact
+ * corrective tree, including only a clean integration of the new base. */
+export async function verifyPublicationRewrite(pipeline: Pipeline, accepted: string, exec: ExecPort, refused = pipeline.lastPassedCommit): Promise<PipelineGitResult> {
+  const git = withLiteralGitObjects(exec);
+  const boundaryError = { ok: false as const, error: "the refused commit and acceptedSha must share the same single published parent or lane base, or the replacement must rebase onto the advanced base branch and keep that history" };
+  if (refused === accepted || !/^[0-9a-f]{40}$/.test(refused) || !/^[0-9a-f]{40}$/.test(accepted)) return boundaryError;
+  const commits = await git("git", ["show", "-s", "--no-show-signature", "--no-notes", "--format=%H %P", refused, accepted, "--"], pipeline.worktreeDir);
+  const [refusedLine, acceptedLine] = commits.stdout.trim().split("\n");
+  const parent = refusedLine?.split(" ")[1];
+  const replacementParent = acceptedLine?.split(" ")[1];
+  if (commits.code !== 0 || !parent || !replacementParent || !/^[0-9a-f]{40}$/.test(parent) || !/^[0-9a-f]{40}$/.test(replacementParent)
+    || commits.stdout.trim() !== `${refused} ${parent}\n${accepted} ${replacementParent}`) return boundaryError;
+  const rebased = parent !== replacementParent;
+  if (rebased && (replacementParent === refused || !validBaseBranch(pipeline.baseBranch))) return boundaryError;
+  const advertised = await git("git", ["ls-remote", "--refs", "--", pipeline.delivery!.target.remote], pipeline.worktreeDir,
+    pipelineLiteralGitEnv(), { timeoutMs: parseInt(REMOTE_READ_TIMEOUT) * 1_000 });
+  if (advertised.code !== 0) return failure("checking whether the refused commit was published", advertised);
+  for (const row of advertised.stdout.trim().split("\n").filter(Boolean)) {
+    const [tip, ref, extra] = row.trim().split(/\s+/);
+    if (!/^[0-9a-f]{40}$/i.test(tip) || !ref?.startsWith("refs/") || extra) {
+      return { ok: false, error: "the remote did not return exact advertised refs for the refused commit check" };
+    }
+    const known = await git("git", ["cat-file", "-e", `${tip}^{commit}`], pipeline.worktreeDir);
+    if (known.code !== 0) {
+      const fetched = await git("git", ["fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "--",
+        pipeline.delivery!.target.remote, tip], pipeline.worktreeDir, pipelineLiteralGitEnv(),
+      { timeoutMs: parseInt(REMOTE_READ_TIMEOUT) * 1_000 });
+      if (fetched.code !== 0) return failure("fetching an advertised remote ref for the refused commit check", fetched);
+    }
+    const reachable = await git("git", ["merge-base", "--is-ancestor", refused, tip], pipeline.worktreeDir);
+    if (reachable.code === 0) return { ok: false, error: "the refused commit is already reachable from an advertised remote ref" };
+    if (reachable.code !== 1) return failure("checking remote reachability of the refused commit", reachable);
+  }
+  const remote = await readRemotePipelineBranch(pipeline, git, "checking the remote pipeline branch",
+    rebased ? `refs/heads/${pipeline.baseBranch}` : pipeline.delivery!.target.branch);
+  if (!remote.ok) return remote;
+  if (parent !== (remote.sha || (pipeline.publishedCommit ? "" : pipeline.baseRef))) return boundaryError;
+  if (rebased) {
+    // The branch can move between the advertised-ref scan and this exact read.
+    if (replacementParent !== remote.baseSha) return boundaryError;
+    const kept = await git("git", ["merge-base", "--is-ancestor", parent, replacementParent], pipeline.worktreeDir);
+    const removed = await git("git", ["merge-base", "--is-ancestor", refused, replacementParent], pipeline.worktreeDir);
+    if (kept.code !== 0 || removed.code !== 1) return boundaryError;
+  }
+  if (pipeline.publishedCommit && pipeline.publishedCommit !== parent) {
+    const recorded = await git("git", ["merge-base", "--is-ancestor", pipeline.publishedCommit, parent], pipeline.worktreeDir);
+    if (recorded.code !== 0) return { ok: false, error: "the remote parent does not preserve the lane's recorded published history" };
+  }
+  if (refused !== pipeline.lastPassedCommit) {
+    const proof = await git("git", ["show", "-s", "--no-show-signature", "--no-notes", "--format=%T %P",
+      pipeline.lastPassedCommit, accepted, "--"], pipeline.worktreeDir);
+    const [passed, replacement] = proof.stdout.trim().split("\n");
+    const tree = passed?.split(" ")[0];
+    const squashError = { ok: false as const, error: "the squash must preserve the tree of the single follow-up to the refused commit" };
+    if (proof.code !== 0 || !tree || !/^[0-9a-f]{40}$/.test(tree) || passed !== `${tree} ${refused}`) return squashError;
+    let expected = tree;
+    if (rebased) {
+      const merged = await compareStageTrees(pipeline, pipeline.lastPassedCommit, replacementParent, git);
+      if (merged.code !== 0) return squashError;
+      expected = merged.stdout.split("\0")[0]!.trim();
+    }
+    if (replacement !== `${expected} ${replacementParent}`) return squashError;
+  }
+  const checkout = await cleanPipelineCheckout(pipeline, exec, true);
+  if (!checkout.ok) return checkout;
+  if (checkout.sha !== accepted) return { ok: false, error: "the lane worktree moved during rewrite verification" };
+  return { ok: true, sha: accepted };
+}
+
 export type PipelinePublishResult = PipelinePublicationResult;
 
 /** A captured stream can end before PEM's footer. Consume an opened block
@@ -2626,6 +2696,15 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
           : hookBudgetStop(dependencyFailure ? redactPublicationOutput(executed.stdout, executed.stderr) : output);
         const place = dependencyFailure ? null : await keepPublicationRefusal(pipeline.id, { id: reservation.operationId, sha: request.acceptedSha }, output);
         const outputTail = publicationRecordText(output, { privacy: rawPhase === "privacy", place });
+        const headRefused = rawPhase === "privacy" && publicationPrivacyCommitContent(rawOutput, request.acceptedSha);
+        let refusedParent: string | undefined;
+        if (rawPhase === "privacy" && !headRefused && rawOutput.includes("commit_content:")) {
+          // Resolve the scanner's short id only against the literal parent of
+          // this immutable push, before the diagnostic tail is clipped.
+          const parents = await fencedExec("git", ["show", "-s", "--no-show-signature", "--no-notes", "--format=%P",
+            request.acceptedSha, "--"], cwd, pipelineLiteralGitEnv(), { timeoutMs: 5_000 });
+          if (parents.code === 0 && publicationPrivacyCommitContent(rawOutput, parents.stdout.trim())) refusedParent = parents.stdout.trim();
+        }
         failureEvidence = { step: dependencyFailure ? "preparing publication dependencies" : "publishing the pipeline branch",
           code: executed.code, signal: executed.signal ?? null,
           durationMs: Math.max(0, Math.round(performance.now() - started)), outputTail,
@@ -2633,6 +2712,8 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
           ...(deadlineKind === "admission" ? { admissionDeadline: true } : {}),
           ...(deadlineKind === "memory" ? { memoryAdmissionDeferred: true } : {}),
           ...(privacyConfigurationFault ? { privacyConfigurationFault: true } : {}),
+          ...(headRefused ? { privacyCommitContentRefused: true } : {}),
+          ...(refusedParent ? { privacyRefusedParent: refusedParent } : {}),
           ...(!preparingDependencies && rawPhase !== "privacy" && publicationApp403(output) ? { retryableApp403: true, observedAt: now() } : {}),
           ...(timedOut ? { timedOutMs: Number(timedOut[1]) } : {}), ...(hookStop ? { hookBudgetMs: hookStop.ms, hookStoppedCheck: hookStop.check } : {}) };
       }
@@ -2931,6 +3012,15 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
   const acceptedSha = request.acceptedSha;
   if (!/^[0-9a-f]{40}$/i.test(acceptedSha)) {
     return { ok: false, error: `the accepted pipeline revision is not an exact commit SHA: ${shortId(acceptedSha || "absent")}` };
+  }
+  const excluded = Object.values(pipeline.publicationRecovery ?? {}).filter(record => record.privacyCommitContentRefused === true)
+    .map(record => record.sha);
+  if (excluded.length) {
+    const history = await exec("git", ["rev-list", acceptedSha], pipeline.worktreeDir, pipelineLiteralGitEnv());
+    if (history.code !== 0) return failure("checking the accepted history against refused privacy commits", history);
+    const proposed = new Set(history.stdout.split(/\s+/).filter(Boolean));
+    const refused = excluded.find(sha => proposed.has(sha));
+    if (refused) return { ok: false, error: `publication refused: accepted history contains commit ${shortId(refused)} previously refused by the per-commit privacy check` };
   }
   const local = (await currentPipelineBranchHead(pipeline, exec));
   if (!local.ok) return local;
