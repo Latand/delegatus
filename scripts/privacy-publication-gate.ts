@@ -1,5 +1,5 @@
 import { withoutUnsupportedApiCredentials } from "../src/lib/environmentIsolation";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
@@ -1278,18 +1278,19 @@ function isolatedCommitGitEnvironment(): Record<string, string | undefined> {
   return { ...env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
 }
 
-function commitDiffAttributes(repository: string, commit: string, paths: Buffer, supportsSource: boolean): Buffer {
+function commitDiffAttributes(repository: string, commit: string, paths: Buffer, scratch: string | undefined): Buffer {
   const args = ["-z", "diff", "--stdin"];
-  if (supportsSource) return commitInputGit(repository, ["check-attr", "--source", commit, ...args], undefined, paths);
+  if (!scratch) return commitInputGit(repository, ["check-attr", "--source", commit, ...args], undefined, paths);
 
-  // Git 2.39 reads historical attributes through --cached. Build the index
-  // in a scratch repository to keep index writes and hooks isolated.
-  const scratch = mkdtempSync(join(tmpdir(), "llv-privacy-index-"));
-  try {
-    const snapshot = join(scratch, "repository");
-    const index = join(scratch, "index");
-    const snapshotEnv = isolatedCommitGitEnvironment();
+  // Git 2.39 reads historical attributes through --cached. Share only the
+  // isolated bare repository. Each tree gets its own fresh, complete index.
+  const snapshot = join(scratch, "repository");
+  const index = join(scratch, commit);
+  const snapshotEnv = isolatedCommitGitEnvironment();
+  if (!existsSync(snapshot)) {
     commitInputGit(scratch, ["clone", "--quiet", "--bare", "--shared", "--template=", "--", repository, snapshot], snapshotEnv);
+  }
+  try {
     commitInputGit(snapshot, ["read-tree", "--no-sparse-checkout", "--no-recurse-submodules", commit], { ...snapshotEnv, GIT_INDEX_FILE: index });
     // Attribute precedence outside the tree remains that of the inspection repository.
     const attributeEnv = { ...withoutUnsupportedApiCredentials(process.env), GIT_ATTR_SOURCE: undefined, GIT_INDEX_FILE: index };
@@ -1297,7 +1298,7 @@ function commitDiffAttributes(repository: string, commit: string, paths: Buffer,
     // checkout even when the scratch index contains the complete tree.
     return commitInputGit(repository, ["-c", "core.sparseCheckout=false", "check-attr", "--cached", ...args], attributeEnv, paths);
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    rmSync(index, { force: true });
   }
 }
 
@@ -1339,15 +1340,146 @@ type CommitInput = { commit: string; path: string; blob: string } & (
   | { kind: "blob" | "unsafe" }
 );
 
+type CommitChange = {
+  path: string;
+  blob: string;
+  oldBlob?: string;
+  raw: string;
+  kind: "unsafe" | "transition" | "binary" | "inspect";
+};
+
+function blobSizes(repository: string, changes: CommitChange[]): Map<string, number> {
+  const ids = new Set<string>();
+  for (const change of changes) {
+    if (change.kind === "unsafe") continue;
+    ids.add(change.blob);
+    if (change.oldBlob) ids.add(change.oldBlob);
+  }
+  const sizes = new Map<string, number>();
+  if (!ids.size) return sizes;
+  const rows = commitInputGit(repository, ["cat-file", "--batch-check"], undefined, Buffer.from([...ids].join("\n") + "\n"))
+    .toString().split("\n");
+  if (rows.pop() !== "" || rows.length !== ids.size) throw new Error("invalid size count");
+  let index = 0;
+  for (const id of ids) {
+    const row = rows[index++];
+    // Defer a missing object to its place in the scan. Earlier findings must
+    // survive, and an old blob is only needed if we actually diff the path.
+    if (row === `${id} missing`) continue;
+    const match = /^([a-f0-9]{40}) blob (0|[1-9]\d*)$/.exec(row);
+    if (!match || match[1] !== id || !Number.isSafeInteger(Number(match[2]))) throw new Error("invalid blob size");
+    sizes.set(id, Number(match[2]));
+  }
+  return sizes;
+}
+
+function classifyBlobs(repository: string, ids: Set<string>, sizes: Map<string, number>, binary: Map<string, boolean>) {
+  if (!ids.size) return;
+  const output = commitInputGit(repository, ["cat-file", "--batch"], undefined, Buffer.from([...ids].join("\n") + "\n"));
+  let cursor = 0;
+  for (const id of ids) {
+    const size = sizes.get(id)!;
+    const header = Buffer.from(`${id} blob ${size}\n`);
+    if (!output.subarray(cursor, cursor + header.length).equals(header)) throw new Error("invalid blob header");
+    cursor += header.length;
+    const bytes = output.subarray(cursor, cursor + size);
+    cursor += size;
+    if (output[cursor++] !== 10) throw new Error("incomplete blob");
+    let detected = signatureMediaKind(bytes) !== undefined || bytes.some(byte => byte < 32 && ![9, 10, 13].includes(byte));
+    if (!detected) {
+      try { new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { detected = true; }
+    }
+    binary.set(id, detected);
+  }
+  if (cursor !== output.length) throw new Error("trailing blob data");
+}
+
+const patchOptions = ["diff-tree", "--root", "--no-commit-id", "--no-renames", "-r",
+  "--no-ext-diff", "--no-textconv", "--no-color", "--text", "--unified=3", "-p"];
+
+function commitPatches(repository: string, endpoints: string[], text: CommitChange[]): Buffer[] | undefined {
+  if (text.length < 2) return;
+  const output = commitInputGit(repository, [...patchOptions, "--raw", "--no-abbrev", "-z", ...endpoints, "--",
+    ...text.map(change => change.path)]);
+  // Git emits a NUL-delimited raw list before the patches, in patch order.
+  // Never unquote a displayed filename. A literal path can also select old
+  // descendants when a directory becomes a file. Replay such paths singly.
+  const prefix = Buffer.from(text.map(change => `${change.raw}\0${change.path}\0`).join("") + "\0");
+  if (!output.subarray(0, prefix.length).equals(prefix)) return;
+  let start = prefix.length;
+  const patches: Buffer[] = [];
+  // Every hunk body line has a leading marker. Only LF begins a new Git
+  // record, even when the file contains CR or Unicode line separators.
+  const marker = Buffer.from("diff --git ");
+  while (start < output.length) {
+    if (!output.subarray(start, start + marker.length).equals(marker)) return;
+    const next = output.indexOf("\ndiff --git ", start);
+    const end = next < 0 ? output.length : next + 1;
+    patches.push(output.subarray(start, end));
+    start = end;
+  }
+  return patches.length === text.length ? patches : undefined;
+}
+
+function* readChanges(repository: string, commit: string, endpoints: string[], changes: CommitChange[],
+  binary: Map<string, boolean>): Generator<CommitInput> {
+  const sizes = blobSizes(repository, changes);
+  for (let start = 0; start < changes.length;) {
+    // Limit both sides of each patch, counting copies separately. A single
+    // large path still has the same size policy as the single-path reader.
+    let end = start, bytes = 0, pathBytes = 0;
+    const ids = new Set<string>();
+    while (end < changes.length) {
+      const { kind, blob, oldBlob, path } = changes[end];
+      const size = kind === "unsafe" ? 0 : sizes.get(blob) ?? Infinity;
+      bytes += size + (oldBlob ? sizes.get(oldBlob) ?? Infinity : 0);
+      pathBytes += Buffer.byteLength(path) + 1;
+      if (end > start && (bytes > 4 * 1024 * 1024 || pathBytes > 16 * 1024)) break;
+      if (size > maxPublicationBytes) throw new Error("commit blob unavailable or too large");
+      if (kind === "inspect" && !binary.has(blob)) ids.add(blob);
+      end++;
+    }
+    classifyBlobs(repository, ids, sizes, binary);
+    const batch = changes.slice(start, end);
+    // Apply attribute promotions in traversal order. A later copy marked
+    // -diff must not retroactively change the hunks of an earlier path.
+    const text = batch.filter(({ kind, blob }) => {
+      if (kind === "binary") binary.set(blob, true);
+      return kind === "inspect" && !binary.get(blob);
+    });
+    const patches = commitPatches(repository, endpoints, text);
+    let index = 0;
+    for (const change of batch) {
+      const { path, blob, kind } = change;
+      const input = { commit, path, blob };
+      if (change !== text[index]) {
+        yield { ...input, kind: kind === "unsafe" ? "unsafe" : "blob" };
+        continue;
+      }
+      const patch = patches?.[index] ?? commitInputGit(repository, [...patchOptions, ...endpoints, "--", path]);
+      index++;
+      yield { ...input, kind: "text", hunks: addedHunks(new TextDecoder("utf-8", { fatal: true }).decode(patch)) };
+    }
+    start = end;
+  }
+}
+
 /** Read immutable commit objects. Checkout, index and untracked bytes cannot enter this selection. */
 export function* commitInputs(repository: string, base: string): Generator<CommitInput> {
   const commits = commitInputGit(repository, ["rev-list", "--parents", `${base}..HEAD`]).toString().trim();
   if (!commits) return;
   const help = spawnCommitInputGit(repository, ["check-attr", "-h"]);
   const supportsSource = /(?:^|\s)--source[ =]/m.test(help.stdout.toString() + help.stderr.toString());
-  // Only successful size checks enter this map. Retain the classification,
-  // never the blob bytes. Path attributes can still promote text to binary.
-  const blobs = new Map<string, { binary?: boolean }>();
+  const scratch = supportsSource ? undefined : mkdtempSync(join(tmpdir(), "llv-privacy-index-"));
+  try {
+    yield* readCommitRange(repository, commits, scratch);
+  } finally {
+    if (scratch) rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+function* readCommitRange(repository: string, commits: string, scratch: string | undefined): Generator<CommitInput> {
+  const binary = new Map<string, boolean>();
   for (const row of commits.split("\n")) {
     const [commit, ...parents] = row.split(" ");
     if (![commit, ...parents].every(hash => COMMIT_HASH.test(hash))) throw new Error("invalid commit input");
@@ -1370,7 +1502,7 @@ export function* commitInputs(repository: string, base: string): Generator<Commi
     if (raw.pop() !== "") throw new Error("unframed commit paths");
     if (raw.length === 0) continue;
     const paths = raw.filter((path, index) => index % 2 === 1 && (!mergePaths || mergePaths.has(path)));
-    const attributeOutput = commitDiffAttributes(repository, commit, Buffer.from(paths.map(path => `${path}\0`).join("")), supportsSource)
+    const attributeOutput = commitDiffAttributes(repository, commit, Buffer.from(paths.map(path => `${path}\0`).join("")), scratch)
       .toString().split("\0");
     if (attributeOutput.pop() !== "" || attributeOutput.length % 3 !== 0) throw new Error("invalid commit attributes");
     const diffAttributes = new Map<string, string>();
@@ -1378,6 +1510,7 @@ export function* commitInputs(repository: string, base: string): Generator<Commi
       if (attributeOutput[index + 1] !== "diff") throw new Error("invalid commit attribute name");
       diffAttributes.set(attributeOutput[index], attributeOutput[index + 2]);
     }
+    const changes: CommitChange[] = [];
     for (let index = 0; index < raw.length; index += 2) {
       const metadata = /^:(\d{6}) (\d{6}) ([a-f0-9]{40}) ([a-f0-9]{40}) [AMDT]$/.exec(raw[index]);
       const path = raw[index + 1];
@@ -1385,33 +1518,17 @@ export function* commitInputs(repository: string, base: string): Generator<Commi
       if (mergePaths && !mergePaths.has(path)) continue;
       const [, oldMode, mode, oldBlob, blob] = metadata;
       if (mode === "000000") continue;
-      const input = { commit, path, blob };
-      if (mode !== "100644" && mode !== "100755") { yield { ...input, kind: "unsafe" }; continue; }
+      const regular = mode === "100644" || mode === "100755";
       const oldWasRegular = oldMode === "100644" || oldMode === "100755";
-      const changedFromNonRegular = oldMode !== "000000" && !oldWasRegular;
-      if (oldBlob === blob && oldWasRegular) continue;
-      let checked = blobs.get(blob);
-      if (!checked) {
-        const size = Number(commitInputGit(repository, ["cat-file", "-s", blob]).toString().trim());
-        if (!Number.isSafeInteger(size) || size < 0 || size > maxPublicationBytes) throw new Error("commit blob too large");
-        checked = {};
-        blobs.set(blob, checked);
-      }
-      // A symlink blob stores its target as bytes. Materializing those same
-      // bytes as a regular file publishes content the old-side diff omits.
-      if (changedFromNonRegular) { yield { ...input, kind: "blob" }; continue; }
-      if (diffAttributes.get(path) === "unset" || extensionMediaKind(path) !== undefined) checked.binary = true;
-      if (checked.binary === undefined) {
-        const bytes = commitInputGit(repository, ["cat-file", "blob", blob]);
-        checked.binary = signatureMediaKind(bytes) !== undefined || bytes.some(byte => byte < 32 && ![9, 10, 13].includes(byte));
-        if (!checked.binary) {
-          try { new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { checked.binary = true; }
-        }
-      }
-      if (checked.binary) { yield { ...input, kind: "blob" }; continue; }
-      const patch = commitInputGit(repository, ["diff-tree", "--root", "--no-commit-id", "--no-renames", "-r",
-        "--no-ext-diff", "--no-textconv", "--no-color", "--text", "--unified=3", "-p", ...endpoints, "--", path]);
-      yield { ...input, kind: "text", hunks: addedHunks(new TextDecoder("utf-8", { fatal: true }).decode(patch)) };
+      if (regular && oldWasRegular && oldBlob === blob) continue;
+      // A symlink target materialized as a regular file needs a full scan,
+      // even when the blob is unchanged. Do not promote its other copies.
+      const kind = !regular ? "unsafe" : oldMode !== "000000" && !oldWasRegular ? "transition"
+        : diffAttributes.get(path) === "unset" || extensionMediaKind(path) !== undefined ? "binary" : "inspect";
+      changes.push({ path, blob, oldBlob: oldWasRegular && kind === "inspect" ? oldBlob : undefined, raw: raw[index], kind });
+    }
+    for (let index = 0; index < changes.length; index += 128) {
+      yield* readChanges(repository, commit, endpoints, changes.slice(index, index + 128), binary);
     }
   }
 }
