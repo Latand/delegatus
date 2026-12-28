@@ -1,3 +1,4 @@
+import { ownerContextReference, readOwnerContext } from "@/lib/externalRelay/ownerContext";
 import { createHash } from "node:crypto";
 import { hostControlFactsFromHealth, sameHostControlRoute, type HostControlFacts } from "@/lib/agentState/control";
 import { DELIVERY_ATTEMPT_LIMIT } from "@/lib/accounts/migration/contracts";
@@ -147,7 +148,7 @@ export interface StructuredDeliveryQueuePort {
       which is exactly when it has to be honoured. */
   settled?(operationId: string): boolean | Promise<boolean>;
   /** Synchronous live cutoff at the engine call, after all journal/health waits. */
-  authorizeDispatch?(operationId: string, conversationId: string, origin?: MessageOrigin, opensTurn?: boolean): void;
+  authorizeDispatch?(operationId: string, conversationId: string, origin?: MessageOrigin, opensTurn?: boolean, contextDirectory?: string): void;
   /** Whether this input may run on the host's current Telegram connector:
       `restart` needs a host started without it, `refused` ends the input. */
   telegramFence?(conversationId: string, origin?: MessageOrigin): "restart" | "refused" | null;
@@ -2193,7 +2194,7 @@ export class StructuredDeliveryQueue {
     const readHold = () => conversationId ? this.port.switchHold?.(conversationId) ?? null : null;
     let hold = readHold();
     const canCoalesce = (effect: DeliveryEffect): boolean => {
-      if (effect.kind !== "send" || urgentSeatSend(effect)) return false;
+      if (effect.kind !== "send" || urgentSeatSend(effect) || ownerContextReference(effect.operationId, effect.content.text)) return false;
       const host = this.resolveHost(effect.conversationId);
       return !effect.operationId.startsWith(CHECKOUT_MERGER_OPERATION_PREFIX) && !effect.onlyIfIdle && (effect.turnId === undefined || effect.turnId === null)
         && ["queue", "steer-or-queue", "interrupt-active"].includes(effect.policy ?? "")
@@ -3164,6 +3165,7 @@ export class StructuredDeliveryQueue {
         assertOwner();
         this.assertHostRoute(host, health, { retryTurnChange, deferOnAttentionChange });
       };
+      const context = ownerContextReference(effect.operationId, effect.content.text);
       const authorize = () => {
         recoveryGuard?.();
         assertCurrent();
@@ -3179,7 +3181,7 @@ export class StructuredDeliveryQueue {
         if (effect.roleMemoryRevision && roleMemoryRevisionToken() !== effect.roleMemoryRevision) {
           throw new RoleMemoryRefusal("LESSON_PRIVACY_UNAVAILABLE", ROLE_MEMORY_CHANGED_MESSAGE);
         }
-        this.port.authorizeDispatch?.(effect.operationId, effect.conversationId, effect.origin, health.idle);
+        this.port.authorizeDispatch?.(effect.operationId, effect.conversationId, effect.origin, health.idle, context?.directory);
       };
       if (canCoalesce(effect)) {
         try { authorize(); }
@@ -3207,6 +3209,17 @@ export class StructuredDeliveryQueue {
         // Consume before entering the host. A read retry, thrown result or
         // later queued retry must establish its own canonical evidence.
         this.firstDispatches.delete(effect.operationId);
+        if (context) {
+          // Resolve only the run bound to this launch or continuation.
+          // sendWithReadRetry rechecks authority after the read and at write.
+          if (!this.port.authorizeDispatch || steersIntoTurn || entry.images?.length)
+            throw new StructuredSendRefusedError("invalid owner context delivery");
+          authorize();
+          const input = await readEvidenceWithin(() => withViewerOperation("external-relay.owner-history",
+            () => readOwnerContext(context)), 5000);
+          if (!input.readable) throw new StructuredSendRefusedError("owner context unavailable");
+          Object.assign(entry, input.value, { expandedOwnerContext: true });
+        }
         if (steersIntoTurn && host.steer) {
           authorize();
           const outcome = await host.steer(entry, firstDispatch, authorize);

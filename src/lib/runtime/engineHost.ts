@@ -49,6 +49,8 @@ export interface QueueEntry {
   /** Broker-local observation for this attempt; excluded from durable identity
       and public command parsing. A moved turn refuses the unwritten attempt. */
   attemptTurnId?: string | null;
+  /** Set only at dispatch after verifying a relay file against its envelope. */
+  expandedOwnerContext?: boolean;
   /** Per-turn runtime settings snapshotted on the durable send effect (issue
       #390 §10). A host applies what its protocol can honor and ignores the
       rest; absent = the host's own configuration, exactly as before. */

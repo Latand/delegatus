@@ -1563,7 +1563,7 @@ export async function bindStructuredDeliveryQueue(
         const engine = registry.conversation(conversationId as ViewerConversationId)?.engine;
         if (engine && generation) await releaseStructuredDeliveryHost({ engine, sessionId: generation.id }, host);
       },
-      authorizeDispatch: (operationId: string, conversationId: string, origin, opensTurn) => {
+      authorizeDispatch: (operationId: string, conversationId: string, origin, opensTurn, contextDirectory) => {
         assertTelegramFence(conversationId, origin);
         if (origin?.urgent && !urgentSeatRecipient(registry, origin.conversationId, conversationId))
           throw new StructuredSendRefusedError("urgent_seat_required");
@@ -1583,7 +1583,7 @@ export async function bindStructuredDeliveryQueue(
         authorizeAccountDispatch(conversationId, operationId);
         const clientMessageId = origin?.kind === "agent" && origin.role === "owner-relay"
           ? registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId]?.clientMessageId ?? undefined : undefined;
-        if (!ownerRelayOperationAuthorized(operationId, conversationId, clientMessageId))
+        if (!ownerRelayOperationAuthorized(operationId, conversationId, clientMessageId, contextDirectory))
           throw new StructuredSendRefusedError(isLegatusHandoffKey(clientMessageId ?? operationId)
             ? LEGATUS_HANDOFF_REVOKED : "owner relay continuation authorization revoked");
         if (operationId.startsWith("spawn_message_")) {
@@ -1592,7 +1592,8 @@ export async function bindStructuredDeliveryQueue(
             try { assertProjectStartLaunch(receipt, registry); }
             catch { throw new StructuredSendRefusedError("project start launch authority changed"); }
           }
-          if (!ownerRelaySpawnAuthorized(receipt?.clientAttemptId))
+          if (contextDirectory !== undefined && receipt?.conversationId !== conversationId
+            || !ownerRelaySpawnAuthorized(receipt?.clientAttemptId, contextDirectory))
             throw new StructuredSendRefusedError("owner relay first prompt authorization revoked");
         }
         recordTelegramTurn(conversationId, origin, opensTurn);

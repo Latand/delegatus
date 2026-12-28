@@ -1143,9 +1143,10 @@ test("Codex and Claude continuation readers skip one oversized record without lo
       const oldAnswer = engine === "codex"
         ? { timestamp: "2026-10-17T11:59:59Z", payload: { type: "agent_message", message: "Old answer" } }
         : { type: "assistant", timestamp: "2026-10-17T11:59:59Z", message: { content: [{ type: "text", text: "Old answer" }] } };
+      const expanded = "<owner_request>\n{}\n</owner_request>\n" + "x".repeat(1100000);
       const deliveredUser = engine === "codex"
-        ? { timestamp: at, payload: { type: "message", role: "user", content: [{ type: "input_text", text: "new request" }] } }
-        : { type: "user", timestamp: at, message: { content: [{ type: "text", text: "new request" }] } };
+        ? { timestamp: at, payload: { type: "message", role: "user", content: [{ type: "input_text", text: expanded }] } }
+        : { type: "user", timestamp: at, message: { content: [{ type: "text", text: expanded }] } };
       const oversized = engine === "codex"
         ? { timestamp: "2026-10-17T12:00:00.500Z", payload: { type: "tool_output", message: "x".repeat(2 * 1024 * 1024) } }
         : { type: "user", timestamp: "2026-10-17T12:00:00.500Z", message: { content: [{ type: "tool_result", content: "x".repeat(2 * 1024 * 1024) }] } };
@@ -1242,7 +1243,7 @@ test("continuation redaction change tracks selected reply contents only", async 
 });
 
 test("queued owner continuation authority is bound to its durable operation and conversation", async () => {
-  const { ownerRelayOperationAuthorized } = await import("./ownerAuthority");
+  const { ownerRelayOperationAuthorized, ownerRelaySpawnAuthorized } = await import("./ownerAuthority");
   const { procBackend } = await import("@/lib/proc");
   const previous = process.env.LLV_STATE_DIR;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-operation-authority-"));
@@ -1264,6 +1265,11 @@ test("queued owner continuation authority is bound to its durable operation and 
       runDir: root, startedAt: relay.pairedAt, conversationId: "conversation_pinned",
       ownerTurn: { clientAttemptId: `relay-owner-${requestId}`, continuation: { operationId } } });
     expect(ownerRelayOperationAuthorized(operationId, "conversation_pinned")).toBe(true);
+    expect(ownerRelayOperationAuthorized(operationId, "conversation_pinned", operationId, root)).toBe(true);
+    expect(ownerRelaySpawnAuthorized(operationId, root)).toBe(true);
+    expect(ownerRelayOperationAuthorized(operationId, "conversation_pinned", operationId, root + "-other")).toBe(false);
+    expect(ownerRelaySpawnAuthorized(operationId, root + "-other")).toBe(false);
+    expect(ownerRelaySpawnAuthorized("unrelated", root)).toBe(false);
     expect(ownerRelayOperationAuthorized(operationId, "conversation_other")).toBe(false);
     updateRelayStore(store => ({ ...store, relays: [{ ...relay, targets: [{ ...target, ownerTier: false }] }] }));
     expect(ownerRelayOperationAuthorized(operationId, "conversation_pinned")).toBe(false);

@@ -1,3 +1,4 @@
+import { mentionsOwnerContext } from "./ownerContext";
 import type { createToolResultMedia } from "./toolResultMedia";
 import type { LocalAttachment } from "./answerV2";
 import type { OwnerMediaSource } from "./attachments";
@@ -63,6 +64,8 @@ export async function relayAnswerOp(conversationId:string,args:unknown) {
   }
   const mediaSources: OwnerMediaSource[] = [];
   const refs: LocalAttachment[] = (value.attachments??[]).map(ref=>{
+    if ([ref.path, ref.filename].some(value => value && mentionsOwnerContext(value)))
+      throw new ExternalRelayError("invalid_answer_parts");
     const caption=scrub(ref.caption??"");
     if(ref.media_ref !== undefined) {
       if(!caps.media) throw new ExternalRelayError("media_not_negotiated");
