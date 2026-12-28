@@ -32,12 +32,13 @@ const FILES_RESPONSE_WORKER_STDERR_MAX_BYTES = 4 * 1024;
 // build includes allocator headroom; cache hits can legitimately avoid builds
 // for minutes. Neither observation is evidence that the worker failed.
 
-export type FilesResponseRepresentation = {
+export type FilesResponseRepresentation = import("@/app/api/files/response").FilesBuildTiming & {
   stateWrites?: StateWriteHealth;
   stateDataWrites?: StateWriteHealth;
   body: string;
   /** The same body as gzip. Absent when the build repeated the parent's base. */
   gzip?: Uint8Array;
+  gzipMs?: string;
   contentType: string;
   etag: string;
   timing: string;
@@ -118,6 +119,7 @@ function representation(value: unknown): FilesResponseWorkerWireRepresentation |
   if (!record(value)
     || typeof value.bodyFile !== "string"
     || (value.gzipFile !== undefined && typeof value.gzipFile !== "string")
+    || ["storesMs", "assembleMs", "jsonMs", "gzipMs"].some(key => value[key] !== undefined && typeof value[key] !== "string")
     || typeof value.contentType !== "string"
     || typeof value.etag !== "string"
     || typeof value.timing !== "string"

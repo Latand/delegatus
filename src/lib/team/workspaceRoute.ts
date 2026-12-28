@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 
+import { sizedJson } from "@/lib/http/gzipResponse";
 import { tokensMatch } from "@/lib/authToken";
 import { agentCapabilityClaim, internalServiceClaim } from "@/lib/agent/callerClaims";
 import { composerUploadOwner } from "@/lib/composerUploads";
@@ -21,18 +22,22 @@ type Scope = ReturnType<typeof workspaceScope>;
 type Context = { params?: Promise<Record<string, string>> };
 
 export function workspaceDenied(check = "route-target"): NextResponse<never> {
-  return NextResponse.json({ error: `workspace access denied (${check})`, code: "workspace_forbidden", check }, { status: 403 }) as NextResponse<never>;
+  const body = { error: `workspace access denied (${check})`, code: "workspace_forbidden", check };
+  return sizedJson(NextResponse.json(body, { status: 403 }), body) as NextResponse<never>;
 }
 
 /** Read the cookie directly: a member's bearer header never upgrades their role. */
-export function requestWorkspaceScope(request: Request): Scope | null {
+export function requestWorkspaceScope(request: Request, onAgent?: () => void): Scope | null {
   const store = existingTeamStore();
   if (!store?.hasActiveOwner()) {
-    if (agentCapabilityClaim(request) === "valid" && conversationWorkspacePrincipal((id: string) => agentRegistry().conversation(id as `conversation_${string}`), callerConversationId(request), store))
+    const agent = agentCapabilityClaim(request) === "valid";
+    if (agent) onAgent?.();
+    if (agent && conversationWorkspacePrincipal((id: string) => agentRegistry().conversation(id as `conversation_${string}`), callerConversationId(request), store))
       throw new WorkspaceRefusal("workspace authority is unavailable");
     return null;
   }
   if (agentCapabilityClaim(request) === "valid") {
+    onAgent?.();
     const principal = conversationWorkspacePrincipal((id: string) => agentRegistry().conversation(id as `conversation_${string}`), callerConversationId(request), store);
     if (!principal) return null;
     const scope = workspaceScope(store, principal.memberId);
@@ -350,19 +355,23 @@ export function filterWorkspaceRows<T extends { project?: string | null }>(scope
 
 /** Preserve the handler's signature and its existing test seams. The solo
  * fast path stays synchronous for synchronous handlers. */
-export function workspaceRoute<F extends (...args: never[]) => unknown>(route: string, handler: F, collection = false): F {
+export function workspaceRoute<F extends (...args: never[]) => unknown>(route: string, handler: F, collection = false,
+  onCaller?: (caller: "agent" | "member" | "owner", context: Parameters<F>[1]) => void,
+): F {
   const invoke = handler as unknown as (...args: unknown[]) => Response | Promise<Response>;
   const wrapped = (request: Request, ...args: unknown[]): Response | Promise<Response> => {
     let scope: Scope | null;
-    try { scope = requestWorkspaceScope(request); }
+    let agent = false;
+    try { scope = requestWorkspaceScope(request, onCaller && (() => { agent = true; })); }
     catch { return unavailable(); }
+    if (agent || !scope || scope.memberId) onCaller?.(agent ? "agent" : scope && !scope.owner ? "member" : "owner", args[0] as Parameters<F>[1]);
     // Only this exact read includes the owner/solo fast paths in the fence.
     // Capture before params, module loading or queue IO can yield authority.
     if (route === "/api/pipelines/[id]" && ["GET", "HEAD"].includes(request.method)) {
       const before = scopeSignature(scope);
       return (async () => {
         try {
-          if (scope && !scope.memberId) return NextResponse.json({ error: "sign in required", code: MEMBER_REQUIRED_CODE }, { status: 401 });
+          if (scope && !scope.memberId) return signInRequired();
           const projects = await targetProjects(route, request, args[0] as Context | undefined);
           const current = requestWorkspaceScope(request);
           if (before !== scopeSignature(current) || (current && !current.owner
@@ -379,7 +388,7 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
     }
     if (!scope || scope.owner) return invoke(request, ...args);
     // A request without a live session gets the team gate's sign-in refusal.
-    if (!scope.memberId) return NextResponse.json({ error: "sign in required", code: MEMBER_REQUIRED_CODE }, { status: 401 });
+    if (!scope.memberId) return signInRequired();
     return (async () => {
       let projects: (string | null)[];
       const read = ["GET", "HEAD"].includes(request.method) || ["/api/logs", "/api/attention/needs-you", "/api/prototype-reviews/read", "/api/secret-requests/read", "/api/spawn/validate", "/api/recorded-check"].includes(route);
@@ -422,8 +431,14 @@ function scopeSignature(scope: Scope | null): string {
   return JSON.stringify(scope ? [scope.memberId, scope.owner, scope.workspaces.map(workspace => workspace.id), scope.projectFilter] : null);
 }
 
+function signInRequired() {
+  const body = { error: "sign in required", code: MEMBER_REQUIRED_CODE };
+  return sizedJson(NextResponse.json(body, { status: 401 }), body);
+}
+
 function unavailable(): NextResponse {
-  return NextResponse.json({ error: "workspace authorization unavailable", code: "team_store_unavailable" }, { status: 503 });
+  const body = { error: "workspace authorization unavailable", code: "team_store_unavailable" };
+  return sizedJson(NextResponse.json(body, { status: 503 }), body);
 }
 
 export class WorkspaceRefusal extends Error {}

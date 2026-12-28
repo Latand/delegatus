@@ -1,3 +1,5 @@
+import { BOARD_PROTOCOL_HEADER } from "@/lib/boardDelta";
+import { timedFiles } from "@/lib/filesTiming";
 import { readAttentionDismissals } from "@/lib/attention/dismissals";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
@@ -210,7 +212,7 @@ const { controllerFileScan } = await import("@/lib/pipelines/controller");
 const { buildResourceSnapshot, lastResourceTargetRefs, noteSessionTargets, readResourceFileSnapshot } = await import("@/lib/resources");
 // The HTTP adapter supplies Next after(); these direct handler tests own its
 // completion scheduler. Compiled HTTP and browser replays exercise the adapter.
-const { GET, prepareBoardSummary, operatorBoardRepresentation, setFilesProjectionCoalescingForTests,
+const { GET, rememberProjection, prepareBoardSummary, operatorBoardRepresentation, setFilesProjectionCoalescingForTests,
   FILES_PROJECTION_REGISTRY_FLOOR_IDLE_MS, FILES_PROJECTION_REGISTRY_FLOOR_VISIBLE_MS, FILES_PROJECTION_UNREAD_STATE_COLLECTIONS } = await import("./operatorProjection");
 const { FILES_BUILT_HEADER, parseFilesBuilt } = await import("@/lib/filesBuilt");
 const { buildFilesResponse, consolidateProjectCatalogByRepository } = await import("./response");
@@ -5308,6 +5310,33 @@ test("a failed bootstrap refinement leaves saved bytes available for a later ret
   } finally { clock.mockRestore(); }
 });
 
+test("both list views separate mixed store reads and the encoder without changing header marks", async () => {
+  let at = 0;
+  const time = spyOn(performance, "now").mockImplementation(() => at);
+  const registry = agentRegistry(), diagnostics = registry.storageDiagnostics.bind(registry);
+  const probe = spyOn(registry, "storageDiagnostics").mockImplementation(() => { at += 300; return diagnostics(); });
+  setFilesResponseDependenciesForTests({
+    loadWorkflows: () => { at += 60; return []; },
+    loadPipelinesForProjection: () => { at += 700; return []; },
+    loadArchivedPipelinesForOwnership: () => { at += 40; return []; },
+    filterWorkflowsForFileScan: () => { at += 20; return []; },
+  });
+  try {
+    for (const suffix of ["", "?view=summary"]) {
+      const buildTiming = {};
+      const response = await buildFilesResponse(new Request("http://localhost/api/files" + suffix), {
+        buildTiming,
+        listFilesWithProjectCatalog: async () => ({ files: [], projectCatalog: [], complete: true }),
+        encode: data => { at += 10; return { body: JSON.stringify(data), etag: '"list"' }; },
+      });
+      expect(buildTiming).toEqual({ storesMs: "1100.0", assembleMs: "20.0", jsonMs: "10.0" });
+      const marks = response.headers.get("server-timing");
+      expect(marks).toContain("files-role-titles;dur=820.0");
+      expect(marks).toContain(suffix ? "files-json;dur=10.0" : "files-json;dur=310.0");
+    }
+  } finally { probe.mockRestore(); time.mockRestore(); }
+});
+
 /* A refused cold scope: the projection queue holds one build that has not
    finished, so the next scope waits past its bound or finds the queue full.
    The queue runs on a clock and a deadline timer the test owns: a request waits
@@ -5349,8 +5378,8 @@ describe("a cold scope the projection queue refuses", () => {
     return work;
   };
   /** The deadline of every build still waiting passes. */
-  const expireWaiting = () => {
-    clock += HELD_QUEUE_WAIT_MS + 1;
+  const expireWaiting = (elapsed = HELD_QUEUE_WAIT_MS + 1) => {
+    clock += elapsed;
     for (const entry of armed.filter((candidate) => !candidate.cancelled)) {
       entry.cancelled = true;
       entry.callback();
@@ -5405,11 +5434,107 @@ describe("a cold scope the projection queue refuses", () => {
     await stopTestWorker();
   });
 
+  let restoreClock: (() => void) | undefined;
+  afterEach(() => { restoreClock?.(); restoreClock = undefined; });
+  function measuredRead() {
+    if (!restoreClock) {
+      const time = spyOn(performance, "now").mockImplementation(() => clock);
+      restoreClock = () => time.mockRestore();
+    }
+    const lines: string[] = [];
+    const read = timedFiles((req, timing) => GET(req, undefined, timing), {
+      enqueue: line => lines.push(line), dropped: () => 0,
+    });
+    return { read, result: () => {
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).not.toContain("cold-one");
+      return JSON.parse(lines[0]!.slice("[files timing] ".length));
+    } };
+  }
+
+  test("a stale body handed over after its background refresh expires has no queue wait", async () => {
+    const queue = holdQueue({ maxDepth: 4 });
+    const body = JSON.stringify({ files: [], padding: "x".repeat(4096) });
+    rememberProjection(JSON.stringify([null, "summary"]), "older", {
+      body, gzip: Bun.gzipSync(body), etag: '"old"', timing: "", contentType: "application/json",
+    });
+    const { read, result } = measuredRead();
+    const response = await read(new Request("http://localhost/api/files?view=summary&project=private", {
+      headers: { "if-none-match": '"different"', "accept-encoding": "gzip" },
+    }));
+    expect(response.headers.get("x-llv-files-projection-cache")).toBe("stale");
+    expect(queue.diagnostics().waiting).toBe(1);
+    expireWaiting();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(queue.diagnostics().expired).toBe(1);
+    expect(await response.text()).toBe(body);
+    expect(result()).toMatchObject({ status: 200, saved: true, readyMs: 0, queueMs: null, restMs: 0, bodyMs: 30001 });
+  });
+
+  test("each queued reader stops its own clock on abort even if the build expires later", async () => {
+    holdQueue({ maxDepth: 4 });
+    const initial = measuredRead(), joined = measuredRead();
+    const a = new AbortController(), b = new AbortController();
+    const url = pinnedUrl("/sessions/cold-one.jsonl");
+    const first = request(initial.read(new Request(url, { signal: a.signal })));
+    await queued(2);
+    clock = 500;
+    const second = request(joined.read(new Request(url, { signal: b.signal })));
+    await joinedCallers(1);
+    clock = 1800;
+    a.abort();
+    clock = 2000;
+    b.abort();
+    expireWaiting();
+    await Promise.all([first, second]);
+    expect(initial.result()).toMatchObject({ status: "aborted", elapsedMs: 1800, queueMs: 1800, restMs: 0 });
+    expect(joined.result()).toMatchObject({ status: "aborted", elapsedMs: 1500, queueMs: 1500, restMs: 0 });
+  });
+
+  test.each([true, false])("a board reader adds both queue waits after a plain build expires, retry succeeds %s", async success => {
+    holdQueue({ maxDepth: 4 });
+    const { read, result } = measuredRead();
+    const url = "http://localhost/api/files?view=summary";
+    const plain = request(GET(new Request(url)));
+    await queued(2);
+    clock = 1000;
+    const board = request(read(new Request(url, { headers: { [BOARD_PROTOCOL_HEADER]: "2" } })));
+    await joinedCallers(1);
+    expireWaiting(HELD_QUEUE_WAIT_MS + 1 - clock);
+    expect((await plain).status).toBe(503);
+    await queued(3);
+    if (success) {
+      clock += 17;
+      await releaseQueue();
+    } else expireWaiting();
+    const response = await board;
+    await response.arrayBuffer();
+    expect(result()).toMatchObject(success ? { status: 200, queueMs: 29018 } : { status: 503, queueMs: 59002, restMs: 0 });
+  });
+
+  test("a queued projection charges its reader once and leaves old build times off a 304", async () => {
+    holdQueue({ maxDepth: 4 });
+    const first = measuredRead(), repeat = measuredRead();
+    const url = pinnedUrl("/sessions/cold-one.jsonl");
+    const pending = request(first.read(new Request(url)));
+    await queued(2);
+    clock += 17;
+    await releaseQueue();
+    const response = await pending;
+    const bytes = (await response.arrayBuffer()).byteLength;
+    expect(first.result()).toMatchObject({ status: 200, bytes, saved: false, queueMs: 17,
+      storesMs: expect.any(Number), assembleMs: expect.any(Number), jsonMs: expect.any(Number), gzipMs: expect.any(Number) });
+    const again = await repeat.read(new Request(url, { headers: { "if-none-match": response.headers.get("etag")! } }));
+    expect(again.status).toBe(304);
+    expect(repeat.result()).toMatchObject({ status: 304, saved: true, bytes: 0, queueMs: null, assembleMs: null, jsonMs: null, gzipMs: null });
+  });
+
   test("expires into a controlled 503 with no rows", async () => {
     const warn = spyOn(console, "warn").mockImplementation(() => undefined);
     holdQueue({ maxDepth: 4 });
     try {
-      const reply = request(GET(new Request(pinnedUrl("/sessions/cold-one.jsonl"))));
+      const { read, result } = measuredRead();
+      const reply = request(read(new Request(pinnedUrl("/sessions/cold-one.jsonl"))));
       await queued(2);
       expireWaiting();
       const response = await reply;
@@ -5420,6 +5545,7 @@ describe("a cold scope the projection queue refuses", () => {
       expect(response.headers.get("server-timing")).toContain("files-worker-queue");
       const body = await response.json() as Record<string, unknown>;
       expect(body).toEqual({ error: "files projection unavailable", code: "files_projection_unavailable", reason: "expired" });
+      expect(result()).toMatchObject({ status: 503, queueMs: HELD_QUEUE_WAIT_MS + 1, bytes: Buffer.byteLength(JSON.stringify(body)) });
       const line = warn.mock.calls.map((call) => String(call[0])).find((text) => text.startsWith("[files projection]"));
       expect(line).toContain("expired for a scope with nothing to serve");
       expect(line).toContain("pinned yes, summary yes, agent no");
