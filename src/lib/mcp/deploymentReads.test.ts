@@ -6,6 +6,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
+import type { LifecycleRead } from "@/lib/scanner/filesResponseWorker";
 import { RUNTIME_PLANE_ABSENT } from "@/lib/runtime/flags";
 import { proxy } from "@/proxy";
 
@@ -474,13 +475,10 @@ test("lifecycle_events surfaces an absent deployment plane instead of silently p
     },
   };
   const bindings = viewerMcpBindings(undefined, control, {
-    registrySnapshot: () => ({ heldDeliveries: {} }),
-    getPipelines: () => ({ pipelines: [] }),
-    refreshLifecycleJournal: (input: unknown) => {
-      projected.push(input);
-      return { appended: 0, skipped: 0, throttled: false };
+    readLifecycle: async (read: LifecycleRead) => {
+      projected.push(read.deployments);
+      return { journaled: 0, count: 0, events: [], cursor: 0, remaining: 0 };
     },
-    queryLifecycleEvents: () => ({ count: 0, events: [], cursor: 0, remaining: 0 }),
     runtimeEventsEnabled: () => false,
     runtimeHostClient: () => null,
   } as never);
@@ -491,11 +489,7 @@ test("lifecycle_events surfaces an absent deployment plane instead of silently p
     deploymentsError: "runtime events are disabled",
     deploymentsErrorCode: RUNTIME_PLANE_ABSENT,
   });
-  expect(projected).toEqual([{
-    pipelines: [],
-    deliveries: [],
-    deployments: [],
-  }]);
+  expect(projected).toEqual([[]]);
 });
 
 test("lifecycle_events distinguishes an unreachable deployment plane from an honestly empty ledger", async () => {
@@ -511,13 +505,10 @@ test("lifecycle_events distinguishes an unreachable deployment plane from an hon
     },
   };
   const bindings = viewerMcpBindings(undefined, control, {
-    registrySnapshot: () => ({ heldDeliveries: {} }),
-    getPipelines: () => ({ pipelines: [] }),
-    refreshLifecycleJournal: (input: unknown) => {
-      projectionInputs.push(input);
-      return { appended: 0, skipped: 0, throttled: false };
+    readLifecycle: async (read: LifecycleRead) => {
+      projectionInputs.push(read.deployments);
+      return { journaled: 0, count: 0, events: [], cursor: 0, remaining: 0 };
     },
-    queryLifecycleEvents: () => ({ count: 0, events: [], cursor: 0, remaining: 0 }),
   } as never);
 
   const unreachable = await bindings.lifecycle_events({ clientRequestId: "deployment-projection-unreachable" });
@@ -528,10 +519,7 @@ test("lifecycle_events distinguishes an unreachable deployment plane from an hon
   const empty = await bindings.lifecycle_events({ clientRequestId: "deployment-projection-empty" });
   expect(empty).not.toHaveProperty("deploymentsError");
   expect(empty).not.toHaveProperty("deploymentsErrorCode");
-  expect(projectionInputs).toEqual([
-    { pipelines: [], deliveries: [], deployments: [] },
-    { pipelines: [], deliveries: [], deployments: [] },
-  ]);
+  expect(projectionInputs).toEqual([[], []]);
 });
 
 /**

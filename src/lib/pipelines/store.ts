@@ -32,7 +32,8 @@ import { canonicalProject, projectAliasSnapshot, projectAliasResolver } from "@/
 import { canonicalProjectKeys, replaceProjectKeySource } from "@/lib/projects/projectKeyIndex";
 import { FileTransactionBusyError, refuseBusyBeforeAdmission, StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
 import { jsonArrayRecordBytes, preservedRecordJson, rememberRecordBytes, registryRecordKey, reportRegistryRecord, stringifyRegistryDocument, type RegistryRecordIssue } from "@/lib/state/registryRecords";
-import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readPipelineRetentionFacts, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, projectedOwners, type OwnerProjection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
+import { databaseFileIdentity } from "@/lib/state/currentDatabase";
+import { sharedStateReadonlyDatabase, initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readPipelineRetentionFacts, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, projectedOwners, type OwnerProjection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
 import type { BoardTask } from "@/lib/tasks/types";
 import { pipelineActivitySettled } from "./types";
 import type { Pipeline, PipelineCreationIntent, PipelineDeliveryTarget, PipelinePublication, PipelineStage } from "./types";
@@ -1698,6 +1699,49 @@ export function laneRetentionFacts(options: { texts?: boolean } = {}): LaneReten
     ? readPipelineRetentionFacts(filename, options.texts === true) : null;
   if (rows === null) return loadPipelinesForList().map(lane => laneRetentionFactsOf(lane, options.texts === true));
   return rows as LaneRetentionFacts[];
+}
+
+type LifecycleAction = Pick<Pipeline, "pausedAt" | "resumedAt" | "stateDetail" | "remoteAction"> & { stageId: string | null };
+
+/** The evidence index records a revision per changed lane, including
+ * deletions. Stream one row at a time from the same snapshot as its clock. */
+export function visitLifecyclePipelines(previous: { identity: string; seq: number } | undefined,
+  visit: (id: string, value: Pipeline | null, actions: Iterable<LifecycleAction>) => void) {
+  const { filename } = pipelineStore();
+  const identity = databaseFileIdentity(filename);
+  if (!identity) throw new StateSnapshotChangedError();
+  const resolve = projectAliasResolver();
+  const db = sharedStateReadonlyDatabase(filename);
+  db.exec("BEGIN");
+  try {
+    const seq = db.query<{ revision: number }, []>("SELECT revision FROM pipeline_evidence_clock WHERE id=1").get()!.revision;
+    const full = !previous || previous.identity !== identity || previous.seq > seq;
+    const actions = db.query<{ action_json: string }, [string, number]>(`
+      SELECT action_json FROM pipeline_lifecycle_actions WHERE row_key=? AND revision>? ORDER BY revision`);
+    const after = full ? 0 : previous.seq;
+    function* pending(id: string) {
+      for (const row of actions.iterate(id, after)) yield JSON.parse(row.action_json) as LifecycleAction;
+    }
+    const rows = full
+      ? db.query<{ row_key: string; value_json: string; removed: number }, []>(
+        "SELECT row_key,value_json,0 AS removed FROM state_rows WHERE collection='pipelines' ORDER BY row_order").iterate()
+      : db.query<{ row_key: string; value_json: string | null; removed: number }, [number]>(`
+        SELECT e.row_key,coalesce(r.value_json,a.value_json) AS value_json,r.row_key IS NULL AS removed
+        FROM pipeline_evidence_rows e INDEXED BY pipeline_evidence_changed
+        LEFT JOIN state_rows r ON r.collection=e.collection AND r.row_key=e.row_key
+        LEFT JOIN state_rows a ON r.row_key IS NULL AND a.collection='pipelines_archive' AND a.row_key=e.row_key
+        WHERE e.revision>? AND e.collection='pipelines' ORDER BY e.revision`).iterate(previous.seq);
+    for (const { row_key, value_json, removed } of rows) {
+      if (value_json !== null) {
+        const value = JSON.parse(value_json);
+        if (isPipeline(value)) visit(row_key, reviveLoadedPipeline(value, resolve, true), pending(row_key));
+        else pipelineRecordIssue(value);
+      }
+      if (removed) visit(row_key, null, []);
+    }
+    if (identity !== databaseFileIdentity(filename)) throw new StateSnapshotChangedError();
+    return { full, cursor: { identity, seq } };
+  } finally { db.exec("ROLLBACK"); }
 }
 
 /** Bounded feed for consumers that need task membership changes without loading

@@ -49,9 +49,9 @@ import { clearTelegramConnection, deleteTelegramSession, saveTelegramSession, wr
 import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 
 import type { CompletedGenerationRead } from "@/lib/lifecycle/inventorySelection";
-import { queryLifecycleEvents, readLifecycleJournal } from "@/lib/lifecycle/journal";
+import { readLifecycleJournal } from "@/lib/lifecycle/journal";
 import { productionLivenessSources } from "@/lib/lifecycle/liveness";
-import { refreshLifecycleJournal } from "@/lib/lifecycle/projector";
+import { shutdownFilesResponseWorker, type LifecycleRead } from "@/lib/scanner/filesResponseWorker";
 
 import { defaultMcpSpawnRoleParams, spawnDispatchBody, viewerMcpBindings } from "./bindings";
 import type { SpawnAdmissionFence } from "@/lib/agent/spawnAdmission";
@@ -3186,14 +3186,10 @@ test("lifecycle_events projects the runtime deployment ledger into the journal (
     post: async () => {
       throw new Error("unexpected control write");
     },
-  }, {
-    registrySnapshot: () => ({ heldDeliveries: {} }),
-    getPipelines: () => ({ pipelines: [] }),
-    refreshLifecycleJournal,
-    queryLifecycleEvents,
-  } as never);
+  });
 
-  const result = await bindings.lifecycle_events({ clientRequestId: "deploy-events-686", type: "deploy_succeeded" });
+  const result = await bindings.lifecycle_events({ clientRequestId: "deploy-events-686", type: "deploy_succeeded" })
+    .finally(() => shutdownFilesResponseWorker());
 
   expect(result).toMatchObject({ mode: "query", journaled: 3 });
   expect((result.events as Array<Record<string, unknown>>).map((event) => event.type)).toEqual(["deploy_succeeded"]);
@@ -3212,16 +3208,14 @@ test("lifecycle_events queries the journal by lineage and polls the bounded dige
       throw new Error("unexpected control write");
     },
   }, {
-    registrySnapshot: () => ({ heldDeliveries: {} }),
-    getPipelines: () => ({ pipelines: [] }),
-    refreshLifecycleJournal: () => ({ appended: 2, skipped: 5, throttled: false }),
-    queryLifecycleEvents: (query: unknown) => {
-      queries.push(query);
-      return { count: 1, events: [{ seq: 7, type: "review_verdict", summary: "pass" }], cursor: 7, remaining: 0 };
-    },
-    pollLifecycleDigest: (request: unknown) => {
-      digests.push(request);
-      return { subscriberId: "conversation_operator", relay: { reason: "terminal", items: [], through: 7, omitted: 0 }, cursor: 7, pending: 0, heldUntil: null };
+    readLifecycle: async (read: LifecycleRead) => {
+      if (read.mode === "query") {
+        queries.push(read.query);
+        return { journaled: 2, count: 1, events: [{ seq: 7, type: "review_verdict", summary: "pass" }], cursor: 7, remaining: 0 };
+      }
+      if (read.mode !== "digest") throw new Error("unexpected refresh");
+      digests.push(read.request);
+      return { journaled: 2, subscriberId: read.request.subscriberId, relay: { reason: "terminal", items: [], through: 7, omitted: 0 }, cursor: 7, pending: 0, heldUntil: null };
     },
   } as never);
 
