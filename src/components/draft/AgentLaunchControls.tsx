@@ -75,7 +75,7 @@ export function launchAccountSection(raw: unknown): LaunchAccountCatalog[LaunchE
   const section = raw as { active?: unknown; accounts?: unknown } | null;
   const accounts = Array.isArray(section?.accounts)
     ? section.accounts.flatMap((entry): LaunchAccountOption[] => {
-        const account = entry as { id?: unknown; label?: unknown; authPresent?: unknown; auth?: { state?: unknown } | null };
+        const account = entry as { id?: unknown; label?: unknown; authPresent?: unknown; codexApiKey?: unknown; auth?: { state?: unknown } | null };
         return typeof account.id === "string" && typeof account.label === "string"
           ? [{
               id: account.id,
@@ -84,7 +84,7 @@ export function launchAccountSection(raw: unknown): LaunchAccountCatalog[LaunchE
               /* The account's reconciled auth state decides when the body carries
                  one: a credential store that cannot be read reports no
                  credential present, and that is not a signed-out account. */
-              signedOut: typeof account.auth?.state === "string" ? account.auth.state === "signed_out" : account.authPresent === false,
+              signedOut: account.codexApiKey === true || (typeof account.auth?.state === "string" ? account.auth.state === "signed_out" : account.authPresent === false),
             }]
           : [];
       })

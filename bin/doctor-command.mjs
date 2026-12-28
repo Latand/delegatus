@@ -88,6 +88,8 @@ export function formatDoctor(report, lang = "en") {
   const wslFix = lang === "uk" ? "Виконайте у WSL delegatus service install, щоб перевірити налаштування." : "In WSL, run delegatus service install to check the setup.";
   return [copy.heading, ...report.capabilities.flatMap(capability => [
     `${glyphs[capability.state]} ${copy.labels[capability.id]}: ${copy.states[capability.state]}`,
+    ...(capability.id === "engine.codex" && capability.state === "available"
+      ? [lang === "uk" ? "  Версію не перевірено. У майстрі налаштування відкрийте «Акаунти»." : "  Version unchecked. Open Accounts in the setup guide."] : []),
     ...(capability.reason ? [`  ${copy.reasons[capability.reason]}`] : []),
     ...(capability.id.startsWith("service.wsl.") && capability.timedOut ? [`  ${wslFix}`] : []),
     ...(capability.id === "service.login" && ["SERVICE_FAILED", "SERVICE_RESTARTING"].includes(capability.reason ?? "") ? [report.platform.os === "linux" ? "  journalctl --user -u delegatus.service" : "  ~/Library/Logs/Delegatus/server.log"] : []),

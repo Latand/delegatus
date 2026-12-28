@@ -53,7 +53,8 @@ To do the same from a terminal:
 bunx delegatus-cli --tailscale
 ```
 
-The terminal prints the tailnet URL with a QR code. **Open on phone** in the
+A terminal prints the private link and QR code. A service or redirected
+output omits both and the local link has no key. **Open on phone** in the
 sidebar's ⋯ menu shows the same QR code. What to know about the link:
 
 - **Private.** The server stays bound to `127.0.0.1`, and Tailscale

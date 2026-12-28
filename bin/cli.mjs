@@ -107,6 +107,8 @@ Commands:
     serverStartupSilent: (seconds) => `The server made no startup progress for ${seconds} ${seconds === 1 ? "second" : "seconds"}.`,
     serverStartupBudget: () => "The server reached its startup deadline.",
     serverStartupProgress: (phase, progress) => `[${phase ?? "HTTP readiness"}] Last progress: ${progress ?? "none"}.`,
+    starting: () => "  Starting Delegatus…",
+    gated: (url) => `  Delegatus is running at ${url} Access key required. Open it in a browser already signed in.`,
     bannerOpened: (url) => `  Opened:    ${url}`,
     bannerOpening: (url) => `  Opening:   ${url}`,
     bannerOpenUrl: (url) => `  Open ${url} in your browser.`,
@@ -168,6 +170,8 @@ Commands:
     serverStartupSilent: (seconds) => `Запуск сервера не просувався протягом ${seconds} с.`,
     serverStartupBudget: () => "Сервер вичерпав час на запуск.",
     serverStartupProgress: (phase, progress) => `[${phase ?? "готовність HTTP"}] Останній поступ: ${progress ?? "немає"}.`,
+    starting: () => "  Запускаємо Delegatus…",
+    gated: (url) => `  Delegatus працює за адресою ${url} Потрібен ключ доступу. Відкрийте адресу в браузері, де ви вже ввійшли.`,
     bannerOpened: (url) => `  Відкрито:  ${url}`,
     bannerOpening: (url) => `  Відкриваю: ${url}`,
     bannerOpenUrl: (url) => `  Відкрийте ${url} у браузері.`,
@@ -200,7 +204,7 @@ const m = MESSAGES[LANG];
 /* A newcomer's terminal shows the banner and the URL first (#2168). What the
    children write before the banner is held and follows it, and Next's own
    startup lines (its version, "Local:", "Ready in") are dropped: the banner
-   names the URL that works, with the key when one gates the start.
+   includes the access key only on an interactive terminal.
    DELEGATUS_DEBUG=1 keeps Next's lines, and it is also what lets the children
    print their startup diagnostics (`src/lib/startupDiagnostics.ts`). An error
    is never dropped: it waits for the banner, or for the launcher to fail. */
@@ -913,9 +917,11 @@ function localUrl(options, runtime) {
 /* `browser` is what `openBrowser` found out: the banner says "Opened" only
    when an opener reported success. */
 function printBanner(version, options, runtime, browser, debug) {
-  const url = localUrl(options, runtime);
+  // A pipe or service journal retains everything we print, including QR codes.
+  const url = localUrl(options, process.stdout.isTTY ? runtime : undefined);
   if (debug) console.log(`  ✳ Delegatus v${version}`);
-  console.log(browser === "opened" ? m.bannerOpened(url) : browser === "opening" ? m.bannerOpening(url) : m.bannerOpenUrl(url));
+  if (runtime.llvToken && !process.stdout.isTTY) console.log(m.gated(url));
+  else console.log(browser === "opened" ? m.bannerOpened(url) : browser === "opening" ? m.bannerOpening(url) : m.bannerOpenUrl(url));
   if (debug) console.log(m.bannerReads());
   console.log(agentStartupMessage(LANG));
   if (debug) console.log(m.bannerStop());
@@ -1173,7 +1179,8 @@ async function main() {
   // A rejected competing startup must never load or roll back the owner's
   // shared trial. Claim startup custody before creating its controller.
   const startupLock = lockLauncherStartup(selfUpdate.record);
-  assertLauncherAvailable(selfUpdate);
+  assertLauncherAvailable(selfUpdate, LANG);
+  if (process.stdout.isTTY) console.log(m.starting());
   const refreshPriority = async () => {
     const managedFixture = process.env.NODE_ENV === "test" && Boolean(process.env.LLV_TEST_CPU_PLACEMENT_MEMBERSHIPS);
     if (process.platform !== "linux" || !process.env.INVOCATION_ID && !managedFixture) return;
@@ -1260,7 +1267,7 @@ async function main() {
     throw error;
   }
 
-  assertLauncherAvailable(selfUpdate);
+  assertLauncherAvailable(selfUpdate, LANG);
   relaunch.assertStarting();
   if (!await ensureWebPortFree(selfUpdate, options.port, runtimeHostConfig.socketPath, options.hostname, packageRoot)) {
     fail(m.portBusy(options.port));
@@ -1293,7 +1300,7 @@ async function main() {
   relaunch.assertStarting();
   const launcherRevision = headRevision(dirname(cliDir)) ?? releaseNow().sha;
   // Adoption and bind checks yielded: verify custody once more before writing.
-  assertLauncherAvailable(selfUpdate);
+  assertLauncherAvailable(selfUpdate, LANG);
   record = createLauncherRecord(selfUpdate.record, {
     checkout: checkout ? packageRoot : null,
     installRoot: packageRoot,
@@ -1303,7 +1310,7 @@ async function main() {
     port: options.port,
     socket: runtimeHostConfig.socketPath,
   });
-  record.set("launcher", { revision: launcherRevision, protocol: LAUNCHER_RELAUNCH_PROTOCOL });
+  record.set("launcher", { revision: launcherRevision, protocol: LAUNCHER_RELAUNCH_PROTOCOL, defaultBind: options.hostname === DEFAULT_HOSTNAME });
 
   runtimeHostSupervisor = createRuntimeHostSupervisor(
     runtimeHostConfig,
@@ -1635,7 +1642,7 @@ async function main() {
     ? await openBrowser(localUrl(options, runtime))
     : "not-opened";
   printBanner(version, options, runtime, browser, debug);
-  if (options.tailscale) {
+  if (options.tailscale && process.stdout.isTTY) {
     await printTailscaleBanner(runtime);
   }
   startupOutput.release();

@@ -301,13 +301,12 @@
       </div>
     </section>
 
-    <!-- 9. Start: the approved closing text and its two commands, the agent
+    <!-- 9. Start: the closing text and launch command, the agent
          install prompts and the app downloads -->
     <section class="start" id="install" data-section="install">
       <div class="start-head">
-        <div><h2 data-i18n="start.title">Start with one real bug</h2><p data-i18n="start.text">Launch Delegatus locally in two commands. Hand the Orchestrator a reproducible bug in your project and ask for a tested fix.</p></div>
-        <pre><code>bun add -g delegatus-cli
-delegatus</code></pre>
+        <div><h2 data-i18n="start.title">Start with one real bug</h2><p data-i18n="start.text">Hand the Orchestrator a reproducible bug in your project and ask for a tested fix.</p><p data-i18n="install.requires">Requires Git and Bun 1.4+. On Ubuntu or Debian, first install git, curl and unzip.</p></div>
+        <pre><code>bunx delegatus-cli</code></pre>
       </div>
       <div class="band-inner">
         <div class="band-copy">
@@ -392,14 +391,14 @@ delegatus</code></pre>
         <span class="giggler" data-mascot="giggling"></span>
         <p class="bubble" aria-live="polite" data-bubble></p>
         <div class="legacy-box">
-          <p class="legacy-title" data-i18n="legacy.title">Legacy install</p>
+          <p class="legacy-title" data-i18n="legacy.title">Run in a terminal</p>
           <div class="legacy-cmd">
             <code>bunx delegatus-cli</code>
             <button type="button" class="icon-btn" data-copy-cmd data-i18n-aria="legacy.copy" aria-label="Copy the command">
               <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
             </button>
           </div>
-          <p class="legacy-needs"><span data-i18n="legacy.needs">Needs Bun 1.4+:</span> <code>curl -fsSL https://bun.com/install | bash</code></p>
+          <p class="legacy-needs"><span data-i18n="legacy.needs">Install Bun 1.4+ and reopen the terminal:</span> <code>curl -fsSL https://bun.com/install | bash</code></p>
         </div>
       </div>
     </div>

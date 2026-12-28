@@ -102,16 +102,18 @@ async function prepare(): Promise<void> {
       const ignored = await exec("git", ["check-ignore", "--quiet", "node_modules/"], checkout);
       if (ignored.code !== 1) {
         await request("step", { step: "installingPrivateDependencies" });
+        let missingBunLock = false;
         const prepared = ignored.code === 0 && await preparePrivateDependencies(repository, checkout, token,
           validPrivateReceipt(start.privateReceipt) ? start.privateReceipt : undefined,
           validPrivateIntent(start.privateIntent) ? start.privateIntent : undefined, budgetMs, {
+            missingBunLock: () => { missingBunLock = true; },
             beforeEffect: async effect => { await request("dispatch", { effect }); },
             uncertain: async observation => { await request("legacyWriter", { observation }); throw new Error("legacy installer observation accepted"); },
             receipt: async receipt => { await request("privateReceipt", { receipt }); },
             intent: async intent => { await request("privateIntent", { intent }); },
           });
         if (!prepared) {
-          await send({ type: "result", token, seq: ++sequence, outcome: "private-install-unverified" });
+          await send({ type: "result", token, seq: ++sequence, outcome: "private-install-unverified", missingBunLock });
           return;
         }
       }

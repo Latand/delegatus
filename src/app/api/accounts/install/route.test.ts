@@ -159,7 +159,7 @@ test("a staging release answers 409 and offers the command", async () => {
 
 test("a Viewer in a container answers 409 with the command for the host", async () => {
   host({ container: true });
-  for (const [program, command] of [["claude", "curl -fsSL https://claude.ai/install.sh | bash"], ["codex", "curl -fsSL https://chatgpt.com/codex/install.sh | sh"], ["antigravity", "curl -fsSL https://antigravity.google/cli/install.sh | bash"]]) {
+  for (const [program, command] of [["claude", "curl -fsSL https://claude.ai/install.sh | bash"], ["codex", "curl -fsSL https://chatgpt.com/codex/install.sh | sh -s -- --release 0.180.0"], ["antigravity", "curl -fsSL https://antigravity.google/cli/install.sh | bash"]]) {
     const answer = await start(program);
     expect(answer.status).toBe(409);
     expect(await answer.json()).toMatchObject({ code: "container", command });

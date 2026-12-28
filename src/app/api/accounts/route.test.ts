@@ -336,6 +336,24 @@ test("retrying failed migrations requests one immediate reconciliation cycle", a
   expect(ticks).toBe(1);
 });
 
+test("Codex reports API-key mode without exposing credentials and clears it after ChatGPT sign-in", async () => {
+  const account = createManagedCodexAccount("Account A");
+  const file = path.join(account.home, "auth.json");
+  const field = "OPENAI_API_KEY";
+  const sentinel = "private fixture value";
+  const read = async (document: unknown) => {
+    fs.writeFileSync(file, JSON.stringify(document), { mode: 0o600 });
+    const body = await (await GET()).json();
+    expect(JSON.stringify(body)).not.toContain(sentinel);
+    return body.codex.accounts.find((row: { id: string }) => row.id === account.id);
+  };
+  expect(await read({ auth_mode: "apikey", [field]: sentinel })).toMatchObject({ authPresent: true, codexApiKey: true });
+  expect(await read({ [field]: sentinel })).toHaveProperty("codexApiKey", true);
+  expect(await read({ auth_mode: "chatgpt", [field]: null, tokens: {} })).not.toHaveProperty("codexApiKey");
+  expect(await read({ [field]: null, tokens: {} })).not.toHaveProperty("codexApiKey");
+  expect(await read({ auth_mode: sentinel })).not.toHaveProperty("codexApiKey");
+});
+
 test("managed authentication projects only a durable live controller observation", async () => {
   const account = createManagedCodexAccount("Done");
   fs.writeFileSync(path.join(account.home, "auth.json"), "credential sentinel");

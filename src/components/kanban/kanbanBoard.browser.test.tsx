@@ -51645,6 +51645,7 @@ describe("first-run guide: variant 1 on the real components", () => {
     { token: "accounts-install-command", label: { en: "Accounts · Delegatus in a container: the command for the host on each row", uk: "Акаунти · Delegatus у контейнері: команда для хоста в кожному рядку" } },
     { token: "accounts-install-unsupported", label: { en: "Accounts · a system with no build: one sentence on each row", uk: "Акаунти · система без збірки: одне речення в кожному рядку" } },
     /* The welcome: the cover of a guide that opened by itself with no step settled, by what the computer has. */
+    { token: "welcome-codex-key", label: { en: "Welcome · Codex needs a ChatGPT sign-in", uk: "Привітання · для Codex потрібен вхід через ChatGPT" } },
     { token: "welcome-found", label: { en: "Welcome · an account found", uk: "Привітання · акаунт знайдено" } },
     { token: "welcome-signed-out", label: { en: "Welcome · programs installed, nobody signed in", uk: "Привітання · програми встановлено, входу немає" } },
     { token: "welcome-nothing", label: { en: "Welcome · no agent program installed", uk: "Привітання · жодної програми-агента не встановлено" } },
@@ -51666,7 +51667,7 @@ describe("first-run guide: variant 1 on the real components", () => {
        notice not yet dismissed: the notice is the guide's own line, the footer's buttons are whole and Continue takes the
        press (A9). With no engine the Orchestrator step names what is missing and claims no runtime (A5). */
     { token: "first-visit", label: { en: "First visit · the install notice inside the guide", uk: "Перший візит · сповіщення про встановлення всередині майстра" } },
-    { token: "first-visit-orchestrator", label: { en: "First visit · Continue pressed three times: no engine, no project", uk: "Перший візит · «Далі» тричі: немає рушія, немає проєкту" } },
+    { token: "first-visit-orchestrator", label: { en: "First visit · Orchestrator opened from the step list without an engine or project", uk: "Перший візит · Оркестратор відкрито зі списку кроків без рушія та проєкту" } },
     { token: "first-visit-dismissed", label: { en: "First visit · Got it pressed in the guide", uk: "Перший візит · натиснуто «Зрозуміло» в майстрі" } },
     { token: "first-visit-closed", label: { en: "First visit · the guide closed, the notice at the foot of the window", uk: "Перший візит · майстер закрито, сповіщення внизу вікна" } },
     { token: "orchestrator-no-engine", label: { en: "Orchestrator · project chosen, both engines signed out", uk: "Оркестратор · проєкт вибрано, обидва рушії без входу" } },
@@ -51724,7 +51725,7 @@ describe("first-run guide: variant 1 on the real components", () => {
     { width: 860, themes: ["light", "dark"], tokens: (token) => SLICE_1(token) || SLICE_2(token) || ROLES(token) },
   ];
   /* Names, product words and code a Ukrainian line may keep in Latin letters. */
-  const LATIN = /^(?:Claude|Code|Codex|Copilot|GitHub|Delegatus|Telegram|Opus|GPT-6\.1-Sol|Sol|README|CLI|CSV|API|Max|Pro|atlas|atlas-api|src\/billing|curl|fsSL|https|bash|sh|install\.sh|claude\.ai|chatgpt\.com|codex|Account|A|B|Report|Bot|Team|Reports|OpenCode|Go|Messages|repo|uk|en|low|medium|high|xhigh|BotFather|team-reports|id|delegatus\.org|Antigravity|Google|OAuth|AI|agy|copilot|PowerShell|Windows|WSL|PATH|H|Plus|QK7P-M2XD|irm|iex|install\.ps1|antigravity\.google|claude\.ai\/oauth|npm|Linux|macOS|x64|arm64|Sonnet|Haiku|Fable|Gemini|Neon|Argon|Hydrogen|Flash|Luna|Astra|Terra|GPT-[\d.]+-(?:Sol|Luna|Astra|Terra))$/;
+  const LATIN = /^(?:Claude|Code|Codex|ChatGPT|Copilot|GitHub|Delegatus|Telegram|Opus|GPT-6\.1-Sol|Sol|README|CLI|CSV|API|Max|Pro|atlas|atlas-api|src\/billing|curl|fsSL|https|bash|sh|install\.sh|claude\.ai|chatgpt\.com|codex|Account|A|B|Report|Bot|Team|Reports|OpenCode|Go|Messages|repo|uk|en|low|medium|high|xhigh|BotFather|team-reports|id|delegatus\.org|Antigravity|Google|OAuth|AI|agy|copilot|PowerShell|Windows|WSL|PATH|H|Plus|QK7P-M2XD|irm|iex|install\.ps1|antigravity\.google|claude\.ai\/oauth|npm|Linux|macOS|x64|arm64|Sonnet|Haiku|Fable|Gemini|Neon|Argon|Hydrogen|Flash|Luna|Astra|Terra|GPT-[\d.]+-(?:Sol|Luna|Astra|Terra))$/;
 
   /* What one frame reads of the lines that define it, in the page. */
   const MEASURE = (args: { defining: string[] }) => {
@@ -52387,10 +52388,12 @@ describe("first-run guide: variant 1 on the real components", () => {
               if (spec.token === "first-visit-orchestrator") {
                 /* The newcomer's own walk, by real presses: the notice no longer takes them. Roles holds its button until
                    the mapping is read, and with nobody signed in it writes nothing. */
-                for (const step of ["agents", "project", "orchestrator"]) {
+                for (const step of ["agents", "project"]) {
                   await page.locator("[data-onboarding-primary]").click({ timeout: 5_000 });
                   await page.waitForSelector(`[data-onboarding-current="${step}"]`, { timeout: 5_000 });
                 }
+                expect(await page.locator("[data-onboarding-primary]").isDisabled()).toBe(true);
+                await goStep("orchestrator");
                 await page.waitForSelector("[data-onboarding-orchestrator-no-engine]", { timeout: 30_000 });
               } else if (spec.token === "first-visit-dismissed") {
                 await page.locator("[data-telemetry-guide-notice] button").last().click({ timeout: 5_000 });
@@ -52546,6 +52549,7 @@ describe("first-run guide: variant 1 on the real components", () => {
               /* Slice 3: the first program that can be installed holds the filled button; while an install runs, and where the host runs none, nobody does. */
               "accounts-installing": null, "accounts-installed": "onboarding.engines.signIn", "accounts-install-failed": "onboarding.install.retry",
               "accounts-install-failed-more": "onboarding.install.retry", "accounts-install-failed-early": "onboarding.install.retry", "accounts-install-command": null, "accounts-install-unsupported": null,
+              "welcome-codex-key": "onboarding.welcome.signIn",
               "welcome-found": "onboarding.welcome.continueWith", "welcome-signed-out": "onboarding.welcome.signIn", "welcome-nothing": "onboarding.welcome.chooseInstall",
             };
             const wantFilled = filledOwed[spec.token] ?? null;
@@ -52866,7 +52870,9 @@ describe("first-run guide: variant 1 on the real components", () => {
                 popovers.push({ dot: index + 1, program: owner.program, account: owner.account, words: owner.words, text: popover.text, lines: popover.lines, inline: popover.inline, sideways: popover.sideways });
                 /* Design §3.2: an installed, signed-out program's popover holds its version and path, a signed-in one's its
                    version. Copilot's signed-in popover keeps saying what Copilot runs. */
-                const install = FIRST_RUN_INSTALLED[owner.program];
+                const install = spec.token === "engines-signed-out" && owner.program === "codex"
+                  ? { ...FIRST_RUN_INSTALLED.codex, version: "99.0.0" }
+                  : FIRST_RUN_INSTALLED[owner.program];
                 owner.words = owner.words.replaceAll("\u00a0", " ");
                 if (!owner.account && install) {
                   if (owner.words === signedOutWords && !(popover.text.includes(install.version) && popover.text.includes(install.path))) failures.push(`${where} of a signed-out ${owner.program} reads «${popover.text}» without version ${install.version} and path ${install.path}`);
@@ -53174,6 +53180,10 @@ describe("first-run guide: variant 1 on the real components", () => {
           }
           /* The welcome's buttons lead where they say: with accounts found, on to Roles with Accounts settled; otherwise into Accounts. */
           if (welcome) {
+            if (spec.token === "welcome-codex-key") {
+              expect(await page.locator("[data-onboarding-welcome-continue]").count()).toBe(0);
+              expect(await page.locator("[data-onboarding-engine=codex]").textContent()).toContain(translate(lang, "onboarding.engines.codexNeedsChatGPT"));
+            }
             const found = spec.token === "welcome-found";
             await page.locator(found ? "[data-onboarding-welcome-continue]" : "[data-onboarding-welcome-accounts]").click({ timeout: 5_000 });
             await page.waitForSelector(`[data-onboarding-current="${found ? "agents" : "engines"}"]`, { timeout: 5_000 });
@@ -53187,6 +53197,25 @@ describe("first-run guide: variant 1 on the real components", () => {
             if (found && !phone && after.accounts !== "done") failures.push(`${name}: after Continue with these the Accounts step is marked ${after.accounts}`);
             await page.waitForTimeout(200);
             await page.screenshot({ path: file(found ? "-pressed-continue" : "-pressed-accounts") });
+            if (spec.token === "welcome-codex-key") {
+              const codex = page.locator("[data-onboarding-engine=codex]");
+              expect(await codex.textContent()).toContain(translate(lang, "onboarding.engines.codexApiKey"));
+              expect(await codex.locator("[data-onboarding-sign-in]").isEnabled()).toBe(true);
+              const next = page.locator("[data-onboarding-primary]");
+              expect(await next.textContent()).toBe(translate(lang, "onboarding.continueNoAgent"));
+              await next.click();
+              await page.waitForSelector("[data-roles-row]");
+              await page.screenshot({ path: file("-roles") });
+              await next.click();
+              await page.locator("[data-onboarding-project-other]").click();
+              expect(await next.isDisabled()).toBe(true);
+              await page.screenshot({ path: file("-project") });
+              await page.locator("[data-onboarding-project]").first().click();
+              await next.click();
+              await page.waitForSelector("[data-onboarding-orchestrator-no-engine]");
+              expect(await page.locator("[data-onboarding-orchestrator-create]").count()).toBe(0);
+              await page.screenshot({ path: file("-orchestrator") });
+            }
           }
           /* The audit's press on Continue was refused: the notice took it. Here it lands, with the notice still shown. */
           if (spec.token === "first-visit") {
@@ -53202,7 +53231,9 @@ describe("first-run guide: variant 1 on the real components", () => {
           if (spec.token === "first-visit-orchestrator") {
             await page.locator('[data-onboarding-orchestrator-go="project"]').click({ timeout: 5_000 });
             await page.waitForSelector('[data-onboarding-current="project"]', { timeout: 5_000 });
+            expect(await page.locator("[data-onboarding-primary]").isDisabled()).toBe(true);
             await page.screenshot({ path: file("-pressed-go-project") });
+            await page.locator("[data-onboarding-project]").first().click();
             await page.locator("[data-onboarding-primary]").click({ timeout: 5_000 });
             await page.waitForSelector("[data-onboarding-orchestrator-no-engine]", { timeout: 30_000 });
           }
