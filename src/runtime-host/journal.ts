@@ -595,6 +595,7 @@ const sessionArtifactIndexes = declaredIndexes([
 ]);
 
 const operationRetryIndexes = declaredIndexes([
+  `CREATE INDEX IF NOT EXISTS outbox_stop_notices ON outbox(event_seq) WHERE state = 'notice'`,
   `CREATE INDEX IF NOT EXISTS operations_retry_parent
         ON operations(json_extract(receipt_json, '$.retryOfOperationId'), event_seq DESC)`,
   `CREATE INDEX IF NOT EXISTS outbox_conversation_sequence
@@ -1007,7 +1008,11 @@ export class RuntimeJournal {
     this.assertHealthy();
     command = this.normalizeOperation(command);
     this.assertOperation(command);
-    const operationId = command.operationId?.trim() || newOperationId();
+    // Direct HTTP clients can supply just an idempotency key. Retain the
+    // same stop identity even after compaction releases its receipt.
+    const operationId = command.operationId?.trim() || ((command.kind === "interrupt" || command.kind === "kill") && command.stopNotice
+      ? "op_stop_" + createHash("sha256").update(stableJson([command.conversationId, command.idempotencyKey])).digest("hex")
+      : newOperationId());
     const requestValue = { ...command } as Record<string, unknown>;
     delete requestValue.operationId;
     /* #1117: authorship is server-derived metadata (caller attribution can
@@ -1037,6 +1042,9 @@ export class RuntimeJournal {
         this.db.exec("COMMIT");
         return result;
       }
+      if ((command.kind === "kill" || command.kind === "interrupt")
+        && this.db.query("SELECT 1 FROM outbox WHERE id = ?").get(`stop-notice:${operationId}`))
+        throw new RuntimeIdempotencyConflictError("stop operation was already confirmed and compacted");
       const operationOwner = this.db.query<{ idempotency_key: string }, [string]>("SELECT idempotency_key FROM operations WHERE operation_id = ?").get(operationId);
       if (operationOwner) throw new RuntimeIdempotencyConflictError("operationId already belongs to another request");
       /* #1664: a native entry outlives its add operation once that operation is
@@ -1615,6 +1623,13 @@ export class RuntimeJournal {
       }
       if (killBoundary) {
         this.retainStopBoundary(command, committed, killBoundary.event_seq);
+        // Keep the notice in the confirmation transaction. The delivery
+        // executor can lose its answer or exit before the next seat sweep.
+        if ((command.kind === "kill" || command.kind === "interrupt") && command.stopNotice) {
+          this.db.query(`INSERT INTO outbox(id, kind, payload_json, event_seq, state)
+            VALUES (?, 'runtime.stop-notice', ?, ?, 'notice')`).run(`stop-notice:${operationId}`,
+            stableJson({ ...command.stopNotice, operationId, conversationId: command.conversationId, action: command.kind }), event.seq);
+        }
       }
       this.db.exec("COMMIT");
       this.compactIfNeeded();
@@ -2721,11 +2736,14 @@ export class RuntimeJournal {
     this.assertHealthy();
     if (kinds?.length === 0) return [];
     if (!Number.isSafeInteger(afterEventSeq) || afterEventSeq < 0) throw new Error("runtime effect cursor is invalid");
-    const stateFilter = kinds?.some(kind => kind === "runtime.kill-boundary" || kind === "runtime.interrupt-boundary" || kind === "runtime.stop-boundary")
+    const notices = kinds?.length === 1 && kinds[0] === "runtime.stop-notice";
+    const stateFilter = notices ? "state = 'notice'"
+      : kinds?.some(kind => kind === "runtime.kill-boundary" || kind === "runtime.interrupt-boundary" || kind === "runtime.stop-boundary")
       ? "(state = 'pending' OR (state = 'retained' AND kind IN ('runtime.kill-boundary', 'runtime.interrupt-boundary', 'runtime.stop-boundary')))"
       : "state = 'pending'";
     const kindFilter = kinds ? ` AND kind IN (${kinds.map(() => "?").join(", ")})` : "";
-    const conversationFilter = conversationId === undefined ? "" : " AND state IN ('pending', 'retained') AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.conversationId') END = ?";
+    const conversationFilter = conversationId === undefined ? "" : (notices ? "" : " AND state IN ('pending', 'retained')")
+      + " AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.conversationId') END = ?";
     const rows = this.db.query<{ id: string; kind: string; payload_json: string; event_seq: number }, Array<string | number>>(
       `SELECT id, kind, payload_json, event_seq
        FROM outbox
@@ -2768,7 +2786,7 @@ export class RuntimeJournal {
    * cannot tell whether its previous acknowledgement arrived may simply send it
    * again. It moves nothing else — not the receipt, not its status, not its
    * time — so nothing about the delivery evidence depends on who called it. */
-  acknowledgeTerminalProjection(operationIds: readonly string[]): number {
+  acknowledgeTerminalProjection(operationIds: readonly string[], stops = false): number {
     this.assertHealthy();
     if (operationIds.length === 0) return 0;
     if (operationIds.length > RUNTIME_UNPROJECTED_RECEIPT_RETENTION_LIMIT) {
@@ -2777,19 +2795,24 @@ export class RuntimeJournal {
     if (operationIds.some((operationId) => typeof operationId !== "string" || !operationId)) {
       throw new Error("runtime projection acknowledgement id is invalid");
     }
+    // A normal delivery acknowledgement cannot retire an owed seat notice.
+    // Keep only its operation identity after the agenda owns the reason.
+    if (stops) return this.db.query(`UPDATE outbox SET state = 'notified', payload_json = '{}'
+      WHERE state = 'notice' AND id IN (${operationIds.map(() => "?").join(", ")})`)
+      .run(...operationIds.map(id => `stop-notice:${id}`)).changes;
     return this.db.query(
       `UPDATE operations SET projection_pending = NULL
        WHERE projection_pending IS NOT NULL AND operation_id IN (${operationIds.map(() => "?").join(", ")})`,
     ).run(...operationIds).changes;
   }
 
-  async acknowledgeTerminalProjectionAsync(operationIds: readonly string[], signal?: AbortSignal): Promise<number> {
+  async acknowledgeTerminalProjectionAsync(operationIds: readonly string[], signal?: AbortSignal, stops = false): Promise<number> {
     this.assertHealthy();
     const ids = [...operationIds];
     if (ids.length === 0) return 0;
     return this.deliveryTransaction("runtime.delivery-projection", () => {
       try {
-        const acknowledged = this.acknowledgeTerminalProjection(ids);
+        const acknowledged = this.acknowledgeTerminalProjection(ids, stops);
         this.db.exec("COMMIT");
         return acknowledged;
       } catch (error) {
@@ -3094,7 +3117,8 @@ export class RuntimeJournal {
 
   private normalizeOperation(command: RuntimeOperationCommand): RuntimeOperationCommand {
     if (command.kind === "native-queue") return parseRuntimeCommand("native-queue", command);
-    if (command.kind === "kill") return parseRuntimeCommand("kill", command);
+    if (command.kind === "kill" || (command.kind === "interrupt" && command.stopNotice))
+      return parseRuntimeCommand(command.kind, command, { trustedControl: true });
     if (command.kind === "inject") {
       const normalized = parseRuntimeCommand("inject", command);
       /* The parser recomputes the digest from the text it accepted. Comparing

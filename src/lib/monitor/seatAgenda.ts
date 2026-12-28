@@ -1,3 +1,4 @@
+import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { agendaQuestionCandidateSql, requeueWaitingLegatusFormsSql, retireSupersededLegatusFormsSql, SEAT_AGENDA_VERSION_PREFIX } from "./seatAgendaSchema";
 import { legatusFormTarget } from "@/lib/prototypeReview/legatusRead";
 import { PrototypeError } from "@/lib/prototypeReview/input";
@@ -20,7 +21,7 @@ import { redactMonitorText } from "./redact";
 export interface SeatAgendaEntry {
   seq: number;
   id: string;
-  kind: "legatus-question" | "operator-launch" | "capacity-critical" | "legatus-message" | "seat-wakes";
+  kind: "confirmed-stop" | "legatus-question" | "operator-launch" | "capacity-critical" | "legatus-message" | "seat-wakes";
   target: string;
   source_project: string;
   ref: string;
@@ -186,6 +187,7 @@ export function seatAgendaAuthorized(project: string, recipient: string, version
     return rows.every(row => (reachable === null || reachable.includes(row.source_project))
       && (row.kind !== "legatus-question" || !!waitingAgendaForm(row, recipient)));
   }
+  if (rows.some(row => row.kind === "confirmed-stop") && orchestratorSeatSlotFor(project).active?.conversationId !== recipient) return false;
   const messages = rows.filter(row => row.kind === "legatus-message");
   if (!messages.length) return true;
   const seat = currentLegatusSeat(messages[0]!.sender);
@@ -229,6 +231,34 @@ export async function reconcileOperatorLaunchAgenda(registry: AgentRegistry, lim
   const remaining = seatTickWorkRemainingMs();
   await registry.recordOperatorLaunchWakes(pending.map(wake => wake.launchId),
     remaining === undefined ? undefined : Date.now() + remaining);
+}
+
+/** The runtime owns the notice until this commit succeeds. A lost
+ * acknowledgement, even after the seat read the item, replays the same ID. */
+export async function reconcileAgentStops(client: Pick<RuntimeHostClient, "effectBatch" | "acknowledgeTerminalProjection">,
+  authorize: () => void) {
+  const effects = await client.effectBatch(["runtime.stop-notice"], 0, { timeoutMs: 1500 });
+  if (!effects.length) return;
+  authorize();
+  if (!readableAgenda()) await initializeStateCollectionsAsync(filename(), []);
+  const ids = await stateTransactionAsync(filename(), "seat-agenda.stops", db => {
+    authorize();
+    const insert = db.query(`INSERT INTO seat_agenda(id, kind, target, source_project, ref, text)
+      VALUES (?, 'confirmed-stop', ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`);
+    return effects.flatMap(effect => {
+      const { project, operationId, conversationId, reason, action } = effect.payload;
+      if (effect.kind !== "runtime.stop-notice" || typeof operationId !== "string" || effect.id !== `stop-notice:${operationId}`
+        || typeof conversationId !== "string" || typeof reason !== "string" || typeof project !== "string"
+        || !project || isLegatusProject(project) || (action !== "kill" && action !== "interrupt")) {
+        console.error("[seat agenda] invalid confirmed stop", effect.eventSeq);
+        return [];
+      }
+      insert.run(`${action}:${operationId}`, project, project, conversationId, reason);
+      return [operationId];
+    });
+  });
+  authorize();
+  if (ids.length) await client.acknowledgeTerminalProjection?.(ids, authorize, true);
 }
 
 export async function queueCapacityIncident(project: string, generation: string, since: number, reason: string, current: () => boolean) {

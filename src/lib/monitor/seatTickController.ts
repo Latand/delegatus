@@ -3616,6 +3616,14 @@ export async function reconcileSeatTick(dependencies: SeatTickControllerDependen
   const journal = dependencies.appendRecord ? null : new SeatTickPendingJournal();
   if (journal) await journal.ready();
   if (generation !== tickHost.__llvSeatTickGeneration) return [];
+  if (!requestedProjects && sources.reconcileAgentStops) {
+    const authorize = () => {
+      if (generation !== tickHost.__llvSeatTickGeneration || activeDrain()) throw new Error("seat tick superseded");
+    };
+    try { await sources.reconcileAgentStops(authorize); }
+    catch (error) { console.error("[seat tick] confirmed stop delivery deferred", error instanceof Error ? error.name : "unknown"); }
+    if (generation !== tickHost.__llvSeatTickGeneration) return [];
+  }
   followProjectSuccessions(dependencies.recordSuccessions);
   const records: SeatTickRunRecord[] = [];
   const projects = new Set(requestedProjects?.map(canonicalOrchestratorProject) ?? seatTickProjects(sources));

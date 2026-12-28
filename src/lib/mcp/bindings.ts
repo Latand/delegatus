@@ -2,7 +2,9 @@ import { relayBinding } from "@/lib/monitor/legatusRelay";
 import { readSeatText } from "@/lib/orchestrator/seatText";
 import { legatusMessageReceipt, legatusSeatOperationId, recoverLegatusMessage } from "@/lib/monitor/seatAgenda";
 import { unconfirmedMessagesForConversation } from "@/lib/monitor/seatRecoveryAlarmRead";
-import { currentLegatusSeat, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { legatusAttention } from "@/lib/attention/legatusAttention";
+import { NEEDS_YOU_ROW_KINDS, type NeedsYouRowKind } from "@/lib/attention/needsYouProjection";
+import { currentLegatusSeat, legatusReachableProjects, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { prototypeStageForConversation, prototypeProjectReceiptScope, PROTOTYPE_RECEIPT_SCOPE_HEADER } from "@/lib/prototypeReview/world";
@@ -202,7 +204,7 @@ import { forgeCacheView } from "@/lib/forge/cache";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { languageMismatchWarning } from "@/lib/i18n/proseLanguage";
 import { legatusDecisionsEnabled, operatorLocale, operatorTimeZone, withLegatusDecisionSetting } from "@/lib/operator/settings";
-import { canonicalProject, projectAliasSnapshot, recordedProjectRemote, recordedProjectRemotes } from "@/lib/projects/aliases";
+import { canonicalProject, projectAliasResolver, projectAliasSnapshot, recordedProjectRemote, recordedProjectRemotes } from "@/lib/projects/aliases";
 import { projectIdentityFromRemote } from "@/lib/projects/identity";
 import { canonicalSensitiveText } from "@/lib/privacy/canonicalText";
 import {
@@ -261,7 +263,7 @@ import { listFiles } from "@/lib/scanner";
 import { validExplicitProject } from "@/lib/accounts/migration/contracts";
 import { describe, projectForCwd, reprojectFileDescription } from "@/lib/scanner/describe";
 import { pathAllowed, scanRootEntries } from "@/lib/scanner/roots";
-import { completedFileScan, lastScannedFiles, lastScannedProjectCatalog, type FileScanSnapshot } from "@/lib/scanner/scanCache";
+import { completedFileScan, persistedFileScanSnapshot, lastScannedFiles, lastScannedProjectCatalog, type FileScanSnapshot } from "@/lib/scanner/scanCache";
 import { fileScanWarning } from "@/lib/scanner/fileScanPass";
 import { completedScanForMcp } from "./completedScan";
 import { readCachedResourceSessions, readResources, readResourcesWithDiagnostic } from "@/lib/resources";
@@ -8364,6 +8366,7 @@ async function conversationAction(
     conversationId,
     path: transcriptPath,
     action,
+    ...((action === "interrupt" || action === "kill") && args.reason !== undefined ? { reason: args.reason } : {}),
     ...(action === "speed" ? { serviceTier: args.serviceTier } : {}),
     ...(action === "permission" ? { decision: text(args.decision), requestId: text(args.requestId) } : {}),
     ...(action === "answer" ? {
@@ -9247,6 +9250,57 @@ function unconfirmedDeliveryActor(
     { code: "DISMISS_NOT_PERMITTED", status: 403, retryable: false });
 }
 
+async function readLegatusList(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, context: McpToolCallContext,
+  seat: NonNullable<ReturnType<typeof currentLegatusSeat>>) {
+  const refuse = (): never => { throw new McpToolRefusal("attention list outside current project access", { code: "project_scope_refused", status: 403, retryable: false }); };
+  const caller = captureBoardCaller(dependencies, context);
+  const conversationId = seat.conversationId;
+  if (!conversationId || seat.state !== "active" || attributionOf(dependencies).via) return refuse();
+  const aliases = projectAliasSnapshot({ strict: true });
+  const canonical = projectAliasResolver(aliases);
+  const revision = existingTeamStore()?.workspaceAccessRevision();
+  const reachable = legatusReachableProjects(seat);
+  const allowed = reachable && new Set(reachable.map(canonical));
+  const disclosed = new Set<string>();
+  const assert = () => {
+    caller.assert();
+    assertWorkspaceMcpCall();
+    throwIfCallEnded(context);
+    const current = currentLegatusSeat(seat.conversationId);
+    if (!current || current.state !== "active" || current.seatEpoch !== seat.seatEpoch || current.project !== seat.project
+      || JSON.stringify(current.workspace) !== JSON.stringify(seat.workspace)
+      || existingTeamStore()?.workspaceAccessRevision() !== revision
+      || JSON.stringify(projectAliasSnapshot({ strict: true })) !== JSON.stringify(aliases)) return refuse();
+    const access = legatusSeatProjectAccess(current);
+    for (const project of disclosed) if (!access(project)) refuse();
+  };
+  assert();
+  retainResponseAuthority(context, assert);
+  const kinds = args.kinds as NeedsYouRowKind[] | undefined;
+  if (kinds !== undefined && (!Array.isArray(kinds) || kinds.some(kind => !NEEDS_YOU_ROW_KINDS.includes(kind)))) refuse();
+  const named = text(args.project);
+  if (args.project !== undefined && !named) refuse();
+  const permits = (key: string) => !!key && key !== "project_unresolved" && !isLegatusProject(key) && (!allowed || allowed.has(key));
+  const answer = await legatusAttention({ conversationId, seatEpoch: seat.seatEpoch }, { kinds, cursor: text(args.cursor), deadlineAt: context.deadlineAt, signal: context.signal },
+    () => dependencies.lastCompletedCatalog?.()?.files ?? persistedFileScanSnapshot()?.files, keys => {
+      assert();
+      let selected: string | undefined;
+      if (named) {
+        try { selected = resolveNamedProject(named, namedProjectDirectory(dependencies, keys)); }
+        catch { return refuse(); }
+        if (!permits(selected)) refuse();
+        disclosed.add(selected);
+      }
+      return key => {
+        const project = canonical(key);
+        return permits(project) && (!selected || project === selected) ? project : null;
+      };
+    });
+  for (const row of answer.rows) disclosed.add(row.project);
+  assert();
+  return redactPayload(answer);
+}
+
 async function dismissAttentionTool(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, control: ViewerControlDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
   const unconfirmed = unconfirmedDeliveryTarget(args);
   if (unconfirmed) {
@@ -9302,6 +9356,8 @@ async function dismissAttentionTool(args: McpToolArgs, dependencies: ViewerMcpDo
   if (args.target === undefined) {
     if (args.undo !== undefined || args.reason !== undefined) throw new McpToolRefusal("undo and reason require a target", { code: "INVALID_TARGET" });
     const authority = authorityOf(dependencies);
+    const legatus = authority.kind === "unidentified" ? null : currentLegatusSeat(authority.conversationId);
+    if (legatus) return readLegatusList(args, dependencies, context ?? {}, legatus);
     const seats = dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources());
     const caller = maintenanceCaller(dependencies);
     const maintainer = caller ? { ...caller, project: caller.project ? canonicalOrchestratorProject(caller.project) : null } : null;

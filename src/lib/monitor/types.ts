@@ -230,6 +230,7 @@ export type SeatTickWakeReasonKind =
   /** Free space on a volume Delegatus writes to fell below the warning
       threshold: once per pressure episode, without waiting for the interval. */
   | "disk-pressure"
+  | "confirmed-stop"
   | "legatus-question"
   | "capacity-critical"
   | "operator-launch"
@@ -257,6 +258,7 @@ export const SEAT_TICK_WAKE_REASON_KINDS: readonly SeatTickWakeReasonKind[] = [
   "worker-ask",
   "disk-cleaner",
   "disk-pressure",
+  "confirmed-stop",
   "legatus-question",
   "capacity-critical",
   "operator-launch",

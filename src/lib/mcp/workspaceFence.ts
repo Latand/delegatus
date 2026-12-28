@@ -228,7 +228,9 @@ export function withWorkspaceMcpFence(
       const unconfirmedDelivery = tool === "dismiss_attention"
         && (input.target as { kind?: unknown } | undefined)?.kind === "unconfirmed-delivery";
       // The binding checks the caller's exact current seat before exposing or clearing its rows.
-      if (!unconfirmedDelivery && !recordedRead && !PROJECT_TOOLS.has(tool) && !seatTelegram && !ROUTE_FENCED_TOOLS.has(tool)) denied("tool");
+      const legatusList = legatus && tool === "dismiss_attention" && input.target === undefined
+        && input.reason === undefined && input.undo === undefined && input.escalate === undefined && input.acknowledge === undefined;
+      if (!legatusList && !unconfirmedDelivery && !recordedRead && !PROJECT_TOOLS.has(tool) && !seatTelegram && !ROUTE_FENCED_TOOLS.has(tool)) denied("tool");
       if (tool === "leave_lesson" && (input.rewrite || (input.lesson as { scope?: string } | undefined)?.scope === "machine")) denied("lesson-scope");
       let allowed = liveAccess(principal);
       // Arguments of these tools name chats and files, never project identities,

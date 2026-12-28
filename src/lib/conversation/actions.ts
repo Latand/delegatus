@@ -22,6 +22,7 @@ export type ConversationActionRequest = {
   /** `interrupt` only: the turn the caller saw running (see `StructuredControlRequest.turnId`). */
   turnId?: string;
   operationId?: string;
+  reason?: string;
   onlyIfIdle?: import("@/lib/runtime/contracts").RuntimeIdleKillFence;
   providerRecovery?: import("@/lib/runtime/contracts").RuntimeProviderRecoveryRef;
   admissionGuard?: () => Promise<boolean>;
@@ -166,6 +167,7 @@ export async function applyConversationAction(
       conversationId: conversation?.id ?? request.conversationId,
       action: request.action,
       operationId: request.operationId,
+      ...(request.reason ? { reason: request.reason } : {}),
       ...(request.actor ? { actor: request.actor } : {}),
       ...(request.controlOrigin ? { controlOrigin: request.controlOrigin } : {}),
       ...(request.action === "interrupt" && request.turnId !== undefined ? { turnId: request.turnId } : {}),

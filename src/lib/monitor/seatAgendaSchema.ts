@@ -99,6 +99,34 @@ export const seatAgendaSchema = [
     WHERE kind = 'legatus-message' AND pending IN (1, 2)`,
   `CREATE INDEX IF NOT EXISTS legatus_agenda_handoff ON seat_agenda(sender, target, seq) WHERE kind = 'legatus-message' AND urgent = 1 AND pending IN (1, 2)`,
   `CREATE TABLE IF NOT EXISTS legatus_agenda_reconciliation (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), generation TEXT NOT NULL)`,
+  // The pause generation belongs to exactly one pause, even across a
+  // same-clock resume. A suspension is persisted *before* signalling the
+  // host. Wait for the engine's positive stop evidence on that attempt.
+  `CREATE TRIGGER IF NOT EXISTS seat_agenda_pause AFTER UPDATE OF value_json ON state_rows
+    WHEN NEW.collection = 'pipelines' AND json_valid(NEW.value_json)
+      AND json_extract(NEW.value_json, '$.state') = 'paused'
+      AND json_type(NEW.value_json, '$.controlGeneration') = 'text'
+      AND (json_extract(OLD.value_json, '$.state') IS NOT 'paused' OR EXISTS (
+        SELECT 1 FROM json_each(OLD.value_json, '$.runs') AS run
+        WHERE json_extract(run.value, '$.stageId') = json_extract(OLD.value_json, '$.cursor.stageId')
+          AND json_type(run.value, '$.attempts[#-1].suspension') = 'object'
+          AND json_extract(run.value, '$.attempts[#-1].suspension.stoppedAt') IS NULL
+      ))
+      AND json_type(NEW.value_json, '$.pause.reason') = 'text'
+      AND json_extract(NEW.value_json, '$.project') NOT IN ('', 'project_unresolved')
+      AND json_extract(NEW.value_json, '$.project') NOT LIKE 'legatus:%'
+    BEGIN
+      INSERT INTO seat_agenda(id, kind, target, source_project, ref, text)
+      SELECT 'pause:' || json_extract(NEW.value_json, '$.controlGeneration'), 'confirmed-stop',
+        json_extract(NEW.value_json, '$.project'), json_extract(NEW.value_json, '$.project'),
+        NEW.row_key, json_extract(NEW.value_json, '$.pause.reason')
+      WHERE NOT EXISTS (
+        SELECT 1 FROM json_each(NEW.value_json, '$.runs') AS run
+        WHERE json_extract(run.value, '$.stageId') = json_extract(NEW.value_json, '$.cursor.stageId')
+          AND json_type(run.value, '$.attempts[#-1].suspension') = 'object'
+          AND json_extract(run.value, '$.attempts[#-1].suspension.stoppedAt') IS NULL
+      ) ON CONFLICT(id) DO NOTHING;
+    END`,
   `CREATE TRIGGER IF NOT EXISTS seat_agenda_form_insert AFTER INSERT ON state_rows
     WHEN NEW.collection IN ('tasks', 'seat-decisions')
     BEGIN ${insert} END`,

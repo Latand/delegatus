@@ -384,9 +384,10 @@ export function seatTickWakeMessage(input: {
   const issues = input.issues?.length ? ["", "Open issues:", ...input.issues.map(issue => `- #${issue.number}${proposalObservation(issue, input.snapshotAt)} ${issue.title} [${issue.labels.join(", ")}]`)] : [];
   // Owed agenda items take space before the optional proposal page. Cached
   // observation labels must never crowd a terminal outcome out of its wake.
+  const owed = (item: SeatTickItem) => item.legatusMessage || (item.kind === "agenda" && !isLegatusProject(input.project));
   const messages = {
-    start: lines.length + 2 + input.items.findIndex(item => item.legatusMessage),
-    items: input.items.filter(item => item.legatusMessage),
+    start: lines.length + 2 + input.items.findIndex(owed),
+    items: input.items.filter(owed),
   };
   lines.push("", "Items:", ...input.items.map(item => input.compactCatchUpManifest
     ? item.manifestLine ?? `- ${item.kind[0]} ${item.id} ${item.occurredAt ?? "time-unavailable"}`
