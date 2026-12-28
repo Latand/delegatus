@@ -7,6 +7,7 @@ const result = await Bun.build({
   outdir: process.argv[2] ?? path.join(process.cwd(), "dist"),
   naming: "mcp-server.mjs",
   target: "node",
+  minify: { whitespace: true },
   format: "esm",
   external: [
     "@modelcontextprotocol/sdk/*",

@@ -446,7 +446,8 @@ function probeViewer(port, endpoint, revision, timeoutMs, headers, signal) {
     const suffix = endpoint === READY_ROUTE ? `?revision=${encodeURIComponent(revision ?? "")}` : "";
     const request = httpGet(`http://127.0.0.1:${port}${endpoint}${suffix}`, { headers, signal }, response => {
       response.resume();
-      resolve({ httpStatus: response.statusCode, revision: response.headers["x-delegatus-viewer-revision"] });
+      resolve({ httpStatus: response.statusCode, revision: response.headers["x-delegatus-viewer-revision"],
+        workerFailed: response.headers["x-delegatus-failed-component"] === "mcp-task-worker" });
     });
     request.on("error", error => resolve({ error: readinessError(error) }));
     const timer = setTimeout(() => {
@@ -463,12 +464,12 @@ function probeViewer(port, endpoint, revision, timeoutMs, headers, signal) {
 /** The release is fixed for this child's lifetime. A legacy-eligible release
  * may use the fallback probe within the same budget.
  * @param {number} port
- * @param {{ revision: string | null, silenceMs: number, deadline?: number, allowLegacyFallback?: boolean, signal?: AbortSignal, assertChildRunning?: () => void, probeAccess?: () => { headers: Record<string, string>, accessKeyUnsendable?: boolean }, onPhase?: (event: ReadinessPhase) => void, startupProgress?: () => StartupMarker[], onTimeout?: (detail: { reason: "silence" | "ceiling", phase: string | null, lastProgress: string | null }) => void, now?: () => number, sleep?: (ms: number, signal?: AbortSignal) => Promise<void>, probe?: typeof probeViewer }} options
+ * @param {{ revision: string | null, silenceMs: number, deadline?: number, allowLegacyFallback?: boolean, signal?: AbortSignal, assertChildRunning?: () => void, probeAccess?: () => { headers: Record<string, string>, accessKeyUnsendable?: boolean }, onPhase?: (event: ReadinessPhase) => void, startupProgress?: () => StartupMarker[], onWorkerFailure?: () => Promise<void>, onTimeout?: (detail: { reason: "silence" | "ceiling", phase: string | null, lastProgress: string | null }) => void, now?: () => number, sleep?: (ms: number, signal?: AbortSignal) => Promise<void>, probe?: typeof probeViewer }} options
  */
 export async function waitForViewerReadiness(port, {
   revision, silenceMs, deadline = Infinity, allowLegacyFallback = !revision, signal, assertChildRunning = () => {},
   probeAccess = () => ({ headers: {}, accessKeyUnsendable: false }), onPhase = () => {},
-  startupProgress = () => [], onTimeout = () => {},
+  startupProgress = () => [], onWorkerFailure, onTimeout = () => {},
   now = () => performance.now(), sleep, probe = probeViewer,
 }) {
   if (!revision && !allowLegacyFallback) return false;
@@ -501,6 +502,7 @@ export async function waitForViewerReadiness(port, {
         assertChildRunning();
         collectProgress();
         const { httpStatus } = result;
+        if (httpStatus === 503 && result.workerFailed) await onWorkerFailure?.();
         const error = result.error ?? (observedAt >= deadline || remaining(observedAt) < 0 ? "deadline"
           : endpoint === READY_ROUTE && httpStatus === 200 && result.revision !== revision ? "revision-mismatch" : undefined);
         const accessRefused = httpStatus === 401 || httpStatus === 403;

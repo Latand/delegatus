@@ -3,9 +3,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
-import { stop, signalRuntimeHost, smokeMcp, auditStandaloneAssets, auditPackagedEntryImports } from "./npm-package-smoke.mjs";
+import { checkUpdateSize, stop, signalRuntimeHost, smokeMcp, auditStandaloneAssets, auditPackagedEntryImports } from "./npm-package-smoke.mjs";
 import { captureProcessIdentity, processIdentityStatus } from "../src/lib/processIdentity";
 import { stopFixtureProcess } from "../src/lib/testing/fixtureProcess";
+
+test("the archive must fit both the downloading version and the incoming version with margin", () => {
+  const limit = 64 * 1024 * 1024;
+  expect(() => checkUpdateSize(limit, limit * 1.25)).not.toThrow();
+  expect(() => checkUpdateSize(limit + 1, limit * 3)).toThrow("2.9.0");
+  expect(() => checkUpdateSize(limit, limit * 1.25 - 1)).toThrow("25%");
+});
 
 test("installed entry import guard checks aliases, transitive and lazy imports before startup", async () => {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "llv-package-imports-"));
@@ -66,6 +73,11 @@ test("installed bundle guard rejects required CommonJS dependencies in both pack
     for (const root of roots) write(path.join(root, "bin/entry.mjs"), "export {};");
     for (const bundle of bundles) write(bundle, optionalPeers);
     expect(await auditPackagedEntryImports(work)).toBe(6);
+    for (const script of ["dist/gate/odd.ts", "dist/standalone/scripts/nested/odd.mjs", "dist/standalone/src/worker.ts", "dist/standalone/evals/runner.ts"]) {
+      write(script, 'import("./missing-worker-dependency");');
+      await expect(auditPackagedEntryImports(work)).rejects.toThrow("missing-worker-dependency");
+      fs.unlinkSync(path.join(work, script));
+    }
     for (const bundle of bundles) {
       for (const dependency of ["absent-required-runtime-fixture", "conditional-runtime-fixture"]) {
         for (const method of ["require", "require.resolve"]) {
@@ -126,17 +138,19 @@ test("standalone audit covers every public asset and launcher dependency byte", 
     for (const name of files) {
       for (const base of [work, standalone]) {
         fs.mkdirSync(path.dirname(path.join(base, name)), { recursive: true });
-        fs.writeFileSync(path.join(base, name), `fixture ${name}`);
+        fs.writeFileSync(path.join(base, name), base === standalone && name.startsWith("dist/") && name.endsWith(".mjs")
+            ? `import "../../${path.basename(name)}";\n` : `fixture ${name}`);
       }
     }
     expect(await auditStandaloneAssets(work, work)).toBe(files.length);
     for (const name of files) {
+      const original = fs.readFileSync(path.join(standalone, name));
       fs.writeFileSync(path.join(standalone, name), "changed");
       await expect(auditStandaloneAssets(work, work)).rejects.toThrow(/differs/);
-      fs.writeFileSync(path.join(standalone, name), `fixture ${name}`);
+      fs.writeFileSync(path.join(standalone, name), original);
       fs.unlinkSync(path.join(standalone, name));
       await expect(auditStandaloneAssets(work, work)).rejects.toThrow();
-      fs.writeFileSync(path.join(standalone, name), `fixture ${name}`);
+      fs.writeFileSync(path.join(standalone, name), original);
     }
   } finally { fs.rmSync(work, { recursive: true, force: true }); }
 });

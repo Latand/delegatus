@@ -30,7 +30,7 @@ excluded even when the broad trace collected them.
 ## Guard
 
 `scripts/npm-package-smoke.mjs` audits installed first-party entry imports before
-starting any entry. It covers both copies of the package bins and MCP/runtime
+starting any entry. It covers both copies of the package bins and both paths to the MCP and runtime
 host bundles, including literal lazy imports, aliases, `require` and
 `require.resolve`. External dependencies must resolve. The only CommonJS
 exceptions are `bufferutil` and `utf-8-validate` in the two runtime bundles:
@@ -39,6 +39,10 @@ failures in `lib/buffer-util.js` and `lib/validation.js`. ESM imports, relative
 imports and other package entries receive no optional-peer exemption.
 CommonJS dependencies resolve with their `require` export condition, so an
 existing ESM target cannot hide a missing CommonJS target.
+The nested entries import the outer bundles so the compressed package fits
+the 64 MiB limit that version 2.9.0 enforces. The release smoke checks this
+limit before publication. After publication the 2.9.0 updater verifies the
+signed npm archive, installs it and selects the release in isolated state.
 The existing real stdio discovery and HTTP/audio probes still run afterward.
 
 `scripts/package-standalone.test.ts` uses real npm pack/install with a traced

@@ -1,3 +1,4 @@
+import { installMessages } from "../../../bin/install-messages.mjs";
 import type { Dictionary } from "./core";
 
 /* English is the default locale. Keys are grouped by feature namespace.
@@ -8122,6 +8123,7 @@ export const en = {
   "selfUpdate.checkError.no-release-target": "The Delegatus release target is not readable, so the installed revision is unknown.",
   "selfUpdate.checkError.no-branch": "The remote has no branch {branch}.",
   "selfUpdate.checkError.cannot-check": "This install cannot check for updates.",
+  "selfUpdate.stepFailure.node": installMessages.en.node,
   "selfUpdate.stepFailure.memory": "Not enough free memory: {available} MB available, {needed} MB needed.",
   "selfUpdate.stepFailure.remoteMoved": "The remote moved since the last check ({expected} → {fetched}). Check again.",
   "selfUpdate.stepFailure.headMismatch": "The release directory is at {head}; {expected} was expected.",

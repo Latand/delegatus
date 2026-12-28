@@ -1,3 +1,4 @@
+import { installMessages } from "../../../bin/install-messages.mjs";
 import { shortId } from "@/lib/shortIds";
 /* Pure derivations for the Update surface (#2007): which copy each state
    takes, in the operator's language. The component renders what these
@@ -279,6 +280,8 @@ export function stepFailureText(step: Step, t: TFunction): string | null {
     case "interrupted": return t("selfUpdate.stepFailure.interrupted");
     case "timeout": return t("selfUpdate.stepFailure.timeout", { minutes: failure.minutes });
     case "deployment-lost": return t("selfUpdate.stepFailure.deploymentLost");
-    case "error": return mcpCatalogFailure(failure.text, t)?.cause ?? failure.text;
+    case "error":
+      if (failure.text.includes(installMessages.en.node)) return t("selfUpdate.stepFailure.node");
+      return mcpCatalogFailure(failure.text, t)?.cause ?? failure.text;
   }
 }

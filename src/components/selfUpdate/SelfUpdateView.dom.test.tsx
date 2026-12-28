@@ -1,5 +1,6 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
+import { installMessages } from "../../../bin/install-messages.mjs";
 import { Window } from "happy-dom";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
@@ -1499,6 +1500,15 @@ for (const locale of ["en", "uk"] as const) for (const id of ["restart-service",
   const el = render(snapshot({ action: { id, button: true, unit: "delegatus-fixture.service" } }));
   expect(text(section(el, "install-action")!.querySelector("p"))).toContain("delegatus-fixture.service");
   expect(text(section(el, "install-action"))).not.toContain("{unit}");
+});
+
+for (const locale of ["en", "uk"] as const) test(`a package update explains how to add Node.js in ${locale}`, () => {
+  setLocale(locale);
+  const update = idleUpdate(["fetch", "install", "ready"]);
+  update.steps[0] = { ...update.steps[0]!, state: "failed", failure: { kind: "error", text: installMessages.en.node } };
+  const el = render(snapshot({ ...available(), mode: "package", action: null,
+    update: { ...update, state: "failed", target: NEW, targetShort: NEW_REV.short, targetVersion: NEW_REV.version } }));
+  expect(text(el.querySelector("[data-cause]"))).toBe(installMessages[locale].node);
 });
 
 /* No published version names a revision yet, so a packaged install is told

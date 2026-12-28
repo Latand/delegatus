@@ -1,3 +1,4 @@
+import { installMessages } from "../../../bin/install-messages.mjs";
 import type { Message } from "./core";
 import type { en } from "./en";
 
@@ -8041,6 +8042,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "selfUpdate.checkError.no-release-target": "Не вдалося прочитати ціль релізу Delegatus, тож установлена ревізія невідома.",
   "selfUpdate.checkError.no-branch": "У віддаленому репозиторії немає гілки {branch}.",
   "selfUpdate.checkError.cannot-check": "Ця установка не може перевіряти оновлення.",
+  "selfUpdate.stepFailure.node": installMessages.uk.node,
   "selfUpdate.stepFailure.memory": "Замало вільної пам'яті: доступно {available} МБ, потрібно {needed} МБ.",
   "selfUpdate.stepFailure.remoteMoved": "Віддалена гілка змінилася після перевірки ({expected} → {fetched}). Перевірте знову.",
   "selfUpdate.stepFailure.headMismatch": "Тека релізу на {head}, а очікувалася {expected}.",

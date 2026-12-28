@@ -446,6 +446,26 @@ describe("revision-bound Viewer readiness", () => {
   const fixtureAuthorization = ["Bearer", fixtureKey].join(" ");
   const authorizationHeader = ["author", "ization"].join("");
   const fixtureHeaders = () => ({ [authorizationHeader]: fixtureAuthorization });
+  test("a broken required worker stops launch without retrying a legacy route", async () => {
+    const requests: string[] = [];
+    const server = createServer((request, response) => {
+      requests.push(request.url!);
+      response.writeHead(503, { "x-delegatus-failed-component": "mcp-task-worker" }).end();
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address() as { port: number };
+      await expect(waitForViewerReadiness(address.port, {
+        revision, silenceMs: 5000, allowLegacyFallback: true,
+        onWorkerFailure: async () => { throw new Error("worker unavailable"); },
+      })).rejects.toThrow("worker unavailable");
+      expect(requests).toEqual([`/api/ready?revision=${revision}`]);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
   for (const legacy of [false, true]) {
     test(`probes the selected revision and uses the legacy path only after a 404 (${legacy})`, async () => {
       const journalFile = join(root, `endpoint-${legacy}.json`);

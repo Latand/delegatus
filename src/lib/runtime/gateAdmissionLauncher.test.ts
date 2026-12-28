@@ -9,7 +9,7 @@ import { createHookFixture } from "../../../scripts/local-gate.fixture";
 import { fixture } from "../../../scripts/gate-slot.queue.fixture";
 import { withoutInheritedGate } from "../testing/inheritedGateEnv";
 import { realExec } from "../workflows/provision";
-import { installedGateAdmissionEnv } from "./agentSignalSandbox";
+import { installedGateAdmissionEnv, resolveSignalTooling } from "./agentSignalSandbox";
 import { gateAdmissionInterpreter, gateAdmissionLauncherParent } from "./gateAdmissionLauncher";
 import { gateToolingFiles } from "./gateTooling";
 
@@ -42,6 +42,14 @@ function installedRelease(layout: "scripts" | "dist/gate") {
   for (const name of gateToolingFiles) fs.copyFileSync(path.join(repository, "scripts", name), path.join(dir, layout, name));
   return dir;
 }
+
+test("a standalone install routes admission to the bundled gate with traced scripts present", () => {
+  const root = installedRelease("scripts");
+  fs.writeFileSync(path.join(root, "server.bun.js"), "");
+  expect(() => resolveSignalTooling(root)).toThrow("Gate wrapper unavailable");
+  fs.cpSync(path.join(root, "scripts"), path.join(root, "dist/gate"), { recursive: true });
+  expect(resolveSignalTooling(root).gate).toBe(fs.realpathSync(path.join(root, "dist/gate/gate-slot.sh")));
+});
 
 function privateBun() {
   const bin = temporary("gate-admission-bin-");

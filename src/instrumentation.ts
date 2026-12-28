@@ -26,6 +26,9 @@ export async function registerNodeViewerRuntime(
 
 export async function register(): Promise<void> {
   if (process.env.NEXT_RUNTIME === "nodejs" && !process.env.NEXT_PHASE?.includes("build")) {
+    // A package that cannot start the MCP task worker cannot acquire
+    // release authority, start controllers or publish readiness.
+    if (process.env.LLV_PACKAGED_WORKER_FAILED === "1") return;
     /* A Node runtime outside the build phase is the serving Viewer, the
        process that owns the state-mutating startup steps (#1905). The claim is
        made here, before the runtime module loads, so a Viewer started by any

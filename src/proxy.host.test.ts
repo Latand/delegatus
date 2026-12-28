@@ -10,7 +10,7 @@ import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { config, proxy } from "./proxy";
 
 const ACCESS_KEY = "test-access-key";
-const names = ["LLV_TOKEN", "LLV_TS_HOST", "LLV_PUBLIC_HOST", "LLV_PUBLIC_ORIGIN", "HOSTNAME", "DELEGATUS_ALLOWED_HOSTS", "LLV_ALLOWED_HOSTS", "LLV_STREAM_MUX"] as const;
+const names = ["LLV_TOKEN", "LLV_TS_HOST", "LLV_PUBLIC_HOST", "LLV_PUBLIC_ORIGIN", "HOSTNAME", "DELEGATUS_ALLOWED_HOSTS", "LLV_ALLOWED_HOSTS", "LLV_STREAM_MUX", "LLV_PACKAGED_WORKER_FAILED"] as const;
 const original = Object.fromEntries(names.map(name => [name, process.env[name]]));
 beforeEach(() => { for (const name of names) delete process.env[name]; });
 afterEach(() => {
@@ -241,4 +241,23 @@ test("a configured IPv6 bind admits its bracketed HTTP authority", () => {
   const request = new NextRequest("http://[fd00::1234]:8898/api/files", { headers });
   expect(proxy(request).headers.get("x-middleware-next")).toBe("1");
   expect(rejectCrossOrigin(request)).toBeNull();
+});
+
+test("the packaged repair screen preserves the host and write-origin perimeter", async () => {
+  process.env.LLV_PACKAGED_WORKER_FAILED = "1";
+  const host = "127.0.0.1:8898";
+  for (const pathname of ["/", "/api/ready", "/api/files"]) {
+    const url = `http://${host}${pathname}`;
+    const foreign = proxy(new NextRequest(url, { headers: { host: "foreign.example.test" } }));
+    expect(foreign.status).toBe(403);
+    expect(foreign.headers.has("x-delegatus-failed-component")).toBe(false);
+    const repair = proxy(new NextRequest(url, { headers: { host, "accept-language": "uk-UA" } }));
+    expect(repair.status).toBe(503);
+    expect(repair.headers.get("cache-control")).toBe("no-store");
+    expect(repair.headers.get("x-delegatus-failed-component")).toBe("mcp-task-worker");
+    expect(await repair.text()).toContain("завдань MCP");
+  }
+  expect(proxy(new NextRequest(`http://${host}/api/files`, {
+    method: "POST", headers: { host, origin: "https://foreign.example.test" },
+  })).status).toBe(403);
 });

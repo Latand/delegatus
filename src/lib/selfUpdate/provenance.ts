@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import { join } from "node:path";
 import { bundleFromJSON, type SerializedBundle as Bundle } from "@sigstore/bundle";
 import { getTrustedRoot } from "@sigstore/tuf";
 import { Verifier } from "@sigstore/verify";
+import { downloadArchive, nodeEnvironment, nodeRepair } from "../../../bin/package-update.mjs";
 import packageInfo from "../../../package.json";
 
 const registry = "https://registry.npmjs.org";
@@ -29,11 +30,11 @@ async function verifyWithNode(bundle: Bundle, options: VerifyOptions): Promise<v
       verifier.verify(toSignedEntity(bundleFromJSON(bundle)),{subjectAlternativeName:options.certificateIdentityURI,extensions:{issuer:options.certificateIssuer}});
     } catch(e) { console.error(e.message); process.exitCode=1; }});`;
   await new Promise<void>((resolve, reject) => {
-    const child = spawn("node", ["-e", script], { cwd: process.cwd(), stdio: ["pipe", "ignore", "pipe"], timeout: 45_000, killSignal: "SIGKILL" });
+    const child = spawn("node", ["-e", script], { cwd: process.cwd(), env: nodeEnvironment(), stdio: ["pipe", "ignore", "pipe"], timeout: 45_000, killSignal: "SIGKILL" });
     let error = "";
     child.stderr.on("data", chunk => { error = (error + chunk).slice(-2048); });
     child.stdin.on("error", () => { /* close/error settles the owned process */ });
-    child.once("error", () => reject(new Error("Node is required for npm provenance verification")));
+    child.once("error", () => reject(new Error(nodeRepair)));
     child.once("close", code => code === 0 ? resolve() : reject(new Error(error.trim() || "npm provenance verifier failed or timed out")));
     child.stdin.end(JSON.stringify({ bundle, options }));
   });
@@ -88,13 +89,18 @@ export async function verifiedPackageArchive(version: string, target: string, di
     await verifyBundle(bundle, { certificateIssuer: "https://token.actions.githubusercontent.com",
       certificateIdentityURI: `${repository}/.github/workflows/publish.yml@${ref}`, tlogThreshold: 1, ctLogThreshold: 1, timeout: 5000, retry: 0 });
     signal.throwIfAborted();
-    const archive = await read(`${registry}/delegatus-cli/-/delegatus-cli-${version}.tgz`, 64 * 1024 * 1024, fetcher, signal);
-    const digest = createHash("sha512").update(archive).digest();
-    if (digest.toString("hex") !== subject[0].digest.sha512 || metadata.dist.integrity !== `sha512-${digest.toString("base64")}`) throw new Error("package archive does not match its signed provenance");
-    signal.throwIfAborted();
     const file = join(directory, `verified-${randomUUID()}.tgz`);
-    await fs.writeFile(file, archive, { mode: 0o600, flag: "wx" });
-    return { path: file, remove: () => fs.rm(file, { force: true }) };
+    const response = await fetcher(`${registry}/delegatus-cli/-/delegatus-cli-${version}.tgz`, { signal, redirect: "error", credentials: "omit" });
+    const digest = await downloadArchive(response, file);
+    const remove = () => fs.rm(file, { force: true });
+    try {
+      if (digest.toString("hex") !== subject[0].digest.sha512 || metadata.dist.integrity !== `sha512-${digest.toString("base64")}`) throw new Error("package archive does not match its signed provenance");
+      signal.throwIfAborted();
+      return { path: file, remove };
+    } catch (error) {
+      await remove();
+      throw error;
+    }
   } catch (error) {
     const reason = error instanceof Error ? error.message : "verification failed";
     throw new Error(`Update refused: npm provenance verification failed (${reason})`);

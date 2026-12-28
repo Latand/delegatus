@@ -298,6 +298,29 @@ describe("read-only diagnostics registry", () => {
   });
 });
 
+test("installed doctor requires a worker ready frame and explains a missing update dependency", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "worker-probe-"));
+  const { host } = fakeHost();
+  await mkdir(path.join(root, ".next/server"), { recursive: true });
+  const worker = path.join(root, ".next/server/mcp-task-worker.js");
+  try {
+    for (const source of [null, 'import "./absent.js";', 'console.log("{}");', `console.log('{"id":0,"control":{"ready":null}}');`]) {
+      if (source) await writeFile(worker, source);
+      const report = await runDoctor({ host, standalone: root });
+      expect(capability(report, "update.node").reason).toBe("NODE_MISSING");
+      if (source?.includes("ready")) {
+        expect(capability(report, "worker.mcp").state).toBe("available");
+      } else {
+        expect(capability(report, "worker.mcp").state).toBe("blocked");
+        for (const lang of ["en", "uk"] as const) {
+          expect(formatDoctor(report, lang)).toContain("bun add -g --force delegatus-cli@latest");
+          expect(formatDoctor(report, lang)).toContain("Node.js");
+        }
+      }
+    }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 describe("thin doctor command", () => {
   test("JSON and both human languages consume the same report", async () => {
     const report = await runDoctor({ host: fakeHost().host });
@@ -344,7 +367,7 @@ test("packaged CLI runs offline from another cwd without custody, updates or wri
     const bin = path.join(root, "package", "bin");
     const home = path.join(root, "home");
     await mkdir(bin, { recursive: true }); await mkdir(home);
-    for (const name of ["cli.mjs", "launcher-inherited-children.mjs", "doctor.mjs", "doctor-command.mjs", "agent-binaries.mjs", "launcher-deadline.mjs", "login-service-status.mjs", "service-manager.mjs", "wsl-environment.mjs", "wsl-service.mjs"]) {
+    for (const name of ["cli.mjs", "launcher-inherited-children.mjs", "doctor.mjs", "doctor-command.mjs", "install-messages.mjs", "agent-binaries.mjs", "launcher-deadline.mjs", "login-service-status.mjs", "service-manager.mjs", "wsl-environment.mjs", "wsl-service.mjs"]) {
       await copyFile(path.resolve("bin", name), path.join(bin, name));
     }
     // These modules would fail if doctor entered any launcher path.

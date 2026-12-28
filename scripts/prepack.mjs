@@ -26,7 +26,13 @@ const runtimeHostBundle = join(distDir, "runtime-host.mjs");
 const standaloneServerBootstrap = `const { spawn } = require("node:child_process");
 
 if (process.versions.bun) {
-  require("./server.bun.js");
+  // Probe once, before Next creates separate instrumentation and proxy
+  // contexts. A broken package serves only the public repair diagnostic.
+  import("./bin/worker-health.mjs").then(({ taskWorkerReady }) => taskWorkerReady(__dirname))
+    .catch(() => false).then(ready => {
+      process.env.LLV_PACKAGED_WORKER_FAILED = ready ? "0" : "1";
+      require("./server.bun.js");
+    });
 } else {
   import("./bin/server-runtime.mjs").then(({ withoutUnsupportedApiCredentials }) => {
     const bun = process.env.LLV_BUN_EXECUTABLE || "bun";
@@ -158,7 +164,7 @@ function runRuntimeHostBuild() {
 async function runGateBuild() {
   await new Promise((resolve, reject) => {
     const bun = process.env.LLV_BUN_EXECUTABLE || "bun";
-    const child = spawn(bun, ["scripts/build-gate.ts"], viewerChildProcessOptions({ cwd: root, env: withoutUnsupportedApiCredentials(process.env), stdio: "inherit" }));
+    const child = spawn(bun, ["scripts/build-gate.ts", join(distDir, "gate"), join(distStandaloneDir, "scripts")], viewerChildProcessOptions({ cwd: root, env: withoutUnsupportedApiCredentials(process.env), stdio: "inherit" }));
     child.once("error", reject);
     child.once("exit", code => code === 0 ? resolve() : reject(new Error("Gate bundle failed")));
   });

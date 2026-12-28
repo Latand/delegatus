@@ -9,6 +9,10 @@ explained in [Core concepts](concepts.md).
 Delegatus runs on your own machine and drives the agent command-line tools
 you already use.
 
+- For in-app updates of the npm package, install [Node.js](https://nodejs.org/)
+   20.9 or later. Delegatus uses it to verify npm provenance. Make sure
+   `node --version` works on the service PATH and restart Delegatus.
+
 - Bun 1.4 or newer. On Linux the installer needs `unzip`; install it with
   your package manager first if it is missing. Then install Bun:
 

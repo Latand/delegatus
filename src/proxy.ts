@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 
+import { installMessages } from "../bin/install-messages.mjs";
 import { tokensMatch } from "@/lib/authToken";
 import { isNativeFormMediaRead, isOAuthEndpoint, isTeamAuthPage, teamGate, teamPerimeter } from "@/lib/team/gate";
 import { statePath } from "@/lib/configDir";
@@ -83,6 +84,19 @@ export function proxy(request: NextRequest): NextResponse {
   if (request.nextUrl.pathname.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(request.method) && !isOAuthEndpoint(request)) {
     const crossOrigin = rejectCrossOrigin(request);
     if (crossOrigin) return crossOrigin;
+  }
+  if (process.env.LLV_PACKAGED_WORKER_FAILED === "1") {
+    // Even an unauthenticated readiness probe can see this static message.
+    // No routes, API handlers, state, paths or child diagnostics are exposed.
+    const language = request.headers.get("accept-language") || process.env.LLV_LANG || "en";
+    const lang = /^uk\b/i.test(language) ? "uk" : "en";
+    return new NextResponse(installMessages[lang].worker, {
+      status: 503,
+      headers: {
+        "cache-control": "no-store", "content-type": "text/plain; charset=utf-8",
+        "content-language": lang, "x-delegatus-failed-component": "mcp-task-worker",
+      },
+    });
   }
   // The readiness route discloses only this process's public build revision.
   // Its handler still requires the launcher's exact revision, and the normal
