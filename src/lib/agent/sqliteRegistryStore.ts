@@ -5739,7 +5739,7 @@ export class SqliteAgentRegistryStore {
         if (++visited % 64 === 0) yield;
       }
     }
-    const nextCache: NonNullable<typeof this.coldViewCache> = {
+    const nextCache: NonNullable<SqliteAgentRegistryStore["coldViewCache"]> = {
       signature, legacy, residentHosts, coldIds, grouped,
       forgets: this.coldGrantForgets, syntheticOwners, synthetic, hotSources: new Map(), collections: new Map(),
     };
