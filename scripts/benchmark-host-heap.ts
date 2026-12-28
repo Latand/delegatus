@@ -1,4 +1,5 @@
 /** Run on the test runner with bun scripts/benchmark-host-heap.ts.
+ * --steady compares 60 active hosts across 12 rounds after one warm-up.
  * --snapshot traces one host on a smaller registry to bound graph memory.
  * Use the same script on both revisions, in a fresh process each time. */
 import assert from "node:assert/strict";
@@ -7,10 +8,13 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { heapSize, heapStats } from "bun:jsc";
+import type { RuntimeEventSubscriber } from "../src/lib/runtime/hostEventWindow";
 import type { HostState } from "../src/lib/runtime/engineHost";
 import { readHeapSnapshot, readHeapSnapshotStrings } from "./heap-snapshot-top";
 
+const steady = process.argv.includes("--steady");
 const trace = process.argv.includes("--snapshot");
+assert(!(steady && trace));
 const root = fs.mkdtempSync(path.join(tmpdir(), "host-heap-"));
 for (const name of ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMPDIR", "LLV_STATE_DIR"]) {
   const dir = path.join(root, name);
@@ -180,26 +184,135 @@ async function sample(phase: string) {
   if (!live.hosts) assert.equal(reachableHosts, 0);
 }
 
+// Keep the windows full from the first round. This holds payload volume
+// constant across collections while the ledger and registry keep advancing.
+async function steadyHosts() {
+  const { FileRuntimeEventStore } = await import("../src/lib/runtime/eventStore");
+  // The earlier synchronous ledger has no HostEventSync.
+  const { HostEventSync } = await import("../src/lib/runtime/hostEventWindow");
+  const { SqliteAgentRegistryStore } = await import("../src/lib/agent/sqliteRegistryStore");
+  const store = new FileRuntimeEventStore();
+  const ticks: Array<(round: number) => Promise<void>> = [];
+  let statuses = 0;
+  client.append = async event => {
+    const result = journal.append(event);
+    if (event.kind === "session-status") statuses++;
+    return result;
+  };
+  client.producerCursor = async () => 0;
+
+  async function registerLive(i: number) {
+    const k = key(i);
+    const window = new HostEventWindow(17 * 1024);
+    const listeners = new Set<(state: HostState) => void>();
+    const subscribers = new Set<RuntimeEventSubscriber>();
+    const sync = HostEventSync && new HostEventSync(seq => store.pendingSync(k.sessionId, seq), error => { throw error; });
+    const host = Object.assign(new FakeEngineHost(), {
+      onStateChange(listener: (state: HostState) => void) {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+      attach: (after: number) => attachRuntimeEvents(after, { sync, window: () => window.events, ledger: () => [], subscribers }),
+    });
+    const initial = await host.health();
+    await publishStructuredDeliveryHost({ key: k, host });
+    registered.push(i);
+    let seq = 0;
+    ticks.push(async round => {
+      const active = round % 2 === 1;
+      for (let j = 0; j < 8; j++) {
+        const event = { kind: "delta" as const, seq: ++seq, turnId: "turn", text: Buffer.alloc(2048, 65 + seq % 26).toString() };
+        store.append(k.sessionId, event);
+        sync?.appended(seq);
+        window.append(event);
+        for (const subscriber of subscribers) {
+          subscriber.queue.push(event);
+          subscriber.wake?.();
+        }
+        const state: HostState = { ...initial, status: active ? "active" : "idle", activeTurnRef: active ? "turn" : null, eventCursor: seq };
+        if (sync) sync.publishState(listeners, state);
+        else for (const listener of listeners) listener(state);
+      }
+      await sync?.through();
+      const entry = registry.hostEntry(k)!;
+      assert(registry.setStructuredHostClaimed(k, { ...entry.structuredHost!, eventCursor: seq },
+        active ? "live" : "idle", entry.claimOwner!, entry.claimEpoch));
+      windowBytes += window.heapAttribution().windowBytes;
+    });
+  }
+
+  // Count iterator results without retaining them or changing the snapshot
+  // consumer. Instrument only this isolated process, including implicit reads.
+  const prototype = SqliteAgentRegistryStore.prototype;
+  const refresh = Reflect.get(prototype, "refreshSnapshotSteps") as () => Generator<void, unknown>;
+  let steps = 0;
+  Reflect.set(prototype, "refreshSnapshotSteps", function (this: InstanceType<typeof SqliteAgentRegistryStore>) {
+    const iterator = refresh.call(this);
+    const next = iterator.next.bind(iterator);
+    iterator.next = () => { steps++; return next(); };
+    return iterator;
+  });
+  try {
+    for (let i = 1; i <= 60; i++) await registerLive(i);
+    registry.readOnlySnapshot();
+    for (let round = 1; round <= 13; round++) {
+      steps = snapshots = windowBytes = 0;
+      const start = performance.now();
+      await Promise.all(ticks.map(tick => tick(round)));
+      const id = "send-" + round;
+      const delivery = registry.holdDelivery(f.conversation.id, "test", id, "text", [], null,
+        { operationId: id, kind: "send", policy: "queue", turnId: null });
+      assert(registry.beginDeliveryAttempt(delivery.id, delivery.generationId!));
+      registry.recordDeliveryOutcome(delivery.id, "delivered");
+      // A periodic reader such as attention reconciliation observes the changes.
+      const before = heapSize();
+      const readStart = performance.now();
+      assert.equal(registry.readOnlySnapshot().heldDeliveries[delivery.id]?.state, "delivered");
+      const readMs = performance.now() - readStart;
+      const readDelta = heapSize() - before;
+      await Bun.sleep(0);
+      assert.equal(statuses, 60 * (round + 1));
+      const live = structuredDeliveryHeapCounts();
+      assert.equal(live.hosts, 60);
+      assert.equal(live.attachments, 60);
+      const elapsedMs = performance.now() - start;
+      const heap = heapSize();
+      const { objectTypeCounts: counts } = heapStats();
+      const collect = round === 1 || round === 7 || round === 13;
+      if (collect) Bun.gc(true);
+      console.log(JSON.stringify({ round, ...live, statuses, windowBytes, heap, afterGC: collect ? heapSize() : undefined,
+        strings: counts.string, objects: counts.Object, snapshots, steps, readDelta, readMs, elapsedMs }));
+    }
+  } finally {
+    Reflect.set(prototype, "refreshSnapshotSteps", refresh);
+    ticks.length = 0;
+    await closeAll();
+  }
+}
+
 try {
-  console.log({ bun: Bun.version, utc: new Date().toISOString(), burst, trace });
+  console.log({ bun: Bun.version, utc: new Date().toISOString(), burst: steady ? 8 : burst, trace, steady });
   seed();
   await bindStructuredDeliveryQueue([], { registry, client, deferStartupWork: true,
     watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0 });
-  await register(0);
-  await closeAll();
-  snapshots = 0;
-  await sample("warm");
-  const limit = trace ? 1 : 60;
-  for (let i = 1; i <= limit; i++) {
-    await register(i);
-    if ([1, 20, 60].includes(i)) await sample("waiting");
+  if (steady) await steadyHosts();
+  else {
+    await register(0);
+    await closeAll();
+    snapshots = 0;
+    await sample("warm");
+    const limit = trace ? 1 : 60;
+    for (let i = 1; i <= limit; i++) {
+      await register(i);
+      if ([1, 20, 60].includes(i)) await sample("waiting");
+    }
+    if (trace) traceObservers();
+    hold.resolve();
+    await sample("drained");
+    assert.equal(completed, limit);
+    await closeAll();
+    await sample("closed");
   }
-  if (trace) traceObservers();
-  hold.resolve();
-  await sample("drained");
-  assert.equal(completed, limit);
-  await closeAll();
-  await sample("closed");
 } finally {
   hold.resolve();
   await f.cleanup();
