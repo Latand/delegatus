@@ -371,28 +371,39 @@ for (const until of [null, UNTIL]) for (const peer of ["default", "lapsed"] as c
 });
 
 test.each([true, false])("a linked close racing a schedule rewrite respects its status source (monitor %j)", async monitor => {
-  setSystemTime(NOW);
+  // Store preparation also timestamps its backups. Give each transaction
+  // its own instant, including the first write after linking the boards.
+  let time = NOW;
+  const advance = () => setSystemTime(time += MINUTE);
+  setSystemTime(time);
   try {
     await linkedBoards(async ({ send, ownedBy, check, patch, evictReceipts }) => {
       const settings = slowed(30, UNTIL);
+      advance();
       await check("a", settings);
       const { id } = ownedBy("a")[0]!;
+      advance();
       send("a");
       const remote = ownedBy("b", "a")[0]!;
-      setSystemTime(NOW + MINUTE);
+      advance();
       const at = new Date().toISOString();
       if (monitor) patch("b", id, { status: "done", details: `monitor-resolved-at: ${at}\n\n${remote.details}` }, at);
       else patch("b", id, { status: "done" }, at, { statusActor: { kind: "operator" } });
-      setSystemTime(NOW + 2 * MINUTE);
+      advance();
       const revised = write(settings, { reason: "New local reason" });
       await check("a", revised);
       const local = ownedBy("a")[0]!;
       expect(local.sync!.s.text! > ownedBy("b", "a")[0]!.sync!.s.text!).toBe(true);
+      advance();
       send("b");
       expect(ownedBy("a")).toMatchObject([{ id, status: "done", text: local.text, details: local.details }]);
+      advance();
       evictReceipts("a");
+      advance();
       await check("a", revised);
+      advance();
       send("b");
+      advance();
       send("a");
       for (const side of ["a", "b"] as const) {
         expect(ownedBy(side, "a")).toMatchObject([{ id, status: monitor ? "inbox" : "done", text: local.text, details: local.details }]);
