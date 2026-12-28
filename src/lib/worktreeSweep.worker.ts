@@ -19,9 +19,10 @@ import { waitForStateLock } from "./state/lockWait";
 import { SweepWalkDeferred, sweepPressureCheckpoint, withSweepWalk } from "./pipelines/sweepWalkAdmission";
 import { acquireSweepWorkerLease, sweepWorkerLeaseWanted } from "./pipelines/sweepWorkerLease";
 import { SWEEP_RECYCLE_RSS_BYTES } from "./maintenance/limits";
+import { StateSnapshotChangedError } from "./state/sqliteStateStore";
 import { WorktreeSweepDiscovery } from "./pipelines/worktreeSweepDiscovery";
 import { WorktreeSweepCache } from "./pipelines/worktreeSweepCache";
-import { productionWorktreeSweepPorts, runWorktreeSweep } from "./pipelines/worktreeSweep";
+import { productionWorktreeSweepPorts, runWorktreeSweep, worktreeSweepInFlight } from "./pipelines/worktreeSweep";
 import type { SweepRequest } from "./pipelines/worktreeSweepWorker";
 
 // stdout is a bounded response protocol; application diagnostics keep their origin.
@@ -30,6 +31,15 @@ console.info = (...args) => console.error(...args);
 console.debug = (...args) => console.error(...args);
 /** A walk's claim waits this long for another holder to hand over. */
 const LEASE_WAIT_MS = 30_000;
+/** One slice's share of a worktree pass. Preparing a slice (the lanes, the
+ * conversations, the processes and the repository listings) costs seconds
+ * whatever it checks, so a slice checks as many checkouts as fit in half a
+ * minute; then the helper's minute jobs get their turn. */
+const WORKTREE_SLICE_CANDIDATES = 128;
+const WORKTREE_SLICE_CHECKS_MS = 30_000;
+const WORKTREE_SLICE_ACCOUNTING_MS = 5_000;
+/** One turn of a temp sweep; the readings and minute jobs wait no longer. */
+const TEMP_SLICE_MS = 2 * 60_000;
 /** A walk asks on this beat whether its volume reading has gone stale. */
 const WALK_OBSERVATION_BEAT_MS = 5_000;
 /** Its checkpoints run at every step, so they ask at most this often. */
@@ -97,7 +107,10 @@ for await (const line of lines) {
     });
     reply(report);
   } catch (error) {
-    const response = error instanceof SweepWalkDeferred ? { deferred: error.reason, ...recycle() }
+    // A store that kept moving under every read says nothing about the job:
+    // the request is asked again, as after any other busy store.
+    const response = error instanceof SweepWalkDeferred || error instanceof StateSnapshotChangedError
+      ? { deferred: error instanceof SweepWalkDeferred ? error.reason : "busy", ...recycle() }
       : { error: error instanceof Error ? error.message : String(error), ...recycle() };
     process.stdout.write(JSON.stringify(response) + "\n");
   }
@@ -153,19 +166,17 @@ async function runSweep(request: Exclude<SweepRequest, { kind: "disk-pressure" |
     return runApprovedAttemptTempSweep(request.approval, { scan: directories => scanProcesses("/proc", directories) });
   }
   if (request.kind === "attempt-temp") {
-    return runAttemptTempSweep({ scan: directories => scanProcesses("/proc", directories) });
+    const report = await runAttemptTempSweep({ scan: directories => scanProcesses("/proc", directories) });
+    if (!report && tempSweepMode()) throw new SweepWalkDeferred(pause() ? "memory" : "busy");
+    return report;
   }
   if (request.kind === "temp") {
-    // This sweep keeps no cursor, so it pauses for the machine's memory alone:
-    // a pause is retried within a minute. Its own growth meets the memory cap,
-    // which ends it and backs it off.
-    const host = sweepPressureCheckpoint();
     const report = await runTempSweepInHelper({ ...process.env, LLV_TEMP_SWEEP: request.env?.LLV_TEMP_SWEEP,
       LLV_TEMP_SWEEP_MAX_AGE_HOURS: request.env?.LLV_TEMP_SWEEP_MAX_AGE_HOURS,
       LLV_TEMP_STRAY_MAX_AGE_HOURS: request.env?.LLV_TEMP_STRAY_MAX_AGE_HOURS, LLV_TEMP_STRAY_KEEP: request.env?.LLV_TEMP_STRAY_KEEP },
-      { checkpoint: () => host(sweepMonotonicNow()) });
-    // What was removed is recorded; the rest waits for a calmer machine.
-    if (report?.paused) throw new SweepWalkDeferred("memory");
+      { checkpoint: pause, sliceMs: TEMP_SLICE_MS });
+    // What was decided is recorded; a fresh helper goes on with the rest.
+    if (report?.paused && !report.continues) throw new SweepWalkDeferred("memory");
     return report;
   }
   if (request.kind === "disk-consumers") {
@@ -184,7 +195,8 @@ async function runSweep(request: Exclude<SweepRequest, { kind: "disk-pressure" |
   const report = await runWorktreeSweep({ LLV_WORKTREE_SWEEP: mode }, async mode => {
     const ports = await waitForStateLock("worktrees.sweep.inputs", () => productionWorktreeSweepPorts(mode));
     let previousPhase = "";
-    return { ...ports, cache: passCache, discovery: passDiscovery, pause, phase: (phase: string) => {
+    return { ...ports, cache: passCache, discovery: passDiscovery, pause, inFlight: worktreeSweepInFlight(),
+      maxCandidates: WORKTREE_SLICE_CANDIDATES, timeBudgetMs: WORKTREE_SLICE_CHECKS_MS, accountingBudgetMs: WORKTREE_SLICE_ACCOUNTING_MS, phase: (phase: string) => {
       if (phase === previousPhase) return;
       previousPhase = phase;
       process.stdout.write(JSON.stringify({ phase }) + "\n");

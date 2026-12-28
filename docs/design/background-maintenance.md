@@ -71,7 +71,7 @@ priority class.
 
 | Process | Memory | Time |
 | --- | --- | --- |
-| Sweep worker | replaced after a reply at or above 320 MiB RSS, yields at 640 MiB and is ended above 768 MiB | per request: 10 s readings, 60 s attempt, cleaner and evidence slices, 45 min worktree slice or temp sweep; cleaner pass: 20 min of walking across its resumptions, queue waits excluded |
+| Sweep worker | replaced after a reply at or above 320 MiB RSS, yields at 640 MiB and is ended above 768 MiB | per request: 10 s readings, 60 s attempt, cleaner and evidence slices, 45 min worktree slice or temp sweep (a worktree slice selects checks for 30 s and a temp turn walks for 2 min); cleaner pass: 20 min of walking across its resumptions, queue waits excluded |
 | File scanner | ended above 3 GiB (see "File scanner cap" below) | 5 min per scan |
 | Account-migration inventory | ended above 1.5 GiB, restarted after 15 min | a poll past 30 min restarts it |
 | Account catalog and reaper | separate workers, each ended above 1.5 GiB and restarted after 15 min | a poll past 30 min restarts its worker |
@@ -88,9 +88,8 @@ at 16 MiB of kept reads.
 
 Walks are deferred while the machine is short of memory: less than the smaller
 of a quarter of RAM and 8 GiB available, or memory PSI at `some avg10 >= 10` or
-`full avg10 >= 5`. A walk already running yields at its next safe boundary. The
-temp sweep keeps no cursor, so it yields to the machine's pressure alone; what it
-removed before the pause stays recorded, and it runs again within a minute.
+`full avg10 >= 5`. A walk already running yields at its next safe boundary, to
+the machine's pressure and to its own helper's growth.
 
 ## File scanner cap
 
@@ -130,10 +129,14 @@ can still read the last validated snapshot. Reader cancellation and a changed
 file that withholds publication leave the failure count alone.
 
 A cleanup pass that removed nothing and produced errors, or was ended by a crash,
-waits 1 h, then 4 h, 16 h, and once a day from then on. A pass ended by its
-memory cap, its time cap or a kill signal waits one fixed hour however often it
-repeats, because the next pass resumes from the capped pass's cursor and a
-longer wait only leaves the disk filling. A pass that removed something or
+waits 5 min, then 10, 20, and 30 min from then on. A pass ended by its
+memory cap, its time cap or a kill signal waits ten minutes however often it
+repeats. The next attempt resumes at the saved cursor or position. No scheduled
+cleanup job switches itself off for longer than half an hour: on 2026-12-22 eight
+failures held the worktree sweep off for a day while the disk filled. A longer
+wait an older Viewer saved is shortened on load. The account-migration
+inventory frees no space and keeps 1 h, 4 h, 16 h and a day; the disk cleaner,
+which runs only below its free-space trigger, waits one hour. A pass that removed something or
 ended cleanly resets the wait. Deferrals and a release handover leave it
 unchanged: a worktree walk deferred for memory records waiting, keeps its slice report
 and cursor, and continues 30 seconds later. The sweep errors carry a brand that
@@ -143,10 +146,7 @@ pass and held the worktree sweep for a day. The wait
 is stored per job in `state/maintenance/<job>.json`, with the volumes as the
 failed pass left them, so a restarted Viewer keeps it. The disk cleaner's wait
 covers its project and mode, and switching the cleaner back on in Settings clears
-it. A disk-cleaner pass starts only below its free-space trigger, so its failure
-wait never exceeds one hour, the retry interval for an unchanged disk. On
-2026-12-18, one pass with 54 errors held the cleaner off for a day at 17.8%
-free, against a trigger of 20%.
+it.
 
 Each record names the machine that wrote it as a digest of `/etc/machine-id`
 and the host name. A record from another machine, or one written before
@@ -167,6 +167,45 @@ scratch still gets its turn. Zero-removal passes compare the retained rows and
 a bounded fingerprint of pending evidence pages and scratch cursors. Repeated
 unchanged work waits up to an hour. A moving cursor, a changed retained root
 or worsening pressure keeps cleanup eligible.
+
+Four scratch pages in a row that remove nothing pause the walk at its saved
+cursor. The pass stays open and goes on there 15 minutes later, across
+restarts, without repeating its owners, releases or evidence; its walking time
+still counts against the one time cap. A pass open for an hour ends at its next
+pause with one report, and the next pass asks every class again and takes the
+cursor over. A removal starts the count again. A critical volume never pauses the
+walk and ends a pause at once. Free space that came back during a pause ends the
+pass with its report. The guards of a removal do not depend on any of this: at
+four pages of 16 roots per quarter hour, 3,000 roots are all judged within half
+a day.
+
+## The alarm
+
+The project seat learns that a cleanup pass does not do its work through its
+own tick, as a `disk-cleaner:alarm:` signal (`src/lib/maintenance/cleanupAlarm.ts`).
+There is no panel for it. One alarm per cause:
+
+- a pass has not finished in its expected time: 2 h for the worktree sweep, the
+  temp sweep and release retention, 1 h for the minute jobs. The pass record
+  keeps `openedAt` from a pass's first slice to its end, through every pause,
+  failure and restart;
+- three attempts in a row failed;
+- a job that runs hourly ended nothing for four hours;
+- the disk has been under its warning line for an hour and no pass freed
+  anything in that time (two hours at most). The minute pass over small
+  temporary files does not count as freeing.
+
+The text names the pass, why its last attempt ended, its next attempt, the free
+space, the largest consumers and what the worktree sweep keeps by reason. A
+standing cause is told once per episode: a pass keeps one episode from its
+start, whatever the text says by then. Everything is derived from the pass
+records and the newest volume reading, so an alarm ends when the pass finishes
+or the disk recovers, and nothing has to clear it. Passes that are switched off
+raise none, and for half an hour after a start interrupted passes get their
+turn first.
+
+The passes belong to the installation. The seat of the project that is
+Delegatus itself is told, and where no such seat was ever held, every seat is.
 
 ## Protected paths and the migration hold
 
@@ -242,12 +281,30 @@ no process proof are still handled.
 
 ## Bounded working sets
 
-- The temp sweep seeds the hard links of retained checkouts before it measures
-  candidates. Each physical checkout is walked once with its own visited set,
-  and only link identities outlive the walk. One visited set shared across 247
-  checkouts held 2.4 million identities and peaked at 764 MiB, against the
-  768 MiB cap; the per-walk sets peak at 170 MiB with the same 95,335 links.
-- Those two figures are one live measurement. The repeatable record is three
+- The temp sweep keeps nothing between trees. A tree's walk counts each hard
+  link it meets and measures a file as freed only when every one of its links
+  lies in that tree, so no other tree has to be read to know what a removal
+  frees. The sweep used to read every retained checkout first to learn its
+  links; on 2026-12-22 that set reached 810 MB on 290 checkouts, and 23 passes
+  in a row ended at the cap before they looked at a single candidate.
+- A temp pass runs in turns of two minutes and yields when its helper grows. It
+  appends each decided tree to `state/maintenance/temp-progress.jsonl`, and the
+  next turn, in a fresh helper if need be, goes on after them. A tree whose
+  inspection ended two helpers is left for the next pass. The file belongs to
+  one pass and one set of limits, is dropped after six hours, and holds only
+  what was decided: every removal is proved again.
+- A worktree slice reads the lanes written since the last slice, and takes the
+  archived lanes' facts from `state/worktree-sweep-archive.json`, which carries
+  the archive revision it was read at and is read again when that does not
+  match. Reading the whole archive for each slice took 65 s and left the helper
+  above its recycle mark, so every slice began cold.
+  A dry run on 2026-12-22 over a copy of that installation's ledgers and 300
+  synthetic checkouts of one repository ended in 246 s and six slices, each in
+  a fresh helper, with a peak of 613 MiB. It would have removed the 140
+  finished, clean and published ones and kept the 50 open or paused, 70
+  unpublished, 20 changed, 15 in use and 5 protected ones. The pass before
+  this change took 18.5 h and 35 slices for 290 checkouts.
+- The repeatable record is three
   installation-sized cases. Each runs every pass in its own process, as the
   helpers do, and asserts that process's peak RSS stays below the 768 MiB cap:
   - `src/lib/tempSweep.test.ts` sweeps 300 retained checkouts hard-linked to

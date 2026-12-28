@@ -3,12 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { expect, spyOn, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
-import { AgentRegistry, normalizeRegistry, RegistryParityError, type SeatChildrenAnchor } from "./registry";
+import { AgentRegistry, normalizeRegistry, RegistryParityError, type DeliveryOperationOwner, type SeatChildrenAnchor } from "./registry";
 import { RegistryMutationRetryLimitError, SqliteAgentRegistryStore } from "./sqliteRegistryStore";
 
 const CHILD = path.join(import.meta.dir, "registry.sqliteChild.ts");
@@ -476,12 +476,49 @@ test("a committed SQLite mutation patches the read-only snapshot and parsed-row 
   }, false);
   const second = store.readOnlySnapshot();
 
+  /* The parse cache keeps recent rows only, so the first write to an older row
+     parses that one row again. The other 2,000 stay as the view holds them. */
   expect(receiptPayloadReads).toBe(1);
-  expect(receiptPayloadParses).toBe(0);
+  expect(receiptPayloadParses).toBe(1);
   expect(snapshotLoads).toBe(0);
   expect(second.revision).toBe(first.revision + 1);
   expect(second.file.receipts[targetLaunchId]?.error).toBe("updated");
+  expect(second.file.receipts["row-cache-0999"]).toBe(first.file.receipts["row-cache-0999"]!);
   expect(first.file.receipts[targetLaunchId]?.error).toBeNull();
+
+  /* The commit left the row's new parse in the cache: the next write to it
+     reads the committed value and parses nothing. */
+  receiptPayloadReads = 0;
+  receiptPayloadParses = 0;
+  store.mutate((file) => {
+    expect(file.receipts[targetLaunchId]!.error).toBe("updated");
+    file.receipts[targetLaunchId]!.error = "updated again";
+  }, false);
+  expect(store.readOnlySnapshot().file.receipts[targetLaunchId]?.error).toBe("updated again");
+  expect(receiptPayloadReads).toBe(1);
+  expect(receiptPayloadParses).toBe(0);
+  expect(snapshotLoads).toBe(0);
+  expect(second.file.receipts[targetLaunchId]?.error).toBe("updated");
+
+  /* Another connection's commit makes the cached parse stale. Neither the next
+     read nor the next write may return it. */
+  const external = new SqliteAgentRegistryStore(path.join(directory, "agent-registry.sqlite"), {
+    initialSnapshot: initial,
+    normalize: normalizeRegistry,
+  });
+  external.mutate((file) => {
+    file.receipts[targetLaunchId]!.error = "external";
+  }, false);
+  expect(store.readOnlySnapshot().file.receipts[targetLaunchId]?.error).toBe("external");
+  external.mutate((file) => {
+    file.receipts[targetLaunchId]!.error = "external again";
+  }, false);
+  store.mutate((file) => {
+    expect(file.receipts[targetLaunchId]!.error).toBe("external again");
+    file.receipts[targetLaunchId]!.error = "updated";
+  }, false);
+  expect(store.readOnlySnapshot().file.receipts[targetLaunchId]?.error).toBe("updated");
+  expect(snapshotLoads).toBe(0);
 
   expect(() => store.mutate((file) => {
     file.receipts[targetLaunchId]!.error = "rolled back";
@@ -861,6 +898,69 @@ test("SQLite restart derives and persists explicit operation ownership before to
     null,
     command,
   )).toMatchObject({ id: original.id, state: "delivered", command });
+});
+
+test.each(["off", "sqlite"] as const)("retention keeps the receipts an open alarm refers to (%s store)", async (sqliteMode) => {
+  const { recordSendFailureNotice, cancelSendFailureNotice } = await import("@/lib/runtime/sendFailureNotice");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-registry-alarm-retention-"));
+  const previousState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(directory, "state");
+  fs.mkdirSync(process.env.LLV_STATE_DIR);
+  let clock = Date.parse("2026-12-05T09:00:00.000Z");
+  setSystemTime(clock);
+  const filename = path.join(directory, "agent-registry.json");
+  let store = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "off" });
+  try {
+    const recipient = store.ensureConversation("codex", "/sessions/alarm-recipient.jsonl", "default");
+    const sender = store.ensureConversation("codex", "/sessions/alarm-sender.jsonl", "default");
+    const settle = (operationId: string, disposition: "unverified" | "lost" | undefined, fromAgent = false) => {
+      clock += 1_000; setSystemTime(clock);
+      const held = store.holdDelivery(recipient.id, operationId, operationId, "text", [], null, { operationId,
+        ...(fromAgent ? { origin: { kind: "agent" as const, role: "reviewer", conversationId: sender.id } } : {}) });
+      store.recordDeliveryOutcome(held.id, "failed", "fixture failure", disposition);
+    };
+    settle("counted-without-disposition", undefined);
+    settle("warned", "lost", true);
+    settle("warning-closed", "lost", true);
+    settle("plain", "lost");
+    recordSendFailureNotice(store, "warned", "failed", "fixture failure");
+    recordSendFailureNotice(store, "warning-closed", "failed", "fixture failure");
+    cancelSendFailureNotice("warning-closed");
+    /* 205 newer failures, copied from the plain one in a single write. */
+    store.close();
+    const file = JSON.parse(fs.readFileSync(filename, "utf8")) as { heldDeliveries: object; deliveryOperationOwners: Record<string, DeliveryOperationOwner> };
+    file.heldDeliveries = {};
+    for (let index = 0; index < 205; index += 1) {
+      clock += 1_000;
+      const at = new Date(clock).toISOString();
+      const owner = structuredClone(file.deliveryOperationOwners.plain!);
+      file.deliveryOperationOwners[`newer-${index}`] = { ...owner, clientMessageId: `newer-${index}`, deliveryId: `newer-delivery-${index}`,
+        command: { ...owner.command, operationId: `newer-${index}` }, createdAt: at, settledAt: at };
+    }
+    fs.writeFileSync(filename, JSON.stringify(file));
+    store = new AgentRegistry(filename, undefined, undefined, { sqliteMode });
+    store.compactDeliveryReservations();
+    const owners = () => Object.keys(store.snapshot().deliveryOperationOwners);
+    expect(owners()).toHaveLength(200);
+    expect(owners()).toContain("counted-without-disposition");
+    expect(owners()).toContain("warned");
+    expect(owners()).not.toContain("warning-closed");
+    expect(owners()).not.toContain("plain");
+    /* The count and the receipts behind it agree. */
+    expect(store.incomingDeliveryHealth(recipient.id)?.uncertain).toBe(1);
+    expect(store.unconfirmedDeliveryOwners(recipient.id).map(owner => owner.command.operationId)).toEqual(["counted-without-disposition"]);
+
+    /* Once the alarm closes, its receipt ages out like any other. */
+    cancelSendFailureNotice("warned");
+    settle("last", "lost");
+    store.compactDeliveryReservations();
+    expect(owners()).toHaveLength(200);
+    expect(owners()).not.toContain("warned");
+  } finally {
+    store.close(); setSystemTime();
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previousState;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("terminal operation ownership stays bounded with recipient evidence in JSON and SQLite", () => {
@@ -2078,8 +2178,9 @@ test("production-sized SQLite registry admits every ten-lane write beside a conc
   /* A benchmark: the p95s above are the evidence and are not asserted, because
      they measure the runner as much as the store (#1761). What must hold on any
      machine is asserted inside measure(): every lane exits cleanly and the
-     revision advances by exactly the 140 admitted writes. */
-}, 60_000);
+     revision advances by exactly the 140 admitted writes. The limit allows for
+     eleven processes sharing two busy cores. */
+}, 180_000);
 
 test("seat child discovery uses its parent index and bounded payload reads across a large unrelated registry", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "registry-seat-page-"));

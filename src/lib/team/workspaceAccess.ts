@@ -3,6 +3,7 @@ import { TeamError } from "./members";
 import { existingTeamStore, type TeamStore } from "./store";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { projectAliasResolver } from "@/lib/projects/aliases";
+import { fingerprint } from "@/lib/fingerprint";
 import { knownWorkspaceProjects, workspaceDirectory } from "./workspaces";
 
 export type WorkspaceAccess = "owner" | "manager" | "member" | "none";
@@ -49,6 +50,19 @@ export function workspaceScope(store: TeamStore, memberId: string) {
       return workspaceId ? roles.get(workspaceId) ?? "none" : manager && known.has(resolve(project)) ? "manager" : "none";
     },
   };
+}
+
+/** The workspaces this scope owns or manages, as the browser's view names them. */
+export function managedWorkspaceIds(scope: Pick<ReturnType<typeof workspaceScope>, "workspaces" | "role">): string[] {
+  return scope.workspaces.filter(workspace => ["owner", "manager"].includes(scope.role(workspace.id))).map(workspace => workspace.id);
+}
+
+/** A mark of every project this scope reads, for the authority a saved
+    catalog is kept under. The workspace lists alone miss a manager's known
+    unassigned projects: one placed into a workspace they are not in leaves
+    their lists as they were and takes the project away. */
+export function projectReach(scope: Pick<ReturnType<typeof workspaceScope>, "owner" | "projectFilter">): string {
+  return scope.owner ? "all" : fingerprint(JSON.stringify(scope.projectFilter.allowed));
 }
 
 export function workspaceAccess(actor: TeamActor, project: string | null | undefined): WorkspaceAccess {

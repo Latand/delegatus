@@ -25,6 +25,15 @@ export function turnSilenceProgress(engine: string, session: string, turn: strin
   } catch { return undefined; }
 }
 
+/** A checkpoint is written without a disk sync, so a power loss can tear it. A
+ * file that no longer parses and predates this boot describes a turn whose
+ * process is gone; anything else unreadable still holds the turn. */
+function tornByEarlierBoot(checkpoint: string, error: unknown): boolean {
+  if (!(error instanceof SyntaxError)) return false;
+  try { return fs.statSync(checkpoint).mtimeMs < Date.now() - os.uptime() * 1_000; }
+  catch { return false; }
+}
+
 export interface TurnSilenceOptions {
   now?: () => number;
   elapsedClock?: { bootEpoch: string; now: () => number };
@@ -218,7 +227,7 @@ export class TurnSilence {
           }
         }
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") { this.overflow = true; this.ports.hold(this.turn, "silence checkpoint unavailable; ownership retained"); }
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT" && !tornByEarlierBoot(this.checkpoint, error)) { this.overflow = true; this.ports.hold(this.turn, "silence checkpoint unavailable; ownership retained"); }
       }
       this.persist(); this.arm(this.holding !== null ? 0 : undefined); return;
     }
@@ -348,11 +357,13 @@ export class TurnSilence {
     if (!force && this.persistedAt !== null
       && (this.checkpointProgressAt <= this.persistedAt || now - this.persistedAt < 30_000)) return;
     const sleeps = this.sleeps.size ? [...this.sleeps] : undefined;
+    // Written at every tool boundary. It hands a live turn to the next Viewer
+    // process, which reads it from the page cache; the event ledger is durable.
     try { writeJsonDurably(this.checkpoint, { version: 1, turn: this.turn, progressAt: this.progressWallAt, activityAt: this.activityAt,
       waiting: this.holding !== null, tools: [...this.tools], background: [...this.background], lastItemKind: this.lastItemKind,
       ...(this.observedThrough ? { observedThrough: this.observedThrough } : {}),
       ...(this.bootEpoch ? { elapsed: { bootEpoch: this.bootEpoch, progressAt: this.checkpointProgressAt, sleeps } } : { sleeps }),
-    }); this.persistedAt = now; }
+    }, { sync: false }); this.persistedAt = now; }
     catch { this.overflow = true; this.ports.hold(this.turn, "silence checkpoint unavailable; ownership retained"); }
   }
   private current(): boolean { try { return this.ports.current(); } catch { return false; } }

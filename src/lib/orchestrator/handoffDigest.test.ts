@@ -9,6 +9,7 @@ import type { HeadlessCodexRunRequest, HeadlessRunResult } from "@/lib/agent/hea
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
 import { OPERATOR_CORRECTION_RULE } from "@/lib/roles/defaults";
 import { loadRoleDefinitionsOrDefaults } from "@/lib/roles/store";
+import { handoffTextPath, seatTextLink } from "./seatText";
 
 import {
   composeSuccessorMandate,
@@ -26,7 +27,7 @@ import {
   mandatePreflight,
   type HandoffDigestRuntime,
 } from "./handoffDigest";
-import { ORCHESTRATOR_SECRET_DIRECTIVE, ORCHESTRATOR_SYSTEM_PROMPT, orchestratorMandateForDelivery } from "./prompt";
+import { ORCHESTRATOR_CHAT_DECISION_DIRECTIVE, ORCHESTRATOR_SECRET_DIRECTIVE, ORCHESTRATOR_SYSTEM_PROMPT, orchestratorMandateForDelivery } from "./prompt";
 
 /* Issue #1067. Every test here runs against an isolated LLV_STATE_DIR and an
    injected runtime: nothing spawns a process, opens a socket, reads an account
@@ -290,6 +291,118 @@ test("a reserved heading in the caller's notes or a board task cannot become a s
   expect(split.history).toBe("Decisions:\n- an earlier digest");
 });
 
+for (const notes of ["n".repeat(2_001), null]) {
+  test(`rotation survives one byte over the envelope ${notes ? "with notes" : "without notes"}`, () => {
+    const project = "proj-a";
+    const overhead = 304;
+    const budgetBytes = MAX_STRUCTURED_TEXT_BYTES - overhead;
+    const header = "h".repeat(800);
+    const tasks = "board";
+    const link = notes ? seatTextLink(handoffTextPath(project, notes)) : "";
+    const lastAttempt = `\n\n${HANDOFF_HEADING}\n\n${header}\n\n${tasks}`
+      + (notes ? `\n\nNotes from the caller (3 lines):\nn…${link}` : "");
+    const core = "c".repeat(31_697 - Buffer.byteLength(lastAttempt));
+    expect(Buffer.byteLength(core + lastAttempt) + overhead).toBe(32_001);
+    const result = composeSuccessorMandate({
+      project, core, history: null, handoff: { header: [header], tasks, notes },
+      budgetBytes, deliver: mandate => mandate,
+    });
+    expect(result.kind).toBe("fits");
+    if (result.kind !== "fits") return;
+    expect(result.bytes).toBeLessThan(budgetBytes);
+    expect(splitMandate(result.mandate).core).toBe(core);
+    expect(result.mandate).toContain(link || handoffTextPath(project, header));
+  });
+}
+
+test("a fitting handoff is unchanged down to its last byte", () => {
+  const expected = `core\n\n${HISTORY_HEADING}\nearlier\n\n${HANDOFF_HEADING}\n\nread\n\nboard\n\nNotes from the caller (1 line):\n🧭`;
+  const roleTable = "roles";
+  const budgetBytes = Buffer.byteLength(expected + roleTable);
+  const result = composeSuccessorMandate({
+    project: "proj-a", core: "core", history: "earlier", roleTable,
+    handoff: { header: ["read"], tasks: "board", notes: "🧭" },
+    budgetBytes, deliver: (mandate, table) => mandate + table,
+  });
+  expect(result).toMatchObject({ kind: "fits", mandate: expected, roleTable, bytes: budgetBytes, files: [] });
+});
+
+test("long notes keep a fitting preview unchanged and link the full instructions when overflow forces compaction", () => {
+  const project = "proj-a";
+  const notes = "n".repeat(2_001);
+  const history = "d".repeat(HISTORY_BUDGET_BYTES);
+  const header = "h".repeat(1_500);
+  const compact = "read";
+  const input = {
+    project, core: "core", handoff: { header: [header], compactHeader: [compact], tasks: null, notes },
+    deliver: (mandate: string) => mandate,
+  };
+  const link = (text: string) => seatTextLink(handoffTextPath(project, text));
+  const preview = (count: number) => `Notes from the caller (3 lines):\n${notes.slice(0, count)}…${link(notes)}`;
+  const original = ["core", HANDOFF_HEADING, compact, preview(256)].join("\n\n");
+  const fits = composeSuccessorMandate({ ...input, history: null, budgetBytes: Buffer.byteLength(original) });
+  expect(fits).toMatchObject({ kind: "fits", mandate: original, files: [notes] });
+
+  const reduced = ["core", HANDOFF_HEADING, compact, "Predecessor instructions" + link(header),
+    preview(0), "Earlier history" + link(history)].join("\n\n");
+  const result = composeSuccessorMandate({ ...input, history, budgetBytes: Buffer.byteLength(reduced) + 128 });
+  expect(result).toMatchObject({ kind: "fits", mandate: reduced, files: [notes, history, header] });
+});
+
+for (const part of ["tasks", "roles"] as const) {
+  test(`one byte over with long ${part} links the complete section and reserves space`, () => {
+    const project = "proj-a";
+    const core = "Keep the operator's orders.";
+    const long = "🧭".repeat(7_500);
+    const tasks = part === "tasks" ? long : "board";
+    const roleTable = part === "roles" ? long : "roles";
+    const original = [core, HANDOFF_HEADING, "read", tasks, roleTable].join("\n\n");
+    const budgetBytes = Buffer.byteLength(original) - 1;
+    const result = composeSuccessorMandate({
+      project, core, history: null, roleTable, budgetBytes,
+      handoff: { header: ["read"], tasks, notes: null },
+      deliver: (mandate, table) => [mandate, table].join("\n\n"),
+    });
+    expect(result.kind).toBe("fits");
+    if (result.kind !== "fits") return;
+    expect(result.files).toEqual([long]);
+    expect(result.mandate).toStartWith(core);
+    expect(part === "tasks" ? result.mandate : result.roleTable).toContain(seatTextLink(handoffTextPath(project, long)));
+    expect(result.bytes).toBeLessThanOrEqual(budgetBytes - 128);
+  });
+}
+
+test("the last note preview fits with zero characters before touching tasks or roles", () => {
+  const project = "proj-a";
+  const notes = "🧭".repeat(800);
+  const tasks = "t".repeat(900);
+  const roleTable = "r".repeat(900);
+  const link = seatTextLink(handoffTextPath(project, notes));
+  const expected = ["core", HANDOFF_HEADING, "read", tasks, `Notes from the caller (3 lines):\n…${link}`].join("\n\n");
+  const result = composeSuccessorMandate({
+    project, core: "core", history: null, roleTable,
+    handoff: { header: ["read"], tasks, notes },
+    budgetBytes: Buffer.byteLength(expected + roleTable) + 128, deliver: (mandate, table) => mandate + table,
+  });
+  expect(result).toMatchObject({ kind: "fits", notesTruncatedTo: 0, files: [notes], mandate: expected, roleTable });
+});
+
+test("short orders stay intact when both history and tasks need links", () => {
+  const project = "proj-a";
+  const history = "earlier ".repeat(400);
+  const tasks = "board ".repeat(500);
+  const notes = "Keep the review open.";
+  const roleTable = "roles";
+  const result = composeSuccessorMandate({
+    project, core: "core", history, roleTable, budgetBytes: 2_000,
+    handoff: { header: ["read"], tasks, notes }, deliver: (mandate, table) => mandate + table,
+  });
+  expect(result).toMatchObject({ kind: "fits", files: [history, tasks], roleTable, notesTruncatedTo: null });
+  if (result.kind !== "fits") return;
+  expect(result.mandate).toContain(notes);
+  for (const body of result.files) expect(result.mandate).toContain(seatTextLink(handoffTextPath(project, body)));
+});
+
 test("compose drops history first and budgets the complete link with the preview", () => {
   const handoff = { header: ["you are replacing the incumbent"], tasks: "no open tasks", notes: "n".repeat(2_000) };
   const deliver = (mandate: string): string => mandate;
@@ -304,6 +417,7 @@ test("compose drops history first and budgets the complete link with the preview
   expect(tight.kind === "fits" && tight.mandate).not.toContain(HISTORY_HEADING);
   expect(tight.kind === "fits" && tight.notesTruncatedTo).toBeLessThan(500);
   expect(tight.kind === "fits" && tight.mandate).toContain("\nfull text: ");
+  expect(tight.kind === "fits" && tight.files).toEqual(["a digest", handoff.notes]);
   expect(tight.kind === "fits" && Buffer.byteLength(tight.mandate, "utf8")).toBeLessThanOrEqual(1_000);
 
   const refused = composeSuccessorMandate({ project: "proj-a", core: "c".repeat(2_000), history: "a digest", handoff, budgetBytes: 1_000, deliver });
@@ -473,7 +587,9 @@ test("the delivered default mandate fits the delivery bound with room for a rota
     const v59CorrectionBytes = Buffer.byteLength(` ${OPERATOR_CORRECTION_RULE}`);
     // v74 spends its one secret line (docs/design/secure-secret-input.md §14) the same way.
     const v74SecretBytes = Buffer.byteLength(`\n${ORCHESTRATOR_SECRET_DIRECTIVE}`);
-    expect(remaining + retiredTaskListBytes - Buffer.byteLength(HANDOFF_BOARD_REPORT_POINTER)).toBeGreaterThan(HISTORY_BUDGET_BYTES - v58MaintenancePracticeShortfall - v59CorrectionBytes - v74SecretBytes);
+    // v82 spends the chat-decision line the same way.
+    const v82DecisionBytes = Buffer.byteLength(`\n${ORCHESTRATOR_CHAT_DECISION_DIRECTIVE}`);
+    expect(remaining + retiredTaskListBytes - Buffer.byteLength(HANDOFF_BOARD_REPORT_POINTER)).toBeGreaterThan(HISTORY_BUDGET_BYTES - v58MaintenancePracticeShortfall - v59CorrectionBytes - v74SecretBytes - v82DecisionBytes);
   }
   /* Delivery appends only the role table (#1880) to the current default, and
      preflight measured the delivered text, table included. */

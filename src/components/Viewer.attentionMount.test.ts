@@ -38,7 +38,7 @@ test("the shell renders the attention host, and does not gate it behind a flag",
      shell already polls (the project boundary compares canonical projects). A
      condition here would be a device the root agent can address and never
      reach. */
-  expect(mounted![0]).toBe("<AttentionHost mobile={isMobile} projectAliases={projectAliases} />");
+  expect(mounted![0]).toBe("<AttentionHost mobile={isMobile} />");
 });
 
 test("the shell registers the navigator half of the handoff", () => {

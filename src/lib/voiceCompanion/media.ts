@@ -1,3 +1,4 @@
+import { holdAudioSession } from "@/lib/audio/session";
 import { attachVoiceOutput, openVoiceMicrophone } from "@/lib/audio/voiceDevices";
 import { DISPLAY_PAUSE_MS } from "./liveTranscript";
 
@@ -48,13 +49,17 @@ export class BrowserCompanionMedia implements CompanionMedia {
   private capture(): Promise<void> {
     if (this.microphone) return Promise.resolve();
     if (this.capturing) return this.capturing;
+    // A reconnect retains the live microphone between call parts. Close can
+    // also arrive while the browser is still asking for permission.
+    const releaseAudio = holdAudioSession("play-and-record");
+    this.releaseMicrophone = releaseAudio;
     const promise = (async () => {
       const { stream: microphone, release } = await openVoiceMicrophone({ echoCancellation: true, noiseSuppression: true, autoGainControl: true });
       if (this.disposed) { microphone.getTracks().forEach(track => track.stop()); release(); throw new Error("SESSION_CLOSED"); }
       this.microphone = microphone;
-      this.releaseMicrophone = release;
+      this.releaseMicrophone = () => { release(); releaseAudio(); };
       for (const track of microphone.getAudioTracks()) track.enabled = !this.inputMuted;
-    })();
+    })().catch(error => { releaseAudio(); throw error; });
     this.capturing = promise;
     return promise.finally(() => { if (this.capturing === promise) this.capturing = null; });
   }

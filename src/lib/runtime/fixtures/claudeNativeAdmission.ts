@@ -3,9 +3,11 @@ import { spawn } from "node:child_process";
 import { expect } from "bun:test";
 import { ClaudeStreamBrokerHost, FileClaudeDeliveryLedger } from "../claudeStreamBrokerHost";
 import { FileRuntimeEventStore } from "../eventStore";
+import type { ClaudeStreamBrokerHostOptions } from "../claudeStreamBrokerHost";
 const nativeUuid = (ordinal: number) => ["00000000", "0000", "4000", "8000", String(ordinal).padStart(12, "0")].join("-");
 
-export async function admissionFixture(directory: string, sessionId: string, now?: () => number) {
+export async function admissionFixture(directory: string, sessionId: string, now?: () => number,
+  timing: Partial<ClaudeStreamBrokerHostOptions> = {}) {
   const ledgerDirectory = path.join(directory, "ledger");
   const store = new FileRuntimeEventStore(path.join(directory, "events"));
   const wire: Array<Record<string, unknown>> = [];
@@ -35,6 +37,7 @@ export async function admissionFixture(directory: string, sessionId: string, now
       ...(now ? { turnSilence: { now } } : {}),
       env: { ...process.env, NODE_ENV: "test" },
       readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: "2.1.325" }),
+      ...timing,
       spawnProcess: (_command: string, _args: string[], options: import("node:child_process").SpawnOptionsWithoutStdio) => {
         const process = spawn(globalThis.process.execPath, ["-e", transport], { ...options, stdio: ["pipe", "pipe", "pipe"] });
         child = process;
@@ -53,12 +56,15 @@ export async function admissionFixture(directory: string, sessionId: string, now
     expect(check()).toBe(true);
   };
   let ordinal = 100;
-  const finish = async (host: ClaudeStreamBrokerHost, ids: string[], idle = true) => {
+  const finish = async (host: ClaudeStreamBrokerHost, ids: string[], idle = true, subtype = "success") => {
     const inputs = new FileClaudeDeliveryLedger(ledgerDirectory).load(sessionId).filter(row => ids.includes(row.entry.id)).map(row => row.native!.inputUuid);
-    child!.stdin!.write(JSON.stringify({ type: "fixture-result", result: { type: "result", subtype: "success", is_error: false,
+    child!.stdin!.write(JSON.stringify({ type: "fixture-result", result: { type: "result", subtype, is_error: false,
       session_id: sessionId, uuid: nativeUuid(ordinal++), user_message_uuid: inputs.at(-1), user_message_uuids: inputs } }) + "\n");
     await until(() => store.load(sessionId).some(event => event.kind === "turn-ended" && event.turnId === ids[0]));
     if (idle) expect(await host.health()).toMatchObject({ status: "idle", activeTurnRef: null });
   };
-  return { open, wire, store, finish, until, ledgerDirectory };
+  const compact = () => child.stdin!.write(JSON.stringify({ type: "fixture-result", result: {
+    type: "system", subtype: "compact_boundary", session_id: sessionId, uuid: nativeUuid(ordinal++),
+  } }) + "\n");
+  return { open, wire, store, finish, until, ledgerDirectory, compact };
 }

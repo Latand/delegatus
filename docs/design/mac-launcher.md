@@ -292,7 +292,10 @@ The app never runs those CLIs.
    app connects to that socket and checks the connected peer's uid
    with `getpeereid`, its PID with `LOCAL_PEERPID`, and its executable with
    `proc_pidpath`. Only the same native launcher executable may supply retained
-   identities. Socket replacement cannot change that connected peer. A regular
+   identities. Socket replacement cannot change that connected peer. The keeper
+   ends its answer and holds the connection until the reader closes it (one
+   second at most), because `LOCAL_PEERPID` fails after the peer has closed and
+   a reader scheduled late would refuse its own server. A regular
    JSON file, including a forged old `Listeners/<port>.json` with the correct
    current PID/birth and mode 0600, grants no trust. Each response is bounded to
    32 KiB and 64 identities. Connect/read/write waits are bounded and run off
@@ -384,7 +387,10 @@ Closing the window keeps the app and the server running. Reopening the app
 from the Dock shows the window again.
 
 **Liveness while the window is open.** Two failed probes in a row switch to
-the stopped view, and probing continues. If listener ownership is verified but
+the stopped view, and probing continues. A probe that gets no answer in time
+while the verified server still holds the port means a slow server: the page
+stays, and the stopped view appears after eight such probes. Each distinct
+failed observation is logged as `MONITOR`. If listener ownership is verified but
 the saved key no longer works, the app instead shows the localized
 access-unavailable guidance with Open existing, Try Again and Open Logs. When Delegatus
 answers again, after an Update relaunch or a Stop from the web UI's own menu,
@@ -426,7 +432,8 @@ key, and checks ownership and the selected package again before accepting
 readiness. Redirects remain disabled for the root request too. A modern
 package whose diagnostics stays at 404 keeps waiting even if its root returns
 200. The same rule governs initial discovery, an app-started CLI, and every
-15-second monitor probe. Two failed probes show the stopped view. If listener
+15-second monitor probe. Two failed probes show the stopped view (eight when
+the verified server is only slow to answer, §3). If listener
 ownership remains verified and the saved key is refused, the app shows
 localized access-unavailable guidance. A verified recovery restores the web
 view.
@@ -588,6 +595,17 @@ for this surface; later cases are added to it):
   cases capture the button screen, click the actual NSButton and retain the
   finished page in English and Ukrainian; the page records any leaked key or
   cookie. The frame verdict requires the post-navigation page capture.
+  `relaunch-2.0.0-slow` then makes the reused server answer after 4 s, past the
+  probe's 2 s timeout, until the monitor sends a third probe. In both languages
+  the log must show `MONITOR waiting` with a verified listener and no
+  `STATE stopped`. The server then answers promptly again. Finally the case ends
+  it by its recorded PID and requires `STATE stopped` within 90 s, less than
+  the eight probes a slow server gets.
+- **Cases `released-1.11.0`.** The real old release is the running server. Its
+  launcher stops the server and exits when the first answer takes over 15 s,
+  which happens on slow Intel runners before the app opens. The driver starts
+  it again only after that message, inside the same 180 s; any other exit fails
+  the case at once.
 - **Cases `same-bun-title`.** A foreign script uses the installed Bun and copies
   the installed server's flattened command through spawn's `argv0`, retaining
   the foreign script as the actual entry-point argument. Assertions require the

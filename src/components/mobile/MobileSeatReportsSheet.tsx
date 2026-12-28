@@ -31,7 +31,7 @@ export function MobileSeatReportsSheet({ project, projectName, onClose }: {
     >
       <MobileSheet name="reports" title={t("seatReports.sheetTitle", { project: projectName })} onClose={onClose}>
         <div data-testid="mobile-seat-reports-sheet">
-          <SeatReportsBody project={project} projectName={projectName} reports={reports} surface="mobile" />
+          <SeatReportsBody key={project} project={project} projectName={projectName} reports={reports} surface="mobile" />
         </div>
       </MobileSheet>
     </div>

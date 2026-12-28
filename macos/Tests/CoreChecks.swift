@@ -83,6 +83,13 @@ import Foundation
             expect(Server.listenerDecision(unverified, recheck: recheck) == .refuseOwner, "a named unverified listener always retains owner guidance")
             expect(Server.listenerDecision(proven, recheck: recheck) == .wait, "a verified booting listener retains its readiness wait")
         }
+        expect(Server.stoppedAfter(.waiting, listener: proven) == 8, "a slow answer from the verified server is not a stop, and a hung server still surfaces")
+        for probe in [Probe.free, .busy, .accessUnavailable("2.0.0")] {
+            expect(Server.stoppedAfter(probe, listener: proven) == 2, "only a missing answer earns a verified server more monitor probes")
+        }
+        for listener in [vanished, foreignOwner, unverified] {
+            expect(Server.stoppedAfter(.waiting, listener: listener) == 2, "a silent port without the verified server stops after two probes")
+        }
         let unreadableListener = ListenerCheck(owned: false, verified: false, description: "?", reason: "lsof could not run")
         expect(Server.listenerDecision(unreadableListener, recheck: .free) == .refuseOtherUser, "failure to run lsof does not prove an absent listener")
         let longCommand = String(repeating: "довгий аргумент ", count: 4000)
@@ -531,11 +538,12 @@ import Foundation
         import {existsSync,readFileSync,writeFileSync} from 'node:fs';
         import {join} from 'node:path';
         const phase=join(import.meta.dir,'../../phase'), auth=join(import.meta.dir,'../../auth');
-        const server = Bun.serve({hostname:'127.0.0.1',port:0,fetch(request) {
+        const server = Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request) {
           const diagnostics = new URL(request.url).pathname !== '/';
           const mode=existsSync(phase)?readFileSync(phase,'utf8'):'open';
           if(request.headers.has('Authorization')) writeFileSync(auth,'received');
           if(mode==='key' && request.headers.get('Authorization')!=='Bearer '+'a'.repeat(32)) return new Response(null,{status:403});
+          if(mode==='slow') await Bun.sleep(4000);
           if(mode==='not-found' && diagnostics) return new Response(null,{status:404});
           return new Response(null, {status:diagnostics?204:200,headers:diagnostics?{'x-delegatus-diagnostics':'1'}:{}});
         }});
@@ -626,6 +634,13 @@ import Foundation
         let keeperPID = await ListenerKeeper.pid(home: home, port: port, identities: first.identities)
         try check(!(await ListenerKeeper.start(home: home, port: port, identities: first.identities, install: install, launcher: nil, environment: env)), "even a verified listener cannot mint a keeper through discovery without its own CLI child")
         try check(keeperPID != nil && identities.count == 1 && identities.first == Server.listenerIdentity(pid, install: install, package: root), "the real keeper's retained generation round-trips through the authenticated reader")
+        #if os(macOS)
+        // The keeper finishes its answer long before this reader asks who sent it.
+        let late = await Task.detached {
+            ListenerKeeper.readSocket(home: home, port: port, identities: identities, connected: { Thread.sleep(forTimeInterval: 0.3) })
+        }.value
+        try check(late == identities, "a reader delayed after connecting still authenticates its live keeper")
+        #endif
         let retained = identities[0]
         let stale = ListenerIdentity(pid: retained.pid, uid: retained.uid, birth: "stale", bun: retained.bun, cli: retained.cli, package: retained.package)
         try check((await ListenerKeeper.read(home: home, port: port, identities: [stale])).isEmpty, "a different process generation cannot inherit the keeper endpoint")
@@ -652,6 +667,11 @@ import Foundation
         let address = URL(string: "http://127.0.0.1:\(port)")!
         let probe = await Server.inspect(home: home, environment: env, install: install, address: address)
         try check(probe.probe == .ready(nil) && kill(Int32(pid), 0) == 0, "relaunch reuses the same live server: \(probe.detail)")
+        try Data("slow".utf8).write(to: phase)
+        let slow = await Server.inspect(home: home, environment: env, install: install, address: address)
+        let holder = await Server.listener(environment: env, install: install, port: port)
+        try check(slow.probe == .waiting && Server.stoppedAfter(slow.probe, listener: holder) == 8, "the surviving server answering late is slow, not stopped: \(slow.detail)")
+        try Data("open".utf8).write(to: phase)
         for version in ["1.11.0", "2.0.0", "99.0.0"] {
             try Data("{\"name\":\"delegatus-cli\",\"version\":\"\(version)\"}".utf8).write(to: root.appendingPathComponent("package.json"))
             let result = await Server.probe(home: home, environment: env, install: install, address: address)

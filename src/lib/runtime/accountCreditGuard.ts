@@ -15,6 +15,7 @@ import { openRuntimeSwitch } from "@/lib/pipelines/runtimeSwitch";
 import { activeOrchestratorSeats } from "@/lib/orchestrator/seats";
 import { StructuredSendRefusedError, StructuredDispatchDeferredError, type EngineHost } from "./engineHost";
 import { delegatusMessageOrigin } from "./agentMessageAuthor";
+import { carryCutTurn } from "./telegramAuthority";
 import type { StructuredMessageRequest, StructuredMessageResult } from "./structuredMessageDelivery";
 import { interruptionObligationDirectory, accountGuardObligationRevision, accountGuardObligationStore, submittedContinuationOutcome, STAGE_CUT_RESOLUTION, REVIEWER_CUT_RESOLUTION } from "./interruptionObligations";
 
@@ -59,7 +60,8 @@ export function assertPipelineTurnAllowed(conversationId: string, registry?: Age
   if (registry && pipelineRequiresReaderUpgrade(conversationId, registry)) {
     throw new StructuredDispatchDeferredError("pipeline requires a newer reader; queued input is retained");
   }
-  if (pipelineOwner(conversationId, registry)?.attempt.suspension) {
+  const owner = pipelineOwner(conversationId, registry);
+  if (owner?.pipeline.state === "paused" || owner?.attempt.suspension) {
     throw new StructuredSendRefusedError("pipeline attempt is suspended; its controller owns recovery");
   }
 }
@@ -98,6 +100,7 @@ async function runAccountCreditGuard(registry: AgentRegistry,
   resumeCurrent: (request: StructuredMessageRequest) => Promise<StructuredMessageResult | null>): Promise<void> {
   const state = passes.get(registry)!;
   const store = state.store;
+  const lookup = (id: string) => registry.conversation(id as ViewerConversationId);
   const blockedAccounts = new Set(registry.quotaObservations("codex")
     .filter(row => accountCreditGuardBlock("codex", row.accountId, row.limits)).map(row => row.accountId));
   const stops = await Promise.allSettled([...hosts.map(async item => {
@@ -126,6 +129,7 @@ async function runAccountCreditGuard(registry: AgentRegistry,
       claimEpoch: entry.claimEpoch, turnRef, boundary: "paid-credit-guard", reason: "account-guard",
       checkpoint: { lastEventKind: null, lastEventAt: Date.now() }, seat: seat ? { project: seat.project, seatEpoch: seat.seatEpoch } : null,
       ...(owner?.stage?.kind === "run" ? { answeredBy: STAGE_CUT_RESOLUTION } : reviewer ? { answeredBy: REVIEWER_CUT_RESOLUTION } : {}) });
+    carryCutTurn(lookup, conversation.id, currentCut.id);
     // A native directory cursor can move while older pointers are removed.
     // Verify an empty cleanup pass before stopping; each read still admits
     // at most 64 records, and each discharge keeps its ordinary durable row.
@@ -244,6 +248,8 @@ async function runAccountCreditGuard(registry: AgentRegistry,
       assertSeatEpoch();
     };
     authorizeTarget();
+    // Before a successor or a resumed host starts for the continuation.
+    const teammateInput = carryCutTurn(lookup, conversation.id, obligation.id);
     if (target !== generation.accountId) {
       const reseated = await withAccountMutationLockAsync(() =>
         registry.deliveryWriteOrBusy({ label: "account-credit-guard.reseat", operationId: obligation.id }, () => {
@@ -269,7 +275,8 @@ async function runAccountCreditGuard(registry: AgentRegistry,
       continue;
     }
     const text = "The paid-credit guard stopped your previous turn. Continue the same work from the preserved transcript and checkout; verify interrupted operations before repeating them.";
-    const origin = delegatusMessageOrigin("runtime-host", project, generation.launchProfile.cwd);
+    const origin = { ...delegatusMessageOrigin("runtime-host", project, generation.launchProfile.cwd),
+      ...(teammateInput ? { teammate: true as const } : {}) };
     if (!moved) {
       const result = await resumeCurrent({ conversationId: conversation.id, path: generation.path,
         clientMessageId: obligation.id, operationId: obligation.id, text, origin, recoveryAuthorityGuard: authorizeTarget });

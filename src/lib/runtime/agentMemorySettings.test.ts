@@ -29,7 +29,7 @@ test.skipIf(process.platform === "win32")("scoped settings survive a fresh proce
   expect(setProjectAgentMemoryMax("project-memory", 5 * GIB)).toBe(true);
   saveRoleOverrides({ builder: { config: { agentMemoryMaxBytes: 6 * GIB } } });
   expect(loadRoleOverrides().schemaVersion).toBe(6);
-  expect(ROLE_OVERRIDES_SCHEMA_VERSION).toBe(6);
+  expect(ROLE_OVERRIDES_SCHEMA_VERSION).toBe(7);
   const profile = emptyLaunchProfile({ cwd: directory, agentMemoryMaxBytes: 12 * GIB, agentMemoryRoleParams: { domain: "frontend" } });
   const scopes = agentMemoryScopes({ cwd: directory, project: "project-memory", role: "builder", profile });
   expect(scopes).toEqual({ project: 5 * GIB, role: 6 * GIB, stage: 12 * GIB });

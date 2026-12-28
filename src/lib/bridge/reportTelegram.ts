@@ -3,8 +3,8 @@ import { productionManagerAuthoritySources } from "@/lib/orchestrator/managerAut
 import { productionDeputyPrincipal } from "@/lib/orchestrator/deputies";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import { bridgeReportsEnabled, effectiveReportTelegram } from "@/lib/projects/settings";
-import { RETRYABLE_TELEGRAM_BOT_CODES, type TelegramBotErrorCode } from "@/lib/telegram/bot/contracts";
 import { TelegramBotError, telegramBotService } from "@/lib/telegram/bot/service";
+import { isRetryableReportSend } from "./reportRetry";
 import { findBridgeReport } from "./store";
 
 /** These fences run before the bot can claim or send anything. */
@@ -30,7 +30,7 @@ export async function sendBridgeReportTelegram(reportId: unknown, callerId: stri
   const receiptAttempt = copy.receiptAttempt ?? copy.attempts;
   const key = `bridge-report:${report.id}${receiptAttempt ? `:r${receiptAttempt}` : ""}`;
   if (requestId !== key || copy.state === "uncertain" || copy.state === "failed"
-    && !RETRYABLE_TELEGRAM_BOT_CODES.has(copy.code as TelegramBotErrorCode)) {
+    && !isRetryableReportSend(copy.code)) {
     throw new TelegramBotError("send_uncertain", "the stored report does not admit this delivery attempt");
   }
   return telegramBotService().send({

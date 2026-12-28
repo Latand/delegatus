@@ -1256,3 +1256,27 @@ test("trusted requesters are read again once the new project is saved, never on 
   expect(reads).toEqual([null, "repo-atlas"]);
   expect(row.querySelector("[data-trusted-requesters] form")).not.toBeNull();
 });
+
+test("each select's title carries the value it shows, and a trusted requester names its project, never the stored key", async () => {
+  accounts({ codex: [signedIn("work")] });
+  const [model] = listedModels("codex", null);
+  const projects = [{ project: "repo-atlas", label: "Atlas" }];
+  answers.relay = { relays: [relay({ targets: [target({ engine: "codex", model: model!.id, effort: "high", answered_by: "install", project: "repo-atlas", grantStatus: "active" })] })], pending: [], status: [], projects };
+  const entry = (id: string, project: string) => ({ id, label: id, kind: "paired-owner", tier: "owner", project, addedAt: "2026-11-30T09:00:00.000Z", active: true });
+  route((url) => url.startsWith("/api/external-relay/trusted-requesters")
+    ? jsonResponse({ relay: "relay-1", target: "bot-1", targetName: "Support bot", project: "repo-atlas", revision: 1, canStart: true,
+      entries: [entry("First", "repo-atlas"), entry("Second", "repo-retired")], pending: null, otherSession: null, history: [] })
+    : undefined);
+  const host = await mount(<ExternalRelaySection />);
+  const row = await unfold(host.querySelector("[data-external-relay-target=bot-1]")!);
+  const title = (label: string) => row.querySelector(`select[aria-label="${label} · Support bot"]`)!.getAttribute("title");
+  expect([title("Project"), title("Model"), title("Effort")]).toEqual(["Atlas", model!.label, "high"]);
+
+  const lines = () => Array.from(row.querySelectorAll("[data-trusted-requesters] li p:nth-child(2)")).map(line => line.textContent);
+  expect(lines()).toEqual(["Pairing owner · Owner tier · Active · Atlas", "Pairing owner · Owner tier · Active · Unavailable project"]);
+  // The removal confirmation names the entry's project the same way.
+  await click(row.querySelector("[data-trusted-requesters] li button"));
+  const confirm = row.querySelector("[data-requester-confirm=remove]")!;
+  expect(confirm.textContent).toContain("Support bot · Atlas");
+  expect(confirm.textContent).not.toContain("repo-");
+});

@@ -91,6 +91,46 @@ for (const abandoned of ["holder", "restrictive waiter"] as const) {
   }, 15_000);
 }
 
+// Cap one, a running parent, an independent run queued first and the parent's
+// own nested run queued behind it. A lent permit that returns to the queue
+// goes to the independent run for its whole life, and the stopped parent's
+// test deadline expires meanwhile.
+test.skipIf(process.platform !== "linux")("a nested run finishes and its stopped parent resumes while an earlier independent run keeps waiting", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "broker-lend-family-"));
+  const file = path.join(root, "checks.sqlite");
+  const at = (name: string) => path.join(root, name);
+  const queue = new CheckAdmission(file), broker = await startCheckBroker();
+  const env = { LLV_CHECK_ADMISSION_FILE: file, DELEGATUS_GATE_CPU_HEADROOM: String(onlineCpuCount() - 1) };
+  const request = `const address=${broker.address},socket=net.connect(address.port,"127.0.0.1");
+    socket.once("connect",()=>socket.write(JSON.stringify({nonce:address.nonce,pid:process.pid,kind:"test",env:${JSON.stringify(env)}})+"\\n"));`;
+  const nested = `import net from "node:net";import fs from "node:fs";${request}
+    socket.once("data",()=>{fs.writeFileSync(${JSON.stringify(at("nested"))},"ran");process.exit(0);});setInterval(()=>{},1000);`;
+  const parentSource = `import net from "node:net";import fs from "node:fs";import{spawn}from"node:child_process";${request}
+    socket.once("data",async()=>{fs.writeFileSync(${JSON.stringify(at("parent"))},"running");
+      while(!fs.existsSync(${JSON.stringify(at("go"))}))await Bun.sleep(5);
+      spawn(process.execPath,["-e",${JSON.stringify(nested)}],{stdio:"ignore"}).once("exit",()=>fs.writeFileSync(${JSON.stringify(at("resumed"))},"done"));});
+    setInterval(()=>{},1000);`;
+  const parent = spawn(process.execPath, ["-e", parentSource], { stdio: "ignore" });
+  const independentSource = `import net from "node:net";import fs from "node:fs";
+    while(!fs.existsSync(${JSON.stringify(at("parent"))}))await Bun.sleep(5);${request}
+    socket.once("data",()=>fs.writeFileSync(${JSON.stringify(at("independent"))},"running"));setInterval(()=>{},1000);`;
+  const independent = spawn(process.execPath, ["-e", independentSource], { stdio: "ignore" });
+  try {
+    await until(() => queue.db.query<{ held: number }, []>("SELECT held FROM checks ORDER BY seq").all().map(row => row.held).join() === "1,0");
+    fs.writeFileSync(at("go"), "go");
+    await until(() => fs.existsSync(at("resumed")) || fs.existsSync(at("independent")));
+    expect(fs.existsSync(at("independent"))).toBe(false);
+    expect(fs.existsSync(at("nested"))).toBe(true);
+    expect(queue.holds(cpuOwnerIdentity(parent.pid!))).toBe(true);
+    // The independent run keeps its place and starts once the parent ends.
+    await stopFixtureProcess(parent);
+    await until(() => fs.existsSync(at("independent")));
+  } finally {
+    await stopFixtureProcess(parent); await stopFixtureProcess(independent);
+    await broker.close(); queue.close(); fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);
+
 for (const scenario of ["slack", "slack ancestor", "saturated", "freed before lock", "waiter removed before lock", "strictest cap",
   "unverified holder", "unverified cap", "exited holder", "exited cap"] as const) {
   test.skipIf(process.platform !== "linux")(`nested lending checks current saturation: ${scenario}`, async () => {
@@ -126,7 +166,7 @@ for (const scenario of ["slack", "slack ancestor", "saturated", "freed before lo
     });
     const lock = spyOn(Database.prototype, "exec").mockImplementation(function (this: Database, sql) {
       if (sql === "BEGIN IMMEDIATE" && !changed && descendant) {
-        changed = true;
+        changed = true; polls = 0;
         if (scenario === "freed before lock") queue.cancel(cpuOwnerIdentity(process.pid));
         if (scenario === "waiter removed before lock") queue.cancel(descendant);
       }
@@ -141,7 +181,9 @@ for (const scenario of ["slack", "slack ancestor", "saturated", "freed before lo
       queue.db.query("INSERT INTO checks(owner, capacity) VALUES (?, ?)").run(JSON.stringify(scenario === "slack ancestor" ? cpuOwnerIdentity(process.pid) : descendant), scenario === "strictest cap" ? 1 : 2);
       polls = 0;
       const shouldLend = scenario === "saturated" || scenario === "strictest cap" || scenario.startsWith("unverified");
-      await until(() => shouldLend ? lends > 0 : polls >= 12);
+      // A launched worker keeps its permit for a longer turn, so count polls
+      // from the locked recheck in every scenario that reaches it.
+      await until(() => shouldLend ? lends > 0 : polls >= 12 && (changed || scenario.startsWith("slack")));
       expect(stops).toBe(shouldLend ? 1 : 0);
       expect(lends).toBe(shouldLend ? 1 : 0);
       if (scenario.includes("before lock")) expect(changed).toBe(true);

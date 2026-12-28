@@ -244,7 +244,9 @@ overlap their parent totals and must not be added twice.
 | `files[].agentActivity` | 110,961 |
 
 `filesReadSummary` only removes flow specs and nulls pipeline cursor/attempt
-input and attempt output (`src/lib/filesReadSummary.ts:8`). Tasks only lose
+input and attempt output (`src/lib/filesReadSummary.ts:8`; historical: the
+board summary in `src/lib/boardSummary.ts` replaced it, see
+[board-cold-load-summary.md](../design/board-cold-load-summary.md)). Tasks only lose
 full prototype histories in favor of summaries
 (`src/lib/prototypeReview/read.ts:14`). Scaffolds and historical findings
 therefore survive the summary transformation. Dropping task details alone
@@ -732,3 +734,53 @@ with the frozen input variables, and the `board poll delta equivalence`
 case in `src/components/kanban/kanbanBoard.browser.test.tsx` with
 `LLV_KANBAN_BROWSER_TEST=1` and `CHROME_BIN`. Each command ran under the
 required gate with isolated HOME, XDG_CONFIG_HOME, TMPDIR and LLV_STATE_DIR.
+
+## Unchanged boards and the body handover, 2026-12-24
+
+A build starts from `GET /api/files` (one body per scope: summary v1, summary
+v2, full, agent, pinned path, secret notices), from the operator's internal
+readers (`operatorBoardRepresentation`, `operatorSeatAgenda`) and from the
+bootstrap preparation at startup. It ran when the scan generation, a keyed
+store, a notice, the write health or an immediate registry collection moved,
+and for any other registry transaction once a floor had passed: 2 s with a
+view open, 30 s otherwise.
+
+Most of those transactions carry nothing the board shows. On a busy
+installation 89% of 60,000 registry journal rows were agent state, its journal,
+its metrics and the revision row every transaction rewrites. The cached body
+now also answers past the 2 s floor while everything it was built from stands
+(`coalescedProjection`): the newest registry change outside those collections,
+every state collection but seven a build never reads, the linked-board context,
+and the transcripts and processes behind the activity verdicts
+(`src/lib/runtime/livenessWitness.ts`).
+
+These inputs have no cheap identity, and the build every 30 s stays for them:
+quota windows that reset, form timers, an answer that turns 15 minutes old,
+transcripts no live host owns, and repository metadata on disk. A verdict that
+weighs CPU use or a host's age keeps the 2 s floor.
+
+The worker is a process of its own, so a body cannot be transferred as a
+buffer. It travels as a file on tmpfs (`src/lib/scanner/filesResponseHandover.ts`)
+and falls back to `files-response-results` in the state directory.
+
+Measured on a synthetic state with a 94.2 MB body, one view polling every 5 s
+and an internal read every 30 s, both revisions in one job. "Churn" writes
+agent metrics 2.9 times a second and changes nothing else; "changing" adds
+transcript lines, entry writes and task edits.
+
+| 121 s of | Builds | Worker disk writes | Worker CPU | Server CPU | Peak RSS worker / server | Peak tmpfs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Churn, before | 26 | 2,451.9 MB | 23.4 s | 5.3 s | 1,606 / 1,455 MB | 0 |
+| Churn, after | 5 | 2.5 MB | 5.2 s | 2.8 s | 1,625 / 825 MB | 94.3 MB |
+| Changing, before | 28 | 2,642.6 MB | 22.4 s | 4.4 s | 1,697 / 797 MB | 0 |
+| Changing, after | 28 | 5 MB | 22.4 s | 4.3 s | 1,667 / 881 MB | 94.2 MB |
+
+With no registry write at all neither revision builds or writes anything. What
+stays on the state disk is what a restart reads. The delta digests of a v1
+scope (1.2 MB here) are written after each build that changed its body. The
+board bootstrap is written at most every five minutes, and only when the board
+in it differs in more than free disk bytes and the registry's own counters.
+
+Two processes of the same revision answer with bodies that differ in free disk
+bytes, the task revision tokens each process mints and the per-process board
+scope. The bodies before and after differ in those three fields and no other.

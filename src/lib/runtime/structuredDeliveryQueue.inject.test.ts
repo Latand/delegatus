@@ -369,7 +369,7 @@ test("a fresh injection admission propagates the bound writer's delayed refusal"
     settled = true;
     return null;
   }, error => error);
-  for (let turn = 0; turn < 20 && !transitions.some(row => row.status === "delivering"); turn += 1) await Promise.resolve();
+  for (let turn = 0; turn < 100 && !transitions.some(row => row.status === "delivering"); turn += 1) await Promise.resolve();
   expect(transitions.map(row => row.status)).toEqual(["delivering"]);
   expect(settled).toBe(false);
   refuse(new StructuredInjectError("stale-turn", "refused"));

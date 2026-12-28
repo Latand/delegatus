@@ -46,7 +46,7 @@ process.stdin.on("end", async () => {
       console.error(error);
       return { outcomes: [], checkpointFailure: error instanceof Error ? error.message : String(error) };
     }
-  })() : answerBackupWorkerRequest(request, (done, total) => {
+  })() : await answerBackupWorkerRequest(request, (done, total) => {
     process.stdout.write(`${JSON.stringify({ activationProgress: [done, total] })}\n`);
   });
   process.stdout.write(`${JSON.stringify(response)}\n`);

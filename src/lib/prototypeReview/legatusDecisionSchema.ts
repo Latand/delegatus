@@ -14,7 +14,10 @@ const LEGATUS_LOG_MAX_AGE_DAYS = 90;
 export const LEGATUS_LOG_MAX_AGE_MS = LEGATUS_LOG_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
 
 /** Project Legatus's first decision into its install-local log in the round's
- * own SQLite write. Delivery updates and operator amendments leave it intact. */
+ * own SQLite write. Delivery updates and operator amendments leave it intact.
+ * This release reads the decisions table instead. The copy goes on until S5
+ * (docs/design/operator-decisions-table.md), so that the previous release still
+ * shows every Legatus answer after a rollback. */
 export const legatusDecisionSchema = [
   `CREATE INDEX IF NOT EXISTS legatus_task_review ON state_rows(${latestTaskId}) WHERE ${localTask}`,
   `CREATE TABLE IF NOT EXISTS legatus_decision_log (

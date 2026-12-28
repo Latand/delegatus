@@ -1,11 +1,13 @@
 // The callers above the client, the deadlines they keep, and what the privacy
 // scan may spend inside them; read from a synthetic /proc.
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { bounds, callers, describe, expired, readCaller, timeoutDuration } from "./callers";
 import { isGateInput, reusableText, scanBudget, scanBudgetMs } from "./client";
+import { cpuWaitBudget } from "../../src/lib/runtime/cpuAdmissionBudget";
+import { acquirePrivacyPublicationSlot } from "../privacy-publication-slot";
 
 const BOOT_SECONDS = 1_800_000_000;
 const dirs: string[] = [];
@@ -51,6 +53,57 @@ test("the chain names each caller by its script, and an owned run's allowance co
   // A missing or recycled pid ends the chain instead of failing.
   expect(callers(p.root, 999)).toEqual([]);
   expect(readCaller(p.root, 999)).toBeNull();
+});
+
+test.if(process.platform === "linux")("a held private slot leaves the full execution allowance for the scan after admission", async () => {
+  const p = proc();
+  const budget = cpuWaitBudget({ NODE_ENV: "test", LLV_GATE_LOCK_DIR: p.root });
+  const clock = spyOn(Date, "now").mockReturnValue(at(100));
+  try {
+    const holder = await acquirePrivacyPublicationSlot(budget.env);
+    const pending = acquirePrivacyPublicationSlot(budget.env);
+    clock.mockReturnValue(at(120));
+    holder.release();
+    (await pending).release();
+    expect(budget.elapsed()).toBe(20_000);
+    p.add(30, 1, ["bun", "owned-runner.ts", "--portable"], 100, ["LLV_OWNED_RUN_TIMEOUT_MS=40000"]);
+    p.add(40, 30, ["bun", "local-gate.ts"], 100, [`LLV_CPU_WAIT_ROOTS=${budget.env.LLV_CPU_WAIT_ROOTS}`]);
+    const chain = callers(p.root, 40);
+    const found = bounds(chain, p.root);
+    expect(found[0]?.endsAt).toBe(at(160));
+    expect(scanBudget({ LLV_GATE_PUSH_DEADLINE: String(at(190)) }, Date.now(), found).ms).toBe(20_000);
+    // A hang after the queue closes consumes execution time normally.
+    clock.mockReturnValue(at(160));
+    expect(expired(bounds(chain, p.root), Date.now())?.pid).toBe(30);
+  } finally { clock.mockRestore(); budget.close(); }
+});
+
+test("nested runners credit their own waits once after service launch cleanup and preserve a wall timeout", () => {
+  const p = proc();
+  const outer = cpuWaitBudget({ NODE_ENV: "test", LLV_GATE_LOCK_DIR: p.root });
+  const inner = cpuWaitBudget(outer.env);
+  try {
+    const now = at(1_300);
+    const launch = path.join(p.root, "launch.json");
+    p.add(10, 1, ["timeout", "90m", "bun"], 100);
+    p.add(20, 10, ["bun", "owned-runner.ts", "--service", launch], 100);
+    p.add(30, 20, ["bun", "local-gate.ts"], 100, ["LLV_OWNED_RUN_TIMEOUT_MS=5400000", `LLV_CPU_WAIT_ROOTS=${outer.env.LLV_CPU_WAIT_ROOTS}`]);
+    p.add(40, 30, ["bun", "owned-runner.ts", "--budget", "3600000", "bun"], 1_200);
+    p.add(50, 40, ["bun", "dg-run-step.ts"], 1_200, [`LLV_CPU_WAIT_ROOTS=${inner.env.LLV_CPU_WAIT_ROOTS}`]);
+    const interval = (dir: string, name: string, start: number) =>
+      fs.writeFileSync(path.join(dir, name + ".json"), JSON.stringify({ start: at(start), end: now, closed: true }));
+    interval(outer.directory, "admission", 100);
+    interval(outer.directory, "second", 1_200);
+    interval(inner.directory, "second", 1_200);
+    const chain = callers(p.root, 50);
+    const found = bounds(chain, p.root, now);
+    expect(found.map(b => b.endsAt - now)).toEqual([3_600_000, 5_400_000, 4_200_000]);
+    expect(scanBudget({ LLV_GATE_PUSH_DEADLINE: String(at(5_500)) }, now, found).ms).toBe(1_800_000);
+    expect(scanBudget({ LLV_GATE_RUNNER_SCAN_TIMEOUT_MS: "2300" }, now, found).ms).toBe(2_300);
+    expect(scanBudget({ LLV_GATE_RUNNER_SCAN_TIMEOUT_MS: "Infinity" }, now).ms).toBe(900_000);
+    fs.writeFileSync(path.join(inner.directory, "invalid.json"), "{}");
+    expect(bounds(chain, p.root, now)[0]?.endsAt).toBe(at(4_800));
+  } finally { inner.close(); outer.close(); }
 });
 
 test("a timeout command's duration is read in every form GNU timeout accepts, and anything else is no timeout", () => {

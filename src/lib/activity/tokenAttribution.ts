@@ -40,7 +40,7 @@ const production: LaunchMemberDependencies = {
 export function launchMemberResolver(overrides: Partial<LaunchMemberDependencies> = {}) {
   const deps = { ...production, ...overrides };
   const cache = new Map<string, string>();
-  return (id: string, initial: RegistryFile, mode: "solo" | "team"): string => {
+  return (id: string, initial: RegistryFile | null, mode: "solo" | "team"): string => {
     if (mode === "solo") return "operator";
     const visited = new Set<string>();
     const resolve = (key: string, snapshot: RegistryFile | null, depth: number): string | null => {
@@ -67,6 +67,24 @@ export function launchMemberResolver(overrides: Partial<LaunchMemberDependencies
     try { const member = resolve(id, initial, 0) ?? "unattributed"; cache.set(id, member); return member; }
     catch { return "unattributed"; }
   };
+}
+
+/** A stage that runs away from this host has no conversation here: its member
+    is the lane creator's, else who created one of its tasks (§3.2 step 4). */
+export function pipelineMember(pipeline: { srcConversationId: string | null; taskIds: readonly string[] }, overrides: Partial<LaunchMemberDependencies> = {}): string {
+  const deps = { ...production, ...overrides };
+  try {
+    if (!existingTeamStore()?.members().length) return "operator";
+    if (pipeline.srcConversationId) {
+      const member = launchMemberResolver(overrides)(pipeline.srcConversationId, deps.snapshot(pipeline.srcConversationId), "team");
+      if (member !== "unattributed") return member;
+    }
+    for (const task of pipeline.taskIds) {
+      const member = deps.started(task, "task.created");
+      if (member) return member;
+    }
+  } catch { /* An unreadable store cannot name a person. */ }
+  return "unattributed";
 }
 
 /** Select the generation at the response's time, retaining account changes within a piece. */

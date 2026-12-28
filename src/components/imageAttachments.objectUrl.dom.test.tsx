@@ -3,7 +3,8 @@ import { Window } from "happy-dom";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
-import { ImagePreviewStrip, useImageAttachments, type UseImageAttachmentsReturn } from "./imageAttachments";
+import { WaitingPictures } from "./composer/WaitingPictures";
+import { useImageAttachments, type UseImageAttachmentsReturn } from "./imageAttachments";
 
 /*
  * PR #431 — object-URL lifecycle: every owned preview URL is revoked exactly
@@ -78,7 +79,7 @@ function Harness() {
   const attachments = useImageAttachments({ onError: (message) => captured.errors.push(message) });
   /* eslint-disable-next-line react-hooks/immutability -- test harness exposing the hook return for assertions */
   captured.api = attachments;
-  return <ImagePreviewStrip attachments={attachments.attachments} onRemove={attachments.remove} onRetry={attachments.retry} onClearAll={attachments.clearAll} />;
+  return <WaitingPictures phone attachments={attachments.attachments} onRemove={attachments.remove} onRetry={attachments.retry} onClearAll={attachments.clearAll} />;
 }
 
 function file(name: string): File {

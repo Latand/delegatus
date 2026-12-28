@@ -46,7 +46,6 @@ TypeScript resolved 387 external calls to 154 transitively mutating methods (inc
 | `scripts/runtime-delivery-benchmark.ts` | `reconcileConversations` :63; `upsert` :70 | separate benchmark/fixture process; synchronous API retained |
 | `scripts/startup-retry-benchmark.ts` | `reconcileConversations` :40; `upsert` :42 | separate benchmark/fixture process; synchronous API retained |
 | `src/app/api/account-migrations/[intentId]/action.ts` | `setMigrationIntentState` :30; `retryConversationMigration` :47 | existing admission |
-| `src/app/api/accounts/claude/policy/route.ts` | `setAutoBalancePolicy` :14 | async admission in L7 |
 | `src/app/api/accounts/codex/policy/route.ts` | `setAutoBalancePolicy` :14 | async admission in L7 |
 | `src/app/api/runtime/hosts/route.ts` | `recordStructuredTerminationSurvivors` :77 | admitted boundary; see serving-caller completion |
 | `src/app/api/session/supersedence/route.ts` | `clearSupersedence` :39 | async admission in L7 |

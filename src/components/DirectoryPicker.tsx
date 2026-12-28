@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type Ref } from "react";
 
 import { Check, ChevronDown } from "@/components/icons";
 import { useLocale } from "@/lib/i18n";
@@ -155,6 +155,7 @@ export function DirectoryPicker({
   ariaLabel,
   onQueryChange,
   openSignal,
+  popupRef,
   wsl,
   onChange,
 }: {
@@ -183,6 +184,7 @@ export function DirectoryPicker({
       refused the typed root answers with the completion, on the spot, rather
       than with a rejection the operator has to reopen the picker to act on. */
   openSignal?: number;
+  popupRef?: Ref<HTMLDivElement>;
   /**
    * What the server reported about WSL 2, or nothing on any other system. With
    * it the popup lists the mounted Windows drives as their own group, a typed
@@ -393,7 +395,7 @@ export function DirectoryPicker({
       {open ? null : driveHint ? <div className="pt-1">{driveHint}</div> : null}
 
       {open ? (
-        <div className={`absolute inset-x-0 top-full ${Z.popover} mt-1 flex max-h-[min(60vh,320px)] flex-col overflow-hidden rounded-[10px] border border-border bg-raised shadow-2`}>
+        <div ref={popupRef} className={`absolute inset-x-0 top-full ${Z.popover} mt-1 flex max-h-[min(60vh,320px)] flex-col overflow-hidden rounded-[10px] border border-border bg-raised shadow-2`}>
           <input
             ref={inputRef}
             value={query}

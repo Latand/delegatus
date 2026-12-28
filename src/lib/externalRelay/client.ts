@@ -275,8 +275,11 @@ export async function relayDownloadMedia<T>(apiBase: string, requestId: string, 
           }
           const code = body.error?.code;
           const retry = body.error?.retry_after_s;
+          // A complete service refusal can close the lease. Local checks and
+          // incomplete responses carry no proof that the service ended it.
+          const leaseLoss = response.complete && status === 409 && code === "lease_lost" ? body : undefined;
           throw new ExternalRelayError(typeof code === "string" && /^[a-z_]{1,64}$/.test(code) ? code : "malformed", status,
-            typeof retry === "number" && Number.isFinite(retry) ? retry : null);
+            typeof retry === "number" && Number.isFinite(retry) ? retry : null, leaseLoss);
         }
         options.signal.throwIfAborted(); options.beforeSend();
         const result = await consume(response);

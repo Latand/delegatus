@@ -35,8 +35,8 @@ const OLD = FILES_RESPONSE_RESULT_MIN_AGE_MS + 10 * MINUTE;
 test("an old result whose writer exited goes; young, live-writer, delta-base and unknown files stay", () => {
   const root = directory();
   const gone = [`300-${uuid(1)}.json`, `300-${uuid(2)}.delta.json`, `301-${uuid(3)}.base.json`, `seat-agenda-${uuid(4)}.json`,
-    `delta-base-${SCOPE}.json.302.tmp`];
-  const stay = [`100-${uuid(5)}.json`, `200-${uuid(6)}.base.json`, `delta-base-${SCOPE}.json`, `notes.json`, `300-not-a-uuid.json`];
+    `delta-base-${SCOPE}.json.302.tmp`, `delta-base-${SCOPE}.digests.json.302.tmp`];
+  const stay = [`100-${uuid(5)}.json`, `200-${uuid(6)}.base.json`, `delta-base-${SCOPE}.json`, `delta-base-${SCOPE}.digests.json`, `notes.json`, `300-not-a-uuid.json`];
   for (const name of [...gone, ...stay]) write(root, name, "x".repeat(10));
 
   const young = sweepFilesResponseResults({ mode: "on", directory: root, probe: probe(), now: later(FILES_RESPONSE_RESULT_MIN_AGE_MS - 10 * MINUTE) });
@@ -48,7 +48,7 @@ test("an old result whose writer exited goes; young, live-writer, delta-base and
   expect(report.removed.map(row => [row.name, row.reason]).sort()).toEqual(gone.map(name =>
     [name, name.startsWith("seat-agenda-") ? "request-ended" : "writer-exited"]).sort());
   expect(report.removedBytes).toBe(10 * gone.length);
-  expect(report.kept).toMatchObject({ "writer-alive": 2, "delta-base": 1, unrecognized: 2, young: 0 });
+  expect(report.kept).toMatchObject({ "writer-alive": 2, "delta-base": 2, unrecognized: 2, young: 0 });
   expect(report.errors).toEqual([]);
   expect(fs.readdirSync(root).sort()).toEqual([...stay].sort());
 });

@@ -32,6 +32,63 @@ export function hasFinishedPageEvidence(frameNames, label, log) {
 export function exited(child) { return child.exitCode !== null || child.signalCode !== null; }
 export function alive(pid) { try { process.kill(pid, 0); return true; } catch { return false; } }
 
+// Delegatus 1.11.0's launcher stops its server and exits when the first answer
+// takes longer than that release's fixed 15 s. A slow runner then has no old
+// server for the app to find, so the stand-in starts again inside the caller's
+// one deadline. Any other exit is a broken stand-in and fails at once.
+export const releasedStartLimit = "The server didn't respond within 15 seconds.";
+/** @param {{ launch: () => { closed: () => boolean, output: () => string }, answered: () => Promise<boolean>, until: (label: string, check: () => Promise<boolean>, timeout?: number, diagnostics?: () => string) => Promise<void>, timeout?: number }} options @returns {Promise<number>} how many starts it took */
+export async function startReleased({ launch, answered, until, timeout = 180_000 }) {
+  let current = launch(), starts = 1;
+  await until("released legacy root", async () => {
+    if (current.closed()) {
+      if (!current.output().includes(releasedStartLimit)) throw new Error(`released launcher exited before it answered\n${current.output()}`);
+      current = launch(); starts += 1;
+    }
+    return answered();
+  }, timeout, () => `start ${starts}\n${current.output()}`);
+  return starts;
+}
+
+// The relaunch cases' installed server. Its phase file selects the answer: absent
+// for the first run, any text for the reopened one, `slow` to answer the app's
+// probe after its 2 s timeout. Each probe is recorded on arrival, so a case
+// counts what the app did and never infers it from elapsed time.
+/** @param {{ phase: string, handshake: string, leakedKey: string, probes: string, reopened?: number }} files @returns {string} */
+export function relaunchServerSource({ phase, handshake, leakedKey, probes, reopened = 204 }) {
+  return `import {appendFileSync,existsSync,readFileSync,writeFileSync} from 'node:fs';
+const server=Bun.serve({hostname:'127.0.0.1',port:Number(process.argv.at(-1)),async fetch(request){
+ const url=new URL(request.url), diagnostics=url.pathname==='/api/onboarding/diagnostics';
+ const phase=existsSync(${JSON.stringify(phase)})?readFileSync(${JSON.stringify(phase)},'utf8'):'';
+ if(!diagnostics && (url.searchParams.has('k') || request.headers.has('cookie') || request.headers.has('authorization'))) writeFileSync(${JSON.stringify(leakedKey)},'received');
+ if(diagnostics) appendFileSync(${JSON.stringify(probes)},phase==='slow'?'slow\\n':'prompt\\n');
+ if(diagnostics && phase==='slow') await Bun.sleep(4000);
+ const status=diagnostics?(phase?${reopened}:204):200;
+ return new Response(request.method==='HEAD'?null:'<html><body>Delegatus fixture</body></html>',{status,headers:status===204?{'x-delegatus-diagnostics':'1'}:{}});
+}});
+writeFileSync(${JSON.stringify(handshake)},JSON.stringify({launcher:process.ppid,server:process.pid,port:server.port}));\n`;
+}
+
+// Makes the running app's own server slow and holds the spell until a third
+// probe arrives: by then the monitor has judged two unanswered ones, which is
+// where it used to show "stopped". Then lets the server answer promptly again.
+/** @param {{ setPhase: (phase: string) => void, probes: () => string, log: () => string, until: (label: string, check: () => boolean, timeout?: number, diagnostics?: () => string) => Promise<void>, diagnostics?: () => string }} options */
+export async function holdSlowServer({ setPhase, probes, log, until, diagnostics = log }) {
+  const count = kind => probes().split("\n").filter(line => line === kind).length;
+  const reach = async (label, kind, wanted) => {
+    const target = count(kind) + wanted;
+    await until(label, () => {
+      assert(!log().includes("STATE stopped"), `a slow verified server was reported stopped\n${diagnostics()}`);
+      return count(kind) >= target;
+    }, 120_000, diagnostics);
+  };
+  setPhase("slow");
+  await reach("monitor keeps probing its slow server", "slow", 3);
+  assert(/^MONITOR waiting .*; LISTENER verified /m.test(log()), `the monitor met no unanswered probe of its verified server\n${diagnostics()}`);
+  setPhase("reopened");
+  await reach("monitor probes the recovered server", "prompt", 1);
+}
+
 export function processCensus(pids) {
   return [...pids].sort((a, b) => a - b).map(pid => ({ pid, running: alive(pid) }));
 }

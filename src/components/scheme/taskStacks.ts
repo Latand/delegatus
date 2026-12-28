@@ -1,3 +1,4 @@
+import { taskBoardStatus } from "@/lib/tasks/boardStatus";
 import type { BoardTask, TaskStatus } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
@@ -95,9 +96,10 @@ export function partitionTaskStacks(tasks: readonly BoardTask[], context: TaskSt
       full.push(task);
       continue;
     }
-    const list = byStatus.get(task.status) ?? [];
+    const status = taskBoardStatus(task);
+    const list = byStatus.get(status) ?? [];
     list.push(task);
-    byStatus.set(task.status, list);
+    byStatus.set(status, list);
   }
   const stacks: TaskStatusStack[] = [];
   for (const status of TASK_STATUS_CYCLE) {

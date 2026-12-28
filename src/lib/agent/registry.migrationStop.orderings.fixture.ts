@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 
+import { recordFullAccount } from "@/lib/accounts/fullAccount.fixture";
 import type { ProviderReceipt } from "@/lib/accounts/migration/contracts";
 
 import { AgentRegistry, MIGRATION_STOP_SLICE_ROWS, type RegistryFile } from "./registry";
@@ -296,6 +297,11 @@ const ORDERING_CLOCKS = {
 } as const;
 export type OrderingClock = keyof typeof ORDERING_CLOCKS;
 
+/* No account here has room, so only an opt-out keeps a send off routing. */
+const recordAccountsFull = (registry: AgentRegistry) => {
+  for (const id of [MIGRATION_STOP_SOURCE, MIGRATION_STOP_TARGET, LATER_TARGET]) recordFullAccount(registry, "codex", id);
+};
+
 const successorReceipt = (operationId: string, name: string): ProviderReceipt => ({
   operationId, nativeId: name, path: `/sessions/${name}.jsonl`, continuityPaths: [], historyHash: `${name}-history`,
   host: { kind: "codex-app-server", identity: `${name}-host`, epoch: 1, verifiedAt: "2030-01-01T00:00:00.000Z" },
@@ -349,6 +355,7 @@ async function runOrdering(row: OrderingRow, clockName: OrderingClock, plan: Swe
         registry.ensureConversation("codex", pathname, MIGRATION_STOP_SOURCE);
         started.set(decision.start, pathname);
       } else if ("send" in decision) {
+        recordAccountsFull(registry);
         intents.set(decision.names, registry.requestConversationMigrationToActiveAccount(cast(decision.send)).migration!.intentId);
       } else if ("reseat" in decision) {
         registry.requestConversationReseat(cast(decision.reseat), decision.target);
@@ -371,6 +378,7 @@ async function runOrdering(row: OrderingRow, clockName: OrderingClock, plan: Swe
 
     step();
     const sent: Record<string, string> = {};
+    recordAccountsFull(registry);
     for (const name of [...Object.keys(ORDERING_CAST), ...started.keys()]) {
       const target = activeMigrationTarget(registry.requestConversationMigrationToActiveAccount(cast(name)));
       if (target) sent[name] = target;

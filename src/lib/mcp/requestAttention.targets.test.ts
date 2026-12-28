@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import type { AttentionCallerAuthority } from "@/lib/attention/callerAuthority";
-import { answerAttentionRequest, awaitAttentionArrival, raiseAttentionRequest } from "@/lib/attention/service";
+import { raiseAttentionRequest } from "@/lib/attention/service";
 import { readAttentionFile } from "@/lib/attention/store";
 import { FOCUS_TARGET_SHAPES } from "@/lib/attention/targets";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -72,9 +72,6 @@ const boardTask = {
 
 const ROOT_CALLER: AttentionCallerAuthority = { kind: "root", conversationId: "conversation_root" };
 
-const fastArrival: typeof awaitAttentionArrival = (id, options = {}) =>
-  awaitAttentionArrival(id, { pollMs: 5, timeoutMs: 1_500, ...options });
-
 function service() {
   const bindings = viewerMcpBindings(undefined, undefined, {
     completedFileScan: async () => ({ snapshot: { files: [], projectCatalog: [], complete: true } }),
@@ -97,7 +94,6 @@ function service() {
     adoptRootSession: () => {},
     attentionAuthority: () => ROOT_CALLER,
     raiseAttentionRequest,
-    awaitAttentionArrival: fastArrival,
   } as never);
   return createMcpToolService(bindings, new MemoryMcpReceiptStore());
 }
@@ -122,31 +118,6 @@ function openView(): PresencePayloadV1 {
   };
 }
 
-/** An open desk and its browser, so a directed handoff can land. */
-function desk() {
-  upsertPresence(openView());
-  const timer = setInterval(() => {
-    try {
-      for (const request of readAttentionFile().requests) {
-        if (request.state !== "accepted" || request.acknowledgedBy !== DEVICE) continue;
-        answerAttentionRequest(request.id, {
-          kind: "arrive",
-          deviceId: DEVICE,
-          returnPoint: {
-            deviceId: DEVICE,
-            mode: "scheme",
-            camera: { x: 120, y: 340, zoom: 0.55 },
-            focusedPath: "/tmp/what-i-was-reading.jsonl",
-            capturedAt: new Date().toISOString(),
-          },
-          resolution: "exact",
-        });
-      }
-    } catch { /* mid-write read; the next tick sees the settled file */ }
-  }, 10);
-  return { stop: () => clearInterval(timer) };
-}
-
 const ask = (overrides: Record<string, unknown> = {}) => ({
   clientRequestId: "raise-1",
   target: { kind: "conversation", path: WORKER_PATH },
@@ -157,33 +128,29 @@ const ask = (overrides: Record<string, unknown> = {}) => ({
 /* The published examples ARE the contract: if one of them cannot be pasted into
    a call, the tool definition is teaching a shape the server refuses. */
 test("every published per-kind example is a call that works", async () => {
-  const browser = desk();
-  try {
-    const tools = service();
+  upsertPresence(openView());
+  const tools = service();
 
-    for (const shape of FOCUS_TARGET_SHAPES) {
-      const target = JSON.parse(shape.example) as Record<string, unknown>;
-      const result = await tools.callTool("request_attention", ask({
-        clientRequestId: `raise-${shape.kind}`,
-        target,
-        /* The one kind the server cannot attribute on its own, exactly as the
-           published fields say. */
-        ...(shape.kind === "draft" ? { project: PROJECT } : {}),
-      })) as McpToolResult;
+  for (const shape of FOCUS_TARGET_SHAPES) {
+    const target = JSON.parse(shape.example) as Record<string, unknown>;
+    const result = await tools.callTool("request_attention", ask({
+      clientRequestId: `raise-${shape.kind}`,
+      target,
+      /* The one kind the server cannot attribute on its own, exactly as the
+         published fields say. */
+      ...(shape.kind === "draft" ? { project: PROJECT } : {}),
+    })) as McpToolResult;
 
-      expect([shape.kind, result.ok, result.error ?? null]).toEqual([shape.kind, true, null]);
-      const stored = readAttentionFile().requests.at(-1)!;
-      /* The durable id resolves to the CURRENT generation's transcript, so the
-         record stores the same target a path-bearing caller would have written
-         — the id is an input form, never a second kind of record. */
-      expect(stored.target).toEqual(
-        shape.kind === "conversation" ? { kind: "conversation", path: WORKER_PATH } : target as never,
-      );
-    }
-    expect(readAttentionFile().requests).toHaveLength(FOCUS_TARGET_SHAPES.length);
-  } finally {
-    browser.stop();
+    expect([shape.kind, result.ok, result.error ?? null]).toEqual([shape.kind, true, null]);
+    const stored = readAttentionFile().requests.at(-1)!;
+    /* The durable id resolves to the CURRENT generation's transcript, so the
+       record stores the same target a path-bearing caller would have written
+       — the id is an input form, never a second kind of record. */
+    expect(stored.target).toEqual(
+      shape.kind === "conversation" ? { kind: "conversation", path: WORKER_PATH } : target as never,
+    );
   }
+  expect(readAttentionFile().requests).toHaveLength(FOCUS_TARGET_SHAPES.length);
 });
 
 /* The five shapes the report tried, reconstructed from it: an id with no kind,
@@ -191,48 +158,44 @@ test("every published per-kind example is a call that works", async () => {
    and the bare id as a string. Exactly one of them was ever going to be the
    contract; what the report proves is that the other four taught nothing. */
 test("the five shapes from the report either land or say what was expected", async () => {
-  const browser = desk();
-  try {
-    const tools = service();
+  upsertPresence(openView());
+  const tools = service();
 
-    const byId = await tools.callTool("request_attention", ask({
-      clientRequestId: "shape-3",
-      target: { kind: "conversation", conversationId: WORKER_ID },
-    })) as McpToolResult;
-    expect(byId.ok).toBe(true);
-    expect(readAttentionFile().requests.at(-1)!.target).toEqual({ kind: "conversation", path: WORKER_PATH });
+  const byId = await tools.callTool("request_attention", ask({
+    clientRequestId: "shape-3",
+    target: { kind: "conversation", conversationId: WORKER_ID },
+  })) as McpToolResult;
+  expect(byId.ok).toBe(true);
+  expect(readAttentionFile().requests.at(-1)!.target).toEqual({ kind: "conversation", path: WORKER_PATH });
 
-    for (const [key, target, expected] of [
-      ["no-kind", { conversationId: WORKER_ID }, [
-        'target.kind must be one of conversation | pipeline | stage | flowRound | task | draft | region | point; read no "kind"',
-        "received keys: conversationId",
-        '{"kind":"conversation","conversationId":"conversation_9f2c"}',
-      ]],
-      ["type-discriminator", { type: "conversation", conversationId: WORKER_ID }, [
-        'read no "kind"',
-        "received keys: type, conversationId",
-      ]],
-      ["wrong-field", { kind: "conversation", transcriptPath: WORKER_PATH }, [
-        'target kind "conversation" expects conversationId',
-        "or path (that transcript's .jsonl path) — at least one",
-        "received keys: kind, transcriptPath",
-      ]],
-      ["bare-string", WORKER_ID, [
-        'target must be an object discriminated by "kind": one of conversation | pipeline | stage | flowRound | task | draft | region | point',
-      ]],
-    ] as const) {
-      const refused = await tools.callTool("request_attention", ask({ clientRequestId: `shape-${key}`, target })) as McpToolResult;
-      expect(refused.ok).toBe(false);
-      for (const fragment of expected) expect(refused.error).toContain(fragment);
-      /* Whatever it says, it never says the sentence that started this. */
-      expect(refused.error).not.toBe("target must be a typed focus target");
-    }
-
-    /* One landed move, four refusals that filed nothing. */
-    expect(readAttentionFile().requests).toHaveLength(1);
-  } finally {
-    browser.stop();
+  for (const [key, target, expected] of [
+    ["no-kind", { conversationId: WORKER_ID }, [
+      'target.kind must be one of conversation | pipeline | stage | flowRound | task | draft | region | point; read no "kind"',
+      "received keys: conversationId",
+      '{"kind":"conversation","conversationId":"conversation_9f2c"}',
+    ]],
+    ["type-discriminator", { type: "conversation", conversationId: WORKER_ID }, [
+      'read no "kind"',
+      "received keys: type, conversationId",
+    ]],
+    ["wrong-field", { kind: "conversation", transcriptPath: WORKER_PATH }, [
+      'target kind "conversation" expects conversationId',
+      "or path (that transcript's .jsonl path) — at least one",
+      "received keys: kind, transcriptPath",
+    ]],
+    ["bare-string", WORKER_ID, [
+      'target must be an object discriminated by "kind": one of conversation | pipeline | stage | flowRound | task | draft | region | point',
+    ]],
+  ] as const) {
+    const refused = await tools.callTool("request_attention", ask({ clientRequestId: `shape-${key}`, target })) as McpToolResult;
+    expect(refused.ok).toBe(false);
+    for (const fragment of expected) expect(refused.error).toContain(fragment);
+    /* Whatever it says, it never says the sentence that started this. */
+    expect(refused.error).not.toBe("target must be a typed focus target");
   }
+
+  /* One recorded notice, four refusals that filed nothing. */
+  expect(readAttentionFile().requests).toHaveLength(1);
 });
 
 test("a wrong shape names the kind it read and the fields that kind expects", async () => {
@@ -290,17 +253,13 @@ test("an unresolvable conversationId names both accepted conversation forms", as
    calls that already work: a target carrying a usable path is recorded exactly
    as it arrived, down to whatever else it carries. */
 test("a target that already names a path is recorded untouched", async () => {
-  const browser = desk();
-  try {
-    const result = await service().callTool("request_attention", ask({
-      target: { kind: "conversation", path: WORKER_PATH, conversationId: "conversation_gone" },
-    })) as McpToolResult;
+  upsertPresence(openView());
+  const result = await service().callTool("request_attention", ask({
+    target: { kind: "conversation", path: WORKER_PATH, conversationId: "conversation_gone" },
+  })) as McpToolResult;
 
-    expect(result.ok).toBe(true);
-    expect(readAttentionFile().requests.at(-1)!.target).toEqual({
-      kind: "conversation", path: WORKER_PATH, conversationId: "conversation_gone",
-    } as never);
-  } finally {
-    browser.stop();
-  }
+  expect(result.ok).toBe(true);
+  expect(readAttentionFile().requests.at(-1)!.target).toEqual({
+    kind: "conversation", path: WORKER_PATH, conversationId: "conversation_gone",
+  } as never);
 });

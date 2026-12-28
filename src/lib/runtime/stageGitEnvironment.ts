@@ -2,8 +2,10 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { AgentRegistry } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
-import { restoreStageGitGuard } from "@/lib/git/stageAttemptGuard";
+import { restoreStageGitGuard, stageGitGuardIsRetired } from "@/lib/git/stageAttemptGuard";
+import { attemptAwaitsAnswer } from "@/lib/pipelines/parkedAttempt";
 import { findPipelineRecord } from "@/lib/pipelines/store";
+import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
 import { realExec } from "@/lib/workflows/provision";
 
 /** The stable code a send carries when its only route was restarting the host
@@ -27,11 +29,26 @@ export class StageAttemptSettledError extends Error {
   }
 }
 
-function settledAttemptRefusal(pipelineId: string, stageId: string, state: string,
+/** Names what the sender can do now, from where the lane stands. Retry-stage
+ * and resolve-decision work only on the attempt the lane is parked on, so a
+ * lane that went on names the conversation that has the work instead. */
+function settledAttemptRefusal(pipeline: Pipeline, stageId: string, attempt: PipelineStageAttempt,
   successorConversationId: string | null): string {
-  const action = state === "needs_decision" ? "pipeline_action resolve-decision or retry-stage" : "pipeline_action retry-stage";
-  const instead = successorConversationId ? `Send to its live attempt ${successorConversationId}, or use ${action}` : `Use ${action}`;
-  return `${STAGE_ATTEMPT_SETTLED_PREFIX} (${state}); its host is not restarted for new messages. ${instead} on pipeline ${pipelineId} stage ${stageId}`;
+  const refused = `${STAGE_ATTEMPT_SETTLED_PREFIX} (${attempt.state}); its host is not restarted for new messages.`;
+  const here = `pipeline ${pipeline.id} stage ${stageId}`;
+  if (successorConversationId) return `${refused} Send to its live attempt ${successorConversationId} on ${here}`;
+  if (pipeline.closedAt || pipeline.state === "completed" || pipeline.state === "closed") {
+    return `${refused} The lane of ${here} has ended; start new work for a follow-up`;
+  }
+  const cursorStageId = pipeline.cursor?.stageId;
+  const latest = pipeline.runs.find(run => run.stageId === cursorStageId)?.attempts.at(-1);
+  if (cursorStageId === stageId && latest?.n === attempt.n) {
+    if (pipeline.state === "needs_decision") return `${refused} Use ${attempt.verdict?.status === "needs_decision" || attemptAwaitsAnswer(pipeline, stageId, attempt)
+      ? "pipeline_action resolve-decision or retry-stage" : "pipeline_action retry-stage"} on ${here}`;
+    return `${refused} The lane of ${here} is ${pipeline.state} and moves on from this attempt by itself`;
+  }
+  const next = latest && LIVE_ATTEMPT_STATES.has(latest.state) && latest.conversationId ? `; send to its conversation ${latest.conversationId}` : "";
+  return `${refused} The lane of ${here} is now at stage ${cursorStageId ?? "none"}${next}`;
 }
 
 /** The durable attempt a pipeline conversation's rehost must still name, or
@@ -50,6 +67,7 @@ async function stageRehostResolver(registry: AgentRegistry, conversationId: stri
   if (directory.code !== 0 || !path.isAbsolute(directory.stdout.trim())) return null;
   try { await fs.access(path.join(directory.stdout.trim(), "delegatus-stage-owner")); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+  const retiredLaunches = new Set<string>();
   const resolve = () => {
     const current = registry.conversation(conversation.id);
     const rows = current ? registry.conversationMemberships(current.id)
@@ -63,16 +81,24 @@ async function stageRehostResolver(registry: AgentRegistry, conversationId: stri
       || attempt.suspension) {
       throw new Error("stage Git rehost cannot prove its original attempt");
     }
-    if (SETTLED_ATTEMPT_STATES.has(attempt.state)) {
+    /* A lane parked on an attempt that never answered still wants that answer:
+       the message restarts its host and the controller takes the stage up
+       again. Not once its launch binding was handed on. */
+    if (SETTLED_ATTEMPT_STATES.has(attempt.state)
+      && (retiredLaunches.has(attempt.launchId) || !attemptAwaitsAnswer(pipeline, member.stageId!, attempt))) {
       const successor = pipeline.runs.find(run => run.stageId === member.stageId)?.attempts
         .filter(row => row.n > member.round! && LIVE_ATTEMPT_STATES.has(row.state) && row.conversationId
           && registry.canonicalConversationId(row.conversationId as ViewerConversationId) !== current!.id).at(-1);
-      throw new StageAttemptSettledError(settledAttemptRefusal(pipeline.id, member.stageId!, attempt.state,
+      throw new StageAttemptSettledError(settledAttemptRefusal(pipeline, member.stageId!, attempt,
         successor?.conversationId ?? null));
     }
     return { launchId: attempt.launchId, identity: JSON.stringify([pipeline.id, member.stageId, member.round, current!.id, attempt.launchId]) };
   };
-  resolve();
+  const { launchId } = resolve();
+  if (await stageGitGuardIsRetired(launchId)) {
+    retiredLaunches.add(launchId);
+    resolve();
+  }
   return resolve;
 }
 

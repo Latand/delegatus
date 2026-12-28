@@ -16,6 +16,10 @@ import { inheritedCpuSlot, type CpuSlotLease } from "../src/lib/runtime/cpuAdmis
 /** The owning runner supervises admission without creating an extra child
  * in the test's cgroup. The inherited capability follows shell/package forks. */
 const ps = promisify(execFile);
+/** One handover costs up to two 100 ms polls in which neither side runs. A
+ * launcher mostly waits for the run it started, so that run keeps the permit
+ * longer before the launcher gets its turn. */
+const LAUNCHED_TURN_MS = 500;
 
 export async function startCheckBroker(caller?: ProcessIdentity) {
   const nonce = randomUUID();
@@ -124,11 +128,11 @@ async function supervise(socket: net.Socket, workerPid: number, hostPid: number 
     try { process.kill(pid, value); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
   };
-  function nestedWaiter(queue: CheckAdmission): boolean {
-    const tickets = queue.db.query<{ owner: string; held: number; lineage: string; capacity: number }, []>("SELECT owner, held, lineage, capacity FROM checks").all();
+  function nestedWaiter(queue: CheckAdmission): { waiter: ProcessIdentity; launcher: boolean } | undefined {
+    const tickets = queue.db.query<{ owner: string; held: number; lineage: string; capacity: number }, []>("SELECT owner, held, lineage, capacity FROM checks ORDER BY seq").all();
     // Removing dead rows can only reduce the held count or raise the limit.
     if (!tickets.some(ticket => !ticket.held) ||
-        tickets.filter(ticket => ticket.held).length < Math.min(capacity, ...tickets.map(ticket => ticket.capacity))) return false;
+        tickets.filter(ticket => ticket.held).length < Math.min(capacity, ...tickets.map(ticket => ticket.capacity))) return undefined;
     const rows = tickets.map(row => {
       const identity = JSON.parse(row.owner) as ProcessIdentity;
       return { ...row, identity, status: queue.ownerStatus(identity) };
@@ -137,7 +141,7 @@ async function supervise(socket: net.Socket, workerPid: number, hostPid: number 
     // Match claim's owner classification for both held permits and policy.
     // The locked recheck repeats these probes after taking the writer lock;
     // unverified owners still count until positive death/exit proof exists.
-    if (rows.filter(row => row.held).length < Math.min(capacity, ...rows.map(row => row.capacity))) return false;
+    if (rows.filter(row => row.held).length < Math.min(capacity, ...rows.map(row => row.capacity))) return undefined;
     // Several waiters can share both kernel parents and recorded launchers.
     // Keep these reads within this decision. The locked recheck builds fresh maps.
     const parents = new Map<number, number>();
@@ -178,11 +182,13 @@ async function supervise(socket: net.Socket, workerPid: number, hostPid: number 
         return alive && (JSON.stringify(parent) === launcher || causalAncestor(parent, previous, seen));
       });
     };
-    return rows.filter(row => row.held === 0).some(row => {
-      const other = row.identity;
-      return other.pid !== owner.pid && row.status === "alive"
-        && (causalAncestor(owner, other) || causalAncestor(other, owner));
-    });
+    const related = (a: ProcessIdentity, b: ProcessIdentity) => causalAncestor(a, b) || causalAncestor(b, a);
+    const waiting = rows.filter(row => row.held === 0 && row.status === "alive" && row.identity.pid !== owner.pid).map(row => row.identity);
+    const direct = waiting.filter(other => related(owner, other));
+    // The turn goes to the family's earliest waiter, so a nested run that has
+    // not started yet is not passed over by its stopped parent.
+    const waiter = direct.length ? waiting.find(other => related(owner, other) || direct.some(member => related(member, other))) : undefined;
+    return waiter && { waiter, launcher: causalAncestor(waiter, owner) };
   }
 
   async function suspend(): Promise<void> {
@@ -208,14 +214,15 @@ async function supervise(socket: net.Socket, workerPid: number, hostPid: number 
   }
 
   const queue = await openCheckAdmission(env);
-  let waiting = reportCpuWait(env), held = false, started = false;
+  let waiting = reportCpuWait(env), held = false, started = false, turn = 0;
   try {
     while (alive()) {
       if (!held) {
-        held = await retry(() => alive() && queue.claim(owner, capacity, lineage));
+        held = await retry(() => alive() && queue.claim(owner, capacity, lineage, started));
         if (!alive()) break;
         if (!held) { await Bun.sleep(100); continue; }
         waiting(); waiting = () => {};
+        turn = performance.now();
         if (!started) { socket.write(JSON.stringify({ admitted: true }) + "\n"); started = true; }
         else signal("SIGCONT");
       }
@@ -224,7 +231,8 @@ async function supervise(socket: net.Socket, workerPid: number, hostPid: number 
       // Only nested dependency cycles lend. Independent FIFO waiters cannot
       // preempt a running worker. Nested workers take bounded turns so a
       // parent's own progress can release barriers awaited by its children.
-      if (process.platform !== "win32" && await retry(() => nestedWaiter(queue))) {
+      const next = process.platform === "win32" ? undefined : await retry(() => nestedWaiter(queue));
+      if (next && (!next.launcher || performance.now() - turn >= LAUNCHED_TURN_MS)) {
         // A worker can itself inspect this database. Own the writer lock
         // before stopping it, so it cannot be frozen holding the lock needed
         // to lend its permit. Contention remains asynchronous and bounded.
@@ -232,9 +240,13 @@ async function supervise(socket: net.Socket, workerPid: number, hostPid: number 
         try {
           // Admission may have changed while acquiring the writer lock.
           // Recheck saturation and the dependency before delivering SIGSTOP.
-          if (!nestedWaiter(queue)) { queue.db.exec("COMMIT"); continue; }
+          const recipient = nestedWaiter(queue);
+          if (!recipient) { queue.db.exec("COMMIT"); continue; }
           await suspend();
-          queue.cancel(owner);
+          // Give the turn to the related worker itself. A permit returned to
+          // the queue goes to an independent run for that run's whole life,
+          // and this stopped worker's test deadlines expire meanwhile.
+          queue.lend(owner, recipient.waiter);
           queue.db.exec("COMMIT");
         } catch (error) {
           queue.db.exec("ROLLBACK");
@@ -243,7 +255,8 @@ async function supervise(socket: net.Socket, workerPid: number, hostPid: number 
         held = false;
         // Once started, a nested tree is executing during lending; retain
         // its execution deadline while descendants make progress.
-        // Rejoin the FIFO tail before another nesting poll.
+        // Rejoin the queue, ahead of runs that never started, before another
+        // nesting poll.
       }
     }
   } catch (error) {

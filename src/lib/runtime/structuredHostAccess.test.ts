@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,8 +9,12 @@ import {
   launchProfileCodexSandbox,
   launchProfileEngineReadOnly,
 } from "@/lib/accounts/migration/contracts";
+import { procBackend } from "@/lib/proc";
+import { descendantPids } from "@/lib/proc/memory";
 import { reconcileMigrationInventory } from "@/lib/accounts/migration/coordinator";
 import { AgentRegistry } from "@/lib/agent/registry";
+import { withAgentConfigSandbox } from "./agentConfigSandbox";
+import { agentCodexPublicationPolicy } from "@/lib/git/agentPublicationIdentity";
 import type { FileEntry } from "@/lib/types";
 
 import {
@@ -110,7 +115,7 @@ test("full-access stages pin package caches before isolating their working direc
   const bunInstall = path.join(root, "bun-install");
   const bunCache = path.join(root, "bun-cache");
   const uvCache = path.join(root, "uv-cache");
-  const explicit = { BUN_INSTALL_CACHE_DIR: bunCache, UV_CACHE_DIR: uvCache };
+  const explicit = { BUN_INSTALL_CACHE_DIR: bunCache, UV_CACHE_DIR: uvCache, PIP_CACHE_DIR: path.join(root, "pip-cache") };
   const originalState = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(root, "state");
   try {
@@ -124,7 +129,7 @@ test("full-access stages pin package caches before isolating their working direc
     for (const { env, bun, uv } of cases) {
       const full = materializeStructuredHostAccess(false, { ...base, ...env }, null, scratch, owner);
       expect(full.env.BUN_INSTALL_CACHE_DIR).toBe(path.join(bun, "install", "cache"));
-      expect(full.env.UV_CACHE_DIR).toBe(uv);
+      expect(full.env.UV_CACHE_DIR).toBe(process.platform === "win32" ? path.join(home, "AppData", "Local", "uv", "cache") : uv);
     }
     const source = { ...base, XDG_CACHE_HOME: xdg, BUN_INSTALL: bunInstall, ...explicit };
     const full = materializeStructuredHostAccess(false, source, null, scratch, owner);
@@ -137,6 +142,93 @@ test("full-access stages pin package caches before isolating their working direc
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test.each([false, true])("an attempt-local XDG cache cannot become the shared cache (restricted=%s)", restricted => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "stage-cache-parent-"));
+  try {
+    const scratch = path.join(root, "scratch");
+    const home = path.join(scratch, "isolated-home");
+    const source = { NODE_ENV: "test" as const, HOME: home, XDG_CACHE_HOME: path.join(home, ".cache"), TMPDIR: home };
+    const first = materializeStructuredHostAccess(restricted, source, null, scratch);
+    const second = materializeStructuredHostAccess(restricted, { ...source, HOME: path.join(scratch, "another-home") }, null, scratch);
+    const shared = { BUN_INSTALL_CACHE_DIR: path.join(root, "package-cache", "bun"),
+      UV_CACHE_DIR: path.join(root, "package-cache", "uv"), PIP_CACHE_DIR: path.join(root, "package-cache", "pip") };
+    expect(first.env).toMatchObject(shared);
+    expect(second.env).toMatchObject(shared);
+    expect(first.env.TMPDIR).not.toBe(second.env.TMPDIR);
+    const override = path.join(root, "caller-cache");
+    expect(materializeStructuredHostAccess(restricted, { ...source, UV_CACHE_DIR: override }, null, scratch).env.UV_CACHE_DIR).toBe(override);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test.each(["build", "review", "fix", "merger", "cleaner"])("%s preserves shared Go and uv settings across isolation", stage => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "stage-settings-"));
+  const home = path.join(root, "home"), local = path.join(home, "AppData", "Local");
+  const source = { NODE_ENV: "test" as const, HOME: home, TMPDIR: root };
+  const defaults = {
+    UV_CACHE_DIR: process.platform === "win32" ? path.join(local, "uv", "cache") : path.join(home, ".cache", "uv"),
+    GOMODCACHE: path.join(home, "go", "pkg", "mod"),
+    GOCACHE: path.join(process.platform === "win32" ? local : process.platform === "darwin"
+      ? path.join(home, "Library", "Caches") : path.join(home, ".cache"), "go-build"),
+    GOTOOLCHAIN: "auto",
+  };
+  const overrides = { UV_CACHE_DIR: path.join(root, "uv"), GOMODCACHE: path.join(root, "modules"),
+    GOCACHE: path.join(root, "build"), GOTOOLCHAIN: "local" };
+  try {
+    for (const sandbox of ["full", "restricted"] as const) {
+      for (const settings of [undefined, overrides]) {
+        const access = materializeStructuredHostAccess({ readOnly: stage === "review", sandbox },
+          { ...source, ...settings }, null, path.join(root, "scratch"));
+        try {
+          const child = withAgentConfigSandbox({ NODE_ENV: "test", HOME: access.env.TMPDIR, XDG_CACHE_HOME: access.env.TMPDIR }, access.env);
+          const policy = agentCodexPublicationPolicy({ include_only: ["PATH"] }, access.env, null, child);
+          expect(child).toMatchObject(settings ?? defaults);
+          expect(policy.set).toMatchObject(settings ?? defaults);
+          expect(policy.include_only).toEqual(expect.arrayContaining(Object.keys(defaults)));
+        } finally { access.cleanup(); }
+      }
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test.skipIf(!Bun.which("uv") || !Bun.which("go") || process.platform !== "linux")(
+  "a repeat review reuses the locked project environment and adds less than 100 MB of scratch", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "locked-review-"));
+    const project = path.join(root, "project"), scratch = path.join(root, "scratch");
+    try {
+      fs.mkdirSync(project);
+      fs.writeFileSync(path.join(project, "pyproject.toml"), '[project]\nname = "fixture"\nversion = "1"\nrequires-python = ">=3.9"\n');
+      fs.writeFileSync(path.join(project, "go.mod"), "module fixture\n\ngo 1.20\n");
+      fs.writeFileSync(path.join(project, "main.go"), "package main\nfunc main() {}\n");
+      const marker = path.join(project, ".venv", "review-marker");
+      for (const round of [1, 2]) {
+        const access = materializeStructuredHostAccess({ readOnly: true, sandbox: "full" },
+          { NODE_ENV: "test", PATH: process.env.PATH, HOME: path.join(root, "machine") }, null, scratch);
+        const env: NodeJS.ProcessEnv = { ...access.env, HOME: access.env.TMPDIR, XDG_CACHE_HOME: access.env.TMPDIR,
+          UV_OFFLINE: "1", UV_PYTHON_DOWNLOADS: "never", GOPROXY: "off", CGO_ENABLED: "0" };
+        const run = (...argv: string[]) => {
+          const result = Bun.spawnSync(argv, { cwd: project, env, stdout: "pipe", stderr: "pipe" });
+          expect(result.exitCode, result.stderr.toString()).toBe(0);
+          return result.stdout.toString().trim();
+        };
+        try {
+          if (round === 1) run("uv", "lock");
+          run("uv", "sync", "--locked");
+          if (round === 1) fs.writeFileSync(marker, "kept");
+          expect(fs.readFileSync(marker, "utf8")).toBe("kept");
+          expect(run("uv", "cache", "dir")).toBe(env.UV_CACHE_DIR!);
+          expect(run("go", "env", "GOCACHE", "GOMODCACHE", "GOTOOLCHAIN").split("\n"))
+            .toEqual([env.GOCACHE!, env.GOMODCACHE!, "auto"]);
+          run("go", "build", "-o", path.join(env.HOME!, "fixture"), ".");
+          const bytes = Number(run("du", "-s", "-B1", scratch).split(/\s/)[0]);
+          console.info("Review scratch bytes", round, bytes);
+          expect(bytes).toBeGreaterThan(0);
+          if (round === 2) expect(bytes).toBeLessThan(100_000_000);
+        } finally { access.cleanup(); }
+        expect(fs.readdirSync(scratch)).toEqual([]);
+      }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  }, 120_000);
 
 test("full-access stages retain the machine Go module cache across distinct isolated homes", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "stage-go-cache-"));
@@ -256,3 +348,27 @@ test("inventory preserves both access axes from a pending structured launch rece
   }
 });
 
+
+test("a stage's end gives back the checkouts it borrowed, whether its scratch is kept or removed", async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "host-checkouts-")));
+  try {
+    const repo = path.join(root, "repo"); fs.mkdirSync(repo);
+    const git = (...args: string[]) => {
+      const result = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "user.name=Fixture", "-c", "user.email=noreply@fixture.invalid", ...args], { cwd: repo, encoding: "utf8" });
+      expect(result.status, result.stderr).toBe(0);
+    };
+    git("init", "-q"); git("commit", "-q", "--allow-empty", "-m", "base");
+    const lent = () => fs.readdirSync(path.join(repo, ".git/delegatus-checkouts")).filter(name => !name.startsWith("leases.sqlite"));
+    const access = materializeStructuredHostAccess({ readOnly: false, sandbox: "full" },
+      { NODE_ENV: "test", HOME: root, PATH: process.env.PATH, TMPDIR: root }, "capability", path.join(root, "scratch"));
+    const borrowed = spawnSync(process.execPath, [path.resolve(import.meta.dir, "../../../scripts/stage-checkout.ts"), "HEAD"],
+      { cwd: repo, env: { ...process.env, LLV_ATTEMPT_TIMING_ROOT: access.env.LLV_ATTEMPT_TIMING_ROOT, TMPDIR: access.env.TMPDIR }, encoding: "utf8" });
+    expect(borrowed.status, borrowed.stderr).toBe(0);
+    expect(lent()).toEqual([path.basename(borrowed.stdout.trim())]);
+    const children = () => descendantPids(process.pid, procBackend.ppidMap()).length, before = children();
+    access.cleanup();
+    const until = performance.now() + 20_000;
+    while ((lent().length || children() > before) && performance.now() < until) await Bun.sleep(20);
+    expect(lent()).toEqual([]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);

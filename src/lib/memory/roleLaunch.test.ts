@@ -5,7 +5,12 @@ import os from "node:os";
 import path from "node:path";
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-role-memory-launch-"));
 process.env.LLV_STATE_DIR = path.join(sandbox, "state");
-afterAll(() => fs.rmSync(sandbox, { recursive: true, force: true }));
+// Lesson privacy checks start the resident task-page helper; it must end
+// before the owned-children teardown.
+afterAll(async () => {
+  await (await import("@/lib/links/taskPageWorker")).shutdownTaskPageWorker();
+  fs.rmSync(sandbox, { recursive: true, force: true });
+});
 const { composeStageInput } = await import("@/lib/pipelines/stageInput");
 const { resolveStageTestGuidance } = await import("@/lib/pipelines/testGuidance");
 const { renderStagePrompt } = await import("@/lib/pipelines/prompts");

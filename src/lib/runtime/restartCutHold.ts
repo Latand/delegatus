@@ -13,6 +13,9 @@
 const shared = process as typeof process & {
   __llvRestartCutHeldHostKeys?: Set<string>;
   __llvRestartCutUnresolvedHostKeys?: Set<string>;
+  /** Absent until a full pass has asked every row. Holds the checkout merger
+      rows whose predecessor could not be judged yet. */
+  __llvRestartCutWaitingMergers?: Set<string>;
 };
 
 function heldHostKeys(): Set<string> {
@@ -48,4 +51,21 @@ export function restartCutEvidenceHolds(hostKey: string): boolean {
 /** Automatic stage replay requires resolved evidence, regardless of queue admission. */
 export function restartCutEvidenceUnresolved(hostKey: string): boolean {
   return unresolvedHostKeys().has(hostKey);
+}
+
+/** A pass has asked the rows in its scope, or every row without one, whether
+    the restart cut them. Later phases of startup decide no cut of their own. */
+export function recordRestartCutRecognition(scope: ReadonlySet<string> | null, waitingMergers: Iterable<string>): void {
+  const waiting = scope ? shared.__llvRestartCutWaitingMergers : new Set<string>();
+  if (!waiting) return;
+  for (const key of scope ?? []) waiting.delete(key);
+  for (const key of waitingMergers) waiting.add(key);
+  shared.__llvRestartCutWaitingMergers = waiting;
+}
+
+/** Whether this process has decided the row: a full pass asked it, and nothing
+    holds it for another look. */
+export function restartCutRecognized(hostKey: string): boolean {
+  const waiting = shared.__llvRestartCutWaitingMergers;
+  return waiting !== undefined && !waiting.has(hostKey) && !unresolvedHostKeys().has(hostKey);
 }

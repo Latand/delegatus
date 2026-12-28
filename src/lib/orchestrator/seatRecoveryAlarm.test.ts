@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import { translate } from "@/lib/i18n/core";
 
-import { parseSeatRecoveryAlarmView, parseSeatUnconfirmedMessages, seatRecoveryAlarmCardText, seatRecoveryAlarmCopy, seatRecoveryAlarmTime, type SeatRecoveryAlarmView, type SeatUnconfirmedMessage } from "./seatRecoveryAlarm";
+import { parseSeatRecoveryAlarmView, seatRecoveryAlarmCardText, seatRecoveryAlarmCopy, seatRecoveryAlarmTime, type SeatRecoveryAlarmView } from "./seatRecoveryAlarm";
 
 const NOW = Date.parse("2026-12-05T10:00:00.000Z");
 const base: SeatRecoveryAlarmView = {
@@ -50,12 +50,12 @@ describe("the alarm's words", () => {
     expect(uk(recovered).lines[0]).toBe(line);
   });
 
-  test("a recovered session shows the last silent time and a review action, and says nothing of a retry", () => {
+  test("a recovered session shows the last silent time, offers no action and says nothing of a retry", () => {
     const recovered: SeatRecoveryAlarmView = { ...base, kind: "unconfirmed-messages", role: "legatus", projectName: "", recovered: true, unconfirmed: 3, waiting: null, lastUnresponsiveAt: "2026-12-05T09:40:00.000Z" };
     expect(uk(recovered)).toEqual({
       title: "Легат знову відповідає.", timeLine: "Востаннє сеанс не відповідав о 09:40.",
       lines: ["3 повідомлення без підтвердження доставки. Повторно вони не надсилаються.", "Востаннє сеанс не відповідав о 09:40."],
-      action: { kind: "review", label: "Переглянути повідомлення", hint: "Показати повідомлення без підтвердження доставки. Нічого не надсилається повторно." },
+      action: null,
     });
     expect(en(recovered).title).toBe("Legatus responds again.");
   });
@@ -73,24 +73,9 @@ describe("the alarm's words", () => {
       "Оркестратор проєкту «Atlas» не відповідає з 08:14.\nПопередній сеанс не завершився, тому новий не запущено. Кнопка «Замінити оркестратора» в блоці «Оркестратор» на дошці проєкту відкриває форму заміни.");
     expect(card({ ...base, kind: "replacement-failed" }, "en")).toBe(
       "The orchestrator of project “Atlas” has not responded since 08:14.\nA new session could not be started. The “Replace the orchestrator” button in the “Orchestrator” block on the project’s board opens the replacement form.");
-    /* The review button now lists the messages, and the card says so. */
+    /* No button lists them any more: the card points at the conversation that marks each one. */
     expect(card({ ...base, kind: "unconfirmed-messages", recovered: true, unconfirmed: 3, waiting: null, lastUnresponsiveAt: "2026-12-05T09:40:00.000Z" }, "uk")).toBe(
-      "Оркестратор проєкту «Atlas» знову відповідає.\nВостаннє сеанс не відповідав о 09:40. Кнопка «Переглянути повідомлення» в блоці «Оркестратор» на дошці проєкту показує повідомлення без підтвердження.");
-  });
-
-  test.each([
-    [1, "Ще 1 повідомлення враховано, але вже не збережено, тому його не показано.", "Ще 1 старіше повідомлення збережено, але тут його не показано."],
-    [3, "Ще 3 повідомлення враховано, але вже не збережено, тому їх не показано.", "Ще 3 старіші повідомлення збережено, але тут їх не показано."],
-    [5, "Ще 5 повідомлень враховано, але вже не збережено, тому їх не показано.", "Ще 5 старіших повідомлень збережено, але тут їх не показано."],
-  ])("the review's rest %i is pluralised in Ukrainian, gone and unlisted apart", (count, notKept, notListed) => {
-    expect(translate("uk", "seatAlarm.list.notKept", { count })).toBe(notKept);
-    expect(translate("uk", "seatAlarm.list.notListed", { count })).toBe(notListed);
-  });
-
-  test("the English rest names a kept-but-unlisted message apart from one no longer kept", () => {
-    expect(translate("en", "seatAlarm.list.notListed", { count: 1 })).toBe("1 older message is kept but not listed here.");
-    expect(translate("en", "seatAlarm.list.notListed", { count: 2 })).toBe("2 older messages are kept but not listed here.");
-    expect(translate("en", "seatAlarm.list.notKept", { count: 2 })).toBe("2 more messages are counted but no longer kept, so they cannot be shown.");
+      "Оркестратор проєкту «Atlas» знову відповідає.\nВостаннє сеанс не відповідав о 09:40. Повідомлення без підтвердження доставки позначено в розмові з оркестратором.");
   });
 });
 
@@ -100,19 +85,6 @@ describe("the alarm's time", () => {
     expect(seatRecoveryAlarmTime("2026-12-04T22:14:00.000Z", "uk", NOW, "UTC")).toMatch(/^4 груд\.?, 22:14$/);
     expect(seatRecoveryAlarmTime("2026-12-05T08:14:00.000Z", "uk", NOW, "Europe/Kyiv")).toBe("10:14");
     expect(seatRecoveryAlarmTime("2026-12-04T22:14:00.000Z", "en", NOW, "UTC")).toBe("4 Dec, 22:14");
-  });
-});
-
-describe("the review's reading", () => {
-  const row: SeatUnconfirmedMessage = { operationId: "op_1", admittedAt: "2026-12-05T09:30:00.000Z", sender: { kind: "agent", role: "reviewer", project: "atlas" }, text: "Рев’ю готове.", images: 1, settled: true };
-  test("accepts what the route answers and drops a malformed row without failing the rest", () => {
-    expect(parseSeatUnconfirmedMessages({ conversationId: "conversation_fixture", seatEpoch: 4, total: 4, notListed: 1, notKept: 1, rows: [row, { ...row, admittedAt: "never" }, null] })).toEqual({
-      conversationId: "conversation_fixture", seatEpoch: 4, total: 4, notListed: 1, notKept: 1, rows: [row],
-    });
-    expect(parseSeatUnconfirmedMessages({ conversationId: "c", seatEpoch: 1, total: "2", notListed: -1, notKept: "1", rows: [{ ...row, sender: { kind: "operator", role: "x" } }] }))
-      .toEqual({ conversationId: "c", seatEpoch: 1, total: null, notListed: 0, notKept: 0, rows: [{ ...row, sender: { kind: "operator" } }] });
-    for (const broken of [null, [], { conversationId: 1, seatEpoch: 1, rows: [] }, { conversationId: "c", seatEpoch: 1.5, rows: [] }, { conversationId: "c", seatEpoch: 1 }])
-      expect(parseSeatUnconfirmedMessages(broken)).toBeNull();
   });
 });
 

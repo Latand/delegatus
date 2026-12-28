@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { costByKind, costByModel, estimateCost, priceTier, PRICE_TABLE_DATE, pricingDateAt, tokenCost, tokenRate } from "./tokenPrices";
-import { CLAUDE_ALIAS_RELEASES } from "@/lib/agent/models";
+import { CLAUDE_ALIAS_RELEASES, ENGINE_MODELS, launchModelIds } from "@/lib/agent/models";
+import estimates from "./usageEstimates.json";
 import type { TokenCounts } from "./tokenUsage";
 
 const million = (counts: Partial<TokenCounts>): TokenCounts => ({ input: 0, cacheRead: 0, cacheWrite: 0, cacheWrite1h: 0, output: 0, reasoning: 0, requests: 1, ...counts });
@@ -176,3 +177,44 @@ for (const [model, input, cached, output] of [["gpt-6.2-sol", 2, 0.1, 10], ["gpt
     expect(tokenRate(model, "unknown")).toBeNull();
   });
 }
+
+/* A new catalogue model arrives with its price: add its published rate to
+   usageEstimates.json, or name it under `unpriced` there with the reason. */
+test("every model a launch picker offers has a price or a stated reason for none", () => {
+  const day = estimates.version.slice(0, 10);
+  const unpriced = new Set(estimates.unpriced.map((row) => row.model));
+  const priced = (id: string) => tokenRate(id, "standard", day) !== null;
+  const engines = Object.keys(ENGINE_MODELS) as Array<keyof typeof ENGINE_MODELS>;
+  const missing = engines.flatMap((engine) =>
+    [...new Set([...launchModelIds(engine), ...ENGINE_MODELS[engine].map((option) => option.id)])]
+      .filter((id) => !priced(id) && !unpriced.has(id))
+      .map((id) => `${engine}: ${id}`));
+  expect(missing).toEqual([]);
+  // A model that has a rate leaves the unpriced list.
+  expect([...unpriced].filter(priced)).toEqual([]);
+});
+
+test("Opus 5.6 and Sonnet 5.6 carry their published rates, and Fast only where one is published", () => {
+  const day = "2026-12-22";
+  expect(tokenRate("claude-opus-5-6", "standard", day)).toEqual({ input: 4, cacheRead: 0.2, cacheWrite: 5, cacheWrite1h: 8, output: 20 });
+  expect(tokenRate("claude-opus-5-6", "fast", day)).toEqual({ input: 8, cacheRead: 0.4, cacheWrite: 10, cacheWrite1h: 16, output: 40 });
+  expect(tokenRate("claude-sonnet-5-6", "standard", day)).toEqual({ input: 2, cacheRead: 0.1, cacheWrite: 2.5, cacheWrite1h: 4, output: 10 });
+  expect(tokenRate("claude-sonnet-5-6", "fast", day)).toBeNull();
+});
+
+test("Copilot's dotted Claude spelling prices as the same release, never a neighbouring one", () => {
+  const day = "2026-12-22";
+  expect(tokenRate("claude-haiku-4.5", "standard", day)).toEqual(tokenRate("claude-haiku-4-5", "standard", day)!);
+  expect(tokenRate("claude-haiku-4.9", "standard", day)).toBeNull();
+});
+
+test("Gemini rates follow their published cutovers", () => {
+  const rate = (model: string, day: string) => tokenRate(model, "standard", day);
+  expect(rate("gemini-3.8-flash", "2026-12-31")).toEqual({ input: 0.75, cacheRead: 0.075, cacheWrite: 0.75, cacheWrite1h: 0.75, output: 3.75 });
+  expect(rate("gemini-3.8-flash", "2027-01-01")).toEqual({ input: 1.5, cacheRead: 0.15, cacheWrite: 1.5, cacheWrite1h: 1.5, output: 7.5 });
+  // Gemini 4 cache writes cost ordinary input until January 12, 2027, then 1.25 times it.
+  for (const [model, input, cacheRead, output] of [["gemini-4-neon", 3, 0.15, 15], ["gemini-4-hydrogen", 1.5, 0.075, 7.5], ["gemini-4-argon", 4, 0.2, 20]] as const) {
+    expect(rate(model, "2027-01-11")).toEqual({ input, cacheRead, output, cacheWrite: input, cacheWrite1h: input });
+    expect(rate(model, "2027-01-12")).toEqual({ input, cacheRead, output, cacheWrite: input * 1.25, cacheWrite1h: input * 1.25 });
+  }
+});

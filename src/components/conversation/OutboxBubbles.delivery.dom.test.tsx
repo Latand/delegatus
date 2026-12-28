@@ -323,7 +323,7 @@ test("a queued message can still be taken back, and a failure gets exactly one a
   expect(failed.querySelector("[data-outbox-retry='key-1213']")).not.toBeNull();
   /* The raw sentence is not thrown away: it is one tap behind the reason. */
   const reason = failed.querySelector<HTMLButtonElement>("[data-outbox-reason]")!;
-  expect(reason.getAttribute("title")).toBe("pane is gone");
+  expect(failed.textContent).not.toContain("pane is gone");
   await act(async () => reason.click());
   expect(failed.querySelector("[data-outbox-raw]")?.textContent).toBe("pane is gone");
 });
@@ -519,7 +519,7 @@ test("a resume that failed reads in the interface language, keeps the raw reason
   );
   expect(status(host)).toBe(translate("en", "outbox.failure.hostBusy"));
   expect(status(host)).not.toBe(translate("en", "outbox.failed"));
-  expect(host.querySelector("[data-outbox-reason]")?.getAttribute("title")).toBe(reason);
+  expect(host.innerHTML).not.toContain(reason);
   const retry = host.querySelector("[data-outbox-retry='key-1213']") as HTMLButtonElement;
   expect(retry).toBeTruthy();
   await act(async () => retry.click());
@@ -708,7 +708,10 @@ test("operator delivery evidence follows adoption and a late check only reads th
     await draw(true);
     expect(host.querySelector("[data-message-row]")).toBe(node);
     expect(host.querySelector("[data-operator-delivery=accepted]")).not.toBeNull();
-    expect(host.querySelector("[data-waiting-turn]")).not.toBeNull();
+    /* A wait for the turn reads as a queue, in words beside the time. */
+    expect(host.querySelector("[data-waiting-turn]")!.textContent).toBe(
+      `${host.querySelector("[data-waiting-turn] time")!.textContent} · Waiting for the current turn to finish`);
+    expect(host.querySelector("[data-waiting-turn] svg")).toBeNull();
     expect(host.querySelector("[data-outbox-status]")?.closest(".sr-only")).not.toBeNull();
     const interrupt = () => host.querySelector<HTMLButtonElement>("[data-outbox-interrupt]")!;
     await act(async () => interrupt().click());

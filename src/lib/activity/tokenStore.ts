@@ -2,7 +2,7 @@ import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { legatusProjectKey } from "@/lib/projects/serviceProject";
 import { conversationDigest, type TurnOwner } from "./store";
 import { shiftDay, weekOfDay } from "./range";
-import { type CodexCounters, type TokenCounts, type UsageAttribution, type UsageRecord } from "./tokenUsage";
+import { emptyTokens, TOKEN_FIELDS, tokenTotal, type CodexCounters, type TokenCounts, type UsageAttribution, type UsageRecord } from "./tokenUsage";
 
 export const HOUR = 3_600_000;
 export const DAY = 24 * HOUR;
@@ -21,6 +21,8 @@ export interface UsageMeta {
   counted_from: number | null; skipped_old: number; malformed: number; branch_skipped: number;
   pending_bytes: number; complete: number; maintenance_day: number; target_zone: string | null; rebuild_cursor: string | null;
   rebuild_phase: string | null; rebuild_final_cursor: string | null; rebuild_since: string | null; zones: string;
+  /** When this store started counting Claude Cloud; earlier sessions are not counted. */
+  claude_cloud_from?: number | null;
 }
 const dayDefinition = `host TEXT NOT NULL, zone TEXT NOT NULL, day TEXT NOT NULL,
   project TEXT NOT NULL, role TEXT NOT NULL, model TEXT NOT NULL, tier TEXT NOT NULL,
@@ -85,6 +87,10 @@ export function migrateUsage(db: Database): void {
     `CREATE TABLE IF NOT EXISTS usage_codex_threads (thread TEXT PRIMARY KEY, total INTEGER NOT NULL, at INTEGER NOT NULL,
       input INTEGER NOT NULL, cached INTEGER NOT NULL, cache_write INTEGER NOT NULL, output INTEGER NOT NULL, reasoning INTEGER NOT NULL) WITHOUT ROWID`,
     "CREATE INDEX IF NOT EXISTS usage_codex_threads_at ON usage_codex_threads(at)",
+    // What has been counted of each cloud session, per model, kept as long as the days that hold it.
+    `CREATE TABLE IF NOT EXISTS usage_cloud_sessions (session TEXT NOT NULL, model TEXT NOT NULL, at INTEGER NOT NULL,
+      requests INTEGER NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL,
+      cache_write_1h INTEGER NOT NULL, output INTEGER NOT NULL, reasoning INTEGER NOT NULL, PRIMARY KEY(session, model)) WITHOUT ROWID`,
     `CREATE TABLE IF NOT EXISTS usage_meta (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), schema INTEGER NOT NULL,
       version INTEGER NOT NULL, zone TEXT NOT NULL, zone_since TEXT, previous_zone TEXT, counted_from INTEGER,
       skipped_old INTEGER NOT NULL DEFAULT 0, malformed INTEGER NOT NULL DEFAULT 0, branch_skipped INTEGER NOT NULL DEFAULT 0,
@@ -123,6 +129,25 @@ export function migrateUsage(db: Database): void {
   if (!metaCols.has("rebuild_phase")) db.exec("ALTER TABLE usage_meta ADD COLUMN rebuild_phase TEXT");
   if (!metaCols.has("rebuild_final_cursor")) db.exec("ALTER TABLE usage_meta ADD COLUMN rebuild_final_cursor TEXT");
   if (!metaCols.has("rebuild_since")) db.exec("ALTER TABLE usage_meta ADD COLUMN rebuild_since TEXT");
+  if (!metaCols.has("claude_cloud_from")) db.exec("ALTER TABLE usage_meta ADD COLUMN claude_cloud_from INTEGER");
+}
+function markCloudCounting(db: Database, now: number): void {
+  db.query("UPDATE usage_meta SET claude_cloud_from=?, version=version+1 WHERE singleton=1 AND claude_cloud_from IS NULL").run(now);
+}
+
+/** Turns a session's running total into its change from the figure already
+    counted for it, and returns the time that figure is filed under; null when
+    there is nothing to add. The figure is always one whole reading, the largest
+    so far: a later smaller one leaves it alone, and a larger one that moved
+    tokens between kinds takes them off the kind they left. */
+function growCloudSession(db: Database, session: string, model: string, at: number, counts: TokenCounts): number | null {
+  const held = db.query<CountsRow & { at: number }, [string, string]>("SELECT * FROM usage_cloud_sessions WHERE session = ? AND model = ?").get(session, model);
+  const before = held ? countsFromRow(held) : emptyTokens();
+  if (tokenTotal(counts) <= tokenTotal(before)) return null;
+  db.query(`INSERT OR REPLACE INTO usage_cloud_sessions(session, model, at, ${columns}) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(session, model, held?.at ?? at, ...tokenBindings(counts));
+  for (const field of TOKEN_FIELDS) counts[field] -= before[field];
+  return held?.at ?? at;
 }
 
 export function usageMeta(db: Database): UsageMeta | null {
@@ -200,10 +225,17 @@ export function commitUsage(db: Database, batch: UsageBatch): void {
   let changed = false, skipped = 0, branch = 0, oldest: number | null = null;
   const hours = new Map<string, HourRow>();
   for (const rec of batch.records) {
-    if (rec.at < batch.now - USAGE_RETENTION_DAYS * DAY) { skipped++; continue; }
+    // `skippedOld` counts responses; a session's total is not one.
+    if (rec.at < batch.now - USAGE_RETENTION_DAYS * DAY) { if (!rec.total) skipped++; continue; }
     const counts = { ...rec.counts };
+    let at = rec.at;
     const digest = conversationDigest(`${rec.engine}:${rec.id}`);
-    if (rec.engine === "claude") {
+    if (rec.total) {
+      markCloudCounting(db, batch.now);
+      const filed = growCloudSession(db, digest, rec.model ?? "unknown", rec.at, counts);
+      if (filed === null) continue;
+      at = filed;
+    } else if (rec.engine === "claude") {
       const hash = BigInt.asIntN(64, BigInt(`0x${digest.slice(0, 16)}`));
       if (!db.query("INSERT OR IGNORE INTO usage_claude_seen(k, at) VALUES(?, ?)").run(hash, rec.at).changes) continue;
     } else {
@@ -223,15 +255,18 @@ export function commitUsage(db: Database, batch: UsageBatch): void {
         ON CONFLICT(thread) DO UPDATE SET total=excluded.total, at=excluded.at, input=excluded.input, cached=excluded.cached,
           cache_write=excluded.cache_write, output=excluded.output, reasoning=excluded.reasoning`).run(digest, next.total, rec.at, next.input, next.cached, next.cacheWrite, next.output, next.reasoning);
     }
-    const attr = batch.attribution(rec.at);
-    const row: HourRow = { hour: Math.floor(rec.at / HOUR), conversation: conversationDigest(batch.owner.conversation),
+    const attr = batch.attribution(at);
+    const row: HourRow = { hour: Math.floor(at / HOUR), conversation: conversationDigest(batch.owner.conversation),
       model: rec.model ?? attr.model ?? "unknown", tier: rec.tier ?? attr.tier ?? "standard", account: attr.account,
       engine: rec.engine, project: batch.owner.project, role: batch.owner.role, member: attr.member, ...countsFromCounts(counts) };
+    // A session's correction can be negative in one kind, so it goes to the owner the figure was filed under.
+    if (rec.total) Object.assign(row, db.query<Pick<HourRow, "tier" | "account" | "project" | "role" | "member">, SQLQueryBindings[]>(
+      "SELECT tier, account, project, role, member FROM usage_hours WHERE host='' AND hour=? AND conversation=? AND model=?").get(row.hour, row.conversation, row.model));
     const key = JSON.stringify(hourKey(row));
     const prior = hours.get(key);
     if (prior) { for (const column of columns.split(", ") as Array<keyof CountsRow>) prior[column] += row[column]; }
     else hours.set(key, row);
-    oldest = Math.min(oldest ?? rec.at, rec.at); changed = true;
+    oldest = Math.min(oldest ?? at, at); changed = true;
   }
   for (const row of hours.values()) {
     const counts = countsFromRow(row);
@@ -266,6 +301,7 @@ function countsFromCounts(c: TokenCounts): CountsRow {
 
 /** Bounded, resumable maintenance. Progress is durable across Viewer restarts. */
 export function maintainUsage(db: Database, now: number, zone: string): void {
+  markCloudCounting(db, now);
   let meta = usageMeta(db)!;
   const today = Math.floor(now / DAY);
   if (meta.maintenance_day !== today) {
@@ -275,10 +311,10 @@ export function maintainUsage(db: Database, now: number, zone: string): void {
       ["usage_hours", "hour", Math.floor((now - 92 * DAY) / HOUR)],
       ["usage_days", "day", expiry],
       ["usage_claude_seen", "at", now - 92 * DAY], ["usage_codex_threads", "at", now - 92 * DAY],
-      ["usage_limit_rates", "day", usageDay(now - 760 * DAY, "UTC")],
+      ["usage_limit_rates", "day", usageDay(now - 760 * DAY, "UTC")], ["usage_cloud_sessions", "at", now - 760 * DAY],
     ] as const) {
       const keys = table === "usage_hours" ? "host, hour, conversation, model, tier, account" : table === "usage_days"
-        ? "host, zone, day, price_key, project, role, model, tier, account, member, engine" : table === "usage_claude_seen" ? "k" : table === "usage_limit_rates" ? "account, window, day" : "thread";
+        ? "host, zone, day, price_key, project, role, model, tier, account, member, engine" : table === "usage_claude_seen" ? "k" : table === "usage_limit_rates" ? "account, window, day" : table === "usage_cloud_sessions" ? "session, model" : "thread";
       const zones=usageZones(meta);
       const scoped = table === "usage_days" ? `host='' AND zone IN (${zones.map(()=>"?").join(",")}) AND ` : table === "usage_hours" ? "host='' AND " : "";
       const bindings=table==="usage_days"?[...zones,cutoff]:[cutoff];

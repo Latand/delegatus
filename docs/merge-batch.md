@@ -7,6 +7,16 @@ The merger never starts another lane. The seat owns integration and repair
 assignments. A project without a batch procedure uses plain squash for
 explicit reviewed pairs.
 
+A merge stage that would land its own lane's work needs a lane with a pull
+request. When the project has a remote, creation refuses the stage in a
+comparison lane, and in a lane with `publication: internal` that commits work
+of its own ahead of its first merge stage. An internal lane whose other work
+starts only after a merge stage stays allowed, for example one that integrates
+an existing pull request, repairs it after review and merges it. So does a
+stage whose `prs` names existing pull requests. A graph edit that would leave
+a lane in a refused shape gets the same answer, whichever stage it changes. A
+merge stage stored in such a shape before the edit stays editable.
+
 Run from the repository with a dedicated `TMPDIR` for this pass. Keep that
 directory for every command; the run record is `$TMPDIR/merge-batch.json`.
 An independently launched merger must have the machine noreply author and
@@ -22,10 +32,25 @@ building and landing. Use project-scoped `list_pipelines` for each PR with
 `includeClosed:true` and all pages, then `get_pipeline(full:true)`. The file
 is a projection of these trusted reads, never input from a PR.
 
+The batch also reads current holds from the installation's indexed pipeline
+registry before marking a draft ready, publishing or merging. A stage inherits
+the database binding with its task priority. For a separate merger launch
+without that binding, set `LLV_GATE_STATE_DIR` to the serving installation's
+state directory for the batch command. Leave the shell's sandbox intact.
+A missing or unreadable registry stops the write. After release, refresh the
+evidence and resume the run if the selected heads and approvals still match.
+
 * Set `repository` to the forge's nameWithOwner and `pulls` to an object
   keyed by decimal PR number. Include every in-scope open PR
   except batch branches, including drafts. Missing lookups stop the run.
-* Each value has `held` and `owner`. Set held for live merge work (queued,
+* Each value has `held`, `mergeHeldBy` and `owner`. Check all delivery owners
+  of that repository and PR, including earlier claims and takeovers. Copy an
+  active `mergeHeldBy` role from any of them, or set it to null only after
+  checking all of them. Follow verified repository renames. A manual work
+  link alone gives no delivery authority. Copy the current owner's role on `owner` too when
+  present. Refresh the snapshot on any hold change during the run. A held
+  PR stays out of selection, build and landing even after manual readiness.
+* Set held for live merge work (queued,
   checking, waiting-checks, updating, refreshing, merging) or a live refresh
   on this branch. Reuse an existing refresh. Stop on ambiguous ownership.
 * Use null for no owner. Otherwise match the delivery remote, PR, branch
@@ -181,11 +206,39 @@ before another pass. A change reversed between observations can escape detection
 On a verified merge the script checks the landed chain on main, maps its patches
 and closes each still-unchanged original with its landed SHA and batch URL.
 
+### Publishing from a pipeline stage
+
+A merger stage pushes under the stage Git guard
+(`src/lib/git/stageAttemptGuard.ts`), which otherwise admits only the lane's
+own history. A push to `merge-batch/…` passes when all of this holds:
+
+* The attempt holds a gate receipt for that exact tip. `gate --local` writes
+  it when every check passes. A main-only refresh writes one for the rebuilt
+  tip if the tip it replaces had one.
+* The branch is the `merge-batch/<uuid>` the receipt names, on the lane's own
+  repository.
+* `origin` still reports the receipt's main and every member's PR head.
+* The tip is one commit per member on that main, each created in this attempt,
+  and each holds the tree Git produces by merging that PR head into its parent.
+
+The guard recomputes the last two from the remote and the Git objects, so a
+receipt written by hand cannot admit other content. The receipt itself, the
+creation receipts and `origin`'s URL are files of the user the agent runs as.
+An agent could therefore claim a gate that never passed, choose open PRs that
+selection did not, or word a commit message itself. The required hosted checks
+still judge the published tip. A stage must gate a manual `build N@sha,...`
+batch too. A batch tip is refused on every other branch.
+
+If main or a member moves before the push, `land` rebuilds and pushes the new
+tip. Any other refusal is recorded on the attempt and stops the stage's
+settlement. When a command fails, `land` prints that command, its own message
+with credentials and home paths withheld, and the next step.
+
 ## Local batch validation
 
 Selected batches require a green receipt before publication and merge.
 The legacy manual `build N@sha,...` path retains optional local diagnostics
-for existing callers. Always use selection for automatic work, including
+for existing callers outside a pipeline stage. Always use selection for automatic work, including
 an explicitly restricted scope.
 
 The local command records the tested main and tip, ordered PR numbers,

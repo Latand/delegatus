@@ -12,7 +12,8 @@ import { changeTurbo, endedTurbo, projectTurboAutonomy, syncTurboAutonomy, turbo
 import { statePath } from "@/lib/configDir";
 import { ROTATION_THRESHOLD_FRACTION } from "@/lib/orchestrator/contextPolicy";
 import { applyLineEdits, type LineEdits, type LineTarget } from "@/lib/lineEdits";
-import type { LegacyImportHooks, LegacyImportOutcome } from "@/lib/state/legacyImport";
+import type { Database } from "bun:sqlite";
+import { legacyDatabasePath, type LegacyImportHooks, type LegacyImportOutcome } from "@/lib/state/legacyImport";
 import { LegacyDocumentStore } from "@/lib/state/legacyDocumentStore";
 
 import { seatMayInheritInstruction, hasUnknownAuthor, previewSeatTickInstructions, seatTickInstructionLines, type SeatNoteRemoval, type SeatTickInstructionLine } from "./seatTickInstructions";
@@ -1035,7 +1036,9 @@ export function markAutonomyReported(project: string, startedAt: string, at: str
 }
 
 /** Apply against the locked row so an extension cannot overwrite a decision or an end report. */
-export function changeSeatTickSettings(project: string, change: SeatTickSettingsChange, context: SeatTickChangeContext, filePath = seatTickSettingsPath()): SeatTickSettingsChangeResult {
+export function changeSeatTickSettings(project: string, change: SeatTickSettingsChange, context: SeatTickChangeContext, filePath = seatTickSettingsPath(),
+  /** Written in the same transaction, and only when the change is accepted. */
+  alongside?: (db: Database) => void): SeatTickSettingsChangeResult {
   if (context.actor.kind === "legatus") {
     const actor = context.actor;
     const authorize = context.authorize;
@@ -1044,7 +1047,33 @@ export function changeSeatTickSettings(project: string, change: SeatTickSettings
   return settingsStore().mutate(filePath, file => {
     const result = applySeatTickSettingsChange(file.projects[project] ?? defaultSeatTickSettings(project), change, { ...context, activeSeat: orchestratorSeatFor(project).active });
     return { next: result.ok ? { ...file, projects: { ...file.projects, [project]: result.settings } } : file, result };
-  });
+  }, alongside && ((db, result) => { if (result.ok) alongside(db); }));
+}
+
+/** Whether the standing notes live in this state database, so that a write
+    beside them can share their transaction. */
+export const seatNotesIn = (database: string, filePath = seatTickSettingsPath()): boolean => legacyDatabasePath(filePath) === database;
+
+/** Takes lines out of standing notes and runs `alongside` in the same
+    transaction (docs/design/operator-decisions-table.md §3.9). `lines` answers
+    the lines to remove from one project's committed note; what it throws, or
+    `alongside` throws, leaves every note as it was. */
+export function removeSeatNoteLines<R>(projects: readonly string[], lines: (project: string, note: readonly string[]) => ReadonlySet<string>,
+  context: { at: string; actor: SeatTickSettingsActor }, alongside: (db: Database) => R, filePath = seatTickSettingsPath()): R {
+  let written: R;
+  settingsStore().mutate(filePath, file => {
+    const next = { ...file.projects };
+    for (const project of projects) {
+      const current = file.projects[project];
+      const note = current?.monitorPrompt?.split("\n") ?? [];
+      const ended = lines(project, note);
+      if (!current || !ended.size) continue;
+      const kept = note.filter(line => !ended.has(line)).join("\n");
+      next[project] = { ...current, monitorPrompt: kept.trim() ? kept : null, updatedAt: context.at, setBy: context.actor };
+    }
+    return { next: { ...file, projects: next }, result: undefined };
+  }, db => { written = alongside(db); });
+  return written!;
 }
 
 export function expireSeatAutonomy(project: string, now: number, filePath = seatTickSettingsPath()): void {

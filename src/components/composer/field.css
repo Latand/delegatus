@@ -1,0 +1,234 @@
+/* The message field (docs/design/conversation-rewrite, "The field"). On the
+   desktop one frame holds the text and a row of tools under it; on the phone
+   the field meets the feed on a hairline and has no frame. Tokens only; no
+   colour is named here. The board resets the buttons inside it
+   (kanbanBoard.css), so a control is named with the field around it. */
+
+/* The form's edges are the feed's own (timeline.css): its frame starts where
+   the line's own messages do, in a column of at most 960 px. */
+.fld-form { flex: none; display: flex; flex-direction: column; gap: 6px; box-sizing: border-box; width: 100%; background: var(--color-canvas); padding: 0 max(clamp(12px, (100% - 560px) * 1000, 24px), 50% - 456px) 12px max(clamp(10px, (100% - 560px) * 1000, 24px), 50% - 456px); overflow-x: clip; overflow-y: auto; overscroll-behavior-y: contain; }
+/* The conversation's share before it is measured (`composerBoxBudget`). */
+.fld-form:not([data-phone]) { max-height: 40%; }
+.fld-form[data-phone] { gap: 0; padding: 0; border-top: 1px solid var(--color-border); }
+/* What stands in the form beside the field: lines of words, the queue. */
+.fld-form[data-phone] > :not(.fld, .sr-only) { margin-left: 14px; margin-right: 14px; }
+.fld-form[data-phone] > :not(.fld, .fld-lines, [data-testid="composer-accessories"]:not(:has(> :not([hidden], :empty)))) { margin-top: 6px; margin-bottom: 6px; }
+/* Codex's box of accessories is there before anything is in it: empty, it takes no gap over the field. */
+.fld-form > [data-testid="composer-accessories"]:not(:has(> :not([hidden], :empty))) { position: absolute; }
+
+.fld { --hit: 28px; flex: none; min-width: 0; color: var(--color-primary); }
+.fld[data-phone] { --hit: 44px; }
+.fld[data-pinned] { position: sticky; bottom: 0; z-index: 10; background: var(--color-canvas); }
+.fld-form:not([data-phone]) .fld[data-pinned]:not(:has(+ .fld-lines > *)) { margin-bottom: -12px; padding-bottom: 12px; }
+:is(.fld, .viewer) :is(button, a):focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
+
+/* ── The text ─────────────────────────────────────────────────────────── */
+
+/* In a box as wide as its content the field still has a width of its own. */
+.fld-box { container: field / inline-size; contain-intrinsic-inline-size: 280px; }
+.fld:not([data-phone]) .fld-box > .fld-frame { display: block; padding: 10px 6px 4px 14px; border: 1px solid var(--color-strong); border-radius: var(--radius-surface); background: var(--color-card); }
+/* Outside a conversation (a draft, a task's form) nothing else says where the phone's field is. */
+.fld[data-phone]:not(.fld-form .fld) .fld-frame { border: 1px solid var(--color-strong); border-radius: var(--radius-surface); background: var(--color-card); }
+.fld[data-phone]:not(.fld-form .fld) .fld-frame:focus-within { border-color: var(--color-accent); }
+.fld:not([data-phone]) .fld-frame:focus-within { border-color: var(--color-accent); }
+.fld[data-mode="context"]:not([data-phone]) .fld-frame { border-style: dashed; border-color: var(--color-info); }
+.fld textarea { display: block; box-sizing: border-box; width: 100%; min-width: 0; margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; color: var(--color-primary); font: inherit; font-size: var(--text-body); line-height: 20px; resize: none; overflow-y: auto; }
+.fld textarea::placeholder { color: var(--color-muted); opacity: 1; }
+.fld textarea:focus, .fld textarea:focus-visible { outline: none; box-shadow: none; }
+.fld textarea:disabled { opacity: 0.6; }
+.fld-text { min-width: 0; padding-right: 8px; cursor: text; }
+.fld[data-phone] .fld-text { padding: 8px 14px 6px; }
+.fld[data-phone] .fld-top[data-grip] ~ .fld-box .fld-text { padding-top: 0; }
+.fld[data-phone] .fld-waiting ~ .fld-text { padding-top: 2px; }
+/* 16 px, so iOS never zooms the page to reach the field. */
+.fld[data-phone] textarea { font-size: 16px; line-height: 22px; scrollbar-width: none; }
+.fld[data-phone] textarea::-webkit-scrollbar { display: none; }
+.fld[data-phone][data-mode="context"] .fld-text { box-shadow: inset 2px 0 0 var(--color-info); }
+
+/* ── The row of tools ─────────────────────────────────────────────────── */
+
+.fld-tools { display: flex; align-items: center; min-width: 0; }
+.fld:not([data-phone]) .fld-tools { margin: 4px 0 0 -8px; min-height: 32px; }
+.fld[data-phone] .fld-tools { min-height: 44px; padding: 0 4px 0 6px; }
+.fld-spacer { flex: 1 1 0; }
+/* Nothing in it can get narrower: the model's name gives the room. */
+.fld-side { flex: none; display: inline-flex; align-items: center; }
+.fld-lead { flex: 0 1 auto; display: inline-flex; align-items: center; min-width: 0; }
+.fld .fld-icon { flex: none; position: relative; display: inline-flex; align-items: center; justify-content: center; width: var(--hit); height: var(--hit); padding: 0; border: 0; border-radius: var(--radius-control); background: none; color: var(--color-secondary); cursor: pointer; }
+.fld .fld-icon > svg { width: 16px; height: 16px; }
+.fld[data-phone] .fld-icon > svg { width: 19px; height: 19px; }
+.fld .fld-icon:disabled { opacity: 0.5; cursor: default; }
+.fld .fld-icon[aria-pressed="true"] { color: var(--color-danger); }
+/* A recording: its level and its time, a press writes it out. */
+.fld .fld-rec { flex: none; display: inline-flex; align-items: center; gap: 6px; height: var(--hit); padding: 0 10px; border: 0; border-radius: var(--radius-control); background: var(--color-danger-soft); color: var(--color-danger); font-size: var(--text-ui); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer; }
+.fld .fld-rec[data-tone="warning"] { background: var(--color-warning-soft); color: var(--color-warning); }
+.fld .fld-rec[data-tone="away"] { background: var(--color-sunken); color: var(--color-secondary); }
+/* The microphone is asked for: the button that asked says so. */
+.fld .fld-icon[data-mic-phase="starting"] { color: var(--color-accent); background: var(--color-accent-soft); }
+.fld .fld-word { flex: none; display: inline-flex; align-items: center; gap: 6px; min-width: 0; height: var(--hit); padding: 0 8px; border: 0; border-radius: var(--radius-control); background: none; font-size: var(--text-ui); line-height: 18px; font-weight: 400; color: var(--color-secondary); white-space: nowrap; cursor: pointer; }
+.fld .fld-word > svg { flex: none; width: 14px; height: 14px; }
+.fld .fld-word:disabled { opacity: 0.5; cursor: default; }
+.fld .fld-word[aria-pressed="true"] { color: var(--color-info); background: var(--color-info-soft); }
+.fld .fld-word[aria-disabled="true"] { opacity: 0.5; }
+.fld .fld-model { flex: 0 1 auto; font-weight: 500; }
+.fld .fld-model > .fld-cut { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* The narrowest phone has no room for the effort's bars beside the call button. */
+@media (max-width: 359px) { .fld[data-phone] .fld-tools:has([data-testid="voice-call-button"]) .fld-model > .fld-cut + * { display: none; } }
+.fld .fld-model[data-tone="error"] { color: var(--color-danger); }
+.fld .fld-model[data-tone="limit"] { color: var(--color-warning); }
+.fld .fld-model > .fld-next { color: var(--color-accent); }
+@media (hover: hover) {
+  .fld :is(.fld-icon, .fld-word):hover:not(:disabled, [aria-pressed="true"]) { color: var(--color-primary); background: var(--dc-hover, var(--color-sunken)); }
+}
+.fld .fld-word[aria-expanded="true"], .fld .fld-icon[aria-expanded="true"] { color: var(--color-primary); }
+
+/* Stop is words beside Send, never a second filled button. */
+.fld .fld-stop { flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: var(--hit); margin-left: 4px; padding: 0 10px; border: 0; border-radius: var(--radius-control); background: none; font-size: var(--text-ui); font-weight: 600; color: var(--color-secondary); white-space: nowrap; cursor: pointer; }
+.fld .fld-stop > svg { width: 12px; height: 12px; }
+.fld .fld-stop:disabled { opacity: 0.5; cursor: default; }
+@media (hover: hover) { .fld .fld-stop:hover:not(:disabled) { color: var(--color-danger); background: var(--dc-hover, var(--color-sunken)); } }
+.fld[data-phone] .fld-stop { width: 44px; margin: 0; padding: 0; color: var(--color-primary); }
+.fld[data-phone] .fld-stop > svg { width: 15px; height: 15px; }
+
+/* Send, the one filled button. Its target is the row's whole height. */
+.fld .fld-send { flex: none; display: inline-flex; align-items: center; justify-content: center; min-width: var(--hit); height: 32px; margin-left: 4px; padding: 0; border: 0; border-radius: var(--radius-control); background: none; cursor: pointer; }
+.fld[data-phone] .fld-send { min-width: 44px; height: 44px; margin: 0; }
+.fld-send-face { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 30px; padding: 0 12px 0 10px; border-radius: var(--radius-control); background: var(--fld-send, var(--color-accent)); color: var(--engine-fill-ink); font-size: var(--text-ui); font-weight: 600; white-space: nowrap; }
+.fld-send-face > svg { flex: none; width: 15px; height: 15px; }
+.fld[data-phone] .fld-send-face { min-width: 36px; height: 36px; padding: 0; }
+.fld[data-phone] .fld-send-face > svg { width: 19px; height: 19px; }
+.fld[data-phone] .fld-send-face:has(> span) { padding: 0 12px 0 10px; }
+.fld[data-mode="context"] { --fld-send: var(--color-info); }
+.fld .fld-send[data-composer-send="recording"] { --fld-send: var(--color-danger); }
+.fld .fld-send:disabled, .fld .fld-send[aria-disabled="true"] { cursor: default; }
+.fld .fld-send:is(:disabled, [aria-disabled="true"]) > .fld-send-face { opacity: 0.45; }
+@media (hover: hover) { .fld .fld-send:hover:not(:disabled, [aria-disabled="true"]) > .fld-send-face { background: color-mix(in srgb, var(--fld-send, var(--color-accent)) 88%, var(--color-primary)); } }
+@media (prefers-reduced-motion: no-preference) {
+  .fld-send-face { transition: scale var(--motion-fast) var(--ease-standard); }
+  .fld .fld-send:active:not(:disabled, [aria-disabled="true"]) > .fld-send-face { scale: 0.96; }
+}
+
+/* The desktop's row gives up its words before its controls, and never lets one lie on another (the phone has no words). */
+@container field (max-width: 640px) {
+  .fld:not([data-phone]) :is(.fld-context > span, .fld-mine) { display: none; }
+  .fld:not([data-phone]) .fld-context { padding: 0 6px; }
+  .fld:not([data-phone]) .fld-tools:has([data-receipts-chip]) :is(.fld-stop > span, .fld-send-face > span) { display: none; }
+  .fld:not([data-phone]) .fld-tools:has([data-receipts-chip]) .fld-stop { padding: 0; width: 28px; }
+  .fld:not([data-phone]) .fld-tools:has([data-receipts-chip]) .fld-send-face { padding: 0; width: 30px; }
+}
+@container field (max-width: 560px) {
+  .fld:not([data-phone]) :is(.fld-stop > span, .fld-send-face > span) { display: none; }
+  .fld:not([data-phone]) .fld-stop { padding: 0; width: 28px; }
+  .fld:not([data-phone]) .fld-send-face { padding: 0; width: 30px; }
+}
+@container field (max-width: 460px) {
+  .fld:not([data-phone]) .fld-tools :is(.fld-model > .fld-cut + *, .fld-steps-count, [data-receipts-chip] > svg:last-child) { display: none; }
+}
+
+/* Own messages: two steps and where the reader stands among them. */
+.fld-steps { flex: none; display: inline-flex; align-items: center; }
+.fld-steps-count { font-size: var(--text-ui); line-height: 18px; color: var(--color-secondary); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.fld .fld-unconfirmed { flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: var(--hit); height: var(--hit); padding: 0 6px; border: 0; border-radius: var(--radius-control); background: none; font-size: var(--text-ui); line-height: 18px; font-weight: 600; color: var(--color-secondary); font-variant-numeric: tabular-nums; cursor: pointer; }
+.fld-unconfirmed > i { width: 7px; height: 7px; border-radius: 50%; background: var(--color-warning); }
+@media (hover: hover) { .fld .fld-unconfirmed:hover { color: var(--color-primary); background: var(--dc-hover, var(--color-sunken)); } }
+
+/* ── The phone's row over the field, and its grip ─────────────────────── */
+
+.fld-top { position: relative; }
+.fld-over { display: flex; align-items: center; height: 44px; min-width: 0; padding: 0 2px 0 14px; }
+.fld-over[hidden], .fld-over:not(:has(.fld-voice > * > *, .fld-unconfirmed, .fld-steps)) { display: none; }
+.fld-voice { flex: 1 1 0; display: flex; min-width: 0; }
+.fld-over-side { flex: none; display: inline-flex; align-items: center; }
+/* While a failure of the voice is said, its words take the row. */
+.fld-over:has([data-voice-said="notice"]) > .fld-over-side { display: none; }
+/* Folded away, it keeps its size: the field is measured with it. */
+.fld-top:not([data-over]) > .fld-over { position: absolute; inset: 0 0 auto; visibility: hidden; pointer-events: none; }
+.fld-top[data-grip] { height: 38px; }
+/* A call's sign stays beside the grip. */
+.fld-top[data-grip][data-call] .fld-voice { visibility: visible; pointer-events: auto; max-width: 44px; }
+.fld-top[data-grip][data-call] > .fld-over { inset: -3px 0 auto; z-index: 1; }
+.fld .fld-grip { position: absolute; left: 50%; top: 0; width: 96px; height: 44px; margin-left: -48px; display: flex; align-items: center; justify-content: center; padding: 0; border: 0; background: none; touch-action: none; cursor: ns-resize; }
+.fld-grip > i { width: 40px; height: 4px; border-radius: 2px; background: var(--color-muted); }
+
+/* ── What waits in the field ──────────────────────────────────────────── */
+
+.fld-waiting { min-width: 0; }
+.fld:not([data-phone]) .fld-waiting { margin-top: -6px; padding: 0 8px 6px 0; }
+.fld[data-phone] .fld-waiting { padding: 0 14px; }
+.fld-waiting-head { display: flex; align-items: center; justify-content: space-between; height: max(32px, var(--hit)); font-size: var(--text-ui); font-weight: 600; white-space: nowrap; }
+.fld[data-phone] .fld-waiting-head { font-size: var(--text-body); }
+.fld .fld-waiting-head > button { height: 100%; margin-right: -14px; padding: 0 14px; border: 0; background: none; font-size: inherit; font-weight: 500; color: var(--color-secondary); cursor: pointer; }
+.fld:not([data-phone]) .fld-waiting-head > button { margin-right: -8px; padding: 0 8px; }
+.fld .fld-waiting-head > button:hover { color: var(--color-primary); }
+.fld-tiles { display: flex; flex-wrap: wrap; gap: 6px 10px; padding-bottom: 6px; }
+.fld .fld-tile { display: flex; align-items: flex-start; gap: 5px; min-width: 44px; padding: 0; border: 0; background: none; cursor: zoom-in; }
+.fld-number { min-width: 9px; font-size: var(--text-label); line-height: 16px; font-weight: 600; color: var(--color-secondary); font-variant-numeric: tabular-nums; }
+.fld-picture { flex: none; display: block; }
+.fld-picture > img { display: block; width: 100%; height: 100%; object-fit: contain; border-radius: 6px; }
+.fld-picture > img[data-reading] { opacity: 0.6; }
+.fld-no-picture { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; border-radius: 6px; background: var(--color-sunken); color: var(--color-muted); }
+.fld-no-picture > svg { width: 16px; height: 16px; }
+.fld .fld-line-of-pictures { display: flex; align-items: center; width: 100%; min-height: 44px; padding: 0 0 2px; border: 0; background: none; cursor: zoom-in; }
+/* With no heading over it the line keeps off the field's hairline. */
+.fld[data-phone] .fld-line-of-pictures:first-child { padding-top: 6px; }
+.fld-line-of-pictures > span { flex: none; display: flex; flex-direction: column; align-items: center; }
+.fld-line-of-pictures .fld-picture { width: 100%; }
+.fld-line-of-pictures .fld-picture > :is(img, span) { border-radius: 4px; }
+.fld-line-of-pictures > .fld-rest { min-width: 32px; margin-bottom: 16px; font-size: var(--text-ui); font-weight: 600; color: var(--color-secondary); }
+.fld-file { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: var(--hit); font-size: var(--text-ui); color: var(--color-secondary); }
+.fld-file > svg { flex: none; width: 15px; height: 15px; }
+.fld-file-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-primary); }
+.fld-file-share { flex: none; font-variant-numeric: tabular-nums; }
+.fld-file > .fld-icon, .fld-failures .fld-icon { margin-left: auto; margin-right: -8px; }
+.fld .fld-retry { flex: none; display: inline-flex; align-items: center; gap: 5px; height: var(--hit); padding: 0 8px; border: 0; background: none; font-size: var(--text-ui); font-weight: 600; color: var(--color-accent); cursor: pointer; }
+.fld-retry > svg { width: 13px; height: 13px; }
+.fld-failures { margin: 0; padding: 0 0 4px; list-style: none; font-size: var(--text-ui); line-height: 18px; font-weight: 600; color: var(--color-danger); }
+.fld-failures > li { display: flex; align-items: center; min-width: 0; white-space: pre-line; overflow-wrap: anywhere; }
+.fld-failures > li > span { flex: 0 1 auto; min-width: 0; }
+
+/* The lines under the field: why it cannot be sent, a refusal, a kept recording. */
+.fld-lines { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: var(--text-ui); line-height: 18px; }
+.fld-lines:not(:has(> *)) { display: none; }
+.fld-form[data-phone] > .fld-lines { margin: 0; padding: 2px 14px 8px; }
+
+/* ── The full-screen viewer ───────────────────────────────────────────── */
+
+/* Dark in both themes. An alias made in the page's theme keeps that theme's value here, so the ones the viewer uses are made again. */
+.viewer { --color-strong: var(--border-strong); --color-raised: var(--surface-raised); position: fixed; inset: 0; display: flex; flex-direction: column; box-sizing: border-box; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); background: var(--surface-board); color: var(--color-primary); outline: none; user-select: none; }
+.viewer-bar { flex: none; position: relative; display: flex; align-items: center; justify-content: space-between; height: 52px; padding: 0 4px; }
+.viewer-lead { display: inline-flex; align-items: center; min-width: 0; }
+.viewer-at { position: absolute; left: 50%; transform: translateX(-50%); font-size: var(--text-title); line-height: 44px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.viewer-bar:has([data-asked]) > .viewer-at { display: none; }
+.viewer .viewer-close { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; padding: 0; border: 0; border-radius: var(--radius-control); background: none; color: var(--color-primary); cursor: pointer; }
+.viewer-close > svg { width: 22px; height: 22px; }
+.viewer-ask { display: inline-flex; align-items: center; font-size: var(--text-ui); }
+.viewer-ask > [role="alert"] { padding-left: 10px; color: var(--color-danger); font-weight: 600; }
+.viewer .viewer-word { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 44px; height: 44px; padding: 0 10px; border: 0; border-radius: var(--radius-control); background: none; font-size: var(--text-body); color: var(--color-secondary); cursor: pointer; }
+.viewer-word > svg { width: 16px; height: 16px; }
+.viewer .viewer-word[data-danger] { color: var(--color-danger); font-weight: 600; }
+@media (hover: hover) { .viewer :is(.viewer-close, .viewer-word, .viewer-step):hover { color: var(--color-primary); background: var(--color-raised); } }
+.viewer-caption { flex: none; display: flex; flex-wrap: wrap; justify-content: center; gap: 0 8px; margin: 0; padding: 0 16px 8px; font-size: var(--text-ui); line-height: 18px; text-align: center; }
+.viewer-caption > span { min-width: 0; overflow-wrap: anywhere; }
+.viewer-caption > [data-lightbox-detail] { color: var(--color-muted); }
+.viewer-hint { order: 1; flex: none; margin: 0; padding: 10px 16px 14px; font-size: var(--text-ui); line-height: 18px; text-align: center; color: var(--color-secondary); }
+/* On the narrowest phone one of the two hints takes two lines: both get the room, so the picture keeps its size as they change. */
+@media (max-width: 360px) { .viewer-hint { min-height: 60px; box-sizing: border-box; } }
+.viewer-stage { flex: 1 1 0; min-height: 0; touch-action: none; }
+.viewer-frame { display: flex; align-items: center; justify-content: center; height: 100%; overflow: hidden; }
+.viewer-frame > img { max-width: 100%; max-height: 100%; cursor: grab; }
+.viewer-frame > img[hidden] { display: none; }
+.viewer-frame > img[data-fit] { cursor: zoom-in; }
+.viewer-frame > img:not([data-moving]) { transition: transform 75ms linear; }
+.viewer-compare { flex: none; align-self: center; display: flex; gap: 4px; padding-top: 8px; }
+.viewer .viewer-compare > button { min-height: 44px; padding: 0 14px; border: 0; border-radius: var(--radius-control); background: none; font-size: var(--text-ui); font-weight: 600; color: var(--color-secondary); cursor: pointer; }
+.viewer .viewer-compare > button[aria-pressed="true"] { background: var(--color-raised); color: var(--color-primary); }
+.viewer-track { flex: none; box-sizing: border-box; display: flex; align-items: center; gap: 4px; width: 100%; max-width: 720px; margin: 0 auto; padding: 0 12px; }
+.viewer .viewer-part { flex: 1 1 0; min-width: 0; height: 44px; display: flex; align-items: center; padding: 0; border: 0; background: none; cursor: pointer; }
+.viewer-part > i, .viewer-share { width: 100%; height: 3px; border-radius: 2px; background: var(--color-strong); }
+.viewer-part[aria-current="true"] > i, .viewer-share > i { background: var(--color-primary); }
+.viewer-share { flex: 1 1 0; overflow: hidden; }
+.viewer-share > i { display: block; height: 100%; }
+.viewer .viewer-step { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; padding: 0; border: 0; border-radius: var(--radius-control); background: none; color: var(--color-secondary); cursor: pointer; }
+.viewer-step > svg { width: 20px; height: 20px; }
+/* A finger swipes; a mouse needs something to press. */
+@media (hover: none) { .viewer-track:not([data-viewer-track="many"]) > .viewer-step { display: none; } }

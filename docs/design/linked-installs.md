@@ -1953,6 +1953,16 @@ A task row:
  "s":{"text":"…","status":"…","look":"…","place":"…","links":"…","machine":"…","handover":"…"}}
 ```
 
+Task wire v8 adds the optional field `operatorWait: true`. Only the machine
+that runs a blocked task with an operator hold sends it, and only to a peer
+that advertises v8 or later. The hold text, reference, author and dates stay
+on the owner. Older rows remain valid. The receiver accepts the signal only
+from the current owner for the matching status and ownership stamps. An
+upgrade replays both directions so an existing task can receive the signal
+without an edit. A linked block without it appears in Inbox, or Assigned
+when it has an active assignment. Its stored status remains `blocked`.
+The owning seat handles follow-up in either case.
+
 A deleted one: `{"id":"…","project":"repo-…","gone":"<stamp>"}`.
 
 **B answering `tasks.after = [N]` or `[N, k]`:**

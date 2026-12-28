@@ -488,15 +488,26 @@ export function sameExecutionHost(left: Binding, right: Binding) {
 
 /** Explicit teardown records cancellation before signalling the existing recorder.
  * The original deadline remains unchanged and a missing close stays unknown. */
-export async function cancelRecordedHost(conversation: string) {
+export async function cancelRecordedHost(conversation: string, expected?: {
+  launch: string; host: import("@/lib/processIdentity").ProcessIdentity; guard(): { error: string } | null;
+}) {
+  const authorize = (binding: Binding) => {
+    if (!expected) return;
+    const refusal = expected.guard();
+    if (refusal) throw new Error(refusal.error);
+    if (binding.launch !== expected.launch || !sameRecordedProcessIdentity(binding.host, expected.host))
+      throw new Error("recorded check belongs to another launch or host");
+  };
   const store = await openRecordedChecks();
   try {
     for (const row of store.forHost(conversation)) {
       if (custodyCapacityReleased(row) || !store.hostHeld(conversation)) continue;
+      authorize(row.binding);
       const updated = { ...row, revision: row.revision + 1, reason: "explicit host teardown requested recorded-check cancellation" };
       await store.write(updated, row.revision);
       const descriptor = descriptorSchema.parse(readEnvelope(path.join(`${row.log}.gate`, "descriptor.json")));
       if (digest(descriptor) !== digest(row.descriptor)) throw new Error("recorded check cancellation identity changed");
+      authorize(row.binding);
       const identity = processIdentityStatus(descriptor.recorder);
       if (identity === "unverified") throw new Error("recorded check cancellation awaits verified recorder identity");
       if (identity === "alive") process.kill(descriptor.recorder.pid, "SIGTERM");

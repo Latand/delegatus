@@ -92,6 +92,8 @@ const positive = (value: unknown) => Number.isSafeInteger(value) && Number(value
 const matches = (value: unknown, expression: RegExp) => typeof value === "string" && expression.test(value);
 const loadNumbers = ["containerCpuSeconds", "outsideCores", "stealPercent", "swapInMiBPerSecond", "hostMemoryFullMax", "containerMemoryFullMax"] as const;
 export function candidateLoadSummaryValid(value: unknown): value is CandidateLoadSummary {
+  const partial = fields(value).partial;
+  if (partial !== undefined && partial !== false) return false;
   const load = fields(value);
   return positive(load.hostCpus) && positive(load.samples) && finite(load.durationMs) && Number(load.durationMs) > 0
     && typeof load.preflightTimedOut === "boolean" && loadNumbers.every(key => load[key] === null || finite(load[key]));
@@ -203,7 +205,7 @@ export function candidateArtifactAttemptBreaches(report: CandidatePerformanceEvi
  * candidate reading to a distinct measurement of the base on the same runner. */
 export function artifactTimingPairs(attempts: readonly CandidateArtifactAttempt[]): CandidateTimingPair[] {
   const clean = (attempt: CandidateArtifactAttempt) => !attempt.spoiled && !attempt.breaches.length
-    && attempt.load && !candidateLoadSignals(attempt.load, "ci").length;
+    && candidateLoadSummaryValid(attempt.load) && !candidateLoadSignals(attempt.load, "ci").length;
   const pairs: CandidateTimingPair[] = [];
   for (let index = 1; index < attempts.length; index++) {
     const base = attempts[index - 1]!;
@@ -235,6 +237,10 @@ export function candidateArtifactVerdict(
   }
   if (verdict !== "pass" && verdict !== "regression") return refuse(evidence.detail);
   if (!final) return refuse("artifact evidence has no final measurement");
+  if (!candidateLoadSummaryValid(final.load)) return refuse("artifact final load summary is incomplete or invalid");
+  if (confirmation && (!confirmationRunValid(confirmation.base) || !confirmationRunValid(confirmation.candidate))) {
+    return refuse("artifact confirmation load or timings are incomplete or invalid");
+  }
   const report = candidatePerformanceEvidence(final.report);
   if (!report.ok || !report.measurements) return refuse(report.detail ?? "the artifact scenario refused the release");
   if (report.scenario?.id !== scenario.id || report.scenario.version !== scenario.version

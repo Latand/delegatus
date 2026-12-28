@@ -1,6 +1,7 @@
 import fs from "node:fs";
 
 import { MeasuredCache } from "@/lib/cacheTelemetry";
+import { nativeCompaction } from "@/lib/session/compaction";
 
 /* Claude's own automatic compactions in one transcript.
  *
@@ -21,7 +22,8 @@ import { MeasuredCache } from "@/lib/cacheTelemetry";
 const CHUNK_BYTES = 1024 * 1024;
 const SCAN_BUDGET_BYTES = 32 * 1024 * 1024;
 const CACHE_LIMIT = 64;
-const MARKER = Buffer.from("\"compact_boundary\"");
+/** In every row either engine writes at a compaction (nativeCompaction), and in few others. */
+const MARKER = Buffer.from("ompact");
 
 export interface AutoCompactionScan {
   /** Automatic compaction boundaries found so far. */
@@ -42,19 +44,21 @@ interface ScanState {
   count: number;
   lastPreTokens: number | null;
   lastAt: string | null;
+  /** Compactions of either engine, asked for or automatic. */
+  every: number;
 }
 
 const scans = new MeasuredCache<string, ScanState>("auto-compaction-scans", "orchestrator/compactionScan");
 
-function boundary(line: Buffer): { preTokens: number | null; at: string | null } | null {
+function boundary(line: Buffer): { automatic: boolean; preTokens: number | null; at: string | null } | null {
   if (line.indexOf(MARKER) < 0) return null;
   try {
     const row = JSON.parse(line.toString("utf8")) as Record<string, unknown>;
-    if (row.type !== "system" || row.subtype !== "compact_boundary") return null;
+    if (!nativeCompaction(row)) return null;
     const metadata = row.compactMetadata && typeof row.compactMetadata === "object" ? row.compactMetadata as Record<string, unknown> : {};
-    if (metadata.trigger !== "auto") return null;
     const pre = metadata.preTokens;
     return {
+      automatic: row.type === "system" && row.subtype === "compact_boundary" && metadata.trigger === "auto",
       preTokens: typeof pre === "number" && Number.isFinite(pre) && pre > 0 ? pre : null,
       at: typeof row.timestamp === "string" && Number.isFinite(Date.parse(row.timestamp)) ? row.timestamp : null,
     };
@@ -65,11 +69,23 @@ function boundary(line: Buffer): { preTokens: number | null; at: string | null }
 
 /** Automatic compactions recorded in a transcript; null when the file cannot be read. */
 export function scanAutoCompactions(path: string, budgetBytes = SCAN_BUDGET_BYTES): AutoCompactionScan | null {
+  const scan = scanCompactions(path, budgetBytes);
+  return scan && { count: scan.count, lastPreTokens: scan.lastPreTokens, lastAt: scan.lastAt, complete: scan.complete };
+}
+
+/** Another value after every compaction of the conversation, asked for or
+    automatic; null while the transcript cannot be read or is not read through yet. */
+export function compactionMark(path: string): string | null {
+  const scan = scanCompactions(path, SCAN_BUDGET_BYTES);
+  return scan?.complete ? String(scan.every) : null;
+}
+
+function scanCompactions(path: string, budgetBytes: number): (AutoCompactionScan & { every: number }) | null {
   try {
     const stat = fs.statSync(path);
     let state = scans.get(path);
     if (!state || state.ino !== stat.ino || state.scannedBytes > stat.size) {
-      state = { ino: stat.ino, scannedBytes: 0, skipping: false, count: 0, lastPreTokens: null, lastAt: null };
+      state = { ino: stat.ino, scannedBytes: 0, skipping: false, count: 0, lastPreTokens: null, lastAt: null, every: 0 };
     }
     const end = Math.min(stat.size, state.scannedBytes + budgetBytes);
     if (state.scannedBytes < end) {
@@ -94,7 +110,8 @@ export function scanAutoCompactions(path: string, budgetBytes = SCAN_BUDGET_BYTE
           let start = 0;
           for (let newline = combined.indexOf(0x0a); newline >= 0; newline = combined.indexOf(0x0a, start)) {
             const found = boundary(combined.subarray(start, newline));
-            if (found) {
+            if (found) state.every += 1;
+            if (found?.automatic) {
               state.count += 1;
               state.lastPreTokens = found.preTokens;
               state.lastAt = found.at;
@@ -118,7 +135,7 @@ export function scanAutoCompactions(path: string, budgetBytes = SCAN_BUDGET_BYTE
     scans.delete(path);
     scans.set(path, state);
     if (scans.size > CACHE_LIMIT) scans.delete(scans.keys().next().value!);
-    return { count: state.count, lastPreTokens: state.lastPreTokens, lastAt: state.lastAt, complete: state.scannedBytes >= stat.size };
+    return { count: state.count, lastPreTokens: state.lastPreTokens, lastAt: state.lastAt, every: state.every, complete: state.scannedBytes >= stat.size };
   } catch {
     return null;
   }

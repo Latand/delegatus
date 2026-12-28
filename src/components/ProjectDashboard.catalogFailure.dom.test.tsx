@@ -111,8 +111,8 @@ function openingTags(source: string, component: string): string[] {
    larger than the guarantee is worth, so this pins the wiring at the source —
    every surface that can render an unconfirmed catalog is fed the count.
 
-   Asserted per surface, never as a total. Counting the wiring sites (the rail
-   twice, the board, the dashboard: "exactly 4") made the test fail the moment
+   Asserted per surface, never as a total. Counting the wiring sites (the sidebar,
+   the board, the dashboard: "exactly 4") made the test fail the moment
    somebody wired a FIFTH surface correctly — punishing the next person for
    doing the right thing, and teaching them to edit the number rather than think
    about it. What matters is that no surface renders WITHOUT the count. */
@@ -124,7 +124,7 @@ test("every catalog surface is fed the failure count", async () => {
   const viewer = read("Viewer.tsx");
   /* Each surface that can show an unconfirmed catalog, at every site it is
      rendered from — a new surface joins this list, it does not shift a count. */
-  for (const surface of ["ProjectRail", "OverviewBoard", "ProjectDashboard"]) {
+  for (const surface of ["Sidebar", "OverviewBoard", "ProjectDashboard"]) {
     const tags = openingTags(viewer, surface);
     expect(tags.length, `Viewer.tsx renders no <${surface}>`).toBeGreaterThan(0);
     for (const tag of tags) {
@@ -148,7 +148,7 @@ test("every catalog surface is fed the failure count", async () => {
     expect(deck, "a <Switchboard> renders without the catalog failure count").toContain("catalogFailures={catalogFailures}");
   }
 
-  for (const file of ["ProjectRail.tsx", "Switchboard.tsx"]) {
+  for (const file of ["navigation/ProjectList.tsx", "Switchboard.tsx"]) {
     expect(read(file), `${file} must route through the shared notice`).toContain("<CatalogFailureNotice");
   }
 });

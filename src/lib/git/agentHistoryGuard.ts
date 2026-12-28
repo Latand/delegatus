@@ -189,7 +189,7 @@ function verifiedHook(target: string, body: Buffer, digest: string): boolean {
  * This is a cooperative agent guard, not a sandbox against hostile shell code.
  */
 export function agentHistoryGuardEnv(source: AgentEnvironment, name: string, email: string, coauthor?: string,
-  policy: { refusal?: string; omitCoauthor?: string; verifyCommitter?: boolean; settingFile?: string } = {}): Record<string, string | undefined> {
+  policy: { refusal?: string; omitCoauthor?: string; verifyCommitter?: boolean; offGitHub?: boolean; settingFile?: string } = {}): Record<string, string | undefined> {
   let count = Number(source.GIT_CONFIG_COUNT ?? 0);
   if (!Number.isSafeInteger(count) || count < 0 || count > 1024) throw new Error("Invalid agent Git environment");
   if (count > 0 && source.GIT_CONFIG_KEY_0 === undefined) throw new Error("Invalid agent Git environment");
@@ -207,6 +207,25 @@ export function agentHistoryGuardEnv(source: AgentEnvironment, name: string, ema
   const refusal = policy.refusal ? `echo ${quote("Delegatus: " + policy.refusal)} >&2; exit 1` : "";
   const committerCheck = policy.verifyCommitter ? `identity=$(git var GIT_COMMITTER_IDENT) || refuse
   [ "\${identity%>*}>" = ${ident} ] || refuse` : "";
+  // The author came from Git settings, so nothing this agent commits may reach
+  // GitHub. Git passes the address it is about to use, with its rewrites.
+  const pushCheck = policy.offGitHub ? `if [ "$hook" = pre-push ]; then
+  push_address=$(printf '%s' "\${2:-}" | tr 'A-Z' 'a-z')
+  push_host=$(printf '%s' "$push_address" | sed -e 's#^[a-z][a-z0-9+.-]*://##' -e 's#^[^@/]*@##' -e 's#[:/].*$##')
+  case "$push_address" in
+    *ssh*://*|[!/]*:*) case "$push_address" in
+      http://*|https://*|git://*|file://*) ;;
+      *) case "$push_host" in ''|-*) ;; *)
+        push_alias=$(ssh -G "$push_host" 2>/dev/null </dev/null | sed -n 's/^hostname //p' | tr 'A-Z' 'a-z') || push_alias=
+        push_host=\${push_alias:-$push_host} ;;
+      esac ;;
+    esac ;;
+  esac
+  case "\${push_host%.}" in github.com|*.github.com)
+    echo ${quote("Delegatus: push to GitHub refused. These commits carry the author from the Git settings, and GitHub work needs a GitHub account. Sign in with gh auth login --hostname github.com and start the work again.")} >&2
+    exit 1 ;;
+  esac
+fi` : "";
   const script = `#!/bin/sh
 set -eu
 refuse() {
@@ -219,6 +238,21 @@ check_author() {
 }
 hook=\${0##*/}
 if [ "$hook" = post-rewrite ] || [ "$hook" = reference-transaction ]; then input=$(cat); fi
+${pushCheck}
+# git init names HEAD through this hook before the directory is a repository, so
+# no Git command can answer about it yet. That one update creates no commit and
+# replaces none. Anything else, and any directory Git can read, is still checked.
+unfinished_git_dir=
+if [ "$hook" = reference-transaction ] && [ -d "\${GIT_DIR:-}" ]; then
+  case "$input" in
+    *"
+"*) ;;
+    *" ref:refs/"*" HEAD")
+      if { [ ! -e "$GIT_DIR/HEAD" ] || [ ! -e "$GIT_DIR/objects" ]; } \\
+        && [ ! -e "$GIT_DIR/delegatus-stage-owner" ] && [ ! -e "$GIT_DIR/commondir" ] \\
+        && ! git rev-parse --git-dir >/dev/null 2>&1; then unfinished_git_dir=$GIT_DIR; fi ;;
+  esac
+fi
 ${stageAttemptGuardScript()}
 attribution_enabled() {
   if [ -f ${quote(policy.settingFile ?? "")} ] && awk '/"commitAttribution"[[:space:]]*:/ { in_setting=1 } in_setting && /"value"[[:space:]]*:[[:space:]]*false/ { disabled=1 } in_setting && /}/ { in_setting=0 } END { exit !disabled }' ${quote(policy.settingFile ?? "")}; then return 1; fi
@@ -268,6 +302,9 @@ if [ "$hook" = reference-transaction ]; then
   if [ "\${1:-}" = prepared ]; then
     hook_parent=$PPID
     printf '%s\\n' "$input" | while read -r old new ref; do
+      # Only a repository still being created takes a symbolic value unchecked.
+      # Elsewhere it can point a branch at an older tip and drop commits.
+      [ -z "$unfinished_git_dir" ] || continue
       case "$ref" in
         refs/heads/*) ;;
         HEAD) git symbolic-ref -q HEAD >/dev/null && continue ;;
@@ -323,7 +360,8 @@ else
 original=$(GIT_CONFIG_COUNT=${count} git config --path --get core.hooksPath) || {
   status=$?
   [ "$status" = 1 ] || exit "$status"
-  common=$(git rev-parse --git-common-dir) || exit 1
+  common=$unfinished_git_dir
+  [ -n "$common" ] || common=$(git rev-parse --git-common-dir) || exit 1
   original="$common/hooks"
 }
 fi

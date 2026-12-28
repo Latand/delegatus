@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { saveFlows } from "@/lib/flows/store";
 import { savePipelines } from "@/lib/pipelines/store";
 import { saveTasks } from "@/lib/tasks/store";
 import { projectKeyIndexSnapshot } from "./projectKeyIndex";
@@ -52,5 +53,30 @@ test("hot revisions reuse archived membership until the archive revision advance
     const afterArchiveWrite = projectKeyIndexSnapshot();
     expect(afterArchiveWrite.has("archive-project-a")).toBe(false);
     expect(afterArchiveWrite.has("archive-project-b")).toBe(true);
+  } finally { db.close(); }
+});
+
+test("a pipeline save re-reads pipeline rows and leaves the other collections alone", () => {
+  previousState = process.env.LLV_STATE_DIR;
+  root = fs.mkdtempSync(path.join(os.tmpdir(), "project-key-index-"));
+  process.env.LLV_STATE_DIR = root;
+  delete cacheOwner[cacheKey];
+  saveFlows([]);
+  savePipelines([]);
+  const db = new Database(path.join(root, "state.sqlite"));
+  const add = (collection: string, project: string) => db.query(`INSERT INTO state_rows(collection,row_key,value_json,row_order,row_revision,controller_active)
+    VALUES (?,?,?,0,1,0)`).run(collection, project, JSON.stringify({ project }));
+  const advance = (collection: string) => db.query("UPDATE state_collections SET revision=revision+1 WHERE collection=?").run(collection);
+  try {
+    projectKeyIndexSnapshot();
+    // A flow whose collection revision has not moved shows whether flows were read.
+    add("flows", "flow-project");
+    add("pipelines", "pipeline-project");
+    advance("pipelines");
+    const afterPipelineSave = projectKeyIndexSnapshot();
+    expect(afterPipelineSave.has("pipeline-project")).toBe(true);
+    expect(afterPipelineSave.has("flow-project")).toBe(false);
+    advance("flows");
+    expect(projectKeyIndexSnapshot().has("flow-project")).toBe(true);
   } finally { db.close(); }
 });

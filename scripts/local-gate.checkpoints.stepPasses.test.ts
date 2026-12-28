@@ -11,7 +11,7 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 const serviceTest = test.skipIf(effectiveTestRunnerCap(process.env) === 0 || process.platform !== "linux"
   || spawnSync("systemctl", ["--user", "show-environment"], { stdio: "ignore" }).status !== 0);
 
-serviceTest.each(["declared gate variable", "BASH_ENV bytes"])("native pre-push rejects stale step passes after changing %s", input => {
+serviceTest.each(["declared gate variable", "declared forge directory", "BASH_ENV bytes"])("native pre-push rejects stale step passes after changing %s", input => {
   const project = path.resolve(import.meta.dir, "..");
   const f = createHookFixture(project, roots, false, false, "repo", true);
   const scratch = f.tempRoot;
@@ -23,7 +23,13 @@ serviceTest.each(["declared gate variable", "BASH_ENV bytes"])("native pre-push 
   const startup = path.join(scratch, "startup.sh");
   const temporary = path.join(scratch, "tmp"); mkdirSync(temporary);
   const fromShell = input === "BASH_ENV bytes";
-  const names = `${fromShell ? "BASH_ENV" : "LLV_GATE_REVIEW_MODE"},HOME,TMPDIR,XDG_STATE_HOME,XDG_RUNTIME_DIR`;
+  const forgeInput = input === "declared forge directory";
+  const variable = fromShell ? "BASH_ENV" : forgeInput ? "LLV_AGENT_FORGE_DIR" : "LLV_GATE_REVIEW_MODE";
+  const names = `${variable},HOME,TMPDIR,XDG_STATE_HOME,XDG_RUNTIME_DIR`;
+  const forgeRoot = path.join(scratch, "delegatus", "agent-forge");
+  const forgePath = (mode: "green" | "red") => path.join(forgeRoot, mode);
+  const expected = fromShell ? "0o22" : JSON.stringify(forgeInput ? forgePath("green") : "green");
+  const actual = fromShell ? "process.umask()" : `process.env.${variable}`;
   writeFileSync(path.join(f.dir, "shims/bun"), `#!/bin/sh
 case "$1" in scripts/privacy-publication-gate.ts|scripts/eslint-changes.ts) exit 0 ;; esac
 exec "$LLV_GATE_BUN" "$@"
@@ -34,7 +40,8 @@ import { appendFileSync } from "node:fs";
 import { expect, test } from "bun:test";
 test("fixture contract", () => {
   appendFileSync(${JSON.stringify(marker)}, "${name}\\n");
-  ${name === "a" ? `expect(${fromShell ? "process.umask()" : "process.env.LLV_GATE_REVIEW_MODE"}).toBe(${fromShell ? '0o22' : '"green"'});` : ""}
+  ${forgeInput ? `expect(process.env.PATH).not.toContain(${JSON.stringify(forgeRoot)});` : ""}
+  ${name === "a" ? `expect(${actual}).toBe(${expected});` : ""}
 });`);
   f.git("config", "core.hooksPath", "/dev/null");
   f.git("add", "."); f.git("commit", "-m", "Add whole-step checkpoint fixtures");
@@ -49,7 +56,8 @@ test("fixture contract", () => {
       cwd: f.dir, encoding: "utf8", timeout: 45_000,
       env: { ...env, TMPDIR: temporary, LLV_GATE_CHECK_ENV: names,
         XDG_STATE_HOME: freshCallerState ? env.XDG_STATE_HOME : path.join(scratch, "state"),
-        ...(fromShell ? { BASH_ENV: startup } : { LLV_GATE_REVIEW_MODE: mode }),
+        [variable]: fromShell ? startup : forgeInput ? forgePath(mode) : mode,
+        ...(forgeInput ? { PATH: [forgePath("green"), forgePath("red"), env.PATH].join(path.delimiter) } : {}),
         LLV_GATE_LOCK_DIR: caller, LLV_CHECK_ADMISSION_FILE: admission, LLV_GATE_CHECK_ADMISSION_FILE: admission },
     });
     return { status: result.status, output: result.stdout + result.stderr };

@@ -1,3 +1,4 @@
+import { fakeAudioSession } from "@/test-helpers/audioSession";
 import { afterEach, describe, expect, test } from "bun:test";
 
 import type { LoopTransport, LoopVoiceHandle } from "./ambientLoop";
@@ -47,6 +48,29 @@ afterEach(() => {
   configureAudioPrefsStorage(undefined);
 });
 
+test("audio session fallback skips optional iPhone audio and keeps desktop audio", () => {
+  const saved = { window: globalThis.window, navigator: globalThis.navigator };
+  const target = new EventTarget();
+  let attempts = 0;
+  Object.assign(globalThis, {
+    navigator: { userAgent: "iPhone" },
+    window: target,
+  });
+  Object.defineProperty(target, "AudioContext", { get() { attempts++; return undefined; } });
+  const stop = unlockAudioOnGesture();
+  try {
+    target.dispatchEvent(new Event("keydown"));
+    playCue({ cue: "step", eventId: "phone", preview: true });
+    expect(attempts).toBe(0);
+    Object.assign(navigator, { audioSession: Object.freeze({ type: "auto" }) });
+    target.dispatchEvent(new Event("pointerdown"));
+    expect(attempts).toBe(0);
+    Object.assign(navigator, { userAgent: "desktop", audioSession: undefined });
+    target.dispatchEvent(new Event("pointerdown"));
+    expect(attempts).toBeGreaterThan(0);
+  } finally { stop(); Object.assign(globalThis, saved); }
+});
+
 describe("no audio graph", () => {
   test("every cue is refused quietly, and the identity is still spent", () => {
     /* An event sound enters the lane and finds no graph when its window
@@ -70,16 +94,17 @@ describe("no audio graph", () => {
     expect(playCue({ cue: "typing", eventId: "t1" })).toBe("disabled");
   });
 
-  test("turning sound off takes the captions off the screen with it", () => {
+  test("turning sound off removes ordinary captions and leaves agent notices", () => {
     const store = new Map<string, string>();
     configureAudioPrefsStorage({ getItem: (key) => store.get(key) ?? null, setItem: (key, value) => void store.set(key, value) });
     resetAppAudioForTests();
     /* The first cue creates the player, which is what watches the switches. */
     playCue({ cue: "step", eventId: "watch" });
     pushSoundCaption({ sound: "reply", batch: 1, captions: [] });
-    expect(soundCaptionsSnapshot()).toHaveLength(1);
+    playCue({ cue: "your-move", eventId: "notice", caption: { what: "attention", subject: "Review", target: null, evenSilent: true } });
+    expect(soundCaptionsSnapshot()).toHaveLength(2);
     setAudioPrefs({ cuesEnabled: false });
-    expect(soundCaptionsSnapshot()).toEqual([]);
+    expect(soundCaptionsSnapshot().map(item => item.captions[0]?.subject)).toEqual(["Review"]);
   });
 
   test("connecting and disconnecting a call is safe and leaves nothing playing", () => {
@@ -350,7 +375,41 @@ describe("the lock screen on a phone", () => {
     };
   }
 
-  test("a refused first touch is tried again by the Talk tap, and the element then stands by", async () => {
+  test("audio session follows music, overlapping calls and the hidden page", async () => {
+    const call = phone();
+    const { session, changes, restore } = fakeAudioSession();
+    try {
+      const starts: string[] = [];
+      configureAmbientTransportForTests({ start() {
+        starts.push(session.type);
+        return { rampTo() {}, pause: () => 0, resume: () => false, stop() {}, position: () => 2 };
+      } });
+      setAudioPrefs({ viewerLoopEnabled: true });
+      ensureAmbientLoop();
+      expect(starts).toEqual(["playback"]);
+      setAudioPrefs({ viewerLoopEnabled: false });
+      expect(session.type).toBe("ambient");
+      prepareCallAudio();
+      expect(call.elements).toHaveLength(0);
+      setAudioPrefs({ loopEnabled: true });
+      prepareCallAudio();
+      await settle();
+      setVoiceConnected("first", true);
+      setVoiceConnected("second", true);
+      expect(starts.at(-1)).toBe("play-and-record");
+      call.state.hidden = true;
+      ambientLifecycle();
+      expect(call.elements[0]?.paused).toBe(false);
+      setVoiceConnected("first", false);
+      await settle();
+      expect(session.type).toBe("play-and-record");
+      setVoiceConnected("second", false);
+      await settle();
+      expect(changes).toEqual(["auto", "playback", "ambient", "play-and-record", "ambient"]);
+    } finally { call.restore(); restore(); }
+  });
+
+  test("audio session primes only on Talk and retries a refusal during the call", async () => {
     const call = phone();
     call.state.refuse = true;
     setAudioPrefs({ loopEnabled: true });
@@ -365,16 +424,19 @@ describe("the lock screen on a phone", () => {
       const stop = unlockAudioOnGesture();
       listeners.get("pointerdown")?.();
       await settle();
+      expect(call.elements).toHaveLength(0);
+      prepareCallAudio();
+      await settle();
       expect(call.elements).toHaveLength(1);
       expect(call.elements[0].plays).toBe(1);
       setVoiceConnected("card", true);
       expect(call.elements[0].paused).toBe(true);
 
-      /* The next gesture is the Talk tap; this time the platform lets it through. */
+      /* Retry inside the call. */
       call.elements[0].refusePlay = false;
-      prepareCallAudio();
+      listeners.get("pointerdown")?.();
       await settle();
-      /* The first touch, the Talk tap that unlocked it, and the standby's own play. */
+      /* The Talk tap, the gesture that unlocked it, and the standby's own play. */
       expect(call.elements[0].plays).toBe(3);
       expect(call.elements[0].paused).toBe(false);
       expect(call.elements[0].muted).toBe(true);

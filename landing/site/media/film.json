@@ -1,0 +1,48 @@
+{
+  "en": {
+    "file": "film-en.mp4",
+    "sha256": "77bfbef482fbf26c09fb92a1f5fa81cee7ac3262b94b7ae17bf59c048704c590",
+    "bytes": 17514436,
+    "duration": 98.75,
+    "chapters": [
+      0.0,
+      11.167,
+      21.483,
+      36.567,
+      57.067,
+      68.583,
+      80.75
+    ],
+    "captions": "captions-en.vtt",
+    "poster": {
+      "file": "poster-en.webp",
+      "sha256": "6930903fdd4086e382344f0ca324d6c736c04f562df1f2bde441c78d56f97f4f",
+      "bytes": 36552,
+      "width": 1920,
+      "height": 1080
+    }
+  },
+  "uk": {
+    "file": "film-uk.mp4",
+    "sha256": "cdf022d7b90cd22a997a7428806fb17d08fc3290a6f8140ea469e85a3bab918d",
+    "bytes": 17723130,
+    "duration": 98.55,
+    "chapters": [
+      0.0,
+      11.383,
+      21.467,
+      36.817,
+      56.867,
+      67.533,
+      80.55
+    ],
+    "captions": "captions-uk.vtt",
+    "poster": {
+      "file": "poster-uk.webp",
+      "sha256": "b2c3301f0ed3cc7baff6ba4b9ba1283ccda06f75ffc1e31776db7a07ff1d4d72",
+      "bytes": 38016,
+      "width": 1920,
+      "height": 1080
+    }
+  }
+}

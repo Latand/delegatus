@@ -1,6 +1,6 @@
 import { modelTierWindows } from "@/lib/types";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
-import { AUTO_BALANCE_FRESH_MS, codexSignOutConfirmed, codexWindowsAreLive, effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
+import { AUTO_BALANCE_FRESH_MS, codexSignOutConfirmed, codexWindowsAreLive, effectiveRemaining, quotaWindowExpired } from "@/lib/accounts/migration/quotaPolicy";
 
 /**
  * The per-account block `GET /api/accounts` sends for one durable quota
@@ -30,6 +30,13 @@ export function liveFreshObservation(observation: DurableQuotaObservation | unde
   return observation?.authenticated === true && currentLiveObservation(observation, now);
 }
 
+export function freshQuotaObservation(observation: DurableQuotaObservation | undefined, now: number): boolean {
+  if (!observation || !liveFreshObservation(observation, now)) return false;
+  const { limits } = observation;
+  return ![limits?.session, limits?.weekly, ...modelTierWindows(limits)]
+    .some(window => quotaWindowExpired(window, now, Date.parse(observation.observedAt)));
+}
+
 export type AccountAuthState = "authenticated" | "signed_out" | "unknown" | "error";
 
 export interface AccountObservationProjection {
@@ -51,6 +58,7 @@ export interface AccountObservationProjection {
 
 export function accountProjection(observation: DurableQuotaObservation | undefined, authPresent: boolean, now: number): AccountObservationProjection {
   const eligible = liveFreshObservation(observation, now);
+  const limitsFresh = freshQuotaObservation(observation, now);
   const authCurrent = currentObservation(observation, now);
   const reauthenticationRequired = authCurrent && observation?.provenance.reason === "oauth-reauthentication-required";
   let authState: AccountAuthState = "unknown";
@@ -91,7 +99,7 @@ export function accountProjection(observation: DurableQuotaObservation | undefin
       checkedAt: observation?.authCheckedAt ?? null,
     },
     limits: {
-      state: eligible ? "fresh" : observation?.limits ? "stale" : "unavailable",
+      state: limitsFresh ? "fresh" : observation?.limits ? "stale" : "unavailable",
       session: observation?.limits?.session ?? null,
       weekly: observation?.limits?.weekly ?? null,
       tiers: modelTierWindows(observation?.limits),
@@ -101,6 +109,6 @@ export function accountProjection(observation: DurableQuotaObservation | undefin
     // No client parses this block any more — every capacity chip is reconciled
     // from the window rows above. Dropping it from the wire is a route change
     // this lane is scoped away from (issue #1018 follow-up).
-    effective: effective ? { ...effective, freshness: eligible ? "fresh" : "stale" } : null,
+    effective: effective ? { ...effective, freshness: limitsFresh ? "fresh" : "stale" } : null,
   };
 }

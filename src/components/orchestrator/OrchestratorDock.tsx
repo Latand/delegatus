@@ -33,8 +33,8 @@ export const DEFAULT_WIDTH = 440;
 /** The board's own floor. The dock is PUSHED INTO the layout (PRD #976 decision
     1), so every pixel it takes is a pixel the board loses. */
 export const MIN_BOARD = 320;
-/** The project rail's fixed width (`ProjectRail`), which the dock sits beside. */
-export const RAIL_WIDTH = 248;
+/** The sidebar's fixed width (`navigation/Sidebar`), which the dock sits beside. */
+export const RAIL_WIDTH = 240;
 /** The document preview sheet's own minimum (`ArtifactPreviewHost.MIN_WIDTH`).
     The dock bounds itself against the sheet's MINIMUM and no more: the sheet
     yields the rest, budgeting around this dock's real width through

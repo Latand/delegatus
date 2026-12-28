@@ -180,6 +180,8 @@ export function createLinkTestInstalls() {
     await stopAll();
     fs.rmSync(root, { recursive: true, force: true });
   }
-  return { root, remote, key, install, stopInstall, stopAll, cleanup, request, link, sync,
+  /** The handles of the servers that still run. */
+  const servers = () => [...children];
+  return { root, remote, key, install, stopInstall, stopAll, cleanup, servers, request, link, sync,
     tasksOf, taskOn, createOn, patchOn, captured, oldSource, seedTranscript };
 }

@@ -167,6 +167,8 @@ test.each([...cases])("reserved launch survives pass expiry with its fences: %s"
     eligible = true;
     first = controller.tick();
     await bounded(entered.promise);
+    // This lane is local-only, and its launch says so to the stage's Git guard.
+    if (boundary === "role-memory") expect(guard.mock.calls[0]![6]).toBeNull();
     const reserved = loadPipelines()[0]!.runs[0]!.attempts[0]!;
     expect(reserved.launchId).toBeTruthy();
     expect(registry.spawnReceipt(reserved.launchId!)?.state).toBe("starting");

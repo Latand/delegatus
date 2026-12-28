@@ -126,8 +126,11 @@ test("the list and rail variants keep the row and drop what their content lacks"
   expect(list.querySelector("[data-skeleton-row]")!.className).toContain("bg-quiet");
   const rail = render(<BoardRowsSkeleton variant="rail" rows={2} />);
   const railRow = rail.querySelector("[data-skeleton-row]")!;
-  expect(railRow.className).toContain("min-h-11");
-  expect(railRow.querySelector(".rounded-full")).toBeNull();
+  /* The project list's flat row: 28 px, a dot and a name. */
+  expect(railRow.className).toContain("h-7");
+  expect(railRow.className).not.toMatch(/shadow|rounded|bg-card/);
+  expect(railRow.querySelector(".h-2.w-2.rounded-full")).not.toBeNull();
+  expect(railRow.querySelectorAll(".skeleton-pulse").length).toBe(1);
 });
 
 test("the desktop board skeleton is the kanban frame with the four real column heads, in en and uk", () => {
@@ -152,14 +155,16 @@ test("the desktop board skeleton sizes and folds the seat as this browser keeps 
   const folded = render(<KanbanSkeleton project="folded" />);
   expect(folded.querySelector(".seat")!.classList.contains("folded")).toBe(true);
   /* The cross-project board has no seat. */
-  expect(render(<KanbanSkeleton overview />).querySelector(".seat")).toBeNull();
+  expect(render(<KanbanSkeleton />).querySelector(".seat")).toBeNull();
 });
 
 test("the feed skeleton is anchored to the bottom, like the feed", () => {
   const host = render(<FeedSkeleton />);
   const root = host.querySelector<HTMLElement>('[data-skeleton="feed"]')!;
   expect(root.className).toContain("justify-end");
-  expect(host.querySelector("[data-skeleton-bubble]")!.className).toContain("ml-auto");
+  /* An answer, the operator's own block, and the answer that is loading. */
+  expect([...host.querySelectorAll("[data-skeleton-answer], [data-skeleton-bubble]")].map((row) => row.hasAttribute("data-skeleton-bubble"))).toEqual([false, true, false]);
+  expect(render(<FeedSkeleton latestOnly />).querySelectorAll("[data-skeleton-answer], [data-skeleton-bubble]")).toHaveLength(1);
 });
 
 test("every skeleton root is a busy status with a translated label, and its bars stop under reduced motion", () => {

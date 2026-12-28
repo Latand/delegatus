@@ -16,7 +16,9 @@
  * (its token rotated, so the HTML itself is refused) never runs this code:
  * its record stays until the seven days run out. Pinned deep-link scopes are
  * never stored. The body carries nothing the page was not already
- * served (`servedPayloadSecrets.test.ts`).
+ * served (`servedPayloadSecrets.test.ts`). It is stored only for the member the
+ * server says it was served to (`filesAuthority.ts`): another session can
+ * take over the cookie while the page still shows the previous member.
  */
 
 export const FILES_SNAPSHOT_VERSION = 1;
@@ -26,6 +28,45 @@ export const FILES_SNAPSHOT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const DB_NAME = "delegatus-boot";
 const STORE = "snapshot";
 const KEY = "files";
+
+type EarlyWindow = { __llvEarlyRecord?: Promise<unknown> };
+/** Part of the page head's script (`earlyReader.ts`): the record is some 10 MB,
+    so the browser fetches it from its disk while the scripts download. It stays
+    in memory; the application's first `read()` takes it and applies every check
+    below. With no database yet the open is undone, so the application creates
+    it as before. Any failure answers undefined and the application reads. */
+export const EARLY_RECORD_BOOT_SCRIPT = `if(window.indexedDB)window.__llvEarlyRecord=new Promise(function(y){try{
+var o=indexedDB.open(${JSON.stringify(DB_NAME)},1);o.onupgradeneeded=function(){o.transaction.abort()};o.onerror=o.onblocked=function(){y()};
+o.onsuccess=function(){var b=o.result,e=function(){y();b.close()};try{var g=b.transaction(${JSON.stringify(STORE)}).objectStore(${JSON.stringify(STORE)}).get(${JSON.stringify(KEY)});
+g.onsuccess=function(){y(g.result);b.close()};g.onerror=e}catch(x){e()}}}catch(x){y()}});`;
+/** How long the application's first read waits for the document's before it
+    also reads for itself. Less than a restore may take (`RESTORE_WAIT_MS` in
+    `src/hooks/useFiles.ts`), so a healthy disk still answers within that. */
+export const EARLY_RECORD_WAIT_MS = 500;
+function takeEarlyRecord(): Promise<unknown> | undefined {
+  const holder = globalThis.window as unknown as EarlyWindow | undefined;
+  const held = holder?.__llvEarlyRecord;
+  if (held) delete holder!.__llvEarlyRecord;
+  return held;
+}
+
+/** The document's record, or the application's own read when that one failed or
+    stays silent. Whichever has a record first answers, once. */
+function firstRecord(early: Promise<unknown>, own: () => Promise<unknown>): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    let asked = false;
+    const ask = () => {
+      if (asked) return;
+      asked = true;
+      own().then(resolve, reject);
+    };
+    const timer = setTimeout(ask, EARLY_RECORD_WAIT_MS);
+    early.catch(() => undefined).then((record) => {
+      clearTimeout(timer);
+      if (record) resolve(record); else ask();
+    });
+  });
+}
 
 export const CREATION_RECEIPT_LIMIT = 8;
 export const CREATION_LOCATORS_MAX_BYTES = 64 * 1024;
@@ -52,6 +93,8 @@ export function usableCreationLocators(value: unknown): value is CreationLocator
 }
 
 export interface FilesSnapshotRecord {
+  /** Independent of creation receipts. Legacy unscoped bodies cannot be restored. */
+  authority?: { owner: string; signature: string };
   version: number;
   /** Epoch ms of the write. */
   savedAt: number;
@@ -65,7 +108,7 @@ export interface FilesSnapshotRecord {
 export interface FilesSnapshotStore {
   read(): Promise<FilesSnapshotRecord | null>;
   write(record: FilesSnapshotRecord, current?: () => boolean): Promise<void>;
-  clear(owner?: string): Promise<void>;
+  clear(owner?: string, signature?: string): Promise<void>;
   updateCreations?(owner: string, add: CreationLocator[], remove: string[], current: () => boolean, certified?: FilesSnapshotRecord, scope?: string): Promise<CreationLocators>;
 }
 
@@ -75,12 +118,22 @@ export function usableSnapshot(record: unknown, now: number): record is FilesSna
   if (!record || typeof record !== "object") return false;
   const value = record as Partial<FilesSnapshotRecord>;
   return value.version === FILES_SNAPSHOT_VERSION
+    && typeof value.authority?.owner === "string" && value.authority.owner.length > 0
+    && typeof value.authority.signature === "string" && value.authority.signature.length > 0
     && typeof value.savedAt === "number"
     && now - value.savedAt <= FILES_SNAPSHOT_MAX_AGE_MS
     && value.savedAt <= now + 60_000
     && typeof value.etag === "string" && value.etag !== ""
     && typeof value.text === "string" && value.text.length > 0
     && value.text.length <= FILES_SNAPSHOT_MAX_BYTES;
+}
+
+function clearedSnapshot(record: FilesSnapshotRecord | null, owner: string, signature?: string): FilesSnapshotRecord | null {
+  if (!record) return null;
+  const clearBody = !record.authority || (record.authority.owner === owner && (!signature || signature === record.authority.signature));
+  const creations = !signature && record.creations?.owner === owner ? undefined : record.creations;
+  if (!clearBody) return creations === record.creations ? record : { ...record, creations };
+  return creations ? { version: FILES_SNAPSHOT_VERSION, savedAt: 0, text: "", etag: "", creations } : null;
 }
 
 function request<T>(req: IDBRequest<T>): Promise<T> {
@@ -126,7 +179,9 @@ export function indexedDbFilesSnapshotStore(): FilesSnapshotStore | null {
   return {
     async read() {
       try {
-        const record = await run("readonly", (store) => store.get(KEY) as IDBRequest<unknown>);
+        const own = () => run("readonly", (store) => store.get(KEY) as IDBRequest<unknown>);
+        const early = takeEarlyRecord();
+        const record = await (early ? firstRecord(early, own) : own());
         if (usableSnapshot(record, Date.now())) return record;
         const creations = (record as FilesSnapshotRecord | null)?.creations;
         return usableCreationLocators(creations) ? { version: FILES_SNAPSHOT_VERSION, savedAt: Date.now(), text: "", etag: "", creations } : null;
@@ -170,7 +225,7 @@ export function indexedDbFilesSnapshotStore(): FilesSnapshotStore | null {
             creations = { owner, scope, entries: [...entries.values()] };
             if (!usableCreationLocators(creations)) { tx.abort(); return; }
             if (certified && certified.text.length > FILES_SNAPSHOT_MAX_BYTES) { tx.abort(); return; }
-            const compatible = previous?.creations?.owner === owner && previous.creations.scope === scope;
+            const compatible = previous?.authority?.owner === owner && previous.authority.signature === scope;
             store.put({ version: FILES_SNAPSHOT_VERSION, savedAt: Date.now(), etag: "", text: "", ...(compatible ? previous : {}), ...certified, creations }, KEY);
           } catch { tx.abort(); }
         };
@@ -178,7 +233,7 @@ export function indexedDbFilesSnapshotStore(): FilesSnapshotStore | null {
         tx.onerror = tx.onabort = () => reject(tx.error ?? new Error("creation recovery write failed"));
       });
     },
-    async clear(owner) {
+    async clear(owner, signature) {
       try {
         if (owner === undefined) { await run("readwrite", (store) => store.delete(KEY)); return; }
         const db = await open();
@@ -186,7 +241,11 @@ export function indexedDbFilesSnapshotStore(): FilesSnapshotStore | null {
           const tx = db.transaction(STORE, "readwrite");
           const store = tx.objectStore(STORE);
           const read = store.get(KEY);
-          read.onsuccess = () => { if (read.result?.creations?.owner === owner) store.delete(KEY); };
+          read.onsuccess = () => {
+            const remaining = clearedSnapshot(read.result, owner, signature);
+            if (!remaining) store.delete(KEY);
+            else if (remaining !== read.result) store.put(remaining, KEY);
+          };
           tx.oncomplete = () => resolve();
           tx.onerror = tx.onabort = () => reject(tx.error);
         });
@@ -220,12 +279,12 @@ export function memoryFilesSnapshotStore(initial: FilesSnapshotRecord | null = n
       const creations = { owner, scope, entries: [...entries.values()] };
       if (!usableCreationLocators(creations)) throw new Error("creation recovery capacity reached");
       if (certified && certified.text.length > FILES_SNAPSHOT_MAX_BYTES) throw new Error("snapshot is too large");
-      const compatible = record?.creations?.owner === owner && record.creations.scope === scope;
+      const compatible = record?.authority?.owner === owner && record.authority.signature === scope;
       record = { version: FILES_SNAPSHOT_VERSION, savedAt: Date.now(), etag: "", text: "", ...(compatible ? record : {}), ...certified, creations };
       return creations;
     },
-    clear: async (owner) => {
-      if (owner === undefined || record?.creations?.owner === owner) record = null;
+    clear: async (owner, signature) => {
+      record = owner === undefined ? null : clearedSnapshot(record, owner, signature);
     },
   };
 }

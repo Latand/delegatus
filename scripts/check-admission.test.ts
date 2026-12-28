@@ -119,6 +119,31 @@ test("one claim reserves K free slots for the first K verified FIFO waiters", ()
   } finally { queue.close(); f.close(); }
 });
 
+test("a stopped worker gets the next free permit before runs that never started", () => {
+  const f = fixture(), exited = new Set<number>();
+  const queue = new CheckAdmission(f.file, { status: () => "alive", exited: owner => exited.has(owner.pid) });
+  const held = () => queue.db.query<{ owner: string }, []>("SELECT owner FROM checks WHERE held = 1 ORDER BY seq").all().map(row => JSON.parse(row.owner).pid);
+  const parent = identity(101), peer = identity(102), independent = identity(103), nested = identity(104);
+  try {
+    expect(queue.claim(parent, 2)).toBe(true);
+    expect(queue.claim(peer, 2)).toBe(true);
+    expect(queue.claim(independent, 2)).toBe(false);
+    expect(queue.claim(nested, 2, [parent])).toBe(false);
+    queue.lend(parent, nested);
+    // The earlier independent run cannot take the lent permit.
+    expect(queue.claim(independent, 2)).toBe(false);
+    expect(held()).toEqual([102, 104]);
+    expect(queue.claim(parent, 2, [], true)).toBe(false);
+    exited.add(104);
+    // Whoever reclaims the ended nested run, its stopped parent goes next.
+    expect(queue.claim(independent, 2)).toBe(false);
+    expect(held()).toEqual([102, 101]);
+    expect(queue.claim(parent, 2, [], true)).toBe(true);
+    exited.add(102);
+    expect(queue.claim(independent, 2)).toBe(true);
+  } finally { queue.close(); f.close(); }
+});
+
 test("two real claimers racing reserve one FIFO batch without duplicate or lost tickets", async () => {
   const f = fixture(), observer = { status: () => "alive" as const, exited: () => false };
   const queue = new CheckAdmission(f.file, observer), children: ReturnType<typeof spawn>[] = [];

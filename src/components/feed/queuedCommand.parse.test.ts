@@ -45,7 +45,7 @@ function assertParity(lines: string[], opts: { cap?: number; chunks?: number[] }
       start += window.length - cap;
       window = window.slice(-cap);
     }
-    const incremental = session.feed(window, start, false);
+    const incremental = session.feed(window, start);
     const oneShot = buildFeed(claudeFile, window, false, "");
     expect(normalize(incremental.items.map((entry) => entry.item), start)).toEqual(normalize(oneShot.items));
     expect(incremental.hiddenServiceCount).toBe(oneShot.hiddenServiceCount);

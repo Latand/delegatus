@@ -10,7 +10,14 @@ import type { RoleConfig, RoleDefinition, RoleVariantId } from "./types";
    write, in the same step as the write and under the same lock, whichever
    writer made it; a write whose record cannot be stored is not committed. */
 
-export type RoleMappingAuditRow = { row: string; before: unknown; after: unknown };
+export type RoleMappingAuditRow = {
+  row: string;
+  before: unknown;
+  after: unknown;
+  /** A project's row only: when it ends (null: no end), or `cleared` when the machine's row holds again. */
+  until?: string | null;
+  cleared?: true;
+};
 
 /** Who made a write. `kind` is the caller's own class: `operator` (Settings or
     the guide, through PUT /api/roles), `manager` (the seat), `gateway` (the
@@ -30,6 +37,8 @@ export type RoleMappingAuditEntry = {
   at: string;
   actor: RoleMappingAuditActor;
   clientRequestId: string | null;
+  /** Present only when the write changed one project's rows. */
+  project?: string;
   revisionBefore: string;
   revisionAfter: string;
   rows: RoleMappingAuditRow[];

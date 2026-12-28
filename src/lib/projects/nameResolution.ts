@@ -264,6 +264,17 @@ export function resolveNamedProject(named: string, directory: NamedProjectDirect
   return resolveProjectName(named, directory, requireActiveSeat);
 }
 
+/** Every project this name could mean, seated or not. A reserved name checks it
+ * before claiming the name for itself. */
+export function projectsNamed(named: string, directory: NamedProjectDirectory): string[] {
+  try { return [resolveNamedProject(named, directory)]; }
+  catch (error) {
+    if (!(error instanceof ProjectNameRefusal)) throw error;
+    const { candidates } = error.details;
+    return Array.isArray(candidates) ? candidates.filter(candidate => typeof candidate === "string") : [];
+  }
+}
+
 function resolveProjectName(named: string, directory: NamedProjectDirectory, requireActiveSeat: boolean, lookup?: ProjectLookup): string {
   const requested = named.trim();
   const folded = requested.toLowerCase();

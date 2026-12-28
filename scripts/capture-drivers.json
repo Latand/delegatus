@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "drivers": [
+    "src/components/conversation/conversationWindow.browser.test.tsx",
+    "src/components/kanban/kanbanBoard.browser.test.tsx",
+    "src/components/mobile/issue1671Evidence.browser.test.tsx"
+  ],
+  "helpers": [
+    "src/components/kanban/issue1695BrowserHarness.ts",
+    "src/lib/pipelines/frameReceipts.ts"
+  ]
+}

@@ -1,10 +1,11 @@
 import { expect, test, harness, PROJECT, CONVERSATION, RECENT, OVERDUE,
-  OPEN_LANE, pipelineRecord, fs, path, spawn, spyOn, SANDBOX, readSeatTickState, writeSeatTickState, emptySeatTickState, NOW, MINUTE,
+  OPEN_LANE, pipelineRecord, fs, path, spyOn, SANDBOX, readSeatTickState, writeSeatTickState, emptySeatTickState, NOW, MINUTE,
   runSeatTickCheck, reconcileSeatTick, startSeatTick, stopSeatTick, DEFAULT_SEAT_TICK_POLICY,
   childFixture, childRig, defaultSeatTickSettings } from "./seatTickController.fixture";
 import type { DeliveryOutcome } from "@/lib/delivery";
 import type { DeadlineScheduler } from "@/lib/deadline";
 import { setSystemTime } from "bun:test";
+import { fixtureCommand } from "@/lib/testing/fixtureCommand";
 
 function deferred<T = void>() {
   let resolve!: (value: T) => void;
@@ -944,22 +945,19 @@ test.skipIf(!!childMode)("a deadline in a real process preserves the wake for th
     // parent's cgroup, where teardown counts the waiting parent as a leak.
     // The nested Bun test otherwise defaults to five seconds. Allow time for
     // real storage and startup on a busy runner. Only the virtual clock above
-    // drives the one-second seat deadline. Both children must fit in a minute.
-    const child = spawn(process.execPath, [runner, "--budget", "25000", process.execPath,
+    // drives the one-second seat deadline. Each child keeps 25 seconds of
+    // execution. A nested test also waits for a machine test permit, and this
+    // process is stopped meanwhile while its own timers keep running, so the
+    // wall limits here are longer. The command helper ends the child by its
+    // recorded handle if this test is abandoned.
+    const { code, stdout: output, stderr: errors } = await fixtureCommand([runner, "--budget", "25000", process.execPath,
       runner, ...(process.platform === "linux" ? [] : ["--portable"]), process.execPath,
-      "test", "--timeout=15000", import.meta.path, "--test-name-pattern", "seat deadline subprocess case"], {
-      env: { ...process.env, LLV_SEAT_DEADLINE_TEST_MODE: mode, LLV_SEAT_DEADLINE_TEST_STATE: filename }, stdio: ["ignore", "pipe", "pipe"],
-    });
-    let output = "", errors = "";
-    child.stdout.on("data", chunk => { output += chunk.toString(); });
-    child.stderr.on("data", chunk => { errors += chunk.toString(); });
-    const code = await new Promise<number | null>((resolve, reject) => {
-      child.once("error", reject); child.once("close", resolve);
-    });
+      "test", "--timeout=15000", import.meta.path, "--test-name-pattern", "seat deadline subprocess case"],
+    { ...process.env, LLV_SEAT_DEADLINE_TEST_MODE: mode, LLV_SEAT_DEADLINE_TEST_STATE: filename }, 110_000);
     expect({ code, errors }).toMatchObject({ code: 0 });
     expect(output).toContain(`DEADLINE_DONE:${mode}`);
     expect(output).toContain("PREPARATION_READY");
     if (mode === "expire") expect(output).toMatch(/DEADLINE_READY:[^\s]+/);
     else expect(output).toMatch(/RECOVERY_READY:[^\s]+/);
   }
-}, 60_000);
+}, 240_000);

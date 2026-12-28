@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useLocale } from "@/lib/i18n";
 import type { RequesterOperation, RequesterProposalView, RequesterView } from "@/lib/externalRelay/requesterEnrolmentContract";
 import type { RelayGrantStatus } from "@/lib/externalRelay/settingsView";
+import type { RelayProjectOption } from "./ExternalRelaySection";
 import { CopyButton } from "@/components/feed/CopyButton";
 import { FOCUS, PRIMARY, QUIET } from "./relayUi";
 
@@ -58,8 +59,11 @@ function Confirm({ action, label, target, project, candidate = null, proposed = 
   </div>;
 }
 
-export function TrustedRequesters({ relay, target, project, grantStatus }: { relay: string; target: string; project: string | null; grantStatus: RelayGrantStatus }) {
+export function TrustedRequesters({ relay, target, project, projects, grantStatus }: { relay: string; target: string; project: string | null; projects: readonly RelayProjectOption[]; grantStatus: RelayGrantStatus }) {
   const { t, locale } = useLocale();
+  /* The server stores a project key; the panel shows the name the project select shows for it. */
+  const projectName = (key: string | null) => key === null ? null
+    : projects.find(option => option.project === key)?.label ?? t("externalRelay.target.projectUnavailable");
   const [view, setView] = useState<RequesterView | null>(null);
   const [label, setLabel] = useState("");
   const [issued, setIssued] = useState<Code | null>(null);
@@ -128,7 +132,7 @@ export function TrustedRequesters({ relay, target, project, grantStatus }: { rel
       if (fresh) setView(fresh);
     } finally { setBusy(false); }
   }
-  const confirmation = confirm && <Confirm action={confirm.operation.action} label={confirm.label} target={confirm.viewed.targetName} project={confirm.subjectProject}
+  const confirmation = confirm && <Confirm action={confirm.operation.action} label={confirm.label} target={confirm.viewed.targetName} project={projectName(confirm.subjectProject)}
     candidate={confirm.operation.action === "confirm" || confirm.operation.action === "decline" ? confirm.viewed.pending?.candidate : null}
     busy={busy} accept={() => void apply()} cancel={() => setConfirm(null)} />;
   return <section data-trusted-requesters="" className="space-y-2 border-t border-border py-2">
@@ -140,7 +144,7 @@ export function TrustedRequesters({ relay, target, project, grantStatus }: { rel
             <p className="text-ui font-semibold text-primary">{entry.label}</p>
             <p className="break-words text-caption text-muted">{[
               t(`externalRelay.requesters.kind.${entry.kind}`), t(`externalRelay.requesters.tier.${entry.tier}`),
-              t(`externalRelay.requesters.state.${entry.active ? "active" : "suspended"}`), entry.project,
+              t(`externalRelay.requesters.state.${entry.active ? "active" : "suspended"}`), projectName(entry.project),
             ].filter(Boolean).join(" · ")}</p>
             <p className="text-caption text-muted"><When time={entry.addedAt} /></p>
           </div>

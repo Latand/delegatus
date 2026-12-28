@@ -13,7 +13,8 @@ const shared = global.__delegatusSqliteReaders ??= { next: 0, connections: new W
 const collections = new Set(["pipelines", "pipelines_archive", "deliveryOperationOwners", "tasks", "flows", "workflows",
   "entries", "receipts", "conversations", "deliveries", "launches", "memberships", "attention", "board", "accounts"]);
 
-// Bun's sampler uses displayName even after Next minifies these functions.
+// displayName is a hint only. For native calls use a method's intrinsic
+// name (preserved by SWC) and bound callbacks with no extra script frame.
 function sqliteInstrumentationFrame<Work extends (...args: never[]) => unknown>(work: Work): Work {
   return Object.assign(work, { displayName: "delegatusSqliteInstrumentation" });
 }
@@ -58,10 +59,13 @@ export function observeSqlite<T extends Database>(db: T, reader: string): T {
     const original = db[method], own = Object.hasOwn(db, method), prototype = Object.getPrototypeOf(db);
     // Keep instance adapters and late prototype guards in the call path.
     // Capturing a bound prototype function would bypass an installed guard.
-    return sqliteInstrumentationFrame((...args: unknown[]) => {
-      try { return Reflect.apply(own ? original : Reflect.get(prototype, method, db), db, args); }
-      catch (error) { throw classifySchemaStatementError(error, args[0], path.basename(db.filename)); }
-    });
+    const { delegatusSqliteInstrumentation: call } = {
+      delegatusSqliteInstrumentation(...args: unknown[]) {
+        try { return Reflect.apply(own ? original : Reflect.get(prototype, method, db), db, args); }
+        catch (error) { throw classifySchemaStatementError(error, args[0], path.basename(db.filename)); }
+      },
+    };
+    return call;
   };
   const observeStatement = (statement: Statement, sql: string) => {
     if (shared.observed.has(statement)) return statement;
@@ -76,9 +80,13 @@ export function observeSqlite<T extends Database>(db: T, reader: string): T {
       return `${reader}${bound ? `.${bound}` : ""}`;
     };
     for (const method of ["all", "get", "run", "values"] as const) {
-      const original = statement[method].bind(statement);
-      Object.defineProperty(statement, method, { configurable: true, writable: true,
-        value: sqliteInstrumentationFrame((...args: SQLQueryBindings[]) => measure(`${name(args)}.${method}`, () => original(...args))) });
+      const original = statement[method];
+      const { delegatusSqliteInstrumentation: call } = {
+        delegatusSqliteInstrumentation(...args: SQLQueryBindings[]) {
+          return measure(`${name(args)}.${method}`, original.bind(statement, ...args));
+        },
+      };
+      Object.defineProperty(statement, method, { configurable: true, writable: true, value: call });
     }
     const iterate = statement.iterate.bind(statement);
     Object.defineProperty(statement, "iterate", { configurable: true, writable: true, value: sqliteInstrumentationFrame((...args: SQLQueryBindings[]) => {
@@ -126,8 +134,12 @@ export function observeSqlite<T extends Database>(db: T, reader: string): T {
         return result;
       },
     }.delegatusSqliteInstrumentation : original;
-    Object.defineProperty(db, method, { configurable: true, writable: true, value: sqliteInstrumentationFrame((...args: unknown[]) =>
-      measure(`${reader}.${method}`, method === "close" ? invoke.bind(undefined, ...args) : () => invoke(...args))) });
+    const { delegatusSqliteInstrumentation: call } = {
+      delegatusSqliteInstrumentation(...args: unknown[]) {
+        return measure(`${reader}.${method}`, invoke.bind(undefined, ...args));
+      },
+    };
+    Object.defineProperty(db, method, { configurable: true, writable: true, value: call });
   }
   const dispose = db[Symbol.dispose];
   if (typeof dispose === "function") {
@@ -140,12 +152,13 @@ export function observeSqlite<T extends Database>(db: T, reader: string): T {
   return db;
 }
 
-export function parseSqliteJson(value: string, db?: object, fallback = "sqlite") {
-  const identity = db && shared.connections.get(db)?.();
-  // The bound native call adds no JavaScript frame to a sampled stack.
-  return readAttribution.sync(`${identity?.reader ?? fallback}.json`, JSON.parse.bind(JSON, value), identity?.id ?? 0, Buffer.byteLength(value), false, identity?.counters);
-}
-sqliteInstrumentationFrame(parseSqliteJson);
+export const { delegatusSqliteInstrumentation: parseSqliteJson } = {
+  delegatusSqliteInstrumentation(value: string, db?: object, fallback = "sqlite") {
+    const identity = db && shared.connections.get(db)?.();
+    // The bound native call adds no JavaScript frame to a sampled stack.
+    return readAttribution.sync(`${identity?.reader ?? fallback}.json`, JSON.parse.bind(JSON, value), identity?.id ?? 0, Buffer.byteLength(value), false, identity?.counters);
+  },
+};
 
 export function sqliteReadCounters(db: object) {
   const identity = shared.connections.get(db)?.();

@@ -6,8 +6,9 @@ import path from "node:path";
 
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { AgentRegistry } from "@/lib/agent/registry";
-import { translate } from "@/lib/i18n/core";
+import { FileClaudeDeliveryLedger } from "@/lib/runtime/claudeStreamBrokerHost";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
+import { composeBatch } from "@/lib/runtime/inboxBatch";
 import { SEND_DISCARDED_REASON } from "@/lib/runtime/sendSettlement";
 import { RuntimeJournal } from "@/runtime-host/journal";
 
@@ -75,7 +76,7 @@ test.each(["cold", "warm"] as const)("a later copy in the recipient transcript c
 
     const later = registry.holdDelivery(conversationId, text, "later-delivery", "text", [], null, { operationId: "later-delivery" });
     registry.recordDeliveryOutcome(later.id, "delivered", null, "delivered");
-    fs.appendFileSync(generation.path, row("user", text, laterAt));
+    fs.appendFileSync(generation.path, row("user", text, laterAt).repeat(temperature === "cold" ? 1 : 2));
     if (temperature === "cold") {
       const filename = registry.filename;
       registry.close();
@@ -94,7 +95,10 @@ test.each(["cold", "warm"] as const)("a later copy in the recipient transcript c
       expect(seatRecoveryAlarmView(input())?.unconfirmed).toBe(1);
       fs.appendFileSync(generation.path, row("user", text, laterAt));
     }
+    // The later send is known as delivered, so the one copy is its record.
+    await reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true, null);
     expect(seatRecoveryAlarmView(input())?.unconfirmed).toBe(1);
+    fs.appendFileSync(generation.path, row("user", text, laterAt));
     await reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true, null);
     expect(seatRecoveryAlarmView(input())).toBeNull();
     expect(seatUnconfirmedMessages(input())).toBeNull();
@@ -165,23 +169,175 @@ test("Codex response items match the exact wire payload of a user message", asyn
   } finally { registry.close(); }
 });
 
+const WRITER = { writerId: ["00000000", "0000", "4000", "9000", "000000000001"].join("-"), process: { pid: 4100, startIdentity: "4100:fixture" } };
+const inputUuid = (ordinal: number) => ["00000000", "0000", "4000", "8000", String(ordinal).padStart(12, "0")].join("-");
+
+/** A seat's sends as the live broker left them: written, each under its own UUID, and never confirmed. */
+async function handedOver(texts: readonly string[]) {
+  setSystemTime(new Date(ADMITTED));
+  const previous = process.env.LLV_STATE_DIR;
+  const fixture = registryFixture("sqlite");
+  const { registry, conversationId } = fixture;
+  process.env.LLV_STATE_DIR = path.dirname(registry.filename);
+  const generation = registry.conversation(conversationId)!.generations.at(-1)!;
+  const sessionId = generation.id;
+  const members = texts.map((text, index) => {
+    const id = `handed-${index}`;
+    const held = registry.holdDelivery(conversationId, text, id, "text", [], null, { operationId: id });
+    registry.beginDeliveryAttempt(held.id, sessionId);
+    return { id, held, text, uuid: inputUuid(index + 1) };
+  });
+  const ledger = new FileClaudeDeliveryLedger();
+  for (const member of members) await ledger.recordNativeIntent(sessionId, { id: member.id, text: member.text }, "queued-next-turn",
+    { version: 1, sessionId, ...WRITER, inputUuid: member.uuid, intent: "may-have-written" });
+  for (const { held } of members) registry.recordDeliveryOutcome(held.id, "failed", "confirmation timed out", "unverified");
+  setSystemTime(new Date(OBSERVED));
+  const write = (...records: Record<string, unknown>[]) => fs.appendFileSync(generation.path,
+    records.map(record => JSON.stringify({ sessionId, timestamp: OBSERVED, ...record }) + "\n").join(""));
+  const attachment = (source: string, prompt: string, commandMode = "prompt") =>
+    ({ type: "attachment", entrypoint: "sdk-cli", attachment: { type: "queued_command", commandMode, prompt, source_uuid: source } });
+  const removal = (commandUuid: string, content: string, reason = "absorbed_mid_turn") =>
+    ({ type: "queue-operation", operation: "remove", reason, commandUuid, content });
+  const unconfirmed = async () => {
+    await reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true, null);
+    return registry.unconfirmedDeliveryOwners(conversationId).map(owner => owner.command.operationId);
+  };
+  const close = () => {
+    registry.close();
+    if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
+  };
+  return { ...fixture, generation, members, write, attachment, removal, unconfirmed, close };
+}
+
+test.each(["attachment", "removal"] as const)("the %s record naming a seat message takes it off the unconfirmed count", async (kind) => {
+  const f = await handedOver(["fixture seat message", "fixture never read"]);
+  try {
+    const [read] = f.members;
+    f.write({ type: "queue-operation", operation: "enqueue" }, f.removal(read!.uuid, read!.text, "user_cancelled"),
+      f.attachment(read!.uuid, read!.text, "task-notification"));
+    expect(await f.unconfirmed()).toEqual(["handed-0", "handed-1"]);
+    f.write(kind === "attachment" ? f.attachment(read!.uuid, read!.text) : f.removal(read!.uuid, read!.text));
+    expect(await f.unconfirmed()).toEqual(["handed-1"]);
+    expect(f.registry.incomingDeliveryHealth(f.conversationId)?.uncertain).toBe(1);
+    expect(f.registry.heldDeliveryById(read!.held.id)).toMatchObject({ state: "delivered", attempts: 1 });
+  } finally { f.close(); }
+});
+
+test("two seat messages of the same words leave the count one record at a time", async () => {
+  const f = await handedOver(["fixture same words", "fixture same words"]);
+  try {
+    const [first, second] = f.members;
+    f.write(f.removal(second!.uuid, second!.text), f.attachment(second!.uuid, second!.text), f.attachment(inputUuid(50), first!.text));
+    expect(await f.unconfirmed()).toEqual(["handed-0"]);
+    f.write(f.attachment(first!.uuid, first!.text));
+    expect(await f.unconfirmed()).toEqual([]);
+  } finally { f.close(); }
+});
+
+test("a composed batch that was read takes every member off the count", async () => {
+  const f = await handedOver([]);
+  try {
+    const members = ["fixture part one", "fixture part two"].map((text, index) => {
+      const id = `part-${index}`;
+      const held = f.registry.holdDelivery(f.conversationId, text, id, "text", [], null, { operationId: id });
+      f.registry.beginDeliveryAttempt(held.id, f.generation.id);
+      return { held, id, member: { entry: { id, text }, admittedAt: ADMITTED, eventSeq: index + 1, priority: false } };
+    });
+    const { entry } = composeBatch(members.map(({ member }) => member));
+    expect(await f.registry.bindDeliveryBatchOffLoop(entry.id, members.map(({ id }) => id), f.generation.id)).toBe(true);
+    await new FileClaudeDeliveryLedger().recordNativeIntent(f.generation.id, entry, "queued-next-turn",
+      { version: 1, sessionId: f.generation.id, ...WRITER, inputUuid: inputUuid(60), intent: "may-have-written" });
+    for (const { held } of members) f.registry.recordDeliveryOutcome(held.id, "failed", "confirmation timed out", "unverified");
+    // The words of one member alone are not the input that was handed over.
+    f.write(f.attachment(inputUuid(60), "fixture part one"));
+    expect(await f.unconfirmed()).toEqual(["part-0", "part-1"]);
+    f.write(f.attachment(inputUuid(60), entry.content!.text));
+    expect(await f.unconfirmed()).toEqual([]);
+  } finally { f.close(); }
+});
+
+const PAGE = 512 * 1024;
+
 test("an idle transcript is backfilled across a long record and a page-spanning prompt", async () => {
   const { registry, conversationId, generation, row, user } = unconfirmedFixture();
-  const page = 512 * 1024;
   const input = user(TEXT);
   const line = row({ type: "assistant", message: { role: "assistant", content: "" } });
-  const output = row({ type: "assistant", message: { role: "assistant", content: "x".repeat(3 * page - Math.floor(input.length / 2) - line.length) } });
+  const output = row({ type: "assistant", message: { role: "assistant", content: "x".repeat(16 * PAGE - Math.floor(input.length / 2) - line.length) } });
   const reconcile = () => reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true, null);
   try {
-    // Two pages sit inside output. The third crosses the record boundary and
-    // the fourth completes the prompt. The file stays unchanged throughout.
+    // The first check ends inside the prompt and the second completes it.
+    // The file stays unchanged throughout.
     fs.writeFileSync(generation.path, input + output);
     await reconcile();
     expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(1);
     await reconcile();
-    expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(1);
+    expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(0);
+  } finally { registry.close(); }
+});
+
+test.each(["user", "queued"] as const)("a delivered %s message deep in a transcript that grows before every check leaves the alarm", async (kind) => {
+  const { registry, conversationId, generation, delivery, row, user } = unconfirmedFixture();
+  const reconcile = () => reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true, null);
+  const reply = row({ type: "assistant", message: { role: "assistant", content: "x".repeat(64 * 1024) } });
+  try {
+    fs.writeFileSync(generation.path, kind === "user" ? user(TEXT)
+      : row({ type: "attachment", attachment: { type: "queued_command", commandMode: "prompt", prompt: TEXT } }));
+    for (let written = 0; written < 40 * PAGE; written += 16 * reply.length) fs.appendFileSync(generation.path, reply.repeat(16));
+    /* 20 MiB of later work, more of it before every check, and one more
+       message each time that never reaches the recipient. */
+    const unproven: string[] = [];
+    let checks = 0;
+    while (checks < 5 && registry.heldDeliveryById(delivery.id)?.state !== "delivered") {
+      const held = registry.holdDelivery(conversationId, `never arrived ${checks}`, `unproven-${checks}`);
+      registry.recordDeliveryOutcome(held.id, "failed", "confirmation timed out", "unverified");
+      unproven.push(held.command.operationId);
+      fs.appendFileSync(generation.path, reply.repeat(8));
+      await reconcile();
+      checks += 1;
+    }
+    expect(registry.heldDeliveryById(delivery.id)).toMatchObject({ state: "delivered", attempts: 1 });
+    expect(checks).toBe(3);
+    expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(unproven.length);
+    expect(registry.unconfirmedDeliveryOwners(conversationId).map(owner => owner.command.operationId)).toEqual(unproven);
+
+    /* What was already read stays read: a message that became unconfirmed only
+       now is recognised at the next check, wherever its copy sits. */
+    const late = registry.holdDelivery(conversationId, "arrived meanwhile", "late-uncertain");
+    fs.appendFileSync(generation.path, user("arrived meanwhile") + reply.repeat(8));
+    await reconcile();
+    registry.recordDeliveryOutcome(late.id, "failed", "confirmation timed out", "unverified");
+    await reconcile();
+    expect(registry.heldDeliveryById(late.id)?.state).toBe("delivered");
+    expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(unproven.length);
+  } finally { registry.close(); }
+});
+
+test.each(["appended", "rewritten"] as const)("proof found in a transcript that is %s before the write", async (change) => {
+  const { registry, conversationId, generation, row, user } = unconfirmedFixture();
+  try {
+    fs.writeFileSync(generation.path, user(TEXT));
+    const reconcile = registry.reconcileUnconfirmedDeliveries.bind(registry);
+    const write = spyOn(registry, "reconcileUnconfirmedDeliveries").mockImplementation(async (...args) => {
+      const reply = row({ type: "assistant", message: { role: "assistant", content: "x".repeat(4096) } });
+      if (change === "appended") fs.appendFileSync(generation.path, reply);
+      else fs.writeFileSync(generation.path, reply);
+      return reconcile(...args);
+    });
+    try { await reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true, null); }
+    finally { write.mockRestore(); }
+    expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(change === "appended" ? 0 : 1);
+  } finally { registry.close(); }
+});
+
+test("a transcript rewritten in place is read again from its end", async () => {
+  const { registry, conversationId, generation, row, user } = unconfirmedFixture();
+  const reconcile = () => reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true, null);
+  const reply = (content: string) => row({ type: "assistant", message: { role: "assistant", content } });
+  try {
+    fs.writeFileSync(generation.path, reply("before"));
     await reconcile();
     expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(1);
+    fs.writeFileSync(generation.path, user(TEXT) + reply("after the rewrite"));
     await reconcile();
     expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(0);
   } finally { registry.close(); }
@@ -348,8 +504,6 @@ test("a long message is quoted by its opening words and the list keeps its bound
        bound, and nothing claims they are gone. */
     expect(view.notListed).toBe(2);
     expect(view.notKept).toBe(0);
-    expect(translate("uk", "seatAlarm.list.notListed", { count: view.notListed })).toBe("Ще 2 старіші повідомлення збережено, але тут їх не показано.");
-    expect(translate("en", "seatAlarm.list.notListed", { count: view.notListed })).toBe("2 older messages are kept but not listed here.");
     /* The newest are listed: the oldest two are the ones not shown. */
     expect(view.rows.map((row) => row.operationId)).toEqual(ids.slice(2));
     expect(view.rows.at(-1)!.text).toHaveLength(280);

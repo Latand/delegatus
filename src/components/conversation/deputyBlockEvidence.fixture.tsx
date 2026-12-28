@@ -5,7 +5,7 @@
  * §6, §7): the PRODUCTION `LogFeed` of an orchestrator seat, with the seat's
  * own transcript, the seat's live turn, and the deputies' blocks drawn from
  * their records — over a runtime bus that carries the seat's and each
- * deputy's session, so the live rows are the real `LiveTurnRows`.
+ * deputy's session, so the live rows are the feed's own.
  *
  *   ?scenario=running      a deputy streaming beside the seat's own live turn
  *   ?scenario=interleaved  two deputies' blocks with seat rows between them

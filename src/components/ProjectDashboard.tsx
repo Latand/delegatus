@@ -10,6 +10,7 @@ import { usePipelineCreationCards } from "@/hooks/useFiles";
 import { Archive, Bot, Check, GitMerge, Users, EyeOff, Info, LayoutGrid, ListTodo, ListTree, MessageSquarePlus, Network, PanelRight, Search, UserRound } from "lucide-react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
+import { SidebarRestore } from "./navigation/SidebarRestore";
 import { queueColumnOpen, useBoardState } from "@/hooks/useBoardState";
 import { FavoritesProvider, type FavoritesApi } from "./favorites/FavoritesContext";
 import { resolveFavoriteRows } from "./favorites/favoriteRows";
@@ -39,7 +40,7 @@ import { onOrchestratorDraftRequest, takePendingBoardView } from "./orchestrator
 import { deriveOrchestratorPanelState, resolveSeatFile, retiredSeatPaths, seatDeputyPaths, seatRefsOf } from "./orchestrator/seatState";
 import { ConversationList } from "./ConversationList";
 import { DesktopConversations } from "./DesktopConversations";
-import { clearDraftStorage, draftBand, draftCwd, draftParentConversationId, draftSrc, resolveSystemDraftCwd, setDraftBand, setDraftCwd, setDraftSrc, setDraftText } from "./DraftAgentPane";
+import { clearDraftStorage, draftBand, draftCwd, draftParentConversationId, draftSrc, newDraftId, resolveSystemDraftCwd, setDraftBand, setDraftCwd, setDraftSrc, setDraftText } from "./DraftAgentPane";
 import { useOrchestratorSeat } from "./orchestrator/useOrchestratorSeat";
 import { useSeatHostClaimed } from "./orchestrator/useSeatSurface";
 import { seatOnlyTask, type SeatRefs } from "@/lib/tasks/groupHide";
@@ -70,7 +71,10 @@ import { useMobileBoardRowActions } from "./mobile/MobileRowActions";
 import { attentionKey } from "./mobile/phoneKanbanModel";
 import { laneFocusId } from "./attention/attentionQueue";
 import { MobileFocusView } from "./mobile/MobileFocusView";
+import { cloudConversationFiles } from "./pipelines/cloudConversation";
+import { useOpenedCloudConversations } from "./pipelines/openedCloud";
 import { MobileHostSheet } from "./mobile/MobileHostSheet";
+import { useWalkStop } from "./onboarding/walkStop";
 import { MobileSeatCard } from "./mobile/MobileSeatCard";
 import { HeaderMenuSheet } from "./headerMenu/HeaderMenu";
 import type { MobileMenuEntry } from "./mobile/MobileMenuSheet";
@@ -123,6 +127,10 @@ import { BAR_MENU_ROW, BarMenuGroup, BarMenuSection, BarMoreMenu, BarPanelToggle
 
 /** How long an opened node keeps its highlight ring on the scheme. */
 const HIGHLIGHT_MS = 1800;
+/** Sent on the window after `llvTaskFocus` was stored: the dashboard that is
+    drawn takes the focus at once when the task is its own. Without it the
+    focus waits for that dashboard's next render. */
+export const TASK_FOCUS_EVENT = "llv:task-focus";
 
 /* Stable empties for the layout inputs: a fresh `[]` per render re-lays-out
    the board (#1432). */
@@ -212,6 +220,12 @@ interface Props {
       The Viewer draws it over the place the operator is, with no history
       entry of its own for the project (#2105). */
   onOpenElsewhere?: (screen: MobileScreen, project: string) => void;
+  /** A task link a conversation carries names a task this catalog does not
+      hold: the board summary leaves older finished tasks out. The Viewer reads
+      that record and sends the link again once the catalog has it. It answers
+      whether it took the link: false when the catalog is complete and leaves
+      nothing to read, so the board's own lookup stands. */
+  onOpenTaskLink?: (id: string) => boolean;
 }
 
 /** Manual additions and removals of scheme nodes, persisted per project. */
@@ -271,6 +285,12 @@ export function pendingFocusTarget(pending: string | null, files: readonly FileE
     settled arrangement. */
 export function boardFirstPaintReady(scanLoaded: boolean, boardLoaded: boolean): boolean {
   return scanLoaded && boardLoaded;
+}
+
+/** `list` with the files the phone's conversation screen needs and the board does not hold; the same list when it holds them all. */
+function withExtraFiles(list: FileEntry[], extra: readonly FileEntry[]): FileEntry[] {
+  const missing = extra.filter((file) => !list.some((entry) => entry.path === file.path));
+  return missing.length ? [...list, ...missing] : list;
 }
 
 /* Kept outside the component: the React Compiler's immutability check flags
@@ -379,6 +399,7 @@ function ProjectDashboardView({
   onOpenCatalogFile,
   onCloseFile,
   onOpenElsewhere,
+  onOpenTaskLink,
 }: Props) {
   const { t, locale } = useLocale();
   const isMobile = useIsMobile();
@@ -1006,6 +1027,11 @@ function ProjectDashboardView({
     () => (seatTaskIds.size ? projectTasks.filter((task) => !seatTaskIds.has(task.id)) : projectTasks),
     [projectTasks, seatTaskIds],
   );
+  /* Older finished tasks page into the Tasks list from the server; the seat's
+     own task stays out of them as it stays out of `faceTasks`. */
+  const olderSeatOnly = useCallback((task: BoardTask) => seatOnlyTask(task, allSeatRefs, pipelines)
+    || (task.project === project && seatOnlyTask(task, seatRefsForBoard, pipelines)),
+  [allSeatRefs, seatRefsForBoard, pipelines, project]);
   /** Open tasks as the phone menu's Tasks row counts them. */
   const openTaskCount = faceTasks.filter((task) => task.status !== "done").length;
   /* Compact default Kanban/status stacks: quiet placed cards fold off the
@@ -1126,14 +1152,17 @@ function ProjectDashboardView({
     mobileNav.push({ kind: "task", id });
   };
 
-  /* Opening a task by intent (panel row, cross-project jump, stack chip)
-     expands it back onto the canvas as a durable pin, then glides to it. */
-  const openTaskOnBoard = (id: string) => {
+  /* Opening a task by intent (a task chip, a stack chip, the prototype
+     review's jump) expands it back onto the canvas as a durable pin, then
+     glides to it. A link only goes to the task (`pin` false): the focus keeps
+     its card full-size while the operator is on it, and the stored pins of
+     the project stay as the operator left them. */
+  const openTaskOnBoard = (id: string, pin = true) => {
     if (isMobile) {
       openMobileTask(id);
       return;
     }
-    setTaskExpanded(id, true);
+    if (pin) setTaskExpanded(id, true);
     flashNode("task::" + id);
   };
 
@@ -1147,10 +1176,10 @@ function ProjectDashboardView({
 
   /* A task chip in the orchestrator's composer or on a sent message was
      clicked: open or frame that task on this board. A task of another project is not this board's to open. */
-  const openChipTask = useRef(openTaskOnBoard);
+  const openChipTask = useRef<(id: string) => void>(openTaskOnBoard);
   const projectTaskIds = useRef<ReadonlySet<string>>(new Set());
   useEffect(() => { projectTaskIds.current = new Set(projectTasks.map((task) => task.id)); }, [projectTasks]);
-  useEffect(() => { openChipTask.current = openTaskOnBoard; });
+  useEffect(() => { openChipTask.current = (id) => openTaskOnBoard(id); });
   useEffect(() => onTaskChipOpen((request) => {
     if (request.project === project) openChipTask.current(request.id);
   }), [project]);
@@ -1235,12 +1264,20 @@ function ProjectDashboardView({
 
   /* A task link from another project switches the dashboard first; the
      glide target waits in sessionStorage until this project has the task. */
-  useEffect(() => {
+  const takeTaskFocus = () => {
     const pending = sessionStorage.getItem("llvTaskFocus");
     if (!pending || !projectTasks.some((task) => task.id === pending)) return;
     sessionStorage.removeItem("llvTaskFocus");
-    /* eslint-disable-next-line react-hooks/set-state-in-effect */
-    openTaskOnBoard(pending);
+    openTaskOnBoard(pending, false);
+  };
+  /* eslint-disable-next-line react-hooks/set-state-in-effect -- the focus is taken once, by the render that has its task */
+  useEffect(() => { takeTaskFocus(); });
+  /* A link to a task of the project already drawn changes nothing this board
+     renders for, so whoever stored the focus says so (`TASK_FOCUS_EVENT`). */
+  useEffect(() => {
+    const take = () => takeTaskFocus();
+    window.addEventListener(TASK_FOCUS_EVENT, take);
+    return () => window.removeEventListener(TASK_FOCUS_EVENT, take);
   });
 
   const openTask = (task: BoardTask) => {
@@ -1256,7 +1293,7 @@ function ProjectDashboardView({
       gotoProject(task.project);
       return;
     }
-    openTaskOnBoard(task.id);
+    openTaskOnBoard(task.id, false);
   };
 
   /* A pipeline link (an MCP call card's chip, #1695): the desktop Board reveals and focuses the card that holds
@@ -1271,11 +1308,28 @@ function ProjectDashboardView({
   useEffect(() => {
     const navigate = (rawEvent: Event) => {
       const detail = (rawEvent as CustomEvent<{ kind?: string; id?: string }>).detail;
-      const id = detail?.id?.trim();
+      const named = typeof detail?.id === "string" ? detail.id : "";
+      const id = named.trim();
       if (!id) return;
       if (detail.kind === "task") {
-        const task = tasks.find((candidate) => candidate.id === id);
-        if (task) openTask(task);
+        /* The id exactly as the link carries it names the task: the store
+           keeps ids older writers minted, surrounding whitespace included, and
+           such an id and its trimmed sibling are two tasks. A summary leaves
+           older tasks out, so an id the catalog lacks may still be one of
+           them: its record is asked for by that same id, and the link comes
+           back here once it is read. The trimmed id, which links written
+           before ids were compared exactly rely on, is looked up only when
+           nothing was asked: against a complete catalog an id it lacks names
+           no task. Under a summary the reader tries it itself, after the
+           server answered that the exact id is none. */
+        const exact = tasks.find((candidate) => candidate.id === named);
+        if (exact) {
+          openTask(exact);
+          return;
+        }
+        if (onOpenTaskLink?.(named)) return;
+        const trimmed = tasks.find((candidate) => candidate.id === id);
+        if (trimmed) openTask(trimmed);
         return;
       }
       if (detail.kind !== "pipeline") return;
@@ -1346,9 +1400,6 @@ function ProjectDashboardView({
     });
   }, [isMobile, project]);
 
-  /* randomUUID needs a secure context; LAN http access gets the fallback. */
-  const newDraftId = () =>
-    typeof crypto.randomUUID === "function" ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
   /* The «+ Agent» flow: a draft conversation lands on the scheme as a full
      pane and the camera glides to it — engine, directory and the first prompt
      are picked right inside that pane. */
@@ -1360,10 +1411,10 @@ function ProjectDashboardView({
     persistDrafts([...drafts, id]);
     pendingFocusRef.current = "draft::" + id;
   };
-  /* The sidebar's «New agent» lands here as the board's own new draft. */
+  /* The phone sheet's «New agent» lands here as the board's own new draft. */
   const newAgentNonce = useNewAgentRequest();
   useEffect(() => {
-    /* eslint-disable-next-line react-hooks/set-state-in-effect -- the sidebar's press opens one draft here */
+    /* eslint-disable-next-line react-hooks/set-state-in-effect -- the sheet's press opens one draft here */
     if (loaded && takeNewAgentRequest()) addDraft();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- one request opens one draft
   }, [newAgentNonce, loaded]);
@@ -1667,6 +1718,12 @@ function ProjectDashboardView({
      pinned round trip. The focus it records types the screen's own entry
      (#2105): one gesture, one history entry. */
   const openBoardRow = (file: FileEntry) => {
+    /* A cloud conversation is no file of the board: nothing to place, mark seen or put in the address. */
+    if (file.cloudAttempt) {
+      onUserNavigate?.();
+      showMobileConversation(file.path);
+      return;
+    }
     openSwitchboardFile(file);
     showMobileConversation(file.path);
   };
@@ -1813,7 +1870,16 @@ function ProjectDashboardView({
   const mobileSeatTranscript = openedSeatTranscript?.project === project && openedSeatTranscript.file.path === mobileConversationKey
     ? files.find((file) => file.path === mobileConversationKey) ?? openedSeatTranscript.file
     : null;
-  const mobileExtraFile = mobilePendingLaunch ?? mobileSeatTranscript;
+  /* A cloud conversation is no node of the board, so the phone keeps the ones
+     opened in this tab: the switcher lists them and a swipe comes back to one,
+     as for a local agent. */
+  const openedCloud = useOpenedCloudConversations(mobileConversationKey);
+  const mobileCloudConversations = useMemo(() => (mobileConversationKey === null ? []
+    : cloudConversationFiles(t, pipelines).filter((file) => file.path === mobileConversationKey
+      || file.project === project && openedCloud.includes(file.path))), [t, pipelines, project, openedCloud, mobileConversationKey]);
+  const mobileCloudConversation = mobileCloudConversations.find((file) => file.path === mobileConversationKey) ?? null;
+  const mobileExtraFiles = useMemo(() => [mobilePendingLaunch ?? mobileSeatTranscript, ...mobileCloudConversations]
+    .filter((file): file is FileEntry => file !== null), [mobilePendingLaunch, mobileSeatTranscript, mobileCloudConversations]);
   useEffect(() => {
     if (!mobileLaunchSuccessor) return;
     mobileNav.replace({ kind: "chat", id: mobileLaunchSuccessor.path });
@@ -1858,12 +1924,16 @@ function ProjectDashboardView({
     mobileNav.closeSheet();
     mobileNav.push({ kind: "pipeline", id: pipeline.id });
   };
+  const walking = useWalkStop() !== null;
   /* «Tell the orchestrator»: the dock and an empty Assigned column are the
      same door — the seat's conversation, or over a vacancy the create draft,
      which is the seat card's own sheet. */
   const tellOrchestrator = () => {
-    if (seatState.kind === "live" && seatFile) openBoardRow(seatFile);
-    else mobileNav.openSheet(seatState.kind === "draft" ? "rotate" : "seat");
+    if (seatState.kind === "live" && seatFile) {
+      // The final tap still needs the chat when the saved list returns.
+      if (walking && projectView === "list") setOpenedSeatTranscript({ project, file: seatFile });
+      openBoardRow(seatFile);
+    } else mobileNav.openSheet(seatState.kind === "draft" ? "rotate" : "seat");
   };
   /* What a board row no task owns lists on its long-press (#1671; the
      column pager owns the sideways swipe since #2072 slice 4). Closing a card
@@ -1922,10 +1992,9 @@ function ProjectDashboardView({
   const [mobileHiddenCount, setMobileHiddenCount] = useState(0);
   const [archiveError, setArchiveError] = useState<{ project: string; text: string } | null>(null);
   const reportMobileKanbanShown = useCallback((paths: readonly string[]) => setMobileKanbanShown(paths.join("\n")), []);
-  /* The phone's board is the leaf when the scheme is this project's view and no
-     conversation sits on top of the stack; the footer and the presence slice
-     both hang off that one answer. */
-  const mobileBoardLeaf = isMobile && projectView === "scheme" && schemeAvailable && mobileConversationKey === null;
+  /* The walk shows the board dock and tabs even over a saved list view.
+     The footer and presence slice follow the same temporary choice. */
+  const mobileBoardLeaf = isMobile && mobileConversationKey === null && (walking || (projectView === "scheme" && schemeAvailable));
   /* The desktop leaf that is the board itself — the one leaf that owns chrome in
      the top-left corner, so it is handed the view switch instead of having one
      floated over it (#1614). */
@@ -2145,6 +2214,7 @@ function ProjectDashboardView({
      Undo and redo left the header (#1801; a kanban undo is #1856). */
   const barLead = () => (
     <>
+      <SidebarRestore />
       <h1 className="min-w-12 truncate text-[13.5px] font-bold" title={knownProjectName ?? undefined}>{projectTitleNode}</h1>
       <ProjectAccounts project={project} appearance="bar" />
     </>
@@ -2349,6 +2419,7 @@ function ProjectDashboardView({
              agents and its status, on the same stack as the board. A stage or
              an agent opens its conversation above it, and ‹ comes back here. */
           <MobileTaskScreen
+            catalogReady={loaded || cached}
             taskId={mobileTop.id}
             layout={pipelineLayout}
             project={project}
@@ -2501,13 +2572,13 @@ function ProjectDashboardView({
                   onShown={reportMobileKanbanShown}
                   onHiddenCount={setMobileHiddenCount}
                 />
-              ) : mobileSeatTranscript || (projectView === "scheme" && schemeAvailable) ? (
+              ) : mobileSeatTranscript || mobileCloudConversation || (projectView === "scheme" && schemeAvailable) ? (
                 <MobileFocusView
                   project={project}
                   projectName={projectName}
                   groups={layoutGroups}
-                  manual={mobileExtraFile && !layoutManual.some((file) => file.path === mobileExtraFile.path) ? [...layoutManual, mobileExtraFile] : layoutManual}
-                  files={mobileExtraFile && !files.some((file) => file.path === mobileExtraFile.path) ? [...files, mobileExtraFile] : files}
+                  manual={withExtraFiles(layoutManual, mobileExtraFiles)}
+                  files={withExtraFiles(files, mobileExtraFiles)}
                   flows={flows}
                   reviewGroups={directReviewGroups}
                   pipelines={pipelines}
@@ -2648,6 +2719,7 @@ function ProjectDashboardView({
           project={project}
           projectName={projectName}
           tasks={faceTasks}
+          olderHidden={olderSeatOnly}
           files={files}
           initialView={mobileTaskSheetView}
           onClose={() => mobileNav.closeSheet()}

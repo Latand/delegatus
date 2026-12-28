@@ -580,6 +580,16 @@ wide, a room of 200 by 46 px is tried (`CALL_LINE_NARROW`): the icon gives way b
 Reconnect, and Reconnect's label may take two lines. With no such row the tile stands
 alone. A tile the operator collapsed has no line: that choice is theirs.
 
+**Where it never stands.** The headers, the lines under Legatus's head, the composer and
+the column of forms and decisions (`COMPANION_KEEP_OFF`) are closed to it as whole
+rectangles, their empty parts included, by default and after a drag: a drop on one moves
+to the nearest place clear of them. Before the first conversation, with nothing to
+continue, the companion stands over nothing the page shows, and a drop or an arrow key
+does not change that: it takes the nearest place clear of the page's text and pictures. Where only a feed's empty
+part would hold the open form it waits as its tile, and where no place is clear of text
+and controls the tile is not drawn until the page leaves one. A press on the tile opens
+it at the nearest place off the page's text, over the text only with no other left.
+
 **Opening the tile of a call in trouble.** A click on the tile is always answered
 while a call is reconnecting or offered back. Where not even a short lane fits, it opens
 over the page, since the tile has no other way to give that call's whole sentence and
