@@ -1545,7 +1545,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "accounts.limitsStale": "Останні відомі значення",
   "accounts.codexLogin.stopped": "Codex закрився під час входу.",
   "accounts.codexLogin.unsuccessful": "Codex не зміг підтвердити вхід.",
-  "accounts.codexLogin.readFailed": "Codex не зміг прочитати дані облікового запису.",
+  "accounts.codexLogin.readFailed": "Codex не зміг прочитати дані акаунта.",
   // Claude sign-in slice (#61)
   "accounts.claudeLoginStarted": "Вхід для {label} розпочато",
   "accounts.claudeLogin.starting": "Починаємо вхід…",

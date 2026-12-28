@@ -57682,6 +57682,10 @@ describe("Codex sign-in reasons", () => {
             if (await reason.count() !== 1) { failures.push(`${key} ${code}`); continue; }
             const lines = await ink(reason);
             expect(await reason.innerText()).toBe(words);
+            if (lang === "uk" && code === "account-read-failed") {
+              expect(words).toContain("дані акаунта");
+              expect(lines).toHaveLength(1);
+            }
             expect(await row.innerText()).not.toContain(code);
             if (!lines.length || lines.some(line => line.clipped || line.covered)) failures.push(`${key} ${code}`);
           }
