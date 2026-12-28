@@ -375,7 +375,7 @@ async function stuckSwitchRetry(h: ReturnType<typeof switchHarness>, codexPool =
   expect(chosen.runtimeSwitch).toMatchObject({ mode: "handoff", to: { accountId: codexPool.at(-1), accountPinned: false } });
   await tickPipelines([], h.ports);
   expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.runtimeSwitches![0]!.phase).toBe("cutting");
-  expect((await patchPipeline(lane.id, { action: "pause", reason: "switch landed on the fallback account" }, h.ports, operator)).error).toBeUndefined();
+  expect((await patchPipeline(lane.id, { action: "pause", stopNow: true, reason: "switch landed on the fallback account" }, h.ports, operator)).error).toBeUndefined();
   expect((await patchPipeline(lane.id, { action: "resume" }, h.ports, operator)).error).toBeUndefined();
   await tickPipelines([], h.ports);
   expect(loadPipelines()[0]).toMatchObject({ state: "needs_decision", stateDetail: "stage stopped by kill during runtime switch" });
