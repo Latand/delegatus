@@ -2,10 +2,31 @@ import { observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
+import { isStoredPipeline } from "@/lib/pipelines/storedRecord";
 import { openArchivePredicate } from "@/lib/state/pipelineControllerSchedule";
 import { LIST_ANSWER_BYTES } from "./listAnswers";
 
-type Metadata = { id: string; time: string; project: string; status: string; placement: string; priority: string; hidden: number; text: string; links: string | null };
+// History records admission with isStoredPipeline. Its triggers mark every
+// changed row pending in the same transaction. Only those rows need parsing
+// while the history projection catches up.
+type Admission = { accepted: number | string; shadow: number | string | null };
+function admissionSql(alias: string) {
+  const key = `h.collection=${alias}.collection AND h.row_key=${alias}.row_key`;
+  return `CASE WHEN EXISTS (SELECT 1 FROM history_pending h WHERE ${key}) THEN ${alias}.value_json
+    ELSE EXISTS (SELECT 1 FROM history_inputs h WHERE ${key}) END`;
+}
+const pipelineAdmission = `${admissionSql("state_rows")} AS accepted,
+  CASE WHEN collection='pipelines_archive' THEN (
+    SELECT ${admissionSql("active")} FROM state_rows active
+    WHERE active.collection='pipelines' AND active.row_key=state_rows.row_key
+  ) END AS shadow`;
+function admitted(row: Admission, source: Database) {
+  const valid = (value: Admission["shadow"]) => typeof value === "string"
+    ? isStoredPipeline(parseSqliteJson(value, source)) : value === 1;
+  return valid(row.accepted) && !valid(row.shadow);
+}
+
+type Metadata = Admission & { id: string; time: string; project: string; status: string; placement: string; priority: string; hidden: number; text: string; links: string | null };
 export type Source<T> = { filename: string; read: (id: string) => T | null; database?: Database | null };
 export type BoardScope = { project: string; ids: string[]; query: string; updatedSince: string; queryIds?: string[];
   statuses?: string[]; states?: string[]; placement?: string; priorities?: string[]; openOnly?: boolean; includeClosed?: boolean };
@@ -21,9 +42,9 @@ function sqliteDatabase(): typeof import("bun:sqlite").Database {
   return sqlite.Database;
 }
 
-/** One process-local scalar index per selection. Bootstrap reads only
- * selection fields; later generations replay the indexed SQLite change journal.
- * Full records are fetched by primary key only for the delivered page. */
+/** One process-local scalar index per selection. Bootstrap reads selection
+ * fields and validates pending pipelines. Later generations replay the
+ * indexed SQLite change journal. Page records are fetched by primary key. */
 export class BoardSelection {
   private db: Database;
   private readonly collections: readonly string[];
@@ -57,7 +78,8 @@ export class BoardSelection {
   }
   private metadataSql(projects: readonly string[] = []) {
     const task = this.collection === "tasks";
-    return `SELECT json_extract(value_json,'$.id') AS id,
+    return `SELECT ${this.collection === "pipelines" ? pipelineAdmission : "1 AS accepted, NULL AS shadow"},
+      json_extract(value_json,'$.id') AS id,
       json_extract(value_json,'$.${task ? "updatedAt" : "createdAt"}') AS time,
       json_extract(value_json,'$.project') AS project,
       json_extract(value_json,'$.${task ? "status" : "state"}') AS status,
@@ -70,7 +92,7 @@ export class BoardSelection {
       AND json_type(value_json,'$.id')='text'
       AND json_type(value_json,'$.project')='text'
       AND json_type(value_json,'$.${task ? "updatedAt" : "createdAt"}')='text'
-      ${this.collection === "pipelines" ? "AND json_type(value_json,'$.task')='text' AND length(json_extract(value_json,'$.task'))>0 AND json_extract(value_json,'$.state') IN ('draft','provisioning','running','paused','needs_decision','needs_review','completed','closed')" : ""}
+      ${this.collection === "pipelines" ? "AND row_key=json_extract(value_json,'$.id')" : ""}
       ${projects.length ? `AND json_extract(value_json,'$.project') IN (${projects.map(() => "?").join(",")})` : ""}`;
   }
   private remove(id: string) {
@@ -84,10 +106,8 @@ export class BoardSelection {
   private admit(row: Metadata, source: Database): string[] | null {
     this.work.metadataRows++;
     if (this.collection !== "pipelines") return [];
-    if (row.links === null) return null;
-    const taskIds: unknown = parseSqliteJson(row.links, source);
-    return Array.isArray(taskIds) && taskIds.every(task => typeof task === "string")
-      && new Set(taskIds).size === taskIds.length ? taskIds : null;
+    if (!admitted(row, source) || row.links === null) return null;
+    return parseSqliteJson(row.links, source) as string[];
   }
   private put(row: Metadata, taskIds: readonly string[]) {
     this.remove(row.id);
@@ -183,8 +203,8 @@ export class BoardSelection {
         FROM state_rows WHERE collection='tasks' AND row_key GLOB 't:*' GROUP BY project`).all();
     } finally { if (!source.database) database.close(); }
   }
-  /** Read only association fields in the authorized project. Large prompts,
-   * reports and transcripts never enter reference selection. The forge cache
+  /** Project association fields in the authorized project. Pending pipelines
+   * use the same admission check as ordinary selection. The forge cache
    * is joined at read time, so a cache refresh needs no registry revision. */
   referenceRecords<T>(source: Source<T>, project: string, ids?: readonly string[]): T[] {
     if (ids && !ids.length) return [];
@@ -210,12 +230,13 @@ export class BoardSelection {
         WHERE json_extract(attempt.value,'$.report.provenance.pullRequest.number') IS NOT NULL
       ),'[]'))))` : "";
       const collections = this.collections.map(() => "?").join(",");
-      const unshadowed = this.collections.length > 1 ? ` AND (collection = 'pipelines' OR NOT EXISTS (
-        SELECT 1 FROM state_rows AS active WHERE active.collection = 'pipelines' AND active.row_key = state_rows.row_key
-      ))` : "";
-      const rows = database.query<{ value: string }, SQLQueryBindings[]>(`SELECT json_object(${fields}${provenance}) AS value FROM ${this.sourceTable()}
-        WHERE collection IN (${collections})${this.collection === "tasks" ? " AND row_key GLOB 't:*'" : ""}${unshadowed}${where}${keys}`)
-        .all(...this.collections, ...projects, ...(ids ?? [])).map(row => parseSqliteJson(row.value, database));
+      const admission = pipeline ? `${pipelineAdmission},` : "";
+      const result = database.query<Admission & { value: string }, SQLQueryBindings[]>(`SELECT ${admission} json_object(${fields}${provenance}) AS value FROM ${this.sourceTable()}
+        WHERE collection IN (${collections})${this.collection === "tasks" ? " AND row_key GLOB 't:*'" : ""}${where}${keys}`);
+      const rows = [];
+      for (const row of result.iterate(...this.collections, ...projects, ...(ids ?? []))) {
+        if (!pipeline || admitted(row, database)) rows.push(parseSqliteJson(row.value, database));
+      }
       if (rows.length <= 4096) {
         this.referenceCache.set(cacheKey, { revision, rows });
         while (this.referenceCache.size > 4) this.referenceCache.delete(this.referenceCache.keys().next().value!);

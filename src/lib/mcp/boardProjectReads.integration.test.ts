@@ -32,6 +32,7 @@ import { createViewerMcpServer, createMcpToolService, SqliteMcpReceiptStore, req
   type McpToolArgs, type McpToolService, type McpToolResult, type McpReceiptStore } from "./server";
 import { withWorkspaceMcpFence } from "./workspaceFence";
 import { McpPageCursorStore } from "./pageCursors";
+import { readHistoryProjection } from "@/lib/state/historyProjection";
 import { BoardSelection, boardSelection } from "./boardSelection";
 import { LIST_ANSWER_BYTES } from "./listAnswers";
 import { deferredTaskPage, indexedTaskPage } from "./taskListPage";
@@ -987,6 +988,66 @@ function writeRetainedRow<T extends { id: string }>(filename: string, record: T,
   } finally { writer.close(); }
 }
 
+function waitingLane(folder: string, id: string, offset = 0) {
+  return { ...activeBoardLane(folder, { id, project: OWN, offset }), state: "needs_decision" as const };
+}
+
+test("an unreadable newer archive row consumes neither a page slot nor the open total", async () => {
+  const h = await harness(); h.indexed();
+  savePipelines([waitingLane(h.folder, "healthy")]);
+  const source = h.domain.pipelineSelectionSource!(true)!;
+  writeRetainedRow(source.filename, { ...waitingLane(h.folder, "broken", 1), runs: [] }, "pipelines_archive");
+  expect(source.read("broken")).toBeNull();
+  await readHistoryProjection(() => {}, { filename: source.filename });
+  expect(await h.call("list_pipelines", { project: OWN, state: "open", limit: 1 }))
+    .toMatchObject({ ok: true, total: 1, count: 1, remainingCount: 0, hasMore: false, nextCursor: null,
+      pipelines: [{ id: "healthy" }] });
+});
+
+test.each(["bootstrap", "journal replay"])("a closed hot copy with a cursor leaves the archived decision visible during %s", async phase => {
+  const h = await harness(); h.indexed();
+  savePipelines([]);
+  const source = h.domain.pipelineSelectionSource!(true)!;
+  const lane = waitingLane(h.folder, "waiting");
+  writeRetainedRow(source.filename, lane, "pipelines_archive");
+  const list = (state: string) => h.call("list_pipelines", { project: OWN, state });
+  const expected = { ok: true, total: 1, pipelines: [{ id: lane.id, state: lane.state }] };
+  if (phase === "journal replay") expect(await list("open")).toMatchObject(expected);
+  writeRetainedRow(source.filename, { ...lane, state: "closed", closedAt: AT });
+  expect(source.read(lane.id)?.state).toBe(lane.state);
+  for (const state of ["open", lane.state]) expect(await list(state)).toMatchObject(expected);
+  expect(boardSelection(source.filename, "pipelines").work.rebuilds).toBe(1);
+});
+
+test("empty titles are readable in both stores for open and needs_decision", async () => {
+  const h = await harness(); h.indexed();
+  savePipelines([{ ...waitingLane(h.folder, "hot", 1), task: "" }]);
+  const source = h.domain.pipelineSelectionSource!(true)!;
+  writeRetainedRow(source.filename, { ...waitingLane(h.folder, "archived"), task: "" }, "pipelines_archive");
+  for (const state of ["open", "needs_decision"]) {
+    expect(await h.call("list_pipelines", { project: OWN, state }))
+      .toMatchObject({ ok: true, total: 2, pipelines: [{ id: "hot" }, { id: "archived" }] });
+  }
+});
+
+test("PR matching follows the archived decision until a readable hot copy replaces it", async () => {
+  const h = await harness(); h.indexed();
+  savePipelines([]);
+  const source = h.domain.pipelineSelectionSource!(true)!;
+  const lane = waitingLane(h.folder, "waiting");
+  writeRetainedRow(source.filename, { ...lane, task: "Lane PR #2800" }, "pipelines_archive");
+  const replacement = { ...lane, task: "Lane PR #2801" };
+  writeRetainedRow(source.filename, { ...replacement, taskIds: ["task_0", "task_0"] });
+  const list = (query: string) => h.call("list_pipelines", { project: OWN, state: "open", query });
+  const match = { ok: true, total: 1, pipelines: [{ id: lane.id }] };
+  const empty = { ok: true, total: 0, pipelines: [] };
+  expect(await list("PR 2800")).toMatchObject(match);
+  expect(await list("PR 2801")).toMatchObject(empty);
+  writeRetainedRow(source.filename, replacement);
+  expect(await list("PR 2800")).toMatchObject(empty);
+  expect(await list("PR 2801")).toMatchObject(match);
+});
+
 test("open lists, seat waiting rows and maintenance agree on one unchanged hot and archive snapshot", async () => {
   const h = await harness(); h.indexed();
   const lane = (id: string, project = OWN) => ({
@@ -995,7 +1056,7 @@ test("open lists, seat waiting rows and maintenance agree on one unchanged hot a
   savePipelines([lane("hot"), { ...lane("hidden"), hiddenAt: AT }]);
   const source = h.domain.pipelineSelectionSource!(true)!;
   for (const row of [lane("archived"), lane("other", FOREIGN), { ...lane("hidden-archive"), hiddenAt: AT },
-    { ...lane("finished"), state: "completed", closedAt: AT }, { ...lane("closed"), state: "closed", closedAt: AT }]) {
+    { ...lane("finished"), state: "completed", closedAt: AT, cursor: null }, { ...lane("closed"), state: "closed", closedAt: AT, cursor: null }]) {
     writeRetainedRow(source.filename, row, "pipelines_archive");
   }
   expect(source.read("archived")?.state).toBe("needs_decision");
@@ -1048,7 +1109,7 @@ test("each unfinished state pages across both stores and only active workers cou
   const running = archived.find(lane => lane.state === "running")!;
   const byPr = () => h.call("list_pipelines", { project: OWN, state: "running", query: "PR 2800", full: false });
   expect(await byPr()).toMatchObject({ total: 2 });
-  writeRetainedRow(filename, { ...running, state: "completed", closedAt: AT }, "pipelines_archive");
+  writeRetainedRow(filename, { ...running, state: "completed", closedAt: AT, cursor: null }, "pipelines_archive");
   expect(await byPr()).toMatchObject({ total: 1, pipelines: [{ id: "running" }] });
   expect(workers()).toBe(3);
   // A hot copy takes precedence even if its archive predecessor is still open.
