@@ -122,3 +122,8 @@ export function formatBytes(size: number): string {
   } while (value >= 1024 && unit < units.length - 1);
   return `${value >= 100 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
 }
+
+/** The report frame's URL with the in-file anchor the link carried. */
+export function frameSource(frame: string, anchor: string | null): string {
+  return anchor ? `${frame}#${encodeURIComponent(anchor)}` : frame;
+}

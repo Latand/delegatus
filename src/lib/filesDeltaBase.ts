@@ -203,13 +203,16 @@ export const HELD_BOARD_MAX_BYTES = 128 * 1024 * 1024;
  * board already had keeps its object: a build parses only what changed.
  */
 export class HeldBoard {
-  private readonly held = new MeasuredCache<string, { value: Json; parts: Map<string, unknown>; bytes: number }>("heldBoard", "filesResponseWorker", entry => entry.bytes, "encoded-json");
+  private readonly held = new MeasuredCache<string, { value: Json; etag: string; parts: Map<string, unknown>; bytes: number }>("heldBoard", "filesResponseWorker", entry => entry.bytes, "encoded-json");
   /** Parts parsed by the last `hold`; the rest were taken over. */
   parsed = 0;
   constructor(private readonly maxBytes = HELD_BOARD_MAX_BYTES) {}
 
   /** The scope's board, or undefined when another scope's or none is held. */
-  get(scope: string): Json | undefined { return this.held.get(scope)?.value; }
+  get(scope: string, etag?: string): Json | undefined {
+    const entry = this.held.get(scope);
+    return etag === undefined || entry?.etag === etag ? entry?.value : undefined;
+  }
   bytes(): number { return [...this.held.values()][0]?.bytes ?? 0; }
 
   /** Replaces whatever board was held. One over the limit is not held at all. */
@@ -232,7 +235,7 @@ export class HeldBoard {
       const items = shape.digests.map((digest, index) => part(digest, json[index]!));
       return [field, Object.freeze(shape.kind === "rows" ? items : Object.fromEntries(shape.keys.map((key, index) => [key, items[index]])))];
     }));
-    this.held.set(scope, { value: Object.freeze(value), parts, bytes });
+    this.held.set(scope, { etag: base.etag, value: Object.freeze(value), parts, bytes });
     return true;
   }
 }

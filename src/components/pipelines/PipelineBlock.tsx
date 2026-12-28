@@ -39,7 +39,7 @@ import {
   attemptConversation,
 } from "./pipelineModel";
 import {
-  blockAgeSeconds, cardChain, chainSteps, cardChainLevels, laneMergeWord, mergeHoldText, pendingCheckNames, mergeNeedsYou, mergeReasonText, parkedStage, pipelineAnswers, pipelineEnded, pipelineMovedAtMs, pipelineNeedsYou, pipelineReason, reviewStopFindings, reviewStopReason, sameTitle, screenCurrentStageId, STAGE_MARK, stageFindings,
+  blockAgeSeconds, cardChain, chainSteps, cardChainLevels, laneMergeText, laneMergeWord, mergeHoldText, pendingCheckNames, mergeNeedsYou, mergeReasonText, parkedStage, pipelineAnswers, pipelineEnded, pipelineMovedAtMs, pipelineNeedsYou, pipelineReason, reviewStopFindings, reviewStopReason, sameTitle, screenCurrentStageId, STAGE_MARK, stageFindings,
   type ChainItem, type PipelineAnswers, type PipelineBlockDensity, type ReviewStop,
 } from "./pipelineBlockModel";
 import { currentProviderWait } from "@/lib/pipelines/stageChip";
@@ -506,19 +506,6 @@ function FinishWaitNote({ pipeline, taskId }: { pipeline: Pipeline; taskId: stri
       {t("pipelineBlock.finish.waits", { count: state.open })}
     </p>
   );
-}
-
-/** What a completed lane's merge adds after "done" (#2187 §6), in its ink:
-    waiting for checks with how long, updating from main, merging, merge
-    stopped, merged. Null when the lane has no merge to speak of. */
-export function laneMergeText(t: TFunction, pipeline: Pipeline, nowMs: number): string | null {
-  const word = laneMergeWord(pipeline);
-  if (!word) return null;
-  if (word === "held") return mergeHoldText(t, pipeline.mergeHeldBy);
-  if (word !== "waiting") return t(`pipelineBlock.merge.${word}`);
-  const since = Date.parse(pipeline.merge?.requestedAt ?? "");
-  const age = Number.isFinite(since) ? humanizeDuration(blockAgeSeconds((nowMs - since) / 1000)) : "";
-  return t("pipelineBlock.merge.waiting", { age }).replace(/ · $/, "");
 }
 
 function MergeWord({ pipeline, nowMs }: { pipeline: Pipeline; nowMs: number }) {

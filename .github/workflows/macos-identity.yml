@@ -149,6 +149,7 @@ jobs:
           # The Git fixtures remove both timeout utilities from the command PATH.
           # Executor cases also verify owned-child cleanup after deadline/abort.
           portable_tests = {
+              "src/lib/runtime/attemptDarwin.test.ts": "^scratch ",
               "src/lib/pipelines/git.test.ts": "^(portable |async exec reports|the approval's remote head read)",
               "src/lib/pipelines/engine.provisioning.test.ts": "^portable provisioning controller",
               "src/lib/pipelines/stageBranch.test.ts": "^portable stage protection",

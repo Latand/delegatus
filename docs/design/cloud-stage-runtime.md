@@ -187,10 +187,10 @@ deadline so waiting cloud work does not trigger a whole-store scan.
 
 Submission and polls run in bounded controller jobs outside the lane mutation
 lease. Delays grow from two seconds to thirty seconds. A persisted deadline spans
-restarts: thirty minutes from admission, replaced for Codex Cloud by the
-observation limit once a task receipt arrives (see "How long a task is
-observed"). Ordered input submission uses the remaining stage budget; jobs that
-poll or read results have an additional thirty second deadline.
+restarts: thirty minutes from admission, replaced by the observation limit once a
+task receipt arrives (see "How long a task is observed"). Ordered input
+submission uses the remaining stage budget; jobs that poll or read results have
+an additional thirty second deadline.
 The diff export of a finished turn has its own limits (see below).
 The Viewer tick never sleeps waiting for cloud work. This change claims no
 performance gain. The clean accepted head must match the published branch before
@@ -351,18 +351,26 @@ whole-file observations on the implementation and its starting revision.
 
 ## How long a task is observed (#4773)
 
-A Codex Cloud turn that is still running is not a reason to park. The receipt of
-a submitted task moves `cloud.deadlineAt` to `CLOUD_CODEX_TURN_LIMIT_MS`, four
-hours, for readers and writers alike; `retry-stage` grants the same span to the
-task it observes again. Preparation and submission keep the thirty minute budget,
-and Claude Cloud keeps its own limits.
+A cloud turn that is still running is not a reason to park. The receipt of a
+submitted task moves `cloud.deadlineAt` to the observation limit, for Codex Cloud
+tasks and Claude Cloud sessions and for readers and writers alike. The default is
+`CLOUD_TURN_LIMIT_MS`, four hours. Preparation and submission keep the thirty
+minute budget for both providers.
+
+A stage may name its own limit in `cloudLimitMinutes`, from 10 to 1440 minutes.
+`create_pipeline`, `add-stage` and `override-stage` take it, null returns to the
+default, a value outside the bounds is refused with the field named, and a local
+run ignores it. An attempt binds the limit with the rest of its stage
+definition, so `override-stage` applies from the next attempt. `retry-stage` of
+a held task grants the stage's current limit to that task. The attempt records
+the minutes it was granted in `cloud.limitMinutes`.
 
 The limit decides only what a "still running" answer means. A task with a
 receipt is read once more however late, so a turn that completed while the
 Viewer was down, or during the read that crossed the limit, is collected, and a
 provider failure keeps its own reason. A "still running" answer at or after the
-limit parks the lane with the limit's time, the task id and the fact that the
-remote task may still be running.
+limit parks the lane with the limit's time, the task or session id and the fact
+that the remote turn may still be running. No second task is submitted.
 
 A failed read of a held task says nothing about the turn. This holds for Codex
 Cloud and Claude Cloud alike (#5435). A provider or network outage (including a
@@ -376,10 +384,25 @@ interrupted Claude submission with no receipt stays unresolved as before. A
 snapshot that moves while a saved diff is applied defers the apply to the next
 pass.
 
-The stage read reports `remoteTurn` for an unsettled Codex Cloud attempt with a
-task: `state`, the provider's last answer (`pending`, `completed` or `failed`);
-`readAt`, when it was read; and `limitAt`. A running turn has a recent `readAt`.
-An old or missing one means the reads are not getting through.
+The stage read reports `remoteTurn` for an unsettled cloud attempt with a task:
+`state`, the provider's last answer (`pending`, `completed` or `failed`);
+`readAt`, when it was read; `limitAt`, when the observation ends; and
+`limitMinutes`, the limit in force. A running turn has a recent `readAt`. An old
+or missing one means the reads are not getting through. For a cloud stage it also
+reports `cloudLimit`: the minutes the next attempt takes and whether the stage or
+the default set them.
+
+**Stored records and going back.** A lane without `cloudLimitMinutes` reads as
+before, and an attempt already running keeps its stored deadline; it has no
+`limitMinutes`, so its read gives `limitAt` alone. The version before this one
+reads a lane that has the new fields and keeps them when it saves its own
+progress. It ignores them: a running attempt keeps the deadline already stored,
+a new attempt or `retry-stage` takes that version's budgets (30 minutes for a
+Claude reader, 90 for a Claude writer, 4 hours for Codex Cloud), and a structural
+graph edit (`add-stage`, `reorder-stage`, `remove-stage`) rewrites the stages
+without `cloudLimitMinutes`, which then has to be set again. After going back and
+forward again, `limitMinutes` can name the earlier grant while `limitAt` holds the
+deadline in force.
 
 ## Deferred registry connect and execution identity
 

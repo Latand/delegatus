@@ -149,7 +149,7 @@ test("the sweep retains finished lanes across an archive move even when the jour
     expect(keys()).toEqual(before);
     expect(title()).toBe("A long " + "t".repeat(192) + "…");
     expect(remotes).toHaveBeenCalledTimes(1);
-    expect(parse.mock.calls.filter(([raw]) => typeof raw === "string" && raw.includes('"spec":"sss'))).toHaveLength(2);
+    expect(parse.mock.calls.filter(([raw]) => typeof raw === "string" && raw.includes('"spec":"sss'))).toHaveLength(0);
   } finally { parse.mockRestore(); remotes.mockRestore(); sync.mockRestore(); }
 });
 
@@ -202,7 +202,7 @@ test.each(["before", "after"])("a live write %s live completion during a cold ar
       expect(rows).toHaveLength(65);
       expect(rows[0]!.id).toBe("new-live");
       const cached = await loadArchivedPipelinesForListAsync();
-      expect(parse.mock.calls.filter(([raw]) => typeof raw === "string" && raw.includes('"id":"archived-'))).toHaveLength(64);
+      expect(parse.mock.calls.filter(([raw]) => typeof raw === "string" && raw.includes('"id":"archived-') && raw.includes('"prompt"'))).toHaveLength(0);
       expect(cached.every((row, i) => row === rows[i + 1])).toBe(true);
     } finally { parse.mockRestore(); liveRead.mockRestore(); }
   } finally {

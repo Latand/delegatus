@@ -107,7 +107,11 @@ chosen until another project is; a workspace member has no home folder to use
 and picks a project first. Enter starts, Shift+Enter makes a new line. Closing
 the window keeps the unsent text for the next press. A start goes on behind a
 closed window, and a refusal then says itself in a notice and in the window when
-it is opened again. A started conversation opens on its project's board.
+it is opened again. A started conversation goes on in the same window and is a
+card on its project's board.
+
+The window's figures, the clean start and the phone's screen are described in
+[clean-mode](../new-agent-window/clean-mode/README.md), «As built».
 
 The window has no dictation and no choice of effort or account; a draft on a
 project's board has them.

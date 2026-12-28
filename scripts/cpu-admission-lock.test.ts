@@ -24,6 +24,69 @@ function clock() {
 }
 const locked = (code = "SQLITE_BUSY") => Object.assign(new Error("database is locked"), { code });
 
+test("a follower keeps its place through a delayed tick and wakes when the earlier gate leaves", async () => {
+  const f = fixture(), start = Date.UTC(2030, 0, 1), preload = path.join(f.dir, "poll.ts");
+  const q = new CpuAdmissionQueue(path.join(f.dir, "admission.sqlite"), () => start);
+  const first = "command:bounded:first", second = "command:bounded:second";
+  try {
+    q.check(first, false, cpuOwnerIdentity(process.pid), false, undefined, true, { cap: 6, lastBeforeProbe: null });
+    fs.writeFileSync(preload, `
+      import { Database } from "bun:sqlite";
+      const db = new Database(process.env.LLV_GATE_LOCK_DIR + "/admission.sqlite");
+      let now = 0, ticks = 0;
+      Date.now = () => ${start} + now;
+      Object.defineProperty(performance, "now", { value: () => now });
+      const row = db.query("SELECT since, fifo_seq, polled FROM tickets WHERE key = ?");
+      Bun.sleep = async ms => {
+        console.log(JSON.stringify([now, ms, row.get("${second}")]));
+        if (++ticks === 1) now += 12_500; // descheduled during the first sleep
+        if (ticks === 4) db.query("DELETE FROM tickets WHERE key = ?").run("${first}");
+        if (ticks > 5) throw Error("missed departure");
+        now += ms;
+      };
+    `);
+    const child = Bun.spawn([process.execPath, "--preload", preload, "scripts/cpu-admission.ts", "--wait", second, String(process.pid)], {
+      env: { ...process.env, LLV_GATE_LOCK_DIR: f.dir, LLV_GATE_SLOTS: "6", LLV_GATE_CPU_PRIORITY_SOURCE: "",
+        LLV_GATE_POLL_SECONDS: undefined, DELEGATUS_CPU_PRESSURE: "off" }, stdout: "pipe", stderr: "pipe",
+    });
+    const [code, output, error] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    expect(code, error).toBe(0);
+    const row = { since: start, fifo_seq: 2, polled: start };
+    expect(output.trim().split("\n").map(line => JSON.parse(line))).toEqual([
+      [0, 1250, row], [13750, 1250, row], [15000, 500, row], [15500, 1250, { ...row, polled: start + 15500 }],
+    ]);
+    expect(f.writer.query("SELECT key, since, fifo_seq, polled FROM tickets").all())
+      .toEqual([{ key: second, ...row, polled: start + 16750 }]);
+  } finally { q.close(); f.close(); }
+});
+
+for (const stop of ["owner", "SIGTERM", "SIGINT"] as const) {
+  test.skipIf(process.platform !== "linux")(`a sleeping gate drops its ticket promptly after ${stop}`, async () => {
+    const f = fixture();
+    fs.writeFileSync(path.join(f.dir, "psi"), "some avg10=100.00 total=1\n");
+    const owner = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
+    const child = Bun.spawn([process.execPath, "scripts/cpu-admission.ts", "--wait", "command:bounded:sleeping", String(owner.pid)], {
+      env: { ...process.env, LLV_GATE_LOCK_DIR: f.dir, LLV_GATE_POLL_SECONDS: "15", LLV_GATE_CPU_PRIORITY_SOURCE: "",
+        LLV_SIGNAL_SANDBOX: undefined, DELEGATUS_CPU_PRESSURE: "on", LLV_GATE_PSI_FILE: path.join(f.dir, "psi") },
+      stderr: "pipe",
+    });
+    try {
+      const reader = child.stderr.getReader();
+      const line = new TextDecoder().decode((await reader.read()).value);
+      expect(line).toContain("Waiting");
+      expect(f.writer.query("SELECT key FROM tickets").all()).toEqual([{ key: "command:bounded:sleeping" }]);
+      if (stop === "owner") owner.kill("SIGTERM");
+      else child.kill(stop);
+      expect(await Promise.race([child.exited, Bun.sleep(1100)])).toBe(130);
+      expect(f.writer.query("SELECT key FROM tickets").all()).toEqual([]);
+    } finally {
+      for (const handle of [child, owner]) if (handle.exitCode === null) handle.kill("SIGKILL");
+      await Promise.all([child.exited, owner.exited]);
+      f.close();
+    }
+  });
+}
+
 async function readOutput(stream: ReadableStream<Uint8Array>, receive: (text: string) => void) {
   const reader = stream.getReader(), decoder = new TextDecoder();
   try {

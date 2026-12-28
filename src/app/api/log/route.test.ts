@@ -11,9 +11,12 @@ import { ownerTranscriptMayExist, transcriptDeletionBlocker } from "@/lib/scanne
 import { MAX_CHUNK } from "@/lib/scanner/roots";
 
 const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "log-route-"));
-const previousCodexHome = process.env.LLV_CODEX_HOME;
-process.env.LLV_CODEX_HOME = sandbox;
+const previousCodexHome = process.env.LLV_CODEX_HOME, previousAlias = process.env.DELEGATUS_CODEX_HOME;
+/* Loading the route folds the public alias over the name below it, so both name the sandbox. */
+process.env.LLV_CODEX_HOME = process.env.DELEGATUS_CODEX_HOME = sandbox;
 afterAll(async () => {
+  if (previousAlias === undefined) delete process.env.DELEGATUS_CODEX_HOME;
+  else process.env.DELEGATUS_CODEX_HOME = previousAlias;
   if (previousCodexHome === undefined) delete process.env.LLV_CODEX_HOME;
   else process.env.LLV_CODEX_HOME = previousCodexHome;
   await fs.rm(sandbox, { recursive: true, force: true });
@@ -47,6 +50,31 @@ for (const character of ["Ж", "€", "😀"]) {
     });
   }
 }
+
+test("the lineage of a moved conversation names its older file, and a path outside the roots is refused", async () => {
+  const { agentRegistry } = await import("@/lib/agent/registry");
+  const id = (digit: string) => ["8", "4", "4", "4", "12"].map((length) => digit.repeat(Number(length))).join("-");
+  const file = (digit: string) => path.join(sandbox, "sessions", `rollout-${id(digit)}.jsonl`);
+  const meta = (digit: string, parent?: string) => `${JSON.stringify({ type: "session_meta", payload: { id: id(digit), history_mode: "paginated", ...(parent ? { forked_from_id: id(parent) } : {}) } })}\n`;
+  await fs.mkdir(path.dirname(file("a")), { recursive: true });
+  await fs.writeFile(file("a"), meta("a"));
+  await fs.writeFile(file("b"), meta("b", "a"));
+  const registry = agentRegistry();
+  const conversation = registry.ensureConversation("codex", file("a"), "source");
+  const receipt = { operationId: "move", nativeId: id("b"), path: file("b"), continuityPaths: [], historyHash: "move-history", host: { kind: "codex-app-server" as const, identity: id("b"), epoch: 1, verifiedAt: "2026-12-20T12:00:00.000Z" } };
+  registry.setConversationMigration(conversation.id, { intentId: "move-intent", phase: "verifying", targetId: "target", revision: 1, error: null, operationId: "move", providerReceipt: receipt, updatedAt: "2026-12-20T12:00:00.000Z" });
+  registry.commitSuccessor(conversation.id, { id: id("b"), path: file("b"), accountId: "target" }, 1, "move", registry.conversation(conversation.id)!.migration!.providerReceipt!);
+
+  const origin = "http://127.0.0.1:8899";
+  const lineage = (target: string) => GET(new NextRequest(`${origin}/api/log?path=${encodeURIComponent(target)}&lineage=1`, {
+    headers: { cookie: `llv_operator=${soloBrowserSession()}`, origin, host: "127.0.0.1:8899" },
+  }));
+  expect(await (await lineage(file("b"))).json()).toEqual({ paths: [file("a"), file("b")], complete: true });
+  expect(await (await lineage(file("a"))).json()).toEqual({ paths: [file("a")], complete: true });
+  await fs.rm(file("a"));
+  expect(await (await lineage(file("b"))).json()).toEqual({ paths: [file("b")], complete: false });
+  expect((await lineage(path.join(os.tmpdir(), "elsewhere.jsonl"))).status).toBe(403);
+});
 
 function entry(path: string, proc: FileEntry["proc"], activity: FileEntry["activity"]): FileEntry {
   return {

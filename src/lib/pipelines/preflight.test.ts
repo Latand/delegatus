@@ -97,15 +97,17 @@ describe("pipeline repository preflight", () => {
       expect(result.detail).toContain("ETIMEDOUT");
     });
 
-    test("a transient non-zero exit without the not-a-repo message is probe_failed, preserving stderr", async () => {
+    test("dubious ownership stays probe_failed with advice that works under isolated Git settings", async () => {
       const { ports } = harness({
-        topLevel: { code: 128, stdout: "", stderr: "fatal: detected dubious ownership in repository at '/srv/repo'" },
+        topLevel: { code: 128, stdout: "", stderr: "fatal: detected dubious ownership in repository at '/srv/repo'\ngit config --global --add safe.directory /srv/repo" },
       });
       const result = (await preflightPipelineRepo("/candidate", ports));
       expect(result.ok).toBe(false);
       if (result.ok) throw new Error("unreachable");
       expect(result.code).toBe("probe_failed");
       expect(result.detail).toContain("dubious ownership");
+      expect(result.detail).toContain("home folder");
+      expect(result.detail).not.toContain("safe.directory");
     });
 
     test("a genuine not-a-git-repository verdict is still reported as not_git", async () => {

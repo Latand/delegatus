@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { afterAll, expect, test } from "bun:test";
 
+import { StateLockDeferredError, waitForStateLock } from "@/lib/state/lockWait";
 import { applyOnboardingPatch, parseOnboardingPatch, readOnboardingMarker, resolveOnboardingMarker, writeLastHealth, writeOnboardingMarker } from "./marker";
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-onboarding-marker-"));
@@ -17,12 +18,27 @@ test("an install that already holds Viewer state is marked existing-install and 
   expect(readOnboardingMarker(file)).toEqual(marker);
 });
 
-test("a first run leaves the marker absent, and a failed evidence read counts as an existing install", () => {
+test("a first run leaves the marker absent, and a failed evidence read only hides the guide temporarily", () => {
   const file = path.join(sandbox, "first.json");
   expect(resolveOnboardingMarker(() => false, () => NOW, file)).toBeNull();
   expect(fs.existsSync(file)).toBe(false);
   const broken = path.join(sandbox, "broken-evidence.json");
   expect(resolveOnboardingMarker(() => { throw new Error("store unreadable"); }, () => NOW, broken)?.reason).toBe("existing-install");
+  expect(resolveOnboardingMarker(() => false, () => NOW, broken)).toBeNull();
+});
+
+test.each([true, false])("a busy first read retries and respects a concurrent dismissal (%s)", async dismiss => {
+  const file = path.join(sandbox, `busy-${dismiss}.json`);
+  let first = true;
+  const marker = await waitForStateLock("onboarding.read", () => resolveOnboardingMarker(() => {
+    if (!first) return false;
+    first = false;
+    if (dismiss) writeOnboardingMarker(applyOnboardingPatch(null, { dismissed: true }, NOW), file);
+    throw new StateLockDeferredError("roles.presence");
+  }, () => NOW, file));
+  expect(marker).toEqual(readOnboardingMarker(file));
+  if (dismiss) expect(marker).toMatchObject({ dismissedAt: NOW, reason: null });
+  else expect(marker).toBeNull();
 });
 
 test("a guide in progress is never re-decided, and a damaged marker reads as dismissed", () => {

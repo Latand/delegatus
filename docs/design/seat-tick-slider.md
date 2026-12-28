@@ -118,7 +118,8 @@ and 4 h. Shorter than 10 min pins to the right end. The face always shows the
 exact value («15 min», «12 h»), and the marker is drawn differently from a
 preset in every variant: a hollow thumb in variant 1, a dashed fill edge in
 variant 2, a partly lit bar in variant 3, a dashed thumb in variant 4. The
-aria value text adds «not a preset».
+aria value text adds «custom» («власний інтервал»); it read «not a preset»
+until the ticker menu's caption pass.
 
 A temporary setting (an `until`) shows an hourglass after the word; the title
 and the value text say «until 13:40». The slider never edits an expiry: every
@@ -193,7 +194,7 @@ click for settings» under the existing summary line.
   popover is open, and `aria-label` «Seat tick activity» / «Активність тікера
   оркестратора».
 - `aria-valuetext` is the whole reading: the stop in words («every hour, the
-  default», «every 10 minutes», «15 min, not a preset», «… until 13:40»)
+  default», «every 10 minutes», «15 min, custom», «… until 13:40»)
   followed by the existing closed summary, which already carries the health.
 - ← / ↓ / Page Down one stop less active, → / ↑ / Page Up one stop more
   active, Home off, End 10 min. From a value between stops an arrow goes to
@@ -399,9 +400,9 @@ Measured in the rendered prototypes, in both languages and both themes:
   default sent one write, `{ enabled: true, wakeIntervalMinutes: null,
   untilMinutes: null, reason: null }`; a click without moving sent nothing and
   opened the popover.
-- **The 15 min reading** has the value text «15 min, not a preset. every 15
-  min · last check 2m ago» («15 хв, не пресет. кожні 15 хв · остання
-  перевірка 2 хв тому»).
+- **The 15 min reading** had the value text «15 min, not a preset. every 15
+  min · last check 2m ago» when this was rendered; it now reads «15 min,
+  custom. …» («15 хв, власний інтервал. …»).
 
 Defects the rendering caught and the prototypes fixed before publication:
 the slider's own sentence outliving a return to the default (above); a flick

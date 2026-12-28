@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { dlopen, read, type Pointer } from "bun:ffi";
 import fs from "node:fs";
 import path from "node:path";
+import { readAttribution } from "../src/lib/readAttribution";
 import { cpuPressurePolicy } from "../src/lib/runtime/cpuPressure";
 import { GateCpuPressure } from "../src/lib/runtime/gateCpuPressure";
 import { ACTIVE_GATE_PREFIX, cgroupScopeContainsUnit, configuredGateLockDirectory, DEFAULT_GATE_LOCK_DIRECTORY, inheritedCpuSlot, cpuAdmissionFile, CpuAdmissionQueue, CPU_QUEUE_SPACING_MS, CPU_QUEUE_MAX_WAIT_MS, CPU_QUEUE_STALE_GRACE_MS, CPU_QUEUE_UNPOLLED_MS, PUBLICATION_LAUNCH_PROOF_ENV, publicationLaunchDigest } from "../src/lib/runtime/cpuAdmission";
@@ -16,6 +17,9 @@ import type { ProcessIdentity } from "../src/lib/processIdentity";
 const policy = cpuPressurePolicy();
 const pressure = new GateCpuPressure(policy ? { ...policy, releaseAfterMs: Number(process.env.LLV_GATE_PSI_RELEASE_SECONDS ?? 10) * 1000 } : null);
 const [mode, key, pid, extra] = process.argv.slice(2);
+// This standalone waiter has no diagnostics consumer. Otherwise its first
+// SQLite read starts a procfs sampler that runs every 10 ms even during sleep.
+if (mode === "--wait") readAttribution.setEnabled(false);
 const dir = configuredGateLockDirectory(process.env.LLV_GATE_LOCK_DIR) ?? DEFAULT_GATE_LOCK_DIRECTORY;
 // Only a claim names a slot. Wrappers from #3353 up to #4174 pass their queue
 // start (epoch seconds) after `--wait key pid`; managed callers route those
@@ -607,7 +611,7 @@ const checkOwner = () => {
 };
 process.on("SIGTERM", cancel); process.on("SIGINT", cancel);
 class PublicationAdmissionExpired extends Error {}
-const parentGuard = setInterval(checkOwner, 100);
+const parentGuard = setInterval(checkOwner, mode === "--wait" ? 400 : 100);
 async function serveQueue(queue: CpuAdmissionQueue) {
   if (mode === "--release-slot") {
     await lockWait(() => queue.releaseGateSlot(`${ACTIVE_GATE_PREFIX}${key}`, JSON.stringify(owner)));
@@ -626,6 +630,7 @@ async function serveQueue(queue: CpuAdmissionQueue) {
       throw new PublicationAdmissionExpired();
     }
   };
+  let refresh = 0;
   const check = async () => {
     checkDeadline();
     checkOwner();
@@ -633,6 +638,9 @@ async function serveQueue(queue: CpuAdmissionQueue) {
     checkDeadline();
     // Sampling yields: the command must still own its ticket before a write.
     checkOwner();
+    // Sample pressure on every tick so the release window keeps running.
+    // Only the full check below can admit a ticket.
+    if (performance.now() < refresh && queue.behindGatePeer(key!)) return { sleeping: true };
     if (mode === "--claim" && !claimSlot) {
       const wait = queue.check(key!, !reason, owner, true, priority, true);
       return { reason, wait, slotBlocked: false };
@@ -688,8 +696,16 @@ async function serveQueue(queue: CpuAdmissionQueue) {
     process.exitCode = !wait && !slotBlocked ? 0 : 75;
   } else {
     let shown = "";
+    const poll = process.env.LLV_GATE_POLL_SECONDS;
+    const interval = poll === undefined ? 1_250 : Number(poll) * 1_000;
+    const pause = (until: number) => Bun.sleep(Math.max(0, Math.min(interval, until - performance.now(), admitBy - Date.now())));
     for (;;) {
-      const { reason, wait, cap } = await lockWait(check);
+      const started = performance.now();
+      const { reason, wait, cap, sleeping } = await lockWait(check);
+      if (sleeping) {
+        await pause(refresh);
+        continue;
+      }
       let text;
       if (wait) {
         text = wait.heldBy === "pressure" && reason && !wait.stalledMs
@@ -709,7 +725,11 @@ async function serveQueue(queue: CpuAdmissionQueue) {
           : `Waiting for a heavy command slot · all ${cap} busy · ${duration} min`;
       }
       if (text !== shown) { console.error(`gate-slot: ${text}`); shown = text; }
-      await Bun.sleep(Number(process.env.LLV_GATE_POLL_SECONDS ?? 2) * 1000);
+      // Spread followers' writes over 15–20 s, counting the check itself.
+      // Even a subsequent 30 s lock wait fits inside the 60 s stale bound.
+      const next = started + CPU_QUEUE_UNPOLLED_MS / 4 + ((wait?.position ?? 0) % 20) * 250;
+      refresh = poll === undefined && wait && wait.position > 1 ? next : 0;
+      await pause(next);
     }
   }
 }

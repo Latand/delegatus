@@ -16,6 +16,7 @@ import { stageExecution } from "@/lib/pipelines/cloudStage";
 import { boundedStageExecution } from "@/lib/pipelines/listProjection";
 import { textLengthError } from "@/lib/textLimits";
 import { controlFetch } from "./controlTransport";
+import { SPAWN_ADMISSION_MS } from "./controlRequest";
 import { CONTROL_REQUEST_HEADER, CONTROL_RECOVERY_PATH, controlRequestId, type ControlEvidence } from "./controlEvidence";
 import { keepReportPicturesSoon } from "@/lib/reportMedia/paths";
 import { AsyncResource } from "node:async_hooks";
@@ -131,7 +132,7 @@ import { callerConversationId as capabilityConversationId, internalServiceHeader
 import { readVisualCall } from "@/lib/visual/tool";
 import { VIEWER_SPAWN_CAPABILITY_ENV, VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { currentMcpHttpCaller, resolveMcpCallerValue, runWithMcpCallerResolution } from "./callerContext";
-import { mcpPageCursorCaller } from "./pageCursors";
+import { mcpPageCursorCaller, mcpPageCursorStore } from "./pageCursors";
 import { withNativeRelayHandoff } from "@/lib/orchestrator/nativeRelayHandoff";
 import { attentionCallerAuthority, processAncestry, type AttentionCallerAuthority, type AttentionCallerSources } from "@/lib/attention/callerAuthority";
 import { UNREAD_FRAME_RECT } from "@/lib/attention/frames";
@@ -193,6 +194,7 @@ import { renderPlain, type TaskChanges } from "@/lib/bridge/reportRender";
 import { SEAT_SECTION_IDS, type SeatSectionId } from "@/lib/bridge/reportWords";
 import { deployTaskChanges, projectSnapshots } from "@/lib/bridge/taskChanges";
 import { renderTelegram, type PullRequestLookup } from "@/lib/bridge/telegramReport";
+import { ownerPrivateReportSubject } from "@/lib/bridge/reportSubject";
 import { projectDisplayName } from "@/lib/displayNames";
 import { agentMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import { orchestratorRelayPayload, resolveOrchestratorRelay } from "@/lib/orchestrator/relay";
@@ -200,9 +202,10 @@ import { claudeMessageProvenance } from "@/lib/runtime/claudeMessageProvenance";
 import { agentRecordAuthors, agentRecordPartAuthors, type AgentRecordAuthor } from "@/lib/runtime/agentRecordAuthors";
 import { forgeCacheView } from "@/lib/forge/cache";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
+import { translate as translateMessage } from "@/lib/i18n/core";
 import { languageMismatchWarning } from "@/lib/i18n/proseLanguage";
 import { legatusDecisionsEnabled, operatorLocale, operatorTimeZone, withLegatusDecisionSetting } from "@/lib/operator/settings";
-import { canonicalProject, projectAliasSnapshot, recordedProjectRemote, recordedProjectRemotes } from "@/lib/projects/aliases";
+import { canonicalProject, projectAliasKeys, projectAliasSnapshot, recordedProjectRemote, recordedProjectRemotes } from "@/lib/projects/aliases";
 import { projectIdentityFromRemote } from "@/lib/projects/identity";
 import { canonicalSensitiveText } from "@/lib/privacy/canonicalText";
 import {
@@ -228,7 +231,7 @@ import { deputiesForSeatIn, productionDeputyPrincipal, readDeputies, spawnParent
 import { beginSeatDeployment, forgetSeatDeploymentRequest, recordSeatDeployment, seatDeploymentForRequestKey, type SeatDeploymentRecord } from "@/lib/orchestrator/seatDeployments";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { launchHoldRefusal } from "@/lib/selfUpdate/launchHold";
-import { checkoutDeploymentByIdempotencyKey } from "@/lib/selfUpdate/deployments";
+import { checkoutDeploymentByIdempotencyKey, closeDeploymentWork } from "@/lib/selfUpdate/deployments";
 import { statePath } from "@/lib/configDir";
 import { readStateCollectionRevisions } from "@/lib/state/sqliteStateStore";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
@@ -332,6 +335,7 @@ import { validateSnapshotRequest } from "@/lib/view/validation";
 
 import {
   requestDigest,
+  SqliteMcpReceiptStore,
   McpDispatchNotExecutedError,
   McpDispatchUncertainError,
   McpPrototypePublicationPendingError,
@@ -695,7 +699,7 @@ async function postViewerControl(
       code: "deploy_not_admitted", outcome: "not-executed", evidence: "not-admitted", retryable: false, nextAction: "new-request-permitted",
     });
   }
-  if (deployment && ["deploy_not_green", "deploy_attempt_superseded"].includes(String(result.code)) && result.outcome === "not-executed" && response.status === 409) {
+  if (deployment && ["deploy_not_green", "deploy_attempt_superseded", "deploy_admission_timeout"].includes(String(result.code)) && result.outcome === "not-executed" && response.status === 409) {
     throw new McpUnadmittedRefusal(controlFailureMessage(response.status, result.error), {
       code: result.code, retryable: true, ...(result.green ? { green: result.green } : {}),
     });
@@ -1219,6 +1223,8 @@ export interface ViewerMcpDomainDependencies {
   /** Server-derived predecessor identities of the caller's active project seat.
       The caller cannot supply this lineage. */
   recoveryPredecessors?(project: string, conversationId: string): readonly string[];
+  spawnAdmissionRegistry?(): AgentRegistry;
+  spawnAdmissionNow?(): number;
   /** #1582: read one request-bound spawn admission fence. */
   readSpawnAdmissionFence?(clientAttemptId: string): SpawnAdmissionFence | null;
   /** #2518: files an approved bug report. Absent means production, which
@@ -1692,6 +1698,7 @@ export const productionDomainDependencies: ViewerMcpDomainDependencies = {
     return curatorRecoveryGuard(conversationId ?? "");
   },
   readSpawnAdmissionFence,
+  spawnAdmissionRegistry: agentRegistry,
   validateSpawnAdmission: (body, context) => productionViewerControlDependencies().post(
     "/api/spawn/validate",
     body,
@@ -2023,6 +2030,9 @@ async function spawnAgent(args: McpToolArgs, control: ViewerControlDependencies,
       );
     }
   }
+  if (context?.binding?.spawnRegistry && context.binding.spawnRegistry !== (dependencies?.spawnAdmissionRegistry ?? agentRegistry)().spawnAdmissionIdentity()) {
+    throw new McpUnadmittedRefusal("The launch registry changed before dispatch.", { retryable: true });
+  }
   const launcher = mcpSpawnLauncher(dependencies);
   const result = await dispatchControl(control)("/api/spawn", spawnDispatchBody(args, clientAttemptId, launcher, deployerLauncher), {
     ...spawnControlHeaders(), ...(autonomous ? { [VIEWER_AUTONOMOUS_SPAWN_HEADER]: "1" } : {}),
@@ -2227,7 +2237,9 @@ function progressWithAges(progress: DeliveryProgressRecord, now: number): Delive
   };
   const ageMs = since(progress.admittedAt);
   const waitingForMs = since(progress.phaseSince);
-  return { ...progress, ...(ageMs !== undefined ? { ageMs } : {}), ...(waitingForMs !== undefined ? { waitingForMs } : {}) };
+  const detail = progress.waitReason === "awaiting-orchestrator"
+    ? translateMessage(operatorLocale() ?? "en", "delivery.wait.awaiting-orchestrator") : progress.detail;
+  return { ...progress, detail, ...(ageMs !== undefined ? { ageMs } : {}), ...(waitingForMs !== undefined ? { waitingForMs } : {}) };
 }
 
 /**
@@ -4898,7 +4910,8 @@ async function bridgeReport(
     /* The voice relays the report whole; the body stays the display copy. */
     complete = rendered.complete;
     if (destination) {
-      telegramCopy = { chat: destination.chat, html: renderTelegram(rendered.cut, knownPullRequests(project!)), ...(destination.topicId ? { topicId: destination.topicId } : {}) };
+      const subject = await ownerPrivateReportSubject(destination.chat, { project: project!, class: reportClass, body: storedBody, complete, key, covers }, locale);
+      telegramCopy = { chat: destination.chat, html: renderTelegram(rendered.cut, knownPullRequests(project!), subject), ...(destination.topicId ? { topicId: destination.topicId } : {}) };
     }
   } else {
     /* The visible attribution is SERVER-composed and leads the body, so
@@ -5528,7 +5541,7 @@ async function namedLaunchProject(args: McpToolArgs, dependencies: ViewerMcpDoma
     A later display-name change cannot invalidate an existing launch receipt. */
 function launchRecoveryBinding(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, field: "cwd" | "repoDir"): McpRequestBindingInput {
   const directory = field === "cwd" ? spawnCwd(args) : path.resolve(required(args, field));
-  const caller = recoveryCaller(dependencies);
+  const caller = field === "cwd" ? spawnCaller(dependencies) : recoveryCaller(dependencies);
   if (field === "cwd" && caller.kind === "unidentified") requireMcpDeployerCaller(args, projectForCwd(directory), dependencies);
   return {
     caller,
@@ -6372,6 +6385,15 @@ function plannedStagesAnswer(rows: ReadonlySet<string>, project: string | null, 
   } catch (error) {
     return { plannedStages: null, plannedStagesError: error instanceof Error ? error.message : String(error) };
   }
+}
+
+function deploymentWorkWriter(dependencies: ViewerMcpDomainDependencies) {
+  const caller = attributionOf(dependencies);
+  if (caller.kind === "gateway") return { kind: "operator" as const, conversationId: caller.conversationId };
+  const authority = viewerSeatAuthority(dependencies);
+  if (!authority.ok) throw new McpToolRefusal("Only the Delegatus project seat or operator can close deployment work",
+    { code: "deployment_work_refused", reason: authority.reason, retryable: false });
+  return { kind: "seat" as const, conversationId: authority.seat.conversationId };
 }
 
 /**
@@ -9471,6 +9493,83 @@ function recoveryCaller(
   };
 }
 
+function spawnCaller(dependencies: ViewerMcpDomainDependencies): McpRequestCaller {
+  const caller = recoveryCaller(dependencies);
+  if (!caller.conversationId || !caller.project) return caller;
+  const seat = orchestratorSeatSlotFor(caller.project).active;
+  if (seat?.conversationId !== caller.conversationId || seat.project !== caller.project) return caller;
+  const seats = dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources(), caller.conversationId);
+  return seats.some(active => active.conversationId === caller.conversationId && active.project === caller.project)
+    ? { ...caller, seatEpoch: seat.seatEpoch } : caller;
+}
+
+function spawnRotation(projects: readonly string[]) {
+  const record = rotationRecordOrUnknown();
+  if (!record || projects.length === 1) return record;
+  const keys = new Set(projects);
+  return { ...record, revocations: record.revocations.map(row =>
+    keys.has(row.project) ? { ...row, project: projects[0]! } : row) };
+}
+
+/** A conversation can make calls before taking a seat or after leaving it.
+ * Older bindings need a dated tenure. New ones carry the actual seat epoch. */
+function mayRecoverSpawn(binding: McpRequestBinding, caller: McpRequestCaller,
+  projects = caller.project ? projectAliasKeys(caller.project) : [], record = spawnRotation(projects)): boolean {
+  const previous = binding.caller;
+  if (!caller.seatEpoch || !caller.project || !caller.conversationId || caller.project !== projects[0]
+    || !previous.project || !projects.includes(previous.project) || !previous.conversationId || previous.kind !== caller.kind
+    || !binding.target.project || !projects.includes(binding.target.project)) return false;
+  if (!record || rotationSuccessorOf(previous.conversationId, record)?.conversationId !== caller.conversationId) return false;
+  const at = Date.parse(binding.claimedAt);
+  return record.revocations.some(row => row.project === caller.project && row.conversationId === previous.conversationId
+    && (previous.seatEpoch ? row.seatEpoch === previous.seatEpoch
+      : !!row.activatedAt && Date.parse(row.activatedAt) <= at && at < Date.parse(row.revokedAt)));
+}
+
+function listUnknownLaunchClaims(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, context?: McpToolCallContext) {
+  const current = () => runWithMcpCallerResolution(() => spawnCaller(dependencies));
+  const caller = current();
+  const refused = () => new McpToolRefusal("launch claims require the current project seat", { code: "recovery_not_permitted" });
+  if (!caller.seatEpoch || !caller.project || !caller.conversationId || args.project !== undefined && args.project !== caller.project) throw refused();
+  const limit = Math.max(1, Math.min(25, Math.floor(Number(args.limit) || 10)));
+  const projects = projectAliasKeys(caller.project);
+  const scope = crypto.createHash("sha256").update(JSON.stringify(["list_unknown_launch_claims", caller, limit, projects])).digest("hex");
+  const assert = () => { if (JSON.stringify(current()) !== JSON.stringify(caller)) throw refused(); };
+  retainResponseAuthority(context ?? {}, assert);
+  const cursors = mcpPageCursorStore();
+  const position = args.cursor === undefined ? "[0,0]" : cursors.resolve(args.cursor, scope);
+  if (position === null) throw new McpToolRefusal("launch claim cursor expired or changed", { code: "cursor_reset" });
+  let [index, after] = JSON.parse(position) as [number, number];
+  const store = new SqliteMcpReceiptStore(statePath("mcp-receipts.sqlite"), { preparedOnly: true, busyTimeoutMs: 0 });
+  try {
+    const record = spawnRotation(projects);
+    const items = [];
+    // One indexed range per alias. Bound both seeks and candidates even
+    // when the page contains only private calls from before seat activation.
+    let remaining = limit, bytes = 0;
+    pages: for (let seeks = 0; index < projects.length && remaining && seeks < 25; seeks++) {
+      const rows = store.openSeatSpawns(projects[index]!, after, remaining);
+      for (const { binding, stage, sequence } of rows) {
+        const own = binding.caller.conversationId === caller.conversationId && binding.caller.kind === caller.kind
+          && binding.caller.seatEpoch === caller.seatEpoch && binding.target.project && projects.includes(binding.target.project);
+        if (own || mayRecoverSpawn(binding, caller, projects, record)) {
+          const item = { clientRequestId: binding.clientRequestId, stage, claimedAt: binding.claimedAt,
+            settleAfter: new Date(Date.parse(binding.claimedAt) + SPAWN_ADMISSION_MS).toISOString() };
+          const size = Buffer.byteLength(JSON.stringify(item));
+          if (items.length && bytes + size > 12_000) break pages;
+          bytes += size;
+          items.push(item);
+        }
+        after = sequence;
+        remaining--;
+      }
+      if (remaining) { index++; after = 0; }
+    }
+    assert();
+    return { items, nextCursor: index < projects.length ? cursors.issue(scope, JSON.stringify([index, after])) : null };
+  } finally { store.close(); }
+}
+
 function spawnCwd(args: McpToolArgs): string {
   const raw = text(args.cwd);
   if (!raw) throw new Error("cwd is required");
@@ -9577,7 +9676,9 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
   if (link) assertLinkedSeatRecipient(args);
   // An owner quote crosses a link without operator authority; the run that
   // built this handoff must still hold the owner tier.
-  if (!seat && owner && link && !handoff?.linkedText) {
+  // One captured turn yields the words for the project resolved above.
+  const words = owner && project ? handoff?.forProject?.(project) ?? handoff : handoff;
+  if (!seat && owner && link && !words?.linkedText) {
     throw new McpToolRefusal("only a live owner-tier relay run may relay the owner's request over a link", { code: "orchestrator_relay_refused", retryable: false });
   }
   return {
@@ -9586,7 +9687,7 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
     target: { project, identity: link ? `machine:${link.install}` : project ? orchestratorSeatFor(project).active?.conversationId ?? null : null },
     // A linked installation is the same operator's: a seat's message leaves as written.
     // An owner relay over a link freezes the exact words the Viewer queues.
-    sendPayload: seat ? orchestratorRelayPayload(message, seat) : owner && link ? { ...owner, text: handoff!.linkedText! } : owner ?? {
+    sendPayload: seat ? orchestratorRelayPayload(message, seat) : owner && link ? { ...owner, text: words!.linkedText! } : (owner && words?.payload) ?? {
       text: message, origin: { kind: "agent", role: "gateway", conversationId: attribution.conversationId! },
     },
     // Separate from direct send: equal client keys on different tools are
@@ -9866,7 +9967,7 @@ function spawnTargetProject(args: McpToolArgs, cwd: string): string | null {
 async function bindSpawn(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): Promise<McpRequestBindingInput> {
   args = await namedLaunchProject(args, dependencies, "cwd");
   const cwd = spawnCwd(args);
-  const caller = recoveryCaller(dependencies);
+  const caller = spawnCaller(dependencies);
   const project = spawnTargetProject(args, cwd);
   // An unidentified caller cannot own a receipt. Keep the deployer's refusal
   // before lookup; identified owners are checked again only for fresh work.
@@ -9874,8 +9975,13 @@ async function bindSpawn(args: McpToolArgs, dependencies: ViewerMcpDomainDepende
   refuseCrossProjectFromSeat("spawn_agent", () => project, args, dependencies);
   const taskError = spawnTaskProjectError(args.taskId, cwd, dependencies.loadTasks);
   if (taskError) throw new McpToolRefusal(taskError, { code: "invalid_request", status: 400 });
+  const spawnRegistry = (dependencies.spawnAdmissionRegistry ?? agentRegistry)().spawnAdmissionIdentity();
+  if (!spawnRegistry) throw new McpUnadmittedRefusal("Launch recovery requires a prepared SQLite registry. No launch was requested.", {
+    code: "spawn_admission_unavailable", retryable: true,
+  });
   return {
     caller,
+    spawnRegistry,
     target: { project, identity: cwd },
     downstreamKey: `mcp_spawn_${crypto.createHash("sha256").update(requestId(args)).digest("hex")}`,
   };
@@ -10061,11 +10167,10 @@ async function recoverSend(
 
 async function recoverSpawn(
   binding: McpRequestBinding,
-  legacy: boolean,
   dependencies: ViewerMcpDomainDependencies,
-  args?: McpToolArgs,
-  context?: McpToolCallContext,
+  options: Parameters<McpRecoverableTool["recover"]>[1],
 ): Promise<McpRecoveryEvidence> {
+  const { legacy, args, context, fenceAdmission = true, inheritedSpawn } = options;
   const key = legacy ? spawnAttemptId(binding.clientRequestId) : binding.downstreamKey;
   const unknown = (reason = RECOVERY_ABSENT_REASON): McpRecoveryEvidence => ({
     outcome: "unknown",
@@ -10088,8 +10193,46 @@ async function recoverSpawn(
     return { outcome: "unknown", evidence: "spawn-receipt", reason: `the launch record could not be read: ${error instanceof Error ? error.message : String(error)}`, ids: {} };
   }
   let receipts = registryRowsMatching(snapshot, "receipts", "clientAttemptId", key);
+  // A restored MCP snapshot may say claimed even after reservation. A
+  // pre-upgrade claim can be fenced against the current registry under its
+  // original key. New claims additionally require the original registry file.
+  if (!receipts.length && !legacy && (binding.spawnRegistry || options.spawnClaim)) {
+    const registry = (dependencies.spawnAdmissionRegistry ?? agentRegistry)();
+    const dispatch = controlRequestId(binding, "/api/spawn");
+    const identity = binding.spawnRegistry ?? registry.spawnAdmissionIdentity();
+    if (!identity) return unknown("launch admission fencing is unavailable");
+    const now = dependencies.spawnAdmissionNow?.() ?? Date.now();
+    let decision;
+    if (fenceAdmission && (options.spawnClaim === "abandoned" || now >= Date.parse(binding.claimedAt) + SPAWN_ADMISSION_MS)) {
+      const deadline = Math.min(context?.deadlineAt ?? Infinity, Date.now() + 4_000);
+      const closed = await registry.closeSpawnAdmission(key, dispatch, identity, deadline, () => {
+        context?.signal?.throwIfAborted();
+        context?.assertCaller?.();
+      });
+      if (closed.receipt) receipts = [closed.receipt];
+      else if (closed.decision.launch === null && closed.decision.conversation === null) {
+        return { outcome: "not-executed", evidence: "spawn-admission-fence",
+          reason: "launch admission closed before reservation", ids: {} };
+      } else decision = closed.decision;
+    }
+    // A prior acceptance forbids negative settlement. Its positive decision
+    // remains readable even after the full launch receipt has been removed.
+    if (!receipts.length) {
+      decision ??= registry.spawnAdmissionDecision(key);
+      if (decision && decision.dispatch !== dispatch) return {
+        ...unknown("the retained admission belongs to another request"), ownership: "unknown",
+      };
+      if (decision?.launch && decision.conversation) return {
+        outcome: "accepted", evidence: "spawn-receipt", reason: "retained launch reservation",
+        ids: { launchId: decision.launch, conversationId: decision.conversation },
+      };
+    }
+  }
   if (receipts.length === 0) {
     if (legacy || !args) return unknown();
+    // A successor cannot reconstruct the predecessor's launcher attribution.
+    // Only the original dispatch may probe role validation before expiry.
+    if (options.spawnClaim || inheritedSpawn || !fenceAdmission) return unknown();
     let body: Record<string, unknown>;
     let unstampedDigest: string | undefined;
     let launcherRefused = false;
@@ -10172,7 +10315,7 @@ async function recoverSpawn(
   if (binding.caller.kind === "unidentified") {
     return refused("caller authority is unavailable; restore the caller's MCP registration before inspecting this original launch. No redispatch is permitted");
   }
-  const ownerContradicts = (dispatchId !== undefined && dispatchId !== controlRequestId(binding, "/api/spawn"))
+  const ownerContradicts = ((binding.spawnRegistry !== undefined || dispatchId !== undefined) && dispatchId !== controlRequestId(binding, "/api/spawn"))
     || (launcher ? launcher !== binding.caller.conversationId
       : dispatchId === undefined && receipt.parentConversationId !== null && receipt.parentConversationId !== callerParent);
   if (ownerContradicts) {
@@ -10295,13 +10438,15 @@ export function viewerMcpRecoverableTools(
     },
     spawn_agent: {
       bind: (args) => bindSpawn(args, domainDependencies),
-      currentCaller: () => recoveryCaller(domainDependencies, true),
+      currentCaller: () => runWithMcpCallerResolution(() => spawnCaller(domainDependencies)),
+      canonicalSpawnProject: canonicalProject,
+      mayRecoverSpawn,
       bindForRecovery: (args) => launchRecoveryBinding(args, domainDependencies, "cwd"),
       authorizeClaim: (args, binding) => {
         requireMcpDeployerCaller(args, binding.target.project, domainDependencies);
         requireMcpDeployerConfirmation(args);
       },
-      recover: (binding, options) => recoverSpawn(binding, options.legacy, domainDependencies, options.args, options.context),
+      recover: (binding, options) => recoverSpawn(binding, domainDependencies, options),
     },
     send_message_to_orchestrator: {
       currentCaller: () => recoveryCaller(domainDependencies, true),
@@ -10427,6 +10572,7 @@ export function viewerMcpBindings(
         return `agent-browser:${access.project}:${access.workspaceId}:${access.memberId}`;
       },
     }),
+    list_unknown_launch_claims: async (args, context) => listUnknownLaunchClaims(args, domainDependencies, context),
     spawn_agent: (args, context) => spawnAgent(args, viewerControlForCall(controlDependencies, context), context, domainDependencies),
     send_message: (args, context) => sendMessage(args, viewerControlForCall(controlDependencies, context), domainDependencies, context),
     message_receipt: (args, context) => messageReceipt(args, viewerControlForCall(controlDependencies, context)),
@@ -10587,6 +10733,29 @@ export function viewerMcpBindings(
     ),
     conversation_deliverability: (args) => Promise.resolve(conversationDeliverability(args, domainDependencies)),
     conversation_messages: reads.conversation_messages,
+    close_deployment_work: Object.assign(
+      async (args: McpToolArgs, context?: McpToolCallContext) => {
+        const writer = deploymentWorkWriter(domainDependencies);
+        const result = closeDeploymentWork(statePath("self-update"), {
+          deploymentId: required(args, "deploymentId"), rowId: required(args, "rowId"),
+          reason: hardenedRedact(required(args, "reason")), clientRequestId: requestId(args), writer,
+        }, context?.assertCaller);
+        if ("error" in result) throw new McpToolRefusal(result.error, { code: "deployment_work_refused", retryable: false });
+        return result;
+      },
+      {
+        authorizeReceipt: () => {
+          const writer = deploymentWorkWriter(domainDependencies);
+          return () => {
+            const current = runWithMcpCallerResolution(() => deploymentWorkWriter(domainDependencies));
+            if (current.kind !== writer.kind || current.conversationId !== writer.conversationId) {
+              throw new McpToolRefusal("Deployment work caller changed", { code: "deployment_work_refused", retryable: false });
+            }
+          };
+        },
+        receiptScope: async () => JSON.stringify(deploymentWorkWriter(domainDependencies)),
+      },
+    ),
     deploy_exact_sha: Object.assign(
       (args: McpToolArgs, context?: McpToolCallContext) => deployExactSha(args, viewerControlForCall(controlDependencies, context), domainDependencies, context),
       {

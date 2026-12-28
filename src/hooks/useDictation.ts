@@ -187,7 +187,8 @@ interface LiveSession {
 }
 
 export interface UseDictationOptions {
-  onError: (message: string) => void;
+  /** A temporary error lasts until the saved recording has its own notice. */
+  onError: (message: string, until?: Promise<boolean>) => void;
   /** Receives a transcript no stop() call was waiting for. The cap auto-stop
       fires with no pending resolver; without this handler that recording's
       text would be silently dropped. Composers return the insertion offset
@@ -261,7 +262,7 @@ export interface UseDictationResult {
    * OpenAI drain their final words under a deadline. An incomplete result returns null
    * and reports an error, so voice send keeps the draft for review.
    */
-  stop: () => Promise<string | null>;
+  stop: (intent?: "send") => Promise<string | null>;
   discard: () => void;
 }
 
@@ -310,7 +311,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
   const liveRef = useRef<LiveSession | null>(null);
   const captureRef = useRef<DictationSession | null>(null);
   const traceRef = useRef<DictationTrace | null>(null);
-  const stopWaitersRef = useRef<Array<(text: string | null) => void>>([]);
+  const stopWaitersRef = useRef<Array<{ resolve: (text: string | null) => void; intent?: "send" }>>([]);
   const discardRef = useRef(false);
   const timerRef = useRef<number | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -516,7 +517,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
     setStoredList(list => list.filter(item => item.id !== id));
   };
 
-  const retry = async (notice: StoredDictation | undefined) => {
+  const retry = async (notice: StoredDictation | undefined, sendRefused = false) => {
     const store = dictationAudioStore();
     if (!notice || !store || retryingRef.current) return;
     retryingRef.current = true;
@@ -528,7 +529,11 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
         setStoredList(list => list.map(item => item.id === notice.id ? { ...item, message: t("dictation.readFailed") } : item));
         return;
       }
-      if (!loaded) { forgetNotice(notice.id); return; }
+      if (!loaded) {
+        forgetNotice(notice.id);
+        if (sendRefused) callbacksRef.current.onError(t("dictation.failed"));
+        return;
+      }
       const text = await transcribeStoredAudio(loaded.pcm, loaded.meta.sampleRate, loaded.meta.language);
       if (!mountedRef.current || callbacksRef.current.scope !== scope) return;
       if (typeof text !== "string") {
@@ -540,6 +545,8 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
       if (recovered) recovered(text, loaded.meta.shownText, notice.id);
       else callbacksRef.current.onUnclaimedText(text);
       forgetNotice(notice.id);
+      // Inserting the recovered words clears the status. Explain the refused Send afterwards.
+      if (sendRefused) callbacksRef.current.onError(t("dictation.recoveredUnsent"));
       await store.remove(notice.id);
     } finally {
       retryingRef.current = false;
@@ -789,7 +796,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
           if (owned) recordingRef.current = null;
           if (discardRef.current || !mountedRef.current) {
             if (owned && discardRef.current && mountedRef.current) void store.remove(recording);
-            waiters.forEach(resolve => resolve(null));
+            waiters.forEach(({ resolve }) => resolve(null));
             return;
           }
           if (text !== null) {
@@ -797,8 +804,8 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
             if (issue === "buffer") {
               if (text) onUnclaimedText(text);
               onError(t("dictation.bufferLimit"));
-              waiters.forEach(resolve => resolve(null));
-            } else if (waiters.length) waiters.forEach((resolve, index) => resolve(index === 0 ? text : null));
+              waiters.forEach(({ resolve }) => resolve(null));
+            } else if (waiters.length) waiters.forEach(({ resolve }, index) => resolve(index === 0 ? text : null));
             else if (text) onUnclaimedText(text);
             return;
           }
@@ -806,19 +813,23 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
              the field, the audio stays in this browser for a retry, and the notice says so. */
           const shownStart = shown ? onUnclaimedText(shown) ?? undefined : undefined;
           if (shown) onPendingText?.(recording, shown, shownStart);
-          waiters.forEach(resolve => resolve(null));
+          const sendRefused = waiters.some(waiter => waiter.intent === "send");
+          waiters.forEach(({ resolve }) => resolve(null));
           if (!owned || !unrecognized) {
             if (owned) void store.remove(recording);
             onError(lostMessage(unrecognized, Boolean(shown), false, failure));
             return;
           }
-          void store.fail(recording, shown, "failed", shownStart).then(saved => {
+          const saving = store.fail(recording, shown, "failed", shownStart);
+          // A slow store must not delay the explanation or claim the audio is already safe.
+          onError(failure === undefined ? t("dictation.failed") : batchReason(failure), saving);
+          void saving.then(saved => {
             if (!mountedRef.current || callbacksRef.current.scope !== scope) return;
             if (!saved) { void store.remove(recording); callbacksRef.current.onError(lostMessage(unrecognized, Boolean(shown), false, failure)); return; }
             // The write receipt is enough to offer this recording, even if a list read would fail.
             const notice = { id: recording, scope, message: lostMessage(unrecognized, Boolean(shown), true, failure) };
             setStoredList(list => [notice, ...list.filter(item => item.id !== recording)]);
-            if (issue === "stored") void retry(notice);
+            if (issue === "stored") void retry(notice, sendRefused);
           });
         },
       }, prepared.ctx, worklet);
@@ -892,13 +903,13 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
     }
   };
 
-  const stop = (): Promise<string | null> => {
+  const stop = (intent?: "send"): Promise<string | null> => {
     return new Promise((resolve) => {
       const trace = traceRef.current;
       if (trace && trace.stoppedAt === null) { trace.stoppedAt = Date.now(); publishDictationTrace(trace); }
       const capture = captureRef.current;
       if (capture) {
-        stopWaitersRef.current.push(resolve);
+        stopWaitersRef.current.push({ resolve, intent });
         capture.stop();
         return;
       }
@@ -910,6 +921,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
         finishLive(live);
         return;
       }
+      if (intent === "send") onError(t("dictation.failed"));
       resolve(null);
     });
   };

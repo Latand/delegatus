@@ -24,7 +24,7 @@ const STOP_PHRASES: ReadonlyArray<readonly [LaneStopKind, RegExp]> = [
   /* `git.ts` commitPipelineStage, and its recovery's refusal of a read-only stage's commit. */
   ["commit", /committing the passed stage|stage \S+ created a commit/i],
   /* The engine's publication park (`publicationParkDetail`). */
-  ["publish", /publishing the passed stage/i],
+  ["publish", /publishing the (?:passed|skipped) stage/i],
   /* `projectBindings.ts`: an exhausted or empty binding. */
   ["capacity", /no allowed \S+ account (has capacity|is available)/i],
   ["auth", /requires authentication|authentication check failed/i],

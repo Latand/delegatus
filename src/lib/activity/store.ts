@@ -495,12 +495,13 @@ export class ActivityStore {
     return changed;
   }
 
-  /** A host's turns that overlap [start, end]. */
+  /** A host's turns that overlap [start, end], by start. Ordering them in
+      SQLite carries every selected column through the sorter's temporary files. */
   turns(host: string, start: number, end: number): StoredTurn[] {
     return this.db.query<TurnRow, [string, number, number]>(
       `SELECT key, version, conversation, project, engine, role, pipeline, stage, start, "end" FROM activity_turns
-       WHERE host = ? AND "end" >= ? AND start <= ? ORDER BY start`,
-    ).all(host, start, end).map(storedTurn);
+       WHERE host = ? AND "end" >= ? AND start <= ?`,
+    ).all(host, start, end).sort((left, right) => left.start - right.start).map(storedTurn);
   }
 
   /** This host's turns written after `version`, oldest write first. */

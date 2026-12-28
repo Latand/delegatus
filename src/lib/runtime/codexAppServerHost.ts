@@ -1,3 +1,4 @@
+import { cleanCodexArgs, openCleanCodexHome, type CleanCodexHome } from "@/lib/agent/cleanCodexHome";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { meaningfulModelProgress, TurnSilence, TURN_SILENCE_REASON, type CodexSilenceReceipt, type TurnSilenceOptions } from "./turnSilence";
 import { clearEngineHostText, createEngineHostLedgerProjection } from "./engineHostEvents";
@@ -262,6 +263,7 @@ export interface CodexAppServerHostOptions {
   launchedWorker?: LaunchedWorker | null;
   /** No automatic memory: no shared-memory hook and Codex's memories feature off. */
   cleanMemory?: boolean;
+  startContext?: import("@/lib/agent/startContext").StartContext;
   omitSkillsInstructions?: boolean;
   /** The verified owner guest worker can only relay to its project seat. */
   ownerRelayHandoffOnly?: boolean;
@@ -1513,6 +1515,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private failureCleanupTimer: ReturnType<typeof setTimeout> | null = null;
   private releasePromise: Promise<void> | null = null;
   private releaseFenceExit?: () => Promise<void> | undefined;
+  private cleanHome?: CleanCodexHome;
   private releaseCleanup: (() => void) | null;
   private openingAuthority: (() => void) | undefined;
   private writerFence: (() => boolean) | null = null;
@@ -1638,6 +1641,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   }
 
   private static async openWithCliGuard(options: CodexAppServerHostOptions, threadId: string | null): Promise<CodexAppServerHost> {
+    const clean = options.startContext?.clean === true;
+    if (clean) options = { ...options, cleanMemory: true, omitSkillsInstructions: true, plugins: [] };
     let memoryHook: ReturnType<typeof installCodexMemoryHook> = null;
     try { if (!options.socketOwner && options.codexHome && !options.cleanMemory) memoryHook = installCodexMemoryHook(options.codexHome, options.env ?? process.env); }
     catch { /* optional memory must never stop a launch */ }
@@ -1679,7 +1684,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       ...(videoApp ? codexVideoAppArgs() : []),
       ...cleanupArgs,
       ...(memoryHook ? codexMemoryHookArgs(memoryHook, (toolPolicy?.config ?? codexProcessCleanupConfig(options.codexHome)).hooks.state) : []),
-      ...(options.fileAuthCredentials ? ["-c", "cli_auth_credentials_store=file"] : []),
+      ...(clean ? cleanCodexArgs(options.startContext!.repository) : options.fileAuthCredentials ? ["-c", "cli_auth_credentials_store=file"] : []),
       ...(options.permissionProfile && options.permissionProfileConfig
         ? [
           "-c", `default_permissions=${JSON.stringify(options.permissionProfile)}`,
@@ -1722,7 +1727,13 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       delete childEnv[GATE_CHECK_ROOT_IDENTITY_ENV];
     }
     let child: CodexTransport;
+    let cleanHome: CleanCodexHome | undefined;
     try {
+      if (clean) {
+        if (!options.codexHome) throw Error("A clean Codex launch requires an account home");
+        cleanHome = await openCleanCodexHome(options.codexHome);
+        childEnv.CODEX_HOME = cleanHome.home;
+      }
       options.assertCurrent?.();
       const spawnOptions = { cwd: options.cwd, env: childEnv, detached: true };
       child = options.socketOwner
@@ -1734,10 +1745,12 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
           : await spawnManagedEngine(binary, args, spawnOptions, options.memoryCell, options.spawnProcess, options.env ?? process.env, undefined, options.assertCurrent);
       if (options.socketOwner && child.pid) options.memoryCell?.attach(child.pid);
     } catch (error) {
+      cleanHome?.close();
       options.releaseCleanup?.();
       throw error;
     }
     const provisional = new CodexAppServerHost(child, { threadId: threadId ?? "pending", path: null }, options);
+    provisional.cleanHome = cleanHome;
     provisional.videoAppLaunched = videoApp;
     // A reconnected process keeps the environment it was started with, which
     // the durable grant bounds and this run's check cannot change.
@@ -1805,6 +1818,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         options.omitSkillsInstructions === true,
         options.env?.[MCP_INITIALIZE_DEADLINE_ENV],
       );
+      if (clean && !options.startContext!.repository) config.project_doc_max_bytes = 0;
       if (approvalReviewer !== null) config.approvals_reviewer = approvalReviewer;
       const viewer = record(record(config.mcp_servers)?.viewer);
       provisional.viewerMcpTransport = viewer?.enabled === true
@@ -1839,11 +1853,11 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
          the model only what changed, so there the line goes into its history
          below, where the next turn reads it. An engine too old to take a
          history item still gets the instructions. */
-      const learnedInstructions = options.cleanMemory ? undefined : options.developerInstructions;
-      const noticeIntoHistory = !options.socketOwner && telegram.unavailable && Boolean(threadId) && provisional.supportsNativeHistory() && !learnedInstructions;
+      const learnedInstructions = options.cleanMemory && !clean ? undefined : options.developerInstructions;
+      const noticeIntoHistory = !clean && !options.socketOwner && telegram.unavailable && Boolean(threadId) && provisional.supportsNativeHistory() && !learnedInstructions;
       /* The thread parameter replaces the account's own developer
          instructions; keep those before this run's learned rules and notice. */
-      const runInstructions = learnedInstructions || options.runtimeInstructions || telegram.unavailable && !noticeIntoHistory
+      const runInstructions = clean ? { developerInstructions: learnedInstructions ?? "" } : learnedInstructions || options.runtimeInstructions || telegram.unavailable && !noticeIntoHistory
         ? {
           developerInstructions: [
             typeof configRead.config?.developer_instructions === "string" ? configRead.config.developer_instructions.trim() : "",
@@ -1860,6 +1874,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       const reconnectConfig = {
         ...(typeof record(registeredViewer)?.command === "string" && viewer ? { mcp_servers: { viewer } } : {}),
         ...(options.omitSkillsInstructions ? { skills: config.skills } : {}),
+        ...(clean && !options.startContext!.repository ? { project_doc_max_bytes: 0 } : {}),
       };
       const result = threadId
         ? await provisional.resumeThreadTolerantly(options.socketOwner ? { threadId, ...(Object.keys(reconnectConfig).length ? { config: reconnectConfig } : {}) } : {
@@ -3843,6 +3858,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     this.gateCheckAbort.abort();
     this.writerFence = () => false;
     this.stateListeners.clear();
+    this.cleanHome?.close();
     this.child.disconnect();
     this.nativeQueue?.queue.dispose();
     this.clearVoiceStreamTimers();
@@ -4014,6 +4030,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     if (this.ledgerFailed || !this.eventLedgerRestored) this.notifyStateListeners();
     this.closeSubscribers();
     this.memoryCell?.close();
+    this.cleanHome?.close();
     const cleanup = this.releaseCleanup;
     this.releaseCleanup = null;
     cleanup?.();
@@ -5129,7 +5146,15 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         pending.reject(typeof error.code === "number" && Number.isInteger(error.code)
           ? new NativeQueueProtocolRefusal(error.code, message) : new Error(message));
       }
-      else pending.resolve(message.result);
+      else {
+        // Canonicalize start, resume and subsequent thread/read replies alike.
+        if (this.cleanHome) {
+          const result = record(message.result);
+          const thread = record(result?.thread) ?? result;
+          if (thread && typeof thread.path === "string") thread.path = this.cleanHome.transcript(thread.path);
+        }
+        pending.resolve(message.result);
+      }
       return;
     }
     if (!method) return this.fail(new Error("Codex app-server message has no method"));

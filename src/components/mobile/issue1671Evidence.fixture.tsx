@@ -21,12 +21,17 @@ import { writeProfile } from "@/components/runtimeProfile";
 import { ReceiptChip } from "@/components/runtime/ReceiptChip";
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
 import { Viewer } from "@/components/Viewer";
+import { ViewerStart } from "@/components/ViewerStart";
+import { resetFilesClientCacheForTests } from "@/hooks/useFiles";
+import { FILES_SNAPSHOT_VERSION, memoryFilesSnapshotStore } from "@/lib/client/filesSnapshotStore";
+import { FILES_AUTHORITY_HEADER, filesAuthorityStamp, SOLO_AUTHORITY } from "@/lib/filesAuthority";
+import { firstPhoneCards } from "./firstPhoneCards";
 import { refreshTeamView, setTeamViewForTests } from "@/components/team/teamClient";
 import { TeamPage } from "@/components/team/TeamPage";
 import { WorkspacePage } from "@/components/team/WorkspacePage";
 import { FIXTURE_WORKSPACE_IDS, workspacesFixture } from "@/components/team/workspacesEvidence.fixture";
 import { WORKSPACE_STORAGE_KEY } from "@/components/team/workspacesClient";
-import { setVoiceCompanionAdapterForTests } from "@/components/voiceCompanion/VoiceCompanionHost";
+import { holdCompanionDownloadForTests, setVoiceCompanionAdapterForTests } from "@/components/voiceCompanion/VoiceCompanionHost";
 import type { VoiceCompanionAdapter } from "@/lib/voiceCompanion/contract";
 import { sampleCallHistory } from "@/components/voiceCompanion/transcriptSample.fixture";
 import { scenarioScript } from "@/lib/voiceCompanion/scenarios";
@@ -189,6 +194,15 @@ const MENU_STATE = new URLSearchParams(location.search).get("menu-state");
    what the head and its words cover is measured over real rows. `history` opens as after a reload, with no call of
    its own and `sampleCallHistory`'s three retained calls, which the conversation panel's picker opens (GitHub #2975). */
 const VOICE_SCENE = new URLSearchParams(location.search).get("voice");
+if (VOICE_SCENE === "download") {
+  holdCompanionDownloadForTests(() => new Promise<void>((resolve, reject) => {
+    Object.assign(window, { finishVoice: (ok: boolean) => {
+      Reflect.deleteProperty(window, "finishVoice");
+      if (ok) resolve();
+      else reject(new Error("offline"));
+    } });
+  }));
+}
 const timerToastsWaiting = Array.from({ length: VOICE_SCENE === "timer-burst" ? 5 : 1 }, (_, index) => `vt_012345678${index}abcdef`);
 Object.assign(window, { timerToastsWaiting });
 const VOICE_LONG = new URLSearchParams(location.search).has("voice-long");
@@ -517,6 +531,8 @@ if (new URLSearchParams(location.search).get("reopen") === "manual") {
 
 const evidence = {
   presenceReplies: 0,
+  /* `?long-history`: every page of the running conversation's history that was read. */
+  historyReads: [] as Array<{ before: number; bytes: number }>,
   /* `?launch=1`: the spawn bodies the phone sent, and the switch that makes the scan carry the transcript. */
   spawns: [] as Array<Record<string, unknown>>,
   launchMaterialized: false,
@@ -677,6 +693,43 @@ const linkPath = `src/${"unbroken".repeat(10)}.tsx`;
 const MARKDOWN_LINKS_FEED = record(0, "assistant", [{ type: "text", text:
   `[${linkLabel}](https://example.invalid/review)\n\n${linkUrl}\n\n[${linkUrl}](${linkUrl})\n\n[${linkPath}](~/project/${linkPath}:42)`,
 }]) + "\n";
+/* `?long-history`: the running conversation has more transcript than several
+   tail windows hold. It opens on a request of its own, and its reads answer in
+   bytes the way the routes do: the poll gives the last window, `before` the
+   page that ends there. */
+const LONG_HISTORY = new URLSearchParams(location.search).has("long-history") ? (() => {
+  const uk = localStorage.getItem("llv_lang") === "uk";
+  const line = (index: number, role: "user" | "assistant", content: unknown) => JSON.stringify({
+    type: role, uuid: `long-${index}`, timestamp: iso(90_000 - index * 60), sessionId: "conversation_running",
+    message: role === "assistant" ? { role, model: "claude-fable-5-1", content } : { role, content },
+  });
+  const rows = [line(0, "user", uk
+    ? "Перебудуй проєкцію статусів дошки.\n\nЩо має вийти:\n1. Картка показує той самий стан, що й конвеєр, без перезавантаження сторінки.\n2. Порядок смуг після оновлення не змінюється.\n3. Застаріла ревізія отримує поточну дошку замість помилки.\n\nСтару проєкцію залиш поруч, доки нова не пройде три тести дошки. Наприкінці коротко напиши, що змінилося."
+    : "Rebuild the board status projection.\n\nWhat it has to do:\n1. A card shows the same state as its pipeline without a page reload.\n2. The lanes keep their order after an update.\n3. A stale revision gets the current board in place of an error.\n\nKeep the old projection beside the new one until the three board tests pass. At the end, say briefly what changed.")];
+  for (let turn = 1; turn <= 420; turn += 1) {
+    const at = turn * 3;
+    rows.push(
+      line(at, "user", uk ? `Перевір смугу ${turn} і скажи, що зрушилося.` : `Check lane ${turn} and say what moved.`),
+      line(at + 1, "assistant", [{ type: "tool_use", id: `toolu_long_${turn}`, name: "Bash", input: { command: `bun run board:replay --lane ${turn}`, description: "Replay the lane" } }]),
+      line(at + 2, "user", [{ type: "tool_result", tool_use_id: `toolu_long_${turn}`, content: `lane ${turn}: snapshot row matches\n`.repeat(220) }]),
+      line(at + 3, "assistant", [{ type: "text", text: uk ? `Смуга ${turn} відтворилася зі знімка: стан збігається, порядок той самий.` : `Lane ${turn} replayed from the snapshot: the state matches and the order held.` }]),
+    );
+  }
+  const bytes = new TextEncoder().encode(`${rows.join("\n")}\n`);
+  const edge = (index: number) => { let at = Math.min(Math.max(index, 0), bytes.length); while (at > 0 && at < bytes.length && (bytes[at]! & 0xc0) === 0x80) at -= 1; return at; };
+  return {
+    page(from: number, to: number) {
+      const start = edge(from), end = edge(to);
+      return { start, offset: end, size: bytes.length, data: new TextDecoder().decode(bytes.subarray(start, end)) };
+    },
+    /** The poll: the whole records of the last window to a first read, what follows `offset` to a later one. */
+    tail(offset: number) {
+      if (offset > 0) return this.page(offset, bytes.length);
+      const window = bytes.indexOf(0x0a, bytes.length - 768 * 1024) + 1;
+      return this.page(window, bytes.length);
+    },
+  };
+})() : null;
 const FEED = MARKDOWN_LINKS ? MARKDOWN_LINKS_FEED : FAST_TTS ? FAST_TTS_FEED : TOOLCARD ? `${BANDS}${TOOL_RUN}\n` : BANDS;
 const CHROME_PINNED_TASK = {
   id: "task-pinned", project: PROJECT, status: "assigned", placement: "unplaced", board: "shown",
@@ -817,6 +870,11 @@ if (KANBAN && MANY_CARDS > 0) {
     ]));
     kanbanTasks.push(kanbanTask(id, "assigned", title, { assignments: [kanbanAssign(worker)], updatedAt: iso(600 + index * 60) }));
   }
+}
+/* `?plain=N` (the cold board's fill): N more plain tasks in each of Inbox, Assigned and Waiting. */
+const PLAIN_CARDS = Number(new URLSearchParams(location.search).get("plain") ?? "0");
+if (KANBAN) for (const status of ["inbox", "assigned", "blocked"]) for (let index = 0; index < PLAIN_CARDS; index += 1) {
+  kanbanTasks.push(kanbanTask(`t-plain-${status}-${index}`, status, `Read the export of partner ledger ${index + 1} again and say which of its rows arrived after the cut-off`, { updatedAt: iso(600 + index * 60) }));
 }
 /* The conversations of the stage-shape lanes, which the transcript route answers with a short feed: the stage's brief, then two replies (invented). */
 const shapePaths = new Set<string>();
@@ -1534,6 +1592,30 @@ if (WORKSPACES) {
 
 /* The one request that leaves the page: the evidence server draws task icons from lucide (#2102). */
 const serverFetch = window.fetch.bind(window);
+const firstLinks = new URLSearchParams(location.search).get("first-links");
+if (firstLinks === "child") {
+  const parent = conversation("/repo/parent.jsonl", "Idle parent");
+  kanbanFiles.splice(0, kanbanFiles.length, parent);
+  kanbanTasks.length = kanbanPipelines.length = 0;
+  kanbanConversation("Working child", "working", 120, { parent: parent.path, spawnOrigin: "viewer", conversationId: "conversation_child" });
+  sessionStorage.setItem("llv.phoneKanban." + PROJECT, JSON.stringify({ column: "inbox" }));
+}
+const dashboardRead = firstLinks && new Promise<void>(resolve => Object.assign(window, { releaseDashboard: resolve }));
+const savedList = WORKSPACE_PARAMS.has("saved-list");
+const savedBoard = firstLinks === "saved" ? {
+  files: savedList ? kanbanFiles.slice(0, 1) : [], flows: [], pipelines: [],
+  ...(savedList ? { projectCatalog: [{ project: PROJECT, conversations: 1, smt: now }] } : {}),
+  tasks: (kanbanTasks as import("@/lib/tasks/types").BoardTask[]).filter(task => task.id.startsWith("t-plain-")),
+} : null;
+if (savedBoard && WORKSPACE_PARAMS.has("scroll-links")) {
+  kanbanTasks.splice(0, kanbanTasks.length, ...savedBoard.tasks);
+  kanbanFiles.length = kanbanPipelines.length = 0;
+}
+if (savedBoard && savedList) {
+  board.prefs.viewMode = "list";
+  kanbanTasks.splice(0, kanbanTasks.length, ...savedBoard.tasks.map(task =>
+    task.id === "t-plain-inbox-0" ? kanbanTask("t-new", "inbox", "Review the latest ledger") : task));
+}
 let agentEvidence: Promise<{ feed: string; provenance: unknown }> | null = null;
 const deliveredAgentEvidence = () => agentEvidence ??= serverFetch("/evidence/agent-message-label")
   .then((response) => response.json() as Promise<{ feed: string; provenance: unknown }>);
@@ -1542,7 +1624,7 @@ const mergeSetting = { enabled: true };
 const bridgeSetting = { enabled: new URLSearchParams(location.search).get("bridge") !== "off" };
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input), location.origin);
-  if (WALK_MARKER && url.pathname === "/api/team") return Response.json({ mode: "solo", me: null, members: [] });
+  if ((firstLinks || WALK_MARKER) && url.pathname === "/api/team") return Response.json({ mode: "solo", me: null, members: [] });
   // The driver supplies the real server projection for the liveness case, and the task summary case's records.
   // `cold-summary`: a recorded board summary, served by the driver (docs/design/board-cold-load-summary.md).
   // The board's read waits for the driver's release, so it starts on the throttled network.
@@ -1819,6 +1901,12 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     });
   }
   if (url.pathname === "/api/files" && KANBAN) {
+    if (dashboardRead && url.searchParams.get("view") === "phone-cards") {
+      if (firstLinks === "unavailable") return new Response(null, { status: 204 });
+      return Response.json(firstPhoneCards(savedBoard ?? { files: kanbanFiles, tasks: kanbanTasks as import("@/lib/tasks/types").BoardTask[], pipelines: kanbanPipelines, flows: [], workLinks: kanbanLinks as import("@/lib/forge/workLinks").FilesWorkLinks }, PROJECT, firstLinks === "child" ? "inbox" : "assigned", null, now, url.searchParams.get("lang") === "uk" ? "uk" : "en"),
+        { headers: { [FILES_AUTHORITY_HEADER]: filesAuthorityStamp(SOLO_AUTHORITY, SOLO_AUTHORITY) } });
+    }
+    if (dashboardRead) await dashboardRead;
     return json({
       files: ROTATION && evidence.rotationGap ? kanbanFiles.filter((file) => file !== fmTarget) : kanbanFiles, projectCatalog: [{ project: PROJECT, conversations: kanbanFiles.length, smt: now - 20 }], flows: [], pipelines: kanbanPipelines,
       workflows: [], tasks: kanbanTasks, workLinks: kanbanLinks, systemHealth: { ...(new URLSearchParams(location.search).has("state-disk-full") ? { storage: { incidents: [], writes: { state: "disk-full", freeBytes: 32 * 1024 * 1024, since: "2026-10-01T12:00:00Z" } } } : {}) },
@@ -2005,6 +2093,14 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       text: body.text, at: new Date().toISOString(), revision: 1,
     } });
   }
+  if (LONG_HISTORY && url.pathname === "/api/log" && url.searchParams.get("path") === RUNNING_PATH) {
+    if (url.searchParams.has("lineage")) return json({ paths: [RUNNING_PATH], complete: true });
+    const before = Number(url.searchParams.get("before"));
+    const bytes = Math.min(4 * 1024 * 1024, Math.max(768 * 1024, Number(url.searchParams.get("bytes") ?? 0)));
+    evidence.historyReads.push({ before, bytes });
+    const page = LONG_HISTORY.page(Math.min(before, LONG_HISTORY.page(0, 0).size) - bytes, before);
+    return json({ ...page, offset: page.start });
+  }
   /* The feed's poll transport (the fixture has no log stream). */
   if (url.pathname === "/api/logs" && method === "POST") {
     const baseFeed = CONTEXT_MODE !== null ? contextModeFeed() : AGENT_LABEL ? (await deliveredAgentEvidence()).feed : FEED;
@@ -2014,6 +2110,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const asked = JSON.parse(String(init?.body ?? "{}")) as { reqs?: Array<{ id: string; path: string; offset: number }> };
     const chunks: Record<string, { offset: number; start: number; size: number; data: string }> = {};
     (asked.reqs ?? []).forEach((request, index) => {
+      if (LONG_HISTORY && request.path === RUNNING_PATH) { chunks[String(index)] = LONG_HISTORY.tail(request.offset); return; }
       const body = shapePaths.has(request.path) ? shapeFeed() : request.path.startsWith(RELAY_CHAT_ROOT) ? RELAY_CHAT_FEED : FAST_TTS ? FAST_TTS_FEED : FIRST_MESSAGE !== null ? (fmTarget && request.path === (fmTarget as { path: string }).path && !request.path.startsWith("spawn:") ? fmTranscript() : "") : SEAT_NOISE !== null ? (request.path === files[0]!.path && !files[0]!.spawn ? (files[0]!.engine === "codex" ? SEAT_CODEX_FEED : voiceFeed(SEAT_FEED)) : "") : request.path === RUNNING_PATH ? evidenceFeed : "";
       const from = Math.min(Math.max(request.offset, 0), body.length);
       chunks[String(index)] = { offset: body.length, start: from, size: body.length, data: body.slice(from) };
@@ -2260,10 +2357,17 @@ function VoiceFullSheet() {
   );
 }
 /* The team view is read once the fetch double above answers it. */
+if (savedBoard) {
+  setTeamViewForTests(COLD_SOLO_VIEW);
+  const store = memoryFilesSnapshotStore({ version: FILES_SNAPSHOT_VERSION, savedAt: Date.now(),
+    authority: { owner: "solo", signature: "solo" }, etag: '"saved"', text: JSON.stringify(savedBoard) });
+  const held = new Promise<void>(resolve => Object.assign(window, { releaseSaved: resolve }));
+  resetFilesClientCacheForTests({ ...store, read: async () => { await held; return store.read(); } });
+}
 if (WORKSPACES || WALK_MARKER) void refreshTeamView();
 if (WORKSPACE_PARAMS.get("scenario") === "cold-summary") setTeamViewForTests(COLD_TEAM_LATE ? null : COLD_SOLO_VIEW);
 createRoot(document.getElementById("root")!).render(WORKSPACE_PARAMS.get("scenario") === "workspaces-team" ? <TeamPage initialTab="workspaces" initialCreate={WORKSPACE_PARAMS.has("create")} />
   : WORKSPACE_PARAMS.get("scenario") === "workspaces-page" ? <WorkspacePage id={FIXTURE_WORKSPACE_IDS[(WORKSPACE_PARAMS.get("page") ?? "client") as keyof typeof FIXTURE_WORKSPACE_IDS]} />
   : new URLSearchParams(location.search).has("switch-receipts")
   ? <SwitchReceiptFixture /> : new URLSearchParams(location.search).has("scroll-history")
-  ? <ScrollHistoryFixture /> : VOICE_SCENE ? <><Viewer /><VoiceFullSheet /></> : <Viewer />);
+  ? <ScrollHistoryFixture /> : firstLinks ? <ViewerStart /> : VOICE_SCENE ? <><Viewer /><VoiceFullSheet /></> : <Viewer />);

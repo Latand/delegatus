@@ -1,3 +1,4 @@
+import { parseStartContext, type StartContext } from "@/lib/agent/startContext";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 /** Maximum automatic claims of one admitted message across recovery and migration. */
 export const DELIVERY_ATTEMPT_LIMIT = 12;
@@ -92,6 +93,8 @@ export interface LaunchProfile {
       clean role or review gate (src/lib/memory/eligibility.ts) and kept on
       every resume. Absent means memory is allowed. */
   cleanMemory?: boolean;
+  /** Explicit window choices. cleanMemory disables automatic sources independently of the selected costume. */
+  startContext?: StartContext;
   /** Delegated Codex launches omit the machine skills catalogue on every resume. */
   omitSkillsInstructions?: boolean;
   /** Text-free selector, replayed from SQLite at every engine process start.
@@ -139,6 +142,7 @@ export function emptyLaunchProfile(
   policy?: McpGrantPolicy,
 ): LaunchProfile {
   assertAgentMemoryMax(overrides.agentMemoryMaxBytes);
+  const startContext = overrides.startContext === undefined ? undefined : parseStartContext(overrides.startContext);
   return {
     cwd: "",
     model: null,
@@ -155,6 +159,8 @@ export function emptyLaunchProfile(
     goal: null,
     plan: null,
     ...overrides,
+    ...(startContext ? { startContext } : {}),
+    ...(startContext?.clean ? { cleanMemory: true, omitSkillsInstructions: true } : {}),
     accountSelection: normalizedAccountSelection(overrides.accountSelection),
     // Workspace-bound launches keep only Viewer, including queued and
     // successor profiles copied outside registry admission.

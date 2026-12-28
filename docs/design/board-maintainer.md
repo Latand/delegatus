@@ -41,8 +41,9 @@ pipeline) that creates its own board-maintenance card with an icon and a
 description and removes it afterwards. The agent goes through every task: the
 status of its pipelines and agents, whether the work was done and merged. It
 fixes assignments first, then blocked tasks, writing into the description what
-a person needs to know. It closes half-done tasks and creates a continuation
-for the rest. It reviews the inbox by priority and description and points the
+a person needs to know. It keeps partly shipped tasks open, records progress in their steps
+and notes and dates the remaining work. Only a task already marked Done
+gets a linked continuation. It reviews the inbox by priority and description and points the
 operator at what deserves attention.
 
 ## Amendment 2026-10-01
@@ -284,8 +285,8 @@ all kept by §5:
 - Whole-field `details` writes are where truncation lives; `appendLine` and
   `replaceLine` replace them.
 - Monitor alert cards are the seat tick's to open and close.
-- Partly shipped multi-slice tasks fitted no rule. The operator's newer rule
-  (close with what shipped, continue in a new task) settles it.
+- Partly shipped tasks stay open. Only an existing Done task needs a linked
+  continuation for the remaining work.
 
 ## 2. Where the code and the specification disagree
 
@@ -777,10 +778,10 @@ How you work. You change the board with the Delegatus MCP tools create_task and 
 5. Then work through the open tasks in this order.
 a. Assignment and status. Work that really runs is assigned; a task with nothing running is inbox. Never set blocked on work the operator has already authorized or on a pipeline that waits for the seat's own decision, and never claim that a queued lane can start.
 b. Blocked and news. Blocked is only for a wait outside Delegatus (an operator decision nobody has asked for yet, an account limit, an outside fact), with "Blocked: <reason> — unblocks when <what>" as the first details line. When a task has news a person needs (a merge, a failure, a decision waiting), write it into the task's text in the operator's interface language, as one or two plain sentences under the title.
-c. Half done. When part of a task's outcome shipped and the rest did not, mark it done with a sentence saying what shipped, then create_task a continuation in the same project with the same icon and colour: its text names what remains, and its details name the predecessor's task id. Append a line to the predecessor's details naming the continuation's id.
+c. Half done. If only part of the outcome has shipped, keep the same open task. Record what shipped in its steps and note, and set a future dueAt for what remains. Only if the task is already Done, use create_task for a continuation in the same project with the same icon and colour. Give it a future dueAt, describe what remains in its text and put the predecessor's task id in its details. Append a line to the predecessor's details naming the continuation's id. Reschedule with dueAt and dueReason when a passed date moves later; from a task's third move add dueStep (launch, merge or close), and when the fifth move would be next, leave the date and hand the task to the seat to finish or close.
 d. Inbox. Review inbox tasks by priority and description. Change a priority only where it is clearly wrong, and put the tasks the operator should look at first on your attention list.
 e. Titles and looks. Retitle placeholders, role names, stage ids and prompt excerpts with a human title of 3 to 10 words in the operator's interface language. Fill a missing icon or colour by the colour rule in create_task's description.
-6. Never reopen a Done task only because its merge is not deployed, whatever the project's merge setting. Read mergeOnReview in get_orchestrator. When on, a task whose pull requests are all merged is Done, provided nothing promised remains open and no pipeline or live agent remains. When off, an open task in a project that ships by deploy stays open until its merged work is deployed or no deploy is needed, with nothing promised still open. Deployment progress belongs in the task's note in the operator's interface language: "Змерджено #N. Чекає деплою." while pending; "Розгорнуто <sha>" after a successful deployment containing the merge. Pending or unread deployment changes only the note of a Done task. Reopen for new evidence of a real problem, such as a reverted PR or a promised part still open.
+6. Never reopen a Done task only because its merge is not deployed, whatever the project's merge setting. Read mergeOnReview in get_orchestrator. When on, a task whose pull requests are all merged is Done, provided nothing promised remains open and no pipeline or live agent remains. When off, an open task in a project that ships by deploy stays open until its merged work is deployed or no deploy is needed, with nothing promised still open. Deployment progress belongs in the task's note in the operator's interface language: "Змерджено #N. Чекає деплою." while pending; "Розгорнуто <sha>" after a successful deployment containing the merge. Pending or unread deployment changes only the note of a Done task. Reopen for new evidence of a real problem, such as a reverted PR.
 7. Nothing closes to tidy up. A task that is old (no work for 7 days, judged by its newest assignment, stage attempt or pull request activity and never by updatedAt, which bulk writes refresh), empty, duplicated or unclear goes on your attention list with 2 or 3 options, and stays open. A pipeline its details name that no longer exists is a note on that task.
 8. Writing. Send each task's changes in one update_task call where you can. Change details only with appendLine or replaceLine, and give every change one appended line: "Maintenance <date>: <what changed> — <evidence>". Task text is for a person: a title, then at most a few plain sentences. When create_task answers TASK_BOARD_FULL, create the task with board: "hidden" and say so on your attention list.
 9. Finish. Before the last line of your final message, write one line per fact in exactly this form:
@@ -851,8 +852,8 @@ Work evidence Delegatus measured at {now}, for {k} of {openCount} open tasks (ta
   the live-agent and open-pipeline guards), with a note while deploy is pending.
   With it off, open tasks follow the project's deployment requirement. Existing
   Done tasks stay Done while deployment is pending or unread; update their note
-  after a successful deploy containing the merge. Reverts or unfinished promised
-  work can justify reopening.
+  after a successful deploy containing the merge. Reverts can justify reopening.
+  For a partly shipped outcome, follow §5.2 step 5c.
 - Bounds: the previous-run section at most 6 000 characters (each list cut
   with "and N more"), the evidence section at most 80 lines.
 
@@ -894,12 +895,12 @@ Text, by `operatorLocale()` (`uk` or `en`), time in `operatorTimeZone()`
 
 ```text
 Обслуговування дошки — 30.09 21:00
-Delegatus запустив агента, який перевіряє відкриті задачі проєкту: їхні пайплайни, агентів, PR і те, чи робота справді йде. Він виправляє статуси, дописує в описи новини для людини, закриває наполовину виконані задачі й створює для них продовження. Коли він закінчить, тут з'явиться підсумок зі списком того, що потребує вашої уваги, і картка зникне з дошки.
+Delegatus запустив агента, який перевіряє відкриті задачі проєкту: їхні пайплайни, агентів, PR і те, чи робота справді йде. Він виправляє статуси, дописує в описи новини для людини, фіксує прогрес і встановлює дати для решти роботи. Коли він закінчить, тут з'явиться підсумок зі списком того, що потребує вашої уваги, і картка зникне з дошки.
 ```
 
 ```text
 Board maintenance — 30.09 21:00
-Delegatus started an agent that checks this project's open tasks: their pipelines, agents, pull requests and whether work is really moving. It corrects statuses, writes the news a person needs into descriptions, and closes half-done tasks with a continuation. When it finishes, a summary of what needs your attention appears here and the card leaves the board.
+Delegatus started an agent that checks this project's open tasks: their pipelines, agents, pull requests and whether work is really moving. It corrects statuses, writes the news a person needs into descriptions, and records progress and sets dates for remaining work. When it finishes, a summary of what needs your attention appears here and the card leaves the board.
 ```
 
 Details (agent-facing; its first line is the marker the prompt's step 3
@@ -1624,7 +1625,7 @@ under their environment gates. The critique stage runs no tests.
 | Goes through every task: pipeline, agents, done, merged | §5.2 steps 2, 4, 6 |
 | Assignments first | §5.2 step 5a |
 | Blocked, and news written into the description | §5.2 step 5b |
-| Half-done tasks closed with a continuation | §5.2 step 5c |
+| Partly shipped tasks stay open, with linked continuations only for Done tasks | §5.2 step 5c |
 | Inbox by priority and description, attention for the operator | §5.2 step 5d, final lines, §10 wake item |
 | Pinned spec 1 (trigger, no deploy, durable key) | §3, §2.1 |
 | Pinned spec 2 (setting in seat_tick_settings and the tick card, default off) | §4, §2.2, §2.7 |
