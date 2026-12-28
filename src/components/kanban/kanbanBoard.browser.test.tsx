@@ -57737,7 +57737,11 @@ describe("shared conversation words", () => {
             const toast = page.locator("[data-attention-toast-dismiss]").first();
             if (await toast.isVisible()) await toast.click();
             await check(page.locator(phone ? "[data-mobile2-seat-card] [data-mobile2-seat-badge]" : "[data-kanban-seat] [data-orchestrator-badge]").first(), "seat");
-            if (phone) await page.screenshot({ path: path.join(out, `${label}-board.png`) });
+            if (phone) {
+              const title = await ink(show.getByText(translate(lang, "mobile2.seat.title"), { exact: true }));
+              if (!title.length || title.some(line => line.clipped || line.covered)) failures.push(`${label} seat title`);
+              await page.screenshot({ path: path.join(out, `${label}-board.png`) });
+            }
             await show.click({ timeout: 5000 });
             const header = page.locator(phone ? "[data-mobile2-chat-state]" : '[data-agent-window] [data-kanban-reader="conversation_orchestrator"] .ch-state').first();
             await check(header, "reader");
