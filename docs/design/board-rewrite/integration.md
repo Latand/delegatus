@@ -1,9 +1,13 @@
 # Bringing the board rewrite onto the current board
 
 The card and its readers come from #5495 at `8c412e4a`. The starting tree is
-`d7f0f4e3`. This is the integration underneath Tracks. The existing card opens
-in place and keeps its actions. Tracks layout, role words and the final visual
-and timing comparison belong to the next change.
+`d7f0f4e3`. Project boards with visible tasks use Tracks. The task title opens
+the full card with its existing actions. The conversation heading opens the
+full reader. The phone keeps the timeline in the project menu.
+
+The two origins of work share one heading until the records distinguish
+requests from other tasks. Decisions come from existing forms, revisions and
+stage answers. A short-choice writer and chat-to-task associations are deferred.
 
 ## Conflict decisions
 

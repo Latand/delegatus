@@ -251,7 +251,7 @@ function mount(withDock = false): HTMLElement {
 }
 
 const taskCards = (host: HTMLElement) =>
-  [...host.querySelectorAll('.card[data-id^="task:"]')].map((node) => node.getAttribute("data-id"));
+  [...host.querySelectorAll('[data-kanban-card][data-id^="task:"]')].map((node) => node.getAttribute("data-id"));
 
 test("the Board draws the product task and not the seat's, and no task panel (#1841)", async () => {
   const host = mount();

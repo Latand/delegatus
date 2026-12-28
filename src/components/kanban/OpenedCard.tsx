@@ -1,5 +1,6 @@
 "use client";
 
+import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { MessageCircleQuestion } from "lucide-react";
 import type { ReactNode } from "react";
 
@@ -198,7 +199,8 @@ export function OpenedCard({ title, face, words, plain, answer, asked, remote, a
 }
 
 /** «Ask about this task» puts the task into the orchestrator's composer as a chip; it stays pressed while the chip is there, so the card says it took even when the seat is out of sight. */
-export function AskButton({ card, taskId, title, onAsked, onAsk }: {
+export function AskButton({ card, taskId, title, onAsked, onAsk, track }: {
+  track?: "phone" | "desktop";
   card: KanbanCardModel;
   taskId: string;
   title: string;
@@ -214,7 +216,7 @@ export function AskButton({ card, taskId, title, onAsked, onAsk }: {
   return (
     <button
       type="button"
-      className="bc-ask"
+      className={track ? "op-plain" : "bc-ask"}
       data-ask-orchestrator={card.id}
       aria-pressed={attached}
       aria-label={t("taskChip.askAria", { title })}
@@ -222,7 +224,7 @@ export function AskButton({ card, taskId, title, onAsked, onAsk }: {
       disabled={full}
       onClick={(event) => onAsk ? onAsk() : askOrchestratorAboutTask(event.currentTarget.closest<HTMLElement>(".card"), project, { id: taskId, title: taskChipTitle(title), color: card.color, icon: card.icon }, attached, (chip) => onAsked?.(project, chip))}
     >
-      <MessageCircleQuestion aria-hidden />{t("boardCard.ask")}
+      {track ? <RoleAvatar role="orchestrator" size={26} /> : <MessageCircleQuestion aria-hidden />}{t(track === "phone" ? "tracks.askTask" : track ? "tracks.ask" : "boardCard.ask")}
     </button>
   );
 }

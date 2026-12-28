@@ -4638,7 +4638,7 @@ describe("cold board", () => {
           await page.locator("[data-skeleton=phone-kanban]").waitFor();
           expect(await first.count()).toBe(0);
           await release();
-          await page.locator("[data-phone-kanban-column=assigned] [data-phone-card]").first().waitFor();
+          await page.locator("[data-phone-kanban-column=assigned] [data-phone-card], [data-tracks] [data-phone-card]").first().waitFor();
         } else {
           await first.first().waitFor();
           await page.locator("[data-mobile2-bar]").first().waitFor();
@@ -4646,14 +4646,15 @@ describe("cold board", () => {
           expect(ids.length).toBeGreaterThan(1);
           if (process.env.LLV_EVIDENCE_DIR) await page.screenshot({ path: path.join(process.env.LLV_EVIDENCE_DIR, "cold-board", `links-390-${lang}-${theme}.png`) });
           if (mode === "open") {
-            await page.locator('[data-first-link][href="#task=t-favicon"]').tap();
+            await page.locator('[data-first-link][href="#task=t-favicon"], [data-first-link] [href="#task=t-favicon"]').tap();
             await release();
             await page.locator('[data-mobile2-task="t-favicon"] [data-phone-task-body="t-favicon"]').waitFor();
           } else {
             await release();
-            const cards = page.locator("[data-phone-kanban-column=assigned] [data-phone-card]");
+            const cards = page.locator("[data-phone-kanban-column=assigned] [data-phone-card], [data-tracks] [data-phone-card]");
             await cards.nth(ids.length - 1).waitFor();
-            expect((await cards.evaluateAll(rows => rows.map(row => row.getAttribute("data-phone-card")))).slice(0, ids.length)).toEqual(ids);
+            const settled = await cards.evaluateAll(rows => rows.map(row => row.getAttribute("data-phone-card")));
+            expect(settled.slice(0, ids.length)).toEqual(ids);
           }
           expect(await first.count()).toBe(0);
         }
@@ -4665,10 +4666,10 @@ describe("cold board", () => {
         const release = () => page.evaluate(() => (window as unknown as { releaseDashboard: () => void }).releaseDashboard());
         const link = page.locator("[data-first-link]").first();
         await link.waitFor();
-        expect(await link.getAttribute("href")).toBe("#c=conversation_child");
+        expect(await link.getAttribute("href") ?? await link.locator("a").getAttribute("href")).toBe("#c=conversation_child");
         if (ready) {
           await release();
-          await page.locator("[data-phone-kanban-column=inbox] [data-phone-card]").first().tap();
+          await page.locator("[data-phone-kanban-column=inbox] [data-phone-card], [data-tracks] [data-phone-card][data-status=inbox]").first().tap();
         } else {
           await link.tap();
           await release();
@@ -4684,8 +4685,8 @@ describe("cold board", () => {
       const openings = [
         ...every.map(look => ({ ...look, name: "open", query: "first-links=open" })),
         ...every.flatMap(look => [
-          { ...look, name: "scroll-open", query: "first-links=open&scroll-links" },
-          { ...look, name: "scroll-reopen", query: "plain=16&first-links=saved&scroll-links" },
+          { ...look, name: "scroll-open", query: "plain=28&first-links=open&scroll-links" },
+          { ...look, name: "scroll-reopen", query: "plain=36&first-links=saved&scroll-links" },
         ]),
         ...every.map(look => ({ ...look, name: "reopen", query: "plain=10&first-links=saved" })),
         ...every.filter(look => look.theme === "light").flatMap(look => ["merge-states=1", "asks=1", "stageshapes=1", "cards=12"]
@@ -4706,7 +4707,7 @@ describe("cold board", () => {
         const saved = name.endsWith("reopen");
         const scrollTo = async (selector: string, offset: number) => {
           const top = await page.locator(selector).first().evaluate(async (row, y) => {
-            const list = row.closest<HTMLElement>("[data-phone-kanban-column], [data-first-list]")!;
+            const list = row.closest<HTMLElement>("[data-phone-kanban-column], [data-first-list], [data-tracks] [data-board]")!;
             list.scrollTop = y;
             await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
             return list.scrollTop;
@@ -4718,9 +4719,9 @@ describe("cold board", () => {
         expect(first.length).toBeGreaterThan(1);
         await shot("1-title");
         await release(saved ? "releaseSaved" : "releaseDashboard");
-        const cards = "[data-phone-kanban-column=assigned] [data-phone-card]";
+        const cards = "[data-phone-kanban-column=assigned] [data-phone-card], [data-tracks] [data-phone-card]";
         await page.locator(cards).nth(first.length - 1).waitFor();
-        await page.locator("[data-phone-tab-count]").first().waitFor();
+        await page.locator("[data-phone-tab-count], [data-tracks] [data-group]").first().waitFor();
         const full = await cardPlaces(page, cards);
         if (scroll && saved) {
           await scrollTo(cards, 360);

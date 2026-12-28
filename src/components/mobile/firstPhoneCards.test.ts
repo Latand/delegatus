@@ -108,3 +108,13 @@ test("Inbox opens the working child of an idle conversation", () => {
     lastAgentWorkAt: (NOW - 30) * 1000 });
   expect(open("inbox", { files: [parent, child] }).map(card => card.href)).toEqual(["#c=conversation_child"]);
 });
+
+test("a project with an empty saved column still has tappable Tracks links, capped even on a large board", () => {
+  const tasks = Array.from({ length: 300 }, (_, i) => task("new-" + i, "inbox"));
+  const preview = firstPhoneCards({ tasks, files: [], pipelines: [], flows: [] }, "fixture", "assigned", null, NOW, "en");
+  expect(preview.cards).toHaveLength(0);
+  const inbox = preview.tracks!.find(group => group.group === "new")!;
+  expect(inbox.count).toBe(300);
+  expect(inbox.rows).toHaveLength(48);
+  for (const row of inbox.rows) expect(row.href).toBe("#task=" + row.key.slice("task:".length));
+});

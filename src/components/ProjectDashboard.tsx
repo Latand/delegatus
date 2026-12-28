@@ -2007,7 +2007,11 @@ function ProjectDashboardView({
   /* The desktop board is the kanban (#1695), whatever face an earlier build stored: a conversation opened
      from anywhere opens as a reader in its card. */
   const kanbanLeaf = !isMobile && desktopBoardLeaf;
-  const kanbanSeat = useKanbanSeat(project);
+  // A project containing only loose conversations keeps the conversation
+  // reader, including its seat, until it has a task to unfold.
+  const tracks = projectTasks.some(task => task.board !== "hidden");
+  const kanbanSeat = useKanbanSeat(project, tracks);
+  const phoneTimeline = useRef<(() => void) | null>(null);
   const seatSignal = useSeatSignal(kanbanLeaf ? project : null);
   /* While the board is still loading, its face is taken to be the Board it almost always is, so the orchestrator
      dock does not mount a panel for one commit that the Board's seat then takes over. */
@@ -2136,6 +2140,8 @@ function ProjectDashboardView({
        (§3.2), with Show; the columns draw the sheet, so the row is offered
        where they are. */
     if (mobileBoardLeaf && boardReady && mobileTop.kind === "board") {
+      if (tracks) entries.push({ kind: "row", key: "timeline", icon: <ListTree className="h-[18px] w-[18px]" aria-hidden />, label: t("timeline.title"),
+        onSelect: () => { mobileNav.closeSheet(); phoneTimeline.current?.(); } });
       entries.push({ kind: "row", key: "hidden", icon: <EyeOff className="h-[18px] w-[18px]" aria-hidden />, label: t("kanban.hiddenTitle"), trailing: mobileHiddenCount ? String(mobileHiddenCount) : undefined, opens: "hidden", onSelect: () => mobileNav.openSheet("hidden") });
     }
     if (viewToggle) {
@@ -2233,6 +2239,7 @@ function ProjectDashboardView({
     return (
     <>
       <BarPanelToggles
+        tracks={tracks && !!extra}
         project={project}
         tail={extra?.panelsTail}
         orchestrator={onToggleOrchestratorPanel ? {
@@ -2510,7 +2517,7 @@ function ProjectDashboardView({
                which is the seat card's own sheet, so both halves of a board
                with no orchestrator lead to the one place that makes one. */
             dock={mobileBoardLeaf && boardReady
-              ? <MobileBoardDock project={project} create={seatState.kind === "draft"} unresolved={!(seatState.kind === "live" && seatFile) && seatState.kind !== "draft"} onTell={tellOrchestrator} />
+              ? <MobileBoardDock tracks={tracks} project={project} create={seatState.kind === "draft"} unresolved={!(seatState.kind === "live" && seatFile) && seatState.kind !== "draft"} onTell={tellOrchestrator} />
               /* While the board loads the footer is already there, neutral, so
                  the bottom edge never pops in when the rows land (#2071). */
               : !boardReady && mobileConversationKey === null
@@ -2523,11 +2530,8 @@ function ProjectDashboardView({
                    a conversation's feed when one is on top. */
                 catalogFailures > 0 ? <CatalogFailureNotice failures={catalogFailures} className="mt-[12vh]" /> : mobileConversationKey === null ? <PhoneKanbanSkeleton project={project} /> : <FeedSkeleton />
               ) : mobileBoardLeaf ? (
-                /* The phone's board is the desktop's status columns (#2072
-                   slice 4): the same bands, the same model and counts, one
-                   column at a time. The orchestrator card stays above the
-                   tabs and the dock below until the dock takes both (§3.6). */
                 <MobileKanban
+                  tracks={tracks} projectName={projectName} timelineRef={phoneTimeline}
                   onFirstScreen={opening ? onFirstScreen : undefined}
                   layout={pipelineLayout}
                   project={project}
@@ -2658,6 +2662,7 @@ function ProjectDashboardView({
               catalogFailures > 0 ? <CatalogFailureNotice failures={catalogFailures} className="mt-[12vh]" /> : <KanbanSkeleton project={project} />
             ) : kanbanLeaf ? (
               <KanbanBoard
+                tracks={tracks}
                 stageDrafts={stageDrafts}
                 conversationDrafts={conversationDrafts}
                 layout={pipelineLayout}

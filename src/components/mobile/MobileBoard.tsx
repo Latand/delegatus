@@ -374,8 +374,15 @@ export function mobileBoardOf(props: MobileBoardData): MobileBoardModel {
  * footer says what the board is missing and opens the create draft. There is
  * no mic on it, because there is nothing yet to dictate to.
  */
-export function MobileBoardDock({ project, onTell, create = false, unresolved = false }: { project?: string; onTell: () => void; create?: boolean; unresolved?: boolean }) {
+export function MobileBoardDock({ project, onTell, create = false, unresolved = false, tracks }: { tracks?: boolean; project?: string; onTell: () => void; create?: boolean; unresolved?: boolean }) {
   const { t } = useSeatLocale(project);
+  if (tracks && !create && !unresolved) return (
+    <button className="cb-write" type="button" data-mobile2-board-dock data-walk-anchor="seat" data-mobile2-go="chat"
+      aria-label={t("mobile2.board.tellOrchestratorLabel")} onClick={onTell}>
+      <RoleAvatar role={seatRole(project)} size={28} />
+      <span>{t(seatRole(project) === "legatus" ? "mobile2.board.tellOrchestrator" : "tracks.tell")}</span><ChevronRight aria-hidden />
+    </button>
+  );
   return (
     <button
       type="button"

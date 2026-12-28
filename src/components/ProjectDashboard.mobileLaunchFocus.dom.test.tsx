@@ -50,7 +50,7 @@ const G = globalThis as Record<string, unknown>;
 });
 
 const jsonResponse = (body: unknown, status = 200) => ({
-  ok: status < 400, status, json: async () => body, text: async () => JSON.stringify(body),
+  ok: status < 400, status, headers: new Headers(), json: async () => body, text: async () => JSON.stringify(body),
 });
 const negotiation = {
   dirs: ["/repo"], cwd: "/repo", spawnTransport: "structured",
@@ -64,6 +64,7 @@ let rotateSeat: (() => void) | null = null;
 let seatBody: unknown = { exists: false, seat: null, pending: null };
 const OVERRIDES: Record<string, unknown> = {
   window: dom,
+  getComputedStyle: dom.getComputedStyle.bind(dom),
   document: dom.document,
   navigator: dom.navigator,
   Node: dom.Node,

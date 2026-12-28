@@ -24,11 +24,24 @@ async function workspaceGET(request: NextRequest, context: { params: Promise<{ i
   assertWorkspaceReadProject(request, task.project);
   const projects = projectAliasKeys(task.project);
   const lanes = loadPipelinesForTask(id).filter(lane => projects.includes(lane.project));
+  const source = (pipelineId: string, file: string) => `/api/artifact?${new URLSearchParams({
+    taskId: id, path: path.join(statePath("evidence"), pipelineId, file),
+  })}`;
+  if (request.nextUrl.searchParams.get("stages") === "1") {
+    // Only the opened task requests report pictures, including returned work.
+    const frames = lanes.flatMap(lane => !/^[\w-]+$/.test(lane.id) ? [] : lane.runs.flatMap(run =>
+      run.attempts.flatMap(attempt => {
+        if (attempt.historical) return [];
+        const parsed = renderedFrames.safeParse(attempt.verdict?.frames);
+        return parsed.success ? parsed.data.map(frame => ({
+          pipelineId: lane.id, stageId: run.stageId, attempt: attempt.n, src: source(lane.id, frame.path),
+        })) : [];
+      })));
+    return NextResponse.json({ frames }, { headers: { "cache-control": "private, no-store" } });
+  }
   const selected = taskPicture(lanes);
   const picture = selected && /^[\w-]+$/.test(selected.pipelineId) && renderedFrames.safeParse([selected.frame]).success
-    ? { ...selected, src: `/api/artifact?${new URLSearchParams({
-        taskId: id, path: path.join(statePath("evidence"), selected.pipelineId, selected.frame.path),
-      })}` }
+    ? { ...selected, src: source(selected.pipelineId, selected.frame.path) }
     : finishedPicture(id, projects, lanes, readDoneRowsReadonly());
   return NextResponse.json({ picture }, { headers: { "cache-control": "private, no-store" } });
 }

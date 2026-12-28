@@ -13,6 +13,7 @@
 @import "../components/kanban/kanbanBoard.css";
 /* The board's card, column header and menus; the `.bc-` parts serve the phone too. */
 @import "../components/kanban/boardCard.css";
+@import "../components/kanban/tracks.css";
 @import "../components/workLinks/workLinks.css";
 /* The one pipeline block and the one tone map (#2072), desktop and phone. */
 @import "../components/pipelines/pipelineBlock.css";

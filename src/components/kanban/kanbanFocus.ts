@@ -99,7 +99,7 @@ export function cardAnchors(cards: readonly KanbanCard[], owners: ReadonlyMap<st
 const LOOSE_READER_RECT: FocusRect = { x: -1000, y: 0, w: 600, h: 180 };
 
 /** `loose`: the paths of the board's conversations no card holds, which a handoff opens as a reader of their own. */
-export function kanbanFocusIndex(model: KanbanModel, anchors: ReadonlyMap<string, string>, project: string, loose: ReadonlySet<string> = new Set()): FocusFrameIndex {
+export function kanbanFocusIndex(model: KanbanModel, anchors: ReadonlyMap<string, string>, project: string, loose: ReadonlySet<string> = new Set(), tracks = false): FocusFrameIndex {
   const place = new Map<string, FocusRect>();
   KANBAN_STATUSES.forEach((status, column) => {
     model.columns[status].cards.forEach((card, row) => place.set(card.id, { x: column * 1000, y: row * 200, w: 600, h: 180 }));
@@ -125,6 +125,7 @@ export function kanbanFocusIndex(model: KanbanModel, anchors: ReadonlyMap<string
        this the operator was taken to a reader with nothing lit at all. */
     pulseSelectorFor: (key) => {
       const cardId = anchors.get(key);
+      if (cardId && tracks) return `[data-kanban-card="${cssEscape(cardId)}"]`;
       if (cardId) return `.card[data-id="${cssEscape(cardId)}"]`;
       return loose.has(key) ? `[data-kanban-reader][data-reader-path="${cssEscape(key)}"]` : null;
     },
@@ -151,7 +152,7 @@ function onScreen(element: Element, root: Element): boolean {
   /* The agent window's reader has the window for its box. */
   const clips: Element[] = element.closest("[data-agent-window]") ? [] : [root];
   if (clips.length) {
-    const body = element.closest(".col-body");
+    const body = element.closest(".col-body, [data-tracks] [data-board]");
     if (!body) return false;
     const column = body.closest(".column");
     if (column && window.getComputedStyle(column).display === "none") return false;
@@ -160,12 +161,13 @@ function onScreen(element: Element, root: Element): boolean {
     if (page) clips.push(page);
   }
   const box = visibleBox(element, clips);
-  return box.width > 0 && box.height >= ARRIVAL_MIN_VISIBLE_PX;
+  const minimum = element.matches("[data-tracks] [data-id]") ? Math.min(ARRIVAL_MIN_VISIBLE_PX, element.getBoundingClientRect().height) : ARRIVAL_MIN_VISIBLE_PX;
+  return box.width > 0 && box.height > 0 && box.height >= minimum;
 }
 
-/** The card is in a displayed column and shows at least 48 px of itself. */
+/** Require 48 visible pixels, or the whole row for a shorter track. */
 export function cardOnScreen(root: HTMLElement, cardId: string, escape: (value: string) => string): boolean {
-  const card = root.querySelector(`.card[data-id="${escape(cardId)}"]`);
+  const card = root.querySelector(`[data-kanban-card="${escape(cardId)}"]`) ?? root.querySelector(`.card[data-id="${escape(cardId)}"]`);
   return card ? onScreen(card, root) : false;
 }
 

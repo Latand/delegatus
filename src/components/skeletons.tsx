@@ -194,6 +194,41 @@ function FirstCard({ card }: { card: FirstPhoneCards["cards"][number] }) {
   );
 }
 
+/** The first response reserves exactly the same title, question, age and
+    activity boxes as the working phone board, without loading its actions. */
+function FirstTracks({ tracks }: { tracks: NonNullable<FirstPhoneCards["tracks"]> }) {
+  const { t } = useLocale();
+  const section = ({ group, rows, count }: typeof tracks[number]) => rows.length ? (
+    <section key={group} className={group === "work" ? "c2-work" : group === "done" ? "c2-done" : undefined}>
+      <header className="cb-head"><h2>{t(`tracks.${group}`)}<span>{count}</span></h2></header>
+      <ul className={group === "work" || group === "done" ? undefined : "c2-queue"}>
+        {rows.map(row => {
+          const reason = group === "asks" || group === "stands";
+          return <li key={row.key} className={`cb-tile-host ${group === "work" ? "c2-track" : group === "done" ? "c2-finished" : "c2-queued"}`}
+            style={{ "--c": TASK_COLOR_HEX[row.color ?? "slate"] } as CSSProperties}
+            data-state={group === "asks" ? "ask" : group} data-in={group} data-phone-card={row.key} data-first-link={row.href ? "" : undefined}>
+            {row.href && <a className="track-hit" href={row.href} aria-label={row.title} />}
+            {group === "work" ? <>
+              <div className="c2-label"><h3 data-phone-card-title="">{row.title}</h3><span>{row.doing}</span></div>
+              <div className="c2-bar skeleton-pulse" />
+            </> : group === "done" ? <><span className="bg-sunken" /><b data-phone-card-title="">{row.title}</b></> : <>
+              {reason ? <span className="c2-since"><i className="block h-[26px] w-[26px]" />{row.age && <time>{row.age}</time>}</span>
+                : <i className="block h-5 w-5 shrink-0" />}
+              <div><h3 data-phone-card-title="">{row.title}</h3>{row.line && <p>{row.line}</p>}</div>
+            </>}
+          </li>;
+        })}
+      </ul>
+    </section>
+  ) : null;
+  return <>
+    <div className="cb-first">{tracks.slice(0, 2).map(section)}</div>
+    <span className="cb-later">{tracks.slice(3, 5).map(({ group, count }) => count ? <span key={group} className="cb-link">{t(`tracks.${group}`)} {count}</span> : null)}</span>
+    <div className="c2-center">{tracks.slice(2, 3).map(section)}</div>
+    {tracks.slice(3).map(section)}
+  </>;
+}
+
 export function PhoneKanbanSkeleton({ project, seat = true, active = "assigned", className = "" }: { project?: string; seat?: boolean; active?: (typeof KANBAN_COLUMNS)[number]; className?: string }) {
   const { t } = useLocale();
   const first = useContext(FirstCardsContext);
@@ -212,6 +247,13 @@ export function PhoneKanbanSkeleton({ project, seat = true, active = "assigned",
       remember();
     };
   }, [cards]);
+  if (cards?.tracks?.some(group => group.rows.length)) return (
+    <Status testId="phone-kanban" label={t("dash.loadingBoard")} className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${className}`}>
+      <div className="cb-page-root" data-device="phone">
+        <div className="cb-board c2" data-first-list="" ref={list}><FirstTracks tracks={cards.tracks} /></div>
+      </div>
+    </Status>
+  );
   if (cards) active = cards.status;
   return (
     <Status testId="phone-kanban" label={t("dash.loadingBoard")} className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${className}`}>

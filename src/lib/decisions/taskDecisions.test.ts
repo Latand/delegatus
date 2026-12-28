@@ -71,7 +71,7 @@ test("the task readers reject cross-origin requests and unknown ids, and read a 
   settlePicture(lane);
   savePipelines([lane]);
   expect(await archiveSettledPipelines(Date.parse(at(60 * 24 * 50)))).toBe(1);
-  for (const [key, get] of [["decisions", decisions], ["picture", picture]] as const) {
+  for (const [key, get] of [["decisions", decisions], ["picture", picture], ["picture?stages=1", picture]] as const) {
     const read = (id: string, origin = "http://localhost") => get(new NextRequest(`http://localhost/api/tasks/${id}/${key}`,
       { headers: { host: "localhost", origin } }), { params: Promise.resolve({ id }) });
     expect((await read(task.id, "https://other.invalid")).status).toBe(403);
@@ -81,7 +81,12 @@ test("the task readers reject cross-origin requests and unknown ids, and read a 
     expect(response.headers.get("cache-control")).toContain("no-store");
     const body = await response.json();
     if (key === "decisions") expect(body.decisions.map((row: { choice: string }) => row.choice)).toEqual(["New window", "Desktop", "Yes."]);
-    else {
+    else if (key === "picture?stages=1") {
+      expect(body.frames).toEqual([{ pipelineId: "checks", stageId: "build", attempt: 2, src: expect.any(String) }]);
+      const media = new URL(body.frames[0].src, "http://localhost");
+      expect(media.searchParams.get("taskId")).toBe(task.id);
+      expect(media.searchParams.get("path")).toEndWith("checks/screens/board.png");
+    } else {
       expect(body.picture).toMatchObject({ pipelineId: "checks", stageId: "build", attempt: 2, frame: { path: "screens/board.png" } });
       const media = new URL(body.picture.src, "http://localhost");
       expect(media.searchParams.get("taskId")).toBe(task.id);

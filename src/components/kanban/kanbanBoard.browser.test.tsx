@@ -4701,7 +4701,7 @@ function installMainThreadProbe() {
     if (!listened[phase]?.includes(type)) return;
     /* One hover is one card entered, however many of its elements the pointer crosses. */
     if (phase === "hover") {
-      const card = target?.closest(".card[data-id]");
+      const card = target?.closest(".card[data-id], [data-tracks] [data-id]");
       if (!card || card.contains((event as PointerEvent).relatedTarget as Node | null)) return;
     }
     const during = phase;
@@ -4742,7 +4742,7 @@ function mainThreadSummary(reading: MainThreadReading, idle: ReturnType<typeof i
 }
 
 const MAIN_THREAD_SEAT = "conversation_orchestrator";
-const MAIN_THREAD_TITLE = '[data-kanban-board] .card[data-id="task:load-task-0"] :is(h3.title .clamp, h3.bc-title .title-trigger)';
+const MAIN_THREAD_TITLE = '[data-tracks] [data-task="load-task-0"] h3, [data-kanban-board] .card[data-id="task:load-task-0"] :is(h3.title .clamp, h3.bc-title .title-trigger)';
 
 /** The large board on screen with the orchestrator panel open; `bundle` serves another build of the same fixture. `now` fixes what
     the page's clock says and leaves its timers and its performance clock running. */
@@ -4757,12 +4757,14 @@ async function openMainThreadBoard(browser: Browser, server: string, { hidden = 
     await page.goto(`${server}?scenario=project-derivation&streaming=1&spend=1&mainthread=${hidden}`);
     await page.waitForFunction(() => (window as unknown as MainThreadWindow).projectConnection?.() === "live", undefined, { timeout: 60_000 });
     const seat = page.locator("[data-kanban-seat]");
+    await page.locator("[data-kanban-seat], [data-tracks]").first().waitFor();
+    if (!await seat.count()) await page.locator("[data-orchestrator-toggle]").click();
     await seat.waitFor();
     for (const dismiss of await page.locator("[data-attention-toast-dismiss]").all()) await dismiss.click({ timeout: 2000 }).catch(() => {});
     if (await seat.getAttribute("data-collapsed") === "1") await seat.locator("[data-seat-collapse]").click();
     const field = seat.locator("textarea[data-composer-field]:visible");
     await field.waitFor();
-    await page.locator('[data-spend="t-search"]').waitFor({ state: "attached" });
+    await page.locator('[data-spend="t-search"], [data-tracks] [data-task="t-search"]').first().waitFor({ state: "attached" });
     return { ...opened, field };
   } catch (error) { await context.close(); throw error; }
 }
@@ -4787,18 +4789,24 @@ const seatRevisionReached = (page: Page, head: number) => page.waitForFunction((
 async function mainThreadShapes(page: Page): Promise<Record<string, string[]>> {
   const read = () => page.evaluate(async () => {
     for (let frame = 0; frame < 30; frame++) await new Promise(resolve => requestAnimationFrame(resolve));
-    return [...document.querySelectorAll<HTMLElement>(".kb-page, [data-kanban-seat], .board-frame, .board, .column, .col-body, .card[data-id], .board-timeline, .board-timeline *")].map(element => {
+    return [...document.querySelectorAll<HTMLElement>(".kb-page, [data-kanban-seat], .board-frame, .board, .column, .col-body, .card[data-id], [data-tracks] [data-id], .board-timeline, .board-timeline *")].map(element => {
       const box = element.getBoundingClientRect();
       return `${element.dataset.id ?? element.dataset.status ?? element.getAttribute("class")} ${[box.x, box.y, box.width, box.height].map(value => Math.round(value * 10) / 10).join(" ")} ${element.scrollHeight}`;
     });
   });
+  const timeline = async () => {
+    const button = page.locator("[data-board-timeline-toggle]");
+    if (await button.isVisible()) return button.click();
+    await page.locator("[data-bar-more]").click();
+    await page.locator("[data-board-timeline-menu]").click();
+  };
   const shapes: Record<string, string[]> = {};
   for (const width of [1440, 1280, 1000, 700]) { await page.setViewportSize({ width, height: 900 }); shapes[width] = await read(); }
   await page.setViewportSize(VIEWPORT);
-  await page.locator("[data-board-timeline-toggle]").click();
+  await timeline();
   await page.locator(".board-frame > .board-timeline").waitFor();
   shapes.timeline = await read();
-  await page.locator("[data-board-timeline-toggle]").click();
+  await timeline();
   await page.locator(".board-frame > .board-timeline").waitFor({ state: "detached" });
   return shapes;
 }
@@ -4844,7 +4852,14 @@ describe("the large board's main thread under live updates", () => {
           await page.evaluate(() => (document.activeElement as HTMLElement).blur());
           await page.mouse.move(2, 2);
           const seatId = MAIN_THREAD_SEAT;
-          const ready = await page.evaluate(() => ({ cards: document.querySelectorAll("[data-kanban-board] .card[data-id]").length, elements: document.querySelectorAll("*").length,
+          const tracks = await page.locator("[data-tracks]").count() > 0;
+          const row = page.locator('[data-task="t-search"] .track-hit');
+          if (tracks) {
+            const older = page.locator("[data-tracks] [data-expand-older]");
+            if (await older.count()) await older.click();
+            await row.scrollIntoViewIfNeeded();
+          }
+          const ready = await page.evaluate(() => ({ cards: document.querySelectorAll("[data-kanban-board] .card[data-id], [data-tracks] [data-id]").length, elements: document.querySelectorAll("*").length,
             corpus: (window as unknown as MainThreadWindow).projectCorpus, sessions: (window as unknown as MainThreadWindow).projectSessions().map(session => session.id) }));
           expect(ready.cards).toBeGreaterThanOrEqual(400);
           expect(ready.sessions).toContain(seatId);
@@ -4878,10 +4893,10 @@ describe("the large board's main thread under live updates", () => {
           }
           if (!profile) {
             /* Two cards whole on screen, clear of the seat and of the strips over the board. */
-            const spots = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-kanban-board] .card[data-id]")].flatMap(card => {
+            const spots = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-kanban-board] .card[data-id], [data-tracks] [data-id]")].flatMap(card => {
               const box = card.getBoundingClientRect();
               const spot = { x: box.left + 12, y: box.top + Math.min(24, box.height / 2) };
-              return box.width && document.elementFromPoint(spot.x, spot.y)?.closest(".card") === card ? [spot] : [];
+              return box.width && document.elementFromPoint(spot.x, spot.y)?.closest(".card, [data-tracks] [data-id]") === card ? [spot] : [];
             }).slice(0, 4));
             expect(spots.length).toBeGreaterThanOrEqual(2);
             await phase("hover");
@@ -4889,7 +4904,8 @@ describe("the large board's main thread under live updates", () => {
             await phase("click");
             for (let n = 0; n < gestures; n++) {
               /* Every other press folds or opens a card; the ones between go to the orchestrator's field. */
-              const target = n % 2 ? field : page.locator(`${card("t-search")} :is(.fold, .title-trigger)[aria-expanded]`).first();
+              const target = n % 2 ? field : tracks ? row.or(page.locator(".op-controls .op-round:last-child")) : page.locator(`${card("t-search")} :is(.fold, .title-trigger)[aria-expanded]`).first();
+              if (tracks) await target.scrollIntoViewIfNeeded();
               const box = (await target.boundingBox())!;
               await page.mouse.click(box.x + Math.min(20, box.width / 2), box.y + box.height / 2);
               await page.waitForTimeout(230 + n % 5 * 13);
@@ -4904,6 +4920,10 @@ describe("the large board's main thread under live updates", () => {
             expect(await field.inputValue()).toBe(text);
             await field.fill("");
             await page.evaluate(() => (document.activeElement as HTMLElement).blur());
+            if (tracks) {
+              if (await row.count()) await row.click();
+              await page.locator(".o2-name h1 button").click();
+            }
             const mark = page.locator('[data-spend="t-search"]');
             await mark.evaluate(element => element.scrollIntoView({ block: "center" }));
             for (let n = 0; n < gestures; n++) {
@@ -4923,6 +4943,7 @@ describe("the large board's main thread under live updates", () => {
           }
           /* Nothing a faster board shows may be older than what the server and the stream last said. */
           await page.evaluate(() => (window as unknown as MainThreadWindow).mainThread.stopEdits());
+          if (tracks && !profile) await page.locator(".track-details .title-trigger[aria-expanded]").click();
           await expectTitleFollows(page);
           const reading = await page.evaluate(() => (window as unknown as MainThreadWindow).mainThread.stop());
           await seatRevisionReached(page, reading.head);
@@ -5201,7 +5222,7 @@ describe("Overview incremental catalog", () => {
               await new Promise((resolve) => setTimeout(resolve, 150));
               return took;
             };
-            const ids = () => [...document.querySelectorAll("[data-kanban-board] .card[data-id^='task:catalog-'], [data-overview] [data-card^='task:catalog-']")].map((element) => element.getAttribute("data-id") ?? element.getAttribute("data-card")!);
+            const ids = () => [...document.querySelectorAll("[data-kanban-board] [data-tracks] [data-id^='task:catalog-'], [data-kanban-board] .card[data-id^='task:catalog-'], [data-overview] [data-card^='task:catalog-']")].map((element) => element.getAttribute("data-id") ?? element.getAttribute("data-card")!);
             const cards = () => ids().map((id) => Number(id.slice("task:catalog-".length)) % 40);
             const open: number[] = [], overview: number[] = [];
             for (let at = 1; at <= 6; at++) {
@@ -53104,4 +53125,145 @@ describe("agent attention while writing", () => {
       }
     } finally { await browser.close(); server.stop(); }
   }, 120_000);
+});
+
+describe("Tracks", () => {
+  browserTest("eight moments on the project board", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? os.tmpdir(), "tracks");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(path.join(os.tmpdir(), "tracks-assets"), "src/components/kanban/tracks.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const width of [1440, 390]) for (const [theme, lang] of [["light", "uk"], ["dark", "uk"], ["light", "en"]] as const) {
+        const phone = width === 390;
+        const { context, page, pageErrors } = await openFixture(browser, server.base, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 1, new Date("2026-12-24T14:30:00Z"));
+        page.setDefaultTimeout(4000);
+        const frame = async (moment: string) => {
+          if (lang !== "uk") return;
+          await page.mouse.move(0, 0);
+          await page.evaluate(async () => {
+            await document.fonts.ready;
+            await Promise.all([...document.images].map(image => image.decode().catch(() => null)));
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          });
+          await page.screenshot({ path: path.join(out, `${width}-uk-${theme}-${moment}.png`), animations: "disabled" });
+        };
+        const open = async (id: string) => {
+          await page.locator(`[data-task="${id}"] .track-hit`).click();
+          await page.locator("[data-opened]").waitFor();
+        };
+        const back = () => page.locator(phone ? ".track-top .op-round" : ".op-controls .op-round:last-child").first().click();
+        try {
+          await page.locator(".track-hit").first().waitFor();
+          const counts = await page.locator(".cb-head").evaluateAll(nodes => Object.fromEntries(nodes.map(el => [el.getAttribute("data-group"), Number(el.querySelector("h2 span")!.textContent)])));
+          expect(counts).toEqual({ asks: 1, stands: 3, waits: 5, new: 9, work: 15, done: 4 });
+          expect(await page.locator('[data-group="work"] h2').textContent()).toContain(lang === "uk" ? "У роботі" : "In progress");
+          await frame("a-board");
+          if (phone) {
+            const team = page.locator(".c2-crew .cb-fold");
+            await team.click();
+            expect(await page.locator(".c2-crew .cb-crowd li").count()).toBe(9);
+            await team.click();
+          }
+          await page.locator('[data-task="wedding"] .track-hit').press("Enter");
+          await page.locator(".op-decided").first().waitFor();
+          expect(await page.locator(".op-decided, .op-choice").count()).toBe(3);
+          await frame("b-task");
+          if (phone) {
+            const fold = page.locator('[data-lane="page"] .cb-fold');
+            await fold.click();
+            expect(await page.locator('[data-lane="page"] [data-step]').count()).toBe(6);
+            await fold.click();
+          }
+          await page.locator('[data-step="date:review:1"]').click();
+          await page.locator(".op-stage").waitFor();
+          await page.locator(".op-talk [data-tts-body]").first().waitFor();
+          expect(await page.locator(".op-findings li").count()).toBe(2);
+          expect(await page.locator(".op-pictures img").count()).toBe(2);
+          await frame("c-stage");
+          await page.locator(phone ? ".track-top .op-round" : ".op-stage .op-round").first().click();
+          await page.locator("button[data-menu]").first().click();
+          await page.locator('[data-group-menu="card"]').waitFor();
+          await frame("d-menu");
+          await page.keyboard.press("Escape");
+          for (const [id, moment] of [["call", "e-small"], ["colour", "f-asks"], ["hours", "g-silent"]] as const) {
+            await back();
+            await open(id);
+            if (id === "hours") await page.locator(".op-talk [data-tts-body]").first().waitFor();
+            if (id === "call") await page.locator(".op-thumbs img").waitFor();
+            if (id === "colour") await page.locator(".op-ask").waitFor();
+            await frame(moment);
+            if (id === "colour") {
+              await page.locator(".op-option").last().click();
+              expect(await page.locator(".op-option").last().getAttribute("data-chosen")).toBe("true");
+              await page.locator(".op-send button").click();
+              await page.locator(".op-ask").waitFor({ state: "detached" });
+            }
+          }
+          await back();
+          await open("wedding");
+          await page.locator('[data-track-action="pause"]').click();
+          await page.locator('[data-track-action="resume"]').waitFor();
+          // Let the action receipt clear before recording the settled board.
+          if (lang === "uk") await page.waitForTimeout(5100);
+          await frame("h-stopped");
+          await page.locator('[data-track-action="resume"]').click();
+          await page.locator('[data-track-action="pause"]').waitFor();
+          expect(pageErrors).toEqual([]);
+        } catch (error) {
+          console.error(pageErrors, (await page.locator("body").innerText()).slice(0, 1600), await page.locator("[data-step]").evaluateAll(el => el.map(e => e.getAttribute("data-step"))));
+          await frame("diagnostic");
+          throw error;
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 180000);
+});
+
+describe("Tracks latency", () => {
+  browserTest("open a single project with 300 tasks and unfold a working task", async () => {
+    const baseline = process.env.OVERVIEW_BASELINE_BUNDLE;
+    const server = await serveEvidenceFixture(path.join(os.tmpdir(), "project-board"), undefined, {}, { outsideData: !!baseline });
+    const browser = await chromium.launch(LAUNCH);
+    const samples: Record<string, { board: number[]; task: number[] }> = {};
+    try {
+      for (let round = 0; round < 8; round++) for (const variant of !baseline ? ["candidate"] : round % 2 ? ["candidate", "base"] : ["base", "candidate"]) {
+        const { context, page, pageErrors } = await openFixture(browser, "about:blank", { width: 1440, height: 900 }, "light", "en", "reduce");
+        try {
+          if (variant === "base") {
+            await page.route("**/app.js", route => route.fulfill({ path: baseline!, contentType: "text/javascript" }));
+            await page.route("**/style.css", route => route.fulfill({ path: path.join(path.dirname(baseline!), "style.css"), contentType: "text/css" }));
+          }
+          await page.goto(`${server.base}?scenario=overview-performance&cards=closed&size=1x300`);
+          await page.locator("[data-rail-project='catalog-0']").first().waitFor();
+          await page.locator("[data-overview] [data-card='task:catalog-0']").first().waitFor();
+          await page.waitForTimeout(1000);
+          const held = samples[variant] ??= { board: [], task: [] };
+          const result = await page.evaluate(async base => {
+            const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+            const press = async (target: string, drawn: string) => {
+              const start = performance.now();
+              document.querySelector<HTMLElement>(target)!.click();
+              while (!document.querySelector(drawn)) {
+                if (performance.now() - start > 10000) throw new Error(drawn + " missing " + document.body.innerText.replace(/\s+/g, " ").slice(0, 360));
+                await frame();
+              }
+              await frame(); await frame();
+              return Math.round(performance.now() - start);
+            };
+            const card = "[data-kanban-board] [data-id='task:catalog-0']";
+            const trigger = card + (base ? " .tools .fold" : " .track-hit");
+            const board = await press("[data-rail-project='catalog-0']", trigger);
+            await new Promise(resolve => setTimeout(resolve, 300));
+            const task = await press(trigger, card + (base ? "[data-collapsed='0']" : "[data-opened]"));
+            return { board, task };
+          }, variant === "base");
+          held.board.push(result.board);
+          held.task.push(result.task);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+      console.log("Tracks latency in ms", JSON.stringify(samples));
+    } finally { await browser.close(); server.stop(); }
+  }, 240000);
 });

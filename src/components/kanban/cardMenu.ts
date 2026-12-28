@@ -69,6 +69,7 @@ export interface CardMenuPorts {
 export interface CardMenuInput {
   t: TFunction;
   card: KanbanCard;
+  unfolded?: boolean;
   /** The lane the card's chain draws. */
   lead: Pipeline | null;
   /** An action on a lane the server has not answered yet. */
@@ -155,6 +156,11 @@ export function cardMenuGroups(input: CardMenuInput): MenuGroup[] {
   if (card.task) last.push({ id: "hide", icon: EyeOff, label: t("kanban.hideFromBoard"), keepFocus: true, ...(card.holdsSeat ? { disabled: true, why: t("kanban.seatProtected") } : { why: card.working ? t("kanban.hideWhyWorking", { count: card.working }) : null }), onSelect: ports.hide });
   if (!several && lead && !pipelineEnded(lead)) last.push(closeRow(input, lead));
   groups.push({ id: "away", rows: last });
+  if (input.unfolded) {
+    // The open track already shows the stages and the task-wide control.
+    const visible = (row: MenuRow) => row.id !== "stages" && (several || (row.id !== "pause" && row.id !== "resume"));
+    groups[0]!.rows = groups[0]!.rows.filter(visible);
+  }
   return groups.filter((group) => group.rows.length);
 }
 

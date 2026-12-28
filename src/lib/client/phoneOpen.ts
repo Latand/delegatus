@@ -30,7 +30,7 @@ if (typeof document !== "undefined") {
     title inside both the column and the screen. The pager keeps every column
     mounted beside the open one, and behind the timeline. */
 function visibleCard(board: Element): Element | null {
-  const column = board.isConnected ? board.querySelector(`[data-phone-kanban-column="${board.getAttribute("data-phone-kanban-active")}"]`) : null;
+  const column = board.isConnected ? board.querySelector("[data-tracks] [data-board]") ?? board.querySelector(`[data-phone-kanban-column="${board.getAttribute("data-phone-kanban-active")}"]`) : null;
   if (!column) return null;
   const frame = column.getBoundingClientRect();
   const top = Math.max(0, frame.top);

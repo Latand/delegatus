@@ -5,7 +5,7 @@ import { taskBoardStatus } from "@/lib/tasks/boardStatus";
 import { notePhoneBoard } from "@/lib/client/phoneOpen";
 
 import { ArrowRight, ScrollText, MessageSquare, Plus, X } from "lucide-react";
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 
 import { sendDismissal } from "@/components/attention/dismissalOverlay";
 import { ChevronRight } from "@/components/icons";
@@ -16,7 +16,8 @@ import { cardFace } from "@/components/kanban/cardFace";
 import { cardMenuGroups, type CardMenuPorts, type MenuGroup } from "@/components/kanban/cardMenu";
 import { cardState, formAnswerTarget } from "@/components/kanban/cardState";
 import { ShareBar } from "@/components/kanban/ColumnHeader";
-import { menuKeys, MenuRows } from "@/components/kanban/GroupMenu";
+import { TracksBoard } from "@/components/kanban/TracksBoard";
+import { GroupMenu, menuKeys, MenuRows } from "@/components/kanban/GroupMenu";
 import { dismissUnstartedLaunch, dismissUnstartedLaunches } from "@/components/kanban/kanbanAssignments";
 import { statusLabel } from "@/components/kanban/KanbanCard";
 import { cssEscape } from "@/components/kanban/kanbanFocus";
@@ -95,6 +96,9 @@ const STATUS_LABEL: Record<TaskStatus, MessageKey> = {
   done: "kanban.status.done",
 };
 export interface MobileKanbanProps extends PhoneBoardInput {
+  tracks?: boolean;
+  timelineRef?: React.Ref<() => void>;
+  projectName?: string;
   onFirstScreen?: () => void;
   displayedProjects?: readonly string[];
   /** The attention queue's order (`attentionKey`): the pin walks it as ⚠ does. */
@@ -376,6 +380,7 @@ export function MobileKanban(props: MobileKanbanProps) {
   const { project, allTasks: storedTasks, now } = props;
   const overview = Boolean(props.projectLabel);
   const timeline = useBoardTimeline(project);
+  useImperativeHandle(props.timelineRef, () => () => timeline.update({ view: "timeline" }), [timeline]);
   const timelineShown = !props.projectLabel && timeline.preference.view === "timeline";
   const nav = useMobileNavStore();
   const navState = useMobileNav();
@@ -523,12 +528,15 @@ export function MobileKanban(props: MobileKanbanProps) {
   };
 
   /* Presence: the conversations the column on screen draws, in its order. */
+  const openedIds = usePhoneKanbanOpen(project);
   const shownKey = useMemo(() => {
-    const column = phone.columns[active];
-    return [...column.pinned, ...column.cards, ...column.unlinked]
+    const columns = props.tracks && !timelineShown ? Object.values(phone.columns) : [phone.columns[active]];
+    const items = columns.flatMap(column => [...column.pinned, ...column.cards, ...column.unlinked]);
+    const opened = props.tracks && items.find(item => item.key === openedIds.at(-1));
+    return (opened ? [opened] : items)
       .flatMap((item) => item.card.members.map((member) => member.file.path))
       .join("\n");
-  }, [phone, active]);
+  }, [phone, active, props.tracks, timelineShown, openedIds]);
   const onShown = props.onShown;
   useEffect(() => {
     onShown?.(shownKey ? shownKey.split("\n") : []);
@@ -753,9 +761,8 @@ export function MobileKanban(props: MobileKanbanProps) {
     props.onOpenTask(tasksById.current.get(card.task.id) ?? card.task);
   });
   /* ── What a card's parts do ──────────────────────────────────────────── */
-  const pageOf = (status: TaskStatus) => pages.current.get(status) ?? null;
+  const pageOf = (status: TaskStatus) => pages.current.get(status) ?? boardRoot.current?.querySelector<HTMLElement>("[data-tracks] [data-board]") ?? null;
   const cardElement = (id: string) => boardRoot.current?.querySelector<HTMLElement>(`[data-phone-card="${cssEscape(id)}"]`) ?? null;
-  const openedIds = usePhoneKanbanOpen(project);
   const setOpened = (id: string, open: boolean) => {
     const kept = readPlace(project).open.filter((entry) => entry !== id);
     writePlace(project, { open: open ? [...kept, id] : kept });
@@ -834,7 +841,7 @@ export function MobileKanban(props: MobileKanbanProps) {
       const page = pageOf(item.card.status);
       const element = cardElement(id);
       if (page && element) page.scrollTop += element.getBoundingClientRect().top - page.getBoundingClientRect().top - 10;
-      element?.querySelector<HTMLElement>("[data-phone-card-title]")?.focus({ preventScroll: true });
+      element?.querySelector<HTMLElement>(".track-hit, [data-phone-card-title]")?.focus({ preventScroll: true });
     });
   });
   const onOpenConversations = useStableCallback(() => nav.openSheet("switch"));
@@ -855,6 +862,16 @@ export function MobileKanban(props: MobileKanbanProps) {
   const rowActionsOf = (item: PhoneItem) => item.kind === "conversation" && item.firstAgent && props.rowActions
     ? props.rowActions({ kind: "conversation", row: { path: item.firstAgent.path, title: item.card.title } }).filter((action) => action.key !== "dismiss")
     : [];
+  const [trackAnchor, anchorMenu] = useState<HTMLElement | null>(null);
+  const unfoldTrack = useStableCallback((card: KanbanCardModel) => {
+    if (!card.task) { onFollow(card.id); return; }
+    writePlace(project, { open: [card.id] });
+  });
+  const trackMenu = useStableCallback((card: KanbanCardModel, anchor: HTMLElement) => {
+    anchorMenu(anchor);
+    onSheet(card.id);
+  });
+  const tracks = props.tracks && !overview && !timelineShown && !holdEditingKey && boardCards > 0;
   const menuGroups = (item: PhoneItem): MenuGroup[] => {
     const { card } = item;
     const lead = cardFace({ t, locale, nowMs }, card, cardState(card, modelNow)).lane?.summary.pipeline ?? null;
@@ -873,8 +890,8 @@ export function MobileKanban(props: MobileKanbanProps) {
       flag: then((on) => sendCardDismissal(item, on)),
       hide: then(() => onHide(card)),
     };
-    const groups = cardMenuGroups({ t, card, lead, busy: (pipeline) => acts.acting(pipeline), ports });
-    if (card.task) groups.splice(-1, 0, { id: "whole", rows: [
+    const groups = cardMenuGroups({ t, card, lead, unfolded: !!trackAnchor?.closest("[data-opened]"), busy: (pipeline) => acts.acting(pipeline), ports });
+    if (card.task && !tracks) groups.splice(-1, 0, { id: "whole", rows: [
       { id: "openTask", icon: ArrowRight, label: t("boardMenu.openTask"), keepFocus: true, onSelect: then(() => openTask(card)) },
       { id: "details", icon: ScrollText, label: t("kanban.details"), keepFocus: true, onSelect: then(() => openTask(card, { edit: "details" })) },
     ] });
@@ -924,8 +941,14 @@ export function MobileKanban(props: MobileKanbanProps) {
   );
 
   return (
-    <div ref={boardRoot} data-phone-kanban="" data-phone-kanban-active={timelineShown ? "timeline" : active} className="flex min-h-0 min-w-0 flex-1 flex-col">
+    <div ref={boardRoot} data-phone-kanban="" data-mobile2-board={tracks ? "" : undefined} data-phone-kanban-active={timelineShown ? "timeline" : active} className="flex min-h-0 min-w-0 flex-1 flex-col">
       {props.projectLabel ? null : <SeatActionWires rootRef={boardRoot} phone seatRefs={props.seatRefs ?? null} tasks={storedTasks} pipelines={props.pipelines} files={props.files} />}
+      {tracks ? <TracksBoard key={project} model={model} now={nowMs} phone projectName={props.projectName}
+        opened={openedIds.at(-1) ?? null} hidden={hiddenTotal} showHidden={() => nav.openSheet("hidden")}
+        firstRows={onFirstScreen ? Math.max(firstCards, 48) : undefined}
+        ports={{ files: props.files, open: unfoldTrack, close: () => writePlace(project, { open: [] }),
+          whole: openTask, menu: trackMenu, conversation: onOpenAttempt, ask: onAsk,
+          act: (_card, pipeline, act) => acts.act(pipeline, act), busy: pipeline => !!acts.acting(pipeline) }} /> : <>
       {props.seat ? <div className="shrink-0 pb-1 pt-1.5">{props.seat}</div> : null}
       <div role="tablist" aria-label={t("mobile2.kanban.columns")} data-phone-kanban-tabs="" data-walk-anchor="board" className="pk-tabs" onKeyDown={onTabKey}>
         {KANBAN_STATUSES.map((status) => {
@@ -1014,7 +1037,11 @@ export function MobileKanban(props: MobileKanbanProps) {
         })}
       </div>
       <ColumnDock />
-      {sheetItem ? (
+      </>}
+      {sheetItem && tracks && trackAnchor && sheetFace === "menu" ? (
+        <GroupMenu anchor={trackAnchor} groups={sheetGroups} label={cardTitle(t, sheetItem)} kind="card"
+          onClose={focus => { nav.closeSheet(); if (focus) trackAnchor.focus(); anchorMenu(null); }} />
+      ) : sheetItem ? (
         <MobileSheet name="card" title={sheetFace === "icon" ? t("boardMenu.icon") : cardTitle(t, sheetItem)} titleWraps onClose={() => nav.closeSheet()}>
           {sheetFace === "icon" ? (
             <div className="px-3 pb-2" data-phone-card-icons=""><TaskIconPicker value={sheetItem.card.icon} suggestion={sheetItem.card.titlePending ? null : suggestTaskIcon(sheetItem.card.title)} columns={6} autoFocus={false} onPick={(icon) => { nav.closeSheet(); edit(sheetItem, { field: "icon", value: icon }, "kanban.iconFailed"); }} /></div>

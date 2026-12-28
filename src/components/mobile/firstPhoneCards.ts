@@ -1,4 +1,5 @@
-import { buildKanbanModel, cardHasLiveWork } from "@/components/kanban/kanbanModel";
+import { crew, duration, groupTracks, queueLine, titleOf, type Group } from "@/components/kanban/trackModel";
+import { buildKanbanModel, cardHasLiveWork, KANBAN_STATUSES } from "@/components/kanban/kanbanModel";
 import { withoutArchivedPredecessors } from "@/lib/accounts/identity";
 import { buildBranchGroups, OVERVIEW, projectKey } from "@/components/projectModel";
 import { buildSchemeLayout } from "@/components/scheme/layout";
@@ -51,7 +52,8 @@ export function firstPhoneCards(board: Pick<FilesResponse, "files" | "tasks" | "
   const attention = overview ? overviewAttention(files, pipelines, now, [])
     : buildMobileBoard({ files, pipelines: surface, project, now }).needsYou
       .map(item => item.kind === "conversation" ? attentionKey.conversation(item.path) : attentionKey.pipeline(item.id));
-  const column = buildPhoneKanban({ model, attention }).columns[status];
+  const phone = buildPhoneKanban({ model, attention });
+  const column = phone.columns[status];
   const cards = [];
   const firstUnlinked = column.unlinked[0]?.key;
   for (const row of [...column.pinned, ...column.cards, ...column.unlinked].slice(0, 12)) {
@@ -66,7 +68,28 @@ export function firstPhoneCards(board: Pick<FilesResponse, "files" | "tasks" | "
       color: card.color, projectName: overview ? board.projectDisplayNames?.[card.project] : undefined,
       heading: key === firstUnlinked ? t("kanban.notOnTask", { count: column.unlinked.length }) : undefined });
   }
-  return { project, status, cards };
+  if (overview || !tasks.some(task => task.board !== "hidden")) return { project, status, cards };
+  // Only layout and readable link text cross this boundary. In particular
+  // a track needs neither the agent record nor a transcript path.
+  const byGroup = groupTracks(KANBAN_STATUSES.flatMap(key => model.columns[key].shown).concat(model.unlinkedShown), new Date(now * 1000).setHours(0, 0, 0, 0));
+  const rows = new Map(Object.values(phone.columns).flatMap(c => [...c.pinned, ...c.cards, ...c.unlinked]).map(row => [row.key, row]));
+  let left = 48;
+  const tracks = (["asks", "stands", "work", "waits", "new", "done"] as const).map((group: Exclude<Group, "later">) => ({
+    group, count: byGroup[group].length,
+    rows: byGroup[group].slice(0, left).map(card => {
+      left--;
+      const row = rows.get(card.id);
+      const target = card.task ? ["task", card.task.id] : row?.kind === "pipeline" ? ["pipeline", card.pipelines[0]?.pipeline.id] : ["c", row?.resolve().firstAgent?.conversationId];
+      const { line, since } = queueLine(t, card, group);
+      const agents = group === "work" ? crew(t, card, now * 1000) : [];
+      const paused = agents.filter(a => a.idle).length;
+      const doing = agents.length > 1 ? t("tracks.agents", { count: agents.length - paused }) + (paused ? ", " + t("tracks.held", { count: paused }) : "") : agents[0]?.doing;
+      return { key: card.id, title: titleOf(card).slice(0, 600), color: card.color, doing,
+        line: line?.slice(0, 600), age: duration(t, since, now * 1000),
+        href: target[1] && !card.titlePending ? `#${target[0]}=${encodeURIComponent(target[1])}` : undefined };
+    }),
+  }));
+  return { project, status, cards, tracks };
 }
 
 export type FirstPhoneCards = ReturnType<typeof firstPhoneCards>;

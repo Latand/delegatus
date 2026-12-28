@@ -74,6 +74,7 @@ import { isCloudConversationPath } from "@/lib/pipelines/cloudStage";
 import { ReaderPlacement, ReaderPortals, ReaderSlot, StopHostConfirm, type ReaderOwner, type ReaderStop, type ReaderView } from "./KanbanReaders";
 import { kanbanCardsOpenByDefault } from "./cardOpenDefault";
 import { cardFace } from "./cardFace";
+import { TracksBoard } from "./TracksBoard";
 import { cardMenuGroups, columnMenuGroups, type MenuGroup, type MenuRow } from "./cardMenu";
 import { cardState, formAnswerTarget, laneState, type CardState } from "./cardState";
 import { ColumnHeader } from "./ColumnHeader";
@@ -123,6 +124,7 @@ import { useBoardTimeline } from "./boardTimelineStore";
 export { kanbanColumnTracks, kanbanLayoutMode, kanbanLayoutModeBeside, type KanbanLayoutMode } from "./kanbanLayout";
 
 export interface KanbanBoardProps {
+  tracks?: boolean;
   /** The board's project. Its identity too: the reader memory, the focus
       index and the loose reader key on it. */
   project: string;
@@ -350,6 +352,12 @@ if (typeof document !== "undefined") {
 export function KanbanBoard(props: KanbanBoardProps) {
   const { t, locale } = useLocale();
   const { project, allTasks: storedTasks, pipelines, files, loaded, catalogFailures, selection, onOpenConversations, onConversationOpened } = props;
+  const [unfolded, unfold] = useState<string | null>(null);
+  const [details, setDetails] = useState<string | null>(null);
+  const showTrack = useStableCallback((card: KanbanCardModel) => {
+    unfold(card.id);
+    setDetails(card.task ? null : card.id);
+  });
   const timeline = useBoardTimeline(project);
   const timelineShown = timeline.preference.view === "timeline";
   const toggleTimeline = () => timeline.update({ view: timelineShown ? "board" : "timeline" });
@@ -451,7 +459,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
   );
   /* The orchestrator seat sits above the columns or, docked at the side,
      between the rail and them (#1841): one choice per browser. */
-  const seatFrame = useKanbanSeat(project);
+  const seatFrame = useKanbanSeat(project, props.tracks);
   /* Whether the seat is idle between turns with its host alive, read once from
      the same seat state its head reads, for every desktop surface that names
      the seat (its reader header and its open-agents entry): they say «waiting»
@@ -499,7 +507,9 @@ export function KanbanBoard(props: KanbanBoardProps) {
     const seat = renderSeat?.(boardId) ?? null;
     return seat ? <AgentWindowOpener.Provider value={openFromSeat}>{seat}</AgentWindowOpener.Provider> : null;
   }, [renderSeat, boardId, openFromSeat]);
-  const seatSide = Boolean(seatView) && seatFrame.placement === "side";
+  const compact = props.tracks && !!props.barTrail;
+  const seatVisible = !compact || !seatFrame.collapsed;
+  const seatSide = seatVisible && Boolean(seatView) && seatFrame.placement === "side";
   /* The model's own clock moves in 15 s steps: it only phrases ages and
      waits, and a per-second clock would rebuild every card each tick. */
   const readerStorage = props.readerStorage === undefined ? browserStorage() : props.readerStorage;
@@ -827,7 +837,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
 
   /* ── Flash, flights ──────────────────────────────────────────────────── */
   const flash = useCallback((cardId: string) => {
-    const element = rootRef.current?.querySelector<HTMLElement>(`.card[data-id="${cssEscape(cardId)}"]`);
+    const element = rootRef.current?.querySelector<HTMLElement>(`[data-kanban-card="${cssEscape(cardId)}"]`);
     if (!element) return;
     element.classList.remove("flash");
     void element.offsetWidth;
@@ -864,14 +874,15 @@ export function KanbanBoard(props: KanbanBoardProps) {
   useLayoutEffect(() => {
     const wanted = pendingFocus.current;
     if (!wanted) return;
-    const element = rootRef.current?.querySelector<HTMLElement>(`.column[data-status="${wanted.status}"] .card[data-id="${cssEscape(wanted.cardId)}"]`);
+    const element = rootRef.current?.querySelector<HTMLElement>(`[data-kanban-card="${cssEscape(wanted.cardId)}"]`);
     if (!element) return;
+    const trigger = element.querySelector<HTMLElement>(".track-hit") ?? element;
     pendingFocus.current = null;
     /* The menu hands focus back to its anchor on close; the anchor was the old
        card, so this runs again on the next frame once that has happened. */
-    element.focus({ preventScroll: true });
+    trigger.focus({ preventScroll: true });
     requestAnimationFrame(() => {
-      if (element.isConnected && document.activeElement !== element) element.focus({ preventScroll: true });
+      if (trigger.isConnected && document.activeElement !== trigger) trigger.focus({ preventScroll: true });
     });
   });
   /* ── Undo and redo (#1856) ───────────────────────────────────────────── */
@@ -1341,9 +1352,9 @@ export function KanbanBoard(props: KanbanBoardProps) {
   /* The card focus moves to when a card leaves its column: the next one, else
      the previous, else the column's menu. */
   const neighbourOf = (cardId: string): { cardId: string; fallback: TaskStatus | null; always: boolean } | null => {
-    const element = rootRef.current?.querySelector<HTMLElement>(`.card[data-id="${cssEscape(cardId)}"]`);
+    const element = rootRef.current?.querySelector<HTMLElement>(`[data-kanban-card="${cssEscape(cardId)}"]`);
     if (!element) return null;
-    const siblings = [...(element.closest(".col-body")?.querySelectorAll<HTMLElement>(".card[data-id]") ?? [])];
+    const siblings = [...(element.closest(".col-body, .cb-board")?.querySelectorAll<HTMLElement>("[data-kanban-card][data-id]") ?? [])];
     const index = siblings.indexOf(element);
     const next = siblings[index + 1] ?? siblings[index - 1];
     const status = (element.closest<HTMLElement>(".column")?.dataset.status as TaskStatus | undefined) ?? null;
@@ -1460,8 +1471,8 @@ export function KanbanBoard(props: KanbanBoardProps) {
       pendingCardFocus.current = null;
       return;
     }
-    const card = wanted.cardId ? root.querySelector<HTMLElement>(`.card[data-id="${cssEscape(wanted.cardId)}"]`) : null;
-    const target = card ?? (wanted.fallback ? root.querySelector<HTMLElement>(`[data-colmenu="${wanted.fallback}"]`) : null);
+    const card = wanted.cardId ? root.querySelector<HTMLElement>(`[data-kanban-card="${cssEscape(wanted.cardId)}"]`) : null;
+    const target = card?.querySelector<HTMLElement>(".track-hit") ?? card ?? (wanted.fallback ? root.querySelector<HTMLElement>(`[data-colmenu="${wanted.fallback}"]`) : null);
     if (!target) return;
     pendingCardFocus.current = null;
     target.focus({ preventScroll: !card });
@@ -1582,6 +1593,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
     const title = card.titlePending ? t("kanban.untitled") : card.title;
     const lead = cardFace({ t, locale, nowMs: modelNow * 1000 }, card, cardState(card, modelNow)).lane?.summary.pipeline ?? null;
     const groups = cardMenuGroups({
+      unfolded: !!open.anchor.closest("[data-opened]"),
       t,
       card,
       lead,
@@ -1946,29 +1958,39 @@ export function KanbanBoard(props: KanbanBoardProps) {
     else if ((key === "h" || key === "H") && card.task) { event.preventDefault(); hideCard(card); }
     else if ((key === "c" || key === "C") && card.task) {
       event.preventDefault();
-      const more = element.querySelector<HTMLElement>("[data-menu]");
+      const more = element.matches(".track-hit") ? element : element.querySelector<HTMLElement>("[data-menu]");
       if (more) menu.setOpen({ anchor: more, value: { kind: "colour", cardId: card.id } });
     }
     else if ((key === "i" || key === "I") && card.task) {
       event.preventDefault();
-      const more = element.querySelector<HTMLElement>("[data-menu]");
+      const more = element.matches(".track-hit") ? element : element.querySelector<HTMLElement>("[data-menu]");
       if (more) menu.setOpen({ anchor: more, value: { kind: "icon", cardId: card.id } });
     }
     else if ((key === "s" || key === "S") && card.task) {
       /* The column names the status, so its menu opens from the card's ⋯. */
       event.preventDefault();
-      const more = element.querySelector<HTMLElement>("[data-menu]");
+      const more = element.matches(".track-hit") ? element : element.querySelector<HTMLElement>("[data-menu]");
       if (more) openStatusMenu(card, more);
     } else if ((key === "m" || key === "M") && (card.task || element.querySelector("[data-menu]"))) {
       event.preventDefault();
-      const more = element.querySelector<HTMLElement>("[data-menu]");
+      const more = element.matches(".track-hit") ? element : element.querySelector<HTMLElement>("[data-menu]");
       if (more) openCardMenu(card, more);
     } else if (key === "ArrowDown" || key === "ArrowUp") {
       event.preventDefault();
-      const cards = [...(element.closest(".col-body")?.querySelectorAll<HTMLElement>(".card") ?? [])];
+      const cards = [...(element.closest(".cb-board")?.querySelectorAll<HTMLElement>(".track-hit") ?? element.closest(".col-body")?.querySelectorAll<HTMLElement>(".card") ?? [])];
       cards[cards.indexOf(element) + (key === "ArrowDown" ? 1 : -1)]?.focus();
     } else if (key === "ArrowLeft" || key === "ArrowRight") {
       event.preventDefault();
+      const board = element.closest(".cb-board");
+      if (board) {
+        const direction = key === "ArrowRight" ? 1 : -1;
+        const here = element.getBoundingClientRect();
+        const choices = [...board.querySelectorAll<HTMLElement>(".track-hit")].map(target => ({ target, rect: target.getBoundingClientRect() }));
+        const beside = choices.filter(({ rect }) => direction > 0 ? rect.left >= here.right : rect.right <= here.left);
+        const distance = (rect: DOMRect) => Math.abs(rect.left - here.left) + Math.abs(rect.top - here.top);
+        beside.sort((a, b) => distance(a.rect) - distance(b.rect))[0]?.target.focus();
+        return;
+      }
       const columns = [...(rootRef.current?.querySelectorAll<HTMLElement>(".column") ?? [])];
       const target = columns[columns.indexOf(element.closest<HTMLElement>(".column")!) + (key === "ArrowRight" ? 1 : -1)];
       if (!target) return;
@@ -2080,13 +2102,14 @@ export function KanbanBoard(props: KanbanBoardProps) {
     if (windowAgentRef.current) setWindow(null, null);
     const card = cardsByIdRef.current.get(cardId);
     if (card) {
+      if (props.tracks) { unfold(card.id); setDetails(focusSelector || !card.task ? card.id : null); }
       setCardFolds((current) => withCardOpen(current, cardId, true));
       if (query && !cardMatchesShown(modelRef.current, card)) setQuery("");
       if (modeRef.current === "tabs") setTab(card.status);
     }
     pendingReveal.current = { cardId, focusSelector };
     setRevealTick((tick) => tick + 1);
-  }, [query, setWindow]);
+  }, [query, setWindow, props.tracks]);
   const revealedCreations = useRef(new Set<string>());
   const revealedMaterialized = useRef(new Set<string>());
   const materializedCreationIds = useMaterializedCreationIds();
@@ -2160,7 +2183,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
     const wanted = pendingReveal.current;
     if (!wanted) return;
     pendingReveal.current = null;
-    const target = rootRef.current?.querySelector<HTMLElement>(`.card[data-id="${cssEscape(wanted.cardId)}"]`);
+    const target = rootRef.current?.querySelector<HTMLElement>(`[data-kanban-card="${cssEscape(wanted.cardId)}"]`);
     if (!target) return;
     target.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "auto" });
     if (wanted.focusSelector) target.querySelector<HTMLElement>(wanted.focusSelector)?.focus({ preventScroll: true });
@@ -2514,9 +2537,9 @@ export function KanbanBoard(props: KanbanBoardProps) {
     const card = cardsById.get(cardId);
     if (card && mode === "tabs") setTab(card.status);
     queueMicrotask(() => {
-      const element = rootRef.current?.querySelector<HTMLElement>(`.card[data-id="${cssEscape(cardId)}"]`);
+      const element = rootRef.current?.querySelector<HTMLElement>(`[data-kanban-card="${cssEscape(cardId)}"]`);
       element?.scrollIntoView({ block: "nearest", behavior: prefersReducedMotion() ? "auto" : "smooth" });
-      element?.focus({ preventScroll: true });
+      (element?.querySelector<HTMLElement>(".track-hit") ?? element)?.focus({ preventScroll: true });
       if (element) flash(cardId);
     });
   }, [cardsById, flash, mode]);
@@ -2551,9 +2574,9 @@ export function KanbanBoard(props: KanbanBoardProps) {
       measuredAt = performance.now();
       const rootRect = root.getBoundingClientRect();
       const ids: string[] = [];
-      root.querySelectorAll<HTMLElement>(".column[data-status]").forEach((column) => {
+      root.querySelectorAll<HTMLElement>(".column[data-status], [data-tracks]").forEach((column) => {
         if (window.getComputedStyle(column).display === "none") return;
-        const body = column.querySelector<HTMLElement>(".col-body");
+        const body = column.querySelector<HTMLElement>(".col-body, [data-board]");
         if (!body) return;
         const box = body.getBoundingClientRect();
         const top = Math.max(box.top, rootRect.top, 0);
@@ -2561,7 +2584,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
         const left = Math.max(box.left, rootRect.left, 0);
         const right = Math.min(box.right, rootRect.right, window.innerWidth);
         if (bottom <= top || right <= left) return;
-        body.querySelectorAll<HTMLElement>(".card[data-id]").forEach((card) => {
+        body.querySelectorAll<HTMLElement>("[data-kanban-card][data-id]").forEach((card) => {
           const rect = card.getBoundingClientRect();
           if (rect.width > 0 && rect.bottom > top && rect.top < bottom && rect.right > left && rect.left < right) ids.push(card.dataset.id!);
         });
@@ -2590,7 +2613,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
        scroller that holds the columns (the board, its page) or a column body
        can move a card; any other scroll is ignored. */
     const movesCards = (target: EventTarget | null) =>
-      !(target instanceof HTMLElement) || target.matches(".col-body") || target.querySelector(".column[data-status]") !== null;
+      !(target instanceof HTMLElement) || target.matches(".col-body, [data-tracks] [data-board]") || target.querySelector(".column[data-status]") !== null;
     const onScroll = (event: Event) => {
       if (!movesCards(event.target)) return;
       if (timer) window.clearTimeout(timer);
@@ -2753,7 +2776,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
   /* ── Focus handoff: the board half, without a camera (#688, C6) ──────── */
   /* Conversations no card holds resolve too: a handoff opens them in the agent window. */
   const looseAnchors = useMemo(() => new Set(files.filter((file) => !owners.has(conversationIdentity(file))).map((file) => file.path)), [files, owners]);
-  const focusIndex = useMemo(() => kanbanFocusIndex(model, anchors, project, looseAnchors), [model, anchors, project, looseAnchors]);
+  const focusIndex = useMemo(() => kanbanFocusIndex(model, anchors, project, looseAnchors, props.tracks), [model, anchors, project, looseAnchors, props.tracks]);
   useEffect(() => focusHandoffBus.setBoard({
     project,
     index: focusIndex,
@@ -3080,6 +3103,41 @@ export function KanbanBoard(props: KanbanBoardProps) {
      of its own meanwhile (docs/design/launch-render-polish.md §3). */
   // eslint-disable-next-line react-hooks/refs -- Read on the render the launch tick schedules; the set only narrows what is drawn.
   const heldLaunches = new Set([...launching.current.values()].map((entry) => conversationIdentity(entry.file)));
+  const handlers: CardHandlers = {
+    onToggleCollapsed: toggleCollapsed,
+    onCardMenu: openCardMenu,
+    onKey: onCardKey,
+    onPointerDown: onCardPointerDown,
+    onOpenMember: cardOpenMember,
+    onOpenStage: cardOpenStage,
+    onFocusCard: cardFocus,
+    onOpenConversations: cardOpenConversations,
+    onStartEdit: startEdit,
+    onEditDraft: editDraft,
+    onCommitEdit: commitEdit,
+    onCancelEdit: cancelEdit,
+    onRetryEdit: retryEdit,
+    onDiscardEdit: discardEdit,
+    onUseTheirs: takeTheirs,
+    onKeepMine: keepMine,
+    onHide: hideCard,
+    holdEditingId: holdEditing,
+    onSaveHold: cardSaveHold,
+    onCancelHold: cardCancelHold,
+    onOpenAttempt: cardOpenAttempt,
+    onDismissLaunch: dismissLaunch,
+    drafts: stageDrafts,
+    conversationDrafts,
+    pipelinePorts,
+    onPipelineMenu: openPipelineMenu,
+    onWorkLinks: openWorkLinks,
+    onAnswerCard: answerCard,
+    seatConversationIds,
+    onAsked: taskAsked,
+  };
+  const fullId = editing.keys().next().value ?? failedEdits.keys().next().value ?? holdEditing ?? details;
+  const full = fullId ? cardsById.get(fullId) : null;
+  const tracks = props.tracks && !composingTask && !emptyFiltered && (model.unlinkedShown.length > 0 || KANBAN_STATUSES.some(status => model.columns[status].shown.length));
   const columnsView = KANBAN_STATUSES.map((status) => (
     <KanbanColumnView
       key={status}
@@ -3108,38 +3166,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
       onColumnMenu={(anchor) => menu.setOpen({ anchor, value: { kind: "column", status } })}
       windowCardId={windowCard?.id}
       windowAgent={windowAgent}
-      cardProps={{
-        onToggleCollapsed: toggleCollapsed,
-        onCardMenu: openCardMenu,
-        onKey: onCardKey,
-        onPointerDown: onCardPointerDown,
-        onOpenMember: cardOpenMember,
-        onOpenStage: cardOpenStage,
-        onFocusCard: cardFocus,
-        onOpenConversations: cardOpenConversations,
-        onStartEdit: startEdit,
-        onEditDraft: editDraft,
-        onCommitEdit: commitEdit,
-        onCancelEdit: cancelEdit,
-        onRetryEdit: retryEdit,
-        onDiscardEdit: discardEdit,
-        onUseTheirs: takeTheirs,
-        onKeepMine: keepMine,
-        onHide: hideCard,
-        holdEditingId: holdEditing,
-        onSaveHold: cardSaveHold,
-        onCancelHold: cardCancelHold,
-        onOpenAttempt: cardOpenAttempt,
-        onDismissLaunch: dismissLaunch,
-        drafts: stageDrafts,
-        conversationDrafts,
-        pipelinePorts,
-        onPipelineMenu: openPipelineMenu,
-        onWorkLinks: openWorkLinks,
-        onAnswerCard: answerCard,
-        seatConversationIds,
-        onAsked: taskAsked,
-      }}
+      cardProps={handlers}
     />
   ));
   /* The first message the window's reader shows, and the conversation a draft its stage did not take can open. */
@@ -3251,7 +3278,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
       {/* The project board's one header bar (#1801, docs/design/board-header.md): where am I, what is
           happening, one spacer, find, create, panels, more. The two ends are the project's own
           (`barLead`, `barTrail`); the row's last item is the Viewer's attention island. */}
-      <header ref={barRef} className="bar" data-bar="project" data-hidden-count={hiddenCount}>
+      <header ref={barRef} className="bar" data-track-bar={compact || undefined} data-bar="project" data-hidden-count={hiddenCount}>
         {props.barLead ? <div className="bar-slot bar-lead" data-bar-group="where">{props.barLead()}</div> : null}
         {/* Who works is a dot and a number; the words are the tooltip's. */}
         <span className="summary" data-bar-group="status" title={reachStatus ? undefined : t("kanban.summaryWorking", { count: model.totals.working })}>
@@ -3291,7 +3318,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
       {/* The board's pane: its page, and the receipts over its foot, centred on the pane. */}
       <div className="kb-pane" ref={boardPaneRef}>
       <div className="kb-page">
-      {seatSide ? null : seatView}
+      {seatSide || !seatVisible ? null : seatView}
       <div className="board-frame" id={boardId} tabIndex={-1} aria-label={t(timelineShown ? "timeline.title" : "kanban.columns")} data-walk-anchor="board">
       {timelineShown && loaded ? (
         <BoardTimeline project={project} cards={timelineCards} members={timelineMembers}
@@ -3302,6 +3329,21 @@ export function KanbanBoard(props: KanbanBoardProps) {
       {!loaded ? (
         /* The columns it is loading, in the tracks this width gives them (#2071). */
         <KanbanColumnsSkeleton mode={mode} style={boardStyle} />
+      ) : tracks && full ? (
+        <div className="track-details col-body">
+          <KanbanCard {...handlers} card={full} status={full.status} nowMs={modelNow * 1000}
+            editing={editing.get(full.id) ?? null} failedEdit={failedEdits.get(full.id) ?? null} incomingEdit={incomingEdits.get(full.id) ?? null}
+            remote={full.task ? remoteCards.get(full.task.id) : null} remoteAgents={full.task ? remoteAgentsByTask.get(full.task.id) : undefined}
+            pending={!!full.task && pendingIds.pending(full.task.id)} collapsed={false} holdEditing={holdEditing === full.id}
+            onToggleCollapsed={() => setDetails(null)} />
+        </div>
+      ) : tracks ? (
+        <TracksBoard key={project} model={model} now={modelNow * 1000} opened={unfolded} hidden={hiddenCount}
+          showHidden={anchor => menu.setOpen({ anchor, value: { kind: "tray" } })}
+          ports={{ files, open: showTrack, close: () => unfold(null), onKey: onCardKey, menu: openCardMenu,
+            whole: card => setDetails(card.id), asked: taskAsked, conversation: cardOpenAttempt,
+            act: (card, pipeline, act) => startPipelineAction({ pipelineId: pipeline.id, title: card.title, ...act, pipeline }),
+            busy: pipeline => acting.has(pipeline.id) }} />
       ) : (
         /* One tree for every width: the navigation above the columns changes with the mode and the columns
            stay mounted, so crossing a breakpoint keeps every card, its draft panes and their launches. */

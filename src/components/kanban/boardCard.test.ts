@@ -158,6 +158,16 @@ test("the card's menu holds everything that left the card, the pipeline first an
   expect(heard).toEqual(expect.arrayContaining(["stages", "rename", "describe", "icon", "move:blocked", "hold", "priority:high", "hide", "close"]));
 });
 
+test("an open track keeps actions which are absent from its header and stage list", () => {
+  const of = card([lane("running", "running", "running")]);
+  const actions = (unfolded: boolean) => flat(cardMenuGroups({ t: en, card: of, lead: of.pipelines[0]!.pipeline, unfolded, busy: () => null, ports })
+    .flatMap(group => group.rows)).map(row => row.id);
+  const closed = actions(false);
+  expect(closed).toContain("pause");
+  expect(closed).toContain("stages");
+  expect(actions(true)).toEqual(closed.filter(action => action !== "pause" && action !== "stages"));
+});
+
 test("a task with no conversation starts its first agent from the card's menu, and any other from the large window", () => {
   const add = { ...ports, addAgent: () => { heard.push("addAgent"); } };
   const rows = (of: KanbanCard, using: CardMenuPorts) => flat(cardMenuGroups({ t: en, card: of, lead: null, busy: () => null, ports: using }).flatMap((group) => group.rows));

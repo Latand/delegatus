@@ -75,7 +75,7 @@ export function ViewerStart() {
       .then(async response => {
         if (controller.signal.aborted || response.status !== 200 || response.headers.get(FILES_AUTHORITY_HEADER) !== stamp) return;
         const value = await response.json();
-        if (!controller.signal.aborted && location.hash === hash && value?.project === project && value.status === status && value.cards?.length) setFirst({ stamp, workspace, value });
+        if (!controller.signal.aborted && location.hash === hash && value?.project === project && value.status === status && (value.cards?.length || value.tracks?.some((group: { rows: unknown[] }) => group.rows.length))) setFirst({ stamp, workspace, value });
       }).catch(() => {});
     return () => {
       clear();

@@ -443,7 +443,7 @@ test("the recent agents are the panel group's last segment: an icon with its nam
   await settle();
 
   const panels = bar(host).querySelector('[data-bar-group="panels"]') as HTMLElement;
-  expect(Array.from(panels.children).map((child) => child.hasAttribute("data-orchestrator-toggle") ? "orchestrator" : child.hasAttribute("data-bar-recent") ? "recent" : child.tagName)).toEqual(["orchestrator", "recent"]);
+  expect(Array.from(panels.children).map((child) => child.hasAttribute("data-orchestrator-toggle") ? "orchestrator" : child.hasAttribute("data-bar-recent") ? "recent" : child.hasAttribute("data-board-timeline-toggle") ? "timeline" : child.tagName)).toEqual(["orchestrator", "recent", "timeline"]);
   const toggle = panels.querySelector("[data-bar-recent-toggle]") as HTMLElement;
   /* A quiet icon: no words in the row, its name in the tooltip and for assistive technology. */
   expect(text(toggle)).toBe("");
@@ -480,7 +480,7 @@ test("the reasons and «Needs you» are one filter joined to the search, and the
   draw();
   roots.push(root);
   const page = host as unknown as HTMLElement;
-  expect(await waitFor(() => page.querySelector('.card[data-id="task:t1"]') !== null)).toBe(true);
+  expect(await waitFor(() => page.querySelector('.card[data-id="task:t1"], [data-id="task:t1"] .track-hit') !== null)).toBe(true);
   await settle();
 
   expect(page.querySelector(".reason-filter, .reason-filter-row, [data-reason-filters]")).toBeNull();
@@ -822,7 +822,7 @@ test("no Tasks panel control in the row and no task panel on the board, even whe
     await settle();
     const inBar = bar(host);
     expect(inBar.querySelector("[data-task-panel-toggle]")).toBeNull();
-    expect(Array.from((inBar.querySelector('[data-bar-group="panels"]') as HTMLElement).children).map((child) => child.hasAttribute("data-orchestrator-toggle") ? "orchestrator" : child.hasAttribute("data-bar-recent") ? "recent" : child.tagName)).toEqual(["orchestrator", "recent"]);
+    expect(Array.from((inBar.querySelector('[data-bar-group="panels"]') as HTMLElement).children).map((child) => child.hasAttribute("data-orchestrator-toggle") ? "orchestrator" : child.hasAttribute("data-bar-recent") ? "recent" : child.hasAttribute("data-board-timeline-toggle") ? "timeline" : child.tagName)).toEqual(["orchestrator", "recent", "timeline"]);
     expect(host.querySelector("[data-task-panel], .kb-aside")).toBeNull();
     expect(text(inBar)).not.toContain(en["tasks.panelTitle"]);
     expect(inBar.hasAttribute("data-bar-wrap")).toBe(false);
@@ -1024,7 +1024,7 @@ test("`/` and `u` keep their meaning on the Viewer's controls the bar brought in
   dom.addEventListener("keydown", viewer as never);
   try {
     const host = mount();
-    expect(await waitFor(() => host.querySelector('.card[data-id="task:t1"]') !== null)).toBe(true);
+    expect(await waitFor(() => host.querySelector('.card[data-id="task:t1"], [data-id="task:t1"] .track-hit') !== null)).toBe(true);
     await settle();
     const cardSearch = host.querySelector("[data-kanban-search]") as HTMLElement;
     const press = (target: HTMLElement, key: string) => {
@@ -1033,7 +1033,7 @@ test("`/` and `u` keep their meaning on the Viewer's controls the bar brought in
     };
 
     /* A move leaves an undoable receipt, so a `u` the board wrongly claims has something to undo. */
-    const card = host.querySelector('.card[data-id="task:t1"]') as HTMLElement;
+    const card = host.querySelector('.card[data-id="task:t1"], [data-id="task:t1"] .track-hit') as HTMLElement;
     press(card, "]");
     expect(await waitFor(() => taskPatches.length === 1)).toBe(true);
     await settle();
@@ -1057,7 +1057,7 @@ test("`/` and `u` keep their meaning on the Viewer's controls the bar brought in
     expect(slashesReachingViewer).toBe(before + 1);
 
     /* On the board itself both keys are still the board's. */
-    const moved = host.querySelector('.card[data-id="task:t1"]') as HTMLElement;
+    const moved = host.querySelector('.card[data-id="task:t1"], [data-id="task:t1"] .track-hit') as HTMLElement;
     press(moved, "/");
     expect(dom.document.activeElement === (host.querySelector("[data-kanban-search]") as never)).toBe(true);
     expect(slashesReachingViewer).toBe(before + 1);
