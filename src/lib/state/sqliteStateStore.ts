@@ -82,6 +82,10 @@ export function injectStateWriteFaultForTests(fault: WriteFault | null): void {
   if (fault === null) writeFaults.clear();
   else writeFaults.set(fault.site, { ...fault });
 }
+/** How many injected refusals are still owed, so a test can prove one happened. */
+export function stateWriteFaultsLeftForTests(site: WriteFault["site"]): number | undefined {
+  return writeFaults.get(site)?.times;
+}
 function injectWriteFault(site: WriteFault["site"], collection?: string): void {
   const fault = writeFaults.get(site);
   if (!fault || (fault.collection !== undefined && fault.collection !== collection)) return;

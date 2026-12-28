@@ -33,6 +33,53 @@ and starts locally. Neither path accepts a later result from the old attempt.
 A restart while recovery is admitted spends that admission and leaves the
 outcome unknown; it cannot reset the deadline or submit another session.
 
+The controller's writes take the store lease without waiting, so any other
+writer refuses one. A submission job without a receipt therefore retries a
+refused write for up to two seconds; only the write is repeated, never a
+provider request. An admission that still cannot be saved runs no lookup and is
+not spent. An outcome that still cannot be saved, or that a pause or close
+fenced, is written onto the attempt it belongs to without moving the lane, and a
+session found late is kept without reviving a parked record. If the store
+refuses that too, the process holds the ending, and every later pass saves it
+whatever the lane's state, until it is saved or the record shows it is obsolete
+(custody given up, another submission, a receipt already there). No held ending
+is dropped for room: a job takes one of 64 slots before its lookup or
+submission and waits while all are taken. A restart drops held endings, and the
+saved admission then reads as interrupted.
+
+An ordinary storage error on the outcome write is not a provider answer. The
+decided outcome is kept, only its write is tried again, and
+`submissionRecovery.ended` names a storage error without the store's own text.
+
+Once a lookup has proof of the last input part, a refused or fenced journal
+write does not discard it: the transport hands the receipt over and the engine
+decides what the lane may do with it. A receipt is matched to its record by the
+submission nonce and session, not by the recovery deadline, so a peer's
+admission cannot turn it away. An admission write that fails with a storage
+error is read back: if it was not saved, no lookup ran, none is spent and the
+attempt names a storage error; if it was, its one lookup runs.
+
+The first dispatch's error is recorded on the matching journal even when a
+receipt has settled it (as `submissionRecovery.firstError` alone), when a
+pause, or a recovery admitted by another process, has taken the record over
+meanwhile. It advances nothing and authorizes no fallback; adding it does not
+supersede a running recovery.
+
+The admission records the process that runs the lookup. A pass in another
+process leaves a live owner's recovery alone until the 20-second window closes.
+An owner that is gone is a restart. The attempt keeps the first dispatch's error
+(`submissionRecovery.firstError`) and how the job ended
+(`submissionRecovery.ended`); the park adds its reason after that error instead
+of replacing it. The park says that no stage input was sent only when the
+journal has no session id, no saved or in-flight send and a known format. The
+run request carries the nonce alone, so at most a session without the input can
+then exist.
+
+Only an admitted recovery records an owner. A second process that finds a first
+dispatch still in flight would admit a recovery for it. The scanner sidecar is
+such a process only when structured hosts are rolled back; with them on it
+hands the tick to the Viewer.
+
 This recovery changes no Codex Cloud submission behavior and claims no
 performance improvement. The older launch plan below describes the original
 integration; this section governs interrupted-submission handling.

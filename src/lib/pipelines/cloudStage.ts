@@ -1,3 +1,4 @@
+import type { ProcessIdentity } from "@/lib/processIdentity";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import type { CloudSessionUsage } from "@/lib/activity/tokenUsage";
 import type { EffectivePipelineRole, PipelineStage, PipelineStageRuntime, PipelineStageAttempt } from "./types";
@@ -161,7 +162,16 @@ export type CloudStageAttempt = {
   submissionUnresolved?: boolean;
   claudeSubmission?: ClaudeSubmission;
   /** One durable recovery admission; a restart while running keeps the outcome unknown. */
-  submissionRecovery?: { state: "running" | "found" | "absent" | "unknown"; deadlineAt: string };
+  submissionRecovery?: {
+    state: "running" | "found" | "absent" | "unknown";
+    deadlineAt: string;
+    /** The process that runs the lookup, so a live one is told from a restart. */
+    owner?: ProcessIdentity;
+    /** The error the first dispatch ended with, kept whatever follows. */
+    firstError?: string;
+    /** How the recovery job ended. */
+    ended?: string;
+  };
   /** Withdrawing custody fences all later cloud replies, including a delayed submit reply. */
   submissionAbandoned?: { at: string; reason: string };
   failures?: number;
@@ -295,7 +305,8 @@ export function isCloudStageAttempt(value: unknown): value is CloudStageAttempt 
     && (row.submissionUnresolved === undefined || typeof row.submissionUnresolved === "boolean")
     && (row.claudeSubmission === undefined || validClaudeSubmission(row.claudeSubmission))
     && (row.submissionRecovery === undefined || ["running", "found", "absent", "unknown"].includes(String(record(row.submissionRecovery).state))
-      && Number.isFinite(Date.parse(String(record(row.submissionRecovery).deadlineAt))))
+      && Number.isFinite(Date.parse(String(record(row.submissionRecovery).deadlineAt)))
+      && validRecoveryTrace(record(row.submissionRecovery)))
     && (row.submissionAbandoned === undefined || typeof record(row.submissionAbandoned).reason === "string"
       && Number.isFinite(Date.parse(String(record(row.submissionAbandoned).at))))
     && (row.failures === undefined || Number.isSafeInteger(row.failures) && Number(row.failures) >= 0 && Number(row.failures) <= 3)
@@ -322,6 +333,14 @@ export function isCloudStageAttempt(value: unknown): value is CloudStageAttempt 
     && (!["polling", "completed"].includes(String(row.phase)) || typeof row.taskId === "string")
     && (row.phase !== "completed" || row.result !== undefined)
     && (row.phase !== "failed" || typeof row.error === "string");
+}
+
+function validRecoveryTrace(recovery: Record<string, unknown>): boolean {
+  const owner = recovery.owner === undefined ? null : record(recovery.owner);
+  const optionalText = (value: unknown) => value === undefined || value === null || typeof value === "string";
+  return [recovery.firstError, recovery.ended].every(value => value === undefined || typeof value === "string")
+    && (!owner || Number.isSafeInteger(owner.pid) && Number(owner.pid) > 0
+      && optionalText(owner.startIdentity) && optionalText(owner.bootEpoch));
 }
 
 export function validClaudeSubmission(value: unknown): value is ClaudeSubmission {

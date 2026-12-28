@@ -42,9 +42,9 @@ if (process.argv[3] === "hold-settings-lock") {
       // Exit at the durable admission boundary, as an abruptly stopped controller would.
       if (process.argv[3] === "claude-recovery-interrupt") process.exit(0);
       if (process.argv[3] === "claude-recovery-absent") return { state: "absent", reason: "The fake provider proved no execution" };
-      return { state: "found", receipt: { taskId: cloud.claudeSubmission!.sessionId!,
-        taskUrl: `https://claude.ai/code/${cloud.claudeSubmission!.sessionId!}`,
-        thread: { threadId: cloud.claudeSubmission!.sessionId!, turnId: cloud.claudeSubmission!.lastToken! } } };
+      return { state: "found", receipt: { taskId: (cloud.claudeSubmission!.sessionId ?? "cse_fixture0001"),
+        taskUrl: `https://claude.ai/code/${(cloud.claudeSubmission!.sessionId ?? "cse_fixture0001")}`,
+        thread: { threadId: (cloud.claudeSubmission!.sessionId ?? "cse_fixture0001"), turnId: (cloud.claudeSubmission!.lastToken ?? "f".repeat(32)) } } };
     },
     poll: async () => ({ state: "pending", model: null }),
     readFinalMessage: async () => { throw new Error("this probe never settles a result"); },
