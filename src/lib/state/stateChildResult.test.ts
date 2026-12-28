@@ -23,6 +23,27 @@ test("a slow registry retry is timing while an exhausted one stays an error", ()
   expect(() => assertStateChildSuccess(1, retry("upsert", "1200ms"))).toThrow();
 });
 
+test("a settled privacy job is timing while a failed, cancelled or timed out one stays an error", async () => {
+  // The real recorder writes the line this helper reads.
+  const child = Bun.spawn([process.execPath, "-e", `
+    const { observePrivacyWorkerJob, withPrivacyWorkerOwner } = await import("./src/lib/memory/privacyDiagnostics.ts");
+    withPrivacyWorkerOwner("fixture-lane", "build", 1, () => {
+      const job = observePrivacyWorkerJob(60_000);
+      job.emit("started"); job.emit("match"); job.emit("settled");
+    });
+    await Bun.sleep(100);
+  `], { stdout: "ignore", stderr: "pipe" });
+  const [code, line] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+  expect(line).toStartWith("[privacy-worker] ");
+  assertStateChildSuccess(code, line);
+  const row = JSON.parse(line.slice("[privacy-worker] ".length));
+  for (const change of [{ failure: "worker-shutdown" }, { cancelled: true }, { phase: "timeout" }, { elapsedMs: -1 }, { text: "unexpected" }]) {
+    expect(() => assertStateChildSuccess(0, `[privacy-worker] ${JSON.stringify({ ...row, ...change })}\n`)).toThrow();
+  }
+  expect(() => assertStateChildSuccess(0, "[privacy-worker] {\n")).toThrow();
+  expect(() => assertStateChildSuccess(1, line)).toThrow();
+});
+
 test("task preparation counts retain errors, malformed counts and failed exits", () => {
   const sample = { changedRows: 0, effects: { doneAt: 0, doneAdmissions: 0, findingKey: 0, finding: 0,
     accounting: 0, proactive: 0, project: 0, machine: 0, sync: 0, projection: 0 } };

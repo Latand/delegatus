@@ -284,7 +284,8 @@ test("controller migration cycle reconciles and ticks all durable quota policy g
     engine: "codex",
     path: "/source.jsonl",
     accountId: "source",
-    launchProfile: emptyLaunchProfile(),
+    // The inventory names every row's project. A successor takes a worker slot there.
+    launchProfile: emptyLaunchProfile({ project: "repo" }),
     turn: { state: "idle", source: "empty", terminalAt: null },
     observedAt: "2026-07-10T12:00:00.000Z",
   }]);
