@@ -71,14 +71,17 @@ function ordinaryFixResult(pipeline: Pipeline, attempt: PipelineStageAttempt, he
       || (verification.reviewHeadSha ?? verification.reviewedHead ?? verification.report?.provenance.head) !== head) return;
     lines.push(verification.verdict.status === "pass" && !verification.verdict.findings?.length
       ? `**${REVIEW_PASSED}**` : `**Verification: ${findingCounts(verification)}.**`);
+    // The gate refused the composed body and may not identify which report
+    // contributed the private text. Replace both prose fields as one summary.
+    const replacement = replacementSummary(verification);
+    if (replacement) return `${lines[0]}\n\nResult: ${publicationSummary(replacement)}`;
   } else {
     lines.push(`**Awaiting verification. Previous review: ${findingCounts(rejected)}.**`);
   }
-  for (const [label, stage] of [["Fix", fix], ["Verification", verification]] as const) {
-    if (!stage) continue;
-    const result = replacementSummary(stage) ?? stage.report?.result?.trim();
-    if (result) lines.push(`${label} result: ${publicationSummary(result)}`);
-  }
+  const fixResult = replacementSummary(fix) ?? fix.report?.result?.trim();
+  const reviewResult = verification?.report?.result?.trim();
+  if (fixResult) lines.push(`Fix result: ${publicationSummary(fixResult)}`);
+  if (reviewResult) lines.push(`Verification result: ${publicationSummary(reviewResult)}`);
   return lines.join("\n\n");
 }
 

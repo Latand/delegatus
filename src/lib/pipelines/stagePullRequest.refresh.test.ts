@@ -107,6 +107,35 @@ test("deferred verification retains its own public results when recovery receive
   } finally { f.close(); }
 }, 30_000);
 
+test.each(["fix", "verification"])("a replacement after deferred publication removes private %s prose and keeps the verdict", async source => {
+  const f = await ordinaryFixFixture();
+  try {
+    const exec = f.h.ports.exec;
+    f.h.ports.exec = async (...input) => input[0] === "gh" && input[1][1] === "view"
+      ? { code: 1, stdout: "", stderr: "unavailable" } : exec(...input);
+    const fixed = await f.finish("Internal notes.", 3, "pass", source === "fix" ? unsafeSummary : "Tests passed.");
+    expect(fixed.delivery!.pendingPullRequestRefresh?.kind).toBe("fix-review");
+    await tickPipelines([], f.h.ports);
+    f.h.ports.exec = exec;
+    const parked = await f.finish("Internal review.", 4, "pass", source === "verification" ? unsafeSummary : "Typecheck passed.");
+    expect(parked.state).toBe("needs_decision");
+    expect(parked.stateDetail).toContain("absolute-path");
+    expect(f.calls.filter(isBodyPatch)).toHaveLength(0);
+    const publish = { action: "publish" as const, expectedRevision: pipelineRevision(parked) };
+    expect((await engineModule.patchPipeline(f.id, { ...publish, prSummary: unsafeSummary }, f.h.ports)).status).toBe(400);
+    expect((await engineModule.patchPipeline(f.id, { ...publish, prSummary: "Public checks passed." }, f.h.ports)).error).toBeUndefined();
+    f.setLost();
+    await tickPipelines([], f.h.ports);
+    const lane = loadPipelines().find(row => row.id === f.id)!;
+    expect(lane.state, lane.stateDetail ?? undefined).toBe("completed");
+    expect(lane.publishedCommit).toBe(fixed.publishedCommit);
+    expect(lane.delivery!.pendingPullRequestRefresh).toBeUndefined();
+    expect(f.body()).toBe(ordinaryBody(fixed.publishedCommit!,
+      "**Review passed with no findings on this head.**\n\nResult: Public checks passed."));
+    expect(f.calls.filter(isBodyPatch)).toHaveLength(1);
+  } finally { f.close(); }
+}, 30_000);
+
 for (const exhausted of [false, true]) {
   test.each([false, true])(`a replacement keeps the ${exhausted ? "exhausted" : "ordinary"} fix verdict (deferred=%s)`, async deferred => {
     const f = await (exhausted ? finalBudgetFixFixture() : ordinaryFixFixture());
