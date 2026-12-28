@@ -306,10 +306,16 @@ test("a local fallback after a submission that never started goes through the lo
   expect(task("task-a").status).toBe("inbox");
 });
 
-test("a local fallback after a confirmed cloud failure finds the task assigned and keeps it there", async () => {
+test("a confirmed cloud failure parks with its task assigned, and the operator's local retry finds it so and keeps it there", async () => {
   const { h, client } = await cloudLane("claude-cloud", [{ id: "task-a" }]);
   const launches = admitLocalLaunches(h, "task-a");
   client.poll = async () => ({ state: "failed", error: "the fixture turn failed", model: "opus" });
+  await passUntil(h, () => lane().state === "needs_decision");
+  await passes(h);
+  expect(launches).toHaveLength(0);
+  expect(task("task-a").status).toBe("assigned");
+  await act(h, { action: "override-stage", stageId: "review", runtime: "local" });
+  await act(h, { action: "retry-stage" });
   await passUntil(h, () => launches.length === 1);
   expect(launches[0]!.before).toBe("assigned");
   refuseLaunch(launches[0]!);

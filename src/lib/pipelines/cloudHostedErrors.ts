@@ -13,6 +13,12 @@ export class HostedHeadChanged extends HostedCloudError {
   constructor() { super("Codex Cloud reviewed head changed during export", "invalid", true); }
 }
 
+/** A reply that arrived and cannot be read says nothing about the task, so a
+ * task with a receipt is asked again (#5649). */
+export class HostedUnreadableReply extends HostedCloudError {
+  constructor(message: string) { super(message, "invalid", true); }
+}
+
 /** A local session deadline is decisive even when a receipt RPC is pending. */
 export class HostedSessionTimeout extends HostedCloudError {
   constructor() { super("Codex Cloud session deadline expired", "invalid"); }

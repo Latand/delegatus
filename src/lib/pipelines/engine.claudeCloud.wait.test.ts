@@ -23,10 +23,10 @@ async function claude(options: Parameters<typeof fakeClaudeCloud>[0] = {}) {
     fake.push(id, { type: "user", uuid: "last", message: { role: "user", content: text } });
     return { state: "queued" };
   }, ...options });
-  const provider = { answer: null as null | ((init?: RequestInit) => Response | Promise<Response>) };
+  const provider = { answer: null as null | ((init: RequestInit | undefined, target: string) => Response | Promise<Response>) };
   const session = { polls: 0, refusal: null as null | Error };
   const client = createClaudeCloudStageClient({ ...fake.dependencies, queueTaskPreparation: () => {},
-    fetch: (async (target, init) => provider.answer ? provider.answer(init) : fake.dependencies.fetch!(target, init)) as typeof fetch });
+    fetch: (async (target, init) => provider.answer ? provider.answer(init, String(target)) : fake.dependencies.fetch!(target, init)) as typeof fetch });
   f.h.ports.claudeCloudClient = { ...client, poll: async input => {
     session.polls++;
     if (session.refusal) throw session.refusal;
@@ -272,5 +272,106 @@ test.each([
     await f.stepAfter(wait);
     await step(f.h);
     expectParked(f, reason);
+  } finally { f.stop(); }
+});
+
+// #5649: a reply about a held session that cannot be read is retried like any
+// other failed read. It says nothing about the remote turn.
+const PROSE = "a harmless sentence about gardens";
+const unreadable: [string, "session" | "events", string, () => Response][] = [
+  ["an events page of null rows", "events", "events read returned an unreadable reply (HTTP 200, JSON object with keys data)", () => Response.json({ data: [null] })],
+  ["an events page with one row lacking its sequence number", "events", "events read returned an unreadable reply (HTTP 200, JSON object with keys data)", () => Response.json({ data: [{ sequence_num: "1", payload: { type: "system" } }, { payload: { type: "system", subtype: "task_started" } }] })],
+  ["an empty session status", "session", "session read returned an unreadable reply (HTTP 200, JSON object with keys status)", () => Response.json({ status: "" })],
+  ["a session body that fails to arrive", "session", "session read failed while reading its body (HTTP 200)", () => new Response(new ReadableStream({ start(stream) { stream.error(new Error(PROSE)); } }))],
+  ["an empty events body", "events", "events read returned an unreadable reply (HTTP 200, empty body)", () => new Response("")],
+  ["a session body that is not JSON", "session", "session read returned an unreadable reply (HTTP 200, body is not JSON)", () => new Response(PROSE)],
+  ["a session record of another shape", "session", "session read returned an unreadable reply (HTTP 200, JSON object with keys none named and 1 more)", () => Response.json({ notice: PROSE })],
+  ["an events reply of another shape", "events", "events read returned an unreadable reply (HTTP 200, JSON object with keys none named and 1 more)", () => Response.json({ queued: PROSE })],
+];
+
+/** Replace the replies of one of the two reads a poll makes. */
+function answering(f: Claude, read: "session" | "events", reply: () => Response) {
+  const path = read === "events" ? /\/events\?/ : /\/sessions\/[^/?]+$/;
+  f.provider.answer = (init, target) => path.test(target) ? reply() : f.fake.dependencies.fetch!(target, init);
+}
+
+test.each(unreadable)("one unreadable reply keeps the session running and its result is collected: %s", async (_name, read, reason, reply) => {
+  const f = await held();
+  try {
+    await f.stepAfter(MINUTE);
+    const observed = attempt().cloud!.observed;
+    expect(observed?.state).toBe("pending");
+    answering(f, read, reply);
+    await f.stepAfter(MINUTE);
+    expectPolling(f);
+    expect(attempt().cloud).toMatchObject({ failures: 1, observed, error: `Claude Cloud ${reason}` });
+    expect(attempt().cloud!.nextPollAt).toBe(after(30_000, f.h.ports.now()));
+    f.clear();
+    await f.stepAfter(MINUTE);
+    expectPolling(f);
+    expect(attempt().cloud!.failures).toBeUndefined();
+    await f.finish();
+    expectPassed(f);
+  } finally { f.stop(); }
+});
+
+test.each(unreadable)("the third unreadable reply in a row parks with what was read, and retry-stage reads the same session: %s", async (_name, read, reason, reply) => {
+  const f = await held();
+  try {
+    for (const wait of [MINUTE, 30_000, 2 * MINUTE]) { answering(f, read, reply); await f.stepAfter(wait); }
+    f.clear();
+    await step(f.h);
+    expectParked(f, `Claude Cloud ${reason}`);
+    expect(attempt().cloud!.failures).toBe(3);
+    expect(JSON.stringify(lane())).not.toContain("gardens");
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, f.h.ports)).error).toBeUndefined();
+    await f.finish();
+    expectPassed(f);
+  } finally { f.stop(); }
+});
+
+test("unreadable replies separated by good reads never park", async () => {
+  const f = await held();
+  try {
+    for (let round = 0; round < 5; round++) {
+      answering(f, round % 2 ? "events" : "session", () => Response.json({ queued: true }));
+      await f.stepAfter(2 * MINUTE);
+      expect(attempt().cloud!.failures).toBe(1);
+      f.clear();
+      await f.stepAfter(MINUTE);
+      expectPolling(f);
+    }
+    await f.finish();
+    expectPassed(f);
+  } finally { f.stop(); }
+});
+
+test("an unreadable read of a finished turn's final message is retried on the same session", async () => {
+  const f = await held();
+  try {
+    await f.stepAfter(MINUTE);
+    const read = f.h.ports.claudeCloudClient!.readFinalMessage;
+    let reads = 0;
+    f.h.ports.claudeCloudClient!.readFinalMessage = async input => {
+      if (reads++) return read(input);
+      answering(f, "events", () => new Response(""));
+      try { return await read(input); } finally { f.clear(); }
+    };
+    await f.finish();
+    await f.stepAfter(MINUTE);
+    await step(f.h);
+    expect(reads).toBe(2);
+    expectPassed(f);
+  } finally { f.stop(); }
+});
+
+test("an unreadable answer to the run call leaves the outcome unknown and is never sent again", async () => {
+  const f = await claude({ runAnswer: () => new Response("") });
+  try {
+    for (let i = 0; i < 8; i++) await f.stepAfter(2 * MINUTE);
+    expect(f.fake.runCalls()).toBe(1);
+    expect(attempt().cloud!.submissionUnresolved).toBe(true);
+    expect(f.fake.sent).toEqual([]);
+    expect(f.h.spawnInputs).toHaveLength(0);
   } finally { f.stop(); }
 });

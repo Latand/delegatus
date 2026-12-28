@@ -348,8 +348,11 @@ seat's turns by the author of each turn's opening message is deferred.
    installs do not send them (Deferred), so nothing arrives twice.
 11. **Claude Cloud (#5492).** A cloud session leaves no transcript here. The
     poll that settles a lane's stage (its turn completed or failed, or the
-    session ended) also takes `modelUsage` from the session's newest `result`
-    event that reports any, with no extra provider request. It is per model and
+    session ended) also takes `modelUsage`, with no extra provider request: from
+    the bound turn's own `result`, or, when no turn is bound, from the
+    session's newest `result` that reports any. A bound turn that reports none
+    leaves its usage unknown; no other turn's figure stands for it. Turns after
+    the bound one are not the stage's and are not counted. It is per model and
     cumulative for the session; the field names are the Agent SDK's
     `ModelUsage` type (`inputTokens`, `cacheReadInputTokens`,
     `cacheCreationInputTokens` with its optional one-hour share,
