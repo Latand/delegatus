@@ -2314,7 +2314,8 @@ export class SelfUpdateService {
       }, { attempt, retireOnBusy: true, budget },
     );
     const timeout = Promise.withResolvers<ViewerDeploymentReceipt>();
-    const stopWatching = budget.watch(() => {
+    let stopWatching = () => {};
+    const startWatching = () => budget.watch(() => {
       // The lock either replays a concurrent admission or fences this
       // generation. A timeout leaves the key available for a retry.
       void checkoutAdmission(this.deps.dir, request, authorize,
@@ -2324,7 +2325,6 @@ export class SelfUpdateService {
     // Serialize target resolution with admission so two exact requests cannot build together.
     const preceding = this.deploying;
     const run: () => Promise<CheckoutDeployResult> = async () => {
-      if (preceding) await preceding.catch(() => {});
       authorize?.();
       if (!/^[A-Za-z0-9_.:-]{1,200}$/.test(request.idempotencyKey)) throw new Error("Invalid deployment idempotency key");
       const previous = checkoutDeploymentByIdempotencyKey(this.deps.dir, request.idempotencyKey);
@@ -2461,7 +2461,14 @@ export class SelfUpdateService {
         }
       }
     };
-    const running = run().catch(async error => {
+    // The preceding request spends its own budget. Waiting for it is no part
+    // of this request's lookup, so the clock starts when its turn comes.
+    const turn = async () => {
+      if (preceding) await preceding.catch(() => {});
+      stopWatching = startWatching();
+      return run();
+    };
+    const running = turn().catch(async error => {
       if (!(error instanceof DeploymentRevisionRefused)) throw error;
       // A peer can admit while Git reads the branch. Replay its receipt, or
       // close this key under the admission lock before reporting a refusal.

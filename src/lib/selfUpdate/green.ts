@@ -39,24 +39,31 @@ type Run = Record<string, unknown>;
 
 // Compare runs only within one commit, app and check name. A queued
 // repeat can have no start time. REST ids still order those runs.
-function latestRun(runs: Run[], byId = true): Run {
-  return runs.reduce((latest, run) => {
-    if (byId && Number.isSafeInteger(run.id) && Number.isSafeInteger(latest.id)) {
-      return Number(run.id) > Number(latest.id) ? run : latest;
-    }
-    const started = (item: Run) => Date.parse(String(item.started_at ?? "")) || 0;
-    return started(run) >= started(latest) ? run : latest;
-  });
+function newestRuns(runs: Run[], byId = true): Run[] {
+  const started = (item: Run) => Date.parse(String(item.started_at ?? "")) || 0;
+  return [...runs].reverse().sort((a, b) => byId && Number.isSafeInteger(a.id) && Number.isSafeInteger(b.id)
+    ? Number(b.id) - Number(a.id) : started(b) - started(a));
 }
 
-function requiredRun(runs: Run[]): Run {
-  const active = runs.filter(run => run.conclusion !== "cancelled");
-  if (!active.length) return { name: runs[0]!.name, status: "pending" };
-  const latest = latestRun(active);
-  // A first attempt or retry still waiting for its first pass stays
-  // pending. After a pass, only another completed result can replace it.
-  if (latest.status === "completed" || !active.some(run => run.status === "completed" && run.conclusion === "success")) return latest;
-  return latestRun(active.filter(run => run.status === "completed"));
+const FAILURES = new Set(["failure", "timed_out", "action_required", "startup_failure", "error"]);
+/** Commit statuses carry `state`; check and workflow runs carry `status` and `conclusion`. */
+function outcome(entry: Run): "success" | "failure" | "unfinished" | "undecided" {
+  if (entry.state === undefined && entry.status !== "completed" || entry.state === "pending") return "unfinished";
+  const result = String(entry.state ?? entry.conclusion);
+  return result === "success" ? "success" : FAILURES.has(result) ? "failure" : "undecided";
+}
+
+/** The result a required check stands on, from its newest-first history on one
+ * commit. Only a success or a failure decides. Cancelled, skipped and neutral
+ * repeats decide nothing, and an unfinished repeat hides neither a success nor
+ * the failure that replaced one. A check that never succeeded waits while a
+ * retry of its failure runs. */
+function requiredResult(entries: Run[]): Run | null {
+  const index = entries.findIndex(entry => ["success", "failure"].includes(outcome(entry)));
+  if (index < 0) return null;
+  const waits = entries.slice(0, index).some(entry => outcome(entry) === "unfinished")
+    && !entries.some(entry => outcome(entry) === "success");
+  return waits ? null : entries[index]!;
 }
 
 export class GreenReader {
@@ -212,18 +219,15 @@ export class GreenReader {
           return run.path === ".github/workflows/bun-runtime.yml" && run.head_sha === target && run.event === "push";
         }) as { id?: number; created_at?: string; status?: string; conclusion?: string; check_suite_id?: number }[];
         matching.sort((a, b) => (Date.parse(b.created_at ?? "") || 0) - (Date.parse(a.created_at ?? "") || 0) || (b.id ?? 0) - (a.id ?? 0));
-        const workflow = matching.find(run => run.status === "completed" && run.conclusion !== "cancelled");
-        if (workflow?.conclusion !== "success" || !Number.isSafeInteger(workflow.check_suite_id)) {
-          if (workflow?.conclusion === "failure") runtimeGateRed = true;
-          else runtimeGatePending = true;
-        } else {
-          const gates = runs.filter(run => {
-            const item = run as { name?: unknown; app?: { id?: unknown }; check_suite?: { id?: number }; status?: string; conclusion?: string };
-            return item.name === gate.name && item.app?.id === gate.appId && item.check_suite?.id === workflow.check_suite_id
-              && item.status === "completed" && item.conclusion === "success";
-          });
-          runtimeGatePending = !gates.length;
-        }
+        const passed = (suite: number | undefined) => Number.isSafeInteger(suite) && runs.some(run => {
+          const item = run as { name?: unknown; app?: { id?: unknown }; check_suite?: { id?: number } };
+          return item.name === gate.name && item.app?.id === gate.appId && item.check_suite?.id === suite && outcome(run as Run) === "success";
+        });
+        // A rerun reuses its workflow run and suite, so an unfinished or
+        // cancelled run can still hold the gate an earlier attempt passed.
+        const workflow = matching.find(run => ["success", "failure"].includes(outcome(run)) || passed(run.check_suite_id));
+        if (workflow && outcome(workflow) === "failure") runtimeGateRed = true;
+        else runtimeGatePending = !passed(workflow?.check_suite_id);
       }
       const runGroups = new Map<number | null, Map<string, Run[]>>();
       for (const run of runs) {
@@ -239,22 +243,22 @@ export class GreenReader {
       }
       // The statuses endpoint returns newest first. Keep that order when
       // created_at ties; rollupChecks cannot distinguish statuses within a second.
-      const seenStatuses = new Set<string>();
-      const latestStatuses = statuses.flatMap((status) => {
-        if (!status || typeof status !== "object") return [];
-        const item = status as Record<string, unknown>;
-        const context = typeof item.context === "string" ? item.context : "";
-        if (!context || seenStatuses.has(context)) return [];
-        seenStatuses.add(context);
-        return [{ ...item, startedAt: item.created_at }];
-      });
+      const contexts = new Map<string, Run[]>();
+      for (const status of statuses) {
+        const item = (status ?? {}) as Run;
+        if (typeof item.context !== "string" || !item.context) continue;
+        contexts.set(item.context, [...contexts.get(item.context) ?? [], item]);
+      }
+      const latestStatuses = [...contexts].map(([context, entries]) =>
+        required.some(check => check.name === context && check.appId === null)
+          ? requiredResult(entries) ?? { context, state: "pending" } : entries[0]!);
       const checks = [
         ...[...runGroups].flatMap(([appId, names]) => {
           const selected = [...names].map(([name, entries]) => {
             if (required.some(check => check.name === name && (check.appId === null || check.appId === appId))) {
-              return requiredRun(entries);
+              return requiredResult(newestRuns(entries)) ?? { name, status: "pending" };
             }
-            const latest = latestRun(entries, requiredPolicy);
+            const latest = newestRuns(entries, requiredPolicy)[0]!;
             return latest.conclusion === "cancelled" ? { ...latest, conclusion: "neutral" } : latest;
           });
           return rollupLatestChecksByName(selected).map(check => ({ ...check, kind: "run" as const, appId }));

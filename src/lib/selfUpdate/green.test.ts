@@ -175,6 +175,36 @@ describe("green merge evidence", () => {
       const { verdict } = await check([run(4, "queued"), run(2, "failure"), run(3, "cancelled"), run(1, "success")]);
       expect(verdict).toMatchObject({ state: "red", detail: "audit", checks: ["audit"] });
     });
+    // Oldest to newest. Only a success or a failure decides.
+    test.each([
+      [["skipped", "cancelled"], "pending"],
+      [["skipped"], "pending"],
+      [["neutral"], "pending"],
+      [["failure", "queued"], "pending"],
+      [["failure", "skipped"], "red"],
+      [["success", "skipped", "neutral", "queued"], "green"],
+      [["success", "timed_out", "cancelled"], "red"],
+      [["success", "failure", "neutral", "queued"], "red"],
+      [["success", "failure", "queued", "success", "in_progress"], "green"],
+    ] as const)(`${policy} reads the required history %j as %s`, async (history, state) => {
+      const { verdict } = await check([...history.map((result, index) => run(index + 1, result)),
+        { ...run(90, "success"), name: "build" }]);
+      expect(verdict).toMatchObject(state === "green" ? { state } : { state, checks: ["audit"] });
+    });
+    test.each([
+      [["success", "pending"], "green"],
+      [["success", "failure", "pending"], "red"],
+      [["success", "error", "pending"], "red"],
+      [["failure", "success", "pending"], "green"],
+      [["failure", "pending"], "pending"],
+      [["pending"], "pending"],
+    ] as const)(`${policy} reads the required status history %j as %s`, async (history, state) => {
+      // The endpoint answers newest first, here within one second.
+      const statuses = history.map((result, index) => ({ id: index + 1, context: "build", state: result, created_at: "2026-01-01T00:00:00Z" })).reverse();
+      const h = reader({ runs: [], required: ["build"], statuses });
+      expect(await h.subject.read(CANONICAL_REMOTE, "main", SHA, "mirror", undefined, true, policy))
+        .toMatchObject(state === "green" ? { state } : { state, checks: ["build"] });
+    });
     test(`${policy} cannot borrow a success from a different commit`, async () => {
       const { verdict } = await check([run(1, "queued"), { ...run(2, "success"), head_sha: TREE }]);
       expect(verdict).toMatchObject({ state: "pending", checks: ["audit"] });
@@ -190,7 +220,7 @@ describe("green merge evidence", () => {
       .toMatchObject({ state: "pending", checks: ["build", "privacy"] });
   });
   test("green check runs need no commit statuses, and a settled verdict is cached", async () => {
-    const h = reader({ runs: [{ name: "privacy", status: "completed", conclusion: "skipped", started_at: "2026-01-01" }], required: ["privacy"] });
+    const h = reader({ runs: [{ name: "privacy", status: "completed", conclusion: "success", started_at: "2026-01-01" }], required: ["privacy"] });
     expect((await h.subject.read("https://github.com/example/project.git", "main", SHA, "/checkout")).state).toBe("green");
     const count = h.reads();
     await h.subject.read("https://github.com/example/project.git", "main", SHA, "/checkout");
@@ -263,7 +293,7 @@ describe("green merge evidence", () => {
 
   test.each([
     ["failure", "success", "red"],
-    ["pending", "success", "pending"],
+    ["pending", "success", "green"],
     ["success", "failure", "green"],
   ] as const)("the latest %s status wins over an older %s with the same timestamp", async (latest, older, expected) => {
     const h = reader({ runs: [], required: ["build"], statuses: [
@@ -293,7 +323,7 @@ describe("green merge evidence", () => {
   test("a genuine same-app rerun supersedes failure; a newer status from another source does not", async () => {
     const runs = [
       { name: "build", status: "completed", conclusion: "failure", started_at: "2026-01-01T00:00:00Z", app: { id: 15368 } },
-      { name: "build", status: "completed", conclusion: "skipped", started_at: "2026-01-01T00:01:00Z", app: { id: 15368 } },
+      { name: "build", status: "completed", conclusion: "success", started_at: "2026-01-01T00:01:00Z", app: { id: 15368 } },
     ];
     const h = reader({ requiredChecks: [{ context: "build", app_id: 15368 }], runs });
     expect((await h.subject.read("github.com/example/project", "main", SHA, "/checkout")).state).toBe("green");
@@ -361,8 +391,15 @@ describe("green merge evidence", () => {
     workflows[1]!.conclusion = "failure";
     expect((await read()).state).toBe("red");
     workflows.shift();
-    workflows[0]!.conclusion = "cancelled";
-    expect((await read()).state).toBe("pending");
+    // A rerun reuses the workflow run and suite. The gate it already passed
+    // stands until the gate itself fails; without a pass the target waits.
+    for (const [status, conclusion] of [["in_progress", ""], ["completed", "cancelled"]] as const) {
+      Object.assign(workflows[0]!, { status, conclusion });
+      expect((await read()).state).toBe("green");
+      runs[0]!.conclusion = "cancelled";
+      expect((await read()).state).toBe("pending");
+      runs[0]!.conclusion = "success";
+    }
   });
 
   test("neutral checks are green; absent checks are not; a missing required context waits", async () => {

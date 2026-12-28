@@ -46,7 +46,9 @@ export class DeploymentAdmissionBudget {
     return this.paused ? ` Excluded ${Math.round(this.paused)} ms of server pause.` : "";
   }
 
+  /** Start charging now: whatever passed since construction was queueing. */
   watch(onTimeout: () => void): () => void {
+    this.last = this.now();
     const timer = setInterval(() => {
       if (!this.expired()) return;
       clearInterval(timer);
