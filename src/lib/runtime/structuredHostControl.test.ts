@@ -498,6 +498,34 @@ test("every process in the tree is signalled exactly once per pass", async () =>
   expect(signalled).toEqual([-5_000, 5_002]);
 });
 
+test("a member still exiting after the group signal is not signalled again on its own", async () => {
+  /* The group signal ends the host at once, and its process group is gone
+     before the pass reaches the individual signals. */
+  const exiting = new Set<number>();
+  const signalled: number[] = [];
+  let polls = 0;
+
+  const outcome = await terminateStructuredHostTree(
+    ref({ pid: 5_000, startIdentity: "5000:start" }),
+    {
+      processIdentity: (pid) => (exiting.has(pid) && polls > 0 ? null : `${pid}:start`),
+      pidAlive: (pid) => !exiting.has(pid) || polls === 0,
+      ppidMap: () => new Map([[5_001, 5_000]]),
+      processGroupId: (pid) => (exiting.has(pid) ? null : 5_000),
+      protectedPids: () => new Set(),
+      signal: (pid) => {
+        signalled.push(pid);
+        exiting.add(5_000).add(5_001);
+      },
+      terminateOwnedHost: async () => false,
+      sleep: async () => { polls += 1; },
+    },
+  );
+
+  expect(outcome).toMatchObject({ ok: true, via: "process-group" });
+  expect(signalled).toEqual([-5_000]);
+});
+
 test("a host that already exited retires its row without signalling anything", async () => {
   const retired: SessionKey[] = [];
   const signalled: number[] = [];

@@ -1560,6 +1560,11 @@ async function legacySpawnAttempt(h: ReturnType<typeof harness>) {
   const legacy = loadPipelines()[0]!;
   const attempt = legacy.runs[0]!.attempts[0]!;
   const wait = attempt.controllerWait!;
+  /* That engine reserved no worker slot either. Left behind, the slot stays
+     bound to a launch this record no longer names. */
+  await releaseFixtureLanes();
+  delete attempt.workerGrant;
+  delete attempt.workerHold;
   delete attempt.spawnCalls;
   delete attempt.retiredLaunches;
   attempt.launchId = "launch-legacy-2";

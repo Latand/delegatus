@@ -1023,13 +1023,15 @@ async function terminateStructuredHostTreeFenced(
           if (changed) return changed;
         }
         const standing = survivors();
-        if (groupLeader !== null && standing.some((candidate) => groupOf(candidate) === groupLeader)) {
-          const includesRoot = standing.includes(pid) && groupOf(pid) === groupLeader;
+        // Read before the group signal: a member it ends has no group left to
+        // read, and would be taken for a descendant outside it.
+        const grouped = new Set(groupLeader === null ? [] : standing.filter((candidate) => groupOf(candidate) === groupLeader));
+        if (groupLeader !== null && grouped.size > 0) {
           const sent = signalOnce(-groupLeader, value);
-          if (includesRoot && sent) hostSignalled = true;
+          if (grouped.has(pid) && sent) hostSignalled = true;
         }
         for (const candidate of standing) {
-          if (groupLeader !== null && groupOf(candidate) === groupLeader) continue;
+          if (grouped.has(candidate)) continue;
           const refused = await readAuthority() ?? authorityRefusal();
           if (refused) return refused;
           const changed = identityRefusal();

@@ -28,6 +28,7 @@ import { readDeliveryProgress } from "@/lib/runtime/deliveryProgress";
 import { waitFor } from "@/lib/runtime/startupRecipient.fixture";
 import { viewerMcpBindings } from "@/lib/mcp/bindings";
 import { onSeatChannelChange } from "./seatChannelSignal";
+import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 
 const environment = { ...process.env };
 afterEach(() => {
@@ -1003,7 +1004,8 @@ test("a fresh process resumes open records outside the recent-rotation window", 
   `, original.operationId], { env: { ...process.env }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   try {
     const errors = new Response(child.stderr).text();
-    expect({ exit: await child.exited, errors: await errors }).toEqual({ exit: 0, errors: "" });
+    // A loaded machine logs a successful write that took over 50 ms.
+    assertStateChildSuccess(await child.exited, await errors);
   } finally {
     if (child.exitCode === null) child.kill();
     await child.exited;
