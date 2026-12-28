@@ -699,7 +699,7 @@ async function postViewerControl(
       code: "deploy_not_admitted", outcome: "not-executed", evidence: "not-admitted", retryable: false, nextAction: "new-request-permitted",
     });
   }
-  if (deployment && ["deploy_not_green", "deploy_attempt_superseded"].includes(String(result.code)) && result.outcome === "not-executed" && response.status === 409) {
+  if (deployment && ["deploy_not_green", "deploy_attempt_superseded", "deploy_admission_timeout"].includes(String(result.code)) && result.outcome === "not-executed" && response.status === 409) {
     throw new McpUnadmittedRefusal(controlFailureMessage(response.status, result.error), {
       code: result.code, retryable: true, ...(result.green ? { green: result.green } : {}),
     });
