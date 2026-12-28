@@ -170,6 +170,25 @@ if (process.argv[3] === "hold-settings-lock") {
     await settlePipelineControllerJobs();
   }
   process.stdout.write(JSON.stringify({ state: findPipelineRecord(pipeline.id)?.state, exports: container.calls.exports }));
+} else if (process.argv[3] === "release") {
+  // A separate action process, as the MCP server is: argv is now and the request.
+  if (!pipeline) throw new Error("lane missing");
+  const { defaultPipelinePorts, patchPipeline } = await import("../engine");
+  const ports = defaultPipelinePorts();
+  ports.now = () => process.argv[4]!;
+  const result = await patchPipeline(pipeline.id, JSON.parse(process.argv[5]!), ports, { kind: "operator" });
+  process.stdout.write(JSON.stringify({ error: result.error ?? null, replayed: result.replayed ?? null }));
+} else if (process.argv[3] === "release-route") {
+  // The HTTP route in a new process, authenticated as the operator: argv is the request.
+  if (!pipeline) throw new Error("lane missing");
+  process.env.LLV_TOKEN = "fixture";
+  const { PATCH } = await import("@/app/api/pipelines/[id]/route");
+  const { NextRequest } = await import("next/server");
+  const response = await PATCH(new NextRequest(`http://127.0.0.1/api/pipelines/${pipeline.id}`, { method: "PATCH",
+    headers: { "content-type": "application/json", host: "127.0.0.1", cookie: "llv_auth=fixture" }, body: process.argv[4]! }),
+    { params: Promise.resolve({ id: pipeline.id }) });
+  const body = await response.json() as { replayed?: boolean };
+  process.stdout.write(JSON.stringify({ status: response.status, replayed: body.replayed ?? null }));
 } else if (process.argv[3] === "reserve") {
   const { reserveCloudStageAccount } = await import("@/lib/projects/settings");
   process.stdout.write(JSON.stringify({ accountId: await reserveCloudStageAccount(pipeline!.project, JSON.parse(process.argv[4]!)) }));

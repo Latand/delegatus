@@ -397,6 +397,8 @@ export type PipelineDecisionAnswer = {
   /** The parked attempt's own conversation was asked first; `nextAttempt`
       starts only when it cannot take the answer. */
   sameConversation?: true;
+  /** The decision gave up a Codex Cloud task, with this accounting for `nextAttempt`. */
+  releasedCloudTask?: { repeatReason: import("./accounting").RepeatReason };
 };
 
 export type PipelineRuntimeSeat = {

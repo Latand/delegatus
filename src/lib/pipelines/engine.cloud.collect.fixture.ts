@@ -12,8 +12,12 @@ import { create, stage, lane, attempt, fixture, step, submitted } from "./engine
 
 export const builder = { ...stage, id: "build", role: { roleId: "builder" }, access: "read-write", prompt: "Implement {{task}}" };
 
+const REVIEW_TASK = "review-task";
+const REVIEW_FINDING = '```json\n{"status":"fail","findings":["P1 — Repair the finding"]}\n```';
+
 /** A real lane whose cloud builder was submitted to a real container checkout. */
-export async function builderLane(initial: Partial<ContainerState> = {}, edit?: string) {
+export async function builderLane(initial: Partial<ContainerState> = {}, edit?: string,
+  stages: Record<string, unknown>[] = [builder]) {
   const native = await realProvisioningRepo("cloud-collect");
   const { repo, root, git, realExec } = native;
   fs.writeFileSync(path.join(repo, "existing.txt"), "before\n");
@@ -24,17 +28,29 @@ export async function builderLane(initial: Partial<ContainerState> = {}, edit?: 
   const { h, submits } = await fixture();
   h.ports.exec = realExec;
   const { realProvisionExec } = await import("./git"); h.ports.provisionExec = realProvisionExec;
-  await create(h.ports, [builder] as never, { publication: "remote-branch", repoDir: repo });
+  await create(h.ports, stages as never, { publication: "remote-branch", repoDir: repo });
   setCodexCloudEnvironmentId(lane().project, "env-fixture");
   const container = hostedContainer(checkout, initial, edit);
-  Object.assign(h.ports.cloudClient!, container.reads, { submit: async (input: (typeof submits)[number]) => {
+  // A chain opens with a read-only review that fails, so its fix uses the container.
+  const review = stages.length > 1;
+  Object.assign(h.ports.cloudClient!, container.reads, review ? {
+    poll: async (input: Parameters<typeof container.reads.poll>[0]) => input.taskId === REVIEW_TASK
+      ? { state: "completed" as const, model: "gpt-6.1-sol" } : container.reads.poll(input),
+    readFinalMessage: async (input: Parameters<typeof container.reads.readFinalMessage>[0]) => input.taskId === REVIEW_TASK
+      ? { model: "gpt-6.1-sol", message: REVIEW_FINDING } : container.reads.readFinalMessage(input),
+  } : {}, { submit: async (input: (typeof submits)[number]) => {
+    if (review && !submits.length) { submits.push(input); return { taskId: REVIEW_TASK, taskUrl: `https://example.com/cloud/${REVIEW_TASK}` }; }
     submits.push(input);
     await git(root, "clone", "-q", origin, checkout);
     await git(checkout, "checkout", "-q", input.headSha);
     container.agentEdits();
     return container.receipt;
   } });
-  await submitted(h, CONTAINER_TASK);
+  if (review) {
+    await submitted(h, REVIEW_TASK);
+    for (let i = 0; i < 10 && lane().runs[1]?.attempts.at(-1)?.cloud?.taskId !== CONTAINER_TASK; i++) await step(h);
+    expect(lane().runs[1]!.attempts.at(-1)!.cloud!.taskId).toBe(CONTAINER_TASK);
+  } else await submitted(h, CONTAINER_TASK);
   return { ...native, h, submits, container, checkout,
     cleanup: async () => { await settlePipelineControllerJobs(); fs.rmSync(root, { recursive: true, force: true }); } };
 }

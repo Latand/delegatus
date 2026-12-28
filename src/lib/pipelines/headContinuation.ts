@@ -45,6 +45,11 @@ export function unacceptedPublishedHeads(pipeline: Pipeline): string[] {
     .flatMap((item) => item.parentSha === pipeline.lastPassedCommit ? [item.sha] : []);
 }
 
+/** A decision once gave up a Codex Cloud task of this stage and started another attempt. */
+export function stageReleasedCloudTask(pipeline: Pipeline, stageId: string): boolean {
+  return !!pipeline.decisionAnswers?.some(answer => answer.stageId === stageId && answer.releasedCloudTask);
+}
+
 export function terminalCloudResultRejected(attempt: PipelineStageAttempt): boolean {
   const cloud = attempt.cloud;
   return cloud?.phase === "completed" && !cloud.fallback && cloud.result !== undefined && "failureReason" in cloud.result;

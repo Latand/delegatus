@@ -1,4 +1,5 @@
 import { relayBinding } from "@/lib/monitor/legatusRelay";
+import { stageReleasedCloudTask } from "@/lib/pipelines/headContinuation";
 import { readSeatText } from "@/lib/orchestrator/seatText";
 import { legatusMessageReceipt, legatusSeatOperationId, recoverLegatusMessage } from "@/lib/monitor/seatAgenda";
 import { unconfirmedMessagesForConversation } from "@/lib/monitor/seatRecoveryAlarmRead";
@@ -3295,6 +3296,8 @@ async function pipelineAction(args: McpToolArgs, dependencies: ViewerMcpDomainDe
  * from the record this call saw, so a stage or attempt that moved on before
  * the write is refused with STAGE_CHANGED. A launchId the caller names is
  * passed through unchanged, for the engine to judge as a receipt retry.
+ * A stage that released a Codex Cloud task takes no attempt from this read:
+ * the engine needs the one the caller saw before it starts more work.
  */
 function retryStageLaunch(request: Record<string, unknown>, pipeline: Pipeline | null): void {
   if (typeof request.stageId !== "string" || request.launchId !== undefined || !pipeline) return;
@@ -3302,7 +3305,9 @@ function retryStageLaunch(request: Record<string, unknown>, pipeline: Pipeline |
     throw new McpToolRefusal(`retry-stage names stage ${request.stageId} and expectedStageId ${String(request.expectedStageId)}; name one stage`, { code: "STAGE_CHANGED", field: "expectedStageId", status: 400, retryable: false });
   }
   request.expectedStageId = request.stageId;
-  if (request.expectedAttempt === undefined) request.expectedAttempt = latestOperationalStageAttempt(pipeline, request.stageId)?.n ?? 0;
+  if (request.expectedAttempt === undefined && !stageReleasedCloudTask(pipeline, request.stageId)) {
+    request.expectedAttempt = latestOperationalStageAttempt(pipeline, request.stageId)?.n ?? 0;
+  }
   delete request.stageId;
 }
 
