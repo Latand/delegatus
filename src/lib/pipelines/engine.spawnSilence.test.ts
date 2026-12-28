@@ -532,7 +532,7 @@ test.each(["lost", "delivered"] as const)("an attempted first send keeps an unce
   const { stagedLaunchRecovery } = await import("@/lib/runtime/structuredSpawn");
   let reopened: InstanceType<typeof AgentRegistry> | null = null;
   try {
-    const { id, held } = attemptedFirstSend(f);
+    const { id, held, operationId } = attemptedFirstSend(f);
     expect(stagedLaunchRecovery(f.registry.spawnReceipt(id))?.phase).toBe("uncertain");
     let stops = 0;
     const stop = f.h.ports.stopStageAgent;
@@ -549,8 +549,14 @@ test.each(["lost", "delivered"] as const)("an attempted first send keeps an unce
     expect(processIdentityStatus(f.host.process)).toBe("alive");
     if (outcome === "delivered") {
       reopened.recordDeliveryOutcome(held.id, "delivered", null, "delivered");
-      if (!("working" in f)) throw new Error("the launched fixture must be able to work");
-      f.working();
+      const receipt = reopened.spawnReceipt(id)!;
+      await f.client.command({ operationId, conversationId: receipt.conversationId,
+        kind: "send", text: "Build the change" } as Parameters<typeof f.client.command>[0]);
+      const at = f.h.ports.now();
+      fs.writeFileSync(receipt.artifactPath!, [
+        { timestamp: at, type: "session_meta", payload: { id: "stage" } },
+        { timestamp: at, type: "event_msg", payload: { type: "task_started" } },
+      ].map(row => JSON.stringify(row)).join("\n") + "\n");
     } else reopened.recordDeliveryOutcome(held.id, "failed", SEND_LOST_REASON, "lost");
     for (let n = 0; n < 3 && loadPipelines()[0]!.runs[0]!.attempts.length === 1 && f.attempt().state !== "running"; n++) await f.wake();
     const attempts = loadPipelines()[0]!.runs[0]!.attempts;
