@@ -30,8 +30,9 @@ function kindLabel(t: TFunction, kind: ArtifactKind | null, doc: DocumentKind): 
   return t("preview.kindUnknown");
 }
 
-export function PreviewSheet({ open, mobile, onClose, onGo, onWide }: {
+export function PreviewSheet({ open, layerZ, mobile, onClose, onGo, onWide }: {
   open: OpenRequest;
+  layerZ: number;
   mobile: boolean;
   onClose: () => void;
   onGo: (index: number) => void;
@@ -125,7 +126,7 @@ export function PreviewSheet({ open, mobile, onClose, onGo, onWide }: {
   };
 
   return (
-    <PreviewFrame frame={frame} open={open} mobile={mobile} name={name} state={body.failure ? "error" : failure ?? (meta ? "ready" : "loading")} kind={kind ?? ""}>
+    <PreviewFrame frame={frame} open={open} layerZ={layerZ} mobile={mobile} name={name} state={body.failure ? "error" : failure ?? (meta ? "ready" : "loading")} kind={kind ?? ""}>
       <PreviewBar name={name} path={target.path} facts={facts} queue={open} actions={actions} mobile={mobile} onGo={onGo} onClose={onClose} />
       {/* A local Markdown document lends its own links and pictures to the
           task it was opened for. */}

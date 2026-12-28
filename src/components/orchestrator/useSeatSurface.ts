@@ -2,7 +2,7 @@
 
 import { useMemo } from "react";
 
-import { useRuntimeSessionFact } from "@/hooks/useRuntime";
+import { useRuntimeEnabled, useRuntimeSessionFact } from "@/hooks/useRuntime";
 import { conversationIdentity } from "@/lib/accounts/identity";
 import type { FileEntry } from "@/lib/types";
 
@@ -19,13 +19,14 @@ import { resolveSeatFile, seatHostClaimed } from "./seatState";
  * same runtime store. A designated orchestrator is always a root conversation,
  * so no root-host resolution (the Claude-subagent case) applies here.
  *
- * It subscribes to the answer alone: the board and the panel head read it, and
- * the text the orchestrator streams changes nothing either of them draws.
+ * Read the same runtime gate as the pane. For the session, subscribe only to
+ * the surface so streaming text leaves the board and panel head alone.
  */
 export function useSeatSurface(file: FileEntry | null): StripSurface | null {
+  const runtimeEnabled = useRuntimeEnabled();
   return useRuntimeSessionFact(
     file ? conversationIdentity(file) : null,
-    (runtime, runtimeEnabled) => (file ? surfaceFor(file, runtime, { runtimeEnabled }) : null),
+    (runtime) => (file ? surfaceFor(file, runtime, { runtimeEnabled }) : null),
   );
 }
 
