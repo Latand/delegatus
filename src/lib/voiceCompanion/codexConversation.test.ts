@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { CodexLiveProvider } from "./codexProvider";
 import { fixtureBoardReads } from "./boardReads.fixture";
+import { handsFreeCommands } from "./handsFree/commands.fixture";
 import { CompanionStorage } from "./storage";
 import { CompanionAdmission, type CompanionDeliveryPaths } from "./admission";
 import { CompanionLiveSessions } from "./liveSession";
@@ -568,6 +569,21 @@ for (const [locale, words] of Object.entries(STEERED) as Array<["en" | "uk", typ
     } finally { await f.close(); }
   }, 20_000);
 }
+
+test("Codex hands-free requests respect a quote split by a short reply and explain refusals", async () => {
+  const f = await fixture([], undefined, () => Date.UTC(2026, 10, 4, 12));
+  try {
+    for (const [i, { prefix, reply, text, enabled, refused }] of handsFreeCommands.entries()) {
+      const id = "mode-" + i;
+      if (prefix && reply) f.replay(delta("user", prefix), done("user", prefix), delta("assistant", reply), done("assistant", reply));
+      f.replay(delta("user", text), done("user", text), handoff(id, text), turn(id), tool(id, id, "hands_free", { enabled }));
+      const answer = JSON.parse((await f.reply(id)).contentItems[0].text);
+      expect([text, answer.status, f.admission.session(f.session.sessionId).handsFree])
+        .toEqual([text, refused ? "refused" : "done", refused ? !enabled : enabled]);
+      if (refused) expect(answer.speech).toContain(enabled ? "“Hands-free”" : "“Hands-free off”");
+    }
+  } finally { await f.close(); }
+}, 30_000);
 
 test("Codex handoffs use the same hands-free consent and single brief read", async () => {
   const f = await fixture([], undefined, () => Date.UTC(2026, 10, 4, 12));

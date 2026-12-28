@@ -1,5 +1,4 @@
 import type { CompanionBoardReads } from "./boardReads";
-import { speakBrief } from "./handsFree/brief";
 import { seatMessageKeys } from "@/lib/orchestrator/seatDeliveryKeys";
 import { seatRedirectNote } from "@/lib/orchestrator/seatChannel";
 import { createHash, randomUUID } from "node:crypto";
@@ -157,6 +156,7 @@ export class CompanionAdmission {
     marks[canonical] = this.paths.reports(canonical).reduce((seq, report) => Math.max(seq, report.seq), 0);
   }
   async brief(id: string, project: string | null, reads: CompanionBoardReads, secrets?: readonly string[], cursor?: number) {
+    const { speakBrief } = await import("./handsFree/brief");
     const session = this.session(id);
     const now = this.now();
     const facts = await reads.brief(project, session.briefAt ?? session.createdAt, now);
@@ -174,8 +174,10 @@ export class CompanionAdmission {
     return this.storage.changeAsync(document => {
       const session = document.sessions[id];
       if (!session || session.closed || session.endedAt !== undefined) throw new Error("SESSION_CLOSED");
-      if (source !== "tap" && handsFreeRequest(session.inputs, source.turn) !== enabled) {
-        return { status: "refused", speech: session.locale === "uk" ? "Режим без рук не змінився." : "Hands-free mode is unchanged." };
+      if (source !== "tap" && handsFreeRequest(session.inputs, source.turn, session.events) !== enabled) {
+        return { status: "refused", speech: session.locale === "uk"
+          ? "Режим не змінився. Скажіть «Без рук», щоб увімкнути, або «Досить без рук», щоб вимкнути."
+          : "Mode unchanged. Say “Hands-free” to turn it on or “Hands-free off” to turn it off." };
       }
       session.handsFree = enabled;
       this.append(session, { type: "hands-free.updated", enabled }, this.now(), clean);

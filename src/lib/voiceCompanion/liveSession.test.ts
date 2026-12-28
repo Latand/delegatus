@@ -1,5 +1,6 @@
 import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
 import { fixtureBoardReads } from "./boardReads.fixture";
+import { handsFreeCommands } from "./handsFree/commands.fixture";
 import { afterAll, afterEach, beforeEach, expect, jest, test, spyOn } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -3967,6 +3968,25 @@ test("a concurrent policy denial stays sticky and fences the slower and next Voi
     plan.dispose();
     if (oldClient === undefined) delete process.env.LLV_CHATGPT_PLAN_CLIENT_ID; else process.env.LLV_CHATGPT_PLAN_CLIENT_ID = oldClient;
   }
+});
+
+test("API hands-free requests respect a quote split by a short reply and explain refusals", async () => {
+  const f = fixture("synthetic-credential", undefined, () => Date.UTC(2026, 10, 4, 12));
+  const s = await f.service.start({ project: "fixture", locale: "uk", sdp: "v=0" });
+  try {
+    for (const [i, { prefix, reply, text, enabled, refused }] of handsFreeCommands.entries()) {
+      const at = i * 5000;
+      f.provider.responder = calling(functionCall("mode-" + i, "hands_free", { enabled }));
+      f.provider.replay(s.providerId, ...(prefix && reply ? [said(prefix, at), said(reply, at + 700, "output")] : []),
+        said(text, at + 1500), delegationCreated("change-" + i, at + 2500));
+      await f.service.drain(s.sessionId);
+      const result = f.provider.requests.at(-1)!.input.find(row => row.type === "function_call_output");
+      const answer = JSON.parse(String(result?.output));
+      expect([text, answer.status, f.admission.session(s.sessionId).handsFree])
+        .toEqual([text, refused ? "refused" : "done", refused ? !enabled : enabled]);
+      if (refused) expect(answer.speech).toContain(enabled ? "«Без рук»" : "«Досить без рук»");
+    }
+  } finally { await f.service.close(s.sessionId); }
 });
 
 test("a quoted command is inert, hands-free crosses a dropped part, and off lasts only for this call", async () => {

@@ -1,3 +1,4 @@
+import type { Payload } from "./contract";
 import { gateSentences, retractsRequest, type OperatorInput } from "./gate";
 
 /** Withdrawal applies only to a confirmation already waiting. */
@@ -104,16 +105,75 @@ export function liveEndRefusal(inputs: readonly OperatorInput[], sourceTurn?: nu
   return verdict.reason;
 }
 
-/** Match a whole command on the delegated turn. Missing words, quotations,
- * conditions, a later turn or a model that reversed the request grant nothing. */
-export function handsFreeRequest(inputs: readonly OperatorInput[], turn?: number): boolean | null {
+const MODE_NAME = /(?:\bhands[-‑ ]?free\b|(?<!\p{L})без рук(?!\p{L}))/u;
+const MODE_POLITE = /^(?:(?:can|could|will|would) you|можеш|можете|могли б ви) /u;
+
+/** Only an unfinished introduction can qualify the next sentence or turn. */
+function openIntroduction(sentence: string): boolean {
+  const stem = sentence.replace(/[.,:;!?…]+$/u, "");
+  if (/(?:^|\s)(?:say|says|said|saying|repeat|quote|phrase|скажу|сказав|сказала|каже|кажу|повтори|фраза|не|don't|do not|['‘])$/u.test(stem)) return true;
+  return !/[.!?]$/u.test(sentence) && (QUOTES.test(stem) || END_CONDITION.test(stem) || END_NEGATION.test(stem));
+}
+
+/** Read the reply before the first snapshot of this turn. Snapshots replace
+ * each other, so count each companion segment only once. */
+function shortReplyBefore(events: readonly Payload[], itemId: string): boolean {
+  const start = events.findIndex(event => event.type === "transcript.snapshot" && event.itemId === itemId);
+  const seen = new Set<string>();
+  let count = 0;
+  for (let i = start - 1; i >= 0; i--) {
+    const event = events[i];
+    if (event.type !== "transcript.snapshot") continue;
+    if (event.speaker === "operator") break;
+    if (seen.has(event.itemId)) continue;
+    seen.add(event.itemId);
+    count += event.text.trim().split(/\s+/u).length;
+    if (count > 4) return false;
+  }
+  return count > 0;
+}
+
+function modeCommand(sentence: string): boolean | null {
+  const text = sentence.replace(/[.!?]+$/u, "").replace(/[\s,]+/gu, " ")
+    .replace(/^(?:hey|ok|okay|добре|окей|гаразд) /u, "").replace(/^(?:delegatus|делегатусе) /u, "")
+    .replace(/(?:^| )(?:please|будь ласка)(?= |$)/gu, "").trim()
+    .replace(/hands[-‑ ]?free/gu, "hands-free");
+  const polite = MODE_POLITE.test(text);
+  if (sentence.includes("?") && !polite) return null;
+  const command = text.replace(MODE_POLITE, "");
+  if (/^(?:hands-free(?: mode)?|(?:режим )?без рук)$/u.test(command)) return polite ? null : true;
+  if (/^(?:(?:turn on|enable|start|(?:let's )?go|switch to) (?:the )?hands-free(?: mode)?|(?:turn )?hands-free(?: mode)? on)$/u.test(command)) return true;
+  if (/^(?:(?:turn off|disable|stop|exit|leave|end) (?:the )?hands-free(?: mode)?|(?:turn )?hands-free(?: mode)? off)$/u.test(command)) return false;
+  if (/^(?:увімкни|ввімкни|включи|активуй|давай|перейди [ув]) (?:режим )?без рук$/u.test(command)) return true;
+  if (/^(?:(?:досить|вимкни|виключи|выключи) (?:режиму? )?|вийди з режиму )без рук$/u.test(command)) return false;
+  if (polite && /^(?:увімкнути|ввімкнути|включити) (?:режим )?без рук$/u.test(command)) return true;
+  if (polite && /^(?:вимкнути|виключити) (?:режим )?без рук$/u.test(command)) return false;
+  return null;
+}
+
+/** Only the latest delegated turn can grant a mode change. A short voice
+ * acknowledgement may split a quote, condition or negation across turns. */
+export function handsFreeRequest(inputs: readonly OperatorInput[], turn?: number, events: readonly Payload[] = []): boolean | null {
   const last = inputs.at(-1);
   if (!last || turn !== last.turn) return null;
   const source = turn === undefined ? [last] : inputs.filter(row => row.turn === turn);
-  const text = words(source).normalize("NFC").toLowerCase().trim().replace(/[.!]+$/u, "")
-    .replace(/[\s,]+/gu, " ").replace(/^(?:please|будь ласка) | (?:please|будь ласка)$/gu, "")
-    .replace(/hands[-‑ ]free/gu, "hands-free");
-  if (/^(?:(?:turn on|enable|start) (?:the )?hands-free(?: mode)?|(?:turn )?hands-free(?: mode)? on|hands-free(?: mode)?|(?:(?:увімкни|ввімкни|включи) )?(?:режим )?без рук)$/u.test(text)) return true;
-  if (/^(?:(?:turn off|disable|stop|exit) (?:the )?hands-free(?: mode)?|(?:turn )?hands-free(?: mode)? off|(?:досить|вимкни|виключи|выключи) (?:режим )?без рук)$/u.test(text)) return false;
-  return null;
+  const utterance = words(source);
+  if (QUOTES.test(utterance)) return null;
+  if (turn !== undefined && shortReplyBefore(events, source[0].itemId)) {
+    const previous = words(inputs.filter(row => row.turn === turn - 1));
+    if (openIntroduction(gateSentences(previous).at(-1) ?? "")) return null;
+  }
+  let request: boolean | null = null;
+  const sentences = gateSentences(utterance);
+  for (const [i, sentence] of sentences.entries()) {
+    if (!MODE_NAME.test(sentence)) {
+      if (request !== null && (retractsRequest(sentence) || END_NEGATION.test(sentence) || END_CONDITION.test(sentence))) return null;
+      continue;
+    }
+    if (END_CONDITION.test(sentence) || END_NEGATION.test(sentence) || openIntroduction(sentences[i - 1] ?? "")) return null;
+    const command = modeCommand(sentence);
+    if (command === null || (request !== null && request !== command)) return null;
+    request = command;
+  }
+  return request;
 }

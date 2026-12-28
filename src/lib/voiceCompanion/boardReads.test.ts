@@ -146,6 +146,23 @@ test("an absolute path whose first segment is a number is a machine path in ever
   expect(task.speech).not.toContain("12345");
 });
 
+test("the hands-free brief preserves quoted and hyphenated title words without reading identifiers", async () => {
+  const { speakBrief } = await import("./handsFree/brief");
+  for (const [locale, title, expected] of [
+    ["en", "Turn off auto-merge for hot-fix lanes", "Turn off auto-merge for hot-fix lanes"],
+    ["uk", 'Вибрати "веб-застосунок" чи бот-помічник', "Вибрати веб-застосунок чи бот-помічник"],
+    ["en", "Hands-free voice: choose the 'badge'", "Hands-free voice choose the badge"],
+  ] as const) {
+    const raw = '#2800 task_private pipeline-123 8aeea34 "deadbeef" rev-deadbeef @handle src/file ' + title;
+    const facts = { titles: [raw, raw], landed: 1, failed: 2, shipped: 3, lanes: 4 };
+    const first = speakBrief(facts, [], locale);
+    const more = speakBrief(facts, [], locale, [], first.nextCursor);
+    expect(first.speech).toContain(` — ${expected},`);
+    expect(more.speech).toBe(expected);
+    for (const answer of [first, more]) expect(Buffer.byteLength(JSON.stringify(answer))).toBeLessThanOrEqual(500);
+  }
+});
+
 test("the brief follows the panel, bounds title words and counts only recent project outcomes", async () => {
   const { briefFacts, speakBrief } = await import("./handsFree/brief");
   const { prototypeTask } = await import("./prototypeRead.fixture");

@@ -36,8 +36,8 @@ function titleWords(title: string, secrets: readonly string[], budget: number): 
   const clean = withoutLocalPaths(withoutCredentials(hardenedRedact(title), secrets));
   const kept: string[] = [];
   for (const token of clean.split(/\s+/u)) {
-    const word = token.replace(/^[«“(]+|[»”),.!?:]+$/gu, "");
-    if (!/^[\p{L}’']+$/u.test(word) || /^(?:pr|id|sha|[a-f]{7,})$/iu.test(word)) continue;
+    const word = token.replace(/^[«“("'‘]+|[»”)"'’,.!?:]+$/gu, "");
+    if (!/^\p{L}+(?:[-‑’'ʼ]\p{L}+)*$/u.test(word) || /(?:^|[-‑])(?:pr|id|sha|[a-f]{7,})(?:[-‑]|$)/iu.test(word)) continue;
     if (Buffer.byteLength([...kept, word].join(" ")) > budget) break;
     kept.push(word);
     if (kept.length === 6) break;

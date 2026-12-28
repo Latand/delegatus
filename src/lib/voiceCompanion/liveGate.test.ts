@@ -40,6 +40,21 @@ test("the same words from an earlier turn are a repeat whatever their spacing or
   expect(liveProposalRefusal("Яку модель обрати для голосу?", [said("Яку модель обрати?", 2)], 2, earlier)).toBeNull();
 });
 
+test("hands-free accepts a direct command among other sentences and rejects mentions and retractions", () => {
+  for (const text of ["Okay, hands-free.", "Go hands-free.", "Can you turn on hands-free mode?", "I'm driving. Hands-free.",
+    "Hands-free. What's going on?", "Увімкни, будь ласка, режим без рук.", "Перейди в режим без рук."]) {
+    expect([text, handsFreeRequest([said(text, 1)], 1)]).toEqual([text, true]);
+  }
+  for (const text of ["Leave hands-free mode.", "Вийди з режиму без рук.", "Вимкни, будь ласка, режим без рук."]) {
+    expect([text, handsFreeRequest([said(text, 1)], 1)]).toEqual([text, false]);
+  }
+  for (const text of ["He said hands-free.", "The hands-free mode is nice.", "What does hands-free do?", "Don't turn on hands-free.",
+    "If I say. Hands-free.", "He said. Hands-free.", "Hands-free. Only when I ask.", "Hands-free. Don't.", "Hands-free. Hands-free off.",
+    "hands-free… is a phrase", "'hands-free'", "Не вмикай режим без рук.", "Якщо скажу. Без рук.", "Без рук. Зачекай."]) {
+    expect([text, handsFreeRequest([said(text, 1)], 1)]).toEqual([text, null]);
+  }
+});
+
 test("hands-free requires the latest whole command in the delegated turn", () => {
   for (const text of ["hands-free", "Hands free!", "Без рук.", "Увімкни режим без рук", "Режим без рук"]) {
     expect(handsFreeRequest([said(text, 1)], 1)).toBe(true);
@@ -53,4 +68,18 @@ test("hands-free requires the latest whole command in the delegated turn", () =>
   }
   expect(handsFreeRequest([said("if I say", 2), said("hands-free", 2)], 2)).toBeNull();
   expect(handsFreeRequest([], 1)).toBeNull();
+});
+
+test("hands-free keeps an unfinished condition, quote or negation across a backchannel only", () => {
+  const command = said("Hands-free", 2);
+  const ask = (prefix: string, reply: string) => handsFreeRequest([said(prefix, 1), command], 2, [
+    { type: "transcript.snapshot", speaker: "companion", itemId: "reply", text: "I'm", final: false },
+    { type: "transcript.snapshot", speaker: "companion", itemId: "reply", text: reply, final: true },
+    { type: "transcript.snapshot", speaker: "operator", ...command },
+  ]);
+  for (const prefix of ["If I'm driving", "He said", "Repeat «", "Don't turn on", "Не вмикай", "Він сказав"]) {
+    expect(ask(prefix, "I'm here, go ahead.")).toBeNull();
+  }
+  expect(ask("If I'm driving", "I'll read the board to you while you drive.")).toBe(true);
+  expect(ask("I don't need help.", "I'm here.")).toBe(true);
 });
