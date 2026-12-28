@@ -591,7 +591,9 @@ test.each(["install root", "install root before the launch guard", "serving rele
     let diagnostics = "";
     session.process.stderr.on("data", chunk => { diagnostics += String(chunk); });
     try {
-      expect((await session.call(1, "initialize")).result.serverInfo.name).toBe("viewer");
+      expect((await session.call(1, "initialize", {
+        protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "release-change-test", version: "1" },
+      })).result.serverInfo.name).toBe("viewer");
       session.process.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
       expect((await session.call(2, "tools/call", { name: "release", arguments: {} })).result.content[0]!.text).toBe("first");
       expect(fixture.initializes).toHaveLength(0);
