@@ -70,6 +70,27 @@ test("hands-free requires the latest whole command in the delegated turn", () =>
   expect(handsFreeRequest([], 1)).toBeNull();
 });
 
+test("hands-free accepts command clauses without treating a later explanation as a condition", () => {
+  for (const text of ["I'm driving, hands-free.", "Hands-free, what's going on?", "Hands-free. Tell me when the build is done.",
+    "Увімкніть, будь ласка, режим без рук зараз.", "Без рук. Я не бачу екрана.", "Hands-free. That's what I need."]) {
+    expect(handsFreeRequest([said(text, 1)], 1), text).toBe(true);
+  }
+  for (const text of ["Turn off hands-free, I'm back.", "Hands-free off. I'm not driving anymore.", "Зараз вимкніть режим без рук.",
+    "Turn off, hands-free, I'm back.", "Вимкніть, будь ласка, режим без рук, я повернувся."]) {
+    expect(handsFreeRequest([said(text, 1)], 1), text).toBe(false);
+  }
+});
+
+test("hands-free rejects attributed, conditional and withdrawn clauses on either side of a comma or stop", () => {
+  for (const text of ["The label reads, hands-free.", "The button is. Hands-free off.", "Фраза така, без рук.",
+    "Hands-free, that's what the button says.", "Досить без рук. Так написано на кнопці.",
+    "If I ask, hands-free.", "Hands-free, only when I ask.", "Якщо попрошу, без рук.", "Don't, hands-free.",
+    "Hands-free, actually wait.", "Без рук, зачекай.", "Hands-free. Not yet.", "Досить без рук. Не зараз.",
+    "Hands-free, hands-free off.", "Can you explain, hands-free?", "Hands-free, please?", "No, hands-free.", "It says: hands-free."]) {
+    expect(handsFreeRequest([said(text, 1)], 1), text).toBeNull();
+  }
+});
+
 test("hands-free keeps an unfinished condition, quote or negation across a backchannel only", () => {
   const command = said("Hands-free", 2);
   const ask = (prefix: string, reply: string) => handsFreeRequest([said(prefix, 1), command], 2, [
@@ -81,5 +102,11 @@ test("hands-free keeps an unfinished condition, quote or negation across a backc
     expect(ask(prefix, "I'm here, go ahead.")).toBeNull();
   }
   expect(ask("If I'm driving", "I'll read the board to you while you drive.")).toBe(true);
+  expect(ask("If I say", "Go on, I'm listening to you.")).toBeNull();
+  expect(ask("If I'm driving", "Go on, I'm listening to you.")).toBeNull();
+  expect(ask("The label reads", "Yes?")).toBeNull();
+  expect(ask("Hands-free. That's what the button says.", "Understood.")).toBe(true);
+  expect(handsFreeRequest([said("The button is called", 1), command], 2)).toBeNull();
+  expect(handsFreeRequest([said("I am driving", 1), command], 2)).toBe(true);
   expect(ask("I don't need help.", "I'm here.")).toBe(true);
 });

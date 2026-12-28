@@ -107,17 +107,22 @@ export function liveEndRefusal(inputs: readonly OperatorInput[], sourceTurn?: nu
 
 const MODE_NAME = /(?:\bhands[-‑ ]?free\b|(?<!\p{L})без рук(?!\p{L}))/u;
 const MODE_POLITE = /^(?:(?:can|could|will|would) you|можеш|можете|могли б ви) /u;
+const ATTRIBUTION = /^(?:(?:that|this|it)(?:'s| is| was) (?:what .+ (?:says|said|reads)|how .+ (?:reads|written)|the (?:phrase|label|name|text))|(?:the )?(?:button|label|sign) (?:says|reads)|(?:так|це) (?:написано|сказано|називається|фраза|назва|те,? що))(?!\p{L})/u;
 
-/** Only an unfinished introduction can qualify the next sentence or turn. */
-function openIntroduction(sentence: string): boolean {
+/** A missing object or label still belongs to the operator, however long
+ * the voice acknowledged it. A completed mention has its object already. */
+function openIntroduction(sentence: string, answered = false): boolean {
+  if (MODE_NAME.test(sentence)) return false;
+  if (sentence.endsWith(":")) return true;
   const stem = sentence.replace(/[.,:;!?…]+$/u, "");
-  if (/(?:^|\s)(?:say|says|said|saying|repeat|quote|phrase|скажу|сказав|сказала|каже|кажу|повтори|фраза|не|don't|do not|['‘])$/u.test(stem)) return true;
-  return !/[.!?]$/u.test(sentence) && (QUOTES.test(stem) || END_CONDITION.test(stem) || END_NEGATION.test(stem));
+  if (/(?:^|\s)(?:say|says|said|saying|repeat|quote|phrase|called|reads|скажу|сказав|сказала|каже|кажу|повтори|фраза|називається|написано|не|don't|do not|['‘])$/u.test(stem)) return true;
+  if (/(?:^|\s)(?:(?:phrase|label|button|name|word|text|title) is|(?:the|these) words|(?:фраза|назва|команда) така)$/u.test(stem)) return true;
+  return !answered && !/[.!?]$/u.test(sentence) && (QUOTES.test(stem) || END_CONDITION.test(stem) || END_NEGATION.test(stem));
 }
 
-/** Read the reply before the first snapshot of this turn. Snapshots replace
- * each other, so count each companion segment only once. */
-function shortReplyBefore(events: readonly Payload[], itemId: string): boolean {
+/** A full answer can close an otherwise ambiguous condition ("If I'm driving").
+ * A delegation alone has no reply. Count only the last snapshot per segment. */
+function answeredBefore(events: readonly Payload[], itemId: string): boolean {
   const start = events.findIndex(event => event.type === "transcript.snapshot" && event.itemId === itemId);
   const seen = new Set<string>();
   let count = 0;
@@ -127,10 +132,18 @@ function shortReplyBefore(events: readonly Payload[], itemId: string): boolean {
     if (event.speaker === "operator") break;
     if (seen.has(event.itemId)) continue;
     seen.add(event.itemId);
+    if (/\b(?:go (?:on|ahead)|listening)\b|(?:^|\s)(?:говоріть далі|продовжуйте|слухаю)(?!\p{L})/iu.test(event.text)) continue;
     count += event.text.trim().split(/\s+/u).length;
-    if (count > 4) return false;
+    if (count > 4) return true;
   }
-  return count > 0;
+  return false;
+}
+
+/** A follow-up can attribute, withdraw or limit the command. Negation or
+ * timing inside a separate explanation or request belongs to that sentence. */
+function qualifiesCommand(text: string): boolean {
+  return ATTRIBUTION.test(text) || retractsRequest(text)
+    || /^(?:but |але )?(?:only|if|unless|when|once|after|until|before|not|don't|dont|do not|never|тільки|лише|якщо|коли|після|доки|поки|не|ніколи)(?!\p{L})/u.test(text);
 }
 
 function modeCommand(sentence: string): boolean | null {
@@ -140,38 +153,58 @@ function modeCommand(sentence: string): boolean | null {
     .replace(/hands[-‑ ]?free/gu, "hands-free");
   const polite = MODE_POLITE.test(text);
   if (sentence.includes("?") && !polite) return null;
-  const command = text.replace(MODE_POLITE, "");
+  const command = text.replace(MODE_POLITE, "").replace(/^(?:now|зараз) | (?:now|зараз)$/gu, "");
   if (/^(?:hands-free(?: mode)?|(?:режим )?без рук)$/u.test(command)) return polite ? null : true;
   if (/^(?:(?:turn on|enable|start|(?:let's )?go|switch to) (?:the )?hands-free(?: mode)?|(?:turn )?hands-free(?: mode)? on)$/u.test(command)) return true;
   if (/^(?:(?:turn off|disable|stop|exit|leave|end) (?:the )?hands-free(?: mode)?|(?:turn )?hands-free(?: mode)? off)$/u.test(command)) return false;
-  if (/^(?:увімкни|ввімкни|включи|активуй|давай|перейди [ув]) (?:режим )?без рук$/u.test(command)) return true;
-  if (/^(?:(?:досить|вимкни|виключи|выключи) (?:режиму? )?|вийди з режиму )без рук$/u.test(command)) return false;
+  if (/^(?:[ув]вімкн(?:и|іть)|включ(?:и|іть)|активуй(?:те)?|давай|перейд(?:и|іть) [ув]) (?:режим )?без рук$/u.test(command)) return true;
+  if (/^(?:(?:досить|вимкн(?:и|іть)|виключ(?:и|іть)|выключи) (?:режиму? )?|вийд(?:и|іть) з режиму )без рук$/u.test(command)) return false;
   if (polite && /^(?:увімкнути|ввімкнути|включити) (?:режим )?без рук$/u.test(command)) return true;
   if (polite && /^(?:вимкнути|виключити) (?:режим )?без рук$/u.test(command)) return false;
   return null;
 }
 
-/** Only the latest delegated turn can grant a mode change. A short voice
- * acknowledgement may split a quote, condition or negation across turns. */
+/** Keep commas inside a polite command ("вимкни, будь ласка, режим без рук")
+ * before looking for a standalone command among other clauses. */
+function modeInSentence(sentence: string): boolean | null {
+  if (END_CONDITION.test(sentence) || END_NEGATION.test(sentence)) return null;
+  const whole = modeCommand(sentence);
+  if (whole !== null) return whole;
+  const clauses = sentence.replace(/, ?(?:please|будь ласка), ?/gu, " ").split(/[,;]\s*/u);
+  const index = clauses.findIndex(clause => MODE_NAME.test(clause));
+  if (index < 0 || clauses.length === 1) return null;
+  const before = clauses.slice(0, index);
+  const after = clauses.slice(index + 1);
+  if (before.some(clause => openIntroduction(clause) || retractsRequest(clause)) || after.some(qualifiesCommand)) return null;
+  if (clauses.some((clause, i) => i !== index && MODE_NAME.test(clause))) return null;
+  if (sentence.includes("?") && !/^(?:what|how|who|where|що|як|хто|де)(?!\p{L})/u.test(after[0] ?? "")) return null;
+  // Keep the direction if the transcript also split "turn off, hands-free".
+  const mode = clauses[index];
+  return modeCommand([before.at(-1), mode].join(" ")) ?? modeCommand([mode, after[0]].join(" ")) ?? modeCommand(mode);
+}
+
+/** Only the latest delegated turn can grant a mode change. */
 export function handsFreeRequest(inputs: readonly OperatorInput[], turn?: number, events: readonly Payload[] = []): boolean | null {
   const last = inputs.at(-1);
   if (!last || turn !== last.turn) return null;
   const source = turn === undefined ? [last] : inputs.filter(row => row.turn === turn);
   const utterance = words(source);
   if (QUOTES.test(utterance)) return null;
-  if (turn !== undefined && shortReplyBefore(events, source[0].itemId)) {
-    const previous = words(inputs.filter(row => row.turn === turn - 1));
-    if (openIntroduction(gateSentences(previous).at(-1) ?? "")) return null;
+  if (turn !== undefined) {
+    const previous = gateSentences(words(inputs.filter(row => row.turn === turn - 1)));
+    const tail = previous.at(-1) ?? "";
+    const attributed = ATTRIBUTION.test(tail) && MODE_NAME.test(previous.at(-2) ?? "");
+    if (!attributed && openIntroduction(tail, answeredBefore(events, source[0].itemId))) return null;
   }
   let request: boolean | null = null;
   const sentences = gateSentences(utterance);
   for (const [i, sentence] of sentences.entries()) {
     if (!MODE_NAME.test(sentence)) {
-      if (request !== null && (retractsRequest(sentence) || END_NEGATION.test(sentence) || END_CONDITION.test(sentence))) return null;
+      if (request !== null && qualifiesCommand(sentence)) return null;
       continue;
     }
-    if (END_CONDITION.test(sentence) || END_NEGATION.test(sentence) || openIntroduction(sentences[i - 1] ?? "")) return null;
-    const command = modeCommand(sentence);
+    if (openIntroduction(sentences[i - 1] ?? "")) return null;
+    const command = modeInSentence(sentence);
     if (command === null || (request !== null && request !== command)) return null;
     request = command;
   }

@@ -570,15 +570,19 @@ for (const [locale, words] of Object.entries(STEERED) as Array<["en" | "uk", typ
   }, 20_000);
 }
 
-test("Codex hands-free requests respect a quote split by a short reply and explain refusals", async () => {
+test("Codex hands-free requests distinguish commands from quotes across replies and silent delegations", async () => {
   const f = await fixture([], undefined, () => Date.UTC(2026, 10, 4, 12));
   try {
     for (const [i, { prefix, reply, text, enabled, refused }] of handsFreeCommands.entries()) {
       const id = "mode-" + i;
-      if (prefix && reply) f.replay(delta("user", prefix), done("user", prefix), delta("assistant", reply), done("assistant", reply));
+      if (prefix) {
+        f.replay(delta("user", prefix), done("user", prefix));
+        if (reply) f.replay(delta("assistant", reply), done("assistant", reply));
+        else f.replay(handoff("prefix-" + i, prefix), turn("prefix-" + i));
+      }
       f.replay(delta("user", text), done("user", text), handoff(id, text), turn(id), tool(id, id, "hands_free", { enabled }));
       const answer = JSON.parse((await f.reply(id)).contentItems[0].text);
-      expect([text, answer.status, f.admission.session(f.session.sessionId).handsFree])
+      expect([text, answer.status, f.admission.session(f.session.sessionId).handsFree], prefix)
         .toEqual([text, refused ? "refused" : "done", refused ? !enabled : enabled]);
       if (refused) expect(answer.speech).toContain(enabled ? "“Hands-free”" : "“Hands-free off”");
     }

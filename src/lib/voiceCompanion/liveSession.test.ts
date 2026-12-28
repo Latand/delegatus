@@ -3970,19 +3970,24 @@ test("a concurrent policy denial stays sticky and fences the slower and next Voi
   }
 });
 
-test("API hands-free requests respect a quote split by a short reply and explain refusals", async () => {
+test("API hands-free requests distinguish commands from quotes across replies and silent delegations", async () => {
   const f = fixture("synthetic-credential", undefined, () => Date.UTC(2026, 10, 4, 12));
   const s = await f.service.start({ project: "fixture", locale: "uk", sdp: "v=0" });
   try {
     for (const [i, { prefix, reply, text, enabled, refused }] of handsFreeCommands.entries()) {
       const at = i * 5000;
+      if (prefix && !reply) {
+        f.provider.responder = (_, index) => backendResponse(`resp_${index}`, [message("Go on.")]);
+        f.provider.replay(s.providerId, said(prefix, at), delegationCreated("prefix-" + i, at + 700));
+        await f.service.drain(s.sessionId);
+      }
       f.provider.responder = calling(functionCall("mode-" + i, "hands_free", { enabled }));
       f.provider.replay(s.providerId, ...(prefix && reply ? [said(prefix, at), said(reply, at + 700, "output")] : []),
         said(text, at + 1500), delegationCreated("change-" + i, at + 2500));
       await f.service.drain(s.sessionId);
       const result = f.provider.requests.at(-1)!.input.find(row => row.type === "function_call_output");
       const answer = JSON.parse(String(result?.output));
-      expect([text, answer.status, f.admission.session(s.sessionId).handsFree])
+      expect([text, answer.status, f.admission.session(s.sessionId).handsFree], prefix)
         .toEqual([text, refused ? "refused" : "done", refused ? !enabled : enabled]);
       if (refused) expect(answer.speech).toContain(enabled ? "«Без рук»" : "«Досить без рук»");
     }
