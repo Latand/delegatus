@@ -7924,22 +7924,31 @@ export class AgentRegistry {
     return this.readKeyed(file => {
       const changes = this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")
         ? this.sqliteStore.lifecycleDeliveryChanges(previous) : null;
-      const compacted = new Map<string, LifecycleDelivery>();
-      if (changes) {
-        const open = new Set(journaled.open.map(row => row.id));
-        for (const { row_key, value_json } of changes.displaced) {
-          // A compacted open hold can have a newer successful retry in
-          // its operation owners. Resolve those below in the same snapshot.
-          const outcome = normalizeHeldDelivery(JSON.parse(value_json));
-          if (open.has(row_key) && !file.heldDeliveries[row_key]) compacted.set(row_key, outcome);
-          else visit(outcome, true);
+      // Emit displaced headers in sequence. Only open holds need a record
+      // of which outcome the index supplied before we consult their owners.
+      const open = new Map<string, LifecycleDelivery["state"] | null>(journaled.open.map(({ id }) => [id, null]));
+      const indexed = (delivery: LifecycleDelivery) => {
+        if (open.has(delivery.id) && (delivery.state === "failed" || delivery.state === "delivered")) {
+          if (open.get(delivery.id) === delivery.state) return;
+          open.set(delivery.id, delivery.state);
         }
-        for (const { value_json } of changes.rows) visit(normalizeHeldDelivery(JSON.parse(value_json)), true);
+        visit(delivery, true);
+      };
+      if (changes) {
+        for (const { value_json } of changes.displaced) indexed(normalizeHeldDelivery(JSON.parse(value_json)));
+        for (const { value_json } of changes.rows) indexed(normalizeHeldDelivery(JSON.parse(value_json)));
       } else {
         for (const value of Object.values(file.heldDeliveries)) visit(value, false);
       }
       for (const { id, conversationId } of journaled.open) {
-        if (file.heldDeliveries[id]) continue;
+        if (open.get(id) === "delivered") continue;
+        const current = file.heldDeliveries[id];
+        if (current) {
+          // A pre-index failure requeued on upgrade is already marked seen.
+          // A later failure can therefore close a hold without moving seq.
+          if (changes && (current.state === "failed" || current.state === "delivered")) indexed(current);
+          continue;
+        }
         /* The operation owner keeps the outcome of a compacted row. The bounded
            selection seeks the deliveryId index of the current rows, archived
            ones included; the archive itself has none. Its limit is all the
@@ -7948,11 +7957,7 @@ export class AgentRegistry {
           { field: "deliveryId", value: id }, { field: "custodyState", value: "terminal" },
         ], DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT).map(key => file.deliveryOperationOwners[key]!);
         const owner = owners.find(item => item.terminalState === "delivered") ?? owners[0];
-        const displaced = compacted.get(id);
-        if (displaced && (!owner || displaced.state === "delivered")) {
-          visit(displaced, true);
-          continue;
-        }
+        if (open.get(id) === "failed" && owner?.terminalState !== "delivered") continue;
         const at = owner?.settledAt ?? now();
         visit({
           id, conversationId: (owner?.conversationId ?? conversationId) as ViewerConversationId,

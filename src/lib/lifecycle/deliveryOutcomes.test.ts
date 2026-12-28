@@ -194,8 +194,9 @@ if (process.env.LLV_DELIVERY_OUTCOMES_CHILD) {
     expect(plans).not.toEqual([]);
     for (const plan of plans) expect(plan).toEqual(["SEARCH registry_rows USING INDEX registry_lookup_deliveryId (collection=? AND <expr>=?)"]);
 
-    const arrived = new Set([...delivered, ...retried]);
-    expect(holds.filter(id => history(id).join() !== `delivery_held,${arrived.has(id) ? "delivery_delivered" : "delivery_expired"}`)).toEqual([]);
+    expect(history(retried[0]!)).toEqual(["delivery_held", "delivery_expired", "delivery_delivered"]);
+    expect(delivered.filter(id => history(id).join() !== "delivery_held,delivery_delivered")).toEqual([]);
+    expect([...failed, ...removed].filter(id => history(id).join() !== "delivery_held,delivery_expired")).toEqual([]);
     const lost = readLifecycleJournal().events.filter(event => event.summary.includes("no recorded outcome"));
     expect(lost).toHaveLength(removed.length);
     expect(journaledDeliveries().open).toEqual([]);

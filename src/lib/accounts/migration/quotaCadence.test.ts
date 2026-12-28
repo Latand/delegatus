@@ -12,6 +12,7 @@ import * as credentials from "../claudeCredentials";
 import { setSubscriptionApiConsent } from "../subscriptionApiConsent";
 import { resolvePinnedSpawnAdmission } from "@/lib/runtime/structuredSpawn";
 import { cachedLimitsProvenance, claudeAdmissionRead, claudeProbeDeferred, readLimits } from "@/lib/limits";
+import { attributeQuotaFixture } from "@/lib/limitsQuota.fixture";
 import { accountLimitRows } from "@/lib/mcp/compactAnswers";
 import { AgentRegistry } from "@/lib/agent/registry";
 import * as cli from "@/lib/agent/claudeHeadless";
@@ -21,7 +22,7 @@ import { proactiveAccountReserveError } from "../proactiveReserve";
 import { creditGuardBlock } from "../creditGuard";
 import { accountQuotaVerdict, seatQuotaTriggerUsedPercent, selectHeadlessAccount } from "../headlessSelection";
 import { refreshAccountLimits } from "../liveLimits";
-import { QuotaController, claudeQuotaObservation, durableQuotaObservation, type QuotaProbePort } from "./quotaController";
+import { QuotaController, claudeQuotaObservation, codexObservationFromProbe, durableQuotaObservation, type QuotaProbePort } from "./quotaController";
 
 const start = Date.parse("2026-10-10T10:00:00Z");
 const minute = 60_000;
@@ -667,6 +668,44 @@ test("thrown refresh timeouts count once each and a late failure cannot overwrit
     expect(row().observedAt).toBe(new Date(start + 7 * minute).toISOString());
     expect(row().failedPollAt).toBeUndefined();
   } finally { f.close(); }
+});
+
+test("live Codex windows cannot use a transcript zero to lift the paid stop between periodic probes", async () => {
+  const f = fixture();
+  const account = { ...f.accounts[0]!, loginPane: null, sessionsDir: path.join(f.accounts[0]!.home, "sessions") };
+  const file = path.join(account.sessionsDir, "2026", "10", "10", "rollout.jsonl");
+  const resetsAt = f.meter.reset / 1000;
+  const calls: number[] = [];
+  const worker = new QuotaController(f.registry, {
+    list: () => [account], active: () => account.id,
+    probe: async (_, __, now) => {
+      const tick = (now - start) / minute;
+      calls.push(tick);
+      return codexObservationFromProbe(account, {
+        account: { account: null, requiresOpenaiAuth: true }, authenticated: true, resetCredits: null, envelope: null,
+        rateLimits: { primary: { usedPercent: 99, windowDurationMins: 300, resetsAt }, secondary: null, planType: "pro",
+          ...(tick === 3 ? {} : { credits: { hasCredits: tick < 9, balance: tick < 9 ? "1" : "0", unlimited: false } }) },
+      }, now);
+    },
+  }, "fixture", () => f.meter.now, undefined, async () => {});
+  registries.setAgentRegistryForTests(f.registry);
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ timestamp: new Date(start - 10 * minute).toISOString(),
+      payload: { rate_limits: { primary: { used_percent: 80, window_minutes: 300, resets_at: resetsAt },
+        credits: { has_credits: false, balance: "0", unlimited: false } } } }) + "\n");
+    attributeQuotaFixture(file, account.id);
+    for (let tick = 0; tick <= 9; tick++) {
+      f.meter.now = start + tick * minute;
+      await worker.tick("codex", undefined, { periodic: true });
+      const row = f.registry.quotaObservations("codex")[0]!;
+      expect(row.provenance.source).toBe("live");
+      expect(row.limits?.credits?.observedAt).toBe((start + (tick < 6 ? 0 : tick < 9 ? 6 : 9) * minute) / 1000);
+      expect(!!creditGuardBlock("codex", row.limits)).toBe(tick < 9);
+      expect(accountQuotaVerdict([row], account.id, f.meter.now).capacity).toBe(tick < 9 ? "exhausted" : "available");
+    }
+    expect(calls).toEqual([0, 3, 6, 9]);
+  } finally { registries.setAgentRegistryForTests(null); f.close(); }
 });
 
 test.each([false, true])("an older Codex fallback counts both misses and preserves a paid stop (%s)", async paid => {

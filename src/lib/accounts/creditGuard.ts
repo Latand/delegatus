@@ -35,11 +35,11 @@ export function creditGuardBlock(engine: string, limits: EngineLimits | null | u
 }
 
 /** Missing windows do not retract a reached cutoff. Only a live, authenticated
- * reading of that window can prove headroom; an explicit empty balance ends
- * the paid-credit policy. Keep each governing window independently. */
+ * reading of that window can prove headroom. The balance needs its own
+ * verification because live windows can carry transcript credits. */
 export function retainCreditGuardEvidence(previous: EngineLimits | null | undefined,
-  current: EngineLimits | null, verified: boolean): EngineLimits | null {
-  const credits = !verified && previous?.credits?.hasCredits ? previous.credits : current?.credits ?? previous?.credits;
+  current: EngineLimits | null, verified: { windows: boolean; credits: boolean }): EngineLimits | null {
+  const credits = !verified.credits && previous?.credits?.hasCredits ? previous.credits : current?.credits ?? previous?.credits;
   const guarded = creditGuardBlock("codex", previous);
   if (!current) return guarded ? previous! : null;
   const merged = { ...current, ...(credits ? { credits } : {}) };
@@ -48,7 +48,7 @@ export function retainCreditGuardEvidence(previous: EngineLimits | null | undefi
     const old = previous?.[key];
     const fresh = current[key];
     if (old && old.usedPercent >= creditGuardUsedPercent()
-      && (!verified || !fresh || !Number.isFinite(fresh.usedPercent) || fresh.usedPercent < 0 || fresh.usedPercent > 100)) merged[key] = old;
+      && (!verified.windows || !fresh || !Number.isFinite(fresh.usedPercent) || fresh.usedPercent < 0 || fresh.usedPercent > 100)) merged[key] = old;
   }
   return merged;
 }

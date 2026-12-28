@@ -89,6 +89,8 @@ const CLAUDE_PARSER_VERSION = 3;
 const CODEX_ATTRIBUTION_VERSION = 1;
 export type LimitRead = {
   data: EngineLimits | null;
+  /** A reconciled Codex balance can come from a different reader than the windows. */
+  creditsSource?: "live" | "transcript";
   /** The reading `data` would have been without a rejection projected onto it,
       so what the cache keeps is never itself rejection-derived. */
   baseData?: EngineLimits | null;
@@ -1079,6 +1081,7 @@ export async function readCodexLimits(options: {
     const unprojected = projected ? retainCredits(transcript.data ? quotaAsEngineLimits(reconcile(transcript.data)) : live) : null;
     return {
       data: retainCredits(quotaAsEngineLimits(reconciled)),
+      ...(credits ? { creditsSource: live.credits ? "live" as const : "transcript" as const } : {}),
       ...(unprojected ? { baseData: unprojected } : {}),
       reason: transcriptWon ? "transcript-reconciled" : null,
       source: transcriptWon ? "transcript" : "live",

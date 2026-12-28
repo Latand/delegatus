@@ -66,6 +66,22 @@ test("paid metadata survives a window-only read; a proved reset restores admissi
     credits: { hasCredits: false, balance: "0", unlimited: false } } }, "managed", { registry }).limits?.credits?.hasCredits).toBe(false);
 });
 
+test("operator refresh requires an authenticated live balance even with mixed window sources", () => {
+  const now = Date.UTC(2026, 11, 2, 4);
+  const registry = agentRegistry();
+  const observation = { engine: "codex" as const, accountId: "mixed", authenticated: true, observedAt: now,
+    provenance: { source: "live" as const, reason: null, staleSince: null }, limits: {
+      session: null, weekly: { usedPercent: 99, resetsAt: now / 1000 + 3600 }, plan: "pro", capturedAt: now / 1000,
+      credits: { hasCredits: true, balance: "10", unlimited: false } } };
+  recordLiveObservation(observation, "managed", { registry });
+  const zero = { ...observation, observedAt: now + 1000, limits: { ...observation.limits,
+    credits: { hasCredits: false, balance: "0", unlimited: false, observedAt: now / 1000 + 1 } } };
+  expect(recordLiveObservation({ ...zero, creditsSource: "transcript" }, "managed", { registry }).limits?.credits?.hasCredits).toBe(true);
+  expect(recordLiveObservation({ ...zero, creditsSource: "live", authenticated: false }, "managed", { registry }).limits?.credits?.hasCredits).toBe(true);
+  expect(recordLiveObservation({ ...zero, creditsSource: "live", provenance: { ...zero.provenance, source: "transcript" } },
+    "managed", { registry }).limits?.credits?.hasCredits).toBe(false);
+});
+
 test("an aged paid hold before its predicted reset requests current evidence", () => {
   const now = Date.UTC(2026, 11, 2, 4);
   const at = now - 360_000;

@@ -80,6 +80,7 @@ export async function codexObservationFromProbe(account: CodexAccount, probe: Co
     authenticated: probe.authenticated,
     authCheckedAt: now,
     limits: limits.data,
+    creditsSource: limits.creditsSource,
     provenance: {
       source: limits.source,
       reason: probe.authenticated ? limits.reason : "unsupported-account-type",
@@ -208,8 +209,11 @@ export function reconcileCodexQuota(
   if (!keepQuota) {
     const prior = previous.limits && { ...previous.limits,
       session: codexWindow(previous, "session"), weekly: codexWindow(previous, "weekly") };
-    next.limits = retainCreditGuardEvidence(prior, next.limits,
-      observation.authenticated === true && observation.provenance.source === "live");
+    const authenticated = observation.authenticated === true;
+    next.limits = retainCreditGuardEvidence(prior, next.limits, {
+      windows: authenticated && observation.provenance.source === "live",
+      credits: authenticated && (observation.creditsSource ?? observation.provenance.source) === "live",
+    });
   }
   if (!keepQuota && observation.provenance.source === "live") {
     if (incoming.limitReached === undefined) {

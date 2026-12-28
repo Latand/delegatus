@@ -68,6 +68,8 @@ export interface QuotaObservation {
   /** Null when this reading carries no confirmed authentication check. */
   authenticated: boolean | null;
   limits: EngineLimits | null;
+  /** Source of the paid balance when a probe reconciled multiple readings. */
+  creditsSource?: "live" | "transcript";
   provenance: LimitsProvenance;
   observedAt: number;
   authCheckedAt?: number;

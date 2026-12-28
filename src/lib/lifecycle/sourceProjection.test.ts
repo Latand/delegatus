@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -200,13 +200,34 @@ function evict() {
   appendLifecycleEvents(Array.from({ length: 10_000 }, (_, i) => ({ key: "fill-" + i, at: later, type: "stage_started" as const })));
 }
 
-function restartProjection() {
+function restartProjection(expected = 0) {
   const child = Bun.spawnSync([process.execPath, "-e", `
     import { refreshLifecycleSources } from "./src/lib/lifecycle/sourceProjection";
+    const count = refreshLifecycleSources([]);
+    if (count !== ${expected}) throw Error("unexpected projection count " + count);
     if (refreshLifecycleSources([]) !== 0) throw Error("replayed after restart");
   `], { env: process.env, timeout: 30_000 });
   expect(child.exitCode, child.stderr.toString()).toBe(0);
 }
+
+test("a legacy failure retried across upgrade and rollback closes the journaled hold exactly once", () => {
+  delivery(1, "held");
+  appendLifecycleEvents([{ key: "delivery:d1:held", type: "delivery_held", at, summary: "delivery d1 held" }]);
+  delivery(1, "failed");
+  // The old writer committed the failure before the delivery index existed.
+  db.run("DELETE FROM registry_lifecycle_deliveries WHERE row_key='d1'");
+  delivery(1, "held");
+  restartProjection();
+  // A rollback writer updates the reservation without touching the cursor.
+  delivery(1, "failed");
+  restartProjection(1);
+  expect(journaledDeliveries().open).toEqual([]);
+  expect(readLifecycleJournal().events.map(e => e.type)).toEqual(["delivery_held", "delivery_expired"]);
+  evict();
+  delivery(1, "held");
+  delivery(1, "failed");
+  restartProjection();
+}, 60_000);
 
 test("a failed hold settles even when requeued before projection, then succeeds once", () => {
   const registry = agentRegistry();
@@ -250,6 +271,36 @@ test("compaction past owner retention still resolves an open hold with its recor
   expect(journaledDeliveries().open).toEqual([]);
   expect(refreshLifecycleSources([])).toBe(0);
 });
+
+test("normal retention preserves both unread outcomes of a retried hold across restart", () => {
+  const registry = agentRegistry();
+  setSystemTime(new Date(at));
+  try {
+    const c = registry.ensureConversation("codex", path.join(dir, "recipient.jsonl"), null);
+    registry.setConversationMigration(c.id, { intentId: "switch", phase: "requested", targetId: "default", revision: 1, error: null, updatedAt: at });
+    const { id } = registry.holdDelivery(c.id, "message", "first");
+    expect(refreshLifecycleSources([])).toBe(1);
+    registry.recordDeliveryOutcome(id, "failed", "transient");
+    registry.requeueHeldDelivery(id);
+    registry.recordDeliveryOutcome(id, "delivered");
+    const expected = ["held", "failed", "delivered"].map(state => lifecycleEventId(`delivery:${id}:${state}`));
+    for (let i = 0; i < 100; ++i) {
+      setSystemTime(new Date(Date.parse(at) + i + 1));
+      const next = registry.holdDelivery(c.id, "message", "pending-" + i);
+      registry.recordDeliveryOutcome(next.id, "delivered");
+      expected.push(lifecycleEventId(`delivery:${next.id}:delivered`));
+    }
+    const retained = registry.readOnlySnapshot().heldDeliveries;
+    expect(Object.keys(retained)).toHaveLength(100);
+    expect(retained[id]).toBeUndefined();
+    restartProjection(102);
+    const events = readLifecycleJournal().events;
+    expect(events.map(e => e.id)).toEqual(expected);
+    expect(events.slice(0, 3).map(e => e.type)).toEqual(["delivery_held", "delivery_expired", "delivery_delivered"]);
+    expect(journaledDeliveries().open).toEqual([]);
+    expect(db.query("SELECT COUNT(*) AS n FROM registry_lifecycle_pending").get()).toEqual({ n: 0 });
+  } finally { setSystemTime(); }
+}, 60_000);
 
 test("normal retention of 100 reservations keeps every unpolled terminal fact", () => {
   const registry = agentRegistry();
