@@ -1700,7 +1700,10 @@ test.each([false, true])("a process first seen by the quarantine scan reports it
     }, workMode);
     expect(injected).toBeTrue();
     expect(quarantineReads).toBe(replay ? 4 : 2);
-    expect(fs.readFileSync(path.join(trash ?? directory!, "payload"), "utf8")).toBe("fixture");
+    // A refused replay cancels its journaled rename, so a late holder finds
+    // the root and its data back at the original path.
+    if (trash) expect(fs.existsSync(trash)).toBeFalse();
+    expect(fs.readFileSync(path.join(directory!, "payload"), "utf8")).toBe("fixture");
     expect(report).toMatchObject({ removed: 0, errors: 0, liveHeld: 1, outcomes: [expect.objectContaining({
       directory, disposition: "live", reasonCode: "process_reference",
     })] });

@@ -1,7 +1,7 @@
 import { appendOwnershipFailure, cliAt, compareTests, execFileSync, expect, fixture, gateTemporaryRoot, mkdirSync, observedJUnitFailures, parseReport, path, readFileSync, root, roots, runnerAbortIdentity, source, spawnSync, spyOn, symlinkSync, canRunProcessFixtures, processTest, test, type TestRun, type TestSite, writeFileSync } from "./local-gate-tests.fixture";
 import { chmodSync, existsSync, rmSync } from "node:fs";
 import { GATE_TASKS_MAX } from "./gate-tasks";
-import { BudgetExhausted, comparatorEnding, comparisonDeadlines, comparisonFileWorkers, comparisonPhaseBudgetMs, confirmedFileCleanup, confirmFailures } from "./local-gate-tests";
+import { BudgetExhausted, comparatorEnding, comparisonDeadlines, comparisonFileWorkers, comparisonPhaseBudgetMs, confirmationBudgetMs, confirmedFileCleanup, confirmFailures } from "./local-gate-tests";
 import { effectiveTestRunnerCap } from "./gate-test-slots";
 
 test("comparison phase allowance grows again above 400 files", () => {
@@ -16,6 +16,13 @@ test("comparison reserves baseline time even when head reaches its deadline", ()
     expect(comparisonDeadline - start).toBe(minutes * 60_000);
     expect(comparisonDeadline - headUntil).toBe(files > 400 ? 15 * 60_000 : 0);
   }
+});
+
+test("only a large batch may confirm failures beyond the ordinary rerun budget", () => {
+  const minutes = (value: number) => value * 60_000;
+  expect(confirmationBudgetMs(400, minutes(35))).toBe(minutes(5));
+  expect(confirmationBudgetMs(659, minutes(35))).toBe(minutes(35));
+  expect(confirmationBudgetMs(659, minutes(2))).toBe(minutes(5));
 });
 
 test("only an exhausted comparator budget returns no verdict", () => {

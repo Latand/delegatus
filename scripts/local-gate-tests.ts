@@ -106,6 +106,12 @@ export function comparisonFileWorkers(files: readonly string[], ceiling: number,
 
 export const FLAKY_RERUNS = 3;
 export const FLAKY_BUDGET_MS = 5 * 60 * 1000;
+/** A large batch puts several long files into confirmation at once, and three
+ * paired rounds of them cannot fit the ordinary budget. Give those selections
+ * the time the comparison has left. The comparison deadline still ends it. */
+export function confirmationBudgetMs(fileCount: number, remainingMs: number): number {
+  return fileCount > LARGE_SELECTION_THRESHOLD ? Math.max(FLAKY_BUDGET_MS, remainingMs) : FLAKY_BUDGET_MS;
+}
 export class BudgetExhausted extends Error {
   partial?: TestRun;
 }
@@ -1357,7 +1363,9 @@ export async function touchedTests(root: string, baseRef: string, selected: read
         && !baseline.failures.some(site => site.file === file)));
       head.failures = head.failures.filter(site => site.kind === "error" || !unjudged.has(site.file));
     }
-    const deadline = now() + FLAKY_BUDGET_MS;
+    const confirmationStart = now();
+    const confirmationMs = confirmationBudgetMs(files.length, Math.floor(comparisonDeadline - confirmationStart));
+    const deadline = confirmationStart + confirmationMs;
     let reruns = 0;
     // Old head failures whose baseline was cut short still need evidence.
     // New files and files with a completed sample or an observed refusal can
@@ -1379,7 +1387,7 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       } finally { if (side === "head") verifySourceInputs(); }
     });
     verifySourceInputs();
-    if (reruns) log(`touched-tests: paired whole-file confirmation ${reruns} round${reruns === 1 ? "" : "s"} (maximum ${FLAKY_RERUNS}; shared budget ${FLAKY_BUDGET_MS}ms)`);
+    if (reruns) log(`touched-tests: paired whole-file confirmation ${reruns} round${reruns === 1 ? "" : "s"} (maximum ${FLAKY_RERUNS}; shared budget ${confirmationMs}ms)`);
     for (const [label, sites] of [["NEW", comparison.introduced], ["PRE-EXISTING", comparison.preexisting], ["FLAKY", comparison.flaky], ["FIXED", comparison.fixed], ["REMOVED/SKIPPED", comparison.absent]] as const) {
       for (const site of sites) {
         const evidence = label === "PRE-EXISTING" ? " (base: FAIL; head: FAIL; non-blocking note)" : "";
