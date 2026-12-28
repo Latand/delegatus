@@ -88,6 +88,7 @@ export function serviceCommand(command, args, { env = process.env, signal, timeo
 /** Whether the service manager runs this process as a login service. launchd
  * is the parent of its own job and names it; the name alone is inherited by
  * everything the job starts.
+ * @param {{ platform?: string, env?: Record<string, string | undefined>, ppid?: number }} [input]
  */
 export function launchdOwned({ platform = process.platform, env = process.env, ppid = process.ppid } = {}) {
   return platform === "darwin" && env.XPC_SERVICE_NAME === AGENT_NAME && ppid === 1;
@@ -100,6 +101,7 @@ export function launchdOwned({ platform = process.platform, env = process.env, p
  * unit is found by its main process: this launcher, or the bootstrap that
  * started it and forwards the signal. An unanswered question from a process
  * systemd started itself is `unknown`.
+ * @param {{ env?: NodeJS.ProcessEnv, pid?: number, ppid?: number }} [input]
  * @returns {"restart" | "stop" | "unknown" | null}
  */
 export function systemdTermination({ env = process.env, pid = process.pid, ppid = process.ppid } = {}) {

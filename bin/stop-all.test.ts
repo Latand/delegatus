@@ -277,7 +277,7 @@ test.if(process.platform === "linux")("a recorded scope that holds another insta
   const bin = path.join(state, "bin");
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh\necho "$*" >> '${state}/calls'\necho loaded\n`, { mode: 0o700 });
-  const linux = processProbe("linux") as { inUnit(pid: number, unit: string): boolean };
+  const linux = processProbe("linux") as unknown as { inUnit(pid: number, unit: string): boolean };
   const { inUnit } = linux;
   expect(inUnit(process.pid, "delegatus-agent-shared.scope")).toBeFalse();
   const originalPath = process.env.PATH;
