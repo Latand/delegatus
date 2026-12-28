@@ -1902,8 +1902,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   if (url.pathname === "/api/files" && KANBAN) {
     if (dashboardRead && url.searchParams.get("view") === "phone-cards") {
+      // The files worker excludes the current seat from the first links, just
+      // as the board does once it has read the seat and the catalog.
+      const seat = SEAT_PATH ? { conversationIds: [idOf(SEAT_PATH)], paths: [SEAT_PATH], previous: { conversationIds: [], paths: [] } } : null;
       if (firstLinks === "unavailable") return new Response(null, { status: 204 });
-      return Response.json(firstPhoneCards(savedBoard ?? { files: kanbanFiles, tasks: kanbanTasks as import("@/lib/tasks/types").BoardTask[], pipelines: kanbanPipelines, flows: [], workLinks: kanbanLinks as import("@/lib/forge/workLinks").FilesWorkLinks }, PROJECT, firstLinks === "child" ? "inbox" : "assigned", null, now, url.searchParams.get("lang") === "uk" ? "uk" : "en"),
+      return Response.json(firstPhoneCards(savedBoard ?? { files: kanbanFiles, tasks: kanbanTasks as import("@/lib/tasks/types").BoardTask[], pipelines: kanbanPipelines, flows: [], workLinks: kanbanLinks as import("@/lib/forge/workLinks").FilesWorkLinks }, PROJECT, firstLinks === "child" ? "inbox" : "assigned", seat, now, url.searchParams.get("lang") === "uk" ? "uk" : "en"),
         { headers: { [FILES_AUTHORITY_HEADER]: filesAuthorityStamp(SOLO_AUTHORITY, SOLO_AUTHORITY) } });
     }
     if (dashboardRead) await dashboardRead;

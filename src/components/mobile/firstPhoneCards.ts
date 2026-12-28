@@ -84,7 +84,7 @@ export function firstPhoneCards(board: Pick<FilesResponse, "files" | "tasks" | "
       const agents = group === "work" ? crew(t, card, now * 1000) : [];
       const paused = agents.filter(a => a.idle).length;
       const doing = agents.length > 1 ? t("tracks.agents", { count: agents.length - paused }) + (paused ? ", " + t("tracks.held", { count: paused }) : "") : agents[0]?.doing;
-      return { key: card.id, title: titleOf(card).slice(0, 600), color: card.color, doing,
+      return { key: card.id, title: titleOf(card), color: card.color, doing,
         line: line?.slice(0, 600), age: duration(t, since, now * 1000),
         href: target[1] && !card.titlePending ? `#${target[0]}=${encodeURIComponent(target[1])}` : undefined };
     }),

@@ -118,3 +118,11 @@ test("a project with an empty saved column still has tappable Tracks links, capp
   expect(inbox.rows).toHaveLength(48);
   for (const row of inbox.rows) expect(row.href).toBe("#task=" + row.key.slice("task:".length));
 });
+
+test("the first Tracks rows reserve a long title in full and leave the seat to the dock", () => {
+  const title = "Check the layout ".repeat(40).trimEnd();
+  const file = loose({});
+  const preview = firstPhoneCards({ tasks: [task("long", "inbox", { text: title })], files: [file], pipelines: [], flows: [] },
+    "fixture", "assigned", { paths: [file.path], conversationIds: [], previous: { paths: [], conversationIds: [] } }, NOW, "en");
+  expect(preview.tracks!.flatMap(group => group.rows).map(row => row.title)).toEqual([title]);
+});

@@ -400,8 +400,8 @@ button:hover > .op-opens, button:hover .op-opens { color: var(--color-accent); }
 .cb-page-root[data-device="desktop"] .o2-lane > ol { overflow-x: auto; padding: 6px; margin: -6px; }
 .cb-page-root[data-device="desktop"] .o2-lane li { min-width: 152px; }
 .cb-page-root .o2-part { height: auto; min-height: 50px; }
-.cb-page-root .op-rows button { font-size: 12px; }
-.cb-page-root .op-rows [data-prototype-recommended] { font-size: 10px; }
+.cb-page-root .op-rows button { font-size: 12px; line-height: 20px; }
+.cb-page-root .op-rows [data-prototype-recommended] { font-size: 10px; line-height: 20px; }
 .cb-page-root .op-ask { container: question / inline-size; }
 .cb-page-root .op-send > button:disabled { opacity: .6; }
 .cb-page-root[data-device="phone"] .c2-crew { min-height: auto; }
@@ -469,18 +469,23 @@ button:hover > .op-opens, button:hover .op-opens { color: var(--color-accent); }
 
 /* Each answer keeps its own time and engine even when the last three came
    from the same agent. The complete composer opens on focus. */
-.op-talk .tl > *, .op-talk > .tl-point { --rail-edge: 0px; --rail-end: 0px; --tl-head: 28px; }
+.op-talk .tl > * { --rail-edge: 0px; --rail-end: 0px; --rail-gap: 12px; --tl-head: 24px; }
+.op-talk > h3 + .tl { margin-top: 12px; }
 .op-talk .tl-point::before { content: none; }
-.op-talk .tl-head { position: static; background: transparent; font-size: 11px; }
+.op-talk .tl-head { position: static; background: transparent; font-size: 11px; color: var(--soft); }
 .op-talk .tl-head-actions { margin-left: auto; margin-right: 0; }
-.op-talk .tl-point[data-answer] > .tl-node > * { background: transparent; }
-.op-talk .tl-prose { font-size: 14.5px; line-height: 21px; }
-.cb-page-root[data-device="phone"] .op-talk .tl-prose { margin-left: -24px; font-size: 15px; line-height: 22px; }
-.cb-page-root[data-device="phone"] .op-talk .tl-point { padding-bottom: 12px; }
-.cb-page-root[data-device="phone"] .op-talk .tl-node { height: 28px; }
-.cb-page-root[data-device="phone"] .op-talk > .tl-point { --tl-head: 32px; }
+.op-talk .tl-head time::before { content: "· "; }
+.op-talk .tl-point[data-answer] > .tl-node { position: relative; z-index: auto; }
+.op-talk .tl-point[data-answer] > .tl-node > * { background: transparent; box-shadow: none; }
+.op-talk .tl-prose { padding-top: 0; font-size: 14.5px; line-height: 21px; }
+.op-talk .tl-point[data-answer] > .tl-body { padding-bottom: 14px; }
+.cb-page-root[data-device="phone"] .op-talk .tl > * { --rail: 20px; --rail-gap: 6px; --rail-edge: 0px; --rail-end: 0px; --tl-head: 24px; }
+.cb-page-root[data-device="phone"] .op-talk .tl-prose { margin-left: -26px; font-size: 15px; line-height: 22px; }
+.cb-page-root[data-device="phone"] .op-talk .tl-point[data-answer] > .tl-body { padding-bottom: 38px; }
+.cb-page-root[data-device="phone"] .op-talk .tl-head-actions { position: absolute; bottom: 0; left: -12px; margin: 0; }
 .op-talk .track-compose { position: relative; background: var(--color-card); }
 .track-engine { position: absolute; z-index: 4; left: 15px; top: 14px; pointer-events: none; }
+.track-compose .fld[data-pinned] { z-index: auto; background: transparent; }
 .track-compose:focus-within .track-engine { display: none; }
 .track-compose .fld-form { padding: 0; background: transparent; max-height: none; }
 .track-compose:not(:focus-within) .fld .fld-box > .fld-frame {

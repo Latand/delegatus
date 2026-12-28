@@ -53205,7 +53205,11 @@ describe("Tracks", () => {
           await page.locator('[data-track-action="pause"]').click();
           await page.locator('[data-track-action="resume"]').waitFor();
           // Let the action receipt clear before recording the settled board.
-          if (lang === "uk") await page.waitForTimeout(5100);
+          if (lang === "uk") {
+            const receipt = page.locator(phone ? "[data-mobile2-receipt]" : "[data-kanban-receipt]");
+            if (!phone) await receipt.locator(".close").click();
+            await receipt.waitFor({ state: "detached", timeout: 10000 });
+          }
           await frame("h-stopped");
           await page.locator('[data-track-action="resume"]').click();
           await page.locator('[data-track-action="pause"]').waitFor();
