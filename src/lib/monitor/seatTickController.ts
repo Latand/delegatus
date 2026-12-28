@@ -390,7 +390,8 @@ function seatTickCardRunsHere(task: BoardTask, card: SeatTickCard): boolean {
 function monitorResolved(task: BoardTask, card: SeatTickCard): boolean {
   if (task.statusBy) return false;
   const close = card.kind === "tick-settings" && task.linkedScheduleClose;
-  const resolvedAt = close && close.statusStamp === task.sync?.s.status ? close.resolvedAt : monitorResolutionTime(task);
+  const resolvedAt = close && close.statusStamp === task.sync?.s.status && close.updatedAt === task.updatedAt
+    ? close.resolvedAt : monitorResolutionTime(task);
   if (!resolvedAt) return false;
   return card.kind !== "tick-settings" || !task.groupHidden || Date.parse(task.groupHidden.at) <= Date.parse(resolvedAt);
 }

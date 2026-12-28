@@ -42,14 +42,7 @@ function assignGroup(target: BoardTask, row: WireTask, group: TaskSyncGroup): vo
       target.text = row.text; set("details", row.details); target.chosen = true;
       if (row.prototypeReviewReplica !== undefined) set("prototypeReviewReplica", row.prototypeReviewReplica ?? undefined);
       break;
-    case "status":
-      target.status = row.status;
-      // The settings owner can have newer text than the closing peer. Keep
-      // the close evidence with the accepted status without restamping text.
-      if (row.status === "done" && taskMonitorRef(row) === SEAT_TICK_SETTINGS_REF) {
-        target.linkedScheduleClose = { statusStamp: row.s.status, resolvedAt: monitorResolutionTime(row) };
-      } else delete target.linkedScheduleClose;
-      break;
+    case "status": target.status = row.status; break;
     case "look": set("color", row.color); set("icon", row.icon); set("priority", row.priority); break;
     case "place": target.placement = row.placement; set("pos", row.pos); break;
     case "links": set("workLinks", row.workLinks); break;
@@ -124,7 +117,8 @@ function mergeRow(local: BoardTask | null, row: WireTask, link: ApplyLink, write
   // can attest it. A new status or owner invalidates the previous answer.
   // Keep this outside wireGroup equality and the local hold digest so this
   // read-side metadata never makes an incoming row a local status edit.
-  if (merged.machine !== local.machine || stamps.status !== effectiveStamp(local, "status", self.prefix)) delete merged.operatorWait;
+  const statusChanged = stamps.status !== effectiveStamp(local, "status", self.prefix);
+  if (merged.machine !== local.machine || statusChanged) delete merged.operatorWait;
   if (merged.machine === link.install && row.machine === link.install && row.s.status === stamps.status
     && row.s.machine === stamps.machine && row.status === merged.status) {
     if (row.operatorWait) merged.operatorWait = true;
@@ -138,6 +132,15 @@ function mergeRow(local: BoardTask | null, row: WireTask, link: ApplyLink, write
     return merged;
   }
   if (row.updatedAt > merged.updatedAt) merged.updatedAt = row.updatedAt;
+  // The owner's newer text can omit the peer's close marker. Preserve
+  // the status evidence until the next board edit, without restamping text.
+  if (statusChanged) {
+    delete merged.linkedScheduleClose;
+    if (stamps.status === row.s.status && row.status === "done" && stamps.text !== row.s.text
+      && taskMonitorRef(merged) === SEAT_TICK_SETTINGS_REF && taskMonitorRef(row) === SEAT_TICK_SETTINGS_REF) {
+      merged.linkedScheduleClose = { statusStamp: row.s.status, updatedAt: merged.updatedAt, resolvedAt: monitorResolutionTime(row) };
+    }
+  }
   merged.sync = { s: stamps, o: self.prefix };
   if (equalsSent(merged, row, self)) merged.sync.o = link.prefix;
   return merged;

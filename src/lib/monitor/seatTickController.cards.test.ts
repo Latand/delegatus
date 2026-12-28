@@ -370,7 +370,7 @@ for (const until of [null, UNTIL]) for (const peer of ["default", "lapsed"] as c
   });
 });
 
-test.each([true, false])("a linked close racing a schedule rewrite respects its status source (monitor %j)", async monitor => {
+test.each(["monitor", "manual", "hidden afterwards"] as const)("a linked close racing a schedule rewrite respects its status source (%s)", async source => {
   // Store preparation also timestamps its backups. Give each transaction
   // its own instant, including the first write after linking the boards.
   let time = NOW;
@@ -387,7 +387,7 @@ test.each([true, false])("a linked close racing a schedule rewrite respects its 
       const remote = ownedBy("b", "a")[0]!;
       advance();
       const at = new Date().toISOString();
-      if (monitor) patch("b", id, { status: "done", details: `monitor-resolved-at: ${at}\n\n${remote.details}` }, at);
+      if (source !== "manual") patch("b", id, { status: "done", details: `monitor-resolved-at: ${at}\n\n${remote.details}` }, at);
       else patch("b", id, { status: "done" }, at, { statusActor: { kind: "operator" } });
       advance();
       const revised = write(settings, { reason: "New local reason" });
@@ -397,6 +397,10 @@ test.each([true, false])("a linked close racing a schedule rewrite respects its 
       advance();
       send("b");
       expect(ownedBy("a")).toMatchObject([{ id, status: "done", text: local.text, details: local.details }]);
+      if (source === "hidden afterwards") {
+        advance();
+        patch("a", id, { board: "hidden" }, new Date().toISOString(), HIDE_OPTIONS);
+      }
       advance();
       evictReceipts("a");
       advance();
@@ -406,7 +410,7 @@ test.each([true, false])("a linked close racing a schedule rewrite respects its 
       advance();
       send("a");
       for (const side of ["a", "b"] as const) {
-        expect(ownedBy(side, "a")).toMatchObject([{ id, status: monitor ? "inbox" : "done", text: local.text, details: local.details }]);
+        expect(ownedBy(side, "a")).toMatchObject([{ id, status: source === "monitor" ? "inbox" : "done", text: local.text, details: local.details }]);
       }
     });
   } finally { setSystemTime(); }
