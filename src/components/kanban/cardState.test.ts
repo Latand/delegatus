@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { laneNeed } from "@/components/attention/needReason";
+import { laneSummary } from "@/lib/boardSummary";
 import { laneMergeUnsettled } from "@/components/pipelines/pipelineBlockModel";
 import { laneRouteKey, type AttentionRouteMark } from "@/lib/attention/routeTypes";
 import { translate, type TFunction } from "@/lib/i18n";
@@ -68,6 +69,20 @@ test.each(["internal", "remote-branch", undefined] as const)("the card waits for
   pipeline.publishedCommit = null;
   attempt.effectiveRole.access = "read-only";
   expect(read().owner).toBe("done");
+});
+
+test("a board summary keeps verified publication after omitting the operation result", () => {
+  const sha = "a".repeat(40);
+  const pipeline = lane("owner", "completed", { cursor: null, closedAt: iso(2), baseRef: "b".repeat(40), lastPassedCommit: sha,
+    delivery: { target: { repository: "repo-fixture", remote: "origin", branch: "refs/heads/topic" },
+      disposition: "owner", publish: "disabled", active: false, ownerId: "owner", epoch: 2, journal: [],
+      operation: { id: "publish", epoch: 1, sha, state: "settled", result: { ok: true, remote: "published", sha } } } });
+  expect(laneState(laneSummary(pipeline)).owner).toBe("waiting");
+  pipeline.delivery!.operation!.epoch = 2;
+  const summary = laneSummary(pipeline);
+  expect(summary.delivery!.operation!.result).toBeUndefined();
+  expect(laneState(summary).owner).toBe("done");
+  expect(laneState({ ...summary, lastPassedCommit: "c".repeat(40) }).owner).toBe("waiting");
 });
 
 test("the summary names the holder only when the lane status is out of view", () => {

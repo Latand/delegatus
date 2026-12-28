@@ -30,7 +30,9 @@ export function laneHasNoImplementation(pipeline: Pipeline, since = pipeline.bas
 /** Compare the accepted revision with publication evidence, independent of
     the requested publication mode or the owner's release at completion. */
 export function laneHasUnpublishedChanges(pipeline: Pipeline): boolean {
-  return pipeline.state === "completed" && pipeline.merge?.state !== "merged"
+  if (pipeline.state !== "completed") return false;
+  if (pipeline.remoteUnpublished) return true;
+  return pipeline.merge?.state !== "merged" && pipeline.boardPublishedHead !== pipeline.lastPassedCommit
     && /^[0-9a-f]{40}$/i.test(pipeline.baseRef) && /^[0-9a-f]{40}$/i.test(pipeline.lastPassedCommit)
     && pipeline.lastPassedCommit !== pipeline.baseRef
     && !settledPublicationForHead(pipeline, pipeline.lastPassedCommit)
@@ -41,10 +43,14 @@ export function laneHasUnpublishedChanges(pipeline: Pipeline): boolean {
     (§5.3). A draft asks nothing yet; completed and closed have ended. */
 export const TASK_FINISH_HOLDING_STATES: ReadonlySet<PipelineState> = new Set(["provisioning", "running", "paused", "needs_review", "needs_decision"]);
 
-/** The other pipelines on a task that hold its move to Done, by id. */
-export function openPipelinesOnTask(pipelines: readonly Pipeline[], taskId: string, except: string): string[] {
+/** The sweep also checks delivery of each completed co-finisher. The editor
+    counts active peers only, without consulting the forge. */
+export function openPipelinesOnTask(pipelines: readonly Pipeline[], taskId: string, except: string, finished?: (lane: Pipeline) => boolean): string[] {
   return pipelines
-    .filter((candidate) => candidate.id !== except && (candidate.taskIds ?? []).includes(taskId) && TASK_FINISH_HOLDING_STATES.has(candidate.state))
+    .filter(candidate => candidate.id !== except && candidate.taskIds?.includes(taskId)
+      && (TASK_FINISH_HOLDING_STATES.has(candidate.state)
+        || (finished && candidate.state === "completed" && finishesTask(candidate, taskId)
+          && !candidate.taskFinishes?.some(entry => entry.taskId === taskId) && !finished(candidate))))
     .map((candidate) => candidate.id)
     .sort();
 }

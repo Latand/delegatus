@@ -599,7 +599,8 @@ A marked pipeline finishes its tasks when:
 
 | Merge setting | Lane has a PR | Finishes when |
 |---|---|---|
-| off | no | the lane is `completed` and has no known unpublished implementation changes |
+| off | no, empty remote and no explicit `remote-branch` policy | the lane is `completed` locally |
+| off | no, other targets | the lane is `completed` and has no known unpublished implementation changes |
 | on | no, exact base/head equality proves no commits | the lane is `completed` |
 | on | no, executed stages are read-only or a later output settlement proves writers left the accepted head at the base | the lane is `completed`, including controller-committed declared outputs |
 | on | no, its terminal passed attempt published a prototype decision form at the final head | the lane is `completed` |
@@ -608,7 +609,9 @@ A marked pipeline finishes its tasks when:
 
 With either setting, the card and lane show the existing publication warning
 when the accepted commit differs from the exact base and lacks publication
-evidence. A previous publication covers only its own revision. Controller
+evidence, including on a local-only target. A previous publication covers
+only its own revision. A linked PR merged outside the controller clears the
+warning when its cached head matches the accepted revision. Controller
 outputs alone do not hold delivery, and a published prototype still qualifies
 for task completion.
 
@@ -640,7 +643,9 @@ has finished (§5.2), it counts the task's **other open pipelines**: every
 other pipeline whose `taskIds` holds the task and whose state is
 `provisioning`, `running`, `paused`, `needs_review` or `needs_decision`. A
 `draft` doesn't count, because a plan nobody started asks nothing and would
-otherwise hold a task forever. `completed` and `closed` don't count either.
+otherwise hold a task forever. A completed peer still holds the move if it
+is also marked to finish this task and awaits delivery under §5.2. Closed
+lanes, completed unmarked peers and recorded finishes do not hold the move.
 
 - **None open:** the task moves to `done` through `patchTask`
   (`src/lib/tasks/commands.ts:421`), attributed to the actor `pipeline:<id>`.

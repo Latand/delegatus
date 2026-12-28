@@ -4,6 +4,7 @@ import type { Pipeline, PipelineStageAttempt, PipelineStageReport, StageVerdict 
 import type { PrototypeReviewNotice } from "./prototypeReview/types";
 import { setFingerprint } from "./fingerprint";
 import { laneStopKind } from "./pipelines/laneStop";
+import { settledPublicationForHead } from "./pipelines/publicationEvidence";
 import { DONE_TASK_BOARD_RETENTION_MS } from "./tasks/boardVisibility";
 import { withTaskCompletion } from "./tasks/completion";
 import { admissionKeys, isSeatConversation, seatAssignment, seatOnlyTask, type SeatRefs } from "./tasks/groupHide";
@@ -286,6 +287,7 @@ export function laneSummary(pipeline: Pipeline, boardRevision?: string, linked?:
       /* A question the lane waits on is asked in its own form, whole (`laneQuestion.ts`). */
       summary: (pipeline.state === "needs_decision" && entry.status === "needs_decision" ? entry.summary : clipNullable(entry.summary)) ?? null })) } : {}),
     ...(projectedDelivery !== undefined ? { delivery: projectedDelivery } : {}),
+    ...(terminal && settledPublicationForHead(pipeline, pipeline.lastPassedCommit) ? { boardPublishedHead: pipeline.lastPassedCommit } : {}),
     ...(spec !== undefined && !terminal ? { spec } : {}),
     ...(boardRevision ? { boardRevision } : {}),
     ...(linked && Object.keys(linked).length ? { boardLinkedTaskIds: linked } : {}),

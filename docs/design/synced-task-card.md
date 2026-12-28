@@ -144,6 +144,7 @@ prompt wrote crosses.
 | `p` | the linked project the row belongs to | `repo-` key, linked over the link it travels on (M.6 rule) |
 | `tk` | the tasks of `p` the lane serves | 1–4 UUIDs |
 | `s` | pipeline state | `provisioning`, `running`, `needs_decision`, `needs_review`, `paused`, `completed`, `closed` (drafts are not published) |
+| `unpublished` | optional publication warning computed by the owner | literal 1 on a completed lane only |
 | `at` | when the lane last moved, ms (`pipelineMovedAtMs`) | safe integer ≥ 0 |
 | `g` | stages in the owner's chip order: pass path, other stages, fail-only branches (`summarizePipeline`, `src/components/kanban/pipelineSummary.ts`) | 1–8 entries (`MAX_PIPELINE_STAGES`, `src/lib/pipelines/limits.ts:16`) |
 | `g[].id` | stage id | `^[A-Za-z0-9_-]{1,64}$`, unique in the row |
@@ -214,7 +215,8 @@ markers and reset snapshot. What changes:
   (`agentFeed.ts:77`). It also rebuilds when `loadPipelinesForList()` or the
   task list returns a new array. Only rows whose JSON changed take a new
   version (`agentFeed.ts:107`), so a pipeline write that changes nothing a
-  card draws (a heartbeat, a reap receipt) sends nothing.
+  card draws (a heartbeat, a reap receipt) sends nothing. A forge cache
+  change alone rechecks publication for the selected lanes with local changes.
 - **Selection.** Agent rows keep their caps (50 a project, 200 in all). Lane
   rows keep theirs (3 a task, 200 in all). The two never evict each other.
 - **Pages.** A page stops at 50 entries, as today and as old receivers enforce

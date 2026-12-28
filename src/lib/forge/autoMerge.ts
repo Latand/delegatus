@@ -3014,6 +3014,9 @@ export function laneFinishedForTasks(pipeline: Pipeline, ports: Pick<AutoMergePo
   if (merge?.prNumber) return landed({ repository: merge.repository, number: merge.prNumber });
   if (pr || links.length || merge?.state === "merged") return true;
   if (ports.setting(pipeline.project).enabled) return laneNeedsNoPr(pipeline, ports);
+  // An explicitly local target has no publication step. Its board warning
+  // still describes where the commits live, independently of task completion.
+  if (pipeline.delivery?.target.remote === "" && pipeline.publication !== "remote-branch") return true;
   return !laneHasUnpublishedChanges(pipeline) || ports.hasPublishedPrototype?.(pipeline) === true;
 }
 
@@ -3060,7 +3063,7 @@ export async function sweepTaskFinishes(ports: AutoMergePorts): Promise<void> {
     if (!finished) continue;
     for (const taskId of marked) {
       const peers = ports.loadTaskPeers?.([taskId]) ?? (ports.selectPipelines ? ports.loadPipelines() : pipelines);
-      const open = openPipelinesOnTask(peers, taskId, pipeline.id);
+      const open = openPipelinesOnTask(peers, taskId, pipeline.id, peer => laneFinishedForTasks(peer, ports));
       if (open.length) {
         await ports.mutate(pipeline.id, (live) => {
           if (!unfinishedMarkedTasks(live).includes(taskId)) return false;

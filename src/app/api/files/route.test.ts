@@ -4548,6 +4548,29 @@ test("#1994: deltas are negotiated only within the exact summary scope that cert
   expect(await unchanged.text()).toBe("");
 });
 
+test("the full board and cold summary recognize an external merge of a manually linked head", async () => {
+  const at = "2026-09-25T10:00:00Z";
+  const repository = "acme/widgets";
+  const head = "a".repeat(40);
+  updateForgeCache(data => {
+    data.repositories[repository] = { ...emptyRepositoryEntry(), canonical: repository, prs: {
+      "31": { state: "merged", headRefOid: head, url: `https://github.com/${repository}/pull/31`, headRefName: "topic", createdAt: at, checkedAt: at, closes: [] },
+    } };
+  });
+  const lane = { id: "local", task: "Search", project: "repo-fixture", state: "completed", createdAt: at, closedAt: at,
+    taskIds: ["task-a"], runs: [], stages: [], publication: "internal", baseRef: "b".repeat(40), lastPassedCommit: head,
+    workLinks: [{ kind: "pr", repository, number: 31, addedBy: "operator", addedAt: at }] };
+  pipelinesStore = () => [lane, { ...lane, id: "later", lastPassedCommit: "c".repeat(40) }];
+  pipelineVisibility = rows => rows;
+  for (const suffix of ["", "?view=summary"]) {
+    const response = await GET(new Request(`http://127.0.0.1/api/files${suffix}`));
+    const { pipelines } = await response.json() as { pipelines: Pipeline[] };
+    expect(pipelines.find(row => row.id === "local")?.boardPublishedHead).toBe(head);
+    expect(pipelines.find(row => row.id === "later")?.boardPublishedHead).toBeUndefined();
+  }
+  expect(lane).not.toHaveProperty("boardPublishedHead");
+});
+
 test("the board carries each record's resolved PR and issue links, and leaves out records with none (#2059)", async () => {
   const lane = (id: string, remote: string, taskIds: string[]) => ({
     id, task: id, project: "repo-fixture", state: "running", branch: `pipeline/${id}`, createdAt: "2026-09-21T00:00:00Z", taskIds, runs: [], stages: [],

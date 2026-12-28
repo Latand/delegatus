@@ -1543,6 +1543,11 @@ export type Pipeline = {
   /** Board summary only: the stored lane's revision, the value
       `GET /api/pipelines/:id` answers as `revision`. Never stored. */
   boardRevision?: string;
+  /** Presentation only. Accepted head verified before omitting the publication
+      result or by a linked merged PR in the forge cache. */
+  boardPublishedHead?: string;
+  /** Presentation only. A linked machine sends the wait without commit ids. */
+  remoteUnpublished?: true;
   /** Board summary only, on a lane that names no task: the tasks its own
       conversations link to it that the summary did not carry, by the task's
       project. The lane's menu reads them by id. Never stored. */
