@@ -385,6 +385,35 @@ async function stuckSwitchRetry(h: ReturnType<typeof switchHarness>, codexPool =
     attempts: () => loadPipelines()[0]!.runs[0]!.attempts };
 }
 
+test("a stop during a runtime switch that is confirmed after resume hands the lane back to the switch", async () => {
+  const h = switchHarness();
+  const operator = { kind: "operator" } as const;
+  h.ports.resolveProjectSpawn = () => ({ kind: "available", account: { accountId: "default" } } as never);
+  expect((await requestSwitch(h, { engine: "codex", model: "gpt-6.1-sol", effort: "high" })).error).toBeUndefined();
+  let confirmed = false;
+  let killed = false;
+  h.ports.runtimeSwitchKilled = async () => killed;
+  h.ports.stopStageAgent = async (_target, options) => {
+    if (options?.operationId?.startsWith("stage-suspend") && confirmed) { killed = true; return { outcome: "stopped" }; }
+    return { outcome: "unconfirmed", operationId: options?.operationId ?? null, detail: "stop answer pending" };
+  };
+  await tickPipelines([], h.ports);
+  const lane = loadPipelines()[0]!;
+  expect(lane.runs[0]!.attempts[0]!.runtimeSwitches![0]!.phase).toBe("cutting");
+  expect((await patchPipeline(lane.id, { action: "pause", stopNow: true, reason: "stop the switch" }, h.ports, operator)).error).toBeUndefined();
+  expect((await patchPipeline(lane.id, { action: "resume" }, h.ports, operator)).error).toBeUndefined();
+  await tickPipelines([], h.ports);
+  expect(loadPipelines()[0]!.state).toBe("paused");
+  expect(h.spawnInputs).toHaveLength(1);
+
+  confirmed = true;
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  expect(loadPipelines()[0]).toMatchObject({ state: "needs_decision", stateDetail: "stage stopped by kill during runtime switch" });
+  expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+  expect(h.spawnInputs).toHaveLength(1);
+});
+
 test("a switch retry whose target account left the binding starts the stage's configured runtime on an allowed account", async () => {
   const h = switchHarness(); const lane = await stuckSwitchRetry(h);
   lane.pool.codex = ["codex-primary"];

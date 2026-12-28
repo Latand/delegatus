@@ -12316,7 +12316,7 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
     if (pipeline.state === "needs_decision" && !suspension.retryRequestedAt
       && (suspension.reason === "pause" || attempt.error?.endsWith(WITHDRAWAL_DECISION))) return true;
     // Older controllers restored running before the host's withdrawal settled.
-    if (suspension.reason === "pause" && pipeline.state === "running" && !suspension.retryRequestedAt) {
+    if (suspension.reason === "pause" && pipeline.state === "running" && !suspension.retryRequestedAt && !openRuntimeSwitch(attempt)) {
       suspension.resumeRequestedAt ??= pipeline.resumedAt ?? ports.now();
       pipeline.pausedState = "running";
       pipeline.state = "paused";
@@ -12328,6 +12328,17 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
     // already requested pause. Paused attempts never select a replacement.
     await stopSuspendedStage(pipeline, stage, attempt, ports, persist);
     return true;
+  }
+  // An open runtime switch settles its own cut and only runs in a running
+  // lane. Once the stop is confirmed, resume hands the attempt back to it.
+  if (pipeline.state === "paused" && stage.kind === "run" && attempt.suspension?.resumeRequestedAt
+    && !attempt.report && !attempt.verdict && openRuntimeSwitch(attempt)) {
+    delete attempt.suspension.resumeRequestedAt;
+    pipeline.state = "running";
+    pipeline.pausedState = null;
+    pipeline.stateDetail = "resumed; the runtime switch is settling";
+    await persist();
+    return false;
   }
   // A refused report can become durable one checkpoint before its verdict.
   // A resumed suspension must finish that checkpoint even across a restart.
