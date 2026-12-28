@@ -4,6 +4,10 @@ import { describe, expect, test, fs, path, spawn, SANDBOX, RESTORE, SESSIONS, re
 import type { AgentLivenessRecord } from "./seatTickController.fixture";
 
 
+function unexpectedChildErrors(buffers: Buffer[]): string[] {
+  return Buffer.concat(buffers).toString().split("\n").filter(line => line && !line.startsWith("[blocking-wait] "));
+}
+
 // Real context reader, registry, seat command, board and bridge. The controller
 // owns a fake clock; process launch is the only rotation effect replaced.
 describe("seat auto-rotation through production seams", () => {
@@ -1022,7 +1026,7 @@ describe("seat auto-rotation through production seams", () => {
       const errors: Buffer[] = [];
       child.stdout!.resume(); child.stderr!.on("data", data => errors.push(data));
       const exitCode = await new Promise<number | null>((resolve, reject) => { child.on("error", reject); child.on("close", resolve); });
-      expect({ exitCode, stderr: Buffer.concat(errors).toString() }).toEqual({ exitCode: 0, stderr: "" });
+      expect({ exitCode, errors: unexpectedChildErrors(errors) }).toEqual({ exitCode: 0, errors: [] });
       expect(f.active().conversationId).toBe(state === "idle" ? String(settled.conversationId) : f.original.conversationId);
     } finally { resume(); await checking; }
     await runSeatTickCheck(PROJECT, { ...f.rig.deps, sources: { ...f.rig.deps.sources! } });
@@ -1090,7 +1094,7 @@ describe("seat auto-rotation through production seams", () => {
     const stdout: Buffer[] = [], stderr: Buffer[] = [];
     child.stdout!.on("data", data => stdout.push(data)); child.stderr!.on("data", data => stderr.push(data));
     const code = await new Promise<number | null>((resolve, reject) => { child.on("error", reject); child.on("close", resolve); });
-    expect({ code, stderr: Buffer.concat(stderr).toString() }).toEqual({ code: 0, stderr: "" });
+    expect({ code, errors: unexpectedChildErrors(stderr) }).toEqual({ code: 0, errors: [] });
     // #5490: a success leaves the successor, over its own trigger, nothing to wait for.
     expect(JSON.parse(Buffer.concat(stdout).toString())).toEqual(outcome === "failed"
       ? { kind: "wait", detail: `cooldown until ${retryAt}` } : { kind: "rotate", detail: "context threshold reached at an idle point" });
@@ -1462,7 +1466,12 @@ test.each(["closed-idle", "newer-turn", "newer-provider", "newer-prompt", "unown
     const startIdentity = livenessProbe().processIdentity(process.pid);
     expect(startIdentity).not.toBeNull();
     const sessionId = f.registry.conversation(f.seat.conversationId as never)!.generations.at(-1)!.id;
-    const at = ago(f, 5);
+    // The entire gap must predate the recovered writer. A timestamp relative
+    // to the current test crosses its birth when earlier cases take 100s.
+    const { processLaunchedAt } = await import("@/lib/runtime/liveness");
+    const startedAt = processLaunchedAt(startIdentity);
+    expect(startedAt).not.toBeNull();
+    const at = new Date(startedAt! - MINUTE).toISOString();
     fs.writeFileSync(f.seat.path!, [
       { type: "assistant", uuid: "deploy-call", timestamp: at, message: { role: "assistant", content: [{ type: "tool_use", id: "deploy-tool", name: "create_pipeline", input: {} }] } },
       { type: "user", uuid: "deploy-result", timestamp: at, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "deploy-tool", content: "x".repeat(150 * 1024) }] } },

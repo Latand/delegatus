@@ -164,6 +164,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  delete domainDependencies.authorizedSeats;
   closeAgentRegistryForTests();
   setCallerConversationResolverForTests(null);
   setSeatCommandDependenciesForTests(null);
@@ -259,6 +260,7 @@ async function routeRotation(actor: Actor, body: Record<string, unknown>): Promi
    control transport, so `rotate_orchestrator` makes a real request to the
    listener above. */
 const domainDependencies = {
+  callerProject: () => "proj-a",
   attentionAuthority: () => ({ kind: "worker" as const, conversationId: caller ?? SEAT_ID, role: "orchestrator" }),
 } as unknown as ViewerMcpDomainDependencies;
 
@@ -575,6 +577,9 @@ test("the route and the MCP tool answer the same for the same actor: REFUSED, an
   expect(refusal.status).toBe(409);
   expect(refusal.body.code).toBe("no_incumbent");
 
+  // The tool directory can still list a seat the serving route has lost.
+  // Reach that route so both surfaces exercise the same admission decision.
+  domainDependencies.authorizedSeats = () => [{ conversationId: SEAT_ID, project: "proj-a", path: null }];
   const toolRefusal = await toolRotation(request);
   expect(toolRefusal.failed).toBe(true);
   expect(toolRefusal.payload.ok).toBe(false);
