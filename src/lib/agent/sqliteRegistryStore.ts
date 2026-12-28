@@ -1088,15 +1088,19 @@ class RegistryReaderViews {
     const previous = this.rows.get(collection);
     const next = new Map<string, ReaderRow>();
     const record: Record<string, unknown> = {};
-    let bytes = 0;
-    for (const [key, row] of Object.entries(rows)) {
+    let bytes = 0, reused = 0;
+    for (const key of Object.keys(rows)) {
+      const row = rows[key];
       const known = previous?.get(key);
-      const reader = known && (known.row === row || isDeepStrictEqual(known.row, row))
+      const unchanged = known && known.row === row;
+      const reader = known && (unchanged || isDeepStrictEqual(known.row, row))
         ? known : { row: this.value(row), bytes: (JSON.stringify(row)?.length ?? 0) * 2 };
       bytes += reader.bytes;
       next.set(key, reader);
       record[key] = reader.row;
-      yield;
+      // Only batch identity hits. Decoding or comparing a changed row
+      // can consume a slice on its own.
+      if (!unchanged || ++reused % 64 === 0) yield;
     }
     /* Only the rows of this view: a row it no longer holds is not kept. */
     this.rows.set(collection, next);
@@ -4005,27 +4009,31 @@ export class SqliteAgentRegistryStore {
     return order.keys;
   }
 
-  /** The keys of these rows that have a stored order, in that order. The rows
-      are the few hot ones of a collection, so they are sorted by the position
-      each was stored at. Rows that share a position are told apart only by the
-      stored order itself, which is then walked. */
+  /** Sort a sparse hot subset by position. For a mostly hot collection
+      (such as conversations), filtering the stored order avoids allocating
+      and sorting one position record per key on each delivery admission.
+      The stored order also breaks ties between equal positions. */
   private *orderedRowKeysSteps(collection: RowCollection, rows: Record<string, unknown>): Generator<void, string[]> {
     const order = yield* this.orderedKeysSteps(collection);
     const { orders } = this.collectionOrders.get(collection)!;
-    const placed: Array<{ key: string; at: number }> = [];
-    const positions = new Set<number>();
-    for (const key in rows) {
-      const at = orders.get(key);
-      if (at !== undefined) { placed.push({ key,at }); positions.add(at); }
-      yield;
-    }
-    if (positions.size === placed.length) {
-      return (yield* orderedHeaderSteps(placed,(a, b) => a.at - b.at)).map(row => row.key);
+    const hot = Object.keys(rows);
+    if (hot.length * 2 < order.length) {
+      const placed: Array<{ key: string; at: number }> = [];
+      const positions = new Set<number>();
+      for (const key of hot) {
+        const at = orders.get(key);
+        if (at !== undefined) { placed.push({ key,at }); positions.add(at); }
+        yield;
+      }
+      if (positions.size === placed.length) {
+        return (yield* orderedHeaderSteps(placed,(a, b) => a.at - b.at)).map(row => row.key);
+      }
     }
     const keys: string[] = [];
-    for (const key of order) {
+    for (let index = 0; index < order.length; index++) {
+      const key = order[index]!;
       if (Object.hasOwn(rows,key)) keys.push(key);
-      yield;
+      if (index % 64 === 63) yield;
     }
     return keys;
   }
@@ -4400,9 +4408,10 @@ export class SqliteAgentRegistryStore {
         const kind = collection as RowCollection;
         if (!changedCollections.has(kind)) {
           const copy: Record<string, unknown> = {};
+          let copied = 0;
           for (const oldKey in file[kind]) {
             copy[oldKey] = (file[kind] as Record<string, unknown>)[oldKey];
-            yield;
+            if (++copied % 64 === 0) yield;
           }
           (file as unknown as Record<string, unknown>)[kind] = copy;
           changedCollections.add(kind);
@@ -4532,9 +4541,10 @@ export class SqliteAgentRegistryStore {
       }
       for (const kind of changedCollections) {
         const ordered: Record<string, unknown> = {};
+        let copied = 0;
         for (const key of yield* this.orderedRowKeysSteps(kind,file[kind])) {
           ordered[key] = file[kind][key];
-          yield;
+          if (++copied % 64 === 0) yield;
         }
         if (kind === "deliveryOperationOwners" && Object.keys(ordered).length < Object.keys(file[kind]).length) {
           /* An owner with no stored row is synthesized from its delivery and
