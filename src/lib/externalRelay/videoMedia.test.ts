@@ -377,7 +377,8 @@ test("concurrent large transfers debit one disk budget shared with the owner med
   } finally { respond(); await server.close(); await fsp.rm(directory, { recursive: true, force: true }); }
 }, 60_000);
 
-test("a full disk during a large transfer skips the video as insufficient_space and the request continues", async () => {
+for (const [code, reason] of [["ENOSPC", "insufficient_space"], ["EDQUOT", "insufficient_space"], ["EIO", "write_failed"]] as const)
+test(`a local ${code} during a large transfer skips only the video as ${reason}`, async () => {
   const now = Date.parse("2026-12-01T15:40:00Z");
   const jpeg = await (await import("sharp")).default({ create: { width: 2, height: 2, channels: 3, background: "red" } }).jpeg().toBuffer();
   const clip = largeClip(LARGE_VIDEO_BYTES);
@@ -394,17 +395,17 @@ test("a full disk during a large transfer skips the video as insufficient_space 
       largeRequest("request_enospc", [video(LARGE_VIDEO_BYTES), photo(jpeg.length)]), directory,
       { signal: new AbortController().signal, deadlineAt: now + 600_000, now: () => now, authorize: () => {}, skipRejected: true,
         freeBytes: async () => Number.MAX_SAFE_INTEGER,
-        // The filesystem fills up under the video's write; the photo still fits.
+        // Only the video write fails.
         writeStream: (handle, destination) => {
           if (!destination.endsWith(".mp4")) return handle.createWriteStream();
           videoPath = destination;
-          return new Writable({ write(_chunk, _encoding, done) { done(Object.assign(new Error("no space left on device"), { code: "ENOSPC" })); } });
+          return new Writable({ write(_chunk, _encoding, done) { done(Object.assign(new Error(code), { code })); } });
         } });
     expect(downloads).toEqual([refs.video, refs.photo]);
-    expect(prepared.skipped).toEqual([{ ref: refs.video, reason: "insufficient_space" }]);
+    expect(prepared.skipped).toEqual([{ ref: refs.video, reason }]);
     expect(prepared.files.map(file => [file.ref, fs.readFileSync(file.path).equals(jpeg)])).toEqual([[refs.photo, true]]);
     const inbound = inboundOf(prepared.prompt);
-    expect(inbound.find(item => item.ref === refs.video)).toMatchObject({ readable: false, reason: "insufficient_space" });
+    expect(inbound.find(item => item.ref === refs.video)).toMatchObject({ readable: false, reason });
     expect(inbound.find(item => item.ref === refs.photo)!.local_path).toBe(prepared.files[0]!.path);
     expect(videoPath).not.toBe("");
     expect(fs.existsSync(videoPath)).toBe(false);
@@ -610,7 +611,9 @@ test("large history uses no startup transfer budget and get_media downloads the 
       const result = (): ToolProjection => ({ round: 1, tool: "get_media", status: "ok", truncated: false, output: JSON.stringify({ media: [item] }) });
       const changed = { ...result(), output: JSON.stringify({ media: [{ ...item, byte_size: 1 }] }) };
       const unrelated = { ...result(), tool: "get_profile_photo" };
-      await tools.collect([changed, unrelated]);
+      const renewed = { ...result(), output: JSON.stringify({ media: [{ ...item, expires_at: "2099-02-01T00:00:00Z" }] }) };
+      await tools.collect([changed, renewed, unrelated]);
+      expect(renewed.media_notes).toEqual(["Video unavailable: malformed."]);
       expect(changed.media_notes).toEqual(["Video unavailable: malformed."]);
       expect(downloads).toEqual([refs.photo]);
       const first = result(), second = result();
@@ -644,3 +647,35 @@ test("a skipped-only video gets an accurate reply without launching an agent", a
   expect(f.result).toMatchObject({ outcome: "answered", answer: { text: "Media could not be read: media too large. Send a smaller video or a text request." } });
   expect(f.inbound).toEqual([]);
 });
+
+function textlessWithHistory(raw: ExternalRelayRequest) {
+  raw.input.request_text = null;
+  raw.input.conversation = [
+    { ...raw.input.conversation[4]!, reply_to: null, media: [video(20 * 1024 * 1024 + 1, refs.large)] },
+    { ...raw.input.conversation.at(-1)!, kind: "voice", text: "", reply_to: null },
+  ];
+}
+
+test("a textless trigger launches the agent when only a history video is deferred", async () => {
+  const f = await ownerRun("video/mp4", { large: true, configure: textlessWithHistory });
+  expect(f.downloads).toEqual([]);
+  expect(f.inbound).toEqual([expect.objectContaining({ ref: refs.large, readable: false, reason: "large_on_demand" })]);
+  expect(f.result).toMatchObject({ outcome: "answered", answer: { text: "Done." } });
+});
+
+for (const large of [true, false]) {
+  test(`a protected trigger photo keeps image advice ${large ? "with a deferred video" : "without large media"}`, async () => {
+    const f = await ownerRun("video/mp4", { large, configure(raw) {
+      textlessWithHistory(raw);
+      if (!large) raw.input.conversation.shift();
+      const trigger = raw.input.conversation.at(-1)!;
+      delete trigger.kind;
+      trigger.media = [{ ref: refs.photo, kind: "photo", availability: "protected" }];
+    } });
+    expect(f.downloads).toEqual([]);
+    expect(f.inbound).toEqual([]);
+    expect(f.result).toMatchObject({ outcome: "answered", answer: {
+      text: "Media could not be read: protected media. Send a JPEG/PNG image or a text request.",
+    } });
+  });
+}

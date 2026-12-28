@@ -1438,28 +1438,32 @@ export async function runClaimedRequest(
         if (toolMedia) toolMedia.replaceInbound(inbound);
         // Rejected originals must not remain seed candidates or contribute a
         // stale extraction to the text answer.
-        const refused = new Map(inbound.skipped.map(item => [item.ref, item.reason]));
+        const refused = new Map(inbound.skipped.filter(item => item.reason !== "large_on_demand").map(item => [item.ref, item.reason]));
         for (const message of request.input.conversation) for (const media of message.media ?? []) {
           const reason = refused.get(media.ref);
           // Preserve service refusals and the ready descriptor for get_media.
           // The inbound list carries the precise reason for local failures.
-          if (!reason || reason === "large_on_demand" || media.availability !== "ready") continue;
+          if (!reason || media.availability !== "ready") continue;
           media.availability = reason === "too_large" ? "too_large" : reason === "unsupported_media_type" ? "unsupported_type" : "missing";
         }
         request.input.documents = request.input.documents.filter(document => !document.media_ref || !refused.has(document.media_ref));
         const trigger = request.input.conversation.find(message => message.id === request.input.respond_to);
         const triggerContext = trigger ? promptConversationMessage(trigger) : undefined;
         const triggerText = (triggerContext?.text ?? "").trim().replace(/^\[(?:Media attached; description unavailable|Document attached; filename=[^\r\n]+; mime_type=[^\r\n]+; byte_size=\d+)\]\s*$/gm, "").trim();
-        if (inbound.skipped.length && !inbound.files.length && !request.input.request_text?.trim()
+        if (refused.size && !inbound.files.length && !request.input.request_text?.trim()
           && !triggerText && !triggerContext?.media_description?.trim() && !trigger?.quote?.text.trim() && !trigger?.external_reply_context?.trim()) {
           const labels: Record<string, string> = { unsupported_media_type: "unsupported media type", too_large: "media too large",
             protected: "protected media", missing: "media unavailable", media_unavailable: "media unavailable",
             incomplete: "download interrupted", download_deadline: "download timed out", insufficient_space: "insufficient disk space",
-            large_on_demand: "large history video available on request" };
-          const reasons = [...new Set(inbound.skipped.map(item => labels[item.reason] ?? "media unavailable"))];
-          const videos = request.input.conversation.flatMap(message => message.media ?? []).filter(media => refused.has(media.ref) && isVideoMedia(media));
+            write_failed: "file could not be saved" };
+          const codes = [...refused.values()];
+          const reasons = [...new Set(codes.map(reason => labels[reason] ?? "media unavailable"))];
+          const failed = request.input.conversation.flatMap(message => message.media ?? []).filter(media => refused.has(media.ref));
+          const videos = failed.filter(isVideoMedia);
+          const imageAdvice = failed.every(media => media.kind === "photo")
+            || !videos.length && codes.every(reason => reason === "unsupported_media_type" || reason === "too_large");
           const advice = videos.some(media => refused.get(media.ref) === "too_large") ? "Send a smaller video or a text request."
-            : !videos.length && inbound.skipped.every(item => item.reason === "unsupported_media_type" || item.reason === "too_large")
+            : imageAdvice
               ? "Send a JPEG/PNG image or a text request." : "Describe what you need in a text request.";
           const text = `Media could not be read: ${reasons.join(", ")}. ${advice}`;
           const brief = reasons[0]!.replace("unsupported media type", "unsupported media");

@@ -235,7 +235,9 @@ jobs already hold, with no await between that test and the debit. The
 reservation is released when the file is written or removed. A large video that
 runs out of time (`download_deadline`), whose ref expires during the wait
 (`media_unavailable`), or that finds no space in the probe or a full disk
-(`ENOSPC`) during the write (`insufficient_space`) stays on its message.
+or quota limit during the write (`ENOSPC` or `EDQUOT`, reported as
+`insufficient_space`) stays on its message. A local I/O error (`EIO`)
+reports `write_failed`.
 A reset or 30-second socket stall after `200` headers drops the partial
 file and reports `incomplete`. In each case,
 `<inbound_media>` names that reason; the request continues. Without

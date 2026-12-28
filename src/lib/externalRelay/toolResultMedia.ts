@@ -15,7 +15,7 @@ const descriptor = z.object({
   mime_type: z.string().max(100).optional(), byte_size: z.number().optional(),
   filename: z.string().max(256).optional(), expires_at: z.string().max(64).optional(),
 });
-const safeCauses = new Set(["not_found", "protected", "too_large", "unsupported_media_type", "malformed", "media_unavailable", "download_deadline", "unauthorized", "rate_limited", "insufficient_space", "incomplete"]);
+const safeCauses = new Set(["not_found", "protected", "too_large", "unsupported_media_type", "malformed", "media_unavailable", "download_deadline", "unauthorized", "rate_limited", "insufficient_space", "write_failed", "incomplete"]);
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 
 /** Request-local files, shared byte budget with inbound originals, and no URL path.

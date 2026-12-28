@@ -138,7 +138,9 @@ chat.
   `readable: false` and reason `too_large`. Smaller files can still fit.
 - History above 20 MiB waits for an explicit `get_media` call. The agent sees
   `ref`, `message_id` and reason `large_on_demand` before any transfer. Return
-  the same descriptor for that message through the tool. A ref shared with
+  the same descriptor for that message through the tool, including the original
+  `expires_at`. A changed expiry for the same ref fails the identity check.
+  Before enablement, verify this round trip with the service. A ref shared with
   the addressed message or its parent downloads eagerly.
 - Refusals stay on the message: `too_large`, `unsupported_type`, `missing` or
   `protected` with no `expires_at`. Delegatus shows that reason to the agent.
