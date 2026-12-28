@@ -971,7 +971,9 @@ test("startup socket recovery retains a partially adopted host and drains its he
       journal.producerCursor(producerKind, eventKeyPrefix),
     effectBatch: async (kinds?: readonly string[], afterEventSeq?: number) => {
       effectCalls += 1;
-      if (effectCalls === 2) {
+      // Startup and the delivery queue read at once, in either order. Only the
+      // queue asks for its native rows, and only its read fails here.
+      if (kinds?.includes("runtime.native-queue") && socketFailures === 0) {
         socketFailures += 1;
         throw new RuntimeHostUnavailableError("runtime socket failed after host adoption");
       }
