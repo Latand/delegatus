@@ -1,3 +1,4 @@
+import { archiveEvidence } from "./archiveReader";
 import fs from "node:fs";
 import path from "node:path";
 import { statePath } from "@/lib/configDir";
@@ -29,7 +30,7 @@ function timestamp(value: string | null | undefined): number {
   return Number.isFinite(time) ? time : -Infinity;
 }
 
-function project(raw: unknown, now: number, idleMs: number): Projection {
+export function projectRetirement(raw: unknown, now: number, idleMs: number): Projection {
   if (!isStoredPipeline(raw)) throw new Error("pipeline retirement ownership is unknown");
   const pipeline: Pipeline = raw;
   const { publishing, sourceHeld, attempts } = pipelineRetirementOwnership(pipeline);
@@ -79,7 +80,8 @@ function pipelineVersion(filename: string): string {
 }
 
 async function prepare(filename: string, version: string, now: number, idleMs: number, previous?: Evidence): Promise<Evidence> {
-  let compact = await readCompactPipelineEvidence(filename, previous?.compact, raw => project(raw, now, idleMs));
+  let compact = await readCompactPipelineEvidence(filename, previous?.compact, raw => projectRetirement(raw, now, idleMs),
+    undefined, archiveEvidence<Projection>(filename, { kind: "retirement", now, idleMs }));
   if (!compact) {
     const revisions = readStateCollectionRevisions(filename, pipelineCollections);
     if ([...revisions.values()].some(revision => revision !== null)

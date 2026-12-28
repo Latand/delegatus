@@ -11,7 +11,7 @@ import { parseSnapshotReadRequest, SNAPSHOT_ACTIVITY_FIELDS, SNAPSHOT_OWNER_FIEL
 import { measureBlocking } from "@/lib/blockingWaits";
 import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
 import { processIdentityProvenDead, sameRecordedProcessIdentity } from "@/lib/processIdentity";
-import { SessionHostMetadata, SESSION_HOST_ACTIVE_FROM, SESSION_HOST_INACTIVE_FROM, SESSION_HOST_TERMINAL, SESSION_HOST_EXPIRY } from "./journalSessionMetadata";
+import { SessionHostMetadata, SESSION_HOST_ACTIVE_FROM, SESSION_HOST_INACTIVE_FROM, SESSION_HOST_TERMINAL, SESSION_HOST_EXPIRY, SESSION_HOST_EXPIRY_BY_EDGE } from "./journalSessionMetadata";
 import { IdleLiveTurnCompaction, installEntityWriteSchema, liveTurnStillOpen, markOwnSessionEvents } from "./journalEntityWrites";
 import { nativeReceipt, otherAntigravityProducer, observeHandoffTurnEnd, observeHandoffWriter, recoverHandoffWriterWork, type HandoffWriterWork } from "./handoffWriterWork";
 import { NativeQueueJournal } from "./nativeQueueJournal";
@@ -598,12 +598,41 @@ const sessionArtifactIndexes = declaredIndexes([
   `CREATE INDEX IF NOT EXISTS session_artifact_path ON entities(json_extract(state_json, '$.artifactPath'), id) WHERE kind = 'session'`,
 ]);
 
+/* A snapshot rebuild lists every entity's stamp and asks whether a stale
+   edge still names an inactive child. checkpoint_seq is stored after
+   state_json, so the stamp list followed every row's overflow chain (110 MB
+   per rebuild), and the child lookup fetched every edge row. The covering
+   stamp index and the child index answer both from index pages. */
+const snapshotIndexes = declaredIndexes([
+  `CREATE INDEX IF NOT EXISTS entities_kind_stamp ON entities(kind, id, checkpoint_seq)`,
+  // kind leads so the planner prefers it to entities_kind_stamp for an edge lookup.
+  `CREATE INDEX IF NOT EXISTS entities_edge_child ON entities(kind, json_extract(state_json, '$.childConversationId')) WHERE kind = 'edge'`,
+]);
+
 const operationRetryIndexes = declaredIndexes([
+  `CREATE INDEX IF NOT EXISTS startup_active_operations_by_event ON operations(event_seq) WHERE ${activeStartupOperation()}`,
   `CREATE INDEX IF NOT EXISTS operations_retry_parent
         ON operations(json_extract(receipt_json, '$.retryOfOperationId'), event_seq DESC)`,
   `CREATE INDEX IF NOT EXISTS outbox_conversation_sequence
         ON outbox(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.conversationId') END, event_seq)
         WHERE state IN ('pending', 'retained')`,
+]);
+
+/* Compaction runs after every append once the event window is full, which on
+   a long-lived installation is every append. Without these its deletes and
+   its receipt count walked the whole outbox and every operation row; an
+   operation's event_seq is stored after its request and receipt JSON, so the
+   walk also followed each row's overflow chain. That was 46 MB of page-cache
+   reads per appended event. The search for stops admitted without an intent
+   boundary parsed every operation's request as well. */
+const compactionIndexes = declaredIndexes([
+  `CREATE INDEX IF NOT EXISTS outbox_state_sequence ON outbox(state, event_seq)`,
+  `CREATE INDEX IF NOT EXISTS operations_event_sequence ON operations(event_seq)`,
+  `CREATE INDEX IF NOT EXISTS operations_projection_pending
+        ON operations(event_seq) WHERE projection_pending IS NOT NULL`,
+  // The predicate is spelled as retainLegacyStopAdmissions spells it.
+  `CREATE INDEX IF NOT EXISTS operations_stop_requests
+        ON operations(event_seq) WHERE json_extract(request_json, '$.kind') IN ('kill', 'interrupt')`,
 ]);
 
 /** Positive native-turn evidence for a session entity: a recorded sighting, an
@@ -657,6 +686,8 @@ export class RuntimeJournal {
   snapshotCacheHits = 0;
   snapshotRebuilds = 0;
   private receiptSweepCursor = 0;
+  /** Whether SESSION_HOST_EXPIRY may drive from sessions into the edge index. */
+  private edgeChildIndexed = false;
 
   private readonly startupOptions: RuntimeJournalOptions;
   private readonly initialization: Generator<void>;
@@ -724,6 +755,7 @@ export class RuntimeJournal {
       journalDeploymentIndexes.assertRepairAuthority(this.db, dirname(filename));
       journalEventIndexes.assertRepairAuthority(this.db, dirname(filename));
       operationRetryIndexes.assertRepairAuthority(this.db, dirname(filename));
+      compactionIndexes.assertRepairAuthority(this.db, dirname(filename));
       if (this.db.query("SELECT 1 FROM sqlite_master WHERE type='index' AND name='deployment_list_recent'").get()) {
         const version = this.db.query<{ version: string }, []>("SELECT sqlite_version() AS version").get()!.version.split(".").map(Number);
         if (version[0] === 3 && version[1]! < 42) {
@@ -760,7 +792,6 @@ export class RuntimeJournal {
           receipt_json TEXT NOT NULL, event_seq INTEGER NOT NULL, orphaned_since INTEGER,
           UNIQUE(conversation_id, idempotency_key)
         )`,
-        `CREATE INDEX IF NOT EXISTS startup_active_operations_by_event ON operations(event_seq) WHERE ${activeStartupOperation()}`,
         `CREATE TABLE IF NOT EXISTS delivery_operation_actions (
           operation_id TEXT PRIMARY KEY,
           winner TEXT NOT NULL CHECK(winner IN ('discard', 'retry')),
@@ -802,6 +833,7 @@ export class RuntimeJournal {
       this.migrateOperationOrphanedSince();
       this.migrateOperationProjectionPending();
       operationRetryIndexes.install(this.db, dirname(filename));
+      compactionIndexes.install(this.db, dirname(filename));
       this.migrateLegacyEvents();
       this.migrateEntityUpdatedAt();
       installEntityWriteSchema(this.db, dirname(filename));
@@ -839,6 +871,9 @@ export class RuntimeJournal {
     yield* this.verify();
     if (!this.fault) {
       sessionArtifactIndexes.install(this.db, dirname(this.db.filename));
+      snapshotIndexes.install(this.db, dirname(this.db.filename));
+      this.edgeChildIndexed = snapshotIndexes.ready(new Set(this.db.query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type='index'").all().map(row => row.name)));
       if (this.structuredHosts) this.installStartupEffectRevision();
       this.compactIfNeeded();
       this.sessionHostMetadata.start();
@@ -3194,11 +3229,17 @@ export class RuntimeJournal {
     } else if (this.structuredHosts
       && command.kind === "send"
       && isStructuredHostKind(session?.hostKind)) {
+      // A held drain can arrive between the resume and publication of its
+      // writer. A rejection here would own the key even after publication.
+      // Only ordinary operator messages can wait for that writer. A named
+      // turn or an idle condition still requires its original target.
+      const awaitingWriter = command.origin?.kind === "operator" && !command.turnId && !command.onlyIfIdle
+        && (session?.host === "registering" || session?.host === "recovering");
       if (command.policy === "queue" && session?.hostKind === "codex-app-server"
         && session.diagnostics?.queueCapability === "unknown") {
         status = "rejected";
         reason = "native-queue-capability-unknown";
-      } else if (!session || session.host !== "hosted") {
+      } else if (!awaitingWriter && session?.host !== "hosted") {
         status = "rejected";
         reason = session?.host === "dead" || session?.host === "unhosted" ? "dead-host" : "no-claim";
       /* A NAMED turn is the fence. An explicit `null` on an ordinary send has
@@ -4216,7 +4257,7 @@ export class RuntimeJournal {
 
   private snapshotEdgeExpiry(now: number): number | null {
     if (this.sessionHostMetadata.ready) {
-      return this.db.query<{ expires_at: number | null }, [number, number, number]>(SESSION_HOST_EXPIRY).get(
+      return this.db.query<{ expires_at: number | null }, [number, number, number]>(this.edgeChildIndexed ? SESSION_HOST_EXPIRY : SESSION_HOST_EXPIRY_BY_EDGE).get(
         RUNTIME_SNAPSHOT_STALE_EDGE_RETENTION_MS, RUNTIME_SNAPSHOT_STALE_EDGE_RETENTION_MS, now,
       )?.expires_at ?? null;
     }

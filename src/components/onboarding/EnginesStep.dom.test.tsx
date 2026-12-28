@@ -167,12 +167,12 @@ test("a program that is not installed shows its command to copy, and the step sa
   expect(item.getAttribute("data-engine-state")).toBe("missing");
   expect(words(host, "codex")).toBe("Not installed");
   /* The row holds the command and its copy control alone. */
-  expect(item.querySelector("[data-onboarding-install=codex]")?.textContent).toBe("curl -fsSL https://chatgpt.com/codex/install.sh | sh");
+  expect(item.querySelector("[data-onboarding-install=codex]")?.textContent).toBe("curl -fsSL https://chatgpt.com/codex/install.sh | sh -s -- --release 0.180.0");
   expect(said(host.querySelector("[data-onboarding-recheck-hint]"))).toBe("Paste a program's command into Terminal on this computer, then press Check again.");
   /* The button is named twice in the step: on the button and in that one sentence. No row names it. */
   expect(said(host)?.split("Check again")).toHaveLength(3);
   expect(said(host.querySelector("[data-onboarding-programs]"))).not.toContain("Check again");
-  expect(item.querySelector("code")?.textContent).toBe("curl -fsSL https://chatgpt.com/codex/install.sh | sh");
+  expect(item.querySelector("code")?.textContent).toBe("curl -fsSL https://chatgpt.com/codex/install.sh | sh -s -- --release 0.180.0");
   expect(item.querySelector("button[aria-label='Copy command']")).not.toBeNull();
   /* A missing command has no sign-in and no account to add: the row's only control besides the dot copies the command. */
   expect(item.querySelector("[data-onboarding-sign-in], [data-onboarding-add-account], [data-onboarding-accounts]")).toBeNull();
@@ -222,6 +222,15 @@ test("once an agent account is signed in no row holds a filled button: the foote
   expect(filled(host)).toHaveLength(0);
 });
 
+test.each(["99.0.0", "0.180.0", "0.170.0", null])("a Codex version outside the reviewed protocols gets a warning without blocking sign-in (%s)", async version => {
+  const codex = engineState("codex", [signedOut({ id: "cx-main", label: "Main" })], "cx-main");
+  const host = await mount(one(), codex, { installs: { codex: { path: null, version } } });
+  const item = row(host, "codex");
+  expect(item.textContent?.includes("hasn’t been tested")).toBe(version === "99.0.0");
+  expect(item.querySelector<HTMLButtonElement>("[data-onboarding-sign-in]")?.disabled).toBe(false);
+  expect(item.textContent).not.toContain("enter this code");
+});
+
 test("Sign in on a Codex row asks for a device sign-in and shows its link and code under the row", async () => {
   codexRetry = { url: "https://auth.openai.com/codex/device", code: "ABCD-1234" };
   const codex = engineState("codex", [signedOut({ id: "cx-main", label: "Main" })], "cx-main");
@@ -233,6 +242,7 @@ test("Sign in on a Codex row asks for a device sign-in and shows its link and co
   expect(item.getAttribute("data-engine-state")).toBe("signing-in");
   expect(words(host, "codex")).toBe("Signing in");
   const block = item.querySelector("[data-account-signin=cx-main]")!;
+  expect(item.textContent).toContain("enter this code");
   expect(block.textContent).toContain("ABCD-1234");
   expect(block.querySelector("a")?.getAttribute("href")).toBe("https://auth.openai.com/codex/device");
   expect(block.querySelector("[data-account-signin-cancel=cx-main]")).not.toBeNull();

@@ -20,6 +20,24 @@ const MAPPED_RECORDS_VIEW = `CREATE VIEW registry_records AS
   UNION ALL SELECT c.collection,c.row_key,a.value_json,a.row_order
   FROM registry_cold c JOIN registry_archive a ON a.id=c.archive_id`;
 
+/** Every row of one collection (`?1`) with its payload, in collection order.
+ * `ORDER BY` over the view sorts its union as a whole, so SQLite wrote every
+ * payload to a temporary file twice: 139 MB for each read of 38,000
+ * conversations. As one compound statement each half streams from its own order
+ * index and SQLite merges the two. The archive is walked in order and most of
+ * its versions are superseded, so the mapping is looked up by version id, which
+ * the order index already carries; unary `+` keeps the two identity checks from
+ * choosing the primary key, which would read every superseded payload.
+ * A damaged mapping keeps the conserving view, and its sort. */
+export function orderedRecordsSql(source: string, view: string | undefined): string {
+  if (source !== "registry_records" || view !== RECORDS_VIEW)
+    return `SELECT row_key,value_json,row_order FROM ${source} WHERE collection=?1 ORDER BY row_order`;
+  return `SELECT row_key,value_json,row_order FROM registry_hot_rows WHERE collection=?1
+    UNION ALL SELECT c.row_key,a.value_json,a.row_order FROM registry_archive a CROSS JOIN registry_cold c
+    ON c.archive_id=a.id AND +c.collection=a.collection AND +c.row_key=a.row_key
+    WHERE a.collection=?1 ORDER BY row_order`;
+}
+
 /** An exhaustive handoff read requires every cold row to be reachable by
  * its indexed identity, including mappings installed after the last open. */
 export function registryHandoffViewComplete(db: Database): boolean {

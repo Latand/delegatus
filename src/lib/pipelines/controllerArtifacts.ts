@@ -109,6 +109,9 @@ async function protectControllerArtifactIndex(worktreeDir: string, exec: ExecPor
       }
       if (timing.now() >= deadline) throw gitRefusal(`${context}; ${INSPECTION_DEADLINE_MS}ms inspection deadline exceeded`, result);
       if (result.code !== null) break;
+      if (/^Executable not found in \$PATH: "git"$/i.test(result.stderr.trim())) {
+        throw new Error("Delegatus could not find Git. Install Git before starting the agent.");
+      }
       // Only observations retry. Never replay an index write after losing its
       // acknowledgement, or retry deterministic cancellation/output refusals.
       if (attempt >= PROBE_ATTEMPTS || args[0] === "reset" || args[0] === "rm" ||

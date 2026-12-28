@@ -129,16 +129,18 @@ function submission(registry: AgentRegistry, ref: OperatorMessageReference): Sub
   return { attempts, incomplete };
 }
 
-function openAttempt(registry: AgentRegistry, attempt: Attempt, progress?: DeliveryProgressRecord): OperatorMessageState {
+function openAttempt(registry: AgentRegistry, attempt: Attempt, progress?: DeliveryProgressRecord, status?: "delivering"): OperatorMessageState {
   const { owner, held, id } = attempt;
   if (owner?.terminalState || held?.state === "delivered" || held?.state === "failed"
     || !held && !owner?.retryOfOperationId && !owner?.directAdmission
-    || sendSettlementDue(id, { registry })) return unknown;
+    || sendSettlementDue(id, { registry }, status)) return unknown;
   const source = owner ?? held!;
   if (progress?.operationId === id && progress.conversationId === source.runtimeConversationId
     && progress.originalKey === source.clientMessageId && progress.kind === source.command.kind
     && Date.parse(progress.updatedAt) >= Date.parse(source.createdAt)) {
     if (progress.terminal) return unknown;
+    if (progress.waitReason === "awaiting-orchestrator") return { state: "accepted", wait: progress.waitReason };
+    if (progress.waitReason === "recovering-host") return { state: "accepted", wait: "recovering-host" };
     if (progress.waitReason === "awaiting-turn" && !progress.stalledSince
       && !progress.wakeLostAt && Date.parse(progress.updatedAt) <= Date.now()
       && (progress.nextWakeAt ? Date.parse(progress.nextWakeAt) > Date.now()
@@ -208,7 +210,7 @@ export async function operatorMessageDelivery(registry: AgentRegistry, refs: Ope
           if (proof) return { state: "confirmed", proof };
           if (journal.refusal && options.poll) return unknown;
           if (journal.refusal) return { state: "lost", proof: journal.refusal };
-          return journal.closed ? unknown : openAttempt(registry, attempt, progress.get(id));
+          return journal.closed ? unknown : openAttempt(registry, attempt, progress.get(id), journal.status);
         });
         const result = outcomes.includes(null) ? unknown
           : outcomes.find(s => s?.state === "confirmed") ?? outcomes.find(s => s?.state === "accepted")

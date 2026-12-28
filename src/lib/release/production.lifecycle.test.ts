@@ -677,7 +677,7 @@ test("a superseded preparation stays terminal after history rolls over and the w
     let ports;
     const spy = spyOn(run, "productionReleaseController").mockImplementation(value => { ports = value; return {}; });
     releaseControllerForSources({ now: () => Date.parse(${JSON.stringify(at)}), pipelines: () => [preparation], archivedPipelines: () => [],
-      settings: () => ({}), seatFor: () => ({ active: { conversationId: "seat" } }),
+      settings: () => (${JSON.stringify(defaultSeatTickSettings(project))}), seatFor: () => ({ active: { conversationId: "seat" } }),
       registry: () => ({ conversation: () => ({ generations: [{ path: "fixture-seat" }] }) }) });
     spy.mockRestore();
     console.log(JSON.stringify((await ports.observe(${JSON.stringify(project)})).policy.live));
@@ -777,4 +777,25 @@ test("a lost successor handoff receipt recovers one real publish lane across pro
     expect(next.lanes[0]).toMatchObject({ baseRef: head, creationRequest: { key: "release-key:publish" } });
     expect(next.row.live).toMatchObject({ phase: "publish", pipelineId: lost.lanes[0].id });
   }
+});
+
+test("release successor lookup hydrates the selected archived owner", async () => {
+  const { savePipelines, archiveSettledPipelines, loadArchivedPipelinesForListAsync, loadArchivedPipelinesForList } = await import("@/lib/pipelines/store");
+  const h = fixture();
+  h.child.cursor = null;
+  savePipelines([h.child]);
+  expect(await archiveSettledPipelines(Date.parse(at) + 10 * 86_400_000)).toBe(1);
+  const projected = capture({ ...h.sources, pipelines: () => [h.parent],
+    archivedPipelinesAsync: loadArchivedPipelinesForListAsync, archivedPipelines: loadArchivedPipelinesForList });
+  expect(await projected.ports.pipeline(h.parent.id)).toEqual(await h.ports.pipeline(h.parent.id));
+  expect(await projected.ports.pipeline(h.child.id)).toMatchObject({ merged: true, mergeCommit: head });
+});
+
+test("a running release lane can reconcile while the archive is unavailable", async () => {
+  const running = lane("running-release");
+  running.state = "running";
+  const adapter = capture({ pipelines: () => [running],
+    archivedPipelinesAsync: async () => { throw new Error("archive unavailable"); } });
+  expect(await adapter.ports.pipeline(running.id)).toMatchObject({ state: "running" });
+  await expect(Promise.resolve(adapter.ports.pipeline("missing"))).rejects.toThrow("archive unavailable");
 });

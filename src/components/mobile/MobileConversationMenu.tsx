@@ -1,7 +1,7 @@
 "use client";
 
 import { RoleAvatar } from "@/components/brand/RoleAvatar";
-import { ArrowRightLeft, AudioLines, Bot, Boxes, ChevronRight, CornerDownRight, Crown, ExternalLink, FoldVertical, GitFork, Info, Layers, ListTree, PencilLine, Phone, RotateCw, Search, ScrollText, Square, SquareTerminal, StickyNote, TriangleAlert, X } from "lucide-react";
+import { ArrowRightLeft, AudioLines, Bot, Boxes, ChevronRight, CornerDownRight, Crown, ExternalLink, FoldVertical, GitFork, Info, Layers, ListTree, MessageSquareText, PencilLine, Phone, RotateCw, Search, ScrollText, Square, SquareTerminal, StickyNote, TriangleAlert, X } from "lucide-react";
 
 import { useState } from "react";
 
@@ -38,7 +38,8 @@ import { chatState, chatStateBits, type StagePosition } from "./mobileChatState"
  * than this conversation, when it applies (§4.2): what needs the operator,
  * the pipeline row on a stage (P2-9: a stage conversation could not reach its
  * own pipeline at all), «Orchestrator seat» on the seat's own conversation,
- * the pinned message and the background tasks. Interrupt is there only while
+ * the pinned message, the background tasks and the first request, which a long
+ * history puts out of reach. Interrupt is there only while
  * the field does not show Stop beside Send. The rest sits
  * behind named rows that open in place, one at a time
  * (docs/design/compact-card-menu.md, variant 1): «This turn» (Compact,
@@ -68,6 +69,7 @@ export function MobileConversationMenu({
   backgroundCount = 0,
   onOpenPinned,
   onOpenBackground,
+  onOpenFirstRequest,
   onReports,
   onAttention,
   attentionCount = 0,
@@ -110,16 +112,20 @@ export function MobileConversationMenu({
   backgroundCount?: number;
   onOpenPinned?: () => void;
   onOpenBackground?: () => void;
+  /** Opens the text the conversation started with. Absent while it has no transcript of its own on this machine. */
+  onOpenFirstRequest?: () => void;
   onReports?: () => void;
   onAttention?: () => void;
   attentionCount?: number;
   onOpenPipeline?: () => void;
-  onRename: () => void;
+  /** Absent where the screen has no title to edit in place. */
+  onRename?: () => void;
   onToggleCrown?: () => void;
   /** Drops a draft that continues this conversation (§4.2 «Hand off»). The
       board owns the draft, so the row only asks for it. */
   onHandoff?: () => void;
-  onOpenHost: () => void;
+  /** Absent where the screen owns no host sheet. */
+  onOpenHost?: () => void;
   /** This conversation's spawned children, as in-flow rows (README §6: the
       phone has no badge rail over the feed — #1439). Each row opens the
       child's CURRENT generation, the path the model already resolved. */
@@ -276,6 +282,17 @@ export function MobileConversationMenu({
               attrs={{ "data-mobile2-menu-row": "pipeline" }}
             />
           ) : null}
+          {/* The way back to what was asked, from any depth of a long history:
+              the sheet reads it from the start of the transcript. */}
+          {onOpenFirstRequest ? (
+            <MobileSheetRow
+              icon={<MessageSquareText className="h-[18px] w-[18px]" aria-hidden />}
+              label={t("mobile2.chat.firstRequest")}
+              trailing={<ChevronRight className="h-4 w-4" aria-hidden />}
+              onSelect={onOpenFirstRequest}
+              attrs={{ "data-mobile2-menu-row": "first-request" }}
+            />
+          ) : null}
           {onAttention ? <MobileSheetRow icon={<TriangleAlert className="h-[18px] w-[18px]" aria-hidden />} label={t("mobile2.bar.attention", { count: attentionCount })} onSelect={act(onAttention)} attrs={{ "data-mobile2-menu-row": "attention" }} /> : null}
           {onReports ? <MobileSheetRow icon={<ScrollText className="h-[18px] w-[18px]" aria-hidden />} label={t("reportLog.show")} onSelect={act(onReports)} attrs={{ "data-mobile2-menu-row": "reports" }} /> : null}
           {talk && !cloud ? (
@@ -370,14 +387,14 @@ export function MobileConversationMenu({
           ) : null}
           {cloud && !onOpenProjectMenu ? null : <MobileSheetFold id="manage" title={t("mobile2.chat.sectionManage")} open={opened === "manage"} onToggle={() => toggle("manage")}>
             {cloud ? null : <>
-            <MobileSheetRow
+            {onRename ? <MobileSheetRow
               icon={<PencilLine className="h-[18px] w-[18px]" aria-hidden />}
               label={t("mobile2.chat.menuRename")}
               disabled={!file.renamable}
               onSelect={act(onRename)}
               testId="mobile-menu-rename"
               attrs={{ "data-mobile2-menu-row": "rename" }}
-            />
+            /> : null}
             {onToggleCrown ? (
               <MobileSheetRow
                 icon={<Crown className={`h-[18px] w-[18px] ${crowned ? "fill-crown text-crown" : ""}`} aria-hidden />}
@@ -412,7 +429,7 @@ export function MobileConversationMenu({
                 attrs={{ "data-mobile2-menu-row": "predecessor", "data-continues-conversation": file.continues.conversationId }}
               />
             ) : null}
-            <MobileSheetRow
+            {onOpenHost ? <MobileSheetRow
               icon={<Info className="h-[18px] w-[18px]" aria-hidden />}
               label={t("mobile2.chat.menuDetails")}
               /* Only when this screen was told the count. The conversation screen
@@ -423,7 +440,7 @@ export function MobileConversationMenu({
               trailing={hostTaskCount ? t("mobile2.menu.hostTasks", { count: hostTaskCount }) : undefined}
               onSelect={act(onOpenHost)}
               attrs={{ "data-mobile2-open": "host", "data-mobile2-menu-row": "host" }}
-            />
+            /> : null}
             {controls.terminal.state === "hidden" ? null : (
               <MobileSheetRow
                 icon={<SquareTerminal className="h-[18px] w-[18px]" aria-hidden />}

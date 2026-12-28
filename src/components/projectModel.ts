@@ -7,7 +7,7 @@ import { attentionId } from "./attention";
 
 export type ActivityBand = 0 | 1 | 2 | 3;
 
-export const OVERVIEW = "__overview__";
+export { OVERVIEW } from "@/lib/client/projectNameCache";
 
 /**
  * Freshness in 5-minute buckets: live files bump mtime every poll, so raw

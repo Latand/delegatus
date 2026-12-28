@@ -148,6 +148,8 @@ export type AccountOption = {
   /** Public endpoint configuration; the provider token never reaches this type. */
   provider?: { baseUrl: string; model: string; smallFastModel: string | null; customHeaderNames?: string[] };
   authPresent: boolean;
+  /** Codex has a credential, but launches require a ChatGPT subscription login. */
+  codexApiKey?: boolean;
   /** The current reset-aware selector's unpinned choice for this panel context. */
   nextChosen?: boolean;
   authHealth?: AccountAuthHealth;

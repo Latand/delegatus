@@ -107,8 +107,9 @@ import {
   type OutboxEntry,
   type OutboxState,
 } from "./conversation/outbox";
+import { appendComposerDraft, COMPOSE_EVENT, draftKey } from "./conversation/composerDraft";
 import { failureReasonKey, UNCONFIRMED_RECEIPT_PREFIX } from "./conversation/messageRow";
-import { publishMessageRowRecovery } from "./conversation/rowRecovery";
+import { publishMessageRowRecovery, type RetryProof } from "./conversation/rowRecovery";
 import { useRenderedMessageRows } from "./conversation/renderedRows";
 import { publishUnconfirmedDeliveries, useUnconfirmedDeliveriesPainted, type UnconfirmedDelivery } from "./conversation/unconfirmedDeliveries";
 import { UnconfirmedCounter } from "./conversation/UnconfirmedCounter";
@@ -676,7 +677,7 @@ export function RuntimeComposerReceipts({
      key comes first), Re-check where it offers Re-check, Discard held while
      a hand-over runs. The feed calls forwarders that read the latest
      handlers, so a published row never acts on a stale receipt. */
-  const feedHandlers = useRef(new Map<string, { retry: () => void; discard: () => void }>());
+  const feedHandlers = useRef(new Map<string, { retry: () => void; retryLost: () => void; discard: () => void }>());
   const feedItems: UnconfirmedDelivery[] = feedCandidates.map((receipt) => {
     const id = receipt.operationId;
     const offered = uncertainControlsOffered(receipt);
@@ -694,6 +695,8 @@ export function RuntimeComposerReceipts({
         disabled: actionsDisabled,
         run: () => feedHandlers.current.get(id)?.retry(),
       } : null,
+      retryLost: offered && !id.startsWith(UNCONFIRMED_RECEIPT_PREFIX)
+        ? () => feedHandlers.current.get(id)?.retryLost() : undefined,
       discard: offered && onDiscard ? {
         disabled: actionsDisabled || handover,
         reason: handover ? t("composer.deliveryDiscardHandover") : null,
@@ -705,6 +708,7 @@ export function RuntimeComposerReceipts({
   useLayoutEffect(() => {
     feedHandlers.current = new Map(feedCandidates.map((receipt) => [receipt.operationId, {
       retry: () => (alternateRetry(receipt) ? onRetry(receipt, "uncertain") : onRecheck?.(receipt)),
+      retryLost: () => onRetry(receipt),
       discard: () => onDiscard?.(receipt),
     }]));
   });
@@ -1849,9 +1853,6 @@ interface QueueHandOffSnapshot {
   files: PendingFile[];
 }
 
-const draftKey = (id: string) => "llvDraft:" + id;
-const COMPOSE_EVENT = "llv-compose-draft";
-
 
 /** Links a transcript path to the identity whose sessionStorage records hold
     that conversation's composer state, so an id rotation can find them. */
@@ -2000,12 +2001,7 @@ function settleStoredParallelDraft(id: string, claim: DraftClaim | null, images:
   window.dispatchEvent(new CustomEvent(COMPOSE_EVENT, { detail: { path: id, settledImageIds: images.flatMap((image) => image.id ? [image.id] : []) } }));
 }
 
-export function appendComposerDraft(id: string, text: string) {
-  const key = draftKey(id);
-  const prev = sessionStorage.getItem(key) ?? "";
-  sessionStorage.setItem(key, prev.trim() ? prev.replace(/\s*$/, "") + "\n\n" + text : text);
-  window.dispatchEvent(new CustomEvent(COMPOSE_EVENT, { detail: { path: id } }));
-}
+export { appendComposerDraft };
 
 /** Return an unsent row without duplicating its retained parallel draft. */
 export function restoreOutboxDraft(id: string, entry: OutboxEntry): void {
@@ -2713,7 +2709,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   const rowRecovery = useRef<{
     check?: (key: string) => void;
     interruptQueue?: (turn: string) => Promise<void>;
-    retryOperation?: (key: string) => void;
+    retryOperation?: (key: string, proof?: RetryProof) => void;
     discard?: (key: string) => void;
     editContext?: (key: string) => void;
     takeBack?: (key: string) => void;
@@ -2721,7 +2717,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   useEffect(() => publishMessageRowRecovery(cardId, {
     check: (key) => rowRecovery.current.check?.(key),
     interruptQueue: interruptibleTurn ? async () => rowRecovery.current.interruptQueue?.(interruptibleTurn) : undefined,
-    retryOperation: (key) => rowRecovery.current.retryOperation?.(key),
+    retryOperation: (key, proof) => rowRecovery.current.retryOperation?.(key, proof),
     discard: (key) => rowRecovery.current.discard?.(key),
     editContext: (key) => rowRecovery.current.editContext?.(key),
     takeBack: (key) => rowRecovery.current.takeBack?.(key),
@@ -3814,7 +3810,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     return true;
   };
 
-  const queueSubmit = (overrideText?: string, options?: { preserveDraft?: boolean; policy?: "steer-if-active"; idleParallelFallback?: { images: PendingImage[]; chips: ReturnType<typeof readTaskChips>; claim: DraftClaim } }) => {
+  const queueSubmit = (overrideText?: string, options?: { replaceUnclaimed?: string; preserveDraft?: boolean; policy?: "steer-if-active"; idleParallelFallback?: { images: PendingImage[]; chips: ReturnType<typeof readTaskChips>; claim: DraftClaim } }) => {
     if (parallelRequests.has(cardId) || composerSubmissionSaving(cardId)) return;
     const preserveDraft = options?.preserveDraft ?? false;
     /* The tray is read before a retained fallback may be retried: that retry is
@@ -3984,6 +3980,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
        then the tray holds the only copy of their bytes. */
     const releaseComposer = () => {
       if (payloadOwner.current !== cardId) return;
+      if (options?.replaceUnclaimed) clearParkedOutbox(cardId, options.replaceUnclaimed);
       if (!preserveDraft) {
         releaseWords();
         attachments.settleDelivered(requestedImages, requestedFiles);
@@ -5260,9 +5257,19 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         readOperationBack({ operationId, idempotencyKey: original.idempotencyKey, original }, true);
       }
     },
-    retryOperation: (key) => {
+    retryOperation: (key, proof) => {
+      const provenOperation = proof?.operationId;
+      if (proof?.unclaimed) {
+        // The reservation expired before a journal operation existed. Only
+        // a person can submit the intact text as a new message.
+        const entry = readOutbox(cardId).find(candidate => candidate.id === key);
+        if (entry?.state === "failed" && !entry.deliveryUncertain && entry.deliveryReceipt?.resend === "safe"
+          && entry.deliveryReceipt.operationId === provenOperation && !entry.images && !entry.files && !entry.selectedContext)
+          queueSubmit(entry.text, { replaceUnclaimed: key, preserveDraft: true, policy: entry.policy });
+        return;
+      }
       const row = payloadRows.find((candidate) => candidate.ref.key === key);
-      if (row) {
+      if (row && (!provenOperation || row.retry === "operation" && row.operationId === provenOperation)) {
         void retryAdmittedPayload(row, key);
         return;
       }
@@ -5271,6 +5278,16 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         candidate.operationId === entry?.deliveryReceipt?.operationId)
         ?? entry?.deliveryReceipt
         ?? displayedRuntimeReceipts.find((candidate) => candidate.idempotencyKey === key);
+      // The keyed proof can be newer than the browser's last receipt.
+      // Retry the journal's own payload only while the row still owns it.
+      if (provenOperation) {
+        if (!entry || (entry.operationId ?? entry.deliveryReceipt?.operationId) !== provenOperation) return;
+        void retryRuntimeReceipt(receipt?.operationId === provenOperation ? receipt : {
+          conversationId: cardId, operationId: provenOperation, idempotencyKey: key,
+          kind: "send", status: "failed", revision: 0, at: new Date(entry.at).toISOString(),
+        });
+        return;
+      }
       if (receipt && entry?.state === "failed" && receipt.status === "failed") {
         void retryRuntimeReceipt(receipt, receiptHasUnknownFate(receipt) ? "uncertain" : undefined);
       }
@@ -5926,6 +5943,13 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      and the reason is shown. Quick-ack and the menu's own actions call their
      own path and keep their meaning in both modes. */
   const submitDraft = (overrideText?: string) => {
+    // A previous operation can still own the draft when the final words
+    // arrive. Retrying its sealed payload would omit those new words.
+    if (overrideText !== undefined && (composerSubmissionSaving(cardId) || parallelRequests.has(cardId)
+      || (!contextShown && retainedParallelFallback(overrideText)))) {
+      setStatus({ kind: "err", text: t("composer.previousSend") });
+      return;
+    }
     if (contextShown) {
       if (contextBlocked) {
         setStatus({ kind: "err", text: t("composer.context.blocked") });

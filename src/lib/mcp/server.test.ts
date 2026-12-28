@@ -2139,6 +2139,7 @@ describe("MCP tool service", () => {
         "conversation_deliverability",
         "conversation_messages",
         "deploy_exact_sha",
+        "close_deployment_work",
         "get_pipeline",
         "board_snapshot",
         "list_pipelines",

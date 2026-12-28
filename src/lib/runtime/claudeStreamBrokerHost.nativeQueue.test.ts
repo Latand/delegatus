@@ -343,6 +343,26 @@ const admittedVersion = binary && process.env.LLV_CLAUDE_NATIVE_CANDIDATE === "1
 // damaged image with a text notice before the request reaches the API.
 const fixturePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mM4YaMBAAL8AS3Bfun7AAAAAElFTkSuQmCC";
 
+// The controller schedules another pass when the broker finishes a write.
+// These isolated queues have no controller. Honour only wakes they requested,
+// so the next input still depends on the real broker's admission signal.
+function nativeQueueWakes() {
+  let pending = false;
+  return {
+    retrySoon: () => { pending = true; },
+    async until(ready: () => boolean, queue?: StructuredDeliveryQueue) {
+      for (let i = 0; i < 1200 && !ready(); i++) {
+        if (queue && pending) {
+          pending = false;
+          await queue.drain();
+        }
+        await Bun.sleep(25);
+      }
+      expect(ready()).toBe(true);
+    },
+  };
+}
+
 // Preserve the boundary review's real broker/queue/journal/CLI probes here.
 // The fault changes only the second result's plural membership.
 test.skipIf(!binary).each(["reported", "omitted"] as const)("combined B/C boundary ends running ownership (membership: %s)", async membership => {
@@ -376,10 +396,7 @@ test.skipIf(!binary).each(["reported", "omitted"] as const)("combined B/C bounda
     ].join(""), { headers: { "content-type": "text/event-stream" } });
   } });
   let host: ClaudeStreamBrokerHost | undefined;
-  const until = async (check: () => boolean) => {
-    for (let i = 0; i < 1200 && !check(); i++) await Bun.sleep(25);
-    expect(check()).toBe(true);
-  };
+  const { until, retrySoon } = nativeQueueWakes();
   try {
     host = await ClaudeStreamBrokerHost.start({ cwd: directory, binary, nativeQueuedSend: true, tools: [],
       permissionMode: "bypassPermissions", model: "fixture-model", requestTimeoutMs: 10_000,
@@ -428,12 +445,12 @@ test.skipIf(!binary).each(["reported", "omitted"] as const)("combined B/C bounda
     const queue = new StructuredDeliveryQueue({ effects: async (kinds, after) => journal.effectBatch(100, kinds, after),
       status: async id => journal.operationResult(id)?.receipt ?? null, hostClaim: async () => "fixture-owner",
       transition: async (...args) => { journal.transitionOperation(...args); },
-    }, () => host!, undefined, undefined, undefined, undefined, undefined, undefined, { passBudgetMs: 20 });
+    }, () => host!, undefined, retrySoon, undefined, undefined, undefined, undefined, { passBudgetMs: 20 });
     const command = (id: string) => ({ kind: "send" as const, operationId: id, idempotencyKey: id,
       conversationId, text: `fixture ${id}`, policy: "queue" as const });
     journal.executeOperation(command("A")); await queue.drain(); await until(() => requests === 1);
     for (const id of ["B", "C"]) journal.executeOperation(command(id));
-    await queue.drain(); await until(() => wire.filter(frame => frame.type === "user").length === 3);
+    await queue.drain(); await until(() => wire.filter(frame => frame.type === "user").length === 3, queue);
     // Written to the pipe is not yet read by the CLI, which would rightly end B in
     // a batch of its own. It reads stdin in order, so this reply proves it has C.
     engine!.stdin!.write(JSON.stringify({ type: "control_request", request_id: "fixture-read-fence", request: { subtype: "mcp_status" } }) + "\n");
@@ -631,10 +648,7 @@ test.skipIf(!binary).each([
       ].join(""), { headers: { "content-type": "text/event-stream" } });
     } });
     let host: ClaudeStreamBrokerHost | null = null;
-    const wait = async (done: () => boolean) => {
-      for (let i = 0; i < 1200 && !done(); i++) await Bun.sleep(25);
-      expect(done()).toBe(true);
-    };
+    const { until: wait, retrySoon } = nativeQueueWakes();
     const driveUntilReceipt = async (deliveryQueue: StructuredDeliveryQueue, operationId: string,
       expected: "delivered" | "interrupted" | "answered") => {
       for (let attempt = 0; attempt < 1200; attempt++) {
@@ -762,7 +776,7 @@ test.skipIf(!binary).each([
         handoffHeld: () => handoff,
         ...{ coalescesConversation: () => mode.startsWith("seat-inbox"), bindDeliveryBatch: async () => true },
         transition: async (...args) => { journal.transitionOperation(...args); },
-      }, () => host, undefined, undefined, undefined, undefined, undefined, undefined, { passBudgetMs: 20 });
+      }, () => host, undefined, retrySoon, undefined, undefined, undefined, undefined, { passBudgetMs: 20 });
       let queue = newQueue();
       if (mode.includes("review-")) {
         const command = (id: string) => ({ kind: "send" as const, operationId: id, idempotencyKey: id,
@@ -822,7 +836,7 @@ test.skipIf(!binary).each([
           const pending = [command("enabled-first", true), command("enabled-second"), command("enabled-overflow")];
           pending.forEach(input => journal.executeOperation(input));
           await queue.drain();
-          await wait(() => wireInputs.filter(frame => frame.type === "user").length === 3);
+          await wait(() => wireInputs.filter(frame => frame.type === "user").length === 3, queue);
           await wait(() => journal.operationResult(pending[2]!.operationId)?.receipt.status === "queued");
           expect(pending.map(input => journal.operationResult(input.operationId)?.receipt.status)).toEqual(["delivering", "delivering", "queued"]);
           expect(ledger.load(host.identity.sessionId)).toHaveLength(3);
@@ -1192,10 +1206,7 @@ test.skipIf(!binary).each(["legacy", "contained", "contained-seat", "native", "n
     ].join(""), { headers: { "content-type": "text/event-stream" } });
   } });
   let host: ClaudeStreamBrokerHost | null = null;
-  const wait = async (done: () => boolean) => {
-    for (let i = 0; i < 1200 && !done(); i++) await Bun.sleep(25);
-    expect(done()).toBe(true);
-  };
+  const { until: wait, retrySoon } = nativeQueueWakes();
   try {
     host = await ClaudeStreamBrokerHost.start({ binary, cwd: directory, nativeQueuedSend: enabled,
       ...(transcript ? { claudeProjectsDir: path.join(config, "projects") } : {}),
@@ -1260,7 +1271,7 @@ test.skipIf(!binary).each(["legacy", "contained", "contained-seat", "native", "n
       hostClaim: async () => "fixture-owner",
       coalescesConversation: () => seat, bindDeliveryBatch: async () => true,
       transition: async (...args) => { journal.transitionOperation(...args); },
-    }, () => host, undefined, undefined, undefined, undefined, undefined, undefined, { passBudgetMs: 20 });
+    }, () => host, undefined, retrySoon, undefined, undefined, undefined, undefined, { passBudgetMs: 20 });
     // What the composer's Send posts when the operator picks no policy.
     const send = (id: string) => {
       const command = { kind: "send" as const, operationId: id, idempotencyKey: id, conversationId, text: `fixture ${id}`,
@@ -1285,7 +1296,7 @@ test.skipIf(!binary).each(["legacy", "contained", "contained-seat", "native", "n
       text: input.text, images: input.images, receipt: journal.operationResult(input.operationId)!.receipt,
     })) });
     const delivery = queue.drain();
-    await wait(() => wireInputs.filter(frame => frame.type === "user").length === (containedSeat ? 1 : enabled && (!seat || adjacent) ? 3 : 2));
+    await wait(() => wireInputs.filter(frame => frame.type === "user").length === (containedSeat ? 1 : enabled && (!seat || adjacent) ? 3 : 2), queue);
     observe("waiting");
     fs.writeFileSync(path.join(directory, "tool-release"), "");
     await delivery;
@@ -1409,7 +1420,7 @@ test.skipIf(!binary).each(["legacy", "contained", "contained-seat", "native", "n
       const laterFirst = send("native-second-extra-context");
       if (adjacent) { await queue.drain(); await wait(() => wireInputs.filter(frame => frame.type === "user").length === previousWrites + 2); }
       const laterSecond = send("native-second-quick-follow-up"); await queue.drain();
-      await wait(() => wireInputs.filter(frame => frame.type === "user").length === previousWrites + (seat && !adjacent ? 2 : 3));
+      await wait(() => wireInputs.filter(frame => frame.type === "user").length === previousWrites + (seat && !adjacent ? 2 : 3), queue);
       fs.writeFileSync(path.join(directory, "tool-release"), "");
       await wait(() => journal.operationResult(laterSecond.operationId)?.receipt.status === "delivered");
       await wait(() => ledger.load(host!.identity.sessionId).every(row => row.nativeResult));

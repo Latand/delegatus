@@ -63,6 +63,10 @@ function classifyGitProbe(result: ExecResult): ProbeOutcome {
   const stdout = result.stdout.trim();
   if (result.code === 0 && stdout) return { value: stdout };
   const detail = (result.stderr || result.stdout || "").trim();
+  if (/detected dubious ownership in repository/i.test(result.stderr)) {
+    // Git suggests a global exception that the isolated discovery probe never reads.
+    return { failCode: "probe_failed", detail: "Git detected dubious ownership. This check ignores global Git settings. Open a clone owned by your user in your home folder." };
+  }
   if (result.code !== null && result.code !== 0 && NOT_A_REPO_RE.test(result.stderr)) {
     return { failCode: "not_git", detail: detail || "not a git repository" };
   }

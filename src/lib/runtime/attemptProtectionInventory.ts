@@ -1,21 +1,17 @@
 import fs from "node:fs";
 import path from "node:path";
-import { createHash } from "node:crypto";
 import type { Database } from "bun:sqlite";
-import { statePath } from "../configDir";
+import { ATTEMPT_PROTECTION_INDEXES, initializeRetentionSchema } from "./retentionSchema";
+import { attemptProtectionExists, attemptProtectionFile, forgetAttemptProtection } from "./attemptProtectionFiles";
+
+export { forgetAttemptProtection };
 
 export type ProtectionMarker = { version: string; content?: Buffer };
-const inventoryRoot = (original: string) => statePath("attempt-protection", createHash("sha256").update(original).digest("hex"));
-const filename = (directory: string, original = directory) => path.join(inventoryRoot(original), directory === original ? "root.sqlite" : "quarantine.sqlite");
 const openInventory = (file: string, readonly = false): Database => {
   const sqlite = process.getBuiltinModule?.("bun:sqlite") as typeof import("bun:sqlite") | undefined;
   if (!sqlite) throw new Error("Attempt protection inventory requires Bun");
   return new sqlite.Database(file, readonly ? { readonly: true } : { create: true });
 };
-export function forgetAttemptProtection(directory: string, original = directory) {
-  if (directory === original) fs.rmSync(inventoryRoot(original), { recursive: true, force: true });
-  else fs.rmSync(filename(directory, original), { force: true });
-}
 
 /** Durable traversal work, never deletion authority. Completed rows are
  * revalidated under the ordinary mutation fence before any unlink. Each
@@ -23,15 +19,18 @@ export function forgetAttemptProtection(directory: string, original = directory)
  * can repeat that directory without losing its already completed siblings. */
 export class AttemptProtectionInventory {
   private db: Database;
-  static exists(directory: string, original = directory) { return fs.existsSync(filename(directory, original)); }
+  static exists = attemptProtectionExists;
   constructor(private directory: string, version: string, private original = directory, checkBudget: () => void = () => {}) {
     this.admitted(directory);
-    const file = filename(directory, original), binding = JSON.stringify([directory, version]);
+    const file = attemptProtectionFile(directory, original), binding = JSON.stringify([directory, version]);
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     this.db = openInventory(file);
     fs.chmodSync(file, 0o600);
-    this.db.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-2048; CREATE TABLE IF NOT EXISTS binding(version TEXT); CREATE TABLE IF NOT EXISTS directories(file TEXT PRIMARY KEY, version TEXT, readable INTEGER); CREATE TABLE IF NOT EXISTS markers(file TEXT PRIMARY KEY, version TEXT NOT NULL, content BLOB); CREATE INDEX IF NOT EXISTS pending ON directories(file) WHERE version IS NULL");
-    this.db.exec("CREATE TABLE IF NOT EXISTS listings(file TEXT PRIMARY KEY, version TEXT NOT NULL, cursor TEXT NOT NULL)");
+    this.db.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-2048");
+    initializeRetentionSchema(this.db, `CREATE TABLE IF NOT EXISTS binding(version TEXT);
+      CREATE TABLE IF NOT EXISTS directories(file TEXT PRIMARY KEY, version TEXT, readable INTEGER);
+      CREATE TABLE IF NOT EXISTS markers(file TEXT PRIMARY KEY, version TEXT NOT NULL, content BLOB);
+      CREATE TABLE IF NOT EXISTS listings(file TEXT PRIMARY KEY, version TEXT NOT NULL, cursor TEXT NOT NULL)`, ATTEMPT_PROTECTION_INDEXES);
     const old = this.db.query<{ version: string }, []>("SELECT version FROM binding").get();
     if (old?.version !== binding) this.db.transaction(() => {
       this.db.exec("DELETE FROM directories; DELETE FROM markers; DELETE FROM listings; DELETE FROM binding");
@@ -48,7 +47,7 @@ export class AttemptProtectionInventory {
    * Traversal never restarts merely because the quarantine has a fresh name. */
   private rebase(original: string, version: string, checkBudget: () => void) {
     if (!AttemptProtectionInventory.exists(original)) return;
-    const source = openInventory(filename(original), true);
+    const source = openInventory(attemptProtectionFile(original), true);
     try {
       if (source.query("SELECT 1 FROM directories WHERE version IS NULL LIMIT 1").get()) return;
       const root = source.query<{ version: string }, [string]>("SELECT version FROM directories WHERE file=?").get(original);

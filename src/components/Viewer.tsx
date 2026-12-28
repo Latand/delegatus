@@ -1,7 +1,7 @@
 "use client";
 
 import { Folders, X } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
+import { startTransition, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
 
 import { catalogPositions, firstFileAtPath, formatConversationHash, isArchivedPredecessor, parseConversationHash, resolveConversationTarget, withoutArchivedPredecessors, type ConversationHash } from "@/lib/accounts/identity";
 import { navigateToFragment, NOTIFICATION_OPEN_MESSAGE, setFragmentNavigator } from "@/lib/navigation/fragmentNavigation";
@@ -26,7 +26,7 @@ import { OVERVIEW_CONTEXT, OVERVIEW_SLICE, viewBus } from "@/hooks/viewPresenceB
 import { projectDisplayName, projectTitle } from "@/lib/displayNames";
 import { cachedProjectName, rememberProjectNames } from "@/lib/client/projectNameCache";
 import { canonicalClientProject } from "@/lib/projects/clientAliases";
-import { syncOperatorLocale, useLocale } from "@/lib/i18n";
+import { syncOperatorLocale, useLanguage, useLocale } from "@/lib/i18n";
 import type { AttentionNotice } from "@/lib/attention/types";
 import type { FileEntry } from "@/lib/types";
 
@@ -39,6 +39,10 @@ import type { PrototypeReviewNotice } from "@/lib/prototypeReview/types";
 import { useDismissalOverlay, usePrototypeDismissalOverlay } from "./attention/dismissalOverlay";
 import { useDoneItems, useDoneItemsLoaded } from "./attention/doneItems";
 import { clearNotice, markNoticesSeen, usePhoneNotices } from "./attention/phoneNotices";
+import { openConversationView } from "./onDemand/conversation";
+import { readPlace } from "./mobile/phoneKanbanPlace";
+import { parseTimelinePreference, timelineStorageKey } from "./kanban/boardTimelineStore";
+import { openingColumn } from "./mobile/openingColumn";
 import { BootShell } from "./BootShell";
 import { AttentionIsland } from "./attention/AttentionIsland";
 import { AttentionToast } from "./attention/AttentionToast";
@@ -48,7 +52,6 @@ import { openCaptionTarget as openCaptionTargetIn } from "@/lib/audio/captionNav
 import { attentionEntryProject, prepareNeedsYouQueue, laneFocusId, laneFocusPath, needsYouHolds, type MobileAttentionEntry } from "./attention/attentionQueue";
 import { LegatusNeedsSheet, MobileNoticesSheet, type MobileNoticeRow } from "./legatus/LegatusNeedsSheet";
 import { LegatusScreen } from "./legatus/LegatusScreen";
-import { requestNewAgent } from "./legatus/newAgentRequest";
 import type { RailSystemRows } from "./legatus/railSystem";
 import { SeatRecoveryAlarm } from "./orchestrator/SeatRecoveryAlarm";
 import { seatRecoveryLost } from "./orchestrator/seatState";
@@ -62,21 +65,20 @@ import { roleNameById } from "./builderCopy";
 import { purgeLegacyOperatorCredential } from "./operatorCredential";
 import { ArtifactPreviewHost } from "./preview/ArtifactPreviewHost";
 import { ConversationTaskContext, useConversationTaskIndex } from "./feed/fileGrant";
-import { OnboardingHost } from "./onboarding/OnboardingDialog";
+import { OnboardingHost } from "./onboarding/OnboardingHost";
 import { OnboardingWalk } from "./onboarding/OnboardingWalk";
 import { publishBlockerNames, useWantedBlockerNames } from "./selfUpdate/blockerNames";
 import { useSelfUpdateFeed } from "./selfUpdate/useSelfUpdateFeed";
 import { openSelfUpdate } from "./selfUpdate/openSelfUpdate";
-import { SelfUpdateHost } from "./selfUpdate/SelfUpdateDialog";
+import { SelfUpdateHost } from "./selfUpdate/SelfUpdateHost";
 import { useDrainDecisionsLeaving } from "./selfUpdate/AutoDrainDecision";
-import { SettingsWindowHost } from "./settings/SettingsWindow";
+import { LateSettingsWindow } from "./settings/LateSettingsWindow";
 import { TelemetrySettingsHost } from "./telemetry/TelemetrySettings";
-import { LearnedRulesWindowHost } from "./roleMemory/LearnedRules";
-import { LinkedSettingsHost } from "./links/LinkedSettingsDialog";
-import { ExternalRelaySettingsHost } from "./externalRelay/ExternalRelaySettingsDialog";
-import { VoiceBridgeRelayHost } from "./voice/VoiceBridgeRelayHost";
+import { LearnedRulesWindowHost } from "./roleMemory/rulesEntry";
+import { LinkedSettingsHost } from "./links/LinkedSettingsHost";
+import { ExternalRelaySettingsHost } from "./externalRelay/ExternalRelaySettingsHost";
+import { LateCallHosts } from "./voice/LateCallHosts";
 import { VoiceComposerHost } from "./voice/VoiceComposerHost";
-import { VoicePipHost } from "./voice/VoicePipHost";
 import { VoiceCompanionHost } from "./voiceCompanion/VoiceCompanionHost";
 import { focusHandoffBus } from "./attention/focusHandoffBus";
 import { expandKanbanSeat } from "./kanban/kanbanSeatStore";
@@ -96,10 +98,10 @@ import { BarIslandProvider, BarNeedsFilterProvider, BoardPaneProvider, type BarN
 import { GlobalSearch, transcriptFocusHash } from "./search/GlobalSearch";
 import { ProjectDashboard, queueColumnOpen, TASK_FOCUS_EVENT } from "./ProjectDashboard";
 import { TaskToastHost } from "./tasks/taskToast";
-import { buildProjectSummaries, isChildConversation, OVERVIEW, projectKey, railProjectOrder } from "./projectModel";
+import { isChildConversation, OVERVIEW, projectKey } from "./projectModel";
 import { readFleet } from "./navigation/fleet";
 import type { OverviewTarget } from "./navigation/useOverviewWork";
-import { NewAgentHost } from "./navigation/NewAgentWindow";
+import { NewAgentHost } from "./newAgent/NewAgentHost";
 import { Sidebar } from "./navigation/Sidebar";
 import { SidebarRestoreContext } from "./navigation/SidebarRestore";
 import { SIDEBAR_HIDDEN_STORAGE_KEY, useStoredChoice } from "./navigation/storedChoice";
@@ -255,16 +257,6 @@ const LEGATUS_ENTRY = "llvLegatus";
     put lands the tab back on the silent default view this fix exists to kill. */
 const UNKNOWN_FRAGMENT_NOTICE_MS = 6_000;
 
-const noSubscription = () => () => {};
-
-/* Client-mount gate for everything that reads the browser (#2071, D1). The
-   server and the hydration render agree on `false` and draw the boot shell;
-   the client re-renders with `true` right after hydrating and mounts the app,
-   whose state then starts from the hash and storage instead of from a guess. */
-function useMounted(): boolean {
-  return useSyncExternalStore(noSubscription, () => true, () => false);
-}
-
 /** The storage the first frame reads, or null in private mode. */
 function readStored(key: string): string | null {
   try {
@@ -275,10 +267,18 @@ function readStored(key: string): string | null {
 }
 
 
+/* Client-mount gate for everything that reads the browser (#2071, D1). The
+   server and the hydration render agree on "not ready" and draw the boot shell;
+   the client mounts the app once the reader's language is here, and its state
+   then starts from the hash and storage instead of from a guess. */
 export function Viewer() {
   useState(holdOwnerReads);
   useTeamLoaded();
-  return useMounted() ? <ViewerApp /> : <BootShell />;
+  const { ready } = useLanguage();
+  const mobile = useIsMobile();
+  // Give React a chance to yield between the shell, dashboard and columns.
+  const mounted = useDeferredValue(ready, mobile ? false : ready);
+  return ready && (!mobile || mounted) ? <ViewerApp /> : <BootShell />;
 }
 
 type ConversationIntent = ConversationHash & { fromNotice?: boolean };
@@ -352,8 +352,6 @@ function ViewerApp() {
      (docs/design/needs-attention.md §5). */
   const { files: allFiles, pipelines } = useDismissalOverlay(polledFiles, polledPipelines);
   const tasks = usePrototypeDismissalOverlay(polledTasks);
-  /* Which task holds each conversation: a feed reads its files for it. */
-  const conversationTasks = useConversationTaskIndex(tasks, pipelines);
   /* Whether the server answers (#2071 D7): one reading for every surface, from
      the files streak above and the runtime stream; no request of its own. */
   const reach = useDerivedServerReach({ catalogFailures, failingSince, lastSuccessAt });
@@ -515,6 +513,20 @@ function ViewerApp() {
     const selected = selectDashboard(files);
     return selected;
   }, [files, dashboardProject, selectDashboard]);
+  // The saved board can open before the early links arrive, or offline.
+  // Never wait for those links or apply a later answer to a drawn column.
+  const [whole, setWhole] = useState(!isMobile);
+  const opening = useMemo(() => {
+    if (whole || !isMobile || !restored || !cached || loaded || phoneTopKey !== "board" || dashboardProject === OVERVIEW) return null;
+    if (location.hash && !/^#p=[^&]+$/.test(location.hash)) return null;
+    if (parseTimelinePreference(readStored(timelineStorageKey(dashboardProject))).view === "timeline") return null;
+    return openingColumn(dashboardProject, readPlace(dashboardProject), tasks, pipelines, dashboardFiles);
+  }, [whole, isMobile, restored, cached, loaded, phoneTopKey, dashboardProject, tasks, pipelines, dashboardFiles]);
+  if (!whole && restored && cached && !opening) setWhole(true);
+  const finishOpening = useCallback(() => startTransition(() => setWhole(true)), []);
+  // No conversation is on screen yet. Build the feed's file grants with
+  // the full board, or immediately if a tap opens a conversation.
+  const conversationTasks = useConversationTaskIndex(opening ? [] : tasks, opening ? [] : pipelines);
   /* Every certified answer refreshes the names this browser remembers, so
      the next cold start names the project before its first answer (#2071). */
   useEffect(() => {
@@ -685,6 +697,7 @@ function ViewerApp() {
       setStaleFocusNotice(false);
       const next = readHash();
       if (next.filePath || next.conversationId) {
+        openConversationView();
         dispatchCatalogPin({ kind: "release" });
         setFocusRequest(null);
         setPendingHash(next);
@@ -1043,6 +1056,7 @@ function ViewerApp() {
      screen it left. */
   const openFile = useCallback(
     (file: FileEntry) => {
+      openConversationView();
       const key = projectKey(file);
       /* An agent's conversation opened from its stage writes no entry of its
          own: the one the tab stands on takes its name before it is left. The
@@ -1350,22 +1364,22 @@ function ViewerApp() {
   const legatusProject = legatus.read?.seat ? legatus.read.project : null;
   const legatusTick = useSeatTickSettings(legatusProject ?? "", isMobile && legatusProject !== null, "summary");
   const legatusTone = legatusProject ? seatTickReading({ answer: legatusTick.answer, failed: legatusTick.failed }, clock * 1000, t).tone : null;
-  /* New agent. The desktop opens the launch window over whatever is on screen;
-     the phone goes to its board's draft, on the project on screen or else the
-     first in its sheet's order. */
-  const [newAgentOpen, setNewAgentOpen] = useState(false);
-  const closeNewAgent = useCallback(() => setNewAgentOpen(false), []);
+  /* New agent opens its own window over whatever is on screen; on the phone it
+     is a screen of the stack, which can wait under another one. */
+  const [newAgentAsked, setNewAgentAsked] = useState(0);
+  const [newAgentWindow, setNewAgentWindow] = useState(false);
+  const newAgentStacked = useSyncExternalStore(mobileNav.subscribe, () => mobileNav.getState().stack.some(({ kind }) => kind === "new-agent"), () => false);
+  const newAgentScreen = isMobile && phoneTopKey === "new-agent";
+  const newAgentOpen = isMobile ? newAgentStacked : newAgentWindow;
+  const closeNewAgent = useCallback(() => {
+    if (phoneRef.current.mobile) mobileNav.back();
+    else setNewAgentWindow(false);
+  }, [mobileNav]);
   const newAgent = useCallback(() => {
-    if (!isMobile) {
-      setNewAgentOpen(true);
-      return;
-    }
-    const target = project !== OVERVIEW ? project
-      : railProjectOrder(buildProjectSummaries(files, clock, workflows, projectCatalog, pipelines, projectDisplayNames, fleet.formsByProject, fleet.workingByProject), crownedProjects, archivedProjects)[0];
-    if (!target) return;
-    requestNewAgent();
-    selectProject(target);
-  }, [isMobile, project, files, clock, workflows, projectCatalog, pipelines, projectDisplayNames, fleet, crownedProjects, archivedProjects, selectProject]);
+    setNewAgentAsked((count) => count + 1);
+    if (!phoneRef.current.mobile) setNewAgentWindow(true);
+    else if (topScreen(mobileNav.getState()).kind !== "new-agent") mobileNav.push({ kind: "new-agent" });
+  }, [mobileNav]);
   const legatusShown = legatusOpen && project === OVERVIEW;
   /* Legatus's own recovery alarm, on every project board (desktop and phone):
      its silence must be seen from wherever the operator works, not only from
@@ -2127,7 +2141,7 @@ function ViewerApp() {
             </div>
           );
         }}>
-        {relayIdOfChatsProject(project) && !liftedProject ? (
+        {newAgentScreen ? null : relayIdOfChatsProject(project) && !liftedProject ? (
           <RelayChatsView relayId={relayIdOfChatsProject(project)!} payload={relayChats} mobileShell={mobileShell} />
         ) : project === OVERVIEW && !liftedProject && legatusOpen ? (
           <LegatusScreen
@@ -2174,6 +2188,8 @@ function ViewerApp() {
           />
         ) : (
           <ProjectDashboard
+            onFirstScreen={opening ? finishOpening : undefined}
+            opening={opening}
             files={dashboardFiles}
             flows={flows}
             pipelines={pipelines}
@@ -2213,6 +2229,24 @@ function ViewerApp() {
         </BarNeedsFilterProvider>
         </BoardPaneProvider>
         </SidebarRestoreContext>
+        <NewAgentHost
+          request={newAgentAsked}
+          open={newAgentOpen}
+          covered={isMobile && !newAgentScreen}
+          phone={isMobile}
+          mobileShell={mobileShell}
+          onClose={closeNewAgent}
+          files={files}
+          now={clock}
+          projectCatalog={railCatalog}
+          projectDisplayNames={projectDisplayNames}
+          pipelines={pipelines}
+          workflows={workflows}
+          projectCwds={projectCwds}
+          fleet={fleet}
+          archivedProjects={archivedProjects}
+          crownedProjects={crownedProjects}
+        />
         <StateWritesAlert storage={systemHealth.storage} />
         {/* A pasted link still looking for its conversation says so. It is a strip in
             the column's flow under the board, as the storage alert is, so the board
@@ -2273,36 +2307,18 @@ function ViewerApp() {
       {!member && <SelfUpdateHost />}
       <LinkedSettingsHost />
       {!member && <TelemetrySettingsHost />}
-      {isMobile ? null : (
-        <NewAgentHost
-          open={newAgentOpen}
-          onClose={closeNewAgent}
-          onLaunched={openFile}
-          files={files}
-          now={clock}
-          projectCatalog={railCatalog}
-          projectDisplayNames={projectDisplayNames}
-          pipelines={pipelines}
-          workflows={workflows}
-          projectCwds={projectCwds}
-          fleet={fleet}
-          archivedProjects={archivedProjects}
-          crownedProjects={crownedProjects}
-        />
-      )}
       {/* The one Settings window: the header menu's Settings, «Open Keys» and the install notice open it. */}
-      <SettingsWindowHost project={project === OVERVIEW ? null : project} />
+      <LateSettingsWindow project={project === OVERVIEW ? null : project} />
       {/* Role memory's rules window, opened from the board's ⋯ and from a stage report's rule line. */}
       <LearnedRulesWindowHost projectNames={projectDisplayNames} />
       <ExternalRelaySettingsHost />
       {/* #691: the ONE voice conversation panel, portalled into the card's dock
           slot or the floating PiP window. Mounted here rather than in the card
           because the card unmounts on board navigation while the call keeps
-          running. Renders nothing until a call starts. */}
-      <VoicePipHost mobile={isMobile} />
-      {/* #691 §4: the manager→call report relay, on its own mount because its
-          lifetime is the call's, never the floating window's. */}
-      <VoiceBridgeRelayHost />
+          running. With it, #691 §4: the manager→call report relay, on its own
+          mount because its lifetime is the call's, never the floating window's.
+          Neither is downloaded before a call starts. */}
+      <LateCallHosts mobile={isMobile} />
       {/* #691 hoist: the owner of every conversation card's composer machinery.
           Cards publish a place; the composer's lifetimes (dictation, attachment
           object URLs, outbox) live here and survive the card unmounting mid-call. */}

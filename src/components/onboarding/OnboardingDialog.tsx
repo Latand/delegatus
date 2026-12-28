@@ -31,7 +31,7 @@ import { EMPTY_ROLES_SESSION, RolesStep, type RolesSession } from "./RolesStep";
 import { TelegramReportsStep } from "./TelegramReportsStep";
 import type { MemorySourceState } from "@/components/memory/MemorySourceRow";
 import { TelemetryNoticeSlot } from "@/components/telemetry/TelemetrySettings";
-import { putOnboarding, unfinishedFirstRun, useOnboarding, type OnboardingMarkerStatus, type OnboardingMode } from "./useOnboarding";
+import { putOnboarding, unfinishedFirstRun, type OnboardingMarkerStatus, type OnboardingMode } from "./useOnboarding";
 import { VoiceStep } from "./VoiceStep";
 import { useAgentInstall } from "./useAgentInstall";
 import { WelcomeStep } from "./WelcomeStep";
@@ -350,9 +350,7 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
           markDone("project");
           goTo(GUIDE[Math.min(GUIDE.length - 1, guideIndex + 1)]!);
         });
-        return;
       }
-      goTo("orchestrator");
       return;
     }
     if (current === "agents") {
@@ -569,6 +567,8 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
   );
   /* On Accounts the footer's button is filled once an agent account is signed in; until then it says what continuing means. */
   const withoutAgent = current === "engines" && noAgent;
+  const continueDisabled = (current === "agents" && (!rolesReady || rolesSaving))
+    || (current === "project" && !chosen && projectDraft === "none");
   const footerButtons = view !== "guide" || cover ? null : !guideStep ? (
     <button type="button" data-onboarding-primary="" onClick={leaveLater} className={`${footerButton} ${stepOwnsPrimary ? bordered : filled}`}>
       {t("onboarding.laterReturn")}
@@ -589,7 +589,7 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
           ) : null}
         </>
       ) : (
-        <button type="button" data-onboarding-primary="" onClick={next} disabled={current === "agents" && (!rolesReady || rolesSaving)} className={`${footerButton} disabled:opacity-50 ${stepOwnsPrimary || (current === "engines" && !anyAgent) ? bordered : filled}`}>
+        <button type="button" data-onboarding-primary="" onClick={next} disabled={continueDisabled} className={`${footerButton} disabled:opacity-50 ${stepOwnsPrimary || (current === "engines" && !anyAgent) ? bordered : filled}`}>
           {t(withoutAgent ? "onboarding.continueNoAgent" : "onboarding.continue")}
         </button>
       )}
@@ -699,33 +699,5 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
         ) : null}
       </div>
     </div>
-  );
-}
-
-/** Mounted once in the Viewer: opens by itself on a first run and from the menus. */
-export function OnboardingHost({ projects, currentProject, onCreateProject }: {
-  projects?: readonly GuideProject[];
-  currentProject?: string | null;
-  onCreateProject?: (name: string, root: string | null, options?: CreateProjectRequestOptions) => Promise<CreateProjectOutcome>;
-}) {
-  const { mode, step, opening, marker, markerStatus, legacyState, selfOpened, hostPlatform, hostWsl, checkMinutes, close } = useOnboarding();
-  if (!mode) return null;
-  return (
-    <OnboardingDialog
-      key={`${mode}:${opening}`}
-      mode={mode}
-      initialStep={step}
-      marker={marker}
-      markerStatus={markerStatus}
-      legacyState={legacyState}
-      selfOpened={selfOpened}
-      hostPlatform={hostPlatform}
-      hostWsl={hostWsl}
-      onClose={close}
-      projects={projects}
-      currentProject={currentProject}
-      checkMinutes={checkMinutes ?? DEFAULT_CHECK_MINUTES}
-      onCreateProject={onCreateProject}
-    />
   );
 }

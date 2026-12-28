@@ -1,7 +1,7 @@
 "use client";
 
 import { LaneReadNotice } from "@/components/kanban/FullRecordReader";
-import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { useLocale } from "@/lib/i18n";
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
@@ -35,6 +35,18 @@ export function useStageDraft(drafts: StageDrafts, key: string): StageDraft | nu
   return useSyncExternalStore(drafts.subscribe, () => drafts.get(key), () => null);
 }
 
+/** The stage's words from the full lane. A board row carries none (`omitted`),
+    and a row that just moved is one until its lane is read again: the words
+    already read stay on screen meanwhile, and a save checks them against the
+    stored stage. Null until the lane was read once. */
+export function useStagePrompt(pipeline: Pipeline, stage: PipelineStage): string | null {
+  const key = stageDraftKey(pipeline.id, stage.id);
+  const [read, setRead] = useState<{ key: string; prompt: string } | null>(null);
+  const prompt = pipeline.omitted ? (read?.key === key ? read.prompt : null) : stage.prompt;
+  if (prompt !== null && (read?.key !== key || read.prompt !== prompt)) setRead({ key, prompt });
+  return prompt;
+}
+
 const capital = (text: string): string => text.charAt(0).toLocaleUpperCase() + text.slice(1);
 
 const clockTime = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -65,10 +77,14 @@ export function StageDraftFeed({ pipeline, stage, names, drafts, ports, fromConv
     facts.onFail ? t("kanban.draft.onFail", { stage: nameOf(facts.onFail.to), max: facts.onFail.max }) : null,
   ].filter(Boolean).join(" · ");
   const ended = pipelineEnded(pipeline);
+  const prompt = useStagePrompt(pipeline, stage);
+  const draft = useStageDraft(drafts, stageDraftKey(pipeline.id, stage.id));
   return (
     <div className="feed draft-feed" role="log" aria-label={t("kanban.draft.feedAria", { stage: name })}>
       <div className="msg event"><i className="edot" aria-hidden="true" /><span>{when}</span></div>
-      <StageDraftMessage pipeline={pipeline} stage={stage} name={name} drafts={drafts} ports={ports} fromConversation={fromConversation} />
+      {/* Until the lane is read the line below says it is loading, or offers the read again. */}
+      {prompt === null && !draft ? null
+        : <StageDraftMessage pipeline={pipeline} stage={prompt === null || prompt === stage.prompt ? stage : { ...stage, prompt }} name={name} drafts={drafts} ports={ports} fromConversation={fromConversation} />}
       <AddedAtStart pipeline={pipeline} stage={stage} />
       {ended ? <p className="draft-note">{t("kanban.draft.noteEnded")}</p> : null}
     </div>

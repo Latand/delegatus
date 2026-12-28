@@ -196,6 +196,7 @@ import { renderPlain, type TaskChanges } from "@/lib/bridge/reportRender";
 import { SEAT_SECTION_IDS, type SeatSectionId } from "@/lib/bridge/reportWords";
 import { deployTaskChanges, projectSnapshots } from "@/lib/bridge/taskChanges";
 import { renderTelegram, type PullRequestLookup } from "@/lib/bridge/telegramReport";
+import { ownerPrivateReportSubject } from "@/lib/bridge/reportSubject";
 import { projectDisplayName } from "@/lib/displayNames";
 import { agentMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import { orchestratorRelayPayload, resolveOrchestratorRelay } from "@/lib/orchestrator/relay";
@@ -203,6 +204,7 @@ import { claudeMessageProvenance } from "@/lib/runtime/claudeMessageProvenance";
 import { agentRecordAuthors, agentRecordPartAuthors, type AgentRecordAuthor } from "@/lib/runtime/agentRecordAuthors";
 import { forgeCacheView } from "@/lib/forge/cache";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
+import { translate as translateMessage } from "@/lib/i18n/core";
 import { languageMismatchWarning } from "@/lib/i18n/proseLanguage";
 import { legatusDecisionsEnabled, operatorLocale, operatorTimeZone, withLegatusDecisionSetting } from "@/lib/operator/settings";
 import { canonicalProject, projectAliasKeys, projectAliasSnapshot, recordedProjectRemote, recordedProjectRemotes } from "@/lib/projects/aliases";
@@ -231,7 +233,7 @@ import { deputiesForSeatIn, productionDeputyPrincipal, readDeputies, spawnParent
 import { beginSeatDeployment, forgetSeatDeploymentRequest, recordSeatDeployment, seatDeploymentForRequestKey, type SeatDeploymentRecord } from "@/lib/orchestrator/seatDeployments";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { launchHoldRefusal } from "@/lib/selfUpdate/launchHold";
-import { checkoutDeploymentByIdempotencyKey } from "@/lib/selfUpdate/deployments";
+import { checkoutDeploymentByIdempotencyKey, closeDeploymentWork } from "@/lib/selfUpdate/deployments";
 import { statePath } from "@/lib/configDir";
 import { readStateCollectionRevisions } from "@/lib/state/sqliteStateStore";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
@@ -699,7 +701,7 @@ async function postViewerControl(
       code: "deploy_not_admitted", outcome: "not-executed", evidence: "not-admitted", retryable: false, nextAction: "new-request-permitted",
     });
   }
-  if (deployment && ["deploy_not_green", "deploy_attempt_superseded"].includes(String(result.code)) && result.outcome === "not-executed" && response.status === 409) {
+  if (deployment && ["deploy_not_green", "deploy_attempt_superseded", "deploy_admission_timeout"].includes(String(result.code)) && result.outcome === "not-executed" && response.status === 409) {
     throw new McpUnadmittedRefusal(controlFailureMessage(response.status, result.error), {
       code: result.code, retryable: true, ...(result.green ? { green: result.green } : {}),
     });
@@ -2241,7 +2243,9 @@ function progressWithAges(progress: DeliveryProgressRecord, now: number): Delive
   };
   const ageMs = since(progress.admittedAt);
   const waitingForMs = since(progress.phaseSince);
-  return { ...progress, ...(ageMs !== undefined ? { ageMs } : {}), ...(waitingForMs !== undefined ? { waitingForMs } : {}) };
+  const detail = progress.waitReason === "awaiting-orchestrator"
+    ? translateMessage(operatorLocale() ?? "en", "delivery.wait.awaiting-orchestrator") : progress.detail;
+  return { ...progress, detail, ...(ageMs !== undefined ? { ageMs } : {}), ...(waitingForMs !== undefined ? { waitingForMs } : {}) };
 }
 
 /**
@@ -4912,7 +4916,8 @@ async function bridgeReport(
     /* The voice relays the report whole; the body stays the display copy. */
     complete = rendered.complete;
     if (destination) {
-      telegramCopy = { chat: destination.chat, html: renderTelegram(rendered.cut, knownPullRequests(project!)), ...(destination.topicId ? { topicId: destination.topicId } : {}) };
+      const subject = await ownerPrivateReportSubject(destination.chat, { project: project!, class: reportClass, body: storedBody, complete, key, covers }, locale);
+      telegramCopy = { chat: destination.chat, html: renderTelegram(rendered.cut, knownPullRequests(project!), subject), ...(destination.topicId ? { topicId: destination.topicId } : {}) };
     }
   } else {
     /* The visible attribution is SERVER-composed and leads the body, so
@@ -6389,6 +6394,15 @@ function plannedStagesAnswer(rows: ReadonlySet<string>, project: string | null, 
   } catch (error) {
     return { plannedStages: null, plannedStagesError: error instanceof Error ? error.message : String(error) };
   }
+}
+
+function deploymentWorkWriter(dependencies: ViewerMcpDomainDependencies) {
+  const caller = attributionOf(dependencies);
+  if (caller.kind === "gateway") return { kind: "operator" as const, conversationId: caller.conversationId };
+  const authority = viewerSeatAuthority(dependencies);
+  if (!authority.ok) throw new McpToolRefusal("Only the Delegatus project seat or operator can close deployment work",
+    { code: "deployment_work_refused", reason: authority.reason, retryable: false });
+  return { kind: "seat" as const, conversationId: authority.seat.conversationId };
 }
 
 /**
@@ -9663,7 +9677,9 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
   if (link) assertLinkedSeatRecipient(args);
   // An owner quote crosses a link without operator authority; the run that
   // built this handoff must still hold the owner tier.
-  if (!seat && owner && link && !handoff?.linkedText) {
+  // One captured turn yields the words for the project resolved above.
+  const words = owner && project ? handoff?.forProject?.(project) ?? handoff : handoff;
+  if (!seat && owner && link && !words?.linkedText) {
     throw new McpToolRefusal("only a live owner-tier relay run may relay the owner's request over a link", { code: "orchestrator_relay_refused", retryable: false });
   }
   return {
@@ -9672,7 +9688,7 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
     target: { project, identity: link ? `machine:${link.install}` : project ? orchestratorSeatFor(project).active?.conversationId ?? null : null },
     // A linked installation is the same operator's: a seat's message leaves as written.
     // An owner relay over a link freezes the exact words the Viewer queues.
-    sendPayload: seat ? orchestratorRelayPayload(message, seat) : owner && link ? { ...owner, text: handoff!.linkedText! } : owner ?? {
+    sendPayload: seat ? orchestratorRelayPayload(message, seat) : owner && link ? { ...owner, text: words!.linkedText! } : (owner && words?.payload) ?? {
       text: message, origin: { kind: "agent", role: "gateway", conversationId: attribution.conversationId! },
     },
     // Separate from direct send: equal client keys on different tools are
@@ -10720,6 +10736,29 @@ export function viewerMcpBindings(
     ),
     conversation_deliverability: (args) => Promise.resolve(conversationDeliverability(args, domainDependencies)),
     conversation_messages: reads.conversation_messages,
+    close_deployment_work: Object.assign(
+      async (args: McpToolArgs, context?: McpToolCallContext) => {
+        const writer = deploymentWorkWriter(domainDependencies);
+        const result = closeDeploymentWork(statePath("self-update"), {
+          deploymentId: required(args, "deploymentId"), rowId: required(args, "rowId"),
+          reason: hardenedRedact(required(args, "reason")), clientRequestId: requestId(args), writer,
+        }, context?.assertCaller);
+        if ("error" in result) throw new McpToolRefusal(result.error, { code: "deployment_work_refused", retryable: false });
+        return result;
+      },
+      {
+        authorizeReceipt: () => {
+          const writer = deploymentWorkWriter(domainDependencies);
+          return () => {
+            const current = runWithMcpCallerResolution(() => deploymentWorkWriter(domainDependencies));
+            if (current.kind !== writer.kind || current.conversationId !== writer.conversationId) {
+              throw new McpToolRefusal("Deployment work caller changed", { code: "deployment_work_refused", retryable: false });
+            }
+          };
+        },
+        receiptScope: async () => JSON.stringify(deploymentWorkWriter(domainDependencies)),
+      },
+    ),
     deploy_exact_sha: Object.assign(
       (args: McpToolArgs, context?: McpToolCallContext) => deployExactSha(args, viewerControlForCall(controlDependencies, context), domainDependencies, context),
       {

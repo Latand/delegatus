@@ -210,6 +210,7 @@ export const WORKSPACE_ROUTES = {
   "/api/session/supersedence": "project",
   "/api/session/title": "project",
   "/api/spawn": "project",
+  "/api/spawn/context": "owner",
   "/api/spawn/policy": "owner",
   "/api/spawn/validate": "project",
   "/api/staging": "owner",

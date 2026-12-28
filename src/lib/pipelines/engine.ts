@@ -22,7 +22,7 @@ import { prepareLockedDependencies } from "./lockedDependencies";
 import { settledPublicationForHead } from "./publicationEvidence";
 import { claudeCloudTaskFingerprint, codexCloudEnvironmentId, pipelineStageRuntime, reserveCloudStageAccount } from "@/lib/projects/settings";
 import { cloudAccountVersion, recordCloudEnvironmentConnectFailure, cloudEnvironmentChoiceFingerprint } from "@/lib/projects/codexCloudEnvironments";
-import { CLAUDE_SUBMISSION_FORMAT, CLOUD_CODEX_TURN_LIMIT_MS, cloudObserveRetryDelay, cloudTaskDeadlineMs, CLOUD_POLL_MAX_MS, CLOUD_SAVE_MAX_MS, CLOUD_SAVE_OFFLINE_LIMIT, CLOUD_SAVE_WINDOW_MS, cloudEngine, cloudLabel, cloudPollDelay, cloudSaveDelay, hasCloudDiff, cloudWaitLimit, cloudStageDeadlineMs, isCloudRuntime, type CloudRuntime, type CloudTaskAccess, cloudStageConfigurationError, cloudServiceTierError, cloudTransportError, validCloudTaskReference, validCloudThreadReference, type CloudStageClient, type CloudStageAttempt, type CloudStageSubmitInput } from "./cloudStage";
+import { CLAUDE_SUBMISSION_FORMAT, CLOUD_LIMIT_REFUSAL, CLOUD_STAGE_TIMEOUT_MS, cloudObserveRetryDelay, cloudTurnLimitMinutes, validCloudLimitMinutes, CLOUD_POLL_MAX_MS, CLOUD_SAVE_MAX_MS, CLOUD_SAVE_OFFLINE_LIMIT, CLOUD_SAVE_WINDOW_MS, cloudEngine, cloudLabel, cloudPollDelay, cloudSaveDelay, hasCloudDiff, cloudWaitLimit, isCloudRuntime, type CloudRuntime, type CloudTaskAccess, cloudStageConfigurationError, cloudServiceTierError, cloudTransportError, validCloudTaskReference, validCloudThreadReference, type CloudStageClient, type CloudStageAttempt, type CloudStageSubmitInput } from "./cloudStage";
 import { hostedCloudStageClient, CloudSubmissionNotStartedError } from "./cloudHostedClient";
 import { claudeCloudStageClient, CLAUDE_SUBMISSION_RECOVERY_MS } from "./cloudClaudeClient";
 import { HostedCloudError, HostedEnvironmentOffline, HostedHeadChanged, HostedSessionTimeout } from "./cloudHostedErrors";
@@ -549,9 +549,12 @@ export interface PipelinePorts {
   conversationRestartSurvivor?(conversationId: string, transcriptPath: string): boolean;
   /** Stops the conversation's orphaned stage host (its owner process gone, its
       engine still running) through the same identity-fenced ladder and grace
-      a delivery uses. `grace` and `refused` carry the time the stop is due. */
+      a delivery uses. A protected host can be in grace with no known
+      deadline while its work cannot be verified. */
   stopOrphanedStageHost?(conversationId: string): Promise<
-    { state: "not-orphaned" | "stopped" } | { state: "grace" | "refused"; until: number; detail: string }>;
+    | { state: "not-orphaned" | "stopped" }
+    | { state: "grace"; until: number | null; detail: string }
+    | { state: "refused"; until: number; detail: string }>;
   /** How the conversation's recorded host ended, in one clause, when the host
       recorded it (#2790). Null for a running host and for one that recorded none. */
   conversationHostEnded?(conversationId: string, launchId?: string | null): string | null;
@@ -3332,9 +3335,8 @@ export function defaultPipelinePorts(
           detail: "the host's restart cut evidence is still being decided" };
       }
       const { stopOrphanedStructuredHost } = await import("@/lib/runtime/registry");
-      const stop = await stopOrphanedStructuredHost(registry, key, { admittedAt: null, now: Date.now,
+      return stopOrphanedStructuredHost(registry, key, { admittedAt: null, now: Date.now,
         graceMs: ORPHANED_HOST_IN_FLIGHT_GRACE_MS, refusedHoldMs: ORPHANED_HOST_STOP_REFUSED_HOLD_MS });
-      return stop.state === "grace" || stop.state === "refused" ? { state: stop.state, until: stop.until, detail: stop.detail } : { state: stop.state };
     },
     conversationRestartSurvivor: (conversationId, transcriptPath) => {
       const conversation = registry.conversation(conversationId as ViewerConversationId);
@@ -5851,6 +5853,7 @@ function bindAttemptDefinition(stage: PipelineStage, attempt: PipelineStageAttem
     ...(stage.runtime ? { runtime: stage.runtime } : {}),
     stageDigest: stageDigest(stage),
     ...(stage.agentMemoryMaxBytes !== undefined ? { agentMemoryMaxBytes: stage.agentMemoryMaxBytes } : {}),
+    ...(stage.cloudLimitMinutes !== undefined ? { cloudLimitMinutes: stage.cloudLimitMinutes } : {}),
     "prompt": stage.prompt,
     account: stage.account?.trim() || null,
     role: stage.role ? structuredClone(stage.role) : null,
@@ -5928,7 +5931,7 @@ function attemptStage(stage: PipelineStage, attempt: PipelineStageAttempt | null
   const definition = attempt?.definition;
   if (!attempt || !definition) return stage;
   const identity = { ...stage };
-  for (const key of ["account", "role", "sandbox", "outputs", "runtime", "agentMemoryMaxBytes"] as const) delete identity[key];
+  for (const key of ["account", "role", "sandbox", "outputs", "runtime", "agentMemoryMaxBytes", "cloudLimitMinutes"] as const) delete identity[key];
   return {
     ...identity,
     "prompt": definition.prompt,
@@ -5936,6 +5939,7 @@ function attemptStage(stage: PipelineStage, attempt: PipelineStageAttempt | null
     ...(definition.account ? { account: definition.account } : {}),
     ...(definition.role ? { role: definition.role } : {}),
     ...(definition.agentMemoryMaxBytes !== undefined ? { agentMemoryMaxBytes: definition.agentMemoryMaxBytes } : {}),
+    ...(definition.cloudLimitMinutes !== undefined ? { cloudLimitMinutes: definition.cloudLimitMinutes } : {}),
     ...(definition.sandbox ? { sandbox: definition.sandbox } : {}),
     ...(definition.outputs ? { outputs: definition.outputs } : {}),
     effectiveRole: attempt.effectiveRole,
@@ -6842,31 +6846,36 @@ function publicationDeadlineCause(published: RefusedPublication): string | null 
     : "a check reached its execution deadline without a verdict";
 }
 
+function publicationParkPrefix(attempt: PipelineStageAttempt): string {
+  return attempt.state === "skipped" ? "publishing the skipped stage:" : "publishing the passed stage:";
+}
+
 /** The first line of a publication park: the cause and what a person does. */
-function passedPublicationParkDetail(attempt: PipelineStageAttempt, published: RefusedPublication): string {
+function publicationParkDetail(attempt: PipelineStageAttempt, published: RefusedPublication): string {
+  const prefix = publicationParkPrefix(attempt);
   const failure = published.failure;
-  if (failure?.retryableApp403) return `publishing the passed stage: ${APP_PUSH_WAIT_REASON}; the one-hour automatic retry window ended. Check GitHub App git access, then publish to try again.\n${published.error}`;
+  if (failure?.retryableApp403) return `${prefix} ${APP_PUSH_WAIT_REASON}; the one-hour automatic retry window ended. Check GitHub App git access, then publish to try again.\n${published.error}`;
   const retried = attempt.publicationRetry?.exhausted ? `; retried ${PUBLICATION_RETRY_DELAYS_MS.length} times` : "";
   if (published.remote === "unreachable") {
-    return `publishing the passed stage: checking the remote pipeline branch failed${retried}. Check remote access and connectivity, then use publish to try again.\n${published.error}`;
+    return `${prefix} checking the remote pipeline branch failed${retried}. Check remote access and connectivity, then use publish to try again.\n${published.error}`;
   }
   const deadlineCause = publicationDeadlineCause(published);
   if (deadlineCause && attempt.publicationRetry?.exhausted) {
-    return `publishing the passed stage: ${deadlineCause} after ${PUBLICATION_RETRY_DELAYS_MS.length} automatic retries. This is a capacity failure; once capacity is available, use publish to try again.\n${published.error}`;
+    return `${prefix} ${deadlineCause} after ${PUBLICATION_RETRY_DELAYS_MS.length} automatic retries. This is a capacity failure; once capacity is available, use publish to try again.\n${published.error}`;
   }
   if (publicationNotLanded(published)) {
-    return `publishing the passed stage: ${publicationInterruptionCause(failure)}${retried}. Nothing on this branch caused it: check that the hook can finish on this machine (time limit, memory, a stopped Viewer), then retry-stage.\n${published.error}`;
+    return `${prefix} ${publicationInterruptionCause(failure)}${retried}. Nothing on this branch caused it: check that the hook can finish on this machine (time limit, memory, a stopped Viewer), then retry-stage.\n${published.error}`;
   }
-  if (!failure) return `publishing the passed stage: ${published.error}`;
+  if (!failure) return `${prefix} ${published.error}`;
   if (publicationRemoteRefusal(failure)) {
-    return `publishing the passed stage: ${publicationFailureCause(failure)}. The remote cause is unknown; the accepted head is preserved. Inspect the remote refusal before using publish to try again.\n${published.error}`;
+    return `${prefix} ${publicationFailureCause(failure)}. The remote cause is unknown; the accepted head is preserved. Inspect the remote refusal before using publish to try again.\n${published.error}`;
   }
   const action = commitsRefusedByPrivacy(failure)
     ? "The commits this push carries were refused: correct their author, message or content on this branch, then retry-stage."
     : failure.changedFiles === 0
     ? `The stage changed no files${retried}, so the cause is on the base branch or in the hook itself: fix it there, then retry-stage.`
     : "Fix it on this branch or on the base branch, then retry-stage.";
-  return `publishing the passed stage: ${publicationFailureCause(failure)}. ${action}\n${published.error}`;
+  return `${prefix} ${publicationFailureCause(failure)}. ${action}\n${published.error}`;
 }
 
 /** Privacy reads the pushed commits themselves, a merge of the base branch
@@ -6896,7 +6905,7 @@ async function retryRefusedPublication(
 ): Promise<boolean> {
   if (pipeline.publicationRetryGate?.after) {
     recordSettledPublicationFailure(pipeline, attempt, ports);
-    attempt.error = `publishing the passed stage: ${retryRequired}\n${published.error}`;
+    attempt.error = `${publicationParkPrefix(attempt)} ${retryRequired}\n${published.error}`;
     await park(pipeline, attempt.error);
     return true;
   }
@@ -7185,12 +7194,12 @@ async function retryTerminalStagePublication(
   if (!published.ok) {
     if (await retryRefusedPublication(pipeline, attempt, published, ports)) return;
     if (await requestStagePublicationRepair(pipeline, stage, attempt, published, ports, persist)) return;
-    attempt.error = afterCommitRepair(attempt, passedPublicationParkDetail(attempt, published));
+    attempt.error = afterCommitRepair(attempt, publicationParkDetail(attempt, published));
     await park(pipeline, attempt.error);
     return;
   }
   if (published.remote === "unavailable") {
-    attempt.error = `publishing the passed stage: ${MISSING_DELIVERY_REMOTE}`;
+    attempt.error = `${publicationParkPrefix(attempt)} ${MISSING_DELIVERY_REMOTE}`;
     await park(pipeline, attempt.error);
     return;
   }
@@ -7198,7 +7207,7 @@ async function retryTerminalStagePublication(
     const refusal = settledPublicationRefusal(pipeline);
     if (refusal) {
       if (await retryRefusedPublication(pipeline, attempt, refusal, ports)) return;
-      attempt.error = afterCommitRepair(attempt, passedPublicationParkDetail(attempt, refusal));
+      attempt.error = afterCommitRepair(attempt, publicationParkDetail(attempt, refusal));
       await park(pipeline, attempt.error);
       return;
     }
@@ -7925,7 +7934,7 @@ async function requestStagePublicationRepair(
     refusedAt: ports.now(), detail: published.error, paths: [], messageTs: durable?.message?.ts ?? null,
     parkDetail: preserveTree
       ? `publishing the passed stage: ${publicationFailureCause(failure)}. Restore the check environment, then retry the accepted head.\n${published.error}`
-      : passedPublicationParkDetail(attempt, published),
+      : publicationParkDetail(attempt, published),
     ...(preserveTree ? { preserveTree: true } : {}),
   };
   pipeline.stateDetail = PUBLICATION_REPAIR_DETAIL;
@@ -9711,8 +9720,8 @@ function isRestoreDeliveryTimeoutPark(pipeline: Pipeline, stageId: string, attem
  * gone, so nothing can write to it, and a send to the parked attempt is
  * refused once it stops because the attempt settled. Recorded 2026-12-17:
  * that left no way forward for five minutes. Retry-stage therefore stops the
- * orphan itself once its grace is over, and before that answers with the time
- * it is stopped. Null when the host is no orphan.
+ * orphan itself once its grace is over, and before that reports the reason
+ * and any known deadline. Null when the host is no orphan.
  */
 async function orphanedStageHostRetry(conversationId: string, ports: PipelinePorts): Promise<PipelinePatchResult | "stopped" | null> {
   let stop: Awaited<ReturnType<NonNullable<PipelinePorts["stopOrphanedStageHost"]>>> | undefined;
@@ -9720,6 +9729,8 @@ async function orphanedStageHostRetry(conversationId: string, ports: PipelinePor
   catch (error) { return { error: `the failed attempt's orphaned stage host could not be stopped: ${redactBounded(String(error), 300)}; retry was cancelled`, status: 409 }; }
   if (!stop || stop.state === "not-orphaned") return null;
   if (!("until" in stop)) return "stopped";
+  if (stop.until === null) return { status: 409,
+    error: `the failed attempt's stage host lost its owner (${stop.detail}); retry-stage is blocked until the host can be stopped` };
   const at = new Date(stop.until).toISOString();
   return { status: 409, error: stop.state === "grace"
     ? `the failed attempt's stage host lost its owner and still runs work (${stop.detail}); it can still call stage_report, and retry-stage is accepted from ${at}`
@@ -9789,7 +9800,9 @@ async function stopQuietSurvivor(pipeline: Pipeline, stage: PipelineStage, attem
     const stop = await ports.stopOrphanedStageHost?.(attempt.conversationId!);
     if (!stop || stop.state === "not-orphaned") return;
     if (!("until" in stop)) { ports.scheduleTick?.(1_000); return; }
-    detail = `the agent of stage ${stage.id} outlived the restart without its Viewer; its engine is stopped at ${new Date(stop.until).toISOString()} and the conversation continues (${stop.detail})`;
+    detail = stop.until === null
+      ? `the agent of stage ${stage.id} outlived the restart without its Viewer; no stop time is known (${stop.detail})`
+      : `the agent of stage ${stage.id} outlived the restart without its Viewer; its engine is stopped at ${new Date(stop.until).toISOString()} and the conversation continues (${stop.detail})`;
   } catch (error) { detail = `the agent of stage ${stage.id} outlived the restart and could not be stopped: ${redactBounded(String(error), 300)}`; }
   if (pipeline.stateDetail === detail) return;
   pipeline.stateDetail = detail;
@@ -10063,9 +10076,9 @@ async function continueRestoredClaudeStage(
     await persist();
     return "terminal";
   }
-  // A real running turn keeps working. Idle/dead runtime evidence also covers
-  // the busy transcript Claude leaves after its synthetic no-response record.
-  if (!outstanding && active === true && !interrupted && durable?.turn === "busy") return true;
+  // A queued continuation can itself be waiting behind the active turn or
+  // a pending question. Use the same runtime fence as continuationAllowed.
+  if (active === true && !interrupted) return true;
   if (durable?.turn === "busy" && (durable.lastAgentOutputAt ?? 0) > unixMs(recovery.cutAt) && !idleTurnSilent(durable, ports)) return true;
   // A continuation waiting for capacity has not made a delivery attempt.
   // Resume its original window, even across a controller restart.
@@ -10076,6 +10089,14 @@ async function continueRestoredClaudeStage(
     await persist();
   }
   if (unixMs(ports.now()) >= unixMs(recovery.deadline)) {
+    // A scheduled wakeup leaves the runtime idle between turns. Only work
+    // started after this cut can belong to the restored host.
+    if (active !== false && interrupted !== "dead" && interrupted !== "stalled"
+      && liveBackgroundTasks(durable?.backgroundTasks ?? [], unixMs(ports.now())).some(task => task.startedAt > unixMs(recovery.cutAt))) {
+      const host = await ports.conversationHostProcess?.(conversationId, { requireProcessEvidence: true });
+      if (!current() || durable?.snapshot && stageTurnEvidenceCurrent(durable) !== true) return true;
+      if (host?.state === "alive" && await holdForBackgroundTasks(pipeline, attempt, durable, ports, persist) !== "none") return true;
+    }
     const taken = !!recovery.acceptedAt && !outstanding && completed;
     if (recovery.count >= RESTORE_CONTINUATION_LIMIT) return parkRestore(taken ? "no stage report arrived after the restart" : deliveryError ?? RESTORE_DELIVERY_TIMEOUT);
     recovery.count += 1;
@@ -13020,8 +13041,8 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
     const remaining = recovering ? CLAUDE_SUBMISSION_RECOVERY_MS : cloudWaitLimit(original) - unixMs(ports.now());
     const abort = new AbortController();
     const submitting = !original.taskId;
-    // A held Codex task is read in full even past its deadline (#4773).
-    const observing = runtime === "codex-cloud" && !submitting;
+    // A held task is read in full even past its deadline (#4773).
+    const observing = !submitting;
     let timer = setTimeout(() => abort.abort(), Math.max(1, recovering ? Math.min(CLAUDE_SUBMISSION_RECOVERY_MS, remaining) : submitting ? remaining : observing ? 30_000 : Math.min(30_000, remaining)));
     const execute: ExecPort = async (command, args, cwd, env, options) => {
       const current = reader.read();
@@ -13288,7 +13309,6 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
           }
           submitted = recovered.receipt;
           cloud.submissionRecovery!.state = "found";
-          cloud.deadlineAt = new Date(unixMs(ports.now()) + cloudStageDeadlineMs(runtime, attempt.effectiveRole.access)).toISOString();
         } else {
           submitted = await performanceSpans.wait("controller.job-wait", () => boundedCloudCall(() =>
             prepare(undefined, prompt => {
@@ -13307,7 +13327,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         }
         cloud.phase = "polling"; cloud.nextPollAt = ports.now();
         // The turn runs on the provider from here, so its limit starts now (#4773).
-        if (runtime === "codex-cloud") cloud.deadlineAt = new Date(unixMs(ports.now()) + CLOUD_CODEX_TURN_LIMIT_MS).toISOString();
+        grantCloudTurnLimit(cloud, bound.cloudLimitMinutes, ports);
         assertCurrent();
       } else {
         const access = { taskId: cloud.taskId!, ...(cloud.thread ? { thread: structuredClone(cloud.thread) } : {}),
@@ -13406,10 +13426,11 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
       // Only consecutive failures count against a task (#4773, #5435).
       delete cloud.failures;
       if (cloud.phase !== "failed" && cloud.phase !== "completed" && unixMs(ports.now()) >= cloudWaitLimit(cloud)) {
-        if (runtime !== "codex-cloud" || !cloud.taskId || cloud.save?.completed) throw new Error(`${label} stage timed out`);
+        if (!cloud.taskId || cloud.save?.completed) throw new Error(`${label} stage timed out`);
         // The read answered, so this is no failed round: park the record as it stands (#4773).
         cloud.phase = "failed"; cloud.fallbackEligible = false;
-        cloud.error = `${label} stage reached its observation limit at ${cloud.deadlineAt}; the remote task ${cloud.taskId} may still be running. retry-stage observes the same task again`;
+        const remote = runtime === "claude-cloud" ? "session" : "task";
+        cloud.error = `${label} stage reached its observation limit at ${cloud.deadlineAt}; the remote ${remote} ${cloud.taskId} may still be running. retry-stage observes the same ${remote} again`;
       }
       if (cloud.phase !== "failed") { delete cloud.error; delete cloud.fallbackEligible; delete cloud.failureConfirmed; }
       await checkpoint(cloud);
@@ -13629,6 +13650,12 @@ function cloudWorkerSettled(cloud: NonNullable<PipelineStageAttempt["cloud"]>) {
     || !cloud.taskId && (cloud.submissionUnresolved === false || cloud.fallback && !cloud.submissionUnresolved));
 }
 
+/** Start the observation limit of a held cloud task from now. */
+function grantCloudTurnLimit(cloud: CloudStageAttempt, stageLimit: number | null | undefined, ports: PipelinePorts): void {
+  cloud.limitMinutes = cloudTurnLimitMinutes(stageLimit);
+  cloud.deadlineAt = new Date(unixMs(ports.now()) + cloud.limitMinutes * 60_000).toISOString();
+}
+
 async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
   ports: PipelinePorts, persist: () => void | Promise<void>): Promise<void> {
   const bound = attemptStage(stage, attempt);
@@ -13712,7 +13739,7 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
     attempt.cloud = { phase: "reserved", environmentId,
       branch: pipeline.delivery.target.branch.replace(/^refs\/heads\//, ""), headSha: continuedFrom?.sha ?? pipeline.lastPassedCommit,
       ...(continuedFrom ? { continuedFrom } : {}),
-      deadlineAt: new Date(unixMs(ports.now()) + cloudStageDeadlineMs(runtime, attempt.effectiveRole.access)).toISOString(),
+      deadlineAt: new Date(unixMs(ports.now()) + CLOUD_STAGE_TIMEOUT_MS).toISOString(),
       nextPollAt: ports.now(), polls: 0, taskId: null, taskUrl: null, model: null };
     setCursorState(pipeline, stage.id, "running");
     await persist();
@@ -13800,12 +13827,11 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
   if (saving ? pipeline.stateDetail !== saving : pipeline.stateDetail?.startsWith(CLOUD_SAVING_DETAIL)) {
     pipeline.stateDetail = saving; await persist();
   }
-  // A held Codex task is read once more however late, so a finished turn is
-  // collected. Only an answer that it still runs, or failed reads, park it (#4773).
-  const readsLate = runtime === "codex-cloud" && !!cloud.taskId && !saving;
+  // A held task is read once more however late, so a finished turn is collected.
+  // Only an answer that it still runs, or failed reads, park it (#4773).
+  const readsLate = !!cloud.taskId && !saving;
   if (unixMs(ports.now()) >= limit && !readsLate) {
     if (saving) return reject(unsavedCloudDiff(cloud.taskId!, new Error("The export did not succeed within its window")).message);
-    if (cloud.taskId) return reject(`${label} stage timed out; remote execution is unresolved, retry to reconcile the original task`);
     return fallback(`${label} stage timed out before submission`);
   }
   const delay = unixMs(cloud.nextPollAt) - unixMs(ports.now());
@@ -17274,10 +17300,10 @@ async function applySkippedStage(pipeline: Pipeline, stage: PipelineStage, attem
       acceptedSha: sha, publishedSha: pipeline.publishedCommit ?? null,
       ...(action.actor ? { origin: { source: "owner-action", actor: action.actor, decisionId: action.id } as const } : {}),
     }, true);
-    if (!published.ok) {
-      await park(pipeline, `publishing the skipped stage: ${published.error}`, attempt);
-    } else if (published.remote === "unavailable") {
-      await park(pipeline, `publishing the skipped stage: ${MISSING_DELIVERY_REMOTE}`, attempt);
+    if (!published.ok || published.remote === "unavailable") {
+      // Park the lane while retaining the terminal skip on its attempt.
+      attempt.error = `${publicationParkPrefix(attempt)} ${published.ok ? MISSING_DELIVERY_REMOTE : published.error}`;
+      await park(pipeline, attempt.error);
     } else if (published.remote === "unreachable") {
       setCursorState(pipeline, stage.id, "committing");
       await keepPassedStageUnpublished(pipeline, attempt, published.detail);
@@ -18465,12 +18491,14 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
         const deliveryRefusalCleared = pipeline.delivery
           && pipeline.stateDetail?.startsWith("publishing the passed stage: Viewer publication denied:")
           && !deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery.target, active: true }));
-        const publicationSucceeded = operation?.sha === pipeline.lastPassedCommit
-          && operation.state === "settled" && operation.result?.ok && operation.result.remote === "published"
-          && operation.epoch === pipeline.delivery?.epoch
+        // Older reservation failures changed the attempt to needs_decision.
+        // Queued refusals kept the skip but used the passed-stage reason.
+        // Either kind can retain a pass verdict from before the skip.
+        const skipPark = pipeline.stateDetail?.startsWith("publishing the skipped stage:")
+          || (passed?.state === "skipped" && pipeline.stateDetail?.startsWith("publishing the passed stage:"));
+        const publicationSucceeded = settledPublicationForHead(pipeline, pipeline.lastPassedCommit)
           && !deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery!.target, active: true }))
-          && operation.passedStage !== false
-          && ((operation.passedStage === true && awaitingPassedPublication(pipeline)) || passedStagePublicationPark(pipeline, passed));
+          && operation?.passedStage !== false;
         const interruptedPublicationCleared = operation?.sha === pipeline.lastPassedCommit
           && operation.epoch === pipeline.delivery?.epoch
           && !deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery!.target, active: true }))
@@ -18482,9 +18510,13 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
             || (operation.state === "settled" && operation.passedStage === true
               && operation.result?.ok === false && publicationNotLanded(operation.result)
               && pipeline.stateDetail === operation.result.error && !passed?.publicationRetry?.exhausted));
-        if (pipeline.state === "needs_decision" && passed && stageHeadAccepted(passed)
-          && (deliveryRefusalCleared || publicationSucceeded || interruptedPublicationCleared)) {
-          passed.state = "passed";
+        const resumePublication = skipPark
+          ? publicationSucceeded && (passed?.state === "skipped" || passed?.state === "needs_decision")
+          : passed?.state !== "skipped" && stageHeadAccepted(passed) && (deliveryRefusalCleared || interruptedPublicationCleared
+            || (publicationSucceeded && ((operation?.passedStage === true && awaitingPassedPublication(pipeline))
+              || passedStagePublicationPark(pipeline, passed))));
+        if (pipeline.state === "needs_decision" && passed && resumePublication) {
+          passed.state = skipPark ? "skipped" : "passed";
           passed.error = null;
           pipeline.state = "running";
           pipeline.stateDetail = null;
@@ -18880,6 +18912,9 @@ export function normalizeStages(
     if (!validAgentMemoryMax(stage.agentMemoryMaxBytes)) {
       violations.push({ field: at("agentMemoryMaxBytes"), message: "agentMemoryMaxBytes must be null or integer bytes from 1 GiB through 1 TiB", expected: "integer bytes from 1 GiB through 1 TiB, null to inherit" });
     }
+    if (!validCloudLimitMinutes(stage.cloudLimitMinutes)) {
+      violations.push({ field: at("cloudLimitMinutes"), message: CLOUD_LIMIT_REFUSAL, expected: "whole minutes from 10 through 1440, null for the default" });
+    }
     if (stage.sandbox !== undefined && stage.sandbox !== "full" && stage.sandbox !== "restricted") {
       violations.push({ field: at("sandbox"), message: `stage ${id} sandbox must be full or restricted`, expected: STAGE_SANDBOX_SHAPE });
     }
@@ -18941,6 +18976,7 @@ export function normalizeStages(
       ...(stage.serviceTier !== undefined ? { serviceTier: stage.serviceTier } : {}),
       ...(stage.preferredServiceTier !== undefined ? { preferredServiceTier: stage.preferredServiceTier } : {}),
       ...(stage.agentMemoryMaxBytes !== undefined ? { agentMemoryMaxBytes: stage.agentMemoryMaxBytes } : {}),
+      ...(stage.cloudLimitMinutes !== undefined ? { cloudLimitMinutes: stage.cloudLimitMinutes } : {}),
       ...(stage.access !== undefined ? { access: stage.access } : {}),
       ...(stage.sandbox !== undefined ? { sandbox: stage.sandbox } : {}),
       ...(outputs !== undefined ? { outputs } : {}),
@@ -19044,6 +19080,7 @@ function draftStageInputs(stages: PipelineStage[]): PipelineStageInput[] {
     ...(stage.serviceTier !== undefined ? { serviceTier: stage.serviceTier } : {}),
     ...(stage.preferredServiceTier !== undefined ? { preferredServiceTier: stage.preferredServiceTier } : {}),
     ...(stage.agentMemoryMaxBytes !== undefined ? { agentMemoryMaxBytes: stage.agentMemoryMaxBytes } : {}),
+    ...(stage.cloudLimitMinutes !== undefined ? { cloudLimitMinutes: stage.cloudLimitMinutes } : {}),
     ...(stage.access !== undefined ? { access: stage.access } : {}),
     ...(stage.sandbox !== undefined ? { sandbox: stage.sandbox } : {}),
     ...(stage.outputs !== undefined ? { outputs: [...stage.outputs] } : {}),
@@ -22433,7 +22470,7 @@ async function applyPipelinePatch(
           if (refusal) return { error: refusal, status: 409 };
           cloud.phase = cloud.result && (attempt.effectiveRole.access === "read-only" || hasCloudDiff(cloud)) ? "completed" : "polling";
           cloud.failures = 0;
-          cloud.deadlineAt = new Date(unixMs(ports.now()) + cloudTaskDeadlineMs(attemptCloudRuntime(stage, attempt), attempt.effectiveRole.access)).toISOString();
+          grantCloudTurnLimit(cloud, stage.cloudLimitMinutes, ports);
           cloud.nextPollAt = ports.now();
           delete cloud.error; delete cloud.fallbackEligible; delete cloud.failureConfirmed; delete cloud.save;
           attempt.state = "running"; attempt.error = null; attempt.completedAt = null;
@@ -23213,7 +23250,7 @@ async function applyPipelinePatch(
         if (!seenAttempt || !seenConversation) {
           return { error: "the stage's running attempt changed since this runtime was chosen; read the stage again before choosing", status: 409, code: "STAGE_CHANGED", field: seenAttempt ? "expectedConversationId" : "expectedAttempt" };
         }
-        if (req.runtime !== undefined || req.role !== undefined || req.prompt !== undefined || req.access !== undefined || req.agentMemoryMaxBytes !== undefined) return { error: "role, prompt, access and memory cap apply from the next attempt; send a separate override-stage", status: 400 };
+        if (req.runtime !== undefined || req.role !== undefined || req.prompt !== undefined || req.access !== undefined || req.agentMemoryMaxBytes !== undefined || req.cloudLimitMinutes !== undefined) return { error: "role, prompt, access, memory cap and cloud limit apply from the next attempt; send a separate override-stage", status: 400 };
         if (req.applyNowCut !== undefined && req.applyNowCut !== "boundary" && req.applyNowCut !== "none") return { error: "applyNowCut must be boundary or none", status: 400 };
         const parkedSource = pipeline.state === "needs_decision" && live?.state === "needs_decision" && !live.report && !live.pausedHostExit
           && (pendingRuntimeSwitchRetry(live) || live.providerWait?.condition.kind === "usage_limit" || !!live.conversationId && (ports.runtimeSwitchSourceUnavailable?.(live.conversationId)
@@ -23228,7 +23265,7 @@ async function applyPipelinePatch(
       }
       const reach = stageEditReach(pipeline, target.id);
       const changesRoleOrRuntime = req.runtime !== undefined || req.role !== undefined || req.engine !== undefined || req.model !== undefined || req.effort !== undefined || req.serviceTier !== undefined;
-      if (!req.applyNow && !changesRoleOrRuntime && req.prompt === undefined && req.account === undefined && req.agentMemoryMaxBytes === undefined) return { error: "override-stage needs at least one field to change", status: 400 };
+      if (!req.applyNow && !changesRoleOrRuntime && req.prompt === undefined && req.account === undefined && req.agentMemoryMaxBytes === undefined && req.cloudLimitMinutes === undefined) return { error: "override-stage needs at least one field to change", status: 400 };
       /* Validate the runtime types up front: resolvePipelineRole treats a
          non-string, non-null model/effort as absent and silently uses the
          fallback, so a raw `model: 123` / `effort: false` would 200 with the old
@@ -23238,6 +23275,7 @@ async function applyPipelinePatch(
       if (req.model !== undefined && req.model !== null && typeof req.model !== "string") return { error: "model must be a string or null", status: 400 };
       if (req.effort !== undefined && req.effort !== null && typeof req.effort !== "string") return { error: "effort must be a string or null", status: 400 };
       if (!validAgentMemoryMax(req.agentMemoryMaxBytes)) return { error: "agentMemoryMaxBytes must be null or integer bytes from 1 GiB through 1 TiB", status: 400 };
+      if (!validCloudLimitMinutes(req.cloudLimitMinutes)) return { error: CLOUD_LIMIT_REFUSAL, status: 400 };
       if (req.serviceTier != null && typeof req.serviceTier !== "string") return { error: "serviceTier must be a string or null", status: 400 };
 
       /* Resolve the role/runtime combination through the same path creation uses
@@ -23334,6 +23372,7 @@ async function applyPipelinePatch(
       }
 
       if (req.agentMemoryMaxBytes !== undefined) target.agentMemoryMaxBytes = req.agentMemoryMaxBytes;
+      if (req.cloudLimitMinutes !== undefined) target.cloudLimitMinutes = req.cloudLimitMinutes;
       if (req.prompt !== undefined) {
         if (typeof req.prompt !== "string" || !req.prompt.trim()) return { error: "prompt must be a non-empty string", status: 400 };
         const prompt = req.prompt.trim();
@@ -23502,6 +23541,7 @@ async function applyPipelinePatch(
         req.effort !== undefined ? "effort" : null,
         req.serviceTier !== undefined ? "service tier" : null,
         req.agentMemoryMaxBytes !== undefined ? "memory cap" : null,
+        req.cloudLimitMinutes !== undefined ? "cloud limit" : null,
         req.prompt !== undefined ? "prompt" : null,
         req.account !== undefined ? "account" : null,
       ].filter((field): field is string => field !== null);

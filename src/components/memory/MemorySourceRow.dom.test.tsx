@@ -1,11 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
-import { act } from "react";
+import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { installActEnv } from "@/test-helpers/actEnv";
 import { setLocale, translate } from "@/lib/i18n";
 import type { MemorySourceView } from "@/lib/memory/viewTypes";
-import { MemorySourceRow, memorySourceLine } from "./MemorySourceRow";
+import { MEMORY_SOURCE_SEEN_EVENT, MemorySourceRow, memorySourceLine, type MemorySourceSeen } from "./MemorySourceRow";
 
 /* The Settings row of the memory source switch (memory-source-switch.md §3.4)
    over a stub of `/api/memory/source`: every state's words in both
@@ -189,6 +189,9 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: counts, parts, agents l
 
 test("a press moves the switch and the line at once; the server's counts arrive with its answer", async () => {
   const write = deferred<unknown>();
+  const told: unknown[] = [];
+  const seen = (event: Event) => { told.push((event as CustomEvent<MemorySourceSeen>).detail.paused); };
+  window.addEventListener(MEMORY_SOURCE_SEEN_EVENT, seen);
   serve(() => VIEWS.unchosen, () => write.promise);
   const host = await render();
   await act(async () => { switchOf(host).click(); });
@@ -200,8 +203,12 @@ test("a press moves the switch and the line at once; the server's counts arrive 
   /* A second press while the write is out sends nothing. */
   await act(async () => { switchOf(host).click(); });
   expect(puts).toHaveLength(1);
+  /* Shared memory's reading beside the row hears the choice once it is written, never before. */
+  expect(told).toEqual([false]);
   write.resolve(VIEWS.importing);
   await settle();
+  window.removeEventListener(MEMORY_SOURCE_SEEN_EVENT, seen);
+  expect(told).toEqual([false, false]);
   expect(stateOf(host)).toBe("importing");
   expect(lineOf(host)).toBe(DESIGN.en.importing);
   expect(host.querySelector("[data-memory-source-failed]")).toBeNull();
@@ -338,4 +345,13 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: without an orchestrator
   await act(async () => { switchOf(second).click(); });
   await settle();
   expect(puts).toEqual([{ source: "delegatus" }]);
+});
+
+test("a host hears a state before the frame that shows it is painted, so what it offers never lags the line", async () => {
+  serve(() => VIEWS.engines);
+  const order: string[] = [];
+  const Painted = () => { useEffect(() => { order.push("painted"); }, []); return null; };
+  const host = document.createElement("div"); document.body.appendChild(host); root = createRoot(host);
+  await act(async () => { root!.render(<><Painted /><MemorySourceRow onState={(state) => order.push(state)} /></>); });
+  expect(order.slice(0, 2)).toEqual(["loading", "painted"]);
 });

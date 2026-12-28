@@ -1,3 +1,4 @@
+import { archiveEvidence } from "./archiveReader";
 import { isStoredPipeline } from "./store";
 import { statePath } from "@/lib/configDir";
 import { readCompactPipelineEvidence, pipelineStageAuthority, stateEvidenceVersion, type CompactEvidenceCache } from "@/lib/state/sqliteStateStore";
@@ -104,7 +105,7 @@ export function stageBranchOwnershipReader(owner: BranchAuthority, source?: stri
       const next = await readCompactPipelineEvidence(filename, branchAuthorityCache, (record, collection) => {
         if (collection === "pipelines" && !isStoredPipeline(record)) throw new Error("pipeline ownership is unreadable");
         return null;
-      });
+      }, undefined, archiveEvidence<null>(filename, { kind: "branch" }));
       if (next && next.rows.size <= MAX_BRANCH_AUTHORITY_ROWS
         && (branchAuthorityCache?.identity !== next.identity || (branchAuthorityCache.sourceRevision ?? -1) <= (next.sourceRevision ?? -1)))
         branchAuthorityCache = next;

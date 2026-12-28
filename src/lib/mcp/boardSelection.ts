@@ -169,9 +169,12 @@ export class BoardSelection {
     const Database = sqliteDatabase();
     const database = source.database ?? observeSqlite(new Database(this.filename, { readonly: true }), "board-selection");
     try {
-      return database.query<{ project: string; count: number }, []>(`SELECT json_extract(value_json,'$.project') AS project,
-        SUM(CASE WHEN json_extract(value_json,'$.status') IN ('inbox','assigned','blocked') THEN 1 ELSE 0 END) AS count
-        FROM state_rows WHERE collection='tasks' AND row_key GLOB 't:*' GROUP BY project`).all();
+      // Grouping the table itself sorts whole task payloads into temporary
+      // files. Extract the two fields first, so only they reach the sorter.
+      return database.query<{ project: string; count: number }, []>(`WITH task(project,open) AS MATERIALIZED (
+          SELECT json_extract(value_json,'$.project'), json_extract(value_json,'$.status') IN ('inbox','assigned','blocked')
+          FROM state_rows WHERE collection='tasks' AND row_key GLOB 't:*')
+        SELECT project, SUM(CASE WHEN open THEN 1 ELSE 0 END) AS count FROM task GROUP BY project`).all();
     } finally { if (!source.database) database.close(); }
   }
   /** Read only association fields in the authorized project. Large prompts,

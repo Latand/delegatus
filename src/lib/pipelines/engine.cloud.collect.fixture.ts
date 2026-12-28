@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { assignPipelineDelivery } from "./store";
 import { settlePipelineControllerJobs } from "./controllerJobs";
 import { setCodexCloudEnvironmentId } from "@/lib/projects/settings";
-import { CLOUD_CODEX_TURN_LIMIT_MS } from "./cloudStage";
+import { CLOUD_TURN_LIMIT_MS } from "./cloudStage";
 import { CONTAINER_TASK, hostedContainer, type ContainerState } from "./fixtures/cloudContainer";
 import { create, stage, lane, attempt, fixture, step, submitted } from "./engine.cloud.fixture";
 
@@ -97,7 +97,7 @@ export function restarted(f: Lane, offline: boolean | "late" | "refusal" | "sess
 
 /** The limit passes with the turn still running: the lane parks and keeps watching. */
 export async function parkStillRunning(f: Lane) {
-  await stepAfter(f, CLOUD_CODEX_TURN_LIMIT_MS);
+  await stepAfter(f, CLOUD_TURN_LIMIT_MS);
   await step(f.h);
   expect(lane().state).toBe("needs_decision");
   await stepAfter(f, 5_000);

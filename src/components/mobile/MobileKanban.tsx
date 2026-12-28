@@ -27,7 +27,7 @@ import { KANBAN_STATUSES, type KanbanCard as KanbanCardModel } from "@/component
 import { subjectOf } from "@/components/kanban/cardDismissal";
 import { SeatActionWires } from "@/components/kanban/SeatActionWires";
 import { TaskMotionLine } from "@/components/kanban/TaskMotionLine";
-import { cardAnswers, cardState, formAnswerTarget, type CardState } from "@/components/kanban/cardState";
+import { cardState, formAnswerTarget, type CardState } from "@/components/kanban/cardState";
 import { CardStateLine } from "@/components/kanban/CardStateLine";
 import { progressLine } from "@/components/kanban/TaskProgressBar";
 import { TaskSpendMarks, useTaskSpendLabel } from "@/components/kanban/TaskSpend";
@@ -60,15 +60,18 @@ import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import type { BoardTask, TaskHold, TaskStatus } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
-import { BADGE_LABEL, statePhrase } from "./MobileBoard";
+import { statePhrase } from "./MobileBoard";
 import { showReceipt } from "./MobileReceipt";
 import type { MobileRowActionTarget } from "./MobileRowActions";
 import { MobileSheet, MobileSheetCell, MobileSheetCells } from "./MobileSheet";
 import { ROW_ACTION_TONE, type MobileRowAction } from "./MobileSwipeRow";
 import { useMobileNav, useMobileNavStore, useSheetSelection } from "./mobileNav";
-import { mobileRowState } from "./mobileBoardModel";
-import { buildPhoneKanban, columnEmpty, nearestWithWork, type PhoneCard, type PhoneColumn } from "./phoneKanbanModel";
+import { BADGE_LABEL, mobileRowState } from "./mobileBoardModel";
+import { buildPhoneKanban, columnEmpty, nearestWithWork, type PhoneCard, type PhoneRow, type PhoneColumn } from "./phoneKanbanModel";
+import { ageText, agentsWords, answerState, askAge, askDetail, BADGE_TONE, CARD, cardAge, cardShell, othersText, QUIET } from "./phoneCardParts";
+import { firstScreenCards, PhoneColumnCards, usePhoneColumnFill } from "./phoneColumnFill";
 import { readPlace, usePhoneKanbanColumn, usePhoneKanbanDoneShown, writePlace } from "./phoneKanbanPlace";
+import { PhoneCardSkeleton } from "../skeletons";
 import { armTouchGuard, beginCardLift, CARD_LIFT_MS, liftStore } from "./phoneCardLift";
 import { LONG_PRESS_MS, SWIPE_LOCK_PX } from "./swipeIntent";
 import { cardOfTask, usePhoneBoardModel, type PhoneBoardInput, type TaskMutations } from "./usePhoneBoard";
@@ -97,21 +100,6 @@ import { useOlderFinished, useOlderFinishedPages, useWhenVisible, type OlderFini
  * that gesture (§3.8).
  */
 
-const CARD = "flex w-full min-h-14 flex-col gap-1.5 rounded-[12px] bg-card px-3 py-2.5 text-left shadow-1 active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40";
-/* A card with a Dismiss beside its body, or an Undo or review button under it:
-   the frame holds both, so the card's own button and the control never overlap
-   (#699). */
-const FRAME = "flex w-full min-w-0 items-stretch rounded-[12px] bg-card shadow-1";
-const BODY = "flex min-h-14 min-w-0 flex-1 flex-col gap-1.5 rounded-[12px] py-2.5 pl-3 text-left active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40";
-const QUIET = "bg-quiet shadow-none ring-1 ring-inset ring-border";
-const EDGE: Record<"warning" | "danger", string> = {
-  warning: "shadow-[inset_3px_0_0_var(--color-warning),var(--shadow-1)]",
-  danger: "shadow-[inset_3px_0_0_var(--color-danger),var(--shadow-1)]",
-};
-const BADGE_TONE: Record<"warning" | "danger", string> = {
-  warning: "bg-warning-soft text-warning",
-  danger: "bg-danger-soft text-danger",
-};
 const STATUS_LABEL: Record<TaskStatus, MessageKey> = {
   inbox: "kanban.status.inbox",
   assigned: "kanban.status.assigned",
@@ -125,6 +113,7 @@ const SWALLOW_CLICK_MS = 600;
 const DEDUPE_MS = 300;
 
 export interface MobileKanbanProps extends PhoneBoardInput {
+  onFirstScreen?: () => void;
   displayedProjects?: readonly string[];
   /** The attention queue's order (`attentionKey`): the pin walks it as ⚠ does. */
   attention: readonly string[];
@@ -161,18 +150,6 @@ export interface MobileKanbanProps extends PhoneBoardInput {
 function shortTitle(t: TFunction, item: PhoneCard): string {
   const title = item.kind === "pipeline" && item.shown ? pipelineTitle(t, item.shown.pipeline) : item.card.titlePending ? t("kanban.untitled") : item.card.title;
   return title.length > 48 ? `${title.slice(0, 46).trimEnd()}…` : title;
-}
-
-/** An age on a card, with a unit (§3.4: "4m", "1h 5m"); a day or more reads
-    in days, as a task that has waited since yesterday does. */
-function cardAge(t: TFunction, seconds: number): string {
-  const total = Math.max(0, seconds);
-  if (total >= 86_400) return t("mobile2.kanban.ageDays", { count: Math.floor(total / 86_400) });
-  return humanizeDuration(blockAgeSeconds(total));
-}
-
-function ageText(t: TFunction, ms: number, nowMs: number): string {
-  return cardAge(t, (nowMs - ms) / 1000);
 }
 
 /* ── Long-press ─────────────────────────────────────────────────────────── */
@@ -371,17 +348,6 @@ function Agent({ file, working = false }: { file: FileEntry; working?: boolean }
 
 const Sep = () => <span aria-hidden className="shrink-0 opacity-60">·</span>;
 
-/** What a conversation that asks says besides its badge: its question when
-    it wrote one, else nothing — the badge already says the reason, once
-    (P2-8). */
-function askDetail(item: PhoneCard): string | null {
-  if (item.need?.kind !== "conversation") return null;
-  const file = item.need.member.file;
-  /* An agent that asked in prose ("Asks you"): the sentence that asks. */
-  const asked = item.need.state.badge === "ask" ? file.operatorAsk?.gist?.trim() : null;
-  return file.pendingQuestion?.questions?.[0]?.question?.trim() || asked || null;
-}
-
 /** What a conversation that asks nothing still has to say about itself: a
     stalled turn and a wall keep their words, in their tone, without the edge or
     the badge a reason gets (docs/design/needs-attention.md §3, reasons 4, 7). */
@@ -391,12 +357,6 @@ function quietState(t: TFunction, file: FileEntry | null, now: number): { text: 
   if (state.key === "stalled") return { text: statePhrase(t, state, now), tone: "font-semibold text-danger", stalled: true };
   if (state.key === "limit") return { text: statePhrase(t, state, now), tone: "font-semibold text-warning", stalled: false };
   return null;
-}
-
-/** How long the conversation has asked, with a unit. */
-function askAge(t: TFunction, item: PhoneCard): string | null {
-  if (item.need?.kind !== "conversation" || item.need.state.seconds === null) return null;
-  return cardAge(t, item.need.state.seconds);
 }
 
 /** A conversation that asks, on a task's card: who, what, and how long. */
@@ -438,45 +398,24 @@ function LooseLine({ item, now }: { item: PhoneCard; now: number }) {
 /** What agents do that the pipeline line does not already say (§3.4). */
 function AgentsLine({ item, nowMs, remote }: { item: PhoneCard; nowMs: number; remote: boolean }) {
   const { t } = useLocale();
-  const agents = item.agents;
-  if (!agents) return null;
-  /* A synced task has no local agents by design: the peer runs them, and its
-     lane above says so. The word "no agents yet" would contradict that lane,
-     so a remote card keeps the working count and the age and drops the word
-     (the desktop card does the same). */
-  /* The motion line already says "Working · N" for these agents, so the
-     count word would repeat the same fact; it stays when some agents idle. */
-  const loose = item.kind === "conversation" || item.kind === "flow";
-  const motionCountsAgents = !(loose && item.firstAgent?.agentActivity) && item.card.motion.key === "working"
-    && item.card.working > 0 && !cardWaitsForCpu(item.card.pipelines, item.card.working) && agents.conversations <= item.card.working;
-  const word = agents.conversations ? (motionCountsAgents ? null : t("mobile2.kanban.agents", { count: agents.conversations })) : remote ? null : t("mobile2.kanban.noAgents");
-  const showWorking = agents.working > 0 && item.card.motion.key !== "working";
-  const lead = Boolean(showWorking || word);
-  if (!lead && agents.atMs <= 0) return null;
+  const words = agentsWords(t, item, nowMs, remote);
+  if (!words) return null;
+  const { working, word, age } = words;
   return (
     <span data-phone-card-agents="" className="flex min-w-0 items-center gap-[5px] text-label tabular-nums text-muted">
-      {showWorking ? (
+      {working ? (
         <>
-          <span data-foot-working={agents.working} className="inline-flex shrink-0 items-center gap-1 font-semibold text-success">
+          <span data-foot-working={working} className="inline-flex shrink-0 items-center gap-1 font-semibold text-success">
             <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-success motion-safe:animate-pulse" />
-            {t("mobile2.kanban.working", { count: agents.working })}
+            {t("mobile2.kanban.working", { count: working })}
           </span>
-          {word || agents.atMs > 0 ? <Sep /> : null}
+          {word || age ? <Sep /> : null}
         </>
       ) : null}
       {word ? <span className="shrink-0">{word}</span> : null}
-      {agents.atMs > 0 ? <>{word ? <Sep /> : null}<span className="shrink-0">{agents.worked ? ageText(t, agents.atMs, nowMs) : t("kanban.editedAge", { age: ageText(t, agents.atMs, nowMs) })}</span></> : null}
+      {age ? <>{word ? <Sep /> : null}<span className="shrink-0">{age}</span></> : null}
     </span>
   );
-}
-
-function othersText(t: TFunction, item: PhoneCard): string | null {
-  const parts = [
-    item.others.needs ? t("mobile2.kanban.othersNeeds", { count: item.others.needs }) : null,
-    item.others.running ? t("mobile2.kanban.othersRunning", { count: item.others.running }) : null,
-    item.others.paused ? t("mobile2.kanban.othersPaused", { count: item.others.paused }) : null,
-  ].filter(Boolean);
-  return parts.length ? parts.join(" · ") : null;
 }
 
 /** Who cleared a card and how long ago: the muted line a cleared card keeps
@@ -563,7 +502,7 @@ function CardView({ item, now, project, remoteAgents, remote, onOpen, onOpenStag
   const motion = loose && item.firstAgent?.agentActivity ? null : <TaskMotionLine finding={card.task?.finding} motion={card.motion} working={card.working} nowMs={nowMs} plain laneShown={Boolean(!state && item.shown && !loose)} taskTitle={card.holdTarget?.title} workerWaitShown={!loose && !!item.shown && waitingForWorker(item.shown.pipeline)}
       cpuWaiting={cardWaitsForCpu(card.pipelines, card.working)} />;
   /* The task's review row is already where a waiting round is answered. */
-  const answerRow = onAnswer && state && cardAnswers(state) && !(state.subject.kind === "form" && item.waitsOnPrototype) ? state : null;
+  const answerRow = onAnswer ? answerState(item, state) : null;
   /* The task's limit spend: passive marks on the state line, read into the face's one label. */
   const spendTask = item.kind === "task" && card.task && !remote ? card.task.id : null;
   const spendLabel = useTaskSpendLabel(spendTask);
@@ -625,7 +564,6 @@ function CardView({ item, now, project, remoteAgents, remote, onOpen, onOpenStag
     </>
   );
   const quiet = item.kind === "task" && item.finished && !item.need;
-  const tone = `${quiet ? QUIET : ""} ${item.edge ? EDGE[item.edge] : ""}${remote ? " remote-surface" : ""}`;
   /* Dismiss is a narrow icon column beside the face. Undo is a word, so it
      takes its own row under the face and never reserves width from the lines
      above it. */
@@ -633,11 +571,10 @@ function CardView({ item, now, project, remoteAgents, remote, onOpen, onOpenStag
   /* The task's prototype review has its own button under the face, so the
      card's one tap still opens the task and the review is one tap away. */
   const review = usePrototypeButton(item.kind === "task" ? card.task ?? null : null);
-  const framed = Boolean(onDismiss || undoRow || review || answerRow);
-  const className = framed ? `${BODY}${onDismiss ? "" : " pr-3"}${review || undoRow ? " pb-1" : ""}` : `${CARD} ${tone}`;
+  const { face: className, frame } = cardShell({ item, dismiss: Boolean(onDismiss), undo: Boolean(undoRow), review: Boolean(review), answer: Boolean(answerRow), remote: remote !== null });
   /* The phone draws no borders, so the remote card's tinted line joins the
      shadows its colour edge and its lift already write. */
-  const faceStyle = framed ? undefined : remote
+  const faceStyle = frame !== null ? undefined : remote
     ? { boxShadow: [colour ? colour.boxShadow : quiet ? null : "var(--shadow-1)", "inset 0 0 0 1px var(--remote-edge)"].filter(Boolean).join(", ") }
     : colour;
   const data = {
@@ -662,8 +599,8 @@ function CardView({ item, now, project, remoteAgents, remote, onOpen, onOpenStag
   return (
     <>
     <Pressable onLongPress={onLongPress} lift={lift} waits={item.reasons.length > 0 || item.waitsOnPrototype}>
-      {framed ? (
-        <div data-phone-card-frame={item.key} className={`${FRAME} ${review || answerRow || undoRow ? "flex-col" : ""} ${tone}`} style={colour}>
+      {frame !== null ? (
+        <div data-phone-card-frame={item.key} className={frame} style={colour}>
           {onDismiss ? <div className="flex w-full min-w-0 items-stretch">{face}
             <button
               type="button"
@@ -1041,11 +978,12 @@ export function MobileKanban(props: MobileKanbanProps) {
   const own = useTaskMutations(storedTasks, props.mutationPorts);
   const { controller, statuses, edits } = props.mutations ?? own;
   const { model, modelNow, projection } = usePhoneBoardModel(props, { statuses, edits });
-  const timelineCards = useMemo(() => KANBAN_STATUSES.flatMap(status => model.columns[status].shown).filter(card => card.task), [model]);
+  /* Worked out only while the Timeline is open: the columns read none of it. */
+  const timelineCards = useMemo(() => timelineShown ? KANBAN_STATUSES.flatMap(status => model.columns[status].shown).filter(card => card.task) : [], [model, timelineShown]);
   const timelineTasks = useMemo(() => timelineCards.map(card => card.task!), [timelineCards]);
-  const timelineMembers = useMemo(() => [...KANBAN_STATUSES.flatMap(status => model.columns[status].shown)
+  const timelineMembers = useMemo(() => !timelineShown ? [] : [...KANBAN_STATUSES.flatMap(status => model.columns[status].shown)
     .flatMap(card => card.task ? card.members.filter(member => member.working).map(member => ({ taskId: card.task!.id, file: member.file })) : []),
-  ...resolvedTimelineMembers(projection, timelineTasks)], [model, projection, timelineTasks]);
+  ...resolvedTimelineMembers(projection, timelineTasks)], [model, projection, timelineTasks, timelineShown]);
   const doneShown = usePhoneKanbanDoneShown(project);
   const phone = useMemo(
     () => buildPhoneKanban({ model, attention: props.attention, doneShown, closing: props.closing, now: modelNow }),
@@ -1059,6 +997,18 @@ export function MobileKanban(props: MobileKanbanProps) {
   const pager = useRef<HTMLDivElement>(null);
   const boardRoot = useRef<HTMLDivElement>(null);
   const pages = useRef(new Map<TaskStatus, HTMLElement>());
+  /* One callback per column for the board's life: a new one on each render would take the page away while its cards' effects run. */
+  const [pageRefs] = useState(() => new Map(KANBAN_STATUSES.map((status) => [status, (element: HTMLElement | null) => {
+    if (element) pages.current.set(status, element);
+    else pages.current.delete(status);
+  }])));
+  // The saved project board has a header, tabs and a dock above and below
+  // its cards. Leave the seat out of the estimate because it can be folded.
+  const [firstCards] = useState(() => firstScreenCards(typeof window === "undefined" ? 0
+    : Math.max(0, window.innerHeight - (props.onFirstScreen ? 144 : 0))));
+  const boardCards = Object.values(phone.columns).reduce((sum, column) => sum + column.pinned.length + column.cards.length + column.unlinked.length, 0);
+  const { onFirstScreen } = props;
+  const columnFill = usePhoneColumnFill(project, active, pages, !onFirstScreen && boardCards <= firstCards, onFirstScreen);
   /* A tab tap steers the pager; the columns it passes on the way are not
      choices, so the tabs wait for it to arrive. */
   const steering = useRef<{ to: TaskStatus; until: number } | null>(null);
@@ -1259,7 +1209,7 @@ export function MobileKanban(props: MobileKanbanProps) {
      pages them in (docs/design/board-cold-load-summary.md). */
   const older = useOlderFinished(project ?? OVERVIEW, props.displayedProjects);
   const hiddenTotal = hiddenRows.length + (older?.count ?? 0);
-  const onHiddenCount = props.onHiddenCount;
+  const onHiddenCount = onFirstScreen ? undefined : props.onHiddenCount;
   useEffect(() => {
     onHiddenCount?.(hiddenTotal);
   }, [hiddenTotal, onHiddenCount]);
@@ -1306,16 +1256,18 @@ export function MobileKanban(props: MobileKanbanProps) {
         const column = phone.columns[card.status];
         const index = model.columns[card.status].shown.findIndex((entry) => entry.id === card.id);
         if ([...column.pinned, ...column.cards].some((item) => item.key === card.id)) {
-          awaitedOlder.current.delete(id);
-          choose(card.status);
+          if (active !== card.status || timelineShown) {
+            choose(card.status);
+            continue;
+          }
           /* Down its own column to the card: the oldest finished stands last. */
           const page = pages.current.get(card.status);
           const element = page ? [...page.querySelectorAll<HTMLElement>("[data-phone-card]")].find((entry) => entry.getAttribute("data-phone-card") === card.id) : undefined;
-          if (page && element) {
-            const [outer, inner] = [page.getBoundingClientRect(), element.getBoundingClientRect()];
-            if (inner.bottom > outer.bottom) page.scrollTop += inner.bottom - outer.bottom;
-            else if (inner.top < outer.top) page.scrollTop -= outer.top - inner.top;
-          }
+          if (!page || !element) continue;
+          awaitedOlder.current.delete(id);
+          const [outer, inner] = [page.getBoundingClientRect(), element.getBoundingClientRect()];
+          if (inner.bottom > outer.bottom) page.scrollTop += inner.bottom - outer.bottom;
+          else if (inner.top < outer.top) page.scrollTop -= outer.top - inner.top;
           showReceipt(t("kanban.shownReceipt", { title: awaited.title }));
         } else if (card.status === "done" && index >= doneShown) {
           // Past the Done window: the window grows to it, and the next model draws it.
@@ -1336,7 +1288,10 @@ export function MobileKanban(props: MobileKanbanProps) {
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `choose` steers the pager when called; it is no input of what stands
-  }, [model, phone, storedTasks, olderTick, doneShown, project, t]);
+  }, [model, phone, storedTasks, olderTick, doneShown, project, t, active, timelineShown]);
+  const columnFilled = useCallback(() => {
+    if (awaitedOlder.current.size) setOlderTick(tick => tick + 1);
+  }, []);
 
   /* Show on a row of the sheet's own list. The stored `board` preference
      draws a task only until its retention ends, so a finished task past it
@@ -1359,14 +1314,14 @@ export function MobileKanban(props: MobileKanbanProps) {
   }, [controller, modelNow, nav, openOlder, t]);
 
   const [sheetFor, setSheetFor] = useState<string | null>(null);
-  const itemsByKey = useMemo(() => {
-    const map = new Map<string, PhoneCard>();
-    for (const status of KANBAN_STATUSES) {
-      const column = phone.columns[status];
-      for (const item of [...column.pinned, ...column.cards, ...column.unlinked]) map.set(item.key, item);
+  const sheetItem = useMemo(() => {
+    if (navState.sheet !== "card" || !sheetFor) return null;
+    for (const column of Object.values(phone.columns)) {
+      const row = [...column.pinned, ...column.cards, ...column.unlinked].find(item => item.key === sheetFor);
+      if (row) return row.resolve();
     }
-    return map;
-  }, [phone]);
+    return null;
+  }, [phone, navState.sheet, sheetFor]);
   /* The card's own Dismiss: everything it counts, whatever kind of card it is. */
   const dismissRow = (item: PhoneCard): SheetRow[] => item.reasons.length ? [{
     key: "dismiss",
@@ -1427,7 +1382,6 @@ export function MobileKanban(props: MobileKanbanProps) {
     }
     return rows;
   };
-  const sheetItem = navState.sheet === "card" && sheetFor ? itemsByKey.get(sheetFor) ?? null : null;
   /* The sheet goes with its card: a card that left the board (moved away by
      another device, hidden) takes the sheet down rather than acting on it, and
      so does an entry that came back without its card (a reload, #2105). */
@@ -1473,7 +1427,8 @@ export function MobileKanban(props: MobileKanbanProps) {
     }
   };
   const projectLabel = props.projectLabel;
-  const cardOf = (item: PhoneCard) => (
+  const cardOf = (row: PhoneRow) => drawCard(row.resolve());
+  const drawCard = (item: PhoneCard) => (
     <CardView
       key={item.key}
       item={item}
@@ -1517,7 +1472,7 @@ export function MobileKanban(props: MobileKanbanProps) {
               role="tab"
               aria-selected={selected}
               aria-controls={`${ids}-panel-${status}`}
-              aria-label={tabName(t, column)}
+              aria-label={onFirstScreen ? t(STATUS_LABEL[status]) : tabName(t, column)}
               tabIndex={selected ? 0 : -1}
               data-phone-kanban-tab={status}
               className={`relative flex min-h-11 min-w-0 flex-col items-center justify-center gap-1 rounded-t-[10px] px-1 pb-2 pt-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40 ${selected ? "bg-card" : "active:bg-sunken"}`}
@@ -1526,7 +1481,7 @@ export function MobileKanban(props: MobileKanbanProps) {
               <span data-phone-tab-label="" className={`whitespace-nowrap text-ui font-semibold leading-none ${selected ? "text-primary" : "text-secondary"}`}>
                 {t(STATUS_LABEL[status])}
               </span>
-              <TabMeta column={column} />
+              {onFirstScreen ? <span aria-hidden className="invisible text-label leading-none">0</span> : <TabMeta column={column} />}
               {selected ? <span aria-hidden className="absolute inset-x-[20%] bottom-0 h-0.5 rounded-full bg-accent" /> : null}
             </button>
           );
@@ -1556,44 +1511,49 @@ export function MobileKanban(props: MobileKanbanProps) {
           return (
             <section
               key={status}
-              ref={(element) => {
-                if (element) pages.current.set(status, element);
-                else pages.current.delete(status);
-              }}
+              ref={pageRefs.get(status)}
               id={`${ids}-panel-${status}`}
               role="tabpanel"
               aria-labelledby={`${ids}-tab-${status}`}
               data-phone-kanban-column={status}
               className="h-full w-full min-w-full shrink-0 snap-start snap-always overflow-y-auto overflow-x-hidden overscroll-y-contain"
-              onScroll={(event) => writePlace(project, { offsets: { [status]: event.currentTarget.scrollTop } })}
+              onScroll={(event) => columnFill.scrolled(status, event.currentTarget.scrollTop)}
             >
-              {columnEmpty(column) && !(status === "inbox" && remoteAgents.some((row) => !row.task)) ? (
-                <EmptyColumn project={project} column={column} columns={phone.columns} copy={props.emptyCopy} onJump={choose} onNewTask={props.onNewTask} onTellOrchestrator={props.onTellOrchestrator} />
-              ) : (
-                <div className="flex flex-col gap-2 px-3 pb-3 pt-2">
-                  {column.pinned.map(cardOf)}
-                  {column.cards.map(cardOf)}
-                  {column.more > 0 ? (
-                    <button
-                      type="button"
-                      data-phone-kanban-more={column.more}
-                      className={`${CARD} ${QUIET} min-h-11 items-center justify-center text-ui font-semibold text-secondary`}
-                      onClick={() => writePlace(project, { doneShown: doneShown + Math.min(20, column.more) })}
-                    >
-                      {t("mobile2.kanban.showMore", { count: Math.min(20, column.more) })}
-                    </button>
-                  ) : null}
-                  {column.unlinked.length ? (
-                    <>
-                      <div data-phone-kanban-unlinked={column.unlinked.length} className="flex min-h-[34px] items-center px-1 pt-1.5 text-label font-semibold text-secondary">
-                        {t("kanban.notOnTask", { count: column.unlinked.length })}
-                      </div>
-                      {column.unlinked.map(cardOf)}
-                    </>
-                  ) : null}
-                  {status === "inbox" && remoteAgents.some((row) => !row.task) ? <div className="rounded-xl bg-card px-3"><RemoteAgents rows={remoteAgents.filter((row) => !row.task)} nowMs={modelNow * 1000} /></div> : null}
-                </div>
-              )}
+              <PhoneColumnCards key={project} status={status} fill={columnFill} onFilled={columnFilled}>{(fill) => {
+                const whole = fill === "whole";
+                if (onFirstScreen && columnEmpty(column)) return null;
+                return columnEmpty(column) && !(status === "inbox" && remoteAgents.some((row) => !row.task)) ? (
+                  <EmptyColumn project={project} column={column} columns={phone.columns} copy={props.emptyCopy} onJump={choose} onNewTask={props.onNewTask} onTellOrchestrator={props.onTellOrchestrator} />
+                ) : fill === "waiting" ? (
+                  <div data-phone-kanban-waiting={status} aria-busy="true" className="flex flex-col gap-2 px-3 pb-3 pt-2">
+                    {Array.from({ length: Math.min(6, column.count + column.unlinked.length) }, (_, index) => <PhoneCardSkeleton key={index} index={index} />)}
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-2 px-3 pb-3 pt-2">
+                    {(whole ? column.pinned : column.pinned.slice(0, firstCards)).map(cardOf)}
+                    {(whole ? column.cards : column.cards.slice(0, Math.max(0, firstCards - column.pinned.length))).map(cardOf)}
+                    {whole && column.more > 0 ? (
+                      <button
+                        type="button"
+                        data-phone-kanban-more={column.more}
+                        className={`${CARD} ${QUIET} min-h-11 items-center justify-center text-ui font-semibold text-secondary`}
+                        onClick={() => writePlace(project, { doneShown: doneShown + Math.min(20, column.more) })}
+                      >
+                        {t("mobile2.kanban.showMore", { count: Math.min(20, column.more) })}
+                      </button>
+                    ) : null}
+                    {column.unlinked.length && (whole || column.pinned.length + column.cards.length < firstCards) ? (
+                      <>
+                        <div data-phone-kanban-unlinked={column.unlinked.length} className="flex min-h-[34px] items-center px-1 pt-1.5 text-label font-semibold text-secondary">
+                          {t("kanban.notOnTask", { count: column.unlinked.length })}
+                        </div>
+                        {(whole ? column.unlinked : column.unlinked.slice(0, firstCards - column.pinned.length - column.cards.length)).map(cardOf)}
+                      </>
+                    ) : null}
+                    {whole && status === "inbox" && remoteAgents.some((row) => !row.task) ? <div className="rounded-xl bg-card px-3"><RemoteAgents rows={remoteAgents.filter((row) => !row.task)} nowMs={modelNow * 1000} /></div> : null}
+                  </div>
+                );
+              }}</PhoneColumnCards>
             </section>
           );
         })}

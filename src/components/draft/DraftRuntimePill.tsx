@@ -3,7 +3,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { ultraRowOf, useCodexTierOffer } from "@/components/codexTierOffer";
-import { RuntimePillFace, RuntimePopover, RuntimeSheet, reasoningTierLabel, type AccountChoice, type RuntimePanel, type SpeedTier } from "@/components/RuntimePill";
+import { RuntimePillFace, RuntimePopover, RuntimeSheet, type AccountChoice, type RuntimePanel, type SpeedTier } from "@/components/RuntimePill";
+import { reasoningTierLabel } from "@/components/reasoningTier";
 import { useAccountName } from "@/hooks/useEngineAccounts";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { effortScale } from "@/lib/agent/efforts";

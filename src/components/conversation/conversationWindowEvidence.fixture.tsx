@@ -136,6 +136,7 @@ const ECHO = `You are the Orchestrator. Drive work through the production Viewer
 export type ConversationWindowCase =
   | "timeline"
   | "operator-delivery"
+  | "restart-delivery"
   | "dictation-status"
   | "document-links"
   | "project-setup"
@@ -627,7 +628,7 @@ const LIFE_CODEX_FILE = {
   pid: 4242,
   conversationId: LIFE_CARD,
   generation: 1,
-  activity: "live",
+  activity: params.get("case") === "restart-delivery" ? "idle" : "live",
   mtime: 1,
   size: 1,
 } as unknown as FileEntry;
@@ -1237,7 +1238,9 @@ function installFakeComposerHost(): void {
      the previous one would refuse the next submission before it started. The
      composer's durable records live in sessionStorage, so the page starts by
      forgetting them — the language seeded into localStorage stays. */
-  try { sessionStorage.clear(); } catch { /* opaque origin */ }
+  if (requested !== "restart-delivery") {
+    try { sessionStorage.clear(); } catch { /* opaque origin */ }
+  }
   resetOutboxForTests();
 }
 
@@ -2829,6 +2832,53 @@ else if (root && requested === "lifecycle") mountLifecycle(root);
 else if (root && requested === "payload-notice") mountPayloadNotice(root);
 else if (root && (requested === "long-history" || requested === "codex-history")) mountLongHistory(root);
 else if (root && requested === "own-message-steps") mountOwnMessageSteps(root);
+else if (root && requested === "restart-delivery") {
+  const state = params.get("state");
+  const waiting = state === "waiting" || state === "orphan";
+  const delivered = state === "delivered";
+  const key = "restart-message";
+  const operationId = lifeOperationId(key);
+  const uk = params.get("lang") === "uk";
+  const text = uk ? "Перевір, чи всі зміни потрапили до звіту." : "Check that the report includes all the changes.";
+  const at = Date.parse("2026-12-25T08:19:55Z");
+  const line = (seconds: number, message: string, type = "agent_message") => JSON.stringify({
+    type: "event_msg", timestamp: new Date(at + seconds * 1000).toISOString(), payload: { type, message },
+  });
+  mountLifecycle(root);
+  fakeHost.host = waiting ? "registering" : "hosted";
+  fakeHost.lines = [line(-120, uk ? "Звіт за тиждень готовий." : "The weekly report is ready.")];
+  if (!sessionStorage.getItem("restart-seeded")) {
+    sessionStorage.setItem("restart-seeded", "1");
+    enqueueOutbox(LIFE_CARD, { id: key, text, at, images: 0 });
+    const status = waiting ? "queued" : delivered ? "delivered" : state === "unclaimed" ? "failed" : "rejected";
+    const receipt = lifecycleReceipt(key, status, { admittedAt: new Date(at).toISOString(), at: new Date(at + 4000).toISOString(),
+      ...(state === "unclaimed" ? { resend: "safe" } : {}) });
+    updateOutbox(LIFE_CARD, key, { operationId, deliveryReceipt: receipt, state: waiting ? "delivering" : delivered ? "delivered" : "failed" });
+  }
+  if (delivered) fakeHost.lines.push(line(0, structuredUserText(key, text), "user_message"),
+    line(140, uk ? "Перевірив. У звіті є всі шість змін." : "I checked. All six changes are in the report."));
+  if (state === "later") fakeHost.lines.push(line(150, uk ? "Де лежить звіт?" : "Where is the report?", "user_message"),
+    line(155, uk ? "У папці проєкту, у розділі «Звіти»." : "In the Reports section of the project folder."));
+  const transport = window.fetch;
+  window.fetch = (async (input, init) => {
+    const url = new URL(String(input), location.origin);
+    if (state === "unclaimed" && url.pathname === "/api/runtime/send" && init?.method === "POST") {
+      const body = JSON.parse(String(init.body));
+      if (body.idempotencyKey !== key && body.text === text) root.dataset.retried = String(Number(root.dataset.retried ?? 0) + 1);
+      return Response.json({ error: "fixture" }, { status: 409 });
+    }
+    if (state !== "unclaimed" && url.pathname === "/api/runtime/operations/" + operationId && init?.method === "POST") {
+      root.dataset.retried = String(Number(root.dataset.retried ?? 0) + 1);
+      return Response.json({ error: "fixture" }, { status: 409 });
+    }
+    if (url.pathname !== "/api/runtime/delivery-progress") return transport(input, init);
+    const delivery = waiting ? { state: "accepted", wait: state === "orphan" ? "awaiting-orchestrator" : "recovering-host" }
+      : delivered ? { state: "confirmed", proof: "codex-rollout" } : { state: "lost", proof: state === "unclaimed" ? "reservation-fence" : "rejected" };
+    return Response.json({ operatorMessages: url.searchParams.getAll("submissionId").map((submissionId, i) => ({
+      conversationId: LIFE_CARD, submissionId, operationId: url.searchParams.getAll("operationId")[i], ...delivery,
+    })) });
+  }) as typeof fetch;
+}
 else if (root && requested === "operator-delivery") {
   const conversationId = "conversation_evidence";
   const records = [

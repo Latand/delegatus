@@ -3811,6 +3811,7 @@ test("a revoked root seat retains its historical instruction authorship without 
 test("send_message reports acceptance as unsettled, and message_receipt answers what became of it", async () => {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-mcp-send-receipt-"));
   sandboxes.push(sandbox);
+  process.env.LLV_STATE_DIR = path.join(sandbox, "state");
   const registry = new AgentRegistry(
     path.join(sandbox, "agent-registry.json"),
     undefined,
@@ -3860,6 +3861,23 @@ test("send_message reports acceptance as unsettled, and message_receipt answers 
   expect(await bindings.message_receipt({ clientRequestId: "receipt-read-1", operationId }))
     .toMatchObject({ operationId, state: "in-flight", resend: null, evidence: "delivery-record" });
 
+  const { deliveryProgressStore, setDeliveryProgressStoreForTests } = await import("@/lib/runtime/deliveryProgress");
+  const { updateOperatorSettings } = await import("@/lib/operator/settings");
+  const progress = deliveryProgressStore();
+  progress.note(operationId, conversation.id, { waitReason: "awaiting-orchestrator", admittedAt: reservation.createdAt });
+  try {
+    for (const [locale, detail] of [["en", "waiting for the orchestrator to finish its turn"],
+      ["uk", "чекає, поки оркестратор завершить хід"]] as const) {
+      updateOperatorSettings({ locale, source: "chosen" });
+      expect(await bindings.message_receipt({ operationId })).toMatchObject({
+        state: "in-flight", progress: { waitReason: "awaiting-orchestrator", detail },
+      });
+    }
+  } finally {
+    progress.settle(operationId, "failed", SEND_LOST_REASON);
+    progress.close();
+    setDeliveryProgressStoreForTests(null);
+  }
   registry.recordDeliveryOutcome(reservation.id, "failed", SEND_LOST_REASON);
   expect(await bindings.message_receipt({ clientRequestId: "receipt-read-2", operationId })).toMatchObject({
     operationId,

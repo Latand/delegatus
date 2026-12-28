@@ -1,3 +1,4 @@
+import { removeDarwinScratch } from "./attemptDarwinRemoval";
 import { attemptTempRemaining, checkAttemptTempDeadline, sweepMonotonicNow } from "./attemptTempDeadline";
 import { removeTreeWithinAttemptBudget, restoreAttemptTempClaim } from "./attemptTempRemoval";
 import fs from "node:fs";
@@ -11,7 +12,6 @@ import { recordedRootHeld } from "@/lib/recordedChecks/store";
 import { AttemptTempBudgetDeferred, attemptTempFailureDetail } from "./attemptTempDiagnostics";
 import { attemptPathWatches, type AttemptMutationWatch } from "./attemptMutationFence";
 import { discoverAttemptCopies } from "./attemptCopyDiscovery";
-import { AttemptProtectionInventory } from "./attemptProtectionInventory";
 import { assertReadableNames, type CheckoutChangeFeed, CheckoutFeedUnavailable, maybeLossy, readCheckoutLink, type FedCheckout } from "./checkoutChangeFeed";
 import { SWEEP_RECYCLE_RSS_BYTES } from "@/lib/maintenance/limits";
 import type { AttemptAllocationSample } from "./attemptTempAllocationWorker";
@@ -38,10 +38,19 @@ const run = async (command: string, args: string[], timeout = 15_000) => {
 /** `mount` marks a directory on another device. The walk never enters it, so
  * its own timestamps say nothing about the checkout; its identity does: an
  * unmount or a new mount there changes the device and uncovers other entries. */
-type RepositoryDirectoryVersion = { path: string; identity: string; mtimeMs: number; ctimeMs: number; mount?: true };
+type RepositoryDirectoryVersion = { path: string; identity: string; mtimeMs: number; ctimeMs: number; mount?: true; inaccessible?: true };
+// Only a process-discovered checkout can use this proof. A foreign private
+// subtree that the consumer cannot even search cannot supply a usable link.
+// Read denial alone (e.g. an execute-only directory) proves nothing.
+function privateBoundary(file: string, stat: fs.Stats) {
+  if (!stat.isDirectory() || stat.uid === process.getuid?.() || stat.mode & 0o001) return false;
+  try { fs.accessSync(file, fs.constants.X_OK); return false; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "EACCES"; }
+}
 const directoryVersionHolds = (directory: RepositoryDirectoryVersion, current: fs.Stats | undefined) =>
   !!current?.isDirectory() && !current.isSymbolicLink()
   && `${current.dev}:${current.ino}` === directory.identity
+  && (!directory.inaccessible || privateBoundary(directory.path, current))
   && (directory.mount || current.mtimeMs === directory.mtimeMs && current.ctimeMs === directory.ctimeMs);
 type CheckoutDirectoryRead = { version: RepositoryDirectoryVersion; birthtimeMs: number; children: string[]; links: string[] };
 const MEMORY_CHECKPOINT_STEPS = 65536;
@@ -109,6 +118,20 @@ const vanished = (error: unknown) => ["ENOENT", "ENOTDIR"].includes((error as No
  * or when the pid is present again, the process counts as alive. */
 const allExited = (pids: readonly (number | null)[] | undefined) => process.platform === "linux" && !!pids?.length
   && pids.every(pid => pid !== null && !fs.existsSync(`/proc/${pid}`));
+/** The kernel suffix alone is ambiguous. A live directory can have that
+ * literal name. Require the same proc link and a zero link count for every
+ * holder. This only excuses missing discovery, never other references. */
+function deletedWorkingDirectory(cwd: string, pids: readonly (number | null)[]) {
+  if (process.platform !== "linux" || !cwd.endsWith(" (deleted)")) return false;
+  return pids.every(pid => {
+    if (!pid || !Number.isSafeInteger(pid) || pid < 1) return false;
+    const link = `/proc/${pid}/cwd`;
+    try {
+      const current = fs.statSync(link);
+      return current.isDirectory() && current.nlink === 0 && fs.readlinkSync(link) === cwd;
+    } catch { return false; }
+  });
+}
 /** `/proc` entries describe processes; none of them is a working checkout. */
 const procCwd = (cwd: string) => { const resolved = path.resolve(cwd); return resolved === "/proc" || resolved.startsWith("/proc/"); };
 /** A path ends here: nothing has this name. */
@@ -229,7 +252,7 @@ const REPOSITORY_WALK_CONCURRENCY = 8;
  * while it is read, or is gone when its turn comes, ends the walk. With `fed`,
  * each directory gets its change events before it is listed. */
 async function repositoryLinks(directory: string, timeout?: number,
-  progress?: CheckoutLinkProgress, now = Date.now(), fed?: FedCheckout): Promise<{ links: string[]; directories: RepositoryDirectoryVersion[] }> {
+  progress?: CheckoutLinkProgress, now = Date.now(), fed?: FedCheckout, processOnly = false): Promise<{ links: string[]; directories: RepositoryDirectoryVersion[] }> {
   const deadline = performance.now() + attemptTempRemaining(timeout ?? 15_000);
   // An unreadable checkout, including an absent one, proves nothing about
   // its links. Let the failed read retain this root until a later sweep.
@@ -290,7 +313,18 @@ async function repositoryLinks(directory: string, timeout?: number,
       await new Promise(resolve => setTimeout(resolve, Math.max(1, Math.min(attemptTempRemaining(deadline - performance.now()), Math.max(wait, TIMESTAMP_GRANULE_MS)))));
       if (!sameVersion(before, fs.lstatSync(current, { throwIfNoEntry: false }))) throw checkoutChanged();
     }
-    const entries = await readEntries(current).catch(error => readable(current, () => { throw error; }));
+    let entries: fs.Dirent[];
+    try { entries = await readEntries(current); }
+    catch (error) {
+      if (!processOnly || current === directory || (error as NodeJS.ErrnoException).code !== "EACCES"
+        || !privateBoundary(current, before)) return readable(current, () => { throw error; });
+      if (fed) throw new CheckoutFeedUnavailable("private checkout directory needs a per-process proof");
+      // This negative depends on the consumer's credentials. Never write it
+      // to the progress database or hand it to another sweep as a full read.
+      directories.push({ ...version, inaccessible: true });
+      if (saved?.delete(current)) checkpointChanged = true;
+      return [];
+    }
     checkBudget();
     // The entry list and its cache validator must describe the same directory
     // version. A link created after readdir but before lstat would otherwise
@@ -326,7 +360,7 @@ async function repositoryLinks(directory: string, timeout?: number,
           // A walk that has already lost its proof ends early.
           if (fed && ++visited % 1024 === 0 && !fed.current()) throw checkoutChanged();
           // An earlier version saved a lost name as if it could be read back.
-          if (cached && !cached.version.mount && !cached.children.some(maybeLossy) && !cached.links.some(maybeLossy)) {
+          if (cached && !cached.version.mount && !cached.version.inaccessible && !cached.children.some(maybeLossy) && !cached.links.some(maybeLossy)) {
             checkBudget();
             const stat = statOf(current);
             if (stat.dev === rootDevice && cached.birthtimeMs === stat.birthtimeMs && directoryVersionHolds(cached.version, stat)) {
@@ -370,9 +404,9 @@ async function repositoryLinks(directory: string, timeout?: number,
 
 /** Each link's target as written, including dangling links. */
 async function repositoryLinkTargets(repository: string, timeout?: number,
-  progress?: CheckoutLinkProgress, now?: number, fed?: FedCheckout): Promise<RepositoryLinkSnapshot> {
+  progress?: CheckoutLinkProgress, now?: number, fed?: FedCheckout, processOnly = false): Promise<RepositoryLinkSnapshot> {
   const deadline = performance.now() + attemptTempRemaining(timeout ?? 15_000);
-  const inventory = await repositoryLinks(repository, timeout, progress, now, fed);
+  const inventory = await repositoryLinks(repository, timeout, progress, now, fed, processOnly);
   // Repeated dependency links commonly point at one shared cache target. Their
   // proof is identical, so each target is kept once.
   const targets = new Set<string>();
@@ -435,7 +469,7 @@ export class RepositoryLinkInventory {
   private readonly deadline: number;
   readonly walks: string[] = [];
   private readonly freshMs: number;
-  constructor(private readonly options: { now?: () => number; budgetMs?: number; freshMs?: number; retained?: RetainedCheckoutReads; validationReuseMs?: number; walkMs?: number; trustFreshReads?: boolean; progress?: CheckoutLinkProgress; feed?: CheckoutChangeFeed | null } = {}) {
+  constructor(private readonly options: { verifyPrivateBoundaries?: boolean; now?: () => number; budgetMs?: number; freshMs?: number; retained?: RetainedCheckoutReads; validationReuseMs?: number; walkMs?: number; trustFreshReads?: boolean; progress?: CheckoutLinkProgress; feed?: CheckoutChangeFeed | null } = {}) {
     this.deadline = this.now() + attemptTempRemaining(options.budgetMs ?? 30_000);
     this.freshMs = options.freshMs ?? (options.retained ? RETAINED_CHECKOUT_READ_MAX_AGE_MS : 10_000);
     // A checkout that stopped being a consumer is never asked for again.
@@ -500,6 +534,52 @@ export class RepositoryLinkInventory {
     this.options.feed?.drain();
     return active.every(checkout => !checkout.broken);
   }
+  get hasPrivateBoundaries() { return this.boundaries.size > 0; }
+  private readonly boundaries = new Map<string, RepositoryDirectoryVersion[]>();
+
+  /** A paused lane has no credentials to check. For a live Linux process
+   * require the same filesystem user, no DAC bypass and no group search.
+   * A cwd or descriptor already beyond the barrier also invalidates it. */
+  private consumersBlocked(repository: string, scan: ProcessScan) {
+    const boundaries = this.boundaries.get(repository);
+    if (!boundaries) return true;
+    const uid = process.getuid?.();
+    if (!uid || this.direct.has(repository)) return false;
+    for (const boundary of boundaries) {
+      const current = fs.lstatSync(boundary.path, { throwIfNoEntry: false });
+      if (!current || !directoryVersionHolds(boundary, current)) return false;
+      for (const proc of scan.processes) {
+        if (proc.paths.some(name => inside(name, boundary.path)) || proc.cwd && inside(proc.cwd, boundary.path)) return false;
+        if (!proc.cwd || this.repositoriesOf.get(proc.cwd)?.repository !== repository) continue;
+        if (process.platform === "darwin") {
+          // The Darwin inventory is restricted to this uid. Group and ACL
+          // differences cannot be ruled out for group-searchable trees.
+          if (current.mode & 0o010 || proc.uninspectable) return false;
+          continue;
+        }
+        if (process.platform !== "linux" || !Number.isSafeInteger(proc.pid) || proc.pid <= 0 || proc.procDirectory !== "/proc/" + proc.pid
+          || !scan.ownNamespace || proc.namespace !== scan.ownNamespace) return false;
+        try {
+          const status = fs.readFileSync(path.join(proc.procDirectory, "status"), "utf8");
+          const ids = (key: string) => new RegExp("^" + key + ":([ \t0-9]*)$", "m").exec(status)?.[1]?.split(/\s+/).filter(Boolean).map(Number);
+          const users = ids("Uid"), groups = ids("Groups"), primary = ids("Gid");
+          if (users?.length !== 4 || !users.every(value => value === uid) || !/^CapEff:\s+0+$/m.test(status)
+            || !groups || primary?.length !== 4) return false;
+          if (current.mode & 0o010) {
+            // Group execute also masks named POSIX ACL entries. An extra
+            // group could let the consumer pass where our X_OK probe failed.
+            const ours = new Set([process.getgid!(), ...process.getgroups!()]);
+            if ([...primary, ...groups].some(group => group === current.gid || !ours.has(group))) return false;
+          }
+        } catch { return false; }
+      }
+    }
+    return true;
+  }
+  checkConsumers(repository: string, scan: ProcessScan) {
+    if (!this.consumersBlocked(repository, scan))
+      throw Object.assign(new Error("consumer checkout search access unproven: " + repository), { code: "EACCES" });
+  }
   /** Last synchronous fence for every checkout observed during this sweep. */
   unchangedAll(scan?: ProcessScan) {
     checkAttemptTempDeadline();
@@ -509,6 +589,7 @@ export class RepositoryLinkInventory {
       for (const [cwd, pids] of processWorkingDirectories(scan).holders) {
         if (procCwd(cwd)) continue;
         if (!this.repositoriesOf.has(cwd) && !allExited(pids)) {
+          if (cwd.endsWith(" (deleted)") && !deletedWorkingDirectory(cwd, pids)) return false;
           // A new readable cwd needs a complete checkout discovery. A gone
           // cwd names nothing. All other paths were checked independently.
           try { if (fs.statSync(cwd).isDirectory()) return false; }
@@ -519,6 +600,7 @@ export class RepositoryLinkInventory {
     }
     for (const [repository, read] of this.reads) {
       if (this.proof && !this.proof.has(repository) || this.released(repository)) continue;
+      if (scan && !this.consumersBlocked(repository, scan)) return false;
       if (!this.readUnchanged(read, false) || !read.physicalTargets) return false;
       const lexical = this.lexicalTargets.get(read);
       if (!lexical) return false;
@@ -551,7 +633,10 @@ export class RepositoryLinkInventory {
     const paths: AttemptMutationWatch[] = [];
     for (const [repository, read] of this.reads) {
       if (this.proof && !this.proof.has(repository)) continue;
-      for (const directory of read.directories ?? []) paths.push({ directory: directory.path, content: false });
+      for (const directory of read.directories ?? []) {
+        // Its readable parent observes replacement and attribute changes.
+        if (!directory.inaccessible) paths.push({ directory: directory.path, content: false });
+      }
       paths.push(...attemptPathWatches([...(this.lexicalTargets.get(read) ?? []), ...(read.physicalTargets ?? [])]));
     }
     for (const [cwd, observed] of this.repositoriesOf) {
@@ -643,11 +728,11 @@ export class RepositoryLinkInventory {
       return fed.watch(directory.path) && directoryVersionHolds(directory, fs.lstatSync(directory.path, { throwIfNoEntry: false }));
     }) && fed.current();
   }
-  private async readCheckout(repository: string, remaining: number, now: number, kept?: RepositoryLinkSnapshot & { at: number; weight: number }):
+  private async readCheckout(repository: string, remaining: number, now: number, kept?: RepositoryLinkSnapshot & { at: number; weight: number }, processOnly = false):
     Promise<RepositoryLinkSnapshot & { fed?: FedCheckout; at?: number }> {
     const { feed, progress } = this.options;
     const read = (fed?: FedCheckout) => { this.walks.push(repository);
-      return repositoryLinkTargets(repository, Math.min(this.options.walkMs ?? 15_000, attemptTempRemaining(remaining)), progress, now, fed); };
+      return repositoryLinkTargets(repository, Math.min(this.options.walkMs ?? 15_000, attemptTempRemaining(remaining)), progress, now, fed, processOnly); };
     if (feed && !this.unfed.has(repository)) {
       let fed: FedCheckout | undefined;
       try {
@@ -670,7 +755,13 @@ export class RepositoryLinkInventory {
   }
   async targets(repository: string, discovered = false): Promise<string[]> {
     checkAttemptTempDeadline();
-    if (!discovered) this.direct.add(repository);
+    if (!discovered) {
+      if (this.boundaries.has(repository)) {
+        this.reads.delete(repository);
+        this.boundaries.delete(repository);
+      }
+      this.direct.add(repository);
+    }
     const now = this.now(), cached = this.reads.get(repository) ?? this.retainedRead(repository, now);
     const unchanged = !!cached && (!cached.directories || this.readUnchanged(cached, true));
     if (!unchanged && this.proof?.has(repository)) throw new AttemptTempBudgetDeferred("checkout changed during the removal proof; retry next tick");
@@ -692,7 +783,8 @@ export class RepositoryLinkInventory {
       if (kept && this.options.feed) this.options.retained!.set(repository, kept);
       return Promise.reject(new AttemptTempBudgetDeferred());
     }
-    const snapshot = this.readCheckout(repository, remaining, now, kept);
+    const snapshot = this.readCheckout(repository, remaining, now, kept,
+      this.options.verifyPrivateBoundaries && discovered && !this.direct.has(repository) && !this.options.trustFreshReads);
     const targets = snapshot.then(result => result.lexicalTargets);
     const observed: Promise<string[]> = targets.catch(error => {
       // A refused read is not a cache entry. The next root can observe a
@@ -711,7 +803,10 @@ export class RepositoryLinkInventory {
         this.lexicalTargets.set(read, result.lexicalTargets);
         read.at = result.at ?? this.now();
         const { lexicalTargets, directories } = result;
-        if (this.options.retained && directories.length) retainCheckoutRead(this.options.retained, repository, { lexicalTargets, directories }, read.at);
+        const privateDirs = result.directories.filter(row => row.inaccessible);
+        if (privateDirs.length) this.boundaries.set(repository, privateDirs);
+        else this.boundaries.delete(repository);
+        if (!privateDirs.length && this.options.retained && directories.length) retainCheckoutRead(this.options.retained, repository, { lexicalTargets, directories }, read.at);
       }
     }, () => undefined);
     const lexical = await observed;
@@ -964,7 +1059,10 @@ async function attemptReferenceHold(original: string, current: string, scan: Pro
   };
   const checkoutLinksIn = async () => {
     for (const repository of [...repositories].sort()) {
-      try { if (await repositoryReferencesAttemptTemp(repository, original, current, inventory, true)) return true; }
+      try {
+        if (await repositoryReferencesAttemptTemp(repository, original, current, inventory, true)) return true;
+        inventory.checkConsumers(repository, scan);
+      }
       catch (error) {
         // A checkout removed after every process in it exited holds no link.
         if (!vanished(error) || ![...consumers.get(repository) ?? []].every(cwd => inventory.abandoned(cwd))) throw error;
@@ -1406,6 +1504,7 @@ export function closedAttemptProtection(directory: string): AttemptProtection {
  * to be checked inside the removal namespace. Never follow links. */
 export async function snapshotAttemptProtection(directory: string, budgetMs = 30_000, namespaceRemoval = false, bytes?: number, original = directory):
   Promise<AttemptProtection> {
+  const { AttemptProtectionInventory } = await import("./attemptProtectionInventory");
   const until = performance.now() + attemptTempRemaining(Math.max(0, Math.min(30_000, budgetMs)));
   const directories = new Map<string, string>();
   const markerFiles = new Map<string, { version: string; content?: Buffer }>();
@@ -1440,6 +1539,7 @@ export async function snapshotAttemptProtection(directory: string, budgetMs = 30
       const version = signature(stat), children: string[] = [], markersHere = new Map<string, { version: string; content?: Buffer }>();
       visited++;
       if (stat.dev !== BigInt(device)) {
+        if (process.platform === "darwin") throw new AttemptTempBudgetDeferred("mount boundary in macOS scratch");
         // Watch mount bindings directly; the removal mount guard holds them
         // without entering a cleanup namespace to inspect their contents.
         if (inventory) inventory.record(current, version, true, [], markersHere);
@@ -1786,7 +1886,10 @@ export async function removeAttemptTree(directory: string, original = directory,
     if (dispatchGuard && !dispatchGuard()) throw new AttemptTempBudgetDeferred("authority changed before native removal");
     try {
       if (settings.nativeRemove) await settings.nativeRemove(directory, () => { mutationStarted = true; settings.mutationStarted?.(); });
-      else await removeTreeWithinAttemptBudget(directory, () => { mutationStarted = true; settings.mutationStarted?.(); }, undefined,
+      else if (process.platform === "darwin") {
+        if (!settings.expectedIdentity) throw new AttemptTempBudgetDeferred("macOS scratch identity unavailable");
+        removeDarwinScratch(directory, settings.expectedIdentity, () => { mutationStarted = true; settings.mutationStarted?.(); });
+      } else await removeTreeWithinAttemptBudget(directory, () => { mutationStarted = true; settings.mutationStarted?.(); }, undefined,
         settings.expectedIdentity, settings.accountCpuSeconds);
       repair?.release();
     }
@@ -1838,7 +1941,7 @@ export async function measureAttemptAllocation(directory: string, settings: Name
   let partial: number | null = null;
   let reason: string | undefined;
   try {
-    const bytes = kibibytes((await run("du", ["-skx", "--", directory], Math.max(1, Math.floor(attemptTempRemaining(until - performance.now()))))).stdout);
+    const bytes = kibibytes((await run("du", process.platform === "darwin" ? ["-skx", directory] : ["-skx", "--", directory], Math.max(1, Math.floor(attemptTempRemaining(until - performance.now()))))).stdout);
     if (bytes !== null) return { bytes, unreadable: false };
   } catch (error) {
     partial = kibibytes((error as { stdout?: string }).stdout);

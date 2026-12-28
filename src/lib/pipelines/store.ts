@@ -1,4 +1,5 @@
-import { retainArchivedTitle } from "@/lib/done/title";
+import { archiveEvidence, currentArchive, readArchive } from "./archiveReader";
+import type { ArchivedLane } from "./archiveList";
 import { issueDeliveryHoldsArchive } from "@/lib/forge/issueDelivery";
 import { loadTasksByIds } from "@/lib/tasks/store";
 import { withdrawPipelineMerge } from "./mergeSuccessor";
@@ -308,6 +309,13 @@ export type PipelineStartupOwnership = { id: string; attempts: Array<{ conversat
 type CompactPipelineEvidence = { key: string; ownership?: PipelineStartupOwnership; issue?: RegistryRecordIssue };
 type PreparedPipelineEvidence = { pipelines: Pipeline[]; ownership?: PipelineStartupOwnership[]; issues: RegistryRecordIssue[]; signature: string };
 let compactEvidence: CompactEvidenceCache<CompactPipelineEvidence> | undefined;
+export function compactPipelineRecord(record: unknown, collection: string): CompactPipelineEvidence {
+  const key = registryRecordKey(record);
+  return performanceSpans.sync("pipeline.validate", () => isPipeline(record))
+    ? { key, ownership: startupOwnership(record as Pipeline) }
+    : { key, issue: pipelineRecordIssue(record, collection) };
+}
+
 function startupOwnership(pipeline: Pipeline): PipelineStartupOwnership {
   const attempts = pipeline.runs.flatMap(run => run.attempts);
   return { id: pipeline.id,
@@ -385,12 +393,8 @@ async function preparePipelineEvidence(mode: "startup" | "health" | "ownership" 
     const pipelines: Pipeline[] = [];
     const issues: RegistryRecordIssue[] = [];
     if (mode !== "startup") {
-      const prepared = await readCompactPipelineEvidence(stateDatabaseFile(), compactEvidence, (record, collection) => {
-        const key = registryRecordKey(record);
-        return performanceSpans.sync("pipeline.validate", () => isPipeline(record))
-          ? { key, ownership: startupOwnership(record as Pipeline) }
-          : { key, issue: pipelineRecordIssue(record, collection) };
-      }, budget);
+      const prepared = await readCompactPipelineEvidence(filename, compactEvidence, compactPipelineRecord, budget,
+        archiveEvidence<CompactPipelineEvidence>(filename, { kind: "ownership" }, budget), true);
       assertPipelineEvidenceBudget(budget);
       if (prepared) {
         const identities = new Set<string>();
@@ -881,11 +885,9 @@ export function pipelineStateCollectionSeeds(): [StateCollectionSeed<unknown>, S
   ];
 }
 
-/** The archive list keeps every lane's structure, ids, states and short
-    values in memory. Role scaffolds, prompts, stage inputs, outputs and report
-    texts are nine tenths of an archived lane and are read from its row when a
-    reader asks for one. */
-const ARCHIVED_PIPELINE_INLINE_TEXT = 512;
+export function decodeArchivedLane(value: unknown) {
+  return decodePipeline(value, "pipelines_archive");
+}
 
 function stores(): { active: SqliteStateCollection<Pipeline>; archive: SqliteStateCollection<Pipeline> } {
   const filename = stateDatabaseFile();
@@ -893,7 +895,6 @@ function stores(): { active: SqliteStateCollection<Pipeline>; archive: SqliteSta
   if (held) return held;
   initializeStateCollections(filename, pipelineStateCollectionSeeds());
   const common = {
-    readCacheKey: JSON.stringify(["pipeline-v1", PIPELINE_ROLE_IDS]),
     schemaVersion: PIPELINES_SCHEMA_VERSION,
     compatibleSchemaVersions: [6],
     busyMessage: "pipeline state is busy",
@@ -921,17 +922,15 @@ function stores(): { active: SqliteStateCollection<Pipeline>; archive: SqliteSta
   const active = new SqliteStateCollection<Pipeline>(filename, {
     ...common,
     collection: "pipelines",
+    readCacheKey: JSON.stringify(["pipeline-v1", PIPELINE_ROLE_IDS]),
     controllerActive: pipelineControllerActive,
     strictDecode: true,
   });
   const archive = new SqliteStateCollection<Pipeline>(filename, {
     ...common,
     collection: "pipelines_archive",
-    readCacheKey: JSON.stringify(["pipeline-archive-v2", PIPELINE_ROLE_IDS]),
-    decode: (value) => decodePipeline(value, "pipelines_archive"),
-    retainProjection: lane => lane.task.length > ARCHIVED_PIPELINE_INLINE_TEXT ? retainArchivedTitle(lane) : 0,
+    decode: decodeArchivedLane,
     strictDecode: true,
-    deferTextLongerThan: ARCHIVED_PIPELINE_INLINE_TEXT,
   });
   const created = { active, archive };
   pipelineStores.set(filename, created);
@@ -1475,54 +1474,47 @@ export function savePipelines(pipelines: Pipeline[]): void {
     the full record for the closed list and by-id reads. */
 const SETTLED_PIPELINE_ARCHIVE_AFTER_MS = 3 * 24 * 60 * 60 * 1000;
 
-/** Shared archive rows, validated by revision, database identity and decoder
- * authority. Projection consumers must never mutate this frozen graph.
- *
- * Contract of a listed lane. Its structure and every value up to
- * ARCHIVED_PIPELINE_INLINE_TEXT characters are in memory. A longer text (role
- * scaffold, prompt, spec, stage input, output, report text) is read from the
- * lane's row when a reader asks for it: one row read per lane, named
- * `state.deferred-text` in the loop-gap reads, with rows kept decoded up to
- * 32 MB. A reader that walks long text across the whole list therefore reads
- * every archived row once per walk; take `selectArchivedPipelines` or a by-id
- * read for that instead.
- *
- * A lane held across a rewrite of its own row keeps its listed values.
- * `JSON.stringify` of it serializes the current row whole, so a response is
- * one consistent record. A direct read of one of its long texts throws
- * StateSnapshotChangedError, because the listed version's text is gone and a
- * later version's text does not belong to the listed values. Archived rows
- * are written once when a lane settles, so this needs the same lane archived
- * again while a reader holds the list. */
-export function loadArchivedPipelinesForList(): readonly Pipeline[] {
-  const rows = archiveStore().loadReadonly();
-  freezeArchive(rows);
-  return rows;
+/** After lock admission, a stale preparation must defer the mutation. */
+export function loadArchivedPipelinesForList(): readonly ArchivedLane[] {
+  return currentArchive(archiveStore()).lanes;
 }
 
-export async function loadArchivedPipelinesForListAsync(): Promise<readonly Pipeline[]> {
-  const rows = await archiveStore().loadReadonlyAsync();
-  if (!Object.isFrozen(rows)) {
-    await forEachCooperatively(rows.filter(row => !Object.isFrozen(row)), row => { deepFreeze(row); }, { batchSize: 1, timeBudgetMs: 8 });
-    Object.freeze(rows);
+export async function loadArchivedPipelinesForListAsync(): Promise<readonly ArchivedLane[]> {
+  return readArchive(archiveStore());
+}
+
+export function assertPipelineListsReadable() {
+  const archive = currentArchive(archiveStore());
+  const live = readStateCollectionsRows(stateDatabaseFile(), ["pipelines"]).get("pipelines");
+  if (archive.records.size !== archive.lanes.length || !live || !live.every(isPipeline)) {
+    throw new PipelineStoreError("cannot verify pipeline membership for finished work cleanup");
   }
-  return rows;
 }
 
-function freezeArchive(value: unknown): void {
-  if (!value || typeof value !== "object" || Object.isFrozen(value)) return;
-  for (const child of Object.values(value)) freezeArchive(child);
-  Object.freeze(value);
-}
-
-/** Cold records use the same per-record isolation and strict JSON parsing as
-    the active collection. */
+/** Offline diagnostics only. Never populate a shared list cache with bodies. */
 export function loadArchivedPipelines(): Pipeline[] {
-  return archiveStore().snapshot();
+  archiveStore();
+  const rows = readStateCollectionsRows(stateDatabaseFile(), ["pipelines_archive"]).get("pipelines_archive");
+  if (!rows) throw new PipelineStoreError("archive unavailable");
+  return rows.flatMap(row => decodeArchivedLane(row) ?? []);
 }
 
-export function selectArchivedPipelines(select: (pipeline: Pipeline) => boolean, limit: number): Promise<Pipeline[]> {
-  return archiveStore().selectReadonlyAsync(select, limit);
+export async function selectArchivedPipelines(select: (pipeline: ArchivedLane) => boolean, limit: number): Promise<Pipeline[]> {
+  const lanes = await loadArchivedPipelinesForListAsync();
+  const store = archiveStore();
+  const selected: Pipeline[] = [];
+  let start = performance.now();
+  for (const lane of lanes) {
+    if (selected.length >= limit) break;
+    if (select(lane)) {
+      const row = store.get(lane.id);
+      if (!row) throw new StateSnapshotChangedError();
+      selected.push(row);
+    }
+    if (performance.now() - start >= 8) { await yieldToRuntime(); start = performance.now(); }
+  }
+  if (loadArchivedPipelinesForList() !== lanes) throw new StateSnapshotChangedError();
+  return selected;
 }
 
 /** Narrow attention reconciliation to archived owners named by the current
@@ -1640,10 +1632,9 @@ export function findPipelineRecord(pipelineId: string): Pipeline | null {
 export function loadPipelinesForTask(taskId: string): Pipeline[] {
   const filename = stateDatabaseFile();
   // Preserve the store's migration and schema admission for legacy installs.
-  const rows = stateCollectionsInitialized(filename, pipelineStateCollectionSeeds())
-    ? readPipelineRowsForTask(filename, taskId) : null;
-  if (rows === null) return [...loadPipelinesForList(), ...loadArchivedPipelinesForList()]
-    .filter(pipeline => pipeline.taskIds.includes(taskId));
+  if (!stateCollectionsInitialized(filename, pipelineStateCollectionSeeds())) stores();
+  const rows = readPipelineRowsForTask(filename, taskId);
+  if (!rows) throw new PipelineStoreError("task pipeline selection unavailable");
   return rows.flatMap(row => {
     const pipeline = decodePipeline(row);
     return pipeline?.taskIds.includes(taskId) ? [pipeline] : [];

@@ -6,7 +6,7 @@ import { ChevronUp } from "../../icons";
 import { ACTION_GUTTER, MESSAGE_ACTION } from "../actionStyles";
 import { CopyButton } from "../CopyButton";
 import { CodeBlock } from "../markdown";
-import { tr } from "../parse";
+import { tr } from "../tr";
 
 /** Level-1 preview budget; "show all output" reveals the full capped string. */
 const PREVIEW_LINES = 24;

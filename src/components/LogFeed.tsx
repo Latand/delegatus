@@ -8,12 +8,11 @@ import { createPortal } from "react-dom";
 import { ArrowDown, ChevronUp } from "@/components/icons";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import type { LogTailState } from "@/hooks/useLogTail";
-import { useRuntimeSessionForConversation } from "@/hooks/useRuntime";
 import { useToolActivityCues } from "@/hooks/useToolActivityCues";
 import { registerLiveFeed } from "@/lib/chime";
 import { accountIdFromPath } from "@/lib/accounts/badge";
 import { MOBILE_LAYOUT_QUERY } from "@/lib/attention/eligibility";
-import { conversationIdentity, isLaunchPlaceholder } from "@/lib/accounts/identity";
+import { conversationIdentity } from "@/lib/accounts/identity";
 import { activeCardMigration, cardMigrationState, migrationHoldsDelivery, migrationTargetName } from "@/lib/accounts/migration";
 import { getLocale, translate, useLocale } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
@@ -32,7 +31,8 @@ import { useComposerStepsSlot } from "./conversation/composerStepsSlot";
 import { isOwnMessageStepKey, OwnMessageStepControl, OwnMessageStepRow, useOwnMessageSteps } from "./conversation/OwnMessageSteps";
 import { messageRowModel } from "./conversation/messageRow";
 import { publishRenderedMessageRows } from "./conversation/renderedRows";
-import { UnconfirmedMessageRows } from "./conversation/UnconfirmedMessageRows";
+import { UnconfirmedMessage } from "./conversation/UnconfirmedMessageRows";
+import { usePaintUnconfirmedDeliveries, type UnconfirmedDelivery } from "./conversation/unconfirmedDeliveries";
 import {
   adoptCanonicalAssistantClaims,
   publishCanonicalAssistantClaims,
@@ -82,8 +82,8 @@ import { useConversationGallery } from "./feed/imageGallery";
 import { GalleryOwnerProvider, ImageGalleryProvider } from "./feed/Lightbox";
 import { MessageProvenanceProvider, useDeliveredMessageProvenance } from "./feed/messageProvenance";
 import { RawLineProvider, type RawLineLookup } from "./feed/rawLine";
-import { BoundedLru } from "./feed/scrollMemory";
-import { anchorAfterTravel, anchorDrift, closingAnchor, contentEnd, feedRows, followedPlace, hasBox, keptPlace, layoutScale, readerAnchorAt, rowForAnchor, viewportAnchor, type FollowedPlace, type ReaderAnchor, type ViewportAnchor } from "./feed/readerAnchor";
+import { useLogReader, scrollMemory, rememberScroll, type ScrollMemory } from "./feed/useLogReader";
+import { anchorAfterTravel, anchorDrift, closingAnchor, contentEnd, feedRows, followedPlace, hasBox, keptPlace, layoutScale, readerAnchorAt, rowForAnchor, viewportAnchor, type FollowedPlace, type ReaderAnchor } from "./feed/readerAnchor";
 import { ConversationAttention } from "./runtime/ConversationAttention";
 import { conversationSpeech, ownConversationFeed, SpeechScope } from "./feed/conversationSpeech";
 import { answerFragmentOffset, createSpeakableAnswerResolver, visibleSpeakableAnswer } from "./feed/speakableAnswer";
@@ -119,6 +119,7 @@ type ConversationRow =
       | { live: RuntimeLiveTurnItem; record?: undefined }
       | { live?: undefined; record: FeedSnapshot["items"][number]; speakText?: string; speechIndex?: number; speakOffset?: number; speechId?: string }
     ))
+  | { kind: "receipt"; key: string; receipt: UnconfirmedDelivery }
   | { kind: "launch"; key: "launch" }
   | { kind: "delta"; key: string; live: RuntimeLiveTurnItem; instant?: number | null; liveOrder?: number }
   /* A seat deputy's block (docs/design/ghost-seat.md §6.1): pinned at its
@@ -144,7 +145,8 @@ function timelineSource(row: ConversationRow): FeedSource {
     };
     return { item, src: row.src, row };
   }
-  const item: PlaceItem = { kind: "place", key: row.key, anchorKey: null, at: row.kind === "deputy" ? Date.parse(row.deputy.startedAt) || null : null, place: row };
+  const item: PlaceItem = { kind: "place", key: row.key, anchorKey: null, at: row.kind === "deputy" ? Date.parse(row.deputy.startedAt) || null
+    : row.kind === "receipt" ? Date.parse(row.receipt.at) || null : null, place: row };
   return { item, row };
 }
 
@@ -195,16 +197,6 @@ const COMPACT_STEP = 500;
     count right after that frame; the magnet keeps the tail in view and a
     released reader keeps its anchor, so nothing the operator sees moves. */
 const FIRST_PAINT_ROWS = 60;
-/** Live-tail window while the magnet holds the bottom. Touch devices run on
-    a far smaller tab memory budget (iOS kills the renderer past it), so the
-    window shrinks there; «show earlier» still walks the full history. */
-const TAIL_CAP = typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches ? 500 : 2500;
-/** Focused (non-compact) panes read with more context but must not grow the
-    window forever while the magnet holds — a live agent left open overnight
-    used to accumulate an unbounded line array. A released reader still keeps
-    everything, so trimming never shifts what is being read. */
-const FOCUS_CAP = typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches ? 1000 : 6000;
-
 const EMPTY_FEED: FeedSnapshot = { items: [], hiddenServiceCount: 0 };
 
 /** How long after a programmatic glue an untagged not-at-bottom scroll event
@@ -226,24 +218,9 @@ type ScrollCause =
   | { kind: "programmatic" }
   | { kind: "user"; fromBottom: number; direction: -1 | 1 | null };
 
-/* Scroll state per stable conversation, surviving pane remounts and native
-   generation changes during account migration. */
-interface ScrollMemory {
-  magnet: boolean;
-  fromBottom: number;
-  anchor: ViewportAnchor | null;
-}
-
 interface PendingRestore extends ScrollMemory {
   path: string;
   applied: boolean;
-}
-
-const SCROLL_MEMORY_CAP = 300;
-const scrollMemory = new BoundedLru<ScrollMemory>(SCROLL_MEMORY_CAP);
-
-function rememberScroll(key: string, memory: ScrollMemory): void {
-  scrollMemory.set(key, memory);
 }
 
 interface PrependViewportProps {
@@ -321,7 +298,7 @@ function launchOutboxState(initialMessage: NonNullable<FileEntry["spawn"]>["init
   return "delivering";
 }
 
-interface Props {
+export interface LogFeedProps {
   file: FileEntry | null;
   showSvc: boolean;
   lineFilter: string;
@@ -380,7 +357,12 @@ const JUMP_FADE = `linear-gradient(to bottom, #000 calc(100% - ${JUMP_FADE_PX}px
 const FEED_AWAY: CSSProperties = { overflowAnchor: "none", scrollPaddingBottom: JUMP_FADE_PX, maskImage: JUMP_FADE, WebkitMaskImage: JUMP_FADE };
 const FEED_AT_TAIL: CSSProperties = { overflowAnchor: "none" };
 
-export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, setFollow, compact = false, readOnly = false, sendBlockedReason = null, onLaunchRetry, deputies: deputiesProp, stepsMount = null, tail: suppliedTail, stale = false, notice = null }: Props) {
+export function LogFeed(props: LogFeedProps) {
+  const reader = useLogReader(props);
+  return <LogFeedBody {...props} reader={reader} />;
+}
+
+export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, paused, follow, setFollow, compact = false, readOnly = false, sendBlockedReason = null, onLaunchRetry, deputies: deputiesProp, stepsMount = null, tail: suppliedTail, stale = false, notice = null }: LogFeedProps & { reader: ReturnType<typeof useLogReader> }) {
   const phone = useIsMobile();
   /* Off-screen rows skip layout and paint (`.feed-cv`) everywhere but the
      phone. The conversation window is `compact` on the phone too, so the
@@ -456,57 +438,13 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
       assistantTurnAt: transcriptAssistantAtMs,
     });
   }, [memoryKey, paneLaunchOwner, transcriptStartedAtMs, transcriptAssistantAtMs]);
-  /* Live streaming text: `delta` events from the structured host render the
-     in-flight assistant reply immediately, ahead of the transcript flush. The
-     host is resolved by conversation identity FIRST (round-1 P1#3): during
-     launch the file path is still `spawn:<launchId>` with no artifact, so an
-     artifact-only lookup would miss the live host and drop the first deltas; the
-     transcript path stays a fallback for subagents that carry no bus id. */
-  const runtimeSession = useRuntimeSessionForConversation(
-    suppliedTail ? null : file?.conversationId ?? null,
-    suppliedTail ? null : file?.path ?? null,
-  )?.session ?? null;
+  const { runtimeSession, scrollKey, magnet, setMagnetState, tailPath, tail } = reader;
   const runtimeLiveTurn = runtimeSession?.liveTurn ?? null;
   /* Liveness for the in-flight exemption (issue #674 review): a `streaming`
      overlay row outranks the transcript only while the turn is actually
      running. Once the turn is idle a lingering one — a broker that died
      mid-stream leaves it streaming forever — is fenced like any other. */
   const runtimeTurn = runtimeSession?.turn ?? null;
-  /* The scroll magnet lives per feed instance, so each column remembers its
-     own state across polls: glued to the live tail, or released by the user.
-     A remount inherits the transcript's remembered state. */
-  /* Supplied lines are held nowhere once their window closes, so there is no
-     place in them to come back to: such a feed opens where `follow` says. */
-  const scrollKey = suppliedTail ? null : memoryKey;
-  const [magnet, setMagnetState] = useState(() => (scrollKey ? (scrollMemory.get(scrollKey)?.magnet ?? follow) : follow));
-  /* The transcript the tail reads (issue #1100): while the board still
-     projects the launch placeholder `spawn:<launchId>` — a path nothing can
-     read — the matching runtime session already names the canonical artifact
-     its host writes, so the SAME tail reads that path from the first turn on.
-     The canonical rows attach as soon as the file has lines, and the live
-     overlay (prose + tool rows from the host stream) yields to them row by row
-     through the identity claims, exactly as after the flip. One subscription
-     either way: when the board flips the card to the artifact the path is
-     unchanged, so nothing re-subscribes, re-parses or resets the reader's
-     position. A placeholder whose host has not named an artifact yet still
-     reads nothing; the late flip itself stays the board's concern (#1108).
-     Conversation identity (`memoryKey`: outbox, claims, scroll memory) keeps
-     keying on the card; only the transcript-stream state below keys on
-     `tailPath`. */
-  const launchArtifactPath = file && isLaunchPlaceholder(file) ? runtimeSession?.artifactPath ?? null : null;
-  const tailFile = useMemo<FileEntry | null>(
-    () => (file && launchArtifactPath ? { ...file, path: launchArtifactPath } : file),
-    [file, launchArtifactPath],
-  );
-  const tailPath = tailFile?.path ?? null;
-  /* Released reader must never lose lines above the viewport: the tail cap
-     applies only while the magnet holds the bottom in view anyway. */
-  const fileTail = logFeedDependencies().useLogTail(
-    suppliedTail ? null : tailFile,
-    paused,
-    magnet ? (compact ? TAIL_CAP : FOCUS_CAP) : 0,
-  );
-  const tail = suppliedTail ?? fileTail;
   const scroller = useRef<HTMLDivElement | null>(null);
   const readerAnchor = useRef<ReaderAnchor | null>(null);
   /* Where the feed's own anchor write left the scroll offset. The first scroll
@@ -1511,12 +1449,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     : null;
   const outboxSession = runtimeSession ? { host: runtimeSession.host, turn: runtimeSession.turn } : null;
   const outboxActions = useOutboxRowActions(memoryKey ?? "", pendingOutbox, sendBlockedReason);
-  /* The whole window, in one keyed list, in the canonical chronological order
-     `orderedConversationTail` owns (round-1 P1#3): the transcript, then the
-     launch/delivery chips, then the operator's own unconfirmed messages, then
-     the streaming assistant delta. The ORDER is unchanged — what changed is
-     that the operator's rows are members of the same list as the transcript's,
-     which is what keeps one message on one node. */
+  const receiptRows = usePaintUnconfirmedDeliveries(readOnly ? null : memoryKey ?? null);
   /* The records this window is not painting YET (#1950 round 2, second round).
      A record that names its delivery and whose submission nothing here can
      resolve, while the operator's queue holds a row whose own delivery this
@@ -1573,25 +1506,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
        screen (round-4 P1). The rule is the invariant, not a retirement
        timing. */
     const adopted = new Set<string>();
-    /* The operator's rows keep the order they were sent in until each one's
-       own record says otherwise (#1950 round 3). When a later send's record
-       arrives first, the earlier send is still waiting in the tail — and
-       moving the arrived one above it would slide both rows past each other
-       at the one moment nothing is supposed to move. So a waiting row that
-       was submitted BEFORE a submission whose record lands here is painted
-       just ahead of that record, keeping its node and its place; its own
-       record, when it comes, takes it from there. Rows the transcript is
-       already answering for in this render are never hoisted: they are
-       adopted where their record is. */
-    const answered = new Set<string>([...boundSubmissions, ...messageRowKeys.current.values()]);
-    const hoisted = new Set<string>();
-    const earlierWaiting = (submission: OutboxEntry): ConversationRow[] => pendingOutbox.flatMap((entry) => {
-      if (entry.id === submission.id || entry.at >= submission.at) return [];
-      if (answered.has(entry.id) || adopted.has(entry.id) || hoisted.has(entry.id)) return [];
-      hoisted.add(entry.id);
-      return [{ kind: "message", key: `msg:${entry.id}`, entry, canonical: null } as ConversationRow];
-    });
-    const rows: ConversationRow[] = visibleItems.flatMap((record, visibleIndex) => {
+    let rows: ConversationRow[] = visibleItems.flatMap((record, visibleIndex) => {
       const { anchorKey, key, item, submissionDedup, src } = record;
       if (submissionDedup && withheldRecords.has(submissionDedup)) return [];
       const at = "ts" in item ? timestampMilliseconds(item.ts) : null;
@@ -1643,9 +1558,8 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
            the record has no second row. */
         const carried = item.kind === "inbox-image" || item.kind === "image" || item.kind === "blob";
         const canonicalText = "text" in item ? item.text : "";
-        const waiting = earlierWaiting(boundEntry);
         if (!carried) {
-          return [...waiting, {
+          return [{
             kind: "message",
             key: boundSubmission,
             anchorKey,
@@ -1664,7 +1578,6 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
         /* The record's anchor stays on the record's own row: two rows sharing
            one anchor would give the viewport two answers to where it was. */
         return [
-          ...waiting,
           /* The attachment identifies this submission. Its receipt still
              decides delivery independently of the transcript join. */
           {
@@ -1692,7 +1605,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
         if (adopted.has(messageKey.slice("msg:".length))) return [];
         const bound = outbox.find((candidate) => candidate.id === messageKey.slice("msg:".length));
         adopted.add(messageKey.slice("msg:".length));
-        return [...(bound ? earlierWaiting(bound) : []), {
+        return [{
           kind: "message",
           key: messageKey,
           anchorKey,
@@ -1751,7 +1664,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     const waits = (entry: OutboxEntry) => turnRuns && turnStartedAt !== null && !entry.launchOwned
       && (entry.intoTurn === undefined ? entry.at > turnStartedAt + TURN_START_SLACK_MS : entry.intoTurn === turnStartedAt);
     const tailMessage = (entry: OutboxEntry): ConversationRow[] => (
-      adopted.has(entry.id) || hoisted.has(entry.id) ? [] : [{ kind: "message", key: `msg:${entry.id}`, entry, canonical: null, ...(waits(entry) ? { waiting: true } : {}) }]
+      adopted.has(entry.id) ? [] : [{ kind: "message", key: `msg:${entry.id}`, entry, canonical: null, ...(waits(entry) ? { waiting: true } : {}) }]
     );
     const tailOutbox = pendingOutbox.filter((entry) => !launchPrompt(entry));
     /* With launch facts retired and the tail still unread, the conversation
@@ -1775,6 +1688,10 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
       }
       else rows.push(...tailOutbox.filter((entry) => waits(entry) === (section === "waiting")).flatMap(tailMessage));
     }
+    // Both merges must agree about the turn. A browser clock can be ahead
+    // of the reply to its prompt or behind the work a follow-up waits for.
+    const pendingAt = (entry: OutboxEntry, waiting?: boolean) =>
+      waiting ? Infinity : Math.min(entry.at, turnStartedAt ?? Infinity);
     if (liveTail.handoff.pending.length || liveTail.handoff.bindings.size) {
       const rowInstants = new Map<string, number | null>();
       for (const entry of visibleItems) {
@@ -1787,10 +1704,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
           engine: file?.engine === "codex" ? "codex" : file?.engine === "copilot" ? "copilot" : file?.engine === "antigravity" ? "antigravity" : "claude",
           ...(live.itemId ? { sourceId: live.itemId } : {}) },
       }), row => row.kind === "message"
-        /* What the agent writes meanwhile stands above a waiting message. With
-           no record yet a message has only this browser's clock, and one that
-           waits for no turn was sent before the running one began. */
-        ? row.waiting ? Infinity : row.canonical?.at ?? (row.entry ? Math.min(row.entry.at, turnStartedAt ?? Infinity) : rowInstants.get(row.anchorKey ?? row.key) ?? null)
+        ? row.canonical?.at ?? (row.entry ? pendingAt(row.entry, row.waiting) : rowInstants.get(row.anchorKey ?? row.key) ?? null)
         : row.kind === "delta" ? row.instant ?? null
           : row.kind === "item" ? transcriptInstant(row.item)
             : row.kind === "deputy" ? Date.parse(row.deputy.startedAt) : null,
@@ -1798,11 +1712,39 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
       row => row.kind === "deputy");
       rows.splice(0, rows.length, ...withAnswers);
     }
-    return rows;
+    // A newer record can arrive without a submission in this tab. Once
+    // echoes are adopted, merge the remaining sends by their original time,
+    // including receipts restored without a local outbox after a reload.
+    if (!pendingOutbox.length && !receiptRows.length) return rows;
+    const pending: { row: ConversationRow; at: number }[] = [];
+    rows = rows.filter(row => {
+      if (row.kind !== "message" || row.canonical || !row.entry || row.entry.launchOwned) return true;
+      pending.push({ row, at: pendingAt(row.entry, row.waiting) });
+      return false;
+    });
+    for (const receipt of receiptRows) {
+      pending.push({ row: { kind: "receipt", key: `unconfirmed:${receipt.operationId}`, receipt },
+        at: Date.parse(receipt.at) || Infinity });
+    }
+    pending.sort((a, b) => a.at - b.at);
+    const merged: ConversationRow[] = [];
+    let next = 0;
+    for (const row of rows) {
+      const at = row.kind === "message" ? row.entry?.at ?? row.canonical?.sentAt ?? row.canonical?.at
+        : row.kind === "item" ? row.record ? messageInstant(row.record) : transcriptInstant(row.item)
+        : row.kind === "delta" ? row.instant : null;
+      const live = row.kind === "delta" || (row.kind === "item" && !!row.live);
+      while (at != null && next < pending.length && (pending[next]!.at < at || (live && pending[next]!.at === at))) {
+        merged.push(pending[next++]!.row);
+      }
+      merged.push(row);
+    }
+    while (next < pending.length) merged.push(pending[next++]!.row);
+    return merged;
     /* `messageRowKey`/`answerFor` are read, not depended on: both are pure
        functions of the memos already named here. */
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visibleItems, visibleStartIndex, echoBindings, boundSubmissions, outbox, pendingOutbox, launch, memoryKey,
+  }, [visibleItems, visibleStartIndex, echoBindings, outbox, pendingOutbox, receiptRows, launch, memoryKey,
     assistantHandoff, liveTail, answerFor, provenanceLookup, withheldRecords, withheldNativeRecords, deputies, holdsMandate, heldCard, firstMandateRecord, mandateCard, turnRuns, turnStartedAt]);
   /* The window as items: the same for every engine, for a record and for the
      turn as it streams, with the calls folded by one rule (`markBlocks`). */
@@ -2221,6 +2163,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
               const item = row.kind === "item" ? row.item : null;
               const from = item ? sources.get(item.key)?.row : undefined;
               if (item?.kind === "place") {
+                if (from?.kind === "receipt") return <UnconfirmedMessage key={row.key} item={from.receipt} conversation={memoryKey!} />;
                 if (from?.kind === "deputy") return <DeputyBlock key={row.key} deputy={from.deputy} engine={file.engine as FeedEngine} readOnly={readOnly} />;
                 const chips = launchSettled ? null : <LaunchChips launch={launch!} onRetry={readOnly ? undefined : onLaunchRetry} />;
                 return (
@@ -2303,12 +2246,6 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
               );
               return drawn;
             })}
-            {/* The operator's messages whose delivery nobody could confirm and
-                that have no row above, published by this conversation's
-                composer: each with the bubble's indicator and its menu
-                (variant 1, 2026-12-19). A read-only feed offers no actions,
-                so it leaves them to the composer. */}
-            <UnconfirmedMessageRows conversation={readOnly ? null : memoryKey ?? null} />
             {/* The queue's one live region, kept when the rows joined the
                 transcript's list: three states to announce, announced once
                 each, instead of every bubble competing for the same channel.

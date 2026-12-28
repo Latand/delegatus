@@ -1,3 +1,4 @@
+import { declaredIndexes } from "./declaredIndexes";
 import type { Database } from "bun:sqlite";
 import { mayRunStateStartupMutation } from "@/lib/stateOwnership";
 
@@ -70,6 +71,12 @@ export function pipelineControllerObligationSql(value: string, key?: string): st
 }
 export type PipelineControllerSelection = keyof ReturnType<typeof predicates>;
 
+export const provisioningIndexes = declaredIndexes([
+  "CREATE INDEX IF NOT EXISTS pipeline_provision_slot_due ON pipeline_provision_slot(due_at,row_key) WHERE due_at IS NOT NULL",
+  "CREATE INDEX IF NOT EXISTS pipeline_provision_slot_cache ON pipeline_provision_slot(cache_identity,row_key) WHERE cache_identity IS NOT NULL",
+  "CREATE INDEX IF NOT EXISTS pipeline_provision_wait_head ON pipeline_provision_wait(resource,sequence,row_order,row_key)",
+]);
+
 /** The slot projection can be read while the ordinary lane walk is excluded.
  * Old writers maintain it through the same row triggers. */
 export function installProvisioningSlotIndex(db: Database, directory: string): void {
@@ -77,9 +84,7 @@ export function installProvisioningSlotIndex(db: Database, directory: string): v
   if (!mayRunStateStartupMutation(directory)) return;
   db.exec(`CREATE TABLE IF NOT EXISTS pipeline_provision_slot (
     row_key TEXT PRIMARY KEY, due_at INTEGER, cache_identity TEXT
-  );
-  CREATE INDEX IF NOT EXISTS pipeline_provision_slot_due ON pipeline_provision_slot(due_at,row_key) WHERE due_at IS NOT NULL;
-  CREATE INDEX IF NOT EXISTS pipeline_provision_slot_cache ON pipeline_provision_slot(cache_identity,row_key) WHERE cache_identity IS NOT NULL`);
+  )`);
   const select = (row: string, from = "") => {
     const at = (field: string) => `json_extract(${row}.value_json,'$.${field}')`;
     return `SELECT ${row}.row_key,
@@ -109,8 +114,7 @@ export function installProvisioningWaitIndex(db: Database, directory: string): b
   if (!mayRunStateStartupMutation(directory)) return false;
   db.exec(`CREATE TABLE IF NOT EXISTS pipeline_provision_wait (
     row_key TEXT PRIMARY KEY, resource TEXT NOT NULL, sequence INTEGER NOT NULL, row_order INTEGER NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS pipeline_provision_wait_head ON pipeline_provision_wait(resource,sequence,row_order,row_key)`);
+  )`);
   const eligibleResource = (row: string) => `CASE WHEN json_valid(${row}) THEN CASE
     WHEN json_extract(${row},'$.state')='provisioning' AND json_extract(${row},'$.hiddenAt') IS NULL
       AND json_extract(${row},'$.closedAt') IS NULL THEN json_extract(${row},'$.provisioningJob.resource') END END`;
@@ -157,7 +161,7 @@ export function refreshControllerKinds(db: Database, key: string): void {
     their candidate flags commit atomically with the authoritative payload. */
 export function installPipelineControllerIndex(db: Database, directory: string, deferred = false): boolean {
   const objects = new Set(db.query<{ name: string }, []>(`
-    SELECT name FROM sqlite_master WHERE name IN ('pipeline_controller_work', 'pipeline_controller_work_order',
+    SELECT name FROM sqlite_master WHERE name IN ('pipeline_controller_work',
       'pipeline_controller_work_insert', 'pipeline_controller_work_update', 'pipeline_controller_work_delete')
   `).all().map(row => row.name));
   // A candidate MCP reader can precede the new Viewer's schema initialization.
@@ -165,16 +169,17 @@ export function installPipelineControllerIndex(db: Database, directory: string, 
   if (!mayRunStateStartupMutation(directory)) return false;
   db.exec("CREATE TABLE IF NOT EXISTS pipeline_controller_work_meta (version INTEGER NOT NULL)");
   const upgrade = !pipelineControllerIndexCurrent(db);
-  if (objects.size === 5 && !upgrade) return false;
   db.exec(`CREATE TABLE IF NOT EXISTS pipeline_controller_work (
     kind TEXT NOT NULL, row_key TEXT NOT NULL, row_order INTEGER NOT NULL,
     PRIMARY KEY(kind, row_key)
   )`);
+  db.exec("CREATE INDEX IF NOT EXISTS pipeline_controller_work_order ON pipeline_controller_work(kind, row_order, row_key)");
+  // Losing only the ordering index leaves the trigger-maintained rows intact.
+  if (objects.size === 4 && !upgrade) return false;
   db.exec(`DROP TRIGGER IF EXISTS pipeline_controller_work_insert;
       DROP TRIGGER IF EXISTS pipeline_controller_work_update;
       DROP TRIGGER IF EXISTS pipeline_controller_work_delete`);
   if (!deferred) db.exec("DELETE FROM pipeline_controller_work");
-  db.exec("CREATE INDEX IF NOT EXISTS pipeline_controller_work_order ON pipeline_controller_work(kind, row_order, row_key)");
   const inserts = (value: string, key: string, order: string, collection: string) => `
     INSERT INTO pipeline_controller_work(kind, row_key, row_order)
     SELECT work.value, ${key}, ${order} FROM json_each(${kinds(value)}) work

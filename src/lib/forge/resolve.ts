@@ -1,3 +1,4 @@
+import type { ListLane } from "@/lib/pipelines/archiveList";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { recordedProjectRemote } from "@/lib/projects/aliases";
 import type { TaskWorkLinkContext } from "@/lib/tasks/commands";
@@ -26,7 +27,7 @@ import {
     delivery PR names (a fork PR's upstream, else the delivery remote's), else
     the remote this machine recorded behind its project key. */
 export function pipelineRepository(
-  pipeline: Pick<Pipeline, "delivery" | "project">,
+  pipeline: Pick<ListLane, "delivery" | "project">,
   recorded: (project: string) => string | null = recordedProjectRemote,
 ): string | null {
   return deliveryPullRequestRepository(pipeline.delivery?.target)
@@ -67,7 +68,7 @@ export function canonicalRepository(cache: ForgeCacheView = forgeCacheView()) {
 }
 
 export function pipelineWorkLinks(
-  pipeline: Pipeline,
+  pipeline: ListLane,
   cache: ForgeCacheView = forgeCacheView(),
   recorded: (project: string) => string | null = recordedProjectRemote,
 ): ResolvedWorkLinks {
@@ -85,7 +86,7 @@ export function pipelineHasPullRequest(pipeline: Pipeline, repository: string, n
 }
 
 /** The single PR identity used by refresh admission and durable creation. */
-export function lanePullRequest(pipeline: Pipeline): { repository: string; number: number } | null {
+export function lanePullRequest(pipeline: ListLane): { repository: string; number: number } | null {
   if (pipeline.delivery?.disposition === "comparison") return null;
   const deliveryPr = pipeline.delivery?.target.pr;
   if (deliveryPr) {
@@ -98,7 +99,7 @@ export function lanePullRequest(pipeline: Pipeline): { repository: string; numbe
 
 /** Only delivery evidence can extend a hold to another lane. A manual link
  * can reference any PR, even from a draft that has never published. */
-export function indexHeldPullRequests(lanes: readonly Pipeline[]) {
+export function indexHeldPullRequests(lanes: readonly ListLane[]) {
   const held = new Map<string, Pipeline["mergeHeldBy"]>();
   const owners = lanes.filter(lane => lane.mergeHeldBy && lane.delivery?.disposition !== "comparison");
   if (!owners.length) return null;
@@ -119,9 +120,9 @@ export function indexHeldPullRequests(lanes: readonly Pipeline[]) {
   return (repository: string, number: number) => held.get(key(repository, number));
 }
 
-export function indexMergeHolds(lanes: readonly Pipeline[], pullRequestOf = lanePullRequest) {
+export function indexMergeHolds<T extends ListLane>(lanes: readonly T[], pullRequestOf: (lane: T) => ReturnType<typeof lanePullRequest> = lanePullRequest) {
   const lookup = indexHeldPullRequests(lanes);
-  return (lane: Pipeline) => {
+  return (lane: T) => {
     if (lane.mergeHeldBy || !lookup) return lane.mergeHeldBy;
     if (lane.merge?.prNumber) return lookup(lane.merge.repository, lane.merge.prNumber);
     const pr = pullRequestOf(lane);

@@ -27,6 +27,7 @@ import { parkedTaskNote } from "@/lib/pipelines/taskStatusNote";
 
 import { REPORT_LOG_CHAT_MIN_WIDTH, REPORT_LOG_MAX_WIDTH, REPORT_LOG_MIN_WIDTH, REPORT_LOG_SPLIT_WIDTH } from "@/components/orchestrator/OrchestratorPanel";
 
+import { BOARD_LIMITS, boardFailures, idleTraceEvent, idleWindow, spendReading, spread, type TraceEvent } from "./boardMainThreadReading";
 import { percentile, playPath, pointerPath, recordDrag } from "./dragFrameMeter";
 import { READ_TOOL_NAMES } from "@/lib/voiceCompanion/boardReads";
 import { companionErrorMessage, limitResetText } from "@/lib/voiceCompanion/errors";
@@ -36,7 +37,7 @@ import { DEMO_IDS, demoAnswer, demoInstruction, SCENARIOS, scenarioText } from "
 import { DELEGATION_LINGER_MS, REPORT_CAP } from "@/components/voiceCompanion/VoiceCompanion";
 import { roleAvatarDarkCss } from "@/components/brand/roleAvatarDarkCss";
 import { costumeSvg } from "@/components/brand/roleCostumes";
-import { captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeAlignment, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, serveEvidenceFixture, waitForSectionOpen, captureLaneReviewFrames, captureTaskFilesFrames, captureTaskTimelinePrototype, readTimerFoldedRows } from "./issue1695BrowserHarness";
+import { captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeAlignment, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, openEventDialog, serveEvidenceFixture, waitForSectionOpen, captureLaneReviewFrames, captureTaskFilesFrames, captureTaskTimelinePrototype, readTimerFoldedRows, captureNewAgentWindow, walkNewAgentRules } from "./issue1695BrowserHarness";
 import { LEGATUS_MOVEMENT } from "@/components/onboarding/explainers/legatusShow";
 import { ORCHESTRATOR_MOVEMENT } from "@/components/onboarding/explainers/orchestratorShow";
 import { kanbanLayoutMode } from "./KanbanBoard";
@@ -4270,7 +4271,7 @@ describe("managed MCP catalog failure", () => {
           await page.goto(server.base);
           await page.evaluate(theme => document.documentElement.setAttribute("data-theme", theme), theme);
           await page.waitForSelector(width === 390 ? "[data-phone-card], [data-mobile2-shell], [data-mobile-shell]" : "[data-kanban-board]");
-          await page.evaluate(() => window.dispatchEvent(new Event("llv:open-self-update")));
+          await openEventDialog(page, "llv:open-self-update");
           const dialog = page.locator("[data-self-update-dialog]"); await dialog.waitFor();
           for (const [state, reason, key, tools] of before ? failures.slice(0, 1) : failures) {
             const snapshot = {
@@ -4634,6 +4635,368 @@ describe("ProjectDashboard derivation", () => {
       }
     } finally { await browser.close(); server.stop(); }
   }, 900000);
+});
+
+/*
+ * docs/design/board-main-thread.md: how soon the large board answers the operator while its orchestrator streams and the catalog
+ * keeps changing. MT_BASE_BUNDLE points at the same fixture built from the merge base, and both sides then run in one browser,
+ * the order swapped every pair. MT_HIDDEN is how many hidden tasks the catalog also carries, MT_EDITS how many title edits arrive
+ * a second, MT_CPU how many times slower the browser's processor is made. A run is held to the limits with idle windows of a
+ * minute (MT_REST_MS, MT_REST_WINDOWS of them) and MT_GESTURES of 30 or more; a shorter one is named “-diagnostic” and judges no
+ * timing. A pair takes about five minutes and the test runner stops at fifteen, so MT_PAIR names
+ * the first of the MT_PAIRS this process runs. MT_PROFILE=1 records one resting window alone, with a trace and a CPU profile; its timings are not compared.
+ */
+type MainThreadPhase = "rest" | "hover" | "click" | "type" | "spend" | "idle";
+type MainThreadWindow = ProjectPerformanceWindow & {
+  boardEdit(): void;
+  boardEditDrop(title: string | null): void;
+  boardEditState(): { reads: { full: number; delta: number; same: number }; bytes: number; title: string } | null;
+  mainThread: {
+    phase(name: MainThreadPhase): void;
+    start(id: string, editsPerSecond: number): void;
+    stopEdits(): void;
+    stop(): MainThreadReading & { head: number };
+    spendAnswered(): boolean;
+  };
+};
+type MainThreadReading = {
+  phases: Array<{ name: MainThreadPhase; start: number }>;
+  longTasks: Array<{ start: number; duration: number }>;
+  answers: Array<{ phase: MainThreadPhase; type: string; at: number; ms: number }>;
+  /** One entry for every opening asked for; `ms` stays null when no bubble came. */
+  openings: Array<{ at: number | null; ms: number | null }>;
+  events: number; edits: number; end: number;
+};
+
+function installMainThreadProbe() {
+  const w = window as unknown as MainThreadWindow;
+  const reading: MainThreadReading = { phases: [], longTasks: [], answers: [], openings: [], events: 0, edits: 0, end: 0 };
+  let phase: MainThreadPhase = "idle";
+  let timers: Array<ReturnType<typeof setInterval>> = [];
+  let head = 0;
+  const observer = new PerformanceObserver(list => {
+    for (const entry of list.getEntries()) reading.longTasks.push({ start: entry.startTime, duration: entry.duration });
+  });
+  observer.observe({ type: "longtask" });
+  /* A message posted from the frame's own callback runs once that frame's style, layout and paint are done. */
+  const painted = (then: () => void) => requestAnimationFrame(() => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => { channel.port1.close(); then(); };
+    channel.port2.postMessage(null);
+  });
+  const listened: Partial<Record<MainThreadPhase, string[]>> = { hover: ["pointerover"], click: ["pointerdown", "click"], type: ["keydown"] };
+  for (const type of ["pointerover", "pointerdown", "click", "keydown"]) document.addEventListener(type, event => {
+    const target = event.target as Element | null;
+    const at = event.timeStamp;
+    if (phase === "spend" && type === "pointerover") {
+      const id = target?.closest<HTMLElement>("[data-spend]")?.dataset.spend;
+      const opening = reading.openings.at(-1)!;
+      if (!id || opening.at !== null) return;
+      opening.at = at;
+      /* The bubble is hidden by its own inline style until it has a place, so reading it forces no layout. */
+      const look = () => painted(() => {
+        const bubble = document.querySelector(`[data-spend-pop="${id}"]`)?.closest<HTMLElement>("[role=tooltip]");
+        if (bubble && bubble.style.visibility !== "hidden") opening.ms = performance.now() - at;
+        else if (performance.now() - at < 5000 && opening === reading.openings.at(-1)) look();
+      });
+      return look();
+    }
+    if (!listened[phase]?.includes(type)) return;
+    /* One hover is one card entered, however many of its elements the pointer crosses. */
+    if (phase === "hover") {
+      const card = target?.closest(".card[data-id]");
+      if (!card || card.contains((event as PointerEvent).relatedTarget as Node | null)) return;
+    }
+    const during = phase;
+    painted(() => reading.answers.push({ phase: during, type, at, ms: performance.now() - at }));
+  }, { capture: true, passive: true });
+  w.mainThread = {
+    phase(name) { phase = name; if (name === "spend") reading.openings.push({ at: null, ms: null }); reading.phases.push({ name, start: performance.now() }); },
+    start(id, editsPerSecond) {
+      const started = performance.now();
+      head = w.projectSessions().find(session => session.id === id)?.revision ?? 1;
+      let seq = 1000;
+      const words = "the export keeps its own copy until the reader closes it and the next one waits ".split(" ");
+      timers = [setInterval(() => {
+        const due = Math.floor((performance.now() - started) / 100) * 4;
+        while (reading.events < due) {
+          const n = reading.events++;
+          w.runtimeEmit({ schemaVersion: 1, seq: ++seq, eventId: `main-thread-${seq}`, scope: { type: "session", id }, revision: ++head, kind: "delta",
+            occurredAt: new Date().toISOString(), payload: { conversationId: id, turnId: "turn-1", text: `${words[n % words.length]}${n % 90 === 89 ? ".\n\n" : " "}` } });
+        }
+      }, 100), setInterval(() => { w.boardEdit(); reading.edits++; }, 1000 / editsPerSecond)];
+    },
+    stopEdits: () => clearInterval(timers[1]),
+    spendAnswered: () => reading.openings.at(-1)!.ms !== null,
+    stop() { timers.forEach(clearInterval); reading.end = performance.now(); return { ...reading, head }; },
+  };
+}
+
+function mainThreadSummary(reading: MainThreadReading, idle: ReturnType<typeof idleWindow>[]) {
+  const answers = (phase: MainThreadPhase, type: string) => spread(reading.answers.filter(answer => answer.phase === phase && answer.type === type).map(answer => answer.ms));
+  return {
+    idle,
+    /* The browser's own long-task observer, which leaves collections out: a second reading, and never the verdict. */
+    observed: reading.phases.flatMap((phase, index) => phase.name === "rest"
+      ? [reading.longTasks.filter(task => task.start >= phase.start && task.start < (reading.phases[index + 1]?.start ?? reading.end)).length] : []),
+    hover: answers("hover", "pointerover"), press: answers("click", "pointerdown"), click: answers("click", "click"), type: answers("type", "keydown"),
+    spend: spendReading(reading.openings.map(opening => opening.ms)),
+  };
+}
+
+const MAIN_THREAD_SEAT = "conversation_orchestrator";
+const MAIN_THREAD_TITLE = '[data-kanban-board] .card[data-id="task:load-task-0"] h3.title .clamp';
+
+/** The large board on screen with the orchestrator panel open; `bundle` serves another build of the same fixture. `now` fixes what
+    the page's clock says and leaves its timers and its performance clock running. */
+async function openMainThreadBoard(browser: Browser, server: string, { hidden = 0, bundle, now }: { hidden?: number; bundle?: string; now?: Date } = {}) {
+  const opened = await openFixture(browser, "about:blank", VIEWPORT, "dark", "en", "no-preference", false, 1, now);
+  const { context, page } = opened;
+  try {
+    if (bundle) {
+      await page.route("**/app.js", route => route.fulfill({ path: bundle, contentType: "text/javascript" }));
+      await page.route("**/style.css", route => route.fulfill({ path: path.join(path.dirname(bundle), "style.css"), contentType: "text/css" }));
+    }
+    await page.goto(`${server}?scenario=project-derivation&streaming=1&spend=1&mainthread=${hidden}`);
+    await page.waitForFunction(() => (window as unknown as MainThreadWindow).projectConnection?.() === "live", undefined, { timeout: 60_000 });
+    const seat = page.locator("[data-kanban-seat]");
+    await seat.waitFor();
+    for (const dismiss of await page.locator("[data-attention-toast-dismiss]").all()) await dismiss.click({ timeout: 2000 }).catch(() => {});
+    if (await seat.getAttribute("data-collapsed") === "1") await seat.locator("[data-seat-collapse]").click();
+    const field = seat.locator("textarea[data-composer-field]:visible");
+    await field.waitFor();
+    await page.locator('[data-spend="t-search"]').waitFor({ state: "attached" });
+    return { ...opened, field };
+  } catch (error) { await context.close(); throw error; }
+}
+
+/** The card's title is exactly the one the catalog holds, and it follows the next edit and the one that takes it back. The two
+    titles share their first words, and a card that stopped at either of them would be right half the time. */
+async function expectTitleFollows(page: Page, timeout = 10_000) {
+  for (const edit of [false, true, true]) {
+    const title = await page.evaluate(edit => {
+      const w = window as unknown as MainThreadWindow;
+      if (edit) w.boardEdit();
+      return w.boardEditState()!.title;
+    }, edit);
+    await page.waitForFunction(({ selector, title }) => document.querySelector(selector)?.textContent === title, { selector: MAIN_THREAD_TITLE, title }, { timeout })
+      .catch(async () => { throw new Error(`the catalog says “${title}” and the card says “${await page.locator(MAIN_THREAD_TITLE).textContent()}”`); });
+  }
+}
+const seatRevisionReached = (page: Page, head: number) => page.waitForFunction(({ id, head }) =>
+  (window as unknown as MainThreadWindow).projectSessions().find(session => session.id === id)?.revision === head, { id: MAIN_THREAD_SEAT, head }, { timeout: 10_000 });
+
+/** Where the page, the seat, the board and everything it draws stand, in every arrangement of the columns and in the timeline. */
+async function mainThreadShapes(page: Page): Promise<Record<string, string[]>> {
+  const read = () => page.evaluate(async () => {
+    for (let frame = 0; frame < 30; frame++) await new Promise(resolve => requestAnimationFrame(resolve));
+    return [...document.querySelectorAll<HTMLElement>(".kb-page, [data-kanban-seat], .board-frame, .board, .column, .col-body, .card[data-id], .board-timeline, .board-timeline *")].map(element => {
+      const box = element.getBoundingClientRect();
+      return `${element.dataset.id ?? element.dataset.status ?? element.getAttribute("class")} ${[box.x, box.y, box.width, box.height].map(value => Math.round(value * 10) / 10).join(" ")} ${element.scrollHeight}`;
+    });
+  });
+  const shapes: Record<string, string[]> = {};
+  for (const width of [1440, 1280, 1000, 700]) { await page.setViewportSize({ width, height: 900 }); shapes[width] = await read(); }
+  await page.setViewportSize(VIEWPORT);
+  await page.locator("[data-board-timeline-toggle]").click();
+  await page.locator(".board-frame > .board-timeline").waitFor();
+  shapes.timeline = await read();
+  await page.locator("[data-board-timeline-toggle]").click();
+  await page.locator(".board-frame > .board-timeline").waitFor({ state: "detached" });
+  return shapes;
+}
+/* The timeline prints times and places its marks by the clock, so every reading of it is taken at this one moment. */
+const GEOMETRY_NOW = new Date("2026-12-27T12:34:56Z");
+async function mainThreadGeometry(browser: Browser, server: string, { bundle, now = GEOMETRY_NOW, css }: { bundle?: string; now?: Date; css?: string } = {}) {
+  const { context, page, pageErrors } = await openMainThreadBoard(browser, server, { bundle, now });
+  try {
+    if (css) await page.addStyleTag({ content: css });
+    const shapes = await mainThreadShapes(page);
+    expect(pageErrors).toEqual([]);
+    expect(Object.values(shapes).every(boxes => boxes.length > 1)).toBe(true);
+    return shapes;
+  } finally { await context.close(); }
+}
+
+describe("the large board's main thread under live updates", () => {
+  browserTest("hover, click, typing and the cost bubble answer while the orchestrator streams and the catalog changes", async () => {
+    const out = path.resolve(process.env.MT_OUT ?? ".artifacts/board-main-thread");
+    fs.mkdirSync(out, { recursive: true });
+    const base = process.env.MT_BASE_BUNDLE;
+    const profile = process.env.MT_PROFILE === "1";
+    const hidden = Number(process.env.MT_HIDDEN ?? 0), edits = Number(process.env.MT_EDITS ?? 1);
+    const restMs = Number(process.env.MT_REST_MS ?? BOARD_LIMITS.idleWindowMs), windows = profile ? 1 : Number(process.env.MT_REST_WINDOWS ?? 2), gestures = Number(process.env.MT_GESTURES ?? 32);
+    const cpu = Number(process.env.MT_CPU ?? 1), first = Number(process.env.MT_PAIR ?? 1);
+    const diagnostic = profile || restMs < BOARD_LIMITS.idleWindowMs || gestures < BOARD_LIMITS.responses;
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const server = await serveEvidenceFixture(out);
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env, ignoreDefaultArgs: ["--hide-scrollbars"] });
+    const failures: string[] = [];
+    const results: unknown[] = [];
+    const shapes: Partial<Record<"before" | "after", Record<string, string[]>>> = {};
+    try {
+      if (base && !profile) for (const side of ["before", "after"] as const) shapes[side] = await mainThreadGeometry(browser, server.base, { bundle: side === "before" ? base : undefined });
+      for (let pair = first; pair < first + Number(process.env.MT_PAIRS ?? 1); pair++) for (const side of base ? (pair % 2 ? ["before", "after"] : ["after", "before"]) : ["after"]) {
+        const tag = `${hidden}-${edits}-cpu${cpu}-${pair}-${side}${profile ? "-profile" : diagnostic ? "-diagnostic" : ""}`;
+        const { context, page, pageErrors, field } = await openMainThreadBoard(browser, server.base, { hidden, bundle: side === "before" ? base : undefined });
+        try {
+          await page.evaluate(installMainThreadProbe);
+          /* The page's first press also opens its sound output, once per page. */
+          await field.click();
+          await page.evaluate(() => (document.activeElement as HTMLElement).blur());
+          await page.mouse.move(2, 2);
+          const seatId = MAIN_THREAD_SEAT;
+          const ready = await page.evaluate(() => ({ cards: document.querySelectorAll("[data-kanban-board] .card[data-id]").length, elements: document.querySelectorAll("*").length,
+            corpus: (window as unknown as MainThreadWindow).projectCorpus, sessions: (window as unknown as MainThreadWindow).projectSessions().map(session => session.id) }));
+          expect(ready.cards).toBeGreaterThanOrEqual(400);
+          expect(ready.sessions).toContain(seatId);
+          await page.evaluate(({ seatId, edits }) => (window as unknown as MainThreadWindow).mainThread.start(seatId, edits), { seatId, edits });
+          await page.waitForTimeout(4000);
+          const phase = (name: MainThreadPhase) => page.evaluate(name => (window as unknown as MainThreadWindow).mainThread.phase(name), name);
+          const hostBefore = derivationHostSample();
+          const cdp = await context.newCDPSession(page);
+          if (cpu > 1) { await cdp.send("Emulation.setCPUThrottlingRate", { rate: cpu }); await page.waitForTimeout(2000); }
+          let trace: TraceEvent[] = [];
+          cdp.on("Tracing.dataCollected", event => { for (const entry of event.value as unknown as TraceEvent[]) if (profile || idleTraceEvent(entry)) trace.push(entry); });
+          if (profile) { await cdp.send("Profiler.enable"); await cdp.send("Profiler.setSamplingInterval", { interval: 500 }); await cdp.send("Profiler.start"); }
+          const idle: ReturnType<typeof idleWindow>[] = [];
+          for (let n = 0; n < windows; n++) {
+            trace = [];
+            await cdp.send("Tracing.start", { categories: `toplevel,blink.user_timing,v8${profile ? ",devtools.timeline,disabled-by-default-devtools.timeline.stack" : ""}`, transferMode: "ReportEvents" });
+            await phase("rest");
+            await page.evaluate(() => performance.mark("mt-start"));
+            await page.waitForTimeout(restMs);
+            await page.evaluate(() => performance.mark("mt-end"));
+            await phase("idle");
+            const samples = profile ? (await cdp.send("Profiler.stop")).profile : null;
+            const done = new Promise<{ dataLossOccurred: boolean }>(resolve => cdp.once("Tracing.tracingComplete", resolve));
+            await cdp.send("Tracing.end");
+            expect((await done).dataLossOccurred).toBe(false);
+            idle.push(idleWindow(trace, "mt"));
+            if (samples) {
+              fs.writeFileSync(path.join(out, `${tag}-trace.json`), JSON.stringify(trace));
+              fs.writeFileSync(path.join(out, `${tag}.cpuprofile`), JSON.stringify(samples));
+            }
+          }
+          if (!profile) {
+            /* Two cards whole on screen, clear of the seat and of the strips over the board. */
+            const spots = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-kanban-board] .card[data-id]")].flatMap(card => {
+              const box = card.getBoundingClientRect();
+              const spot = { x: box.left + 12, y: box.top + Math.min(24, box.height / 2) };
+              return box.width && document.elementFromPoint(spot.x, spot.y)?.closest(".card") === card ? [spot] : [];
+            }).slice(0, 4));
+            expect(spots.length).toBeGreaterThanOrEqual(2);
+            await phase("hover");
+            for (let n = 0; n < gestures; n++) { const spot = spots[n % spots.length]!; await page.mouse.move(spot.x, spot.y); await page.waitForTimeout(170 + n % 5 * 13); }
+            await phase("click");
+            for (let n = 0; n < gestures; n++) {
+              /* Every other press folds or opens a card; the ones between go to the orchestrator's field. */
+              const target = n % 2 ? field : page.locator(`${card("t-search")} [aria-expanded].fold`).first();
+              const box = (await target.boundingBox())!;
+              await page.mouse.click(box.x + Math.min(20, box.width / 2), box.y + box.height / 2);
+              await page.waitForTimeout(230 + n % 5 * 13);
+            }
+            await phase("idle");
+            await field.click();
+            await field.fill("");
+            await phase("type");
+            const text = "type the next instruction while it streams ".repeat(4).slice(0, gestures + 8);
+            for (const letter of text) { await page.keyboard.press(letter === " " ? "Space" : letter); await page.waitForTimeout(110); }
+            await phase("idle");
+            expect(await field.inputValue()).toBe(text);
+            await field.fill("");
+            await page.evaluate(() => (document.activeElement as HTMLElement).blur());
+            const mark = page.locator('[data-spend="t-search"]');
+            await mark.evaluate(element => element.scrollIntoView({ block: "center" }));
+            for (let n = 0; n < gestures; n++) {
+              await phase("idle");
+              await page.mouse.move(2, 2);
+              await page.locator('[data-spend-pop="t-search"]').waitFor({ state: "detached", timeout: 5000 });
+              await page.waitForTimeout(60 + n % 5 * 13);
+              const box = (await mark.boundingBox())!;
+              await phase("spend");
+              await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+              /* An opening that shows nothing in five seconds stays in the reading as a miss, and the next one is still asked for. */
+              await page.waitForFunction(() => (window as unknown as MainThreadWindow).mainThread.spendAnswered(), undefined, { timeout: 5000, polling: 50 }).catch(() => {});
+              await page.waitForTimeout(80);
+              if (n === 0) await page.screenshot({ path: path.join(out, `${tag}-spend.png`) });
+            }
+            await phase("idle");
+          }
+          /* Nothing a faster board shows may be older than what the server and the stream last said. */
+          await page.evaluate(() => (window as unknown as MainThreadWindow).mainThread.stopEdits());
+          await expectTitleFollows(page);
+          const reading = await page.evaluate(() => (window as unknown as MainThreadWindow).mainThread.stop());
+          await seatRevisionReached(page, reading.head);
+          const summary = mainThreadSummary(reading, idle);
+          const state = await page.evaluate(() => (window as unknown as MainThreadWindow).boardEditState());
+          const hostAfter = derivationHostSample();
+          const result = { tag, diagnostic, side, pair, hidden, edits, cpu, browser: browser.version(), utc: new Date().toISOString(), ready, state, events: reading.events, editsSent: reading.edits, summary, hostBefore, hostAfter, pageErrors, reading };
+          fs.writeFileSync(path.join(out, `${tag}.json`), JSON.stringify(result, null, 2));
+          results.push({ ...result, reading: undefined });
+          console.log("MT_RESULT", JSON.stringify({ tag, diagnostic, cards: ready.cards, elements: ready.elements, state, events: reading.events, edits: reading.edits, load: [hostBefore.load[0], hostAfter.load[0]], ...summary }));
+          expect(pageErrors).toEqual([]);
+          if (diagnostic || side === "before") continue;
+          failures.push(...boardFailures(summary).map(failure => `${tag}: ${failure}`));
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, `${tag}-failure.png`) }).catch(() => {});
+          throw error;
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, `summary-${first}.json`), JSON.stringify(results, null, 2));
+    } finally { await browser.close(); server.stop(); sockets.close(); }
+    /* A faster board that stands anywhere else is another board. */
+    if (shapes.before) {
+      console.log("MT_SHAPES", JSON.stringify(Object.fromEntries(Object.entries(shapes.before).map(([name, boxes]) => [name, boxes.length]))));
+      expect(shapes.after).toEqual(shapes.before);
+    }
+    expect(failures).toEqual([]);
+  }, 900_000);
+
+  browserTest("a dropped catalog update is caught whichever title it leaves on the card, while the stream reaches its end", async () => {
+    const out = path.resolve(process.env.MT_OUT ?? ".artifacts/board-main-thread");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const dropped of [null, "Board task 0, edited", "Board task 0"]) {
+        const { context, page, pageErrors } = await openMainThreadBoard(browser, server.base);
+        try {
+          await page.evaluate(installMainThreadProbe);
+          await page.evaluate(({ id, dropped }) => {
+            const w = window as unknown as MainThreadWindow;
+            w.boardEditDrop(dropped);
+            w.mainThread.start(id, 4);
+          }, { id: MAIN_THREAD_SEAT, dropped });
+          await page.waitForFunction(() => (window as unknown as MainThreadWindow).projectSessions().some(session => session.revision > 20));
+          await page.evaluate(() => (window as unknown as MainThreadWindow).mainThread.stopEdits());
+          if (dropped) await expect(expectTitleFollows(page, 3000)).rejects.toThrow(`the catalog says “${dropped}”`);
+          else await expectTitleFollows(page);
+          const { head } = await page.evaluate(() => (window as unknown as MainThreadWindow).mainThread.stop());
+          await seatRevisionReached(page, head);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 300_000);
+
+  browserTest("the same build stands the same on both sides of a minute, and a row that moved one pixel does not", async () => {
+    const out = path.resolve(process.env.MT_OUT ?? ".artifacts/board-main-thread");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const first = await mainThreadGeometry(browser, server.base);
+      await Bun.sleep(60_000 - Date.now() % 60_000);
+      expect(await mainThreadGeometry(browser, server.base)).toEqual(first);
+      /* What the fixed moment is for: a page a minute and a half later prints other times and stands elsewhere. */
+      const later = await mainThreadGeometry(browser, server.base, { now: new Date(GEOMETRY_NOW.getTime() + 90_000) });
+      expect(later.timeline).not.toEqual(first.timeline);
+      const moved = await mainThreadGeometry(browser, server.base, { css: ".board-timeline .bt-task ~ .bt-task { position: relative; top: 1px; }" });
+      expect(Object.keys(first).filter(name => JSON.stringify(moved[name]) !== JSON.stringify(first[name]))).toEqual(["timeline"]);
+    } finally { await browser.close(); server.stop(); }
+  }, 600_000);
 });
 
 describe("board poll delta equivalence", () => {
@@ -7665,7 +8028,7 @@ describe("administrator self-update policy", () => {
           const pageErrors: string[] = [];
           page.on("pageerror", error => pageErrors.push(error.message));
           await page.goto(server.base);
-          await page.evaluate(() => window.dispatchEvent(new Event("llv:open-self-update")));
+          await openEventDialog(page, "llv:open-self-update");
           const dialog = page.locator("[data-self-update-dialog]");
           const notice = dialog.locator("[data-section='updates-disabled']");
           await notice.waitFor();
@@ -7810,7 +8173,7 @@ describe("Updates dialog first state", () => {
           }, { lang, theme });
           await page.goto(server.base);
           await page.waitForSelector(phone ? "[data-phone-card], [data-mobile2-shell], [data-mobile-shell]" : "[data-kanban-board]", { timeout: 15_000 }).catch(() => {});
-          await page.evaluate(() => window.dispatchEvent(new Event("llv:open-self-update")));
+          await openEventDialog(page, "llv:open-self-update");
           const dialog = page.locator("[data-self-update-dialog]");
           await dialog.waitFor();
           const emit = (type: string, data: unknown) => page.evaluate(([type, data]) => (window as unknown as { selfUpdateEmit(type: string, data: unknown): number }).selfUpdateEmit(type as string, data), [type, data] as const);
@@ -8036,7 +8399,7 @@ describe("self-update confirmation modal", () => {
           }, { lang, running: snapshot("running") });
           await page.goto(server.base);
           await page.waitForSelector(phone ? "[data-phone-card], [data-mobile2-shell], [data-mobile-shell]" : "[data-kanban-board]", { timeout: 15_000 }).catch(() => {});
-          await page.evaluate(() => window.dispatchEvent(new Event("llv:open-self-update")));
+          await openEventDialog(page, "llv:open-self-update");
           const dialog = page.locator("[data-self-update-dialog]");
           await dialog.waitFor();
           const emit = (data: unknown) => page.evaluate((data) => (window as unknown as { selfUpdateEmit(type: string, data: unknown): number }).selfUpdateEmit("state", data), data);
@@ -8253,7 +8616,7 @@ describe("self-update confirmation modal", () => {
           }, { lang, initial, running, awaitingLauncher });
           await page.goto(server.base);
           await page.waitForSelector("[data-phone-card], [data-mobile2-shell], [data-mobile-shell], [data-kanban-board]", { timeout: 15_000 }).catch(() => {});
-          await page.evaluate(() => window.dispatchEvent(new Event("llv:open-self-update")));
+          await openEventDialog(page, "llv:open-self-update");
           const dialog = page.locator("[data-self-update-dialog]");
           await dialog.waitFor();
           const emit = (snapshot: unknown) => page.evaluate(snapshot => (window as unknown as { selfUpdateEmit(value: unknown): number }).selfUpdateEmit(snapshot), snapshot);
@@ -8497,7 +8860,7 @@ describe("linked boards M1 settings", () => {
           if (route.request().method() === "DELETE") return route.fulfill(failDelete ? { status: 503, json: { error: "unavailable" } } : { json: { removed: true } });
           return route.fulfill({ json: { codes: [{ id: "ABCDEF", expiresAt: Date.now() + 600_000, wrongAttempts: 0, used: false, burned: false }] } });
         });
-        await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-linked-settings")));
+        await openEventDialog(page, "delegatus:open-linked-settings");
         await page.locator('details[data-linked-code="accept"] > summary').click();
         await page.getByRole("button", { name: "Allow a connection" }).click();
         const code = page.locator('[data-pair-code]');
@@ -8545,7 +8908,7 @@ describe("linked boards M1 settings", () => {
           codeReads++;
           return route.fulfill({ json: { codes: [{ id: "ABCDEF", expiresAt: Date.now() + 600_000, wrongAttempts: 0, used: paired, burned: false }] } });
         });
-        await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-linked-settings")));
+        await openEventDialog(page, "delegatus:open-linked-settings");
         await page.locator('[data-linked-settings] input[type="checkbox"]').waitFor();
         expect(await page.getByRole("button", { name: "Revoke" }).count()).toBe(0);
         expect(await page.locator(`[data-shared-project="${key}"]`).count()).toBe(0);
@@ -8590,7 +8953,7 @@ describe("linked boards M1 settings", () => {
           codeReads++;
           return route.fulfill({ json: { codes: [{ id: "ABCDEF", expiresAt: Date.now() + 600_000, wrongAttempts: burned ? 20 : 2, used: burned, burned }] } });
         });
-        await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-linked-settings")));
+        await openEventDialog(page, "delegatus:open-linked-settings");
         const remote = page.locator(`[data-shared-project="${key}"]`);
         await remote.waitFor();
         expect(await remote.locator('[data-share-state="only-there"]').textContent()).toContain("Only on Machine A");
@@ -8633,7 +8996,7 @@ describe("linked boards M1 settings", () => {
       for (const [tag, width] of [["desktop", 1280], ["phone", 390]] as const) {
         const { context, page, pageErrors } = await openFixture(browser, server.base, { width, height: 844 }, "light", "en", "reduce", width === 390);
         try {
-          await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-linked-settings")));
+          await openEventDialog(page, "delegatus:open-linked-settings");
           await page.waitForSelector('[data-share-state="linked"]');
           const reading = await page.evaluate(() => {
             const dialog = document.querySelector('[data-linked-settings]') as HTMLElement;
@@ -8705,8 +9068,7 @@ describe("one-click linking", () => {
           const name = `${surface.name}-${width}-${theme}-${lang}`;
           try {
             if (surface.dialog) {
-              await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-linked-settings")));
-              await page.locator("[data-linked-settings]").waitFor();
+              await openEventDialog(page, "delegatus:open-linked-settings");
             }
             for (const selector of surface.defining) await page.locator(selector).waitFor();
             const first = Object.fromEntries(await Promise.all(surface.defining.map(async (selector) => [selector, await cut(page, selector)] as const)));
@@ -27655,7 +28017,7 @@ describe("linked board sync health", () => {
           const status = () => ({ lastCall: phase === "waiting" ? null : Date.now() - (phase === "stale" ? 20 * 60_000 : 10_000), state: phase === "failing" ? "failing" : "active", error: phase === "failing" ? "malformed" : null });
           await page.route("**/api/links/peers", (route) => route.fulfill({ json: { peers: [{ id: "peer", label: "Machine A", url: "https://peer.example.test", ...status(), ...(phase === "revoked" ? { state: "revoked", error: "revoked", lastCall: Date.now() - 60_000 } : {}) }] } }));
           await page.route("**/api/links/grants", (route) => route.fulfill({ json: { grants: [{ id: "grant", label: "Machine A", today: 3, sevenDays: 12, ...status() }] } }));
-          await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-linked-settings")));
+          await openEventDialog(page, "delegatus:open-linked-settings");
           await page.locator('[data-linked-sync="waiting"]').first().waitFor();
           expect(await page.locator('[data-linked-sync="waiting"]').count()).toBe(2);
           // An operator who opens the dialog to check sync sees a sync line without scrolling.
@@ -28229,6 +28591,8 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
         await page.locator("[data-open-seat-tick]").click();
         await page.waitForSelector("[data-seat-tick-popover]", { timeout: 10_000 });
       }
+      /* The menu opens on its list of sections; the instructions are on Wakes. */
+      await page.locator('[data-seat-tick-open="wakes"]:visible').first().click();
       await page.waitForFunction(() => { const field = document.querySelector<HTMLTextAreaElement>("[data-seat-tick-reason]"); return field !== null && !field.disabled; });
       return phone ? "sheet" : "popover";
     }
@@ -28241,12 +28605,12 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
         const texts = cardTexts(lang);
         const url = `${server.base}?scenario=seat-tick-cards&texts=${encodeURIComponent(btoa(unescape(encodeURIComponent(JSON.stringify(texts)))))}`;
         const initial = records(lang);
-        const counter = (count: number) => lang === "en" ? `${count} / 500 characters, all lines` : `${count} / 500 символів у всіх рядках`;
+        const counter = (count: number) => translate(lang, "seatTick.instructionsCharacterCount", { count });
         /* The hint names the older lines and the notes only where they are. */
-        const hint = (unknown: boolean, notes: boolean) => (lang === "en"
-          ? ["The agent receives these instructions on every wake.", unknown && "The field includes older lines with no recorded author.", notes && "The notes below can be removed. The 500-character limit counts the field and the notes together.", "A\u00A0schedule change needs instructions. Schedule resets and expiry keep them."]
-          : ["Агент отримує ці вказівки на кожне пробудження.", unknown && "У\u00A0полі є й\u00A0старіші рядки без записаного автора.", notes && "Нотатки нижче можна прибрати. Ліміт 500 символів рахує поле й\u00A0нотатки разом.", "Для зміни розкладу потрібні вказівки. Скидання розкладу та завершення строку дії зберігають їх."]
-        ).filter(Boolean).join(" ");
+        const hint = (unknown: boolean, notes: boolean) => [
+          translate(lang, "seatTick.reasonHint"), unknown && translate(lang, "seatTick.reasonHintUnknown"),
+          notes && translate(lang, "seatTick.reasonHintNotes"), translate(lang, "seatTick.reasonHintSchedule"),
+        ].filter(Boolean).join(" ");
 
         /* No instructions stored: the hint names no notes and no older lines. */
         stored = { ...structuredClone(initial.legacy), reason: null };
@@ -28272,8 +28636,8 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
             expect(await page.locator("[data-seat-tick-character-count]").textContent()).toBe(counter(495));
             expect((await measure(page, `${name}-legacy-near`)).hint).toBe(hint(true, false));
             await field.fill(`${initial.legacy.reason}\nчитай`);
-            expect(await page.locator("[data-seat-tick-character-count]").textContent()).toBe(`${counter(501)} · ${lang === "en" ? "Over limit by 1" : "Ліміт перевищено на 1"}`);
-            expect(await page.locator("[data-seat-tick-over-limit-split]").textContent()).toBe(lang === "en" ? "All of it is the text in the field\u00A0— shorten it." : "Усе це\u00A0— текст у\u00A0полі; скоротіть його.");
+            expect(await page.locator("[data-seat-tick-character-count]").textContent()).toBe(`${counter(501)} · ${translate(lang, "seatTick.instructionsOverLimit", { over: 1 })}`);
+            expect(await page.locator("[data-seat-tick-over-limit-split]").textContent()).toBe(translate(lang, "seatTick.instructionsOverLimitField"));
             await measure(page, `${name}-legacy-over`);
             const shortened = `${initial.legacy.reason!.slice(0, 300).trimEnd()}\nчитай`;
             await field.fill(shortened);
@@ -28301,22 +28665,20 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
             const rows = page.locator("[data-seat-tick-instruction-line]");
             expect(await rows.count()).toBe(2);
             expect(await page.locator("[data-seat-tick-character-count]").textContent()).toBe(counter(472));
-            expect(await rows.nth(0).textContent()).toContain(lang === "en" ? "150\u00A0chars" : "150\u00A0симв.");
-            expect(await rows.nth(0).locator("[data-seat-tick-note-meta] > span").first().textContent()).toBe(lang === "en" ? "Orchestrator" : "Оркестратор");
-            expect(await rows.nth(1).locator("[data-seat-tick-note-meta] > span").first().textContent()).toBe(lang === "en" ? "Agent session" : "Сесія агента");
-            expect(await page.locator("[data-seat-tick-instruction-lines]").evaluate(node => node.previousElementSibling?.textContent)).toBe(lang === "en" ? "Notes from the orchestrator and agents" : "Нотатки оркестратора й\u00A0агентів");
+            expect(await rows.nth(0).textContent()).toContain(translate(lang, "seatTick.instruction.characters", { count: 150 }));
+            expect(await rows.nth(0).locator("[data-seat-tick-note-meta] > span").first().textContent()).toBe(translate(lang, "seatTick.instruction.seat"));
+            expect(await rows.nth(1).locator("[data-seat-tick-note-meta] > span").first().textContent()).toBe(translate(lang, "seatTick.instruction.agent"));
+            expect(await page.locator("[data-seat-tick-instruction-lines]").evaluate(node => node.previousElementSibling?.textContent)).toBe(translate(lang, "seatTick.instruction.notesHead"));
             expect((await measure(page, `${name}-notes-near`)).hint).toBe(hint(false, true));
             await field.fill(`${own!.text}${words[lang].more}`);
             const over = 472 + words[lang].more.length;
             /* The notes figure is the rows' 150 + 60; the field takes the rest of the counter. */
-            expect(await page.locator("[data-seat-tick-over-limit-split]").textContent()).toBe(lang === "en"
-              ? `Field: ${over - 210}\u00A0· notes below: 210. Shorten the field or remove a\u00A0note.`
-              : `Поле\u00A0— ${over - 210}\u00A0· нотатки нижче\u00A0— 210. Скоротіть поле або приберіть нотатку.`);
+            expect(await page.locator("[data-seat-tick-over-limit-split]").textContent()).toBe(translate(lang, "seatTick.instructionsOverLimitSplit", { field: over - 210, notes: 210 }));
             expect(await page.locator("[data-seat-tick-character-count]").getAttribute("data-seat-tick-character-count")).toBe(String(over));
             await measure(page, `${name}-notes-over`);
             await rows.nth(1).locator('[data-seat-tick-remove-note="remove"]').click();
-            expect(await rows.nth(1).locator("[data-seat-tick-note-removed-label]").textContent()).toBe(lang === "en" ? "Removed when you save" : "Буде прибрано після збереження");
-            expect(await rows.nth(1).locator('[data-seat-tick-remove-note="undo"]').textContent()).toBe(lang === "en" ? "Undo" : "Повернути");
+            expect(await rows.nth(1).locator("[data-seat-tick-note-removed-label]").textContent()).toBe(translate(lang, "seatTick.instruction.removed"));
+            expect(await rows.nth(1).locator('[data-seat-tick-remove-note="undo"]').textContent()).toBe(translate(lang, "seatTick.instruction.undo"));
             expect(over - 61, `${name} the removal keeps the counter on screen`).toBeGreaterThanOrEqual(450);
             expect(await page.locator("[data-seat-tick-character-count]").getAttribute("data-seat-tick-character-count")).toBe(String(over - 61));
             await measure(page, `${name}-notes-removed`);
@@ -28416,6 +28778,7 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
             if (await fold.count()) await fold.first().click();
             await page.locator("[data-open-seat-tick]").click();
           }
+          await page.locator('[data-seat-tick-open="orders"]:visible').first().click();
           await section.waitFor({ timeout: 10_000 });
           expect(await rows.count()).toBe(5);
           expect(await rows.first().locator("[data-seat-tick-order-words]").textContent()).toContain(lists[lang][0]!.quote!);
@@ -28533,8 +28896,11 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
             await openPanel(page, phone);
             const field = page.locator("[data-seat-tick-reason]");
             await settingsReadStarted;
-            expect(await field.isDisabled(), `${label} instructions stay disabled during the initial settings read`).toBe(true);
+            /* Until the full read answers the menu offers no section, so nothing can be typed over defaults. */
+            expect(await page.locator("[data-seat-tick-open]").count(), `${label} no section is offered during the initial settings read`).toBe(0);
+            expect(await field.count(), `${label} no instructions field during the initial settings read`).toBe(0);
             releaseSettingsRead();
+            await page.locator('[data-seat-tick-open="wakes"]:visible').first().click();
             await page.waitForFunction(() => {
               const field = document.querySelector<HTMLTextAreaElement>("[data-seat-tick-reason]");
               return field !== null && !field.disabled;
@@ -28550,8 +28916,8 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
             const requestsBeforeOverage = putRequests;
             await field.fill(`${text}x`);
             expect(await page.locator("[data-seat-tick-character-count]").getAttribute("data-seat-tick-character-count")).toBe("501");
-            expect(await page.locator("[data-seat-tick-character-count]").textContent()).toContain(lang === "en" ? "501 / 500 characters" : "501 / 500 символів");
-            expect(await page.locator("[data-seat-tick-over-limit]").textContent()).toContain(lang === "en" ? "Over limit by 1" : "Ліміт перевищено на 1");
+            expect(await page.locator("[data-seat-tick-character-count]").textContent()).toContain(translate(lang, "seatTick.instructionsCharacterCount", { count: 501 }));
+            expect(await page.locator("[data-seat-tick-over-limit]").textContent()).toContain(translate(lang, "seatTick.instructionsOverLimit", { over: 1 }));
             const viewportWidth = await page.evaluate(() => ({ viewport: innerWidth, page: document.documentElement.scrollWidth }));
             expect(viewportWidth.page, `${label} over-limit page has no horizontal overflow`).toBeLessThanOrEqual(viewportWidth.viewport);
             expect(putRequests, `${label} counter appears before a request`).toBe(requestsBeforeOverage);
@@ -28560,10 +28926,10 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
             const overLimitMessage = page.locator("[data-seat-tick-error]");
             await overLimitMessage.waitFor();
             const overLimitError = await overLimitMessage.textContent();
-            expect(overLimitError).toContain(lang === "en" ? "«Instructions for every wake» is 501 characters" : "«Вказівки на кожне пробудження» перевищують ліміт 500 символів: 501");
+            expect(overLimitError).toContain(translate(lang, "seatTick.instructionsOverLimitError", { count: 501 }));
             expect(overLimitError, `${label} refusal names the field the panel shows`).not.toContain("(reason)");
             expect(await field.inputValue(), `${label} the refused draft stays in the field`).toBe(`${text}x`);
-            expect(await page.locator("[data-seat-tick-character-count]").textContent(), `${label} the counter survives the refusal`).toContain(lang === "en" ? "501 / 500 characters" : "501 / 500 символів");
+            expect(await page.locator("[data-seat-tick-character-count]").textContent(), `${label} the counter survives the refusal`).toContain(translate(lang, "seatTick.instructionsCharacterCount", { count: 501 }));
             const overLimitReading = await page.locator("[data-seat-tick-character-count]").textContent();
             await page.screenshot({ path: path.join(SHOTS, `${label}-over-limit-refusal.png`) });
             await field.fill("");
@@ -28572,7 +28938,7 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
             const requiredMessage = page.locator("[data-seat-tick-error]");
             await requiredMessage.waitFor();
             const requiredError = await requiredMessage.textContent();
-            expect(requiredError).toContain(lang === "en" ? "«Instructions for every wake» is required" : "«Вказівки на кожне пробудження» потрібні");
+            expect(requiredError).toContain(translate(lang, "seatTick.instructionsRequiredError"));
             expect(requiredError, `${label} refusal names the field the panel shows`).not.toContain("(reason)");
             if (lang === "en") expect(requiredError).not.toContain("the seat");
             expect(await field.inputValue(), `${label} the emptied field stays empty after the refusal`).toBe("");
@@ -28590,8 +28956,9 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
             else await page.waitForSelector(card("t-tick-notice"), { timeout: 30_000 });
             await openPanel(page, phone);
             await settingsReadStarted;
-            expect(await page.locator("[data-seat-tick-reason]").isDisabled(), `${label} reopened instructions wait for the settings read`).toBe(true);
+            expect(await page.locator("[data-seat-tick-open]").count(), `${label} the reopened menu waits for the settings read`).toBe(0);
             releaseSettingsRead();
+            await page.locator('[data-seat-tick-open="wakes"]:visible').first().click();
             await page.waitForFunction((expected) => {
               const field = document.querySelector<HTMLTextAreaElement>("[data-seat-tick-reason]");
               return field !== null && field.value === expected;
@@ -28608,12 +28975,12 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
   }, 180_000);
 
   async function instructionReading(page: Page, lang: "en" | "uk") {
+    /* The menu opens on its list of sections; the instructions are on Wakes. */
+    await page.locator('[data-seat-tick-open="wakes"]:visible').first().click();
     const field = page.locator("[data-seat-tick-reason]");
     await field.scrollIntoViewIfNeeded();
-    const label = lang === "en" ? "Instructions for every wake" : "Вказівки на кожне пробудження";
-    const helper = lang === "en"
-      ? "The agent receives these instructions on every wake."
-      : "Агент отримує ці вказівки на кожне пробудження.";
+    const label = translate(lang, "seatTick.reasonLabel");
+    const helper = translate(lang, "seatTick.reasonHint");
     expect(await field.getAttribute("aria-describedby")).toBeTruthy();
     expect(await field.locator("..").textContent()).toContain(label);
     const hint = page.locator("[data-seat-tick-instructions-hint]");
@@ -29242,7 +29609,7 @@ describe("seat tick switch: four stops in the seat header and the phone's seat r
                 await page.waitForSelector(phone ? '[data-testid="mobile-seat-tick-sheet"]' : "[data-seat-tick-popover]", { timeout: 10_000 });
                 await page.waitForTimeout(500);
                 must(writes.length === sent.length, `${key}: the click wrote ${JSON.stringify(writes.slice(sent.length))}`);
-                must(await page.locator("[data-seat-tick-enabled]").count() === 1, `${key}: the settings did not open with their form`);
+                must(await page.locator("[data-seat-tick-list]").count() === 1, `${key}: the settings did not open with their list of sections`);
                 const whole = await page.screenshot(phone ? {} : { clip: { x: 760, y: 0, width: 680, height: 620 } });
                 await sharp(whole).resize({ width: phone ? 390 : 680 }).png({ compressionLevel: 9, palette: true }).toFile(path.join(FRAMES, `settings-${key}.png`));
                 await sheet(path.join(FRAMES, `motion-${key}.png`), motion, scheme, 290);
@@ -38427,6 +38794,81 @@ describe("creating a new agent: the composer alone, and the conversation after S
   }, 3_600_000);
 });
 
+describe("the New agent window", () => {
+  /*
+   * docs/design/new-agent-window/clean-mode, look 1 as built, over the real Viewer: every state at 1440x900 and
+   * 1000x700, light and dark, en and uk, reached through the window's own controls. A frame fails when a word is cut or
+   * under 4.5 contrast, a control is under 24 px, the question or Start is out of sight, or the focus left the window.
+   * Frames go to `$LLV_EVIDENCE_DIR/new-agent/desktop`; SIDEBAR_FRAMES_ONLY narrows the run by a frame's name.
+   *
+   *   LLV_KANBAN_BROWSER_TEST=1 LLV_EVIDENCE_DIR=<a directory outside the checkout> \
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "the New agent window"
+   */
+  const only = process.env.SIDEBAR_FRAMES_ONLY?.trim() ? new RegExp(process.env.SIDEBAR_FRAMES_ONLY.trim()) : null;
+  const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "new-agent", "desktop");
+  const open = async (run: (browser: Awaited<ReturnType<typeof chromium.launch>>, base: string) => Promise<void>) => {
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "llv-new-agent-")));
+    const browser = await chromium.launch(LAUNCH);
+    try { await run(browser, server.base); } finally { await browser.close(); server.stop(); }
+  };
+  browserTest("every state fits, can be read and keeps the question in sight", () => open(async (browser, base) => {
+    const failures: string[] = [];
+    for (const [width, height] of [[1440, 900], [1000, 700]] as const) for (const scheme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
+      failures.push(...(await captureNewAgentWindow(browser, base, out, { width, height, scheme, lang }, only)).failures);
+    }
+    expect(failures).toEqual([]);
+  }), 1_200_000);
+
+  browserTest("the learned rules are read before the start, down and back, while the window stands still", () => open(async (browser, base) => {
+    const walks = ([[1440, 900], [1000, 700]] as const).flatMap(([width, height], size) => [true, false].flatMap((clean) => [true, false].flatMap((long) => [true, false].map((own, at) => ({
+      width, height, clean, long, own, scheme: (size + at) % 2 ? "dark" as const : "light" as const, lang: (at + Number(clean)) % 2 ? "uk" as const : "en" as const,
+    })))));
+    const failures: string[] = [];
+    await Promise.all(Array.from({ length: 3 }, async () => { for (let walk = walks.shift(); walk; walk = walks.shift()) failures.push(...await walkNewAgentRules(browser, base, out, walk)); }));
+    expect(failures).toEqual([]);
+  }), 900_000);
+
+  browserTest("the keyboard alone starts a clean agent, the conversation stays in the window, and closing it gives the focus back", () => open(async (browser, base) => {
+    const { context, page, pageErrors } = await openFixture(browser, `${base}?scenario=new-agent&rail=many&naseed=window`, { width: 1440, height: 900 }, "light", "en", "reduce");
+    type Run = { launchRun: { requests: Record<string, unknown>[] } };
+    try {
+      await page.locator("[data-rail-new-agent]").focus();
+      await page.keyboard.press("Enter");
+      await page.waitForSelector("[data-start-question]:focus");
+      await page.keyboard.type("Why do the totals differ?");
+      /* Back over the figures: the chosen one is the group's only stop. */
+      await page.keyboard.press("Shift+Tab");
+      expect(await page.evaluate(() => (document.activeElement as HTMLElement).dataset.startFigure)).toBe("usual");
+      await page.keyboard.press("ArrowRight");
+      expect(await page.evaluate(() => [(document.activeElement as HTMLElement).dataset.startFigure, document.activeElement!.getAttribute("aria-checked")])).toEqual(["clean", "true"]);
+      await page.keyboard.press("Tab");
+      await page.keyboard.press("Space");
+      expect(await page.locator("[data-role-choice='builder']").getAttribute("aria-pressed")).toBe("true");
+      await page.locator("[data-start-question]").focus();
+      await page.keyboard.press("Enter");
+      await page.waitForSelector("[data-nav-window='new-agent'][data-started] textarea:focus", { timeout: 20_000 });
+      const sent = await page.evaluate(() => (window as unknown as Run).launchRun.requests);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({ cwd: "~", startContext: { clean: true, repository: false, role: "builder", rules: [] } });
+      await page.waitForFunction(() => /1,204/.test(document.querySelector("[data-nav-window='new-agent']")?.textContent ?? ""), null, { timeout: 25_000 });
+      /* The first Escape leaves the conversation's field, the second closes the window. */
+      await page.keyboard.press("Escape");
+      expect(await page.locator("[data-nav-window='new-agent']").count()).toBe(1);
+      await page.keyboard.press("Escape");
+      await page.waitForSelector("[data-nav-window='new-agent']", { state: "detached" });
+      expect(await page.evaluate(() => document.activeElement?.hasAttribute("data-rail-new-agent"))).toBe(true);
+      /* The conversation is a card of its board, and the next press asks a new question. */
+      await page.waitForSelector("[data-id='task:t-launch']", { state: "attached", timeout: 15_000 });
+      await page.keyboard.press("Enter");
+      await page.waitForSelector("[data-start-question]:focus");
+      expect(await page.locator("[data-start-question]").inputValue()).toBe("");
+      expect(await page.locator("[data-start-figure='usual']").getAttribute("aria-checked")).toBe("true");
+      expect(pageErrors).toEqual([]);
+    } finally { await context.close(); }
+  }), 180_000);
+});
+
 describe("the sidebar and the Overview: where to go, what waits there, what the machine has left", () => {
   /*
    * Rendered evidence for the built sidebar and Overview (docs/design/navigation-rewrite/README.md):
@@ -38494,6 +38936,46 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     return text === say(key, params) ? [] : [`the dot says «${text}», not «${say(key, params)}»`];
   };
   const openStart = async (page: Page) => { await page.click("[data-rail-new-agent]"); await page.waitForSelector("[data-nav-window='new-agent']"); };
+  /** New agent is a row like the two under it: the box, the icon column and the words of Overview, and the look of the neighbour in the same state. */
+  const rowOfItsKind = (twin: "[data-rail-overview]" | "[data-rail-legatus]") => async (page: Page) => page.evaluate((twin) => {
+    const row = (selector: string) => document.querySelector<HTMLElement>(`[data-project-rail] ${selector}`)!;
+    const box = (selector: string) => {
+      const button = row(selector), icon = button.querySelector("svg")!, style = getComputedStyle(button), at = button.getBoundingClientRect(), mark = icon.getBoundingClientRect();
+      const words = document.createRange();
+      words.selectNodeContents([...button.childNodes].filter((node) => node.textContent!.trim())[0]!);
+      return { height: at.height, left: at.left, width: at.width, padding: style.padding, border: style.borderTopWidth, text: style.fontSize, line: style.lineHeight, words: words.getBoundingClientRect().left, icon: mark.left + mark.width / 2, mark: mark.width, ink: getComputedStyle(icon).color };
+    };
+    const look = (selector: string) => { const style = getComputedStyle(row(selector)); return { background: style.backgroundColor, colour: style.color, weight: style.fontWeight }; };
+    const wrong: string[] = [];
+    const same = (one: object, other: object, what: string) => { if (JSON.stringify(one) !== JSON.stringify(other)) wrong.push(`${what}: New agent ${JSON.stringify(one)}, its neighbour ${JSON.stringify(other)}`); };
+    same(box("[data-rail-new-agent]"), box("[data-rail-overview]"), "the row");
+    same(look("[data-rail-new-agent]"), look(twin), "the look");
+    const [first, second, third] = ["[data-rail-new-agent]", "[data-rail-overview]", "[data-rail-legatus]"].map((selector) => row(selector).getBoundingClientRect().top) as [number, number, number];
+    if (second <= first || third - second !== second - first) wrong.push(`the rows stand at ${first}, ${second}, ${third}`);
+    return wrong;
+  }, twin);
+  /** What the pointer and the keyboard's focus draw on New agent, they draw on Overview. */
+  const answersAlike = async (page: Page) => {
+    const drawn = (selector: string) => page.locator(`[data-project-rail] ${selector}`).evaluate((row) => { const style = getComputedStyle(row); return [style.backgroundColor, style.boxShadow, style.outlineStyle].join(" "); });
+    const wrong: string[] = [];
+    await page.mouse.move(700, 500);
+    await page.waitForTimeout(200);
+    const rest = await drawn("[data-rail-new-agent]");
+    const reach: [string, (selector: string) => Promise<void>][] = [
+      ["pointer", (selector) => page.hover(selector)],
+      ["focus", async (selector) => { await page.mouse.move(700, 500); await page.keyboard.press("Shift"); await page.locator(selector).focus(); }],
+    ];
+    for (const [way, act] of reach) {
+      await act("[data-rail-new-agent]");
+      await page.waitForTimeout(200);
+      const own = await drawn("[data-rail-new-agent]");
+      await act("[data-rail-overview]");
+      await page.waitForTimeout(200);
+      const other = await drawn("[data-rail-overview]");
+      if (own !== other || own === rest) wrong.push(`${way}: New agent draws ${own}, Overview ${other}, at rest ${rest}`);
+    }
+    return wrong;
+  };
   /** The shortages over the sessions stand on the heading's left edge, and neither the window nor the block speaks of weights or gives /tmp a reading. */
   const memoryWindow = async (page: Page) => {
     const { heading, lefts, meters, text } = await page.evaluate(() => {
@@ -38534,7 +39016,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
   const rows = (page: Page) => page.locator(`${RAIL} nav [data-rail-project]`).evaluateAll((all) => all.map((row) => row.getAttribute("data-rail-project")!));
 
   const STATES: readonly State[] = [
-    { name: "on-overview", query: "rail=many&railforms=1&railview=overview&load=calm", shows: "[data-rail-overview][aria-current='page']" },
+    { name: "on-overview", query: "rail=many&railforms=1&railview=overview&load=calm", shows: "[data-rail-overview][aria-current='page']", check: rowOfItsKind("[data-rail-legatus]") },
     {
       name: "board", query: "rail=many&railforms=1&load=calm", shows: "[data-rail-project='atlas'][aria-current='page']",
       check: async (page) => {
@@ -38550,7 +39032,9 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
         return [...(asks === 2 && told === 2 ? [] : [`${asks} projects ask, and Legatus says ${told}`]), ...(first!.length < asks ? [`${asks} projects ask and ${first!.length} stand above the line`] : []), ...(rest!.length ? [] : ["nothing stands under the line"])];
       },
     },
-    { name: "short", query: "rail=few", shows: "[data-rail-list-head]", check: async (page) => (await page.locator("[data-rail-search]").count() ? ["the magnifier stands beside a list that fits"] : []) },
+    { name: "short", query: "rail=few", shows: "[data-rail-list-head]", check: async (page) => [...await rowOfItsKind("[data-rail-legatus]")(page), ...(await page.locator("[data-rail-search]").count() ? ["the magnifier stands beside a list that fits"] : [])] },
+    { name: "new-agent-hover", query: "rail=few", shows: "[data-rail-new-agent]:hover", act: async (page) => { await page.hover("[data-rail-new-agent]"); }, check: answersAlike },
+    { name: "new-agent-focus", query: "rail=few", shows: "[data-rail-new-agent]:focus-visible", act: async (page) => { await page.locator("[data-rail-hide]").focus(); await page.keyboard.press("Tab"); } },
     {
       name: "row-hover", query: "rail=few", shows: "[data-rail-row-menu='harbor-docs']",
       act: async (page) => { await page.hover("[data-rail-project='harbor-docs']"); },
@@ -38656,7 +39140,8 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
       name: "telegram-line", query: "rail=few&railaccounts=1", shows: "[data-engine-panel='telegram'] [role='dialog']", window: "[data-engine-panel='telegram'] [role='dialog']",
       act: async (page) => { await page.click("[data-telegram-line]"); await page.waitForSelector("[data-engine-panel='telegram'] [role='dialog']"); },
     },
-    { name: "start", query: "rail=many&railview=overview", shows: "[data-nav-window='new-agent']", window: "[data-nav-window='new-agent']", act: openStart },
+    { name: "start", query: "rail=many&railview=overview", shows: "[data-nav-window='new-agent']", window: "[data-nav-window='new-agent']", act: openStart, check: rowOfItsKind("[data-rail-overview]") },
+    { name: "start-short", query: "rail=few&railview=overview", shows: "[data-nav-window='new-agent']", window: "[data-nav-window='new-agent']", act: openStart, check: rowOfItsKind("[data-rail-overview]") },
     {
       name: "start-project", query: "rail=many", shows: "[data-drop-menu]", window: "[data-drop-menu]",
       act: async (page) => { await openStart(page); await page.click("[data-pick='project']"); await page.waitForSelector("[data-drop-menu]"); },
@@ -38940,6 +39425,123 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     }
     expect(failures).toEqual([]);
   };
+
+  browserTest("deferred panels keep the close target, focus, file menu, queue and live drag", async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-panels-")));
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const size of SIZES) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const { page, context, pageErrors } = await openFixture(browser,
+          `${server.base}?scenario=tier-limits&rail=few&railaccounts=3&holdPanels`, size, scheme, lang, "reduce", false, 1, new Date("2026-12-20T12:00:00Z"));
+        const answer = async (success: boolean) => {
+          await page.waitForSelector("body[data-waiting-part]");
+          await page.evaluate((detail) => window.dispatchEvent(new CustomEvent("answer-part", { detail })), success);
+        };
+        const retry = page.locator("[data-load-failure] button");
+        const shot = (name: string) => page.screenshot({ path: path.join(OUT, `${name}-${size.width}-${scheme}-${lang}.png`) });
+        try {
+          page.setDefaultTimeout(5000);
+          await page.waitForSelector("[data-account-line-of=default] [data-account-open]");
+          for (const [name, trigger, ready] of [
+            ["accounts", "[data-account-open]", "[data-account-row]"],
+            ["telegram", "[data-telegram-line]", "[data-telegram-bot-entry]"],
+          ] as const) {
+            const opener = page.locator(trigger).first();
+            const panel = page.locator("[data-engine-panel] [role=dialog]");
+            const geometry = () => panel.evaluate((node) => [node, node.querySelector("header")!, node.querySelector("header button")!].map((el) => el.getBoundingClientRect().toJSON()));
+            await opener.click();
+            await panel.waitFor();
+            const before = await geometry();
+            await answer(false);
+            await retry.focus();
+            expect(await geometry()).toEqual(before);
+            await page.keyboard.press("Enter");
+            await retry.waitFor({ state: "detached" });
+            expect(await geometry()).toEqual(before);
+            expect(await panel.locator("header button").evaluate((el) => el === document.activeElement)).toBe(true);
+            if (scheme === "dark") {
+              await page.keyboard.press("Escape");
+              await panel.waitFor({ state: "detached" });
+              await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+              expect(await opener.evaluate((el) => el === document.activeElement)).toBe(true);
+            }
+            await answer(true);
+            if (scheme === "dark") {
+              await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+              expect(await panel.count()).toBe(0);
+              expect(await opener.evaluate((el) => el === document.activeElement)).toBe(true);
+              await opener.click();
+            }
+            await panel.locator(ready).first().waitFor();
+            expect(await geometry()).toEqual(before);
+            await shot(name);
+            await page.keyboard.press("Escape");
+            await panel.waitFor({ state: "detached" });
+          }
+
+          const sheet = page.locator("[data-artifact-preview]");
+          const place = sheet.locator("[data-preview-place]");
+          const openFiles = async () => {
+            await page.evaluate(() => window.dispatchEvent(new Event("open-files")));
+            await sheet.waitFor();
+          };
+          await openFiles();
+          await page.keyboard.press("ArrowRight");
+          expect(await place.innerText()).toBe("2 / 3");
+          await answer(false);
+          await retry.focus();
+          await page.keyboard.press("Enter");
+          await retry.waitFor({ state: "detached" });
+          expect(await sheet.evaluate((el) => el === document.activeElement)).toBe(true);
+          await page.keyboard.press("f");
+          await page.locator("[data-artifact-preview][data-preview-wide=true]").waitFor({ timeout: 3000 });
+          if (lang === "uk") {
+            await sheet.locator("[data-preview-about]").click();
+            const item = sheet.locator("[data-preview-file='2']");
+            await item.focus();
+            await page.keyboard.press("ArrowLeft");
+            await page.keyboard.press("f");
+            await answer(true);
+            await sheet.locator("[data-line-number]").first().waitFor();
+            expect(await place.innerText()).toBe("2 / 3");
+            expect(await sheet.getAttribute("data-preview-wide")).toBe("true");
+            expect(await item.evaluate((el) => el === document.activeElement)).toBe(true);
+            await shot("menu");
+            await page.keyboard.press("Enter");
+            await sheet.locator("[data-preview-body]").getByText("three.txt", { exact: true }).waitFor();
+            expect(await place.innerText()).toBe("3 / 3");
+          } else {
+            await page.keyboard.press("f");
+            const drag = async () => {
+              const handle = (await sheet.locator("[role=separator]").boundingBox())!;
+              await page.mouse.move(handle.x + 2, 300);
+              await page.mouse.down();
+            };
+            await sheet.locator("[role=separator]").waitFor({ timeout: 3000 });
+            await drag();
+            await page.mouse.move(size.width - 641, 300);
+            expect((await sheet.boundingBox())!.width).toBe(641);
+            await answer(true);
+            await sheet.locator("[data-preview-body]").getByText("two.txt", { exact: true }).waitFor();
+            expect((await sheet.boundingBox())!.width).toBe(641);
+            await page.mouse.move(size.width - 680, 300);
+            await page.mouse.up();
+            expect((await sheet.boundingBox())!.width).toBe(680);
+            await drag();
+            await page.mouse.move(size.width - 612, 300);
+            await page.keyboard.press("Escape");
+            await sheet.waitFor({ state: "detached" });
+            await page.mouse.move(size.width - 600, 300);
+            await page.mouse.up();
+            await openFiles();
+            expect((await sheet.boundingBox())!.width).toBe(680);
+          }
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 300_000);
 
   browserTest("every state of the sidebar fits, says itself and hides nothing, at two sizes, in both schemes and languages", () => shootAll(STATES, "sidebar"), 1_800_000);
   /* docs/design/needs-attention.md §6: an agent's request is a notice, and only
@@ -41708,6 +42310,8 @@ describe("worktree recovery from the board maintenance panel", () => {
           }
           const seat = page.locator(phone ? "[data-mobile2-sheet='seat']" : "[data-kanban-seat]");
           await seat.locator("[data-seat-tick-thumb]").click();
+          /* The menu opens on its list of sections; maintenance is its own page. */
+          await page.locator('[data-seat-tick-open="maintenance"]:visible').first().click();
           const panel = page.locator("[data-seat-tick-maintenance]:visible").first();
           await panel.waitFor();
           expect(await page.locator("[data-worktree-recovery]").count()).toBe(0);
@@ -43744,9 +44348,17 @@ describe("Legatus identity: the crested helmet, its name and its marks (slice 14
           /* The tick stands behind the header's settings. */
           await page.click("[data-legatus-seat] .seat-head [data-seat-settings]");
           await page.click("[data-seat-settings-popover] [data-seat-tick-chip]");
-          await page.waitForSelector("[data-seat-tick-popover] [data-seat-tick-status]", { timeout: 10_000 });
+          await page.waitForSelector("[data-seat-tick-popover] [data-seat-tick-list]", { timeout: 10_000 });
           await page.waitForTimeout(400);
           await legatus(page, "tick-panel", "[data-seat-tick-popover]", shot(page, "tick-panel"), false);
+          /* Every section page the list opens says Legatus too; the panel is back on its list before Escape. */
+          for (const key of await page.locator("[data-seat-tick-popover] [data-seat-tick-open]").evaluateAll((rows) => rows.map((row) => row.getAttribute("data-seat-tick-open")!))) {
+            await page.click(`[data-seat-tick-popover] [data-seat-tick-open="${key}"]`);
+            await page.waitForSelector(`[data-seat-tick-popover] [data-seat-tick-page="${key}"]`, { timeout: 10_000 });
+            await legatus(page, `tick-panel-${key}`, "[data-seat-tick-popover]", shot(page, `tick-panel-${key}`), false);
+            await page.click("[data-seat-tick-popover] [data-seat-tick-back]");
+            await page.waitForSelector("[data-seat-tick-popover] [data-seat-tick-list]", { timeout: 10_000 });
+          }
           /* One Escape closes the panel alone, also once a poll has re-rendered the header
              under it. The first combination waits that poll out, for both panels. */
           const polled = base === "1440-uk-light";
@@ -43925,7 +44537,7 @@ describe("Celestia clone creation in the relay card", () => {
           }, { lang, portrait });
           await page.goto(server.base);
           await page.waitForSelector(phone ? "[data-phone-card], [data-mobile2-shell], [data-mobile-shell]" : "[data-kanban-board]", { timeout: 15_000 }).catch(() => {});
-          await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-external-relay-settings")));
+          await openEventDialog(page, "delegatus:open-external-relay-settings");
           const card = page.locator("[data-external-relay-settings] [data-external-relay='celestia']");
           type Fake = { cloneFake: { set(state: State): void; writes(): string[] } };
           const show = async (state: State, ready: string) => {
@@ -46116,6 +46728,16 @@ describe("full autonomy", () => {
           await page.screenshot({ path: path.join(out, `${label}-off.png`) });
           if (dockWidth) await page.locator(host).screenshot({ path: path.join(out, `${label}-host-off.png`) });
           await chip.locator("[data-seat-tick-thumb]").click();
+          /* The menu opens on its list of sections; Full autonomy is its own page. */
+          const section = async (key: string) => {
+            await page.locator(`[data-seat-tick-open="${key}"]:visible`).first().click();
+            await page.locator(`[data-seat-tick-page="${key}"]:visible`).first().waitFor();
+          };
+          const toRoot = async () => {
+            await page.locator("[data-seat-tick-back]:visible").first().click();
+            await page.locator("[data-seat-tick-list]:visible").first().waitFor();
+          };
+          await section("autonomy");
           const toggle = page.locator("[data-seat-tick-autonomy-enabled]:visible");
           await toggle.scrollIntoViewIfNeeded();
           await toggle.click();
@@ -46143,7 +46765,9 @@ describe("full autonomy", () => {
           expect(tailLines).not.toBeNull();
           expect(tailLines!.tail.split("\u00a0").length).toBeGreaterThanOrEqual(3);
           expect(tailLines!.tops).toBe(1);
-          // Escape closes the settings surface, exposing the chip in its actual header.
+          // Escape steps back to the list, a second one closes the settings surface, exposing the chip in its actual header.
+          await page.keyboard.press("Escape");
+          await page.locator("[data-seat-tick-list]:visible").first().waitFor();
           await page.keyboard.press("Escape");
           const active = page.locator(`${host} ${control}[data-seat-tick-autonomy=on]:visible`).first();
           await active.waitFor();
@@ -46174,8 +46798,8 @@ describe("full autonomy", () => {
           await page.screenshot({ path: path.join(out, `${label}-reduced.png`) });
           if (dockWidth) await page.locator(host).screenshot({ path: path.join(out, `${label}-host-reduced.png`) });
           await active.locator("[data-seat-tick-thumb]").click();
+          await section("details");
           const details = page.locator("[data-seat-tick-details]:visible");
-          await details.locator("summary").click();
           const log = page.locator("[data-seat-tick-autonomy-log]:visible");
           await log.scrollIntoViewIfNeeded();
           expect(await log.textContent()).toContain("Reopen the export-layout form");
@@ -46184,7 +46808,7 @@ describe("full autonomy", () => {
           if (lang === "uk") expect(setBy).toContain("змінив(ла)");
           // A logged decision is the seat's entry, not an edit of the settings: the general line names the operator session and Details shows no conversation id.
           const generalSetBy = await details.locator("p").filter({ hasText: lang === "uk" ? /^Змінив\(ла\) / : /^Set by / }).first().textContent();
-          expect(generalSetBy).toContain(lang === "uk" ? "власна сесія оператора" : "the operator's own session");
+          expect(generalSetBy).toContain(translate(lang, "seatTick.actor.gateway"));
           expect(generalSetBy).not.toMatch(/designated seat|призначений оркестратор/);
           expect(await details.textContent()).not.toContain("conversation_seat");
           const emphasis = await log.locator("p").evaluateAll(nodes => nodes.map(node => ({ text: node.textContent ?? "", weight: Number(getComputedStyle(node).fontWeight), inner: [...node.querySelectorAll("span")].map(span => Number(getComputedStyle(span).fontWeight)) })));
@@ -46193,6 +46817,8 @@ describe("full autonomy", () => {
           expect(emphasis.find(entry => /^(How to undo|Як повернути):/.test(entry.text))?.inner[0]).toBeGreaterThanOrEqual(600);
           await seek(page);
           await page.screenshot({ path: path.join(out, `${label}-undo.png`) });
+          await toRoot();
+          await section("autonomy");
           await duration.selectOption("unlimited");
           await page.locator("[data-seat-tick-save]:visible").click();
           await page.waitForFunction(() => document.querySelector<HTMLSelectElement>('select[data-seat-tick-autonomy-duration]')?.selectedOptions[0]?.value === "keep");
@@ -46208,6 +46834,8 @@ describe("full autonomy", () => {
           await toggle.scrollIntoViewIfNeeded();
           await seek(page);
           await page.screenshot({ path: path.join(out, `${label}-ended.png`) });
+          await page.keyboard.press("Escape");
+          await page.locator("[data-seat-tick-list]:visible").first().waitFor();
           await page.keyboard.press("Escape");
           const ended = await measure();
           expect(ended.ring).toBeNull();
@@ -46303,16 +46931,18 @@ describe("turbo mode «Форсаж»", () => {
             const on = shot !== "off" && shot !== "dialog" && shot !== "dialog-credits" && shot !== "disabled";
             if (on) await chip.locator("[data-seat-tick-turbo-mark]").waitFor();
             await chip.locator("[data-seat-tick-thumb]").click();
+            /* The menu lists Turbo after Full autonomy and before Wakes, and opens it as its own page. */
+            await page.locator('[data-seat-tick-open="turbo"]:visible').first().waitFor();
+            const order = await page.locator("[data-seat-tick-open]:visible").evaluateAll((rows) => rows.map((row) => row.getAttribute("data-seat-tick-open")));
+            expect(order.indexOf("turbo")).toBe(order.indexOf("autonomy") + 1);
+            expect(order.indexOf("turbo")).toBeLessThan(order.indexOf("wakes"));
+            await page.locator('[data-seat-tick-open="turbo"]:visible').first().click();
             const control = page.locator("[data-turbo-control]:visible").first();
             await control.waitFor();
             expect(await control.getAttribute("aria-checked")).toBe(String(on));
             expect(await control.getAttribute("data-turbo")).toBe(shot === "dialog" || shot === "dialog-credits" ? "off" : shot === "on-credits" ? "on" : shot);
-            // The control sits in the autonomy section, which leads the editable sections.
-            const section = await page.locator("[data-seat-tick-autonomy-section]:visible").first().evaluate((node, turboSelector) => ({
-              holdsControl: !!node.querySelector(turboSelector),
-              beforeWakes: !!node.compareDocumentPosition(document.querySelector("[data-seat-tick-enabled]")!) && (node.compareDocumentPosition(document.querySelector("[data-seat-tick-enabled]")!) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
-            }), "[data-turbo-control]");
-            expect(section).toEqual({ holdsControl: true, beforeWakes: true });
+            // The control sits on the Turbo page.
+            expect(await page.locator('[data-seat-tick-page="turbo"]:visible [data-turbo-control]').count()).toBe(1);
             if (shot === "dialog" || shot === "dialog-credits") {
               await control.click();
               const dialog = page.locator("[data-turbo-dialog]");
@@ -46372,9 +47002,9 @@ describe("turbo mode «Форсаж»", () => {
               const caption = await page.locator("[data-turbo-about]:visible").first().textContent();
               await page.screenshot({ path: path.join(out, `${label}-${shot}.png`) });
               if (dockWidth) await page.locator(host).screenshot({ path: path.join(out, `${label}-${shot}-host.png`) });
-              /* The autonomy section head keeps one line beside its toggle, in uk too. */
-              const headLines = await page.locator("[data-seat-tick-autonomy-section]:visible").first().evaluate(node => {
-                const range = document.createRange(); range.selectNodeContents(node.querySelector("p")!);
+              /* The Turbo row's label keeps one line beside its switch, in uk too. */
+              const headLines = await page.locator("[data-turbo-head]:visible").first().evaluate(node => {
+                const range = document.createRange(); range.selectNodeContents(node);
                 return range.getClientRects().length;
               });
               expect(headLines).toBe(1);
@@ -46382,7 +47012,8 @@ describe("turbo mode «Форсаж»", () => {
               else if (on) expect(status).not.toMatch(/не перемкнено|not switched/);
               readings.push({ surface, scheme, lang, shot, status, caption, headLines, pageErrors: [...pageErrors] });
               if (shot === "on") {
-                await page.locator("[data-seat-tick-details]:visible > summary").click();
+                await page.locator("[data-seat-tick-back]:visible").first().click();
+                await page.locator('[data-seat-tick-open="details"]:visible').first().click();
                 const detail = page.locator("[data-turbo-switch-details]:visible");
                 await detail.scrollIntoViewIfNeeded();
                 const detailText = (await detail.textContent()) ?? "";
@@ -46409,6 +47040,7 @@ describe("turbo mode «Форсаж»", () => {
           const chip = page.locator(`[data-orchestrator-dock] ${chipSelector}:visible`).first();
           await chip.waitFor();
           await chip.locator("[data-seat-tick-thumb]").click();
+          await page.locator('[data-seat-tick-open="turbo"]:visible').first().click();
           await page.locator("[data-turbo-control]:visible").first().waitFor();
           const edge = await page.evaluate(() => {
             const popover = document.querySelector("[data-seat-tick-popover]")!;
@@ -47268,6 +47900,8 @@ describe("role memory curator in the seat tick panel", () => {
               }
               const seat = page.locator(phone ? "[data-mobile2-sheet='seat']" : "[data-kanban-seat]");
               await seat.locator("[data-seat-tick-thumb]").click();
+              /* The menu opens on its list of sections; the curator is its own page. */
+              await page.locator('[data-seat-tick-open="curation"]:visible').first().click();
               const panel = page.locator("[data-seat-tick-curation]:visible").first();
               await panel.waitFor();
               await panel.scrollIntoViewIfNeeded();
@@ -47278,44 +47912,46 @@ describe("role memory curator in the seat tick panel", () => {
                 expect(await panel.locator("[data-seat-tick-curation-conversation]").getAttribute("href")).toBe("#c=conversation_curator_fixture");
                 expect(await panel.locator("[data-seat-tick-curation-counts]").innerText()).toBe(lang === "en" ? "3 calls · 8 changed · 2 rewritten · 1 merged · 5 archived" : "3 виклики · 8 змінено · 2 переписано · 1 об’єднано · 5 заархівовано");
                 expect(await last.innerText()).toContain(lang === "en" ? "done" : "готово");
-                expect(await next.innerText()).toContain(lang === "en" ? "about" : "близько");
+                expect(await next.innerText()).toContain("≈");
               } else if (state === "off") {
-                expect(await next.innerText()).toContain(lang === "en" ? "none while curator is off" : "немає, поки куратор вимкнений");
+                expect(await next.innerText()).toContain(translate(lang, "seatTick.curation.off"));
                 expect(await last.innerText()).toContain(lang === "en" ? "never" : "ще не було");
               } else if (state === "running") {
-                expect(await panel.locator('[data-seat-tick-curation-row="running"]').innerText()).toContain(lang === "en" ? "Running since" : "Працює з");
+                expect(await panel.locator('[data-seat-tick-curation-row="running"]').innerText()).toMatch(new RegExp(`${translate(lang, "seatTick.curation.runningLabel")}\\s*${translate(lang, "seatTick.curation.runningSince", { time: "" })}`));
                 expect(await panel.locator("[data-seat-tick-curation-live-conversation]").getAttribute("href")).toBe("#c=conversation_curator_live");
                 expect(await last.innerText()).toContain(lang === "en" ? "done" : "готово");
                 expect(await panel.locator("[data-seat-tick-curation-conversation]").getAttribute("href")).toBe("#c=conversation_curator_fixture");
-                expect(await next.innerText()).toContain(lang === "en" ? "after the current run" : "після поточного запуску");
+                expect(await next.innerText()).toContain(translate(lang, "seatTick.curation.live-run"));
               } else if (state === "starting") {
-                expect(await panel.locator('[data-seat-tick-curation-row="running"]').innerText()).toContain(lang === "en" ? "Starting since" : "Запускається з");
+                expect(await panel.locator('[data-seat-tick-curation-row="running"]').innerText()).toMatch(new RegExp(`${translate(lang, "seatTick.curation.startingLabel")}\\s*${translate(lang, "seatTick.curation.startingSince", { time: "" })}`));
                 expect(await panel.locator("[data-seat-tick-curation-live-conversation]").getAttribute("href")).toBe("#c=conversation_curator_starting");
                 expect(await last.innerText()).toContain(lang === "en" ? "never" : "ще не було");
-                expect(await next.innerText()).toContain(lang === "en" ? "after the current run" : "після поточного запуску");
+                expect(await next.innerText()).toContain(translate(lang, "seatTick.curation.live-run"));
               } else if (state === "failed") {
-                expect(await last.innerText()).toContain(lang === "en" ? "failed" : "не вдалося");
+                expect(await last.innerText()).toContain(translate(lang, "seatTick.maintenance.status.failed", { time: "" }).trim());
                 expect(await last.locator("[data-seat-tick-curation-counts]").count()).toBe(0);
               } else if (state === "read-error" || state === "read-error-known") {
                 expect(await last.innerText()).toContain(state === "read-error-known"
                   ? (lang === "en" ? "done" : "готово") : (lang === "en" ? "unknown" : "невідомо"));
                 expect(await last.innerText()).not.toContain(lang === "en" ? "never" : "ще не було");
                 expect(await last.locator("[data-seat-tick-curation-counts]").count()).toBe(0);
-                expect(await panel.innerText()).toContain(lang === "en" ? "Could not refresh curator status." : "Не вдалося оновити статус куратора.");
+                expect(await panel.innerText()).toContain(translate(lang, "seatTick.curation.readTimeout"));
                 if (state === "read-error-known") expect(await last.locator("a").getAttribute("href")).toBe("#c=conversation_curator_fixture");
               } else {
                 expect(await last.innerText()).toContain(lang === "en" ? "never" : "ще не було");
-                expect(await next.innerText()).toContain(lang === "en" ? "waiting for role memory rules" : "очікує на правила пам’яті ролей");
+                expect(await next.innerText()).toContain(translate(lang, "seatTick.curation.no-rules"));
               }
               const fits = await panel.evaluate(element => element.scrollWidth <= element.clientWidth);
               expect(fits).toBe(true);
               expect(pageErrors).toEqual([]);
               await panel.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-${state}-curation.png`) });
               if (readFailed) {
+                await page.locator("[data-seat-tick-back]:visible").first().click();
+                await page.locator('[data-seat-tick-open="status"]:visible').first().click();
                 const status = page.locator("[data-seat-tick-status]:visible").first();
                 await status.scrollIntoViewIfNeeded();
-                expect(await status.innerText()).toContain(lang === "en" ? "scheduled checks keep failing" : "перевірки тікера завершуються помилкою");
-                expect(await status.innerText()).not.toContain(lang === "en" ? "source gap" : "джерело недоступне");
+                expect(await status.innerText()).toContain(translate(lang, "seatTick.blocker.checkErrors", { since: "" }).trim());
+                expect(await status.innerText()).not.toContain(translate(lang, "seatTick.blocker.sourceGap", { source: "", since: "", gap: "" }).split(":")[0]!);
                 expect(await status.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
                 await status.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-${state}-ticker-status.png`) });
               }
@@ -47328,6 +47964,334 @@ describe("role memory curator in the seat tick panel", () => {
       fs.writeFileSync("evidence/role-memory-curator/rendered.json", JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", readings }, null, 2) + "\n");
     } finally { await browser.close(); }
   }, 120_000);
+});
+
+describe("seat ticker menu: list with sub-pages", () => {
+  browserTest("the root list, its sub-pages and the shared Save fit desktop and the phone in en and uk, light and dark", async () => {
+    const { defaultSeatTickSettings } = await import("@/lib/monitor/seatTickSettings");
+    const { seatTickSettingsAnswer } = await import("@/lib/monitor/seatTickSettingsAnswer");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ? path.resolve(process.env.LLV_EVIDENCE_DIR) : path.resolve(".artifacts"), "seat-ticker-menu");
+    fs.mkdirSync(out, { recursive: true });
+    const bundle = fs.mkdtempSync(path.join(os.tmpdir(), "seat-ticker-menu-"));
+    const now = new Date("2026-12-20T12:06:00Z");
+    const at = (time: string) => `2026-12-20T${time}:00Z`;
+    const actor = { kind: "gateway" as const, project: null, conversationId: null, seatEpoch: null };
+    const model = (id: string, label: string) => ({ id, label, shortLabel: label, use: id, efforts: ["low", "medium", "high"] });
+    const instructionLines = [
+      { text: "Check the queue before a release.", author: actor, at: at("10:00") },
+      { text: "Wait for the build check.", author: { ...actor, kind: "manager" as const }, at: at("11:30") },
+      { text: "Update the change notes.", author: { ...actor, kind: "agent" as const }, at: at("11:40") },
+    ];
+    const record = seatTickSettingsAnswer("atlas", false, actor, {
+      now: () => now.getTime(),
+      settings: () => ({
+        ...defaultSeatTickSettings("atlas"), enabled: true, wakeIntervalMinutes: 10,
+        updatedAt: at("10:00"), reason: instructionLines.map((line) => line.text).join("\n"), instructionLines,
+        autonomy: { enabled: true, startedAt: at("10:00"), until: at("18:00"), endedAt: null, endReason: null, updatedAt: at("10:00"), why: null, decisions: [], setBy: actor },
+      }),
+    });
+    const run = { claimedAt: at("11:00"), endedAt: at("11:04"), state: "succeeded", conversationId: "review", failure: null };
+    const launchChoices = [
+      { engine: "claude", models: [model("opus", "Opus"), model("claude-sonnet-5-5", "Sonnet 5.5"), model("claude-haiku-5-5", "Haiku 5.5"), model("claude-fable-5-2", "Fable 5.2")] },
+      { engine: "codex", models: [model("gpt-6.3-astra", "GPT-6.3 Astra"), model("gpt-6.2-sol", "GPT-6.2 Sol"), model("gpt-6.1-terra", "GPT-6.1 Terra"), model("gpt-6-luna", "GPT-6 Luna")] },
+      { engine: "antigravity", models: [model("gemini-4-neon", "Gemini 4 Neon"), model("gemini-4-argon", "Gemini 4 Argon"), model("gemini-3.8-flash", "Gemini 3.8 Flash")] },
+    ];
+    const responses = {
+      "/api/roles": { revision: "fixture", health: "ok", launchChoices,
+        roles: [{ id: "maintainer", name: "Maintainer", config: { engine: "claude", model: "opus", effort: "high" } }] },
+      "/api/monitor/seat-tick/settings": {
+        ...record,
+        state: { lastCheckAt: at("12:04"), lastWakeAt: at("11:58"), lastWakeReasons: ["interval"], outstandingWake: null, retryGuard: [], accountingGap: null, sourceGap: null },
+        turbo: { available: true, active: true, history: [], episode: {
+          enabled: true, startedAt: at("11:30"), until: at("15:00"), credits: { approved: false, accounts: [] }, switches: [], plan: [],
+        }, preview: { accounts: [], conversations: { total: 0, stages: 0, agents: 0 } } },
+        maintenance: { ...record.maintenance, enabled: true, intervalHours: 3, waitingOn: "interval", nextRunAt: at("14:00"),
+          lastRun: { ...run, taskId: "maintenance", attentionCount: 2, counts: { tasks: 4 } } },
+        curation: { ...record.curation, enabled: true, intervalHours: 6, waitingOn: null, nextRunAt: at("17:40"),
+          lastRun: { ...run, claimedAt: at("11:40"), endedAt: at("11:42"), counts: { calls: 1, changed: 2, rewritten: 0, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 } } },
+        autoRotate: { ...record.autoRotate, enabled: true, thresholdPercent: 77, maxAgeHours: 24, defaultAgeHours: 6, maxAgeLimit: 168, windowKnown: true,
+          compaction: { compactAtTokens: 367_372, rotateAtTokens: 330_634 } },
+        release: { ...record.release, available: true, enabled: true, minChanges: 30, askBeforePublish: true,
+          status: { observation: { count: 12, lastTag: "v1.18.0", reason: "release-version-mismatch" } } },
+      },
+    };
+    const EFFORT_TIERS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
+    const ROWS = ["status", "autonomy", "turbo", "wakes", "orders", "maintenance", "curation", "autoRotate", "release", "details"];
+    const given = { scope: "project" as const, term: "changed" as const, about: "other" as const, givenBy: "operator" as const, givenAt: at("09:00") };
+    const orders = {
+      en: [{ ...given, id: "o_000000000001", question: "Paid credits?", decision: "Never", quote: "Never spend paid credits without asking me first." },
+        { ...given, id: "o_000000000002", scope: "task" as const, term: "task" as const, taskId: "t-1", task: "Rebuild the search index", question: "How fast?", decision: "Quickly", quote: "Quickly, please" }],
+      uk: [{ ...given, id: "o_000000000001", question: "Платні кредити?", decision: "Ніколи", quote: "Не витрачай платні кредити, не спитавши мене." },
+        { ...given, id: "o_000000000002", scope: "task" as const, term: "task" as const, taskId: "t-1", task: "Перебудувати пошуковий індекс", question: "Як швидко?", decision: "Швидко", quote: "Швидко, будь ласка" }],
+    };
+    let language: "en" | "uk" = "en";
+    const server = await serveEvidenceFixture(bundle, undefined, { ...responses,
+      "/api/monitor/seat-tick/settings": () => Response.json({ ...responses["/api/monitor/seat-tick/settings"], orders: { items: orders[language] } }) });
+    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"], env: { ...process.env, TMPDIR: process.env.LLV_CHROME_TMPDIR ?? process.env.TMPDIR } });
+    const readings: unknown[] = [];
+    /* Geometry of the panel as drawn: overflow, text ranges under a sticky or
+       pinned band (the back band read at the top of the scroll, the Save band at
+       its bottom), values or titles that wrap, values or hints cut short. */
+    const measure = (panel: Locator, phone: boolean) => panel.evaluate((root, phone) => {
+      const scroller = (phone ? root.querySelector("[data-mobile2-sheet-body]") : root) as HTMLElement;
+      const bands = (selector: string) => [...root.querySelectorAll(selector)].map((element) => element.getBoundingClientRect());
+      const texts = () => {
+        const view = scroller.getBoundingClientRect();
+        const found: { text: string; rect: DOMRect }[] = [];
+        const walker = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const text = node.textContent?.trim();
+          const host = node.parentElement;
+          if (!text || !host || host.closest("[data-seat-tick-back-row],[data-seat-tick-actions],.sr-only")) continue;
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          for (const rect of range.getClientRects()) {
+            if (rect.width > 0 && rect.height > 0 && rect.bottom > view.top && rect.top < view.bottom) found.push({ text: text.slice(0, 48), rect });
+          }
+        }
+        return found;
+      };
+      const hit = (a: DOMRect, b: DOMRect) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+      const overlaps: string[] = [];
+      const start = scroller.scrollTop;
+      scroller.scrollTop = 0;
+      for (const entry of texts()) for (const band of bands("[data-seat-tick-back-row]")) if (hit(entry.rect, band)) overlaps.push(`back: ${entry.text}`);
+      scroller.scrollTop = scroller.scrollHeight;
+      for (const entry of texts()) for (const band of bands(phone ? "[data-seat-tick-save]" : "[data-seat-tick-actions]")) if (hit(entry.rect, band)) overlaps.push(`save: ${entry.text}`);
+      scroller.scrollTop = start;
+      const lines = (element: Element) => {
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        const tops = [...range.getClientRects()].filter((rect) => rect.width > 0).map((rect) => rect.top);
+        return tops.length ? Math.max(...tops) - Math.min(...tops) : 0;
+      };
+      const wrapped = [...root.querySelectorAll("[data-seat-tick-row-value],[data-seat-tick-row-title]")].filter((element) => lines(element) > 6).map((element) => element.textContent);
+      const clipped = [...root.querySelectorAll("[data-seat-tick-row-value],[data-seat-tick-row-hint]")]
+        .filter((element) => (element as HTMLElement).scrollWidth > (element as HTMLElement).clientWidth + 0.5).map((element) => element.textContent);
+      const rows = [...root.querySelectorAll("[data-seat-tick-open]")];
+      const body = scroller.getBoundingClientRect();
+      return {
+        width: Math.round(root.getBoundingClientRect().width),
+        overflowY: scroller.scrollHeight - scroller.clientHeight,
+        overflowX: scroller.scrollWidth - scroller.clientWidth,
+        overlaps, wrapped, clipped,
+        filled: root.querySelectorAll("button.bg-brand").length,
+        rows: rows.map((row) => row.getAttribute("data-seat-tick-open")),
+        rowHeights: rows.map((row) => Math.round(row.getBoundingClientRect().height)),
+        rowsBelowFold: rows.filter((row) => row.getBoundingClientRect().bottom > body.bottom + 0.5).length,
+        unsaved: [...root.querySelectorAll("[data-seat-tick-row-unsaved]")].map((mark) => mark.closest("[data-seat-tick-open]")?.getAttribute("data-seat-tick-open")),
+        text: (root as HTMLElement).innerText,
+      };
+    }, phone);
+    /* A section page's edges as inked: where «← Back» and the page's first text
+       start (glyph origin minus the glyph's left bearing, so the arrow's own side
+       space counts), and on the maintenance page the space above the «Agent»
+       heading (from the control before it) against the space below it (to the
+       «Engine» label). Ink comes from canvas text metrics in each node's font. */
+    const pageEdges = (panel: Locator) => panel.evaluate((root) => {
+      const ink = (node: Text) => {
+        const host = node.parentElement!;
+        const style = getComputedStyle(host);
+        const context = document.createElement("canvas").getContext("2d")!;
+        context.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+        const text = node.textContent!.trim();
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const rect = [...range.getClientRects()].find((entry) => entry.width > 0)!;
+        const whole = context.measureText(text);
+        const baseline = rect.top + whole.fontBoundingBoxAscent;
+        return { left: rect.left - context.measureText(text.slice(0, 1)).actualBoundingBoxLeft, top: baseline - whole.actualBoundingBoxAscent, bottom: baseline + whole.actualBoundingBoxDescent };
+      };
+      const firstText = (scope: Element | null, skip?: string) => {
+        if (!scope) return null;
+        const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const host = node.parentElement;
+          if (!node.textContent?.trim() || !host || host.closest(".sr-only") || (skip && host.closest(skip))) continue;
+          if (host.getClientRects().length) return node as Text;
+        }
+        return null;
+      };
+      const back = firstText(root.querySelector("[data-seat-tick-back]"));
+      const first = firstText(root.querySelector("[data-seat-tick-body]"), "[data-seat-tick-back-row]");
+      const backLeft = back ? ink(back).left : null, firstLeft = first ? ink(first).left : null;
+      const agent = root.querySelector("[data-seat-tick-agent]");
+      let agentGap: { above: number; below: number } | null = null;
+      if (agent) {
+        const heading = ink(firstText(agent.firstElementChild)!);
+        const engine = ink(firstText(agent.children[1]?.firstElementChild ?? null)!);
+        agentGap = { above: Math.round(heading.top - agent.previousElementSibling!.getBoundingClientRect().bottom), below: Math.round(engine.top - heading.bottom) };
+      }
+      return { backInk: backLeft === null ? null : Math.round(backLeft), firstInk: firstLeft === null ? null : Math.round(firstLeft), backOffset: backLeft === null || firstLeft === null ? null : Math.round((backLeft - firstLeft) * 10) / 10, agentGap };
+    });
+    try {
+      for (const [surface, width, height] of [["desktop", 1440, 900], ["desktop", 1000, 700], ["phone", 390, 844]] as const) {
+        for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+          const phone = surface === "phone";
+          language = lang;
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=seat-head&tick=driver`, { width, height }, theme, lang, "reduce", phone, 1, now);
+          try {
+            page.setDefaultTimeout(8000);
+            await page.addStyleTag({ content: "[data-attention-toast] { display: none !important; }" });
+            if (phone) await page.locator("[data-mobile2-open=seat]").first().click();
+            else {
+              await page.locator("[data-kanban-seat]").waitFor();
+              if (await page.locator('[data-kanban-seat][data-collapsed="1"]').count()) await page.locator("[data-kanban-seat] [data-seat-collapse]").click();
+            }
+            const seat = page.locator(phone ? "[data-mobile2-sheet='seat']" : "[data-kanban-seat]");
+            await seat.locator("[data-seat-tick-thumb]").first().click();
+            const panel = page.locator(phone ? '[data-mobile2-sheet="tick"]' : "[data-seat-tick-popover]").first();
+            await panel.locator("[data-seat-tick-list]").waitFor();
+            await page.evaluate(() => document.fonts.ready);
+            const frame = async (state: string, extra: Record<string, unknown> = {}) => {
+              await page.mouse.move(0, 0);
+              const reading = await measure(panel, phone);
+              const name = `${surface}-${width}-${lang}-${theme}-${state}`;
+              await panel.screenshot({ path: path.join(out, `${name}.png`), animations: "disabled" });
+              const { text, width: panelWidth, ...kept } = reading;
+              readings.push({ frame: `${name}.png`, surface, width, height, lang, theme, state, panelWidth, ...kept, ...extra, pageErrors: [...pageErrors] });
+              expect(text).not.toContain("undefined");
+              expect(reading.overflowX).toBeLessThanOrEqual(0);
+              expect(reading.overlaps).toEqual([]);
+              expect(pageErrors).toEqual([]);
+              return reading;
+            };
+            const open = async (key: string) => {
+              await panel.locator(`[data-seat-tick-open="${key}"]`).click();
+              await panel.locator(`[data-seat-tick-body][data-seat-tick-page="${key}"]`).waitFor();
+              expect(await page.locator("[data-seat-tick-back]:visible").first().innerText()).toBe(translate(lang, "seatTick.nav.back"));
+            };
+            const scrollTo = (end: "start" | "end") => panel.evaluate((root, [end, phone]) => {
+              const scroller = phone ? root.querySelector("[data-mobile2-sheet-body]")! : root;
+              scroller.scrollTop = end === "end" ? scroller.scrollHeight : 0;
+            }, [end, phone] as const);
+            const back = async () => {
+              await page.locator("[data-seat-tick-back]:visible").first().click();
+              await panel.locator("[data-seat-tick-list]").waitFor();
+            };
+
+            /* The root: ten rows, nothing to switch or type, one line each, no Save. */
+            expect(await panel.locator("[data-seat-tick-list] [role=switch], [data-seat-tick-list] input, [data-seat-tick-list] select, [data-seat-tick-list] textarea").count()).toBe(0);
+            const rest = await frame("root");
+            expect(rest.rows).toEqual(ROWS);
+            expect(await panel.locator('[data-seat-tick-open="status"] [data-seat-tick-row-value]').innerText()).not.toBe(translate(lang, "seatTick.unknown"));
+            expect(rest.wrapped).toEqual([]);
+            expect(rest.clipped).toEqual([]);
+            expect(rest.filled).toBe(0);
+            expect(rest.overflowY).toBeLessThanOrEqual(1);
+            if (phone) {
+              expect(rest.rowsBelowFold).toBe(0);
+              for (const rowHeight of rest.rowHeights) expect(rowHeight).toBeGreaterThanOrEqual(44);
+            } else expect(rest.width).toBe(320);
+            expect(await panel.locator('[data-seat-tick-open="autoRotate"] [data-seat-tick-row-value]').innerText()).toBe(translate(lang, "seatTick.autoRotate.rootEveryHours", { n: 24 }));
+
+            /* Every page: no sideways overflow, nothing under its bands, no «undefined». */
+            for (const key of ROWS) {
+              await open(key);
+              const reading = await measure(panel, phone);
+              expect(reading.overflowX).toBeLessThanOrEqual(0);
+              expect(reading.overlaps).toEqual([]);
+              expect(reading.text).not.toContain("undefined");
+              readings.push({ surface, width, height, lang, theme, state: `page-${key}`, overflowX: reading.overflowX, overflowY: reading.overflowY, overlaps: reading.overlaps });
+              if (width !== 1000) {
+                await frame(`page-${key}`);
+                /* A page longer than its panel is framed at its end too. */
+                if (reading.overflowY > 1) {
+                  await scrollTo("end");
+                  await frame(`page-${key}-end`);
+                }
+              }
+              await back();
+            }
+
+            const engines = () => panel.locator("[data-seat-tick-agent-engine-option]");
+            const models = () => panel.locator("[data-seat-tick-agent-model-option]");
+            const checkPicker = async (engine: string) => {
+              const offered = launchChoices.find((choice) => choice.engine === engine)!.models.map((entry) => entry.id);
+              expect(await engines().evaluateAll((options) => options.map((option) => option.getAttribute("data-seat-tick-agent-engine-option")))).toEqual(["claude", "codex", "antigravity"]);
+              for (const option of await engines().all()) expect(await option.locator("[data-engine-mark]").count()).toBe(1);
+              expect(await models().evaluateAll((options) => options.map((option) => option.getAttribute("data-seat-tick-agent-model-option")))).toEqual(offered);
+              for (const option of await models().all()) expect(await option.locator("[data-glyph], [data-engine-mark]").count()).toBeGreaterThan(0);
+              const effort = panel.locator("[data-seat-tick-agent-effort]");
+              expect(await effort.count()).toBe(1);
+              /* The tier reads in the interface language and is stored as the engine's own token. */
+              expect(await effort.inputValue()).toBe("high");
+              expect(await effort.locator("option:checked").innerText()).toBe(translate(lang, "effortTier.high"));
+              expect(await effort.locator("option").allInnerTexts()).toEqual((["low", "medium", "high"] as const).map((tier) => translate(lang, `effortTier.${tier}`)));
+              /* Every tier the product names, the longest included, fits the closed select: a copy
+                 sized by its own content, arrow and padding included, is no wider than the control. */
+              const labels = EFFORT_TIERS.map((tier) => translate(lang, `effortTier.${tier}`));
+              const effortFit = await effort.evaluate((select, labels) => {
+                const copy = select.cloneNode(false) as HTMLSelectElement;
+                copy.replaceChildren(...labels.map((label) => new Option(label, label)));
+                copy.style.cssText = "position:absolute;visibility:hidden;width:max-content;min-width:0;max-width:none";
+                select.parentElement!.append(copy);
+                const needed = copy.getBoundingClientRect().width;
+                copy.remove();
+                return { selectWidth: select.getBoundingClientRect().width, neededWidth: Math.round(needed * 10) / 10 };
+              }, labels);
+              readings.push({ surface, width, lang, theme, state: "effort-select", engine, ...effortFit });
+              expect(effortFit.neededWidth).toBeLessThanOrEqual(effortFit.selectWidth);
+            };
+
+            if (!phone) {
+              await open("maintenance");
+              await checkPicker("claude");
+              const maintenanceEdges = await pageEdges(panel);
+              await frame("maintenance", maintenanceEdges);
+              expect(Math.abs(maintenanceEdges.backOffset!)).toBeLessThanOrEqual(2);
+              expect(maintenanceEdges.agentGap!.above).toBeGreaterThan(maintenanceEdges.agentGap!.below);
+              await back();
+              await open("autoRotate");
+              expect(await panel.locator("[data-seat-tick-auto-rotate-threshold]").inputValue()).toBe("77");
+              expect(await panel.locator("[data-seat-tick-auto-rotate-age]").inputValue()).toBe("24");
+              expect(await panel.locator("[data-seat-tick-auto-rotate-age-hint]").isVisible()).toBe(true);
+              expect(await panel.locator("[data-seat-tick-auto-rotate-compaction]").isVisible()).toBe(true);
+              const rotateEdges = await pageEdges(panel);
+              await frame("auto-rotate", rotateEdges);
+              expect(Math.abs(rotateEdges.backOffset!)).toBeLessThanOrEqual(2);
+              await back();
+            } else {
+              await open("maintenance");
+              await panel.locator('[data-seat-tick-agent-engine-option="codex"]').click();
+              await page.locator('[data-mobile2-sheet="tick"] [data-seat-tick-save]').waitFor();
+              await checkPicker("codex");
+              /* The back row is pinned outside the scrolling body, the Save in the footer. */
+              expect(await panel.locator("[data-mobile2-sheet-body] [data-seat-tick-back-row]").count()).toBe(0);
+              expect(await panel.locator("[data-mobile2-sheet-body] [data-seat-tick-save]").count()).toBe(0);
+              const subEdges = await pageEdges(panel);
+              const sub = await frame("subpage", subEdges);
+              expect(sub.filled).toBe(1);
+              expect(Math.abs(subEdges.backOffset!)).toBeLessThanOrEqual(2);
+              expect(subEdges.agentGap!.above).toBeGreaterThan(subEdges.agentGap!.below);
+              await back();
+            }
+
+            /* Unsaved: the maintenance model and the rotation hours edited, the root marks those two rows only. */
+            if (width !== 1000) {
+              if (!phone) {
+                await open("maintenance");
+                await panel.locator('[data-seat-tick-agent-model-option="claude-sonnet-5-5"]').click();
+                await back();
+              }
+              await open("autoRotate");
+              await panel.locator("[data-seat-tick-auto-rotate-age]").fill("12");
+              await back();
+              const edited = await frame("unsaved");
+              expect(edited.unsaved).toEqual(["maintenance", "autoRotate"]);
+              expect(edited.filled).toBe(1);
+              expect(await page.locator("[data-seat-tick-save]:visible").count()).toBe(1);
+            }
+          } finally { await context.close(); }
+        }
+      }
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", block: "seat ticker menu: list with sub-pages", readings }, null, 2) + "\n");
+    } finally {
+      await browser.close();
+      server.stop();
+      fs.rmSync(bundle, { recursive: true, force: true });
+    }
+  }, 600_000);
 });
 
 describe("relay reply-chain conversation list", () => {
@@ -50780,6 +51744,7 @@ describe("first-run guide: variant 1 on the real components", () => {
     { token: "accounts-install-command", label: { en: "Accounts · Delegatus in a container: the command for the host on each row", uk: "Акаунти · Delegatus у контейнері: команда для хоста в кожному рядку" } },
     { token: "accounts-install-unsupported", label: { en: "Accounts · a system with no build: one sentence on each row", uk: "Акаунти · система без збірки: одне речення в кожному рядку" } },
     /* The welcome: the cover of a guide that opened by itself with no step settled, by what the computer has. */
+    { token: "welcome-codex-key", label: { en: "Welcome · Codex needs a ChatGPT sign-in", uk: "Привітання · для Codex потрібен вхід через ChatGPT" } },
     { token: "welcome-found", label: { en: "Welcome · an account found", uk: "Привітання · акаунт знайдено" } },
     { token: "welcome-signed-out", label: { en: "Welcome · programs installed, nobody signed in", uk: "Привітання · програми встановлено, входу немає" } },
     { token: "welcome-nothing", label: { en: "Welcome · no agent program installed", uk: "Привітання · жодної програми-агента не встановлено" } },
@@ -50801,7 +51766,7 @@ describe("first-run guide: variant 1 on the real components", () => {
        notice not yet dismissed: the notice is the guide's own line, the footer's buttons are whole and Continue takes the
        press (A9). With no engine the Orchestrator step names what is missing and claims no runtime (A5). */
     { token: "first-visit", label: { en: "First visit · the install notice inside the guide", uk: "Перший візит · сповіщення про встановлення всередині майстра" } },
-    { token: "first-visit-orchestrator", label: { en: "First visit · Continue pressed three times: no engine, no project", uk: "Перший візит · «Далі» тричі: немає рушія, немає проєкту" } },
+    { token: "first-visit-orchestrator", label: { en: "First visit · Orchestrator opened from the step list without an engine or project", uk: "Перший візит · Оркестратор відкрито зі списку кроків без рушія та проєкту" } },
     { token: "first-visit-dismissed", label: { en: "First visit · Got it pressed in the guide", uk: "Перший візит · натиснуто «Зрозуміло» в майстрі" } },
     { token: "first-visit-closed", label: { en: "First visit · the guide closed, the notice at the foot of the window", uk: "Перший візит · майстер закрито, сповіщення внизу вікна" } },
     { token: "orchestrator-no-engine", label: { en: "Orchestrator · project chosen, both engines signed out", uk: "Оркестратор · проєкт вибрано, обидва рушії без входу" } },
@@ -50859,7 +51824,7 @@ describe("first-run guide: variant 1 on the real components", () => {
     { width: 860, themes: ["light", "dark"], tokens: (token) => SLICE_1(token) || SLICE_2(token) || ROLES(token) },
   ];
   /* Names, product words and code a Ukrainian line may keep in Latin letters. */
-  const LATIN = /^(?:Claude|Code|Codex|Copilot|GitHub|Delegatus|Telegram|Opus|GPT-6\.1-Sol|Sol|README|CLI|CSV|API|Max|Pro|atlas|atlas-api|src\/billing|curl|fsSL|https|bash|sh|install\.sh|claude\.ai|chatgpt\.com|codex|Account|A|B|Report|Bot|Team|Reports|OpenCode|Go|Messages|repo|uk|en|low|medium|high|xhigh|BotFather|team-reports|id|delegatus\.org|Antigravity|Google|OAuth|AI|agy|copilot|PowerShell|Windows|WSL|PATH|H|Plus|QK7P-M2XD|irm|iex|install\.ps1|antigravity\.google|claude\.ai\/oauth|npm|Linux|macOS|x64|arm64|Sonnet|Haiku|Fable|Gemini|Neon|Argon|Hydrogen|Flash|Luna|Astra|Terra|GPT-[\d.]+-(?:Sol|Luna|Astra|Terra))$/;
+  const LATIN = /^(?:Claude|Code|Codex|ChatGPT|Copilot|GitHub|Delegatus|Telegram|Opus|GPT-6\.1-Sol|Sol|README|CLI|CSV|API|Max|Pro|atlas|atlas-api|src\/billing|curl|fsSL|https|bash|sh|install\.sh|claude\.ai|chatgpt\.com|codex|Account|A|B|Report|Bot|Team|Reports|OpenCode|Go|Messages|repo|uk|en|low|medium|high|xhigh|BotFather|team-reports|id|delegatus\.org|Antigravity|Google|OAuth|AI|agy|copilot|PowerShell|Windows|WSL|PATH|H|Plus|QK7P-M2XD|irm|iex|install\.ps1|antigravity\.google|claude\.ai\/oauth|npm|Linux|macOS|x64|arm64|Sonnet|Haiku|Fable|Gemini|Neon|Argon|Hydrogen|Flash|Luna|Astra|Terra|GPT-[\d.]+-(?:Sol|Luna|Astra|Terra))$/;
 
   /* What one frame reads of the lines that define it, in the page. */
   const MEASURE = (args: { defining: string[] }) => {
@@ -51522,10 +52487,12 @@ describe("first-run guide: variant 1 on the real components", () => {
               if (spec.token === "first-visit-orchestrator") {
                 /* The newcomer's own walk, by real presses: the notice no longer takes them. Roles holds its button until
                    the mapping is read, and with nobody signed in it writes nothing. */
-                for (const step of ["agents", "project", "orchestrator"]) {
+                for (const step of ["agents", "project"]) {
                   await page.locator("[data-onboarding-primary]").click({ timeout: 5_000 });
                   await page.waitForSelector(`[data-onboarding-current="${step}"]`, { timeout: 5_000 });
                 }
+                expect(await page.locator("[data-onboarding-primary]").isDisabled()).toBe(true);
+                await goStep("orchestrator");
                 await page.waitForSelector("[data-onboarding-orchestrator-no-engine]", { timeout: 30_000 });
               } else if (spec.token === "first-visit-dismissed") {
                 await page.locator("[data-telemetry-guide-notice] button").last().click({ timeout: 5_000 });
@@ -51681,6 +52648,7 @@ describe("first-run guide: variant 1 on the real components", () => {
               /* Slice 3: the first program that can be installed holds the filled button; while an install runs, and where the host runs none, nobody does. */
               "accounts-installing": null, "accounts-installed": "onboarding.engines.signIn", "accounts-install-failed": "onboarding.install.retry",
               "accounts-install-failed-more": "onboarding.install.retry", "accounts-install-failed-early": "onboarding.install.retry", "accounts-install-command": null, "accounts-install-unsupported": null,
+              "welcome-codex-key": "onboarding.welcome.signIn",
               "welcome-found": "onboarding.welcome.continueWith", "welcome-signed-out": "onboarding.welcome.signIn", "welcome-nothing": "onboarding.welcome.chooseInstall",
             };
             const wantFilled = filledOwed[spec.token] ?? null;
@@ -52001,7 +52969,9 @@ describe("first-run guide: variant 1 on the real components", () => {
                 popovers.push({ dot: index + 1, program: owner.program, account: owner.account, words: owner.words, text: popover.text, lines: popover.lines, inline: popover.inline, sideways: popover.sideways });
                 /* Design §3.2: an installed, signed-out program's popover holds its version and path, a signed-in one's its
                    version. Copilot's signed-in popover keeps saying what Copilot runs. */
-                const install = FIRST_RUN_INSTALLED[owner.program];
+                const install = spec.token === "engines-signed-out" && owner.program === "codex"
+                  ? { ...FIRST_RUN_INSTALLED.codex, version: "99.0.0" }
+                  : FIRST_RUN_INSTALLED[owner.program];
                 owner.words = owner.words.replaceAll("\u00a0", " ");
                 if (!owner.account && install) {
                   if (owner.words === signedOutWords && !(popover.text.includes(install.version) && popover.text.includes(install.path))) failures.push(`${where} of a signed-out ${owner.program} reads «${popover.text}» without version ${install.version} and path ${install.path}`);
@@ -52309,6 +53279,10 @@ describe("first-run guide: variant 1 on the real components", () => {
           }
           /* The welcome's buttons lead where they say: with accounts found, on to Roles with Accounts settled; otherwise into Accounts. */
           if (welcome) {
+            if (spec.token === "welcome-codex-key") {
+              expect(await page.locator("[data-onboarding-welcome-continue]").count()).toBe(0);
+              expect(await page.locator("[data-onboarding-engine=codex]").textContent()).toContain(translate(lang, "onboarding.engines.codexNeedsChatGPT"));
+            }
             const found = spec.token === "welcome-found";
             await page.locator(found ? "[data-onboarding-welcome-continue]" : "[data-onboarding-welcome-accounts]").click({ timeout: 5_000 });
             await page.waitForSelector(`[data-onboarding-current="${found ? "agents" : "engines"}"]`, { timeout: 5_000 });
@@ -52322,6 +53296,25 @@ describe("first-run guide: variant 1 on the real components", () => {
             if (found && !phone && after.accounts !== "done") failures.push(`${name}: after Continue with these the Accounts step is marked ${after.accounts}`);
             await page.waitForTimeout(200);
             await page.screenshot({ path: file(found ? "-pressed-continue" : "-pressed-accounts") });
+            if (spec.token === "welcome-codex-key") {
+              const codex = page.locator("[data-onboarding-engine=codex]");
+              expect(await codex.textContent()).toContain(translate(lang, "onboarding.engines.codexApiKey"));
+              expect(await codex.locator("[data-onboarding-sign-in]").isEnabled()).toBe(true);
+              const next = page.locator("[data-onboarding-primary]");
+              expect(await next.textContent()).toBe(translate(lang, "onboarding.continueNoAgent"));
+              await next.click();
+              await page.waitForSelector("[data-roles-row]");
+              await page.screenshot({ path: file("-roles") });
+              await next.click();
+              await page.locator("[data-onboarding-project-other]").click();
+              expect(await next.isDisabled()).toBe(true);
+              await page.screenshot({ path: file("-project") });
+              await page.locator("[data-onboarding-project]").first().click();
+              await next.click();
+              await page.waitForSelector("[data-onboarding-orchestrator-no-engine]");
+              expect(await page.locator("[data-onboarding-orchestrator-create]").count()).toBe(0);
+              await page.screenshot({ path: file("-orchestrator") });
+            }
           }
           /* The audit's press on Continue was refused: the notice took it. Here it lands, with the notice still shown. */
           if (spec.token === "first-visit") {
@@ -52337,7 +53330,9 @@ describe("first-run guide: variant 1 on the real components", () => {
           if (spec.token === "first-visit-orchestrator") {
             await page.locator('[data-onboarding-orchestrator-go="project"]').click({ timeout: 5_000 });
             await page.waitForSelector('[data-onboarding-current="project"]', { timeout: 5_000 });
+            expect(await page.locator("[data-onboarding-primary]").isDisabled()).toBe(true);
             await page.screenshot({ path: file("-pressed-go-project") });
+            await page.locator("[data-onboarding-project]").first().click();
             await page.locator("[data-onboarding-primary]").click({ timeout: 5_000 });
             await page.waitForSelector("[data-onboarding-orchestrator-no-engine]", { timeout: 30_000 });
           }
@@ -54419,6 +55414,8 @@ describe("seat tick summary arrives before panel details", () => {
             expect(await page.locator("[data-seat-tick-interval]:visible").count()).toBe(0);
             await frame("panel-failed");
           } else {
+            /* The full read offers the list of sections; the cadence is on Wakes. */
+            await page.locator('[data-seat-tick-open="wakes"]:visible').first().click();
             await page.locator("[data-seat-tick-interval]:visible").waitFor();
             if (refuseWrite) {
               await frame("panel-write-refused");
@@ -54481,6 +55478,9 @@ describe("seat tick delivery confirmation", () => {
             expect(await control.getAttribute("title"), tag).toContain(clause);
             expect(await control.getAttribute("aria-valuetext"), tag).toContain(clause);
             await control.locator("[data-seat-tick-thumb]").click();
+            /* The root's Status row carries the same tone; its page holds the full line. */
+            await page.locator(`[data-seat-tick-open="status"]:visible [data-seat-tick-dot="${expired ? "warn" : "pending"}"]`).first().waitFor({ timeout: 10_000 });
+            await page.locator('[data-seat-tick-open="status"]:visible').first().click();
             const status = page.locator("[data-seat-tick-status]:visible").first();
             await status.locator(`[data-seat-tick-summary] ${dot}`).waitFor({ timeout: 10_000 });
             await page.evaluate(() => document.fonts.ready);
@@ -54672,7 +55672,7 @@ describe("Relay targets answered by another install", () => {
           await page.route("**/*", route => new URL(route.request().url()).hostname === "127.0.0.1" ? route.continue() : route.abort());
           await page.goto(server.base);
           await page.waitForSelector(phone ? "[data-mobile2-shell], [data-mobile-shell], [data-phone-card]" : "[data-kanban-board]");
-          await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-external-relay-settings")));
+          await openEventDialog(page, "delegatus:open-external-relay-settings");
           const rows = page.locator("[data-external-relay-target]");
           await rows.first().waitFor();
           expect(await page.locator("[data-external-relay-release-elsewhere]").textContent()).toBe(lang === "en"
@@ -54838,7 +55838,7 @@ describe("relay requester enrolment on the board", () => {
           const page = await context.newPage();
           await page.goto(server.base);
           await page.locator(phone ? "[data-mobile2-shell], [data-mobile-shell], [data-phone-card]" : "[data-kanban-board]").first().waitFor();
-          await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-external-relay-settings")));
+          await openEventDialog(page, "delegatus:open-external-relay-settings");
           const row = page.locator(`[data-external-relay-target="${target.id}"]`);
           await row.locator("[data-external-relay-target-fold]").click();
           const panel = row.locator("[data-trusted-requesters]");
@@ -54999,7 +55999,7 @@ describe("relay owner-tools switch in the pairing row", () => {
           const page = await context.newPage();
           await page.goto(server.base);
           await page.locator(phone ? "[data-mobile2-shell], [data-mobile-shell], [data-phone-card]" : "[data-kanban-board]").first().waitFor();
-          await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-external-relay-settings")));
+          await openEventDialog(page, "delegatus:open-external-relay-settings");
           const card = page.locator(`[data-external-relay="${relay.id}"]`);
           const frame = async (name: string, shown = card) => {
             const filename = `${width}-${lang}-${scheme}-${name}.png`;
@@ -56651,7 +57651,7 @@ describe("relay target project choice in the relay card", () => {
           }, { lang, words: names[lang] });
           await page.goto(server.base);
           await page.waitForSelector(phone ? "[data-phone-card], [data-mobile2-shell], [data-mobile-shell]" : "[data-kanban-board]", { timeout: 15_000 }).catch(() => {});
-          await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-external-relay-settings")));
+          await openEventDialog(page, "delegatus:open-external-relay-settings");
           const card = page.locator("[data-external-relay-settings] [data-external-relay='relay']");
           await card.locator("[data-external-relay-target='unset']").waitFor({ timeout: 15_000 });
           const open = async (id: string) => {

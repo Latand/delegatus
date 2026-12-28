@@ -1,4 +1,5 @@
 import { addBuildTiming, endQueueWait, type FilesTiming } from "@/lib/filesTiming";
+import { runSeatSourceInWorker } from "@/lib/scanner/filesResponseWorker";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { DeadlineExceededError } from "@/lib/deadline";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
@@ -10,6 +11,7 @@ import { NextRequest } from "next/server";
 import { agentRegistry } from "@/lib/agent/registry";
 import { SEAT_DECISIONS_COLLECTION } from "@/lib/prototypeReview/seatRounds";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
+import { ArchiveWorkerError, archiveWorkerFailure } from "@/lib/pipelines/archiveReader";
 import { pipelineRegistryHealthAsync } from "@/lib/pipelines/store";
 import { bridgeReportLogSignature } from "@/lib/bridge/store";
 import { stateDir, statePath } from "@/lib/configDir";
@@ -29,9 +31,10 @@ import { linkedContextSignature } from "@/lib/links/linked";
 import { freshness, listPresence } from "@/lib/view/presenceStore";
 import { keysOwnerGate } from "@/lib/keys/access";
 import { secretRequestNotices } from "@/lib/secretRequests/operatorRead";
+import type { Locale } from "@/lib/i18n";
 import type { SecretRequestNotice } from "@/lib/secretRequests/view";
 import { buildFilesResponse, type FilesBuildTiming } from "./response";
-import { cachedFileScan, fileScanBootstrapEpoch } from "@/lib/scanner/scanCache";
+import { cachedFileScan, completedFileScanDescriptor, fileScanBootstrapEpoch } from "@/lib/scanner/scanCache";
 import { fileScanWarning } from "@/lib/scanner/fileScanPass";
 import { readSummaryBootstrap, type SummaryBootstrap } from "@/lib/scanner/summaryBootstrap";
 import { buildFilesResponseInWorker, filesResponseWorkerEnabled, seatAgendaInWorker } from "@/lib/scanner/filesResponseWorker";
@@ -83,8 +86,9 @@ type CachedProjection = {
   settledAt?: number;
 };
 // v3: decision notices retain their publishing source for form currency.
+// v4: lane rows carry no stage prompts, specification or report provenance.
 // Older bodies need rebuilding even when their stored data did not change.
-const PERSISTED_PROJECTION_VERSION = 3;
+const PERSISTED_PROJECTION_VERSION = 4;
 type PersistedProjection = {
   version: typeof PERSISTED_PROJECTION_VERSION;
   bodyFile: string;
@@ -289,7 +293,7 @@ function hotStateSignature(collection: string, legacyFilename: string): string {
 }
 
 function projectionBaseKey(
-  scan: CachedScan,
+  scan: Pick<CachedScan, "generation" | "pinOverlayPaths">,
   pinnedPath: string | undefined,
 ): string {
   return createHash("sha1").update(JSON.stringify({
@@ -925,7 +929,12 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
   // This live health poll must work while writes and durable events are refused.
   // Return before presence, scans, migrations and projection-worker transport.
   if (url.searchParams.get("view") === "storage-health") {
-    return Response.json({ ...currentWriteHealth(), registryIssues: await withViewerOperation("files.health", pipelineRegistryHealthAsync) }, { headers: { "Cache-Control": "no-store" } });
+    // A dead archive worker leaves the registry unread (null). Report it here;
+    // unreadable rows still refuse the whole answer.
+    const registryIssues = await withViewerOperation("files.health", pipelineRegistryHealthAsync)
+      .catch(error => { if (error instanceof ArchiveWorkerError) return null; throw error; });
+    const archiveWorker = archiveWorkerFailure();
+    return Response.json({ ...currentWriteHealth(), registryIssues, ...(archiveWorker ? { archiveWorker } : {}) }, { headers: { "Cache-Control": "no-store" } });
   }
   const browser = request instanceof NextRequest ? request : new NextRequest(request.url, { headers: request.headers });
   const notices = skipBootstrap || keysOwnerGate(browser) ? undefined : await secretRequestNotices();
@@ -1109,4 +1118,27 @@ export async function operatorSeatAgenda(project: string, seatConversationId?: s
   const { body, etag } = await operatorBoardBody();
   return seatAgendaInWorker(body, project, Date.now() / 1000, undefined, seatConversationId, pauses,
     { scope: createHash("sha1").update(projectionScopeKey(undefined, true, false)).digest("hex"), etag });
+}
+
+/** Only a prepared global operator board can answer this optional read.
+    No scan, new catalog build or per-project cache on the request path. */
+export async function operatorPhoneCards(project: string, status: string, lang: Locale, projects?: readonly string[]): Promise<string | null> {
+  if (!project || project.length > 1024 || (status !== "inbox" && status !== "assigned" && status !== "blocked" && status !== "done")) return null;
+  const scope = projectionScopeKey(undefined, true, false);
+  const cached = projectionCache().get(scope);
+  if (!cached) return null;
+  // A v2 refresh doesn't rebuild the plain scope. Check its scan and store
+  // revisions directly, including writes while the worker was answering.
+  const current = () => {
+    const scan = completedFileScanDescriptor();
+    const built = cached.representation.built;
+    return scan && built && scan.epoch === built.epoch && scan.generation === built.generation
+      && projectionCache().get(scope) === cached && cached.key.startsWith(projectionBaseKey(scan, undefined) + ":");
+  };
+  if (!current()) return null;
+  const boardScope = createHash("sha1").update(scope).digest("hex");
+  try {
+    const response = await performanceSpans.wait("files.phone-cards", () => runSeatSourceInWorker({ type: "phone-cards", boardScope, etag: cached.representation.etag, project, projects, status, lang }));
+    return response.body === "null" || !current() ? null : response.body;
+  } catch { return null; }
 }

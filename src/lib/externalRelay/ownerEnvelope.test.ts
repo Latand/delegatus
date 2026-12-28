@@ -640,6 +640,31 @@ test(`${mode} near-limit owner request fits the context fallback with its clock`
   expect(fs.readFileSync(section(dispatchedPrompt, "relay_context_file") as string, "utf8")).toBe(prepared.context!);
 });
 
+test("publication records leave the envelope for the context file before they refuse a near-limit request", async () => {
+  const r = request();
+  r.input.conversation.at(-1)!.text = "я".repeat(15400);
+  const publication = { message_id: "form", relation: "replied_to" as const, kind: "decision_form" as const, project: { key: "project-b", name: "Orchard" },
+    task_id: "task-orchard", source_seat: null, pipeline_id: null, review_id: "pr_orchard", state: "open" as const,
+    pr: { number: 27, url: `https://github.com/example/orchard/pull/27?${"x".repeat(900)}`, state: null }, link: null, checked_revision: null };
+  const owner = { ...ownerTierFor(target, r)!, publications: [publication] };
+  const prepared = prepareOwnerPrompt(r, owner, 1);
+  const directory = path.join(root, "near-limit-publications");
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  let dispatched = "";
+  const done = await runOwnerAgent({ request: r, owner, target: { ...target }, accountId: null, hardCapMs: 2000,
+    preparedPrompt: prepared, contextDirectory: directory, onConversation: () => {}, ports: {
+      launch: async body => { dispatched = String(body.prompt);
+        return { status: 202, body: { conversationId: "conversation_near_limit_publications", initialMessage: "delivered" } }; },
+      observe: async () => ({ state: "ended", finalText: relayReply("done") }), stop: async () => {}, pollMs: 1,
+    } }).done;
+  expect(done.status).toBe("done");
+  assertStructuredTextEnvelope(dispatched);
+  expect(section(dispatched, "owner_request")).toEqual({ message_id: owner.messageId, text: owner.text, request_text: null });
+  expect(dispatched).not.toContain("pr_orchard");
+  const context = fs.readFileSync(section(dispatched, "relay_context_file") as string, "utf8");
+  expect(section(context, "delegatus_publications")).toEqual([publication]);
+});
+
 for (const mode of ["fresh", "resumed"] as const)
 for (const failure of ["write", "authority"] as const)
 test(`${mode} context ${failure} failure prevents dispatch`, async () => {
