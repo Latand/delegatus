@@ -18660,6 +18660,8 @@ describe("phone composer keeps its end in view and leaves no gap", () => {
               await page.locator("[data-composer-interrupt]").waitFor({ state: state === "running" ? "visible" : "detached" });
             };
             await turn("running");
+            // Wait for the fixture's image capability negotiation before measuring the feed.
+            await page.locator(".fld-lines").waitFor({ state: "hidden" });
             await field.focus();
             await setKeyboard(page, phone.visible);
             await field.fill(DRAFT[lang].repeat(6).trim());
@@ -18729,11 +18731,44 @@ describe("phone composer keeps its end in view and leaves no gap", () => {
                 && r.fieldBottom === initial.fieldBottom && r.strip === 0 && r.tiles === 0 && r.gapBelow === initial.gapBelow
                 && (gesture === "read-back" || r.hidden === 0);
               check(position(await note(gesture)), gesture + " before pictures");
-              await add(["one"]);
-              await setKeyboard(page, phone.visible, phone.pan);
-              const one = await note(gesture + "-one", true);
-              await add(["two", "three"]);
-              const three = await note(gesture + "-three", true);
+              const addPictures = async (names: string[], step: string) => {
+                // Hold each read through a second of paints, including the picker's pan.
+                const hold = gesture === "drag";
+                if (hold) await page.evaluate(() => {
+                  const read = FileReader.prototype.readAsDataURL;
+                  FileReader.prototype.readAsDataURL = function (file) {
+                    window.addEventListener("release-photos", () => read.call(this, file), { once: true });
+                  };
+                  window.addEventListener("release-photos", () => { FileReader.prototype.readAsDataURL = read; }, { once: true });
+                });
+                await add(names);
+                if (names.length === 1) await setKeyboard(page, phone.visible, phone.pan);
+                let tallest = 0;
+                if (hold) {
+                  const waiting = page.getByRole("status").filter({ hasText: translate(lang, "img.blockedReading") });
+                  await waiting.waitFor({ state: "attached" });
+                  check(await page.locator("[data-mobile2-send]").isDisabled(), "send while reading");
+                  const pending = await note(step + "-reading", true);
+                  tallest = await page.evaluate(async () => {
+                    const form = document.querySelector('[data-testid="bounded-mobile-composer"]')!;
+                    const until = performance.now() + 1000;
+                    let max = 0;
+                    do {
+                      await new Promise(requestAnimationFrame);
+                      max = Math.max(max, form.getBoundingClientRect().height);
+                    } while (performance.now() < until);
+                    window.dispatchEvent(new Event("release-photos"));
+                    return max;
+                  });
+                  await waiting.waitFor({ state: "detached" });
+                  check(pending.fieldBottom === initial.fieldBottom && pending.toolsTop === initial.toolsTop, step + " moved while reading");
+                }
+                const ready = await note(step, true);
+                check(tallest <= ready.form + 0.1, `${step} grew to ${tallest}px while reading, settled at ${ready.form}px`);
+                return ready;
+              };
+              const one = await addPictures(["one"], gesture + "-one");
+              const three = await addPictures(["two", "three"], gesture + "-three");
               check(one.tiles === 1 && three.tiles === 3 && one.strip > 0 && one.strip === three.strip && one.form === three.form, "one picture row");
               for (const r of [one, three]) {
                 // With pictures the top padding drops from 8 to 2px.

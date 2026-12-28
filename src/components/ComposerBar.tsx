@@ -451,9 +451,10 @@ export function ComposerBar({
      straight back out of recall so navigation never fights editing. */
   const [historyIndex, setHistoryIndex] = useState(-1);
   const imageSendBlocked = imageDisabled && attachments.images.length > 0;
-  /* An attachment still decoding (or one that failed to read) blocks Send with a
-     visible reason, so no image is silently dropped mid-read (issue #419). */
-  const attachmentBlockedReason = attachments.hasReading
+  // The phone already dims pending photos. Keep their announcement out of
+  // the measured lines below the tools so a read cannot lift the field.
+  const readingPhotos = isMobile && !attachments.hasFiles && attachments.hasReading;
+  const attachmentBlockedReason = attachments.hasReading && !readingPhotos
     ? t(attachments.hasFiles ? "attach.blockedReading" : "img.blockedReading")
     : attachments.hasError
       ? t(attachments.hasFiles ? "attach.blockedFailed" : "img.blockedFailed")
@@ -882,6 +883,9 @@ export function ComposerBar({
           </div>
           {tools}
         </div></div>
+        {isMobile && !onAttachFiles && !sendBlocked ? (
+          <span role="status" aria-live="polite" className="sr-only">{readingPhotos ? t("img.blockedReading") : null}</span>
+        ) : null}
       </div>
       <div className="fld-lines" ref={measureExtra}>
         {/* A blocked Send explains itself inline (issue #499): the tooltip is

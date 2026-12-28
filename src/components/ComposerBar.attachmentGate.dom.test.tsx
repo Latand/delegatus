@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { ComposerBar } from "./ComposerBar";
 import { useComposer } from "@/hooks/useComposer";
 
-/* Issue #419: a decoding or failed attachment blocks Send with a visible reason,
+/* Issue #419: a decoding or failed attachment blocks Send with a reason,
    so no image is ever silently dropped mid-read. */
 
 const dom = new Window({ url: "http://localhost/" });
@@ -112,7 +112,8 @@ test("Send is blocked with a reason while an attachment is still decoding, then 
   await tick();
   /* A placeholder is decoding — Send blocks and says why. */
   expect(send(host).disabled).toBe(true);
-  expect(host.textContent).toContain("Waiting for the image to finish loading");
+  expect(host.querySelector('.fld > [role="status"].sr-only')?.textContent).toContain("Waiting for the image to finish loading");
+  expect(host.querySelector(".fld-lines")?.textContent).toBe("");
 
   DeferredReader.next().resolve("data:image/png;base64,cmVhZHk=");
   await tick();
@@ -128,7 +129,7 @@ test("Send stays blocked on a failed read until it is removed or retried (#419)"
   await tick();
 
   expect(send(host).disabled).toBe(true);
-  expect(host.textContent).toContain("Remove or retry the failed image");
+  expect(host.querySelector('.fld-lines [role="status"]')?.textContent).toContain("Remove or retry the failed image");
 
   /* Removing the failed slot re-enables Send (text remains). */
   const remove = host.querySelector('button[aria-label="Remove image 1"]') as unknown as HTMLButtonElement;
