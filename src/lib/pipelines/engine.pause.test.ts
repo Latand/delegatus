@@ -350,3 +350,39 @@ test("an immediate pause from a stale menu retains the new owner", async () => {
   expect(loadPipelines()[0]!.state).toBe("running");
   expect(h.calls.filter(call => call.startsWith("stop-host:"))).toEqual([]);
 });
+
+test.each(["provider wait", "operator stop"] as const)("resume turns a stopped %s into a decision its guarded retry accepts", async mode => {
+  const { h, lane, attempt } = await running("codex");
+  if (mode === "provider wait") attempt.providerWait = { condition: { kind: "usage_limit", label: "usage limit", resetLabel: null, scope: "usage" },
+    text: "limit reached", accountId: "account-a", turnTs: Date.parse(h.ports.now()), tries: 0, startedAt: h.ports.now(),
+    resumeAt: new Date(Date.parse(h.ports.now()) + 3_600_000).toISOString(), resetsAt: null };
+  savePipelines([lane]);
+  h.ports.stageHostResident = async () => false;
+  let active = true;
+  h.ports.conversationAgentActive = async () => active;
+  let withdrawn = 0;
+  h.ports.invalidateProviderContinuation = async () => { withdrawn++; };
+  await patchPipeline(lane.id, { action: "pause", stopNow: true }, h.ports);
+  active = false;
+  h.advanceWallClock(5_000);
+  await patchPipeline(lane.id, { action: "resume" }, h.ports);
+  let operatorStopped = mode === "operator stop";
+  h.ports.conversationOperatorStopped = async () => operatorStopped;
+  await tickPipelines([], h.ports);
+  for (let restart = 0; restart < 2; restart++) {
+    const parked = loadPipelines()[0]!;
+    expect(parked).toMatchObject({ state: "needs_decision", pausedState: null, cursor: { state: "pending" } });
+    expect(parked.runs[0]!.attempts).toHaveLength(1);
+    expect(parked.runs[0]!.attempts[0]).toMatchObject({ launchId: attempt.launchId, suspension: { stoppedAt: expect.any(String) } });
+    h.advanceWallClock(31_000);
+    await tickPipelines([], { ...h.ports });
+  }
+  operatorStopped = false;
+  expect(h.spawnInputs).toHaveLength(1);
+  const retry = await patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, h.ports);
+  expect(retry.error).toBeUndefined();
+  for (let n = 0; n < 3; n++) await tickPipelines([], h.ports);
+  expect(withdrawn).toBeGreaterThan(0);
+  expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(2);
+  expect(h.spawnInputs).toHaveLength(2);
+});

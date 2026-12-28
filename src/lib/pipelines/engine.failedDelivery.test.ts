@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
 import { cleanupRoleMemoryDispatch, fixture } from "./engine.roleMemoryDispatch.fixture";
-import { fs, loadPipelines, patchPipeline, recoveryReport, savePipelines, tickPipelines } from "./engine.fixture";
+import { defaultPipelinePorts, fs, loadPipelines, patchPipeline, recoveryReport, savePipelines, tickPipelines } from "./engine.fixture";
 import { RoleMemoryChanged } from "@/lib/memory/privacy";
-import type { SendReceipt } from "@/lib/runtime/sendSettlement";
+import { SEND_LOST_REASON, type SendReceipt } from "@/lib/runtime/sendSettlement";
 
 afterEach(cleanupRoleMemoryDispatch);
 
@@ -111,3 +111,118 @@ test("the recorded host incarnation must exit before retry can release the missi
   expect((await f.retry()).error).toBeUndefined();
   expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(2);
 });
+
+/** The registry's own rows for a first send that failed unverified. */
+function recordedFirstSend(f: Awaited<ReturnType<typeof failedDelivery>>) {
+  const id = f.launches[0]!;
+  const operationId = `spawn_message_${id}`;
+  const conversationId = f.registry.spawnReceipt(id)!.conversationId;
+  const held = f.registry.holdDelivery(conversationId, "Build safely", null, "text", [], null, { operationId });
+  expect(f.registry.beginDeliveryAttempt(held.id, held.generationId!)?.attempts).toBe(1);
+  f.registry.recordDeliveryOutcome(held.id, "failed", "delivery failed during launch", "unverified");
+  f.ports.firstMessageDelivery = launch => defaultPipelinePorts().firstMessageDelivery!(launch);
+  return operationId;
+}
+
+test.each(["outstanding", "admitted during the proof"] as const)("a retried first send keeps its launch until the retry settles (%s)", async mode => {
+  const f = await failedDelivery(`retry-child-${mode.length}`, "codex", false);
+  const original = recordedFirstSend(f);
+  const child = "op_first_message_retry";
+  const admit = () => expect(f.registry.recordDeliveryRetryAttempt(original, child)).toBeTrue();
+  const writer = f.ports.withRetryRegistryWriter!;
+  if (mode === "outstanding") admit();
+  else {
+    let pending = true;
+    f.ports.withRetryRegistryWriter = (...args) => { if (pending) { pending = false; admit(); } return writer(...args); };
+  }
+  expect((await f.retry()).status).toBe(409);
+  expect((await f.retry()).status).toBe(409);
+  expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+  expect(f.replacements).toHaveLength(0);
+  f.registry.settleDeliveryRetryAttempt(child, "failed", SEND_LOST_REASON, "lost");
+  expect((await f.retry()).error).toBeUndefined();
+  for (let n = 0; n < 3; n++) await tickPipelines([], f.ports);
+  expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(2);
+  expect(f.replacements).toHaveLength(1);
+});
+
+test("a retry that delivered the first message keeps its launch", async () => {
+  const f = await failedDelivery("retry-child-delivered", "codex", false);
+  const original = recordedFirstSend(f);
+  expect(f.registry.recordDeliveryRetryAttempt(original, "op_retry_one")).toBeTrue();
+  f.registry.settleDeliveryRetryAttempt("op_retry_one", "failed", SEND_LOST_REASON, "lost");
+  // The second retry names the first one, so only the chain leads to it.
+  expect(f.registry.recordDeliveryRetryAttempt("op_retry_one", "op_retry_two")).toBeTrue();
+  f.registry.settleDeliveryRetryAttempt("op_retry_two", "delivered", null, "delivered");
+  expect(f.ports.firstMessageDelivery!(f.launches[0]!)).toMatchObject({ operationId: "op_retry_two", state: "delivered" });
+  expect((await f.retry()).status).toBe(409);
+  expect(f.replacements).toHaveLength(0);
+});
+
+test.each(["absent", "foreign claim", "unretired", "existing file", "survivor", "late file", "late claim"] as const)(
+  "a memory-retired launch followed by a failed first send releases once (%s)", async mode => {
+    const f = await fixture(`retired-${mode.replace(" ", "-")}`);
+    const first = f.stage();
+    const [a] = f.launches as [string];
+    // A real spawn returns its admission lease before the failure settles.
+    const release = (id: string) => {
+      const owner = f.registry.spawnReceipt(id)?.admissionOwner;
+      if (owner) expect(f.registry.releaseStructuredSpawnAdmissionOwner(id, owner).released).toBeTrue();
+    };
+    release(a);
+    f.registry.failSpawn(a, new RoleMemoryChanged().message);
+    let second: ReturnType<typeof f.stage> | undefined;
+    f.h.ports.spawnAgent = async (input, onReserved) => {
+      const begun = f.registry.beginSpawnRequest({ engine: input.role.engine, cwd: input.cwd,
+        transport: "structured", clientAttemptId: input.clientAttemptId, launchProfile: { title: input.title } });
+      f.launches.push(begun.receipt.launchId);
+      await onReserved(begun.receipt);
+      second = f.stage("unhosted", begun.receipt.launchId);
+      release(begun.receipt.launchId);
+      f.registry.failSpawn(begun.receipt.launchId, "delivery failed during launch");
+      throw new Error("delivery failed during launch");
+    };
+    for (let n = 0; n < 6 && !second; n++) { f.h.advanceWallClock(1_000); await tickPipelines([], f.h.ports); }
+    const b = f.launches[1]!;
+    const lane = loadPipelines()[0]!;
+    const attempt = lane.runs[0]!.attempts[0]!;
+    expect(attempt).toMatchObject({ launchId: b, retiredLaunches: [{ launchId: a }] });
+    const claimId = `${lane.id}:plan:${a}`;
+    expect(f.registry.spawnReceipt(a)?.retryClaim?.claimId).toBe(claimId);
+    lane.state = attempt.state = "needs_decision";
+    lane.stateDetail = attempt.error = "delivery failed during launch";
+    if (mode === "unretired") delete attempt.retiredLaunches;
+    savePipelines([lane]);
+    const ports = f.h.ports;
+    const receiptOf = ports.spawnReceipt;
+    let foreign = mode === "foreign claim";
+    ports.spawnReceipt = id => { const receipt = receiptOf(id); return id === a && foreign && receipt ? { ...receipt, retryClaimId: "foreign-recovery" } : receipt; };
+    const settledAt = ports.now();
+    ports.firstMessageDelivery = id => id !== b ? null : { operationId: `spawn_message_${b}`, kind: "send", conversationId: attempt.conversationId!,
+      state: "failed", duplicateRisk: true, reason: "delivery failed during launch", evidence: "delivery-record", resend: "verify-first",
+      clientMessageId: null, acceptedAt: attempt.startedAt, settledAt };
+    ports.conversationDeliveryOutstanding = () => false;
+    ports.conversationHostProcess = async () => ({ state: "gone", pid: null });
+    ports.stageHostTreeStillRunning = ids => mode === "survivor" && ids.includes(f.registry.spawnReceipt(a)!.conversationId) ? "tool still running" : null;
+    ports.withRetryRegistryWriter = (...args) => {
+      if (mode === "late file") fs.writeFileSync(first.artifactPath, "incomplete");
+      if (mode === "late claim") foreign = true;
+      return f.production.withRetryRegistryWriter!(...args);
+    };
+    ports.spawnAgent = f.normalSpawn;
+    if (mode === "existing file") fs.writeFileSync(first.artifactPath, "incomplete");
+    const retry = () => patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "plan", expectedAttempt: 1 }, ports);
+    const result = await retry();
+    if (mode !== "absent") {
+      expect(result.status).toBe(409);
+      expect(result.error).toContain(mode.startsWith("late") ? "changed before the retry committed"
+        : mode === "survivor" ? "is still running" : `the transcript of launch ${a}`);
+      expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+      return;
+    }
+    expect(result.error).toBeUndefined();
+    expect((await retry()).status).toBe(409);
+    for (let n = 0; n < 3; n++) await tickPipelines([], ports);
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(2);
+    expect(f.replacements).toHaveLength(1);
+  });

@@ -96,7 +96,7 @@ export function predictedPauseResume(pipeline: Pipeline, action: string, now = n
   if (action === "pause" && pipeline.state !== "paused" && pipeline.state !== "draft") return { ...pipeline, pausedState: pipeline.state, state: "paused", pausedAt: now };
   if (action === "resume" && pipeline.state === "paused") {
     const attempt = pipeline.cursor && pipeline.runs.find(run => run.stageId === pipeline.cursor?.stageId)?.attempts.at(-1);
-    if (attempt?.suspension?.reason === "pause") return null;
+    if (attempt?.suspension) return null;
     return { ...pipeline, state: pipeline.pausedState ?? "running", pausedState: null, resumedAt: now };
   }
   return null;

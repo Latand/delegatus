@@ -1,4 +1,4 @@
-import { afterAll, expect, test, aliveStagedLaunch, stagedRecoveryHarness, stageHostChild, productionHostSeams, defaultPipelinePorts, loadPipelines, setAgentRegistryForTests, tickPipelines, patchPipeline, savePipelines, fs, path, harness, durableStageTurnEvidence } from "./engine.fixture";
+import { AgentRegistry, afterAll, expect, test, aliveStagedLaunch, stagedRecoveryHarness, stageHostChild, productionHostSeams, defaultPipelinePorts, loadPipelines, setAgentRegistryForTests, tickPipelines, patchPipeline, savePipelines, fs, path, harness, durableStageTurnEvidence } from "./engine.fixture";
 
 const BUDGET = 10 * 60_000;
 
@@ -13,10 +13,11 @@ async function ownedHost() {
 }
 afterAll(async () => { for (const host of hosts.splice(0)) await host.end(); });
 
-async function silentLaunch(unpublished = false) {
+async function silentLaunch(unpublished = false, unit?: string) {
   const host = await ownedHost();
   const f = unpublished
-    ? await stagedRecoveryHarness("timeout", { hostProcess: host.process, nativeTranscript: true, startedAt: Date.parse("2026-10-19T12:00:00Z") })
+    ? await stagedRecoveryHarness("timeout", { hostProcess: host.process, nativeTranscript: true,
+      ...(unit ? { hostScope: { unit, bootEpoch: host.process.bootEpoch! } } : {}), startedAt: Date.parse("2026-10-19T12:00:00Z") })
     : await aliveStagedLaunch({ hostProcess: host.process, nativeTranscript: true, startedAt: Date.parse("2026-10-19T12:00:00Z") });
   productionHostSeams(f);
   f.h.ports.stopStageAgent = (target, options) => defaultPipelinePorts().stopStageAgent(target, options);
@@ -507,5 +508,117 @@ test("a first send still in flight keeps publication custody at the deadline", a
     expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
     expect(f.registry.spawnReceipt(id)?.state).toBe("path-pending");
     expect((await import("@/lib/processIdentity")).processIdentityStatus(f.host.process)).toBe("alive");
+  } finally { setAgentRegistryForTests(null); await f.host.end(); }
+});
+
+/** Reserves the launch's first message in the registry and claims its attempt,
+    then reads both delivery ports from that registry as production does. */
+function attemptedFirstSend(f: Awaited<ReturnType<typeof silentLaunch>>, begin = true) {
+  const id = f.attempt().launchId!;
+  const operationId = `spawn_message_${id}`;
+  const { conversationId } = f.registry.spawnReceipt(id)!;
+  const held = f.registry.holdDelivery(conversationId, "Build the change", null, "text", [], null, { operationId });
+  const attempt = () => f.registry.beginDeliveryAttempt(held.id, held.generationId!);
+  if (begin) expect(attempt()).toMatchObject({ state: "delivery-uncertain", attempts: 1 });
+  f.h.ports.firstMessageDelivery = launch => defaultPipelinePorts().firstMessageDelivery!(launch);
+  f.h.ports.conversationDeliveryOutstanding = id => defaultPipelinePorts().conversationDeliveryOutstanding!(id);
+  return { id, held, operationId, attempt };
+}
+
+test.each(["lost", "delivered"] as const)("an attempted first send keeps an uncertain launch through expiry and restart until it is %s", async outcome => {
+  const f = await silentLaunch();
+  const { processIdentityStatus } = await import("@/lib/processIdentity");
+  const { SEND_LOST_REASON } = await import("@/lib/runtime/sendSettlement");
+  const { stagedLaunchRecovery } = await import("@/lib/runtime/structuredSpawn");
+  let reopened: InstanceType<typeof AgentRegistry> | null = null;
+  try {
+    const { id, held } = attemptedFirstSend(f);
+    expect(stagedLaunchRecovery(f.registry.spawnReceipt(id))?.phase).toBe("uncertain");
+    let stops = 0;
+    const stop = f.h.ports.stopStageAgent;
+    f.h.ports.stopStageAgent = async (...args) => { stops++; return stop(...args); };
+    f.advance(BUDGET); await f.wake();
+    reopened = new AgentRegistry(path.join(f.root, "registry.json"));
+    setAgentRegistryForTests(reopened);
+    for (let n = 0; n < 3; n++) {
+      await f.wake();
+      expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+      expect(reopened.spawnReceipt(id)?.state).toBe("path-pending");
+    }
+    expect(stops).toBe(0);
+    expect(processIdentityStatus(f.host.process)).toBe("alive");
+    if (outcome === "delivered") {
+      reopened.recordDeliveryOutcome(held.id, "delivered", null, "delivered");
+      if (!("working" in f)) throw new Error("the launched fixture must be able to work");
+      f.working();
+    } else reopened.recordDeliveryOutcome(held.id, "failed", SEND_LOST_REASON, "lost");
+    for (let n = 0; n < 3 && loadPipelines()[0]!.runs[0]!.attempts.length === 1 && f.attempt().state !== "running"; n++) await f.wake();
+    const attempts = loadPipelines()[0]!.runs[0]!.attempts;
+    expect(attempts).toHaveLength(outcome === "delivered" ? 1 : 2);
+    if (outcome === "delivered") expect(attempts[0]).toMatchObject({ state: "running", launchId: id });
+    expect(processIdentityStatus(f.host.process)).toBe(outcome === "delivered" ? "alive" : "dead");
+  } finally { setAgentRegistryForTests(null); reopened?.close(); await f.host.end(); }
+});
+
+test("a first send claimed while its host stops refuses the settlement write", async () => {
+  const f = await silentLaunch();
+  try {
+    const { id, attempt } = attemptedFirstSend(f, false);
+    // The controller read the send as settled. The registry writer sees the claim.
+    f.h.ports.firstMessageDelivery = () => null;
+    f.h.ports.originalLaunchOperations = async () => "rejected";
+    f.h.ports.conversationDeliveryOutstanding = () => false;
+    const fail = f.h.ports.failStoppedStageLaunch!;
+    let writes = 0;
+    f.h.ports.failStoppedStageLaunch = async (...args) => { if (!writes++) expect(attempt()?.attempts).toBe(1); return fail(...args); };
+    f.advance(BUDGET); await f.wake();
+    expect(writes).toBeGreaterThan(0);
+    expect(f.registry.spawnReceipt(id)?.state).toBe("path-pending");
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+  } finally { setAgentRegistryForTests(null); await f.host.end(); }
+});
+
+test.each(["same", "scope", "generation"] as const)("a scoped unpublished host stops only with its recorded launch (%s)", async mode => {
+  const unit = "delegatus-agent-staged-fixture.scope";
+  const f = await silentLaunch(true, unit);
+  const { processIdentityStatus } = await import("@/lib/processIdentity");
+  const started = Date.parse(f.h.ports.now());
+  try {
+    await tickPipelines([], f.h.ports);
+    const id = f.launchId();
+    const receipt = f.registry.spawnReceipt(id)!;
+    expect(receipt.state).toBe("path-pending");
+    const key = `codex:${receipt.key!.sessionId}`;
+    expect(f.registry.readOnlySnapshot().entries[key]!.structuredHost?.scope?.unit).toBe(unit);
+    const scopes: string[] = [];
+    f.h.ports.stopStageAgent = (target, options) => defaultPipelinePorts({ termination: {
+      persistCapturedTree: async () => {
+        if (mode === "same") return true;
+        const before = f.registry.readOnlySnapshot(); const next = structuredClone(before);
+        const entry = next.entries[key]!;
+        if (mode === "scope") entry.structuredHost = { ...entry.structuredHost!, scope: { ...entry.structuredHost!.scope!, unit: "delegatus-agent-other-fixture.scope" } };
+        else {
+          const conversation = next.conversations[receipt.conversationId]!;
+          conversation.generations.push({ ...conversation.generations.at(-1)!, id: "replacement-generation", path: `${receipt.artifactPath}.next` });
+        }
+        f.registry.restoreSnapshot(before, next);
+        return true;
+      },
+      stopScope: async (scope, options) => { options.authorize(); scopes.push(scope.unit); },
+    } }).stopStageAgent(target, options);
+    f.advance(4 * 60_000); await tickPipelines([], f.h.ports);
+    if (mode === "same") {
+      expect(processIdentityStatus(f.host.process)).toBe("dead");
+      expect(scopes).toEqual([unit]);
+      expect(f.registry.spawnReceipt(id)?.state).toBe("failed");
+      expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(2);
+      expect(Date.parse(f.h.ports.now()) - started).toBeLessThanOrEqual(5 * 60_000);
+    } else {
+      expect(processIdentityStatus(f.host.process)).toBe("alive");
+      expect(scopes).toEqual([]);
+      expect(f.registry.spawnReceipt(id)?.state).toBe("path-pending");
+      expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+    }
+    expect(f.messages()).toBe(0);
   } finally { setAgentRegistryForTests(null); await f.host.end(); }
 });
