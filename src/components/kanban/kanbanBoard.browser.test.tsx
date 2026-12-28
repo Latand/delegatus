@@ -38395,6 +38395,46 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     return text === say(key, params) ? [] : [`the dot says «${text}», not «${say(key, params)}»`];
   };
   const openStart = async (page: Page) => { await page.click("[data-rail-new-agent]"); await page.waitForSelector("[data-nav-window='new-agent']"); };
+  /** New agent is a row like the two under it: the box, the icon column and the words of Overview, and the look of the neighbour in the same state. */
+  const rowOfItsKind = (twin: "[data-rail-overview]" | "[data-rail-legatus]") => async (page: Page) => page.evaluate((twin) => {
+    const row = (selector: string) => document.querySelector<HTMLElement>(`[data-project-rail] ${selector}`)!;
+    const box = (selector: string) => {
+      const button = row(selector), icon = button.querySelector("svg")!, style = getComputedStyle(button), at = button.getBoundingClientRect(), mark = icon.getBoundingClientRect();
+      const words = document.createRange();
+      words.selectNodeContents([...button.childNodes].filter((node) => node.textContent!.trim())[0]!);
+      return { height: at.height, left: at.left, width: at.width, padding: style.padding, border: style.borderTopWidth, text: style.fontSize, line: style.lineHeight, words: words.getBoundingClientRect().left, icon: mark.left + mark.width / 2, mark: mark.width, ink: getComputedStyle(icon).color };
+    };
+    const look = (selector: string) => { const style = getComputedStyle(row(selector)); return { background: style.backgroundColor, colour: style.color, weight: style.fontWeight }; };
+    const wrong: string[] = [];
+    const same = (one: object, other: object, what: string) => { if (JSON.stringify(one) !== JSON.stringify(other)) wrong.push(`${what}: New agent ${JSON.stringify(one)}, its neighbour ${JSON.stringify(other)}`); };
+    same(box("[data-rail-new-agent]"), box("[data-rail-overview]"), "the row");
+    same(look("[data-rail-new-agent]"), look(twin), "the look");
+    const [first, second, third] = ["[data-rail-new-agent]", "[data-rail-overview]", "[data-rail-legatus]"].map((selector) => row(selector).getBoundingClientRect().top) as [number, number, number];
+    if (second <= first || third - second !== second - first) wrong.push(`the rows stand at ${first}, ${second}, ${third}`);
+    return wrong;
+  }, twin);
+  /** What the pointer and the keyboard's focus draw on New agent, they draw on Overview. */
+  const answersAlike = async (page: Page) => {
+    const drawn = (selector: string) => page.locator(`[data-project-rail] ${selector}`).evaluate((row) => { const style = getComputedStyle(row); return [style.backgroundColor, style.boxShadow, style.outlineStyle].join(" "); });
+    const wrong: string[] = [];
+    await page.mouse.move(700, 500);
+    await page.waitForTimeout(200);
+    const rest = await drawn("[data-rail-new-agent]");
+    const reach: [string, (selector: string) => Promise<void>][] = [
+      ["pointer", (selector) => page.hover(selector)],
+      ["focus", async (selector) => { await page.mouse.move(700, 500); await page.keyboard.press("Shift"); await page.locator(selector).focus(); }],
+    ];
+    for (const [way, act] of reach) {
+      await act("[data-rail-new-agent]");
+      await page.waitForTimeout(200);
+      const own = await drawn("[data-rail-new-agent]");
+      await act("[data-rail-overview]");
+      await page.waitForTimeout(200);
+      const other = await drawn("[data-rail-overview]");
+      if (own !== other || own === rest) wrong.push(`${way}: New agent draws ${own}, Overview ${other}, at rest ${rest}`);
+    }
+    return wrong;
+  };
   /** The shortages over the sessions stand on the heading's left edge, and neither the window nor the block speaks of weights or gives /tmp a reading. */
   const memoryWindow = async (page: Page) => {
     const { heading, lefts, meters, text } = await page.evaluate(() => {
@@ -38435,7 +38475,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
   const rows = (page: Page) => page.locator(`${RAIL} nav [data-rail-project]`).evaluateAll((all) => all.map((row) => row.getAttribute("data-rail-project")!));
 
   const STATES: readonly State[] = [
-    { name: "on-overview", query: "rail=many&railforms=1&railview=overview&load=calm", shows: "[data-rail-overview][aria-current='page']" },
+    { name: "on-overview", query: "rail=many&railforms=1&railview=overview&load=calm", shows: "[data-rail-overview][aria-current='page']", check: rowOfItsKind("[data-rail-legatus]") },
     {
       name: "board", query: "rail=many&railforms=1&load=calm", shows: "[data-rail-project='atlas'][aria-current='page']",
       check: async (page) => {
@@ -38451,7 +38491,9 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
         return [...(asks === 2 && told === 2 ? [] : [`${asks} projects ask, and Legatus says ${told}`]), ...(first!.length < asks ? [`${asks} projects ask and ${first!.length} stand above the line`] : []), ...(rest!.length ? [] : ["nothing stands under the line"])];
       },
     },
-    { name: "short", query: "rail=few", shows: "[data-rail-list-head]", check: async (page) => (await page.locator("[data-rail-search]").count() ? ["the magnifier stands beside a list that fits"] : []) },
+    { name: "short", query: "rail=few", shows: "[data-rail-list-head]", check: async (page) => [...await rowOfItsKind("[data-rail-legatus]")(page), ...(await page.locator("[data-rail-search]").count() ? ["the magnifier stands beside a list that fits"] : [])] },
+    { name: "new-agent-hover", query: "rail=few", shows: "[data-rail-new-agent]:hover", act: async (page) => { await page.hover("[data-rail-new-agent]"); }, check: answersAlike },
+    { name: "new-agent-focus", query: "rail=few", shows: "[data-rail-new-agent]:focus-visible", act: async (page) => { await page.locator("[data-rail-hide]").focus(); await page.keyboard.press("Tab"); } },
     {
       name: "row-hover", query: "rail=few", shows: "[data-rail-row-menu='harbor-docs']",
       act: async (page) => { await page.hover("[data-rail-project='harbor-docs']"); },
@@ -38557,7 +38599,8 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
       name: "telegram-line", query: "rail=few&railaccounts=1", shows: "[data-engine-panel='telegram'] [role='dialog']", window: "[data-engine-panel='telegram'] [role='dialog']",
       act: async (page) => { await page.click("[data-telegram-line]"); await page.waitForSelector("[data-engine-panel='telegram'] [role='dialog']"); },
     },
-    { name: "start", query: "rail=many&railview=overview", shows: "[data-nav-window='new-agent']", window: "[data-nav-window='new-agent']", act: openStart },
+    { name: "start", query: "rail=many&railview=overview", shows: "[data-nav-window='new-agent']", window: "[data-nav-window='new-agent']", act: openStart, check: rowOfItsKind("[data-rail-overview]") },
+    { name: "start-short", query: "rail=few&railview=overview", shows: "[data-nav-window='new-agent']", window: "[data-nav-window='new-agent']", act: openStart, check: rowOfItsKind("[data-rail-overview]") },
     {
       name: "start-project", query: "rail=many", shows: "[data-drop-menu]", window: "[data-drop-menu]",
       act: async (page) => { await openStart(page); await page.click("[data-pick='project']"); await page.waitForSelector("[data-drop-menu]"); },
