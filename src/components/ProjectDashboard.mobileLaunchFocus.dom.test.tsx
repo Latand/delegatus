@@ -271,6 +271,10 @@ test("one Back from the launched conversation reaches the board", async () => {
 
 // The chat bar names the role throughout seat rotation. Verify the
 // conversation on the navigation stack independently of that shared title.
+function visibleConversation(host: HTMLElement) {
+  return q(host, '[data-mobile2-screen="chat"]')?.getAttribute("data-mobile2-conversation");
+}
+
 function seatTitle(host: HTMLElement) {
   return q(host, "[data-mobile2-chat-title] [data-mobile2-title-text]")?.textContent;
 }
@@ -291,25 +295,29 @@ test("opening a provisional seat without a draft retains its identity across a s
   await settle();
   expect(topScreen(getMobileNav().getState())).toEqual({ kind: "chat", id: provisional.path });
   expect(seatTitle(host)).toBe("Orchestrator");
-  const frames: string[] = [];
-  const observer = new dom.MutationObserver(() => frames.push(paneText(host)));
-  observer.observe(container, { childList: true, subtree: true, characterData: true });
+  expect(visibleConversation(host)).toBe(NEW_CONVERSATION);
+  const frames: (string | null | undefined)[] = [];
+  const observer = new dom.MutationObserver(() => frames.push(visibleConversation(host)));
+  observer.observe(container, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-mobile2-conversation"] });
   // The placeholder can disappear one scan before its same-ID transcript arrives.
   flushSync(() => setScanned([previous]));
   await settle();
   expect(paneText(host)).not.toContain(PREVIOUS_QUESTION);
   expect(seatTitle(host)).toBe("Orchestrator");
+  expect(visibleConversation(host)).toBe(NEW_CONVERSATION);
   expect(topScreen(getMobileNav().getState())).toEqual({ kind: "chat", id: provisional.path });
   flushSync(() => setScanned([{ ...previous, mtime: NOW + 100 }, scanned]));
   await settle();
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: NEW_PATH }]);
   expect(seatTitle(host)).toBe("Orchestrator");
-  expect(frames.some((frame) => frame.includes(PREVIOUS_QUESTION))).toBe(false);
+  expect(visibleConversation(host)).toBe(NEW_CONVERSATION);
+  expect(frames).not.toContain(previous.conversationId);
   observer.disconnect();
   // A later deliberate choice is authoritative even while seat polling continues.
   flushSync(() => getMobileNav().replace({ kind: "chat", id: previous.path }));
   await settle();
-  expect(paneText(host)).toContain(PREVIOUS_QUESTION);
+  expect(visibleConversation(host)).toBe(previous.conversationId);
+  expect(q(host, "[data-mobile2-title-text]")?.textContent).toBe(previous.title);
   flushSync(() => setScanned([{ ...previous, mtime: NOW + 200 }, { ...scanned }]));
   await settle();
   expect(topScreen(getMobileNav().getState())).toEqual({ kind: "chat", id: previous.path });
@@ -339,20 +347,23 @@ test("rotation from the conversation menu replaces navigation once and follows t
     return screen.kind === "chat" && screen.id === provisional.path && seatTitle(host) === "Orchestrator";
   })).toBe(true);
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: provisional.path }]);
-  const frames: string[] = [];
-  const observer = new dom.MutationObserver(() => frames.push(paneText(host)));
-  observer.observe(container, { childList: true, subtree: true, characterData: true });
+  expect(visibleConversation(host)).toBe(NEW_CONVERSATION);
+  const frames: (string | null | undefined)[] = [];
+  const observer = new dom.MutationObserver(() => frames.push(visibleConversation(host)));
+  observer.observe(container, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-mobile2-conversation"] });
   flushSync(() => setScanned([{ ...previous, mtime: NOW + 100 }, scanned]));
   await settle();
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: NEW_PATH }]);
   expect(seatTitle(host)).toBe("Orchestrator");
-  expect(frames.some((frame) => frame.includes(PREVIOUS_QUESTION))).toBe(false);
+  expect(visibleConversation(host)).toBe(NEW_CONVERSATION);
+  expect(frames).not.toContain(previous.conversationId);
   observer.disconnect();
   flushSync(() => root.unmount()); roots = [];
   initialFiles = [previous, scanned];
   const reopened = createRoot(container as unknown as Element); roots.push(reopened);
   flushSync(() => reopened.render(<Host />)); await settle();
   expect(seatTitle(host)).toBe("Orchestrator");
+  expect(visibleConversation(host)).toBe(NEW_CONVERSATION);
   expect(topScreen(getMobileNav().getState())).toEqual({ kind: "chat", id: NEW_PATH });
   expect(paneText(host)).not.toContain(PREVIOUS_QUESTION);
   await click('[data-mobile2-back]');
