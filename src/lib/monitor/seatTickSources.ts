@@ -3471,7 +3471,7 @@ async function prepareSeatTickProjection(
     if (deeplyFrozen(task)) taskEvidenceFor(task);
   }, { batchSize: 256, timeBudgetMs: 8 });
   if (JSON.stringify(projectAliasSnapshot().aliases) !== aliasesKey) {
-    throw new Error("seat project aliases changed while preparing the project projection");
+    throw new StateSnapshotChangedError();
   }
 }
 
@@ -3674,6 +3674,21 @@ export async function gatherSeatTickDeployInput(project: string, state: SeatTick
   };
 }
 
+/** The inactive path skips the full evidence refresh. Its decision still
+ * needs the same recipient and settings after yielding to the runtime. */
+export function assertInactiveSeatTickInput(input: SeatTickCheckInput, sources: SeatTickSources): void {
+  const { project, settings, seat } = input;
+  const now = sources.now();
+  const fresh = effectiveSeatTickSettings(sources.settings(project), now, SEAT_TICK_WAKE_INTERVAL_MS);
+  const current = sources.seatFor(project).active;
+  if ((current?.conversationId ?? null) !== (seat?.conversationId ?? null)
+    || (seat && current?.seatEpoch !== seat.seatEpoch)
+    || fresh.enabled !== settings.enabled || fresh.updatedAt !== settings.updatedAt
+    || pendingAutonomyReports(fresh, now)[0]?.startedAt !== pendingAutonomyReports(settings, input.now)[0]?.startedAt) {
+    throw new StateSnapshotChangedError();
+  }
+}
+
 /** Only a report owed at the end of autonomy needs the forms source
  * while wakes are off. Keep the existing turn and epoch guards for it. */
 export async function inactiveSeatTickInput(project: string, state: SeatTickProjectState,
@@ -3697,18 +3712,15 @@ export async function inactiveSeatTickInput(project: string, state: SeatTickProj
       if (read && "asks" in read) decisionForms = read.forms;
     } catch { workerAsksObserved = false; }
   }
-  if (active?.conversationId && observeTurn) {
-    const current = sources.seatFor(project).active;
-    const fresh = effectiveSeatTickSettings(sources.settings(project), sources.now(), SEAT_TICK_WAKE_INTERVAL_MS);
-    if (!seat || seat.conversationId !== active.conversationId || seat.seatEpoch !== active.seatEpoch
-      || current?.conversationId !== seat.conversationId || current?.seatEpoch !== seat.seatEpoch
-      || fresh.enabled || fresh.updatedAt !== settings.updatedAt
-      || pendingAutonomyReports(fresh, sources.now())[0]?.startedAt !== report?.startedAt) throw new StateSnapshotChangedError();
+  if (active?.conversationId && (seat?.conversationId !== active.conversationId || seat.seatEpoch !== active.seatEpoch)) {
+    throw new StateSnapshotChangedError();
   }
-  return { project, now, settings, state, policy, seat, workerAsksObserved, decisionForms,
+  const input: SeatTickCheckInput = { project, now, settings, state, policy, seat, workerAsksObserved, decisionForms,
     ...(seat ? {} : { seatEverHeld: sources.seatEverHeld?.(project) ?? true }),
     pipelines: [], tasks: [], events: [], ownLanes: [], pullRequests: [], pullRequestsUnavailable: null,
     children: [], childrenUnavailable: null, signals: [], changeFingerprint: state.checkFingerprint ?? "inactive" };
+  if (active?.conversationId && observeTurn) assertInactiveSeatTickInput(input, sources);
+  return input;
 }
 
 export async function gatherSeatTickInput(

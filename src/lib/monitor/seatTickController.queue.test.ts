@@ -1,4 +1,7 @@
-import { expect, test, runSeatTickCheck, harness, defaultSeatTickSettings, offSettings, NOW, PROJECT, OPEN_LANE, OVERDUE, RECENT, reconcileSeatTick, startSeatTick, stopSeatTick, DEFAULT_SEAT_TICK_POLICY, spawn } from "./seatTickController.fixture";
+import { expect, test, runSeatTickCheck, harness, defaultSeatTickSettings, offSettings, NOW, PROJECT, OPEN_LANE, OVERDUE, RECENT, reconcileSeatTick, startSeatTick, stopSeatTick, DEFAULT_SEAT_TICK_POLICY, spawn, AgentRegistry, path, SANDBOX, CONVERSATION, SUCCESSOR } from "./seatTickController.fixture";
+import { setSystemTime } from "bun:test";
+import { persistProjectAliases } from "@/lib/projects/aliases";
+import { sendReceiptFor } from "@/lib/runtime/sendSettlement";
 import type { DeadlineScheduler } from "@/lib/deadline";
 import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import { seatTickList } from "./seatTickSources";
@@ -246,12 +249,17 @@ test("the oldest enabled seats go first and a change during maintenance overtake
   expect(rig.journal.find(row => row.project === "off")?.detail).toContain("ticking is off");
 });
 
-test.each(["off", "empty"])("an inactive check keeps settings and housekeeping without the board or registry (%s)", async kind => {
+test.each(["off", "empty"])("an inactive check keeps settings and housekeeping without full evidence (%s)", async kind => {
   const rig = harness({ state: { ...RECENT, eventsThrough: 12, stalledSeen: ["held"] },
     seat: kind === "empty" ? null : undefined, settings: offSettings() });
   const calls: string[] = [];
   const unexpected = () => { calls.push("evidence"); throw new Error("unexpected evidence"); };
-  Object.assign(rig.deps.sources!, { prepareRead: unexpected, registry: unexpected, liveness: unexpected,
+  const registry = rig.deps.sources!.registry;
+  Object.assign(rig.deps.sources!, { prepareRead: unexpected, liveness: unexpected,
+    registry: () => Object.assign(registry(), {
+      incomingDeliveryHealth: () => { calls.push("receipts"); return { uncertain: 0 }; },
+      seatTickConversation: unexpected, readOnlySnapshot: unexpected,
+    }),
     pipelines: unexpected, tasks: unexpected, lifecycleJournal: unexpected, openPullRequests: unexpected });
   const controller = (name: string) => ({
     reconcile: async () => { calls.push(name); return null; },
@@ -259,7 +267,7 @@ test.each(["off", "empty"])("an inactive check keeps settings and housekeeping w
   });
   const row = await runSeatTickCheck(PROJECT, { ...rig.deps, maintenance: controller("board"), curation: controller("curation") });
   expect(row?.verdict).toBe(kind === "off" ? "quiet" : "no-seat");
-  expect(calls).toEqual(["curation", "board", "curation-due", "board-due"]);
+  expect(calls).toEqual([...(kind === "off" ? ["receipts"] : []), "curation", "board", "curation-due", "board-due"]);
   expect(rig.cards.some(({ card }) => card.kind === "tick-settings")).toBe(true);
   expect(rig.deps.readState!(PROJECT)).toMatchObject({ eventsThrough: 12, stalledSeen: ["held"] });
   expect(rig.sent).toHaveLength(0);
@@ -300,6 +308,136 @@ test.each(["budget", "snapshot"] as const)("a %s cut resumes current lists, refr
   expect({ attempts, prepares, reads, taskReads }).toEqual({ attempts: 2, prepares: 1, reads: 1, taskReads: 2 });
   expect(clock.timers.size).toBe(0);
   expect(rig.sent).toHaveLength(1);
+});
+
+test.each(["prepare", "upkeep", "queued"])("demotion during %s stops upkeep and queued first attempts", async phase => {
+  const rig = harness({ state: RECENT, turn: "busy" });
+  const projects = ["alpha", "bravo", "charlie"];
+  const started: string[] = [], upkeep: string[] = [];
+  let owns = true;
+  rig.deps.sources!.activeSeats = () => projects;
+  rig.deps.sources!.prepareRead = async () => { if (phase === "prepare") owns = false; };
+  await reconcileSeatTick({ ...rig.deps, ownsTraffic: async () => owns, recordSuccessions: () => [],
+    workStarted: work => started.push(work.project), curation: null, release: null,
+    maintenance: {
+      reconcile: async project => { upkeep.push(project); if (phase === "upkeep") owns = false; return null; },
+      launchIfDue: async () => { upkeep.push("launch"); owns = false; return null; },
+    } }, projects);
+  expect(started).toEqual(["alpha"]);
+  expect(upkeep).toEqual(phase === "prepare" ? [] : phase === "upkeep" ? ["alpha"] : ["alpha", "launch"]);
+  expect(rig.journal.filter(row => row.verdict === "refused")).toHaveLength(1);
+  expect(rig.sent).toHaveLength(0);
+  await reconcileSeatTick({ ...rig.deps, ownsTraffic: () => true, recordSuccessions: () => [],
+    workStarted: work => started.push(work.project), curation: null, release: null }, projects.slice(1));
+  expect(started).toEqual(projects);
+});
+
+test("replenished enabled callbacks and repeated cuts allow one paused admission per round", async () => {
+  const rig = harness({ state: RECENT, turn: "busy" });
+  const projects = ["alpha", "bravo", "charlie", "paused", "paused-next"];
+  const started: string[] = [], callbacks: Promise<unknown>[] = [];
+  const s = rig.deps.sources!;
+  const deps = { ...rig.deps, ownsTraffic: () => true, recordSuccessions: () => [],
+    curation: null, release: null, workStarted: (work: { project: string }) => started.push(work.project) };
+  s.activeSeats = () => projects;
+  s.settings = project => project.startsWith("paused") ? offSettings({ project }) : defaultSeatTickSettings(project);
+  s.prepareRead = async () => {
+    if (started.at(-1) !== "alpha") throw new StateSnapshotChangedError();
+    if (started.includes("paused-next") || callbacks.length >= 12) return;
+    callbacks.push(reconcileSeatTick(deps, ["alpha"]));
+    await turn();
+  };
+  await reconcileSeatTick(deps, projects);
+  await Promise.all(callbacks);
+  expect(started.slice(0, 8)).toEqual(["alpha", "bravo", "charlie", "paused", "alpha", "bravo", "charlie", "paused-next"]);
+  expect(started.filter(project => project === "bravo")).toHaveLength(3);
+  expect(started.filter(project => project === "charlie")).toHaveLength(3);
+});
+
+test("a paused successor settles the predecessor's day-old unverified receipt without reviving a host", async () => {
+  const file = path.join(SANDBOX, "rotation-registry.json");
+  let registry = new AgentRegistry(file, () => false, undefined, { sqliteMode: "sqlite" });
+  try {
+    const at = NOW - 25 * 3_600_000;
+    setSystemTime(new Date(at));
+    const prior = registry.ensureConversation("claude", path.join(SANDBOX, "prior.jsonl"), null);
+    const next = registry.ensureConversation("claude", path.join(SANDBOX, "next.jsonl"), null);
+    const key = "paused-rotation";
+    const held = registry.holdDelivery(prior.id, "Pending input", key, "text", [], null, { operationId: key });
+    registry.recordDeliveryOutcome(held.id, "failed", "confirmation timed out", "unverified");
+    expect(registry.incomingDeliveryHealth(prior.id)?.uncertain).toBe(1);
+    setSystemTime(new Date(NOW));
+    const seat = { project: PROJECT, conversationId: next.id, seatEpoch: 8, path: next.generations[0]!.path };
+    const rig = harness({ state: RECENT, settings: offSettings(), seat });
+    const s = rig.deps.sources!;
+    s.registry = () => registry;
+    s.rotationRecord = () => ({
+      revocations: [{ project: PROJECT, conversationId: prior.id, seatEpoch: 7,
+        revokedAt: new Date(at + 60_000).toISOString(), successorConversationId: next.id }],
+      activeSeat: project => project === PROJECT ? seat : null, revoked: new Set([prior.id]),
+    });
+    expect((await runSeatTickCheck(PROJECT, rig.deps))?.verdict).toBe("quiet");
+    expect(rig.liveness).toHaveLength(0);
+    expect(rig.sent).toHaveLength(0);
+    registry.close();
+    registry = new AgentRegistry(file, () => false, undefined, { sqliteMode: "sqlite" });
+    expect(registry.incomingDeliveryHealth(prior.id)?.uncertain).toBe(0);
+    expect(sendReceiptFor(registry.deliverySnapshotForOperation(key), key)).toMatchObject({
+      state: "failed", duplicateRisk: true, closedAs: { outcome: "superseded-by-rotation",
+        at: new Date(NOW).toISOString(), successorConversationId: next.id },
+    });
+  } finally { registry.close(); setSystemTime(); }
+});
+
+test.each(["enable", "designate", "rotate"])("inactive input changes after sampling (%s) and retries in the same sweep", async change => {
+  const rig = harness({ state: OVERDUE, pipelines: OPEN_LANE, seat: change === "designate" ? null : undefined });
+  const s = rig.deps.sources!;
+  let armed = false, changed = false, reads = 0;
+  s.settings = () => {
+    const enabled = change === "designate" || (changed && change === "enable");
+    if (armed && !changed) queueMicrotask(() => {
+      changed = true;
+      if (change !== "enable") rig.seat = { conversationId: change === "rotate" ? SUCCESSOR : CONVERSATION, seatEpoch: 8, path: null };
+    });
+    return enabled ? defaultSeatTickSettings(PROJECT) : offSettings();
+  };
+  s.prepareRead = async () => { reads++; };
+  const rows = await reconcileSeatTick({ ...rig.deps, ownsTraffic: () => true, recordSuccessions: () => [],
+    curation: null, release: null, maintenance: {
+      reconcile: async () => { armed = true; return null; }, launchIfDue: async () => null,
+    } }, [PROJECT]);
+  const wake = change !== "rotate";
+  expect(rig.journal.map(row => row.verdict)).toEqual(["error", wake ? "wake" : "quiet"]);
+  expect(rows[0]?.seatEpoch).toBe(rig.seat!.seatEpoch);
+  expect(reads > 0).toBe(wake);
+  expect(rig.sent).toHaveLength(wake ? 1 : 0);
+});
+
+test("alias movement on retry one rebuilds the frozen projection on retry two", async () => {
+  const rig = harness({ state: RECENT, turn: "busy", tasks: [{ id: "local", status: "done" }, { id: "moved", status: "inbox" }] });
+  const s = rig.deps.sources!;
+  let attempts = 0, published = false;
+  const [local, moved] = s.tasks();
+  const source = "dir-tick-former";
+  const fixed = Object.freeze([
+    Object.freeze({ ...local!, get text() {
+      if (attempts === 2 && !published) published = persistProjectAliases([{ source, target: PROJECT, displayName: "Board" }]);
+      return local!.text;
+    } }),
+    Object.freeze({ ...moved!, project: source }),
+  ]);
+  s.tasks = () => fixed;
+  s.prepareRead = async () => { if (attempts === 1) throw new StateSnapshotChangedError(); };
+  const observed: string[] = [];
+  await reconcileSeatTick({ ...rig.deps, ownsTraffic: () => true, recordSuccessions: () => [],
+    curation: null, release: null, workStarted: () => { attempts++; }, maintenance: {
+      reconcile: async () => null,
+      launchIfDue: async input => { observed.push(...input.tasks.map(task => task.id)); return null; },
+    } }, [PROJECT]);
+  expect(published).toBe(true);
+  expect(attempts).toBe(3);
+  expect(rig.journal.map(row => row.verdict)).toEqual(["error", "error", "quiet"]);
+  expect(observed).toContain("moved");
 });
 
 test("release succession refuses a queued retry before it can dispatch", async () => {
