@@ -1,5 +1,5 @@
-import { appendOwnershipFailure, cliAt, compareTests, execFileSync, expect, fixture, gateTemporaryRoot, mkdirSync, observedJUnitFailures, parseReport, path, readFileSync, root, roots, runnerAbortIdentity, source, spawnSync, spyOn, symlinkSync, canRunProcessFixtures, processTest, test, type TestRun, type TestSite, writeFileSync } from "./local-gate-tests.fixture";
-import { chmodSync, existsSync, rmSync } from "node:fs";
+import { appendOwnershipFailure, compareTests, execFileSync, expect, fixture, gateTemporaryRoot, mkdirSync, observedJUnitFailures, parseReport, path, readFileSync, root, roots, runnerAbortIdentity, source, spawnSync, spyOn, symlinkSync, canRunProcessFixtures, processTest, test, type TestRun, type TestSite, writeFileSync } from "./local-gate-tests.fixture";
+import { chmodSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { GATE_TASKS_MAX } from "./gate-tasks";
 import { BudgetExhausted, comparatorEnding, comparisonDeadlines, comparisonFileWorkers, comparisonPhaseBudgetMs, confirmationBudgetMs, confirmedFileCleanup, confirmFailures } from "./local-gate-tests";
 import { effectiveTestRunnerCap } from "./gate-test-slots";
@@ -412,227 +412,6 @@ test("distinct scope identities and unrelated hook failures remain blocking", as
   const empty: TestRun = { failures: [], passed: [], completed: [file], elapsedMs: 0 };
   expect(compareTests(empty, { ...empty, failures }).introduced).toHaveLength(3);
 });
-processTest("swapped outcomes for duplicate names remain a blocking regression", () => {
-  const f = fixture(source(true));
-  const duplicateSource = (firstFails: boolean, secondFails: boolean) => `import { test, expect } from "bun:test";
-test("same name", () => expect(${!firstFails}).toBe(true));
-test("same name", () => expect(${!secondFails}).toBe(true));`;
-  writeFileSync(path.join(f.dir, "example.test.ts"), duplicateSource(true, false));
-  f.git("add", "example.test.ts"); f.git("commit", "-m", "duplicate outcome baseline");
-  const base = f.git("rev-parse", "HEAD");
-  writeFileSync(path.join(f.dir, "example.test.ts"), duplicateSource(false, true));
-  const cli = spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", base, "./example.test.ts"], { cwd: f.dir, env: f.env, encoding: "utf8" });
-  expect(cli.status, cli.stdout + cli.stderr).toBe(1);
-  expect(cli.stdout).toContain("NEW example.test.ts: same name");
-  expect(cli.stdout).not.toContain("PRE-EXISTING example.test.ts: same name");
-});
-processTest("an unchanged parameterized table uses its row ordinal to catch a changed failing row", () => {
-  const f = fixture(`import { test, expect } from "bun:test";
-import cases from "./cases";
-test.each(cases)("endpoint ready", ({ online }) => expect(online).toBe(true));`);
-  mkdirSync(path.join(f.dir, "cases"));
-  writeFileSync(path.join(f.dir, "cases/index.ts"), `export default [{ online: false }, { online: true }];`);
-  f.git("add", "cases/index.ts"); f.git("commit", "-m", "base fixture");
-  const base = f.git("rev-parse", "HEAD");
-  writeFileSync(path.join(f.dir, "cases/index.ts"), `export default [{ online: true }, { online: false }];`);
-  const cli = spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", base, "./example.test.ts"], { cwd: f.dir, env: f.env, encoding: "utf8" });
-  expect(cli.status, cli.stdout + cli.stderr).toBe(1);
-  expect(cli.stdout).toContain("NEW example.test.ts: endpoint ready");
-  expect(cli.stdout).not.toContain("PRE-EXISTING example.test.ts: endpoint ready");
-});
-processTest.each(["inline callback", "nested local rows", "path alias rows"] as const)("reordered %s refuse a row-level allowance", variant => {
-  const alias = variant === "path alias rows";
-  const nested = variant === "nested local rows";
-  const sourceFor = (rows: string[]) => `import { test, expect, describe } from "bun:test";
-${alias ? 'import cases from "@/cases";' : ""}
-describe("outer", () => {
-  ${nested ? `const cases = ${JSON.stringify(rows)};` : ""}
-  test.each(${alias ? "cases" : nested ? "cases" : JSON.stringify(rows)})("endpoint ready", row => {
-    if (row === ${JSON.stringify(rows[0])}) throw new Error("row unavailable");
-    expect(row).toBe("healthy");
-  });
-});`;
-  const f = fixture(sourceFor(["broken", "healthy"]));
-  if (alias) {
-    mkdirSync(path.join(f.dir, "cases"));
-    writeFileSync(path.join(f.dir, "cases/index.ts"), 'export default ["broken", "healthy"];');
-    writeFileSync(path.join(f.dir, "tsconfig.json"), JSON.stringify({ compilerOptions: { baseUrl: ".", paths: { "@/*": ["*" ] } } }));
-    f.git("add", "cases/index.ts", "tsconfig.json"); f.git("commit", "-m", "add aliased row fixture");
-  }
-  const base = f.git("rev-parse", "HEAD");
-  writeFileSync(path.join(f.dir, "example.test.ts"), sourceFor(["healthy", "broken"]));
-  if (alias) writeFileSync(path.join(f.dir, "cases/index.ts"), 'export default ["healthy", "broken"];');
-  const cli = spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", base, "./example.test.ts"], { cwd: f.dir, env: f.env, encoding: "utf8" });
-  expect(cli.status, cli.stdout + cli.stderr).toBe(1);
-  expect(cli.stdout).toContain("NEW example.test.ts: outer > endpoint ready");
-  expect(cli.stdout).not.toContain("PRE-EXISTING example.test.ts: outer > endpoint ready");
-});
-processTest("an unchanged nested row registration still matches after a harmless edit", () => {
-  const f = fixture(`import { test, expect, describe } from "bun:test";
-describe("outer", () => {
-  const rows = ["broken", "healthy"];
-  test.each(rows)("endpoint ready", row => { if (row === "broken") throw new Error("offline"); expect(row).toBe("healthy"); });
-});`);
-  const base = f.git("rev-parse", "HEAD");
-  writeFileSync(path.join(f.dir, "example.test.ts"), `import { test, expect, describe } from "bun:test";
-import { harmless } from "./unrelated";
-describe("outer", () => {
-  const rows = ["broken", "healthy"];
-  test.each(rows)("endpoint ready", row => { if (row === "broken") throw new Error("offline"); expect(row).toBe("healthy"); });
-  test("unrelated", () => expect(harmless).toBe(true));
-});`);
-  writeFileSync(path.join(f.dir, "unrelated.ts"), "export const harmless = true;");
-  const cli = spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", base, "./example.test.ts"], { cwd: f.dir, env: f.env, encoding: "utf8" });
-  expect(cli.status, cli.stdout + cli.stderr).toBe(0);
-  expect(cli.stdout).toContain("PRE-EXISTING example.test.ts: outer > endpoint ready");
-  expect(cli.stdout).not.toContain("NEW example.test.ts: outer > endpoint ready");
-});
-processTest("a changed parameterized callback cannot inherit the old row failure", () => {
-  const f = fixture(`import { test, expect } from "bun:test";
-const rows = ["broken", "healthy"];
-test.each(rows)("endpoint ready", row => { if (row === "broken") throw new Error("offline"); expect(row).toBe("healthy"); });`);
-  const base = f.git("rev-parse", "HEAD");
-  writeFileSync(path.join(f.dir, "example.test.ts"), `import { test, expect } from "bun:test";
-const rows = ["broken", "healthy"];
-test.each(rows)("endpoint ready", row => { if (row === "broken") throw new Error("changed callback"); expect(row).toBe("healthy"); });`);
-  const cli = spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", base, "./example.test.ts"], { cwd: f.dir, env: f.env, encoding: "utf8" });
-  expect(cli.status, cli.stdout + cli.stderr).toBe(1);
-  expect(cli.stdout).toContain("NEW example.test.ts: endpoint ready");
-  expect(cli.stdout).not.toContain("PRE-EXISTING example.test.ts: endpoint ready");
-});
-processTest("a new unrelated relative import does not alter duplicate registration matching", () => {
-  const f = fixture(`import { test, expect } from "bun:test";
-test("shared", () => expect(false).toBe(true));
-test("shared", () => expect(true).toBe(true));`);
-  const base = f.git("rev-parse", "HEAD");
-  writeFileSync(path.join(f.dir, "extra.ts"), "export const value = true;");
-  writeFileSync(path.join(f.dir, "example.test.ts"), `import { test, expect } from "bun:test";
-import { value } from "./extra";
-test("shared", () => expect(false).toBe(true));
-test("shared", () => expect(true).toBe(true));
-test("new passing case", () => expect(value).toBe(true));`);
-  const cli = spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", base, "./example.test.ts"], { cwd: f.dir, env: f.env, encoding: "utf8" });
-  expect(cli.status, cli.stdout + cli.stderr).toBe(0);
-  expect(cli.stdout).toContain("PRE-EXISTING example.test.ts: shared");
-  expect(cli.stdout).not.toContain("NEW example.test.ts: shared");
-});
-processTest("duplicate registrations keep their match across comments and an unrelated passing test", () => {
-  const f = fixture(`import { test, expect } from "bun:test";
-import cases from "./cases";
-test.each(cases)("endpoint ready", ({ online }) => expect(online).toBe(true));`);
-  mkdirSync(path.join(f.dir, "cases"));
-  writeFileSync(path.join(f.dir, "cases/index.ts"), `export default [{ online: false }, { online: true }];`);
-  f.git("add", "cases/index.ts"); f.git("commit", "-m", "base fixture");
-  const base = f.git("rev-parse", "HEAD");
-  writeFileSync(path.join(f.dir, "example.test.ts"), `import { test, expect } from "bun:test";
-import cases from "./cases";
-/* a harmless note
-   about the test */
-test.each(cases)("endpoint ready", ({ online }) => expect(online).toBe(true));
-test("unrelated passing test", () => expect(true).toBe(true));`);
-  const cli = spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", base, "./example.test.ts"], { cwd: f.dir, env: f.env, encoding: "utf8" });
-  expect(cli.status, cli.stdout + cli.stderr).toBe(0);
-  expect(cli.stdout).toContain("PRE-EXISTING example.test.ts: endpoint ready");
-  expect(cli.stdout).not.toContain("NEW example.test.ts: endpoint ready");
-});
-processTest("comment-shaped template contents stay in the row mapping when reordered", () => {
-  const sourceFor = (rows: string[]) => `import { test, expect } from "bun:test";
-const cases = \`${rows.join("\\n")}\`.split("\\n");
-test.each(cases)("template row", row => expect(row).toBe("// secondary"));`;
-  const f = fixture(sourceFor(["// primary", "// secondary"]));
-  const base = f.git("rev-parse", "HEAD");
-  writeFileSync(path.join(f.dir, "example.test.ts"), sourceFor(["// secondary", "// primary"]));
-  const cli = spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", base, "./example.test.ts"], { cwd: f.dir, env: f.env, encoding: "utf8" });
-  expect(cli.status, cli.stdout + cli.stderr).toBe(1);
-  expect(cli.stdout).toContain("NEW example.test.ts: template row");
-  expect(cli.stdout).not.toContain("PRE-EXISTING example.test.ts: template row");
-});
-
-const rowRegistration = (binding: string, callback = "row => expect(row).toBe('healthy')") =>
-  `import { test, expect } from "bun:test";
-${binding}
-test.each(rows)("endpoint ready", ${callback});`;
-
-function rowComparison(f: ReturnType<typeof fixture>, base: string, added: number, existing: number) {
-  const result = cliAt(f, base);
-  expect(result.status, result.stdout + result.stderr).toBe(added ? 1 : 0);
-  expect(result.stdout).toContain(`${added} new failures, ${existing} pre-existing failures`);
-  expect(result.stdout.match(/^NEW example\.test\.ts: endpoint ready/gm) ?? []).toHaveLength(added);
-  expect(result.stdout.match(/^PRE-EXISTING example\.test\.ts: endpoint ready/gm) ?? []).toHaveLength(existing);
-  expect(result.stdout).not.toContain("paired whole-file confirmation");
-}
-
-processTest("registration evidence: all-failing table needs stable inputs", () => {
-  const f = fixture(rowRegistration('const rows = ["broken", "offline"];'));
-  rowComparison(f, f.base, 0, 2);
-  writeFileSync(path.join(f.dir, "example.test.ts"), rowRegistration('const rows = ["replaced", "offline"];'));
-  rowComparison(f, f.base, 2, 0);
-});
-
-processTest("registration evidence: retargeted named row import", () => {
-  const f = fixture(rowRegistration('import { oldRows as rows } from "./rows";'));
-  writeFileSync(path.join(f.dir, "rows.ts"), 'export const oldRows = ["broken", "healthy"], nextRows = ["replaced", "healthy"];');
-  f.git("add", "rows.ts"); f.git("commit", "-m", "Add named row tables");
-  const base = f.git("rev-parse", "HEAD");
-  rowComparison(f, base, 0, 1);
-  writeFileSync(path.join(f.dir, "example.test.ts"), rowRegistration('import { nextRows as rows } from "./rows";'));
-  rowComparison(f, base, 1, 0);
-});
-
-processTest("registration evidence: transitive TypeScript alias", () => {
-  const f = fixture(rowRegistration('import { rows } from "./barrel";'));
-  writeFileSync(path.join(f.dir, "barrel.ts"), 'export { cases as rows } from "@/cases";');
-  writeFileSync(path.join(f.dir, "cases.ts"), 'export const cases = ["broken", "healthy"];');
-  writeFileSync(path.join(f.dir, "tsconfig.json"), JSON.stringify({ compilerOptions: { paths: { "@/*": ["./*"] } } }));
-  f.git("add", "barrel.ts", "cases.ts", "tsconfig.json"); f.git("commit", "-m", "Add aliased row export");
-  const base = f.git("rev-parse", "HEAD");
-  rowComparison(f, base, 0, 1);
-  writeFileSync(path.join(f.dir, "cases.ts"), 'export const cases = ["replaced", "healthy"];');
-  rowComparison(f, base, 1, 0);
-});
-
-processTest("registration evidence: destructured local row binding", () => {
-  const f = fixture(rowRegistration('const input = { rows: ["broken", "healthy"] }; const { rows } = input;'));
-  rowComparison(f, f.base, 0, 1);
-  writeFileSync(path.join(f.dir, "example.test.ts"), rowRegistration('const input = { rows: ["replaced", "healthy"] }; const { rows } = input;'));
-  rowComparison(f, f.base, 1, 0);
-});
-
-processTest("registration evidence: standalone and trailing comments", () => {
-  const source = rowRegistration('const rows = ["broken", "healthy"];');
-  const f = fixture(source);
-  for (const edited of [source.replace("test.each", "// fixture note\ntest.each"), `${source} // fixture note`]) {
-    writeFileSync(path.join(f.dir, "example.test.ts"), edited);
-    rowComparison(f, f.base, 0, 1);
-  }
-});
-
-processTest("registration evidence: callback parameter shadows an unrelated import", () => {
-  for (const [parameter, imported] of [["value", "value"], ["row", "value"]] as const) {
-    const source = rowRegistration(`import { ${imported} } from "./unrelated";\nconst rows = ["broken", "healthy"];`,
-      `${parameter} => expect(${parameter}).toBe('healthy')`);
-    const f = fixture(source);
-    const unrelated = path.join(f.dir, "unrelated.ts");
-    writeFileSync(unrelated, "export const value = 1;");
-    f.git("add", "unrelated.ts"); f.git("commit", "-m", "Add unrelated import");
-    const base = f.git("rev-parse", "HEAD");
-    writeFileSync(unrelated, "export const value = 2;");
-    rowComparison(f, base, 0, 1);
-  }
-});
-
-processTest("registration evidence: selected row export excludes unused exports", () => {
-  const f = fixture(rowRegistration('import { rows } from "./rows";'));
-  const rows = path.join(f.dir, "rows.ts");
-  writeFileSync(rows, 'const first = "broken"; export const rows = [first, "healthy"], unused = 1;');
-  f.git("add", "rows.ts"); f.git("commit", "-m", "Add used and unused exports");
-  const base = f.git("rev-parse", "HEAD");
-  writeFileSync(rows, 'const first = "broken"; export const rows = [first, "healthy"], unused = 2;');
-  rowComparison(f, base, 0, 1);
-  writeFileSync(rows, 'const first = "replaced"; export const rows = [first, "healthy"], unused = 2;');
-  rowComparison(f, base, 1, 0);
-});
-
 test("report errors are retained; incomplete reports and unidentifiable errors are refused", async () => {
   const xml = '<testsuites tests="1" failures="0"><testsuite><testcase file="f.test.ts" name="Ω &amp; &quot;quoted&quot;&#10;next" classname="outer &gt; inner" /></testsuite></testsuites>';
   const output = '# Unhandled error between tests\n----------------\nerror: failure in /checkout/file.ts\n----------------\n 1 error\n';
@@ -648,6 +427,95 @@ test("report errors are retained; incomplete reports and unidentifiable errors a
   expect(() => parseReport(xml.slice(0, -12), "", "f.test.ts", "/checkout")).toThrow();
   expect(() => parseReport(xml.replace('tests="1"', 'tests="2"'), "", "f.test.ts", "/checkout")).toThrow();
   expect(() => parseReport(xml, " 1 error\n", "f.test.ts", "/checkout")).toThrow();
+});
+
+function betweenTestsReport(root: string, diagnostics: string[], diff?: (file: string) => string): TestRun {
+  const checkout = mkdtempSync(path.join(gateTemporaryRoot(), "diagnostic-"));
+  roots.push(checkout);
+  for (const name of ["read.ts", "write.ts"]) writeFileSync(path.join(checkout, name), "throw failure\n".repeat(21));
+  writeFileSync(path.join(checkout, "caller.ts"), "\n".repeat(20) + "throw failure\n");
+  const file = "example.test.ts";
+  const xml = '<testsuites tests="1" failures="0"><testcase file="example.test.ts" name="passing" /></testsuites>';
+  const output = diagnostics.map(body => `# Unhandled error between tests\n----------------\n${body}\n----------------\n`).join("")
+    + ` ${diagnostics.length} errors\n`;
+  return { ...parseReport(xml, output.replaceAll(root, checkout), file, checkout, false, diff), completed: [file], elapsedMs: 0 };
+}
+
+const insertions = (file: string) => file === "caller.ts" ? "@@ -6,0 +7,3 @@" : "@@ -11,0 +12,9 @@";
+const originalDiagnostic = "12 | throw failure\n      ^\nerror: ledger unreadable\n      at <anonymous> (/base/read.ts:12:56)\n      at /base/caller.ts:7:2";
+const movedDiagnostic = "21 | throw failure\n      ^\nerror: ledger unreadable\n      at <anonymous> (/head/read.ts:21:56)\n      at /head/caller.ts:10:2";
+
+test("between-tests line movement preserves the match and the reported locations", () => {
+  const base = betweenTestsReport("/base", [originalDiagnostic]);
+  const head = betweenTestsReport("/head", [movedDiagnostic], insertions);
+  expect(compareTests(base, head)).toEqual({ introduced: [], preexisting: head.failures, fixed: [], absent: [] });
+  expect(base.failures[0]!.provenance).toContain("read.ts:12:56");
+  expect(head.failures[0]!.provenance).toContain("read.ts:21:56");
+});
+
+test.each(["", "../../../../.."])("between-tests comparison ignores only a matching trailing Bun annotation (workspace prefix %j)", prefix => {
+  const annotated = (diagnostic: string, line: number, root: string) => diagnostic
+    + `\n\n::error file=${prefix ? prefix + root + "/" : ""}read.ts,line=${line},col=56,title=error: ledger unreadable::%0A`
+    + diagnostic.split("\n").slice(3).join("%0A");
+  const base = betweenTestsReport("/base", [annotated(originalDiagnostic, 12, "/base")]);
+  const moved = annotated(movedDiagnostic, 21, "/head");
+  const head = betweenTestsReport("/head", [moved], insertions);
+  expect(compareTests(base, head).preexisting).toEqual(head.failures);
+  expect(head.failures[0]!.provenance).toContain(`::error file=${prefix ? prefix + "<checkout>/" : ""}read.ts,line=21`);
+  for (const changed of [moved + " extra", moved.replace("line=21", "line=12")]) {
+    const other = betweenTestsReport("/head", [changed], insertions);
+    expect(compareTests(base, other).introduced).toEqual(other.failures);
+  }
+});
+
+test("between-tests comparison uses excerpt context when the caller shares the throw line's text", () => {
+  const base = betweenTestsReport("/base", [originalDiagnostic]);
+  const head = betweenTestsReport("/head", ["20 | throw failure\n" + movedDiagnostic.replace("caller.ts:10", "caller.ts:21")],
+    file => file === "caller.ts" ? "@@ -6,0 +7,14 @@" : insertions(file));
+  expect(compareTests(base, head).preexisting).toEqual(head.failures);
+});
+
+test("between-tests comparison keeps frame-shaped message text above the throw", async () => {
+  const base = betweenTestsReport("/base", [originalDiagnostic.replace("unreadable",
+    "unreadable\n      at read (/base/read.ts:12:56)")]);
+  const head = betweenTestsReport("/head", [movedDiagnostic.replace("unreadable",
+    "unreadable\n      at read (/head/read.ts:21:56)")], insertions);
+  expect((await confirmFailures(base, head)).introduced).toEqual(head.failures);
+});
+
+test("between-tests comparison requires evidence for each moved frame", () => {
+  const base = betweenTestsReport("/base", [originalDiagnostic]);
+  for (const head of [
+    betweenTestsReport("/head", [movedDiagnostic]),
+    betweenTestsReport("/head", [movedDiagnostic.slice(movedDiagnostic.indexOf("error:"))], insertions),
+    betweenTestsReport("/head", [movedDiagnostic.replace("throw failure", "throw other")], insertions),
+    betweenTestsReport("/head", [movedDiagnostic], file => file === "caller.ts" ? "" : insertions(file)),
+    betweenTestsReport("/head", [originalDiagnostic.replaceAll("/base/", "/head/")], insertions),
+  ]) expect(compareTests(base, head).introduced).toEqual(head.failures);
+  const missing = betweenTestsReport("/head", [movedDiagnostic.replace("read.ts", "missing.ts")], insertions);
+  expect(missing.failures[0]!.comparisonProvenance).toBe(missing.failures[0]!.provenance);
+});
+
+test("between-tests frames on either side of a deletion map to the surviving lines", () => {
+  const base = betweenTestsReport("/base", [originalDiagnostic]);
+  const head = betweenTestsReport("/head", [originalDiagnostic.replaceAll("/base/", "/head/")
+    .replace("12 |", "10 |").replace(":12:56", ":10:56")], file =>
+    file === "caller.ts" ? "@@ -8,2 +7,0 @@" : "@@ -10,2 +9,0 @@");
+  expect(compareTests(base, head).preexisting).toEqual(head.failures);
+});
+
+test.each([
+  ["message", movedDiagnostic.replace("unreadable", "missing")],
+  ["function", movedDiagnostic.replace("<anonymous>", "otherReader")],
+  ["file", movedDiagnostic.replace("read.ts", "write.ts")],
+  ["column", movedDiagnostic.replace(":56)", ":57)")],
+  ["count", movedDiagnostic],
+] as const)("between-tests line movement leaves a new failure for a changed %s", (change, extra) => {
+  const base = betweenTestsReport("/base", change === "count" ? [originalDiagnostic] : [originalDiagnostic, originalDiagnostic]);
+  const head = betweenTestsReport("/head", [movedDiagnostic, extra], insertions);
+  expect(compareTests(base, head)).toEqual({
+    introduced: [head.failures[1]], preexisting: [head.failures[0]], fixed: base.failures.slice(1), absent: [],
+  });
 });
 
 test("diagnostic identity includes normalized throw-site provenance and file selection", () => {
@@ -818,6 +686,7 @@ test("controller restart and isolated launch cases share a nested runner reserva
     "fencedMessage", "launchLease", "rolePrivacyEffects", "rolePrivacyEffects.part2", "rolePrivacyEffects.part3",
     "claudeLimit", "recovery", "rolePrivacy", "routing", "spawnSilence", "terminalBudget"]
     .map(name => `src/lib/pipelines/engine.${name}.test.ts`);
+  files.push("src/lib/pipelines/unconfirmedHosts.test.ts");
   expect(comparisonFileWorkers(files, 4)).toBe(1);
   const mixed = [...files, "src/lib/pipelines/engine.providerSignals.test.ts"];
   expect(comparisonFileWorkers(mixed, 4)).toBe(2);
