@@ -49,6 +49,24 @@ function baseFrameLine(diff: string, line: number): string {
   return String(line + delta);
 }
 
+// On GitHub Actions Bun repeats the exception and stack in a workflow
+// annotation after the last frame. Ignore only a trailing copy for comparison.
+function withoutBunAnnotation(provenance: string): string {
+  const start = provenance.lastIndexOf("\n\n::error file=");
+  if (start < 0) return provenance;
+  const annotation = /^::error file=([^\n]+),line=(\d+),col=(\d+),title=/.exec(provenance.slice(start + 2));
+  if (!annotation) return provenance;
+  const diagnostic = provenance.slice(0, start);
+  const [title, ...detail] = diagnostic.split("\n");
+  const location = `<checkout>/${annotation[1]}:${annotation[2]}:${annotation[3]}`;
+  if (!detail.some(line => line.startsWith("      at ") && (line.endsWith(location) || line.endsWith(location + ")")))) return provenance;
+  // With a single-line message Bun starts the annotation body with the
+  // newline before the stack. A multiline message starts with its second line.
+  const body = provenance.slice(start + 2 + annotation[0].length);
+  const stack = detail.join("%0A");
+  return body === `${title}::${stack}` || body === `${title}::%0A${stack}` ? diagnostic : provenance;
+}
+
 function betweenTestsProvenance(provenance: string, excerpt: string, root: string, sourceDiff: SourceDiff): string {
   // Bun prints the throw line and caret before the exception. A caller in
   // another file can share both coordinates. Check the source before deciding
@@ -704,7 +722,10 @@ export function parseReport(xml: string, output: string, file: string, root: str
     cleanupFailure ??= ownedTestCleanupRefusal(body.slice(diagnostic.index));
     errors++;
     const provenance = normalizePaths(body.slice(diagnostic.index), root);
-    const comparisonProvenance = sourceDiff && betweenTestsProvenance(provenance, body.slice(0, diagnostic.index), root, sourceDiff);
+    const comparison = withoutBunAnnotation(provenance);
+    const comparisonProvenance = sourceDiff
+      ? betweenTestsProvenance(comparison, body.slice(0, diagnostic.index), root, sourceDiff)
+      : comparison;
     failures.push({ file, suite: "", name: `<between-tests error> ${normalizePaths(diagnostic[0], root)}`, kind: "error",
       selection, provenance, comparisonProvenance });
   }
