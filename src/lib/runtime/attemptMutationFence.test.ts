@@ -157,3 +157,15 @@ test.skipIf(process.platform !== "linux")("a metadata change on a proof file or 
   expect(() => attemptMutationCurrent([f.tree], () => true, 30_000, () => { fs.chmodSync(entry, 0o600); return true; }))
     .toThrow("filesystem proof changed");
 });
+
+test("mount changes cover ancestors and nested binds, excluding unrelated siblings", async () => {
+  const { affectedMountChange } = await import("./attemptMutationFence");
+  const f = fixture();
+  const watches = [f.tree, ...attemptPathWatches([path.join(f.checkout, "alias")], false)];
+  for (const [file, affected] of [[f.tree, true], [f.root, true], [f.tree + "/bind", true],
+    [f.checkout + "/unrelated", false], [f.checkout + "/alias", true], [f.tree + "-other", false]] as const) {
+    const line = "1 0 0:1 / " + file + " rw - tmpfs tmpfs rw\n";
+    expect(affectedMountChange("", line, watches)).toBe(affected);
+    expect(affectedMountChange(line, "", watches)).toBe(affected);
+  }
+});

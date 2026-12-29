@@ -5,11 +5,12 @@ import { agentRegistry } from "@/lib/agent/registry";
 import { statePath } from "@/lib/configDir";
 import { pipelineRecordReader } from "@/lib/pipelines/store";
 import { projectAliasResolver } from "@/lib/projects/aliases";
+import { openTaskReferencesScratch } from "./evidenceReferences";
 import { scratchRootAdmitted, scratchRootUseCheck, scratchSelectionRefusal } from "@/lib/runtime/attemptScratchLanes";
 import { retentionUnderTest } from "@/lib/retentionTestSafety";
 import { AttemptTempStore, sweepAttemptTemps, type AttemptTempOwner, type AttemptTempSweepOptions } from "@/lib/runtime/attemptTempRetention";
 import { attemptTempAuthority } from "@/lib/runtime/attemptTempProduction";
-import { attemptProcessReferencesClear, attemptReferencesClear } from "@/lib/runtime/attemptTempFilesystem";
+import { attemptProcessReferencesClear, type RetainedCheckoutReads } from "@/lib/runtime/attemptTempFilesystem";
 import { attemptTempConfigParent } from "@/lib/runtime/attemptTempPaths";
 import { attemptTempRemaining } from "@/lib/runtime/attemptTempDeadline";
 import { runTemporaryDataSweep } from "@/lib/runtime/temporaryDataProduction";
@@ -19,6 +20,7 @@ import { scanProcesses } from "@/lib/tempSweep";
 import { diskCleanerAllowed, readDiskCleanerPass } from "./diskState";
 import { cleanerJournal, diskCleanerStateFile, type CleanerErrorDetail, type CleanerHold, type CleanerSlice } from "./diskJournal";
 
+const checkoutReads: RetainedCheckoutReads = new Map();
 const THREE_HOURS = 3 * 60 * 60_000;
 export type CleanerSweepRequest =
   /** Reads the process inventory alone, before any phase walks. */
@@ -29,6 +31,8 @@ export type CleanerSweepResult = CleanerSlice & { next: string | null; more: boo
   /** Fingerprint of the bounded evidence frontier left for the next slice. */
   progress?: string;
   deferred?: number;
+  /** Discovery or inspection advanced the evidence frontier. */
+  advanced?: boolean;
   /** Roots this scratch page removed; in dry-run mode, would have removed. */
   removed?: number;
   /** Running processes could not be read, so no removal can be proven. */
@@ -120,13 +124,20 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
       cleaner: { id: request.id, allowed, journal, onError, processClear: (original, target) => attemptProcessReferencesClear(original, target, scan([original, target])) } },
       { ...process.env, LLV_TEMP_SWEEP: mode }, Date.now() + attemptTempRemaining(8000));
     return report ? { ...empty, kept: [...unreadableHold(), ...report.keptRows], errors: report.errors, ...(errorDetails.length ? { errorDetails } : {}),
-      more: report.more, progress: report.progress, deferred: report.deferred } : { ...empty, kept: unreadableHold() };
+      more: report.more, progress: report.progress, deferred: report.deferred, advanced: report.advanced } : { ...empty, kept: unreadableHold() };
   }
   const store = new AttemptTempStore();
   try {
     // A reboot can renumber the device under an unchanged directory. Bind the
     // ledger to it before the selection pins this page's identities.
-    const page = store.cleanerRoots(request.after).map(row => mode === "on" ? store.rebindRenumberedRoot(row) ?? row : row);
+    const ordered = store.cleanerRoots(request.after);
+    const page = ordered.map(row => {
+      if (mode !== "on") return row;
+      if (!row.pipelineId && row.launchId === "adopted" && path.dirname(row.directory) === statePath("scratch")
+        && store.recoverLegacyScratch(statePath("scratch"), path.basename(row.directory), (ports.now ?? Date.now)()))
+        return store.owner(row.directory)!;
+      return store.rebindRenumberedRoot(row) ?? row;
+    });
     const kept: CleanerHold[] = [];
     const projects = new Map<string, string>();
     const permitted = (project: string) => pass.scratchScope === "installation"
@@ -154,19 +165,19 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
     const inUse = scratchRootUseCheck();
     const refusal: NonNullable<NonNullable<AttemptTempSweepOptions["selection"]>["refusal"]> = owner =>
       scratchSelectionRefusal(selected.get(owner.directory), owner, inUse)
+      ?? (openTaskReferencesScratch(owner.directory) ? { reason: "referenced by an open task", reasonCode: "open_task" } : null)
       ?? (projects.get(owner.directory) === scratchOwnerProject(owner) && permitted(projects.get(owner.directory)!) ? null
         : { reason: "scratch owner project unproven or outside Cleaner pass", reasonCode: "owner_project" });
     const report = selected.size ? await sweepAttemptTemps(store, {
       now: ports.now, mode, scan, authority, state: async (owner, inventory) => (await authority(owner, inventory)).state,
-      references: ports.containerReferences && ((original, target, observation) =>
-        attemptReferencesClear(original, target, observation, ports.containerReferences)),
+      checkoutReads, containerReferences: ports.containerReferences,
       runBudgetMs: 40_000, checkoutProgress: mode === "on" ? store : undefined,
       selection: {
         directories: [...selected.keys()],
         current: owner => refusal(owner) === null,
         refusal,
-        watches: [diskCleanerStateFile(), statePath("viewer-release.json"), statePath("scratch"), attemptTempConfigParent()]
-          .filter(file => fs.existsSync(file)),
+        watches: [diskCleanerStateFile(), statePath("tasks.json"), statePath("viewer-release.json"), statePath("scratch"), attemptTempConfigParent()]
+          .filter(file => file === statePath("tasks.json") || fs.existsSync(file)),
       },
       cleaner: { idleMs: THREE_HOURS, allowed, journal, onError },
     }) : null;
@@ -180,9 +191,9 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
     const untouched = report?.outcomes.find(row => row.reason === "run budget exhausted; retry selected root");
     // If even the first row ran out of time, rotate that one row only.
     // Skipping to the end here would repeatedly starve its fifteen neighbours.
-    const last = untouched ? page[Math.max(0, page.findIndex(row => row.directory === untouched.directory) - 1)] : page.at(-1);
+    const last = untouched ? ordered[Math.max(0, page.findIndex(row => row.directory === untouched.directory) - 1)] : ordered.at(-1);
     const more = !!untouched || page.length === 16;
-    return { kept, errors: report?.errors ?? 0, ...(errorDetails.length ? { errorDetails } : {}), next: more ? last?.directory ?? null : null, more,
+    return { kept, errors: report?.errors ?? 0, ...(errorDetails.length ? { errorDetails } : {}), next: more && last ? "rank:" + String(last.seq).padStart(16, "0") : null, more,
       removed: report?.removed ?? 0 };
   } finally { store.close(); }
 }

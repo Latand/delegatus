@@ -25,6 +25,8 @@ export type DiskCleanerPass = {
   phase?: "owners" | "releases" | "evidence" | "scratch";
   /** Walking time spent across deferred and resumed invocations. */
   activeMs?: number;
+  /** Consecutive passes reaching their active time cap, including this one. */
+  budgetStops?: number;
   kept?: CleanerHold[];
   /** Candidates the protected-path list held, by class, across the pass. Each
    * one and its reason is in that class's deletion plan ledger. */

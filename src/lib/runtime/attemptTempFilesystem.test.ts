@@ -1515,3 +1515,57 @@ test.skipIf(process.platform !== "linux")("a foreign private subtree in a proces
     await expect(repositoryReferencesAttemptTemp(repo, clear, clear, inventory)).rejects.toMatchObject({ code: "EACCES" });
   } finally { status.mockRestore(); search.mockRestore(); listing.mockRestore(); stat.mockRestore(); permissions.mockRestore(); }
 });
+
+test.skipIf(process.platform !== "linux")("shared checkout proof accepts unrelated file writes and fails on a late link or watch loss", async () => {
+  const { attemptMutationCurrent } = await import("./attemptMutationFence");
+  const parent = root(), repo = path.join(parent, "checkout"), branch = path.join(repo, "nested");
+  fs.mkdirSync(branch, { recursive: true });
+  fs.mkdirSync(path.join(repo, ".git"));
+  const file = path.join(parent, "log");
+  fs.writeFileSync(file, "");
+  fs.symlinkSync(file, path.join(repo, "alias"));
+  const inventory = new RepositoryLinkInventory({ shareWatches: true });
+  try {
+    await inventory.targets(repo);
+    const fence = (write: () => void) => attemptMutationCurrent(inventory.mutationDirectories(), () => {
+      const current = inventory.unchangedAll();
+      write();
+      return current;
+    }, 5000, undefined, inventory.queues);
+    expect(inventory.queues).toHaveLength(1);
+    expect(fence(() => fs.appendFileSync(file, "noise"))).toBeTrue();
+    expect(fence(() => fs.symlinkSync(parent, path.join(branch, "late")))).toBeFalse();
+    expect(await inventory.targets(repo)).toContain(parent);
+    expect(fence(() => fs.renameSync(branch, branch + "-old"))).toBeFalse();
+  } finally { inventory.close(); }
+  expect(inventory.queues).toHaveLength(0);
+});
+
+test.skipIf(process.platform !== "linux")("an exited holder releases stale directory watches but never a direct checkout", async () => {
+  const { attemptMutationCurrent } = await import("./attemptMutationFence");
+  for (const direct of [false, true]) {
+    const repo = path.join(root(), "gone");
+    fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+    const inventory = new RepositoryLinkInventory();
+    inventory.repositoryOf(repo, [2147483646]);
+    await inventory.targets(repo, !direct);
+    fs.rmSync(repo, { recursive: true });
+    expect(attemptMutationCurrent(inventory.mutationDirectories(), () => inventory.unchangedAll())).toBe(!direct);
+  }
+});
+
+test.skipIf(process.platform !== "linux")("partial proc data holds until an exit is confirmed in the same readable procfs", () => {
+  const proc = root(), pid = path.join(proc, "42");
+  for (const name of ["self", "42"]) {
+    fs.mkdirSync(path.join(proc, name, "ns"), { recursive: true });
+    fs.writeFileSync(path.join(proc, name, "ns/mnt"), "");
+  }
+  fs.unlinkSync(path.join(pid, "ns/mnt"));
+  fs.symlinkSync("mnt:[1]", path.join(pid, "ns/mnt"));
+  const scan = scanProcesses(proc);
+  expect(attemptProcessScanComplete(scan, proc)).toBeFalse();
+  fs.rmSync(pid, { recursive: true });
+  expect(attemptProcessScanComplete(scan, proc)).toBeTrue();
+  fs.mkdirSync(pid);
+  expect(attemptProcessScanComplete(scan, proc)).toBeFalse();
+});
