@@ -1194,6 +1194,13 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
    * one record and a 64 KiB read buffer, independent of journal length. No
    * ledger cache or append-tail state is populated by this read-only path. */
   async scan(threadId: string, visit: (event: RuntimeEvent) => void): Promise<number> {
+    return this.scanAfter(threadId, 0, event => { visit(event); });
+  }
+
+  /** Replay with backpressure. A terminal status often follows the last
+   * journalled event. When the suffix contains the acknowledged boundary,
+   * avoid parsing a long conversation just to skip that status. */
+  async scanAfter(threadId: string, afterSeq: number, visit: (event: RuntimeEvent) => void | Promise<void>): Promise<number> {
     const filename = this.filename(threadId);
     let handle;
     try { handle = await open(filename, "r"); }
@@ -1206,24 +1213,38 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
     try {
       const before = await handle.stat();
       if (!before.size) throw new Error("runtime event ledger contains an empty record");
+      let offset = 0;
+      const probe = 16 * 1024;
+      if (afterSeq > 0 && before.size > probe) {
+        const tail = await readEventBytes(handle, before.size - probe, probe);
+        const start = tail.indexOf(10) + 1;
+        const end = tail.indexOf(10, start);
+        if (start && end >= 0 && parseLedgerEvent(tail.toString("utf8", start, end), false)!.seq <= afterSeq) {
+          offset = before.size - probe + start;
+        }
+      }
       // Bun can emit an unhandled stream error during construction when the
       // signal already expired while stat was awaited.
       signal.throwIfAborted();
       stream = handle.createReadStream({ encoding: "utf8", highWaterMark: 64 * 1024,
-        end: before.size - 1, autoClose: false, signal });
+        start: offset, end: before.size - 1, autoClose: false, signal });
       let pending = "";
       let previous: number | undefined;
       let yieldedAt = performance.now();
       const take = (line: string, partial = false) => {
         const event = parseLedgerEvent(line, partial, previous);
-        if (event) { previous = event.seq; visit(event); }
+        if (event) {
+          previous = event.seq;
+          if (event.seq > afterSeq) return visit(event);
+        }
       };
       for await (const chunk of stream) {
         pending += chunk;
         let start = 0;
         let newline: number;
         while ((newline = pending.indexOf("\n", start)) >= 0) {
-          take(pending.slice(start, newline));
+          const writing = take(pending.slice(start, newline));
+          if (writing) await writing;
           start = newline + 1;
           if (performance.now() - yieldedAt >= 4) {
             await yieldToLoop(undefined, { signal });
@@ -1232,7 +1253,7 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
         }
         pending = pending.slice(start);
       }
-      if (pending) take(pending, true);
+      if (pending) await take(pending, true);
       // Concurrent appends belong to the live window. Replacements, truncation
       // or edits of the prefix cannot publish a partially restored window.
       const after = await handle.stat();

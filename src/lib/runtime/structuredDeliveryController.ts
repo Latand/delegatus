@@ -91,7 +91,7 @@ import { PermissionRequestGuard } from "./permissionGuard";
 import type { RuntimeEvent } from "./engineHost";
 import { permissionDenialRecorder, resolvePermissionAttendance } from "./permissionDenials";
 import { backgroundWorkAwaitedAtCut, engineRecordSince, hostTurnReading, readTranscriptCutEvidence, transcriptCutEvidenceFromRecords } from "./liveness";
-import { hostTurnRecordIdentity, readHostTurnRecord } from "./eventStore";
+import { FileRuntimeEventStore, hostTurnRecordIdentity, readHostTurnRecord } from "./eventStore";
 import { restartCutEvidenceHolds } from "./restartCutHold";
 import {
   interruptionObligationDirectory,
@@ -884,6 +884,27 @@ export const HOSTLESS_SETTLE_INTERVAL_MS = 60_000;
     through newest first, this many a minute. What a sweep has left over goes
     to rows already read, longest ago first. */
 const HOSTLESS_SETTLE_BATCH = 64;
+
+// Live delivery and cold replay must use the same privacy projection and
+// producer keys. A turn's pending text commits before its cursor advances.
+function journalProjection(conversationId: string, key: string, engine: SessionKey["engine"]) {
+  const project = createEngineHostLedgerProjection();
+  return (event: RuntimeEvent) => {
+    const ledgerEvent = project(event);
+    const writes: RuntimeEventInput[] = [];
+    if (event.kind === "turn-ended") {
+      for (const [index, tail] of project.flushPendingEvents(event.turnId).entries()) {
+        const projection = projectEngineHostEvent(conversationId, key, tail);
+        if (projection) writes.push({ ...projection,
+          producer: { kind: runtimeHostKindForEngine(engine), eventKey: `engine-host:${key}:${event.seq}:tail:${index}` },
+        });
+      }
+    }
+    const projected = projectEngineHostEvent(conversationId, key, ledgerEvent);
+    if (projected) writes.push(projected);
+    return writes;
+  };
+}
 
 async function publishHostState(
   client: RuntimeHostClient,
@@ -2434,7 +2455,7 @@ export async function bindStructuredDeliveryQueue(
      from before this fence rejects it, so a new web generation never settles
      through an incumbent's ordinary append. After host succession the next
      sweep retries through the same socket, with no cached capability verdict. */
-  const settledRows = new Map<string, { endedAt: string; sweep: number }>();
+  const settledRows = new Map<string, { endedAt: string; sweep: number; replayPending?: boolean }>();
   let settleSweep = 0;
   const settleHostlessSessions = async (onlyConversationId?: string, idleLaunchId?: string): Promise<number> => {
     if (superseded() || !client.appendSessionFenced) return 0;
@@ -2470,6 +2491,16 @@ export async function bindStructuredDeliveryQueue(
     let settled = 0;
     for (const [conversationId, row] of pending) {
       if (superseded()) break;
+      const previous = settledRows.get(conversationId);
+      if (previous?.replayPending) {
+        const entry = registry.hostEntry(row.key);
+        if (entry && !await sequencePublication(row.key, () => tryReplay(entry, conversationId, () => {}))) {
+          previous.sweep = settleSweep;
+          continue;
+        }
+        if (superseded()) break;
+        previous.replayPending = false;
+      }
       let session: RuntimeSession | null;
       /* A read that failed says nothing: the row is asked about again on the
          next sweep, and the rest of this one is left for then too. */
@@ -2555,13 +2586,15 @@ export async function bindStructuredDeliveryQueue(
     return await successor(item, ownsOperation, ownsStartupHost, stagedLaunchId);
   };
   const register: RegisterStructuredDeliveryHost = async (item, ownsOperation, ownsStartupHost, stagedLaunchId) => {
+    // Even the first ownership check can yield to another claim.
+    const initialEntry = entryForHost(registry, item);
+    if (item.writerEpoch === undefined) item = { ...item, writerEpoch: initialEntry?.structuredHost?.writerClaimEpoch ?? null };
     if ((ownsOperation && !await ownsOperation()) || ownsStartupHost?.() === false) return async () => {};
     if (superseded()) return await registerThroughSuccessor(item, ownsOperation, ownsStartupHost, stagedLaunchId);
     const key = sessionKeyId(item.key);
     const current = registrations.get(key);
-    const publicationEntry = entryForHost(registry, item);
-    /* A carried-over seat keeps the epoch it was registered at. */
-    if (item.writerEpoch === undefined) item = { ...item, writerEpoch: publicationEntry?.structuredHost?.writerClaimEpoch ?? null };
+    const publicationEntry = ownsOperation ? entryForHost(registry, item) : initialEntry;
+    if (item.writerEpoch != null && publicationEntry?.structuredHost?.writerClaimEpoch !== item.writerEpoch) return async () => {};
     if (item.mcpOwner === undefined) item = { ...item, mcpOwner: viewerMcpOwnerForEntry(publicationEntry ?? undefined) };
     if (item.custody === undefined) item = { ...item, custody: structuredHostCustody(publicationEntry) };
     const pending = !current && publishChains.get(key);
@@ -2569,9 +2602,6 @@ export async function bindStructuredDeliveryQueue(
       // Automatic retirement leaves the terminal projection draining. Pin
       // our epoch before waiting, then recheck the seat and ownership.
       await pending;
-      if (item.writerEpoch != null && entryForHost(registry, item)?.structuredHost?.writerClaimEpoch !== item.writerEpoch) {
-        return async () => {};
-      }
       return register(item, ownsOperation, ownsStartupHost, stagedLaunchId);
     }
     /* The same host under the same key either already holds a registration of
@@ -2593,8 +2623,10 @@ export async function bindStructuredDeliveryQueue(
        terminated, replaced, or filled in by another call. Its lifecycle ended
        there, so this call must not commit: the host would come back after its
        caller was told it was gone (#1191). */
-    const abandoned = (): boolean => seat !== null
-      && (seat.cancelled || seat.attachment !== null || registrations.get(key) !== seat);
+    const abandoned = (): boolean => registrations.get(key) !== (seat ?? undefined)
+      || (seat !== null && (seat.cancelled || seat.attachment !== null));
+    const replaced = () => item.writerEpoch != null
+      && entryForHost(registry, item)?.structuredHost?.writerClaimEpoch !== item.writerEpoch;
     const initialState = await item.host.health();
     if (abandoned()) return async () => {};
     if ((ownsOperation && !await ownsOperation()) || ownsStartupHost?.() === false) return async () => {};
@@ -2603,8 +2635,7 @@ export async function bindStructuredDeliveryQueue(
       : null;
     const launchId = stagedLaunchId && stagedLaunchId === publicationEntry?.structuredHostOperationId ? stagedLaunchId : null;
     const ownsLaunchWriter = () => {
-      if (!launchId || !publicationEntry || superseded() || abandoned()
-        || registrations.get(key) !== (seat ?? undefined)) return false;
+      if (!launchId || !publicationEntry || superseded() || abandoned()) return false;
       const snapshot = registry.spawnRecoverySnapshot([launchId]);
       const receipt = snapshot.receipts[launchId];
       const current = snapshot.entries[key];
@@ -2635,42 +2666,43 @@ export async function bindStructuredDeliveryQueue(
       }
     }
     if (abandoned()) return async () => {};
-    /* The journal read above is an await of its own: the operation is asked
-       again before anything about this host is projected. */
-    if ((ownsOperation && !await ownsOperation()) || ownsStartupHost?.() === false) return async () => {};
-    await publishHostState(client, registry, item, initialState, undefined,
-      launchId ? { id: launchId, ownsWriter: ownsLaunchWriter } : undefined);
-    // Startup custody is a keyed read. Keep it synchronous with installing
-    // the attachment so a queued replacement cannot cross the final check.
-    if (abandoned() || (ownsOperation && !await ownsOperation()) || ownsStartupHost?.() === false) {
-      const restoreCurrentProjection = async () => {
-        if (launchId) {
+    // Order the first append and its acknowledgement with later writers.
+    // Re-enter through a successor only after leaving the shared chain.
+    const attached = await sequencePublication(key, async () => {
+      if ((ownsOperation && !await ownsOperation()) || ownsStartupHost?.() === false
+        || abandoned() || replaced()) return async () => {};
+      if (superseded()) return null;
+      await publishHostState(client, registry, item, initialState, undefined,
+        launchId ? { id: launchId, ownsWriter: ownsLaunchWriter } : undefined);
+      const owned = !ownsOperation || await ownsOperation();
+      // Recheck even an originally empty seat synchronously with installation.
+      if (abandoned() || replaced()) return async () => {};
+      if (superseded()) return null;
+      if (!owned || ownsStartupHost?.() === false) {
+        if (!launchId) {
+          // No other registration can have landed here. Do not enqueue a
+          // republish behind our own write while restoring the previous seat.
+          if (seat) await publishRegistration(seat);
+          else if (publicationConversationId) await publishCurrentFallback(publicationConversationId);
+          return () => refreshCurrentProjection(publicationConversationId);
+        }
+        const restoreLaunch = async () => {
           if (!publicationConversationId || !client.readSession || !client.appendSessionFenced || !ownsLaunchWriter()) return;
           const session = await client.readSession({ conversationId: publicationConversationId });
           if (!ownsLaunchWriter() || !session || sessionKeyId(session.sessionKey) !== key
             || !publicationEntry?.claimOwner
             || session.writerClaim !== `${publicationEntry.claimOwner}:${item.writerEpoch}`) return;
           await publishCurrentFallback(publicationConversationId, session, session.revision);
-          return;
-        }
-        await refreshCurrentProjection(publicationConversationId);
-      };
-      const restoration = restoreCurrentProjection();
-      if (launchId) await restoration.catch(() => {
-        controllerDiagnosticError("[structured delivery] refused host projection could not be restored");
-      });
-      else await restoration;
-      return restoreCurrentProjection;
-    }
-    /* The last yield point before the commit. Nothing below awaits, so a
-       registration either lands whole in a generation that is still live or is
-       handed on before it leaves a trace in a retired one. A seat that ended
-       is never handed on: the successor carried it over only if it still
-       existed at the swap, and re-driving a released host would republish it. */
-    if (abandoned()) return async () => {};
-    if (superseded()) return await registerThroughSuccessor(item, ownsOperation, ownsStartupHost, stagedLaunchId);
-    if (launchId && !ownsLaunchWriter()) throw new Error("staged launch writer changed before host registration");
-    return attachRegistration(key, item, seat, initialState, acknowledgedEventCursor, launchId, publicationConversationId);
+        };
+        await restoreLaunch().catch(() => {
+          controllerDiagnosticError("[structured delivery] refused host projection could not be restored");
+        });
+        return restoreLaunch;
+      }
+      if (launchId && !ownsLaunchWriter()) throw new Error("staged launch writer changed before host registration");
+      return attachRegistration(key, item, seat, initialState, acknowledgedEventCursor, launchId, publicationConversationId);
+    });
+    return attached ?? registerThroughSuccessor(item, ownsOperation, ownsStartupHost, stagedLaunchId);
   };
 
   // Keep the publication guards out of the long-lived subscription scope.
@@ -2757,11 +2789,11 @@ export async function bindStructuredDeliveryQueue(
     // journal across live swaps until EOF. Shutdown invalidates that lifetime
     // even if another queue binds before an outstanding append returns.
     const pumping = () => !eventsStopped && state.eventJournal === eventJournal;
-    const projectJournalEvent = createEngineHostLedgerProjection();
     // The accepted host continues consuming its event stream after the
     // controller pass that published it has ended.
     withoutOperationLease(() => void (async () => {
       if (!conversationId || !events) return;
+      const project = journalProjection(conversationId, key, item.key.engine);
       while (pumping()) {
         const next = await events.next();
         if (next.done || !pumping()) return;
@@ -2773,9 +2805,7 @@ export async function bindStructuredDeliveryQueue(
         /* Before the journal append, which retries for as long as the runtime
            host is away: a request nobody can answer is answered now. */
         if (!registration.cancelled) permissionGuard.observe(key, item.host, conversationId, next.value);
-        const ledgerEvent = projectJournalEvent(next.value as RuntimeEvent) as typeof next.value;
-        const pendingTails = next.value.kind === "turn-ended" ? projectJournalEvent.flushPendingEvents(next.value.turnId) : [];
-        const projected = projectEngineHostEvent(conversationId, key, ledgerEvent);
+        const writes = project(next.value);
         let policyObserved = false;
         let policyErrorReported = false;
         while (pumping()) {
@@ -2786,14 +2816,10 @@ export async function bindStructuredDeliveryQueue(
               observeCodexSubagentEvent(registry, entry.artifactPath, next.value);
             }
             policyObserved = true;
-            for (const [index, tail] of pendingTails.entries()) {
+            for (const write of writes) {
               if (!pumping()) return;
-              const projection = projectEngineHostEvent(conversationId, key, tail);
-              if (projection) await eventJournal.client.append({ ...projection,
-                producer: { kind: runtimeHostKindForEngine(item.key.engine), eventKey: `engine-host:${key}:${next.value.seq}:tail:${index}` },
-              });
+              await eventJournal.client.append(write);
             }
-            if (projected && pumping()) await eventJournal.client.append(projected);
             break;
           } catch {
             if (!pumping()) return;
@@ -2847,17 +2873,21 @@ export async function bindStructuredDeliveryQueue(
     if (!seat || seat.host !== item.host) return;
     const stillPending = () => !superseded() && registrations.get(key) === seat && !seat.cancelled && !seat.attachment;
     if (!stillPending()) return;
-    try {
-      await register(item);
-    } catch (error) {
-      if (!stillPending()) return;
-      // A rejected ledger sync can make every subsequent health read fail.
-      // Observe the reap independently while retrying a live host.
+    // A changed epoch can also leave a carried seat without an attachment.
+    // Keep observing its reap even when registration correctly stands down.
+    const observeReap = () => {
       seat.stopWatchingReap ??= watchReap(item.host, () => {
         if (!stillPending()) return;
         takeRegistration(key, item.host);
         announceHostReleased(item.host);
       });
+    };
+    try {
+      await register(item);
+      if (stillPending()) observeReap();
+    } catch (error) {
+      if (!stillPending()) return;
+      observeReap();
       controllerDiagnosticError("[structured delivery] carried-over host registration failed; retrying", error);
       const timer = setTimeout(() => {
         inheritedRetries.delete(key);
@@ -3092,6 +3122,62 @@ export async function bindStructuredDeliveryQueue(
     }, 60_000);
     historyRetry.unref?.();
   });
+  // The registry can checkpoint a reap while the event pump is still
+  // waiting on the runtime host. After a process restart there is no adapter
+  // to reattach. Recover from the file ledger under the same per-key order
+  // as registration, before acknowledging the startup archive sweep.
+  const replayFinishedHost = async (entry: AgentRegistryEntry, conversationId: string, assertActive: () => void) => {
+    const checkpoint = entry.structuredHost;
+    if (!checkpoint?.eventCursor || (entry.status !== "dead" && entry.status !== "unhosted")
+      || entry.claimOwner || checkpoint.process) return;
+    const key = sessionKeyId(entry.key);
+    const { engine, sessionId } = entry.key;
+    const store = new FileRuntimeEventStore();
+    const present = await fs.promises.stat(store.ledgerPath(sessionId)).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!present?.isFile()) return;
+    const stillFinished = () => {
+      assertActive();
+      if (superseded() || registrations.has(key)) return false;
+      const current = registry.hostEntry(entry.key);
+      return !!current && current.status === entry.status && !current.claimOwner
+        && current.structuredHost?.writerClaimEpoch === checkpoint.writerClaimEpoch
+        && !current.structuredHost.process && current.structuredHost.eventCursor === checkpoint.eventCursor
+        && conversationIdForEntry(registry, current) === conversationId;
+    };
+    if (!stillFinished()) return;
+    const cursor = await client.producerCursor(runtimeHostKindForEngine(engine), `engine-host:${key}:`);
+    if (cursor >= checkpoint.eventCursor || !stillFinished()) return;
+    const project = journalProjection(conversationId, key, engine);
+    await store.scanAfter(sessionId, cursor, async event => {
+      if (event.seq > checkpoint.eventCursor || !stillFinished()) return;
+      if (event.kind === "item" && event.deliveryEcho) {
+        const echo = event.deliveryEcho;
+        observeDeliveryEcho(progressStore, conversationId, echo, !echo.memberOperationIds);
+        for (const id of echo.memberOperationIds ?? [echo.operationId]) settleEcho(id);
+      }
+      if (engine === "codex" && entry.artifactPath) observeCodexSubagentEvent(registry, entry.artifactPath, event);
+      for (const write of project(event)) {
+        if (!stillFinished()) return;
+        await client.append(write);
+      }
+    });
+  };
+  // An unreadable ledger or a refused append must not hold up unrelated
+  // hosts. Retry on the existing bounded hostless sweep and leave the archive
+  // watermark behind so a restart discovers this work again.
+  const tryReplay = async (entry: AgentRegistryEntry, conversationId: string, assertActive: () => void) => {
+    try {
+      await replayFinishedHost(entry, conversationId, assertActive);
+      return true;
+    } catch (error) {
+      assertActive();
+      controllerDiagnosticError("[structured delivery] finished host replay deferred", { conversationId, error });
+      return false;
+    }
+  };
   let completion = Promise.resolve();
   const complete = (items: readonly StructuredDeliveryHost[], progress?: (phase: StructuredHostStartupPhase) => void, assertActive: () => void = () => {}, deferredConversationIds: ReadonlySet<string> = new Set(), prepared?: PreparedStartupPublication) => {
     /* Each startup phase begins on a turn of its own, so phases that settle
@@ -3175,6 +3261,7 @@ export async function bindStructuredDeliveryQueue(
         (runtimeSnapshot?.sessions ?? []).map((session) => [session.conversationId, session]),
       );
       await phase("publishing historical host fallbacks");
+      let replayPending = false;
       const conversations = (function* () {
         for (const key of fallbackKeys) {
           for (const conversation of registryConversationsForEntryKey(startupSnapshot, key)) {
@@ -3196,11 +3283,21 @@ export async function bindStructuredDeliveryQueue(
         if (!entry?.structuredHost) return;
         const publicationKey = JSON.stringify(registrySessionProjection(registry, conversation.id));
         if (publishedFallbacks.get(conversation.id) === publicationKey) return;
-        const current = client.readSession
-          ? await client.readSession({ conversationId: conversation.id }).catch(() => null)
-          : runtimeSessions.get(conversation.id);
-        await publishCurrentFallback(conversation.id, current ?? undefined);
-        publishedFallbacks.set(conversation.id, publicationKey);
+        await sequencePublication(id, async () => {
+          if (superseded() || registrations.has(id)) return;
+          const replayed = await tryReplay(entry, conversation.id, assertActive);
+          if (!replayed) {
+            replayPending = true;
+            settledRows.set(conversation.id, { endedAt: entry.updatedAt, sweep: 0, replayPending: true });
+          }
+          const current = client.readSession
+            ? await client.readSession({ conversationId: conversation.id }).catch(() => null)
+            : runtimeSessions.get(conversation.id);
+          assertActive();
+          if (superseded() || registrations.has(id)) return;
+          await publishCurrentFallback(conversation.id, current ?? undefined);
+          if (replayed) publishedFallbacks.set(conversation.id, publicationKey);
+        });
       }, assertActive);
       if (superseded()) {
         const successor = state.completeActive;
@@ -3208,7 +3305,7 @@ export async function bindStructuredDeliveryQueue(
         await successor(items, progress, assertActive, deferredConversationIds, prepared);
         return;
       }
-      if (sweep?.journal) {
+      if (sweep?.journal && !replayPending) {
         await registry.deliveryWriteOrBusy({ label: "registry.startupFallbackWatermark" }, () => {
           assertActive();
           if (superseded() || databaseFileIdentity(journalPath) !== journal || !registry.finishStartupFallbackSweep(sweep)) {

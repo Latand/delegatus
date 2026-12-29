@@ -14,6 +14,7 @@ import { FakeAppServer, installCodexHostFixture, MemoryEventStore } from "./code
 import { runtimeHostKindForEngine, type RuntimeEngine } from "./contracts";
 import { CopilotAcpHost } from "./copilotAcpHost";
 import type { HostState, RuntimeEvent } from "./engineHost";
+import { FileRuntimeEventStore, type RuntimeEventStore } from "./eventStore";
 import { FakeEngineHost } from "./fixtures/fakeEngineHost";
 import { HostEventSync } from "./hostEventWindow";
 import { PermissionRequestGuard } from "./permissionGuard";
@@ -81,7 +82,7 @@ function seed(f: Fixture, key: ReturnType<typeof keyFor>) {
   f.registry.upsert({ ...template, key, artifactPath, structuredHost: { ...template.structuredHost!, kind: runtimeHostKindForEngine(engine) } });
 }
 
-async function open(f: Fixture, key: ReturnType<typeof keyFor>, resume = false, store = new MemoryEventStore()) {
+async function open(f: Fixture, key: ReturnType<typeof keyFor>, resume = false, store: RuntimeEventStore = new MemoryEventStore()) {
   const { engine, sessionId } = key;
   const child = engine === "codex" ? new FakeAppServer(sessionId) : new ProtocolChild(sessionId);
   // Outside the kernel PID range. Route group signals only to this fake.
@@ -102,7 +103,7 @@ async function open(f: Fixture, key: ReturnType<typeof keyFor>, resume = false, 
   return { child, host, store };
 }
 
-async function bound(f: Fixture, key: ReturnType<typeof keyFor>, resume = false, store?: MemoryEventStore) {
+async function bound(f: Fixture, key: ReturnType<typeof keyFor>, resume = false, store?: RuntimeEventStore) {
   const { host, child } = await open(f, key, resume, store);
   const entry = f.registry.hostEntry(key)!;
   const args = [entry.claimOwner!, entry.claimEpoch] as const;
@@ -386,6 +387,75 @@ for (const race of ["resume", "rebind", "reclaim", "republish", "republish and r
   } finally { unblock.resolve(); await f.cleanup(); }
 });
 
+for (const mode of ["guarded", "unguarded", "rebind", "refused"]) test(`initial publication cannot displace a resumed writer, ${mode}`, async () => {
+  const f = await setup();
+  const key = keyFor("codex");
+  const started = Promise.withResolvers<void>();
+  const commit = Promise.withResolvers<void>();
+  const append = f.client.append;
+  const writers: unknown[] = [];
+  let firstAppend = true;
+  f.client.append = async event => {
+    if (event.kind === "session-status" && event.payload.host === "hosted"
+      && event.producer?.eventKey?.startsWith("structured-host:")) {
+      if (firstAppend) {
+        firstAppend = false;
+        started.resolve();
+        await commit.promise;
+        if (mode === "refused") throw new Error("first publication refused");
+      }
+      writers.push(event.payload.writerClaim);
+    }
+    return append(event);
+  };
+  const publish = (item: Awaited<ReturnType<typeof bound>>) => {
+    const { claimOwner, claimEpoch } = item.binding.custody;
+    return publishStructuredDeliveryHost(item, mode === "guarded"
+      ? async () => f.registry.ownsStructuredHostClaim(key, claimOwner!, claimEpoch) : undefined);
+  };
+  let next: Awaited<ReturnType<typeof bound>> | undefined;
+  try {
+    seed(f, key);
+    const conversationId = f.registry.conversationForPath(f.registry.hostEntry(key)!.artifactPath!)!.id;
+    const store = new MemoryEventStore();
+    const first = await bound(f, key, false, store);
+    const pending = publish(first);
+    await started.promise;
+    first.child.emit("exit", 0, null);
+    first.child.emit("close", 0, null);
+    await first.binding.flush();
+    if (mode === "rebind") await f.bind();
+    const claim = f.registry.claimStructuredHost(key, captureProcessIdentity(process.pid), { allowUnhosted: true });
+    expect(claim?.claimEpoch).toBe(2);
+    next = await bound(f, key, true, store);
+    const resumed = publish(next);
+    await new Promise(resolve => setImmediate(resolve));
+    const beforeCommit = writers.slice();
+    commit.resolve();
+    if (mode === "refused") await expect(pending).rejects.toThrow("first publication refused");
+    else await pending;
+    await resumed;
+    expect(beforeCommit).toEqual([]);
+    const writerClaim = `${claim!.claimOwner}:2`;
+    expect(writers).toEqual(mode === "refused" ? [writerClaim] : [`${first.binding.custody.claimOwner}:1`, writerClaim]);
+    expect(hasStructuredDeliveryHost(key)).toBe(true);
+    expect(await releaseStructuredDeliveryHost(key, first.host)).toBe(false);
+    const session = f.journal.readSession({ conversationId })!;
+    expect(session).toMatchObject({ host: "hosted", writerClaim });
+    const send = () => f.journal.executeOperation({ kind: "send", operationId: "continuation", idempotencyKey: "continuation",
+      conversationId, text: "continue", policy: "queue", turnId: null, onlyIfIdle: { writerClaim, revision: session.revision } });
+    expect(send().receipt.status).toBe("queued");
+    expect(send().receipt.status).toBe("queued");
+    expect(f.journal.effectBatch(100, ["runtime.send"])).toHaveLength(1);
+    expect(await releaseStructuredDeliveryHost(key, next.host)).toBe(true);
+    next = undefined;
+  } finally {
+    commit.resolve();
+    if (next && !await releaseStructuredDeliveryHost(key, next.host)) await next.host.release();
+    await f.cleanup();
+  }
+});
+
 async function closeDuringRegistration(f: Awaited<ReturnType<typeof setup>>) {
   const key = keyFor("codex");
   seed(f, key);
@@ -527,7 +597,7 @@ for (const engine of ["copilot", "antigravity"] as const) {
   });
 }
 
-async function closeDuringAppend(f: Fixture, store: MemoryEventStore, started: Promise<void>) {
+async function closeDuringAppend(f: Fixture, store: RuntimeEventStore, started: Promise<void>) {
   const key = keyFor("codex");
   seed(f, key);
   const { host, child, binding } = await bound(f, key, false, store);
@@ -595,6 +665,103 @@ for (const mode of ["retry", "rebind", "shutdown"]) test(`a draining pump preser
       .toMatchObject([{ kind: "limits" }, { kind: "delta", payload: { text: "last words" } }]);
   } finally { offline = false; gate.resolve(); await f.cleanup(); }
 });
+
+// Each invocation opens the same two databases in a new Viewer process.
+// The second crash is after a journal commit and before its acknowledgement.
+async function restartViewer(root: string, sessionId: string, mode: "interrupt" | "retry" | "normal") {
+  const script = `
+    import path from "node:path";
+    import { AgentRegistry } from "./src/lib/agent/registry";
+    import { RuntimeJournal } from "./src/runtime-host/journal";
+    import { adoptStructuredHostsAtStartup } from "./src/lib/runtime/startup";
+    import { bindStructuredDeliveryQueue, settleHostlessSessionProjections } from "./src/lib/runtime/structuredDeliveryController";
+    const [root, sessionId, mode] = process.argv.slice(-3);
+    const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+    const journal = new RuntimeJournal(path.join(root, "journal.sqlite"), { structuredHosts: true });
+    let refused = false;
+    const client = {
+      readSession: async query => journal.readSession(query),
+      snapshot: async () => journal.snapshot(),
+      append: async event => {
+        if (mode === "retry" && event.kind === "delta" && !refused) {
+          refused = true;
+          throw new Error("journal briefly unavailable");
+        }
+        const result = journal.append(event);
+        if (mode === "interrupt" && event.kind === "limits") process.exit(42);
+        return result;
+      },
+      appendSessionFenced: async ({ expectedSessionRevision, ...event }) => journal.append(event),
+      effectBatch: async (kinds, after) => journal.effectBatch(100, kinds, after),
+      operationStatus: async id => journal.operationResult(id),
+      transitionOperation: async (...args) => journal.transitionOperation(...args),
+      producerCursor: async (...args) => journal.producerCursor(...args),
+      filesRevision: async () => journal.filesRevision()
+    };
+    try {
+      const adopted = await adoptStructuredHostsAtStartup({ registry, client, orchestratorSeats: () => [], refreshTranscriptState: async () => {} });
+      const entry = registry.hostEntry({ engine: "codex", sessionId });
+      if (adopted.length || entry.claimOwner) throw new Error("native host reopened");
+      if (mode === "retry") {
+        if (!refused || journal.replay(0).events.some(row => row.kind === "delta")) throw new Error("expected deferred tail");
+        await settleHostlessSessionProjections(registry.conversationForPath(entry.artifactPath).id);
+      }
+    } finally {
+      await bindStructuredDeliveryQueue([], { client: null });
+      journal.close();
+      registry.close();
+    }
+  `;
+  const child = Bun.spawn([process.execPath, "-e", script, root, sessionId, mode], {
+    env: { ...process.env, LLV_STATE_DIR: root, LLV_RUNTIME_JOURNAL: path.join(root, "journal.sqlite") },
+    stdout: "ignore", stderr: "pipe",
+  });
+  try {
+    const [errors, status] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+    if (status !== (mode === "interrupt" ? 42 : 0)) throw new Error(`Viewer exited ${status}: ${errors}`);
+  } finally {
+    if (child.exitCode === null) child.kill();
+    await child.exited;
+  }
+}
+
+for (const interrupted of [false, true]) test(`fresh Viewers finish the durable journal tail once without reopening the conversation, interrupted=${interrupted}`, async () => {
+  const f = await setup();
+  const key = keyFor("codex");
+  const store = new FileRuntimeEventStore(path.join(f.root, "structured-host-events"));
+  const started = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const append = f.client.append;
+  f.client.append = async event => {
+    if (event.kind !== "limits") return append(event);
+    started.resolve();
+    await gate.promise;
+    throw new Error("predecessor stopped");
+  };
+  try {
+    await closeDuringAppend(f, store, started.promise);
+    await bindStructuredDeliveryQueue([], { client: null });
+    gate.resolve();
+    const entry = f.registry.hostEntry(key)!;
+    expect(entry.claimOwner).toBeNull();
+    const ledger = store.load(key.sessionId);
+    expect(entry.structuredHost?.eventCursor).toBe(ledger.at(-1)!.seq);
+    const prefix = `engine-host:codex:${key.sessionId}:`;
+    const cursor = () => f.journal.producerCursor("codex-app-server", prefix);
+    const observed = () => f.journal.replay(0).events.filter(row => row.kind === "limits" || row.kind === "delta");
+    expect(observed()).toEqual([]);
+    if (interrupted) {
+      await restartViewer(f.root, key.sessionId, "interrupt");
+      expect(cursor()).toBe(ledger.find(event => event.kind === "limits")!.seq);
+      expect(observed()).toMatchObject([{ kind: "limits" }]);
+    }
+    for (let boot = 0; boot < 2; boot++) {
+      await restartViewer(f.root, key.sessionId, interrupted && boot === 0 ? "retry" : "normal");
+      expect(cursor()).toBe(ledger.find(event => event.kind === "delta")!.seq);
+      expect(observed()).toMatchObject([{ kind: "limits" }, { kind: "delta", payload: { text: "last words" } }]);
+    }
+  } finally { gate.resolve(); await f.cleanup(); }
+}, 30_000);
 
 async function startupClaude(f: Fixture, store: MemoryEventStore) {
   const key = keyFor("claude");
