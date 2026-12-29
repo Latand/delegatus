@@ -2203,14 +2203,22 @@ function agendaRelayOperationId(receipt: ReturnType<typeof legatusMessageReceipt
  * ever admitted is refused rather than answered with an invented in-flight
  * state.
  */
-async function messageReceipt(args: McpToolArgs, control?: ViewerControlDependencies,
+function linkedReceipt(operationId: string, dependencies: ViewerMcpDomainDependencies) {
+  const caller = attributionOf(dependencies);
+  const id = caller.kind === "agent" && !caller.via && caller.conversationId;
+  const request = id && liveOwnerRelayRequest(id);
+  return seatMessageReceipt(operationId, id && request ? { conversationId: id, requestId: request.requestId,
+    allowed: project => linkedOwnerRelayAllowed(id, project) } : undefined);
+}
+
+async function messageReceipt(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, control?: ViewerControlDependencies,
   now: () => number = Date.now): Promise<McpToolPayload> {
   const operationId = required(args, "operationId");
   const agenda = operationId.startsWith("agenda_") ? legatusMessageReceipt(operationId) : null;
   const relayOperationId = agendaRelayOperationId(agenda);
   const relay = relayOperationId ? await resolveSendReceipt(relayOperationId) : null;
   const receipt = operationId.startsWith("agenda_") ? (relay ? { ...relay, project: agenda!.project, operationId } : agenda)
-    : operationId.startsWith("seatmsg_") ? seatMessageReceipt(operationId) : await resolveSendReceipt(operationId);
+    : operationId.startsWith("seatmsg_") ? linkedReceipt(operationId, dependencies) : await resolveSendReceipt(operationId);
   if (!receipt) {
     const controlReceipt = await controlOperationReceipt(control, operationId);
     if (controlReceipt) return controlReceipt;
@@ -5440,7 +5448,7 @@ function callerCapabilityHeaders(): Record<string, string> {
 function linkedInstallsTool(action: "check" | "propose" | "share", args: McpToolArgs, control: ViewerControlDependencies, context?: McpToolCallContext) {
   context?.signal?.throwIfAborted();
   context?.assertCaller?.();
-  if (!callerCapability()) throw new McpToolRefusal("Only a project's designated seat or the operator's own session manages linked installs.", { code: "not_permitted", status: 403, retryable: false });
+  if (!callerCapability()) throw new McpToolRefusal("Only a project's designated seat, the operator's own session or the owner's relay manages linked installs.", { code: "not_permitted", status: 403, retryable: false });
   const send = action === "check" ? control.post : dispatchControl(control);
   return send("/api/links/agent", { ...args, action }, callerCapabilityHeaders(), context);
 }
@@ -10575,7 +10583,7 @@ export function viewerMcpBindings(
     list_unknown_launch_claims: async (args, context) => listUnknownLaunchClaims(args, domainDependencies, context),
     spawn_agent: (args, context) => spawnAgent(args, viewerControlForCall(controlDependencies, context), context, domainDependencies),
     send_message: (args, context) => sendMessage(args, viewerControlForCall(controlDependencies, context), domainDependencies, context),
-    message_receipt: (args, context) => messageReceipt(args, viewerControlForCall(controlDependencies, context)),
+    message_receipt: (args, context) => messageReceipt(args, domainDependencies, viewerControlForCall(controlDependencies, context)),
     create_task: requireTaskCreateDue(orchestratorProjectBinding(domainDependencies, (args, context) => withTaskCallLease(context, () => createBoardTask(args, domainDependencies)), true, true, true)),
     update_task: Object.assign((args: McpToolArgs, context?: McpToolCallContext) =>
       withTaskCallLease(context, () => updateBoardTask(args, domainDependencies, context?.taskAppendGeneration)), {

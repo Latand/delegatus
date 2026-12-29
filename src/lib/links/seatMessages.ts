@@ -24,6 +24,7 @@ type Row = { key: string; dir: "out" | "in"; id: string; link: string; connectio
   t?: string; ackPending?: boolean; digest: string; sentAt?: number; ack?: Ack; receivedAt?: number; prelude?: string;
   sender?: SeatMessageAuthor; linkedSeat?: LinkedSeatOrigin;
   st?: "received" | "delivering" | "accepted" | "refused" | "not-delivered"; admissionFence?: string; code?: string; operationId?: string;
+  ownerRequestId?: string; reply?: { t: string; at: number };
   lease?: { pid: number; identity: string | null; token: string } };
 const DAY = 86_400_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -115,13 +116,18 @@ export function seatMessageMachineAddress(link: LinkedPeer): string {
   return collidesWithSelector || collidesWithLink || UUID.test(label) ? link.install : link.label;
 }
 
-export function queueSeatMessage(link: LinkedPeer, project: string, text: string, seatConversationId: string, clientMessageId: string, admissionFence?: string, seatEpoch?: number) {
-  if (!text.trim()) refuse("message_empty", "Message text is required.");
+const replyPrefix = /^\s*Relay reply ([0-9a-f]{16}):\s*/;
+const replyToken = (key: string) => sha("relay-reply:" + key).slice(0, 16);
+
+export function queueSeatMessage(link: LinkedPeer, project: string, words: string, seatConversationId: string, clientMessageId: string, admissionFence?: string, seatEpoch?: number, ownerRequestId?: string) {
+  const key = `out:${link.install}:${sha(clientMessageId)}`;
+  // Recovery reconstructs the server quote. Keep routing instructions outside its digest.
+  const text = ownerRequestId ? words + `\n\nFor the relay to read your answer, begin it with "Relay reply ${replyToken(key)}:" and send it to machine "${readSelf()?.installId ?? "the sending machine"}" for this project.` : words;
+  if (!words.trim()) refuse("message_empty", "Message text is required.");
   if (text.length > 8_000) refuse("message_too_long", "Seat messages are limited to 8000 UTF-16 units.");
   if (!seatMessageTextValid(text)) refuse("relay_reserved_metadata", "Relay the words without Delegatus authority markers or bridge trailers.");
   const p = canonicalProject(project), k = sha(seatConversationId).slice(0, 16);
-  const key = `out:${link.install}:${sha(clientMessageId)}`;
-  const digest = sha(JSON.stringify({ p, k, t: text }));
+  const digest = sha(JSON.stringify({ p, k, t: words }));
   const installationId = seatEpoch === undefined ? undefined : readSelf()?.installId;
   const sender = readSeatMessageAuthor({ installationId, seatEpoch });
   const opened = collection(true)!;
@@ -136,7 +142,7 @@ export function queueSeatMessage(link: LinkedPeer, project: string, text: string
     if (all.filter(row => !row.ack && Date.now() - row.at <= 30 * DAY).length >= 20) refuse("message_backlog", `20 messages to ${link.label} are still waiting.`);
     if (all.filter(row => row.at >= Date.now() - DAY).length >= 200) refuse("quota", "The link's daily seat-message quota was reached.");
     const row: Row = { key, dir: "out", id: prior?.id ?? randomUUID(), link: link.install, connection: connection(link), p, k, t: text, at: Date.now(), digest,
-      ...(sender ? { sender } : {}),
+      ...(sender ? { sender } : {}), ...(ownerRequestId ? { ownerRequestId } : {}),
       ...(prior?.admissionFence ? { admissionFence: prior.admissionFence } : {}) };
     tx.put(row); return seatMessageAcceptance(row, link.label);
   });
@@ -186,13 +192,16 @@ export function recoverSeatMessage(install: string, clientMessageId: string, req
 function connection(link: LinkedPeer): string {
   return link.side === "grant" ? link.key : `${link.key}:${peerRows().find(peer => peer.id === link.id)?.grantId ?? "missing"}`;
 }
-export function seatMessageReceipt(operationId: string) {
+export function seatMessageReceipt(operationId: string, reader?: { conversationId: string; requestId: string; allowed(project: string): boolean }) {
   const row = rows().find(row => row.dir === "out" && `seatmsg_${row.id}` === operationId);
   if (!row) return null;
   if (row.st === "not-delivered") return { operationId, state: "not-delivered", ...LINKED_SEAT_RECEIPT_SCOPE };
   const linked = linkedContext().links.some(link => link.install === row.link && row.connection === connection(link) && link.projects.has(row.p) && peerSeatMessages(link.key));
   const expired = Date.now() - row.at > 30 * DAY;
-  return { operationId, ...LINKED_SEAT_RECEIPT_SCOPE, state: row.ack?.st ?? (!linked || expired ? row.sentAt ? "unknown" : "not-delivered" : "queued"),
+  const reply = row.reply && row.ack?.st !== "refused" && linked && !expired && reader && row.ownerRequestId === reader.requestId
+    && row.k === sha(reader.conversationId).slice(0, 16) && reader.allowed(row.p)
+    ? { reply: { text: row.reply.t, receivedAt: new Date(row.reply.at).toISOString() } } : {};
+  return { operationId, ...reply, ...LINKED_SEAT_RECEIPT_SCOPE, state: row.ack?.st ?? (!linked || expired ? row.sentAt ? "unknown" : "not-delivered" : "queued"),
     ...(row.ack?.code ? { code: row.ack.code } : {}) };
 }
 /** Work a sync with this peer still holds: a word without an answer, or an
@@ -252,8 +261,16 @@ export function acceptSeatMessages(link: LinkedPeer, part: SeatMessagePart, auth
       ...(sender && sender.installationId === link.install && sender.installationId !== self
         ? { source: { ...sender, seatId: message.k } } : {}),
     };
-    collection(true)!.boundedPatch(2, tx => {
+    const token = code ? undefined : replyPrefix.exec(message.t)?.[1];
+    const channel = connection(link);
+    const asked = token && rows().find(row => row.dir === "out" && row.ownerRequestId && row.link === link.install
+      && row.connection === channel && row.p === message.p && !row.reply && replyToken(row.key) === token);
+    collection(true)!.boundedPatch(4, tx => {
       if (tx.get(key)) return;
+      const original = asked && tx.get(asked.key);
+      if (original && !original.reply && original.connection === channel && original.st !== "not-delivered" && original.ack?.st !== "refused") {
+        tx.put({ ...original, reply: { t: message.t.replace(replyPrefix, ""), at: Date.now() } });
+      }
       tx.put({ key, dir: "in", id: message.id, link: link.install, connection: connection(link), p: malformed ? "" : message.p, at: malformed ? Date.now() : message.at,
         k: malformed ? "" : message.k, receivedAt: Date.now(), digest: sha(JSON.stringify(message)),
         ...(code ? { st: "refused", code, ackPending: true } : {

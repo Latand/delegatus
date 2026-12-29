@@ -97,7 +97,7 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse> {
         if (body.conversationId !== undefined)
           return NextResponse.json({ error: LINKED_RECIPIENT_REFUSAL.message, code: LINKED_RECIPIENT_REFUSAL.code, admission: "refused" }, { status: 409 });
         return NextResponse.json(queueSeatMessage(link, project, sender.text, sender.conversationId, body.clientMessageId,
-          typeof body.seatMessageFence === "string" ? body.seatMessageFence : undefined, sender.seatEpoch));
+          typeof body.seatMessageFence === "string" ? body.seatMessageFence : undefined, sender.seatEpoch, sender.ownerRequestId));
       }
     } catch (error) {
       if (error instanceof SeatMessageRefusal) return NextResponse.json({ error: error.message, code: error.code,

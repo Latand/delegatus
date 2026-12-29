@@ -201,7 +201,7 @@ test("a live owner-tier run reaches the linked seat with the server-built owner 
   expect(queued).toHaveLength(1);
   expect(`seatmsg_${queued[0]!.id}`).toBe(String(accepted.operationId));
   expect(queued[0]!.p).toBe(project.project);
-  expect(queued[0]!.t).toBe(ownerRelayHandoff(args.text, sender.id).linkedText!);
+  expect(queued[0]!.t).toStartWith(ownerRelayHandoff(args.text, sender.id).linkedText!);
   // Operator authority stays on this install: the quote claims none over the link.
   expect(queued[0]!.t.startsWith(LINKED_OWNER_RELAY_DIRECTIVE)).toBe(true);
   expect(queued[0]!.t).not.toContain(OWNER_RELAY_DIRECTIVE);
@@ -443,14 +443,22 @@ test("the remote seat's answer to an owner relay reaches this install's seat", a
     } } as unknown as StructuredMessageResult;
   });
   // The linked install's next sync acknowledges the owner relay and carries its seat's answer.
+  const prefix = /Relay reply [0-9a-f]{16}:/.exec(outbound.t)?.[0];
+  expect(prefix).toBeDefined();
   const answer = { id: ["44556677", "8899", "4abb", "8ccd", "deeff0011223"].join("-"), p: project.project, at: Date.now(),
-    k: "0123456789abcdef", t: "The release lock stays held here until the deploy ends." };
+    k: "0123456789abcdef", t: `${prefix} fixture-result` };
   acceptSeatMessages(link(), { v: 1, out: [answer], ack: [{ id: outbound.id, st: "accepted" }] });
   await drainSeatMessages(link());
   expect(arrivals).toHaveLength(1);
   expect(arrivals[0]).toMatchObject({ conversationId: localSeat.id, origin: { kind: "agent", role: "orchestrator" } });
   expect(arrivals[0]!.text).toContain(answer.t);
   expect(seatMessageReceipt(String(sent.operationId))).toMatchObject({ state: "accepted" });
+  const receipt = () => toolsFor(sender).service.callTool("message_receipt", { operationId: sent.operationId });
+  expect(await receipt()).toMatchObject({ reply: { text: "fixture-result" } });
+  expect(await toolsFor(actor()).service.callTool("message_receipt", { operationId: sent.operationId })).not.toHaveProperty("reply");
+  dropRun("owner-answer");
+  ownerRun(sender, "owner-answer-next");
+  expect(await receipt()).not.toHaveProperty("reply");
   // The answer is delivered once, even when the same sync part arrives again.
   acceptSeatMessages(link(), { v: 1, out: [answer] });
   await drainSeatMessages(link());
@@ -489,4 +497,19 @@ test("a trusted requester's run whose lease the service ended keeps its conversa
   expect(ownerRelayHandoff("context", sender.id)).toEqual({ payload: null, requester: true });
   expect(hasRequesterRelayCustody(sender.id)).toBe(true);
   expect(linkedOwnerRelayAllowed(sender.id, project.project)).toBe(false);
+});
+
+test("link tools check the live owner turn and target project on the server", async () => {
+  const { agentLinksPOST } = await import("@/lib/links/agentLinksHttp");
+  const sender = actor();
+  const post = (body: Record<string, unknown> = { action: "check" }) =>
+    agentLinksPOST(routeRequest(sender.capability, body)).then(result => result.status);
+  expect(await post()).toBe(403);
+  ownerRun(sender, "link-check");
+  expect(await post()).toBe(200);
+  expect(await post({ action: "share", project: unshared.project, clientRequestId: "link-check-other" })).toBe(403);
+  dropRun("link-check");
+  expect(await post()).toBe(403);
+  await requesterRun(sender, "link-check-requester");
+  expect(await post()).toBe(403);
 });
