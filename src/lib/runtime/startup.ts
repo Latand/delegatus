@@ -2385,9 +2385,26 @@ async function startupOperations(
       const pendingOperations = readStartupPendingOperationSet();
       return { pendingOperations, predecessorOperations: startupPendingOperationSetDigest(pendingOperations) };
     }
-    if (page.generation !== scan.generation || page.effectsVersion !== scan.effectsVersion) {
+    if (page.generation !== scan.generation) {
       checkpoint.operations = undefined;
       return null;
+    }
+    // The witness predates the entire session census. Only pages of the
+    // same operation scan need to share a revision. Keep the original
+    // witness for changedForAdoption so changes during the census are seen.
+    if (after.rowId === 0) scan.effectsVersion = page.effectsVersion;
+    else if (page.effectsVersion !== scan.effectsVersion) {
+      checkpoint.operations = undefined;
+      if (client.startupListenerIdentity) {
+        // Sustained writes between pages can starve even a short scan.
+        // Use the same single read transaction as a predecessor listener.
+        const pendingOperations = readStartupPendingOperationSet();
+        return { pendingOperations, predecessorOperations: startupPendingOperationSetDigest(pendingOperations) };
+      }
+      // An embedded client has no local ledger. Rewind only its cursor.
+      scan.after = { eventSeq: 0, rowId: 0 };
+      scan.receipts.length = 0;
+      continue;
     }
     const next = page.pendingOperationsNext;
     if (next && (next.eventSeq < after.eventSeq || next.eventSeq === after.eventSeq && next.rowId <= after.rowId)) {

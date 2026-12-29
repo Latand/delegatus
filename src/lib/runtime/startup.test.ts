@@ -7884,3 +7884,104 @@ test.each(["dead", "unhosted"] as const)("deployment census includes the busy %s
       turnRef: "released-turn", reason: "viewer-restart" }]);
   } finally { await viewer.close(); registry.close(); }
 });
+
+test("one startup pass reaches ready under steady sends, launches and kills", async () => {
+  const previous = process.env.LLV_STATE_DIR;
+  const run = async (loaded: boolean) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "startup-stream-"));
+    process.env.LLV_STATE_DIR = directory;
+    const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+    const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
+    let ticks = 0, pages = 0, reads = 0, passes = 0;
+    try {
+      projectHostedRestart(journal, "codex", "conversation_traffic_sender", "sender", directory, path.join(directory, "sender.jsonl"));
+      savePipelines([]);
+      for (let i = 0; i < 12; i++) addStructuredRestartConversation(registry, directory, {
+        sessionId: `aaaaaaaa-aaaa-0aaa-0aaa-${String(i).padStart(12, "0")}`, status: "dead", turn: "terminal",
+      });
+      // One journal mutation every 200 ms of simulated transport time.
+      // Settle each operation so the queue never has to act on synthetic work.
+      const client: RuntimeHostClient = {
+        ...runtimeJournalClient(journal),
+        startupSessionEvidence: async (ids, options) => {
+          if (options?.includeEvidence) reads++;
+          if (options?.pendingOperationsAfter && ++pages > 12) throw new Error("startup kept restarting the operation scan");
+          ticks++;
+          if (loaded) {
+            const operationId = `traffic-${ticks}`;
+            const command = { operationId, idempotencyKey: operationId, conversationId: ticks % 3 ? `conversation_traffic_${ticks}` : "conversation_traffic_sender" };
+            const before = journal.startupSessionEvidence([]).effectsVersion;
+            if (ticks % 3 === 1) journal.executeOperation({ ...command, kind: "spawn", cwd: directory, engine: "codex",
+              ["prompt"]: "work", accountId: null, parentConversationId: null });
+            else if (ticks % 3 === 2) journal.executeOperation({ ...command, kind: "kill", sessionKey: { engine: "codex", sessionId: operationId } });
+            else journal.executeOperation({ ...command, kind: "send", text: "work" });
+            journal.transitionOperation(operationId, "failed", { reason: "fixture settled" });
+            expect(journal.startupSessionEvidence([]).effectsVersion).not.toBe(before);
+          }
+          return journal.startupSessionEvidence(ids, options?.includeEvidence, options?.pendingOperationsAfter);
+        },
+      };
+      const start = performance.now();
+      await runStructuredHostStartup(() => adoptStructuredHostsAtStartup({
+        registry, client, refreshTranscriptState: async () => { passes++; }, orchestratorSeats: () => [],
+        adopt: async () => [], adoptClaude: async () => [],
+      }), console.log, { schedule: () => ({ unref() {} }) });
+      const state = structuredStartupStatus()?.state;
+      console.log("startup stream", { loaded, elapsedMs: Math.round(performance.now() - start), simulatedMs: ticks * 200, reads, pages, state });
+      expect(state).toBe("ready");
+      expect(passes).toBe(1);
+      expect(reads).toBe(12);
+      expect(pages).toBeLessThanOrEqual(2);
+      return ticks * 200;
+    } finally {
+      await bindStructuredDeliveryQueue([], { registry, client: null });
+      journal.close();
+      registry.close();
+      if (previous === undefined) delete process.env.LLV_STATE_DIR;
+      else process.env.LLV_STATE_DIR = previous;
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  };
+  const quiet = await run(false);
+  expect(await run(true)).toBeLessThan(quiet * 2);
+});
+
+test("operation pages that straddle a write are replaced together and only changed owners are rechecked", async () => {
+  const { structuredStartupSignals } = await import("./startup");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "startup-pages-"));
+  const previous = process.env.LLV_RUNTIME_JOURNAL;
+  process.env.LLV_RUNTIME_JOURNAL = path.join(directory, "journal.sqlite");
+  const { registry, conversation } = structuredRestartFixture(directory, "codex");
+  const journal = new RuntimeJournal(process.env.LLV_RUNTIME_JOURNAL, { structuredHosts: true });
+  try {
+    const other = "conversation_stream";
+    projectHostedRestart(journal, "codex", other, "sender", directory, path.join(directory, "sender.jsonl"));
+    for (let i = 0; i < 102; i++) {
+      const operationId = `page-${i}`;
+      journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId, conversationId: other, text: "work" });
+    }
+    let pages = 0;
+    const client: RuntimeHostClient = {
+      ...runtimeJournalClient(journal), startupListenerIdentity: () => "fixture",
+      startupSessionEvidence: async (ids, options) => {
+        if (options?.pendingOperationsAfter) {
+          if (++pages > 6) throw new Error("operation pages never converged");
+          if (pages === 2 && options.pendingOperationsAfter.rowId) journal.transitionOperation("page-0", "failed");
+        }
+        return journal.startupSessionEvidence(ids, options?.includeEvidence, options?.pendingOperationsAfter);
+      },
+    };
+    const signals = await structuredStartupSignals(registry, client, new Set(), null, undefined, { adoption: {} });
+    expect(pages).toBe(2);
+    const candidates = new Set([conversation.id, other]);
+    expect(await signals.changedForAdoption!(candidates)).toEqual(new Set());
+    journal.transitionOperation("page-1", "failed");
+    expect(await signals.changedForAdoption!(candidates)).toEqual(new Set([other]));
+  } finally {
+    journal.close();
+    registry.close();
+    if (previous === undefined) delete process.env.LLV_RUNTIME_JOURNAL;
+    else process.env.LLV_RUNTIME_JOURNAL = previous;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
