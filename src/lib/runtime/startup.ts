@@ -3811,14 +3811,15 @@ async function adoptStructuredHostsPass(
   /* Revalidate every capture after the final awaited transcript read and
      immediately before the durable writes. No later seat's I/O may leave an
      earlier seat's stale claim recorded as owed. */
-  const recoveryBoundarySnapshot = capturedOrchestratorRecoveries.length || startupPasses.get(registry)?.recoveries?.length
+  const capturedWorkSize = work.size;
+  const captureSnapshot = capturedOrchestratorRecoveries.length || startupPasses.get(registry)?.recoveries?.length
     ? await preparedStartupSnapshot(registry) : initialSnapshot;
   const recoveryBoundarySeats = orchestratorSeats();
   let orchestratorRecoveries = mergeOrchestratorRestartRecoveries(
     startupPasses.get(registry)?.recoveries ?? [],
     capturedOrchestratorRecoveries,
   ).filter((target) => !startupHostInScope(registry, target.hostKey) || orchestratorRestartRecoveryCaptureIsCurrent(
-    registry, target, recoveryBoundarySeats, recoveryBoundarySnapshot,
+    registry, target, recoveryBoundarySeats, captureSnapshot,
   ));
   if (orchestratorRecoveries.some(target => startupHostInScope(registry, target.hostKey))) {
     orchestratorRecoveries = await admitInterruptions(store => {
@@ -3844,13 +3845,16 @@ async function adoptStructuredHostsPass(
     work.add(key);
     if (retainedFromPreviousGeneration && !retainedFromPreviousGeneration.has(key)) (resumeDeferred as Set<string>).add(key);
   }
+  // A checkout merger or recovered seat can name an archived host. Carry
+  // the expanded selection into transcript, membership and runtime reads too.
+  const recoveryBoundarySnapshot = work.size === capturedWorkSize ? captureSnapshot : await preparedStartupSnapshot(registry);
   const recognition = await restartCutTargets(
     registry,
     orchestratorSeats(),
     await readInterruptions(),
     resumeDeferred,
     dependencies.readHostTurnRecord ?? readHostTurnRecord,
-    checkoutKeys.size ? await preparedStartupSnapshot(registry) : recoveryBoundarySnapshot,
+    recoveryBoundarySnapshot,
     checkpoint?.restartCuts,
     checkpoint && (completedHosts => markStructuredHostStartupProgress({
       phase: "recognizing interrupted hosts", completedHosts, totalHosts: null,
