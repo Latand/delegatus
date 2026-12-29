@@ -23,6 +23,8 @@ beforeAll(() => seedForgeCommitAccount());
  * the times the real one prints, `ms` for each file. */
 function branch(count: number, ms = 1_000, nested = false) {
   const f = fixture();
+  // The fixture estimates below assume the default four test runners.
+  f.env.LLV_GATE_TEST_RUNNERS = "4";
   f.git("config", "core.hooksPath", "/dev/null");
   const files = Array.from({ length: count }, (_, index) => `src/wide/case${index}.test.ts`);
   if (nested) files[0] = "scripts/merge-batch.fixture.test.ts";
@@ -56,12 +58,22 @@ function push(f: Branch, extra: Partial<NodeJS.ProcessEnv> = {}) {
 }
 /** The budget that push chose, read off a clock stopped at `now`. */
 function direct(f: Branch, extra: Partial<NodeJS.ProcessEnv> = {}, now = NOW) {
-  const clock = f.writablePath(".git/clock.ts"), startup = f.writablePath(".git/deadline.sh"), deadlines = f.writablePath(".git/deadlines");
-  fs.writeFileSync(clock, `Date.now = () => ${now};\n`);
-  // The slot script gets the deadline before any check starts, wherever the checks run.
-  fs.writeFileSync(startup, `if [ -n "\${LLV_GATE_PUSH_DEADLINE:-}" ]; then echo "$LLV_GATE_PUSH_DEADLINE" >> '${deadlines}'; fi\n`);
+  const clock = f.writablePath(".git/clock.ts"), deadlines = f.writablePath(".git/deadlines");
+  // The routed dispatcher has no shell slot. Record the deadline at the
+  // real launch on both paths, before a privacy refusal can stop the child.
+  fs.writeFileSync(clock, `
+    Date.now = () => ${now};
+    const spawn = Bun.spawn;
+    Bun.spawn = (...args) => {
+      const child = spawn(...args);
+      const { cmd, env } = args[0];
+      if (cmd?.includes("--admitted") && env?.LLV_GATE_PUSH_DEADLINE)
+        require("node:fs").appendFileSync(${JSON.stringify(deadlines)}, env.LLV_GATE_PUSH_DEADLINE + "\\n");
+      return child;
+    };
+  `);
   fs.writeFileSync(deadlines, "");
-  const output = push(f, { ...extra, HOOK_CLOCK: clock, BASH_ENV: startup });
+  const output = push(f, { ...extra, HOOK_CLOCK: clock });
   const seen = new Set(fs.readFileSync(deadlines, "utf8").split("\n").filter(Boolean));
   expect(seen.size).toBe(1);
   return { budgetMs: Number([...seen][0]) - now + PUBLICATION_PACK_MARGIN_MS, output };
