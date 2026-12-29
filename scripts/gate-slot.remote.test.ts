@@ -72,7 +72,7 @@ exit 23
     f.close();
   };
   function checkout(file = "example.ts") {
-    const hook = createHookFixture(process.cwd(), roots);
+    const hook: ReturnType<typeof createHookFixture> & { env: NodeJS.ProcessEnv } = createHookFixture(process.cwd(), roots);
     fs.mkdirSync(hook.writablePath("scripts/gate-runner"));
     fs.writeFileSync(hook.writablePath("scripts/gate-runner/README"), "fixture");
     fs.writeFileSync(hook.writablePath("scripts/privacy-publication-gate.ts"), "process.exit(0)");
