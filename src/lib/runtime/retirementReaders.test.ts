@@ -2048,3 +2048,118 @@ test("hosted preparation resumes after expiry with fixed work after a warm peer 
     expect(counts[0]).toBe(counts[1]);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+async function startupRegistryFixture(archived: number, pages = false) {
+  const { buildRegistryPerformanceDataset } = await import("@/lib/agent/registryPerformanceDataset");
+  const { Database } = await import("bun:sqlite");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-rows-"));
+  setSystemTime(NOW);
+  const { filename } = buildRegistryPerformanceDataset(root, {
+    startupCensus: { archived, failedDead: 0, failedUnhosted: 0, closedStaged: 0, live: 0, idle: 40 - archived, unhosted: 0 },
+    conversations: 40, entries: 40, receipts: pages ? 40 : 0, heldDeliveries: pages ? 40 : 0,
+    deliveryOperationOwners: 0, lineageEdges: 0, memberships: 0, migrationIntents: 0, activeEntries: 0,
+    hotTerminalRows: 0, grantEvery: 50, pendingDeliveries: pages ? 16 : 0, uncertainDeliveries: pages ? 24 : 0,
+    outstandingReceipts: 0, workers: 0, transcripts: 0, projects: 8,
+  });
+  const db = new Database(filename);
+  const registry = new AgentRegistry(path.join(root, "agent-registry.json"), undefined, undefined, { sqliteMode: "sqlite", sqliteFilename: filename });
+  const ownerAt = (order: number) => db.query<{ row_key: `conversation_${string}` }, [number]>(
+    "SELECT row_key FROM registry_rows WHERE collection='conversations' AND row_order=?").get(order)!.row_key;
+  return { db, registry, filename, ownerAt, close() {
+    registry.close(); db.close(); setSystemTime(); fs.rmSync(root, { recursive: true, force: true });
+  } };
+}
+
+for (const indexed of [true, false]) test(`startup pages keep tied hosts, launches and reservations once (indexed ${indexed})`, async () => {
+  const fixture = await startupRegistryFixture(0, true);
+  const { db, registry } = fixture;
+  try {
+    db.exec(`UPDATE registry_rows SET value_json=json_set(value_json,'$.state',CASE WHEN row_order%2 THEN 'starting' ELSE 'path-pending' END)
+      WHERE collection='receipts';
+      UPDATE registry_rows SET value_json=json_set(value_json,'$.conversationId',(SELECT row_key FROM registry_rows
+        WHERE collection='conversations' AND row_order=0)) WHERE collection='heldDeliveries';
+      UPDATE registry_rows SET row_order=15 WHERE collection IN ('entries','receipts','heldDeliveries') AND row_order BETWEEN 16 AND 33`);
+    if (indexed) await registry.prepareReadOnlySnapshot();
+    else db.exec("DROP INDEX IF EXISTS registry_lookup_structuredHost_kind; DROP INDEX IF EXISTS registry_lookup_state");
+    expect(db.query("SELECT name FROM sqlite_master WHERE type='index' AND name IN ('registry_lookup_structuredHost_kind','registry_lookup_state')").all())
+      .toHaveLength(indexed ? 2 : 0);
+    const snapshot = await registry.prepareReadOnlySnapshot(undefined, { startup: { kinds: ["codex-app-server"] } });
+    for (const collection of ["entries", "receipts", "heldDeliveries"] as const) {
+      const expected = db.query<{ row_key: string }, [string]>("SELECT row_key FROM registry_rows WHERE collection=? ORDER BY row_order,rowid")
+        .all(collection).map(row => row.row_key);
+      expect(expected).toHaveLength(40);
+      expect(Object.keys(snapshot[collection])).toEqual(expected);
+    }
+  } finally { fixture.close(); }
+});
+
+test("startup completes amid unrelated writes and retries a selected generation change", async () => {
+  const { structuredStartupSignals } = await import("./startup");
+  const fixture = await startupRegistryFixture(23);
+  const { registry, filename, ownerAt } = fixture;
+  const peer = new SqliteAgentRegistryStore(filename, { normalize: normalizeRegistry,
+    initialSnapshot: () => { throw new Error("expected an initialized registry"); } });
+  try {
+    const omitted = ownerAt(4), selected = ownerAt(39);
+    const client = { readSession: async () => null, effectBatch: async () => [] } as unknown as RuntimeHostClient;
+    const run = async (move: boolean) => {
+      let validations = 0;
+      await structuredStartupSignals(registry, client, new Set(), null, undefined, { adoption: {}, beforeUse: async () => {
+        if (++validations > 3) throw new Error("unrelated writer stalled selection");
+        peer.mutate(file => {
+          file.conversations[omitted]!.updatedAt = new Date(NOW + validations * 1000).toISOString();
+          if (move && validations === 1) file.conversations[selected]!.generations[0]!.id = "replacement";
+        }, false);
+      } });
+      return validations;
+    };
+    expect(await run(false)).toBe(1);
+    expect(await run(true)).toBe(2);
+    const snapshot = await registry.prepareReadOnlySnapshot(undefined, { startup: { kinds: ["codex-app-server"] } });
+    peer.mutate(file => {
+      file.conversations[omitted]!.generations[0]!.id = file.conversations[ownerAt(38)]!.generations[0]!.id;
+    }, false);
+    expect(registryStartupSelectionUnchanged(snapshot)).toBe(false);
+  } finally { peer.close(); fixture.close(); }
+});
+
+test("startup revives the same archived host for direct and aliased sends after retry", async () => {
+  const { structuredStartupSignals, structuredStartupAdoptionFilter } = await import("./startup");
+  const { withStartupWork } = await import("./startupSnapshot");
+  const fixture = await startupRegistryFixture(40);
+  const { registry, db, ownerAt } = fixture;
+  try {
+    const owner = ownerAt(4), prior = "conversation_prior";
+    db.query("INSERT INTO registry_rows(collection,row_key,row_order,value_json) VALUES('conversationAliases',?,0,?)")
+      .run(prior, JSON.stringify(owner));
+    const key = "codex:" + registry.conversation(owner)!.generations.at(-1)!.id;
+    expect(db.query("SELECT 1 FROM registry_cold WHERE collection='entries' AND row_key=?").get(key)).toBeTruthy();
+    for (const conversationId of [owner, prior]) {
+      const work = new Set<string>();
+      await withStartupWork(work, async () => {
+        const client = { readSession: async () => null, effectPage: async () => ({ version: "stable" }), effectBatch: async () => [
+          { kind: "runtime.send", id: "send", eventSeq: 1, payload: { conversationId, operationId: "pending-send" } },
+        ] } as unknown as RuntimeHostClient;
+        const checkpoint = { sessions: new Map() };
+        for (let pass = 0; pass < 2; pass++) {
+          const signals = await structuredStartupSignals(registry, client, new Set(), null, undefined, { checkpoint, adoption: {} });
+          for (const id of signals.pendingOperationConversationIds) {
+            const row = registry.conversation(id as `conversation_${string}`, { skipColdKeyInitialization: true })!;
+            work.add(row.engine + ":" + row.generations.at(-1)!.id);
+          }
+          const eligible = await structuredStartupAdoptionFilter(registry, signals, undefined, new Map(), () => []);
+          const entry = registry.readOnlySnapshot().entries[key]!;
+          expect([[...signals.pendingOperationConversationIds], [...work], eligible.pendingWork(entry), eligible(entry)])
+            .toEqual([[owner], [key], true, true]);
+          expect(await signals.changedForAdoption!(new Set([owner]))).toEqual(new Set());
+          if (!pass && conversationId === prior) {
+            db.run("UPDATE registry_rows SET value_json=? WHERE collection='conversationAliases' AND row_key=?", [JSON.stringify(ownerAt(5)), prior]);
+            expect(await signals.changedForAdoption!(new Set([owner]))).toEqual(new Set([owner]));
+            db.run("UPDATE registry_rows SET value_json=? WHERE collection='conversationAliases' AND row_key=?", [JSON.stringify(owner), prior]);
+          }
+          work.clear();
+        }
+      });
+    }
+  } finally { fixture.close(); }
+});

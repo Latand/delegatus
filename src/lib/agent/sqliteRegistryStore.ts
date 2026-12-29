@@ -2153,7 +2153,7 @@ function trackMutableJson<T>(
 
 export interface RegistrySnapshotPreparationOptions {
   /** Restricted to the structured host census. Other callers need a complete view. */
-  startup?: { kinds: readonly string[]; scope?: readonly string[]; work?: readonly string[] };
+  startup?: { kinds: readonly string[]; scope?: readonly string[]; work?: readonly string[]; conversationIds?: readonly string[] };
   recoveryIndexes?: boolean;
   onSlice?: () => void;
 }
@@ -3377,7 +3377,7 @@ export class SqliteAgentRegistryStore {
   /** The startup reader enumerates only hosted entries, open launches and
       reservations. It copies their conversation and membership evidence in the
       same read transaction. No reader or SQLite statement escapes in a result. */
-  private *startupRows(selection: NonNullable<RegistrySnapshotPreparationOptions["startup"]>): Generator<void, RegistryFile> {
+  private *startupRows(selection: NonNullable<RegistrySnapshotPreparationOptions["startup"]>) {
     const source = this.loadLazyInTransaction(true, false, true, true).file;
     const file = this.normalize({ version: 2, entries: {}, receipts: {} });
     const copied = new Set<string>();
@@ -3420,23 +3420,28 @@ export class SqliteAgentRegistryStore {
       }
     };
     const byField = function* (db: BunDatabase, collection: RowCollection, field: string, values: readonly (string | null)[]) {
-      let after = -1;
+      // SQLite appends rowid to both candidate indexes. Keep it in the
+      // cursor and the merge so equal orders can span any number of pages.
+      let after = -1, afterId = "0";
       const index = field === "structuredHost.kind" ? "registry_lookup_structuredHost_kind" : "registry_lookup_state";
       const indexed = db.query("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?").get(index);
       const extract = `json_extract(value_json,'$.${field}')`;
       // Limit physical candidates before excluding cold mappings. On an older
       // store the deferred kind index may still be under preparation.
-      const page = db.query<{ row_key: string; row_order: number; value: string | null; cold: number }, (number | string | null)[]>(`
-        SELECT row_key,row_order,${extract} AS value,
+      const page = db.query<{ row_key: string; row_order: number; id: string; value: string | null; cold: number }, (number | string | null)[]>(`
+        SELECT row_key,row_order,CAST(r.rowid AS TEXT) AS id,${extract} AS value,
           EXISTS (SELECT 1 FROM registry_cold c WHERE c.collection=r.collection AND c.row_key=r.row_key) AS cold
         FROM registry_rows r INDEXED BY ${indexed ? index : "registry_rows_collection_order"}
-        WHERE collection='${collection}' AND ${indexed ? extract + " IS ? AND " : ""}row_order>? ORDER BY row_order LIMIT 16`);
+        WHERE collection='${collection}' AND ${indexed ? extract + " IS ? AND " : ""}
+          (row_order,r.rowid)>(?,CAST(? AS INTEGER)) ORDER BY row_order,r.rowid LIMIT 16`);
       for (;;) {
-        const rows = indexed ? values.flatMap(value => page.all(value, after))
-          .sort((a, b) => a.row_order - b.row_order).slice(0, 16) : page.all(after);
+        const rows = indexed ? values.flatMap(value => page.all(value, after, afterId))
+          .sort((a, b) => a.row_order - b.row_order || Number(BigInt(a.id) - BigInt(b.id))).slice(0, 16)
+          : page.all(after, afterId);
         for (const row of rows) yield !row.cold && values.includes(row.value) ? row.row_key : null;
         if (rows.length < 16) return;
         after = rows.at(-1)!.row_order;
+        afterId = rows.at(-1)!.id;
       }
     };
     const addHost = function* (key: string) {
@@ -3459,6 +3464,7 @@ export class SqliteAgentRegistryStore {
       else yield;
     }
     for (const key of selection.work ?? []) yield* addHost(key);
+    for (const id of selection.conversationIds ?? []) yield* conversation(id as ViewerConversationId);
     for (const key of byField(this.db, "receipts", "state", ["starting", "pane-bound", "host-verified", "prompt-delivered", "path-pending"])) {
       if (key === null) { yield; continue; }
       const receipt = copy("receipts", key);
@@ -3490,10 +3496,10 @@ export class SqliteAgentRegistryStore {
       return Object.entries(file[collection]).filter(([, row]) => values.includes(lookupValue(row,field) as string)).map(([key]) => key);
     });
     for (const collection of ROW_COLLECTIONS) Object.freeze(file[collection]);
-    return deepFreeze(file);
+    return { file: deepFreeze(file), dependencies: { copied, forEntry, paths } };
   }
 
-  private startupDraft?: { reader: SqliteAgentRegistryStore; steps: Generator<void, RegistryFile>; signature: string; stamp: string; revision?: number };
+  private startupDraft?: { reader: SqliteAgentRegistryStore; steps: ReturnType<SqliteAgentRegistryStore["startupRows"]>; signature: string; stamp: string; revision?: number };
   private startupResult?: { signature: string; stamp: string; snapshot: SqliteRegistrySnapshot };
 
   private async prepareStartupRows(selection: NonNullable<RegistrySnapshotPreparationOptions["startup"]>,
@@ -3531,8 +3537,9 @@ export class SqliteAgentRegistryStore {
           const next = draft.steps.next();
           if (next.done) {
             if (identity !== databaseFileIdentity(this.filename)) throw new DatabaseReplacedError("startup registry replaced during selection");
-            this.bindStartupProof(next.value, changeId, identity, coldKeyReaders.get(next.value)?.("entries"));
-            const snapshot = { file: next.value, revision };
+            const { file, dependencies } = next.value;
+            this.bindStartupProof(file, changeId, identity, coldKeyReaders.get(file)?.("entries"), dependencies);
+            const snapshot = { file, revision };
             this.startupResult = { signature, stamp, snapshot };
             return snapshot;
           }
@@ -6115,7 +6122,9 @@ export class SqliteAgentRegistryStore {
     return this.bindReadOnlyReaders(file, snapshot, coldGrantChangeId, identity, coldIds);
   }
 
-  private bindStartupProof(file: RegistryFile, coldGrantChangeId: number, identity: string | null, pinnedColdEntries?: Pick<ReadonlySet<string>, "has">) {
+  private bindStartupProof(file: RegistryFile, coldGrantChangeId: number, identity: string | null,
+    pinnedColdEntries?: Pick<ReadonlySet<string>, "has">,
+    partial?: { copied: ReadonlySet<string>; forEntry: ReadonlyMap<string, string[]>; paths: ReadonlyMap<string, string[]> }) {
     let startupSelectionChecked = coldGrantChangeId;
     if (this.changesReady) startupSelectionReaders.set(file, () => {
       if (databaseFileIdentity(this.filename) !== identity) return null;
@@ -6147,6 +6156,15 @@ export class SqliteAgentRegistryStore {
             this.onRowPayloadRead?.(change.collection,raw ? 1 : 0);
             const current = raw ? parseSqliteJson(raw.value_json,this.db) : undefined;
             const previous = (file[change.collection] as Record<string, unknown>)[change.row_key];
+            // An omitted conversation has no prior payload to compare. It
+            // matters only if we sought its id (including a missing owner)
+            // or it can now supply one of the selected hosts or paths.
+            if (partial && change.collection === "conversations" && previous === undefined
+              && !partial.copied.has(change.row_key) && !file.conversationAliases[change.row_key]) {
+              const row = current as RegistryFile["conversations"][string] | undefined;
+              if (!row?.generations.some(g => partial.forEntry.has(row.engine + ":" + g.id) || partial.paths.has(g.path))
+                && !row?.continuityPaths?.some(path => partial.paths.has(path))) continue;
+            }
             if (startupSelectionFacts(change.collection,current) !== startupSelectionFacts(change.collection,previous)) {
               changed.push({ collection: change.collection, key: change.row_key });
               if (change.collection === "memberships" && current !== undefined) memberships[change.row_key] = current;

@@ -800,14 +800,16 @@ function assertStartupReadActive(hostKey?: string): void {
   assertStartupBudget(startupReadBudget.getStore(), "structured startup read deadline exceeded", hostKey);
 }
 
-async function readStartupRegistry(registry: AgentRegistry, budget: StartupReadBudget = {}, deadline: StructuredStartupDeadline) {
+async function readStartupRegistry(registry: AgentRegistry, budget: StartupReadBudget = {}, deadline: StructuredStartupDeadline,
+  conversationIds?: string[]) {
   assertStartupBudget(budget, deadline);
   const remaining = budget.deadline === undefined ? undefined : Math.ceil(budget.deadline - performance.now());
   const cutoff = remaining === undefined ? undefined : AbortSignal.timeout(Math.max(1, remaining));
   const signal = budget.signal && cutoff ? AbortSignal.any([budget.signal, cutoff]) : budget.signal ?? cutoff;
   try {
+    const { startup } = startupPreparation(registry);
     const file = typeof registry.prepareReadOnlySnapshot === "function"
-      ? await registry.prepareReadOnlySnapshot(signal, startupPreparation(registry)) : registry.readOnlySnapshot();
+      ? await registry.prepareReadOnlySnapshot(signal, { startup: { ...startup, conversationIds } }) : registry.readOnlySnapshot();
     assertStartupBudget(budget, deadline);
     return file;
   } catch (error) {
@@ -2147,12 +2149,10 @@ async function admittedRuntimeMessages(
     matched by canonical id. The rest of the retained history is a read per
     conversation that no decision consumes. */
 async function startupRuntimeConversationIds(
-  registry: AgentRegistry,
   owedConversationIds: ReadonlySet<string>,
-  prepared: RegistryFile | undefined = undefined,
-  scope: ReadonlySet<string> | null = null,
+  snapshot: RegistryFile,
+  scope: ReadonlySet<string> | null,
 ): Promise<string[]> {
-  const snapshot = prepared ?? await preparedStartupSnapshot(registry);
   const selected = new Set<string>();
   const take = (canonicalId: ViewerConversationId) => {
     for (const id of conversationIdsResolvingTo(snapshot, canonicalId)) {
@@ -2160,11 +2160,7 @@ async function startupRuntimeConversationIds(
     }
   };
   // Owed conversations need runtime evidence even without a resident host.
-  for (const id of owedConversationIds) {
-    const identity = id as ViewerConversationId;
-    if (snapshot.conversations[id] || !registry.startupConversationIds) take(resolveConversationAlias(snapshot, identity));
-    else for (const spelling of registry.startupConversationIds(identity)) selected.add(spelling);
-  }
+  for (const id of owedConversationIds) take(resolveConversationAlias(snapshot, id as ViewerConversationId));
   for await (const conversation of startupHostedConversationRows(snapshot)) {
     const canonicalId = resolveConversationAlias(snapshot, conversation.id);
     const canonical = snapshot.conversations[canonicalId] ?? conversation;
@@ -2456,17 +2452,26 @@ export async function structuredStartupSignals(
     };
   }
   const checkpoint: RuntimeStartupCheckpoint = options?.checkpoint ?? { sessions: new Map() };
+  const only = options?.adoption?.only;
+  const includeOwners = async (file: RegistryFile, ids: ReadonlySet<string>) => {
+    for (const id of ids) {
+      if (!file.conversations[id] && !file.conversationAliases[id]) {
+        return readStartupRegistry(registry, startupReadBudget.getStore(), "structured startup read deadline exceeded", [...ids]);
+      }
+    }
+    return file;
+  };
   let selection = prepared;
   for (;;) {
     if (!selection || registryStartupSelectionUnchanged(selection) !== true) selection = await preparedStartupSnapshot(registry);
+    selection = await includeOwners(selection, only ?? owedConversationIds);
     const witness = await startupRuntimeWitness(client, checkpoint.effects?.version);
     // The selected conversations are read first, as before the census
     // change. Journal-wide pending work can then name a conversation outside
     // the selection (an archived row), which one more checkpointed read adds.
-    const only = options?.adoption?.only;
     const selectedIds = only
       ? [...only].flatMap(id => conversationIdsResolvingTo(selection!, id as ViewerConversationId).filter(alias => selection!.conversations[alias]))
-      : await startupRuntimeConversationIds(registry, owedConversationIds, selection, scope);
+      : await startupRuntimeConversationIds(owedConversationIds, selection, scope);
     let read = witness && (witness.generation !== null || client.readSession)
       ? await readCheckpointedStartupRuntime(client, selectedIds, witness, checkpoint, options?.onProgress) : undefined;
     if (read === null) continue;
@@ -2476,11 +2481,18 @@ export async function structuredStartupSignals(
     const { pendingOperations, predecessorOperations } = operations;
     const workConversationIds = new Set(effects.pending);
     for (const receipt of pendingOperations) if (receipt.kind !== "kill") workConversationIds.add(receipt.conversationId);
-    const alreadySelected = new Set(selectedIds);
-    const workIds = !only && workConversationIds.size
-      ? (await startupRuntimeConversationIds(registry, new Set([...owedConversationIds, ...workConversationIds]), selection, scope))
-        .filter(id => !alreadySelected.has(id))
-      : [];
+    // Journal work can introduce an archived owner or an old spelling
+    // absent from the host census. Pin the whole alias chain in the same
+    // selection used for signal keys, retries and change validation.
+    let workIds: string[] = [];
+    if (!only && workConversationIds.size) {
+      const required = new Set([...owedConversationIds, ...workConversationIds]);
+      const prior = selection;
+      selection = await includeOwners(selection, required);
+      if (selection !== prior && registryStartupSelectionUnchanged(prior) === false) continue;
+      const alreadySelected = new Set(selectedIds);
+      workIds = (await startupRuntimeConversationIds(required, selection, scope)).filter(id => !alreadySelected.has(id));
+    }
     const ids = [...selectedIds, ...workIds];
     // Only now is the selection complete. The first read on a retry
     // must keep sessions found through pending work on the previous pass.
