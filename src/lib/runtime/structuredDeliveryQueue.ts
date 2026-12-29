@@ -106,6 +106,7 @@ export interface StructuredDeliveryQueuePort {
       then opens its own turn, instead of entering Codex's queue. */
   holdsNativeAdd?(origin?: MessageOrigin): boolean;
   nativeQueueReconcile?(): Promise<void>;
+  startupPending?(): boolean;
   /** Preflight only. The final dispatch guard still checks after the journal write. */
   checkStartupRecipient?(conversationId: string, operationId: string): void;
   awaitingStartupProcess?(key: NonNullable<ControlEffect["sessionKey"]>, fence: import("./contracts").RuntimeIdleKillFence): boolean;
@@ -4603,6 +4604,9 @@ export class StructuredDeliveryQueue {
         return;
       }
       if (error instanceof StructuredRecoveryHeldForUpdateError) {
+        // Preparation can refuse before a recipient guard exists. Persist
+        // its wait before returning the unused recovery reservation.
+        if (this.port.startupPending?.()) this.noteWait(effect, "startup", { wake: "retry" });
         releaseAdmissionWait();
         this.retrySoon();
         return;

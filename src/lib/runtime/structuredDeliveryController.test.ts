@@ -238,7 +238,7 @@ test("a conversation whose own host is adopted answers while global startup adop
   } finally { prepare.mockRestore(); await f.cleanup(); }
 });
 
-for (const outcome of ["renew", "ready", "stopped", "connection", "postclaim", "settlement"]) test(`a queued send behind a refused startup proof waits for ${outcome}`, async () => {
+for (const outcome of ["renew", "ready", "stopped", "connection", "postclaim", "settlement", "preparation"]) test(`a queued send behind a refused startup proof waits for ${outcome}`, async () => {
   const status = await import("./startupStatus");
   const renewable = outcome === "renew";
   status.markStructuredHostStartupRetryStarted();
@@ -270,6 +270,10 @@ for (const outcome of ["renew", "ready", "stopped", "connection", "postclaim", "
   const { DeliveryProgressStore } = await import("./deliveryProgress");
   const progressPath = path.join(f.root, "startup-progress.sqlite");
   let progress = new DeliveryProgressStore(progressPath);
+  if (outcome === "preparation") prepare.mockImplementation(async () => {
+    refusals++;
+    throw new StructuredRecoveryHeldForUpdateError("startup preparation unavailable");
+  });
   const late = outcome === "connection" || outcome === "postclaim";
   const transition = f.client.transitionOperation.bind(f.client);
   let interrupted = false;
@@ -307,7 +311,7 @@ for (const outcome of ["renew", "ready", "stopped", "connection", "postclaim", "
           spawned: true, admissionGuard: guard };
       },
     });
-    const origin = outcome === "settlement" ? { kind: "agent" as const } : undefined;
+    const origin = outcome === "settlement" || outcome === "preparation" ? { kind: "agent" as const } : undefined;
     const held = origin && f.registry.holdDelivery(f.conversation.id, "queued across the deploy", operationId, "text", [], null,
       { operationId, kind: "send", policy: "queue", turnId: null, origin });
     if (held) f.registry.beginDeliveryAttempt(held.id, held.generationId!);
@@ -341,6 +345,7 @@ for (const outcome of ["renew", "ready", "stopped", "connection", "postclaim", "
       return;
     }
     await kickStructuredDeliveryQueue();
+    if (outcome === "preparation") expect(progress.get(operationId)?.startupHeld).toBeTrue();
     await kickStructuredDeliveryQueue();
     expect(refusals).toBeGreaterThan(0);
     expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
@@ -349,18 +354,28 @@ for (const outcome of ["renew", "ready", "stopped", "connection", "postclaim", "
     const delivering = () => transitions.mock.calls.filter(([id, state]) => id === operationId && state === "delivering");
     if (held) {
       const { resolveSendReceipt, settleDueSends, sendSettlementDue } = await import("./sendSettlement");
-      const ports = { progress, registry: f.registry, client: f.client, now: () => Date.parse(held.createdAt) + 600_000 };
+      const ports = { progress, registry: f.registry, client: f.client, now: () => Date.parse(held.createdAt) + 1_201_000 };
       for (let cycle = 1; cycle <= 2; cycle++) {
         status.markStructuredHostStartupFailed("timeout", { hostKey: null, deadline: "timeout", nextRetryAt: new Date(clock + 5000).toISOString() });
         await kickStructuredDeliveryQueue();
         clock += 300_000;
+      }
+      if (outcome === "preparation") {
+        await bindStructuredDeliveryQueue([], { registry: f.registry, client: null });
+        progress.close();
+        ports.progress = progress = new DeliveryProgressStore(progressPath);
+        expect(progress.get(operationId)?.startupHeld).toBeTrue();
       }
       await settleDueSends(ports);
       expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
       expect(sendSettlementDue(operationId, ports)).toBeFalse();
       expect((await resolveSendReceipt(operationId, ports))?.state).not.toBe("failed");
       expect(delivering()).toHaveLength(0);
-      await completeStructuredDeliveryQueueStartup([]);
+      if (outcome === "preparation") {
+        await bindStructuredDeliveryQueue([], { registry: f.registry, client: f.client, progress,
+          deferStartupWork: true, watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0 });
+      }
+      await completeStructuredDeliveryQueueStartup(outcome === "preparation" ? [{ key: f.key, host: f.host }] : []);
       await kickStructuredDeliveryQueue();
       expect(f.journal.operationResult(operationId)?.receipt.status).toBe("delivered");
       expect(f.host.ledger.writes.map(write => write.id)).toEqual([operationId]);

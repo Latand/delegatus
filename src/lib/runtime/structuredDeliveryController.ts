@@ -1404,6 +1404,7 @@ export async function bindStructuredDeliveryQueue(
       },
       terminalTurn: (conversationId) => registry.conversation(conversationId as ViewerConversationId)?.turn.state === "terminal",
       checkStartupRecipient,
+      startupPending: () => startupPending,
       awaitingStartupProcess: (key, fence) => {
         if (!startupPending || structuredStartupStatus()?.retryDisposition === "stopped") return false;
         const entry = registry.hostEntry(key);
