@@ -2164,6 +2164,11 @@ test.skipIf(!binary).each(["join", "late", "interrupt", "restart", "unread", "re
           held.resolve();
           runtime = await startNativeClaudeRuntime(options);
           const resumed = await until(s => receipt(s)?.status === "delivered" || receipt(s)?.status === "uncertain");
+          if (receipt(resumed)?.status !== "delivered") console.error("notification restart", {
+            reason: receipt(resumed)?.reason, consumed: !!resumed.rows[1]?.nativeConsumed,
+            terminal: resumed.rows[1]?.nativeTerminal?.status, result: !!resumed.rows[1]?.nativeResult,
+            copies: requests.flatMap(body => body.match(/fixture followup/g) ?? []).length,
+          });
           expect(receipt(resumed)?.status).toBe("delivered");
           await send("followup");
           const replay = await runtime.call("/snapshot");

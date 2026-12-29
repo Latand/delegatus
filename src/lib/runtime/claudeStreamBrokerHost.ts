@@ -4411,28 +4411,39 @@ export class ClaudeStreamBrokerHost implements EngineHost {
    * pipe and transcript reader alive for the original receipts. Neither
    * the interrupt acknowledgement nor expiry grants another write. */
   private async drainNotificationInputs(): Promise<boolean> {
-    const pending: PendingDelivery[] = [];
-    let unread = false;
+    const turnId = this.activeTurnId;
+    const pending = new Map<string, PendingDelivery>();
     for (const [id, state] of this.nativeOutstanding) {
       const delivery = this.pendingDeliveries.get(id);
       if (!delivery?.queued || state.native?.backgroundTurnId !== this.activeTurnId || state.nativeArrival) continue;
-      pending.push(delivery);
-      unread ||= !state.nativeConsumed;
+      pending.set(id, delivery);
     }
-    if (!pending.length || !this.nativeCurrent(false, true)) return false;
+    if (!pending.size || !this.nativeCurrent(false, true)) return false;
     this.drainingNotification = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let grace: ReturnType<typeof setTimeout> | undefined;
     try {
-      if (unread) {
+      const done = Promise.race([
+        Promise.allSettled([...pending.values()].map(delivery => delivery.promise)),
+        this.reapedPromise,
+        new Promise<void>(resolve => { timer = setTimeout(resolve, NOTIFICATION_DRAIN_MS); }),
+      ]).then(() => true);
+      // The next model request can reach the API before the echo's fsync
+      // completes. Give the transcript and captured frames one observation
+      // interval within the same deadline before interrupting the tool.
+      this.scheduleArrivalCheck(0);
+      const observed = new Promise<void>(resolve => { grace = setTimeout(resolve, ARRIVAL_AFTER_ECHO_MS); })
+        .then(() => this.nativeWork).then(() => false);
+      if (await Promise.race([done, observed])) return true;
+      const unread = [...pending].some(([id, delivery]) => this.pendingDeliveries.get(id) === delivery
+        && !this.nativeOutstanding.get(id)?.nativeConsumed);
+      if (unread && this.activeTurnId === turnId && this.nativeCurrent(false, true)) {
         try { this.write({ type: "control_request", request_id: crypto.randomUUID(), request: { subtype: "interrupt" } }); }
         catch { return true; } // write() failed the host. Still finish the authorized reap.
       }
-      await Promise.race([
-        Promise.allSettled(pending.map(delivery => delivery.promise)),
-        this.reapedPromise,
-        new Promise<void>(resolve => { timer = setTimeout(resolve, NOTIFICATION_DRAIN_MS); }),
-      ]);
+      await done;
     } finally {
+      clearTimeout(grace);
       clearTimeout(timer);
       this.drainingNotification = false;
     }

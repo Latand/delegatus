@@ -10971,6 +10971,34 @@ describe("native evidence with admission contained", () => {
     } finally { await host.release(); fs.rmSync(directory, { recursive: true, force: true }); }
   });
 
+  test("notification handoff respects a read while its echo is still syncing", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-handoff-"));
+    const { host, child, ledger } = await openNative(directory, options => { options.nativeQueuedSend = true; });
+    const syncing = barrier(), resume = barrier(), captured = barrier();
+    const consume = ledger.recordNativeConsumed.bind(ledger);
+    ledger.recordNativeConsumed = async (...args) => { syncing.release(); await resume.held; return consume(...args); };
+    try {
+      child.emitJson({ type: "assistant", session_id: sessionId, message: { id: "notification", role: "assistant",
+        content: [{ type: "text", text: "working" }] } });
+      await until(() => !!host.agentControlState().turnId);
+      const turnId = host.agentControlState().turnId;
+      const receipt = host.send({ id: "followup", text: "fixture followup" }).catch(error => error);
+      const input = await child.userFrameWritten;
+      echo(child, input);
+      await syncing.held;
+      host.setTerminationCapture(async () => { captured.release(); return true; });
+      const stop = host.release();
+      await captured.held;
+      await new Promise<void>(resolve => setImmediate(resolve));
+      result(child, [input.uuid], 83);
+      resume.release();
+      await stop;
+      expect(child.inputs).toHaveLength(1);
+      expect(await receipt).toMatchObject({ turnId });
+      expect(ledger.load(sessionId)[0]?.delivered).toBe(true);
+    } finally { resume.release(); await host.release(); fs.rmSync(directory, { recursive: true, force: true }); }
+  });
+
   test("native results received at process close require the original writer claim", async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-native-close-claim-"));
     let current = true, alive = true;
