@@ -14,6 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, expect, spyOn, test } from "bun:test";
 import { setTestAccountHomes } from "@/lib/testing/accountHome.fixture";
+import { initPipelineRepository } from "@/lib/testing/pipelineRepo.fixture";
 
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -22,13 +23,15 @@ const previousStateDir = process.env.LLV_STATE_DIR;
 const previousLockWait = process.env.LLV_PIPELINE_LOCK_WAIT_MS;
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-busy-mcp-"));
 process.env.LLV_STATE_DIR = path.join(sandbox, "state");
+const repoDir = path.join(sandbox, "repo");
+initPipelineRepository(repoDir);
 const codexHome = path.join(sandbox, "codex");
 const restoreHomes = setTestAccountHomes({ codex: codexHome });
 fs.mkdirSync(path.join(codexHome, "sessions"), { recursive: true });
 
 const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
 const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
-const busyProject = (await import("@/lib/scanner/describe")).projectForCwd(process.cwd())!;
+const busyProject = (await import("@/lib/scanner/describe")).projectForCwd(repoDir)!;
 const { agentRegistry } = await import("@/lib/agent/registry");
 const pipelineStore = await import("@/lib/pipelines/store");
 const { loadPipelines, withPipelineMutation } = pipelineStore;
@@ -55,7 +58,7 @@ function seedCaller(): { conversationId: ViewerConversationId; path: string } {
   const store = agentRegistry();
   const begun = beginLegacySpawnFixture(store, {
     engine: "codex",
-    cwd: process.cwd(),
+    cwd: repoDir,
     role: "builder",
     origin: { kind: "operator" },
   });
@@ -66,7 +69,7 @@ function seedCaller(): { conversationId: ViewerConversationId; path: string } {
   const settled = store.settleSpawn(begun.receipt.launchId, {
     key: { engine: "codex", sessionId },
     artifactPath,
-    cwd: process.cwd(),
+    cwd: repoDir,
     accountId: "terra",
     status: "live",
     host: null,
@@ -100,7 +103,7 @@ function createArgs(clientRequestId: string, task: string): Record<string, unkno
     clientRequestId,
     task,
     spec: task,
-    repoDir: process.cwd(),
+    repoDir,
     src: caller.path,
     autoStart: false,
     stages: [],
@@ -247,7 +250,7 @@ test("a refused create that carries no admission evidence still consumes its id"
      is released. An ordinary rejected request keeps answering from its
      receipt, so nothing about idempotency is loosened by #1766. */
   const clientRequestId = `invalid-${crypto.randomUUID()}`;
-  const invalid = { clientRequestId, task: "", repoDir: process.cwd(), src: caller.path, autoStart: false, stages: [] };
+  const invalid = { clientRequestId, task: "", repoDir, src: caller.path, autoStart: false, stages: [] };
 
   const refused = await service.callTool("create_pipeline", invalid);
   const repeated = await service.callTool("create_pipeline", invalid);
@@ -331,7 +334,7 @@ test("a link-task refused on the task lock keeps its id too", async () => {
   const board = await linkService.callTool("create_task", withTaskDue({
     clientRequestId: `link-task-${crypto.randomUUID()}`,
     text: task,
-    project: projectForCwd(process.cwd())!,
+    project: projectForCwd(repoDir)!,
   }));
   expect(board.ok).toBe(true);
   const taskId = board.ok ? board.taskId : null;

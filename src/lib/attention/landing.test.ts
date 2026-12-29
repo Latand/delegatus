@@ -1,6 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { setTestAccountHomes } from "@/lib/testing/accountHome.fixture";
-import { execFileSync } from "node:child_process";
+import { initPipelineRepository } from "@/lib/testing/pipelineRepo.fixture";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -39,11 +39,7 @@ const DEVICE = "device-desktop";
 const NOW = 1_800_000_000;
 /** A real repository, because the create path really does preflight it. */
 const REPO = path.join(sandbox, PROJECT);
-fs.mkdirSync(REPO, { recursive: true });
-execFileSync("git", ["init", "-q", "--initial-branch=main", REPO], { stdio: "ignore" });
-execFileSync("git", ["-C", REPO, "-c", "user.name=Fixture", "-c", "user.email=fixture.invalid",
-  "commit", "-q", "--allow-empty", "-m", "Seed fixture"]);
-execFileSync("git", ["-C", REPO, "remote", "add", "origin", "https://example.invalid/project.git"]);
+initPipelineRepository(REPO);
 
 const { allCards, cardAnchors, conversationOwners, kanbanFocusIndex } = await import("@/components/kanban/kanbanFocus");
 const { buildKanbanModel } = await import("@/components/kanban/kanbanModel");

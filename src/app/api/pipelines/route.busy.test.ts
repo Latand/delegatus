@@ -6,12 +6,12 @@
  * not stored yet, and the serving release's controller stores it once.
  */
 import crypto from "node:crypto";
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, expect, test } from "bun:test";
 import { setTestAccountHomes } from "@/lib/testing/accountHome.fixture";
+import { initPipelineRepository } from "@/lib/testing/pipelineRepo.fixture";
 import { NextRequest } from "next/server";
 import { soloBrowserSession } from "@/lib/agent/operatorSession";
 
@@ -22,18 +22,8 @@ process.env.LLV_STATE_DIR = path.join(sandbox, "state");
 const codexHome = path.join(sandbox, "codex");
 const restoreHomes = setTestAccountHomes({ codex: codexHome });
 fs.mkdirSync(path.join(codexHome, "sessions"), { recursive: true });
-// The source may be a read-only review export without Git metadata. Create
-// only this fixture's tiny repository; never initialize the checkout itself.
 const repoDir = path.join(sandbox, "repo");
-const git = (...args: string[]) => execFileSync("git", args, { stdio: "pipe", env: {
-  ...process.env, GIT_AUTHOR_NAME: "Fixture", GIT_COMMITTER_NAME: "Fixture",
-  GIT_AUTHOR_EMAIL: "noreply@example.invalid", GIT_COMMITTER_EMAIL: "noreply@example.invalid",
-} });
-git("init", "--template=", "--initial-branch=main", repoDir);
-fs.writeFileSync(path.join(repoDir, "README.md"), "HTTP creation fixture\n");
-git("-C", repoDir, "add", "README.md");
-git("-C", repoDir, "-c", "commit.gpgsign=false", "commit", "-m", "Seed fixture");
-git("-C", repoDir, "remote", "add", "origin", "https://example.invalid/project.git");
+initPipelineRepository(repoDir);
 
 const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
 const { agentRegistry } = await import("@/lib/agent/registry");
