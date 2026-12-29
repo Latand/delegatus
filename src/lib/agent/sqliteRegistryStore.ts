@@ -3387,8 +3387,9 @@ export class SqliteAgentRegistryStore {
 
   /** The startup reader enumerates only hosted entries, open launches and
       reservations. It copies their conversation and membership evidence in the
-      same read transaction. No reader or SQLite statement escapes in a result. */
-  private *startupRows(selection: NonNullable<RegistrySnapshotPreparationOptions["startup"]>) {
+      same read transaction or across journal-validated cuts. No reader or
+      SQLite statement escapes in a result. */
+  private *startupRows(selection: NonNullable<RegistrySnapshotPreparationOptions["startup"]>, hostKeys: Set<string>) {
     const source = this.loadLazyInTransaction(true, false, true, true).file;
     const file = this.normalize({ version: 2, entries: {}, receipts: {} });
     const copied = new Set<string>();
@@ -3449,6 +3450,11 @@ export class SqliteAgentRegistryStore {
         const rows = indexed ? values.flatMap(value => page.all(value, after, afterId))
           .sort((a, b) => a.row_order - b.row_order || Number(BigInt(a.id) - BigInt(b.id))).slice(0, 16)
           : page.all(after, afterId);
+        // An expiry can leave the rest of this page buffered in the generator.
+        // A host removed before its turn must invalidate that page too.
+        if (collection === "entries") {
+          for (const row of rows) if (!row.cold && values.includes(row.value)) hostKeys.add(row.row_key);
+        }
         for (const row of rows) yield !row.cold && values.includes(row.value) ? row.row_key : null;
         if (rows.length < 16) return;
         after = rows.at(-1)!.row_order;
@@ -3457,6 +3463,7 @@ export class SqliteAgentRegistryStore {
     };
     const addHost = function* (key: string) {
       if (forEntry.has(key)) return;
+      hostKeys.add(key);
       const ids = registryConversationKeysForEntryKey(source, key)
         ?? registryConversationsForEntryKey(source, key).map(row => row.id);
       forEntry.set(key, ids);
@@ -3510,7 +3517,37 @@ export class SqliteAgentRegistryStore {
     return { file: deepFreeze(file), dependencies: { copied, forEntry, paths, kinds: selection.scope ? [] : [...selection.kinds] } };
   }
 
-  private startupDraft?: { reader: SqliteAgentRegistryStore; steps: ReturnType<SqliteAgentRegistryStore["startupRows"]>; signature: string; stamp: string; revision?: number };
+  /** Check only the journal since the previous slice, inside the new read
+      transaction. An omitted entry matters if it now qualifies. A buffered
+      or copied key matters even on deletion. Rebuild on other input changes,
+      schema changes, missing evidence or a gap too large for one slice. */
+  private canResumeStartup(after: number, through: number, hostKeys: ReadonlySet<string>,
+    selection: NonNullable<RegistrySnapshotPreparationOptions["startup"]>): boolean {
+    if (through === after) return true;
+    if (through < after || through - after > 128) return false;
+    const changes = this.db.query<{ collection: string; row_key: string }, [number]>(
+      "SELECT collection,row_key FROM registry_changes WHERE seq>? ORDER BY seq LIMIT 129").all(after);
+    if (changes.length !== through - after) return false;
+    const kind = this.db.query<{ kind: string | null }, [string]>(`SELECT json_extract(value_json,'$.structuredHost.kind') AS kind
+      FROM registry_hot_rows WHERE collection='entries' AND row_key=?`);
+    for (const change of changes) {
+      if (change.collection !== "entries") {
+        // Launches and lineage can attest grants on rows already copied.
+        if (change.collection === "lineageEdges" || change.collection === "heldDeliveries"
+          || startupSelectionCollections.some(collection => collection === change.collection)) return false;
+        continue;
+      }
+      if (hostKeys.has(change.row_key)) return false;
+      const current = selection.scope ? null : kind.get(change.row_key)?.kind;
+      if (current != null && selection.kinds.includes(current)) return false;
+    }
+    return true;
+  }
+
+  private startupDraft?: {
+    reader: SqliteAgentRegistryStore; steps: ReturnType<SqliteAgentRegistryStore["startupRows"]>;
+    signature: string; hostKeys: Set<string>; changeId?: number; schema?: number;
+  };
   private startupResult?: { signature: string; stamp: string; snapshot: SqliteRegistrySnapshot };
 
   private async prepareStartupRows(selection: NonNullable<RegistrySnapshotPreparationOptions["startup"]>,
@@ -3522,23 +3559,28 @@ export class SqliteAgentRegistryStore {
     if (this.startupResult?.signature === signature && this.startupResult.stamp === stamp) return this.startupResult.snapshot;
     let draft = this.startupDraft;
     this.startupDraft = undefined;
-    if (draft && (draft.signature !== signature || draft.stamp !== stamp)) {
+    if (draft && draft.signature !== signature) {
       draft.reader.close();
       draft = undefined;
     }
     if (!draft) {
       const reader = await waitForStateLock("registry.prepare.open", () => stateLockAttempt("registry.prepare.open", () =>
         new SqliteAgentRegistryStore(this.filename, { ...this.options, readOnly: true })), { signal });
-      draft = { reader, steps: reader.startupRows(selection), signature, stamp };
+      const hostKeys = new Set<string>();
+      draft = { reader, steps: reader.startupRows(selection, hostKeys), signature, hostKeys };
     }
     const { reader } = draft;
     try {
       beginRegistryTransaction(reader.db);
       const changeId = reader.changeId();
-      if (draft.revision !== undefined && draft.revision !== changeId) {
-        draft.steps = reader.startupRows(selection);
+      const schema = reader.db.query<{ schema_version: number }, []>("PRAGMA schema_version").get()!.schema_version;
+      if (draft.changeId !== undefined && (draft.schema !== schema
+        || !reader.canResumeStartup(draft.changeId, changeId, draft.hostKeys, selection))) {
+        draft.hostKeys.clear();
+        draft.steps = reader.startupRows(selection, draft.hostKeys);
       }
-      draft.revision = changeId;
+      draft.changeId = changeId;
+      draft.schema = schema;
       const revision = Number(reader.meta("revision"));
       for (;;) {
         signal?.throwIfAborted();
@@ -3560,9 +3602,9 @@ export class SqliteAgentRegistryStore {
       }
     } finally {
       if (reader.db.inTransaction) reader.db.exec("ROLLBACK");
-      if (signal?.aborted && !this.closed && this.storeStamp() === stamp && !this.startupDraft) {
-        // Keep only detached row work and the cursor. A paused draft owns no
-        // WAL transaction and a new stamp evicts it before the next slice.
+      if (signal?.aborted && !this.closed && !this.startupDraft) {
+        // Keep detached row work and the cursor. The next attempt validates
+        // intervening commits without pinning a WAL transaction while idle.
         this.startupDraft = draft;
       } else reader.close();
     }

@@ -2226,3 +2226,43 @@ test.each(["entry", "receipt"])("startup ignores edits to an omitted %s until it
     expect(await run(true)).toEqual({ validations: 2, reads: kind === "entry" ? 79 : 78 });
   } finally { peer.close(); fixture.close(); }
 });
+
+test.each(["omitted", "new host", "buffered host removed"] as const)(
+  "startup advances across repeated deadlines and omitted writes (%s)", async mode => {
+  const fixture = await startupRegistryFixture(0);
+  const { db, filename, registry } = fixture;
+  const peer = new SqliteAgentRegistryStore(filename, { normalize: normalizeRegistry,
+    initialSnapshot: () => { throw new Error("expected an initialized registry"); } });
+  try {
+    const keys = db.query<{ row_key: string }, []>(
+      "SELECT row_key FROM registry_rows WHERE collection='entries' ORDER BY row_order").all().map(row => row.row_key);
+    const key = keys[0]!;
+    const { result: host } = peer.mutate(file => {
+      const saved = file.entries[key]!.structuredHost!;
+      delete file.entries[key]!.structuredHost;
+      return saved;
+    }, false);
+    let result: RegistryFile | undefined;
+    for (let attempt = 1; attempt <= 32; attempt++) {
+      const abort = new AbortController();
+      const deadline = new Error("slice expired");
+      try {
+        result = await registry.prepareReadOnlySnapshot(abort.signal, {
+          startup: { kinds: ["codex-app-server"] }, onSlice: () => abort.abort(deadline),
+        });
+        break;
+      } catch (error) { expect(error).toBe(deadline); }
+      if (mode !== "new host" || attempt <= 3) peer.mutate(file => {
+        file.entries[key]!.claimEpoch++;
+        if (mode === "new host" && attempt === 3) file.entries[key]!.structuredHost = host;
+        if (mode === "buffered host removed" && attempt === 1) delete file.entries[keys[14]!]!.structuredHost;
+      }, false);
+      expect(db.query("PRAGMA wal_checkpoint(TRUNCATE)").get()).toMatchObject({ busy: 0 });
+    }
+    expect(result).toBeDefined();
+    const expected = keys.filter((_, index) => (index !== 0 || mode === "new host")
+      && (index !== 14 || mode !== "buffered host removed"));
+    expect(Object.keys(result!.entries)).toEqual(expected);
+    expect(registryStartupSelectionUnchanged(result!)).toBe(true);
+  } finally { peer.close(); fixture.close(); }
+});
