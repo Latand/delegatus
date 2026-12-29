@@ -129,6 +129,11 @@ export const seatTickRetryGuardRef = (kind: string): string => `seat-tick-stuck-
     settings are a standing state rather than a stream of events. */
 export const SEAT_TICK_SETTINGS_REF = "seat-tick-settings";
 
+/** Read the marker against the timestamp of the row that carried the close. */
+export function monitorResolutionTime(task: { details?: string; updatedAt: string }): string | null {
+  return task.details?.split("\n").includes(`monitor-resolved-at: ${task.updatedAt}`) ? task.updatedAt : null;
+}
+
 /** The ref of the card that says one of the tick's evidence sources cannot be
     read at all (#1298). One per source, so an outage of the pull-request read
     is one card however long it lasts, and a different source would be its own. */

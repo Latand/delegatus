@@ -81,3 +81,42 @@ export class TestRunnerSlots {
     }
   }
 }
+
+const NESTED_FILE_WORKERS = 2;
+
+export const sharesPortableRunner = () => process.platform === "linux" && Number(process.env.LLV_PORTABLE_TEST_RUNNER_PID) > 0;
+
+/** Limit fixtures that run their own test runners or repeatedly launch Git
+ * and its hooks. Ordinary files can still use the remaining workers. */
+export const nestedWorkerLimit = (cap: number) => Math.min(NESTED_FILE_WORKERS, Math.floor(cap / nestedReservation(cap)));
+export function comparisonFileWorkers(files: readonly string[], ceiling: number, sharedPortable = false, runnerCap = ceiling): number {
+  const nested = files.filter(nestedComparisonFile).length;
+  if (nested && sharedPortable) return 1;
+  return Math.min(ceiling, files.length - nested + Math.min(nested, nestedWorkerLimit(runnerCap)));
+}
+
+/** Replay the comparator's path order and FIFO slot reservations. At caps from
+ * one to four only one worker can claim a nested file at a time. While it
+ * waits or runs, other workers can already queue ordinary files behind it. */
+export function comparisonWallTime(files: readonly string[], cap: number, duration: (file: string) => number, sharedPortable = false) {
+  const workers = Array<number>(comparisonFileWorkers(files, cap, sharedPortable)).fill(0);
+  const slots = Array<number>(cap).fill(0);
+  const ordinary: string[] = [], nested: string[] = [];
+  for (const file of [...files].sort()) (nestedComparisonFile(file) ? nested : ordinary).push(file);
+  let i = 0, j = 0, nestedUntil = 0, start = 0;
+  while (i < ordinary.length || j < nested.length) {
+    const ready = workers[0]!;
+    const useNested = i === ordinary.length
+      || (j < nested.length && nestedUntil <= ready && nested[j]! < ordinary[i]!);
+    const file = useNested ? nested[j++]! : ordinary[i++]!;
+    const width = useNested ? nestedReservation(cap) : 1;
+    // Reservations start in request order, once all requested slots are free.
+    start = Math.max(start, ready, slots[width - 1]!, useNested ? nestedUntil : 0);
+    const end = start + duration(file);
+    if (useNested) nestedUntil = end;
+    workers[0] = end;
+    workers.sort((a, b) => a - b);
+    slots.fill(end, 0, width).sort((a, b) => a - b);
+  }
+  return workers.at(-1) ?? 0;
+}

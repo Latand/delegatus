@@ -9,6 +9,10 @@ import { signalFixtureIdentity, stopFixtureProcess } from "../src/lib/testing/fi
 import { checkEnvironment } from "./gate-cache";
 import { isolatedEnvironment } from "./local-gate";
 import { withoutInheritedGate } from "../src/lib/testing/inheritedGateEnv";
+import { portableFixture } from "./owned-runner.integration.fixture";
+import { buildManifest, custodyClock, descriptorDigest, identitySchema, physical, writeEnvelope } from "../src/lib/recordedChecks/wire";
+import { cpuOwnerIdentity } from "../src/lib/runtime/signalSandboxContext";
+import { ownedTestCleanupRefusal } from "./touched-test-output";
 
 const guardian = path.join(import.meta.dir, "test-child-guardian.ts");
 async function until(check: () => boolean) {
@@ -45,7 +49,17 @@ test.each([true, false])("a portable guardian credits its runner's queue ledger 
   } finally { await stopFixtureProcess(monitor); fs.rmSync(dir, { recursive: true, force: true }); }
 }, 15_000);
 
-test.each([false, true])("an isolated portable check passes minute fifteen and enforces its own budget (expire: %s)", async expire => {
+// A bound kept in one long timer follows the fixture clock as well, so a
+// guardian that ignores the declared limit is seen at its own minute fifteen.
+const longTimers = `const timer = globalThis.setTimeout;
+    globalThis.setTimeout = Object.assign((run, delay, ...rest) => {
+      if (!(delay >= 60_000)) return timer(run, delay, ...rest);
+      const ends = Date.now() + delay;
+      const poll = setInterval(() => { if (Date.now() >= ends) { clearInterval(poll); run(...rest); } }, 20);
+      return poll;
+    }, timer);`;
+
+test.each([[false, true], [true, true], [false, false], [true, false]])("a portable check passes minute fifteen and enforces its declared limit (expire: %s, publication: %s)", async (expire, publication) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nested-guardian-"));
   const clock = path.join(dir, "clock"), preload = path.join(dir, "clock.ts");
   const start = Date.UTC(2030, 0, 1), minute = 60_000;
@@ -58,6 +72,7 @@ test.each([false, true])("an isolated portable check passes minute fifteen and e
   // supervisor write the same confirmation file but have independent timers.
   fs.writeFileSync(preload, `import fs from "node:fs"; import path from "node:path";
     Date.now = () => Number(fs.readFileSync(${JSON.stringify(clock)}, "utf8"));
+    ${longTimers}
     const entry = path.basename(process.argv[1] ?? "");
     const rename = fs.renameSync;
     fs.renameSync = (src, dst) => {
@@ -66,7 +81,7 @@ test.each([false, true])("an isolated portable check passes minute fifteen and e
       if (observed !== undefined) fs.writeFileSync(entry + "." + observed, "");
     };`);
   const env = isolatedEnvironment(dir, checkEnvironment(withoutInheritedGate({ ...process.env,
-    LLV_GATE_PUBLICATION_RECEIPT: "parent-only", LLV_GATE_PUSH_DEADLINE: String(start + 25 * minute),
+    LLV_GATE_PUBLICATION_RECEIPT: "parent-only", LLV_GATE_PUSH_DEADLINE: publication ? String(start + 25 * minute) : undefined,
     LLV_OWNED_RUN_TIMEOUT_MS: String(25 * minute),
     LLV_GATE_LOCK_DIR: path.join(dir, "pool"), LLV_CHECK_ADMISSION_FILE: path.join(dir, "checks.sqlite"),
     BUN_OPTIONS: "--preload=./clock.ts",
@@ -97,8 +112,100 @@ test.each([false, true])("an isolated portable check passes minute fifteen and e
     else fs.writeFileSync(path.join(dir, "finish"), "");
     await until(() => child.exitCode !== null);
     expect(await closed, diagnostic).toBe(expire ? 124 : 0);
+    expect(diagnostic.includes(`declared limit of ${25 * minute} ms reached`), diagnostic).toBe(expire);
   } finally { await stopFixtureProcess(child); fs.rmSync(dir, { recursive: true, force: true }); }
 }, 30_000);
+
+test.skipIf(process.platform !== "linux")("a portable test process keeps its children past minute fifteen of a longer declared limit", async () => {
+  const { root, env } = portableFixture("unreachable");
+  const clock = path.join(root, "clock"), start = Date.UTC(2030, 0, 1);
+  fs.writeFileSync(clock, String(start));
+  fs.writeFileSync(path.join(root, "clock.ts"), `import fs from "node:fs";
+    Date.now = () => Number(fs.readFileSync(${JSON.stringify(clock)}, "utf8"));
+    ${longTimers}`);
+  Object.assign(env, { BUN_OPTIONS: "--preload=./clock.ts", LLV_OWNED_RUN_TIMEOUT_MS: String(60 * 60_000),
+    LLV_CHECK_ADMISSION_FILE: path.join(root, "checks.sqlite") });
+  fs.writeFileSync(path.join(root, "example.test.ts"), `import { expect, test } from "bun:test";
+    import { spawn } from "node:child_process"; import fs from "node:fs";
+    test("holds its child", async () => {
+      const child = spawn("/bin/sleep", ["300"], { stdio: "ignore" });
+      const ended = new Promise(resolve => child.once("exit", resolve));
+      fs.writeFileSync(${JSON.stringify(clock + ".next")}, String(${start + 16 * 60_000}));
+      fs.renameSync(${JSON.stringify(clock + ".next")}, ${JSON.stringify(clock)});
+      // Many polls of every guardian above this test.
+      await Bun.sleep(1_500);
+      expect({ exit: child.exitCode, signal: child.signalCode }).toEqual({ exit: null, signal: null });
+      child.kill("SIGTERM"); await ended;
+    }, 20_000);`);
+  const run = spawn(process.execPath, ["test", "./example.test.ts"], { cwd: root, env, stdio: ["ignore", "ignore", "pipe"] });
+  let diagnostic = ""; run.stderr!.on("data", data => { diagnostic += String(data); });
+  const closed = new Promise<number | null>(resolve => run.once("close", resolve));
+  try { expect(await closed, diagnostic).toBe(0); }
+  finally { await stopFixtureProcess(run); fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
+// The limit is real time here. The detached child outlives its command's own
+// stop, so the guardian is what ends it; the bystander has the same argv.
+for (const outcome of ["finishes", "reaches the limit"] as const) test.skipIf(process.platform !== "linux")(`a portable command that ${outcome} under a short declared limit is reported as such and spares a bystander`, async () => {
+  const { root, env } = portableFixture("unreachable");
+  const record = path.join(root, "child.json"), limit = outcome === "finishes" ? 20_000 : 3_000;
+  env.LLV_OWNED_RUN_TIMEOUT_MS = String(limit);
+  const bystander = spawn("/bin/sleep", ["300"], { stdio: "ignore" });
+  const other = captureProcessIdentity(bystander.pid!);
+  const command = `import fs from "node:fs"; import { spawn } from "node:child_process";
+    import { captureProcessIdentity } from ${JSON.stringify(path.resolve(import.meta.dir, "../src/lib/processIdentity.ts"))};
+    const child = spawn("/bin/sleep", ["300"], { detached: true, stdio: "ignore" });
+    fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify(captureProcessIdentity(child.pid)));
+    if (${outcome === "finishes"}) { const ended = new Promise(resolve => child.once("exit", resolve)); child.kill("SIGKILL"); await ended; process.exit(0); }
+    child.unref(); setInterval(() => {}, 1_000);`;
+  const started = performance.now();
+  const run = spawn(process.execPath, [path.join(import.meta.dir, "owned-runner.ts"), "--portable", process.execPath, "-e", command], { env, stdio: ["ignore", "ignore", "pipe"] });
+  let diagnostic = ""; run.stderr!.on("data", data => { diagnostic += String(data); });
+  const closed = new Promise<number | null>(resolve => run.once("close", resolve));
+  try {
+    const code = await closed, elapsed = performance.now() - started;
+    const child = JSON.parse(fs.readFileSync(record, "utf8"));
+    expect(code, diagnostic).toBe(outcome === "finishes" ? 0 : 124);
+    if (outcome !== "finishes") expect(elapsed).toBeGreaterThanOrEqual(limit);
+    expect(diagnostic.includes(`declared limit of ${limit} ms reached`), diagnostic).toBe(outcome !== "finishes");
+    expect(diagnostic).not.toContain("surviving owned processes");
+    expect(processIdentityStatus(child)).toBe("dead");
+    expect(processIdentityStatus(other)).toBe("alive");
+  } finally {
+    await stopFixtureProcess(run); await stopFixtureProcess(bystander);
+    if (fs.existsSync(record)) signalFixtureIdentity(JSON.parse(fs.readFileSync(record, "utf8")), "SIGKILL");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+// The runner that should have ended the command is gone quiet: the guardian
+// ends the recorded child itself after its margin and names the limit.
+test.skipIf(process.platform !== "linux")("a guardian whose runner missed the limit ends only the recorded child and names the limit", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "guardian-limit-"));
+  const ledger = path.join(root, "children.jsonl"), clock = path.join(root, "clock"), preload = path.join(root, "clock.ts");
+  const start = Date.UTC(2030, 0, 1);
+  fs.writeFileSync(clock, String(start));
+  fs.writeFileSync(preload, `import fs from "node:fs"; Date.now = () => Number(fs.readFileSync(${JSON.stringify(clock)}, "utf8"));`);
+  const worker = spawn("/bin/sleep", ["300"], { stdio: "ignore" }), bystander = spawn("/bin/sleep", ["300"], { stdio: "ignore" });
+  const identity = captureProcessIdentity(worker.pid!), other = captureProcessIdentity(bystander.pid!);
+  fs.writeFileSync(ledger, JSON.stringify(identity) + "\n");
+  const monitor = spawn(process.execPath, ["--preload", preload, guardian, ledger, JSON.stringify(captureProcessIdentity(process.pid)), "2000"], { stdio: ["ignore", "pipe", "pipe"] });
+  let diagnostic = "", ready = false;
+  monitor.stderr!.on("data", value => { diagnostic += String(value); }); monitor.stdout!.on("data", () => { ready = true; });
+  const closed = new Promise<number | null>(resolve => monitor.once("close", resolve));
+  try {
+    await until(() => ready);
+    fs.writeFileSync(clock + ".next", String(start + 60_000)); fs.renameSync(clock + ".next", clock);
+    expect(await closed, diagnostic).toBe(1);
+    expect(diagnostic).toContain("declared limit of 2000 ms reached");
+    expect(diagnostic).not.toContain("surviving owned processes");
+    expect(processIdentityStatus(identity)).toBe("dead");
+    expect(processIdentityStatus(other)).toBe("alive");
+  } finally {
+    await stopFixtureProcess(monitor); await stopFixtureProcess(worker); await stopFixtureProcess(bystander);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 15_000);
 
 test.skipIf(process.platform !== "linux")("a restarted guardian replays the same ledger and owns its newly appended worker", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "guardian-replay-"));
@@ -270,3 +377,83 @@ fs.readFileSync = function(file, ...args) {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+/** Starts a real guardian over a ledger that already ends mid-line. `cut`
+ * bytes of the worker's record are written; the caller adds the rest. */
+async function halfWritten(cut: (line: string) => number, env: Record<string, string> = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "guardian-half-line-"));
+  const ledger = path.join(root, "children.jsonl");
+  const worker = spawn("/bin/sleep", ["300"], { stdio: "ignore" }), bystander = spawn("/bin/sleep", ["300"], { stdio: "ignore" });
+  const identity = captureProcessIdentity(worker.pid!), other = captureProcessIdentity(bystander.pid!);
+  const line = JSON.stringify(identity) + "\n";
+  fs.writeFileSync(ledger, line.slice(0, cut(line)));
+  const monitor = spawn(process.execPath, [guardian, ledger, JSON.stringify(captureProcessIdentity(process.pid))], { env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+  let diagnostic = "", ready = false;
+  monitor.stderr!.on("data", value => { diagnostic += String(value); }); monitor.stdout!.on("data", () => { ready = true; });
+  const closed = new Promise<number | null>(resolve => monitor.once("close", resolve));
+  return {
+    ledger, worker, identity, other, rest: line.slice(cut(line)),
+    /** The guardian has read the ledger once, or it is gone. */
+    passed: () => until(() => ready || monitor.exitCode !== null),
+    finish: async () => { fs.writeFileSync(`${ledger}.done`, "done"); const code = await closed; return { code, diagnostic }; },
+    release: async () => {
+      await stopFixtureProcess(monitor); await stopFixtureProcess(worker); await stopFixtureProcess(bystander);
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+const half = (line: string) => Math.floor(line.length / 2);
+
+for (const leaves of [true, false]) test.skipIf(process.platform !== "linux")(`a ledger line completed after the guardian read half of it is one record (its process ${leaves ? "has left" : "stays"})`, async () => {
+  const f = await halfWritten(half);
+  try {
+    await f.passed();
+    fs.appendFileSync(f.ledger, f.rest);
+    if (leaves) await stopFixtureProcess(f.worker);
+    const { code, diagnostic } = await f.finish();
+    expect(code, diagnostic).toBe(leaves ? 0 : 1);
+    expect(diagnostic).not.toContain("SyntaxError");
+    expect(diagnostic).not.toContain("unfinished line");
+    // Completing the line loses nothing: a real leftover is named and ended.
+    expect(diagnostic.includes(`surviving owned processes: ${f.identity.pid}`), diagnostic).toBe(!leaves);
+    expect(processIdentityStatus(f.identity)).toBe("dead");
+    expect(processIdentityStatus(f.other)).toBe("alive");
+  } finally { await f.release(); }
+}, 15_000);
+
+for (const [kind, cut] of [["half", half], ["its line break missing", (line: string) => line.length - 1], ["no pid yet", () => 5]] as const) test.skipIf(process.platform !== "linux")(`a ledger that still ends with an unfinished line after the tests is reported (${kind})`, async () => {
+  const f = await halfWritten(cut);
+  try {
+    await f.passed();
+    const { code, diagnostic } = await f.finish();
+    expect(code, diagnostic).toBe(1);
+    expect(diagnostic).not.toContain("SyntaxError");
+    const refusal = ownedTestCleanupRefusal(diagnostic.split("\n").filter(line => line.includes("unfinished line")).join("\n"));
+    expect(refusal, diagnostic).toContain(kind === "no pid yet" ? "no pid" : `pid ${f.identity.pid})`);
+    // Only a whole identity proves which process the run started. A pid alone
+    // could belong to anyone by now, so that process is named and left alone.
+    expect(processIdentityStatus(f.identity)).toBe(kind === "its line break missing" ? "dead" : "alive");
+    expect(processIdentityStatus(f.other)).toBe("alive");
+  } finally { await f.release(); }
+}, 15_000);
+
+for (const completed of [true, false]) test.skipIf(process.platform !== "linux")(`a recorded run ${completed ? "confirms" : "never confirms"} cleanup from a ledger whose last line was ${completed ? "completed" : "left unfinished"}`, async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "guardian-recorded-"));
+  fs.writeFileSync(path.join(directory, "source.ts"), "export {};\n");
+  const recorder = identitySchema.parse(cpuOwnerIdentity(process.pid));
+  const manifest = await buildManifest({ executionEnvironment: {}, cwd: directory, deadline: Date.now() + 600_000, executionMs: 600_000,
+    selection: ["source.ts"], configurationDigest: "a".repeat(64), roots: [{ directory, purpose: "evidence" }],
+    inputs: [{ root: directory, file: "source.ts" }], outputs: [{ root: directory, file: "result.txt" }], completion: { root: directory, file: "complete.json" } });
+  const immutable = { version: 1 as const, runId: "b".repeat(64), manifest, argv: ["bun", "test", "source.ts"], recorder,
+    directoryIdentity: physical(directory), startedAt: Date.now(), startedUptimeMs: custodyClock(), deadlineUptimeMs: manifest.deadlineUptimeMs };
+  writeEnvelope(path.join(directory, "descriptor.json"), { ...immutable, wrapper: null, descriptorDigest: descriptorDigest(immutable) });
+  const f = await halfWritten(half, { LLV_RECORDED_CHECK_DIRECTORY: directory, LLV_RECORDED_CHECK_ID: immutable.runId });
+  try {
+    await f.passed();
+    if (completed) { fs.appendFileSync(f.ledger, f.rest); await stopFixtureProcess(f.worker); }
+    const { code, diagnostic } = await f.finish();
+    expect(code, diagnostic).toBe(completed ? 0 : 1);
+    if (!completed) expect(diagnostic).toContain("ledger ends with an unfinished line");
+    expect(fs.existsSync(`${f.ledger}.cleanup.json`)).toBe(completed);
+  } finally { await f.release(); fs.rmSync(directory, { recursive: true, force: true }); }
+}, 15_000);

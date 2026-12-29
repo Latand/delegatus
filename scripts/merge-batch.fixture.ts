@@ -373,6 +373,21 @@ export function realBodyPrivacyRunner(results: { code: number; output: string }[
 export const realTests: CommandRunner = async (cwd, args, env) => args[2] === "bun" && args[3] === "test"
   ? commandRunner(cwd, args.slice(2), env) : successfulCommand(args);
 
+export function reorderedNamesakes(f: ReturnType<typeof fixture>, sharedFingerprint = false) {
+  const file = "namesakes.test.ts";
+  const first = "expect(ready).toBe(true)";
+  const second = sharedFingerprint ? first : "expect(!ready).toBe(false)";
+  const source = "import { test, expect } from 'bun:test';\nfunction first(value: boolean) {\n"
+    + "  let ready = false;\n  ready = value;\n"
+    + "\n".repeat(6) + `  test('shared invariant', () => ${first});\n}\n`
+    + "function second(value: boolean) {\n  let ready = false;\n  ready = value;\n"
+    + "\n".repeat(12) + `  test('shared invariant', () => ${second});\n}\n`
+    + "if (require('./order.js').reversed) { second(false); first(true); } else { first(false); second(true); }\n";
+  f.seed("order.js", "exports.reversed = false;\n");
+  f.seed(file, source);
+  return { file, source };
+}
+
 export const limitTest = (expected: number, extra = "") => "const { test, expect } = require('bun:test');\n"
   + `const { limit } = require('./limit.js');\ntest('limit', () => expect(limit).toBe(${expected}));\n// one\n// two\n// three\n${extra}`;
 

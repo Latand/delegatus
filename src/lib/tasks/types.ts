@@ -242,6 +242,9 @@ export interface BoardTask {
   status: TaskStatus;
   /** The named writer of the current status; absent when nobody named one. Local; never crosses. */
   statusBy?: TaskStatusBy;
+  /** Local evidence from the peer's winning schedule status. Its text may
+      lose a concurrent edit. A null time means the close was unmarked. */
+  linkedScheduleClose?: { statusStamp: string; updatedAt: string; resolvedAt: string | null };
   /** Cloud stages that started work here. Local; never crosses. */
   cloudStarts?: TaskCloudStart[];
   /** Local estimate and trusted attribution; never inferred from status. */

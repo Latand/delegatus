@@ -163,7 +163,7 @@ async function workspacePATCH(
         && registry.canonicalConversationId(seat.conversationId as `conversation_${string}`) === caller);
       if (isSeat) skipActor = { ...skipActor, role: "orchestrator", designatedSeat: true };
     }
-    const actor = body.action === "set-merge-hold"
+    const actor = body.action === "set-merge-hold" || body.action === "retry-merge"
       ? admission.actor.kind === "agent" || directOperatorActivityAuthority(req).ok ? admission.actor : null
       : body.action === "skip-stage" ? skipActor
       : body.action === "resolve-decision" || body.action === "retry-stage" || body.action === "continue-review" || body.action === "accept-head" || body.action === "override-stage"
