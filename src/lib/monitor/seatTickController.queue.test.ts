@@ -727,3 +727,97 @@ test("PR eligibility churn and a moved task snapshot share two repeats and reuse
   expect(rig.journal[2]?.detail).toContain("Seat alarm sources changed");
   expect({ attempts, reads }).toEqual({ attempts: 3, reads: 1 });
 });
+
+test("enabling wakes during reconciliation includes memory problems in the first wake", async () => {
+  const rig = harness({ state: OVERDUE, settings: offSettings() });
+  const sources = rig.deps.sources!;
+  let prepared = false;
+  sources.prepareRead = async () => { await turn(); prepared = true; };
+  sources.memoryProblems = () => prepared
+    ? [{ id: "memory-problem:fixture", label: "Review the pending project problem", actionable: true }] : [];
+  await reconcileSeatTick({ ...rig.deps, ...sweepPorts, maintenance: {
+    reconcile: async () => { sources.settings = project => defaultSeatTickSettings(project); return null; },
+    launchIfDue: async () => null,
+  } }, [PROJECT]);
+  expect(rig.sent).toHaveLength(1);
+  expect(rig.sent[0]!.text).toContain("Review the pending project problem");
+});
+
+test("disabling wakes during the retry's rule report spends the last repeat on current settings", async () => {
+  const rig = harness({ state: OVERDUE, pipelines: OPEN_LANE });
+  let attempts = 0;
+  const sources = rig.deps.sources!;
+  sources.prepareRead = async () => { if (attempts === 1) throw new StateSnapshotChangedError(); };
+  sources.recordRuleReports = async () => { await turn(); sources.settings = () => offSettings(); };
+  await reconcileSeatTick({ ...rig.deps, ...sweepPorts, workStarted: () => { attempts++; } }, [PROJECT]);
+  expect(rig.sent).toHaveLength(0);
+  expect(rig.journal.map(row => row.verdict)).toEqual(["error", "error", "quiet"]);
+  expect(attempts).toBe(3);
+});
+
+test("a second selected seat switching off yields to the waiting foreground check", async () => {
+  const rig = harness({ state: RECENT, turn: "busy" });
+  const sources = rig.deps.sources!;
+  const projects = ["gate", "switch-a", "switch-b", "waiting"];
+  const paused = new Set<string>();
+  let foreground: Promise<unknown> | undefined;
+  const started: string[] = [];
+  const deps = { ...rig.deps, ...sweepPorts, workStarted: (work: { project: string }) => started.push(work.project) };
+  sources.activeSeats = () => projects;
+  sources.settings = project => {
+    if (foreground && project.startsWith("switch-")) queueMicrotask(() => paused.add(project));
+    return paused.has(project) ? offSettings({ project }) : defaultSeatTickSettings(project);
+  };
+  sources.prepareRead = async () => {
+    if (!foreground) {
+      foreground = outsideSeatTickWork(() => reconcileSeatTick(deps, ["waiting"]));
+      await turn();
+    }
+  };
+  await reconcileSeatTick(deps, projects.slice(0, 3));
+  await foreground;
+  expect(started).toEqual(["gate", "switch-a", "waiting", "switch-b"]);
+  expect(rig.journal.map(row => row.project)).toEqual(started);
+});
+
+test("demotion at final admission fences both delivery guards and maintenance submission", async () => {
+  let owns = true;
+  const refused: string[] = [];
+  const rig = harness({ state: OVERDUE, pipelines: OPEN_LANE, deliverWith: async message => {
+    await turn();
+    owns = false;
+    for (const guard of [message.admissionGuard, message.recoveryAuthorityGuard]) {
+      try { guard!(); } catch (error) { refused.push((error as { code: string }).code); }
+    }
+    return { ok: false, outcome: "failed", admission: "refused", status: 409, error: "release replaced" };
+  } });
+  const ownsTraffic = () => owns;
+  await reconcileSeatTick({ ...rig.deps, ...sweepPorts, ownsTraffic }, [PROJECT]);
+  expect(refused).toEqual(["viewer-release-replaced", "viewer-release-replaced"]);
+
+  const { productionBoardMaintenanceController } = await import("@/lib/boardMaintenance/run");
+  const board = harness({ state: RECENT, turn: "busy", pipelines: OPEN_LANE });
+  const sources = board.deps.sources!;
+  const registry = sources.registry, pipelines = sources.pipelines;
+  sources.registry = () => Object.assign(registry(), { spawnReceiptForClientAttempt: () => null });
+  sources.pipelines = () => pipelines().map(lane => ({ ...lane, repoDir: "/fixtures/repository" }));
+  owns = true;
+  let launches = 0;
+  const maintenance = productionBoardMaintenanceController(sources, {
+    evidence: async () => { await turn(); owns = false; return []; },
+    launch: async () => {
+      launches++;
+      await turn();
+      owns = false;
+      return { status: 202, body: { launchId: "fixture-run", conversationId: "conversation_fixture_maintenance" } };
+    },
+  });
+  const deps = { ...board.deps, ...sweepPorts, maintenance, ownsTraffic };
+  await reconcileSeatTick(deps, [PROJECT]);
+  expect({ owns, launches }).toEqual({ owns: false, launches: 0 });
+  owns = true;
+  await reconcileSeatTick(deps, [PROJECT]);
+  expect(launches).toBe(1);
+  const { maintenanceRuns } = await import("@/lib/boardMaintenance/store");
+  expect(maintenanceRuns(PROJECT)[0]?.launchId).toBe("fixture-run");
+});

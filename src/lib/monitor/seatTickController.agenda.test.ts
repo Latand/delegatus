@@ -2543,3 +2543,24 @@ function wakeLimitWithReviews(text: string): number {
   const newLines = text.split("\n").filter(line => line.startsWith("Instructions to review:") || line.startsWith("Open decision forms: not read"));
   return 4_000 + newLines.reduce((size, line) => size + line.length + 2, 0);
 }
+
+test("a carried journal seal survives child accounting but a concurrent durable advance cancels collection", async () => {
+  const { gatherSeatTickInput } = await import("./seatTickSources");
+  const { StateSnapshotChangedError } = await import("@/lib/state/sqliteStateStore");
+  const rig = harness({ state: { ...OVERDUE, eventsThrough: null } });
+  const sources = rig.deps.sources!;
+  const journal = sources.lifecycleJournal;
+  sources.lifecycleJournal = () => ({ ...journal(), lastSeq: 13 });
+  const read = () => rig.deps.readState!(PROJECT);
+  const gather = (state: ReturnType<typeof read>) => gatherSeatTickInput(PROJECT, state, DEFAULT_SEAT_TICK_POLICY, sources);
+  const first = await gather(read());
+  expect(first.state.eventsThrough).toBe(13);
+  expect(read().eventsThrough).toBeNull();
+  const second = await gather(first.state);
+  expect(second.state.eventsThrough).toBe(13);
+  expect(second.state.accounting!.revision).toBeGreaterThan(first.state.accounting!.revision);
+  sources.prepareRead = async () => {
+    rig.deps.writeState!(PROJECT, { ...read(), eventsThrough: 13 });
+  };
+  await expect(gather(second.state)).rejects.toBeInstanceOf(StateSnapshotChangedError);
+});

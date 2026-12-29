@@ -33,7 +33,7 @@ import { maintenanceBrief, maintenanceCardText, maintenanceCardDetails, parseMai
 import { newestWorkAt, taskWorkEvidence, type TaskWorkEvidence, type WorkerEvidence } from "./evidence";
 
 export interface BoardMaintenanceController {
-  reconcile(project: string): Promise<string | null>;
+  reconcile(project: string, sweepIsCurrent?: () => boolean): Promise<string | null>;
   launchIfDue(input: SeatTickCheckInput): Promise<string | null>;
 }
 export interface MaintenanceObservation {
@@ -206,7 +206,7 @@ async function triageRun(run: MaintenanceRun, ports: BoardMaintenancePorts): Pro
   }
 }
 
-async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts): Promise<string> {
+async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts, sweepIsCurrent?: () => boolean): Promise<string> {
   if (deferMaintenanceAdmission(run, ports)) return "maintenance: held for the automatic update";
   // Recovered claims and launch replays obey the current switch too.
   const wakesEnabled = () => effectiveSeatTickSettings(ports.sources.settings(run.project), ports.sources.now(), SEAT_TICK_WAKE_INTERVAL_MS).enabled;
@@ -242,6 +242,9 @@ async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts): Pro
   scheduleHold = maintenanceScheduleHold(run, ports);
   if (scheduleHold) return scheduleHold;
   if (deferMaintenanceAdmission(run, ports)) return "maintenance: held for the automatic update";
+  // Keep the prepared claim for the successor. A submitted launch still
+  // records its receipt below, even if traffic moves while it is in flight.
+  if (sweepIsCurrent && !sweepIsCurrent()) return "maintenance: viewer release replaced";
   if (!run.launchedAt || run.admissionDeferred) {
     run = patchMaintenanceRun(run.runId, { launchedAt: new Date(ports.sources.now()).toISOString(), admissionDeferred: false })!;
   }
@@ -263,7 +266,7 @@ async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts): Pro
   patchMaintenanceRun(run.runId, { state: response.body.state === "starting" ? "launching" : "running", launchId: typeof response.body.launchId === "string" ? response.body.launchId : null, conversationId: typeof response.body.conversationId === "string" ? response.body.conversationId : null, transcriptPath: typeof response.body.path === "string" ? response.body.path : null });
   return `maintenance: launched ${run.runId}`;
 }
-export async function reconcileBoardMaintenance(project: string, ports: BoardMaintenancePorts): Promise<string | null> {
+export async function reconcileBoardMaintenance(project: string, ports: BoardMaintenancePorts, sweepIsCurrent?: () => boolean): Promise<string | null> {
   const id = readMaintenanceProject(project)?.currentRunId;
   let run = id ? readMaintenanceRun(id) : null;
   if (!run || !maintenanceRunIsLive(run)) return null;
@@ -271,9 +274,9 @@ export async function reconcileBoardMaintenance(project: string, ports: BoardMai
   if (run.state === "claimed") {
     if (!run.admissionDeferred && ports.sources.now() - Date.parse(run.claimedAt) > MAINTENANCE_LAUNCH_GRACE_MS) { settle(run, { state: "failed", failure: { kind: "launch-failed", detail: "claimed launch expired before dispatch" } }, ports); return "maintenance: launch expired"; }
     // A restarted controller never spends the same slot twice.
-    return launchRun(run, ports);
+    return launchRun(run, ports, sweepIsCurrent);
   }
-  if (run.state === "launching" && (!run.launchedAt || run.admissionDeferred)) return launchRun(run, ports);
+  if (run.state === "launching" && (!run.launchedAt || run.admissionDeferred)) return launchRun(run, ports, sweepIsCurrent);
   const observed = await (ports.observe ?? (r => observeMaintenanceRun(r, ports.sources)))(run);
   if (observed.conversationId) run = patchMaintenanceRun(run.runId, { conversationId: observed.conversationId, launchId: observed.launchId ?? run.launchId, transcriptPath: observed.path ?? run.transcriptPath })!;
   if (observed.state === "failed") settle(run, { state: "failed", failure: observed.failure ?? { kind: "launch-failed", detail: "launch failed" } }, ports);
@@ -285,7 +288,7 @@ export async function reconcileBoardMaintenance(project: string, ports: BoardMai
       settle(run, { state: failureKind ? "failed" : "succeeded", log: { ...run.log, ...parsed }, failure: failureKind ? { kind: failureKind, detail: (observed.finalText ?? "").slice(-300) || "The run cannot continue without an operator decision." } : null }, ports);
     }
   } else if (ports.sources.now() - Date.parse(run.launchedAt ?? run.claimedAt) > MAINTENANCE_RUN_TIMEOUT_MS) settle(run, { state: "failed", failure: { kind: "timed-out", detail: "maintenance turn exceeded 90 minutes" } }, ports);
-  else if (run.state === "launching" && !observed.conversationId && !run.conversationId) return launchRun(run, ports);
+  else if (run.state === "launching" && !observed.conversationId && !run.conversationId) return launchRun(run, ports, sweepIsCurrent);
   else return null;
   return `maintenance: settled ${run.runId}`;
 }
@@ -303,9 +306,9 @@ export async function launchBoardMaintenanceIfDue(input: SeatTickCheckInput, por
   const conversation = registry.conversation(input.seat.conversationId as `conversation_${string}`);
   const repoDir = repoDirForProject(input.project, ports.sources) ?? conversation?.generations.at(-1)?.launchProfile.cwd ?? null;
   const claim = claimMaintenanceRun({ project: input.project, now: ports.sources.now(), intervalHours: setting.intervalHours, seat: { seatEpoch: input.seat.seatEpoch, conversationId: input.seat.conversationId }, repoDir });
-  return claim.claimed ? launchRun(claim.run, ports) : null;
+  return claim.claimed ? launchRun(claim.run, ports, input.sweepIsCurrent) : null;
 }
 export function productionBoardMaintenanceController(sources: SeatTickSources, overrides: Omit<BoardMaintenancePorts, "sources"> = {}): BoardMaintenanceController {
   const ports = { sources, ...overrides };
-  return { reconcile: project => reconcileBoardMaintenance(project, ports), launchIfDue: input => launchBoardMaintenanceIfDue(input, ports) };
+  return { reconcile: (project, sweepIsCurrent) => reconcileBoardMaintenance(project, ports, sweepIsCurrent), launchIfDue: input => launchBoardMaintenanceIfDue(input, ports) };
 }

@@ -3681,16 +3681,15 @@ export async function gatherSeatTickDeployInput(project: string, state: SeatTick
   };
 }
 
-/** The inactive path skips the full evidence refresh. Its decision still
- * needs the same recipient and settings after yielding to the runtime. */
-export function assertInactiveSeatTickInput(input: SeatTickCheckInput, sources: SeatTickSources): void {
+/** A decision after an await still needs the same recipient and effective settings. */
+export function assertSeatTickInputCurrent(input: SeatTickCheckInput, sources: SeatTickSources): void {
   const { project, settings, seat } = input;
   const now = sources.now();
   const fresh = effectiveSeatTickSettings(sources.settings(project), now, SEAT_TICK_WAKE_INTERVAL_MS);
   const current = sources.seatFor(project).active;
   if ((current?.conversationId ?? null) !== (seat?.conversationId ?? null)
     || (seat && current?.seatEpoch !== seat.seatEpoch)
-    || fresh.enabled !== settings.enabled || fresh.updatedAt !== settings.updatedAt
+    || !isDeepStrictEqual(fresh, settings)
     || pendingAutonomyReports(fresh, now)[0]?.startedAt !== pendingAutonomyReports(settings, input.now)[0]?.startedAt) {
     throw new StateSnapshotChangedError();
   }
@@ -3726,7 +3725,7 @@ export async function inactiveSeatTickInput(project: string, state: SeatTickProj
     ...(seat ? {} : { seatEverHeld: sources.seatEverHeld?.(project) ?? true }),
     pipelines: [], tasks: [], events: [], ownLanes: [], pullRequests: [], pullRequestsUnavailable: null,
     children: [], childrenUnavailable: null, signals: [], changeFingerprint: state.checkFingerprint ?? "inactive" };
-  if (active?.conversationId && observeTurn) assertInactiveSeatTickInput(input, sources);
+  if (active?.conversationId && observeTurn) assertSeatTickInputCurrent(input, sources);
   return input;
 }
 
@@ -3738,7 +3737,6 @@ export async function gatherSeatTickInput(
 ): Promise<SeatTickCheckInput> {
   return withViewerOperation("seat-tick.check", () => performanceSpans.wait("seat-tick.check", async () => {
     if (isLegatusProject(project)) return gatherLegatusInput(project, state, policy, sources);
-    await sources.prepareRead?.();
     return gatherSeatTickInputWork(project, state, policy, sources);
   }));
 }
@@ -3757,14 +3755,19 @@ async function gatherSeatTickInputWork(
   policy: SeatTickPolicy,
   sources: SeatTickSources,
 ): Promise<SeatTickCheckInput> {
-  let canonicalProject = seatProjectResolver();
+  const canonical = seatProjectResolver()(project);
+  const accounting = state.accounting
+    ? guardedSeatTickPort(new SeatTickAccounting(state.accounting.filename, canonical), "accounting.sources") : undefined;
+  // A previous observation may carry a journal seal that has never been written.
+  const openingCursor = accounting?.readState().eventsThrough;
+  await sources.prepareRead?.();
   const now = sources.now();
-  const canonical = canonicalProject(project);
   const settings = effectiveSeatTickSettings(sources.settings(canonical), now, SEAT_TICK_WAKE_INTERVAL_MS);
   const seat = await seatInput(canonical, policy, sources);
 
   const catchUp = !!seatTickCatchUp({ state, now, settings, seat });
-  canonicalProject = seatProjectResolver();
+  let canonicalProject = seatProjectResolver();
+  if (canonicalProject(project) !== canonical) throw new StateSnapshotChangedError();
   const hotLanes = performanceSpans.sync("seat-tick.project", sources.pipelines);
   const hotTasks = sources.tasks();
   await prepareSeatTickProjection(sources, canonical, hotLanes, hotTasks);
@@ -3898,14 +3901,14 @@ async function gatherSeatTickInputWork(
   let scratch: ReturnType<typeof attemptTempSweepStatus> = null;
   try { scratch = sources.attemptTempSweep?.() ?? null; } catch { /* The other observations still go in the wake. */ }
   const machine = seatTickMachineLine(memory, sweep, scratch);
-  const persisted = state.accounting ? guardedSeatTickPort(new SeatTickAccounting(state.accounting.filename, canonical), "accounting.sources").readState() : undefined;
+  const persisted = accounting?.readState();
   // Child accounting advances the same revision as the project. Carry the
   // row that owns that revision, and repeat settlement if custody moved
   // during collection (including a late transport return on a retired wake).
   if (persisted && persisted.accounting?.revision !== state.accounting?.revision) {
     if (!isDeepStrictEqual(persisted.outstandingWake, state.outstandingWake)
       || !isDeepStrictEqual(persisted.retiredWakes, state.retiredWakes)
-      || persisted.lastWakeAt !== state.lastWakeAt || persisted.eventsThrough !== state.eventsThrough) {
+      || persisted.lastWakeAt !== state.lastWakeAt || persisted.eventsThrough !== openingCursor) {
       throw new StateSnapshotChangedError();
     }
     state = seatTickStateForEpoch(persisted, state.seatEpoch);

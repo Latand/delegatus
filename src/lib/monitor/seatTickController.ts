@@ -94,7 +94,7 @@ import {
   defaultSeatTickSources,
   gatherSeatTickInput,
   inactiveSeatTickInput,
-  assertInactiveSeatTickInput,
+  assertSeatTickInputCurrent,
   gatherSeatTickDeployInput,
   seatTickDeployPending,
   refreshSeatTickEvidence,
@@ -1640,7 +1640,7 @@ type SweepPreparation = { recovered?: SeatTickSources["prepareRead"] };
 type SweepAttempt = {
   preparation: SweepPreparation;
   retry: boolean;
-  inactive: () => void;
+  inactive: () => boolean;
   cut: () => void;
   assertCurrent: () => Promise<void>;
 };
@@ -2015,15 +2015,23 @@ async function check(
   dependencies: SeatTickControllerDependencies,
   appendRecord: typeof appendSeatTickRecord,
   sweep?: SweepAttempt,
-): Promise<SeatTickRunRecord> {
+): Promise<SeatTickRunRecord | null> {
   const sourcePorts = dependencies.sources ?? defaultSeatTickSources();
   let memoryProblemsReady = !sourcePorts.prepareRead && !sourcePorts.prepareMemoryProblems;
   const memoryProblems: NonNullable<SeatTickSources["memoryProblems"]> = (...args) =>
     memoryProblemsReady ? sourcePorts.memoryProblems?.(...args) ?? [] : [];
+  // Reconciliation can turn wakes on after the opening preparation was skipped.
+  // The full gather (including a refreshed outstanding wake) prepares it too.
+  const prepareRead = async () => {
+    if (sourcePorts.prepareRead) await sourcePorts.prepareRead();
+    else await sourcePorts.prepareMemoryProblems?.();
+    memoryProblemsReady = true;
+  };
   // Keep every other port live across awaits: refreshed settings and a seat
   // replacement must be visible to the same check's final dispatch guards.
   const sources = new Proxy(sourcePorts, {
-    get: (target, key, receiver) => key === "memoryProblems" ? memoryProblems : Reflect.get(target, key, receiver),
+    get: (target, key, receiver) => key === "memoryProblems" ? memoryProblems
+      : key === "prepareRead" ? prepareRead : Reflect.get(target, key, receiver),
   });
   const readState = dependencies.readState ?? readSeatTickState;
   const writeState = dependencies.writeState ?? writeSeatTickState;
@@ -2541,6 +2549,15 @@ async function check(
     return { epoch: pending.seatEpoch, late: !Number.isFinite(deadline) || sources.now() >= deadline };
   };
   const successorLaunching = () => successorLaunch()?.late === false;
+  // Delivery and maintenance can wait again after sweep admission. Their
+  // final guards are synchronous, so a pending probe cannot authorize work.
+  const trafficCurrent = () => {
+    assertSeatTickWork();
+    const owns = (dependencies.ownsTraffic ?? releaseOwnsTraffic)();
+    if (typeof owns === "boolean") return owns;
+    void owns.catch(() => {});
+    return false;
+  };
   const deliverWake: typeof deliverConversationMessage = async message => {
     const dispatchState = readState(canonical);
     const caller = dispatchCall.getStore();
@@ -2556,17 +2573,14 @@ async function check(
     };
     const admissionGuard = message.admissionGuard;
     const recoveryAuthorityGuard = message.recoveryAuthorityGuard;
-    message = { ...message,
-      admissionGuard: reconciled => { assertDispatch(); admissionGuard?.(reconciled); },
-      recoveryAuthorityGuard: () => { assertDispatch(); recoveryAuthorityGuard?.(); } };
     const activeSeat = sources.seatFor(canonical).active;
     const seat = activeSeat?.conversationId ? { ...activeSeat, conversationId: activeSeat.conversationId } : null;
     try {
-      message.admissionGuard?.();
-      if (dependencies.ownsTraffic) {
-        if (!await dependencies.ownsTraffic()) throw new DeliveryAdmissionRefusedError("viewer-release-replaced");
-        message.admissionGuard?.();
-      }
+      assertDispatch();
+      admissionGuard?.();
+      if (!await (dependencies.ownsTraffic ?? releaseOwnsTraffic)()) throw new DeliveryAdmissionRefusedError("viewer-release-replaced");
+      assertDispatch();
+      admissionGuard?.();
     }
     catch (error) {
       if (!(error instanceof DeliveryAdmissionRefusedError)) throw error;
@@ -2576,7 +2590,13 @@ async function check(
         dispatchStore.returnedDispatch(caller.clientMessageId, caller.token, true, undefined, error.code));
       return { ok: false, outcome: "failed", status: 409, error: error.message, code: error.code, admission: "refused" };
     }
-    const outcome = await deliver(message);
+    const assertCurrentDispatch = () => {
+      assertDispatch();
+      if (!trafficCurrent()) throw new DeliveryAdmissionRefusedError("viewer-release-replaced");
+    };
+    const outcome = await deliver({ ...message,
+      admissionGuard: reconciled => { assertCurrentDispatch(); admissionGuard?.(reconciled); },
+      recoveryAuthorityGuard: () => { assertCurrentDispatch(); recoveryAuthorityGuard?.(); } });
     if (!seat || seat.conversationId !== message.conversationId) return outcome;
     const at = new Date(sources.now()).toISOString();
     if (outcome.ok && outcome.spawned) {
@@ -2646,7 +2666,7 @@ async function check(
   const enabled = enabledSeat(canonical, sources);
   // A selected seat may have switched off during asynchronous admission.
   // Charge the slot where the check actually chooses its evidence path.
-  if (!enabled) sweep?.inactive();
+  if (!enabled && sweep && !sweep.inactive()) return null;
   const deployPending = enabled && await seatTickDeployPending(canonical, launch?.late || launchState.lateLaunchAlarm ? readState(canonical) : launchState, policy, sources);
   // Deploy settlement cannot wait for the global memory collection. Keep its
   // preparation alive and carry opening credit durably until it is ready.
@@ -2658,8 +2678,7 @@ async function check(
     try { void Promise.resolve(sources.prepareMemoryProblems()).then(() => { memoryProblemsReady = true; }, deferred); }
     catch (error) { deferred(error); }
   } else if (enabled && !deployPending) {
-    await sources.prepareRead?.();
-    memoryProblemsReady = true;
+    await prepareRead();
   }
   /* Each phase rebuilds the whole task state at least once; the event loop
      runs between them so one check is never one long block (#1987). The
@@ -3141,16 +3160,18 @@ async function check(
     const controller = dependencies[name];
     if (!controller) continue;
     if (sweep) await sweep.assertCurrent();
-    try { const detail = await controller.reconcile(canonical); if (detail) maintenanceDetails.push(detail); }
-    catch (error) { maintenanceDetails.push(`${name} reconcile: ${redactMonitorText(error instanceof Error ? error.message : "failed")}`); }
+    try {
+      const detail = await controller.reconcile(canonical, name === "maintenance" ? trafficCurrent : undefined);
+      if (detail) maintenanceDetails.push(detail);
+    } catch (error) { maintenanceDetails.push(`${name} reconcile: ${redactMonitorText(error instanceof Error ? error.message : "failed")}`); }
   }
   if (sweep) await sweep.assertCurrent();
   const inactive = priorityInput ? null : await inactiveSeatTickInput(canonical, settled, policy, sources);
-  if (inactive && enabled) sweep?.inactive();
+  if (inactive && enabled && sweep && !sweep.inactive()) return null;
   const gathered = priorityInput ?? inactive ?? await gatherSeatTickInput(canonical, settled, policy, sources);
   await yieldToRuntime();
   if (sweep) await sweep.assertCurrent();
-  if (inactive) assertInactiveSeatTickInput(inactive, sources);
+  if (inactive) assertSeatTickInputCurrent(inactive, sources);
   /* The gather's own row, not the one it was handed: a first check seals the
      event cursor at the journal head while reading it, and re-deriving the row
      from `settled` here would drop the seal and read the whole journal as
@@ -3160,14 +3181,10 @@ async function check(
   if (sweep && !inactive && !priorityInput) await sweep.assertCurrent();
   // Outcomes are visible even when the seat needs no wake or operator answer.
   if (!legatus && !priorityInput && !inactive) await sources.recordRuleReports?.(input.project, new Date(input.now).toISOString());
-  const assertRecipient = () => {
-    if (!sweep || !input.seat) return;
-    const active = sources.seatFor(canonical).active;
-    if (active?.conversationId !== input.seat.conversationId || active?.seatEpoch !== input.seat.seatEpoch)
-      throw new StateSnapshotChangedError();
-  };
-  if (sweep) await sweep.assertCurrent();
-  assertRecipient();
+  if (sweep) {
+    await sweep.assertCurrent();
+    assertSeatTickInputCurrent(input, sources);
+  }
   const authDetail = inactive && !input.state.authIncident && !input.state.authNoticesOwed?.length
     && !input.state.authTelegramOwed?.length && !input.state.authCardsOwed?.length ? null : await recoverSeatAuthentication(input, sources, readState, writeState, ensureCard, dependencies.seatAuth ?? {});
   /* The operator has the sign-in notice; Legatus learns here that the incident
@@ -3210,8 +3227,7 @@ async function check(
     input = withAgenda(refreshed);
   }
   if (sweep) await sweep.assertCurrent();
-  if (inactive) assertInactiveSeatTickInput(inactive, sources);
-  assertRecipient();
+  if (sweep || inactive) assertSeatTickInputCurrent(input, sources);
   const at = new Date(input.now).toISOString();
   const mcpHealth = input.seat && (!inactive || agendaDecision.verdict.kind === "wake") ? mcpHealthFor(input.seat, input.now) : null;
   if (input.seat && mcpHealth && (mcpHealth.status !== "untracked" || mcpHealth.transport === "http")) {
@@ -3393,7 +3409,7 @@ async function check(
       const sender = urgent && currentLegatusSeat(urgent.conversationId);
       if (urgent && sender) urgent.senderEpoch = sender.seatEpoch;
       const responseStart = await sources.wakeResponseStart?.(input.seat.conversationId);
-      assertRecipient();
+      if (sweep) assertSeatTickInputCurrent(input, sources);
       const wake = {
         clientMessageId, conversationId: input.seat.conversationId, seatEpoch: input.seat.seatEpoch,
         operationId: null, commit, text, preparedAt: at, ...(responseStart ? { responseStart } : {}),
@@ -3534,7 +3550,8 @@ async function check(
     if (!controller) continue;
     if (sweep) await sweep.assertCurrent();
     try {
-      const detail = (name === "release" || !activeDrain()) && await controller.launchIfDue(input);
+      const detail = (name === "release" || !activeDrain())
+        && await controller.launchIfDue(name === "maintenance" ? { ...input, sweepIsCurrent: trafficCurrent } : input);
       if (detail) maintenanceDetails.push(detail);
     } catch (error) { maintenanceDetails.push(`${name} launch: ${redactMonitorText(error instanceof Error ? error.message : "failed")}`); }
   }
@@ -3873,10 +3890,11 @@ type ActiveProjectCheck = { promise: Promise<SeatTickRunRecord | null>; work?: S
 type WaitingCheck = {
   enabled: (rosters: Map<SeatTickSources, Set<string>>) => boolean;
   inRound?: boolean | "catch-up";
+  waitedBehindInactive?: boolean;
   lastCheck?: number;
   readLastCheck: () => number;
   retries: number;
-  run: (inactive: () => void) => Promise<void>;
+  run: (admit: (phase: "start" | "inactive") => boolean) => Promise<void>;
 };
 
 /** Pick at admission, including callbacks arriving mid-sweep. A newly
@@ -3926,10 +3944,18 @@ function enqueueSeatCheck(check: WaitingCheck) {
         slice = performance.now();
       }
     }
-    next ??= oldest;
-    waiting.splice(waiting.indexOf(next), 1);
-    await next.run(() => {
-      for (const candidate of round) candidate.inRound = false;
+    const selected = next ?? oldest;
+    waiting.splice(waiting.indexOf(selected), 1);
+    await selected.run(phase => {
+      // Recheck a selection that may have switched off during admission.
+      // Charge only the actual inactive path, after provisional seat recovery.
+      const current = new Map<SeatTickSources, Set<string>>();
+      if (phase === "start" && (!next || !selected.waitedBehindInactive || selected.enabled(current))) return true;
+      const blocked = waiting.some(candidate => candidate.waitedBehindInactive && candidate.enabled(current));
+      if (blocked || phase === "inactive") for (const candidate of round) candidate.inRound = false;
+      if (blocked) return false;
+      if (phase === "inactive") for (const candidate of waiting) candidate.waitedBehindInactive = true;
+      return true;
     });
   })).catch(error => console.error("[seat tick] queue failed", error instanceof Error ? error.name : "unknown"));
 }
@@ -3978,19 +4004,24 @@ function checkSeatTickProject(
         return roster.has(project) && enabledSeat(project, sources);
       } catch { return false; }
     },
-    run: async inactive => {
+    run: async admit => {
       let record: SeatTickRunRecord | null = null;
-      let retry = false;
+      let retry = false, reselect = false;
       try {
         if (!await admitSeatSweep(dependencies, generation) || generation !== tickHost.__llvSeatTickGeneration
           || activeRestartGate(statePath("self-update", "auto-admission.json")) || activeDrain()) return;
+        if (!admit("start")) { reselect = true; return; }
         if (!waiting.retries) kickTurboWork(project, dependencies.turbo);
         let cut = false;
         record = await runSeatTickCheckWithJournal(project, { ...dependencies, workStarted: work => {
           entry.work = work;
           dependencies.workStarted?.(work);
         } }, journal, {
-          preparation, retry: waiting.retries > 0, inactive,
+          preparation, retry: waiting.retries > 0,
+          inactive: () => {
+            reselect = !admit("inactive");
+            return !reselect;
+          },
           cut: () => { cut = true; },
           assertCurrent: async () => {
             assertSeatTickWork();
@@ -4003,11 +4034,11 @@ function checkSeatTickProject(
       } catch (error) {
         console.error("[seat tick] check could not be journaled", error instanceof Error ? error.name : "unknown");
       } finally {
-        if (retry) {
-          // A fresh attempt also covers callbacks received during the cut.
+        if (retry || reselect) {
+          // Re-selection keeps this attempt and its original retry allowance.
           entry.work = undefined;
           entry.owed = false;
-          waiting.retries++;
+          if (retry) waiting.retries++;
           enqueueSeatCheck(waiting);
         } else {
           if (checks.get(project) === entry) checks.delete(project);
