@@ -191,9 +191,11 @@ compatibility raises the major version.
   collide ([#5583], [#5651], [#5660], [#5685], [#5707]).
 - **iPhone.** Interface sounds mix with music from other apps, voice settings can
   ask for the microphone, and prototype videos have sound ([#5634]).
-- **Phone conversations.** A conversation link skips the saved board and shows
-  the title while the messages load. Live updates no longer send you back to
-  the loading screen ([#5716]). **First request** in the conversation's menu
+- **Phone conversations.** A conversation link opens a loading screen.
+  The title appears as soon as the conversation is found, while messages
+  load. If the lookup takes longer than a second, the saved board appears
+  under an opening or retrying notice. Live updates no longer send you
+  back to the loading screen ([#5716]). **First request** in the conversation's menu
   opens the message a long history began with. The Memory page says **Paused**
   when picking is paused ([#5646]).
 - **Agents keep their tools.** A helper that failed to start no longer locks its
