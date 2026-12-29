@@ -7095,6 +7095,126 @@ test("issue 1071: a stage retry supersedes its queued predecessor even though it
 });
 
 
+describe.each(["claude", "codex"] as const)("%s first prompt admission", engine => {
+  test.each(["prompt timeout", "registry busy", "reservation only", "queued with lost reply"] as const)("replays after %s", async fault => {
+    const cwd = fs.mkdtempSync(path.join(sandbox, "first-prompt-"));
+    const sessionId = ["00000000", "0000", "4000", "8000", "000000000022"].join("-");
+    const artifactPath = engine === "claude" ? claudeTranscriptPath(cwd, sessionId, cwd) : path.join(cwd, sessionId + ".jsonl");
+    const open = () => new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: engine === "claude" ? "sqlite" : "off" });
+    let registry = open();
+    const journal = new RuntimeJournal(path.join(cwd, "runtime.sqlite"), { structuredHosts: true });
+    const client = runtimeClient(journal);
+    const host = new RoundTripHost(engine, artifactPath, sessionId, { materializeTranscript: false });
+    const prompt = "Deliver the original fixture task";
+    const now = () => Date.UTC(2035, 0, 1);
+    const begun = beginLegacySpawnFixture(registry, { engine, cwd, transport: "structured", accountId: "work" });
+    if (begun.kind !== "created") throw new Error("fixture admission failed");
+    const { launchId, conversationId } = begun.receipt;
+    const operationId = `spawn_message_${launchId}`;
+    let starts = 0;
+    let prepared = 0;
+    const admitted = fault === "reservation only" || fault === "queued with lost reply";
+    let sends = 0;
+    const command = client.command.bind(client);
+    const effects = client.effectBatch.bind(client);
+    // Keep an accepted operation queued until both controllers have inspected it.
+    if (admitted) client.effectBatch = async (...args) =>
+      (await effects(...args)).filter(effect => effect.payload.operationId !== operationId);
+    client.command = async (...args) => {
+      if (args[0].kind !== "send") return command(...args);
+      sends++;
+      if (fault === "reservation only") throw new RuntimeHostUnavailableError("runtime host request timed out");
+      const result = await command(...args);
+      if (fault === "queued with lost reply") throw new RuntimeHostUnavailableError("runtime host request timed out");
+      return result;
+    };
+    const hold = registry.holdDeliveryOffLoop.bind(registry);
+    const phases: string[] = [];
+    spyOn(registry, "holdDeliveryOffLoop").mockImplementationOnce(async (...args) => {
+      phases.push(stagedLaunchRecovery(registry.spawnReceipt(launchId))!.phase);
+      if (fault === "registry busy") return null;
+      const held = await hold(...args);
+      phases.push(stagedLaunchRecovery(registry.spawnReceipt(launchId))!.phase);
+      return held;
+    });
+    await bindStructuredDeliveryQueue([], { registry, client });
+    try {
+      const response = await spawnStructuredConversation({
+        engine, receipt: begun.receipt, registry, client, prompt,
+        preparePrompt: async () => {
+          expect(journal.readSession({ conversationId })?.host).toBe("hosted");
+          if (++prepared === 1 && fault === "prompt timeout") throw new RuntimeHostUnavailableError("runtime host request timed out");
+          return prompt;
+        },
+        spec: { engine, command: engine, cwd, windowName: "recovery" },
+        account: { engine, accountId: "work", kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } },
+      }, {
+        now,
+        startHost: async () => { starts++; return host; },
+        bindHost: async (store, key, running, owner, epoch) => {
+          const state = await running.health();
+          store.setStructuredHostClaimed(key, {
+            kind: engine === "claude" ? "claude-broker" : "codex-app-server", endpoint: state.endpoint,
+            process: captureProcessIdentity(process.pid),
+            eventCursor: state.eventCursor, protocolVersion: state.protocolVersion, writerClaimEpoch: epoch,
+            activeTurnRef: state.activeTurnRef, pendingAttention: state.pendingAttention, activeFlags: state.activeFlags,
+          }, "idle", owner, epoch);
+          host.setPersistenceFlush(async () => {});
+          return () => {};
+        },
+      });
+      expect(response).toMatchObject({ initialMessage: "queued", state: "path-pending" });
+      const restart = async () => {
+        (process as typeof process & { __llvStagedContinuations?: Map<string, unknown> }).__llvStagedContinuations?.delete(launchId);
+        registry = open();
+        await bindStructuredDeliveryQueue([{ key: { engine, sessionId }, host }], { registry, client });
+      };
+      if (admitted) {
+        expect(phases).toEqual(["unpublished", "uncertain"]);
+        expect(registry.deliveryAdmissionForKey(conversationId, `spawn_${launchId}`)).toMatchObject({
+          outcome: "admitted", state: "delivery-uncertain", operationId,
+        });
+        expect(journal.operationResult(operationId)?.receipt.status).toBe(fault === "reservation only" ? undefined : "queued");
+        const lookups = spyOn(client, "operationStatus");
+        for (const restarted of [false, true]) {
+          if (restarted) await restart();
+          lookups.mockClear();
+          const before = stagedLaunchRecovery(registry.spawnReceipt(launchId))!;
+          const replay = await recoverStagedStructuredLaunch(launchId, registry, client, { now: () => before.nextTryAt });
+          expect(lookups.mock.calls.map(args => args[0])).toContain(operationId);
+          expect(stagedLaunchRecovery(replay)).toMatchObject({ phase: "uncertain", reason: "runtime host request timed out" });
+          expect(sends).toBe(1);
+          expect(host.sent).toEqual([]);
+        }
+        client.effectBatch = effects;
+        await kickStructuredDeliveryQueue();
+        expect(host.sent).toHaveLength(fault === "reservation only" ? 0 : 1);
+        expect(sends).toBe(1);
+        expect(starts).toBe(1);
+        return;
+      }
+      expect(await client.operationStatus(operationId)).toBeNull();
+      expect(registry.deliveryAdmissionForKey(conversationId, `spawn_${launchId}`).outcome).toBe("not-executed");
+      expect(host.sent).toEqual([]);
+      if (fault === "registry busy") await restart();
+      const before = stagedLaunchRecovery(registry.spawnReceipt(launchId))!;
+      expect(before.nextTryAt).toBeLessThanOrEqual(now() + 2_000);
+      const replay = await recoverStagedStructuredLaunch(launchId, registry, client, { now: () => before.nextTryAt });
+      await kickStructuredDeliveryQueue();
+      expect({ phase: before.phase, reason: stagedLaunchRecovery(replay)?.reason, sent: host.sent })
+        .toMatchObject({ phase: "unpublished", sent: [{ id: operationId, text: prompt }] });
+      await recoverStagedStructuredLaunch(launchId, registry, client, { now: () => now() + 5_000 });
+      expect(host.sent).toHaveLength(1);
+      expect(sends).toBe(1);
+      expect(starts).toBe(1);
+      expect(host.releaseCount).toBe(0);
+    } finally {
+      await bindStructuredDeliveryQueue([]);
+      journal.close();
+    }
+  });
+});
+
 test.each(["healthy", "uncertain acknowledgement", "payload timeout", "missing project start link"] as const)("a recreated controller recovers durable identity without its continuation closure (%s)", async (fault) => {
   const id = crypto.randomUUID();
   const cwd = path.join(sandbox, `durable-staged-${id}`);

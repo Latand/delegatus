@@ -2972,7 +2972,7 @@ function spawnMessageOrigin(receipt: SpawnReceipt, registry: AgentRegistry): Mes
     ? registry.conversation(receipt.parentConversationId)?.agentRole : null);
 }
 
-async function defaultDeliverFirst(input: StructuredSpawnInput, artifactPath: string): Promise<void | "held"> {
+async function defaultDeliverFirst(input: StructuredSpawnInput, artifactPath: string): Promise<void | "reserved"> {
   if (!input.prompt.trim() && !input.imageRefs?.length) return;
   if (input.roleMemoryRevision) {
     const clientMessageId = `spawn_${input.receipt.launchId}`;
@@ -2992,14 +2992,14 @@ async function defaultDeliverFirst(input: StructuredSpawnInput, artifactPath: st
     launchId: input.receipt.launchId,
     text: input.prompt,
     imageRefs: input.imageRefs,
+    ...(input.firstMessageAdmissionGuard ? { admissionGuard: input.firstMessageAdmissionGuard } : {}),
+    ...(input.firstMessageAdmissionGuardAsync ? { admissionGuardAsync: input.firstMessageAdmissionGuardAsync } : {}),
     ...(input.roleMemoryRevision ? { roleMemoryRevision: input.roleMemoryRevision } : {}),
     ...(origin ? { origin } : {}),
   }, {
     client: () => input.client,
     registry: () => input.registry,
     enabled: () => true,
-    ...(input.firstMessageAdmissionGuard ? { admissionGuard: input.firstMessageAdmissionGuard } : {}),
-    ...(input.firstMessageAdmissionGuardAsync ? { admissionGuardAsync: input.firstMessageAdmissionGuardAsync } : {}),
     authorizeDispatch: input.authorize,
     authorizeBeforeWrite: projectStartSeatOperation(input.receipt.clientAttemptId) ? () => {
       input.firstMessageBeforeWrite?.();
@@ -3012,9 +3012,10 @@ async function defaultDeliverFirst(input: StructuredSpawnInput, artifactPath: st
     if (message === ROLE_MEMORY_CHANGED_MESSAGE) throw new RoleMemoryChanged();
     if (delivered?.status === 408) throw stagedLaunchDeadlineError();
     if (delivered?.transportUncertain) throw new StructuredInitialMessageTimeoutError(message);
+    if (delivered?.admission === "refused" && delivered.status === 503) throw Object.assign(new Error(message), { status: 503 });
     throw new Error(message);
   }
-  if (delivered.outcome === "held") return "held";
+  if (delivered.outcome === "held") return "reserved";
   if (delivered.outcome !== "delivered") {
     await waitForStructuredInitialMessage(input.client, delivered.operationId);
     await settleInitialMessageReservation(input.registry, input.receipt.launchId);
@@ -3278,7 +3279,7 @@ export async function writeStagedRecovery(registry: AgentRegistry, launchId: str
   return written;
 }
 export function isTransientStagedLaunchFailure(error: unknown): boolean {
-  if (isRuntimeHostTransportFailure(error)) return true;
+  if (isRuntimeHostTransportFailure(error) || isRegistryWriterBusyError(error)) return true;
   if (!(error instanceof Error)) return false;
   const code = (error as Error & { code?: string; status?: number }).code;
   if (["UNAUTHORIZED", "FORBIDDEN", "INVALID_REQUEST", "AUTH_REQUIRED", "ENOENT", "ECONNREFUSED"].includes(code ?? "")) return false;
@@ -3295,7 +3296,7 @@ type StagedContinuation = {
   pendingRelease?: { registry: AgentRegistry; owner: ProcessIdentity };
   owns: () => Promise<boolean>;
   publish: (eligible?: () => boolean) => Promise<void>;
-  deliver: (eligible?: () => boolean, deadlineExpired?: () => boolean, admissionDeadline?: number) => Promise<void | "held">;
+  deliver: (eligible?: () => boolean, deadlineExpired?: () => boolean, admissionDeadline?: number) => Promise<void | "held" | "reserved">;
 };
 const stagedStore = process as typeof process & {
   __llvStagedContinuations?: Map<string, StagedContinuation>;
@@ -3438,6 +3439,7 @@ export async function recoverStagedStructuredLaunch(
       recovery = { ...recovery, startedAt: now() };
     }
     let observedError = receipt.error;
+    let reservationError: string | undefined;
     const matches = (latest: SpawnReceipt | undefined, entry: AgentRegistryEntry | null | undefined) => {
       options.assertActive?.();
       return latest?.state === "path-pending" && latest.conversationId === receipt.conversationId
@@ -3449,6 +3451,13 @@ export async function recoverStagedStructuredLaunch(
     };
     const current = () => {
       const snapshot = registry.spawnRecoverySnapshot([launchId]);
+      // The reservation itself advances this exact check. Keep fencing every
+      // other change to the receipt and writer through the socket write.
+      if (reservationError && snapshot.receipts[launchId]?.error === reservationError) {
+        observedError = reservationError;
+        recovery = { ...recovery!, phase: "uncertain" };
+        reservationError = undefined;
+      }
       return matches(snapshot.receipts[launchId], receipt.key ? snapshot.entries[sessionKeyId(receipt.key)] : null);
     };
     const publicationDeadline = recovery.startedAt + (receipt.purpose === "resume-successor"
@@ -3489,7 +3498,8 @@ export async function recoverStagedStructuredLaunch(
       }
       // A successor can observe a message the old controller never recorded.
       // Its presence fences replacement even while its receipt is queued.
-      if (message && recovery.phase === "unpublished") {
+      if (recovery.phase === "unpublished" && (message
+        || registry.deliveryAdmissionForKey(receipt.conversationId, `spawn_${launchId}`).outcome === "admitted")) {
         recovery = { ...recovery, phase: "uncertain" };
         if (!await persist(recovery)) return read();
       }
@@ -3521,10 +3531,7 @@ export async function recoverStagedStructuredLaunch(
       }
       // A send that may have crossed the wire is lookup-only, even when a
       // successful lookup says absent. A delayed request may still arrive.
-      if (recovery.phase === "uncertain" || message) {
-        await persist({ ...recovery, reason: `original first-message lookup: ${message?.receipt.status ?? "absent; publication remains uncertain"}` });
-        return read();
-      }
+      if (recovery.phase === "uncertain" || message) return read();
       assertProactiveTaskExecution([...(receipt.failureReporting?.taskIds ?? []),
         ...proactiveConversationTaskIds([receipt.conversationId, receipt.parentConversationId], registry)], undefined, () => proactiveConversationContext(receipt.conversationId, registry, { id: receipt.accountId, engine: receipt.engine as "claude" | "codex", model: receipt.launchProfile.model }));
       if (!ownsHost || !host || !receipt.key || !receipt.artifactPath) throw new RuntimeHostUnavailableError("staged host is awaiting its original owner", "HOST_BUSY");
@@ -3552,18 +3559,10 @@ export async function recoverStagedStructuredLaunch(
       }, undefined, launchId);
       if ((continuation && !await continuation.owns()) || !canPublishOrDispatch()) return read();
       curatorAuthorize();
+      reservationError = STAGED_RECOVERY_PREFIX + JSON.stringify({ ...recovery, phase: "uncertain" });
       if (continuation) {
-        // Persist uncertainty immediately before dispatch. A crash at this
-        // boundary must never authorize a second first message.
-        recovery = { ...recovery, phase: "uncertain" };
-        if (!await persist(recovery) || !current()) return read();
-        curatorAuthorize();
-        if (!canPublishOrDispatch()) {
-          if (current()) await persist({ ...recovery, phase: "unpublished", reason: "publication budget expired before the first prompt" });
-          return read();
-        }
         const outcome = await continuation.deliver(canPublishOrDispatch, deadlineExpired, publicationDeadline);
-        if (current()) {
+        if (current() && outcome !== "reserved") {
           recovery = outcome === "held"
             ? { ...recovery, phase: "unpublished", reason: "first message held before dispatch" }
             : { ...recovery, phase: "delivered", reason: "first message delivered; transcript publication pending" };
@@ -3582,15 +3581,6 @@ export async function recoverStagedStructuredLaunch(
         if (!canPublishOrDispatch()) return read();
         curatorAuthorize();
         const origin = spawnMessageOrigin(receipt, registry);
-        // Payload lookup and validation cannot publish a message. Keep their
-        // failures retryable; uncertainty starts only at the dispatch boundary.
-        recovery = { ...recovery, phase: "uncertain" };
-        if (!await persist(recovery) || !current()) return read();
-        curatorAuthorize();
-        if (!canPublishOrDispatch()) {
-          if (current()) await persist({ ...recovery, phase: "unpublished", reason: "publication budget expired before the first prompt" });
-          return read();
-        }
         const result = await enqueueStructuredMessage({ path: receipt.artifactPath, conversationId: receipt.conversationId,
           clientMessageId: `spawn_${launchId}`, operationId: `spawn_message_${launchId}`, launchId, text: effect.prompt, imageRefs: images,
           ...(typeof roleMemoryRevision === "string" ? { roleMemoryRevision } : {}),
@@ -3621,9 +3611,6 @@ export async function recoverStagedStructuredLaunch(
           if (result?.transportUncertain) throw new StructuredInitialMessageTimeoutError(reason);
           if (result?.status === 503) throw Object.assign(new Error(reason), { status: 503 });
           throw new Error(reason);
-        }
-        if (result.outcome === "held" && current()) {
-          await persist({ ...recovery, phase: "unpublished", reason: "first message held before dispatch" });
         }
       }
       return read();
@@ -3663,7 +3650,11 @@ export async function recoverStagedStructuredLaunch(
         return failed.receipt ?? read();
       }
       if (!isTransientStagedLaunchFailure(error) && !(error instanceof StructuredInitialMessageTimeoutError)) return stop(stagedRecoveryFailureReason(error));
-      await persist({ ...recovery, reason: stagedRecoveryFailureReason(error) });
+      const reason = stagedRecoveryFailureReason(error);
+      if (recovery.reason !== reason) spawnDiagnosticErrorFor(receipt.clientAttemptId, "[spawn] staged recovery deferred", {
+        launchId, phase: recovery.phase, cause: reason,
+      });
+      await persist({ ...recovery, reason });
       return read();
     }
   };
@@ -4166,7 +4157,7 @@ export async function spawnStructuredConversation(
       deliver: typeof deliverFirst = deliverFirst,
       deadlineExpired: () => boolean = launchDeadlineExpired,
       admissionDeadline = publicationDeadline,
-    ): Promise<void | "held"> => {
+    ): Promise<void | "held" | "reserved"> => {
       await input.authorize?.();
       let deliveryInput = input;
       if (input.preparePrompt) {
@@ -4185,6 +4176,14 @@ export async function spawnStructuredConversation(
         await input.authorize?.();
         authorizeAdmission();
       };
+      // An injected sender has no registry reservation boundary of its own.
+      if (deliver !== defaultDeliverFirst) {
+        authorizeAdmission();
+        const staged = stagedLaunchRecovery(input.registry.spawnReceipt(operationId));
+        if (!staged || staged.phase !== "unpublished") throw stagedLaunchAuthorityLostError();
+        await writeStagedRecovery(input.registry, operationId, { ...staged, phase: "uncertain" });
+        authorizeAdmission();
+      }
       const authorizeDispatch = authorizeAdmissionAsync;
       return await deliver({ ...deliveryInput, authorize: authorizeDispatch,
         firstMessageAdmissionGuard: authorizeAdmission,
@@ -4213,9 +4212,7 @@ export async function spawnStructuredConversation(
     binding.unregister = await withinDurableSetup(publishAuthorized());
     forgetUnpublishedHost();
     if (!ownsLaunch()) throw new Error("staged launch was released before publication completed");
-    await writeStagedRecovery(input.registry, operationId, { ...recovery, phase: "uncertain", reason: "first-message acknowledgement pending" });
-    let initialMessage: void | "held";
-    let uncertainFirstMessage = false;
+    let initialMessage: void | "held" | "reserved";
     try {
       await input.authorize?.();
       initialMessage = await withinDurableSetup(continuation.deliver());
@@ -4231,12 +4228,17 @@ export async function spawnStructuredConversation(
          reporting `queued` forever (#1071). */
       const terminal = await terminalHostExitReason(host);
       if (terminal) throw new Error(terminal);
-      uncertainFirstMessage = true;
+      const reason = stagedRecoveryFailureReason(error);
+      spawnDiagnosticErrorFor(input.receipt.clientAttemptId, "[spawn] first message acknowledgement deferred", {
+        launchId: operationId, cause: reason,
+      });
       await markInitialMessageTimeout(input.registry, input.receipt.launchId, error);
-      initialMessage = "held";
+      const pending = stagedLaunchRecovery(input.registry.spawnReceipt(operationId));
+      if (pending) await writeStagedRecovery(input.registry, operationId, { ...pending, reason });
+      initialMessage = "reserved";
     }
-    if (initialMessage === "held") {
-      if (!uncertainFirstMessage) {
+    if (initialMessage === "held" || initialMessage === "reserved") {
+      if (initialMessage === "held") {
         await writeStagedRecovery(input.registry, operationId, { ...recovery, reason: "first message held before dispatch" });
         // The injected delivery seam reports the hold; recovery retries via
         // the real durable queue while refreshing the prompt and revision.
@@ -4391,7 +4393,11 @@ export async function spawnStructuredConversation(
         }
         const recovery = stagedLaunchRecovery(pending);
         if (host && key && recovery && !durableSetupTimedOut && isTransientStagedLaunchFailure(error)) {
-          await writeStagedRecovery(input.registry, operationId, { ...recovery, reason: stagedRecoveryFailureReason(error) });
+          const reason = stagedRecoveryFailureReason(error);
+          spawnDiagnosticErrorFor(pending?.clientAttemptId, "[spawn] staged launch deferred", {
+            launchId: operationId, phase: recovery.phase, cause: reason,
+          });
+          await writeStagedRecovery(input.registry, operationId, { ...recovery, reason });
           (await input.registry.deliveryWriteOrBusy({ label: "registry.releaseStructuredSpawnAdmissionOwner" }, input.registry.releaseStructuredSpawnAdmissionOwner.bind(input.registry, operationId, input.receipt.admissionOwner ?? processIdentity())));
           return { ok: true, target: null, path: null, launchId: operationId, memoryCap: pending?.memoryCap, conversationId: input.receipt.conversationId,
             launched: true, retrySafe: false, initialMessage: "queued", state: "path-pending", transport: "structured" };
