@@ -5,7 +5,7 @@
    migration sweep cancelled it as "upgrade-era" residue. These cases drive the
    real recovery up to the host start and require the send to end at once with
    a code that names what to do instead. */
-import crypto from "node:crypto";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,10 +16,14 @@ import { drainHeldDeliveries, reconcileMigrations } from "@/lib/accounts/migrati
 import { AgentRegistry } from "@/lib/agent/registry";
 import { buildPipeline, loadPipelines, pipelineIdentity, savePipelines } from "@/lib/pipelines/store";
 import type { PipelineAttemptState, PipelineStageAttempt } from "@/lib/pipelines/types";
+import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
+import { ownFixtureTree, stopFixtureTree } from "@/lib/testing/fixtureProcess";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import type { RuntimeHostClient } from "./client";
 import type { RuntimeSnapshot } from "./contracts";
 import { DeliveryProgressStore } from "./deliveryProgress";
+import { FakeEngineHost } from "./fixtures/fakeEngineHost";
+import { StructuredDeliveryQueue } from "./structuredDeliveryQueue";
 import { deliverHeldStructuredMessage, enqueueStructuredMessage } from "./structuredMessageDelivery";
 import { recoverDeadStructuredConversation } from "./structuredRecovery";
 
@@ -49,7 +53,7 @@ function stageConversation(options: { state?: PipelineAttemptState; stage?: bool
   const init = Bun.spawnSync(["git", "init", "-q", worktree]);
   if (init.exitCode !== 0) throw new Error(`git init failed: ${init.stderr.toString()}`);
   fs.writeFileSync(path.join(worktree, ".git", "delegatus-stage-owner"), "fixture");
-  const sessionId = crypto.randomUUID();
+  const sessionId = `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
   const artifactPath = path.join(directory, "sessions", `${sessionId}.jsonl`);
   const registry = new AgentRegistry(path.join(directory, "registry.json"));
   const profile = emptyLaunchProfile({ cwd: worktree, project: "fixture" });
@@ -114,7 +118,7 @@ function stageConversation(options: { state?: PipelineAttemptState; stage?: bool
   });
   const dependencies = { enabled: () => true, client: () => client, registry: () => registry, progress,
     kick: () => { kicks += 1; }, requestMigrationTick: () => {}, recover };
-  return { registry, conversation, generation, artifactPath, pipelineId, journal, progress, dependencies,
+  return { registry, conversation, generation, artifactPath, pipelineId, account, client, journal, progress, dependencies,
     spawns: () => spawns, commands: () => commands, kicks: () => kicks };
 }
 
@@ -146,6 +150,78 @@ for (const state of ["passed", "failed", "needs_decision", "skipped"] as const) 
       expect(f.registry.hostEntry({ engine: "codex", sessionId: f.generation.id })).toMatchObject({
         status: "dead", claimEpoch: 3 });
     } finally { f.journal.close(); f.registry.close(); }
+  });
+}
+
+const fixtureChild = () => ownFixtureTree(spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }));
+
+for (const scenario of ["settled busy", "settled idle", "running idle"] as const) {
+  test(`a send to a ${scenario} stage with a live orphaned host`, async () => {
+    const running = scenario === "running idle";
+    const f = stageConversation({ state: running ? "running" : "needs_decision" });
+    const engine = fixtureChild();
+    const viewer = fixtureChild();
+    try {
+      const owner = captureProcessIdentity(viewer.pid!);
+      await stopFixtureTree(viewer);
+      const identity = captureProcessIdentity(engine.pid!);
+      const key = { engine: "codex" as const, sessionId: f.generation.id };
+      const entry = f.registry.hostEntry(key)!;
+      const activeTurnRef = scenario === "settled busy" ? "in-flight" : null;
+      fs.mkdirSync(path.dirname(f.artifactPath), { recursive: true });
+      fs.writeFileSync(f.artifactPath, "");
+      f.registry.upsert({ ...entry, status: activeTurnRef ? "live" : "idle",
+        claimOwner: `structured-host:${JSON.stringify(owner)}`,
+        structuredHost: { ...entry.structuredHost!, process: identity, activeTurnRef } });
+      const before = f.registry.hostEntry(key);
+      setSystemTime(new Date("2026-11-16T23:14:30.000Z"));
+      if (!running) {
+        const result = await enqueueStructuredMessage({ path: f.artifactPath, conversationId: f.conversation.id,
+          clientMessageId: "settled-orphan", text: "follow up" }, f.dependencies);
+        expect(result).toMatchObject({ ok: false, outcome: "failed", status: 409, code: "stage_attempt_settled",
+          error: expect.stringContaining("stage attempt already settled (needs_decision)") });
+        expect(processIdentityStatus(identity)).toBe("alive");
+        expect(f.registry.hostEntry(key)).toEqual(before);
+        expect(fs.existsSync(`${f.registry.filename}.orphan-grace`)).toBe(false);
+        expect(f.spawns()).toBe(0);
+        expect(f.commands()).toBe(0);
+        expect(f.kicks()).toBe(0);
+        return;
+      }
+
+      const resumed = new FakeEngineHost();
+      let spawns = 0;
+      let status = "queued";
+      const operationId = "running-orphan";
+      const conversationId = f.conversation.id;
+      const admittedAt = new Date().toISOString();
+      const queue = new StructuredDeliveryQueue({
+        effects: async () => status === "queued" ? [{ id: "effect:running-orphan", kind: "runtime.send", eventSeq: 1,
+          payload: { operationId, conversationId, text: "continue", policy: "queue" } }] : [],
+        status: async () => ({ status, admittedAt }),
+        transition: async (_, next) => { status = next; },
+      }, () => spawns ? resumed : null, undefined, () => {}, async () => {
+        const result = await recoverDeadStructuredConversation({ path: f.artifactPath, conversationId, operationId, admittedAt }, {
+          registry: f.registry, client: f.client, transportAvailable: () => true, resolveAccount: () => f.account,
+          spawn: async input => {
+            spawns++;
+            return { ok: true, target: null, path: f.artifactPath, launchId: input.receipt.launchId, conversationId,
+              launched: true, retrySafe: false, initialMessage: "delivered", state: "settled" };
+          },
+        });
+        return result?.spawned === true;
+      });
+      await queue.drain();
+      expect(processIdentityStatus(identity)).toBe("dead");
+      expect(spawns).toBe(1);
+      expect(resumed.ledger.writes).toMatchObject([{ text: "continue" }]);
+    } finally {
+      setSystemTime();
+      await stopFixtureTree(viewer);
+      await stopFixtureTree(engine);
+      f.journal.close();
+      f.registry.close();
+    }
   });
 }
 
