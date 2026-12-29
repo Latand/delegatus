@@ -9,6 +9,7 @@ import { stateDir, statePath } from "@/lib/configDir";
 import { canonicalProject, projectAliasResolver, recordedProjectRemote, recordedProjectRemotes, scopedProjectAliasSnapshot } from "@/lib/projects/aliases";
 import { projectStoreSignature } from "@/lib/projects/persistence";
 import { WORKTREE_RECOVERY_COLLECTION } from "@/lib/projects/worktreeRecoveryStore";
+import { coalescedStateStamp } from "@/lib/state/stateStamp";
 import { readStateCollectionRevision } from "@/lib/state/sqliteStateStore";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 
@@ -203,6 +204,9 @@ export function sharedProjectSelection(): Pick<Sharing, "projects" | "digest"> &
   let sharing: Sharing;
   if (stamp !== null && held?.settings === settings && held.stamp === stamp) sharing = held.sharing;
   else {
+    // A peer may have committed since another reader primed this turn's
+    // stamp. Start the revision and document reads at the new observation.
+    coalescedStateStamp(file, { refresh: true });
     const sources = stamp === null ? null : JSON.stringify([projectStoreSignature("project-remotes.json", directory),
       projectStoreSignature("project-aliases.json", directory), readStateCollectionRevision(file, WORKTREE_RECOVERY_COLLECTION),
       databaseFileIdentity(file)]);
