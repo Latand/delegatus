@@ -53,12 +53,12 @@ export const BACKUP_BUDGET_BYTES = 2 * 1024 ** 3;
     Two: one generation is whole copies of every store, 9 GB on a measured
     installation, and a second copy covers a newest one that proves unreadable. */
 const PROTECTED_GENERATIONS = 2;
-/** The two large stores change all day, so every due pass copies them whole
-    (2.85 GB together on a measured installation). An hour bounds that write
-    volume; the loss bound for media corruption is the same hour. */
+const BACKUP_WORKER_TIMEOUT_MS = 15 * MINUTE;
+const BACKUP_TICK_MS = MINUTE;
 const LARGE_STORE_BACKUP_INTERVAL_MS = HOUR;
-/** The newest tier of the tiered retention: three hours at full cadence, which
-    ends before the four-hour tier begins. */
+// Leave a whole worker deadline, the next timer tick and one minute of
+// scheduling headroom before the last proven copy turns an hour old.
+const REFRESH_AFTER = HOUR - BACKUP_WORKER_TIMEOUT_MS - 2 * BACKUP_TICK_MS;
 const TIERED_NEWEST_GENERATIONS = 3;
 const INCIDENT_VISIBLE_MS = 7 * DAY;
 const INCIDENT_RECORD_CAP = 50;
@@ -939,7 +939,7 @@ function prepareBackup(database: StateDatabase, options: BackupOptions): BackupO
   if (!database.backup) return { state: "disabled" };
   if (!exists(database.filename)) return { state: "absent" };
   const now = options.now ?? new Date();
-  const newest = listBackups(options.backupDirectory, database.name)[0];
+  const newest = latestCopy(options.backupDirectory, database.name, now);
   if (newest && now.getTime() - newest.at < database.backup.intervalMs) return { state: "not-due" };
   const revision = readRevision(database);
   if (options.lastRevision && options.lastRevision === revision) return { state: "unchanged", revision };
@@ -1111,7 +1111,7 @@ export function pruneBackups(
   const kept: { backup: BackupFile; evictable: boolean }[] = [];
   for (const database of databases) {
     if (!database.backup) continue;
-    const backups = listBackups(backupDirectory, database.name);
+    const backups = listBackups(backupDirectory, database.name).filter(copy => copy.at <= now);
     const keep = retained(backups, database.backup.retention, now);
     backups.forEach((backup, index) => {
       if (!keep.has(backup)) remove(backup);
@@ -1238,8 +1238,41 @@ export function removeDeadStateFiles(directory: string): string[] {
 
 type BackupPassOptions = { now?: Date; freeBytes?: (directory: string) => number | null; budgetBytes?: number };
 
-/** One backup pass over every database, then retention. `lastRevisions`
-    carries what this process last copied, so an unchanged database is skipped. */
+/** The outside job publishes a local success marker for both large
+ * databases. Its mtime is the snapshot time. An absent, future, stale or
+ * unreadable marker never extends the local deadline. */
+function recentOutsideCopy(directory: string, now: Date): boolean {
+  try {
+    const file = path.join(directory, "state-backup-settings.json");
+    const settings = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!settings?.isFile() || settings.size > 4096) return false;
+    const marker = JSON.parse(fs.readFileSync(file, "utf8"))?.offsiteCopyMarker;
+    if (typeof marker !== "string" || !path.isAbsolute(marker)) return false;
+    const stat = fs.lstatSync(marker);
+    if (!stat.isFile()) return false;
+    fs.accessSync(marker, fs.constants.R_OK);
+    const age = now.getTime() - stat.mtimeMs;
+    return age >= 0 && age < REFRESH_AFTER;
+  } catch { return false; }
+}
+
+/** Only scheduled copies may use outside coverage. Startup migrations
+ * still request their own immediate, checked local snapshots. */
+function scheduledDatabases(directory: string, now: Date): StateDatabase[] {
+  const databases = stateDatabases(directory);
+  const intervalMs = recentOutsideCopy(directory, now) ? 6 * HOUR : REFRESH_AFTER;
+  for (const database of databases) {
+    if (database.backup?.retention.kind === "tiered") database.backup.intervalMs = intervalMs;
+  }
+  return databases;
+}
+
+function latestCopy(directory: string, database: string, now: Date): BackupFile | undefined {
+  return listBackups(directory, database).find(copy => copy.at <= now.getTime() && copy.bytes > 0);
+}
+
+/** One backup pass over every database, then retention. The two large
+ * stores need a fresh copy even when a revision counter repeats. */
 export async function runBackupPass(
   stateDirectory: string,
   lastRevisions: Map<string, string>,
@@ -1256,7 +1289,7 @@ export async function runBackupPass(
       : !exists(database.filename) ? { state: "absent" } : { state: "failed", detail: errorText(error) }]));
   }
   try {
-    return await takeBackups(stateDirectory, backupDirectory, databases, lastRevisions, options);
+    return await takeBackups(stateDirectory, backupDirectory, scheduledDatabases(stateDirectory, options.now ?? new Date()), lastRevisions, options);
   } finally { lock.close(); }
 }
 
@@ -1281,7 +1314,7 @@ async function takeBackups(
         backupDirectory,
         ...(options.now ? { now: options.now } : {}),
         ...(options.freeBytes ? { freeBytes: options.freeBytes } : {}),
-        lastRevision: lastRevisions.get(database.name) ?? null,
+        lastRevision: database.backup?.retention.kind === "tiered" ? null : lastRevisions.get(database.name) ?? null,
       });
       if (plan.state === "ready") {
         const fd = fs.openSync(plan.partial, "wx", 0o600);
@@ -1330,16 +1363,15 @@ async function takeBackups(
   return outcomes;
 }
 
-/** The databases due for a copy that changed since this process last copied
-    them. This is the cheap part of a pass (a directory listing and one
-    revision query each), so the Viewer runs it on its own thread and starts
-    the backup worker only when something needs copying. */
+/** Cheap Viewer preflight. The worker repeats the schedule check with a
+ * fresh observation under its pass lock, including after a restart. */
 export function backupsDue(stateDirectory: string, lastRevisions: ReadonlyMap<string, string>, now = new Date()): string[] {
   const backupDirectory = path.join(stateDirectory, BACKUP_DIRECTORY);
-  return stateDatabases(stateDirectory).filter((database) => {
+  return scheduledDatabases(stateDirectory, now).filter((database) => {
     if (!database.backup || !exists(database.filename)) return false;
-    const newest = listBackups(backupDirectory, database.name)[0];
+    const newest = latestCopy(backupDirectory, database.name, now);
     if (newest && now.getTime() - newest.at < database.backup.intervalMs) return false;
+    if (database.backup.retention.kind === "tiered") return true;
     const last = lastRevisions.get(database.name);
     return !last || last !== readRevision(database);
   }).map((database) => database.name);
@@ -1378,8 +1410,6 @@ export async function answerBackupWorkerRequest(request: BackupWorkerRequest, on
   const outcomes = await runBackupPass(request.stateDirectory, new Map(request.lastRevisions));
   return { outcomes: [...outcomes] };
 }
-
-const BACKUP_WORKER_TIMEOUT_MS = 15 * MINUTE;
 
 class DurabilityWorkerTimeoutError extends Error {}
 
@@ -1667,8 +1697,6 @@ interface DurabilityTimerStore {
   __llvStateDurabilityTimer?: ReturnType<typeof setInterval>;
 }
 
-const BACKUP_TICK_MS = MINUTE;
-
 /**
  * After activation: sweep dead files, raise the board card for each fallback,
  * and arm the backup timer. The timer belongs to the release that owns
@@ -1699,7 +1727,7 @@ export function startStateDurability(options: {
   const lastRevisions = new Map<string, string>();
   const runPass = options.runPass ?? runBackupPassInWorker;
   let running = false;
-  const timer = setInterval(() => {
+  const tick = () => {
     if (!options.ownsTraffic()) {
       clearInterval(timer);
       if (store.__llvStateDurabilityTimer === timer) delete store.__llvStateDurabilityTimer;
@@ -1718,9 +1746,11 @@ export function startStateDurability(options: {
     void runPass(options.stateDirectory, lastRevisions)
       .catch((error: unknown) => console.error(`[state durability] backup pass failed: ${errorText(error)}`))
       .finally(() => { running = false; });
-  }, options.tickMs ?? BACKUP_TICK_MS);
+  };
+  const timer = setInterval(tick, options.tickMs ?? BACKUP_TICK_MS);
   timer.unref?.();
   store.__llvStateDurabilityTimer = timer;
+  if (options.ownsTraffic()) tick();
   return {
     stop() {
       clearInterval(timer);

@@ -1432,3 +1432,50 @@ test.each(["copy", "wal-copy", "wal-stat", "validation", "validation-unrecorded"
   } finally { live.close(); }
   expect(fs.readFileSync(asidePath)).toEqual(original);
 }, 60_000);
+
+test("outside success covers both stores until the hourly reserve, even across a worker restart", async () => {
+  const directory = sandbox();
+  const names = ["state.sqlite", "agent-registry.sqlite"];
+  for (const name of names) {
+    const db = new Database(path.join(directory, name), { create: true });
+    try { db.exec("CREATE TABLE state_collections(revision); INSERT INTO state_collections VALUES(1)"); }
+    finally { db.close(); }
+  }
+  const start = Date.parse("2026-09-19T10:00:00Z");
+  const at = (minute: number) => new Date(start + minute * 60_000);
+  const marker = path.join(directory, "success");
+  const settings = path.join(directory, "state-backup-settings.json");
+  const revisions = new Map<string, string>();
+  const due = (minute: number) => backupsDue(directory, revisions, at(minute));
+  fs.writeFileSync(settings, JSON.stringify({ offsiteCopyMarker: marker }));
+  fs.writeFileSync(marker, "");
+  fs.utimesSync(marker, at(0), at(0));
+  expect(due(0)).toEqual(names);
+  await runBackupPass(directory, revisions, { now: at(0) });
+  expect(due(42)).toEqual([]);
+  expect(due(43)).toEqual(names);
+  fs.utimesSync(marker, at(60), at(60));
+  expect(due(59)).toEqual(names); // Future marker.
+  expect(due(60)).toEqual([]);
+  const restarted = (minute: number) => {
+    const child = Bun.spawnSync([process.execPath, "-e", `
+      import { runBackupPass } from "./src/lib/state/durability";
+      const result = await runBackupPass(process.env.LLV_STATE_DIR, new Map(), { now: new Date(${+at(minute)}) });
+      console.log(JSON.stringify([...result.values()].slice(0, 2).map(row => row.state)));
+    `], { env: { ...process.env, LLV_STATE_DIR: directory }, stdout: "pipe", stderr: "pipe" });
+    if (child.exitCode) throw new Error(child.stderr.toString());
+    return JSON.parse(child.stdout.toString());
+  };
+  expect(restarted(102)).toEqual(["not-due", "not-due"]);
+  // A failed outside job leaves the last success untouched.
+  expect(restarted(103)).toEqual(["taken", "taken"]);
+  expect(due(104)).toEqual([]);
+  fs.utimesSync(marker, at(462), at(462));
+  expect(due(462)).toEqual([]);
+  expect(due(463)).toEqual(names);
+  fs.unlinkSync(marker);
+  expect(due(462)).toEqual(names);
+  fs.writeFileSync(settings, "{");
+  expect(due(462)).toEqual(names);
+  expect(due(-1)).toEqual(names);
+});
