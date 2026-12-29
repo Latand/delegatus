@@ -174,9 +174,13 @@ export async function pipelineRetirementReader(
     const evidence = slot.value!;
     const standing = (target: RetirementTarget, sweep: boolean, recovery?: RuntimeProviderRecoveryRef): PipelineRetirementStanding => withViewerOperation("pipelines.retirement-check", () => performanceSpans.sync("controller.ownership", () => {
       if (sweep ? target.conversations.some(recordedHostHeld) : recorded(target)) return "held";
-      if (statePath("state.sqlite") !== filename || (sweep
-        ? evidence.version !== pipelineVersion(filename)
-        : evidence.version !== version || databaseVersion !== stateEvidenceVersion(filename))) throw new Error("pipeline retirement evidence changed");
+      // Retirement can cross unrelated state commits while acquiring the
+      // journal claim. On a changed database, check the pipeline clocks and
+      // store identity again. Unindexed stores retain the full write fence.
+      if (statePath("state.sqlite") !== filename || evidence.version !== version
+        || ((sweep || databaseVersion !== stateEvidenceVersion(filename)) && evidence.version !== pipelineVersion(filename))) {
+        throw new Error("pipeline retirement evidence changed");
+      }
       // The caller supplies every alias of this conversation. A release through
       // one alias also ends source custody through another; path custody is
       // independent and publication or an operational claim always survives.

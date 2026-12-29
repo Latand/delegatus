@@ -1574,3 +1574,98 @@ test("a message a failed account switch withdrew is not counted as unconfirmed",
     expect(f.host.ledger.writes).toEqual([]);
   } finally { await f.cleanup(); }
 });
+
+test.each(["pending", "timeout", "binding", "new message", "running", "replacement"] as const)(
+  "a startup retirement uses one conditional stop and checks the recorded process (%s)", async scenario => {
+    const { Database } = await import("bun:sqlite");
+    const { savePipelines } = await import("@/lib/pipelines/store");
+    const { processIdentityStatus } = await import("@/lib/processIdentity");
+    const status = await import("./startupStatus");
+    const { setHandoffQueueForTests } = await import("./handoffQueueStore");
+    setHandoffQueueForTests(null);
+    const f = migrationDeliveryFixture();
+    const previous = process.env.LLV_STATE_DIR;
+    process.env.LLV_STATE_DIR = path.join(f.root, "state");
+    savePipelines([]);
+    const db = new Database(statePath("state.sqlite"));
+    db.exec("CREATE TABLE fixture_writes(n INTEGER)");
+    const child = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 60000)"], { stdout: "ignore", stderr: "ignore" });
+    try {
+      const identity = captureProcessIdentity(child.pid)!;
+      const entry = f.registry.hostEntry(f.key)!;
+      const bindProcess = () => f.registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, process: identity } });
+      if (scenario !== "binding") bindProcess();
+      const conversationId = f.conversation.id;
+      const publish = (turn: "idle" | "running") => f.journal.append({
+        scope: { type: "session", id: conversationId }, kind: "session-status",
+        payload: { conversationId, sessionKey: f.key, hostKind: "codex-app-server", host: "hosted", turn,
+          writerClaim: "fixture:1", activeTurnId: turn === "idle" ? null : "new-turn", provenance: "structured",
+          artifactPath: entry.artifactPath, capabilities: { steer: true, structuredAttention: true } },
+      });
+      publish("idle");
+      const operationId = "retire-finished";
+      let claims = 0, checks = 0;
+      const settled = Promise.withResolvers<void>();
+      const client: RuntimeHostClient = {
+        ...f.client, readSession: async id => f.journal.readSession(id),
+        operationStatus: async id => {
+          const result = f.journal.operationResult(id);
+          if (id === operationId && result?.receipt.status === "delivering") {
+            checks++;
+            db.exec("INSERT INTO fixture_writes VALUES(1)");
+            if (checks === 2 && scenario === "new message") f.registry.holdDelivery(conversationId, "wait", "incoming");
+            if (checks === 2 && scenario === "replacement") f.registry.upsert({
+              ...entry, claimEpoch: 2, structuredHost: { ...entry.structuredHost!, writerClaimEpoch: 2, process: identity },
+            });
+          }
+          return result;
+        },
+        transitionOperation: async (id, state, details, options) => {
+          if (id === operationId && state === "delivering") {
+            claims++;
+            if (scenario === "running") publish("running");
+          }
+          const result = f.journal.transitionOperation(id, state, details, options);
+          if (id === operationId && state === "delivered") settled.resolve();
+          return result;
+        },
+      };
+      status.markStructuredHostStartupRetryStarted();
+      await bindStructuredDeliveryQueue([], { registry: f.registry, client, deferStartupWork: true,
+        watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0 });
+      if (scenario === "timeout") status.markStructuredHostStartupFailed("timeout", {
+        deadline: "timeout", hostKey: null, nextRetryAt: "2030-01-01T00:00:00.000Z",
+      });
+      const session = f.journal.readSession({ conversationId })!;
+      const command = { kind: "kill" as const, operationId, conversationId, idempotencyKey: operationId, sessionKey: f.key,
+        onlyIfIdle: { revision: session.revision, writerClaim: session.writerClaim! } };
+      expect(f.journal.executeOperation(command).receipt.status).toBe("queued");
+      await kickStructuredDeliveryQueue();
+      await kickStructuredDeliveryQueue();
+      if (scenario === "binding") {
+        expect(claims).toBe(0);
+        expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+        bindProcess();
+        const { allowStructuredStartupRecovery } = await import("./structuredDeliveryController");
+        allowStructuredStartupRecovery(f.registry);
+        await settled.promise;
+        await kickStructuredDeliveryQueue();
+      }
+      const stopped = scenario === "pending" || scenario === "timeout" || scenario === "binding";
+      expect(f.journal.operationResult(operationId)?.receipt.status).toBe(stopped ? "delivered" : "failed");
+      expect(claims).toBe(1);
+      if (scenario !== "running") expect(checks).toBeGreaterThanOrEqual(2);
+      expect(processIdentityStatus(identity)).toBe(stopped ? "dead" : "alive");
+      if (stopped) expect(f.registry.hostEntry(f.key)?.status).toBe("dead");
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await child.exited;
+      db.close();
+      setHandoffQueueForTests(null);
+      status.markStructuredHostStartupReady();
+      await f.cleanup();
+      if (previous === undefined) delete process.env.LLV_STATE_DIR;
+      else process.env.LLV_STATE_DIR = previous;
+    }
+  },
+);

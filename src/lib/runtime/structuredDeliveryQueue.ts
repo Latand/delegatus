@@ -108,6 +108,7 @@ export interface StructuredDeliveryQueuePort {
   nativeQueueReconcile?(): Promise<void>;
   /** Preflight only. The final dispatch guard still checks after the journal write. */
   checkStartupRecipient?(conversationId: string, operationId: string): void;
+  awaitingStartupProcess?(key: NonNullable<ControlEffect["sessionKey"]>, fence: import("./contracts").RuntimeIdleKillFence): boolean;
   /** Startup owns recovery for hosts it has not registered yet. Leave their
    * original operations pending while already registered hosts keep serving. */
   deferTarget?(conversationId: string): boolean | Promise<boolean>;
@@ -4691,6 +4692,12 @@ export class StructuredDeliveryQueue {
   ): Promise<ControlDrainResult> {
     if (effect.kind === "kill") {
       if (effect.onlyIfIdle && this.retirementExecutor.retired) return { blocked: true, terminated: false };
+      // A claim can precede its process binding. Leave the original command
+      // queued until publication or startup recovery wakes this lane. No
+      // reservation is held, so a new message can still veto the idle CAS.
+      if (effect.onlyIfIdle && effect.sessionKey && this.port.awaitingStartupProcess?.(effect.sessionKey, effect.onlyIfIdle)) {
+        return { blocked: false, terminated: false };
+      }
       if (effect.onlyIfIdle) {
         this.retirementExecutor.pendingClaims.add(effect.operationId);
         retirementExecutors.set(this.executorId, this.retirementExecutor);

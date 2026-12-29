@@ -1400,6 +1400,13 @@ export async function bindStructuredDeliveryQueue(
       },
       terminalTurn: (conversationId) => registry.conversation(conversationId as ViewerConversationId)?.turn.state === "terminal",
       checkStartupRecipient,
+      awaitingStartupProcess: (key, fence) => {
+        if (!startupPending) return false;
+        const entry = registry.hostEntry(key);
+        return !!entry?.structuredHost && entry.status === "idle" && !recordedScopeProcess(entry.structuredHost)
+          && !entry.structuredHost.exitProcess && !entry.hostExitProcess
+          && `${entry.claimOwner}:${entry.structuredHost.writerClaimEpoch}` === fence.writerClaim;
+      },
       deferTarget: async (conversationId) => {
         // An attached host skips recovery. Renew a refused startup proof
         // here, before dispatch, while the conversation lane owns the retry.
@@ -1754,6 +1761,7 @@ export async function bindStructuredDeliveryQueue(
         if (explicit) throw new Error("waiting for recorded-check host cancellation");
         return false;
       }
+      const retirementProcess = onlyIfIdle ? recordedScopeProcess(registry.hostEntry(expectedKey)?.structuredHost) : null;
       if (onlyIfIdle) {
         // Re-read the journal after admission and immediately before actuation.
         // Missing evidence leaves retirement deferred, with no process effects.
@@ -1863,6 +1871,8 @@ export async function bindStructuredDeliveryQueue(
           && entry.structuredHost?.writerClaimEpoch === captured.claimEpoch
           && (entry.structuredTerminationSurvivors ?? []).some(identity => identity.pid === captured.root.pid
             && identity.startIdentity === captured.root.startIdentity && identity.bootEpoch === captured.root.bootEpoch);
+        const currentProcess = recordedScopeProcess(entry?.structuredHost);
+        if (retirementProcess && (!currentProcess || !sameRecordedProcessIdentity(currentProcess, retirementProcess))) return false;
         return !!entry?.structuredHost && generation?.id === expectedKey.sessionId
           && !entry.host && entry.status === "idle" && checkpointControlFacts(entry.structuredHost).turnId === null
           && entry.structuredHost.pendingAttention.length === 0 && blockingHostActivityFlags(entry.structuredHost.activeFlags).length === 0
@@ -1919,7 +1929,7 @@ export async function bindStructuredDeliveryQueue(
       let terminated = retainedSurvivors.length === 0
         ? await registry.deliveryWriteOrBusy(stopWrite("registry.terminateInactiveStructuredHost"), () => {
           if (explicit && (!stillAuthorized() || !matchesAdmission(readExplicitEntry()))) return false;
-          if (providerRecovery?.launchId && !idleAuthority()) return false;
+          if (onlyIfIdle && !idleAuthority()) return false;
           return registry.terminateInactiveStructuredHost(killConversation, expectedKey, undefined, explicit?.target.claimEpoch);
         })
         : false;

@@ -56,7 +56,7 @@ test("retirement target reads match the full predicate and warm decoding stays f
       const warm = await pipelineRetirementReader();
       expect(warm(target)).toBe(true);
       expect(decodedRows()).toBe(0);
-      // A held witness cannot survive even an unrelated committed write.
+      // A write to a pipeline row invalidates the held witness.
       f.db.query("UPDATE state_rows SET row_revision=row_revision+1 WHERE collection='pipelines' AND row_key='owner'").run();
       expect(() => warm(target)).toThrow("changed");
       performanceSpans.clear();
@@ -112,6 +112,7 @@ test("a non-pipeline SQLite write leaves sweep standing and the compact projecti
       .run("other", "fixture", f.lane.createdAt);
     expect(reader.sweepStanding(target)).toBe("terminal lane");
     expect(reader.sweepStanding({ conversations: ["unrelated"] })).toBeNull();
+    expect(reader(target)).toBe(false);
     performanceSpans.clear();
     expect((await readEvidence()).sweepStanding(target)).toBe("terminal lane");
     expect(decodedRows()).toBe(0);
@@ -162,6 +163,7 @@ test("finished verdict reasons reuse compact evidence and disappear when the sam
     expect(reader.sweepStanding(target)).toBe("stage verdict");
     expect(reader.sweepStanding({ conversations: [], engine: "codex", sessionId: target.sessionId })).toBe("stage verdict");
     expect(reader.sweepStanding({ conversations: ["unrelated"] })).toBeNull();
+    expect(reader(target)).toBe(false);
     performanceSpans.clear();
     expect((await readEvidence()).sweepStanding(target)).toBe("stage verdict");
     expect(decodedRows()).toBe(0);
