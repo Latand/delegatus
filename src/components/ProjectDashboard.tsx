@@ -1875,11 +1875,14 @@ function ProjectDashboardView({
      on screen, however it was opened. */
   if (seatFile && seatFile.path === mobileConversationKey && (openedSeatTranscript?.project !== project || openedSeatTranscript.file.path !== seatFile.path)) {
     setOpenedSeatTranscript({ project, file: seatFile });
+  } else if (openedSeatTranscript && (openedSeatTranscript.project !== project || openedSeatTranscript.file.path !== mobileConversationKey)) {
+    // A later visit to a former seat is a history read.
+    setOpenedSeatTranscript(null);
   }
-  /* A resumed or migrated seat goes on at another path under the same durable
-     id, and the board may not list it yet. The chat on screen goes with it. */
+  /* Follow the open seat through both a resume and a rotation on another
+     surface. Only the authorized entry can move it ahead of the board. */
   const mobileSeatSuccessor = openedSeatTranscript?.project === project && openedSeatTranscript.file.path === mobileConversationKey
-    && seatFile && seatFile.conversationId === openedSeatTranscript.file.conversationId && seatFile.path !== mobileConversationKey ? seatFile : null;
+    && seatFile && seatFile.path !== mobileConversationKey ? seatFile : null;
   const mobileSeatTranscript = openedSeatTranscript?.project === project && openedSeatTranscript.file.path === mobileConversationKey
     ? seatFile?.conversationId === openedSeatTranscript.file.conversationId ? seatFile
       : files.find((file) => file.path === mobileConversationKey)
@@ -1904,10 +1907,13 @@ function ProjectDashboardView({
   }, [mobileLaunchSuccessor]);
   useEffect(() => {
     if (!mobileSeatSuccessor) return;
+    const current = topScreen(mobileNav.getState());
+    if (current.kind !== "chat" || current.id !== mobileConversationKey) return;
+    recordFocusNavigation(mobileSeatSuccessor, project, { restore: true });
     mobileNav.replace({ kind: "chat", id: mobileSeatSuccessor.path });
     /* eslint-disable-next-line react-hooks/set-state-in-effect -- the chat and the file it stands on move in one step */
     setOpenedSeatTranscript({ project, file: mobileSeatSuccessor });
-  }, [mobileSeatSuccessor, mobileNav, project]);
+  }, [mobileSeatSuccessor, mobileConversationKey, mobileNav, project]);
   const crownedPaths = useMemo<ReadonlySet<string>>(() => new Set(favoriteRows.map((row) => row.file.path)), [favoriteRows]);
   /* A lane whose close is on its way is gone from the board already (#1671);
      the Viewer's badge reads the same closes. */
@@ -2622,6 +2628,7 @@ function ProjectDashboardView({
                      other conversation's pane before replacing it. */
                   focus={mobileLaunchSuccessor?.path ?? mobileSeatSuccessor?.path ?? mobileConversationKey ?? highlight}
                   onSelect={openSwitchboardFile}
+                  followingSeat={!!mobileSeatTranscript}
                   onSeatSuccessor={openSeatConversation}
                   onClose={(path) => swipeCardRef.current?.close(path)}
                   onReopen={(path) => swipeCardRef.current?.reopen(path)}

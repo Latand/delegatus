@@ -13221,7 +13221,15 @@ export class AgentRegistry {
         if (ids.size > 1) throw new RegistryReadError("ambiguous conversation path");
         return ids.values().next().value;
       };
-      const id = "conversationId" in reference ? canonical(reference.conversationId as ViewerConversationId) : owner(reference.path);
+      // Resolve the retained launch route and its aliases in the same read as
+      // the generation. The second entry read also rechecks the receipt.
+      let id: ViewerConversationId | undefined;
+      if ("path" in reference) id = owner(reference.path);
+      else if (reference.conversationId.startsWith("spawn:")) {
+        const receipt = file.receipts[reference.conversationId.slice(6)];
+        if (!receipt?.conversationId) return { kind: "missing" as const };
+        id = canonical(receipt.conversationId);
+      } else id = canonical(reference.conversationId as ViewerConversationId);
       const fence = identityMaterializationFence(file);
       if (!id && "path" in reference) return { kind: "legacy" as const, path: reference.path, allowed: fence.allowsPath(reference.path) };
       if (!id) throw new RegistryReadError("conversation id unavailable");

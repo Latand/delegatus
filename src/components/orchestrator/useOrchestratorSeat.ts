@@ -134,9 +134,18 @@ function settleSeat(project: string, cwd: string | undefined, answer: Orchestrat
   }
   let status = answer;
   if (status) {
-    validated.set(key, Math.max(started, validated.get(key) ?? 0));
     if (admitDesignation(project, status, started)) publishDesignation(project, key);
-    else status = withDesignation(status, identities.get(project)!);
+    else {
+      const held = identities.get(project);
+      if (!held) {
+        // A later identity read retired this seat. Only a fresh full read
+        // can establish whether creation is available.
+        publishSeat(key, known ?? { project, cwd: cwd ?? "", status: null, failed: true });
+        return;
+      }
+      status = withDesignation(status, held);
+    }
+    validated.set(key, Math.max(started, validated.get(key) ?? 0));
   }
   /* docs/design/ghost-seat.md §5: the seat's feed draws its deputies' blocks
      from this answer, wherever the feed is mounted. */
@@ -161,8 +170,7 @@ async function loadSeatIdentity(project: string, signal: AbortSignal): Promise<v
   const started = ++clock;
   try {
     const body = await readSeatIdentity(project, signal);
-    // A vacancy is the full read's to say: it is what offers the create form.
-    if (signal.aborted || !["ready", "pending", "missing", "revoked"].includes(body?.state as string)) return;
+    if (signal.aborted || !["ready", "pending", "missing", "revoked", "vacant"].includes(body?.state as string)) return;
     // The identity route omits a revoked conversation. Keep the prior ID
     // solely to close its pane and display the same refusal as a full read.
     const status = parseSeatStatus(body);
@@ -170,7 +178,7 @@ async function loadSeatIdentity(project: string, signal: AbortSignal): Promise<v
       const prior = identities.get(project)?.seat;
       status.seat = prior ? { ...prior, revoked: true } : null;
     }
-    if (admitDesignation(project, status, started)) publishDesignation(project);
+    if (admitDesignation(project, body?.state === "vacant" ? null : status, started)) publishDesignation(project);
   } catch { /* The full read answers. */ }
 }
 
@@ -300,14 +308,20 @@ const validated = new Map<string, number>();
 /** Takes one answer's designation unless a better one is already held. An
     answer asked for after the held one settled always counts. Two that
     overlapped are ordered by seat epoch, then by which was asked for later. */
-function admitDesignation(project: string, status: OrchestratorSeatStatus, started: number): boolean {
+function admitDesignation(project: string, status: OrchestratorSeatStatus | null, started: number): boolean {
   const held = settledAt.get(project);
   const seat = identities.get(project)?.seat;
   if (held && started < held.settled) {
     const newer = started > held.started;
-    if (seat && status.seat && seat.seatEpoch !== status.seat.seatEpoch ? status.seat.seatEpoch < seat.seatEpoch : !newer) return false;
+    if (seat && status?.seat && seat.seatEpoch !== status.seat.seatEpoch ? status.seat.seatEpoch < seat.seatEpoch : !newer) return false;
   }
   settledAt.set(project, { started, settled: ++clock });
+  // An identity-only vacancy retires the designation and fences older
+  // replies. The create form still needs a successful full read.
+  if (!status) {
+    identities.delete(project);
+    return true;
+  }
   const previous = identities.get(project);
   identities.set(project, parseSeatStatus({
     seat: fuller(previous?.seat, status.seat), pending: fuller(previous?.pending, status.pending), exists: status.exists,
@@ -335,16 +349,16 @@ function withDesignation(status: OrchestratorSeatStatus | null, held: Orchestrat
 /** Gives every scope of the project the designation that stands. A reader
     waiting for a validated answer keeps waiting for a full one. */
 function publishDesignation(project: string, except?: string): void {
-  const held = identities.get(project)!;
+  const held = identities.get(project);
   for (const key of new Set([...answers.keys(), ...polls.keys()])) {
     const [owner, cwd] = key.split("\0");
     if (owner !== project || key === except) continue;
     const known = answers.get(key);
     let read: ScopedRead | null = null;
     if (known) {
-      const status = withDesignation(known.status, held);
+      const status = held ? withDesignation(known.status, held) : null;
       if (JSON.stringify(status) !== JSON.stringify(known.status)) answers.set(key, read = { ...known, status });
-    } else read = cachedSeat(project, cwd || undefined);
+    } else read = held ? cachedSeat(project, cwd || undefined) : { project, cwd: cwd ?? "", status: null, failed: false };
     const poll = polls.get(key);
     if (read) for (const listener of poll?.listeners ?? []) if (!poll!.waiting.has(listener)) listener(read);
   }

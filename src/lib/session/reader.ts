@@ -7,6 +7,7 @@ import { yieldToRuntime } from "@/lib/cooperative";
 import { globalCache } from "@/lib/scanner/caches";
 import { antigravityToolName } from "@/lib/scanner/antigravityNative";
 import { readOpenCodeSnapshot } from "@/lib/scanner/opencodeSessions";
+import type { VerifyLogFile } from "@/lib/logRead";
 import type { Engine } from "@/lib/types";
 
 export type SessionRecordKind = "message" | "reasoning" | "tool_call" | "tool_result" | "trace";
@@ -95,7 +96,9 @@ function codexEnvelopeTs(payload: Record<string, unknown>): string | null {
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
 
-function readJsonl(pathname: string, maxBytes = 8 * 1024 * 1024): Record<string, unknown>[] {
+const SESSION_BYTES = 8 * 1024 * 1024;
+
+function readJsonl(pathname: string, maxBytes = SESSION_BYTES): Record<string, unknown>[] {
   let data: string;
   try {
     const st = fs.statSync(pathname);
@@ -225,14 +228,6 @@ function normalizeClaudeLine(obj: Record<string, unknown>): NormalizedSessionLin
     add({ kind: "trace", role: "system", ts, name: str(obj.type), text: textFromContent(obj.summary) || JSON.stringify(obj) });
   }
   return records;
-}
-
-function readClaude(pathname: string): SessionReadResult {
-  const out: SessionReadResult = { path: pathname, engine: "claude", messages: [], reasoning: [], tools: [], traces: [] };
-  for (const obj of readJsonl(pathname)) {
-    for (const normalized of normalizeSessionLine("claude", obj)) push(out, normalized.record);
-  }
-  return out;
 }
 
 function codexMessageFromPayload(payload: Record<string, unknown>): { role: SessionRecord["role"]; text: string } | null {
@@ -536,40 +531,46 @@ export function normalizeSessionLine(
   return engine === "claude" ? normalizeClaudeLine(obj) : normalizeCodexLine(obj);
 }
 
-function readCopilot(pathname: string, engine: "copilot" | "antigravity" = "copilot"): SessionReadResult {
+function sessionRecords(pathname: string, engine: SessionReaderEngine, rows: Record<string, unknown>[]): SessionReadResult {
   const out: SessionReadResult = { path: pathname, engine, messages: [], reasoning: [], tools: [], traces: [] };
-  for (const obj of readJsonl(pathname)) {
+  for (const obj of rows) {
     for (const normalized of normalizeSessionLine(engine, obj)) push(out, normalized.record);
-  }
-  return out;
-}
-
-function readAntigravity(pathname: string): SessionReadResult {
-  return readCopilot(pathname, "antigravity");
-}
-
-function readCodex(pathname: string): SessionReadResult {
-  const out: SessionReadResult = { path: pathname, engine: "codex", messages: [], reasoning: [], tools: [], traces: [] };
-  for (const obj of readJsonl(pathname)) {
-    for (const normalized of normalizeSessionLine("codex", obj)) push(out, normalized.record);
   }
   return out;
 }
 
 export async function readOpenCodeSession(pathname: string): Promise<SessionReadResult | null> {
   const snapshot = await readOpenCodeSnapshot(pathname);
-  if (!snapshot) return null;
-  const out: SessionReadResult = { path: pathname, engine: "opencode", messages: [], reasoning: [], tools: [], traces: [] };
-  for (const obj of parseJsonl(snapshot.data.toString("utf8"))) {
-    for (const normalized of normalizeSessionLine("opencode", obj)) push(out, normalized.record);
-  }
-  return out;
+  return snapshot ? sessionRecords(pathname, "opencode", parseJsonl(snapshot.data.toString("utf8"))) : null;
 }
 
 export function readSession(pathname: string, engine: Exclude<SessionReaderEngine, "opencode">): SessionReadResult {
-  if (engine === "antigravity") return readAntigravity(pathname);
-  if (engine === "copilot") return readCopilot(pathname, "copilot");
-  return engine === "claude" ? readClaude(pathname) : readCodex(pathname);
+  return sessionRecords(pathname, engine, readJsonl(pathname));
+}
+
+/** The HTTP reader checks the file that supplied the bounded session window
+    before decoding it. Never reopen the path to get the message bytes. */
+export async function readSessionFile(pathname: string, engine: "claude" | "codex", verifyFile?: VerifyLogFile) {
+  const before = await fs.promises.lstat(pathname).catch(() => null);
+  if (!before?.isFile()) return null;
+  const file = await fs.promises.open(pathname, "r").catch(() => null);
+  if (!file) return null;
+  try {
+    const stat = await file.stat();
+    if (stat.dev !== before.dev || stat.ino !== before.ino) return null;
+    const start = Math.max(0, stat.size - SESSION_BYTES);
+    const bytes = Buffer.alloc(stat.size - start);
+    for (let offset = 0; offset < bytes.length;) {
+      const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, start + offset);
+      if (!bytesRead) return null;
+      offset += bytesRead;
+    }
+    const after = await file.stat();
+    if (after.size < stat.size || (after.size === stat.size && after.ctimeMs !== stat.ctimeMs)
+      || (verifyFile && !await verifyFile(pathname, after, before))) return null;
+    const data = bytes.toString("utf8");
+    return sessionRecords(pathname, engine, parseJsonl(start ? data.slice(data.indexOf("\n") + 1) : data));
+  } finally { await file.close(); }
 }
 
 const AUTHORSHIP_SCAN_CHUNK_BYTES = 64 * 1024;

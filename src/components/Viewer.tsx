@@ -323,14 +323,18 @@ function ViewerApp() {
   // A link may carry only an ID or a former path. Ask for the authorized entry first,
   // then check its current designation before navigating to the seat.
   // Historical conversations still use the board's reveal and recovery.
-  const link = useConversationEntry(pendingHash?.project ?? "", pendingHash?.conversationId
-    ? { conversationId: pendingHash.conversationId, seatEpoch: 0 } : null, NO_ROWS, pendingHash?.filePath);
+  // Both saved launch spellings name the same registry receipt.
+  const entryId = pendingHash?.conversationId ?? (pendingHash?.filePath?.startsWith("spawn:") ? pendingHash.filePath : null);
+  const link = useConversationEntry(pendingHash?.project ?? "", entryId
+    ? { conversationId: entryId, seatEpoch: 0 } : null, NO_ROWS, pendingHash?.filePath);
   const linkedFile = link.file;
   const linkedProject = linkedFile?.conversationId ? projectKey(linkedFile) : null;
   const designation = useOrchestratorSeat(linkedProject);
   const linkedSeat = designation.status?.seat;
   const matchesSeat = !!linkedFile?.conversationId && linkedFile.conversationId === linkedSeat?.conversationId;
-  const checkingSeat = !!pendingHash && (link.transcriptPending || link.transcriptDenied
+  // A launch still starting can already have a provisional board card.
+  const provisional = link.transcriptStarting && entryId?.startsWith("spawn:");
+  const checkingSeat = !!pendingHash && ((link.transcriptPending && !provisional) || link.transcriptDenied
     || (linkedProject !== null && !designation.status && !designation.failed) || matchesSeat);
   const [pendingTaskLink, setPendingTaskLink] = useState(() => taskLinkId(location.hash));
   /* A task link inside a conversation (an MCP call card, a report, a seat

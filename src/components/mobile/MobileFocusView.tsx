@@ -141,6 +141,8 @@ interface Props {
   /** Path an opener wants on screen (same signal the scheme camera gets). */
   focus: string | null;
   onSelect: (file: FileEntry) => void;
+  /** This screen followed the current seat before its latest status change. */
+  followingSeat?: boolean;
   onSeatSuccessor?: (file: FileEntry) => void;
   onClose: (path: string) => void;
   /** Restore durable board membership by path from a Close card receipt. */
@@ -202,7 +204,7 @@ interface Props {
  * not loaded — the same shell renders the board leaf, which lane 2 fills with
  * the board list.
  */
-export function MobileFocusView({ project, projectName, groups, manual, files, flows, reviewGroups = [], pipelines, surfacePipelines = [], tasks, sheetTasks, drafts, favorites, isolatedManualPaths = EMPTY_PATHS, loaded, focus, onSelect, onSeatSuccessor = onSelect, onClose, onReopen, onDraftClose, onDraftSpawned, onConversationOpened, shellHost = null, renderBoardSheet, onOpenSearch, hostTaskCount = 0, onHandoff, onOpenTask, alert }: Props) {
+export function MobileFocusView({ project, projectName, groups, manual, files, flows, reviewGroups = [], pipelines, surfacePipelines = [], tasks, sheetTasks, drafts, favorites, isolatedManualPaths = EMPTY_PATHS, loaded, focus, onSelect, followingSeat, onSeatSuccessor = onSelect, onClose, onReopen, onDraftClose, onDraftSpawned, onConversationOpened, shellHost = null, renderBoardSheet, onOpenSearch, hostTaskCount = 0, onHandoff, onOpenTask, alert }: Props) {
   const { t } = useLocale();
   /* The screen is mounted INSIDE the project board's shell (lane 2 pushes it
      when a conversation reaches the top of the stack), so the badge, the
@@ -518,8 +520,10 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
   /* The board awards the seat by its id, before and after the entry does. Until
      the entry is open for this reader the screen offers nothing that acts on
      the conversation, and a refusal takes what it showed off the screen. */
-  const seatClosed = !holdsSeat || seatFile ? null
-    : entry.transcriptMissing ? "missing" : entry.transcriptUnavailable ? "unavailable" : "opening";
+  const following = followingSeat && resolvedKey === focus;
+  const seatClosed = holdsSeat && seatFile || !holdsSeat && !following ? null
+    : entry.transcriptMissing || (!seatConversationId && seatStatus && !seatStatus.pending) ? "missing"
+    : entry.transcriptUnavailable || seatRead.failed ? "unavailable" : "opening";
   const seatDenied = seatClosed !== null && entry.transcriptDenied;
   const rebindSeat = () => { void seatRead.refresh(); entry.retryTranscript(); };
   const seatPanel = useSeatPanel({ project, entry, seat: seatRead, holdsSeat, open: seatSheetOpen, incumbentRead: seatIncumbentRead });

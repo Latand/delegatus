@@ -23,13 +23,13 @@ const denied = () => {
   return response;
 };
 
-/** Exactly one identity: a durable id or alias, or a transcript path. */
+/** Exactly one identity: a durable id, alias, saved launch or transcript path. */
 function reference(url: URL): { conversationId: string } | { path: string } | null {
   if (Buffer.byteLength(url.search) > MAX_QUERY_BYTES || url.searchParams.size !== 1) return null;
   try { decodeURIComponent(url.search); } catch { return null; }
   const [key, value] = [...url.searchParams][0]!;
   if (!value || value !== value.trim() || Buffer.byteLength(value) > MAX_REFERENCE_BYTES || /\p{Cc}/u.test(value)) return null;
-  if (key === "conversationId" && /^conversation_[\w-]+$/.test(value)) return { conversationId: value };
+  if (key === "conversationId" && /^(?:conversation_|spawn:)[\w-]+$/.test(value)) return { conversationId: value };
   if (key === "path" && path.isAbsolute(value) && path.normalize(value) === value && value.endsWith(".jsonl")) return { path: value };
   return null;
 }

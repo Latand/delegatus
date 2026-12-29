@@ -415,6 +415,27 @@ const write = (host: HTMLElement, text: string) => {
 };
 const draft = (host: HTMLElement) => (q(host, "textarea") as unknown as HTMLTextAreaElement | null)?.value ?? null;
 
+for (const stay of [true, false]) test(`rotation elsewhere ${stay ? "moves the open seat" : "keeps a deliberate sibling selection"} before a new catalog row`, async () => {
+  const host = await openSeatChat();
+  if (!stay) flushSync(() => getMobileNav().replace({ kind: "chat", id: previous.path }));
+  seatBody = { ...seatRecord(), seat: { ...seatRecord().seat, seatEpoch: 2, conversationId: NEW_CONVERSATION,
+    predecessorConversationId: SEAT, path: NEW_PATH } };
+  let successorRead = false;
+  entryAnswer = id => {
+    if (id !== NEW_CONVERSATION) return seatConversation;
+    successorRead = true;
+    return scanned;
+  };
+  dom.document.dispatchEvent(new dom.Event("visibilitychange"));
+  expect(await waitFor(() => successorRead)).toBe(true);
+  await settle();
+  if (stay) {
+    expect(await waitFor(() => q(host, '[data-testid="mobile-focused-pane"]')?.textContent?.includes("Successor is ready.") === true)).toBe(true);
+    expect(host.innerHTML).not.toContain(seatConversation.title);
+  } else expect(shownTitle(host)).toBe(previous.title);
+  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: stay ? NEW_PATH : previous.path }]);
+});
+
 test("the open seat chat goes on at the seat's new path, with its draft, while a sibling is live on the board", async () => {
   const host = await openSeatChat();
   write(host, "Half a thought");
@@ -446,7 +467,7 @@ test("a refusal empties the open seat chat in place, and another conversation st
   expect(q(host, "[data-seat-not-open]")).toBeNull();
 }, 12_000);
 
-test("an identity revocation during a full-status outage removes the composer and explains why", async () => {
+for (const state of ["revoked", "vacant"]) test(`an identity read of ${state} during a full-status outage retires the composer`, async () => {
   const host = await openSeatChat();
   const original = globalThis.fetch;
   try {
@@ -454,7 +475,7 @@ test("an identity revocation during a full-status outage removes the composer an
       const url = new URL(String(input), "http://localhost");
       if (url.pathname !== "/api/orchestrator/seat") return original(input, init);
       return url.searchParams.get("view") === "identity"
-        ? Response.json({ project: PROJECT, state: "revoked", seat: null, pending: null, exists: false })
+        ? Response.json({ project: PROJECT, state, seat: null, pending: null, exists: false })
         : new Response(null, { status: 503 });
     }) as typeof fetch;
     // The failed poll retains the last answer. The next one rediscovers it.
@@ -463,8 +484,10 @@ test("an identity revocation during a full-status outage removes the composer an
       await settle();
     }
     expect(await waitFor(() => q(host, "[data-seat-not-open]") !== null)).toBe(true);
-    expect(q(host, "[data-seat-not-open]")!.textContent).toContain("You no longer have access to this conversation.");
     expect(q(host, "textarea")).toBeNull();
-    expect(host.innerHTML).not.toContain(seatConversation.title);
+    if (state === "revoked") {
+      expect(q(host, "[data-seat-not-open]")!.textContent).toContain("You no longer have access to this conversation.");
+      expect(host.innerHTML).not.toContain(seatConversation.title);
+    } else expect(q(host, "[data-seat-not-open]")!.getAttribute("data-seat-not-open")).toBe("unavailable");
   } finally { globalThis.fetch = original; }
 });

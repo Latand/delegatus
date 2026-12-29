@@ -274,11 +274,15 @@ describe("#4273 seat transcript recovery rendering", () => {
     fs.mkdirSync(out, { recursive: true });
     const conversationId = "conversation_orchestrator";
     const formerPath = "/transcripts/former-seat.jsonl";
-    const seatPath = "/transcripts/quiet-seat.jsonl";
-    const reply = "The board is moving; two lanes wait for review.";
+    const launch = "spawn:saved-launch";
+    const originalPath = "/transcripts/quiet-seat.jsonl";
+    let seatPath = originalPath;
+    const originalReply = "The board is moving; two lanes wait for review.";
+    let reply = originalReply;
     const draft = "Start with the upload lane";
-    const transcript = `${JSON.stringify({ timestamp: "2026-11-01T10:00:00.000Z", type: "assistant",
-      message: { role: "assistant", content: [{ type: "text", text: reply }] } })}\n`;
+    const message = (text: string) => `${JSON.stringify({ timestamp: "2026-11-01T10:00:00.000Z", type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text }] } })}\n`;
+    let transcript = message(reply);
     const file = { path: seatPath, project: "atlas", title: "Keep the board moving.", mtime: 1793527200, conversationId, root: "claude-projects",
       name: "quiet-seat.jsonl", engine: "claude", kind: "session", fmt: "claude", parent: null, size: Buffer.byteLength(transcript), activity: "idle" };
     let release = () => {};
@@ -305,7 +309,7 @@ describe("#4273 seat transcript recovery rendering", () => {
         engine: "claude", model: "opus", liveness: { lifecycle: "idle", hostState: "alive", silentForMs: 0 } }),
       "/api/conversations/entry": (request: Request) => {
         const query = new URL(request.url).searchParams;
-        return query.size === 1 && (query.get("conversationId") === conversationId || query.get("path") === formerPath)
+        return query.size === 1 && (query.get("conversationId") === conversationId || query.get("path") === formerPath || query.get("conversationId") === launch)
           ? Response.json({ file }) : Response.json({}, { status: 404 });
       },
     });
@@ -316,6 +320,10 @@ describe("#4273 seat transcript recovery rendering", () => {
         { phone: true, width: 390, height: 844, lang: "en", theme: "light" }, { phone: true, width: 390, height: 844, lang: "uk", theme: "dark" },
       ] as const) {
         const label = `${phone ? "phone" : "desktop"}-${lang}-${theme}`;
+        seatPath = file.path = originalPath;
+        reply = originalReply;
+        transcript = message(reply);
+        file.size = Buffer.byteLength(transcript);
         held = new Promise((resolve) => { release = resolve; });
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=seat-head&seat=gone&seat-driver=1#p=atlas`,
           { width, height }, theme, lang, "reduce", phone);
@@ -354,7 +362,9 @@ describe("#4273 seat transcript recovery rendering", () => {
           const chat = tab.locator(phone ? '[data-testid="mobile-focused-pane"]' : `[data-orchestrator-conversation="${conversationId}"]`);
           const shown = async (step: string) => {
             const row = chat.getByText(reply, { exact: true });
-            await row.waitFor({ timeout: 10_000 });
+            // The six-second entry poll drives a resume. Allow a second
+            // tick if the first request was already in flight.
+            await row.waitFor({ timeout: step === "resume" ? 15_000 : 10_000 });
             expect(await row.evaluate(node => {
               const box = node.getBoundingClientRect();
               return box.bottom > 0 && box.top < innerHeight && box.left >= 0 && box.right <= innerWidth;
@@ -364,6 +374,19 @@ describe("#4273 seat transcript recovery rendering", () => {
             await tab.screenshot({ path: path.join(out, label + "-" + step + ".png") });
           };
           await shown("direct");
+          if (phone) {
+            seatPath = file.path = "/transcripts/seat-resumed.jsonl";
+            reply = "The same orchestrator resumed at a new path.";
+            transcript = message(reply);
+            file.size = Buffer.byteLength(transcript);
+            await shown("resume");
+            const copy = await linked.context.newPage();
+            try {
+              await copy.goto(tab.url(), { waitUntil: "domcontentloaded" });
+              await copy.locator('[data-testid="mobile-focused-pane"]').getByText(reply, { exact: true }).waitFor({ timeout: 10_000 });
+              expect(new URL(copy.url()).hash).toBe("#c=" + conversationId);
+            } finally { await copy.close(); }
+          }
           await tab.reload({ waitUntil: "domcontentloaded" });
           await shown("reload");
           await tab.goto(url + "&start=board#p=elsewhere", { waitUntil: "domcontentloaded" });
@@ -378,6 +401,10 @@ describe("#4273 seat transcript recovery rendering", () => {
           await shown("former");
           await tab.reload({ waitUntil: "domcontentloaded" });
           await shown("former-reload");
+          for (const kind of ["f", "c"]) {
+            await tab.goto(url + "&start=launch-" + kind + "#" + kind + "=" + encodeURIComponent(launch), { waitUntil: "domcontentloaded" });
+            await shown("launch-" + kind);
+          }
           expect(linked.pageErrors, label).toEqual([]);
         } finally { release(); await linked.context.close(); }
       }

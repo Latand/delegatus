@@ -211,6 +211,26 @@ test("a full read that is refused hides neither an earlier nor a later identity"
   expect(shown()).toBe("conversation_2");
 });
 
+test("identity vacancy retires the incumbent but only full status enables creation", async () => {
+  await seated(1);
+  const late = read().refresh();
+  const earlier = open("full");
+  await pass(SEAT_POLL_MS);
+  await open("full").reply(refused());
+  expect(shown()).toBe("conversation_1");
+  await pass(SEAT_POLL_MS);
+  await open("identity").reply(identity(null, "vacant"));
+  expect(read().status).toBeNull();
+  await open("full").reply(refused());
+  await earlier.reply(full(1));
+  await late;
+  expect(read()).toMatchObject({ status: null, failed: true });
+  await pass(SEAT_POLL_MS);
+  await open("identity").reply(identity(null, "vacant"));
+  await open("full").reply(full(null, { exists: false }));
+  expect(read()).toMatchObject({ status: { seat: null, exists: false }, failed: false });
+});
+
 test("identity revocation closes a cached seat through full outages and an earlier delayed reply", async () => {
   await seated(1);
   const late = read().refresh();

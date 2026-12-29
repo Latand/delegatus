@@ -976,7 +976,7 @@ test("a link on a warm tab to a conversation the plain catalog carries sends no 
 /** Mirrors `STALE_FOCUS_REPLAY_MS` in Viewer.tsx. */
 const STALE_DEADLINE_MS = 8_000;
 
-test("the not-found deadline waits for the pinned scope's own payload; a stand-in from another scope does not start it", async () => {
+onTestClock("the not-found deadline waits for the pinned scope's own payload; a stand-in from another scope does not start it", async () => {
   /* A warm tab: the global scope has already answered when the hash changes
      (a pasted link, the palette, Back/Forward), so the pinned scope is served
      by the last-known stand-in at once (#1432). The pinned fetch, the only one
@@ -984,29 +984,32 @@ test("the not-found deadline waits for the pinned scope's own payload; a stand-i
      `loaded` and says nothing about the target, so it must not start the
      clock: with the clock started on it, a slow pinned fetch was reported
      stale before it could answer, and the row it finally carried was dropped. */
+  const pinned = deferred();
   stubFetch(
     (pin) => (pin === CONVERSATION_ID || pin === TARGET_PATH ? [otherRow, targetRow] : [otherRow]),
-    (pin) => (pin === CONVERSATION_ID ? STALE_DEADLINE_MS + 600 : 0),
+    undefined, { hold: pin => pin === CONVERSATION_ID ? pinned.promise : undefined },
   );
   const filesRequests = () => requestLog.filter((url) => url.startsWith("/api/files"));
 
-  const host = await mountViewer();
+  const host = await mountViewerOnTestClock();
   expect(filesRequests().some((url) => !url.includes("path="))).toBe(true);
 
   await act(async () => { dom.location.hash = `#c=${encodeURIComponent(CONVERSATION_ID)}`; });
-  expect(await waitFor(() => filesRequests().some((url) => url.includes("path=")))).toBe(true);
+  expect(await advanceUntil(() => filesRequests().some((url) => url.includes("path=")))).toBe(true);
 
   /* Past the deadline as measured from the stand-in: no notice, still pending. */
-  await act(async () => { await Bun.sleep(STALE_DEADLINE_MS + 300); });
+  await elapse(STALE_DEADLINE_MS + 300);
   expect(host.querySelector("[data-stale-focus-notice]")).toBeNull();
   expect(onBoard(host, TARGET_PATH)).toBeNull();
 
   /* The pinned payload lands and the link resolves. */
-  expect(await waitFor(() => openOnBoard(host, TARGET_PATH) !== null, 3_000)).toBe(true);
+  pinned.release();
+  await settle();
+  expect(await advanceUntil(() => openOnBoard(host, TARGET_PATH) !== null, 100, 30)).toBe(true);
   expect(dom.localStorage.getItem("llvProject")).toBe(TARGET_PROJECT);
   expect(host.querySelector("[data-stale-focus-notice]")).toBeNull();
-  await expectNavigationQuiescence();
-}, 20_000);
+  await expectNavigationQuiescence(quiescent);
+});
 
 test("legacy #f= to an archived predecessor transcript opens it the same way", async () => {
   dom.location.hash = `#f=${encodeURIComponent(TARGET_PATH)}`;
@@ -1220,15 +1223,25 @@ for (const hash of [`#c=${CONVERSATION_ID}`, `#f=${encodeURIComponent(TARGET_PAT
   });
 }
 
-for (const hash of [`#c=${CONVERSATION_ID}`, `#f=${encodeURIComponent(TARGET_PATH)}`]) test(`a refused ${hash} never falls through to a matching board row or a transcript pin`, async () => {
+for (const hash of [`#c=${CONVERSATION_ID}`, `#f=${encodeURIComponent(TARGET_PATH)}`, "#f=spawn:saved", "#c=spawn:saved"]) test(`a refused ${hash} never falls through to a matching board row or a transcript pin`, async () => {
   dom.location.hash = hash;
-  stubFetch(() => [targetRow], undefined, { entry: () => Response.json({}, { status: 403 }) });
+  const path = hash.includes("spawn:") ? "spawn:saved" : TARGET_PATH;
+  stubFetch(() => [{ ...targetRow, path }], undefined, { entry: () => Response.json({}, { status: 403 }) });
   const host = await mountViewer();
   expect(await waitFor(() => !!host.querySelector("[data-stale-focus-notice]"))).toBe(true);
   expect(host.textContent).toContain(en["orchPanel.accessDenied"]);
-  expect(openOnBoard(host, TARGET_PATH)).toBeNull();
+  expect(openOnBoard(host, path)).toBeNull();
   expect(filesScopeRequests(CONVERSATION_ID)).toEqual([]);
-  expect(pathScopeRequests(TARGET_PATH)).toEqual([]);
+  expect(pathScopeRequests(path)).toEqual([]);
+});
+
+test("a saved launch still starting can open its provisional board card", async () => {
+  const path = "spawn:saved";
+  dom.location.hash = "#f=" + encodeURIComponent(path);
+  stubFetch(() => [{ ...targetRow, path }], undefined, { entry: () => Response.json({}, { status: 409 }) });
+  await mountViewer();
+  expect(await waitFor(() => dom.location.hash === "#c=" + CONVERSATION_ID)).toBe(true);
+  expect(requestLog).toContain("/api/conversations/entry?conversationId=spawn%3Asaved");
 });
 
 test("a missing conversation says so while the board is still held", async () => {

@@ -200,7 +200,7 @@ function oldSeat(pathname = transcript("current.jsonl", seatRecords)) {
   beginOrchestratorSeatIntent({ ...seat, mandate: "Run the project", mode: "existing" });
   completeOrchestratorSeatIntent({ ...seat, path: path.join(transcriptRoot, "activation.jsonl"), preparedAuthCredentialBaseline: null });
   expect(persistProjectAliases([{ source: formerProject, target: project, displayName: "Fixture" }])).toBe(true);
-  return { id: receipt.conversationId, path: pathname };
+  return { id: receipt.conversationId, path: pathname, launch: `spawn:${receipt.launchId}` };
 }
 
 const lookup = (query: string | Record<string, string>, headers?: HeadersInit) =>
@@ -259,7 +259,7 @@ test("an alias and a former path reach the current transcript after a rename", a
     conversation.continuityPaths.push(seat.path);
     file.conversationAliases[alias] = seat.id;
   });
-  for (const query of <Record<string, string>[]>[{ conversationId: seat.id }, { conversationId: alias }, { path: seat.path }, { path: renamed }]) {
+  for (const query of <Record<string, string>[]>[{ conversationId: seat.id }, { conversationId: alias }, { conversationId: seat.launch }, { path: seat.path }, { path: renamed }]) {
     const response = await lookup(query);
     expect({ query, status: response.status, ...await response.json() }).toMatchObject({ query, status: 200, file: { conversationId: seat.id, path: renamed } });
   }
@@ -279,7 +279,7 @@ test("a missing record, a missing file and a linked file are told apart from a m
   fs.rmSync(seat.path);
   expect((await lookup({ conversationId: seat.id })).status).toBe(404);
 
-  for (const query of ["", "path=", "path=relative.jsonl", "path=%ff", "path=/x/../y.jsonl", "conversationId=x",
+  for (const query of ["", "path=", "path=relative.jsonl", "path=%ff", "path=/x/../y.jsonl", "conversationId=x", "conversationId=spawn:", "conversationId=spawn:../file",
     "conversationId=conversation_a&conversationId=conversation_b", "conversationId=conversation_a&project=other",
     "path=/file.jsonl&conversationId=conversation_a", `conversationId=conversation_${"a".repeat(4_096)}`]) {
     const response = await lookup(query);
@@ -291,6 +291,8 @@ test("a missing record, a missing file and a linked file are told apart from a m
 test("a launch without a transcript is pending", async () => {
   const receipt = registry.beginSpawn("claude", sandbox, { project, title: "Starting" });
   expect((await lookup({ conversationId: receipt.conversationId })).status).toBe(409);
+  expect((await lookup({ conversationId: `spawn:${receipt.launchId}` })).status).toBe(409);
+  expect((await lookup({ conversationId: "spawn:absent" })).status).toBe(404);
 });
 
 test("a transcript the registry never recorded opens by its own path", async () => {
@@ -334,6 +336,7 @@ test("a member reads the entry only while a workspace grants its project", async
   const { workspace: other } = createWorkspace(store, owner, { id: `w_${"b".repeat(32)}`, name: "Other", projects: [] });
   store.putWorkspaceMember(other.id, member.id, "member", owner.id, timestamp);
   const reads = [
+    () => lookup({ conversationId: seat.launch }, headers),
     () => lookup({ conversationId: seat.id }, headers),
     () => lookup({ path: seat.path }, headers),
     () => identity(project, headers),
@@ -344,11 +347,11 @@ test("a member reads the entry only while a workspace grants its project", async
     const bodies = await Promise.all(answers.map(answer => answer.text()));
     return { codes: answers.map(answer => answer.status), leaked: bodies.some(body => body.includes(seat.path) || body.includes("Current seat")) };
   };
-  expect(await statuses()).toEqual({ codes: [403, 403, 403, 403], leaked: false });
+  expect(await statuses()).toEqual({ codes: [403, 403, 403, 403, 403], leaked: false });
   store.putWorkspaceMember(workspace.id, member.id, "member", owner.id, timestamp);
-  expect(await statuses()).toEqual({ codes: [200, 200, 200, 200], leaked: true });
+  expect(await statuses()).toEqual({ codes: [200, 200, 200, 200, 200], leaked: true });
   store.removeWorkspaceMember(workspace.id, member.id);
-  expect(await statuses()).toEqual({ codes: [403, 403, 403, 403], leaked: false });
+  expect(await statuses()).toEqual({ codes: [403, 403, 403, 403, 403], leaked: false });
   // A member learns nothing about identities they cannot reach.
   expect((await lookup({ conversationId: "conversation_absent" }, headers)).status).toBe(403);
 });
@@ -384,11 +387,11 @@ test("the identity view answers a vacant seat and refuses anything but one durab
 
 test("a transcript that moves to another workspace while it is read gives its first chunk to nobody", async () => {
   const seat = oldSeat();
-  const kept = transcript("kept.jsonl", [user("Still readable")]);
-  replaceConversationCatalog([{ path: kept, root: "claude-projects", name: "kept.jsonl", project, title: "Kept",
+  const kept = transcript("kept.jsonl", [{ ...user("Still readable"), cwd: sandbox }]);
+  replaceConversationCatalog([{ path: kept, root: "claude-projects", name: "kept.jsonl", project: projectForCwd(sandbox)!, title: "Kept",
     firstPrompt: "", engine: "claude", kind: "session", fmt: "claude", mtime: 0, size: 0 }]);
   const { store, owner, member, headers } = team();
-  const { workspace } = createWorkspace(store, owner, { id: `w_${"a".repeat(32)}`, name: "Fixture", projects: [project] });
+  const { workspace } = createWorkspace(store, owner, { id: `w_${"a".repeat(32)}`, name: "Fixture", projects: [project, projectForCwd(sandbox)!] });
   createWorkspace(store, owner, { id: `w_${"b".repeat(32)}`, name: "Other", projects: [otherProject] });
   store.putWorkspaceMember(workspace.id, member.id, "member", owner.id, timestamp);
   expect(await (await tails([seat.path, kept], headers)).json()).toMatchObject({ chunks: { "pane-0": { data: expect.stringContaining("Ready.") }, "pane-1": { data: expect.stringContaining("Still readable") } } });
@@ -406,19 +409,31 @@ test("a transcript that moves to another workspace while it is read gives its fi
   expect((await session(seat.path, headers)).status).toBe(403);
 });
 
-for (const transport of ["stream", "stream restored", "poll", "poll restored", "tail restored", "history restored"]) test(`${transport} binds a header grant to the file actually read`, async () => {
+const readers = ["stream", "stream restored", "poll", "poll restored", "tail restored", "history restored", "session", "session restored"];
+for (const grant of ["header", "catalog", "registry"]) test.each(readers)(`%s binds a ${grant} grant to the file actually read`, async transport => {
   const stream = transport.startsWith("stream");
   const local = (message: string) => [{ ...user(message), cwd: sandbox }];
   const moving = transcript("moving.jsonl", local("Allowed"));
   const kept = transcript("kept.jsonl", local("Still readable"));
+  const seat = grant === "registry" ? oldSeat(moving) : null;
+  if (grant === "catalog") {
+    await catalogPass([moving, kept]);
+    replaceConversationCatalog([moving, kept].map(file => ({ path: file, root: "claude-projects", name: path.basename(file),
+      project: projectForCwd(sandbox)!, title: "Current", firstPrompt: "", engine: "claude", kind: "session", fmt: "claude",
+      mtime: fs.statSync(file).mtimeMs / 1000, size: fs.statSync(file).size })));
+  }
   const other = path.join(sandbox, "elsewhere");
   fs.mkdirSync(other);
   const replacement = transcript("replacement.jsonl", [{ ...user("Private"), cwd: other }, { ...user("Private"), cwd: other }]);
   const { store, owner, member, headers } = team();
-  const { workspace } = createWorkspace(store, owner, { id: `w_${"a".repeat(32)}`, name: "Fixture", projects: [projectForCwd(sandbox)] });
+  const { workspace } = createWorkspace(store, owner, { id: `w_${"a".repeat(32)}`, name: "Fixture", projects: [projectForCwd(sandbox), ...(seat ? [project] : [])] });
   createWorkspace(store, owner, { id: `w_${"b".repeat(32)}`, name: "Other", projects: [projectForCwd(other)] });
   store.putWorkspaceMember(workspace.id, member.id, "member", owner.id, timestamp);
   expect(await (await tails([moving], headers)).text()).toContain("Allowed");
+  const readSession = () => seat
+    ? sessionGET(new NextRequest(`http://localhost/api/session?conversationId=${seat.id}`, { headers }))
+    : session(moving, headers);
+  expect(await (await readSession()).text()).toContain("Allowed");
   const stop = new AbortController();
   const open = fs.promises.open.bind(fs.promises);
   let armed = !stream;
@@ -439,7 +454,12 @@ for (const transport of ["stream", "stream restored", "poll", "poll restored", "
   try {
     let heard = "";
     if (transport.startsWith("poll")) heard = await (await tails([moving, kept], headers)).text();
-    else if (!stream) {
+    else if (transport.startsWith("session")) {
+      const response = await readSession();
+      expect(response.status).toBe(403);
+      heard = await response.text();
+      expect(await (await session(kept, headers)).text()).toContain("Still readable");
+    } else if (!stream) {
       const query = new URLSearchParams({ path: moving });
       if (transport.startsWith("history")) query.set("before", "1024");
       const response = await logGET(new NextRequest(`http://localhost/api/log?${query}`, { headers }));
@@ -466,7 +486,8 @@ for (const transport of ["stream", "stream restored", "poll", "poll restored", "
     }
     expect(swapped).toBe(true);
     expect(heard).not.toContain("Private");
-    expect(heard).toContain("path not allowed");
+    if (transport === "session" && grant === "header") expect(JSON.parse(heard).code).toBe("workspace_forbidden");
+    else expect(heard).toContain("path not allowed");
     if (stream || transport.startsWith("poll")) expect(heard).toContain("Still readable");
   } finally { stop.abort(); spy.mockRestore(); }
 });
@@ -645,6 +666,7 @@ test("opening one seat reads the same rows however much else the installation ho
     const found = JSON.parse(await gated("/api/orchestrator/seat", () => identity(project, headers)));
     expect(found.seat.conversationId).toBe(seat.id);
     await gated("/api/conversations/entry", () => lookup({ conversationId: seat.id }, headers));
+    await gated("/api/conversations/entry", () => lookup({ conversationId: seat.launch }, headers));
     expect(await gated("/api/logs", () => tails([seat.path], headers))).toContain("Ready.");
     await gated("/api/session", () => session(seat.path, headers));
   };

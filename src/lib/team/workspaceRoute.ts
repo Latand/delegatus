@@ -138,38 +138,47 @@ async function conversationPlacementResolver(options?: { skipColdKeyInitializati
   };
 }
 
-/** The project a transcript the registry never recorded names in its own
-    header. Only that one file is read. */
+/** A transcript without a recorded project can identify it through its
+    own bound catalog row or header. Only that one file is read. */
 async function describedTranscript(identity: string, signal: AbortSignal) {
   if (!identity.startsWith("/")) return null;
   const [{ agentRegistry }, { describeEntry }] = await Promise.all([import("@/lib/agent/registry"), import("@/lib/scanner/entry")]);
   try {
     const target = agentRegistry().conversationEntry({ path: identity });
-    if (target.kind !== "legacy" || !target.allowed) return null;
+    if (target.kind !== "legacy" && target.kind !== "ready") return null;
+    if (target.path !== identity || (target.kind === "legacy" && !target.allowed)) return null;
     const entry = await describeEntry(target, signal);
     return entry && { project: entry.project, stat: entry.stat };
   } catch { return null; }
 }
 
-/** Only uncatalogued paths need a header. Keep one version per subscribed
-    path and match it against the open descriptor before releasing a chunk.
-    A path can already point back to the original by the time a read ends. */
+/** An in-memory catalog path alone cannot identify the bytes in an open
+    file. For each legacy transcript use its bound catalog row or header,
+    then match the descriptor even if the pathname has since been restored. */
 export async function transcriptAuthority(request: Request, paths: readonly string[]) {
   const place = await conversationPlacementResolver({ skipColdKeyInitialization: true });
   const described = new Map<string, Awaited<ReturnType<typeof describedTranscript>>>();
-  if (requestProjectReader(request)?.owner === false) {
-    for (const path of new Set(paths)) if (!place(path).project) described.set(path, await describedTranscript(path, request.signal));
+  const limited = requestProjectReader(request)?.owner === false;
+  if (limited) {
+    for (const path of new Set(paths)) {
+      if (!openCodeSessionId(path) && !place(path).owned) described.set(path, await describedTranscript(path, request.signal));
+    }
   }
   const authorizeBatch = () => {
     const reader = requestProjectReader(request);
     return (path: string) => {
       if (!reader || reader.owner) return true;
       const { project, owned } = place(path);
-      const named = project ?? described.get(path)?.project ?? null;
-      return memberTranscriptProject(named) && reader.decide(named, owned).access !== "none";
+      if (owned || openCodeSessionId(path)) return memberTranscriptProject(project) && reader.decide(project, owned).access !== "none";
+      const named = described.get(path)?.project;
+      return !!named && (!project || named === project) && memberTranscriptProject(named) && reader.decide(named).access !== "none";
     };
   };
-  const verifyFile = described.size ? async (path: string, stat: Stats) => {
+  const verifyFile = limited ? async (path: string, stat: Stats, before: Stats) => {
+    // The path used for admission and the descriptor supplying the bytes
+    // must agree even for a registry-owned path. Appends remain readable.
+    if (before.dev !== stat.dev || before.ino !== stat.ino || stat.size < before.size
+      || (stat.size === before.size && stat.ctimeMs !== before.ctimeMs)) return false;
     if (!described.has(path)) return true;
     const matches = (file?: Stats) => file?.dev === stat.dev && file.ino === stat.ino
       && file.ctimeMs === stat.ctimeMs && file.size === stat.size;
