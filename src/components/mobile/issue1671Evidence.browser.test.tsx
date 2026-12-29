@@ -292,6 +292,7 @@ describe("projects sheet system line", () => {
   const gib = 2 ** 30;
   const readings = {
     sessions: [],
+    memoryStalled: true,
     system: { ramTotal: 16 * gib, ramAvailable: 6 * gib, swapTotal: 8 * gib, swapUsed: 5.2 * gib, loadAverage: 3.2, cpuCores: 8, capturedAt: "2026-11-30T10:00:00Z" },
     viewer: { rssBytes: 1.4 * gib, swapBytes: 0, procCount: 4, processes: [] },
     servicePriority: { viewer: { cpu: 100, io: 100 }, agents: { cpu: 20, io: 20 }, warning: true },
@@ -437,7 +438,7 @@ describe("projects sheet system line", () => {
             if (await line.count() !== 1) { fail("there is no line to tap"); continue; }
             if (await line.getAttribute("aria-expanded") !== "false") fail("the line does not open folded");
             const dot = line.locator("[data-resources-attention]");
-            if (await dot.getAttribute("data-resources-attention") !== "warning") fail("no amber dot for swap past its warning line");
+            if (await dot.getAttribute("data-resources-attention") !== "warning") fail("no amber dot during memory stalls");
 
             /* The end of the list stands whole above the line. */
             await sheet.locator("[data-mobile2-sheet-body]").evaluate((body) => { body.scrollTop = body.scrollHeight; });

@@ -323,6 +323,36 @@ test("memory, the processor and swap stand under the accounts, a line and a bar 
   expect(document.querySelector("[data-resources-panel]")).toBeNull();
 });
 
+test("the first poll with stalls announces pressure and recovery clears it even while swap stays full", async () => {
+  const snapshot = (memoryStalled: boolean) => ({
+    system: { ...machine, swapUsed: 8 * GIB }, memoryStalled,
+    memoryPressure: { episode: "open", reasons: ["swap"], swapWarnPercent: 50 },
+  });
+  system = snapshot(false);
+  const host = await mount();
+  const button = host.querySelector<HTMLElement>("[data-system-readings]")!;
+  const status = document.getElementById(button.getAttribute("aria-describedby")!)!;
+  const swap = () => button.querySelectorAll<HTMLElement>("[data-meter-bar] > span")[2]!.style.backgroundColor;
+  expect(status.getAttribute("role")).toBe("status");
+  expect(status.textContent).toBe("");
+  expect(swap()).toBe("var(--color-muted)");
+  await click(button);
+  expect(host.querySelector("[data-system-warnings]")).toBeNull();
+
+  system = snapshot(true);
+  await advance(30_000);
+  expect(status.textContent).toBe(t("resources.memoryHigh"));
+  expect(swap()).toBe("var(--color-danger)");
+  expect(host.querySelector("[data-memory-pressure]")!.textContent).toContain(t("resources.memoryHigh"));
+
+  system = snapshot(false);
+  await advance(30_000);
+  expect(status.textContent).toBe("");
+  expect(swap()).toBe("var(--color-muted)");
+  expect(host.querySelector("[data-system-warnings]")).toBeNull();
+  expect(meters(host)[2]).toEqual(["Swap", "8.0 GiB / 8.0 GiB", "100"]);
+});
+
 test("a full disk adds its own line, and the window says the shortage in words", async () => {
   system = { system: machine, viewer: null, diskPressure: { at: "", episode: "2026-12-01T10:00:00.000Z", warningBytes: 10 * GIB, criticalBytes: 2 * GIB, consumers: [{ kind: "worktrees", bytes: 80 * GIB, measuredAt: "" }], volumes: [{ roles: ["state"], freeBytes: GIB, totalBytes: 100 * GIB, level: "critical" }] } };
   const host = await mount();

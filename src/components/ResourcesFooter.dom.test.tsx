@@ -7,6 +7,7 @@ import { createRoot, type Root } from "react-dom/client";
 import type { ResourceSession, ResourcesViewer } from "@/lib/types";
 
 import { setLocale, translate, type MessageKey } from "@/lib/i18n";
+import { parseSwapUsage, parseVmStat } from "@/lib/proc/memory";
 import type { BackgroundWork } from "@/lib/maintenance/types";
 import type { DiskPressure, DiskVolume } from "@/lib/state/diskPressure";
 import type { MemoryPressure } from "@/lib/state/memoryPressure";
@@ -751,7 +752,7 @@ test("the folded block is one line with its dot amber or red by the worst readin
   setLocale("en");
   const GiB = 1024 ** 3;
   const calm = { ramTotal: 16 * GiB, ramAvailable: 12 * GiB, swapTotal: 8 * GiB, swapUsed: GiB, loadAverage: 2, cpuCores: 8, capturedAt: new Date().toISOString() };
-  const fold = async (payload: Record<string, unknown>) => {
+  const fold = async (payload: Record<string, unknown>, swapColor = "muted") => {
     globalThis.fetch = (async () => Response.json({ sessions: [], system: calm, ...payload })) as unknown as typeof fetch;
     const element = document.createElement("div");
     document.body.append(element);
@@ -768,6 +769,9 @@ test("the folded block is one line with its dot amber or red by the worst readin
       act(() => { line.click(); });
       expect(line.getAttribute("aria-expanded")).toBe("true");
       expect([...element.querySelectorAll("[data-resources-readings] [data-meter-label]")].map((label) => label.textContent).slice(0, 3)).toEqual(["RAM", "CPU", "Swap"]);
+      const fill = element.querySelectorAll<HTMLElement>("[data-resources-readings] [data-meter-bar] span")[2]!;
+      expect(fill.style.backgroundColor).toBe(`var(--color-${swapColor})`);
+      expect(line.querySelector("[data-resources-attention]")?.getAttribute("data-resources-attention") ?? "none").toBe(read.level);
       act(() => { line.click(); });
       expect(element.querySelector("[data-resources-readings]")).toBeNull();
       return read;
@@ -784,7 +788,22 @@ test("the folded block is one line with its dot amber or red by the worst readin
     expect((await fold({ system: { ...calm, ramAvailable: 3 * GiB } })).level).toBe("warning");
     expect((await fold({ system: { ...calm, ramAvailable: GiB } })).level).toBe("danger");
     expect((await fold({ system: { ...calm, loadAverage: 8 } })).level).toBe("danger");
-    expect(await fold({ system: { ...calm, swapUsed: 6 * GiB } })).toMatchObject({ level: "warning", spoken: "Swap 75%" });
+    const swapped = { ...calm, swapUsed: 6 * GiB };
+    const episode = { episode: "open", reasons: ["swap"], swapWarnPercent: 50 };
+    expect(await fold({ system: swapped, memoryPressure: episode })).toMatchObject({ level: "none", spoken: null });
+    expect(await fold({ system: { ...swapped, swapUsed: 8 * GiB }, memoryPressure: episode, memoryStalled: false })).toMatchObject({ level: "none", spoken: null });
+    expect(await fold({ system: swapped, memoryStalled: true }, "warning")).toMatchObject({ level: "warning", spoken: "Swap 75% · Memory pressure" });
+    expect(await fold({ system: { ...swapped, swapUsed: 8 * GiB }, memoryStalled: true }, "danger")).toMatchObject({ level: "danger", spoken: "Swap 100% · Memory pressure" });
+    expect(await fold({ memoryStalled: true })).toMatchObject({ level: "warning", spoken: "Memory pressure" });
+    expect(await fold({ system: { ...swapped, ramAvailable: GiB }, memoryStalled: false })).toMatchObject({ level: "danger", spoken: "Memory pressure" });
+
+    // macOS reports available pages and swap usage without a PSI file.
+    const mac = (pages: number) => ({
+      ...calm, ...parseSwapUsage("total = 8.00G used = 6.00G free = 2.00G"),
+      ramAvailable: parseVmStat(`Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: ${pages}.\nPages inactive: 0.\n`),
+    });
+    expect(await fold({ system: mac(524288) })).toMatchObject({ level: "none", spoken: null });
+    expect(await fold({ system: mac(65536) }, "warning")).toMatchObject({ level: "danger", spoken: "Swap 75% · Memory pressure" });
     /* The service's weights are not a reading of this block and put no dot on it. */
     expect((await fold({ servicePriority: { viewer: { cpu: 100, io: 100 }, agents: { cpu: 20, io: 20 }, warning: true } })).level).toBe("none");
     expect(await fold(disk("warning"))).toMatchObject({ level: "warning", spoken: translate("en", "resources.diskLow") });
