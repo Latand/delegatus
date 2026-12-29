@@ -2,9 +2,9 @@ import { expect, test } from "bun:test";
 
 import { composeLiveField, draftFromLiveField } from "./composerLiveOverlay";
 
-test("the field shows the draft, one space and the unfinished words; without words it is the draft", () => {
+test("the field shows the draft with a separator before the unfinished words; without words it is the draft", () => {
   expect(composeLiveField("Typed first.", "Привіт")).toBe("Typed first. Привіт");
-  expect(composeLiveField("Typed first.  ", "Привіт")).toBe("Typed first. Привіт");
+  expect(composeLiveField("Typed first.  ", "Привіт")).toBe("Typed first.  Привіт");
   expect(composeLiveField("", "Привіт")).toBe("Привіт");
   expect(composeLiveField("Typed  ", "")).toBe("Typed  ");
 });
@@ -15,9 +15,9 @@ test("an edit in front of the unfinished words becomes the draft without them or
   expect(draftFromLiveField("Typed first.Привіт", "Привіт")).toBe("Typed first.");
   // Typed in front of words shown alone.
   expect(draftFromLiveField("xПривіт", "Привіт")).toBe("x");
-  // Every round trip through the field returns the draft it showed, trailing spaces aside.
-  for (const draft of ["", "a", "Typed first.", "Привіт", "a a"]) {
-    expect(draftFromLiveField(composeLiveField(draft, "Привіт"), "Привіт")).toBe(draft);
+  // Every round trip through the field returns the draft it showed, including any whitespace.
+  for (const draft of ["", "a", "Typed first.", "Привіт", "a a", "a  ", "a\n\n", "a\n  "]) {
+    expect(draftFromLiveField(composeLiveField(draft, "Привіт"), "Привіт", draft)).toBe(draft);
   }
 });
 

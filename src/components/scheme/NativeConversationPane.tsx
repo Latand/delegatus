@@ -47,12 +47,25 @@ export const NativeConversationPane = memo(function NativeConversationPane({
 }, (before, after) => !before.active && !after.active && before.place === after.place && before.fullWindowPlace === after.fullWindowPlace);
 
 
+// Moving a reader can blur the field. A focus choice made while it was
+// parked still wins even if that newer target has since left the document.
+const readerFocus = new WeakMap<Document, WeakRef<Element>>();
+function trackReaderFocus(event: Event) {
+  const target = event.target as Element;
+  // The board focuses its shell on every switch for keyboard navigation.
+  // Some browsers also re-emit focus on the same field during a DOM move.
+  if (!target.hasAttribute("data-kanban-reader")) {
+    readerFocus.set(event.currentTarget as Document, new WeakRef(target));
+  }
+}
+
 /** What moving a reader's DOM would lose: focus, selection, field carets and
  * feed scroll. Shared with the kanban board's readers (#1695), which move the
  * same way between cards. */
 export function captureReader(container: HTMLElement) {
-  const focused = document.activeElement instanceof HTMLElement && container.contains(document.activeElement) ? document.activeElement : null;
-  const selection = document.getSelection();
+  const owner = container.ownerDocument;
+  const focused = owner.activeElement instanceof HTMLElement && container.contains(owner.activeElement) ? owner.activeElement : null;
+  const selection = owner.getSelection();
   const range = selection?.rangeCount && container.contains(selection.anchorNode) ? selection.getRangeAt(0).cloneRange() : null;
   const scrolls = [...container.querySelectorAll<HTMLElement>("[data-log-feed-scroller]")].map(element => {
     const frame = element.getBoundingClientRect(), scale = frame.height / element.clientHeight || 1;
@@ -62,18 +75,27 @@ export function captureReader(container: HTMLElement) {
       followed: element.scrollHeight - element.scrollTop - element.clientHeight < 2
     };
   });
-  const fields = [...container.querySelectorAll<HTMLTextAreaElement>("textarea, input[type=text]")].map(element => ({ element, start: element.selectionStart, end: element.selectionEnd, direction: element.selectionDirection }));
-  return { focused, range, scrolls, fields };
+  const fields = [...container.querySelectorAll<HTMLTextAreaElement>("textarea, input[type=text]")].map(element => ({ element, top: element.scrollTop, start: element.selectionStart, end: element.selectionEnd, direction: element.selectionDirection }));
+  if (focused || range) owner.addEventListener("focusin", trackReaderFocus, true);
+  if (focused && !focused.hasAttribute("data-kanban-reader")) readerFocus.set(owner, new WeakRef(focused));
+  return { owner, focusChoice: readerFocus.get(owner), focused, range, scrolls, fields };
 }
 
 export type ReaderSnapshot = ReturnType<typeof captureReader>;
 
 /** Put back what `captureReader` saw, once the reader is in its new place. */
 export function restoreReader(snapshot: ReaderSnapshot) {
-  snapshot.focused?.focus({ preventScroll: true });
-  const selection = document.getSelection();
-  if (snapshot.range && selection) { selection.removeAllRanges(); selection.addRange(snapshot.range); }
-  for (const { element, start, end, direction } of snapshot.fields) element.setSelectionRange(start, end, direction ?? undefined);
+  const latest = readerFocus.get(snapshot.owner);
+  if (snapshot.focusChoice === latest || latest?.deref() === snapshot.focused) {
+    // The board focuses its own shell after both readers have moved.
+    if (!snapshot.focused?.hasAttribute("data-kanban-reader")) snapshot.focused?.focus({ preventScroll: true });
+    const selection = snapshot.owner.getSelection();
+    if (snapshot.range && selection) { selection.removeAllRanges(); selection.addRange(snapshot.range); }
+  }
+  for (const { element, start, end, direction, top } of snapshot.fields) {
+    element.setSelectionRange(start, end, direction ?? undefined);
+    element.scrollTop = top;
+  }
   for (const { element, top, row, offset, followed } of snapshot.scrolls) {
     if (followed) { element.scrollTop = element.scrollHeight; continue; }
     element.scrollTop = top;

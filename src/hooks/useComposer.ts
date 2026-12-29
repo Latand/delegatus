@@ -11,7 +11,7 @@ import { useIsMobile } from "@/hooks/useIsMobile";
 import { useMeasuredHeight } from "@/hooks/useMeasuredHeight";
 import { usePhoneField } from "@/hooks/usePhoneField";
 import { cardComposerCeiling, caretAtEnd, keyboardInset, keyboardPan, PHONE_LINE_PX, visibleViewportHeight, wholeLineCeiling } from "@/lib/composerScroll";
-import { composeLiveField, draftFromLiveField } from "@/lib/composerLiveOverlay";
+import { composeLiveField, draftFromLiveField, speechPrefix } from "@/lib/composerLiveOverlay";
 import { getLocale, translate } from "@/lib/i18n";
 import { dictationAudioStore } from "@/lib/transcribe/dictationAudioStore";
 import type { RuntimeImageCapability } from "@/lib/runtime/structuredContent";
@@ -192,12 +192,12 @@ export function useComposer({ initialText, persistText, submit, disabled = false
   // Keep committed speech in the draft (including for recovery and remounts)
   // while each new IME input replaces only the part the keyboard owns.
   const lastInsert = useRef<{ revision: number; draftEnd: number; afterComposition?: boolean } | null>(null);
-  const composition = useRef<{ value: string; live: string; spoken: string } | null>(null);
+  const composition = useRef<{ value: string; live: string; spoken: string; draft: string } | null>(null);
   const setFieldText = (value: string, finished = false): boolean => {
     const ime = composition.current;
     if (ime) ime.value = value;
     if (finished) composition.current = null;
-    const next = draftFromLiveField(value, ime?.live ?? liveTextRef.current);
+    const next = draftFromLiveField(value, ime?.live ?? liveTextRef.current, ime?.draft ?? draft.current);
     if (next === null) {
       if (ime) for (const listener of textListeners.current) listener();
       return !!ime && !finished;
@@ -264,7 +264,7 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     setField(el);
     if (!el) return;
     const onCompositionStart = () => {
-      composition.current = { value: el.value, live: liveTextRef.current, spoken: "" };
+      composition.current = { value: el.value, live: liveTextRef.current, spoken: "", draft: textRef.current };
     };
     const onInput = () => { if (composition.current) setTextRef.current(el.value); };
     const onCompositionEnd = () => setTextRef.current(el.value, true);
@@ -300,14 +300,14 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     const field = inputRef.current;
     const active = field?.ownerDocument.activeElement;
     const editing = field && active === field && (field.selectionStart !== field.selectionEnd
-      || field.selectionEnd < draft.current.trimEnd().length);
+      || field.selectionEnd < draft.current.length);
     const interaction = field && fieldInteraction(field);
-    const prefix = draft.current ? draft.current.trimEnd() + " " : "";
+    const prefix = speechPrefix(draft.current);
     const next = prefix + spoken;
     const revision = draftRevision.current + 1;
     const ime = composition.current;
     if (ime) ime.spoken = composeLiveField(ime.spoken, spoken);
-    lastInsert.current = { revision, draftEnd: draft.current.trimEnd().length };
+    lastInsert.current = { revision, draftEnd: draft.current.length };
     setText(next);
     setStatus(null);
     /* After the state-driven value updates, drop the caret at the end and

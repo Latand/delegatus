@@ -282,6 +282,37 @@ test("a draft, its caret and its focus survive a switch to another agent and bac
   expect([field!.selectionStart, field!.selectionEnd]).toEqual([9, 12]);
 });
 
+test("Alt+J and Alt+K keep the latest edit focused across parked readers", async () => {
+  const files = [conversation(1), conversation(2)];
+  const view = mount({ tasks: [task("a", "assigned", "Review changes", files)], files });
+  for (const file of files) click([...view.host.querySelectorAll<HTMLElement>(".tile")].find(tile => tile.dataset.member === file.path));
+  const step = (key: string) => flushSync(() => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key, code: "Key" + key.toUpperCase(), altKey: true, bubbles: true }));
+  });
+  const edit = (field: HTMLTextAreaElement, value: string) => {
+    field.focus();
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(dom.HTMLTextAreaElement.prototype, "value")!.set!.call(field, value);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    field.setSelectionRange(2, 8, "backward");
+    expect(document.activeElement).toBe(field);
+  };
+  const first = composerIn(await shownIn(view.host, "conversation_fixture_2"))!;
+  edit(first, "Earlier draft");
+  step("j");
+  const second = composerIn(await shownIn(view.host, "conversation_fixture_1"))!;
+  edit(second, "Current draft");
+  step("k");
+  expect(composerIn(await shownIn(view.host, "conversation_fixture_2"))).toBe(first);
+  expect(first.value).toBe("Earlier draft");
+  expect(document.activeElement).not.toBe(first);
+  step("j");
+  expect(composerIn(await shownIn(view.host, "conversation_fixture_1"))).toBe(second);
+  expect(document.activeElement).toBe(second);
+  expect([second.selectionStart, second.selectionEnd, second.selectionDirection]).toEqual([2, 8, "backward"]);
+});
+
 test("closing the window keeps every agent open; a row's × closes that one and its neighbour takes the same reader; Close all closes all", async () => {
   const files = [conversation(1), conversation(2), conversation(3)];
   const view = mount({ tasks: [task("a", "inbox", "Write the release notes", files)], files });

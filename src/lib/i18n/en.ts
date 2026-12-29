@@ -1717,7 +1717,7 @@ export const en = {
   "composer.ingressStop.outcome-unknown": "the hand-off was interrupted",
   "composer.ingressStop.idempotency-conflict": "another message holds the same key",
   "composer.admissionLookupUnknown": "Still can't tell whether this message was sent. Nothing was sent again; check once more in a moment.",
-  "composer.outboxFull": "Message queue is full: every entry is still unresolved. Retry, recover or remove one first; your draft is kept.",
+  "composer.outboxFull": "Message queue is full. Wait for the conversation to update or resolve a pending message. Your draft is saved.",
   "composer.runtimePill": "Model and reasoning — applies to your next message",
   // Reply drafts the manager offers under its own message (#1202)
   "composer.reasoningGroup": "Reasoning",

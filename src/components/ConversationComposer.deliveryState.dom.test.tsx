@@ -12,6 +12,7 @@ import { Window } from "happy-dom";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
+import { runtimePresentationReceipt, terminalRetryOperationId } from "@/lib/runtime/contracts";
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
 import type { RuntimeSessionView } from "@/hooks/useRuntime";
 import type { FileEntry } from "@/lib/types";
@@ -389,6 +390,56 @@ for (const engine of ["codex", "claude"] as const) {
       expect(nextDispatch(readOutbox(card))).toBeNull();
     } finally { await act(async () => root.unmount()); }
   });
+}
+
+for (const engine of ["codex", "claude"] as const) {
+  test.each(["raw", "projected", "second retry", "foreign", "unsettled", "echo first"])(
+    engine + " fresh tab resolves a confirmed retry by its operation (%s)", async mode => {
+      const card = "conv-quiet";
+      const operationId = "original-operation";
+      const id = "original-submission";
+      const parent = mode === "second retry" ? terminalRetryOperationId(operationId) : operationId;
+      const leaf = terminalRetryOperationId(parent);
+      const attempt = {
+        ...receipt({ operationId: leaf, idempotencyKey: "new-attempt", at: "2026-07-18T10:00:00.000Z" }),
+        retryOfOperationId: parent, presentationOperationId: operationId, presentationRevision: 4,
+      };
+      const shown = mode === "raw" ? attempt : runtimePresentationReceipt(attempt);
+      const calls: string[] = [];
+      const record = { id: "operator-row", submissionId: id, text: "message" };
+      const { promise, resolve } = Promise.withResolvers<Response>();
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        if (!String(input).startsWith("/api/runtime/operations/")) return Response.json({});
+        calls.push((init?.method ?? "GET") + " " + String(input));
+        return promise;
+      }) as typeof fetch;
+      publishReceipts([shown]);
+      publishRuntimeView(structuredRuntimeView(null, engine));
+      const { host, root } = await renderInto(<ConversationComposer file={{ ...file(1), engine }} />);
+      try {
+        expect(calls).toEqual(["GET /api/runtime/operations/" + leaf]);
+        if (mode === "echo first") await settle(() => publishTranscriptEchoes(card, [record]));
+        await settle(() => resolve(Response.json({ receipt: mode === "unsettled" ? attempt : receipt({
+          operationId: leaf, idempotencyKey: id, conversationId: mode === "foreign" ? "another" : card,
+          text: null, at: attempt.at,
+        }) })));
+        await settle(() => publishReceipts([shown]));
+        const visible = () => visibleOutbox(readOutbox(card), new Map(), Date.parse(attempt.at) + 60_000);
+        if (["unsettled", "foreign", "echo first"].includes(mode)) {
+          expect(visible()).toEqual([]);
+          return;
+        }
+        expect(visible()).toMatchObject([{ id, text: attempt.text, operationId: leaf, state: "delivered" }]);
+        expect(host.querySelector("[data-testid=composer-deliveries]")).toBeNull();
+        expect(nextDispatch(readOutbox(card))).toBeNull();
+        await settle(() => publishTranscriptEchoes(card, [{ ...record, submissionId: "new-attempt" }]));
+        expect(visible()).toHaveLength(1);
+        await settle(() => publishTranscriptEchoes(card, [record]));
+        expect(visible()).toEqual([]);
+        expect(calls).toHaveLength(1);
+      } finally { await act(async () => root.unmount()); }
+    },
+  );
 }
 
 test("visual acceptance: the delivery surfaces hold at desktop and 390px in both locales", async () => {

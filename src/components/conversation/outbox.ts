@@ -568,8 +568,8 @@ function authoritativeReceiptTime(
 /** Bounded per conversation: the queue is working state plus recent history for
     ArrowUp/ArrowDown, never an archive (the transcript is the archive). The
     bound is enforced on ADMISSION of a new submission: settled history is
-    compacted first, an unresolved operation is never evicted, and when every
-    slot holds an unresolved operation a new submission is refused before its
+    compacted first, unresolved and unrecorded deliveries keep their rows,
+    and when no space remains a new submission is refused before its
     draft leaves the composer (see {@link outboxCanAdmit}). */
 export const OUTBOX_LIMIT = 32;
 /** Fallbacks for launches and context injections, which can lack an echo. */
@@ -1076,10 +1076,8 @@ function occurrenceTombstone(entry: OutboxEntry): PersistedOccurrenceTombstone |
  * recovery/discard) and any possibly-dispatched submission whose fate is still
  * unknown is unresolved. It carries the only copy of the submission's
  * immutable payload, key and receipt evidence, so recent-history compaction
- * must never evict it. Everything else is disposable history: delivered rows,
- * rows retired by their transcript echo, rows whose turn already started or
- * was adopted live, and launch rows, which the spawn owns through the
- * current-launch record.
+ * must never evict it. Confirmed rows awaiting their matching transcript
+ * record are protected separately by awaitingEcho.
  */
 export function outboxEntryUnresolved(entry: OutboxEntry): boolean {
   if (entry.launchOwned) return false;
@@ -1095,52 +1093,42 @@ export function outboxEntryUnresolved(entry: OutboxEntry): boolean {
   return entry.deliveryUncertain === true;
 }
 
-/**
- * Named deliveries awaiting their record have a separate recent-history
- * allowance. Restoring those rows never displaces a pending submission.
- * Bound each group to {@link OUTBOX_LIMIT} by evicting the oldest settled entries
- * first, in queue order. Unresolved entries are never evicted, so a queue whose
- * unresolved population alone exceeds the limit is returned intact; only
- * {@link enqueueOutbox} adds operator submissions, and it refuses admission in
- * that state instead of compacting. Relative order of the kept entries is
- * preserved.
- */
+// The two existing allowances (work and recent deliveries) share space.
+// Reserve room for every admitted send to settle before any record arrives.
+const OUTBOX_ROW_LIMIT = OUTBOX_LIMIT * 2;
+
+function awaitingEcho(entry: OutboxEntry): boolean {
+  return entry.state === "delivered" && !entry.launchOwned && !entry.intent
+    && !entry.retiredEchoId && submissionNamesItsDelivery(entry);
+}
+
+function protectedRows(queue: readonly OutboxEntry[]): number {
+  return queue.filter(entry => awaitingEcho(entry) || outboxEntryUnresolved(entry)).length;
+}
+
+/** Only disposable history can leave the queue. An older persisted queue or
+    an identity merge can already exceed capacity. Preserve its readable rows
+    and pause admission until their records arrive. */
 export function compactOutboxQueue(
   queue: readonly OutboxEntry[],
 ): { kept: OutboxEntry[]; evicted: OutboxEntry[] } {
   if (queue.length <= OUTBOX_LIMIT) return { kept: [...queue], evicted: [] };
-  const awaitingEcho = (entry: OutboxEntry) => entry.state === "delivered" && !entry.launchOwned
-    && !entry.intent && !entry.retiredEchoId && submissionNamesItsDelivery(entry);
   const awaiting = queue.filter(awaitingEcho).length;
-  let historyOverflow = awaiting - OUTBOX_LIMIT;
-  let overflow = queue.length - awaiting - OUTBOX_LIMIT;
-  if (overflow <= 0 && historyOverflow <= 0) return { kept: [...queue], evicted: [] };
+  let overflow = Math.max(queue.length - OUTBOX_ROW_LIMIT, queue.length - awaiting - OUTBOX_LIMIT);
   const kept: OutboxEntry[] = [];
   const evicted: OutboxEntry[] = [];
   for (const entry of queue) {
-    const history = awaitingEcho(entry);
-    if ((history ? historyOverflow : overflow) > 0 && !outboxEntryUnresolved(entry)) {
+    if (overflow > 0 && !awaitingEcho(entry) && !outboxEntryUnresolved(entry)) {
       evicted.push(entry);
-      if (history) historyOverflow--;
-      else overflow--;
-      continue;
-    }
-    kept.push(entry);
+      overflow--;
+    } else kept.push(entry);
   }
   return { kept, evicted };
 }
 
-/**
- * Whether one more operator submission may enter the queue without evicting an
- * unresolved operation: there is a free slot, or a settled entry that
- * compaction can retire. False means every slot holds an unresolved operation;
- * the composer must refuse the submission BEFORE clearing the draft or its
- * attachments, and the operator frees a slot by resolving, retrying, recovering
- * or removing one of the existing entries.
- */
 export function outboxCanAdmit(queue: readonly OutboxEntry[]): boolean {
-  if (queue.length < OUTBOX_LIMIT) return true;
-  return queue.filter(outboxEntryUnresolved).length < OUTBOX_LIMIT;
+  return queue.length < OUTBOX_LIMIT || (queue.filter(outboxEntryUnresolved).length < OUTBOX_LIMIT
+    && protectedRows(queue) < OUTBOX_ROW_LIMIT);
 }
 
 /** Compact recent queue/history while preserving older terminal occurrence owners
@@ -1181,7 +1169,10 @@ export function restoreDeliveredSubmission(
 ): void {
   const queue = readOutbox(cardId);
   const known = new Set(queue.map(row => row.id));
-  for (const row of readOccurrenceTombstones(cardId)) known.add(row.id);
+  // An older version could compact a delivery before its transcript arrived.
+  // An unclaimed reservation alone has no readable text.
+  for (const row of readOccurrenceTombstones(cardId)) if (row.retiredEchoId || row.launchOwned) known.add(row.id);
+  for (const echo of readEchoLedger(cardId)) if (echo.submissionId) known.add(echo.submissionId);
   const operations = new Set(queue.flatMap(row => [row.operationId, row.deliveryReceipt?.operationId]));
   const additions: OutboxEntry[] = [];
   for (const entry of entries) {
@@ -1190,12 +1181,17 @@ export function restoreDeliveredSubmission(
     operations.add(entry.operationId);
     additions.push({ ...entry, state: "delivered", receiptSettlement: "known" });
   }
-  if (additions.length) writeBounded(cardId, [...queue, ...additions]);
+  if (!additions.length) return;
+  // Limit incoming receipt history, never evict a previously displayed row.
+  // A full saved payload already belongs to an admitted submission.
+  const room = Math.max(0, OUTBOX_ROW_LIMIT - protectedRows(queue));
+  const recovered = additions.filter((row, i) => !row.receiptSummary || i >= additions.length - room);
+  if (recovered.length) writeBounded(cardId, [...queue, ...recovered]);
 }
 
 /**
  * Submit a draft into the queue. Returns the entry the dispatcher will send, or
- * `null` when the queue is at capacity with only unresolved operations
+ * `null` when the queue is at capacity with only protected rows
  * ({@link outboxCanAdmit}): admitting would evict one of them, so the
  * submission is refused and the queue is left untouched. Callers check
  * admission before discarding the draft; the `null` is the store's own fence
@@ -1222,7 +1218,7 @@ export function enqueueOutbox(cardId: string, entry: Omit<OutboxEntry, "state">)
  *
  * Written directly in `delivering`, never `queued`: the request leaves this
  * browser in the same tick, and the serial dispatcher only ever takes `queued`.
- * `null` when every slot holds an unresolved operation.
+ * `null` when no slot can be freed.
  */
 export function enqueueContextOutbox(
   cardId: string,

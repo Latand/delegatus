@@ -24,7 +24,7 @@ import { afterAll, afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { act } from "react";
 import { installActEnv } from "@/test-helpers/actEnv";
 import { Window } from "happy-dom";
-import { createRoot, type Root } from "react-dom/client";
+import type { Root } from "react-dom/client";
 
 import type { RuntimeSessionView } from "@/hooks/useRuntime";
 import type { FileEntry } from "@/lib/types";
@@ -55,6 +55,9 @@ Object.assign(globalThis, {
   addEventListener() {},
   removeEventListener() {},
 });
+
+// React installs its native input handling when react-dom loads.
+const { createRoot } = await import("react-dom/client");
 
 const CONVERSATION = "conversation_hoist_lifecycle";
 
@@ -207,6 +210,52 @@ const composers = () => document.querySelectorAll("form textarea");
 const micButtons = () => document.querySelectorAll("button[aria-label='Dictate']");
 const parked = () => document.querySelectorAll("[data-testid='voice-composer-parked']");
 const cardSlot = () => document.querySelector("[data-testid='voice-composer-card-slot']");
+
+for (const engine of ["codex", "claude"] as const) {
+  test.each(["empty", "restored", "edited", "newer"])("portal returns to a " + engine + " draft after %s focus", async choice => {
+    const host = document.createElement("main");
+    document.body.append(host);
+    const root = createRoot(host);
+    roots.push(root);
+    const files = [CONVERSATION, "conversation_other"].map(conversationId => ({
+      ...file, engine, fmt: engine, conversationId, path: "/" + conversationId + ".jsonl",
+    }));
+    const open = async (index: number) => {
+      await act(async () => root.render(<>
+        <VoiceComposerHost files={files} />
+        <section key={files[index]!.path}><ConversationComposer file={files[index]!} /></section>
+      </>));
+      const field = cardSlot()?.querySelector("textarea");
+      expect(field).toBeTruthy();
+      return field!;
+    };
+    const draft = choice === "empty" ? "" : "Restored draft for the first conversation";
+    sessionStorage.setItem("llvDraft:" + CONVERSATION, draft);
+    await act(async () => root.render(<VoiceComposerHost files={files} />));
+    const first = await open(0);
+    expect(first.value).toBe(draft);
+    await act(async () => first.focus());
+    if (choice === "edited" || choice === "newer") {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(dom.HTMLTextAreaElement.prototype, "value")!.set!.call(first, draft + "!");
+        first.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(sessionStorage.getItem("llvDraft:" + CONVERSATION)).toBe(draft + "!");
+      first.setSelectionRange(3, 10, "backward");
+      first.scrollTop = 42;
+    }
+    const second = await open(1);
+    if (choice === "newer") await act(async () => second.focus());
+    const returned = await open(0);
+    expect(returned).not.toBe(first);
+    expect(returned.value).toBe(first.value);
+    expect(document.activeElement === returned).toBe(choice === "edited");
+    if (choice === "edited") {
+      expect([returned.selectionStart, returned.selectionEnd, returned.selectionDirection, returned.scrollTop])
+        .toEqual([3, 10, "backward", 42]);
+    }
+  });
+}
 
 test("with the card on screen there is exactly one composer, and it renders in the card's slot", async () => {
   await mountViewer();

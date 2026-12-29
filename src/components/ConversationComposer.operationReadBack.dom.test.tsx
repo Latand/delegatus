@@ -38,6 +38,7 @@ import { structuredContentDigest } from "@/lib/runtime/structuredContent";
 import { StructuredDeliveryQueue, type StructuredDeliveryQueuePort } from "@/lib/runtime/structuredDeliveryQueue";
 import type { FileEntry } from "@/lib/types";
 import { setLocale, translate } from "@/lib/i18n";
+import { runtimePresentationReceipt } from "@/lib/runtime/contracts";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import { startComposerPayloadRuntime } from "@/lib/runtime/fixtures/composerPayloadRuntime";
 import { installConversationComposerRuntimeForTests, resetConversationComposerRuntimeForTests } from "@/test-helpers/conversationComposerRuntime";
@@ -557,6 +558,21 @@ test("a delivered real retry leaf settles its original row after remount without
     expect(queriedBody.receipt).toMatchObject({ idempotencyKey: key, status: "delivered" });
     const storedRetry = runtime.journal.operationResult(leafId)!.receipt;
     expect(storedRetry.idempotencyKey).not.toBe(queriedBody.receipt.idempotencyKey);
+
+    // A separate tab sees only the projected retry. The real leaf lookup
+    // must return the original submission key before any transcript write.
+    const projected = runtimePresentationReceipt(storedRetry);
+    installConversationComposerRuntimeForTests({ useRuntimeView: () => null, useRuntimeReceipts: () => [projected] });
+    const requests = serveOperations(id => call("GET", "/api/runtime/operations/" + id));
+    const closeTab = await mountComposer(runtime.conversationId);
+    try {
+      await waitFor(() => readOutbox(runtime.conversationId).length > 0);
+      expect(readOutbox(runtime.conversationId)).toMatchObject([{ id: key, operationId: leafId, state: "delivered", text }]);
+      expect(requests.filter(request => request.url.includes("/api/runtime/operations/")).map(request => request.method)).toEqual(["GET"]);
+    } finally { await closeTab(); }
+    sessionStorage.clear();
+    resetOutboxForTests();
+    installConversationComposerRuntimeForTests({ useRuntimeView: () => null, useRuntimeReceipts: () => [] });
 
     /* A reloaded browser has only the original row and no live receipt tail. */
     const submittedAt = Date.now() - 60_000;

@@ -114,6 +114,15 @@ export function deliveryDedupToken(operationId: string): string {
   return sha256Hex(operationId);
 }
 
+/** The operation id the runtime journal gives the new attempt of a terminal
+    operation: deterministic, so the Viewer writes the attempt's owner row and
+    record under it before the retry command leaves the process
+    (docs/design/delivery-progress-and-drain.md, A2). The journal computes the
+    same id itself; a test pins the two together. */
+export function terminalRetryOperationId(operationId: string): string {
+  return `retry_${deliveryDedupToken(operationId)}`;
+}
+
 /**
  * The key a native-queue delivery is stamped under: one per version of an
  * entry, so an edited message's record names the version that was sent. Its

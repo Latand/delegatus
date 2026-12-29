@@ -2811,11 +2811,52 @@ test("recovery preserves the queue when every slot has a pending send", () => {
   expect(visibleOutbox(readOutbox("conv"), echoes(), 900_000)).toEqual(held);
 });
 
+test("admission preserves every identified delivery until its record arrives, across reload and replay", () => {
+  const rows = Array.from({ length: OUTBOX_LIMIT * 2 }, (_, index) => ({
+    id: "sent-" + index, text: "same message", images: 0, at: 1000 + index,
+    operationId: "op-" + index, settledAt: 2000 + index,
+  }));
+  const visible = () => visibleOutbox(readOutbox("conv"), echoes(), 900_000).map(row => row.id);
+  for (const { id, text, images, at, operationId, settledAt } of rows) {
+    expect(enqueueOutbox("conv", { id, text, images, at })).not.toBeNull();
+    updateOutbox("conv", id, { state: "delivered", operationId, settledAt });
+  }
+  const ids = rows.map(row => row.id);
+  expect(visible()).toEqual(ids);
+  const extra = { id: "next", text: "another message", images: 1, at: 4000 };
+  for (const reload of [false, true]) {
+    if (reload) resetOutboxForTests();
+    expect(visible()).toEqual(ids);
+    restoreDeliveredSubmission("conv", ...rows);
+    expect(outboxCanAdmit(readOutbox("conv"))).toBe(false);
+    expect(enqueueOutbox("conv", extra)).toBeNull();
+    expect(visible()).toEqual(ids);
+    expect(nextDispatch(readOutbox("conv"))).toBeNull();
+  }
+  publishTranscriptEchoes("conv", [{ id: "record", text: rows[0]!.text, submissionId: ids[0]! }]);
+  expect(outboxCanAdmit(readOutbox("conv"))).toBe(true);
+  expect(enqueueOutbox("conv", extra)).not.toBeNull();
+  resetOutboxForTests();
+  restoreDeliveredSubmission("conv", ...rows);
+  expect(visible()).toEqual([...ids.slice(1), "next"]);
+});
+
+test("a legacy reservation without a record still accepts the confirmed receipt", () => {
+  const row = { id: "sent", operationId: "original", text: "delayed", images: 0, at: 1000, settledAt: 2000 };
+  sessionStorage.setItem("llvOutboxOccurrences:conv", JSON.stringify([{ id: row.id, key: row.text, at: row.at }]));
+  restoreDeliveredSubmission("conv", row);
+  expect(visibleOutbox(readOutbox("conv"), echoes(), 3000)).toMatchObject([row]);
+  publishTranscriptEchoes("conv", [{ id: "record", text: row.text, submissionId: row.id }]);
+  resetOutboxForTests();
+  restoreDeliveredSubmission("conv", row);
+  expect(visibleOutbox(readOutbox("conv"), echoes(), 3000)).toEqual([]);
+});
+
 test("confirmed history is bounded separately across reload and repeated receipt replay", () => {
   for (let n = 0; n < OUTBOX_LIMIT; n++) enqueueOutbox("conv", { id: String(n), text: "wait", images: 0, at: n });
   const held = readOutbox("conv");
   const history = Array.from({ length: OUTBOX_LIMIT + 1 }, (_, n) => ({
-    id: "sent-" + n, operationId: "op-" + n, text: "earlier", images: 0, at: 1000 + n, settledAt: 2000 + n,
+    id: "sent-" + n, operationId: "op-" + n, receiptSummary: true as const, text: "earlier", images: 0, at: 1000 + n, settledAt: 2000 + n,
   }));
   restoreDeliveredSubmission("conv", ...history);
   resetOutboxForTests();

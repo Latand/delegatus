@@ -16,6 +16,7 @@ import { turnReading, useContextMode } from "./composerContextMode";
 import { CircleAlert, RotateCcw } from "lucide-react";
 
 import type { MessageKey, TFunction } from "@/lib/i18n";
+import { terminalRetryOperationId } from "@/lib/runtime/deliveryDedup";
 import type { IngressStopReason } from "@/lib/runtime/ingressStop";
 
 import { Badge, type BadgeTone } from "@/components/ui/Badge";
@@ -83,6 +84,7 @@ import {
   outboxHistory,
   outboxCanAdmit,
   outboxStored,
+  OPERATION_RECONCILE_BATCH,
   OPERATION_RECONCILE_GRACE_MS,
   operationReadDue,
   operationsToReconcile,
@@ -319,6 +321,11 @@ function writeContextDocumentFences(id: string, fences: Record<string, string[]>
 
 export function deliveryAttemptKey(current: string, stored?: string): string {
   return stored || current;
+}
+
+function confirmedMessage(receipt: RuntimeReceipt): boolean {
+  return (receipt.kind === "send" || receipt.kind === "steer")
+    && ["delivered", "answered", "turn-started", "steered"].includes(receipt.status);
 }
 
 type RetryAwareReceipt = RuntimeReceipt & { retryOfOperationId?: string | null };
@@ -1909,6 +1916,7 @@ interface ComposerFocusClaim {
   /** The operator had scrolled the field off its end by hand. */
   byHand: boolean;
 }
+const editingFields = new WeakSet<HTMLTextAreaElement>();
 const composerFocusClaims = new WeakMap<Document, ComposerFocusClaim>();
 
 function clearComposerFocusClaim(event: Event) {
@@ -1916,7 +1924,7 @@ function clearComposerFocusClaim(event: Event) {
 }
 
 function rememberComposerFocus(outgoing: HTMLTextAreaElement | null, keys: readonly string[]) {
-  if (!outgoing || outgoing.ownerDocument.activeElement !== outgoing) return;
+  if (!outgoing?.value || !editingFields.has(outgoing) || outgoing.ownerDocument.activeElement !== outgoing) return;
   const owner = outgoing.ownerDocument;
   composerFocusClaims.set(owner, {
     keys,
@@ -1949,9 +1957,8 @@ function ComposerFocusContinuity({ claimKeys }: {
     const owner = el?.ownerDocument;
     // Autofocus (for example after submitting photos) alone never starts
     // an editing session. A restored session survives another swipe.
-    let editing = false;
-    const begin = () => { editing = true; };
-    const end = () => { editing = false; };
+    const begin = () => { if (el) editingFields.add(el); };
+    const end = () => { if (el) editingFields.delete(el); };
     el?.addEventListener("input", begin);
     el?.addEventListener("pointerdown", begin);
     el?.addEventListener("keydown", begin);
@@ -1966,14 +1973,15 @@ function ComposerFocusContinuity({ claimKeys }: {
         const end = Math.min(claim.end, el.value.length);
         el.setSelectionRange(Math.min(claim.start, end), end, claim.direction);
         restoreScroll(el, claim.scrollTop, claim.byHand);
-        editing = true;
+        begin();
       }
     }
     /* The record runs in the deletion pass, while the textarea is still in the
        document — a plain re-render never reaches it, so polls that only update
        data cannot trigger any focus side effect. */
     return () => {
-      if (editing && el?.value) rememberComposerFocus(el, keys);
+      rememberComposerFocus(el, keys);
+      end();
       el?.removeEventListener("input", begin);
       el?.removeEventListener("pointerdown", begin);
       el?.removeEventListener("keydown", begin);
@@ -2128,7 +2136,7 @@ function wireSelectedContext(reference: SelectedContextRef | undefined | null): 
  * Chat-style composer pinned under the feed. A live conversation gets the text
  * delivered to its host; a finished resumable conversation starts a new host
  * with the text as the first prompt.
- * Sent messages stay visible as a queue above the input until dismissed.
+ * Delivered messages stay in the feed until their transcript records arrive.
  *
  * OWNERSHIP (#691 hoist): for a conversation card this component is only a
  * dispatcher. The composer machinery — draft, dictation, attachments and their
@@ -2796,8 +2804,24 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     setDiscardFailures((current) => [...acknowledged].some((operationId) => current.has(operationId))
       ? new Map([...current].filter(([operationId]) => !acknowledged.has(operationId))) : current);
   };
+  // The session presents a retry under the root operation and the attempt's
+  // new key. The settled leaf's GET carries the original client message id.
+  const retryHistoryReads = useRef<OperationReconciliation[]>([]);
   const applyOperationRead = (item: OperationReconciliation, read: OperationReadAnswer) => {
     const { acknowledgedAt, ...answer } = read;
+    if (retryParentOperationId(item.original) && confirmedMessage(item.original)) {
+      const current = retryHistoryReads.current.find(candidate => candidate.operationId === item.operationId);
+      if (!current?.original.text || current.original.conversationId !== cardId || answer.conversationId !== cardId
+        || answer.kind !== current.original.kind || !confirmedMessage(answer) || retryParentOperationId(answer)
+        || typeof answer.idempotencyKey !== "string" || !answer.idempotencyKey || answer.idempotencyKey === current.idempotencyKey
+        || payloadRows.some(row => row.ref.key === answer.idempotencyKey || row.operationId === item.operationId)) return;
+      const settledAt = Date.parse(current.original.at);
+      restoreDeliveredSubmission(cardId, {
+        id: answer.idempotencyKey, operationId: item.operationId, receiptSummary: true,
+        text: current.original.text, images: 0, at: Date.parse(current.original.admittedAt ?? "") || settledAt, settledAt,
+      });
+      return;
+    }
     /* The operation id is the identity here: `readOperationShared` only answers
        for the id it read. A record projected from a compacted operation may
        carry an empty key or conversation, which is absence, not a mismatch. */
@@ -2914,7 +2938,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       const acknowledged = new Set([...readAcknowledgedDeliveries(cardId), ...acknowledgedDeliveryIdsRef.current]);
       for (const item of operationsToReconcile(readOutbox(cardId), displayedRuntimeReceiptsRef.current, liveTailRef.current,
         (operationId) => !held.has(operationId) && operationReadDue(operationId, now), now, acknowledged)) readOperationBackRef.current(item);
-      for (const item of payloadOperationReads.current) {
+      for (const item of [...payloadOperationReads.current, ...retryHistoryReads.current]) {
         if (acknowledged.has(item.operationId) && receiptHasUnknownFate(item.original)) continue;
         if (!held.has(item.operationId) && operationReadDue(item.operationId, now)) void readOperationBackRef.current(item);
       }
@@ -3612,14 +3636,23 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   // text and attachments until the payload effect hands them to the feed.
   useEffect(() => {
     if (!payloadHydrated) return;
+    const retries: OperationReconciliation[] = [];
     const rows = displayedRuntimeReceipts.flatMap(receipt => {
-      if ((receipt.kind !== "send" && receipt.kind !== "steer") || typeof receipt.text !== "string" || !receipt.text
-        || !["delivered", "answered", "turn-started", "steered"].includes(receipt.status)
-        || !receipt.operationId || !receipt.idempotencyKey || retryParentOperationId(receipt)
-        || receipt.operationId.startsWith(UNCONFIRMED_RECEIPT_PREFIX)
-        || payloadRows.some(row => row.ref.key === receipt.idempotencyKey || row.operationId === receipt.operationId)) return [];
+      if (!confirmedMessage(receipt) || typeof receipt.text !== "string" || !receipt.text || !receipt.operationId || !receipt.idempotencyKey
+        || receipt.operationId.startsWith(UNCONFIRMED_RECEIPT_PREFIX)) return [];
+      const root = presentedPayloadReceipt(receipt).operationId;
+      if (payloadRows.some(row => row.ref.key === receipt.idempotencyKey || row.operationId === root)) return [];
       const settledAt = Date.parse(receipt.at);
       if (!Number.isFinite(settledAt)) return [];
+      const parent = retryParentOperationId(receipt);
+      if (parent) {
+        const operationId = terminalRetryOperationId(parent);
+        if (!outbox.some(row => row.operationId === root || row.operationId === operationId
+          || row.deliveryReceipt?.operationId === root || row.deliveryReceipt?.operationId === operationId)) {
+          retries.push({ operationId, original: receipt, idempotencyKey: receipt.idempotencyKey });
+        }
+        return [];
+      }
       return [{
         id: receipt.idempotencyKey, operationId: receipt.operationId, text: receipt.text, receiptSummary: true as const,
         images: 0, at: Date.parse(receipt.admittedAt ?? "") || settledAt, settledAt,
@@ -3627,7 +3660,11 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     });
     // Receipts are newest first. Insert recent history in submission order.
     if (rows.length) restoreDeliveredSubmission(cardId, ...rows.slice(0, OUTBOX_LIMIT).reverse());
-  }, [cardId, displayedRuntimeReceipts, payloadHydrated, payloadRows]);
+    retryHistoryReads.current = retries.slice(0, OPERATION_RECONCILE_BATCH);
+    if (operationReadsActive) {
+      for (const item of retryHistoryReads.current) void readOperationBackRef.current(item);
+    }
+  }, [cardId, displayedRuntimeReceipts, payloadHydrated, payloadRows, operationReadsActive, outbox]);
 
   /* Receipt-state progression for the outbox bubble (round-1 P1#4). The durable
      receipt stream is authoritative for a bubble's state: a `delivering` bubble
@@ -3832,11 +3869,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       return;
     }
     if (deliveryRoute && requestedImages.length && !attachments.validate()) return;
-    /* Capacity is a pre-flight refusal like the others (#1538): the bounded
-       queue compacts settled history only, so when every slot still holds an
-       unresolved operation the new submission is refused HERE — the
-       draft and its attachments stay in the composer, nothing is minted,
-       nothing dispatches. The store below re-checks under the same rule. */
+    // Reserve room before clearing the draft. Pending operations and
+    // confirmed rows awaiting their records both need a readable copy.
     if (!outboxCanAdmit(readOutbox(cardId))) {
       setStatus({ kind: "err", text: t("composer.outboxFull") });
       return;
@@ -5613,8 +5647,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     const chips = chipProject ? readTaskChips(chipProject) : [];
     const reference = withSelectedTasks(composerSelectedContext(), taskChipRefs(chips));
     const snapshotText = textRef.current;
-    /* Capacity is a pre-flight refusal like the send path's: with every slot
-       holding an unresolved operation the words stay in the field. */
+    // As on Send, leave the draft intact when all slots are occupied.
     if (!outboxCanAdmit(readOutbox(cardId))) {
       setStatus({ kind: "err", text: t("composer.outboxFull") });
       return;

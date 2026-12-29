@@ -334,6 +334,36 @@ test.each(["partial", "commit", "commit with selection", "changed preview"])("a 
   composer.dictation.discard();
 });
 
+test.each([0, 9])("IME completion keeps a blank line and a selection of length %i before final speech", async length => {
+  phone = true;
+  mount("openai", true);
+  const beginning = "A long draft with words. ".repeat(20).trim();
+  type(beginning);
+  await composer.dictation.start(); await tick();
+  const ws = Socket.latest!; ws.open();
+  const el = field();
+  el.focus();
+  const send = (name: string) => flushSync(() => el.dispatchEvent(new dom.Event(name) as unknown as Event));
+  send("compositionstart");
+  el.value = beginning + "に\n\n";
+  send("input");
+  phrase(); turn(ws, "first", "hello");
+  await settleReact();
+  expect(el.value).toBe(beginning + "に\n\n");
+  const composed = beginning + "日\n\n";
+  el.value = composed;
+  send("input");
+  el.setSelectionRange(composed.length - length, composed.length, length ? "backward" : "none");
+  el.scrollTop = 73;
+  send("compositionend");
+  await settleReact();
+  expect(el.value).toBe(composed + "hello");
+  expect(draft()).toBe(el.value);
+  expect([el.selectionStart, el.selectionEnd, el.selectionDirection, el.scrollTop])
+    .toEqual([composed.length - length, composed.length, length ? "backward" : "none", 73]);
+  composer.dictation.discard();
+});
+
 test("live words and their commit keep a backward selection up to the draft boundary", async () => {
   mount("openai", true);
   flushSync(() => composer.setText("Typed first.   "));
@@ -350,12 +380,12 @@ test("live words and their commit keep a backward selection up to the draft boun
     await settleReact();
     expect(selection()).toEqual([3, 12, "backward"]);
   }
-  expect(el.value).toBe("Typed first. One two three");
+  expect(el.value).toBe("Typed first.   One two three");
   for (let i = 0; i < 7; i++) audio(0);
   ws.emit({ type: "input_audio_buffer.committed", item_id: "item-1", previous_item_id: null });
   ws.emit({ type: "conversation.item.input_audio_transcription.completed", item_id: "item-1", transcript: "One, two, three." });
   await settleReact();
-  expect(el.value).toBe("Typed first. One, two, three.");
+  expect(el.value).toBe("Typed first.   One, two, three.");
   expect(selection()).toEqual([3, 12, "backward"]);
   await composer.dictation.stop();
 });
