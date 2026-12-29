@@ -3401,6 +3401,7 @@ export class SqliteAgentRegistryStore {
       if (row !== undefined) (file[collection] as Record<string, unknown>)[key] = deepFreeze(JSON.parse(JSON.stringify(row)));
       return row;
     };
+    const dependOnOwner = (id: string) => dependenciesRead.add(authorityDependency("row", grantDecisionKey("conversations", id)));
     const conversation = function* (id: ViewerConversationId) {
       const canonical = resolveConversationAlias(source, id);
       if (copied.has(canonical)) return;
@@ -3408,6 +3409,7 @@ export class SqliteAgentRegistryStore {
       const pending = [canonical];
       const seen = new Set(pending);
       const include = (related: ViewerConversationId) => {
+        dependOnOwner(related); // Including a missing row requested by id.
         const alias = copy("conversationAliases", related);
         if (alias) {
           const keys = aliases.get(alias) ?? [];
@@ -3468,11 +3470,17 @@ export class SqliteAgentRegistryStore {
       dependenciesRead.add(authorityDependency("row", grantDecisionKey("entries", key)));
       const ids = registryConversationKeysForEntryKey(source, key)
         ?? registryConversationsForEntryKey(source, key).map(row => row.id);
+      // Record the lookup and all its results before yielding. An owner
+      // can disappear while its id is still buffered behind another one.
+      dependenciesRead.add(authorityDependency("entry", key));
+      for (const id of ids) dependOnOwner(id);
       forEntry.set(key, ids);
       const entry = copy("entries", key);
       for (const id of ids) yield* conversation(id as ViewerConversationId);
       if (selection.scope && entry && !paths.has(entry.artifactPath)) {
         const owners = registryConversationsForPath(source, entry.artifactPath);
+        dependenciesRead.add(authorityDependency("path", entry.artifactPath));
+        for (const row of owners) dependOnOwner(row.id);
         paths.set(entry.artifactPath, owners.map(row => row.id));
         for (const row of owners) yield* conversation(row.id);
       }
@@ -3537,6 +3545,19 @@ export class SqliteAgentRegistryStore {
     for (const change of changes) {
       // A completed launch can still attest a grant on a copied row.
       if (dependenciesRead.has(authorityDependency("row", grantDecisionKey(change.collection, change.row_key)))) return false;
+      if (change.collection === "conversations") {
+        // Old owners and grant attestors were covered by the row check.
+        // A previously omitted row can now match a completed lookup,
+        // including a lookup made while deciding a grant.
+        const raw = this.db.query<{ value_json: string }, [string]>(
+          `SELECT value_json FROM ${this.recordsSource} WHERE collection='conversations' AND row_key=?`).get(change.row_key);
+        if (!raw) continue;
+        const row = parseSqliteJson(raw.value_json, this.db) as RegistryFile["conversations"][string];
+        const ownsPath = (path: string) => dependenciesRead.has(authorityDependency("path", path));
+        if (row.generations.some(g => dependenciesRead.has(authorityDependency("entry", row.engine + ":" + g.id)) || ownsPath(g.path))
+          || row.continuityPaths?.some(ownsPath)) return false;
+        continue;
+      }
       if (change.collection === "receipts") {
         const current = launch.get(change.row_key);
         if (current && startupLaunchStates.includes(current.state)) return false;

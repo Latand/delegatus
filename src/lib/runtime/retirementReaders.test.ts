@@ -2233,6 +2233,7 @@ test.each(["omitted", "new host", "buffered host removed"] as const)(
   const { db, filename, registry } = fixture;
   const peer = new SqliteAgentRegistryStore(filename, { normalize: normalizeRegistry,
     initialSnapshot: () => { throw new Error("expected an initialized registry"); } });
+  const time = spyOn(performance, "now").mockReturnValue(0);
   try {
     const keys = db.query<{ row_key: string }, []>(
       "SELECT row_key FROM registry_rows WHERE collection='entries' ORDER BY row_order").all().map(row => row.row_key);
@@ -2264,7 +2265,7 @@ test.each(["omitted", "new host", "buffered host removed"] as const)(
       && (index !== 14 || mode !== "buffered host removed"));
     expect(Object.keys(result!.entries)).toEqual(expected);
     expect(registryStartupSelectionUnchanged(result!)).toBe(true);
-  } finally { peer.close(); fixture.close(); }
+  } finally { time.mockRestore(); peer.close(); fixture.close(); }
 });
 
 test.each(["completed", "reopened", "settled"] as const)(
@@ -2304,6 +2305,52 @@ test.each(["completed", "reopened", "settled"] as const)(
     expect(result).toBeDefined();
     expect(result!.entries).toEqual(control.file.entries);
     expect(Object.keys(result!.receipts)).toEqual(mode === "reopened" ? [key] : []);
+    expect(registryStartupSelectionUnchanged(result!)).toBe(true);
+  } finally { time.mockRestore(); peer.close(); fixture.close(); }
+});
+
+test.each(["omitted", "new owner", "lost owner", "new continuity path"] as const)(
+  "startup resumes through conversation edits and rechecks ownership (%s)", async mode => {
+  const fixture = await startupRegistryFixture(0);
+  const { db, filename, registry, ownerAt } = fixture;
+  const peer = new SqliteAgentRegistryStore(filename, { normalize: normalizeRegistry,
+    initialSnapshot: () => { throw new Error("expected an initialized registry"); } });
+  const time = spyOn(performance, "now").mockReturnValue(0);
+  try {
+    const omitted = "conversation_omitted";
+    const source = peer.readOnlySnapshot().file;
+    const owner = source.conversations[ownerAt(7)]!;
+    const startup = { kinds: ["codex-app-server"], scope: mode === "new continuity path" ? Object.keys(source.entries) : undefined };
+    peer.mutate(file => {
+      file.conversations[omitted] = { ...owner, id: omitted, generations: mode === "lost owner" ? [...owner.generations] : [], continuityPaths: [] };
+    }, false);
+    const before = (await peer.prepareReadOnlySnapshot(undefined, { startup })).file;
+    expect(Object.keys(before.entries)).toHaveLength(40);
+    expect(Boolean(before.conversations[omitted])).toBe(mode === "lost owner");
+    let result: RegistryFile | undefined;
+    for (let attempt = 1; attempt <= 32; attempt++) {
+      const abort = new AbortController();
+      const deadline = new Error("slice expired");
+      try {
+        result = await registry.prepareReadOnlySnapshot(abort.signal, {
+          startup, onSlice: () => abort.abort(deadline),
+        });
+        break;
+      } catch (error) { expect(error).toBe(deadline); }
+      if (mode === "omitted" || attempt <= 3) peer.mutate(file => {
+        const row = file.conversations[omitted]!;
+        row.updatedAt = new Date(NOW + attempt * 1000).toISOString();
+        if (attempt === 3 && mode === "new owner") row.generations = [...owner.generations];
+        if (attempt === 3 && mode === "lost owner") row.generations = [];
+        if (attempt === 3 && mode === "new continuity path") row.continuityPaths = [owner.generations[0]!.path];
+      }, false);
+      expect(db.query("PRAGMA wal_checkpoint(TRUNCATE)").get()).toMatchObject({ busy: 0 });
+    }
+    const after = (await peer.prepareReadOnlySnapshot(undefined, { startup })).file;
+    expect(Boolean(after.conversations[omitted])).toBe(mode === "new owner" || mode === "new continuity path");
+    if (mode === "omitted") expect(after).toEqual(before);
+    expect(result).toBeDefined();
+    expect(result).toEqual(after);
     expect(registryStartupSelectionUnchanged(result!)).toBe(true);
   } finally { time.mockRestore(); peer.close(); fixture.close(); }
 });
