@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { buildBurndownMonth, MONTH_HISTORY_DAYS } from "./burndownMonth";
 import { historySamples, historySince, readHistory, recordLimitSample, recordLimitSamples, resetLimitsHistoryStoreForTests, RETENTION_S, weeklyHistorySamples } from "./limitsHistoryStore";
 import { readStateCollectionRevision } from "./state/sqliteStateStore";
 import type { EngineLimits } from "./types";
@@ -208,6 +209,28 @@ test("hourly weekly readings keep both sides of resets and the onset of exhausti
   expect(weeklyHistorySamples("claude", "a", now)).toEqual([...kept, ...recent]);
   expect(historySamples("claude", "a", "weekly", now)).toEqual(recent);
   expect(readHistory().series).toEqual({ "claude|a|weekly": recent, "claude|a|session": [{ t: now, remaining: 80 }] });
+});
+
+test("Month keeps the measured gap across hourly thinning, before and after SQLite compaction", () => {
+  const now = START + 14 * DAY;
+  for (const delta of [-600, -1, 0, 1]) {
+    const id = `gap-${delta}`;
+    const first = START + 20 * 60;
+    const second = first + 12 * 3600 + delta;
+    const third = START + 12 * 3600 + 55 * 60;
+    for (const [index, t] of [first, second, third].entries()) {
+      recordLimitSample("claude", id, { ...limits(0, 0), weekly: { usedPercent: index + 10, resetsAt: START + 7 * DAY } }, "live", t * 1000);
+    }
+    const check = () => {
+      const { windows, gaps } = buildBurndownMonth(weeklyHistorySamples("claude", id, now, MONTH_HISTORY_DAYS), now);
+      expect(windows[0]!.runs).toHaveLength(delta > 0 ? 2 : 1);
+      expect(gaps.filter(gap => gap.from === first)).toEqual(delta > 0 ? [{ from: first, to: second }] : []);
+    };
+    check();
+    recordLimitSample("claude", id, limits(0, 0), "live", now * 1000);
+    resetLimitsHistoryStoreForTests();
+    check();
+  }
 });
 
 test("fractional weekly readings preserve a four-point reset but exclude a 3.99-point rise", () => {

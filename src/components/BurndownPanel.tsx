@@ -720,7 +720,7 @@ function MonthChart({ data, tint, hatchId }: { data: MonthPayload; tint: string;
         const color = hit ? "var(--color-danger)" : week.current ? tint : past;
         const last = week.runs.at(-1)!.at(-1)!;
         const note = week.exhaustedAt !== null ? t("burndown.month.hit", { at: fmtMoment(week.exhaustedAt, to, true) })
-          : week.incomplete ? t("burndown.month.last", { at: fmtMoment(last.t, to, true) })
+          : week.incomplete ? t("burndown.month.last", { pct: Math.round(last.remaining), at: fmtReadingMoment(last.t, to) })
           : t("burndown.month.left", { pct: 100 - used });
         return (
           <div key={week.start} data-month-row="" className={`${row} rounded-md py-1 leading-4 ${week.current ? "font-semibold" : ""}`}
@@ -730,6 +730,7 @@ function MonthChart({ data, tint, hatchId }: { data: MonthPayload; tint: string;
             <span className="text-right">{used} %</span>
             <span className={`flex flex-wrap gap-x-1 font-normal text-muted ${compact ? "col-span-3" : ""}`}>
               <span className={hit ? "font-semibold text-danger" : ""}>{note}</span>
+              {week.incomplete && !hit ? <span>{t("burndown.month.unknown")}</span> : null}
               {week.current && week.end > last.t ? <span>· {t("burndown.month.until", { at: fmtMoment(week.end, to, true) })}</span> : null}
               {week.early ? <span>· {t("burndown.month.early")}</span> : null}
             </span>
@@ -955,7 +956,7 @@ export function BurndownPanel({
       }}
       className={`fixed ${Z.modal} flex flex-col border border-border bg-card shadow-2 ${sheet
         ? "inset-x-0 bottom-0 max-h-[85dvh] w-full overflow-y-auto rounded-t-[12px] border-b-0 pb-[env(safe-area-inset-bottom)]"
-        : window === "month" ? "bottom-3 left-1/2 max-h-[calc(100dvh-24px)] w-[min(636px,calc(100vw-16px))] -translate-x-1/2 rounded-[12px] xl:absolute xl:bottom-1 xl:left-full xl:ml-2 xl:translate-x-0"
+        : window === "month" ? "bottom-3 left-1/2 max-h-[calc(100dvh-24px)] w-[calc(100vw-16px)] -translate-x-1/2 rounded-[12px] sm:absolute sm:bottom-1 sm:left-full sm:ml-2 sm:w-[min(636px,calc(100vw-100%-16px))] sm:translate-x-0"
         : "bottom-3 left-1/2 w-[min(430px,calc(100vw-16px))] -translate-x-1/2 rounded-[12px] sm:absolute sm:bottom-1 sm:left-full sm:ml-2 sm:translate-x-0"}`}
     >
       <header className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2">

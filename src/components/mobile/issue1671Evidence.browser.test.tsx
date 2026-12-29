@@ -18212,16 +18212,16 @@ describe("account burndown chart on the phone", () => {
     const starts = [30, 27, 24, 22, 15, 13, 10, 8, 6, 2];
     const samples = starts.flatMap((days, index) => {
       const start = now - days * day;
-      const hours = (days - (starts[index + 1] ?? 0)) * 24;
-      const spent = [73, 100, 54, 92, 48, 81, 69, 39, 78, 42][index]!;
+      const hours = index === 3 ? 7 * 24 - 36 + 1 : (days - (starts[index + 1] ?? 0)) * 24;
+      const spent = [73, 100, 54, 58, 48, 81, 69, 39, 78, 42][index]!;
       return Array.from({ length: hours + (index === starts.length - 1 ? 1 : 0) }, (_, hour) => ({
         t: start + hour * 3600, remaining: Math.max(0, 100 - Math.round(spent * (hour / (hours - 1)) ** 1.4)),
         resetsAt: start + 7 * day,
-      })).filter((_, hour) => index !== 3 || hour < 40 || hour > 80);
+      }));
     });
     const month = buildBurndownMonth(samples, now);
     const root = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts");
-    const out = path.join(root, "usage-month");
+    const out = path.join(root, "usage-month-fix");
     fs.mkdirSync(out, { recursive: true });
     const rows = accountRowRoutes();
     rows.control.history = true;
@@ -18235,13 +18235,13 @@ describe("account burndown chart on the phone", () => {
     } });
     const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, args: ["--no-sandbox"] });
     try {
-      for (const width of [1440, 1000, 390]) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
-        const phone = width === 390;
+      for (const width of [1440, 1000, 695, 390, 320]) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const phone = width <= 390;
         const engine = width === 1000 || (phone && theme === "dark") ? "codex" : "claude";
         const id = engine === "codex" ? "studio" : "backup";
         const { page, context, pageErrors } = await openFixture(browser,
           `${server.base}?scenario=account-row&surface=${phone ? "phone" : "footer"}&engine=${engine}`,
-          { width, height: phone ? 844 : 800 }, theme, lang, "reduce", phone);
+          { width, height: width === 320 ? 568 : phone ? 844 : 800 }, theme, lang, "reduce", phone, 1, new Date(now * 1000));
         try {
           const open = page.locator(`[data-account-chart${phone ? "" : "-open"}="${id}"]`);
           if (phone) await open.tap(); else await open.click();
@@ -18252,7 +18252,33 @@ describe("account burndown chart on the phone", () => {
           expect(await panel.locator("[data-month-row]").count()).toBe(10);
           expect(await panel.locator("[data-month-reset=early]").count()).toBe(8);
           expect(await panel.locator("[data-month-reset=planned], [data-burndown-hit], [data-burndown-nodata]").count()).toBe(3);
-          await panel.screenshot({ path: path.join(out, `${width}-${lang}-${theme}.png`) });
+          const partial = await panel.locator("[data-month-row]").nth(6).innerText();
+          expect(partial).toContain("58 %");
+          expect(partial).toContain(lang === "uk" ? "лишалося 42 %" : "42% left");
+          expect(partial).toContain("00:00");
+          expect(partial).toContain(translate(lang, "burndown.month.unknown"));
+          await page.screenshot({ path: path.join(out, `${width}-${lang}-${theme}.png`) });
+          if (!phone) {
+            const intersections = await panel.evaluate((node) => {
+              const box = node.getBoundingClientRect();
+              const overlaps: string[] = [];
+              for (const engine of document.querySelectorAll("[data-engine-limits]")) {
+                const walker = document.createTreeWalker(engine, NodeFilter.SHOW_TEXT);
+                const range = document.createRange();
+                for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+                  if (!text.textContent?.trim()) continue;
+                  range.selectNodeContents(text);
+                  for (const rect of range.getClientRects()) {
+                    if (rect.left < box.right && rect.right > box.left && rect.top < box.bottom && rect.bottom > box.top) {
+                      overlaps.push(text.textContent);
+                    }
+                  }
+                }
+              }
+              return overlaps;
+            });
+            expect(intersections).toEqual([]);
+          }
           const fits = await panel.evaluate((node) => {
             const box = node.getBoundingClientRect();
             const rows = Array.from(node.querySelectorAll<HTMLElement>("[data-month-row]"));

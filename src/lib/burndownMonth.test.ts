@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { buildBurndownMonth } from "./burndownMonth";
 
 const H = 3600, D = H * 24, now = 21_000 * D;
-const point = (t: number, remaining: number, resetsAt?: number) => ({ t, remaining, resetsAt });
+const point = (t: number, remaining: number, resetsAt?: number | null) => ({ t, remaining, resetsAt });
 
 test("four points including fractional readings, or more than six hours in either direction, open a window", () => {
   const t = now - D;
@@ -33,6 +33,25 @@ test("a single return to the exhausted week after reset cannot create another we
     point(t - 300, 0, t), point(t, 100, reset), point(t + 300, 0, t), point(t + 600, 98, reset),
   ], now);
   expect(windows.map((w) => [w.runs[0]![0]!.t, w.exhaustedAt])).toEqual([[t - 300, t - 300], [t, null]]);
+});
+
+test("the old clock returning once after a clockless refill is stale only when the new week confirms it", () => {
+  const t = now - H;
+  const start = [point(t - 300, 29, t), point(t, 100, null), point(t + 300, 28, t)];
+  const { windows } = buildBurndownMonth([...start, point(t + 600, 95, t + 7 * D)], now);
+  expect(windows.map(w => w.remaining)).toEqual([29, 95]);
+  expect(windows[1]!.runs).toEqual([[{ t, remaining: 100 }, { t: t + 600, remaining: 95 }]]);
+  expect(buildBurndownMonth(start, now).windows[1]!.remaining).toBe(28);
+  expect(buildBurndownMonth([...start, point(t + 600, 27, t)], now).windows[1]!.remaining).toBe(27);
+  expect(buildBurndownMonth([...start, point(t + 600, 95, t)], now).windows[1]!.remaining).toBe(28);
+});
+
+test("a gap crossing the left edge is measured before clipping its hatch", () => {
+  const from = now - 30 * D;
+  for (const hours of [10, 11]) {
+    const { gaps } = buildBurndownMonth([point(from - hours * H, 91, from + D), point(from + 2 * H, 80, from + D)], now);
+    expect(gaps.filter(gap => gap.from === from)).toEqual(hours === 10 ? [] : [{ from, to: from + 2 * H }]);
+  }
 });
 
 test("twelve hours can be joined, longer gaps split runs even across resets, and missing ends stay empty", () => {

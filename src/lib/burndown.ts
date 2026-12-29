@@ -4,6 +4,7 @@ import type { BurndownPayload, BurndownSeries, EngineBurndown, FiveHourGrid, Fiv
 /** Standard window lengths in seconds. Codex transcripts can carry an exact
     `window_minutes`, which overrides these when present. */
 export const WINDOW_SECONDS = { session: 5 * 3600, weekly: 7 * 24 * 3600 } as const;
+export const MONTH_GAP_S = 12 * 3600;
 
 export type WindowKey = keyof typeof WINDOW_SECONDS;
 

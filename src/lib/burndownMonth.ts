@@ -1,9 +1,8 @@
-import { clampPercent, resetBetween, WINDOW_SECONDS } from "./burndown";
+import { clampPercent, MONTH_GAP_S as GAP, resetBetween, WINDOW_SECONDS } from "./burndown";
 import type { LimitSample, StoredLimitSample } from "./types";
 
 const HOUR = 3600;
 const DAY = 24 * HOUR;
-const GAP = 12 * HOUR;
 const MONTH_DAYS = 30;
 export const MONTH_HISTORY_DAYS = MONTH_DAYS + WINDOW_SECONDS.weekly / DAY;
 
@@ -34,8 +33,14 @@ export interface MonthPayload extends BurndownMonth {
 
 /** A poll just after a reset can briefly report the old week again. Only
     discard a single excursion bracketed by readings of the same week. */
-function flicker(before: StoredLimitSample, point: StoredLimitSample, next: StoredLimitSample, opened: number): boolean {
+function flicker(before: StoredLimitSample, point: StoredLimitSample, next: StoredLimitSample,
+  opened: number, previousReset: number | null): boolean {
   if (next.t - before.t > HOUR || resetBetween(before, next)) return false;
+  // The first full reading can lack a clock. The previous week's clock
+  // returning once before the new clock arrives identifies a stale poll.
+  if (before.t === opened && before.resetsAt == null && previousReset !== null
+    && point.resetsAt === previousReset && typeof next.resetsAt === "number"
+    && next.resetsAt > previousReset + 6 * HOUR) return true;
   const oldWeek = typeof point.resetsAt === "number" && typeof before.resetsAt === "number"
     && point.resetsAt < before.resetsAt - 6 * HOUR;
   // With no reset clock, a stale low reading is recognizable only just
@@ -51,25 +56,23 @@ export function buildBurndownMonth(samples: readonly StoredLimitSample[], now: n
   const gaps: BurndownMonth["gaps"] = [];
   const groups: { points: StoredLimitSample[]; planned: number | null }[] = [];
   let previous: StoredLimitSample | undefined;
-  let lastVisible = from;
   for (const [index, point] of samples.entries()) {
     if (point.t > now || point.t < from - WINDOW_SECONDS.weekly) continue;
     const next = samples[index + 1];
     let group = groups.at(-1);
     const opened = groups.length > 1 ? group!.points[0]!.t : -Infinity;
-    if (previous && next && next.t <= now && flicker(previous, point, next, opened)) continue;
+    if (previous && next && next.t <= now && flicker(previous, point, next, opened, groups.at(-2)?.planned ?? null)) continue;
     if (!group || !previous || resetBetween(previous, point)) {
       group = { points: [], planned: null };
       groups.push(group);
     }
     group.points.push(point);
     if (typeof point.resetsAt === "number") group.planned = point.resetsAt;
-    if (point.t >= from) {
-      if (point.t - lastVisible > GAP) gaps.push({ from: lastVisible, to: point.t });
-      lastVisible = point.t;
-    }
+    const last = previous?.t ?? from;
+    if (point.t > from && point.t - last > GAP) gaps.push({ from: Math.max(from, last), to: point.t });
     previous = point;
   }
+  const lastVisible = Math.max(from, previous?.t ?? from);
   if (now - lastVisible > GAP) gaps.push({ from: lastVisible, to: now });
 
   const windows: MonthWindow[] = [];

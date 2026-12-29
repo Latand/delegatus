@@ -1,7 +1,7 @@
 import fs from "node:fs";
 
 import { statePath } from "@/lib/configDir";
-import { resetBetween, storedSample, type WindowKey } from "@/lib/burndown";
+import { MONTH_GAP_S, resetBetween, storedSample, type WindowKey } from "@/lib/burndown";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { KeyedRows, type KeyedRowsView } from "@/lib/state/keyedRows";
 import type { DocumentRow } from "@/lib/state/legacyDocumentStore";
@@ -322,13 +322,15 @@ export function historySamples(engine: EngineName, accountId: string, window: Wi
   return arr.filter((s) => s.t >= cutoff);
 }
 
-/** Keep the last reading per UTC hour. This also keeps the predecessor of
-    the next day's first reading, even across a gap of several days. */
+/** Keep the last reading per UTC hour. Moving the first reading after a
+    pause to the end of its hour can add nearly an hour to the gap. Keep
+    that reading too if this could break continuity or extend a real gap. */
 function hourly(samples: LimitSample[], previous?: LimitSample): LimitSample[] {
   return samples.filter((sample, index) => {
     const before = samples[index - 1] ?? previous;
     const after = samples[index + 1];
     return !after || Math.floor(after.t / HOUR_S) !== Math.floor(sample.t / HOUR_S)
+      || (before && sample.t - before.t > MONTH_GAP_S - HOUR_S)
       || (sample.remaining === 0 && before?.remaining !== 0)
       || (before && resetBetween(before, sample)) || resetBetween(sample, after);
   });

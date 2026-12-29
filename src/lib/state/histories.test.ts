@@ -43,6 +43,7 @@ import { HOT_STATE_BACKEND } from "./hotStateAuthority";
 import { ensureLegacyCollectionsImported } from "./legacyCollections";
 import { resetLegacyDocumentStoresForTests } from "./legacyDocumentStore";
 import { readStateCollectionRevision, readStateImport } from "./sqliteStateStore";
+import { assertStateChildSuccess } from "./stateChildResult.fixture";
 
 /* #1870 slice 8, the histories: limits history, reaper evidence and handoff
    lineage move from whole-file JSON into keyed rows of `state.sqlite`. */
@@ -91,7 +92,8 @@ function limits(session: number, weekly: number): EngineLimits {
 async function runChild(root: string, code: string): Promise<void> {
   const child = Bun.spawn([process.execPath, "-e", code], { env: { ...process.env, LLV_STATE_DIR: root }, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-  expect([stdout, stderr, exit]).toEqual(["", "", 0]);
+  assertStateChildSuccess(exit, stderr);
+  expect(stdout).toBe("");
 }
 
 const libDir = path.resolve(import.meta.dir, "..");
@@ -168,6 +170,8 @@ test("limits history: restart catches up once per elapsed weekly day and preserv
   const write = (t: number, remaining: number) =>
     recordLimitSample("claude", "a", { ...limits(0, 100 - remaining), session: null }, "live", t * 1000);
   write(start - 96 * day, 30);
+  // The first point after the pause and the last before the reset survive.
+  write(start + day - 900, 22);
   write(start + day - 600, 21);
   write(start + day - 300, 20);
   write(start + day, 24);
@@ -181,6 +185,7 @@ test("limits history: restart catches up once per elapsed weekly day and preserv
     recordLimitSample("claude", "a", { session: null, weekly: { usedPercent: 30, resetsAt: null } }, "live", ${now * 1000});`);
   expect(lastCommitKeys(root, "limits_history")).toEqual([-96, 0, 1, 3, 12].map(key));
   const kept = [
+    { t: start + day - 900, remaining: 22 },
     { t: start + day - 300, remaining: 20 },
     { t: start + day, remaining: 24 }, { t: start + day + 600, remaining: 22 },
     { t: start + 3 * day, remaining: 90 }, { t: start + 3 * day + 600, remaining: 88 },
