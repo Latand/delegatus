@@ -321,7 +321,7 @@ A backup is skipped with an incident when free space on the filesystem is below 
 
 When a database fails its open or its check at activation:
 1. Move the damaged trio aside as `<db>.corrupt-<ts>{,-wal,-shm}`. They are never deleted automatically.
-2. Try backups newest first. Copy each to `<db>.restoring`, run `integrity_check`, fsync, and rename into place. The first copy that passes wins.
+2. Try backups newest first. Copy each to `<db>.restoring`, run `integrity_check`, fsync, and rename into place. The first copy that passes wins. When the integrity check confirms corruption, activation preserves that generation under a unique `.rejected-…` suffix. Scheduling, restore and retention ignore it across restarts. If the remaining copies and outside marker are stale, the first backup pass replaces coverage.
 3. If no backup passes, create a fresh empty database. The Viewer serves an empty store instead of 500s.
 4. Raise the incident on two surfaces: a durable inbox task on the board (created after the restore, so it lands in the restored store), and a `systemHealth.storage` entry on `/api/files`. The entry names the database, the damaged file names, the backup used and its age, and whether the fresh-empty path was taken.
 5. Rows written after that backup are lost. The incident states the backup's timestamp, so the gap is explicit.

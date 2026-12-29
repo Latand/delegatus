@@ -536,6 +536,16 @@ function prepareNewestGoodBackup(database: StateDatabase, backupDirectory: strin
       if (verdict.verdict === "incompatible") {
         throw new IncompatibleSchemaError(candidate.name, verdict);
       }
+      if (verdict.verdict === "corrupt" && !schemaRepair) {
+        // Only confirmed corruption retires a generation. Move the original
+        // outside listBackups' namespace before a restart can count it again.
+        try {
+          fs.renameSync(candidate.file, `${candidate.file}.rejected-${crypto.randomUUID()}`);
+          fsyncPath(backupDirectory);
+        } catch (error) {
+          throw new SchemaRecoveryError(`Could not set aside rejected backup ${candidate.name} (${verdict.detail}): ${errorText(error)}`, { cause: error });
+        }
+      }
       if (verdict.verdict !== "ok" || exists(`${restoring}-wal`)) {
         throw new Error(verdict.verdict === "ok" ? "it left a WAL behind" : verdict.detail);
       }
