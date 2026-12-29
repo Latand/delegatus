@@ -70,6 +70,7 @@ function betweenTestsProvenance(provenance: string, excerpt: string, root: strin
     const line = Number(frame[3]);
     frames.push({ i, file, line, prefix: frame[1]!, suffix: frame[4]! });
     if (frame[3] !== origin[1]) continue;
+    if (match?.file === file) continue;
     const target = path.join(root, file);
     if (!lstatSync(target, { throwIfNoEntry: false })?.isFile()
       || !realpathSync(target).startsWith(realpathSync(root) + path.sep)) return provenance;
@@ -77,11 +78,26 @@ function betweenTestsProvenance(provenance: string, excerpt: string, root: strin
     if (!source.every(row => contents[Number(row[1]) - 1] === row[2])) continue;
     // The printed line is fixed. Recursion can repeat one site, but a second
     // matching file makes the boundary between message and stack ambiguous.
-    if (match && match.file !== file) return provenance;
-    match ??= { file, depth: frames.length };
+    if (match) return provenance;
+    match = { file, depth: frames.length };
   }
   if (!match) return provenance;
-  for (const entry of frames.slice(0, match.depth)) {
+  // A recursive call can repeat below the throw on the same line. Only
+  // extend past identical callers to the throw itself. Frame-shaped message
+  // text above it must remain literal.
+  let depth = match.depth;
+  const caller = frames[depth - 1]!;
+  const name = /^      at ([\w$]+) \(/.exec(caller.prefix)?.[1];
+  if (name && [...origin[2]!.matchAll(/([\w$]+)\s*\(/g)].some(call => call[1] === name)) {
+    for (let j = depth; j < frames.length; j++) {
+      const next = frames[j]!;
+      if (next.i !== frames[j - 1]!.i - 1 || next.prefix !== caller.prefix || next.line !== caller.line) break;
+      if (lines[next.i] === lines[caller.i]) continue;
+      depth = j + 1;
+      break;
+    }
+  }
+  for (const entry of frames.slice(0, depth)) {
     lines[entry.i] = entry.prefix + baseFrameLine(sourceDiff(entry.file), entry.line) + entry.suffix;
   }
   return lines.join("\n");

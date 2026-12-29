@@ -718,6 +718,29 @@ describe("load", () => getData());`);
   expect(result.status).toBe(moved ? 0 : 1);
 });
 
+processTest.each(["insertion", "message"] as const)("between-tests CLI maps recursive frames at one shifted location (%s)", change => {
+  const f = fixture(`import { describe, test } from "bun:test";
+import { read } from "./read";
+test("anchor", () => {});
+describe("load", () => { read(2); });`);
+  const reader = path.join(f.dir, "read.ts");
+  const detail = change === "message"
+    ? ' + "\\n      at read (" + import.meta.path + ":" + (process.cwd().endsWith("baseline") ? 2 : 3) + ":57)"'
+    : "";
+  const source = `export function read(n) {
+  if (n) return 1 + read(n-1); throw new Error("failure"${detail});
+}`;
+  writeFileSync(reader, source);
+  f.git("add", "read.ts");
+  f.git("commit", "-m", "Add recursive reader");
+  const base = f.git("rev-parse", "HEAD");
+  writeFileSync(reader, "// inserted\n" + source);
+  const result = cliAt(f, base);
+  const moved = change === "insertion";
+  expect(result.stdout, result.stderr).toContain(`${moved ? "PRE-EXISTING" : "NEW"} example.test.ts: <between-tests error> error: failure`);
+  expect(result.status).toBe(moved ? 0 : 1);
+});
+
 processTest.each(["replacement", "insertion"] as const)("between-tests CLI blocks a duplicated source excerpt (%s)", change => {
   const shared = `export function load() {
   // Both files print the same excerpt.
