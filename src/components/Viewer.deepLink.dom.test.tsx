@@ -4,6 +4,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 
 import { applyBoardMutations, type BoardMutationV1 } from "@/lib/board/mutations";
+import { MOBILE_LAYOUT_QUERY } from "@/lib/attention/eligibility";
 import { en } from "@/lib/i18n/en";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
@@ -1195,6 +1196,27 @@ function onTestClock(name: string, body: () => Promise<void>): void {
 
 const quiescent = () => advance(300);
 const noticeKind = (host: HTMLElement) => host.querySelector("[data-link-pending-notice]")?.getAttribute("data-link-pending-notice") ?? null;
+
+for (const hash of [`#c=${CONVERSATION_ID}`, `#f=${encodeURIComponent(TARGET_PATH)}`]) {
+  test(`phone ${hash} skips the saved board while resolving the initial link`, async () => {
+    Object.assign(dom, { matchMedia: (query: string) => ({ ...matchMedia(query), matches: query === MOBILE_LAYOUT_QUERY }) });
+    try {
+      dom.location.hash = hash;
+      // Drain the fixture navigation before subscribing, as for a pasted URL.
+      await new Promise<void>(resolve => dom.setTimeout(resolve, 0));
+      dom.localStorage.setItem("llvProject", "other-project");
+      const held = new Promise<void>(() => {});
+      stubFetch(() => [], undefined, { hold: () => held });
+      const host = await mountViewer();
+      expect(host.textContent).not.toContain("other-project");
+      expect(await waitFor(() => noticeKind(host) === "opening")).toBe(true);
+      expect(host.textContent).toContain("other-project");
+    } finally {
+      unmountViewer();
+      Object.assign(dom, { matchMedia });
+    }
+  });
+}
 
 onTestClock("a resolved #c= keeps the scope that resolved it and never asks for the transcript path", async () => {
   dom.location.hash = `#c=${encodeURIComponent(CONVERSATION_ID)}`;
