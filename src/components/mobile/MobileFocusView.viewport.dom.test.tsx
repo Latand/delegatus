@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, mock, test } from "bun:test";
 import { Window } from "happy-dom";
+import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { flushSync } from "react-dom";
 
@@ -115,6 +116,19 @@ function view({ surface = pipelines, empty = false }: { surface?: Pipeline[]; em
   );
 }
 
+/** Mounts the view and drains the deferred reader, which follows the title's first commit. */
+async function mountReader(node: React.ReactElement): Promise<Root> {
+  const previous = G.IS_REACT_ACT_ENVIRONMENT;
+  G.IS_REACT_ACT_ENVIRONMENT = true;
+  try {
+    let root!: Root;
+    await act(async () => { root = mount(node); });
+    return root;
+  } finally {
+    G.IS_REACT_ACT_ENVIRONMENT = previous;
+  }
+}
+
 /** Open the conversation's `⋯` and return the sheet it put on screen. */
 function openMenu(): HTMLElement {
   const more = dom.document.querySelector('[data-mobile2-open="menu"]') as unknown as HTMLButtonElement;
@@ -218,7 +232,7 @@ test("the focus shell stamps the chat-first transcript budget onto the DOM it go
 });
 
 test("the focused chat is one 100dvh-bounded shell whose pane owns the remaining height (#440)", async () => {
-  roots.push(mount(view()));
+  roots.push(await mountReader(view()));
   await settle();
 
   const shell = dom.document.querySelector('[data-testid="mobile-chat-shell"]') as HTMLElement | null;
@@ -239,7 +253,7 @@ test("the focused chat is one 100dvh-bounded shell whose pane owns the remaining
 });
 
 test("opening and closing a sheet never remounts the focused pane (\u00a73.3)", async () => {
-  roots.push(mount(view()));
+  roots.push(await mountReader(view()));
   await settle();
 
   const paneBefore = dom.document.querySelector("textarea");
