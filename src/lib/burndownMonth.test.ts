@@ -95,3 +95,37 @@ test("a stale poll immediately after a level-only refill is ignored, a sustained
   expect(windows[2]!.reset).toBe(false);
   expect(windows[2]!.incomplete).toBe(true);
 });
+
+test("a missing clock keeps the current plan until a genuine refill", () => {
+  const t = now - H, old = now + D, next = old + 6 * D;
+  const start = [point(t, 61, old), point(t + 300, 60)];
+  const { windows } = buildBurndownMonth([...start, point(t + 600, 59, next)], now);
+  expect(windows.map(w => [w.remaining, w.early, w.end])).toEqual([[60, true, t + 600], [59, false, next]]);
+  const refill = buildBurndownMonth([point(t, 61, old), point(t + 300, 100, null), point(t + 600, 94, next)], now);
+  expect(refill.windows.map(w => w.remaining)).toEqual([61, 94]);
+});
+
+test("a stale clockless poll needs confirmation from the new week", () => {
+  const t = now - H, plan = t + 7 * D;
+  const start = [point(t - 300, 11, t), point(t, 100, plan), point(t + 300, 10)];
+  const week = buildBurndownMonth([...start, point(t + 600, 94, plan)], now).windows;
+  expect(week.map(w => w.remaining)).toEqual([11, 94]);
+  expect(week[1]!.runs.flat().map(p => p.remaining)).toEqual([100, 94]);
+  expect(buildBurndownMonth(start, now).windows[1]!.remaining).toBe(10);
+  expect(buildBurndownMonth([...start, point(t + 600, 9, plan)], now).windows[1]!.remaining).toBe(9);
+  expect(buildBurndownMonth([...start, point(t + 600, 94, plan + D)], now).windows[1]!.remaining).toBe(10);
+});
+
+test("the reset and its row survive the last measured point crossing the left edge", () => {
+  const from = now - 30 * D, reset = from + 4 * H;
+  const samples = [point(from - 16 * H, 63, reset), point(from - 8 * H, 57, reset),
+    point(from - 2 * H, 48, reset), point(from + 5 * H, 100, reset + 7 * D)];
+  for (const shift of [-3, 0, 4]) {
+    const { windows } = buildBurndownMonth(samples, now + shift * H);
+    expect(windows).toHaveLength(2);
+    expect(windows[0]).toMatchObject({ reset: true, end: reset, early: false, remaining: 48,
+      last: { t: from - 2 * H, remaining: 48 } });
+    expect(windows[0]!.runs).toHaveLength(shift < 0 ? 1 : 0);
+  }
+  expect(buildBurndownMonth(samples, now + 4 * H + 1).windows).toHaveLength(1);
+});

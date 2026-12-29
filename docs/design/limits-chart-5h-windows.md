@@ -30,9 +30,9 @@ A window opens at its first request, so it is placed by the reset moment its rea
 
 ## Month
 
-The Month tab requests `GET /api/limits/history?engine=…&account=…&view=month` for one listed account. It uses only stored weekly samples. The axis extends four days ahead. A window changes when the remaining level rises by at least four percentage points or the reported reset shifts by over six hours. A single stale poll returning to the previous week just after a reset is discarded. The next window starting over an hour ahead of schedule marks the old one as reset early.
+The Month tab requests `GET /api/limits/history?engine=…&account=…&view=month` for one listed account. It uses only stored weekly samples. The axis extends four days ahead. A window changes when the remaining level rises by at least four percentage points or the reported reset shifts by over six hours from the latest known reset time in that window. A single stale poll returning to the previous week just after a reset is discarded. The next window starting over an hour ahead of schedule marks the old one as reset early.
 
-The server splits the line at gaps over 12 hours before keeping one point per two hours, the endpoints of each run and the first zero. The rows use the lowest observed balance. An incomplete tail shows the last measured balance and time and marks the final balance as unknown. The hatch stops at the present.
+The server splits the line at gaps over 12 hours before keeping one point per two hours, the endpoints of each run and the first zero. The rows use the lowest observed balance. A reset inside the chart keeps its marker and row even when every reading for that week has moved off the left edge. An incomplete tail shows the last measured balance and time and marks the final balance as unknown. The hatch stops at the present.
 
 ## Not shown on the weekly chart
 

@@ -317,3 +317,40 @@ test("even resets every five minutes cannot crowd out day 100 or grow through re
   expect(weeklyHistorySamples("codex", "a", now + 101 * DAY)).toEqual([{ t: now + 101 * DAY, remaining: 10 }]);
   expect(weeklyHistorySamples("codex", "a", now)).toEqual([]);
 });
+
+test("weekly windows keep their resets and lows on raw, dormant and compacted reads", () => {
+  const hour = 3600, noon = START + 12 * hour;
+  const old = noon + DAY, next = noon + 7 * DAY;
+  const cases: [string, [number, number?][], number[], boolean[]][] = [
+    ["drift", [[60], [62], [64], [65]], [60], [false]],
+    ["refill", [[60], [62], [66], [65]], [60, 65], [false, false]],
+    ["low", [[75], [73], [70], [73]], [70], [false]],
+    ["clock", [[61, old], [60], [59, next]], [60, 59], [true, false]],
+    ["same-clock", [[61, old], [60], [59, old + 6 * hour]], [59], [false]],
+    ["clock-drift", [[61, old], [60, old + 4 * hour], [59, old + 8 * hour]], [59], [false]],
+    ["flicker", [[11, noon], [100, next], [10], [94, next]], [11, 94], [false, false]],
+    ["sustained", [[11, noon], [100, next], [10], [9], [94, next]], [11, 9, 94], [false, true, false]],
+  ];
+  for (const [id, readings, lows, early] of cases) {
+    // Straddle midnight too, when the writer compacts the two halves separately.
+    for (const start of [noon - 300, START + DAY - 300]) {
+      const account = id + start;
+      const write = (t: number, remaining: number, resetsAt?: number) => recordLimitSample("claude", account, {
+        ...limits(0, 0), weekly: { usedPercent: 100 - remaining, resetsAt: resetsAt ?? null },
+      }, "live", t * 1000);
+      readings.forEach(([level, clock], i) => write(start + 300 * i, level, clock));
+      const check = (now: number) => {
+        const samples = weeklyHistorySamples("claude", account, now, MONTH_HISTORY_DAYS);
+        const { windows } = buildBurndownMonth(samples, now);
+        expect(windows.map(w => w.remaining), account).toEqual(lows);
+        expect(windows.map(w => w.early), account).toEqual(early);
+      };
+      check(start + hour);
+      const later = start + 10 * DAY;
+      check(later);
+      write(later + 300, 100);
+      resetLimitsHistoryStoreForTests();
+      check(later);
+    }
+  }
+});

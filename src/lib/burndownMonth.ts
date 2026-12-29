@@ -13,6 +13,8 @@ export interface MonthWindow {
   current: boolean;
   early: boolean;
   remaining: number;
+  /** The row can outlive its final visible point when the axis moves. */
+  last: LimitSample;
   exhaustedAt: number | null;
   /** A long unobserved tail makes the final balance unknown. */
   incomplete: boolean;
@@ -34,19 +36,19 @@ export interface MonthPayload extends BurndownMonth {
 /** A poll just after a reset can briefly report the old week again. Only
     discard a single excursion bracketed by readings of the same week. */
 function flicker(before: StoredLimitSample, point: StoredLimitSample, next: StoredLimitSample,
-  opened: number, previousReset: number | null): boolean {
-  if (next.t - before.t > HOUR || resetBetween(before, next)) return false;
+  opened: number, planned: number | null, previousReset: number | null): boolean {
+  if (next.t - before.t > HOUR || resetBetween(before, next, planned)) return false;
   // The first full reading can lack a clock. The previous week's clock
   // returning once before the new clock arrives identifies a stale poll.
   if (before.t === opened && before.resetsAt == null && previousReset !== null
     && point.resetsAt === previousReset && typeof next.resetsAt === "number"
     && next.resetsAt > previousReset + 6 * HOUR) return true;
-  const oldWeek = typeof point.resetsAt === "number" && typeof before.resetsAt === "number"
-    && point.resetsAt < before.resetsAt - 6 * HOUR;
-  // With no reset clock, a stale low reading is recognizable only just
-  // after a refill, when the very next poll returns to the new level.
+  const oldWeek = typeof point.resetsAt === "number" && planned !== null
+    && point.resetsAt < planned - 6 * HOUR;
+  // The new clock can confirm a return even if spending has resumed.
+  const confirmed = point.resetsAt == null && planned !== null && next.resetsAt === planned;
   return resetBetween(point, next) && (oldWeek || (point.t - opened <= HOUR
-    && Math.abs(next.remaining - before.remaining) < 4));
+    && (confirmed || Math.abs(next.remaining - before.remaining) < 4)));
 }
 
 /** Input is the store's ordered series. Read one extra week so a window
@@ -60,9 +62,9 @@ export function buildBurndownMonth(samples: readonly StoredLimitSample[], now: n
     if (point.t > now || point.t < from - WINDOW_SECONDS.weekly) continue;
     const next = samples[index + 1];
     let group = groups.at(-1);
-    const opened = groups.length > 1 ? group!.points[0]!.t : -Infinity;
-    if (previous && next && next.t <= now && flicker(previous, point, next, opened, groups.at(-2)?.planned ?? null)) continue;
-    if (!group || !previous || resetBetween(previous, point)) {
+    if (group && previous && next && next.t <= now && flicker(previous, point, next,
+      groups.length > 1 ? group.points[0]!.t : -Infinity, group.planned, groups.at(-2)?.planned ?? null)) continue;
+    if (!group || !previous || resetBetween(previous, point, group.planned)) {
       group = { points: [], planned: null };
       groups.push(group);
     }
@@ -89,7 +91,7 @@ export function buildBurndownMonth(samples: readonly StoredLimitSample[], now: n
     const end = early || scheduled === null ? next?.t ?? last.t : Math.min(scheduled, next?.t ?? Infinity);
     const reset = !!next || (scheduled !== null && scheduled <= now);
     boundary = next && next.t - end <= GAP ? end : undefined;
-    if (last.t < from) continue;
+    if (end < from) continue;
 
     const runs: LimitSample[][] = [];
     let remaining = 100;
@@ -111,6 +113,7 @@ export function buildBurndownMonth(samples: readonly StoredLimitSample[], now: n
       }
     }
     windows.push({ start, end, reset, early, current, remaining, exhaustedAt, runs,
+      last: { t: last.t, remaining: clampPercent(last.remaining) },
       incomplete: (reset ? end : now) - last.t > GAP });
   }
   return { from, to: now + 4 * DAY, windows, gaps };

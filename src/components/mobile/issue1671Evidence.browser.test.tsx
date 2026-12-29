@@ -18257,6 +18257,39 @@ describe("account burndown chart on the phone", () => {
           expect(partial).toContain(lang === "uk" ? "лишалося 42 %" : "42% left");
           expect(partial).toContain("00:00");
           expect(partial).toContain(translate(lang, "burndown.month.unknown"));
+          const marks = await panel.evaluate((node) => {
+            const box = node.getBoundingClientRect();
+            const buttons = [...node.querySelectorAll("header button")].map(b => b.getBoundingClientRect());
+            const apart = buttons.every((b, i) => b.left >= (buttons[i - 1]?.right ?? box.left) && b.right <= box.right);
+            const chart = node.querySelector('svg[role="img"]')!;
+            const band = getComputedStyle(chart.querySelector(":scope > rect")!);
+            const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+            const paint = (color: string, opacity = "1") => {
+              canvas.globalAlpha = Number(opacity);
+              canvas.fillStyle = color;
+              canvas.fillRect(0, 0, 1, 1);
+              const [r, g, b] = Array.from(canvas.getImageData(0, 0, 1, 1).data, value => {
+                const c = value / 255;
+                return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+              });
+              return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+            };
+            const contrast = (mark: Element, tinted: boolean) => {
+              const stroke = getComputedStyle(mark);
+              const card = paint(getComputedStyle(node).backgroundColor);
+              const ground = tinted ? paint(band.fill, band.opacity) : card;
+              const ink = paint(stroke.stroke, stroke.opacity);
+              return (Math.max(ink, ground) + 0.05) / (Math.min(ink, ground) + 0.05);
+            };
+            return { apart, count: buttons.length, target: Math.min(...buttons.flatMap(b => [b.width, b.height])),
+              trace: contrast(chart.querySelector("g:last-child path")!, true),
+              planned: contrast(chart.querySelector("[data-month-reset=planned]")!, false),
+              early: contrast(chart.querySelector("[data-month-reset=early]")!, false) };
+          });
+          expect(marks.count).toBe(4);
+          expect(marks.apart).toBe(true);
+          if (phone) expect(marks.target).toBeGreaterThanOrEqual(44);
+          expect(Math.min(marks.trace, marks.planned, marks.early)).toBeGreaterThanOrEqual(3);
           await page.screenshot({ path: path.join(out, `${width}-${lang}-${theme}.png`) });
           if (!phone) {
             const intersections = await panel.evaluate((node) => {

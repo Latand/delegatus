@@ -31,11 +31,11 @@ export function storedSample(t: number, window: Pick<LimitWindow, "usedPercent" 
 }
 
 /** One rule for keeping both sides of weekly resets and displaying them. */
-export function resetBetween(before: StoredLimitSample, after: StoredLimitSample): boolean {
+export function resetBetween(before: StoredLimitSample, after: StoredLimitSample, planned = before.resetsAt): boolean {
   // Allow for roundoff on the 0–100 scale (67.6 - 63.6 falls just below 4).
   return after.remaining - before.remaining >= 4 - 100 * Number.EPSILON
-    || (typeof before.resetsAt === "number" && typeof after.resetsAt === "number"
-      && Math.abs(after.resetsAt - before.resetsAt) > 6 * 3600);
+    || (typeof planned === "number" && typeof after.resetsAt === "number"
+      && Math.abs(after.resetsAt - planned) > 6 * 3600);
 }
 
 /** Clamp a percentage into the drawable 0–100 range. */

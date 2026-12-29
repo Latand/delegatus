@@ -652,6 +652,7 @@ function MonthChart({ data, tint, hatchId }: { data: MonthPayload; tint: string;
   const scale = rangeScale(from, to, width, height);
   const { x } = scale;
   const past = "var(--color-muted)";
+  const ink = `color-mix(in srgb, var(--color-primary) 20%, ${tint})`;
   const current = windows.find((week) => week.current);
   const day = (at: number) => dayOf(new Date(at * 1000));
   const dates: number[] = [];
@@ -676,14 +677,14 @@ function MonthChart({ data, tint, hatchId }: { data: MonthPayload; tint: string;
             {gaps.map((gap) => <rect key={gap.from} data-burndown-nodata="" x={x(gap.from)} width={x(gap.to) - x(gap.from)} height={height} fill={`url(#${hatchId})`} />)}
             {[0.5, height / 2, height - 0.5].map((y) => <line key={y} x2={width} y1={y} y2={y} className="stroke-border" />)}
             {windows.map((week) => {
-              const color = week.current ? tint : past;
+              const color = week.current ? ink : past;
               const stroke = week.current ? 2.25 : 1.6;
-              const last = week.runs.at(-1)!.at(-1)!;
+              const { last } = week;
               return (
                 <g key={week.start}>
                   {week.reset && week.end >= from && week.end <= to ? (
                     <line data-month-reset={week.early ? "early" : "planned"} x1={x(week.end)} x2={x(week.end)} y2={height}
-                      stroke={reset(week.early)} opacity={week.early ? 1 : 0.65} strokeDasharray={week.early ? "4 3" : undefined} />
+                      stroke={reset(week.early)} strokeWidth={1.5} strokeDasharray={week.early ? "4 3" : undefined} />
                   ) : null}
                   {week.runs.map((run) => run.length === 1 ? (
                     <Dot key={run[0]!.t} at={scale.hold(run[0]!.t, run[0]!.remaining, 3.5)} r={2} color={color} />
@@ -692,7 +693,7 @@ function MonthChart({ data, tint, hatchId }: { data: MonthPayload; tint: string;
                   ))}
                   {week.exhaustedAt !== null && week.exhaustedAt >= from ? (
                     <Dot at={scale.hold(week.exhaustedAt, 0, 5)} r={DOT_R} color="var(--color-danger)" data-burndown-hit="" />
-                  ) : week.current && last.remaining > 0 ? <Dot at={scale.hold(last.t, last.remaining, 5)} r={DOT_R} color={tint} /> : null}
+                  ) : week.current && last.t >= from && last.remaining > 0 ? <Dot at={scale.hold(last.t, last.remaining, 5)} r={DOT_R} color={ink} /> : null}
                 </g>
               );
             })}
@@ -703,7 +704,7 @@ function MonthChart({ data, tint, hatchId }: { data: MonthPayload; tint: string;
         </div>
       </div>
       <div className="mb-2 mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-muted">
-        {current ? <LegendItem mark={<LegendKey kind="current" color={tint} />} text={t("burndown.month.current")} /> : null}
+        {current ? <LegendItem mark={<LegendKey kind="current" color={ink} />} text={t("burndown.month.current")} /> : null}
         {windows.some((week) => !week.current) ? <LegendItem mark={<LegendKey kind="past" color={past} />} text={t("burndown.month.past")} /> : null}
         {[false, true].map((early) => windows.some((week) => week.reset && week.early === early) ? (
           <LegendItem key={String(early)} mark={<svg width="8" height="12" aria-hidden><line x1="4" x2="4" y2="12" stroke={reset(early)} strokeWidth="1.5" strokeDasharray={early ? "4 3" : undefined} /></svg>}
@@ -717,8 +718,8 @@ function MonthChart({ data, tint, hatchId }: { data: MonthPayload; tint: string;
       {windows.slice().reverse().map((week) => {
         const used = Math.round(100 - week.remaining);
         const hit = week.exhaustedAt !== null;
-        const color = hit ? "var(--color-danger)" : week.current ? tint : past;
-        const last = week.runs.at(-1)!.at(-1)!;
+        const color = hit ? "var(--color-danger)" : week.current ? ink : past;
+        const { last } = week;
         const note = week.exhaustedAt !== null ? t("burndown.month.hit", { at: fmtMoment(week.exhaustedAt, to, true) })
           : week.incomplete ? t("burndown.month.last", { pct: Math.round(last.remaining), at: fmtReadingMoment(last.t, to) })
           : t("burndown.month.left", { pct: 100 - used });
@@ -959,11 +960,11 @@ export function BurndownPanel({
         : window === "month" ? "bottom-3 left-1/2 max-h-[calc(100dvh-24px)] w-[calc(100vw-16px)] -translate-x-1/2 rounded-[12px] sm:absolute sm:bottom-1 sm:left-full sm:ml-2 sm:w-[min(636px,calc(100vw-100%-16px))] sm:translate-x-0"
         : "bottom-3 left-1/2 w-[min(430px,calc(100vw-16px))] -translate-x-1/2 rounded-[12px] sm:absolute sm:bottom-1 sm:left-full sm:ml-2 sm:translate-x-0"}`}
     >
-      <header className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2">
+      <header className={`flex shrink-0 items-center gap-2 border-b border-border px-3 py-2 ${sheet ? "max-[365px]:flex-wrap max-[365px]:gap-y-1" : ""}`}>
         <span className="min-w-0 truncate text-[12.5px] font-bold" style={{ color: tint }}>{who}</span>
         <span className="hidden text-[11px] text-muted sm:inline">{t("burndown.title")}</span>
         {plan ? <span className="truncate text-[10px] text-muted">{plan}</span> : null}
-        <div className="ml-auto flex shrink-0 items-center gap-1">
+        <div className={`ml-auto flex shrink-0 items-center gap-1 ${sheet ? "max-[365px]:w-full max-[365px]:justify-between" : ""}`}>
           <div className="flex rounded-[8px] border border-border p-0.5" role="tablist" aria-label={t("burndown.windowAria")}>
             {(["weekly", "session", "month"] as const).map((key) => (
               <button
@@ -972,7 +973,7 @@ export function BurndownPanel({
                 role="tab"
                 aria-selected={window === key}
                 onClick={() => { setPicked(key); setGridPick(null); }}
-                className={`whitespace-nowrap rounded-[6px] px-2 py-1 text-[11.5px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${window === key ? "bg-sunken text-primary" : "text-muted hover:text-primary"}`}
+                className={`${sheet ? "min-h-11 min-w-11" : ""} whitespace-nowrap rounded-[6px] px-2 py-1 text-[11.5px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${window === key ? "bg-sunken text-primary" : "text-muted hover:text-primary"}`}
               >
                 {tabLabel(key)}
               </button>
@@ -983,7 +984,7 @@ export function BurndownPanel({
             type="button"
             aria-label={t("burndown.close")}
             onClick={onClose}
-            className="rounded-[6px] p-1 text-muted hover:bg-canvas hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+            className={`grid place-items-center rounded-[6px] p-1 text-muted hover:bg-canvas hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${sheet ? "size-11" : ""}`}
           >
             <X className="h-3.5 w-3.5" aria-hidden />
           </button>

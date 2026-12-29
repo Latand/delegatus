@@ -322,17 +322,41 @@ export function historySamples(engine: EngineName, accountId: string, window: Wi
   return arr.filter((s) => s.t >= cutoff);
 }
 
-/** Keep the last reading per UTC hour. Moving the first reading after a
-    pause to the end of its hour can add nearly an hour to the gap. Keep
-    that reading too if this could break continuity or extend a real gap. */
+/** Keep both sides of a reset or an interruption in the reset clock.
+    This leaves the last known clock and the first returning one available
+    for comparison even when the interruption crosses a day boundary. */
+function weeklyBoundary(a: LimitSample, b: LimitSample): boolean {
+  return (a.resetsAt == null) !== (b.resetsAt == null) || resetBetween(a, b);
+}
+
+/** Keep the last reading per UTC hour and any lower balance it would hide.
+    Retain the first poll after a long pause before rounding can lengthen it. */
 function hourly(samples: LimitSample[], previous?: LimitSample): LimitSample[] {
-  return samples.filter((sample, index) => {
+  const keep = new Set<LimitSample>();
+  let low: LimitSample | undefined;
+  for (const [index, sample] of samples.entries()) {
     const before = samples[index - 1] ?? previous;
     const after = samples[index + 1];
-    return !after || Math.floor(after.t / HOUR_S) !== Math.floor(sample.t / HOUR_S)
-      || (before && sample.t - before.t > MONTH_GAP_S - HOUR_S)
-      || (sample.remaining === 0 && before?.remaining !== 0)
-      || (before && resetBetween(before, sample)) || resetBetween(sample, after);
+    if (!low || sample.remaining <= low.remaining) low = sample;
+    if (!after || Math.floor(after.t / HOUR_S) !== Math.floor(sample.t / HOUR_S)
+      || weeklyBoundary(sample, after)) {
+      keep.add(sample);
+      keep.add(low);
+      low = undefined;
+      // Two low polls before a refill must not become a one-poll flicker.
+      if (before && after && after.remaining > sample.remaining && resetBetween(sample, after) && resetBetween(before, after)) keep.add(before);
+    }
+    if ((before && (sample.t - before.t > MONTH_GAP_S - HOUR_S || weeklyBoundary(before, sample)))
+      || (sample.remaining === 0 && before?.remaining !== 0)) keep.add(sample);
+  }
+  // Several small rises or clock adjustments can add up to a false reset.
+  // Keep the last intermediate poll before the comparison would cross it.
+  let last = previous;
+  return samples.filter((sample, index) => {
+    const after = samples[index + 1];
+    if (!keep.has(sample) && !(last && after && resetBetween(last, after))) return false;
+    last = sample;
+    return true;
   });
 }
 
