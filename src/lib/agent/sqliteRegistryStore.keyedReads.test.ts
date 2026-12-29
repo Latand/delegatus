@@ -5,8 +5,8 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
-import { normalizeRegistry } from "./registry";
-import { SqliteAgentRegistryStore } from "./sqliteRegistryStore";
+import { normalizeRegistry, type RegistryFile } from "./registry";
+import { SqliteAgentRegistryStore, type SqliteRegistryStoreOptions } from "./sqliteRegistryStore";
 
 const directories: string[] = [];
 const stores: SqliteAgentRegistryStore[] = [];
@@ -15,7 +15,7 @@ afterEach(() => {
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
 });
 
-function fixture() {
+function fixture(normalize: SqliteRegistryStoreOptions["normalize"] = normalizeRegistry) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "registry-keyed-reads-"));
   directories.push(directory);
   const initial = normalizeRegistry({ version: 2, entries: {}, receipts: Object.fromEntries(
@@ -28,7 +28,7 @@ function fixture() {
     }]),
   ) });
   const store = new SqliteAgentRegistryStore(path.join(directory, "registry.sqlite"), {
-    initialSnapshot: initial, normalize: normalizeRegistry,
+    initialSnapshot: initial, normalize,
   });
   stores.push(store);
   return { store, initial };
@@ -136,6 +136,102 @@ test("nested changes persist once, retain their JSON order and leave earlier rea
     expect(store.read(file => file.receipts.first!.proactiveTaskIds)).toBeUndefined();
   } finally { db.close(); }
 });
+
+function storedReceipt(store: SqliteAgentRegistryStore) {
+  const db = new Database(store.filename, { readonly: true });
+  try {
+    return db.query<{ value_json: string }, []>(
+      "SELECT value_json FROM registry_rows WHERE collection='receipts' AND row_key='first'",
+    ).get()!.value_json;
+  } finally { db.close(); }
+}
+
+for (const mode of ["key", "enumerate", "mutate"]) {
+  test(`a retained ${mode} row survives edits to a later retention snapshot`, () => {
+    const { store, initial } = fixture();
+    const held = mode === "mutate" ? store.mutate(file => file.receipts.first!, false).result :
+      store.read(file => mode === "key" ? file.receipts.first! :
+        Object.values(file.receipts).find(row => row.launchId === "first")!);
+    const snapshot = store.conversationRetentionSnapshot("conversation_first").receipts.first!;
+    snapshot.pathCorrelation!.cwd = "/retention";
+    snapshot.proactiveTaskIds!.push("foreign");
+    expect(held).toEqual(initial.receipts.first);
+    expect(store.read(file => file.receipts.first)).toEqual(initial.receipts.first);
+    expect(storedReceipt(store)).toBe(JSON.stringify(initial.receipts.first));
+  });
+}
+
+test("a seat child page owns both the lineage evidence and the raw receipt", () => {
+  const { store, initial } = fixture();
+  const child = initial.receipts.first!.conversationId;
+  store.mutate(file => {
+    file.lineageEdges[child] = {
+      childConversationId: child, parentConversationId: initial.receipts.second!.conversationId,
+      childSessionKey: null, parentSessionKey: null, childArtifactPath: null, parentArtifactPath: null,
+      kind: "spawn", role: null, reviewsConversationId: null, source: "viewer-spawn",
+      evidence: { launchId: "first", clientAttemptId: null }, createdAt: initial.receipts.first!.createdAt,
+    };
+  }, false);
+  const held = store.read(file => [file.lineageEdges[child]!.evidence, file.receipts.first!.pathCorrelation] as const);
+  const page = () => store.pageSeatChildren(initial.receipts.second!.conversationId, null, 1).file;
+  const rows = page();
+  rows.lineageEdges[child]!.evidence.launchId = null;
+  rows.receipts.first!.pathCorrelation!.cwd = "/page";
+  expect(held[0].launchId).toBe("first");
+  expect(held[1]!.cwd).toBe("/registry-fixture");
+  expect(page().receipts.first!.pathCorrelation!.cwd).toBe("/registry-fixture");
+});
+
+for (const enumerate of [false, true]) {
+  test(`in-place normalization cannot change the cache on rollback (enumerate=${enumerate})`, () => {
+    let normalizeCwd = false;
+    const { store, initial } = fixture((input, mode) => {
+      const row = (input as Partial<RegistryFile>).receipts?.first;
+      if (normalizeCwd && mode && row) row.pathCorrelation!.cwd = "/normalized";
+      return normalizeRegistry(input, mode);
+    });
+    const read = () => store.read(file => file.receipts.first!.pathCorrelation!.cwd);
+    expect(read()).toBe("/registry-fixture");
+    const revision = store.revision();
+    normalizeCwd = true;
+    expect(() => store.mutate(file => {
+      if (enumerate) Object.values(file.receipts);
+      expect(file.receipts.first!.pathCorrelation!.cwd).toBe("/normalized");
+      throw new Error("cancel");
+    }, false)).toThrow("cancel");
+    normalizeCwd = false;
+    expect(store.revision()).toBe(revision);
+    expect(storedReceipt(store)).toBe(JSON.stringify(initial.receipts.first));
+    expect(read()).toBe("/registry-fixture");
+  });
+}
+
+for (const editParent of [false, true]) {
+  test(`a nested toJSON change reaches storage and the change log (edit parent=${editParent})`, () => {
+    const { store } = fixture();
+    const before = store.revision();
+    const db = new Database(store.filename, { readonly: true });
+    try {
+      const cursor = db.query<{ seq: number }, []>("SELECT MAX(seq) AS seq FROM registry_changes").get()!.seq;
+      const mutation = store.mutate(file => {
+        const row = file.receipts.first!;
+        if (editParent) row.error = "error";
+        Object.defineProperty(row.pathCorrelation!, "toJSON", {
+          value(this: { startedAt: string }) { return { cwd: "/changed", startedAt: this.startedAt }; },
+          configurable: true,
+        });
+        const json = JSON.stringify(row);
+        expect(JSON.parse(json).pathCorrelation.cwd).toBe("/changed");
+        return json;
+      }, false);
+      expect(storedReceipt(store)).toBe(mutation.result);
+      expect(mutation.revision).toBe(before + 1);
+      expect(db.query("SELECT row_key FROM registry_changes WHERE collection='receipts' AND seq>?").all(cursor))
+        .toEqual([{ row_key: "first" }]);
+      expect(store.read(file => file.receipts.first!.pathCorrelation!.cwd)).toBe("/changed");
+    } finally { db.close(); }
+  });
+}
 
 test("a row retained verbatim by normalization is isolated through its collection descriptor", () => {
   const { store } = fixture();

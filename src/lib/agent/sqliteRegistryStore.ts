@@ -1,6 +1,6 @@
 import { legatusReservationSchema } from "@/lib/monitor/seatAgendaSchema";
 import { measureRegistryRead } from "./registryReadPerformance";
-import { MISSING_DELIVERY_TRANSCRIPT, compareDeliveryAdmission, seatViewerMcpOwner, seatViewerMcpObservation, type RegistryConversation, type SeatTickConversation } from "./registry";
+import { MISSING_DELIVERY_TRANSCRIPT, compareDeliveryAdmission, normalizeRegistry, seatViewerMcpOwner, seatViewerMcpObservation, type RegistryConversation, type SeatTickConversation } from "./registry";
 import { cacheCounter, MeasuredCache } from "@/lib/cacheTelemetry";
 import { beginRegistryTransaction } from "./registryTransaction";
 import { observeRegistryWriter } from "./registryWriter";
@@ -2145,15 +2145,6 @@ class RowDraft implements ProxyHandler<object> {
     return (seen.get(value) ?? new RowDraft(value, markDirty, seen, shared)).proxy;
   }
 
-  // Serializing through the traps would create drafts and descriptors for
-  // every untouched descendant. Resolve just the nodes already visited,
-  // whether the parent still holds the original child or its proxy.
-  static stringify(value: unknown, seen?: WeakMap<object, RowDraft>): string {
-    if (!seen) return JSON.stringify(value);
-    return JSON.stringify(value, (_, child) =>
-      child && typeof child === "object" ? seen.get(child)?.current ?? child : child);
-  }
-
   private child(target: object, value: unknown) {
     return value && typeof value === "object"
       ? RowDraft.track(value, this.markDirty, this.seen, this.current !== target)
@@ -2431,7 +2422,7 @@ export class SqliteAgentRegistryStore {
     if (!sqlite) throw new Error("SQLite registry modes require the Bun runtime");
     const { Database } = sqlite;
     this.normalize = options.normalize;
-    this.normalizePartial = (value) => options.normalize(value, { deferStoredGrantDecision: true });
+    this.normalizePartial = (value) => this.normalize(value, { deferStoredGrantDecision: true });
     this.onWriterWait = options.onWriterWait;
     this.onCreditGuardChange = options.onCreditGuardChange;
     this.maxMutationAttempts = options.maxMutationAttempts ?? 2;
@@ -3034,7 +3025,7 @@ export class SqliteAgentRegistryStore {
         snapshot.nativeHostsLookupLimitExceeded = true;
         return snapshot;
       }
-      const entries = Object.fromEntries(hosts.map(row => [row.row_key, this.parseRow("entries", row.row_key, row.value_json, true)]));
+      const entries = Object.fromEntries(hosts.map(row => [row.row_key, this.parseRow("entries", row.row_key, row.value_json, false)]));
       snapshot.entries = this.normalizePartial({ version: 2, receipts: {}, entries }).entries;
       snapshot.nativeArtifact = canonical;
       return snapshot;
@@ -3045,7 +3036,7 @@ export class SqliteAgentRegistryStore {
     const row = this.db.query<{ value_json: string }, [string, string]>(
       "SELECT value_json FROM registry_rows WHERE collection=? AND row_key=?").get(collection, key);
     this.onRowPayloadRead?.(collection, row ? 1 : 0);
-    return row ? this.parseRow(collection, key, row.value_json, true) : null;
+    return row ? this.parseRow(collection, key, row.value_json, false) : null;
   }
 
   private readMcpCallerSnapshot(configuredRootId: string | null, select: () => McpCallerRegistryRows | null): {
@@ -7345,7 +7336,7 @@ export class SqliteAgentRegistryStore {
         ).get(collection, key);
         this.onRowPayloadRead?.(collection, stored ? 1 : 0);
         if (!stored) return undefined;
-        const parsed = this.parseRow(collection, key, stored.value_json, true);
+        const parsed = this.parseRow(collection, key, stored.value_json, false);
         const input: Record<string, unknown> = { version: 2, entries: {}, receipts: {}, [collection]: { [key]: parsed } };
         let row = (this.normalizePartial(input)[collection] as Record<string, unknown>)[key] as RegistryFile[C][string] | undefined;
         if (row && READER_GRANT_COLLECTIONS.has(collection) && rowClaimsBeyondBaselineGrant(row)) {
@@ -7512,7 +7503,7 @@ export class SqliteAgentRegistryStore {
           `SELECT value_json FROM ${this.recordsSource} WHERE collection=? AND row_key=?`,
         ).get(collection, key);
         this.onRowPayloadRead?.(collection, row ? 1 : 0);
-        if (row) (file[collection] as Record<string, unknown>)[key] = this.parseRow(collection, key, row.value_json, true);
+        if (row) (file[collection] as Record<string, unknown>)[key] = this.parseRow(collection, key, row.value_json, false);
       };
       let anchor: SeatChildrenAnchor | null = null;
       if (after && !keys) {
@@ -7539,7 +7530,7 @@ export class SqliteAgentRegistryStore {
       `).all(parentId, anchor?.order ?? Number.MIN_SAFE_INTEGER, limit);
       this.onRowPayloadRead?.("lineageEdges", rows.length);
       for (const row of rows) {
-        const edge = this.parseRow("lineageEdges", row.row_key, row.value_json, true) as RegistryFile["lineageEdges"][string];
+        const edge = this.parseRow("lineageEdges", row.row_key, row.value_json, false) as RegistryFile["lineageEdges"][string];
         file.lineageEdges[row.row_key] = edge;
         if (edge.evidence.launchId) read("receipts", edge.evidence.launchId);
         let id: string = edge.childConversationId;
@@ -7760,7 +7751,7 @@ export class SqliteAgentRegistryStore {
         this.onRowPayloadRead?.(collection, row ? 1 : 0);
         if (!row) return null;
         if (row.value_json === null) throw new Error("retirement subject exceeds the row byte budget");
-        return this.parseRow(collection, id, row.value_json, true);
+        return this.parseRow(collection, id, row.value_json, false);
       };
       const rawConversation = read("conversations", conversationId);
       const rawEntry = read("entries", key);
@@ -8262,7 +8253,6 @@ export class SqliteAgentRegistryStore {
     const loadedCollections = new Map<RowCollection, RegistryFile[RowCollection]>();
     const baselineCollections = new Map<RowCollection, Map<string, string | null>>();
     const dirtyRows = new Map<RowCollection, Set<string>>();
-    const drafts = new Map<RowCollection, Map<string, WeakMap<object, RowDraft>>>();
     const reorderedCollections = new Set<RowCollection>();
     /* Nothing this transaction wrote yet: the file is exactly the stored
        revision, so the decision over it is the one recorded for that revision. */
@@ -8557,7 +8547,6 @@ export class SqliteAgentRegistryStore {
           let allRowsLoaded = false;
           let storedPayloadRows: Pick<StoredRow, "row_key" | "value_json">[] | null = null;
           const rowProxies = new Map<string, WeakMap<object, RowDraft>>();
-          drafts.set(collection, rowProxies);
           const replacements = new Set<string>();
           const currentRow = (key: string) => {
             const row = rows[key];
@@ -8846,8 +8835,9 @@ export class SqliteAgentRegistryStore {
               continue;
             }
             const row = current[key];
-            const stored = rowForStorage(collection, row);
-            let json = RowDraft.stringify(stored, reorderedCollections.has(collection) ? undefined : drafts.get(collection)?.get(key));
+            // Read through the draft so JSON sees each child's current toJSON
+            // before invoking it, even when its parent is still shared.
+            let json = JSON.stringify(rowForStorage(collection, row));
             if (json === previous) continue;
             if (collection === "agentStateMetrics") {
               json = JSON.stringify(agentStateMetricsForStorage(row as AgentStateMetricsRow));
@@ -8888,7 +8878,11 @@ export class SqliteAgentRegistryStore {
     useCache: boolean,
     resident = false,
   ): unknown {
-    if (!useCache || this.options.retainRowParses === false || this.coldKeys.has(grantDecisionKey(collection,key))) {
+    // Only the built-in normalizer treats parsed inputs as read-only. Custom
+    // callbacks can mutate or retain them before a transaction draft exists.
+    // Projections returning mutable rows also request a private parse.
+    if (!useCache || this.normalize !== normalizeRegistry || this.options.retainRowParses === false
+      || this.coldKeys.has(grantDecisionKey(collection,key))) {
       this.onRowPayloadParse?.(collection, 1);
       return parseSqliteJson(valueJson, this.db);
     }
