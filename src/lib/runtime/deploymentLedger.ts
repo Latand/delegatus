@@ -3,6 +3,7 @@ import { checkoutDeployments } from "@/lib/selfUpdate/deployments";
 import { join } from "node:path";
 import type { Database } from "bun:sqlite";
 
+import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 import { statePath } from "@/lib/configDir";
 
 import type { RuntimeOperationReceipt, RuntimeStartupOperationCursor, ViewerDeploymentStatus } from "./contracts";
@@ -55,19 +56,25 @@ function openLedger(env: NodeJS.ProcessEnv = process.env): Database | null {
 
 /** The same keyed stamps as the host's startupSessionEvidence. A claim
     already holds the registry writer and cannot wait for another RPC. */
-export function startupSessionStampsMatch(stamps: ReadonlyMap<string, string | number | null>): boolean {
-  const db = openLedger();
-  if (!db) return false;
-  try {
-    const read = db.query<{ stamp: number }, [string]>(`
-      SELECT COALESCE(t.tick, 0) AS stamp FROM entities AS e
+export function startupClaimLedger() {
+  const filename = runtimeJournalPath();
+  const identity = databaseFileIdentity(filename);
+  const db = identity && openLedger();
+  // One statement sees every alias at one SQLite cut. Keep the connection
+  // only for this pass and never hold a transaction across engine setup.
+  const read = db ? db.query<{ changed: number }, [string]>(`
+    SELECT EXISTS (
+      SELECT 1 FROM json_each(?) AS a
+      LEFT JOIN entities AS e ON e.kind='session' AND e.id=a.key
       LEFT JOIN entity_write_ticks AS t ON t.kind=e.kind AND t.id=e.id
-      WHERE e.kind='session' AND e.id=?`);
-    return db.transaction(() => {
-      for (const [id, stamp] of stamps) if ((read.get(id)?.stamp ?? null) !== stamp) return false;
-      return true;
-    })();
-  } finally { db.close(); }
+      WHERE (CASE WHEN e.id IS NULL THEN NULL ELSE COALESCE(t.tick,0) END) IS NOT a.value
+    ) AS changed`) : null;
+  return {
+    matches: (stamps: ReadonlyMap<string, string | number | null>) =>
+      !!read && identity === databaseFileIdentity(runtimeJournalPath())
+        && read.get(JSON.stringify(Object.fromEntries(stamps)))?.changed === 0,
+    [Symbol.dispose]() { if (db) db.close(); },
+  };
 }
 
 /** A successor Viewer can read active operations while the preceding host

@@ -31,6 +31,7 @@ import { buildPipeline, loadPipelinesForStartup, savePipelines, withPipelineMuta
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import * as startupActivity from "@/lib/scanner/activity";
 import { turnStateFromRecords } from "@/lib/scanner/activity";
+import * as sqliteReads from "@/lib/sqliteReadAttribution";
 import * as pipelineStore from "@/lib/pipelines/store";
 import * as pipelineState from "@/lib/state/sqliteStateStore";
 import { stateLockProcessKind } from "@/lib/state/lockWait";
@@ -7887,6 +7888,7 @@ test.each(["dead", "unhosted"] as const)("deployment census includes the busy %s
 });
 
 test("one startup pass reaches ready under steady sends, launches and kills", async () => {
+  const priorJournal = process.env.LLV_RUNTIME_JOURNAL;
   const previous = process.env.LLV_STATE_DIR;
   const run = async (loaded: boolean | "admission") => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "startup-stream-"));
@@ -7894,7 +7896,14 @@ test("one startup pass reaches ready under steady sends, launches and kills", as
     const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
     const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
     let ticks = 0, pages = 0, reads = 0, passes = 0;
-    let admissions = 0;
+    process.env.LLV_RUNTIME_JOURNAL = path.join(directory, "runtime.sqlite");
+    let admissions = 0, claims = 0, keys = 0;
+    const ledgers: Database[] = [];
+    const observe = sqliteReads.observeSqlite;
+    const openings = spyOn(sqliteReads, "observeSqlite").mockImplementation(<T extends Database>(db: T, reader: string) => {
+      if (reader === "deployment-ledger") ledgers.push(db);
+      return observe(db, reader);
+    });
     const launch = (n: number) => {
       const sessionId = `cccccccc-cccc-0ccc-0ccc-${String(n).padStart(12, "0")}`;
       addStructuredRestartConversation(registry, directory, { sessionId, status: "idle", turn: "idle" });
@@ -7915,12 +7924,15 @@ test("one startup pass reaches ready under steady sends, launches and kills", as
       for (let i = 0; i < 12; i++) addStructuredRestartConversation(registry, directory, {
         sessionId: `aaaaaaaa-aaaa-0aaa-0aaa-${String(i).padStart(12, "0")}`, status: "dead", turn: "terminal",
       });
+      const targets = registry.structuredHostEntries().slice(0, 3);
+      for (const entry of targets) registry.upsert({ ...entry, pendingAction: "handoff" });
       // One journal mutation every 200 ms of simulated transport time.
       // Settle each operation so the queue never has to act on synthetic work.
       const client: RuntimeHostClient = {
-        ...runtimeJournalClient(journal),
+        ...runtimeJournalClient(journal), startupListenerIdentity: () => "fixture",
         startupSessionEvidence: async (ids, options) => {
           if (options?.includeEvidence) reads++;
+          else keys += ids.length;
           if (options?.pendingOperationsAfter && ++pages > 12) throw new Error("startup kept restarting the operation scan");
           ticks++;
           if (loaded === true) {
@@ -7941,17 +7953,39 @@ test("one startup pass reaches ready under steady sends, launches and kills", as
       const start = performance.now();
       await runStructuredHostStartup(() => adoptStructuredHostsAtStartup({
         registry, client, refreshTranscriptState: async () => { passes++; }, orchestratorSeats: () => [],
-        adopt: async () => [], adoptClaude: async () => [],
+        adopt: async (_registry, _options, _env, filter, _processed, hooks) => {
+          const beforeClaims = journal.effectPageVersion();
+          for (const target of targets) {
+            const entry = registry.hostEntry(target.key)!;
+            expect(filter!(entry)).toBeTrue();
+            const claim = await hooks!.claimHost!(entry, captureProcessIdentity(process.pid));
+            expect(claim).toBeTruthy();
+            claims++;
+            registry.releaseStructuredHostClaim(entry.key, claim!.claimOwner!, claim!.claimEpoch);
+          }
+          expect(journal.effectPageVersion()).toBe(beforeClaims);
+          return [];
+        }, adoptClaude: async () => [],
       }), console.log, { schedule: () => ({ unref() {} }) });
       const state = structuredStartupStatus()?.state;
-      console.log("startup stream", { loaded, elapsedMs: Math.round(performance.now() - start), simulatedMs: ticks * 200, reads, pages, admissions, state });
+      // The observed read-only connection also counts prepare and close.
+      const localReads = ledgers.reduce((n, db) => n + sqliteReads.sqliteReadCounters(db)!.calls - 2, 0);
+      console.log("startup stream", { loaded, elapsedMs: Math.round(performance.now() - start), simulatedMs: ticks * 200, reads, pages, admissions, state, claims, keys, opens: ledgers.length, localReads });
       expect(state).toBe("ready");
       expect(passes).toBe(1);
       expect(admissions).toBe(1);
       expect(reads).toBe(12);
+      expect(claims).toBe(3);
+      if (!loaded) {
+        expect(ledgers.length).toBeLessThanOrEqual(1);
+        expect(keys + localReads).toBeLessThanOrEqual(15);
+      }
       expect(pages).toBeLessThanOrEqual(2);
       return ticks * 200;
     } finally {
+      openings.mockRestore();
+      if (priorJournal === undefined) delete process.env.LLV_RUNTIME_JOURNAL;
+      else process.env.LLV_RUNTIME_JOURNAL = priorJournal;
       admission.mockRestore();
       await bindStructuredDeliveryQueue([], { registry, client: null });
       journal.close();

@@ -10,7 +10,7 @@ import { hasRuntimeSwitchKill } from "@/lib/pipelines/runtimeSwitch";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
 import { startupSnapshot, startupHostSnapshot, startupStructuredHostEntries, withStartupRowScope, startupHostInScope, startupStructuredHostKeys, startupWorkKeys, withStartupWork, outsideStartupWork, type StartupWorkKeys } from "./startupSnapshot";
-import { startupSessionStampsMatch, readStartupPendingOperationSet, startupPendingOperationSetDigest, type StartupOperationEvidence } from "./deploymentLedger";
+import { startupClaimLedger, readStartupPendingOperationSet, startupPendingOperationSetDigest, type StartupOperationEvidence } from "./deploymentLedger";
 import { startupRowRetries, startupRowReason, startupRowNotice, type StartupRowReason } from "./startupRowRetries";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
 import { orphanedHostNoticeContext, unreachableOrphanedHost } from "./orphanedHost";
@@ -2564,7 +2564,14 @@ export async function structuredStartupSignals(
         }
         return latest;
       };
-      const latest = await checkStamps();
+      // The listener version covers local and peer commits. If it has
+      // not moved since before the census, reserve the keyed reads for
+      // the writer boundary. A busy journal still gets the selective sweep.
+      const current = keys.length && client.startupListenerIdentity
+        ? await client.startupSessionEvidence!([], startupRuntimeReadOptions()) : null;
+      assertStartupReadActive();
+      const latest = current && current.generation === witness.generation && current.version === witness.version
+        ? current : await checkStamps();
       if (!latest) return new Set(candidates);
       if (latest.effectsVersion !== witness.effectsVersion || predecessorOperations !== null) {
         const currentEffects = await readStartupRuntimeEffects(client, latest, checkpoint);
@@ -4354,6 +4361,8 @@ async function adoptStructuredHostsPass(
         `structured delivery controller is unavailable; deferred adoption of ${keys.length} host(s): ${keys.join(", ")}`,
       ), { hostKey: keys[0] });
     }
+    using claimLedger = client?.startupListenerIdentity && signals.claimProofs?.size && adoptionCandidates.length
+      ? startupClaimLedger() : null;
     const claimHost = (entry: AgentRegistryEntry, owner: ProcessIdentity) =>
       admitState(async (available) => {
         assertActive(sessionKeyId(entry.key));
@@ -4404,7 +4413,7 @@ async function adoptStructuredHostsPass(
             const aliases = conversationIdsResolvingTo(snapshot, id).filter(key => snapshot.conversations[key]);
             if (!proof || aliases.length !== proof.stamps.size || aliases.some(key => !proof.stamps.has(key))
               || (client?.startupListenerIdentity && (client.startupListenerIdentity() !== proof.listener
-                || !startupSessionStampsMatch(proof.stamps)))) return deferChanged();
+                || !claimLedger?.matches(proof.stamps)))) return deferChanged();
           }
           const requiredDelivery = eligible.requiredDelivery(latest, evidenceMoved(latest));
           const decision: StructuredHostClaimDecision = { refusal: null };
