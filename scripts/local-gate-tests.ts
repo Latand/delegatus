@@ -58,6 +58,7 @@ function betweenTestsProvenance(provenance: string, excerpt: string, root: strin
   if (!origin || !/^[ \t]*\^[ \t]*\r?\n$/.test(excerpt.slice(origin.index + origin[0].length))) return provenance;
   const lines = provenance.split("\n");
   const frames = [];
+  let match: { file: string; depth: number } | undefined;
   for (let i = lines.length - 1; i > 0; i--) {
     const frame = /^(      at (?:.+ \()?<checkout>\/([^\\\r\n]+):)(\d+)(:\d+\)?\r?)$/.exec(lines[i]!);
     if (!frame) {
@@ -74,12 +75,16 @@ function betweenTestsProvenance(provenance: string, excerpt: string, root: strin
       || !realpathSync(target).startsWith(realpathSync(root) + path.sep)) return provenance;
     const contents = readFileSync(target, "utf8").split(/\r?\n/, line);
     if (!source.every(row => contents[Number(row[1]) - 1] === row[2])) continue;
-    for (const entry of frames) {
-      lines[entry.i] = entry.prefix + baseFrameLine(sourceDiff(entry.file), entry.line) + entry.suffix;
-    }
-    return lines.join("\n");
+    // The printed line is fixed. Recursion can repeat one site, but a second
+    // matching file makes the boundary between message and stack ambiguous.
+    if (match && match.file !== file) return provenance;
+    match ??= { file, depth: frames.length };
   }
-  return provenance;
+  if (!match) return provenance;
+  for (const entry of frames.slice(0, match.depth)) {
+    lines[entry.i] = entry.prefix + baseFrameLine(sourceDiff(entry.file), entry.line) + entry.suffix;
+  }
+  return lines.join("\n");
 }
 
 // Keep the concrete identities in displayed evidence. A head/base comparison

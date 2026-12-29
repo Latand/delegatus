@@ -718,6 +718,37 @@ describe("load", () => getData());`);
   expect(result.status).toBe(moved ? 0 : 1);
 });
 
+processTest.each(["replacement", "insertion"] as const)("between-tests CLI blocks a duplicated source excerpt (%s)", change => {
+  const shared = `export function load() {
+  // Both files print the same excerpt.
+  const old = "failure";
+  const alt = "failure";
+  // Resolve the message at the throw site.
+  throw new Error(next() || alt);
+}`;
+  const caller = `import { describe, test } from "bun:test";
+import { load as next } from "./load";
+${shared}
+test("anchor", () => {});
+describe("load", () => load());`;
+  const f = fixture(caller);
+  const reader = path.join(f.dir, "load.ts");
+  const source = `function next() { return ""; }
+
+${shared}`;
+  const shifted = "// inserted\n" + source;
+  writeFileSync(reader, change === "replacement" ? shifted.replace("next() || alt", "next() || old") : source);
+  f.git("add", "load.ts");
+  f.git("commit", "-m", "Add loader");
+  const base = f.git("rev-parse", "HEAD");
+  writeFileSync(path.join(f.dir, "example.test.ts"), "// inserted\n" + caller);
+  writeFileSync(reader, shifted);
+  const result = cliAt(f, base);
+  // Even a pure insertion must block when the excerpt cannot identify the throw.
+  expect(result.stdout, result.stderr).toContain("NEW example.test.ts: <between-tests error> error: failure");
+  expect(result.status).toBe(1);
+});
+
 test("between-tests line movement preserves the match and the reported locations", () => {
   const base = betweenTestsReport("/base", [originalDiagnostic]);
   const head = betweenTestsReport("/head", [movedDiagnostic], insertions);
