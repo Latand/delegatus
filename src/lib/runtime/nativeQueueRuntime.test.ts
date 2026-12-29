@@ -1949,3 +1949,55 @@ test("an idle native Add refused by startup stays admitted without preparing", a
     expect(f.calls).toEqual(["thread/queue/add"]);
   } finally { f.journal.close(); }
 });
+
+test("native Add recovers only a proven startup refusal after losing the deferred write", async () => {
+  const { DeliveryProgressStore } = await import("./deliveryProgress");
+  const { StartupDispatchDeferredError } = await import("./engineHost");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "native-startup-"));
+  const file = path.join(directory, "progress.sqlite");
+  const journalPath = path.join(directory, "runtime.sqlite");
+  let f = fixture(makeJournal(journalPath));
+  let progress = new DeliveryProgressStore(file);
+  try {
+    f.idle();
+    const add = command("startup-after-prepare");
+    f.journal.executeOperation(add);
+    const port = { resolveHost: () => f.host, binding: () => binding, progress };
+    const executor = new NativeQueueExecutor({
+      ...port, client: { ...f.client, nativeQueueTransition: async (id, change) => {
+        if (change.phase === "deferred") throw new Error("deferred write lost");
+        return f.client.nativeQueueTransition!(id, change);
+      } },
+      authorizeDispatch: () => { throw new StartupDispatchDeferredError("startup held"); },
+    });
+    await expect(executor.execute(add)).rejects.toThrow("deferred write lost");
+    expect(f.journal.operationResult(add.operationId)?.receipt.status).toBe("delivering");
+    expect(f.calls).toEqual([]);
+    progress.close();
+    f.journal.close();
+    f = fixture(new RuntimeJournal(journalPath, { structuredHosts: true }));
+    f.idle();
+    progress = new DeliveryProgressStore(file);
+    const revision = f.journal.operationResult(add.operationId)!.receipt.revision;
+    expect(progress.get(add.operationId)?.startupRefusal?.revision).toBe(revision);
+    expect(() => f.journal.nativeQueueTransition(add.operationId, { phase: "deferred", reason: "startup",
+      fromRevision: revision - 1 })).toThrow("runtime operation moved");
+    const successor = new NativeQueueExecutor({ ...port, progress, client: f.client });
+    await successor.reconcile(conversationId);
+    const queue = new StructuredDeliveryQueue({
+      progress,
+      effects: async (kinds, after) => f.journal.effectBatch(100, kinds, after),
+      status: async id => f.journal.operationResult(id)?.receipt ?? null,
+      transition: async (id, status, details) => { f.journal.transitionOperation(id, status, details); },
+      nativeQueueExecute: (...args) => successor.execute(...args),
+    }, () => f.host);
+    await queue.drain();
+    await queue.drain();
+    expect(f.calls.filter(call => call === "thread/queue/add")).toHaveLength(1);
+    const ambiguous = command("startup-unknown");
+    f.journal.executeOperation(ambiguous);
+    f.journal.nativeQueueTransition(ambiguous.operationId, { phase: "prepared", input: [{ type: "text", text: "unknown" }] });
+    await successor.execute(ambiguous);
+    expect(f.calls.filter(call => call === "thread/queue/add")).toHaveLength(1);
+  } finally { progress.close(); f.journal.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+});

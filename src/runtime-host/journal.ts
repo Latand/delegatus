@@ -1192,7 +1192,9 @@ export class RuntimeJournal {
     return this.transitionOperation(operationId, status,
       transition.phase === "removed" ? { reason: RUNTIME_DELIVERY_DISCARDED_REASON }
         : "reason" in transition ? { reason: transition.reason } : {},
-      transition.phase === "prepared" || transition.phase === "seat-withdrawal" ? { fromStatuses: ["pending", "queued"] } : {}, transition);
+      transition.phase === "prepared" || transition.phase === "seat-withdrawal" ? { fromStatuses: ["pending", "queued"] }
+        : transition.phase === "deferred" && transition.fromRevision !== undefined
+          ? { fromStatuses: ["delivering"], fromRevision: transition.fromRevision } : {}, transition);
   }
 
   /** Evidence-only settlement of an entry whose add operation compaction

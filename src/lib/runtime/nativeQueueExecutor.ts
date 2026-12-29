@@ -38,6 +38,7 @@ export interface NativeQueueHost {
   sendWithdrawn(entry: NativeQueueRecord, expectedTurnId: string | null): Promise<{ turnId: string }>;
 }
 export interface NativeQueueExecutorPort {
+  progress?: import("./deliveryProgress").DeliveryProgressSink;
   client: RuntimeHostClient;
   resolveHost(conversationId: string): EngineHost | null;
   binding(conversationId: string): NativeQueueBinding | null;
@@ -95,7 +96,14 @@ export class NativeQueueExecutor {
         && (!this.port.writerClaim || this.port.writerClaim(command.conversationId) === attempted.writer);
     };
     const transition = (change: Parameters<NonNullable<RuntimeHostClient["nativeQueueTransition"]>>[1]) => client.nativeQueueTransition!(command.operationId, change);
-    const prior = await step("reading the delivery journal status", () => client.operationStatus(command.operationId));
+    let prior = await step("reading the delivery journal status", () => client.operationStatus(command.operationId));
+    if (command.action === "add" && prior?.receipt.status === "delivering") {
+      const record = this.port.progress?.get(command.operationId);
+      const proof = record?.startupRefusal;
+      if (!record || record.terminal || record.conversationId !== command.conversationId
+        || proof?.executorId !== "native-add" || proof.revision !== prior.receipt.revision) return;
+      prior = await transition({ phase: "deferred", reason: "startup", fromRevision: proof.revision });
+    }
     if (!prior || (prior.receipt.status !== "queued" && prior.receipt.status !== "pending")) return;
     if (refusalReason) { await transition({ phase: "refused", reason: refusalReason }); return; }
     const records = await step("reading the native queue journal", () => client.nativeQueueRead!(command.conversationId));
@@ -148,7 +156,7 @@ export class NativeQueueExecutor {
       return;
     }
     let actuated = false;
-    let prepared = false;
+    let prepared: number | undefined;
     try {
       const input = entry && version
         ? version.input ?? await step("preparing the message for Codex's queue", () => native.prepare({ ...entry, binding }, version))
@@ -210,9 +218,9 @@ export class NativeQueueExecutor {
       assertCurrent();
       const checkStartup = () => this.port.checkStartupRecipient?.(command.conversationId, entry?.entryId ?? command.operationId);
       if (command.action === "add") checkStartup();
-      await client.nativeQueueTransition!(command.operationId, { phase: "prepared", input, ...(rebinding ? { binding } : {}) },
+      const preparation = await client.nativeQueueTransition!(command.operationId, { phase: "prepared", input, ...(rebinding ? { binding } : {}) },
         command.action === "add" ? checkStartup : undefined);
-      prepared = true;
+      prepared = preparation.receipt.revision;
       const dispatchHealth = assertCurrent();
       if (command.action !== "delete" && command.action !== "reorder") this.port.authorizeDispatch?.(command.conversationId, entry?.entryId ?? command.operationId, version?.origin ?? command.origin);
       const guardedAdd = command.action === "add" && this.port.requiresDispatchGuard?.(command.conversationId, version?.origin ?? command.origin, command.operationId);
@@ -298,14 +306,22 @@ export class NativeQueueExecutor {
       }
     } catch (error) {
       if (error instanceof StructuredDispatchDeferredError && !actuated) {
-        if (prepared) await transition({ phase: "deferred", reason: error.message });
+        // Preserve the positive pre-write refusal before requeue can lose
+        // its acknowledgement. An empty native queue alone proves nothing.
+        if (prepared !== undefined && command.action === "add" && error instanceof StartupDispatchDeferredError) {
+          this.port.progress?.note(command.operationId, command.conversationId, {
+            waitReason: "startup", startupRefusal: { executorId: "native-add", revision: prepared },
+          });
+          this.port.progress?.flush?.();
+        }
         note(error instanceof StartupDispatchDeferredError ? "startup" : "evidence-unreadable", error.message);
+        if (prepared !== undefined) await transition({ phase: "deferred", reason: error.message, fromRevision: prepared });
         return false;
       }
       // A journal CAS failure is another executor's ownership, never a new attempt.
       /* Its reads are the entry's current wait as much as the normal path's (A6). */
       const current = await step("reading the delivery journal status", () => client.operationStatus(command.operationId));
-      if (current?.receipt.status === "delivered" || current?.receipt.status === "applied" || (!prepared && current?.receipt.status === "delivering")) return;
+      if (current?.receipt.status === "delivered" || current?.receipt.status === "applied" || (prepared === undefined && current?.receipt.status === "delivering")) return;
       if (entry) {
         const recovered = (await step("reading the native queue journal", () => client.nativeQueueRead!(command.conversationId))).find(row => row.entryId === entry.entryId);
         if (recovered && recovered.mutationOperationId !== command.operationId) return;

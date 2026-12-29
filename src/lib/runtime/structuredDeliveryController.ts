@@ -1202,7 +1202,9 @@ export async function bindStructuredDeliveryQueue(
   };
   setSeatChannelNativeWithdrawal((conversationId, operationId) => withdrawNativeSeatMessage(conversationId, operationId, client, nativeQueueExecutor));
   const currentHostClaim = structuredHostClaim(registry);
+  const progressStore = dependencies.progress ?? deliveryProgressStore();
   const nativeQueueExecutor = new NativeQueueExecutor({
+    progress: progressStore,
     client,
     writerClaim: currentHostClaim,
     checkStartupRecipient,
@@ -1282,7 +1284,6 @@ export async function bindStructuredDeliveryQueue(
     },
   });
   initializeSendFailureNotices();
-  const progressStore = dependencies.progress ?? deliveryProgressStore();
   /* An engine echo that arrives after its send already ended unverified
      settles that send from the evidence it left (2026-11-09). One settlement
      per operation at a time, bounded, off the event pump: the pump never waits
