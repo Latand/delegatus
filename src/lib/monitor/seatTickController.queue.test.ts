@@ -1,4 +1,4 @@
-import { expect, test, runSeatTickCheck, harness, defaultSeatTickSettings, offSettings, NOW, PROJECT, OPEN_LANE, OVERDUE, outstandingWake, RECENT, reconcileSeatTick, startSeatTick, stopSeatTick, DEFAULT_SEAT_TICK_POLICY, spawn, AgentRegistry, path, SANDBOX, CONVERSATION, SUCCESSOR } from "./seatTickController.fixture";
+import { expect, test, runSeatTickCheck, harness, defaultSeatTickSettings, offSettings, NOW, PROJECT, OPEN_LANE, OVERDUE, outstandingWake, RECENT, reconcileSeatTick, startSeatTick, stopSeatTick, DEFAULT_SEAT_TICK_POLICY, spawn, AgentRegistry, path, fs, statePath, SANDBOX, CONVERSATION, SUCCESSOR } from "./seatTickController.fixture";
 import { setSystemTime } from "bun:test";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { sendReceiptFor } from "@/lib/runtime/sendSettlement";
@@ -861,9 +861,18 @@ for (const replay of [false, true]) test(`a pause at transport fences both ordin
   expect(rig.deps.readState!(PROJECT).lastWakeAt).toBe(OVERDUE.lastWakeAt);
 });
 
-for (const answer of ["approve", "deny", "pending", "reject"] as const) test(`async traffic ownership at final admission: ${answer}`, async () => {
+for (const answer of ["approve", "deny", "pending", "reject", "delayed", "demoted", "delayed-deny", "delayed-reject"] as const) test(`async traffic ownership at final admission: ${answer}`, async () => {
   let atGuard = false, admitted = 0;
+  let createdTarget = false;
+  const target = statePath("viewer-release.json");
+  const port = process.env.PORT;
   const ownsTraffic = async () => {
+    if (answer === "delayed-deny" || answer === "delayed-reject") {
+      if (!atGuard) { await turn(); return true; }
+      if (answer === "delayed-reject") throw new Error("traffic unavailable");
+      return false;
+    }
+    if (answer === "delayed" || answer === "demoted") { await turn(); return true; }
     if (!atGuard) return admitted === 0;
     if (answer === "reject") throw new Error("traffic unavailable");
     if (answer === "pending") await turn();
@@ -872,6 +881,11 @@ for (const answer of ["approve", "deny", "pending", "reject"] as const) test(`as
   const rig = harness({ state: OVERDUE, pipelines: OPEN_LANE, deliverWith: async message => {
     await turn();
     atGuard = true;
+    if (answer === "demoted") {
+      fs.writeFileSync(target, JSON.stringify({ endpoint: "http://127.0.0.1:3102" }), { flag: "wx" });
+      createdTarget = true;
+      process.env.PORT = "3101";
+    }
     try {
       message.admissionGuard!();
       message.recoveryAuthorityGuard!();
@@ -880,8 +894,46 @@ for (const answer of ["approve", "deny", "pending", "reject"] as const) test(`as
     rig.deps.sources!.settings = () => offSettings();
     return { ok: true, target: "structured", outcome: "delivered", structured: true };
   } });
-  await reconcileSeatTick({ ...rig.deps, ...sweepPorts, ownsTraffic }, [PROJECT]);
+  try { await reconcileSeatTick({ ...rig.deps, ...sweepPorts, ownsTraffic }, [PROJECT]); }
+  finally {
+    if (createdTarget) {
+      if (port === undefined) delete process.env.PORT;
+      else process.env.PORT = port;
+      fs.rmSync(target, { force: true });
+    }
+  }
+  expect(createdTarget).toBe(answer === "demoted");
+  const approved = answer === "approve" || answer === "delayed";
   expect(rig.sent).toHaveLength(1);
-  expect(admitted).toBe(answer === "approve" ? 1 : 0);
-  expect(rig.deps.readState!(PROJECT).lastWakeAt).toBe(answer === "approve" ? new Date(NOW).toISOString() : OVERDUE.lastWakeAt);
+  expect(admitted).toBe(approved ? 1 : 0);
+  expect(rig.deps.readState!(PROJECT).lastWakeAt).toBe(approved ? new Date(NOW).toISOString() : OVERDUE.lastWakeAt);
+});
+
+test("delayed traffic approval is renewed after maintenance evidence and admits the recovered claim once", async () => {
+  const { productionBoardMaintenanceController } = await import("@/lib/boardMaintenance/run");
+  const project = "delayed-maintenance";
+  const rig = harness({ state: RECENT, turn: "busy", pipelines: OPEN_LANE });
+  const sources = rig.deps.sources!;
+  const registry = sources.registry, pipelines = sources.pipelines;
+  sources.registry = () => Object.assign(registry(), { spawnReceiptForClientAttempt: () => null });
+  sources.pipelines = () => pipelines().map(lane => ({ ...lane, project, repoDir: "/fixtures/repository" }));
+  sources.activeSeats = () => [project];
+  sources.settings = () => defaultSeatTickSettings(project);
+  let owns = true, submitted = 0, admitted = 0;
+  const maintenance = productionBoardMaintenanceController(sources, {
+    evidence: async () => { await turn(); owns = false; return []; },
+    launch: async (_, authorize) => {
+      submitted++;
+      await turn();
+      authorize!();
+      admitted++;
+      return { status: 202, body: { launchId: "fixture-delayed", conversationId: "conversation_fixture_delayed" } };
+    },
+  });
+  const deps = { ...rig.deps, ...sweepPorts, maintenance, ownsTraffic: async () => { await turn(); return owns; } };
+  await reconcileSeatTick(deps, [project]);
+  expect({ owns, submitted, admitted }).toEqual({ owns: false, submitted: 0, admitted: 0 });
+  owns = true;
+  await reconcileSeatTick(deps, [project]);
+  expect({ submitted, admitted }).toEqual({ submitted: 1, admitted: 1 });
 });

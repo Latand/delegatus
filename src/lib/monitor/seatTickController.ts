@@ -1636,7 +1636,35 @@ export async function runSeatTickCheck(project: string, dependencies: SeatTickCo
   return runSeatTickCheckWithJournal(project, { ...dependencies, policy }, journal);
 }
 
-type SeatTickCheckDependencies = SeatTickControllerDependencies & { trafficCurrent: () => boolean };
+// One approval belongs to one dispatch or maintenance launch. The last
+// synchronous guard can always read the live Viewer target. An async adapter
+// must first have approved at the last awaitable admission point.
+function trafficGuard(work: SeatTickWork, read: NonNullable<SeatTickControllerDependencies["ownsTraffic"]>) {
+  let delayedApproval = false, revoked = false;
+  const guard = work.ports({
+    async refresh() {
+      const answer = read();
+      const delayed = typeof answer !== "boolean" && Bun.peek.status(answer) === "pending";
+      const owns = await Promise.resolve(answer).catch(() => false);
+      delayedApproval = delayed && owns;
+      return owns;
+    },
+    current() {
+      if (revoked || (delayedApproval && !releaseOwnsTraffic())) return false;
+      const answer = read();
+      if (typeof answer === "boolean") return answer;
+      const status = Bun.peek.status(answer);
+      if (status === "fulfilled") return Bun.peek(answer) === true;
+      // An immediate reader that becomes pending has no delayed approval.
+      // A late refusal also fences any subsequent recovery or reservation.
+      void answer.then(owns => { if (!owns) revoked = true; }, () => { revoked = true; });
+      return status === "pending" && delayedApproval;
+    },
+  }, "check.traffic");
+  return Object.assign(guard.current, { refresh: guard.refresh });
+}
+
+type SeatTickCheckDependencies = SeatTickControllerDependencies & { trafficGuard: () => ReturnType<typeof trafficGuard> };
 
 type SweepPreparation = { recovered?: SeatTickSources["prepareRead"] };
 type SweepAttempt = {
@@ -1715,15 +1743,7 @@ async function runSeatTickCheckWithJournal(
   } });
   const scoped = work.ports({ ...dependencies, policy,
     sources,
-    // Transport and spawn admission run synchronously. Inspect the live
-    // answer before work.ports wraps even a fulfilled promise in a new wait.
-    trafficCurrent: () => {
-      const owns = (dependencies.ownsTraffic ?? releaseOwnsTraffic)();
-      if (typeof owns === "boolean") return owns;
-      if (Bun.peek.status(owns) === "fulfilled") return Bun.peek(owns) === true;
-      void owns.catch(() => {});
-      return false;
-    },
+    trafficGuard: () => trafficGuard(work, dependencies.ownsTraffic ?? releaseOwnsTraffic),
     readState: dependencies.readState ?? readSeatTickState,
     writeState: dependencies.writeState ?? writeSeatTickState,
     ensureCard: dependencies.ensureCard ?? ensureSeatTickCard,
@@ -2560,7 +2580,6 @@ async function check(
     return { epoch: pending.seatEpoch, late: !Number.isFinite(deadline) || sources.now() >= deadline };
   };
   const successorLaunching = () => successorLaunch()?.late === false;
-  const { trafficCurrent } = dependencies;
   const deliverWake: typeof deliverConversationMessage = async message => {
     const dispatchState = readState(canonical);
     const caller = dispatchCall.getStore();
@@ -2574,6 +2593,7 @@ async function check(
       // answer for the token, and this check's sources are closed by then.
       if (successorLaunching()) throw new DeliveryAdmissionRefusedError("successor-launch-pending");
     };
+    const trafficCurrent = dependencies.trafficGuard();
     const admissionGuard = message.admissionGuard;
     const recoveryAuthorityGuard = message.recoveryAuthorityGuard;
     const activeSeat = sources.seatFor(canonical).active;
@@ -2581,7 +2601,7 @@ async function check(
     try {
       assertDispatch();
       admissionGuard?.();
-      if (!await (dependencies.ownsTraffic ?? releaseOwnsTraffic)()) throw new DeliveryAdmissionRefusedError("viewer-release-replaced");
+      if (!await trafficCurrent.refresh()) throw new DeliveryAdmissionRefusedError("viewer-release-replaced");
       assertDispatch();
       admissionGuard?.();
     }
@@ -3174,7 +3194,7 @@ async function check(
     if (!controller) continue;
     if (sweep) await sweep.assertCurrent();
     try {
-      const detail = await controller.reconcile(canonical, name === "maintenance" ? trafficCurrent : undefined);
+      const detail = await controller.reconcile(canonical, name === "maintenance" ? dependencies.trafficGuard() : undefined);
       if (detail) maintenanceDetails.push(detail);
     } catch (error) { maintenanceDetails.push(`${name} reconcile: ${redactMonitorText(error instanceof Error ? error.message : "failed")}`); }
   }
@@ -3564,7 +3584,7 @@ async function check(
     if (sweep) await sweep.assertCurrent();
     try {
       const detail = (name === "release" || !activeDrain())
-        && await controller.launchIfDue(name === "maintenance" ? { ...input, sweepIsCurrent: trafficCurrent } : input);
+        && await controller.launchIfDue(name === "maintenance" ? { ...input, sweepIsCurrent: dependencies.trafficGuard() } : input);
       if (detail) maintenanceDetails.push(detail);
     } catch (error) { maintenanceDetails.push(`${name} launch: ${redactMonitorText(error instanceof Error ? error.message : "failed")}`); }
   }

@@ -635,3 +635,16 @@ test("maintenance fences new and recovered spawn admission and settles an admitt
   expect(readMaintenanceRun(id)?.state).toBe("succeeded");
   expect(admitted).toEqual([id]);
 });
+
+test("maintenance keeps a launch admitted while the traffic check was waiting", async () => {
+  const { patchMaintenanceRun } = await import("./store");
+  const h = harness();
+  const current = Object.assign(() => true, { refresh: async () => {
+    await Promise.resolve();
+    patchMaintenanceRun(h.run().runId, { state: "running", launchId: "fixture-admitted" });
+    return true;
+  } });
+  await h.controller.launchIfDue({ ...input(), sweepIsCurrent: current });
+  expect(h.bodies).toHaveLength(0);
+  expect(h.run()).toMatchObject({ state: "running", launchId: "fixture-admitted" });
+});

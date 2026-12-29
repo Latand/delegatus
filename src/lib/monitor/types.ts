@@ -1550,7 +1550,7 @@ export interface SeatTickWorkerAskInput {
 export interface SeatTickCheckInput {
   seatAgenda?: readonly import("./seatAgenda").SeatAgendaEntry[];
   /** Process-local fence attached by the owning seat sweep. */
-  sweepIsCurrent?: () => boolean;
+  sweepIsCurrent?: (() => boolean) & { refresh?: () => Promise<boolean> };
   releaseAlerts?: { kind: "release-settled" | "release-blocked"; id: string; label: string }[];
   project: string;
   workers?: { limit: number; source: string; machine: number; running: number };

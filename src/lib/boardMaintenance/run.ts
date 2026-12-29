@@ -33,7 +33,7 @@ import { maintenanceBrief, maintenanceCardText, maintenanceCardDetails, parseMai
 import { newestWorkAt, taskWorkEvidence, type TaskWorkEvidence, type WorkerEvidence } from "./evidence";
 
 export interface BoardMaintenanceController {
-  reconcile(project: string, sweepIsCurrent?: () => boolean): Promise<string | null>;
+  reconcile(project: string, sweepIsCurrent?: SeatTickCheckInput["sweepIsCurrent"]): Promise<string | null>;
   launchIfDue(input: SeatTickCheckInput): Promise<string | null>;
 }
 export interface MaintenanceObservation {
@@ -206,7 +206,7 @@ async function triageRun(run: MaintenanceRun, ports: BoardMaintenancePorts): Pro
   }
 }
 
-async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts, sweepIsCurrent?: () => boolean): Promise<string> {
+async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts, sweepIsCurrent?: SeatTickCheckInput["sweepIsCurrent"]): Promise<string> {
   if (deferMaintenanceAdmission(run, ports)) return "maintenance: held for the automatic update";
   // Recovered claims and launch replays obey the current switch too.
   const wakesEnabled = () => effectiveSeatTickSettings(ports.sources.settings(run.project), ports.sources.now(), SEAT_TICK_WAKE_INTERVAL_MS).enabled;
@@ -236,6 +236,13 @@ async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts, swee
     const body = { role: "maintainer", roleParams: {}, cwd: run.repoDir, project: run.project, "prompt": brief, title: tasks.find(t => t.id === run.taskId)?.text.split("\n")[0], taskId: run.taskId, clientAttemptId: run.runId, mcpServers: ["viewer"], notifyLauncher: false };
     // Persist the exact spawn payload before dispatch; restart replays the same digest.
     run = patchMaintenanceRun(run.runId, { state: "launching", launchBody: body })!;
+  }
+  // Refresh after evidence, before the final synchronous settings and release checks.
+  if (sweepIsCurrent?.refresh) {
+    if (!await sweepIsCurrent.refresh()) return "maintenance: viewer release replaced";
+    const current = readMaintenanceRun(run.runId);
+    if (!current || current.state !== run.state || current.launchedAt !== run.launchedAt) return "maintenance: launch changed";
+    run = current;
   }
   if (!maintenanceRunIsLive(run)) return "maintenance: already settled";
   if (!wakesEnabled()) return "maintenance: paused while wakes are off";
@@ -279,7 +286,7 @@ async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts, swee
   patchMaintenanceRun(run.runId, { state: response.body.state === "starting" ? "launching" : "running", launchId: typeof response.body.launchId === "string" ? response.body.launchId : null, conversationId: typeof response.body.conversationId === "string" ? response.body.conversationId : null, transcriptPath: typeof response.body.path === "string" ? response.body.path : null });
   return `maintenance: launched ${run.runId}`;
 }
-export async function reconcileBoardMaintenance(project: string, ports: BoardMaintenancePorts, sweepIsCurrent?: () => boolean): Promise<string | null> {
+export async function reconcileBoardMaintenance(project: string, ports: BoardMaintenancePorts, sweepIsCurrent?: SeatTickCheckInput["sweepIsCurrent"]): Promise<string | null> {
   const id = readMaintenanceProject(project)?.currentRunId;
   let run = id ? readMaintenanceRun(id) : null;
   if (!run || !maintenanceRunIsLive(run)) return null;
