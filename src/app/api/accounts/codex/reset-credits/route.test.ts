@@ -21,6 +21,7 @@ const { CodexAppServerClient } = await import("@/lib/accounts/codexAppServer");
 const { ManagedCodexRuntime, setManagedCodexRuntimeForTests } = await import("@/lib/accounts/codexRuntime");
 const { readResetCreditJournal } = await import("@/lib/accounts/resetCreditJournal");
 const { agentRegistry } = await import("@/lib/agent/registry");
+const { accountQuotaVerdict } = await import("@/lib/accounts/headlessSelection");
 
 const NOW_S = Math.floor(Date.now() / 1000);
 const OLD_WINDOW_RESET = NOW_S + 5 * 86_400;
@@ -100,6 +101,15 @@ afterAll(() => {
 
 test("redeeming a reset credit consumes exactly one, re-reads the limits, records the reading and journals the attempt", async () => {
   const created = account("Account A");
+  const at = new Date((NOW_S - 600) * 1000).toISOString();
+  agentRegistry().recordQuotaObservation({
+    engine: "codex", accountId: created.id, bootId: "fixture", authenticated: true, authCheckedAt: at, observedAt: at,
+    provenance: { source: "live", reason: null, staleSince: null },
+    limits: { session: null, weekly: { usedPercent: 100, resetsAt: OLD_WINDOW_RESET }, plan: "pro", capturedAt: NOW_S - 600 },
+    resetCredits: { availableCount: 1, expiresAt: null },
+  });
+  const capacity = () => accountQuotaVerdict(agentRegistry().quotaObservations("codex"), created.id).capacity;
+  expect(capacity()).toBe("exhausted");
   const children = installRuntime({
     reads: [
       { usedPercent: 100, resetsAt: OLD_WINDOW_RESET, available: 1 },
@@ -117,6 +127,7 @@ test("redeeming a reset credit consumes exactly one, re-reads the limits, record
   expect(body.outcome).toBe("reset");
   expect(body.redeemed).toBeTrue();
   expect(body.recorded).toBeTrue();
+  expect(capacity()).toBe("available");
   // The card gets the new window immediately: the later reset, zero used.
   expect(body.account.id).toBe(created.id);
   expect(body.account.limits.state).toBe("fresh");

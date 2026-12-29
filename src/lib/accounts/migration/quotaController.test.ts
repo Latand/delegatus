@@ -166,6 +166,53 @@ test("the spare commits during the 20-second cycle while its peer and credential
   } finally { registry.close(); jest.useRealTimers(); }
 });
 
+test("routing changes during six consecutive quota passes age the readings without reopening a spent account", async () => {
+  const { ACCOUNT_MIGRATION_PASS_INTERVAL_MS } = await import("./controllerSignal");
+  const root = fs.mkdtempSync(path.join(QUOTA_SANDBOX, "quota-routing-"));
+  const registry = new AgentRegistry(path.join(root, "registry.json"));
+  const accounts: CodexAccount[] = Array.from({ length: 4 }, (_, index) => ({
+    id: `fixture-${index}`, label: "Fixture", kind: "managed", home: path.join(root, String(index)),
+    sessionsDir: root, authPresent: true, loginPane: null, createdAt: 1,
+  }));
+  const first = accounts[0]!.id;
+  const start = Date.parse("2026-07-12T10:00:00Z");
+  let now = start;
+  let probes = 0;
+  let busy = false;
+  const controller = new QuotaController(registry, {
+    list: () => accounts, active: () => first,
+    async probe(engine, account) {
+      probes++;
+      if (busy && account.id === first) {
+        registry.setEngineRouting(engine, accounts[1]!.id);
+        registry.setEngineRouting(engine, first);
+      }
+      const usedPercent = account.id === first && now === start ? 100 : 40;
+      return { engine, accountId: account.id, authenticated: true, observedAt: now, authCheckedAt: now,
+        limits: { session: null, weekly: { usedPercent, resetsAt: start / 1000 + 3600 }, plan: "pro", capturedAt: now / 1000 },
+        provenance: { source: "live", reason: null, staleSince: null } };
+    },
+  }, "fixture", () => now);
+  try {
+    registry.setEngineRouting("codex", first);
+    expect(await controller.tick("codex")).toBe("done");
+    busy = true;
+    for (let pass = 0; pass < 6; pass++) {
+      now += ACCOUNT_MIGRATION_PASS_INTERVAL_MS;
+      expect(await controller.tick("codex")).toBe("deferred");
+    }
+    expect(probes).toBe(28);
+    const readings = registry.quotaObservations("codex");
+    expect(readings.map(row => now - Date.parse(row.observedAt))).toEqual([360_000, 360_000, 360_000, 360_000]);
+    expect(selectHeadlessAccount(accounts, readings, first, [], now)).toEqual({ kind: "available", accountId: accounts[1]!.id });
+    busy = false;
+    now += ACCOUNT_MIGRATION_PASS_INTERVAL_MS;
+    expect(await controller.tick("codex")).toBe("done");
+    expect(selectHeadlessAccount(accounts, registry.quotaObservations("codex"), first, [], now))
+      .toEqual({ kind: "available", accountId: first });
+  } finally { registry.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test("expiry at the registry writer fences a reading that completed inside its provider timeout", async () => {
   const root = fs.mkdtempSync(path.join(QUOTA_SANDBOX, "quota-commit-cutoff-"));
   const registry = new AgentRegistry(path.join(root, "registry.json"));

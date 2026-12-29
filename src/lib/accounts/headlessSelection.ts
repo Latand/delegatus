@@ -106,6 +106,10 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
       const age = now - quotaWindowTime(value, observedAt);
       const recent = (source === "live" || source === "transcript") && age >= 0 && age <= FRESH_QUOTA_MS;
       const window = validReset(value) ? value : { ...value, resetsAt: null };
+      // A spent window remains binding until its reset. A Codex transcript
+      // can establish exhaustion independently of the authentication probe.
+      if ((codex || observation.authenticated === true) && age >= 0 && window.resetsAt !== null
+        && window.resetsAt > nowSeconds && (source === "live" || source === "cache" || source === "transcript")) return [window];
       if (codex) {
         const capturedAt = source === "transcript" ? observation.limits?.capturedAt : null;
         return recent && !quotaWindowExpired(window, now, capturedAt ? capturedAt * 1_000 : observedAt) ? [window] : [];
@@ -115,9 +119,7 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
       const sampleAt = quotaWindowTime(value, observedAt);
       if (window.resetsAt !== null && window.resetsAt > 0 && window.resetsAt <= nowSeconds
         && sampleAt <= window.resetsAt * 1_000) return [];
-      const carried = observation.authenticated === true && age >= 0 && window.resetsAt !== null
-        && window.resetsAt > nowSeconds && (source === "live" || source === "cache" || source === "transcript");
-      return recent || carried ? [window] : [];
+      return recent ? [window] : [];
     });
     if (spent.length) return {
       ...exhaustedCapacity(spent, nowSeconds),
@@ -207,7 +209,7 @@ export function accountQuotaVerdict(observations: DurableQuotaObservation[], acc
  * Selects an authenticated account for an unattended spawn. Confirmed fresh
  * headroom wins, then an account whose quota is unknown. Exhaustion is only
  * reported when every authenticated account has a fresh zero-capacity sample,
- * a Claude spent window before its reset, or a paid-credit guard hold.
+ * a spent window before its reset, or a paid-credit guard hold.
  *
  * Within each retry tier, accounts above the existing balance threshold (25%
  * remaining in EVERY governing window) spend their soonest binding reset first.

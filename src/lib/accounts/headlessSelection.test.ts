@@ -171,14 +171,48 @@ test("a fresh transcript-reconciled usage limit removes that account from automa
   });
 });
 
-test("a fresh authentication check cannot renew an old transcript window", () => {
+test.each(["live", "cache", "transcript"] as const)("a spent Codex %s window holds until its reset at any age", source => {
+  const sample = observation("default", 100, RESET);
+  sample.provenance.source = source;
+  sample.observedAt = sample.authCheckedAt = new Date(NOW - 2 * 86_400_000).toISOString();
+  sample.limits!.capturedAt = Date.parse(sample.observedAt) / 1000;
+  const verdict = (now: number) => accountQuotaVerdict([sample], sample.accountId, now);
+  expect(verdict(RESET * 1000 - 1)).toEqual({ capacity: "exhausted", resetsAt: RESET, observedAt: sample.observedAt });
+  expect(verdict(RESET * 1000).capacity).toBe("unknown");
+  for (const resetsAt of [null, 0, RESET + 0.5, 9e12]) {
+    sample.limits!.session!.resetsAt = resetsAt;
+    expect(verdict(NOW).capacity).toBe("unknown");
+  }
+});
+
+test("a fresh authentication check cannot renew an old transcript window or shorten its hold", () => {
   const sample = observation("default", 100, RESET);
   sample.provenance.source = "transcript";
   sample.limits!.session!.observedAt = (NOW - 600_000) / 1000;
-  expect(accountQuotaVerdict([sample], "default", NOW).capacity).toBe("unknown");
+  expect(accountQuotaVerdict([sample], "default", NOW)).toMatchObject({ capacity: "exhausted", resetsAt: RESET });
   delete sample.limits!.session!.observedAt;
   sample.limits!.capturedAt = (NOW - 600_000) / 1000;
+  expect(accountQuotaVerdict([sample], "default", NOW)).toMatchObject({ capacity: "exhausted", resetsAt: RESET });
+  sample.limits!.session!.resetsAt = NOW / 1000 - 60;
   expect(accountQuotaVerdict([sample], "default", NOW).capacity).toBe("unknown");
+});
+
+test("a Codex transcript can prove exhaustion while authentication is unknown", () => {
+  const sample = observation("default", 100, RESET);
+  sample.provenance.source = "transcript";
+  sample.authenticated = sample.authCheckedAt = null;
+  expect(accountQuotaVerdict([sample], sample.accountId, NOW + 600_000)).toMatchObject({ capacity: "exhausted", resetsAt: RESET });
+  expect(accountQuotaVerdict([sample], sample.accountId, RESET * 1000).capacity).toBe("unknown");
+});
+
+test("the first usable account resets after its last spent window, including a retained week", () => {
+  const a = observation("default", 100, RESET);
+  a.limits!.weekly = { usedPercent: 100, resetsAt: RESET + 7200, observedAt: NOW / 1000 - 600 };
+  const b = observation("spare", 100, RESET + 3600);
+  for (const ranking of [undefined, "seat", "seat-recovery"] as const) {
+    expect(selectHeadlessAccount(accounts, [a, b], a.accountId, [], NOW, null, undefined, ranking))
+      .toEqual({ kind: "exhausted", resetsAt: RESET + 3600 });
+  }
 });
 
 function copilotSnapshot(accountId: string, usedPercent: number, resetsAt: number | null, observedAt = NOW - 10 * 60_000): DurableQuotaObservation {
