@@ -546,7 +546,9 @@ test("a budget cut inside dispatch reconciles the original receipt before anothe
   await reconcileSeatTick(rig.deps, [PROJECT]);
   expect(rig.sent).toHaveLength(1);
   expect(rig.journal[0]?.verdict).toBe("error");
-  expect(rig.journal.find(row => row.verdict === "landed")?.delivery?.clientMessageId).toBe(rig.sent[0]!.clientMessageId);
+  const landedId = rig.journal.find(row => row.verdict === "landed")?.delivery?.clientMessageId;
+  expect(landedId).toBeString();
+  expect(rig.sent[0]!.clientMessageId).toBe(landedId);
   expect(rig.deps.readState!(PROJECT)).toMatchObject({ outstandingWake: null, lastWakeAt: new Date(NOW).toISOString() });
   expect(clock.timers.size).toBe(0);
 });
@@ -641,7 +643,9 @@ test("a transport return during retry evidence keeps its dispatch and settles by
   deps.sources!.wakeState = async wake => wake.operationId === operationId ? "landed" : "unknown";
   await reconcileSeatTick(deps, [PROJECT]);
   expect(read()).toBeNull();
-  expect(rig.journal.find(row => row.verdict === "landed")?.delivery?.clientMessageId).toBe(rig.sent[0]!.clientMessageId);
+  const landedId = rig.journal.find(row => row.verdict === "landed")?.delivery?.clientMessageId;
+  expect(landedId).toBeString();
+  expect(rig.sent[0]!.clientMessageId).toBe(landedId);
   expect(rig.sent).toHaveLength(1);
 });
 
