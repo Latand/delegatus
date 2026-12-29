@@ -3,11 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 
 import { recordRevision } from "@/lib/mcp/listAnswers";
 import { resetLegacyDocumentStoresForTests } from "@/lib/state/legacyDocumentStore";
-import { readStateCollectionRevision, readStateCollectionRows, readStateImport } from "@/lib/state/sqliteStateStore";
+import { SqliteStateCollection, readStateCollectionRevision, readStateCollectionRows, readStateImport } from "@/lib/state/sqliteStateStore";
 
 import {
   changeSeatTickSettings,
@@ -369,4 +369,24 @@ test("a pre-snapshot deadline remains linked until an explicit operator duration
   expect(detached).toMatchObject({ ok: true, settings: { autonomy: { enabled: false },
     turbo: { enabled: true, startedAt: TURBO_START, until: "2026-10-23T13:00:00.000Z" } } });
   expect(readTurboSettings(TURBO_PROJECT, file).turbo?.autonomyEpisode).toBeUndefined();
+});
+
+test("single-project edits avoid collection snapshots and identical writes preserve the revision", () => {
+  seedLegacy();
+  importLegacySeatTickSettings(file);
+  const original = readSeatTickSettings("repo-alpha", file);
+  const next = { ...original, monitorPrompt: "Review the release" };
+  const snapshots = spyOn(SqliteStateCollection.prototype, "snapshot");
+  try {
+    writeSeatTickSettings("repo-alpha", next, file);
+    const revision = readStateCollectionRevision(db(), "seat_tick_settings");
+    writeSeatTickSettings("repo-alpha", next, file);
+    expect(readStateCollectionRevision(db(), "seat_tick_settings")).toBe(revision);
+    expect(snapshots).not.toHaveBeenCalled();
+  } finally { snapshots.mockRestore(); }
+  resetLegacyDocumentStoresForTests();
+  expect(readSeatTickSettings("repo-alpha", file).monitorPrompt).toBe(next.monitorPrompt);
+  expect(() => changeSeatTickSettings("repo-alpha", { enabled: true },
+    { at: "2026-10-01T10:00:00.000Z", actor: OPERATOR }, file, () => { throw new Error("rollback"); })).toThrow("rollback");
+  expect(readSeatTickSettings("repo-alpha", file).enabled).toBe(false);
 });
