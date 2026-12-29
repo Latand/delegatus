@@ -238,21 +238,25 @@ test("a conversation whose own host is adopted answers while global startup adop
   } finally { prepare.mockRestore(); await f.cleanup(); }
 });
 
-/* The 15.12 deploy: the startup census never completed, so the pass that
-   issued a recipient's proof never moved on. A proof refused at dispatch was
-   only renewed by a later pass, and the same queued send was deferred for
-   hours with no terminal answer. The startup pass stays pending in each case
-   below; nothing ends it. */
-for (const renewable of [true, false]) test(`a queued send behind a refused startup proof ${renewable ? "is delivered once after the proof is renewed" : "settles as not delivered and safe to resend after its bound"} while the census never completes`, async () => {
+for (const outcome of ["renew", "ready", "stopped"]) test(`a queued send behind a refused startup proof waits for ${outcome}`, async () => {
+  const status = await import("./startupStatus");
+  const renewable = outcome === "renew";
+  status.markStructuredHostStartupRetryStarted();
   const f = migrationDeliveryFixture();
-  const operationId = `startup-stalled-${renewable}`;
+  const operationId = `startup-stalled-${outcome}`;
   const startup = await import("./startup");
   const { StructuredRecoveryHeldForUpdateError } = await import("./structuredRecovery");
   const { STARTUP_RECIPIENT_REFUSAL_BOUND_MS, STARTUP_RECIPIENT_RENEW_INTERVAL_MS, STARTUP_RECIPIENT_UNAVAILABLE } =
     await import("./structuredDeliveryController");
   let clock = Date.parse("2026-12-15T16:59:16.000Z");
   let current = true;
-  const guard = () => { if (!current) throw new StructuredRecoveryHeldForUpdateError("fixture recipient authority changed"); };
+  let refusals = 0;
+  const guard = () => {
+    if (!current) {
+      refusals++;
+      throw new StructuredRecoveryHeldForUpdateError("fixture recipient authority changed");
+    }
+  };
   const refreshes: ({ force?: boolean } | undefined)[] = [];
   const prepare = spyOn(startup, "prepareStructuredStartupRecipient").mockImplementation(async () => ({
     admissionGuard: guard, authorityGuard: guard, acceptSuccessorClaim: guard,
@@ -263,6 +267,7 @@ for (const renewable of [true, false]) test(`a queued send behind a refused star
       if (options?.force && renewable) current = true;
     },
   }));
+  const transitions = spyOn(f.journal, "transitionOperation");
   try {
     f.journal.append({ scope: { type: "session", id: f.conversation.id }, kind: "session-status",
       producer: { kind: "codex-app-server" }, payload: {
@@ -284,9 +289,14 @@ for (const renewable of [true, false]) test(`a queued send behind a refused star
     f.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
       conversationId: f.conversation.id, text: "queued across the deploy", policy: "queue" });
     await kickStructuredDeliveryQueue();
+    await kickStructuredDeliveryQueue();
+    expect(refusals).toBeGreaterThan(0);
     expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
     expect(f.host.ledger.writes).toHaveLength(0);
 
+    const delivering = () => transitions.mock.calls.filter(([id, state]) => id === operationId && state === "delivering");
+    expect(delivering()).toHaveLength(0);
+    const queued = f.journal.operationResult(operationId)?.receipt;
     // Within one interval of the refusal only a new startup attempt renews it.
     clock += STARTUP_RECIPIENT_RENEW_INTERVAL_MS - 1;
     await kickStructuredDeliveryQueue();
@@ -316,7 +326,21 @@ for (const renewable of [true, false]) test(`a queued send behind a refused star
     expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
 
     clock += 1;
+    status.markStructuredHostStartupFailed("timeout", { hostKey: null, deadline: "timeout", nextRetryAt: new Date(clock + 5000).toISOString() });
     await kickStructuredDeliveryQueue();
+    expect(f.journal.operationResult(operationId)?.receipt).toEqual(queued);
+    expect(delivering()).toHaveLength(0);
+    if (outcome === "ready") {
+      await completeStructuredDeliveryQueueStartup([]);
+      await kickStructuredDeliveryQueue();
+      expect(f.journal.operationResult(operationId)?.receipt.status).toBe("delivered");
+      expect(delivering()).toHaveLength(1);
+      expect(f.host.ledger.writes.map(write => write.id)).toEqual([operationId]);
+      return;
+    }
+    status.markStructuredHostStartupFailed("terminal");
+    await kickStructuredDeliveryQueue();
+    expect(delivering()).toHaveLength(0);
     expect(f.journal.operationResult(operationId)?.receipt).toMatchObject({
       status: "failed", reason: STARTUP_RECIPIENT_UNAVAILABLE, operationId, conversationId: f.conversation.id,
     });
@@ -332,7 +356,7 @@ for (const renewable of [true, false]) test(`a queued send behind a refused star
     expect(f.journal.operationResult(`${operationId}-resend`)?.receipt.status).toBe("delivered");
     expect(f.journal.operationResult(operationId)?.receipt.status).toBe("failed");
     expect(f.host.ledger.writes.map(write => write.id)).toEqual([`${operationId}-resend`]);
-  } finally { prepare.mockRestore(); await f.cleanup(); }
+  } finally { status.markStructuredHostStartupReady(); transitions.mockRestore(); prepare.mockRestore(); await f.cleanup(); }
 });
 
 for (const qualified of [false, true]) test(`${qualified ? "qualified" : "unqualified"} termination preserves a replacement host claimed during writer admission`, async () => {

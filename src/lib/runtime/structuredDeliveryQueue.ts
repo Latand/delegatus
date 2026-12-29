@@ -106,6 +106,8 @@ export interface StructuredDeliveryQueuePort {
       then opens its own turn, instead of entering Codex's queue. */
   holdsNativeAdd?(origin?: MessageOrigin): boolean;
   nativeQueueReconcile?(): Promise<void>;
+  /** Preflight only. The final dispatch guard still checks after the journal write. */
+  checkStartupRecipient?(conversationId: string, operationId: string): void;
   /** Startup owns recovery for hosts it has not registered yet. Leave their
    * original operations pending while already registered hosts keep serving. */
   deferTarget?(conversationId: string): boolean | Promise<boolean>;
@@ -3100,6 +3102,22 @@ export class StructuredDeliveryQueue {
         }
       }
       if (expired()) { this.retrySoon(); return true; }
+      if (durable?.status !== "delivering") {
+        const refusal = this.startupRefusal(effect);
+        if (refusal instanceof StructuredSendRefusedError) {
+          if (priorDeliveryUnverified) await this.terminalizeUnverified(effect.operationId, DELIVERY_UNVERIFIED_AFTER_ACTUATION);
+          else await this.transitionUnlessSettled(effect.operationId, "failed", { reason: refusal.message },
+            { fromStatuses: ["pending", "queued"] });
+          continue;
+        }
+        if (refusal) {
+          if (durable?.status === "pending") await this.transitionUnlessSettled(effect.operationId, "queued",
+            { reason: refusal.message }, { fromStatuses: ["pending"] });
+          blockRest("startup");
+          if (pendingBatch.length) await flushBatch();
+          return true;
+        }
+      }
       if (!this.holdsUnansweredFence(effect.operationId, durable)
         && !await this.checking(lane, effect, "writing the delivering fence to the journal", () => this.writeDeliveringFence(
         effect.operationId,
@@ -4032,6 +4050,17 @@ export class StructuredDeliveryQueue {
     /* The reads above can outlast this executor: a successor that replaced it,
        or a pass that let its lane go, may be handing this operation over now. */
     if (lane?.released || this.retirementExecutor.retired) { releaseAttempt(); return false; }
+    if (!holdsFence) {
+      const refusal = this.startupRefusal(effect);
+      if (refusal) {
+        releaseAttempt();
+        if (refusal instanceof StructuredSendRefusedError) {
+          await transitionAttempt("failed", { reason: refusal.message }, { fromStatuses: ["pending", "queued"] });
+          return true;
+        }
+        return false;
+      }
+    }
     let deliveryClaimed: boolean;
     try {
       deliveryClaimed = holdsFence || await this.writeDeliveringFence(effect.operationId, undefined, {
@@ -4193,6 +4222,16 @@ export class StructuredDeliveryQueue {
   private holdsUnansweredFence(operationId: string, durable: StructuredOperationStatus | null | undefined): boolean {
     return durable?.status === "delivering" && this.unansweredFences.has(operationId)
       && deliveringOwnership(durable.reason)?.executorId === this.executorId;
+  }
+
+  private startupRefusal(effect: SendEffect | InjectEffect) {
+    try { this.port.checkStartupRecipient?.(effect.conversationId, effect.operationId); }
+    catch (error) {
+      if (error instanceof StructuredSendRefusedError) return error;
+      if (!(error instanceof StructuredDispatchDeferredError)) throw error;
+      this.noteWait(effect, "startup", { wake: "event", detail: error.message });
+      return error;
+    }
   }
 
   /** Writes the fence that precedes a hand-over. False when the operation has

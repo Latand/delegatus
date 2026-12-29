@@ -109,6 +109,7 @@ import { STRUCTURED_IMAGE_CAPABILITY } from "./structuredContent";
 import { NATIVE_INJECT_CAPABILITY, NATIVE_QUEUE_CAPABILITY, NATIVE_TURN_PROFILE_CAPABILITY } from "./codexCapabilityFlags";
 import {
   markStructuredDeliveryControllerReady,
+  structuredStartupStatus,
   markStructuredDeliveryControllerUnavailable,
   type StructuredHostStartupPhase,
 } from "./startupStatus";
@@ -172,7 +173,7 @@ const DELIVERY_DRAIN_MAX_BACKOFF_MS = 1_000;
     to reconcile. */
 const DELIVERY_WATCHDOG_MS = 1_000;
 const GUARD_RETRY_LOG_INTERVAL_MS = 60_000;
-/** A send whose recipient's startup proof stays refused this long settles
+/** After startup has stopped retrying, a send refused this long settles
     `failed` with {@link STARTUP_RECIPIENT_UNAVAILABLE}: never handed to the
     engine, so a resend is safe and a seat tick can raise a fresh wake. */
 export const STARTUP_RECIPIENT_REFUSAL_BOUND_MS = 5 * 60_000;
@@ -1127,7 +1128,7 @@ export async function bindStructuredDeliveryQueue(
     return seatRecipientVerdict(conversationIdsResolvingTo(snapshot, lookup.canonicalConversationId(conversationId as ViewerConversationId)),
       id => lookup.canonicalConversationId(id as ViewerConversationId));
   };
-  const authorizeAccountDispatch = (conversationId: string, operationId: string) => {
+  const checkStartupRecipient = (conversationId: string, operationId: string) => {
     const guard = startupRecipientGuards.get(conversationId);
     if (guard) {
       try {
@@ -1137,10 +1138,8 @@ export async function bindStructuredDeliveryQueue(
         guard.refusedSince = undefined;
       } catch {
         guard.stale = true;
-        /* The 15.12 deploy: a proof that never renewed deferred one send for
-           hours, and the seat tick kept its wake outstanding behind it. Each
-           operation gets a bounded window; past it the send ends before the
-           engine is called, so its receipt says it can be sent again. */
+        // A scheduled retry still owns the original message. Only a terminal
+        // startup failure can turn a refused proof into a safe resend.
         const now = nativeNow();
         guard.staleSince ??= now;
         const refused = guard.refusedSince ??= new Map();
@@ -1148,13 +1147,17 @@ export async function bindStructuredDeliveryQueue(
         if (since === undefined) {
           if (refused.size >= STARTUP_RECIPIENT_REFUSAL_CAPACITY) refused.delete(refused.keys().next().value!);
           refused.set(operationId, now);
-        } else if (now - since >= STARTUP_RECIPIENT_REFUSAL_BOUND_MS) {
+        } else if (now - since >= STARTUP_RECIPIENT_REFUSAL_BOUND_MS
+          && structuredStartupStatus()?.retryDisposition === "stopped") {
           refused.delete(operationId);
           throw new StructuredSendRefusedError(STARTUP_RECIPIENT_UNAVAILABLE);
         }
         throw new StructuredDispatchDeferredError("recipient startup authority changed before dispatch");
       }
     }
+  };
+  const authorizeAccountDispatch = (conversationId: string, operationId: string) => {
+    checkStartupRecipient(conversationId, operationId);
     assertPipelineTurnAllowed(conversationId, registry);
     const conversation = registry.conversation(conversationId as ViewerConversationId);
     try {
@@ -1396,6 +1399,7 @@ export async function bindStructuredDeliveryQueue(
         return !Number.isFinite(accepted) || accepted >= Date.parse(hold.since);
       },
       terminalTurn: (conversationId) => registry.conversation(conversationId as ViewerConversationId)?.turn.state === "terminal",
+      checkStartupRecipient,
       deferTarget: async (conversationId) => {
         // An attached host skips recovery. Renew a refused startup proof
         // here, before dispatch, while the conversation lane owns the retry.
