@@ -58,7 +58,11 @@ function withoutBunAnnotation(provenance: string): string {
   if (!annotation) return provenance;
   const diagnostic = provenance.slice(0, start);
   const [title, ...detail] = diagnostic.split("\n");
-  const location = `<checkout>/${annotation[1]}:${annotation[2]}:${annotation[3]}`;
+  // Bun makes the file relative to GITHUB_WORKSPACE. For a fixture
+  // outside it, normalizePaths replaced the slash after the last ".."
+  // along with the checkout root. Only strip that exact parent chain.
+  const file = annotation[1]!.replace(/^(?:\.\.\/)*\.\.<checkout>\//, "");
+  const location = `<checkout>/${file}:${annotation[2]}:${annotation[3]}`;
   if (!detail.some(line => line.startsWith("      at ") && (line.endsWith(location) || line.endsWith(location + ")")))) return provenance;
   // With a single-line message Bun starts the annotation body with the
   // newline before the stack. A multiline message starts with its second line.
@@ -106,7 +110,10 @@ function betweenTestsProvenance(provenance: string, excerpt: string, root: strin
   let depth = match.depth;
   const caller = frames[depth - 1]!;
   const name = /^      at ([\w$]+) \(/.exec(caller.prefix)?.[1];
-  if (name && [...origin[2]!.matchAll(/([\w$]+)\s*\(/g)].some(call => call[1] === name)) {
+  // Bun reports the one-based column of the callee. A call elsewhere
+  // on the throw line may be in a branch that never ran.
+  const column = Number(/^:(\d+)/.exec(caller.suffix)?.[1]);
+  if (name && [...origin[2]!.matchAll(/([\w$]+)\s*\(/g)].some(call => call.index === column - 1 && call[1] === name)) {
     for (let j = depth; j < frames.length; j++) {
       const next = frames[j]!;
       if (next.i !== frames[j - 1]!.i - 1 || next.prefix !== caller.prefix || next.line !== caller.line) break;

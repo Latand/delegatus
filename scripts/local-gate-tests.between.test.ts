@@ -52,11 +52,16 @@ describe("load", () => getData());`);
   expect(result.status).toBe(moved ? 0 : 1);
 });
 
-processTest.each(["insertion", "message"] as const)("between-tests CLI maps recursive frames at one shifted location (%s)", change => {
+processTest.each([
+  { change: "insertion", depth: 2 },
+  { change: "insertion", depth: 1 },
+  { change: "message", depth: 2 },
+  { change: "message", depth: 0 },
+] as const)("between-tests CLI maps recursive frames at one shifted location (%j)", ({ change, depth }) => {
   const f = fixture(`import { describe, test } from "bun:test";
 import { read } from "./read";
 test("anchor", () => {});
-describe("load", () => { read(2); });`);
+describe("load", () => { read(${depth}); });`);
   const reader = path.join(f.dir, "read.ts");
   const detail = change === "message"
     ? ' + "\\n      at read (" + import.meta.path + ":" + (process.cwd().endsWith("baseline") ? 2 : 3) + ":57)"'

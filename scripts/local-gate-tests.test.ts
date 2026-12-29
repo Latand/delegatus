@@ -453,15 +453,15 @@ test("between-tests line movement preserves the match and the reported locations
   expect(head.failures[0]!.provenance).toContain("read.ts:21:56");
 });
 
-test("between-tests comparison ignores only a matching trailing Bun annotation", () => {
-  const annotated = (diagnostic: string, line: number) => diagnostic
-    + `\n\n::error file=read.ts,line=${line},col=56,title=error: ledger unreadable::%0A`
+test.each(["", "../../../../.."])("between-tests comparison ignores only a matching trailing Bun annotation (workspace prefix %j)", prefix => {
+  const annotated = (diagnostic: string, line: number, root: string) => diagnostic
+    + `\n\n::error file=${prefix ? prefix + root + "/" : ""}read.ts,line=${line},col=56,title=error: ledger unreadable::%0A`
     + diagnostic.split("\n").slice(3).join("%0A");
-  const base = betweenTestsReport("/base", [annotated(originalDiagnostic, 12)]);
-  const moved = annotated(movedDiagnostic, 21);
+  const base = betweenTestsReport("/base", [annotated(originalDiagnostic, 12, "/base")]);
+  const moved = annotated(movedDiagnostic, 21, "/head");
   const head = betweenTestsReport("/head", [moved], insertions);
   expect(compareTests(base, head).preexisting).toEqual(head.failures);
-  expect(head.failures[0]!.provenance).toContain("::error file=read.ts,line=21");
+  expect(head.failures[0]!.provenance).toContain(`::error file=${prefix ? prefix + "<checkout>/" : ""}read.ts,line=21`);
   for (const changed of [moved + " extra", moved.replace("line=21", "line=12")]) {
     const other = betweenTestsReport("/head", [changed], insertions);
     expect(compareTests(base, other).introduced).toEqual(other.failures);
