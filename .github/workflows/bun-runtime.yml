@@ -53,14 +53,6 @@ permissions:
 # Pull requests cancel obsolete runs on their own ref. Main pushes and manual
 # runs each need their own group so a later run cannot cancel a required
 # runtime verdict, including a matrix leg still waiting for a runner.
-#
-# The two required workflows get no group at all, deliberately. They run on
-# `pull_request_target` and, for the tracker audit, on issue and review events,
-# where `github.ref` is the base branch for every publication alike; any group
-# narrow enough to be correct there still lets a comment cancel the required run
-# in flight and strand a cancelled check on the head, which blocks the merge.
-# They finish in 40 to 90 seconds and have never failed, so there is nothing
-# worth saving in cancelling them.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true

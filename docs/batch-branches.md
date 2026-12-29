@@ -6,8 +6,8 @@ Codex on eight versions and the image scope, about 25 jobs. Main is protected
 with `strict`, so every merge sent the other open pull requests back through all
 of it. With many lanes open, the shared runner pool queued for an hour and more.
 
-Work now reaches main in batches. The heavy workflows run only for pull
-requests into `main`; a batch collects on a `batch/*` branch first. (`stage` is taken: it is the
+Work now reaches main in batches. The runtime gate runs for PRs into
+`main`. A batch collects on a `batch/*` branch first. (`stage` is taken: it is the
 staging deployment target, docs/staging.md.)
 
 ## The flow
@@ -21,7 +21,7 @@ staging deployment target, docs/staging.md.)
 
    Several batches can be open at once.
 2. **Point work pull requests at the batch branch**: `gh pr create --base batch/<name>`,
-   or `gh pr edit <n> --base batch/<name>` for an open one. They run only the two
+   or `gh pr edit <n> --base batch/<name>` for an open one. By default they run the two
    privacy checks (`privacy-publication`, `privacy-tracker-audit`), which every
    public surface needs. The local pre-push gate still runs types, lint and the
    touched tests on every push. Merge each one into the batch branch with a
@@ -33,8 +33,9 @@ staging deployment target, docs/staging.md.)
    comment naming the batch commit. `batch/*` has no branch protection.
 3. **Ship the batch** when it holds a batch (10 to 20 pull requests) or has to
    go out: open one pull request from `batch/<name>` into `main`. That pull
-   request runs the full matrix once for the whole batch, including the
-   required `typecheck` and `runtime-gate`. Merge it with a merge commit, so
+   request runs the runtime matrix once for the whole batch, including the
+   required `runtime-gate`, and runs `typecheck`. Apply `full-ci` to request
+   scoped app and Docker checks. Merge it with a merge commit, so
    main keeps one commit per landed pull request.
 4. **Other open batches** are behind main after a batch merges. Update each batch
    pull request once (`gh pr update-branch <n>`), which reruns its CI once.
@@ -47,3 +48,30 @@ Main's protection is unchanged: the same four required checks, `strict`, and
 admins included. Pushes to main still run the Bun runtime and image workflows,
 which the self-update gate and the published image depend on. The nightly
 workflow still runs the full test suite on main.
+
+## CI jobs
+
+The required column lists direct branch protection checks. Other jobs can
+still block a required check through job dependencies, particularly in
+`bun-runtime.yml`. Each matrix job appears once by job ID.
+
+| Workflow | Required | Other jobs |
+| --- | --- | --- |
+| `browser-drivers.yml` | — | `browser-driver` |
+| `bun-runtime.yml` | `runtime-gate` | `codex-versions`, `native-queue-campaign`, `native-codex-runtime`, `native-codex-latest`, `runtime-controls`, `bun-runtime`, `pull-request-tests` |
+| `candidate-performance-cases.yml` | — | `cases` |
+| `candidate-performance-comparison.yml` | — | `compare` |
+| `candidate-performance.yml` | — | `measure`, `dry-run` |
+| `dependabot-lockfile.yml` | — | `refresh-lockfile` |
+| `docker-image.yml` | — | `scope`, `build` |
+| `linux-app.yml` | — | `scope`, `pack`, `build`, `smoke` |
+| `macos-app.yml` | — | `scope`, `pack`, `build`, `smoke` |
+| `macos-identity.yml` | — | `scope`, `darwin-identity` |
+| `macos-newcomer.yml` | — | `newcomer` |
+| `memory-selection.yml` | `typecheck` | `replay` |
+| `nightly-tests.yml` | — | `tests` |
+| `platform-tests.yml` | — | `journal-startup`, `minimum-sqlite`, `scope`, `windows-platform` |
+| `privacy-publication.yml` | `privacy-publication` | `nightly-privacy-self-tests` |
+| `privacy-tracker-audit.yml` | `privacy-tracker-audit` | — |
+| `publish.yml` | — | `verify-tag`, `github-release`, `publish`, `linux-app`, `attach-linux-app`, `mac-app`, `attach-mac-app` |
+| `supply-chain.yml` | — | `audit` |
