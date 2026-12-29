@@ -1405,6 +1405,9 @@ describe("ClaudeStreamBrokerHost", () => {
     const killSpy = spyOn(process, "kill").mockImplementation(() => true);
     try {
       for (let seq = 1; seq <= seeded; seq++) events.append(sessionId, { kind: "session-status", status: "idle", seq });
+      // Finish the fixture writer before unlinking its path. Otherwise its
+      // fsync callback races the broker's own pinned-ledger check.
+      await events.pendingSync(sessionId);
       const filename = events.ledgerPath(sessionId);
       let rewritten: Buffer<ArrayBuffer> | undefined;
       const registryCursor = cursor ?? seeded;
@@ -9761,6 +9764,26 @@ describe("native evidence with admission contained", () => {
     change?.(options, ledger, child);
     return { host: await ClaudeStreamBrokerHost.start(options), child, ledger, store };
   }
+  test("a broker opened before activation refuses a competing native allocation before stdin", async () => {
+    const { importClaudeDeliveries } = await import("./claudeDeliveryStore");
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "activation-"));
+    const database = path.join(directory, "runtime-events.sqlite");
+    const open = () => new FileClaudeDeliveryLedger(path.join(directory, "claude-delivery-ledger"), false, database);
+    const { host, child } = await openNative(directory, options => { options.nativeQueuedSend = true; }, open());
+    try {
+      await importClaudeDeliveries(directory, database);
+      const entry = { id: "claimed", text: "once" };
+      await open().recordNativeIntent(sessionId, entry, "turn-started", { version: 1, sessionId,
+        writerId: resultUuid(31), process: { pid: 4100, startIdentity: "4100:fixture" },
+        inputUuid: resultUuid(32), intent: "may-have-written" });
+      const outcome = await Promise.race([host.send(entry).catch(error => String(error)),
+        child.userFrameWritten.then(() => "unexpected stdin")]);
+      expect(String(outcome)).toContain("persistence-uncertain");
+      expect(users(child)).toHaveLength(0);
+      expect((await open().loadDurable(sessionId)).map(row => row.native?.inputUuid)).toEqual([resultUuid(32)]);
+    } finally { await host.release(); fs.rmSync(directory, { recursive: true, force: true }); }
+  });
+
   test("a legacy CLI receives one input across a SQLite broker restart", async () => {
     const { importClaudeDeliveries } = await import("./claudeDeliveryStore");
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-delivery-"));
@@ -9785,7 +9808,7 @@ describe("native evidence with admission contained", () => {
         expect(await second.host.send(entry)).toMatchObject({ turnId: entry.id });
         expect(users(second.child)).toHaveLength(0);
       } finally { await second.host.release(); }
-      expect(fs.existsSync(path.join(directory, "claude-delivery-ledger"))).toBeFalse();
+      expect(fs.statSync(path.join(directory, "claude-delivery-ledger")).isFile()).toBeTrue();
     } finally { fs.rmSync(directory, { recursive: true, force: true }); }
   });
 
@@ -9817,7 +9840,10 @@ describe("native evidence with admission contained", () => {
           expect(users(child)).toHaveLength(0);
         } finally { await host.release(); }
       }
-    } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+    } finally {
+      if (fs.statSync(legacy, { throwIfNoEntry: false })?.isDirectory()) fs.chmodSync(legacy, 0o700);
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   async function until(check: () => boolean) {

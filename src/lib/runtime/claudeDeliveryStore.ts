@@ -13,15 +13,79 @@ export function deliveryDatabase(root: string): string {
 type Operation = { filename: string; session: string } & (
   | { action: "read"; maxBytes?: number }
   | { action: "revision" }
-  | { action: "append"; line: string; expected?: number }
+  | { action: "append"; line: string; expected: number | undefined }
 );
 type Request = Operation | { filename: string; session: string; action: "import"; source: string };
 type Snapshot = { revision: number; contents: string };
 
+// A predecessor Viewer can outlive the host fence and knows nothing about
+// SQLite. Deny creation AND reopening before the final scan. chmod cannot
+// revoke a descriptor already held, so refuse activation until those close.
+function fenceFiles(directory: string, files: typeof fs): string {
+  const marker = "Claude delivery moved to SQLite\n";
+  const archive = directory + ".preserved";
+  const stat = (name: string) => files.lstatSync(name, { throwIfNoEntry: false });
+  const original = stat(directory);
+  if (original && !original.isDirectory()) {
+    if (!original.isFile() || files.readFileSync(directory, "utf8") !== marker) throw new Error("Unsafe Claude delivery fence");
+    directory = archive;
+  } else if (!original || process.platform === "win32" || process.getuid?.() === 0) {
+    // A privileged writer can ignore mode bits. Preserve the whole source
+    // directory beside the gate in that case. An intervening mkdir fails wx.
+    if (original) {
+      if (stat(archive)) throw new Error("Preserve the previous Claude delivery archive before upgrading");
+      files.renameSync(directory, archive);
+    }
+    files.writeFileSync(directory, marker, { flag: "wx", mode: 0o600 });
+    directory = archive;
+  } else if ((original.mode & 0o777) !== 0o500) files.chmodSync(directory, 0o500);
+  const source = stat(directory);
+  if (!source) return directory;
+  if (!source.isDirectory()) throw new Error("Unsafe Claude delivery source");
+  const names = files.readdirSync(directory).filter(name => name.endsWith(".jsonl"));
+  if (!names.length) return directory;
+  for (const name of names) {
+    const file = directory + "/" + name;
+    const info = files.lstatSync(file);
+    if (!info.isFile() || info.nlink !== 1) throw new Error("Expected a private regular Claude ledger");
+    if (directory !== archive && (info.mode & 0o777) !== 0o400) files.chmodSync(file, 0o400);
+  }
+
+  const busy = new Error("Claude delivery file still open; drain legacy brokers before activation");
+  if (process.platform === "linux") {
+    // F_SETLEASE(F_RDLCK) fails while ANY writable descriptor survives,
+    // including one in a predecessor container outside our PID namespace.
+    // Close immediately: the path fence prevents all subsequent opens.
+    const ffi = process.getBuiltinModule("bun:ffi") as typeof import("bun:ffi");
+    const libc = ffi.dlopen("libc.so.6", { fcntl: { args: ["i32", "i32", "i32"], returns: "i32" } });
+    try {
+      for (const name of names) {
+        const fd = files.openSync(directory + "/" + name, "r");
+        try { if (libc.symbols.fcntl(fd, 1024, 0) !== 0) throw busy; }
+        finally { files.closeSync(fd); }
+      }
+    } finally { libc.close(); }
+  } else {
+    const spawn = process.getBuiltinModule("child_process").spawnSync;
+    if (process.platform === "darwin") {
+      const check = spawn("/usr/sbin/lsof", ["-nP", "-t", "+d", directory], { timeout: 10000 });
+      if (check.status !== 1 || check.stdout?.length || check.stderr?.length) throw busy;
+    } else {
+      const check = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+        "$ErrorActionPreference='Stop'; Get-ChildItem -LiteralPath $env:LEDGER -Filter *.jsonl | ForEach-Object { [IO.File]::Open($_.FullName,'Open','Read','None').Dispose() }"],
+        { env: { ...process.env, LEDGER: directory }, timeout: 10000 });
+      if (check.status !== 0) throw busy;
+    }
+  }
+  // Old appends fchmod after opening. Detect any such race before importing.
+  if (directory !== archive && names.some(name => files.lstatSync(directory + "/" + name).mode & 0o222)) throw busy;
+  return directory;
+}
+
 // Self-contained for the bundled host and Viewer (like the journal index migration).
 // A null reply means an older journal. Errors, including SQLITE_BUSY, never
 // select the legacy reader. Preserve the final newline bit for the native reducer.
-function access(request: Request, sqlite: typeof import("bun:sqlite"), files: typeof fs, wait: number): Snapshot | null {
+function access(request: Request, sqlite: typeof import("bun:sqlite"), files: typeof fs, wait: number, fence: typeof fenceFiles): Snapshot | null {
   const { filename, session, action } = request;
   const importing = action === "import";
   if (!importing) {
@@ -42,7 +106,7 @@ function access(request: Request, sqlite: typeof import("bun:sqlite"), files: ty
         PRIMARY KEY(session,seq)) WITHOUT ROWID`);
       db.exec(`CREATE TABLE IF NOT EXISTS claude_delivery_sources(
         session TEXT PRIMARY KEY, size INTEGER NOT NULL, stamp TEXT NOT NULL, fragment TEXT NOT NULL) WITHOUT ROWID`);
-      const directory = request.source;
+      const directory = fence(request.source, files);
       let names: string[] = [];
       try { names = files.readdirSync(directory); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
@@ -113,7 +177,7 @@ function access(request: Request, sqlite: typeof import("bun:sqlite"), files: ty
       const tail = last();
       if (tail.partial) throw new Error("Claude delivery ledger has an unresolved partial record");
       const seq = tail.seq;
-      if (request.expected !== undefined && request.expected !== seq) throw new Error("Claude delivery ledger changed before append");
+      if (request.expected !== seq) throw new Error("Claude delivery ledger changed before append");
       db.query("INSERT INTO claude_delivery_records VALUES(?,?,?)").run(session, seq + 1, request.line);
       return { revision: seq + 1, contents: "" };
     }).immediate();
@@ -125,7 +189,7 @@ function access(request: Request, sqlite: typeof import("bun:sqlite"), files: ty
 export function deliverySnapshot(request: Operation): Snapshot | null {
   const sqlite = process.getBuiltinModule?.("bun:sqlite") as typeof import("bun:sqlite") | undefined;
   if (!sqlite) throw new Error("Claude delivery requires Bun SQLite");
-  return access(request, sqlite, fs, 0);
+  return access(request, sqlite, fs, 0, fenceFiles);
 }
 
 /** Offline readers and image collection use one read transaction, with at
@@ -156,13 +220,14 @@ export function scanDeliverySessions(filename: string, visit: (session: string, 
 
 const source = `
 const { parentPort } = require("node:worker_threads");
+const fenceFiles = (${fenceFiles.toString()});
 const access = (${access.toString()});
 const sqlite = require("bun:sqlite"), fs = require("node:fs");
 parentPort.on("message", function run({ id, request, until }, delay = 5) {
   try {
     const wait = Math.ceil(until - performance.timeOrigin - performance.now());
     if (wait <= 0) throw new Error("queue deadline exceeded");
-    parentPort.postMessage({ id, result: access(request, sqlite, fs, request.action === "import" ? wait : 0) });
+    parentPort.postMessage({ id, result: access(request, sqlite, fs, request.action === "import" ? wait : 0, fenceFiles) });
   } catch (error) {
     // SQLITE_BUSY aborts the transaction. Only retry after rollback and close.
     if (error.code === "SQLITE_BUSY" && performance.timeOrigin + performance.now() + delay < until) {

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { stateDir } from "@/lib/configDir";
 import { FileClaudeDeliveryLedger } from "./claudeStreamBrokerHost";
-import { deliveryBusy, deliveryDatabase, importClaudeDeliveries } from "./claudeDeliveryStore";
+import { deliveryBusy, deliveryDatabase, deliveryIO, importClaudeDeliveries } from "./claudeDeliveryStore";
 
 const uuid = (n: number) => ["00000000", "0000", "4000", "8000", String(n).padStart(12, "0")].join("-");
 const writer = { sessionId: uuid(1), writerId: uuid(2), process: { pid: 4100, startIdentity: "4100:fixture" } };
@@ -16,7 +16,14 @@ beforeEach(() => {
   root = process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(parent, "delivery-"));
   filename = deliveryDatabase(root);
 });
+function sourceDirectory() {
+  const directory = path.join(root, "claude-delivery-ledger");
+  return fs.statSync(directory).isDirectory() ? directory : directory + ".preserved";
+}
+
 afterEach(() => {
+  const directory = path.join(root, "claude-delivery-ledger");
+  if (fs.statSync(directory, { throwIfNoEntry: false })?.isDirectory()) fs.chmodSync(directory, 0o700);
   process.env.LLV_STATE_DIR = parent;
   fs.rmSync(root, { force: true, recursive: true });
 });
@@ -34,17 +41,17 @@ test("upgrade, process exit after intent, proof and rollback preserve one alloca
     process.exit(0);
   `], { stderr: "inherit" });
   expect(await child.exited).toBe(0);
-  expect(fs.readFileSync(file)).toEqual(original);
+  expect(fs.readFileSync(path.join(sourceDirectory(), session + ".jsonl"))).toEqual(original);
   await importClaudeDeliveries(root);
   const reopened = new FileClaudeDeliveryLedger();
   expect(await reopened.loadDurable(session)).toMatchObject([{ entry: { id: "original" } }, { native: { intent: "may-have-written" } }]);
   const proof = { ...writer, version: 1 as const, turnId: "next", inputUuids: [uuid(3)], resultUuid: uuid(4), status: "completed" as const };
   expect(await reopened.confirmNativeResult(session, proof)).toBe("accepted");
   expect(await new FileClaudeDeliveryLedger().confirmNativeResult(session, proof)).toBe("already-confirmed");
-  expect(fs.readFileSync(file)).toEqual(original);
+  expect(fs.readFileSync(path.join(sourceDirectory(), session + ".jsonl"))).toEqual(original);
   const rollback = path.join(root, "rollback");
   fs.mkdirSync(rollback);
-  fs.copyFileSync(file, path.join(rollback, session + ".jsonl"));
+  fs.copyFileSync(path.join(sourceDirectory(), session + ".jsonl"), path.join(rollback, session + ".jsonl"));
   expect(new FileClaudeDeliveryLedger(rollback).load(session).map(row => row.entry.id)).toEqual(["original"]);
   await importClaudeDeliveries(root);
   expect(new FileClaudeDeliveryLedger().load(session).map(row => row.delivered)).toEqual([false, true]);
@@ -68,11 +75,36 @@ test("exclusive reader contention yields, expires explicitly and recovers the en
     finally { deliveryBusy.unsubscribe(unlock); }
     expect(observed).toBeTrue();
     db.exec("BEGIN EXCLUSIVE");
-    const start = performance.now();
-    expect(String(await ledger.loadDurable("busy").catch(error => error))).toMatch(/locked|deadline|busy/i);
-    expect(performance.now() - start).toBeLessThan(2500);
-    db.exec("ROLLBACK");
-    expect((await ledger.loadDurable("busy"))[0]?.entry.id).toBe("held");
+    // The lock holder owns the watchdog. Start its clock on the reader's
+    // signal so process startup never consumes the retry allowance.
+    const child = Bun.spawn([process.execPath, "-e", `
+      import { FileClaudeDeliveryLedger } from "./src/lib/runtime/claudeStreamBrokerHost";
+      const ledger = new FileClaudeDeliveryLedger();
+      process.send("reading");
+      const start = performance.now();
+      const reason = String(await ledger.loadDurable("busy").catch(error => error));
+      process.send({ reason, elapsed: performance.now() - start });
+      process.disconnect();
+    `], { stderr: "inherit", ipc(message) {
+      if (message === "reading") {
+        clearTimeout(watchdog);
+        watchdog = setTimeout(() => child.kill(), 1500);
+      } else result = message;
+    } });
+    let watchdog = setTimeout(() => child.kill(), 10000);
+    let result: unknown;
+    try {
+      expect(await child.exited).toBe(0);
+      expect(result).toMatchObject({ reason: expect.stringMatching(/locked|deadline|busy/i) });
+      // Last backoff is at most 50 ms. Allow 250 ms scheduling jitter.
+      const { elapsed } = result as { elapsed: number };
+      expect(elapsed).toBeGreaterThanOrEqual(900);
+      expect(elapsed).toBeLessThan(1250);
+    } finally {
+      clearTimeout(watchdog);
+      db.exec("ROLLBACK");
+      expect((await ledger.loadDurable("busy"))[0]?.entry.id).toBe("held");
+    }
   } finally { db.close(); }
 });
 
@@ -96,15 +128,21 @@ test("a rollback append imports once and divergent history cannot overwrite new 
   fs.mkdirSync(old);
   const file = path.join(root, "claude-delivery-ledger", session + ".jsonl");
   const source = path.join(old, session + ".jsonl");
-  fs.copyFileSync(file, source);
+  fs.copyFileSync(path.join(sourceDirectory(), session + ".jsonl"), source);
+  fs.chmodSync(source, 0o600);
   new FileClaudeDeliveryLedger(old).recordQueued(session, { id: "second", text: "second" }, "queued-next-turn");
-  fs.copyFileSync(source, file);
+  fs.renameSync(path.dirname(file), path.join(root, "prior"));
+  if (fs.existsSync(path.dirname(file) + ".preserved")) fs.renameSync(path.dirname(file) + ".preserved", path.join(root, "archive"));
+  else fs.chmodSync(path.join(root, "prior"), 0o700);
+  fs.renameSync(old, path.dirname(file));
   await importClaudeDeliveries(root);
   await importClaudeDeliveries(root);
   const upgraded = new FileClaudeDeliveryLedger();
   expect((await upgraded.loadDurable(session)).map(row => row.entry.id)).toEqual(["first", "second"]);
   expect(await upgraded.confirmDurable(session, "first", "recipient")).toBe("accepted");
-  fs.appendFileSync(file, "divergent\n");
+  const restored = path.join(sourceDirectory(), session + ".jsonl");
+  fs.chmodSync(restored, 0o600);
+  fs.appendFileSync(restored, "divergent\n");
   expect(String(await importClaudeDeliveries(root).catch(error => error))).toContain("Divergent");
   expect((await upgraded.loadDurable(session))[0]?.engineMessageId).toBe("recipient");
 });
@@ -116,7 +154,8 @@ test("import retains the native torn-tail fence even after removal of the source
   const file = path.join(root, "claude-delivery-ledger", session + ".jsonl");
   fs.appendFileSync(file, '{"kind":"native-result"');
   await importClaudeDeliveries(root);
-  fs.unlinkSync(file);
+  fs.chmodSync(sourceDirectory(), 0o700);
+  fs.unlinkSync(path.join(sourceDirectory(), session + ".jsonl"));
   const db = new Database(filename, { readonly: true });
   try { expect(db.query("SELECT count(*) AS n FROM claude_delivery_records").get()).toEqual({ n: 1 }); }
   finally { db.close(); }
@@ -156,4 +195,84 @@ test("the serving thread releases a contended writer after observing SQLite busy
     expect(observed).toBeTrue();
     expect((await new FileClaudeDeliveryLedger().loadDurable(session)).map(row => row.entry.id)).toEqual(["request"]);
   } finally { deliveryBusy.unsubscribe(unlock); db.close(); }
+});
+
+const operation = { id: "shared", text: "once" };
+const input = { ...writer, version: 1 as const, inputUuid: uuid(6), intent: "may-have-written" as const };
+const other = { ...input, writerId: uuid(7), inputUuid: uuid(8) };
+
+test("a file-era native cache cannot allocate again after cutover", async () => {
+  const stale = new FileClaudeDeliveryLedger();
+  await stale.loadDurable(session, true);
+  await importClaudeDeliveries(root);
+  await new FileClaudeDeliveryLedger().recordNativeIntent(session, operation, "turn-started", input);
+  // A file read may finish just before activation, after the cache check.
+  // The transaction must independently reject its missing revision.
+  const unchecked = await deliveryIO({ filename, session, action: "append", expected: undefined,
+    line: JSON.stringify({ kind: "queued", entry: operation, native: other }) + "\n" }).catch(error => String(error));
+  expect(unchecked).toContain("changed before append");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    expect(String(await stale.recordNativeIntent(session, operation, "turn-started", other).catch(error => error))).toContain("allocation conflicts");
+  }
+  expect((await stale.loadDurable(session)).map(row => row.native?.inputUuid)).toEqual([input.inputUuid]);
+  const db = new Database(filename, { readonly: true });
+  try { expect(db.query("SELECT count(*) AS n FROM claude_delivery_records").get()).toEqual({ n: 1 }); }
+  finally { db.close(); }
+});
+
+test("an already running file-only broker cannot dispatch after activation", async () => {
+  const directory = path.join(root, "claude-delivery-ledger");
+  new FileClaudeDeliveryLedger().recordQueued(session, { id: "prior", text: "prior" }, "turn-started");
+  const ready = Promise.withResolvers<void>();
+  const child = Bun.spawn([process.execPath, "-e", `
+    import { FileClaudeDeliveryLedger } from "./src/lib/runtime/claudeStreamBrokerHost";
+    // Explicit file-only store, as in the predecessor.
+    const ledger = new FileClaudeDeliveryLedger(${JSON.stringify(directory)}, false, "");
+    await ledger.loadDurable("${session}", true);
+    process.on("message", async () => {
+      try {
+        await ledger.recordNativeIntent("${session}", ${JSON.stringify(operation)}, "turn-started", ${JSON.stringify(other)});
+        process.exit(2); // would reach stdin
+      } catch (error) {
+        process.exit(["EACCES", "EEXIST", "ENOTDIR", "EPERM"].includes(error.code) ? 0 : 3);
+      }
+    });
+    process.send("ready");
+  `], { stderr: "inherit", ipc(message) { if (message === "ready") ready.resolve(); } });
+  const timer = setTimeout(() => child.kill(), 15000);
+  try {
+    await Promise.race([ready.promise, child.exited.then(() => { throw new Error("file broker exited early"); })]);
+    await importClaudeDeliveries(root);
+    expect(() => new FileClaudeDeliveryLedger(directory, false, "").recordQueued("new-session", operation, "turn-started")).toThrow();
+    child.send("append");
+    expect(await child.exited).toBe(0);
+    await new FileClaudeDeliveryLedger().recordNativeIntent(session, operation, "turn-started", input);
+    await importClaudeDeliveries(root);
+    const rollback = path.join(root, "export");
+    (await import("../../../scripts/export-claude-deliveries")).exportClaudeDeliveries(filename, rollback);
+    for (const ledger of [new FileClaudeDeliveryLedger(), new FileClaudeDeliveryLedger(rollback)]) {
+      expect((await ledger.loadDurable(session)).map(row => row.native?.inputUuid)).toEqual([undefined, input.inputUuid]);
+    }
+  } finally {
+    clearTimeout(timer);
+    if (child.exitCode === null) child.kill();
+    await child.exited;
+  }
+});
+
+test("an open file append prevents readiness until its descriptor closes", async () => {
+  const dir = path.join(root, "claude-delivery-ledger");
+  fs.mkdirSync(dir);
+  const fd = fs.openSync(path.join(dir, session + ".jsonl"), "a+");
+  try {
+    expect(String(await importClaudeDeliveries(root).catch(error => error))).toContain("still open");
+    const db = new Database(filename, { readonly: true });
+    try { expect(db.query("SELECT 1 FROM sqlite_master WHERE name='claude_delivery_ready'").get()).toBeNull(); }
+    finally { db.close(); }
+    fs.writeSync(fd, JSON.stringify({ kind: "queued", entry: operation, disposition: "turn-started",
+      queuedAt: "2026-01-01T00:00:00.000Z", native: input }) + "\n");
+    fs.fsyncSync(fd);
+  } finally { fs.closeSync(fd); }
+  await importClaudeDeliveries(root);
+  expect((await new FileClaudeDeliveryLedger().loadDurable(session))[0]?.native).toEqual(input);
 });

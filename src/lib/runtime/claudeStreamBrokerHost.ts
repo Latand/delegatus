@@ -199,6 +199,7 @@ export class FileClaudeDeliveryLedger implements ClaudeDeliveryLedger {
   private readonly nativeRevisions = new Map<string, number>();
   private latestRead?: { session: string; states: ClaudeDeliveryState[]; revision: number };
   get usesSQLite(): boolean { return this.sqlite; }
+  get checksJournal(): boolean { return Boolean(this.database); }
 
   private async snapshot(session: string) {
     if (!this.database) return null;
@@ -213,12 +214,20 @@ export class FileClaudeDeliveryLedger implements ClaudeDeliveryLedger {
   private replay?: { revision: string; states: ClaudeDeliveryState[] };
 
   load(sessionId: string): ClaudeDeliveryState[] {
-    const snapshot = this.database && deliverySnapshot({ filename: this.database, session: sessionId, action: "read" });
+    return this.checkedSession(sessionId).states;
+  }
+
+  private checkedSession(sessionId: string): { states: ClaudeDeliveryState[]; revision?: number } {
+    const snapshot = this.database ? deliverySnapshot({ filename: this.database, session: sessionId, action: "read" }) : null;
     if (snapshot) {
       this.sqlite = true;
-      return replayClaudeDeliveries(parseDeliveryRecords(snapshot.contents), sessionId);
+      return { states: replayClaudeDeliveries(parseDeliveryRecords(snapshot.contents), sessionId), revision: snapshot.revision };
     }
     if (this.sqlite) throw new Error("Claude delivery journal disappeared");
+    return { states: this.fileSession(sessionId) };
+  }
+
+  private fileSession(sessionId: string): ClaudeDeliveryState[] {
     if (!this.reconciliation) return replayClaudeDeliveries(this.readRecords(sessionId), sessionId);
     const filename = this.filename(sessionId);
     const revision = () => {
@@ -267,11 +276,16 @@ export class FileClaudeDeliveryLedger implements ClaudeDeliveryLedger {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw error;
     });
-    if (!file) { if (seedNativeCache) this.rememberNativeStates(sessionId, []); return []; }
+    const seedFile = (states: ClaudeDeliveryState[]) => {
+      if (!seedNativeCache) return;
+      this.nativeRevisions.delete(sessionId);
+      this.rememberNativeStates(sessionId, states);
+    };
+    if (!file) { seedFile([]); return []; }
     try {
       const states = replayClaudeDeliveries(parseDeliveryRecords(await file.readFile("utf8")), sessionId);
       if (states.some(state => state.nativeResult || state.nativeTerminal || state.nativeTurnBoundary || state.nativeConsumed?.turnId)) await file.sync();
-      if (seedNativeCache) this.rememberNativeStates(sessionId, states);
+      seedFile(states);
       return states;
     } finally { await file.close(); }
   }
@@ -316,7 +330,11 @@ export class FileClaudeDeliveryLedger implements ClaudeDeliveryLedger {
   }
 
   private async nativeStates(sessionId: string, lookup: readonly string[] = []): Promise<ClaudeDeliveryState[]> {
-    if (!this.nativeSessions.has(sessionId)) await this.loadDurable(sessionId, true);
+    // A file replay carries no SQLite revision. Recheck the backend even
+    // for a negative cache hit, then bind the append to that exact replay.
+    if (!this.nativeSessions.has(sessionId) || (this.database && !this.nativeRevisions.has(sessionId))) {
+      await this.loadDurable(sessionId, true);
+    }
     const cached = this.nativeSessions.get(sessionId)!;
     const history = this.nativeHistory.get(sessionId)!;
     const historical = lookup.some(key => !cached.some(state => this.nativeKeys(state).includes(key))
@@ -492,6 +510,12 @@ export class FileClaudeDeliveryLedger implements ClaudeDeliveryLedger {
     }
   }
 
+  private forgetNative(sessionId: string): void {
+    this.nativeSessions.delete(sessionId);
+    this.nativeHistory.delete(sessionId);
+    this.nativeRevisions.delete(sessionId);
+  }
+
   private async appendNative(sessionId: string, record: ClaudeDeliveryRecord, expected?: number): Promise<void> {
     if (this.database) {
       try {
@@ -499,13 +523,12 @@ export class FileClaudeDeliveryLedger implements ClaudeDeliveryLedger {
           expected: expected ?? this.nativeRevisions.get(sessionId), line: JSON.stringify(record) + "\n" });
         if (saved) {
           this.sqlite = true;
-          if (this.nativeRevisions.has(sessionId)) this.nativeRevisions.set(sessionId, saved.revision);
+          if (expected === undefined) this.nativeRevisions.set(sessionId, saved.revision);
+          else this.forgetNative(sessionId);
           return;
         }
       } catch (error) {
-        this.nativeSessions.delete(sessionId);
-        this.nativeHistory.delete(sessionId);
-        this.nativeRevisions.delete(sessionId);
+        this.forgetNative(sessionId);
         throw error;
       }
       if (this.sqlite) throw new Error("Claude delivery journal disappeared");
@@ -537,8 +560,9 @@ export class FileClaudeDeliveryLedger implements ClaudeDeliveryLedger {
   }
 
   recordQueued(sessionId: string, entry: QueueEntry, disposition: ClaudeDeliveryState["disposition"]): void {
-    const record = this.queueRecord(this.load(sessionId), entry, disposition);
-    if (record) this.append(sessionId, record);
+    const { states, revision } = this.checkedSession(sessionId);
+    const record = this.queueRecord(states, entry, disposition);
+    if (record) this.append(sessionId, record, revision);
   }
 
   async queueDurable(sessionId: string, entry: QueueEntry, disposition: ClaudeDeliveryState["disposition"]): Promise<void> {
@@ -590,11 +614,12 @@ export class FileClaudeDeliveryLedger implements ClaudeDeliveryLedger {
   }
 
   confirmDelivered(sessionId: string, entryId: string, engineMessageId: string | null, confirmation: "operation-bound" | "inferred" = "operation-bound"): ClaudeDeliveryConfirmation {
-    const record = this.confirmationRecord(this.load(sessionId), entryId, engineMessageId, confirmation);
+    const { states, revision } = this.checkedSession(sessionId);
+    const record = this.confirmationRecord(states, entryId, engineMessageId, confirmation);
     if (typeof record === "string") return record;
     if (engineMessageId && this.load(sessionId).some(candidate => candidate.delivered
       && candidate.engineMessageId === engineMessageId && candidate.entry.id !== entryId)) return "refused";
-    this.append(sessionId, record);
+    this.append(sessionId, record, revision);
     const allocation = this.load(sessionId).find((candidate) => candidate.entry.id === entryId);
     if (!allocation?.delivered || allocation.engineMessageId !== engineMessageId
       || allocation.confirmation === "unverified") return "refused";
@@ -611,11 +636,9 @@ export class FileClaudeDeliveryLedger implements ClaudeDeliveryLedger {
     return parseDeliveryRecords(contents);
   }
 
-  private append(sessionId: string, record: ClaudeDeliveryRecord): void {
-    if (this.database && deliverySnapshot({ filename: this.database, session: sessionId, action: "append", line: JSON.stringify(record) + "\n" })) {
-      this.nativeSessions.delete(sessionId);
-      this.nativeRevisions.delete(sessionId);
-      this.nativeHistory.delete(sessionId);
+  private append(sessionId: string, record: ClaudeDeliveryRecord, expected?: number): void {
+    if (this.database && deliverySnapshot({ filename: this.database, session: sessionId, action: "append", expected, line: JSON.stringify(record) + "\n" })) {
+      this.forgetNative(sessionId);
       return;
     }
     if (this.sqlite) throw new Error("Claude delivery journal disappeared");
@@ -629,9 +652,7 @@ export class FileClaudeDeliveryLedger implements ClaudeDeliveryLedger {
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
-      this.nativeSessions.delete(sessionId);
-      this.nativeRevisions.delete(sessionId);
-      this.nativeHistory.delete(sessionId);
+      this.forgetNative(sessionId);
     }
   }
 
@@ -2020,9 +2041,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     const disposition: ClaudeDeliveryState["disposition"] = duplicate?.disposition
       ?? (this.activeTurnId ? "queued-next-turn" : "turn-started");
     try {
-      if (this.sqlLedger) {
+      if (this.deliveryLedger instanceof FileClaudeDeliveryLedger && this.deliveryLedger.checksJournal) {
         const turn = this.activeTurnId;
-        await this.sqlLedger.queueDurable(this.identity.sessionId, normalized, disposition);
+        await this.deliveryLedger.queueDurable(this.identity.sessionId, normalized, disposition);
         if (this.unavailable()) return { outcome: "rejected", reason: "dead-host" };
         const pending = this.pendingDeliveries.get(entry.id);
         if (pending) return pending.promise;

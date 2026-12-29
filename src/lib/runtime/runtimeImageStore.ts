@@ -2,6 +2,8 @@ import { deliveryDatabase, scanDeliverySessions } from "./claudeDeliveryStore";
 import { parseDeliveryRecords, replayClaudeDeliveries } from "./claudeNativeDelivery";
 import { observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import crypto from "node:crypto";
+import { Worker } from "node:worker_threads";
+import { attachReadAttributionWorker } from "@/lib/readAttribution";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -989,4 +991,37 @@ let defaultStore: RuntimeImageStore | null = null;
 
 export function runtimeImageStore(): RuntimeImageStore {
   return defaultStore ??= new RuntimeImageStore();
+}
+
+// Keep acquisition, reachability, deletion and publication on the same
+// pinned root under one writer lock. Bound concurrent copies of large uploads.
+let activeUploads = 0;
+export async function storeRuntimeImages(uploads: readonly RuntimeImageUpload[], root = statePath("runtime-images"),
+  maxBytes = configuredMaxBytes()): Promise<StructuredImageRef[]> {
+  if (!uploads.length) return [];
+  if (activeUploads >= 4) throw new RuntimeImageWriterBusyError();
+  const bundle = path.join(process.cwd(), ".next/server/runtime-image-worker.js");
+  const source = path.join(process.cwd(), "src/lib/runtime/runtimeImage.worker.ts");
+  const entry = process.env.NODE_ENV === "production" && fs.existsSync(bundle) ? bundle : source;
+  const worker = new Worker(entry, { name: "runtime-image", workerData: { root, uploads, maxBytes } });
+  activeUploads++;
+  const detach = attachReadAttributionWorker(worker, "runtime-image");
+  return new Promise((resolve, reject) => {
+    // A timeout cannot tear down a worker inside its critical section.
+    // Keep counting it until exit and let its finally release the lock.
+    const timer = setTimeout(() => reject(new Error("runtime image upload deadline exceeded")), 30000);
+    worker.on("message", (reply: { refs?: StructuredImageRef[]; error?: string; busy?: boolean }) => {
+      if (!reply.refs && !reply.error) return;
+      void worker.terminate().catch(() => undefined);
+      if (reply.refs) resolve(reply.refs);
+      else if (reply.error) reject(reply.busy ? new RuntimeImageWriterBusyError() : new Error(reply.error));
+    });
+    worker.once("error", reject);
+    worker.once("exit", () => {
+      clearTimeout(timer);
+      activeUploads--;
+      detach();
+      reject(new Error("runtime image worker exited without a result"));
+    });
+  });
 }

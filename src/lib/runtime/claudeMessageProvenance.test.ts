@@ -202,6 +202,7 @@ for (const custom of [false, true]) for (const historical of [false, true]) {
     expect(map["rotation-uuid"]).toEqual({ origin: "operator", channel: "voice-delegatus", selectedContext: REFERENCE, submissionId: "spawn_rotation-launch", mandate: custom ? { kind: "custom" } : { kind: "version", version: 44 } });
     expect(reads).toBe(1);
     await importClaudeDeliveries(directory, journal);
+    if (fs.statSync(files).isDirectory()) fs.chmodSync(files, 0o700);
     fs.rmSync(files, { recursive: true });
     const reopened = new FileClaudeDeliveryLedger(files, false, journal);
     expect(claudeMessageProvenance(TRANSCRIPT, { ledger: reopened, registrySnapshot: () => snapshot,

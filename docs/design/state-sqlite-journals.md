@@ -77,23 +77,41 @@ with the retired integration.
 
 ## Claude delivery activation and rollback
 
-After acquiring its fence, a writable runtime host imports the existing
-`claude-delivery-ledger/*.jsonl` files on a worker. Each session commits its
-ordered lines and source stamp together. A restart skips unchanged sources
-and can finish an interrupted first import before publishing
+A writable runtime host holds the release fence during import. A Viewer
+from the previous release can still own engine hosts. Drain those writers
+before upgrading. The importer also fences the file path on its worker
+before taking the final snapshot. On ordinary Unix installs it leaves
+`claude-delivery-ledger/*.jsonl` in place, makes the directory searchable
+and read-only (0500) and each ledger read-only (0400). All brokers must
+run under the same unprivileged user. For root or Windows, where mode
+bits cannot enforce that boundary, it keeps the original directory as
+`claude-delivery-ledger.preserved` and places a regular file at the old
+directory path. A fresh installation also gets this file. A competing
+directory creation or archive collision stops the switch.
+
+A writer can already have an append descriptor. Before reading, the worker
+checks for these with kernel read leases on Linux, lsof on macOS and
+exclusive file opens on Windows. If the check fails, leave delivery fenced,
+drain holders, verify support for the check and retry activation. A file
+cache cannot authorize a SQLite append. The transaction checks the session
+revision obtained with the replay, including revision zero.
+
+Each session commits its ordered lines and source stamp together. A restart
+skips unchanged sources and can finish an interrupted first import before publishing
 `claude_delivery_ready`. SQLite retains the original line endings, including
 an incomplete tail. The same replay rules apply and an unresolved tail blocks
 appends. Each new append uses FULL durability. Receipt readers retry busy
 SQLite operations within one second, including worker queue time. An expired
 read fails and leaves the intent intact.
 
-The original files stay untouched. **A direct downgrade cannot see delivery
+The original ledger bytes stay intact. **A direct downgrade cannot see delivery
 evidence added after activation.** The release owner must quiesce delivery
 writers and fence dispatch before switching to a file-only broker. With the
 new release available, run
 `bun scripts/export-claude-deliveries.ts <runtime-journal> <fresh-directory>`
-offline. Use only a successful export. Preserve the old directory separately
-and install the exported directory as `claude-delivery-ledger` before letting
+offline. Use only a successful export. Move the read-only directory or
+gate file and any `.preserved` directory aside as a unit for safekeeping,
+then install the exported directory as `claude-delivery-ledger` before letting
 the previous release serve. Keep the matching runtime journal and receipts.
 The export includes possible writes and completed proofs. A previous release
 with the #5641 contract can reuse those proofs and keeps uncertain native
@@ -101,6 +119,10 @@ inputs fenced. Without that handoff, keep affected sends fenced. Concurrent
 file and SQLite writers are unsupported. On re-upgrade the importer accepts
 a matching prefix and adds any new suffix. Conflicting histories refuse
 activation and require reconciliation.
+
+Over-quota uploads run the image writer on a worker. It holds the same
+writer lock across the reachability scan, deletion and publication. If the
+scan fails, it releases the lock without deleting any candidate blobs.
 
 ## Compatibility and concurrent work
 

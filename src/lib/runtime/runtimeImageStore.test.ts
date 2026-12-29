@@ -16,6 +16,7 @@ import {
   collectRuntimeImageReachableDigests,
   RuntimeImageStore,
   RuntimeImageWriterBusyError,
+  storeRuntimeImages,
 } from "./runtimeImageStore";
 
 const WRITER_FIXTURE = path.join(import.meta.dir, "fixtures", "runtimeImageStoreWriter.ts");
@@ -1008,4 +1009,53 @@ test("runtime image reads reject a root path replacement race", () => {
   });
 
   expect(() => reader.read(ref)).toThrow("runtime image root changed during operation");
+});
+
+test.skipIf(process.platform === "win32")("quota scan holds the writer lock while a second HTTP request progresses", async () => {
+  const { importClaudeDeliveries } = await import("./claudeDeliveryStore");
+  const { FileClaudeDeliveryLedger } = await import("./claudeStreamBrokerHost");
+  const state = sandbox();
+  const root = path.join(state, "runtime-images");
+  const journal = path.join(state, "runtime-events.sqlite");
+  const fifo = path.join(state, "orchestrator-deputies.json");
+  const upload = (tag: string) => ({ mime: "image/png", base64: taggedPng(tag).toString("base64") });
+  const store = new RuntimeImageStore(root);
+  const [pending, orphan] = store.putMany([upload("a"), upload("b")]);
+  for (const ref of [pending!, orphan!]) fs.utimesSync(store.pathFor(ref), 1, 1);
+  await importClaudeDeliveries(state, journal);
+  await new FileClaudeDeliveryLedger(path.join(state, "claude-delivery-ledger"), false, journal)
+    .queueDurable("images", { id: "waiting", text: "pending", images: [pending!] }, "turn-started");
+  const maxBytes = pending!.bytes * 2;
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() {
+    return new Response(fs.existsSync(path.join(root, ".writer-lock", "owner.json")) ? "locked" : "missing");
+  } });
+  // An independent writer unblocks the scan even if a regression prevents
+  // the server from answering. No timing assumption about when GC starts.
+  expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+  const child = Bun.spawn([process.execPath, "-e", `
+    import fs from "node:fs";
+    const fd = fs.openSync(process.argv[1], "w");
+    try {
+      const reply = await fetch(process.argv[2], { signal: AbortSignal.timeout(3000) });
+      if (await reply.text() !== "locked") process.exitCode = 2;
+    } finally { fs.writeSync(fd, "{}"); fs.closeSync(fd); }
+  `, fifo, server.url.href], { stderr: "inherit" });
+  try {
+    const [added] = await storeRuntimeImages([upload("c")], root, maxBytes);
+    expect(await child.exited).toBe(0);
+    expect(store.read(pending!)).toEqual(taggedPng("a"));
+    expect(store.read(added!)).toEqual(taggedPng("c"));
+    expect(fs.existsSync(store.pathFor(orphan!))).toBeFalse();
+    fs.unlinkSync(fifo);
+    fs.writeFileSync(fifo, "{");
+    fs.utimesSync(store.pathFor(added!), 1, 1);
+    expect(await storeRuntimeImages([upload("d")], root, maxBytes).catch(error => error)).toBeInstanceOf(Error);
+    expect(store.read(added!)).toEqual(taggedPng("c"));
+    expect(fs.existsSync(path.join(root, ".writer-lock"))).toBeFalse();
+  } finally {
+    server.stop(true);
+    if (child.exitCode === null) child.kill();
+    await child.exited;
+    fs.rmSync(state, { recursive: true, force: true });
+  }
 });
