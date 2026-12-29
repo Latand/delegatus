@@ -3862,7 +3862,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     this.child.disconnect();
     this.nativeQueue?.queue.dispose();
     this.clearVoiceStreamTimers();
-    this.closeSubscribers();
+    this.eventSync.closeStream(this.subscribers);
     for (const attention of this.attentions.values()) {
       if (!attention.answer) continue;
       clearTimeout(attention.answer.timer);
@@ -4028,7 +4028,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     this.clearAttentions();
     this.setSessionStatus("unhosted", []);
     if (this.ledgerFailed || !this.eventLedgerRestored) this.notifyStateListeners();
-    this.closeSubscribers();
+    this.eventSync.closeStream(this.subscribers);
     this.memoryCell?.close();
     this.cleanHome?.close();
     const cleanup = this.releaseCleanup;
@@ -4713,14 +4713,6 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
 
   private notifyStateListeners(): void {
     this.eventSync.publishState(this.stateListeners, this.currentState());
-  }
-
-  private closeSubscribers(): void {
-    for (const subscriber of this.subscribers) {
-      subscriber.closed = true;
-      subscriber.wake?.();
-    }
-    this.subscribers.clear();
   }
 
   private setSessionStatus(status: "active" | "idle" | "unhosted" | "dead", activeFlags: string[]): void {
@@ -5548,7 +5540,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     }
     this.pending.clear();
     this.setSessionStatus("dead", activeFlags);
-    this.closeSubscribers();
+    this.eventSync.closeStream(this.subscribers);
     this.startFailureCleanup();
   }
 
@@ -5570,7 +5562,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     }
     this.pending.clear();
     this.notifyStateListeners();
-    this.closeSubscribers();
+    this.eventSync.closeStream(this.subscribers);
     this.startFailureCleanup();
   }
 

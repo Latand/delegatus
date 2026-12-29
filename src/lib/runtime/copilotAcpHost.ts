@@ -1122,7 +1122,8 @@ export class CopilotAcpHost implements EngineHost {
     this.released = true;
     this.releasing = false;
     this.emit({ kind: "session-status", status: "unhosted" });
-    this.closeSubscribers();
+    if (this.ledgerFailed) this.notifyStateListeners();
+    this.eventSync.closeStream(this.subscribers);
     this.memoryCell?.close();
     const cleanup = this.releaseCleanup;
     this.releaseCleanup = null;
@@ -1152,7 +1153,7 @@ export class CopilotAcpHost implements EngineHost {
     this.dead = true;
     this.emit({ kind: "session-status", status: "dead" });
     this.notifyStateListeners();
-    this.closeSubscribers();
+    this.eventSync.closeStream(this.subscribers);
     this.startTermination();
   }
 
@@ -1208,13 +1209,6 @@ export class CopilotAcpHost implements EngineHost {
       pending.reject(new Error(safeError(error)));
     }
     this.pending.clear();
-  }
-
-  private closeSubscribers(): void {
-    for (const subscriber of this.subscribers) {
-      subscriber.closed = true;
-      subscriber.wake?.();
-    }
   }
 
   private notifyStateListeners(): void {

@@ -335,6 +335,17 @@ export class HostEventSync {
   get streamEnded(): boolean { return this.ended; }
   get inputPaused(): boolean { return this.paused; }
 
+  // A fault can end the stream while the child still owns its PID. Readers
+  // arriving after this point only need replay, even before the reap.
+  closeStream(subscribers: Set<RuntimeEventSubscriber>): void {
+    this.ended = true;
+    for (const subscriber of subscribers) {
+      subscriber.closed = true;
+      subscriber.wake?.();
+    }
+    subscribers.clear();
+  }
+
   through(seq?: number): Promise<void> | undefined {
     if (this.failed || seq === undefined && this.latest) return this.latest;
     // The store can retire its descriptor before this host's rejection
@@ -352,7 +363,6 @@ export class HostEventSync {
   }
 
   publishState(listeners: Set<StateListener>, state: HostState, initial?: StateListener): void {
-    if (hostFinished(state)) this.ended = true;
     if (this.failed) {
       // The one-time reap may predate a staged launch's recovery listener.
       // Replay only to that subscriber, at the last durable cursor.
@@ -424,7 +434,7 @@ export function attachRuntimeEvents(afterSeq: number, source: RuntimeEventSource
     // Replay the durable tail, then finish without waiting for another wake.
     closed: source.sync?.streamEnded ?? false,
   };
-  source.subscribers.add(subscriber);
+  if (!subscriber.closed) source.subscribers.add(subscriber);
   const seat: Seat = { subscriber, subscribers: source.subscribers };
   let cancelled = false;
   let cancelRead!: () => void;

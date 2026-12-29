@@ -36,6 +36,7 @@ const keyFor = (engine: RuntimeEngine, n = 1) => ({ engine, sessionId: sessionId
 const at = "2026-01-01T00:00:00.000Z";
 
 class ProtocolChild extends EventEmitter {
+  declare readonly pid: number;
   readonly stdin = new PassThrough();
   readonly stdout = new PassThrough();
   readonly stderr = new PassThrough();
@@ -61,9 +62,11 @@ async function setup() {
   const f = migrationDeliveryFixture();
   const guard = new PermissionRequestGuard({ attendance: () => "attended", record() {}, now: () => Date.parse(at) });
   const client = { ...f.client, ...runtimeJournalClient(f.journal), appendSessionFenced: f.client.append };
-  await bindStructuredDeliveryQueue([], { registry: f.registry, client, permissionGuard: guard, deferStartupWork: true,
+  client.producerCursor = async (kind, prefix) => f.journal.producerCursor(kind, prefix);
+  const bind = () => bindStructuredDeliveryQueue([], { registry: f.registry, client, permissionGuard: guard, deferStartupWork: true,
     watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0 });
-  return { ...f, guard, client };
+  await bind();
+  return { ...f, guard, client, bind };
 }
 
 function seed(f: Fixture, key: ReturnType<typeof keyFor>) {
@@ -310,26 +313,64 @@ for (const busy of [false, true]) test(`held launch releases the host and preser
   } finally { await f.cleanup(); }
 });
 
-test("a conversation resumes on the same key with the next writer after its child exits", async () => {
+for (const race of ["resume", "rebind", "reclaim"]) test(`a resumed writer follows the delayed terminal projection, ${race}`, async () => {
   const f = await setup();
   const key = keyFor("codex");
+  const started = Promise.withResolvers<void>();
+  const unblock = Promise.withResolvers<void>();
+  const append = f.client.append;
+  const order: unknown[] = [];
+  f.client.append = async event => {
+    if (event.kind === "session-status" && event.producer?.eventKey?.startsWith("structured-host:")) {
+      if (event.payload.host === "dead") {
+        started.resolve();
+        await unblock.promise;
+      }
+      order.push(event.payload.host);
+    }
+    return append(event);
+  };
   try {
     seed(f, key);
+    const conversationId = f.registry.conversationForPath(f.registry.hostEntry(key)!.artifactPath!)!.id;
     const store = new MemoryEventStore();
     const first = await bound(f, key, false, store);
     await publishStructuredDeliveryHost(first);
     first.child.emit("exit", 0, null);
     first.child.emit("close", 0, null);
     await first.binding.flush();
+    await started.promise;
     expect(hasStructuredDeliveryHost(key)).toBe(false);
+    if (race === "rebind") await f.bind();
     const claim = f.registry.claimStructuredHost(key, captureProcessIdentity(process.pid), { allowUnhosted: true });
-    expect(claim?.claimEpoch).toBe(first.binding.custody.claimEpoch + 1);
+    expect(claim?.claimEpoch).toBe(2);
     const next = await bound(f, key, true, store);
-    await publishStructuredDeliveryHost(next);
+    const publish = publishStructuredDeliveryHost(next);
+    await new Promise(resolve => setImmediate(resolve));
+    if (race === "reclaim") {
+      // The waiting writer can itself finish before its predecessor commits.
+      await next.host.release();
+      await next.binding.flush();
+      expect(f.registry.claimStructuredHost(key, captureProcessIdentity(process.pid), { allowUnhosted: true })?.claimEpoch).toBe(3);
+      unblock.resolve();
+      await publish;
+      expect(order).toEqual(["hosted", "dead"]);
+      expect(hasStructuredDeliveryHost(key)).toBe(false);
+      return;
+    }
+    unblock.resolve();
+    await publish;
+    expect(order).toEqual(["hosted", "dead", "hosted"]);
+    expect(f.journal.readSession({ conversationId })).toMatchObject({ host: "hosted", writerClaim: `${claim!.claimOwner}:2` });
     expect(await releaseStructuredDeliveryHost(key, first.host)).toBe(false);
+    const send = () => f.journal.executeOperation({ kind: "send", operationId: "resume", idempotencyKey: "resume",
+      conversationId, text: "continue", policy: "queue" });
+    expect(send().receipt.status).toBe("queued");
+    expect(send().receipt.status).toBe("queued");
+    expect(f.journal.effectBatch(100, ["runtime.send"])).toHaveLength(1);
     expect(await next.host.send({ id: "resume", text: "continue" })).toMatchObject({ outcome: "turn-started" });
     expect(await releaseStructuredDeliveryHost(key, next.host)).toBe(true);
-  } finally { await f.cleanup(); }
+  } finally { unblock.resolve(); await f.cleanup(); }
 });
 
 async function closeDuringRegistration(f: Awaited<ReturnType<typeof setup>>) {
@@ -391,4 +432,142 @@ test("a late launch observer learns of reaping even after a ledger failure", asy
   listeners.add(late);
   sync.publishState(listeners, state, late);
   expect(cursors).toEqual([0, 0]);
+});
+
+async function faultDuringPublication(f: Awaited<ReturnType<typeof setup>>, engine: RuntimeEngine) {
+  const key = keyFor(engine);
+  seed(f, key);
+  const store = new MemoryEventStore();
+  const { host, child, binding } = await bound(f, key, false, store);
+  child.kill = () => true; // Keep close under the test's control.
+  const cursor = f.client.producerCursor;
+  f.client.producerCursor = async (...args) => {
+    child.emit("error", new Error("child fault"));
+    return cursor(...args);
+  };
+  try { await publishStructuredDeliveryHost({ key, host }); }
+  finally { f.client.producerCursor = cursor; }
+  const state = await host.health();
+  expect(state).toMatchObject({ status: "dead", pid: child.pid });
+  await binding.flush();
+  expect(f.registry.hostEntry(key)?.claimOwner).toBe(binding.custody.claimOwner);
+  expect(hasStructuredDeliveryHost(key)).toBe(true);
+  const reader = host.attach(state.eventCursor)[Symbol.asyncIterator]();
+  const eof = reader.next().then(result => result.done);
+  const replay = host.attach(0);
+  child.emit("close", 1, null);
+  await binding.flush();
+  try {
+    expect(await Promise.race([eof, new Promise(resolve => setImmediate(resolve))])).toBe(true);
+    const seqs: number[] = [];
+    for await (const event of replay) seqs.push(event.seq);
+    expect(seqs).toEqual(store.load(key.sessionId).map(event => event.seq));
+    expect(seqs.at(-1)).toBe(state.eventCursor);
+  } finally { await reader.return?.(); }
+  expect(f.registry.hostEntry(key)?.claimOwner).toBeNull();
+  expect(hasStructuredDeliveryHost(key)).toBe(false);
+  return new WeakRef(host);
+}
+
+for (const engine of ["claude", "copilot", "antigravity"] as const) {
+  test(`${engine} readers between fault and reap drain to EOF`, async () => {
+    const f = await setup();
+    try { expect(await reachable(await faultDuringPublication(f, engine))).toBe(0); }
+    finally { await f.cleanup(); }
+  });
+}
+
+async function refuseFinalAppend(f: Fixture, key: ReturnType<typeof keyFor>) {
+  seed(f, key);
+  const store = new MemoryEventStore();
+  const { host, binding } = await bound(f, key, false, store);
+  await publishStructuredDeliveryHost({ key, host });
+  const append = store.append.bind(store);
+  let refused = 0;
+  store.append = (id, event) => {
+    if (event.kind === "session-status" && event.status === "unhosted") {
+      refused++;
+      throw new Error("terminal append refused");
+    }
+    append(id, event);
+  };
+  await host.release();
+  await binding.flush();
+  expect(refused).toBe(1);
+  const eventCursor = store.load(key.sessionId).at(-1)!.seq;
+  expect(await host.health()).toMatchObject({ status: "unhosted", pid: null, eventCursor });
+  expect(f.registry.hostEntry(key)).toMatchObject({ status: "unhosted", claimOwner: null,
+    structuredHost: { eventCursor, process: null } });
+  expect(hasStructuredDeliveryHost(key)).toBe(false);
+  return new WeakRef(host);
+}
+
+for (const engine of ["copilot", "antigravity"] as const) {
+  test(`${engine} releases at the durable cursor when the final append throws`, async () => {
+    const f = await setup();
+    const key = keyFor(engine);
+    try {
+      const ref = await refuseFinalAppend(f, key);
+      expect(f.registry.claimStructuredHost(key, captureProcessIdentity(process.pid), { allowUnhosted: true })?.claimEpoch).toBe(2);
+      expect(await reachable(ref)).toBe(0);
+    } finally { await f.cleanup(); }
+  });
+}
+
+async function closeDuringAppend(f: Fixture, store: MemoryEventStore, started: Promise<void>) {
+  const key = keyFor("codex");
+  seed(f, key);
+  const { host, child, binding } = await bound(f, key, false, store);
+  await publishStructuredDeliveryHost({ key, host });
+  if (!(child instanceof FakeAppServer)) throw new Error("expected Codex child");
+  child.notify("account/rateLimits/updated", { remaining: 5 });
+  await started;
+  child.emit("exit", 0, null);
+  child.emit("close", 0, null);
+  await binding.flush();
+  expect(hasStructuredDeliveryHost(key)).toBe(false);
+  return new WeakRef(host);
+}
+
+for (const shutdown of [true, false]) test(`a draining pump preserves a refused event, shutdown=${shutdown}`, async () => {
+  const f = await setup();
+  const key = keyFor("codex");
+  const store = new MemoryEventStore();
+  const started = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const delivered = Promise.withResolvers<void>();
+  const append = f.client.append;
+  let attempts = 0;
+  let offline = true;
+  f.client.append = async event => {
+    if (event.kind !== "limits") return append(event);
+    attempts++;
+    started.resolve();
+    await gate.promise;
+    if (offline) {
+      if (!shutdown) offline = false;
+      throw new Error("journal offline");
+    }
+    const result = await append(event);
+    delivered.resolve();
+    return result;
+  };
+  try {
+    const ref = await closeDuringAppend(f, store, started.promise);
+    if (shutdown) await bindStructuredDeliveryQueue([], { client: null });
+    gate.resolve();
+    if (shutdown) {
+      expect(await reachable(ref)).toBe(0);
+      expect(attempts).toBe(1);
+      offline = false;
+      await f.bind();
+      expect(f.registry.claimStructuredHost(key, captureProcessIdentity(process.pid), { allowUnhosted: true })?.claimEpoch).toBe(2);
+      await publishStructuredDeliveryHost(await bound(f, key, true, store));
+    }
+    await delivered.promise;
+    expect(attempts).toBe(2);
+    if (shutdown) await releaseStructuredDeliveryHost(key);
+    else expect(await reachable(ref)).toBe(0);
+    expect(f.journal.replay(0).events.filter(event => event.kind === "limits")).toHaveLength(1);
+  } finally { offline = false; gate.resolve(); await f.cleanup(); }
 });

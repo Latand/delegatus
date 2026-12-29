@@ -201,6 +201,7 @@ interface ControllerState {
   activeQueue: StructuredDeliveryQueue | null;
   activeRegistry: AgentRegistry | null;
   activeHosts: Map<string, EngineHost> | null;
+  publishChains?: Map<string, Promise<void>>;
   heapCounts?: (() => { registrations: number; attachments: number; pendingPublishChains: number }) | null;
   readMcpObservation?: ((conversationId: string) => ViewerMcpObservation | undefined) | null;
   registerActiveHost: RegisterStructuredDeliveryHost | null;
@@ -2226,7 +2227,9 @@ export async function bindStructuredDeliveryQueue(
   };
   const registrations = new Map<string, HostRegistration>();
   const inheritedRetries = new Map<string, ReturnType<typeof setTimeout>>();
-  const publishChains = new Map<string, Promise<void>>();
+  // An accepted append can outlive both its registration and a queue swap.
+  // Keep the per-key tail until the last write settles across generations.
+  const publishChains = state.publishChains ??= new Map<string, Promise<void>>();
   const projectionEpoch = crypto.randomUUID();
   let projectionRevision = 0;
   /**
@@ -2512,6 +2515,16 @@ export async function bindStructuredDeliveryQueue(
     if (item.writerEpoch === undefined) item = { ...item, writerEpoch: publicationEntry?.structuredHost?.writerClaimEpoch ?? null };
     if (item.mcpOwner === undefined) item = { ...item, mcpOwner: viewerMcpOwnerForEntry(publicationEntry ?? undefined) };
     if (item.custody === undefined) item = { ...item, custody: structuredHostCustody(publicationEntry) };
+    const pending = !current && publishChains.get(key);
+    if (pending) {
+      // Automatic retirement leaves the terminal projection draining. Pin
+      // our epoch before waiting, then recheck the seat and ownership.
+      await pending;
+      if (item.writerEpoch != null && entryForHost(registry, item)?.structuredHost?.writerClaimEpoch !== item.writerEpoch) {
+        return async () => {};
+      }
+      return register(item, ownsOperation, ownsStartupHost, stagedLaunchId);
+    }
     /* The same host under the same key either already holds a registration of
        this generation, with nothing left to do, or holds a carried-over seat
        this call is filling in. Any other host under that key is replaced. */
@@ -2694,14 +2707,17 @@ export async function bindStructuredDeliveryQueue(
       ? coalesceReadyEngineDeltas(item.host.attach(acknowledgedEventCursor)[Symbol.asyncIterator](), conversationId)
       : null;
     let eventsStopped = false;
+    // A reaped host leaves registrations before its durable tail drains.
+    // Its pump still belongs to this queue until EOF or controller shutdown.
+    const pumping = () => !eventsStopped && !stopped;
     const projectJournalEvent = createEngineHostLedgerProjection();
     // The accepted host continues consuming its event stream after the
     // controller pass that published it has ended.
     withoutOperationLease(() => void (async () => {
       if (!conversationId || !events) return;
-      while (!eventsStopped) {
+      while (pumping()) {
         const next = await events.next();
-        if (next.done) return;
+        if (next.done || !pumping()) return;
         if (next.value.kind === "item" && next.value.deliveryEcho) {
           const echo = next.value.deliveryEcho;
           observeDeliveryEcho(progressStore, conversationId, echo, !echo.memberOperationIds || next.value.seq > initialState.eventCursor);
@@ -2715,7 +2731,7 @@ export async function bindStructuredDeliveryQueue(
         const projected = projectEngineHostEvent(conversationId, key, ledgerEvent);
         let policyObserved = false;
         let policyErrorReported = false;
-        while (!eventsStopped) {
+        while (pumping()) {
           try {
             // A busy lifecycle journal must retry with this durable item;
             // losing its alert must never advance the producer cursor.
@@ -2724,14 +2740,16 @@ export async function bindStructuredDeliveryQueue(
             }
             policyObserved = true;
             for (const [index, tail] of pendingTails.entries()) {
+              if (!pumping()) return;
               const projection = projectEngineHostEvent(conversationId, key, tail);
               if (projection) await client.append({ ...projection,
                 producer: { kind: runtimeHostKindForEngine(item.key.engine), eventKey: `engine-host:${key}:${next.value.seq}:tail:${index}` },
               });
             }
-            if (projected) await client.append(projected);
+            if (projected && pumping()) await client.append(projected);
             break;
           } catch {
+            if (!pumping()) return;
             if (!policyObserved && !policyErrorReported) {
               controllerDiagnosticError("[structured delivery] native sub-agent policy observation could not be recorded; retrying");
               policyErrorReported = true;
@@ -2741,7 +2759,7 @@ export async function bindStructuredDeliveryQueue(
         }
       }
     })().catch(() => {
-      if (!eventsStopped) controllerDiagnosticError("[structured delivery] engine event sync failed");
+      if (pumping()) controllerDiagnosticError("[structured delivery] engine event sync failed");
     }));
     const stopEvents = async () => {
       if (eventsStopped) return;
