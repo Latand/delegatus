@@ -806,6 +806,22 @@ describe("a reload and a fresh tab", () => {
     expect(b.hash()).toBe("#p=atlas");
   });
 
+  test.each(["task", "pipeline"] as const)("a %s link followed between render and attach keeps its history entry", async kind => {
+    const b = fakeHistory("http://phone/#p=atlas");
+    const nav = createMobileNav(b.host);
+    nav.configure(viewer());
+    b.navigate(`#${kind}=first`);
+    const detach = nav.attach();
+    expect(nav.getState().stack).toEqual([BOARD, { kind, id: "first" }]);
+    expect(readMobileNavEntry(b.state())?.stack).toEqual(nav.getState().stack);
+    expect(b.length()).toBe(2);
+    nav.back();
+    await settle();
+    expect(b.hash()).toBe("#p=atlas");
+    expect(kinds(nav)).toEqual(["board"]);
+    detach();
+  });
+
   test("a fresh tab on a board's URL is the board's entry as it stands", () => {
     const { b } = phone("http://phone/#p=atlas");
     expect(readMobileNavEntry(b.state())).toEqual({ stack: [BOARD], sheet: null, project: "atlas" });

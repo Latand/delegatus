@@ -111,6 +111,18 @@ test("the first phone links need neither the dashboard nor the full catalog clie
   }
 });
 
+test("starting the dashboard in steps only evaluates modules the dashboard already imports", () => {
+  const loader = path.join(root, "src/components/loadDashboard.ts");
+  const dashboard = firstLoad(["src/components/Viewer.tsx"]);
+  const steps = transpilers[".ts"].scanImports(fs.readFileSync(loader, "utf8"))
+    .filter(found => found.kind === "dynamic-import");
+  expect(steps.length).toBeGreaterThan(1);
+  for (const step of steps) {
+    const file = resolveImport(step.path, loader);
+    expect(file && dashboard.has(file), step.path).toBe(true);
+  }
+});
+
 test("the walk sees the board", () => {
   expect(loaded.has(path.join(root, "src/components/Viewer.tsx"))).toBe(true);
   expect(loaded.has(path.join(root, "src/components/mobile/MobileKanban.tsx"))).toBe(true);

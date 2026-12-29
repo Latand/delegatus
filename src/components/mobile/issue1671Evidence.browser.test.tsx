@@ -4629,6 +4629,36 @@ describe("cold board", () => {
       && JSON.stringify(next.title.lines) === JSON.stringify(card.title.lines);
     return same ? [] : [{ first: card, full: next }];
   });
+  browserTest("cold board keeps a tap between dashboard startup tasks", async () => {
+    const { base, stop } = await serveFixture();
+    const browser = await launchChromium();
+    try {
+      const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+      // Pause frame callbacks before the dashboard mounts its navigation
+      // handlers. Browser input still reaches the shell's native links.
+      await page.addInitScript(() => {
+        const next = window.requestAnimationFrame.bind(window);
+        let release!: () => void;
+        const held = new Promise<void>(resolve => { release = resolve; });
+        window.requestAnimationFrame = callback => next(time => { void held.then(() => callback(time)); });
+        Object.assign(window, { resumeStartup: () => { window.requestAnimationFrame = next; release(); } });
+      });
+      await page.goto(`${base}/?kanban=1&first-links=open#p=atlas`);
+      const link = page.locator('[data-first-link][href="#task=t-favicon"]');
+      await link.waitFor();
+      expect(await page.locator("[data-mobile2-bar]").count()).toBe(0);
+      await link.tap();
+      await page.waitForURL(/#task=t-favicon$/);
+      await page.evaluate(() => {
+        const fixture = window as unknown as { resumeStartup: () => void; releaseDashboard: () => void };
+        fixture.resumeStartup();
+        fixture.releaseDashboard();
+      });
+      await page.locator('[data-mobile2-task="t-favicon"] [data-phone-task-body="t-favicon"]').waitFor();
+      expect(await link.count()).toBe(0);
+    } finally { await browser.close(); stop(); }
+  }, 60_000);
+
   browserTest("cold board links open before the catalog and an unavailable first read leaves the board usable", async () => {
     const { base, stop } = await serveFixture();
     const browser = await launchChromium();

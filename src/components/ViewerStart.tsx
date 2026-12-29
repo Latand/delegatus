@@ -15,7 +15,7 @@ import { BootShell } from "./BootShell";
 import { FirstCardsContext } from "./skeletons";
 import { FailureToast, onDemand } from "./onDemand/onDemand";
 
-const Dashboard = onDemand(() => import("./Viewer").then(module => module.Viewer),
+const Dashboard = onDemand(() => import("./loadDashboard").then(module => module.loadDashboard()),
   ({ failure }) => <><BootShell /><FailureToast failure={failure} /></>);
 
 // Only the shell and its links consume the short answer. Keep its arrival
