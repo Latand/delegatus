@@ -194,8 +194,13 @@ test("a failed worker withholds export and a fresh worker retries successfully",
     expect("rows" in answer.page && answer.page.rows.length).toBe(3);
     expect(JSON.stringify(answer.page)).toContain(lesson);
     await worker.shutdown();
-    const restarted = await worker.build({ kind: "scan", after: "" }, filter);
-    expect(restarted.builds).toBe(1);
+    await expect(worker.build({ kind: "scan", after: "" }, filter)).rejects.toMatchObject({ failure: "worker-shutdown" });
+    const fresh = new TaskPageWorker(runtime);
+    try {
+      const restarted = await fresh.build({ kind: "scan", after: "" }, filter);
+      expect(restarted.builds).toBe(1);
+      expect(restarted.page).toEqual(answer.page);
+    } finally { await fresh.shutdown(); }
   } finally { await worker.shutdown(); }
 });
 
