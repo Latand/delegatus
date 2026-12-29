@@ -161,6 +161,7 @@ type RegisterStructuredDeliveryHost = (
    past — so a host released or terminated mid-registration stays gone. */
 interface HostRegistration extends StructuredDeliveryHost {
   attachment: HostAttachment | null;
+  stopWatchingReap?: () => void;
   cancelled: boolean;
 }
 
@@ -202,6 +203,7 @@ interface ControllerState {
   activeRegistry: AgentRegistry | null;
   activeHosts: Map<string, EngineHost> | null;
   publishChains?: Map<string, Promise<void>>;
+  eventJournal?: { client: RuntimeHostClient };
   heapCounts?: (() => { registrations: number; attachments: number; pendingPublishChains: number }) | null;
   readMcpObservation?: ((conversationId: string) => ViewerMcpObservation | undefined) | null;
   registerActiveHost: RegisterStructuredDeliveryHost | null;
@@ -265,6 +267,38 @@ function announceHostReleased(host: EngineHost): void {
   }
 }
 
+// All structured adapters replay current state to a new subscriber, including
+// a reap at the last durable cursor when health() rejects. The replay can be
+// synchronous, so only unsubscribe once the listener has been installed.
+function watchReap(host: ObservableEngineHost, finished: () => void): () => void {
+  let watching = true;
+  const unsubscribe = host.onStateChange(state => {
+    if (hostFinished(state)) queueMicrotask(() => {
+      if (!watching) return;
+      stop();
+      finished();
+    });
+  });
+  function stop() {
+    if (!watching) return;
+    watching = false;
+    unsubscribe();
+  }
+  return stop;
+}
+
+async function releaseTakenHost(host: ObservableEngineHost, id: string, path: string): Promise<void> {
+  try {
+    await withHostStopOrigin({ path, operationId: id }, () => host.release());
+  } catch (error) {
+    // Delivery has already detached. Keep startup custody until confirmed
+    // close, even if the release failed before sending its first signal.
+    watchReap(host, () => announceHostReleased(host));
+    throw error;
+  }
+  announceHostReleased(host);
+}
+
 const CONTROLLER_UNAVAILABLE_CODE = "structured-delivery-controller-unavailable";
 /** Names this controller's kills in the host termination journal. */
 const CONTROLLER_STOP_SOURCE = "controller-stop";
@@ -307,6 +341,7 @@ export function structuredDeliveryPublicationState(): "ready" | "rebinding" | "u
 /** Drops the current publication and stops the queue behind it. Only a bind
     with no replacement to install takes this path. */
 function retireStructuredDeliveryPublication(): void {
+  state.eventJournal = undefined;
   state.stopActive();
   state.stopActive = () => {};
   state.activeQueue = null;
@@ -2230,6 +2265,17 @@ export async function bindStructuredDeliveryQueue(
   // An accepted append can outlive both its registration and a queue swap.
   // Keep the per-key tail until the last write settles across generations.
   const publishChains = state.publishChains ??= new Map<string, Promise<void>>();
+  // An explicit retry reports its own error. The next writer only waits for
+  // settlement, so one refused append cannot poison a resumed conversation.
+  const sequencePublication = <T>(key: string, write: () => Promise<T>): Promise<T> => {
+    const result = (publishChains.get(key) ?? Promise.resolve()).then(write);
+    const clear = () => {
+      if (publishChains.get(key) === tail) publishChains.delete(key);
+    };
+    const tail = result.then(clear, clear);
+    publishChains.set(key, tail);
+    return result;
+  };
   const projectionEpoch = crypto.randomUUID();
   let projectionRevision = 0;
   /**
@@ -2242,7 +2288,7 @@ export async function bindStructuredDeliveryQueue(
    * projection actually go out", which is what a single-host republish
    * reports to its caller.
    */
-  const republishRegistration = async (
+  const publishRegistration = async (
     registration: StructuredDeliveryHost,
   ): Promise<{ conversationId: string | null; published: boolean }> => {
     const unclaimed = { conversationId: null, published: false } as const;
@@ -2284,6 +2330,8 @@ export async function bindStructuredDeliveryQueue(
     );
     return { conversationId, published: true };
   };
+  const republishRegistration = (registration: HostRegistration) =>
+    sequencePublication(sessionKeyId(registration.key), () => publishRegistration(registration));
   const republishCurrentHosts = async (): Promise<Set<string>> => {
     const republished = new Set<string>();
     for (const registration of registrations.values()) {
@@ -2463,6 +2511,7 @@ export async function bindStructuredDeliveryQueue(
     const registered = registrations.get(key);
     if (!registered || (host !== undefined && registered.host !== host)) return null;
     registered.cancelled = true;
+    registered.stopWatchingReap?.();
     registrations.delete(key);
     hosts.delete(key);
     permissionGuard.forget(key);
@@ -2676,8 +2725,7 @@ export async function bindStructuredDeliveryQueue(
       }
       const batch = { projection: nextProjectedState, cursors: [state.eventCursor] };
       tail = batch;
-      const previous = publishChains.get(key) ?? Promise.resolve();
-      const next: Promise<void> = previous.then(async () => {
+      void sequencePublication(key, async () => {
         try {
           if (batch.projection === projectedState) return;
           // The iterator also sees cursors added during a failed append.
@@ -2692,10 +2740,8 @@ export async function bindStructuredDeliveryQueue(
           }
         } finally {
           if (tail === batch) tail = null;
-          if (publishChains.get(key) === next) publishChains.delete(key);
         }
       });
-      publishChains.set(key, next);
     }));
     const entry = entryForHost(registry, item);
     const conversationId = entry ? conversationIdForEntry(registry, entry) : null;
@@ -2707,9 +2753,10 @@ export async function bindStructuredDeliveryQueue(
       ? coalesceReadyEngineDeltas(item.host.attach(acknowledgedEventCursor)[Symbol.asyncIterator](), conversationId)
       : null;
     let eventsStopped = false;
-    // A reaped host leaves registrations before its durable tail drains.
-    // Its pump still belongs to this queue until EOF or controller shutdown.
-    const pumping = () => !eventsStopped && !stopped;
+    // A reaped host has no seat to inherit. Its one reader follows the
+    // journal across live swaps until EOF. Shutdown invalidates that lifetime
+    // even if another queue binds before an outstanding append returns.
+    const pumping = () => !eventsStopped && state.eventJournal === eventJournal;
     const projectJournalEvent = createEngineHostLedgerProjection();
     // The accepted host continues consuming its event stream after the
     // controller pass that published it has ended.
@@ -2742,11 +2789,11 @@ export async function bindStructuredDeliveryQueue(
             for (const [index, tail] of pendingTails.entries()) {
               if (!pumping()) return;
               const projection = projectEngineHostEvent(conversationId, key, tail);
-              if (projection) await client.append({ ...projection,
+              if (projection) await eventJournal.client.append({ ...projection,
                 producer: { kind: runtimeHostKindForEngine(item.key.engine), eventKey: `engine-host:${key}:${next.value.seq}:tail:${index}` },
               });
             }
-            if (projected && pumping()) await client.append(projected);
+            if (projected && pumping()) await eventJournal.client.append(projected);
             break;
           } catch {
             if (!pumping()) return;
@@ -2772,6 +2819,8 @@ export async function bindStructuredDeliveryQueue(
     registration.writerEpoch ??= item.writerEpoch;
     registration.mcpOwner ??= item.mcpOwner;
     registry.invalidateAccountCreditGuard();
+    registration.stopWatchingReap?.();
+    delete registration.stopWatchingReap;
     registration.attachment = { unsubscribe, stopEvents };
     seatRegistration(key, registration);
     const unpublished = unpublishedLaunchHosts.get(key);
@@ -2794,17 +2843,22 @@ export async function bindStructuredDeliveryQueue(
     retryDelayMs = DELIVERY_DRAIN_COALESCE_MS,
   ): Promise<void> => {
     const key = sessionKeyId(item.key);
-    const stillPending = (): boolean => {
-      if (stopped || superseded()) return false;
-      const seat = registrations.get(key);
-      return seat !== undefined && seat.host === item.host && !seat.cancelled && seat.attachment === null;
-    };
+    const seat = registrations.get(key);
+    if (!seat || seat.host !== item.host) return;
+    const stillPending = () => !superseded() && registrations.get(key) === seat && !seat.cancelled && !seat.attachment;
     if (!stillPending()) return;
     try {
       await register(item);
     } catch (error) {
-      controllerDiagnosticError("[structured delivery] carried-over host registration failed; retrying", error);
       if (!stillPending()) return;
+      // A rejected ledger sync can make every subsequent health read fail.
+      // Observe the reap independently while retrying a live host.
+      seat.stopWatchingReap ??= watchReap(item.host, () => {
+        if (!stillPending()) return;
+        takeRegistration(key, item.host);
+        announceHostReleased(item.host);
+      });
+      controllerDiagnosticError("[structured delivery] carried-over host registration failed; retrying", error);
       const timer = setTimeout(() => {
         inheritedRetries.delete(key);
         void registerInherited(item, Math.min(retryDelayMs * 2, DELIVERY_DRAIN_MAX_BACKOFF_MS));
@@ -2880,9 +2934,8 @@ export async function bindStructuredDeliveryQueue(
     try {
       await detachRegistration(id, registered);
     } finally {
-      await withHostStopOrigin({ path: "structured-delivery-release", operationId: id }, () => registered.host.release());
+      await releaseTakenHost(registered.host, id, "structured-delivery-release");
       await flushStructuredHostPersistence(registered.host);
-      announceHostReleased(registered.host);
     }
     return true;
   };
@@ -2923,8 +2976,7 @@ export async function bindStructuredDeliveryQueue(
     } : null;
     const registered = takeRegistration(id, current.host);
     if (!registered) return false;
-    await withHostStopOrigin({ path: "structured-delivery-termination", operationId: id }, () => registered.host.release());
-    announceHostReleased(registered.host);
+    await releaseTakenHost(registered.host, id, "structured-delivery-termination");
     (await registry.deliveryWriteOrBusy({ label: "registry.terminateStructuredHost" },
       () => registry.terminateStructuredHost(key, undefined, [], capturedCustody)));
     await detachRegistration(id, registered);
@@ -2944,6 +2996,9 @@ export async function bindStructuredDeliveryQueue(
   };
   const history: DeliveryHistory = state.activeRegistry === registry && state.history
     ? state.history : { pending: new Map() };
+  const eventJournal = state.activeRegistry === registry && state.eventJournal ? state.eventJournal : { client };
+  eventJournal.client = client;
+  state.eventJournal = eventJournal;
   state.history = history;
   state.activeQueue = queue;
   state.activeRegistry = registry;
@@ -2983,6 +3038,7 @@ export async function bindStructuredDeliveryQueue(
     inheritedRetries.clear();
     for (const [key, registration] of registrations) {
       registration.cancelled = true;
+      registration.stopWatchingReap?.();
       if (state.activeQueue === queue) permissionGuard.forget(key);
       registration.attachment?.unsubscribe();
       void registration.attachment?.stopEvents();

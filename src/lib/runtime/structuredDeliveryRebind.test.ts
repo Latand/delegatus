@@ -763,7 +763,8 @@ test("a busy carried-over host delivers its queued message exactly once after re
   try {
     await bindStructuredDeliveryQueue([], { registry, client: failingClient, ...timing });
     expect(cursorFailures).toBeGreaterThanOrEqual(1);
-    expect(listeners.size).toBe(0);
+    // While registration is pending only the reap observer is installed.
+    expect(listeners.size).toBe(1);
 
     /* Without the recovered subscription, nothing wakes this busy delivery
        when the host becomes idle. */
@@ -781,7 +782,8 @@ test("a busy carried-over host delivers its queued message exactly once after re
     expect(host.ledger.writes).toHaveLength(0);
 
     recovered = true;
-    await settles(() => subscriptions === 2, "the retried registration");
+    await settles(() => subscriptions === 3, "the retried registration");
+    expect(listeners.size).toBe(1);
     // Consume the registration wake while still busy. Only the recovered state
     // subscription can wake the message after the following idle transition.
     await kickStructuredDeliveryQueue();

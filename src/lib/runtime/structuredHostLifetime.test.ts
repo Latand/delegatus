@@ -25,7 +25,7 @@ import { adoptStructuredHostsAtStartup, structuredStartupHosts } from "./startup
 import { runtimeJournalClient } from "./startupRecipient.fixture";
 import {
   bindStructuredDeliveryQueue, hasStructuredDeliveryHost, publishStructuredDeliveryHost, releaseStructuredDeliveryHost,
-  retainUnpublishedStructuredLaunchHost, structuredDeliveryHeapCounts, terminateStructuredDeliveryHost,
+  republishStructuredDeliveryHost, retainUnpublishedStructuredLaunchHost, structuredDeliveryHeapCounts, terminateStructuredDeliveryHost,
 } from "./structuredDeliveryController";
 import { recoverStagedStructuredLaunch, spawnStructuredConversation } from "./structuredSpawn";
 
@@ -313,18 +313,20 @@ for (const busy of [false, true]) test(`held launch releases the host and preser
   } finally { await f.cleanup(); }
 });
 
-for (const race of ["resume", "rebind", "reclaim"]) test(`a resumed writer follows the delayed terminal projection, ${race}`, async () => {
+for (const race of ["resume", "rebind", "reclaim", "republish", "republish and rebind", "republish refused"]) test(`a resumed writer follows the delayed terminal projection, ${race}`, async () => {
   const f = await setup();
-  const key = keyFor("codex");
+  const retry = race.startsWith("republish");
+  const key = keyFor(retry ? "claude" : "codex");
   const started = Promise.withResolvers<void>();
   const unblock = Promise.withResolvers<void>();
   const append = f.client.append;
   const order: unknown[] = [];
   f.client.append = async event => {
     if (event.kind === "session-status" && event.producer?.eventKey?.startsWith("structured-host:")) {
-      if (event.payload.host === "dead") {
+      if (event.payload.host === "dead" && (!retry || event.producer.eventKey.includes("projection:"))) {
         started.resolve();
         await unblock.promise;
+        if (race === "republish refused") throw new Error("projection refused");
       }
       order.push(event.payload.host);
     }
@@ -336,12 +338,20 @@ for (const race of ["resume", "rebind", "reclaim"]) test(`a resumed writer follo
     const store = new MemoryEventStore();
     const first = await bound(f, key, false, store);
     await publishStructuredDeliveryHost(first);
-    first.child.emit("exit", 0, null);
-    first.child.emit("close", 0, null);
+    let republish: Promise<boolean> | undefined;
+    if (retry) {
+      first.child.kill = () => true;
+      first.child.emit("error", new Error("child fault"));
+      await first.binding.flush();
+      expect(await first.host.health()).toMatchObject({ status: "dead", pid: first.child.pid });
+      republish = republishStructuredDeliveryHost(key);
+      await started.promise;
+    } else first.child.emit("exit", 0, null);
+    first.child.emit("close", retry ? 1 : 0, null);
     await first.binding.flush();
     await started.promise;
     expect(hasStructuredDeliveryHost(key)).toBe(false);
-    if (race === "rebind") await f.bind();
+    if (race.endsWith("rebind")) await f.bind();
     const claim = f.registry.claimStructuredHost(key, captureProcessIdentity(process.pid), { allowUnhosted: true });
     expect(claim?.claimEpoch).toBe(2);
     const next = await bound(f, key, true, store);
@@ -360,7 +370,10 @@ for (const race of ["resume", "rebind", "reclaim"]) test(`a resumed writer follo
     }
     unblock.resolve();
     await publish;
-    expect(order).toEqual(["hosted", "dead", "hosted"]);
+    if (race === "republish refused") await expect(republish!).rejects.toThrow("projection refused");
+    else if (republish) expect(await republish).toBe(true);
+    expect(order).toEqual(retry && race !== "republish refused" ? ["hosted", "dead", "dead", "hosted"] : ["hosted", "dead", "hosted"]);
+    expect(structuredDeliveryHeapCounts().pendingPublishChains).toBe(0);
     expect(f.journal.readSession({ conversationId })).toMatchObject({ host: "hosted", writerClaim: `${claim!.claimOwner}:2` });
     expect(await releaseStructuredDeliveryHost(key, first.host)).toBe(false);
     const send = () => f.journal.executeOperation({ kind: "send", operationId: "resume", idempotencyKey: "resume",
@@ -368,7 +381,7 @@ for (const race of ["resume", "rebind", "reclaim"]) test(`a resumed writer follo
     expect(send().receipt.status).toBe("queued");
     expect(send().receipt.status).toBe("queued");
     expect(f.journal.effectBatch(100, ["runtime.send"])).toHaveLength(1);
-    expect(await next.host.send({ id: "resume", text: "continue" })).toMatchObject({ outcome: "turn-started" });
+    if (!retry) expect(await next.host.send({ id: "resume", text: "continue" })).toMatchObject({ outcome: "turn-started" });
     expect(await releaseStructuredDeliveryHost(key, next.host)).toBe(true);
   } finally { unblock.resolve(); await f.cleanup(); }
 });
@@ -523,13 +536,15 @@ async function closeDuringAppend(f: Fixture, store: MemoryEventStore, started: P
   child.notify("account/rateLimits/updated", { remaining: 5 });
   await started;
   child.emit("exit", 0, null);
+  child.notify("item/agentMessage/delta", { threadId: key.sessionId, turnId: "turn-1", itemId: "part", delta: "last words" });
   child.emit("close", 0, null);
   await binding.flush();
   expect(hasStructuredDeliveryHost(key)).toBe(false);
   return new WeakRef(host);
 }
 
-for (const shutdown of [true, false]) test(`a draining pump preserves a refused event, shutdown=${shutdown}`, async () => {
+for (const mode of ["retry", "rebind", "shutdown"]) test(`a draining pump preserves a refused event, ${mode}`, async () => {
+  const shutdown = mode === "shutdown";
   const f = await setup();
   const key = keyFor("codex");
   const store = new MemoryEventStore();
@@ -539,7 +554,14 @@ for (const shutdown of [true, false]) test(`a draining pump preserves a refused 
   const append = f.client.append;
   let attempts = 0;
   let offline = true;
+  let deltas = 0;
   f.client.append = async event => {
+    if (event.kind === "delta") {
+      deltas++;
+      const result = await append(event);
+      delivered.resolve();
+      return result;
+    }
     if (event.kind !== "limits") return append(event);
     attempts++;
     started.resolve();
@@ -548,12 +570,12 @@ for (const shutdown of [true, false]) test(`a draining pump preserves a refused 
       if (!shutdown) offline = false;
       throw new Error("journal offline");
     }
-    const result = await append(event);
-    delivered.resolve();
-    return result;
+    return append(event);
   };
   try {
     const ref = await closeDuringAppend(f, store, started.promise);
+    expect(store.load(key.sessionId).filter(event => event.kind === "delta")).toMatchObject([{ text: "last words" }]);
+    if (mode !== "retry") await f.bind();
     if (shutdown) await bindStructuredDeliveryQueue([], { client: null });
     gate.resolve();
     if (shutdown) {
@@ -568,6 +590,81 @@ for (const shutdown of [true, false]) test(`a draining pump preserves a refused 
     expect(attempts).toBe(2);
     if (shutdown) await releaseStructuredDeliveryHost(key);
     else expect(await reachable(ref)).toBe(0);
-    expect(f.journal.replay(0).events.filter(event => event.kind === "limits")).toHaveLength(1);
+    expect(deltas).toBe(1);
+    expect(f.journal.replay(0).events.filter(event => event.kind === "limits" || event.kind === "delta"))
+      .toMatchObject([{ kind: "limits" }, { kind: "delta", payload: { text: "last words" } }]);
   } finally { offline = false; gate.resolve(); await f.cleanup(); }
+});
+
+async function startupClaude(f: Fixture, store: MemoryEventStore) {
+  const key = keyFor("claude");
+  seed(f, key);
+  const item = await bound(f, key, true, store);
+  if (!(item.host instanceof ClaudeStreamBrokerHost)) throw new Error("expected Claude host");
+  const items = [{ key, host: item.host, custody: item.binding.custody }];
+  await adoptStructuredHostsAtStartup({
+    registry: f.registry, client: f.client, orchestratorSeats: () => [], refreshTranscriptState: async () => {},
+    adopt: async () => [], adoptClaude: async () => items.splice(0),
+  });
+  expect(structuredStartupHosts()).toHaveLength(1);
+  return { ...item, host: item.host };
+}
+
+async function rejectFinalSync(f: Awaited<ReturnType<typeof setup>>, startup: boolean) {
+  const store = new MemoryEventStore();
+  const item = startup ? await startupClaude(f, store) : await boundCopilot();
+  async function boundCopilot() {
+    const key = keyFor("copilot");
+    seed(f, key);
+    const first = await bound(f, key, false, store);
+    await publishStructuredDeliveryHost(first);
+    return first;
+  }
+  const { host, key, binding } = item;
+  const entered = Promise.withResolvers<void>();
+  const batch = Promise.withResolvers<void>();
+  const append = store.append.bind(store);
+  store.append = (id, event) => {
+    if (event.kind === "session-status" && event.status === "unhosted") {
+      Object.assign(store, { pendingSync: () => batch.promise });
+      entered.resolve();
+    } else append(id, event);
+  };
+  const outcome = (startup ? releaseStructuredDeliveryHost(key) : host.release()).catch(error => error.message);
+  await entered.promise;
+  const swap = startup ? undefined : f.bind();
+  batch.reject(new Error("ledger refused"));
+  await swap;
+  expect(await outcome).toBe("ledger refused");
+  await expect(binding.flush()).rejects.toThrow("ledger refused");
+  await expect(host.health()).rejects.toThrow("ledger refused");
+  expect(f.registry.hostEntry(key)).toMatchObject({ status: "unhosted", claimOwner: null,
+    structuredHost: { eventCursor: store.load(key.sessionId).at(-1)!.seq, process: null } });
+  return new WeakRef(host);
+}
+
+for (const startup of [true, false]) test(`final sync failure releases the ${startup ? "startup" : "inherited"} host`, async () => {
+  const f = await setup();
+  try {
+    const count = await reachable(await rejectFinalSync(f, startup));
+    expect(structuredDeliveryHeapCounts()).toMatchObject({ hosts: 0, registrations: 0, attachments: 0 });
+    expect(structuredStartupHosts()).toHaveLength(0);
+    expect(count).toBe(0);
+  } finally { await f.cleanup(); }
+});
+
+test("startup keeps custody after an unconfirmed release until the child closes", async () => {
+  const f = await setup();
+  try {
+    const { host, key, binding, child } = await startupClaude(f, new MemoryEventStore());
+    host.release = async () => { throw new Error("stop unconfirmed"); };
+    await expect(releaseStructuredDeliveryHost(key)).rejects.toThrow("stop unconfirmed");
+    expect(structuredStartupHosts()[0]?.host).toBe(host);
+    expect(f.registry.hostEntry(key)?.claimOwner).toBe(binding.custody.claimOwner);
+    child.emit("exit", 0, null);
+    child.emit("close", 0, null);
+    await binding.flush();
+    expect(structuredStartupHosts()).toHaveLength(0);
+    expect(f.registry.hostEntry(key)?.claimOwner).toBeNull();
+  } finally { await f.cleanup(); }
 });
