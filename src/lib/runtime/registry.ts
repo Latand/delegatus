@@ -63,6 +63,24 @@ import { withStructuredSetupCustody } from "./structuredSetupCustody";
 
 export { structuredHostsEnabled };
 
+/** Memory and setup custody can both wait after the writer was acquired. */
+function stillOwnsAdoption(claimed: AgentRegistryEntry, admitted: RegistryFile, snapshot: RegistryFile): boolean {
+  const key = sessionKeyId(claimed.key);
+  const entry = snapshot.entries[key];
+  if (!entry || entry.structuredWriterRetired || entry.structuredHost?.writerClaimEpoch !== claimed.claimEpoch
+    || !matchesStructuredHostCustody(structuredHostCustody(claimed), entry)
+    || entry.accountId !== claimed.accountId || entry.artifactPath !== claimed.artifactPath) return false;
+  const rows = registryConversationsForEntryKey(admitted, key);
+  if (!rows.length) return !registryConversationsForEntryKey(snapshot, key).length;
+  const selected = rows.find(row => row.generations.at(-1)?.id === claimed.key.sessionId && !row.supersededBy);
+  if (!selected) return false;
+  const current = snapshot.conversations[selected.id];
+  const generation = current?.generations.at(-1);
+  return !!current && !current.supersededBy && !snapshot.conversationAliases[selected.id]
+    && current.engine === claimed.key.engine && generation?.id === claimed.key.sessionId
+    && generation.path === claimed.artifactPath && generation.accountId === claimed.accountId;
+}
+
 /** Boot adoption keeps the original launch's tombstone and writer claim
     through native preparation, including a reconnect or fallback. */
 function memberAdoptionGuard(registry: AgentRegistry, entry: AgentRegistryEntry): (() => void) | undefined {
@@ -1759,17 +1777,18 @@ export async function adoptCodexRegistryHosts(
           if (memberCurrent) options.assertCurrent = () => { previousGuard?.(); memberCurrent(); };
           // Preparing memory can wait for state admission. Recheck both the
           // writer claim and admission before opening a new engine generation.
+          if (memberCurrent) custody = await memberAdoptionCustody(registry, claimed, owner, memberCurrent);
           const fresh = startupHostSnapshot(registry, entry.key, true);
           const current = fresh.entries[sessionKeyId(entry.key)];
-          if (!current || !registry.ownsStructuredHostClaim(entry.key, claimed.claimOwner!, claimed.claimEpoch)
+          if (!current || !stillOwnsAdoption(claimed, prepared ?? admissionSnapshot, fresh)
             || !candidate(current) || (dependencies.admit ?? adoptionRefusal)(current, fresh)) {
+            if (custody) await custody.cleanup();
             (await registry.deliveryWriteOrBusy({ label: "registry.releaseStructuredHostClaim" }, registry.releaseStructuredHostClaim.bind(registry, entry.key, claimed.claimOwner!, claimed.claimEpoch)));
             options.releaseCleanup?.();
             return;
           }
           /* The production static method calls `this.open`; keep its class
              receiver instead of extracting it into an unbound function. */
-          custody = await memberAdoptionCustody(registry, claimed, owner, memberCurrent);
           const host = await withStructuredSetupCustody(custody, () => dependencies.adoptHost
             ? dependencies.adoptHost(entry.key.sessionId, options)
             : CodexAppServerHost.adopt(entry.key.sessionId, options));
@@ -1935,16 +1954,17 @@ export async function adoptClaudeRegistryHosts(
           if (memberCurrent) options.assertCurrent = () => { previousGuard?.(); memberCurrent(); };
           // Preparing memory can wait for state admission. Recheck both the
           // writer claim and admission before opening a new engine generation.
+          if (memberCurrent) custody = await memberAdoptionCustody(registry, claimed, owner, memberCurrent);
           const fresh = startupHostSnapshot(registry, entry.key, true);
           const current = fresh.entries[sessionKeyId(entry.key)];
-          if (!current || !registry.ownsStructuredHostClaim(entry.key, claimed.claimOwner!, claimed.claimEpoch)
+          if (!current || !stillOwnsAdoption(claimed, prepared ?? admissionSnapshot, fresh)
             || !shouldAdopt(current) || (dependencies.admit ?? adoptionRefusal)(current, fresh)) {
+            if (custody) await custody.cleanup();
             (await registry.deliveryWriteOrBusy({ label: "registry.releaseStructuredHostClaim" }, registry.releaseStructuredHostClaim.bind(registry, entry.key, claimed.claimOwner!, claimed.claimEpoch)));
             options.releaseCleanup?.();
             return;
           }
           /* Claude adoption has the same receiver-bound static open seam. */
-          custody = await memberAdoptionCustody(registry, claimed, owner, memberCurrent);
           const host = await withStructuredSetupCustody(custody, () => dependencies.adoptHost
             ? dependencies.adoptHost(entry.key.sessionId, options)
             : ClaudeStreamBrokerHost.adopt(entry.key.sessionId, options));

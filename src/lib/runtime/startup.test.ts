@@ -7447,11 +7447,13 @@ test("REVIEW D1 stale owner capture is discarded before its durable write", asyn
 
 test.each(["codex", "claude"] as const)("%s boot adoption rechecks ownership after asynchronous memory preparation", async engine => {
   const { adoptCodexRegistryHosts, adoptClaudeRegistryHosts } = await import("./registry");
-  for (const superseded of [false, true]) {
+  for (const change of ["stable", "writer", "account", "successor"]) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-memory-adoption-"));
     const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
-    const key = { engine, sessionId: "memory-startup-fixture" };
-    registry.upsert({ key, artifactPath: path.join(directory, "session.jsonl"), cwd: directory, accountId: null,
+    const artifactPath = path.join(directory, "session.jsonl");
+    const conversation = registry.ensureConversation(engine, artifactPath, null);
+    const key = { engine, sessionId: conversation.generations.at(-1)!.id };
+    registry.upsert({ key, artifactPath, cwd: directory, accountId: null,
       launchProfile: emptyLaunchProfile({ cwd: directory, cleanMemory: true }), status: "dead", host: null,
       claimEpoch: 0, claimOwner: null, pendingAction: null,
       structuredHost: { kind: engine === "codex" ? "codex-app-server" : "claude-broker", endpoint: "stdio:old", process: null,
@@ -7461,12 +7463,19 @@ test.each(["codex", "claude"] as const)("%s boot adoption rechecks ownership aft
     try {
       await adopt(registry, async entry => {
         await Promise.resolve();
-        if (superseded) registry.releaseStructuredHostClaim(key, entry.claimOwner!, entry.claimEpoch);
+        if (change === "account") registry.reconcileConversations([{ engine, path: artifactPath, accountId: "replacement",
+          launchProfile: emptyLaunchProfile({ cwd: directory }), observedAt: "2026-12-29T11:00:00.000Z",
+          turn: { state: "idle", source: "lifecycle", terminalAt: null } }]);
+        if (change === "successor") {
+          const next = registry.ensureConversation(engine, path.join(directory, "next.jsonl"), null);
+          registry.recordSupersedence(conversation.id, next.id, "recovery-spawn");
+        }
+        if (change === "writer") registry.releaseStructuredHostClaim(key, entry.claimOwner!, entry.claimEpoch);
         return { cwd: directory, cleanMemory: true };
       }, { NODE_ENV: "test", LLV_STRUCTURED_HOSTS: "1" }, () => true, undefined, {
         adoptHost: async () => { opened++; throw Error("fixture engine refused"); },
       });
-      expect(opened).toBe(superseded ? 0 : 1);
+      expect(opened).toBe(change === "stable" ? 1 : 0);
     } finally { fs.rmSync(directory, { recursive: true, force: true }); }
   }
 });
@@ -8170,7 +8179,7 @@ test("adoption detects a candidate going idle during the last operation scan", a
   }
 });
 
-test.each(["stamp", "supersedence", "unchanged"])("startup rechecks a queued send at writer admission (%s)", async change => {
+test.each(["stamp", "supersedence", "account", "unchanged"])("startup rechecks a queued send at writer admission (%s)", async change => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "startup-claim-"));
   const { registry, conversation, sessionId, artifactPath } = structuredRestartFixture(directory, "codex", "unhosted");
   const previous = process.env.LLV_RUNTIME_JOURNAL;
@@ -8192,6 +8201,12 @@ test.each(["stamp", "supersedence", "unchanged"])("startup rechecks a queued sen
         attempted = true;
         await Promise.resolve();
         if (change === "stamp") journal.append({ scope: { type: "session", id }, kind: "session-status", payload: { turn: "idle" } });
+        if (change === "account") {
+          registry.reconcileConversations([{ engine: "codex", path: artifactPath, accountId: "replacement",
+            launchProfile: emptyLaunchProfile({ cwd: directory }), observedAt: "2026-12-29T11:00:00.000Z",
+            turn: { state: "idle", source: "lifecycle", terminalAt: null } }]);
+          expect(registry.conversation(id)?.generations.at(-1)).toMatchObject({ accountId: "replacement", id: sessionId });
+        }
         if (change === "supersedence") {
           const next = registry.ensureConversation("codex", path.join(directory, "successor.jsonl"), null);
           registry.recordSupersedence(id, next.id, "recovery-spawn");

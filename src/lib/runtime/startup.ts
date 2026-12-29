@@ -4417,8 +4417,11 @@ async function adoptStructuredHostsPass(
           }
           const requiredDelivery = eligible.requiredDelivery(latest, evidenceMoved(latest));
           const decision: StructuredHostClaimDecision = { refusal: null };
+          const selected = conversation.generations.at(-1)!;
+          if (selected.path !== entry.artifactPath || selected.accountId !== entry.accountId) return deferChanged();
           const claimed = registry.claimStructuredHost(entry.key, owner, {
-            allowUnhosted: true, reconnectCodex: socketOwner, startupConversation: id, requiredDelivery, decision,
+            allowUnhosted: true, reconnectCodex: socketOwner, requiredDelivery, decision,
+            startupConversation: { id, path: selected.path, accountId: selected.accountId },
           });
           if (decision.refusal === "work-settled") skippedHostKeys.add(sessionKeyId(entry.key));
           return claimed;

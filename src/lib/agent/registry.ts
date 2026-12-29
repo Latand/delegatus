@@ -12379,7 +12379,7 @@ export class AgentRegistry {
       setupEntry?: Pick<AgentRegistryEntry, "artifactPath" | "cwd" | "accountId" | "launchProfile">;
       decision?: StructuredHostClaimDecision;
       /** Every startup writer must still belong to the selected generation. */
-      startupConversation?: ViewerConversationId;
+      startupConversation?: { id: ViewerConversationId; path: string; accountId: string | null };
       /** Startup selected this generation solely because a send was open. */
       requiredDelivery?: ViewerConversationId;
     } = {},
@@ -12398,13 +12398,16 @@ export class AgentRegistry {
           claimEpoch: 0, claimOwner: null, pendingAction: "resume" as const, updatedAt: now() }
         : null);
       if (!entry) return refuse("missing-entry");
-      const selected = options.startupConversation ?? options.requiredDelivery;
+      const selected = options.startupConversation?.id ?? options.requiredDelivery;
       if (selected) {
         const conversation = file.conversations[selected];
         const canonical = resolveConversationAlias(file, selected);
         if (!conversation || conversation.supersededBy || conversation.engine !== key.engine
           || conversation.generations.at(-1)?.id !== key.sessionId
-          || (options.startupConversation && (canonical !== selected || conversation.generations.at(-1)?.path !== entry.artifactPath))
+          || (options.startupConversation && (canonical !== selected
+            || entry.artifactPath !== options.startupConversation.path || entry.accountId !== options.startupConversation.accountId
+            || conversation.generations.at(-1)?.path !== entry.artifactPath
+            || conversation.generations.at(-1)?.accountId !== entry.accountId))
           || (options.requiredDelivery && (options.requiredDelivery !== selected || !conversationIdsResolvingTo(file, canonical).some(id =>
             registryOpenDeliveryKeys(file, id, ["held", "assigned", "delivery-uncertain"], "", 1).length)))) {
           return refuse("work-settled");
