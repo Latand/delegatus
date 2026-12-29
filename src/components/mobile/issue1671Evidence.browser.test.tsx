@@ -19348,6 +19348,54 @@ describe("phone composer keeps its end in view and leaves no gap", () => {
   });
   type Reading = Awaited<ReturnType<typeof read>>;
   for (const [engine, launcher] of Object.entries({ chromium, webkit })) {
+    browserTest(`phone draft after switching conversations in ${engine}`, async () => {
+      const bundle = fs.mkdtempSync(path.join(os.tmpdir(), "return-"));
+      const server = await serveEvidenceFixture(bundle, "src/components/mobile/issue1671Evidence.fixture.tsx");
+      const browser = await launcher.launch(engine === "chromium" ? { executablePath: process.env.CHROME_BIN, args: ["--no-sandbox"] } : {});
+      try {
+        const { page, context, pageErrors } = await openFixture(browser, server.base + "?true-activity=1&runtime=structured#c=conversation_activity-working",
+          { width: 390, height: 844 }, "light", "en", "reduce", true, 1, new Date("2026-10-12T12:00:00Z"));
+        try {
+          page.setDefaultTimeout(7500);
+          const field = page.locator(FIELD);
+          const draft = DRAFT.en.repeat(12).trim();
+          await field.fill(draft);
+          await setKeyboard(page, 470);
+          await field.evaluate((el: HTMLTextAreaElement) => {
+            el.setSelectionRange(110, 117, "backward");
+            el.scrollTop = 44;
+          });
+          await frames(page);
+          const swipe = async (away: boolean) => {
+            const previous = await field.elementHandle();
+            await page.locator("[data-mobile2-bar]").evaluate((bar, left) => {
+              bar.dispatchEvent(Object.assign(new Event("touchstart", { bubbles: true }), { touches: [{ clientX: left ? 340 : 40, clientY: 20 }] }));
+              bar.dispatchEvent(Object.assign(new Event("touchend", { bubbles: true }), { changedTouches: [{ clientX: left ? 40 : 340, clientY: 20 }] }));
+            }, away);
+            await previous!.waitForElementState("hidden");
+            await field.waitFor();
+            await frames(page, 6);
+          };
+          await swipe(true);
+          await page.clock.setFixedTime(new Date("2026-10-12T12:01:00Z"));
+          await swipe(false);
+          expect(await field.inputValue()).toBe(draft);
+          expect(await field.evaluate(el => document.activeElement === el)).toBe(true);
+          const returned = await read(page);
+          expect([returned.caret, returned.direction, returned.scrollTop]).toEqual([[110, 117, draft.length], "backward", 44]);
+          await swipe(true);
+          await field.focus();
+          await swipe(false);
+          expect(await field.evaluate(el => document.activeElement === el)).toBe(false);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      } finally {
+        await browser.close();
+        server.stop();
+        fs.rmSync(bundle, { recursive: true, force: true });
+      }
+    }, 60_000);
+
     browserTest(`phone draft and pictures in ${engine}`, async () => {
       const out = process.env.LLV_COMPOSER_END_OUT ?? path.join(os.tmpdir(), "phone-composer-end");
       const bundle = fs.mkdtempSync(path.join(os.tmpdir(), "draft-"));

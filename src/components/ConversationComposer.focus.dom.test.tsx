@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { Window } from "happy-dom";
 import { useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
@@ -258,5 +258,51 @@ test("адопційний флап (390px): фокус повертається
     flushSync(() => root.unmount());
     sessionStorage.clear();
     host.remove();
+  }
+});
+
+test.each(["unchanged", "other field", "temporary button"] as const)("returning to a phone draft after a minute with focus %s", async choice => {
+  mobileViewport = true;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const first = fileFor({ path: "/focus-poll.jsonl", conversationId: "conv-focus-poll" });
+  const second = fileFor({ path: "/predecessor.jsonl", conversationId: "conv-migrate" });
+  const open = (file: FileEntry) => {
+    flushSync(() => root.render(<div key={file.path}><ConversationComposer file={file} /></div>));
+    return host.querySelector("textarea")!;
+  };
+  const draft = "A long draft with a selection. ".repeat(30);
+  const start = Date.UTC(2026, 11, 12, 12);
+  try {
+    setSystemTime(new Date(start));
+    sessionStorage.setItem("llvDraft:conv-focus-poll", draft);
+    const field = open(first);
+    field.focus();
+    field.setSelectionRange(90, 101, "backward");
+    field.scrollTop = 44;
+    const other = open(second);
+    if (choice === "other field") other.focus();
+    if (choice === "temporary button") {
+      const button = document.createElement("button");
+      document.body.append(button);
+      button.focus();
+      button.remove();
+    }
+    setSystemTime(new Date(start + 60_000));
+    const returned = open(first);
+    await new Promise(resolve => dom.requestAnimationFrame(resolve));
+    expect(returned.value).toBe(draft);
+    expect(document.activeElement === returned).toBe(choice === "unchanged");
+    if (choice === "unchanged") {
+      expect([returned.selectionStart, returned.selectionEnd, returned.selectionDirection, returned.scrollTop])
+        .toEqual([90, 101, "backward", 44]);
+    }
+  } finally {
+    setSystemTime();
+    flushSync(() => root.unmount());
+    sessionStorage.clear();
+    host.remove();
+    mobileViewport = false;
   }
 });

@@ -1899,27 +1899,38 @@ export function adoptComposerState(path: string, cardId: string): void {
   } catch { /* quota/opaque-origin: in-memory state still carries the turn */ }
 }
 
-/** Focus continuity across composer remounts (issue #272). Board polls churn
-    the hosting keys — a committed migration rewrites the transcript path, an
-    adoption flap drops and re-adds the entry — which remounts the composer
-    mid-typing and throws keyboard focus to `body`. The outgoing textarea
-    records that it held focus (with the caret and scroll position); the next
-    composer for the same conversation reclaims it, but only while nothing else
-    took focus in between, so a poll-driven remount restores exactly what it
-    destroyed and a user's click elsewhere is never overridden. Claims expire
-    after {@link FOCUS_CLAIM_TTL_MS} so a card reopened much later — a real
-    user navigation — never has focus grabbed for it. */
-const FOCUS_CLAIM_TTL_MS = 10_000;
+/** A path change, an adoption or a phone swipe can unmount the focused
+    field. Only the last focused field in a document can reclaim focus.
+    A later focus event cancels that claim even if its own target has
+    disappeared by the time the conversation returns. */
 interface ComposerFocusClaim {
+  keys: readonly string[];
   start: number;
   end: number;
   direction: "forward" | "backward" | "none";
   scrollTop: number;
   /** The operator had scrolled the field off its end by hand. */
   byHand: boolean;
-  at: number;
 }
-const composerFocusClaims = new Map<string, ComposerFocusClaim>();
+const composerFocusClaims = new WeakMap<Document, ComposerFocusClaim>();
+
+function clearComposerFocusClaim(event: Event) {
+  composerFocusClaims.delete(event.currentTarget as Document);
+}
+
+function rememberComposerFocus(outgoing: HTMLTextAreaElement | null, keys: readonly string[]) {
+  if (!outgoing || outgoing.ownerDocument.activeElement !== outgoing) return;
+  const owner = outgoing.ownerDocument;
+  composerFocusClaims.set(owner, {
+    keys,
+    start: outgoing.selectionStart ?? outgoing.value.length,
+    end: outgoing.selectionEnd ?? outgoing.value.length,
+    direction: outgoing.selectionDirection,
+    scrollTop: outgoing.scrollTop,
+    byHand: readingBack(outgoing) || outgoing.selectionStart !== outgoing.value.length,
+  });
+  owner.addEventListener("focusin", clearComposerFocusClaim, { capture: true, once: true });
+}
 
 function ComposerFocusContinuity({ claimKeys }: {
   /** Both identity axes of one conversation (stable id and transcript path):
@@ -1938,12 +1949,13 @@ function ComposerFocusContinuity({ claimKeys }: {
   useLayoutEffect(() => {
     const composerField = () => anchorRef.current?.closest("form")?.querySelector("textarea") ?? null;
     const el = composerField();
-    const claim = keys.map((key) => composerFocusClaims.get(key)).find(Boolean);
-    if (el && claim) {
-      for (const key of keys) composerFocusClaims.delete(key);
-      const active = document.activeElement;
-      const focusIsOrphaned = !active || active === document.body || !active.isConnected;
-      if (focusIsOrphaned && nowMs() - claim.at < FOCUS_CLAIM_TTL_MS) {
+    const owner = el?.ownerDocument;
+    const claim = owner && composerFocusClaims.get(owner);
+    if (el && owner && claim && !el.closest("[hidden]") && keys.some(key => claim.keys.includes(key))) {
+      composerFocusClaims.delete(owner);
+      owner.removeEventListener("focusin", clearComposerFocusClaim, true);
+      const active = owner.activeElement;
+      if (!active || active === owner.body || !active.isConnected) {
         el.focus({ preventScroll: true });
         const end = Math.min(claim.end, el.value.length);
         el.setSelectionRange(Math.min(claim.start, end), end, claim.direction);
@@ -1954,21 +1966,7 @@ function ComposerFocusContinuity({ claimKeys }: {
        document — a plain re-render never reaches it, so polls that only update
        data cannot trigger any focus side effect. */
     return () => {
-      const outgoing = composerField();
-      if (!outgoing || document.activeElement !== outgoing) return;
-      const at = nowMs();
-      for (const [key, stale] of composerFocusClaims) {
-        if (at - stale.at >= FOCUS_CLAIM_TTL_MS) composerFocusClaims.delete(key);
-      }
-      const claim: ComposerFocusClaim = {
-        start: outgoing.selectionStart ?? outgoing.value.length,
-        end: outgoing.selectionEnd ?? outgoing.value.length,
-        direction: outgoing.selectionDirection,
-        scrollTop: outgoing.scrollTop,
-        byHand: readingBack(outgoing),
-        at,
-      };
-      for (const key of keys) composerFocusClaims.set(key, claim);
+      rememberComposerFocus(composerField(), keys);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keys is re-derived per render; keysSignature is its value identity
   }, [keysSignature]);
@@ -2146,12 +2144,19 @@ export function ConversationComposer(props: ConversationComposerProps) {
     render because `file` is a fresh snapshot each board poll. */
 function VoiceComposerCardSlot({ cardId, composerProps, primary }: { cardId: string; composerProps: ConversationComposerProps; primary: boolean }) {
   const placeId = useId();
+  const path = composerProps.file.path;
   const publishNode = useCallback(
     (node: HTMLDivElement | null) => {
       if (!node) return undefined;
-      return publishVoiceComposerCardNode(cardId, node, primary, placeId);
+      const release = publishVoiceComposerCardNode(cardId, node, primary, placeId);
+      return () => {
+        // The host unmounts the portal after its slot leaves the document.
+        // Capture the field here while it still has focus and a scroll box.
+        rememberComposerFocus(node.querySelector("textarea[data-composer-field]"), [cardId, path]);
+        release();
+      };
     },
-    [cardId, placeId, primary],
+    [cardId, path, placeId, primary],
   );
   useEffect(() => {
     publishVoiceComposerCardProps(cardId, placeId, {
