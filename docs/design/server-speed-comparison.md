@@ -116,3 +116,48 @@ The backup probe renewed the external success marker. Both large stores skipped 
 copy in all three revised runs. The staggered restart test in `src/lib/state/durability.test.ts`
 also checks the fallback when the external job fails to renew and a receipts backup occupies
 the worker just before the 43-minute threshold.
+
+## Repeat after root, census, backup and feed corrections
+
+On 29 December 2026 from 07:49:49 to 07:53:21 UTC, three pairs ran sequentially
+on the same runner with the fixture and counters above. Main (`d6f4665a5a`) ran
+first in pairs one and three. The revised code (`a509e4d5ab`) ran first in pair
+two. Each job seeded once and gave each path group a fresh state copy.
+
+| Path and revision | Wall ms | Read B | JS allocation B (est.) |
+|---|---|---|---|
+| #4300 main | 558.328, 557.547, 582.975 | 185371276, 185371281, 185371429 | 363608064, 363743232, 363747328 |
+| #4300 revised | 1.078, 1.079, 1.114 | 37133, 37133, 37020 | 32768, 32768, 32768 |
+| #4306 main | 5.472, 5.702, 5.401 | 315, 315, 198 | 557056, 557056, 557056 |
+| #4306 revised | 4.854, 5.16, 4.948 | 315, 315, 198 | 475136, 475136, 458752 |
+| #4306 curation main | 3.659, 3.741, 3.898 | 160, 160, 278 | 311296, 311296, 311296 |
+| #4306 curation revised | 1.403, 1.427, 1.422 | 122, 122, 122 | 49152, 81920, 49152 |
+| #4306 write main | 13.254, 13.103, 13.58 | 152817, 152817, 152818 | 372736, 372736, 372736 |
+| #4306 write revised | 1.451, 1.501, 1.517 | 33840, 33839, 33840 | 0, 0, 0 |
+| #4456 main | 0.987, 1.042, 1.089 | 41120, 41120, 41120 | 1003520, 1003520, 1003520 |
+| #4456 revised | 1.031, 0.966, 1.047 | 41120, 41120, 41120 | 1003520, 1003520, 1003520 |
+| #4456 cold main | 26.238, 26.151, 27.907 | 8593876, 8593991, 8593991 | 28403712, 4775936, 4792320 |
+| #4456 cold revised | 25.745, 26.764, 26.615 | 8593876, 8593991, 8593991 | 4775936, 4759552, 4775936 |
+| #4766 main | 2968.781, 3055.64, 3126.243 | 1210991257, 1210992586, 1210993092 | 1728763904, 1737154560, 1717302272 |
+| #4766 revised | 2692.909, 2773.285, 2833.501 | 1053356745, 1053357636, 1053358527 | 1642317824, 1555484672, 1547382784 |
+| #5106 main | 186.914, 187.364, 197.135 | 2204483, 2204365, 2204493 | 27110400, 27110400, 27110400 |
+| #5106 revised | 146.369, 146.284, 148.773 | 962418, 962531, 962536 | 13136896, 13104128, 13104128 |
+| #5211 main | 1052.035, 1222.316, 1163.106 | 2149304, 2156503, 2153592 | 599794688, 568933376, 532453376 |
+| #5211 revised | 191.396, 190.302, 212.05 | 12216, 12271, 12828 | 135394304, 167514112, 167851008 |
+| #5466 main | 2879.928, 2940.368, 2885.877 | 717916646, 717918336, 717917552 | 4211712, 4227072, 4229120 |
+| #5466 revised | 0.914, 0.983, 0.891 | 341, 341, 341 | 32768, 32768, 32768 |
+
+All revised medians stayed below the corresponding main median plus its range.
+The omitted #4456 change still has identical update read counts. Root selection
+now checks whether the chosen registry position is unique. The ordinary lookup
+read about 37 KB. Duplicate positions use the full view.
+
+The root answers, panel replies, settings, owner counts, eligible hosts, recovered
+sessions and shared task agreed across the six jobs. In the 200-call board sample,
+the highest average CPU time on either revised side was 1.18 ms per call. The
+allocation column measures heap increases between collections. The separate
+256 KiB retained-heap limit remains unconfirmed on both revisions.
+
+The backup rows cover a renewed outside marker. With stale coverage and confirmed
+damage, the restart cases in `src/lib/state/durability.test.ts` instead restore
+the older copy and take a checked replacement on the first pass.
