@@ -144,6 +144,37 @@ test("every opted-in open non-batch PR reaches scope even for inputs omitted by 
   ]) expect(isImageInput(file), file).toBe(true);
 });
 
+test("only the newest overlapping main push and the release reach the Docker publication queue", () => {
+  function run(run_id: number, ref: string, event_name = "push", number?: number) {
+    const github = { run_id, ref, event_name, event: { pull_request: { number } } };
+    const format = (pattern: string, value: number) => pattern.replace("{0}", String(value));
+    const evaluate = (value: string) => value.replace(/\$\{\{\s*(.*?)\s*\}\}/g, (_, expression) =>
+      String(new Function("github", "format", `return (${expression})`)(github, format)));
+    return { run_id, group: evaluate(workflow.concurrency.group),
+      cancel: evaluate(workflow.concurrency["cancel-in-progress"]) === "true",
+      slot: evaluate(workflow.jobs.build.concurrency!.group) };
+  }
+  const main = "refs/heads/main";
+  const pushes = [1, 2, 3].map(id => run(id, main));
+  const tag = run(4, "refs/tags/v1.0.0");
+  const active = new Set<typeof tag>();
+  for (const next of [...pushes, tag]) {
+    if (next.cancel) for (const prior of active) if (prior.group === next.group) active.delete(prior);
+    active.add(next);
+  }
+  for (const order of [pushes, [...pushes].reverse()]) {
+    const queue = [...order, tag].filter(job => active.has(job) && job.slot === tag.slot);
+    expect(queue.map(job => job.run_id)).toEqual([3, 4]);
+  }
+  expect(tag.cancel).toBeFalse();
+  expect(tag.group).not.toBe(run(5, "refs/tags/v1.0.0").group);
+  expect(run(6, main, "workflow_dispatch").group).not.toBe(pushes[0]!.group);
+  const closed = run(7, main, "pull_request", 42);
+  expect(closed.cancel).toBeTrue();
+  expect(closed.group).toBe(run(8, "refs/pull/42/merge", "pull_request", 42).group);
+  expect(closed.group).not.toBe(pushes[0]!.group);
+});
+
 test("workflow gates Docker steps and reserves capacity across different refs", () => {
   const { scope, build } = workflow.jobs;
   expect(scope.if).toBe("github.event_name == 'pull_request' && github.event.pull_request.state == 'open' && contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'merge-batch/')");
@@ -163,8 +194,6 @@ test("workflow gates Docker steps and reserves capacity across different refs", 
     group: "${{ github.event_name == 'push' && 'docker-image-publish-build' || 'docker-image-build' }}",
     "cancel-in-progress": false, queue: "max",
   });
-  expect(workflow.concurrency.group).toBe("docker-image-${{ github.event.pull_request.number && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.run_id }}");
-  expect(workflow.concurrency["cancel-in-progress"]).toBe("${{ github.event_name == 'pull_request' }}");
   expect(workflow.on.push).toEqual({ branches: ["main"], tags: ["v*"] });
   expect(build["timeout-minutes"]).toBe("${{ github.event_name == 'pull_request' && 45 || 360 }}");
   const qemu = build.steps.find(step => step.uses === "docker/setup-qemu-action@v3");

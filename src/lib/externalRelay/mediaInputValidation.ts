@@ -140,9 +140,9 @@ export function validateMediaInput(request: MediaRequest, mode: "strict" | "clai
 }
 
 /** Source message for get_media. A ref shared with either anchor is eager. */
-export function onDemandHistoryMedia(request: MediaRequest): Map<string, string> {
+export function onDemandHistoryMedia(request: MediaRequest, canFetchHistory = false): Map<string, string> {
   const deferred = new Map<string, string>();
-  if (!hasLargeMedia(request)) return deferred;
+  if (!canFetchHistory || request.delivery === "guest" || !hasLargeMedia(request)) return deferred;
   const { conversation, respond_to } = request.input;
   const parent = conversation.find(message => message.id === respond_to)?.reply_to;
   for (const message of conversation) for (const media of message.media ?? []) {

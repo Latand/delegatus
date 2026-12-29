@@ -20,8 +20,10 @@ concurrency:
   # A merged PR's closed event has refs/heads/main as its ref. Reconstruct its
   # pull ref so closure cancels the same group as open/synchronize events,
   # including runs started under the previous workflow, and keeps main separate.
-  group: docker-image-${{ github.event.pull_request.number && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Only the newest main push may queue to publish edge. Each tag and
+  # manual verification retains its own run.
+  group: docker-image-${{ github.event.pull_request.number && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 jobs:
   scope:

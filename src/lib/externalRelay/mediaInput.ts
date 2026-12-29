@@ -229,6 +229,8 @@ export async function writeInboundAgentInput(files: readonly InboundFile[], prom
 }
 export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | "credential">, request: MediaRequest, runDir: string,
   options: { signal: AbortSignal; deadlineAt: number; authorize: () => void; seenMessageIds?: ReadonlySet<string>; now?: () => number; pdfValidation?: { workerEntry?: string; memoryLimitMb?: number }; skipRejected?: boolean;
+    /** The hydrated tool list grants a direct get_media read to this caller. */
+    canFetchHistory?: boolean;
     /** Test seam for the large-media free-space check. */ freeBytes?: (directory: string) => Promise<number>;
     /** Test seam for a download's timer, given its budget in milliseconds. */ timer?: (ms: number) => AbortSignal;
     /** Test seam for the writer of a downloaded original. */ writeStream?: (handle: FileHandle, destination: string) => NodeJS.WritableStream;
@@ -248,7 +250,7 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
     // Videos keep the service's bare media type, so the response must match it.
     const video = isVideoMedia;
     const large = hasLargeMedia(request);
-    const deferred = onDemandHistoryMedia(request);
+    const deferred = onDemandHistoryMedia(request, options.canFetchHistory);
     const totalLimit = maxInputMediaTotalBytes(request.features);
     const mimeOf = (media: (typeof refs)[number]) => anyDocument && media.kind === "document" || video(media)
       ? media.mime_type!.split(";")[0]!.trim().toLowerCase() : media.mime_type!;

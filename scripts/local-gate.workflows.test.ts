@@ -44,13 +44,17 @@ test("every main PR receives the four required checks without an opt-in label or
     expect(job.if ?? "", file).not.toContain("labels");
   }
 });
+const cancellation = (file: string) => file === "docker-image.yml"
+  ? "${{ github.event_name == 'pull_request' || github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
+  : "${{ github.event_name == 'pull_request' }}";
+
 test("non-privacy PR workflows cancel superseded runs in their own PR group", () => {
   for (const file of readdirSync(path.join(root, ".github/workflows")).filter(name => /\.ya?ml$/.test(name))) {
     const { on, concurrency } = read(file);
     // The two trusted privacy workflows change only in privacy-only PRs.
     if (!("pull_request" in on) || file === "privacy-publication.yml" || file === "privacy-tracker-audit.yml") continue;
     expect(concurrency.group, file).toMatch(/github\.(ref|event\.pull_request\.number)/);
-    expect([true, "${{ github.event_name == 'pull_request' }}"], file).toContain(concurrency["cancel-in-progress"]);
+    expect([true, cancellation(file)], file).toContain(concurrency["cancel-in-progress"]);
     if (on.push) expect(concurrency.group, file).toContain("github.run_id");
   }
 });
@@ -60,7 +64,7 @@ test("optional builds require an open labeled PR and keep main and manual runs",
     expect(workflow.on).toHaveProperty("workflow_dispatch");
     expect(workflow.on.push?.branches).toEqual(["main"]);
     expect(workflow.jobs.scope?.if).toContain("github.event.pull_request.state == 'open' && contains(github.event.pull_request.labels.*.name, 'full-ci')");
-    expect(workflow.concurrency["cancel-in-progress"]).toBe("${{ github.event_name == 'pull_request' }}");
+    expect(workflow.concurrency["cancel-in-progress"]).toBe(cancellation(name));
   }
 });
 test("Docker publishing stays on main and tags; PR scope admits image inputs and rejects unrelated paths", () => {

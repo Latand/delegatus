@@ -33,7 +33,7 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
   const seen = new Map(initial.map(media => [media.ref, identityOf(media)]));
   // Keep the identity check for deferred refs. Only charge them and cache
   // a result when get_media actually requests the original.
-  const deferred = onDemandHistoryMedia(request);
+  const deferred = onDemandHistoryMedia(request, options.canFetchHistory);
   const eager = initial.filter(media => !deferred.has(media.ref));
   let toolImages = 0, toolVideos = 0;
   // A counted ref has no entry until attempted. Null marks a download in progress.

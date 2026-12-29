@@ -211,11 +211,13 @@ first. An item above the remaining budget becomes `too_large` on every copy
 of its ref and leaves room for later items. The ten-descriptor limit and
 structural checks still apply to the whole claim.
 
-A history-only video above 20 MiB appears in `<inbound_media>` with its ref,
+When the caller can use a direct `get_media` read, a history-only video
+above 20 MiB appears in `<inbound_media>` with its ref,
 source `message_id`, `readable: false` and reason `large_on_demand`. It uses
 no transfer time or disk reservation at startup. When a permitted `get_media`
 returns that descriptor, the tool downloads it once under the shared byte
-budget. The file still comes from the
+budget. Guest delivery and other turns without that read download the file
+during intake under the same lease and limits. The file still comes from the
 lease-bound `GET /requests/{id}/media/{ref}`, which then answers with the
 owner media fetch's transfer contract: the service reads files above 20 MB
 through TDLib, and while it prepares one it answers

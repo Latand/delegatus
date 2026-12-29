@@ -8,7 +8,7 @@ import { codexAccountsRoot } from "@/lib/accounts/codex";
 import { accountManager } from "@/lib/accounts/manager";
 import { AgentRegistry, closeAgentRegistryForTests, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { readAnswerRecord } from "./answers";
-import { readConversations, releaseConversation, releaseConversationAsync, reserveChainConversation, sweepConversations } from "./conversations";
+import { conversationCodexHome, readConversations, releaseConversation, releaseConversationAsync, reserveChainConversation, sweepConversations } from "./conversations";
 import { requestSchema } from "./protocol";
 import { contextRequest } from "./request.fixture";
 import { runClaimedRequest } from "./runner";
@@ -252,4 +252,96 @@ test("a guest completion cannot replace a successor's binding", async () => {
       requesterKey: "member-one", accountId: outside, state: "running", runningRequestId: "successor",
     });
   } finally { await service.close(); }
+});
+
+for (const mode of ["guest", "owner-only read", "public read"] as const)
+test(`history video intake respects access to get_media (${mode})`, async () => {
+  const fixture = setup(20, 100, preferred);
+  const bytes = 20 * 1024 * 1024 + 1;
+  const clip = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from("ftypisom"), Buffer.alloc(bytes - 12, 7)]);
+  const downloads: string[] = [];
+  const service = await startTestRelay(req => {
+    if (req.url?.includes("/media/")) {
+      downloads.push(req.url.split("/").at(-1)!);
+      return { raw: clip, headers: { "content-type": "video/mp4", "content-length": String(bytes) } };
+    }
+    return { body: { status: "accepted", duplicate: false } };
+  });
+  try {
+    const guest = mode === "guest";
+    const input = turn("next", "member-one", null, guest);
+    input.features = ["requester_context", "relay_media_in", "relay_media_video", "relay_media_large"];
+    if (!guest) {
+      input.features.push("relay_history_media");
+      input.input.tools = [{ name: "get_media", summary: "Read a message attachment", mode: "direct", effect: "read",
+        ...(mode === "owner-only read" ? { audience: "owner" as const } : {}),
+        parameters: { type: "object", properties: { message_id: { type: "string" } } } }];
+    }
+    input.input.conversation.unshift({ ...turn("history", "member-one").input.conversation[0]!,
+      media: [{ ref: "history_clip", kind: "video", availability: "ready", mime_type: "video/mp4",
+        byte_size: bytes, expires_at: new Date(now + 600_000).toISOString() }] });
+    const completion = await runClaimedRequest(pairing(service.origin), input, undefined, { leaseWorker: false, command: fixture.command, timeoutMs: 2_000 });
+    expect(completion?.outcome).toBe("answered");
+    const deferred = mode === "public read";
+    expect(downloads).toEqual(deferred ? [] : ["history_clip"]);
+    const launch = fixture.launches()[0]!;
+    expect(launch.args.includes("--ephemeral")).toBe(guest);
+    expect(launch.prompt).toContain(deferred ? "large_on_demand" : "local_path");
+  } finally { await service.close(); }
+});
+
+for (const state of ["missing", "cleared", "resumable", "lost before fallback"] as const)
+test(`a guest chain projects the prior photo for its actual session (${state})`, async () => {
+  const fallback = state === "lost before fallback";
+  const fixture = setup(20, 20, fallback ? spare : preferred);
+  const jpeg = await (await import("sharp")).default({
+    create: { width: 2, height: 2, channels: 3, background: "red" },
+  }).jpeg().toBuffer();
+  const downloads: string[] = [];
+  const service = await startTestRelay(req => {
+    if (req.url?.includes("/media/")) {
+      downloads.push(req.url.split("/").at(-1)!);
+      return { raw: jpeg, headers: { "content-type": "image/jpeg", "content-length": String(jpeg.length) } };
+    }
+    return { body: { status: "accepted", duplicate: false } };
+  });
+  const original = accountManager.resolveHeadlessSpawn;
+  const select = spyOn(accountManager, "resolveHeadlessSpawn");
+  try {
+    const relay = pairing(service.origin);
+    const prior = turn("root", "member-one");
+    const chain = reserveChainConversation(relay, relay.targets[0]!, prior, "member")!;
+    releaseConversation(chain.id, { accountId: preferred, sessionId: state === "cleared" ? null : sessionId, seen: ["root"] });
+    const transcript = path.join(conversationCodexHome(chain), "sessions", `rollout-fixture-${sessionId}.jsonl`);
+    if (state === "resumable" || fallback) {
+      fs.mkdirSync(path.dirname(transcript), { recursive: true });
+      fs.writeFileSync(transcript, "fixture");
+    }
+    let checks = 0;
+    select.mockImplementation((...args) => {
+      if (fallback && readConversations().some(row => row.runningRequestId === "next") && ++checks === 3) {
+        fs.unlinkSync(transcript);
+        fixture.registry.recordQuotaObservation(observation(preferred, 100, 0));
+      }
+      return original(...args);
+    });
+    const input = turn("next", "member-one", "root");
+    input.features = ["requester_context", "relay_media_in"];
+    input.input.conversation.unshift({ ...prior.input.conversation[0]!,
+      media: [{ ref: "prior_photo", kind: "photo", availability: "ready", mime_type: "image/jpeg",
+        byte_size: jpeg.length, expires_at: new Date(now + 60_000).toISOString() }] });
+    const completion = await runClaimedRequest(relay, input, undefined, { leaseWorker: false, command: fixture.command, timeoutMs: 2_000 });
+    expect(completion?.outcome).toBe("answered");
+    expect(fixture.launches()).toHaveLength(1);
+    const launch = fixture.launches()[0]!;
+    expect(launch.account).toBe(fallback ? spare : preferred);
+    const resume = state === "resumable";
+    expect(launch.args.includes("resume")).toBe(resume);
+    expect(launch.prompt.includes('"id":"root"')).toBe(!resume);
+    expect(downloads).toEqual(resume ? [] : ["prior_photo"]);
+    expect(launch.args.includes("--image")).toBe(!resume);
+    expect(readConversations().find(row => row.id === chain.id)).toMatchObject({
+      state: "idle", accountId: launch.account, seen: ["root", "next"],
+    });
+  } finally { select.mockRestore(); await service.close(); }
 });

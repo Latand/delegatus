@@ -136,7 +136,9 @@ chat.
   with the addressed message, then its direct parent, then history from newest
   to oldest. A file that exceeds the remaining budget stays visible with
   `readable: false` and reason `too_large`. Smaller files can still fit.
-- History above 20 MiB waits for an explicit `get_media` call. The agent sees
+- When the requester has a direct `get_media` read, history above 20 MiB
+  waits for that call. Other turns, including guest delivery, fetch eligible
+  videos during intake. For deferred videos the agent sees
   `ref`, `message_id` and reason `large_on_demand` before any transfer. Return
   the same descriptor for that message through the tool, including the original
   `expires_at`. A changed expiry for the same ref fails the identity check.

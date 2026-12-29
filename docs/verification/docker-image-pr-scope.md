@@ -59,6 +59,8 @@ PR and manual verification share the `docker-image-build` slot. Manual runs
 verify both architectures without publishing. Main and release pushes share
 the separate `docker-image-publish-build` slot. Both queues use `queue: max`.
 A new PR revision, label removal or closure cancels the previous PR run.
+Each new main push cancels the previous main run, including a queued edge build.
+Tag pushes and manual runs keep separate workflow groups.
 The timeout is 45 minutes for PR builds and 360 minutes for other builds.
 
 Thus Docker builds cannot consume all five observed runner slots. Short scope

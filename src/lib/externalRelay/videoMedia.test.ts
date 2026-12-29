@@ -144,6 +144,8 @@ async function ownerRun(videoType = "video/mp4", options: { large?: boolean; cli
   const extra = options.large ? [RELAY_MEDIA_LARGE] : [];
   const raw = recordedClaim({ photoBytes: jpeg.length, videoBytes: clip.length, features: [...RECORDED_MEDIA_FEATURES, RELAY_MEDIA_VIDEO, ...extra] });
   const downloads: string[] = [];
+  if (options.large) raw.input.tools = [{ name: "get_media", summary: "Read a message attachment", mode: "direct",
+    effect: "read", parameters: { type: "object", properties: { message_id: { type: "string" } } } }];
   options.configure?.(raw);
   let preparing = options.preparing ?? 0;
   const server = await startTestRelay(req => {
@@ -607,7 +609,7 @@ test("large history uses no startup transfer budget and get_media downloads the 
   });
   const relay = paired(server.origin);
   const options = { signal: new AbortController().signal, deadlineAt: now + 600_000, now: () => now, authorize: () => {},
-    freeBytes: async () => Number.MAX_SAFE_INTEGER, timer: (ms: number) => { timers.push(ms); return AbortSignal.timeout(ms); } };
+    canFetchHistory: true, freeBytes: async () => Number.MAX_SAFE_INTEGER, timer: (ms: number) => { timers.push(ms); return AbortSignal.timeout(ms); } };
   try {
     const prepared = await prepareInboundMedia(relay, request, directory, { ...options, skipRejected: true });
     expect(timers).toEqual([30_000]);
