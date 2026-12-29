@@ -1636,6 +1636,8 @@ export async function runSeatTickCheck(project: string, dependencies: SeatTickCo
   return runSeatTickCheckWithJournal(project, { ...dependencies, policy }, journal);
 }
 
+type SeatTickCheckDependencies = SeatTickControllerDependencies & { trafficCurrent: () => boolean };
+
 type SweepPreparation = { recovered?: SeatTickSources["prepareRead"] };
 type SweepAttempt = {
   preparation: SweepPreparation;
@@ -1713,6 +1715,15 @@ async function runSeatTickCheckWithJournal(
   } });
   const scoped = work.ports({ ...dependencies, policy,
     sources,
+    // Transport and spawn admission run synchronously. Inspect the live
+    // answer before work.ports wraps even a fulfilled promise in a new wait.
+    trafficCurrent: () => {
+      const owns = (dependencies.ownsTraffic ?? releaseOwnsTraffic)();
+      if (typeof owns === "boolean") return owns;
+      if (Bun.peek.status(owns) === "fulfilled") return Bun.peek(owns) === true;
+      void owns.catch(() => {});
+      return false;
+    },
     readState: dependencies.readState ?? readSeatTickState,
     writeState: dependencies.writeState ?? writeSeatTickState,
     ensureCard: dependencies.ensureCard ?? ensureSeatTickCard,
@@ -1818,7 +1829,7 @@ async function runSeatTickCheckWithJournal(
  */
 async function runSeatTickAttempt(
   project: string,
-  dependencies: SeatTickControllerDependencies,
+  dependencies: SeatTickCheckDependencies,
   sweep?: SweepAttempt,
 ): Promise<SeatTickRunRecord | null> {
   const policy = dependencies.policy === undefined ? seatTickPolicy() : dependencies.policy;
@@ -2012,7 +2023,7 @@ function enabledSeat(project: string, sources: SeatTickSources): boolean {
 async function check(
   canonical: string,
   policy: SeatTickPolicy,
-  dependencies: SeatTickControllerDependencies,
+  dependencies: SeatTickCheckDependencies,
   appendRecord: typeof appendSeatTickRecord,
   sweep?: SweepAttempt,
 ): Promise<SeatTickRunRecord | null> {
@@ -2549,15 +2560,7 @@ async function check(
     return { epoch: pending.seatEpoch, late: !Number.isFinite(deadline) || sources.now() >= deadline };
   };
   const successorLaunching = () => successorLaunch()?.late === false;
-  // Delivery and maintenance can wait again after sweep admission. Their
-  // final guards are synchronous, so a pending probe cannot authorize work.
-  const trafficCurrent = () => {
-    assertSeatTickWork();
-    const owns = (dependencies.ownsTraffic ?? releaseOwnsTraffic)();
-    if (typeof owns === "boolean") return owns;
-    void owns.catch(() => {});
-    return false;
-  };
+  const { trafficCurrent } = dependencies;
   const deliverWake: typeof deliverConversationMessage = async message => {
     const dispatchState = readState(canonical);
     const caller = dispatchCall.getStore();
@@ -2692,6 +2695,16 @@ async function check(
   let responseHeld = false;
   let responseDetail: string | undefined;
   const responseGuard = (wake: SeatTickOutstandingWake) => {
+    if (!wake.commit.urgentLegatus) {
+      const now = sources.now();
+      const settings = effectiveSeatTickSettings(sources.settings(canonical), now, SEAT_TICK_WAKE_INTERVAL_MS);
+      if (!settings.enabled) {
+        const { reasons, autonomySummaryFor } = wake.commit;
+        const owedReport = reasons.length === 1 && reasons[0] === "autonomy-ended" && autonomySummaryFor
+          && pendingAutonomyReports(settings, now)[0]?.startedAt === autonomySummaryFor;
+        if (!owedReport) throw new DeliveryAdmissionRefusedError("seat-tick-paused");
+      }
+    }
     const state = readState(canonical);
     if (sources.wakeResponse && state.wakeResponse && !wake.commit.urgentLegatus)
       throw new DeliveryAdmissionRefusedError("wake-response-pending");

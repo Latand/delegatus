@@ -598,3 +598,40 @@ test("a submitted receipt reconciles outside the window before its binding check
   expect(readMaintenanceRun(run.runId)!.state).toBe("succeeded");
   expect(h.bodies).toHaveLength(0);
 });
+
+test("maintenance fences new and recovered spawn admission and settles an admitted receipt after demotion", async () => {
+  let owns = true, admit = false;
+  const attempts: unknown[] = [], admitted: unknown[] = [];
+  const current = () => owns;
+  const h = harness(true, { launch: async (body, authorize) => {
+    attempts.push(body.clientAttemptId);
+    await Promise.resolve();
+    owns = admit;
+    try { authorize?.(); }
+    catch (error) {
+      if (attempts.length === 1) throw error;
+      return { status: 500, body: { error: "authorization refused" } };
+    }
+    admitted.push(body.clientAttemptId);
+    const receipt = { launchId: "fixture-launch", conversationId: "conversation_fixture_worker" };
+    h.registry.spawnReceiptForClientAttempt = key => key === body.clientAttemptId ? receipt as never : null;
+    owns = false;
+    authorize?.();
+    return { status: 202, body: receipt };
+  } });
+  await h.controller.launchIfDue({ ...input(), sweepIsCurrent: current });
+  const id = h.run().runId;
+  expect(admitted).toEqual([]);
+  owns = true;
+  await h.controller.reconcile(PROJECT, current);
+  expect(admitted).toEqual([]);
+  owns = admit = true;
+  await h.controller.reconcile(PROJECT, current);
+  expect(attempts).toEqual([id, id, id]);
+  expect(admitted).toEqual([id]);
+  expect(h.run()).toMatchObject({ state: "running", launchId: "fixture-launch" });
+  h.observe({ state: "ended", finalText: "Verdict: pass" });
+  await h.controller.reconcile(PROJECT, current);
+  expect(readMaintenanceRun(id)?.state).toBe("succeeded");
+  expect(admitted).toEqual([id]);
+});

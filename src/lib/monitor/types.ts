@@ -1307,7 +1307,8 @@ export interface SeatTickProjectState {
   telegramFailuresShown?: SeatTickTelegramFailureShown[];
   /** Problem versions whose delivered credit awaits the asynchronous memory read. */
   memoryProblemCreditOwed?: { shown: string[]; recipient: { conversationId: string; seatEpoch: number } | null };
-  accounting?: { filename: string; revision: number; gap: string | null };
+  /** A gather may seal eventsThrough in memory before publishing this revision. */
+  accounting?: { filename: string; revision: number; gap: string | null; durableEventsThrough?: number | null };
   seatEpoch: number | null;
   lastCheckAt: string | null;
   /** Last finished lane examined for local ancestry, persisted across checks. */

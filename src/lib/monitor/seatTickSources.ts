@@ -3758,8 +3758,10 @@ async function gatherSeatTickInputWork(
   const canonical = seatProjectResolver()(project);
   const accounting = state.accounting
     ? guardedSeatTickPort(new SeatTickAccounting(state.accounting.filename, canonical), "accounting.sources") : undefined;
-  // A previous observation may carry a journal seal that has never been written.
-  const openingCursor = accounting?.readState().eventsThrough;
+  // Use the cursor belonging to the supplied revision. Upkeep may already
+  // have moved the durable row, and a carried first-read seal can hide null.
+  const openingCursor = state.accounting?.durableEventsThrough === undefined
+    ? state.eventsThrough : state.accounting.durableEventsThrough;
   await sources.prepareRead?.();
   const now = sources.now();
   const settings = effectiveSeatTickSettings(sources.settings(canonical), now, SEAT_TICK_WAKE_INTERVAL_MS);
@@ -3979,7 +3981,8 @@ async function gatherSeatTickInputWork(
        is what attempted the read, so the gather is what records what became of
        it, and the decision reads that row to know whether this is the outage
        worth putting on the board. */
-    state: { ...state, announcedLanes, eventsThrough: cursor, pullRequestGap, localFinishedLaneCursor: localScanCursor, childrenGap, harvestedChildren },
+    state: { ...state, announcedLanes, eventsThrough: cursor, pullRequestGap, localFinishedLaneCursor: localScanCursor, childrenGap, harvestedChildren,
+      ...(state.accounting && cursor !== openingCursor ? { accounting: { ...state.accounting, durableEventsThrough: openingCursor } } : {}) },
     policy,
     settings,
     ...await (async () => {

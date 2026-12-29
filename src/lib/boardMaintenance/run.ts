@@ -47,7 +47,7 @@ export interface MaintenanceObservation {
 }
 export interface BoardMaintenancePorts {
   sources: SeatTickSources;
-  launch?: (body: Record<string, unknown>) => Promise<ReportSpawnResult>;
+  launch?: (body: Record<string, unknown>, authorize?: () => void) => Promise<ReportSpawnResult>;
   observe?: (run: MaintenanceRun) => Promise<MaintenanceObservation>;
   evidence?: (project: string, now: number, repoDir: string | null) => Promise<TaskWorkEvidence[]>;
   /** Replaces what the stuck-lane triage reads and does (`triage.ts`). */
@@ -248,11 +248,24 @@ async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts, swee
   if (!run.launchedAt || run.admissionDeferred) {
     run = patchMaintenanceRun(run.runId, { launchedAt: new Date(ports.sources.now()).toISOString(), admissionDeferred: false })!;
   }
+  // Spawn calls this again under the reservation lock. A receipt already
+  // bound to this attempt keeps its launch and settlement across succession.
+  let replaced = false;
+  const authorize = () => {
+    if (!sweepIsCurrent || ports.sources.registry().spawnReceiptForClientAttempt(run.clientAttemptId) || sweepIsCurrent()) return;
+    replaced = true;
+    throw new Error("maintenance: viewer release replaced");
+  };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const response = await Promise.race([
-    (ports.launch ?? launchMaintenanceConversation)(run.launchBody!),
+    (ports.launch ?? launchMaintenanceConversation)(run.launchBody!, authorize),
     new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), ports.launchTimeoutMs ?? MAINTENANCE_LAUNCH_TIMEOUT_MS); }),
-  ]).finally(() => { if (timer) clearTimeout(timer); });
+  ]).catch(error => {
+    if (!replaced) throw error;
+    return null;
+  }).finally(() => { if (timer) clearTimeout(timer); });
+  // The spawn handler can translate authorization errors to HTTP failures.
+  if (replaced) return "maintenance: viewer release replaced";
   if (!response) return "maintenance: launch pending";
   if (response.body.code === "AUTO_UPDATE_DRAIN") {
     patchMaintenanceRun(run.runId, { admissionDeferred: true });

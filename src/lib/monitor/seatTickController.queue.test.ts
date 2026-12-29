@@ -1,4 +1,4 @@
-import { expect, test, runSeatTickCheck, harness, defaultSeatTickSettings, offSettings, NOW, PROJECT, OPEN_LANE, OVERDUE, RECENT, reconcileSeatTick, startSeatTick, stopSeatTick, DEFAULT_SEAT_TICK_POLICY, spawn, AgentRegistry, path, SANDBOX, CONVERSATION, SUCCESSOR } from "./seatTickController.fixture";
+import { expect, test, runSeatTickCheck, harness, defaultSeatTickSettings, offSettings, NOW, PROJECT, OPEN_LANE, OVERDUE, outstandingWake, RECENT, reconcileSeatTick, startSeatTick, stopSeatTick, DEFAULT_SEAT_TICK_POLICY, spawn, AgentRegistry, path, SANDBOX, CONVERSATION, SUCCESSOR } from "./seatTickController.fixture";
 import { setSystemTime } from "bun:test";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { sendReceiptFor } from "@/lib/runtime/sendSettlement";
@@ -824,4 +824,64 @@ test("demotion at final admission fences both delivery guards and maintenance su
   expect(launches).toBe(1);
   const { maintenanceRuns } = await import("@/lib/boardMaintenance/store");
   expect(maintenanceRuns(PROJECT)[0]?.launchId).toBe("fixture-run");
+});
+
+test("a quiet sweep retries a durable cursor advance during upkeep before collection", async () => {
+  const rig = harness({ state: { ...RECENT, eventsThrough: 5 }, turn: "busy" });
+  const read = () => rig.deps.readState!(PROJECT);
+  let attempts = 0;
+  await reconcileSeatTick({ ...rig.deps, ...sweepPorts, maintenance: {
+    reconcile: async () => {
+      if (++attempts === 1) rig.deps.writeState!(PROJECT, { ...read(), eventsThrough: 13 });
+      return null;
+    },
+    launchIfDue: async () => null,
+  } }, [PROJECT]);
+  expect(read().eventsThrough).toBe(13);
+  expect(attempts).toBe(2);
+  expect(rig.sent).toHaveLength(0);
+});
+
+for (const replay of [false, true]) test(`a pause at transport fences both ordinary wake guards, replay=${replay}`, async () => {
+  const prepared = outstandingWake({ operationId: null, text: "prepared", preparedAt: new Date(NOW - 60_000).toISOString() });
+  const refused: string[] = [];
+  const rig = harness({ state: { ...OVERDUE, outstandingWake: replay ? prepared : null },
+    pipelines: OPEN_LANE, wakeState: "absent", deliverWith: async message => {
+      await turn();
+      rig.deps.sources!.settings = () => offSettings();
+      for (const guard of [message.admissionGuard, message.recoveryAuthorityGuard]) {
+        try { guard!(); } catch (error) { refused.push((error as { code: string }).code); }
+      }
+      return { ok: false, outcome: "failed", admission: "refused", status: 409, error: "paused" };
+    } });
+  await reconcileSeatTick({ ...rig.deps, ...sweepPorts }, [PROJECT]);
+  expect(rig.sent).toHaveLength(1);
+  if (replay) expect(rig.sent[0]!.clientMessageId).toBe(prepared.clientMessageId);
+  expect(refused).toEqual(["seat-tick-paused", "seat-tick-paused"]);
+  expect(rig.deps.readState!(PROJECT).lastWakeAt).toBe(OVERDUE.lastWakeAt);
+});
+
+for (const answer of ["approve", "deny", "pending", "reject"] as const) test(`async traffic ownership at final admission: ${answer}`, async () => {
+  let atGuard = false, admitted = 0;
+  const ownsTraffic = async () => {
+    if (!atGuard) return admitted === 0;
+    if (answer === "reject") throw new Error("traffic unavailable");
+    if (answer === "pending") await turn();
+    return answer === "approve";
+  };
+  const rig = harness({ state: OVERDUE, pipelines: OPEN_LANE, deliverWith: async message => {
+    await turn();
+    atGuard = true;
+    try {
+      message.admissionGuard!();
+      message.recoveryAuthorityGuard!();
+      admitted++;
+    } finally { atGuard = false; }
+    rig.deps.sources!.settings = () => offSettings();
+    return { ok: true, target: "structured", outcome: "delivered", structured: true };
+  } });
+  await reconcileSeatTick({ ...rig.deps, ...sweepPorts, ownsTraffic }, [PROJECT]);
+  expect(rig.sent).toHaveLength(1);
+  expect(admitted).toBe(answer === "approve" ? 1 : 0);
+  expect(rig.deps.readState!(PROJECT).lastWakeAt).toBe(answer === "approve" ? new Date(NOW).toISOString() : OVERDUE.lastWakeAt);
 });
