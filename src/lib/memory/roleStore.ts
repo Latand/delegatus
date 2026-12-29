@@ -12,7 +12,7 @@ import { staticSensitiveClasses } from "@/lib/privacy/staticDetectors";
 import { canonicalProject, projectAliasKeys, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 import { waitForStateLock } from "@/lib/state/lockWait";
-import { effectiveCurationSetting, readSeatTickSettings, seatTickSettingsPath } from "@/lib/monitor/seatTickSettings";
+import { readSeatTickCurationSetting, seatTickSettingsPath } from "@/lib/monitor/seatTickSettings";
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized, stateDatabaseSignature, StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 
 import { appendRule as appendWithPolicy, archivedRule, isPrinciple, isRuleParent, lessonPatternSource, retainRules as retainWithPolicy, leavingOrder, mergedDecisionProvenance, withDecisionAncestry, operatorAccepted, pendingCorrection, sameRule, scopeChars } from "./roleConsolidate";
@@ -961,7 +961,7 @@ function projectViewContext(project: string, now: number, allowCachedView = true
     const memoryRevision = roleMemoryCollection()?.revision();
     const ruleInputs = `${databaseFileIdentity(file)}:${enabled}:${selector}:${swarmRulesEnabled()}:${JSON.stringify(projectAliasSnapshot().aliases)}`;
     const other = curatorScope === undefined
-      ? `${ruleInputs}:${curationRevision()}:${JSON.stringify(effectiveCurationSetting(readSeatTickSettings(canonical)))}` : ruleInputs;
+      ? `${ruleInputs}:${curationRevision()}:${JSON.stringify(readSeatTickCurationSetting(canonical))}` : ruleInputs;
     return { memoryRevision, other, stamp: `${other}|memory:${memoryRevision}` };
   };
   const revision = version().stamp;

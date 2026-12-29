@@ -14,6 +14,7 @@ import { ROTATION_THRESHOLD_FRACTION } from "@/lib/orchestrator/contextPolicy";
 import { applyLineEdits, type LineEdits, type LineTarget } from "@/lib/lineEdits";
 import type { Database } from "bun:sqlite";
 import { legacyDatabasePath, type LegacyImportHooks, type LegacyImportOutcome } from "@/lib/state/legacyImport";
+import { readStateImport, stateEvidenceVersion } from "@/lib/state/sqliteStateStore";
 import { LegacyDocumentStore } from "@/lib/state/legacyDocumentStore";
 
 import { seatMayInheritInstruction, hasUnknownAuthor, previewSeatTickInstructions, seatTickInstructionLines, type SeatNoteRemoval, type SeatTickInstructionLine } from "./seatTickInstructions";
@@ -588,6 +589,30 @@ function maintenanceEnabled(setting: SeatTickSettings["maintenance"]): boolean {
 export function effectiveCurationSetting(settings: Pick<SeatTickSettings, "curation">) {
   const intervalHours = settings.curation?.intervalHours ?? 6;
   return { enabled: settings.curation?.enabled ?? true, intervalHours, intervalMs: intervalHours * 3_600_000 };
+}
+
+// Curation status and rule selection repeatedly ask about the same project.
+// Keep only its three scalar values. A commit (even raw SQL), file swap or
+// evidence reader change invalidates them. Legacy files are never cached.
+let lastCuration: { version: string; project: string; setting: ReturnType<typeof effectiveCurationSetting> } | undefined;
+
+export function readSeatTickCurationSetting(project: string, filePath = seatTickSettingsPath()) {
+  const database = legacyDatabasePath(filePath);
+  const witness = () => {
+    try { return stateEvidenceVersion(database); }
+    catch { return "missing"; }
+  };
+  const version = witness();
+  if (lastCuration?.project === project && lastCuration.version === version) return { ...lastCuration.setting };
+  const setting = effectiveCurationSetting(readSeatTickSettings(project, filePath));
+  if (version !== "missing" && typeof setting.enabled === "boolean" && typeof setting.intervalHours === "number") {
+    try {
+      if (readStateImport(database, "seat_tick_settings") && witness() === version) {
+        lastCuration = { version, project, setting: { ...setting } };
+      }
+    } catch { /* Optional evidence. The regular reader already supplied the answer. */ }
+  }
+  return setting;
 }
 
 /**

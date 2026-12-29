@@ -15,6 +15,7 @@ import {
   defaultSeatTickSettings,
   effectiveSeatTickSettings,
   importLegacySeatTickSettings,
+  readSeatTickCurationSetting,
   readSeatTickSettings,
   readSeatTickSettingsFile,
   readTurboSettings,
@@ -389,4 +390,30 @@ test("single-project edits avoid collection snapshots and identical writes prese
   expect(() => changeSeatTickSettings("repo-alpha", { enabled: true },
     { at: "2026-10-01T10:00:00.000Z", actor: OPERATOR }, file, () => { throw new Error("rollback"); })).toThrow("rollback");
   expect(readSeatTickSettings("repo-alpha", file).enabled).toBe(false);
+});
+
+test("curation reuses the last project until a raw commit, returning independent settings", () => {
+  writeSeatTickSettings(QUIET.project, QUIET);
+  const read = () => readSeatTickCurationSetting(QUIET.project);
+  const held = read();
+  held.enabled = false;
+  const original = SqliteStateCollection.prototype.get;
+  const get = spyOn(SqliteStateCollection.prototype, "get");
+  const peer = new Database(db());
+  try {
+    expect(read()).toEqual({ enabled: true, intervalHours: 6, intervalMs: 21_600_000 });
+    expect(get).not.toHaveBeenCalled();
+    peer.query(`UPDATE state_rows SET value_json = json_set(value_json, '$.value.curation', json(?))
+      WHERE collection = 'seat_tick_settings' AND row_key = ?`)
+      .run(JSON.stringify({ enabled: false, intervalHours: 2 }), `p:${QUIET.project}`);
+    expect(read()).toEqual({ enabled: false, intervalHours: 2, intervalMs: 7_200_000 });
+    expect(readSeatTickCurationSetting("other").enabled).toBe(true);
+    get.mockImplementationOnce(function (this: SqliteStateCollection<unknown>, key) {
+      const row = original.call(this, key);
+      peer.query("UPDATE state_rows SET value_json = json_remove(value_json, '$.value.curation') WHERE collection = 'seat_tick_settings' AND row_key = ?").run(key);
+      return row;
+    });
+    expect(read().enabled).toBe(false);
+    expect(read().enabled).toBe(true);
+  } finally { get.mockRestore(); peer.close(); }
 });

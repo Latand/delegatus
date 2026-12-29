@@ -1,7 +1,7 @@
 import { yieldToRuntime } from "@/lib/cooperative";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
 import { deepFreeze } from "@/lib/deepFreeze";
-import { effectiveCurationSetting, readSeatTickSettings } from "@/lib/monitor/seatTickSettings";
+import { effectiveCurationSetting, readSeatTickCurationSetting } from "@/lib/monitor/seatTickSettings";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { statePath } from "@/lib/configDir";
@@ -386,7 +386,7 @@ type NextAtRead = { answer: Promise<string | null>; controller: AbortController;
 const MAX_NEXT_READS = 32;
 const nextReads: Map<string, NextAtRead> = shared.__llvCurationNextReads ??= new Map();
 const summaries = shared.__llvCurationSummaries ??= new MeasuredCache("summaries", "memory/curation/store");
-function* curationStatusSteps(project: string, now = Date.now(), setting = effectiveCurationSetting(readSeatTickSettings(canonicalProject(project))), scopeRows?: readonly RoleMemoryScopeRow[], cacheSummary = true, fence?: CurationReadFence) {
+function* curationStatusSteps(project: string, now = Date.now(), setting = readSeatTickCurationSetting(canonicalProject(project)), scopeRows?: readonly RoleMemoryScopeRow[], cacheSummary = true, fence?: CurationReadFence) {
   const collection = roleMemoryCollection();
   const key = `${statePath("state.sqlite")}:${canonicalProject(project)}`;
   const sourceVersion = curationReadVersion();
@@ -573,7 +573,7 @@ function finishRead<T>(steps: Generator<null | undefined, T>, check?: () => void
   }
   finally { steps.return(undefined as never); }
 }
-export function curationStatus(project: string, now = Date.now(), setting = effectiveCurationSetting(readSeatTickSettings(canonicalProject(project))), scopeRows?: readonly RoleMemoryScopeRow[], cacheSummary = true) {
+export function curationStatus(project: string, now = Date.now(), setting = readSeatTickCurationSetting(canonicalProject(project)), scopeRows?: readonly RoleMemoryScopeRow[], cacheSummary = true) {
   return withViewerOperation("memory.curation-status", () => {
     for (let attempt = 0; attempt < 3; attempt++) {
       const fence = new CurationReadFence(), version = statusReadVersion();
@@ -587,7 +587,7 @@ export function curationStatus(project: string, now = Date.now(), setting = effe
 /** Serving reads yield in labelled slices. Every caller owns its iterator and
  * cancellation. Only relevant changes restart work; unrelated commits trigger
  * bounded dependency validation. One deadline covers work and validation. */
-export async function curationStatusCooperatively(project: string, now = Date.now(), setting = effectiveCurationSetting(readSeatTickSettings(canonicalProject(project))), signal?: AbortSignal) {
+export async function curationStatusCooperatively(project: string, now = Date.now(), setting = readSeatTickCurationSetting(canonicalProject(project)), signal?: AbortSignal) {
   return curationReadCooperatively(fence => curationStatusSteps(project, now, setting, undefined, true, fence), signal);
 }
 /** The time of the next pass, for the rules window. It is an estimate the
@@ -601,7 +601,7 @@ export async function curationStatusCooperatively(project: string, now = Date.no
 export async function curationNextAt(project: string, signal?: AbortSignal): Promise<string | null> {
   signal?.throwIfAborted();
   const family = projectAliasKeys(project), canonical = family[0]!;
-  const setting = effectiveCurationSetting(readSeatTickSettings(canonical));
+  const setting = readSeatTickCurationSetting(canonical);
   // The setting is an input of the answer, so a changed one is not answered from before.
   const key = JSON.stringify([statePath("state.sqlite"), family, setting]);
   let entry = nextReads.get(key);
@@ -732,7 +732,7 @@ export function claimedDecisionCopy(pass: CuratorPass, copy: string, source?: Ro
 export function claimPass(input: { project: string; repoDir: string | null; now: number; setting?: ReturnType<typeof effectiveCurationSetting>; importOnly?: boolean }): CuratorPass | null {
   const project = canonicalProject(input.project);
   const prior = projectRow(project);
-  const setting = input.setting ?? effectiveCurationSetting(readSeatTickSettings(project));
+  const setting = input.setting ?? readSeatTickCurationSetting(project);
   const status = curationStatus(project, input.now, setting);
   if (!status.due) return null;
   const importBatch = selectImportBatch(project);
