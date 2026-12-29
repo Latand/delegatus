@@ -63,9 +63,16 @@ for (const engine of ["codex", "claude"] as const) {
       tool = captureProcessIdentity(Number(String(ready).trim()));
       expect(processIdentityMayRun(tool)).toBeTrue();
       const waiter = tool;
-      const blocked = () => fs.readFileSync(`/proc/${waiter.pid}/stat`, "utf8").includes("(flock) S");
+      // A sandboxed flock can sleep during startup before it tries the lock.
+      // Wait for this tool to appear behind the peer on the fixture inode.
+      const inode = fs.statSync(path.join(directory, "queue.lock")).ino;
+      const blocked = () => fs.readFileSync("/proc/locks", "utf8").split("\n").some(line => {
+        const [, arrow, kind, , , pid, file] = line.split(/\s+/);
+        return arrow === "->" && kind === "FLOCK" && pid === String(waiter.pid) && file?.endsWith(`:${inode}`);
+      });
       for (let i = 0; i < 100 && !blocked(); i++) await Bun.sleep(10);
       expect(blocked()).toBeTrue();
+      expect(fs.readFileSync(`/proc/${waiter.pid}/stat`, "utf8")).toContain("(flock) S");
       if (exited) {
         await stopFixtureIdentity(identity);
         expect(processIdentityMayRun(waiter)).toBeTrue();
