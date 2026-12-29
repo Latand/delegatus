@@ -3342,6 +3342,26 @@ for (const explicitReply of [false, true])
   } finally { accessor.mockRestore(); await server.close(); fs.rmSync(filename, { force: true }); }
 });
 
+function ownerExecutionTimer(enabled: boolean) {
+  // Exercise an admitted turn. A short real timer can instead expire while
+  // attribution still holds the ledger and force asynchronous stop recording.
+  const hardCapMs = 37_123;
+  const timers = enabled ? spyOn(globalThis, "setTimeout") : undefined;
+  let expired = false;
+  return {
+    timeoutMs: enabled ? hardCapMs : 4000,
+    expireAfterAdmission() {
+      if (!timers || expired) return;
+      const timer = timers.mock.calls.findLast(([, delay]) => delay === hardCapMs);
+      if (!timer || typeof timer[0] !== "function") throw Error("missing execution timer");
+      expired = true;
+      timer[0]();
+    },
+    expired: () => expired,
+    restore: () => timers?.mockRestore(),
+  };
+}
+
 for (const scenario of ["answer", "owner_tools", "lease_lost", "hard_cap", "invalid_request"] as const)
   test(`owner tier runner: ${scenario}`, async () => {
     const { contextRequest } = await import("./request.fixture");
@@ -3365,22 +3385,25 @@ for (const scenario of ["answer", "owner_tools", "lease_lost", "hard_cap", "inva
     const request = { ...contextRequest, liveness: { ...contextRequest.liveness, heartbeat_interval_s: 2 }, request_id: id, chat: { key: "owner-group" }, owner_delivery: { chat_id: -1000000000101, reply_to_message_id: 51, message_thread_id: null },
       input: { ...contextRequest.input, ...(scenario === "owner_tools" ? { tools: ownerRequest().input.tools } : {}), requester: { ...contextRequest.input.requester, is_owner: scenario === "invalid_request" ? "true" : true } } };
     const conversationsBefore = readConversations();
+    const cap = ownerExecutionTimer(scenario === "hard_cap");
     try {
       setRelaySwitch("chain_conversations", true);
       if (scenario === "owner_tools") setRelaySwitch("relay:owner_tools:enabled", true);
       const completion = await runClaimedRequest(paired, request, undefined, {
-        command: "/missing-owner-must-never-run-cli", timeoutMs: scenario === "hard_cap" ? 50 : 4000,
+        command: "/missing-owner-must-never-run-cli", timeoutMs: cap.timeoutMs,
         ownerPorts: {
           launch: async body => { bodies.push(body); return { status: 202, body: { conversationId: "conversation_owner_runner" } }; },
           observe: async () => {
             expect(readRunLedger().runs[0]).toMatchObject({ conversationId: "conversation_owner_runner", childPid: null,
               ownerTurn: { request: { text: contextRequest.input.conversation[0]!.text, requestText: null } } });
+            cap.expireAfterAdmission();
             if (!beats.length || scenario === "lease_lost" || scenario === "hard_cap") return { state: "running" };
             return { state: "ended", finalText: relayReply("Owner reply") };
           },
           stop: async (_id, action) => { stops.push(action); }, pollMs: 5,
         },
       });
+      expect(cap.expired()).toBe(scenario === "hard_cap");
       expect(readConversations()).toEqual(conversationsBefore);
       expect(readRunLedger().runs).toEqual([]);
       if (scenario === "invalid_request") { expect(completion).toMatchObject({ outcome: "declined", reason: "invalid_request" }); expect(bodies).toEqual([]); }
@@ -3400,7 +3423,7 @@ for (const scenario of ["answer", "owner_tools", "lease_lost", "hard_cap", "inva
         }
         if (scenario === "hard_cap") { expect(completion).toMatchObject({ outcome: "answered", answer: { text: "Please try again." } }); expect(stops).toEqual(["interrupt"]); }
       }
-    } finally { fs.rmSync(switchFile, { force: true }); await server.close(); }
+    } finally { cap.restore(); fs.rmSync(switchFile, { force: true }); await server.close(); }
   });
 
 test("owner tier run keeps an enrolment code in chat history out of its run ledger and answer record, and recovery replays", async () => {
@@ -3565,19 +3588,10 @@ for (const trigger of ["hard_cap", "lease_lost"] as const) test(`owner ${trigger
   let firstStop: { mode: string; cutoff: string | undefined; leaseLost: boolean } | undefined;
   let reached!: () => void;
   const refused = new Promise<void>(r => { reached = r; });
-  // Exercise an admitted turn. A short real timer can instead expire while
-  // attribution still holds the ledger and force asynchronous stop recording.
-  const hardCapMs = 37_123;
-  const timers = trigger === "hard_cap" ? spyOn(globalThis, "setTimeout") : undefined;
-  let expired = false;
+  const cap = ownerExecutionTimer(trigger === "hard_cap");
   const ports = { launch: async () => ({ status: 202, body: { conversationId: `conversation_stop_${trigger}`, initialMessage: "delivered" } }),
     observe: async () => {
-      if (timers && !expired) {
-        const timer = timers.mock.calls.findLast(([, delay]) => delay === hardCapMs);
-        if (!timer || typeof timer[0] !== "function") throw Error("missing execution timer");
-        expired = true;
-        timer[0]();
-      }
+      cap.expireAfterAdmission();
       return { state: "running" as const };
     }, stopRetryMs: 1, pollMs: 1,
     stop: async (_conversationId: string, mode: "interrupt" | "kill") => {
@@ -3592,11 +3606,11 @@ for (const trigger of ["hard_cap", "lease_lost"] as const) test(`owner ${trigger
   let done: ReturnType<typeof runClaimedRequest> | undefined;
   try {
     done = runClaimedRequest(paired, { ...contextRequest, request_id: requestId, owner_delivery: { chat_id: -1000000000101, reply_to_message_id: 51, message_thread_id: null }, liveness: { ...contextRequest.liveness, heartbeat_interval_s: 2 },
-      input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, { timeoutMs: trigger === "lease_lost" ? 4000 : hardCapMs, ownerPorts: ports });
+      input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, { timeoutMs: cap.timeoutMs, ownerPorts: ports });
     void done.then(() => { finished = true; });
     await refused;
     await new Promise<void>(r => setImmediate(r));
-    expect(expired).toBe(trigger === "hard_cap");
+    expect(cap.expired()).toBe(trigger === "hard_cap");
     expect(finished).toBe(false); expect(working).toBe(true);
     expect(firstStop).toEqual({ mode: "interrupt", cutoff: "interrupt", leaseLost: trigger === "lease_lost" });
     expect(readRunLedger().runs.find(row => row.requestId === requestId)).toMatchObject({
@@ -3617,7 +3631,7 @@ for (const trigger of ["hard_cap", "lease_lost"] as const) test(`owner ${trigger
         state: "finished", outcome: "lease_lost", delivery: null, finishedAt: expect.any(String) });
     } else expect(completion).toMatchObject({ outcome: "answered" });
     expect(stops).toBeGreaterThan(3); expect(working).toBe(false); expect(readRunLedger().runs).toEqual([]);
-  } finally { timers?.mockRestore(); recover = true; await done; await service.close(); }
+  } finally { cap.restore(); recover = true; await done; await service.close(); }
 });
 
 for (const failure of ["observation", "turn-error", "observe-exception", "launch-exception", "launch-refusal", "invalid-launch"] as const)
