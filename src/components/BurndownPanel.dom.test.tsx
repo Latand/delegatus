@@ -160,7 +160,7 @@ test("each tab is named by the horizon its own series carries", async () => {
   };
   const host = await render();
   const labels = [...host.querySelectorAll('[role="tab"]')].map((node) => (node.textContent ?? "").trim());
-  expect(labels).toEqual(["Week", "Week"]);
+  expect(labels).toEqual(["Week", "Week", "Month"]);
 });
 
 test("a history response for another account is not charted under this one", async () => {
@@ -1012,4 +1012,19 @@ test("a popover too wide for either side stands over its column before it hides 
   expect(spot.hidden).toBe(0);
   expect(spot.left).toBeGreaterThanOrEqual(4);
   expect(spot.left + 190).toBeLessThanOrEqual(396);
+});
+
+test("the month loads on demand and never substitutes another account or the weekly fallback", async () => {
+  payload = payloadFor("codex", "account-a", weeklySeries());
+  const host = await render();
+  expect(fetchUrls).toHaveLength(1);
+  await act(async () => { tab(host, "Month").click(); });
+  expect(fetchUrls.at(-1)).toBe("/api/limits/history?engine=codex&account=account-a&view=month");
+  expect(host.textContent).toContain("Couldn't load history.");
+  expect(chartPaths(host)).toBe(0);
+  await act(async () => { tab(host, "Week").click(); });
+  expect(chartPaths(host)).toBeGreaterThan(0);
+  fetchFails = true;
+  await act(async () => { tab(host, "Month").click(); });
+  expect(host.textContent).toContain("Couldn't load history.");
 });

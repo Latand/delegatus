@@ -18204,6 +18204,71 @@ describe("redesign S2 the Stages window on the phone", () => {
 });
 
 describe("account burndown chart on the phone", () => {
+  browserTest("monthly usage fits ten weekly windows on desktop and phone", async () => {
+    const { accountRowRoutes } = await import("@/components/accountRowFrames");
+    const { buildBurndownMonth } = await import("@/lib/burndownMonth");
+    const now = Date.UTC(2026, 8, 24, 12) / 1000;
+    const day = 86_400;
+    const starts = [30, 27, 24, 22, 15, 13, 10, 8, 6, 2];
+    const samples = starts.flatMap((days, index) => {
+      const start = now - days * day;
+      const hours = (days - (starts[index + 1] ?? 0)) * 24;
+      const spent = [73, 100, 54, 92, 48, 81, 69, 39, 78, 42][index]!;
+      return Array.from({ length: hours + (index === starts.length - 1 ? 1 : 0) }, (_, hour) => ({
+        t: start + hour * 3600, remaining: Math.max(0, 100 - Math.round(spent * (hour / (hours - 1)) ** 1.4)),
+        resetsAt: start + 7 * day,
+      })).filter((_, hour) => index !== 3 || hour < 40 || hour > 80);
+    });
+    const month = buildBurndownMonth(samples, now);
+    const root = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts");
+    const out = path.join(root, "usage-month");
+    fs.mkdirSync(out, { recursive: true });
+    const rows = accountRowRoutes();
+    rows.control.history = true;
+    rows.control.reset("core");
+    const history = rows.routes["/api/limits/history"]!;
+    const server = await serveEvidenceFixture(out, undefined, { ...rows.routes, "/api/limits/history": (request: Request) => {
+      const params = new URL(request.url).searchParams;
+      return params.get("view") === "month"
+        ? Response.json({ ...month, accountId: params.get("account"), engine: params.get("engine") })
+        : history(request);
+    } });
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, args: ["--no-sandbox"] });
+    try {
+      for (const width of [1440, 1000, 390]) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const phone = width === 390;
+        const engine = width === 1000 || (phone && theme === "dark") ? "codex" : "claude";
+        const id = engine === "codex" ? "studio" : "backup";
+        const { page, context, pageErrors } = await openFixture(browser,
+          `${server.base}?scenario=account-row&surface=${phone ? "phone" : "footer"}&engine=${engine}`,
+          { width, height: phone ? 844 : 800 }, theme, lang, "reduce", phone);
+        try {
+          const open = page.locator(`[data-account-chart${phone ? "" : "-open"}="${id}"]`);
+          if (phone) await open.tap(); else await open.click();
+          const panel = page.locator("[data-burndown-dialog]");
+          await panel.getByRole("tab", { name: translate(lang, "burndown.month") }).click();
+          await panel.locator("[data-month-row]").last().waitFor({ timeout: 5000 });
+          await page.evaluate(() => document.fonts.ready);
+          expect(await panel.locator("[data-month-row]").count()).toBe(10);
+          expect(await panel.locator("[data-month-reset=early]").count()).toBe(8);
+          expect(await panel.locator("[data-month-reset=planned], [data-burndown-hit], [data-burndown-nodata]").count()).toBe(3);
+          await panel.screenshot({ path: path.join(out, `${width}-${lang}-${theme}.png`) });
+          const fits = await panel.evaluate((node) => {
+            const box = node.getBoundingClientRect();
+            const rows = Array.from(node.querySelectorAll<HTMLElement>("[data-month-row]"));
+            const inside = () => rows.every((row) => row.scrollWidth <= row.clientWidth && [...row.children].every((cell) => cell.scrollWidth <= cell.clientWidth + 1));
+            const list = rows[0]!.parentElement!.parentElement!;
+            const ok = inside() && box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight && list.scrollWidth <= list.clientWidth;
+            list.scrollTop = list.scrollHeight;
+            return ok && inside() && rows.at(-1)!.getBoundingClientRect().bottom <= box.bottom;
+          });
+          expect(fits).toBe(true);
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 180_000);
+
   /* Any account's reading on the phone's accounts screen opens that account's chart as a bottom sheet: a non-active
      account with partial history (solid readings, dashed gaps), and a signed-in account with no reading at all (axes,
      window and a dashed level). At 390 and 430 px, in both languages and schemes. Fails on a target under 44 px, a sheet

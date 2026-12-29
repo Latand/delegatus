@@ -311,3 +311,27 @@ test("the history route answers 404 for an unknown or hostile account and 200 wi
   expect(body.codexAccountId).toBeNull();
   expect(fetchCalls).toEqual([]);
 });
+
+test("month reads only the listed engine and account's recorded weeks, including compacted days", async () => {
+  const now = 21_000 * 86_400;
+  const clock = spyOn(Date, "now").mockReturnValue(now * 1000);
+  try {
+    expect((await get("?view=month")).status).toBe(400);
+    for (const engine of ["claude", "codex"] as const) {
+      const account = engine === "claude" ? createManagedClaudeAccount("Chart", undefined, { id: "chart-a" }).id : createManagedCodexAccount("Chart", { id: "chart-b" }).id;
+      for (const invalid of ["../x", "x".repeat(201), "", engine === "claude" ? codexId : claudeId]) {
+        expect((await get(`?view=month&engine=${engine}&account=${encodeURIComponent(invalid)}`)).status).toBe(invalid.length > 200 || !invalid ? 400 : 404);
+      }
+      for (const age of [95, 25, 2]) {
+        const t = now - age * 86_400;
+        recordLimitSample(engine, account, { session: null, weekly: { usedPercent: age, resetsAt: t + WEEK }, plan: null, capturedAt: t }, "live", t * 1000);
+      }
+      const response = await get(`?engine=${engine}&account=${account}&view=month`);
+      expect(response.status).toBe(200);
+      const body = await response.json() as import("./burndownMonth").MonthPayload;
+      expect([body.engine, body.accountId]).toEqual([engine, account]);
+      expect(body.windows.map((w) => w.remaining)).toEqual([75, 98]);
+      expect(fetchCalls).toEqual([]);
+    }
+  } finally { clock.mockRestore(); }
+});

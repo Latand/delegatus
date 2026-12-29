@@ -1,7 +1,7 @@
 import fs from "node:fs";
 
 import { statePath } from "@/lib/configDir";
-import { storedSample, type WindowKey } from "@/lib/burndown";
+import { resetBetween, storedSample, type WindowKey } from "@/lib/burndown";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { KeyedRows, type KeyedRowsView } from "@/lib/state/keyedRows";
 import type { DocumentRow } from "@/lib/state/legacyDocumentStore";
@@ -322,13 +322,6 @@ export function historySamples(engine: EngineName, accountId: string, window: Wi
   return arr.filter((s) => s.t >= cutoff);
 }
 
-function resetBetween(before: LimitSample, after: LimitSample): boolean {
-  // Allow for roundoff on the 0–100 scale (67.6 - 63.6 falls just below 4).
-  return after.remaining - before.remaining >= 4 - 100 * Number.EPSILON
-    || (typeof before.resetsAt === "number" && typeof after.resetsAt === "number"
-      && Math.abs(after.resetsAt - before.resetsAt) > 6 * HOUR_S);
-}
-
 /** Keep the last reading per UTC hour. This also keeps the predecessor of
     the next day's first reading, even across a gap of several days. */
 function hourly(samples: LimitSample[], previous?: LimitSample): LimitSample[] {
@@ -344,12 +337,12 @@ function hourly(samples: LimitSample[], previous?: LimitSample): LimitSample[] {
 /** One weekly series, bounded to the last 100 days. Read the day straddling
     the eight-day cutoff at mixed resolution until the whole day can be
     compacted. A dormant series can have several such unprocessed days. */
-export function weeklyHistorySamples(engine: EngineName, accountId: string, now = Math.round(Date.now() / 1000)): LimitSample[] {
+export function weeklyHistorySamples(engine: EngineName, accountId: string, now = Math.round(Date.now() / 1000), days = WEEKLY_RETENTION_S / DAY_S): LimitSample[] {
   const series = seriesKey(engine, accountId, "weekly");
-  if (!Number.isFinite(now)) return [];
-  const start = now - WEEKLY_RETENTION_S;
+  if (!Number.isFinite(now) || !Number.isInteger(days) || days < 1) return [];
+  const start = now - Math.min(days * DAY_S, WEEKLY_RETENTION_S);
   const first = dayOf(start);
-  const keys = Array.from({ length: WEEKLY_RETENTION_S / DAY_S + 1 }, (_, index) => bucketKey(series, first + index));
+  const keys = Array.from({ length: dayOf(now) - first + 1 }, (_, index) => bucketKey(series, first + index));
   try {
     const selection = readStateCollectionSelection(legacyDatabasePath(limitsHistoryPath()), LIMITS_HISTORY_COLLECTION, { keys });
     const samples = selection
