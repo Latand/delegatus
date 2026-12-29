@@ -2,7 +2,7 @@ import { claudeSettingSourceArgs } from "@/lib/agent/spawnPolicy";
 import { StructuredAnswerError } from "./engineHost";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
-import { CLAUDE_NATIVE_RESULT_LIMIT, supportsClaudeNativeDelivery, nativeBoundary, nativeTurnBoundary, nativeTurnBoundaryMember, nativeConsumed, nativeInput, nativeResult, nativeResultMembers, nativeMergedContent, nativeMergedMembers, nativeTerminal, nativeTranscriptMembers, sameNativeWriter,
+import { CLAUDE_BACKGROUND_TURN_PREFIX, CLAUDE_NATIVE_RESULT_LIMIT, supportsClaudeNativeDelivery, nativeBoundary, nativeTurnBoundary, nativeTurnBoundaryMember, nativeConsumed, nativeInput, nativeResult, nativeResultMembers, nativeMergedContent, nativeMergedMembers, nativeTerminal, nativeTranscriptMembers, sameNativeWriter,
   deliveryRecord, parseDeliveryRecords, replayClaudeDeliveries, sameNormalizedEntry, type ClaudeNativeTurnBoundary, type ClaudeNativeConsumed, type ClaudeNativeInput, type ClaudeNativeResult, type ClaudeNativeTerminal, type ClaudeNativeWriter } from "./claudeNativeDelivery";
 import { clearEngineHostText, createEngineHostLedgerProjection } from "./engineHostEvents";
 import { releaseIdleHostEventWindow } from "./idleHostEventWindow";
@@ -1065,7 +1065,6 @@ function owesClaudeTurn(state: ClaudeDeliveryState): boolean {
     && !state.nativeResult && !state.nativeTerminal && !state.nativeTurnBoundary;
 }
 
-const CLAUDE_BACKGROUND_TURN_PREFIX = "claude-background:";
 const STALLED_TURN_HELD = "claude-stalled-turn-held";
 
 /**
@@ -1220,7 +1219,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   // The CLI reads an input written during a turn at the next tool boundary and
   // echoes it before that turn's result. The existing one-pending join remains
   // bounded; native queued echoes retain unresolved terminal ownership.
-  get acceptsInputDuringTurn(): boolean { return !this.nativeUncertain; }
+  get acceptsInputDuringTurn(): boolean {
+    return !this.nativeUncertain && (!this.backgroundTurn(this.activeTurnId) || this.supportsQueuedSend);
+  }
   /* Native admission is exact-version scoped (docs/verification/
      claude-native-delivery-evidence.md). On any other version an agent's send
      waits for the turn to end, and a stage's first turn can run for hours. */
@@ -2090,11 +2091,13 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         this.nativeWriter = this.bindNativeWriter();
       }
       if (!this.nativeCurrent()) return { receipt: { outcome: "rejected", reason: "dead-host", refusal: "claude-native-broker/admission: writer-unavailable" } };
-      if (this.nativeUncertain && !this.nativeIdleSafe(entry.id) || this.attentions.size || this.nativeBoundaryPending || this.nativeControlPending || this.stdoutPaused || this.manualCompaction || this.backgroundTurn(this.activeTurnId)
+      const unowned = this.activeTurnId !== null && !this.nativeOutstanding.has(this.activeTurnId);
+      const background = unowned && this.backgroundTurn(this.activeTurnId);
+      if (this.nativeUncertain && !this.nativeIdleSafe(entry.id) || this.attentions.size || this.nativeBoundaryPending || this.nativeControlPending || this.stdoutPaused || this.manualCompaction
         || this.streamHoldsTurn()
         || !supportsClaudeNativeDelivery(this.protocolVersion) && this.activeTurnId !== null
         || this.nativeWindowFull(0)
-        || this.activeTurnId && !this.nativeOutstanding.has(this.activeTurnId)
+        || unowned && !(background && this.supportsQueuedSend)
         || entry.attemptTurnId !== undefined && entry.attemptTurnId !== this.activeTurnId
         || normalized.expectedTurnId !== undefined && normalized.expectedTurnId !== this.activeTurnId) {
         const reason = this.nativeUncertain && !this.nativeIdleSafe(entry.id) ? "native-evidence-uncertain"
@@ -2102,10 +2105,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
           : this.nativeBoundaryPending || this.nativeControlPending || this.stdoutPaused ? "persistence-pending"
           : this.manualCompaction ? "compaction-pending"
           : this.streamHoldsTurn() ? "stream-held"
-          : this.backgroundTurn(this.activeTurnId) ? "background-turn"
+          : background && !this.supportsQueuedSend ? "background-turn"
           : this.nativeWindowFull(0) ? "input-window-full"
           : !supportsClaudeNativeDelivery(this.protocolVersion) && this.activeTurnId !== null ? "protocol-window-contained"
-          : this.activeTurnId && !this.nativeOutstanding.has(this.activeTurnId) ? "foreign-turn"
+          : unowned && !background ? "foreign-turn"
           : "turn-fence-mismatch";
         return { receipt: this.nativeRefusal(entry, reason) };
       }
@@ -2143,6 +2146,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         ? { ...existing.native, ...(existing.nativeNoWrite ? this.nativeWriter! : {}) }
         : { ...this.nativeWriter!, version: 1, inputUuid: crypto.randomUUID(), intent: "may-have-written" };
       if (!sameNativeWriter(input, this.nativeWriter!)) throw new Error("Claude native input writer changed; input remains fenced");
+      // Even a zero-byte retry binds to the turn observed for this write.
+      if (background && observedTurn) input.backgroundTurnId = observedTurn;
+      else if (resumingNoWrite) delete input.backgroundTurnId;
       const state: ClaudeDeliveryState = existing ?? { entry: normalized, disposition, native: input, nativeReplayShape: nativeReplayShape(normalized), delivered: false };
       // Keep the in-memory fence even if append/sync has an unknown outcome.
       if (!existing) this.deliveries.push(state);
@@ -2316,6 +2322,16 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     // while retaining their slots for a later complete terminal proof.
     const turnId = this.activeTurnId ?? this.turnQueue[0];
     if (!turnId) return;
+    // The last tool may already have finished when stdin was written. An
+    // input-free result ends only the notification turn. Its queued input
+    // still needs its own echo and result.
+    if (this.backgroundTurn(turnId) && message.session_id === this.identity.sessionId && claudeNativeUuid(message.uuid)
+      && message.user_message_uuid == null && message.user_message_uuids == null
+      && this.turnQueue.length === this.nativeOutstanding.size && this.turnQueue.length > 0
+      && this.nativeOutstanding.get(this.turnQueue[0]!)?.native?.backgroundTurnId === turnId) {
+      this.acceptResult(message, true);
+      return;
+    }
     const interrupted = this.interruptedTurns.has(turnId) || message.subtype === "interrupted";
     if (interrupted || message.subtype !== "success" || message.is_error === true) {
       const attempted = nativeBoundary({ ...message, subtype: "success", is_error: false, error: null }, this.nativeWriter!, turnId, this.deliveries);
@@ -3551,6 +3567,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (type === "result") {
       // A discarded stream's tail ends at its own boundary; history an earlier generation proved is not that boundary.
       if (this.assistantCandidate === "discard" && this.mainAssistantEnvelope(message) && !this.historicalResult(message)) this.assistantCandidate = null;
+      // Transcript arrival can empty the input queue while the notification
+      // turn still owes a native result for those inputs.
+      if (this.nativeWriter && this.nativeOutstanding.size && this.backgroundTurn(this.activeTurnId)) return this.acceptNativeResult(message);
       if (this.nativeWriter && this.deliveries.some(state => state.native && this.turnQueue.includes(state.entry.id)
         || claudeNativeUuid(message.uuid) && (state.nativeResult ?? state.nativeTerminal ?? state.nativeTurnBoundary)?.resultUuid === message.uuid)) return this.acceptNativeResult(message);
       this.acceptResult(message);
@@ -4030,10 +4049,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     this.emit({ kind: "turn-started", turnId: this.activeTurnId, accountingAt: new Date().toISOString() });
   }
 
-  private acceptResult(message: JsonObject): void {
+  private acceptResult(message: JsonObject, emptyBackgroundResult = false): void {
     // Transcript reconciliation cannot substitute a singular synthetic result
     // for the native batch reducer's full membership and writer evidence.
-    if (this.nativeWriter && this.deliveries.some(state => state.native && this.turnQueue.includes(state.entry.id))) return;
+    if (this.nativeWriter && !emptyBackgroundResult && this.deliveries.some(state => state.native && this.turnQueue.includes(state.entry.id))) return;
     // A result can still arrive while an owned release waits for reap.
     try { if (this.writerFence?.() === false) return; } catch { return; }
     const nativeUuid = stringField(message, "uuid");

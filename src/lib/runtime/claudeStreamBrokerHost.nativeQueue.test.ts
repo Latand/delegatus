@@ -2087,3 +2087,120 @@ test.skipIf(!binary).each(["completed", "unconfirmed", "held-response", "running
     await runtime?.stop(); api.stop(true); fs.rmSync(directory, { recursive: true, force: true });
   }
 }, 60_000);
+
+test.skipIf(!binary).each(["join", "late", "interrupt", "restart"] as const)(
+  "native Viewer sends during a notification turn (%s)", async cut => {
+    const { startNativeClaudeRuntime } = await import("./fixtures/claudeNativeRuntime");
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-notification-"));
+    const requests: string[] = [];
+    const held = Promise.withResolvers<void>();
+    const event = (type: string, data: unknown) => `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
+    const api = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+      if (new URL(request.url).pathname !== "/v1/messages") return new Response("{}", { status: 404 });
+      const body = await request.json() as { tools?: unknown; messages: unknown[] };
+      if (!body.tools) return new Response("{}", { status: 404 });
+      const index = requests.push(JSON.stringify(body.messages));
+      const tool = index === 1 || index === 3;
+      if (index === 4 && (cut === "join" || cut === "late")) await held.promise;
+      const message = { id: `msg_notification_${index}`, type: "message", role: "assistant", model: "fixture-model", content: [],
+        stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } };
+      const command = `touch started-${index}; for i in {1..600}; do if test -f release-${index}; then echo done; exit 0; fi; sleep 0.05; done; exit 1`;
+      return new Response([
+        event("message_start", { type: "message_start", message }),
+        event("content_block_start", { type: "content_block_start", index: 0, content_block: tool
+          ? { type: "tool_use", id: `toolu_notification_${index}`, name: "Bash", input: {} } : { type: "text", text: "" } }),
+        event("content_block_delta", { type: "content_block_delta", index: 0, delta: tool
+          ? { type: "input_json_delta", partial_json: JSON.stringify({ command, description: "fixture wait", run_in_background: index === 1 }) }
+          : { type: "text_delta", text: "fixture response" } }),
+        event("content_block_stop", { type: "content_block_stop", index: 0 }),
+        event("message_delta", { type: "message_delta", delta: { stop_reason: tool ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } }),
+        event("message_stop", { type: "message_stop" }),
+      ].join(""), { headers: { "content-type": "text/event-stream" } });
+    } });
+    const enabled = cut === "join" || cut === "late";
+    const options = { directory, api: api.url.origin, binary: binary!, version: admittedVersion!, enabled };
+    let runtime: Awaited<ReturnType<typeof startNativeClaudeRuntime>> | undefined;
+    type Snapshot = import("./fixtures/claudeNativeRuntime").NativeRuntimeSnapshot;
+    const until = async (ready: (s: Snapshot) => boolean) => {
+      let state = await runtime!.call("/snapshot");
+      for (let i = 0; i < 600 && !ready(state); i++) { await Bun.sleep(25); state = await runtime!.call("/snapshot"); }
+      expect(ready(state)).toBe(true);
+      return state;
+    };
+    const send = (id: string) => runtime!.call("/command", { kind: "send", operationId: id, idempotencyKey: id, text: `fixture ${id}`, policy: "queue" });
+    const receipt = (s: Snapshot) => s.journal.recentOperations?.find(op => op.operationId === "followup");
+    const release = (index: number) => fs.writeFileSync(path.join(directory, `release-${index}`), "");
+    try {
+      runtime = await startNativeClaudeRuntime(options);
+      await send("launch");
+      await until(s => requests.length === 2 && s.health.status === "idle");
+      release(1);
+      const active = await until(s => !!s.health.activeTurnRef && fs.existsSync(path.join(directory, "started-3")));
+      const turnId = active.health.activeTurnRef!;
+      expect(turnId).toStartWith("claude-background:");
+      expect(requests[2]).toContain("task-notification");
+      if (cut === "late") { release(3); await until(() => requests.length === 4); }
+      await send("followup");
+      if (enabled) {
+        const written = await until(s => s.wire.filter(frame => frame.type === "user").length === 2);
+        expect(receipt(written)?.status).toBe("delivering");
+        if (cut === "join") {
+          release(3);
+          const read = await until(s => requests.length === 4 && receipt(s)?.status === "delivered");
+          expect(requests[3]!.split("fixture followup")).toHaveLength(2);
+          expect(read.health.activeTurnRef).toBe(turnId);
+          expect(receipt(read)?.turnId).toBe(turnId);
+          expect(read.rows[1]?.nativeResult).toBeUndefined();
+        }
+        held.resolve();
+      } else {
+        const file = path.join(directory, "state", "delivery-progress.sqlite");
+        const waiting = await until(() => readDeliveryProgress(["followup"], file).get("followup")?.waitReason === "awaiting-turn");
+        expect(receipt(waiting)?.status).toBe("queued");
+        expect(waiting.wire.filter(frame => frame.type === "user")).toHaveLength(1);
+        if (cut === "interrupt") {
+          await runtime.call("/command", { kind: "interrupt", operationId: "stop", idempotencyKey: "stop", turnId });
+        } else {
+          await runtime.stop();
+          runtime = await startNativeClaudeRuntime(options);
+        }
+      }
+      const done = await until(s => s.health.status === "idle" && receipt(s)?.status === "delivered" && !!s.rows[1]?.nativeResult);
+      expect(done.rows[1]!.nativeResult?.turnId).toBe(cut === "join" ? turnId : "followup");
+      expect(done.events.filter(e => e.kind === "turn-ended" && e.turnId === turnId)).toHaveLength(1);
+      expect(requests.at(-1)!.split("fixture followup")).toHaveLength(2);
+      await send("followup");
+      const replay = await runtime.call("/snapshot");
+      expect(replay.wire.filter(frame => frame.uuid === done.rows[1]!.native!.inputUuid)).toHaveLength(1);
+      expect(replay.rows).toHaveLength(2);
+      expect(replay.nativeQueued).toBe(enabled);
+    } finally {
+      held.resolve();
+      release(1); release(3);
+      await runtime?.stop();
+      api.stop(true);
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+test.each(["completed", "interrupted"] as const)("notification %s proof binds the writer, input order and recorded turn on replay", async status => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "notification-ledger-"));
+  try {
+    const ledger = new FileClaudeDeliveryLedger(directory);
+    const sessionId = nativeUuid(20), writerId = nativeUuid(21);
+    const turnId = "claude-background:" + "a".repeat(64);
+    const proof = nativeResult(sessionId, writerId, [1, 2].map(nativeUuid), turnId, nativeUuid(30));
+    const input = { sessionId, writerId, process: proof.process, version: 1 as const, intent: "may-have-written" as const, backgroundTurnId: turnId };
+    for (const ordinal of [1, 2]) await ledger.recordNativeIntent(sessionId, { id: `note-${ordinal}`, text: "fixture" },
+      "queued-next-turn", { ...input, inputUuid: nativeUuid(ordinal) });
+    const commit = (value: typeof proof) => status === "completed" ? ledger.confirmNativeResult(sessionId, value)
+      : ledger.recordNativeTerminal(sessionId, { ...value, status });
+    expect(await commit({ ...proof, turnId: "claude-background:" + "b".repeat(64) })).toBe("refused");
+    expect(await commit({ ...proof, writerId: nativeUuid(22) })).toBe("refused");
+    expect(await commit({ ...proof, inputUuids: proof.inputUuids.toReversed() })).toBe("refused");
+    expect(await commit(proof)).toBe("accepted");
+    const rows = new FileClaudeDeliveryLedger(directory).load(sessionId);
+    expect(rows.map(row => (row.nativeResult ?? row.nativeTerminal)?.turnId)).toEqual([turnId, turnId]);
+    expect(rows.map(row => row.delivered)).toEqual([status === "completed", status === "completed"]);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});

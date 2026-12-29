@@ -1,3 +1,4 @@
+import { hostControlFactsFromHealth } from "@/lib/agentState/control";
 import { DeliveryEffectPages } from "./deliveryEffectPages";
 import { RuntimeHostUnavailableError, type RuntimeHostClient } from "./client";
 import { expect, test, setSystemTime } from "bun:test";
@@ -1414,3 +1415,64 @@ test.each(["waiting", "single input", "unanswered", "late", "confirmed", "lost r
     } finally { release.resolve(); first.resolve(await delivered()); queue.retire(); progress.close(); }
   },
 );
+
+test.each(["refused", "disabled", "written"] as const)(
+  "a notification turn waits through ten minutes of unrelated queue kicks (%s)", async mode => {
+    const time = clock();
+    const journal = fakeJournal();
+    journal.admit("note", "recipient", "steer-or-queue");
+    const progress = new DeliveryProgressStore(null, time.now);
+    let writes = 0;
+    for (const method of ["note", "deadline"] as const) {
+      const original = progress[method].bind(progress);
+      progress[method] = (...args: unknown[]) => {
+        const before = progress.get("note");
+        Reflect.apply(original, progress, args);
+        if (progress.get("note") !== before) writes++;
+      };
+    }
+    const turn = "claude-background:" + "a".repeat(64);
+    let active: string | null = turn;
+    const arrived = deferred<DeliveryReceipt>();
+    const target = fakeHost(delivered, () => idleState(active));
+    target.engine.agentControlState = () => hostControlFactsFromHealth(idleState(active));
+    const sent: string[] = [];
+    let attempts = 0;
+    Object.assign(target.engine, { supportsSteer: false, supportsQueuedSend: mode !== "disabled",
+      acceptsInputDuringTurn: mode !== "disabled", sendWaitsForRunningTurn: true, coalescesQueuedInput: true, usesNativeInputIdentity: true });
+    target.engine.send = async (entry, _first, authorize, observe) => {
+      authorize?.();
+      attempts++;
+      if (active && mode !== "written") return { outcome: "rejected", reason: "stale-turn",
+        refusal: "claude-native-broker/admission: background-turn; outstanding=0" };
+      sent.push(entry.id);
+      observe?.("claude-write-end");
+      return active ? arrived.promise : delivered();
+    };
+    const port = journal.port({ progress });
+    let reads = 0;
+    const queue = queueFor({ ...port, status: async id => { reads++; return port.status!(id); } },
+      { recipient: target.engine }, { now: time.now });
+    try {
+      await queue.drain();
+      for (let second = 1; second <= 600; second++) {
+        time.advance(1000);
+        await queue.tick();
+        await queue.drain();
+      }
+      const record = progress.get("note")!;
+      expect(attempts).toBe(mode === "disabled" ? 0 : 1);
+      if (mode !== "written") expect(reads).toBeLessThanOrEqual(10);
+      expect(writes + journal.transitions.length).toBeLessThanOrEqual(10);
+      expect(record.refusal?.count ?? 0).toBe(mode === "refused" ? 1 : 0);
+      expect(record.waitReason).toBe(mode === "written" ? "dispatching" : "awaiting-turn");
+      expect(record.phaseHistory?.some(phase => phase.reason?.includes("engine to read"))).toBe(mode === "written");
+      expect(sent).toEqual(mode === "written" ? ["note"] : []);
+      active = null;
+      arrived.resolve({ outcome: "steered", turnId: turn });
+      await queue.wakeConversation("recipient");
+      await queue.drain();
+      expect(journal.ops.get("note")?.status).toBe("delivered");
+      expect(sent).toEqual(["note"]);
+    } finally { queue.retire(); progress.close(); }
+  });

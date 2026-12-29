@@ -20,7 +20,9 @@ if (role === "runtime") {
   const state: HostState = { status: "active", activeTurnRef: "running", sessionKey: "fixture",
     pendingAttention: [], activeFlags: [], endpoint: "fixture", pid: 1, processStartIdentity: "1",
     protocolVersion: "fixture", eventCursor: 1, account: null };
-  let full = true;
+  const notification = role === "notification";
+  if (notification) state.activeTurnRef = "claude-background:" + "a".repeat(64);
+  let full = !notification;
   const listeners = new Set<(state: HostState) => void>();
   const host: EngineHost = {
     supportsSteer: false, supportsQueuedSend: true, coalescesQueuedInput: true,
@@ -32,6 +34,10 @@ if (role === "runtime") {
     interrupt: async () => {}, answer: async () => {}, release: async () => {},
     async send(entry, _first, authorize) {
       authorize?.();
+      if (notification && state.activeTurnRef !== "running") {
+        fs.appendFileSync(path.join(root!, "attempts"), entry.id + "\n");
+        return { outcome: "rejected", reason: "stale-turn", refusal: "claude-native-broker/admission: background-turn" };
+      }
       fs.appendFileSync(path.join(root!, "wire"), (full ? "premature" : entry.id) + "\n");
       return { outcome: "steered", turnId: "running" };
     },
@@ -44,6 +50,10 @@ if (role === "runtime") {
   process.on("message", message => {
     if (message === "free") {
       full = false;
+      if (notification) {
+        state.activeTurnRef = "running";
+        void queue.wakeConversation("window-session");
+      }
       for (const listener of listeners) listener(state);
     }
   });

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { UnixRuntimeHostClient } from "./client";
 
-test.each(["viewer", "runtime"])("a waiting send wakes once after the %s process restarts", async restart => {
+test.each(["viewer", "runtime", "notification"])("a waiting send wakes once across restarts (%s)", async restart => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "queue-restart-"));
   const launch = (role: string, ready: PromiseWithResolvers<void>) =>
     Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures/windowRestart.ts"), role, root], {
@@ -35,6 +35,24 @@ test.each(["viewer", "runtime"])("a waiting send wakes once after the %s process
     } });
     const operationId = "window-waiter";
     await client.command({ kind: "send", conversationId, operationId, idempotencyKey: operationId, policy: "queue", text: "waiting" });
+    if (restart === "notification") {
+      const first = await open("notification");
+      const read = async () => (await client.operationStatus(operationId))?.receipt;
+      for (let i = 0; i < 200 && !(await read())?.reason?.includes("background-turn"); i++) await Bun.sleep(10);
+      const refused = await read();
+      expect(refused).toMatchObject({ status: "queued", reason: expect.stringContaining("background-turn") });
+      await stop(first);
+      await stop(runtime);
+      await open("runtime");
+      const replacement = await open("notification");
+      expect(await read()).toEqual(refused);
+      replacement.send("free");
+      for (let i = 0; i < 200 && (await read())?.status !== "delivered"; i++) await Bun.sleep(10);
+      expect(await read()).toMatchObject({ status: "delivered", turnId: "running" });
+      expect(fs.readFileSync(path.join(root, "attempts"), "utf8")).toBe(operationId + "\n");
+      expect(fs.readFileSync(path.join(root, "wire"), "utf8")).toBe(operationId + "\n");
+      return;
+    }
     const follower = "window-follower";
     await client.command({ kind: "send", conversationId, operationId: follower, idempotencyKey: follower, policy: "queue", text: "later" });
     let viewer = await open("viewer");
