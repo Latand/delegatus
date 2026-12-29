@@ -90,3 +90,36 @@ test.each(["pending", "visible", "reach", "wrong stamp", "missing stamp"])("a ph
     host.remove();
   }
 });
+
+test.each(["matching", "different", "navigation", "sign out"])("a project link asks before either reader answer (%s)", async mode => {
+  setTeamViewForTests(null);
+  setWorkspacesForTests(null);
+  const asks: string[] = [];
+  answer = async url => {
+    asks.push(url);
+    return Response.json({ project: "atlas", status: "assigned", cards: [{
+      key: "card", title: "Member shipment", href: "#task=shipment", frame: null, badges: [], rows: [], foot: [],
+    }] }, { headers: { [FILES_AUTHORITY_HEADER]: stamp(scope(member)) } });
+  };
+  const host = dom.document.createElement("div");
+  dom.document.body.appendChild(host);
+  const root = createRoot(host as unknown as HTMLElement);
+  try {
+    flushSync(() => root.render(<ViewerStart />));
+    expect(asks.filter(url => url.includes("view=phone-cards"))).toHaveLength(1);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(host.textContent).not.toContain("Member shipment");
+    if (mode === "navigation") dom.dispatchEvent(new dom.Event("hashchange"));
+    if (mode === "sign out") flushSync(() => setTeamViewForTests(null, true));
+    flushSync(() => confirm(mode === "different" ? owner : member));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(host.textContent?.includes("Member shipment")).toBe(mode === "matching");
+    flushSync(() => confirm(owner));
+    flushSync(() => confirm(member));
+    expect(host.textContent).not.toContain("Member shipment");
+    expect(asks.filter(url => url.includes("view=phone-cards"))).toHaveLength(1);
+  } finally {
+    flushSync(() => root.unmount());
+    host.remove();
+  }
+});

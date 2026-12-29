@@ -69,8 +69,12 @@ export type FilesResponseWorkerRequest = {
   boardEpoch?: string;
 };
 
+export type PhoneCardsReader =
+  | { type: "phone-cards"; projects?: readonly string[] }
+  | { type: "member-phone-cards"; memberId: string; authority: string };
+
 export type SeatSourceWorkerRequest =
-  | { type: "phone-cards"; boardScope: string; etag: string; projects?: readonly string[]; project: string; status: import("@/lib/tasks/types").TaskStatus; lang: import("@/lib/i18n").Locale }
+  | (PhoneCardsReader & { boardScope: string; etag: string; project: string; status: import("@/lib/tasks/types").TaskStatus; lang: import("@/lib/i18n").Locale })
   | { type: "seat-liveness"; query: Parameters<import("@/lib/monitor/seatTickSources").SeatTickSources["liveness"]>[0]; scan: import("./scanCache").PersistedFileScanGeneration & { snapshotFile: string } }
   /** The board is the one this worker built last for `boardScope`, or the body in `bodyFile`.
       A worker that holds no such board refuses with DELTA_BASE_MISSING. */
@@ -645,7 +649,7 @@ export function runSeatSourceInWorker(request: SeatSourceWorkerRequest, runtime:
   const deferred = () => budget !== undefined && !owed && (pool.__llvFilesResponseWorker?.abandoned.size ?? 0) > 0;
   if (deferred()) return Promise.reject(new DeadlineExceededError("seat source worker deferred to the next check", 0));
   const deadline = Date.now() + Math.min(runtime.timeoutMs ?? FILES_RESPONSE_WORKER_TIMEOUT_MS, budget ?? Infinity,
-    request.type === "phone-cards" ? 3000 : Infinity);
+    request.type === "phone-cards" || request.type === "member-phone-cards" ? 3000 : Infinity);
   const previous = pool.__llvFilesResponseWorkerTail ?? Promise.resolve();
   const endQueue = seatTickQueueSpan(`files.${request.type}.queue`);
   let expired = false;

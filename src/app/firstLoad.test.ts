@@ -14,6 +14,7 @@ import configureNext from "../../next.config";
 const LATE: Record<string, readonly string[]> = {
   languages: ["src/lib/i18n/en.ts", "src/lib/i18n/uk.ts"],
   dialogs: [
+    "src/components/mobile/MobileProjectSheet.tsx",
     "src/components/settings/SettingsWindow.tsx",
     "src/components/onboarding/OnboardingDialog.tsx",
     "src/components/selfUpdate/SelfUpdateDialog.tsx",
