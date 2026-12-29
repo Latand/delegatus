@@ -168,20 +168,35 @@ export async function stageAttemptCreatedRepairHead(pipeline: Pipeline, attempt:
   return true;
 }
 
-async function recordedPushesForRef(directory: string, ref: string): Promise<string[]> {
+type RecordedPush = { sha: string; ref: string; url: string };
+
+// Never interpolate a remote URL, its userinfo or a local path into stage detail.
+function pushTarget(url: string, ref: string): string {
+  let host = "local";
+  if (url.includes("://")) {
+    try { host = new URL(url).hostname || "local"; }
+    catch { host = "unknown"; }
+  } else {
+    host = /^(?:[^@/\s]+@)?([a-z0-9.-]+):/i.exec(url)?.[1] ?? "local";
+  }
+  return `${host} ${/^refs\/[a-zA-Z0-9._/-]+$/.test(ref) ? ref : "unknown ref"}`;
+}
+
+async function recordedPushes(directory: string): Promise<RecordedPush[]> {
   let entries: Awaited<ReturnType<typeof fs.opendir>>;
   try { entries = await fs.opendir(path.join(directory, "pushes")); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
-  const candidates: string[] = [];
+  const pushes: RecordedPush[] = [];
   for await (const entry of entries) {
-    if (!/^[0-9a-f]{40}$/.test(entry.name)) continue;
+    const match = /^([0-9a-f]{40})(?:\.[0-9a-f]{40})?$/.exec(entry.name);
+    if (!match) continue;
     const receipt = await smallFile(path.join(directory, "pushes", entry.name));
     if (receipt === null) throw new Error("stage push receipt disappeared");
-    const [recordedRef, recordedUrl, trailing] = receipt.split("\n");
-    if (!recordedRef || !recordedUrl || trailing !== "") throw new Error("stage push receipt is malformed");
-    if (recordedRef === ref) candidates.push(entry.name);
+    const [recordedRef, recordedUrl, trailing, extra] = receipt.split("\n");
+    if (!recordedRef || !recordedUrl || trailing !== "" || extra !== undefined) throw new Error("stage push receipt is malformed");
+    pushes.push({ sha: match[1], ref: recordedRef, url: recordedUrl });
   }
-  return candidates;
+  return pushes;
 }
 
 async function hasCreatedCommits(directory: string | null): Promise<boolean> {
@@ -350,10 +365,11 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
     const local = await exec("git", ["rev-parse", "HEAD"], pipeline.worktreeDir);
     if (local.code !== 0) return refuse("the lane head cannot be read");
     const head = local.stdout.trim();
-    const candidates = directory ? await recordedPushesForRef(directory, ref) : [];
+    const pushes = directory ? await recordedPushes(directory) : [];
+    const candidates = new Map(pushes.filter(push => push.ref === ref).map(push => [push.sha, push]));
     // No agent commit or push exists to adopt. Let the ordinary stage
     // committer preserve dirty output even while publication is offline.
-    if (!repair && directories.length <= 1 && head === start.head && candidates.length === 0 && !await hasCreatedCommits(directory)) {
+    if (!repair && directories.length <= 1 && head === start.head && pushes.length === 0 && !await hasCreatedCommits(directory)) {
       const status = await exec("git", ["status", "--porcelain"], pipeline.worktreeDir);
       if (status.code !== 0 || status.stdout.trim()) return null;
       // A scratch push can leave a clean checkout at the original head. Read
@@ -369,17 +385,26 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
     if (!fetchRepository || fetchRepository !== delivery.target.repository) {
       return refuse("the delivery fetch URL does not match the persisted repository");
     }
-    const url = await exec("git", ["remote", "get-url", "--push", remote], pipeline.worktreeDir);
-    const expectedPushUrl = url.code === 0 ? url.stdout.trim() : remote;
     if (tip && tip !== start.head) {
       const fetched = await exec("git", ["fetch", "--no-tags", remote, ref], pipeline.worktreeDir, undefined, { timeoutMs: 10000 });
       if (fetched.code !== 0) throw new StagePushRemoteUnavailable();
     }
-    for (const candidate of repair ? [] : candidates) {
-      const receipt = await smallFile(path.join(directory!, "pushes", candidate));
-      if (receipt !== `${ref}\n${expectedPushUrl}\n`) return refuse("the push receipt names another delivery target");
-      if (!tip || (await exec("git", ["merge-base", "--is-ancestor", candidate, tip], pipeline.worktreeDir)).code !== 0) {
-        return refuse("the recorded push candidate was not confirmed on the delivery remote");
+    // A hook runs before transport and may see a per-command URL rewrite.
+    // Prove delivery against the pinned fetch repository, even for an old
+    // receipt overwritten by a second push of the lane head.
+    if (!repair) {
+      const required = [...candidates.values()];
+      const other = pushes.find(push => push.sha === head && push.ref !== ref);
+      if (other && !candidates.has(head)) required.push(other);
+      // A detached producer can leave the lane at its start. Merger stages
+      // intentionally push separate PR and batch refs from scratch worktrees.
+      if (!required.length && head === start.head && (!tip || tip === start.head)
+        && attempt.effectiveRole?.roleId !== "merger") required.push(...pushes);
+      for (const candidate of required) {
+        if (!tip || (await exec("git", ["merge-base", "--is-ancestor", candidate.sha, tip], pipeline.worktreeDir)).code !== 0) {
+          const recorded = pushTarget(candidate.url, candidate.ref);
+          return refuse(`the recorded push candidate was not confirmed on the delivery remote (recorded ${recorded}, expected ${pushTarget(deliveryUrl, ref)})`);
+        }
       }
     }
     // Only accepted or durably published history, or a delivery tip whose
@@ -535,7 +560,7 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
     if (rebasedPublishedStart) {
       // Only a clean local rewrite of the exact delivery tip may proceed
       // to the committer's accepted-content check and two-parent merge.
-      if (tip !== pipeline.publishedCommit || candidates.length) return refuse("the published starting head changed during the rebase");
+      if (tip !== pipeline.publishedCommit || candidates.size) return refuse("the published starting head changed during the rebase");
       const status = await exec("git", ["status", "--porcelain"], pipeline.worktreeDir);
       if (status.code !== 0 || status.stdout.trim()) return refuse("reconciling a rebased replacement requires a clean checkout");
     }
@@ -569,8 +594,7 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
       const error = await verifiedSuffix(head);
       return error ? refuse(error) : metadataRewrite ? { ok: true, sha: head, metadataRewrite: true } : null;
     }
-    const pushed = directory ? await smallFile(path.join(directory, "pushes", tip)) : null;
-    if (pushed === null) {
+    if (!candidates.has(tip)) {
       // A remote behind the attempt's start is normal before publication. The
       // lane's own ancestry cannot prove an imported remote commit belongs to
       // this attempt.
@@ -579,7 +603,6 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
       const error = await verifiedSuffix(tip);
       if (error) return refuse(error);
     }
-    if (pushed !== null && pushed !== `${ref}\n${expectedPushUrl}\n`) return refuse("the push receipt names another delivery target");
     if (publishedPrefix || rebasedPublishedStart) {
       const error = await verifiedSuffix(head, rebasedPublishedStart ? pipeline.baseRef : anchor);
       if (error) return refuse(error);

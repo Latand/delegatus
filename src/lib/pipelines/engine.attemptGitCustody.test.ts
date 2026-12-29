@@ -301,3 +301,24 @@ test("attempt Git custody settles the later candidate after a rejected push is r
     expect(accepted.cursor?.stageId).toBe("review");
   } finally { savePipelines([]); fs.rmSync(f.root, { recursive: true, force: true }); }
 });
+
+test.each(["before", "after", "alone"] as const)("detached side push relative to delivery (%s)", async order => {
+  const f = await detachedAttemptFixture(`attempt-side-ref-${order}`);
+  try {
+    const candidate = await f.commit();
+    const ref = `refs/heads/${f.lane.branch}`;
+    const deliver = () => f.run("push", "origin", `HEAD:${ref}`);
+    if (order === "after") await deliver();
+    await f.run("push", "origin", "HEAD:refs/heads/side");
+    if (order === "before") await deliver();
+    const result = await f.finish();
+    if (order === "alone") {
+      expect(result.state).toBe("needs_decision");
+      expect(result.stateDetail).toContain(`recorded local refs/heads/side, expected local ${ref}`);
+      expect(result.lastPassedCommit).toBe(f.base);
+    } else {
+      expect(result.lastPassedCommit).toBe(candidate);
+      expect(result.cursor?.stageId).toBe("review");
+    }
+  } finally { savePipelines([]); fs.rmSync(f.root, { recursive: true, force: true }); }
+});
