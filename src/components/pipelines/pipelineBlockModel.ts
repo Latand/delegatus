@@ -8,6 +8,7 @@ import { pipelineActionOptions } from "@/components/kanban/stagesModel";
 import { attemptStateLabel, pipelineReviewHeads, pipelineStateLabel, stageAccess, type StageChipState } from "./pipelineModel";
 import { humanizeDuration } from "@/components/turnDuration";
 import { ordinal, parseCpuQueueDetail } from "@/lib/runtime/cpuQueueText";
+import { laneHasUnpublishedChanges } from "@/lib/pipelines/taskFinish";
 import { currentProviderWait, latestAttempt, stageAttempts } from "@/lib/pipelines/stageChip";
 import { pipelineMovedAtMs, stageFindings } from "@/lib/pipelines/laneReads";
 
@@ -441,9 +442,9 @@ export function mergeNeedsYou(pipeline: Pick<Pipeline, "state" | "merge" | "dism
 /** A completed lane whose merge is still moving or stopped on the operator is
     not finished business: the boards keep it out of the fold of finished
     lanes, so "waiting for checks" and a stopped merge's answers stay in view. */
-export function laneMergeUnsettled(pipeline: Pick<Pipeline, "state" | "merge" | "mergeHeldBy" | "dismissedAt">): boolean {
+export function laneMergeUnsettled(pipeline: Pipeline): boolean {
   const word = laneMergeWord(pipeline);
-  return word === "held" || word === "waiting" || word === "updating" || word === "merging" || mergeNeedsYou(pipeline);
+  return word === "held" || word === "waiting" || word === "updating" || word === "merging" || mergeNeedsYou(pipeline) || laneHasUnpublishedChanges(pipeline);
 }
 
 export { pendingCheckNames } from "@/lib/forge/mergeReasons";
@@ -519,7 +520,7 @@ function stageProgress(t: TFunction, summary: KanbanPipeline, nameOf: (stage: Pi
     const stage = attempts > 1 ? t("kanban.stageAttempt", { stage: nameOf(live.stage), n: attempts }) : nameOf(live.stage);
     return t("kanban.progress.live", { stage, state: attemptStateLabel(t, live.state) });
   }
-  if (pipeline.state === "completed") return pipelineStateLabel(t, pipeline.state);
+  if (pipeline.state === "completed") return pipelineStateLabel(t, pipeline);
   const failed = chips.find((chip) => chip.state === "failed");
   if (failed) return t("kanban.progress.failed", { stage: nameOf(failed.stage) });
   return pipelineStateLabel(t, pipeline.state);
