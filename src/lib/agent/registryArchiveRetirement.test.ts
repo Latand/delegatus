@@ -7,7 +7,7 @@ import { AgentRegistry, normalizeRegistry, setAgentRegistryForTests } from "./re
 import { registryRowKeys, registryRowProjection, SqliteAgentRegistryStore } from "./sqliteRegistryStore";
 import { installRegistryArchive } from "./registryArchive";
 import { databaseFileIdentity, DatabaseReplacedError } from "@/lib/state/currentDatabase";
-import { backupsDue, runBackupPass } from "@/lib/state/durability";
+import { backupsDue, readRevision, runBackupPass, stateDatabases } from "@/lib/state/durability";
 import { minimumSqliteLibrary } from "@/lib/state/minimumSqlite.fixture";
 import { pinnedPathsFor } from "@/lib/scanner";
 import { archiveRetirementReport, GUARDED_ARCHIVE_DELETE, installArchiveRetirement, observeSupersededArchive, prepareRetirementDecision, publishRetirement, recordRetirementSample, retirementDiagnostics, retirementSampleSequence, RETIREMENT_GRACE_MS, retirementApproval, retirementApprovalFile, SUPERSEDED_ARCHIVE } from "./registryArchiveRetirement";
@@ -586,12 +586,17 @@ test("the usual hourly pass backs up committed retirement with the same logical 
   const revision = store.revision();
   approveFixture(filename);
   expect(store.retireSupersededArchive(store.prepareArchiveRetirement(),RETIREMENT_NOW)).toBe(0);
-  expect(backupsDue(root,revisions,at(RETIREMENT_GRACE_MS))).toEqual([]);
-  expect((await pass(RETIREMENT_GRACE_MS))?.state).toBe("unchanged");
+  const database = stateDatabases(root).find(item => item.name === name)!;
+  expect(readRevision(database)).toBe(first.revision);
+  // A repeated revision cannot defer the hourly copy past the worker reserve.
+  const refresh = 43 * 60_000;
+  expect(backupsDue(root,revisions,at(refresh-1))).toEqual([]);
+  expect((await pass(refresh-1))?.state).toBe("not-due");
+  expect(backupsDue(root,revisions,at(refresh))).toEqual([name]);
   const retired = store.retireSupersededArchive(undefined,RETIREMENT_NOW+RETIREMENT_GRACE_MS);
   expect(retired).toBe(76);
   expect(store.revision()).toBe(revision);
-  expect(backupsDue(root,revisions,at(RETIREMENT_GRACE_MS-1))).toEqual([]);
+  expect(readRevision(database)).not.toBe(first.revision);
   expect(backupsDue(root,revisions,at(RETIREMENT_GRACE_MS))).toEqual([name]);
   const second = await pass(RETIREMENT_GRACE_MS);
   expect(second?.state).toBe("taken");
@@ -603,7 +608,7 @@ test("the usual hourly pass backs up committed retirement with the same logical 
     finally { copy.close(); }
   }
   expect(archiveRows(second.file)).toBe(archiveRows(first.file)-retired);
-  expect((await pass(2*RETIREMENT_GRACE_MS))?.state).toBe("unchanged");
+  expect(await pass(2*RETIREMENT_GRACE_MS)).toMatchObject({ state: "taken", revision: second.revision });
 });
 
 test("reports superseded payloads protected by the high-water fence, including archive-only collections", () => {

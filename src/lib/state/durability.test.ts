@@ -1522,7 +1522,7 @@ test("a staggered receipts pass after restart keeps hourly coverage when outside
   expect(due(61)).toEqual([]);
 });
 
-test.each(["state.sqlite", "agent-registry.sqlite"])("activation refuses damaged hourly coverage for %s across restart", async name => {
+function hourlyStore(name: string) {
   const directory = sandbox(), backups = backupDirectory(directory);
   const at = (minute: number) => new Date(Date.parse("2026-10-15T12:00:00Z") + minute * 60_000);
   const marker = path.join(directory, "success");
@@ -1533,29 +1533,114 @@ test.each(["state.sqlite", "agent-registry.sqlite"])("activation refuses damaged
   const db = new Database(filename, { create: true });
   try { db.exec("CREATE TABLE state_collections(revision); INSERT INTO state_collections VALUES(1)"); }
   finally { db.close(); }
+  return { directory, backups, at, filename };
+}
+
+test.each(["state.sqlite", "agent-registry.sqlite"])("clock catch-up preserves actual backup order for %s", async name => {
+  const { directory, backups, at, filename } = hourlyStore(name);
+  const write = (revision: number) => {
+    const db = new Database(filename);
+    try { db.query("UPDATE state_collections SET revision=?").run(revision); } finally { db.close(); }
+  };
+  const pass = async (minute: number) => {
+    expect((await runBackupPass(directory, new Map(), { now: at(minute) })).get(name)?.state).toBe("taken");
+  };
+  await pass(40);
+  write(2);
+  await pass(0);
+  write(3);
+  const child = Bun.spawnSync([process.execPath, "-e", `
+    import { backupsDue, listBackups, runBackupPass } from "./src/lib/state/durability";
+    const directory = process.env.LLV_STATE_DIR, revisions = new Map(), refreshed = [];
+    const order = listBackups(directory + "/backups/sqlite", "${name}").map(copy => copy.at);
+    for (let minute = 1; minute <= 61; minute++) {
+      const now = new Date(${+at(0)} + minute * 60000);
+      if (!backupsDue(directory, revisions, now).length) continue;
+      const outcome = (await runBackupPass(directory, revisions, { now, budgetBytes: 1 })).get("${name}");
+      if (outcome.state !== "taken") throw Error(JSON.stringify(outcome));
+      refreshed.push(minute);
+    }
+    console.log(JSON.stringify({ order, refreshed }));
+  `], { stdout: "pipe", stderr: "pipe" });
+  expect(child.exitCode, child.stderr.toString()).toBe(0);
+  fs.writeFileSync(filename, Buffer.alloc(8192, 0x41));
+  const incident = checkStateDatabasesAtActivation(directory, { now: at(61) })[0];
+  const restored = new Database(filename, { readonly: true });
+  try {
+    expect({
+      ...JSON.parse(child.stdout.toString()), restored: restored.query("SELECT revision FROM state_collections").get(),
+      age: incident?.backupAgeMs, kept: listBackups(backups, name).map(copy => copy.at),
+    }).toEqual({ order: [+at(0), +at(40)], refreshed: [43], restored: { revision: 3 },
+      age: 18 * 60_000, kept: [+at(43), +at(0)] });
+  } finally { restored.close(); }
+});
+
+test("successive clock corrections retain the newest revisions across both backup writers", async () => {
+  const name = "state.sqlite";
+  const { directory, backups, at, filename } = hourlyStore(name);
+  const database = stateDatabase(directory);
+  for (const [index, minute] of [360, 240, 0, 60, 120].entries()) {
+    const db = new Database(filename);
+    try { db.query("UPDATE state_collections SET revision=?").run(index + 1); } finally { db.close(); }
+    const now = at(minute);
+    const outcome = index % 2 ? backupDatabase(database, { backupDirectory: backups, now })
+      : (await runBackupPass(directory, new Map(), { now })).get(name);
+    expect(outcome?.state).toBe("taken");
+  }
+  const copies = listBackups(backups, name);
+  expect(copies.map(copy => copy.at)).toEqual([120, 60, 0, 240, 360].map(minute => +at(minute)));
+  // Both displaced snapshots fall in the next four-hour bucket. The byte
+  // limit must evict its survivor before the third actual generation.
+  pruneBackups(backups, [database], { now: at(361), budgetBytes: copies[0]!.bytes * 3 });
+  expect(listBackups(backups, name).map(copy => copy.at)).toEqual([+at(120), +at(60), +at(0)]);
+  fs.writeFileSync(filename, Buffer.alloc(8192, 0x41));
+  expect(checkStateDatabasesAtActivation(directory, { now: at(361) })[0]?.backup).toBe(copies[0]!.name);
+});
+
+test("a lost verification record sends a valid generation for one worker check", async () => {
+  const name = "agent-registry.sqlite";
+  const { directory, backups, at } = hourlyStore(name);
+  const pass = (minute: number) => runBackupPass(directory, new Map(), { now: at(minute) });
+  expect((await pass(0)).get(name)?.state).toBe("taken");
+  const original = listBackups(backups, name);
+  fs.writeFileSync(`${backups}.${name}.verified.json`, "{");
+  expect(backupsDue(directory, new Map(), at(1))).toEqual([name]);
+  expect((await pass(1)).get(name)?.state).toBe("not-due");
+  expect(backupsDue(directory, new Map(), at(2))).toEqual([]);
+  expect(listBackups(backups, name)).toEqual(original);
+});
+
+for (const healthy of [true, false]) test.each(["state.sqlite", "agent-registry.sqlite"])(
+  `activation refuses damaged hourly coverage for %s across restart (healthy live store ${healthy})`, async name => {
+  const { directory, backups, at, filename } = hourlyStore(name);
   for (const minute of [-120, -10]) {
     expect((await runBackupPass(directory, new Map(), { now: at(minute) })).get(name)?.state).toBe("taken");
   }
   const rejected = listBackups(backups, name)[0]!;
   const damage = Buffer.alloc(rejected.bytes, 0x41);
-  for (const file of [filename, rejected.file]) fs.writeFileSync(file, damage);
-  expect(checkStateDatabasesAtActivation(directory, { now: at(0) })[0])
-    .toMatchObject({ kind: "database-restored", backupAgeMs: 2 * HOUR });
+  fs.writeFileSync(rejected.file, damage);
+  if (!healthy) fs.writeFileSync(filename, damage);
   const child = Bun.spawnSync([process.execPath, "-e", `
-    import { backupsDue, runBackupPass } from "./src/lib/state/durability";
+    import { backupsDue, checkStateDatabasesAtActivation, runBackupPass } from "./src/lib/state/durability";
     const directory = process.env.LLV_STATE_DIR, now = new Date(${+at(0)});
+    const incidents = checkStateDatabasesAtActivation(directory, { now });
     const due = backupsDue(directory, new Map(), now);
     const outcome = (await runBackupPass(directory, new Map(), { now })).get("${name}");
-    console.log(JSON.stringify({ due, state: outcome.state }));
+    console.log(JSON.stringify({ due, state: outcome.state, incidents }));
   `], { stdout: "pipe", stderr: "pipe" });
   expect(child.exitCode, child.stderr.toString()).toBe(0);
-  expect(JSON.parse(child.stdout.toString())).toEqual({ due: [name], state: "taken" });
+  expect(JSON.parse(child.stdout.toString())).toMatchObject({ due: [name], state: "taken",
+    incidents: healthy ? [] : [{ kind: "database-restored", backupAgeMs: 2 * HOUR }] });
+  expect((await runBackupPass(directory, new Map(), { now: at(1) })).get(name)?.state).toBe("not-due");
+  expect(listBackups(backups, name).map(copy => copy.at)).toEqual([+at(0), +at(-120)]);
   expect(backupsDue(directory, new Map(), at(1))).toEqual([]);
   const replacement = listBackups(backups, name)[0]!;
   expect(replacement.at).toBe(+at(0));
   const checked = new Database(replacement.file, { readonly: true });
-  try { expect(checked.query("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]); }
-  finally { checked.close(); }
+  try {
+    expect(checked.query("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
+    expect(checked.query("SELECT revision FROM state_collections").get()).toEqual({ revision: 1 });
+  } finally { checked.close(); }
   const kept = fs.readdirSync(backups).find(file => file.startsWith(rejected.name));
   expect(fs.readFileSync(path.join(backups, kept!))).toEqual(damage);
 });
