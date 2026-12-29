@@ -107,6 +107,7 @@ import {
   staleUndeliverableHeldDeliveryIds, uncertainDeliveryPastGrace, type AccountLivenessOptions,
 } from "./accountLiveness";
 import { loadSpawnNestingPolicy } from "./nestingPolicy";
+import { readOnlyRoleProfile } from "./readOnlyRole";
 import {
   SpawnAdmissionError,
   isSpawnDeniedRole,
@@ -10167,9 +10168,12 @@ export class AgentRegistry {
         parentConversationId,
       });
       const currentProfile = existingConversation?.generations.at(-1)?.launchProfile;
-      const profile = input.purpose === "resume-successor" && currentProfile
-        ? mergeResumeLaunchProfile(currentProfile, requestedProfile)
-        : requestedProfile;
+      /* A role's read-only boundary is recorded with every launch and every
+         resume, before a host reads the profile. */
+      const profile = readOnlyRoleProfile(existingConversation?.agentRole ?? role, input.engine,
+        input.purpose === "resume-successor" && currentProfile
+          ? mergeResumeLaunchProfile(currentProfile, requestedProfile)
+          : requestedProfile);
       /* Reviewer/verifier conversations never regain native multi-agent
          tooling (#393): the sticky-true resume merge and any historically
          corrupted profile are both overridden here, so restart adoption and
@@ -10509,6 +10513,13 @@ export class AgentRegistry {
       if (receipt.admissionOwner && this.ownerAlive(receipt.admissionOwner)) {
         return { claimed: false, receipt: clone(receipt) };
       }
+      // A previous release may have queued both copies before role restrictions
+      // existed. Apply them atomically before handing either copy to a new owner.
+      const queued = receipt.queuedPinnedSpawn;
+      if (queued) {
+        receipt.launchProfile = readOnlyRoleProfile(receipt.agentRole, receipt.engine, receipt.launchProfile);
+        queued.spec.launchProfile = readOnlyRoleProfile(receipt.agentRole, receipt.engine, queued.spec.launchProfile);
+      }
       receipt.admissionOwner = captureProcessIdentity(process.pid);
       return { claimed: true, receipt: clone(receipt) };
     });
@@ -10543,6 +10554,10 @@ export class AgentRegistry {
       // Queue release restores the spec, so keep that same admitted profile.
       if (receipt.launchProfile.startContext) {
         normalized.spec.launchProfile = { ...receipt.launchProfile, title: normalized.spec.launchProfile.title };
+      }
+      // The queued spec becomes the recorded profile once the launch leaves the queue.
+      if (normalized.spec.launchProfile) {
+        normalized.spec.launchProfile = readOnlyRoleProfile(receipt.agentRole, receipt.engine, normalized.spec.launchProfile);
       }
       receipt.queuedPinnedSpawn = normalized;
       if (receipt.operatorLaunchWake?.state === "reserved") receipt.operatorLaunchWake.state = "pending";
