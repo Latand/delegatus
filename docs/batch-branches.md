@@ -58,7 +58,7 @@ still block a required check through job dependencies, particularly in
 | Workflow | Required | Other jobs |
 | --- | --- | --- |
 | `browser-drivers.yml` | — | `browser-driver` |
-| `bun-runtime.yml` | `runtime-gate` | `codex-versions`, `native-queue-campaign`, `native-codex-runtime`, `native-codex-latest`, `runtime-controls`, `bun-runtime`, `pull-request-tests` |
+| `bun-runtime.yml` | `runtime-gate` | `codex-versions`, `native-queue-campaign`, `native-codex-runtime`, `native-codex-latest`, `runtime-controls`, `bun-runtime`, `pull-request-plan`, `pull-request-tests` |
 | `candidate-performance-cases.yml` | — | `cases` |
 | `candidate-performance-comparison.yml` | — | `compare` |
 | `candidate-performance.yml` | — | `measure`, `dry-run` |
@@ -71,6 +71,7 @@ still block a required check through job dependencies, particularly in
 | `memory-selection.yml` | `typecheck` | `replay` |
 | `nightly-tests.yml` | — | `tests` |
 | `platform-tests.yml` | — | `journal-startup`, `minimum-sqlite`, `scope`, `windows-platform` |
+| `prepare-npm-inventory.yml` | — | `prepare` |
 | `privacy-publication.yml` | `privacy-publication` | `nightly-privacy-self-tests` |
 | `privacy-tracker-audit.yml` | `privacy-tracker-audit` | — |
 | `publish.yml` | — | `verify-tag`, `github-release`, `publish`, `linux-app`, `attach-linux-app`, `mac-app`, `attach-mac-app` |

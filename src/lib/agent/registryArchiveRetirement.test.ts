@@ -332,6 +332,27 @@ for (const first of ["batch","withdrawal"]) for (const change of ["revoke","narr
   },30_000);
 }
 
+test("after approval the reaper refuses changed versions and retires only unchanged listed IDs across restarts", async () => {
+  const { filename,db } = fixture(8);
+  db.run(`INSERT INTO registry_archive VALUES (801,'receipts','early','"one"',1),
+    (802,'receipts','late','"one"',1),(803,'receipts','unchanged','"one"',1)`);
+  approveFixture(filename);
+  const approved = db.query<{ id:number },[]>("SELECT id FROM registry_archive_members ORDER BY id").all().map(row => row.id);
+  expect(approved.slice(-3)).toEqual([801,802,803]);
+  db.run("INSERT INTO registry_archive VALUES (804,'receipts','later','{}',1)");
+  const ids = () => db.query<{ id:number },[]>("SELECT id FROM registry_archive ORDER BY id").all().map(row => row.id);
+  const before = ids();
+  rewriteArchive(db,`UPDATE registry_archive SET value_json='"two"' WHERE id=801`);
+  expect(await child(filename,"observe")).toEqual([0,"",""]);
+  expect(db.query("SELECT id FROM registry_archive_members WHERE id>=801 ORDER BY id").all()).toEqual([{id:802},{id:803}]);
+  rewriteArchive(db,`UPDATE registry_archive SET value_json='"two"' WHERE id=802`);
+  expect(await child(filename,"resume")).toEqual([0,"",""]);
+  const survivors = new Set(ids());
+  expect(before.filter(id => !survivors.has(id))).toEqual(approved.filter(id => id !== 801 && id !== 802));
+  expect(db.query("SELECT id FROM registry_archive WHERE id>=801 ORDER BY id").all()).toEqual([{id:801},{id:802},{id:804}]);
+  expect(db.query("SELECT COUNT(*) AS n FROM registry_archive_members").get()).toEqual({ n:0 });
+},30_000);
+
 test("a fresh reaper preserves later versions and versions excluded at approval by the order fence", async () => {
   const { filename,db } = fixture(8);
   db.run("INSERT INTO registry_archive(id,collection,row_key,value_json,row_order) VALUES (799,'receipts','protected','{}',900),(801,'receipts','listed','{}',1)");
