@@ -2266,3 +2266,44 @@ test.each(["omitted", "new host", "buffered host removed"] as const)(
     expect(registryStartupSelectionUnchanged(result!)).toBe(true);
   } finally { peer.close(); fixture.close(); }
 });
+
+test.each(["completed", "reopened", "settled"] as const)(
+  "startup progresses through completed receipt edits and rechecks launch eligibility (%s)", async mode => {
+  const fixture = await startupRegistryFixture(0, false, 20);
+  const { db, filename, registry } = fixture;
+  const peer = new SqliteAgentRegistryStore(filename, { normalize: normalizeRegistry,
+    initialSnapshot: () => { throw new Error("expected an initialized registry"); } });
+  const time = spyOn(performance, "now").mockReturnValue(0);
+  try {
+    const key = "performance-launch-13";
+    if (mode === "settled") peer.mutate(file => { file.receipts[key]!.state = "starting"; }, false);
+    const startup = { kinds: ["codex-app-server"] };
+    const control = await peer.prepareReadOnlySnapshot(undefined, { startup });
+    expect(Object.keys(control.file.entries)).toHaveLength(40);
+    expect(Object.keys(control.file.receipts)).toEqual(mode === "settled" ? [key] : []);
+    let result: RegistryFile | undefined;
+    for (let attempt = 1; attempt <= 32; attempt++) {
+      const abort = new AbortController();
+      const deadline = new Error("slice expired");
+      try {
+        result = await registry.prepareReadOnlySnapshot(abort.signal, {
+          startup, onSlice: () => abort.abort(deadline),
+        });
+        break;
+      } catch (error) { expect(error).toBe(deadline); }
+      // Seven full slices take the cursor past launches and into the final
+      // host checks. A newly eligible launch is now behind the cursor.
+      if (mode === "completed" || attempt === 7) peer.mutate(file => {
+        const receipt = file.receipts[key]!;
+        receipt.launchProfile.title = `Edit ${attempt}`;
+        if (mode === "reopened") receipt.state = "starting";
+        if (mode === "settled") receipt.state = "completed";
+      }, false);
+      expect(db.query("PRAGMA wal_checkpoint(TRUNCATE)").get()).toMatchObject({ busy: 0 });
+    }
+    expect(result).toBeDefined();
+    expect(result!.entries).toEqual(control.file.entries);
+    expect(Object.keys(result!.receipts)).toEqual(mode === "reopened" ? [key] : []);
+    expect(registryStartupSelectionUnchanged(result!)).toBe(true);
+  } finally { time.mockRestore(); peer.close(); fixture.close(); }
+});
