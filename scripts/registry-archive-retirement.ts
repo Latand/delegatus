@@ -20,13 +20,16 @@ export function registryArchiveRetirement(args: string[]) {
   if (identity === null) throw new Error("registry SQLite file is unavailable");
   const db = new Database(filename,approve || revoke ? { readwrite: true,create: false } : { readonly: true });
   try {
+    // The serving writers share this file. Approval stages its list in many
+    // short transactions, and each must wait for its turn at the writer lock.
+    db.run("PRAGMA busy_timeout = 5000");
     if (databaseFileIdentity(filename) !== identity) throw new Error("registry changed files; request a fresh dry run");
     const report = approve || revoke
       ? publishRetirement(db,approve,Date.now(),undefined,identity)
       : archiveRetirementReport(db,identity);
     if (databaseFileIdentity(filename) !== identity) throw new Error("registry changed files; request a fresh dry run");
     if (revoke) return { revoked: true,approved: false };
-    return { ...report, approved: Boolean(approve), productionDeletion: approve ? "Enabled for listed category A versions only through the reaper after the grace period" : "Dry run does not enable or disable retirement; existing approval remains authoritative" };
+    return { ...report, activeDigest: approve ?? report?.activeDigest, approved: Boolean(approve), productionDeletion: approve ? "Enabled for listed category A versions only through the reaper after the grace period" : "Dry run does not enable or disable retirement; activeDigest names the approval in force, null when there is none" };
   } finally { db.close(); }
 }
 
