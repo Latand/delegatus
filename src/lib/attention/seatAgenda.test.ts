@@ -133,7 +133,8 @@ test("each stopped merge's class gets its own step, and the line names the class
     mergeLane("draft", "the PR is a draft"),
   ];
   const labels = new Map(seatAgendaAsks({ files: [], pipelines: lanes }, now, "project-a").map((item) => [item.id, item.label] as const));
-  for (const id of ["closed", "nopr", "off"]) {
+  expect(labels.has("closed")).toBe(false);
+  for (const id of ["nopr", "off"]) {
     expect(labels.get(id)).toStartWith("[merge] ");
     expect(labels.get(id)).toContain(`dismiss_attention target {kind:"pipeline", pipelineId:"${id}"} and a one-line reason`);
     expect(labels.get(id)).not.toContain("retry-merge");

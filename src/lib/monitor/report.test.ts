@@ -12,6 +12,19 @@ import { SEAT_TICK_CONTRACT_POINTER, SEAT_TICK_NO_SELF_SCHEDULE, SEAT_TICK_PROMP
 
 const PROJECT = "viewer";
 
+test("an oversized roster prefix still sends a bounded wake with the omitted count", () => {
+  const text = seatTickWakeMessage({ project: PROJECT, now: 0, signals: [], deferred: 0,
+    reasons: [{ kind: "worker-ask", detail: "Inspect blocked work" }],
+    items: [{ kind: "ask", id: "waiting", label: "inspect the build" }],
+    seatOwnedLanes: [{ id: "waiting", title: "build", reason: "review", sinceMs: 0 }],
+    gaps: [{ source: "children", gap: "registry-unreadable", detail: "unavailable ".repeat(500) }],
+    operatorInstructions: "Review failed builds first." });
+  expect(text.length).toBeLessThanOrEqual(4_000);
+  expect(text).toContain("1 omitted");
+  expect(text).toContain("Review failed builds first.");
+  expect(text).toContain("worker-ask");
+});
+
 test("a new monitor note and unavailable evidence leave a complete detail summary beside twenty roster rows", () => {
   const now = Date.parse("2026-10-25T06:00:00Z");
   const lanes = Array.from({ length: 20 }, (_, n) => ({ id: `lane${String(n).padStart(4, "0")}`,

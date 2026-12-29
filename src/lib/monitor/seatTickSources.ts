@@ -66,6 +66,7 @@ import {
   type SpawnReceipt,
 } from "@/lib/agent/registry";
 import { linkedContext, machineLabel, runsHere } from "@/lib/links/linked";
+import { readControlProjection } from "@/lib/agentState/controlStore";
 import { sessionKeyFromTranscript, sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
 import { statePath } from "@/lib/configDir";
 import { readAuto, type AutoState } from "@/lib/selfUpdate/auto";
@@ -917,7 +918,15 @@ export function defaultSeatTickSources(): SeatTickSources {
       const { operatorSeatAgenda } = await import("@/app/api/files/operatorProjection");
       return operatorSeatAgenda(project, seatConversationId, pauses);
     })),
-    openPullRequests: (options) => openPullRequestsForRepo(options),
+    openPullRequests: async options => {
+      // Only a successful Git read proves the checkout has no remotes.
+      // An unreadable checkout still needs the ordinary forge verdict.
+      try {
+        const { stdout } = await execFileAsync("git", ["remote"], { cwd: options.cwd, timeout: LOCAL_GIT_TIMEOUT_MS });
+        if (!stdout.trim()) return { ok: true, pullRequests: [] };
+      } catch { /* No local evidence about remotes. */ }
+      return openPullRequestsForRepo(options);
+    },
     /* One rule for both halves: ask, and act on, the layer that is actually
        holding the payload. A send the runtime host queued belongs to the runtime
        host — the registry row beside it is a mirror, and settling a mirror stops
@@ -2611,6 +2620,7 @@ interface ProjectedChild {
   /** The registry's turn record, for deciding whether to ask the liveness plane. */
   turn: "busy" | "idle" | "terminal" | "unknown";
   hosted: boolean;
+  background?: boolean;
   createdAt: string;
 }
 
@@ -2789,7 +2799,21 @@ async function childWork(
   const classify = (page: SeatChildrenPage, id: string) => {
     const edge = page.file.lineageEdges[id];
     if (!edge) return null;
-    return projectChild(page.file, readOnlyConversationLookupFromSnapshot(page.file), edge, project, now, roots);
+    const child = projectChild(page.file, readOnlyConversationLookupFromSnapshot(page.file), edge, project, now, roots);
+    if (child?.hosted && (child.turn === "idle" || child.turn === "terminal")) {
+      const id = child.input.conversationId;
+      const conversation = page.file.conversations[id];
+      const generation = conversation?.generations.at(-1);
+      const entry = generation && page.file.entries[sessionKeyId({ engine: conversation!.engine, sessionId: generation.id })];
+      const facts = entry && readControlProjection(registry, entry, id)?.facts;
+      if (facts?.process.determined && facts.process.value.status === "alive"
+        && facts.obligations.determined && facts.obligations.value.some(value => value.startsWith("background:"))
+        && [facts.process, facts.turn, facts.obligations].every(fact => (fact.evidence.validUntil ?? Infinity) >= now)) {
+        child.background = true;
+        child.input = { ...child.input, status: "running", outcome: null, terminalAt: null };
+      }
+    }
+    return child;
   };
   const pages = new Map<string, SeatChildrenPage>();
   let projectedRows = 0;
@@ -2891,7 +2915,7 @@ async function childWork(
     const latestGeneration = generations.at(-1);
     const validatedLatestSettlement = read.cursor.gap === null
       && read.cursor.atEnd && read.cursor.activeTurn === null && read.cursor.settledThrough > 0;
-    if (validatedLatestSettlement && latestGeneration === generation
+    if (validatedLatestSettlement && !projected.background && latestGeneration === generation
       && (projected.turn === "idle" || projected.turn === "terminal" || (!projected.hosted && projected.turn === "unknown"))) {
       child.resolvedGeneration = generation.id;
       child.input = { ...child.input, status: "terminal", outcome: "finished", terminalAt: child.input.terminalAt ?? child.input.lastRecordAt ?? null };

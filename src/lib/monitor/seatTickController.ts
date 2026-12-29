@@ -1843,6 +1843,7 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
       /* A settled child's final message rides on its line (#1881), read from
          its transcript's tail now that the wake is going out. */
       items: renderedVerdict.kind === "wake" ? renderedVerdict.items : [],
+      languageHints: verdict.languageHints,
       seatOwnedLanes: verdict.seatOwnedLanes,
       taskPage: verdict.taskPage,
       lanePage: verdict.lanePage,
@@ -1902,7 +1903,10 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
     wakeIntervalMs: input.settings.wakeIntervalMs,
     checkIntervalMs: input.policy.checkIntervalMs,
     fingerprint: input.changeFingerprint,
-    eventsThrough: urgent ? input.state.eventsThrough ?? 0 : input.events.at(-1)?.seq ?? input.state.eventsThrough ?? 0,
+    // Only a page tracking pending events can prove delivery beyond the
+    // already discharged prefix. Proposals and urgent messages carry no page.
+    eventsThrough: (verdict.kind === "wake" && verdict.pendingEventSeqs ? input.events.at(-1)?.seq : undefined)
+      ?? input.state.eventsThrough ?? 0,
     terminalChildren,
     ...(urgent ? {} : { noteShown }),
     ...(orders?.shown ? { ordersShown: orders.shown } : {}),

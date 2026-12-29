@@ -16,6 +16,8 @@ import { waitingRoute, waitingRouteIndex, type HoldPullRequestState, type Publis
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
+import { forgeCacheView } from "@/lib/forge/cache";
+import { lanePullRequest } from "@/lib/forge/resolve";
 import { laneNeedKind, laneWaitCleared } from "./routeTypes";
 
 /*
@@ -186,12 +188,24 @@ export function seatAgendaAsks(
     }
   }
   const successorOwners = indexMergeSuccessors(body.pipelines);
+  let forge: ReturnType<typeof forgeCacheView> | undefined;
   const lanes = projectLanes
     .flatMap((pipeline) => {
       if (pipeline.hiddenAt || laneWaitCleared(pipeline) || mergeSuccessor(pipeline, successorOwners)) return [];
       const state = laneState(pipeline);
       const route = state.route;
       if (state.owner !== "seat" || !route) return [];
+      const merge = pipeline.merge;
+      if (pipeline.state === "completed" && merge?.state === "blocked") {
+        // The open PR list is bounded. Only positive evidence about this
+        // merge's own repository and number can retire its wait.
+        const pr = merge.prNumber ? { repository: merge.repository, number: merge.prNumber }
+          : pipeline.delivery?.target.pr ? lanePullRequest(pipeline) : null;
+        const cached = pr && (forge ??= forgeCacheView()).repository(pr.repository)?.pr(pr.number);
+        const checked = Date.parse(cached?.checkedAt ?? "");
+        const stopped = Date.parse(merge.blockedAt ?? merge.updatedAt);
+        if (cached?.state === "merged" || (checked >= stopped ? cached?.state === "closed" : merge.reason === MERGE_REASONS.closed)) return [];
+      }
       const kind = laneNeedKind(pipeline)?.replace("lane-", "") ?? pipeline.state;
       const waitingTaskIds = waitingLaneTasks.get(pipeline.id)?.sort();
       const pages = waitingTaskIds?.length ? Array.from({ length: Math.ceil(waitingTaskIds.length / 4) }, (_, page) => waitingTaskIds.slice(page * 4, page * 4 + 4)) : [undefined];
@@ -199,7 +213,7 @@ export function seatAgendaAsks(
         const waiting = page?.length ? `Waiting task(s) ${page.join(", ")}: re-send or clear their holds after settling the lane. ` : "";
         const key = agendaKey(route) + (page ? `@waiting:${index + 1}:${waitingTaskIds!.length}:${page.join(",")}` : "");
         return { key, id: pipeline.id, label: clip(`${returnedNote(route)}${waiting}${laneLine(pipeline)}`, LABEL_MAX),
-          ...(page ? { waitingTaskIds: page } : {}), sinceMs: state.sinceMs,
+          ...(page ? { waitingTaskIds: page, handoffPage: index } : {}), sinceMs: state.sinceMs,
           seatOwnedLane: { id: pipeline.id, title: pipeline.task || pipeline.id, sinceMs: state.sinceMs,
             reason: `${kind}: ${pipeline.merge?.state === "blocked" ? clip(pipeline.merge.reason ?? "merge stopped", 120) : pipeline.stateDetail ?? state.stop?.kind ?? pipeline.state}` } };
       });

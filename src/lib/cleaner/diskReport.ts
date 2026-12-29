@@ -97,8 +97,12 @@ function publishReport(pass: DiskCleanerPass, pending: DiskCleanerPass[], report
   }
   if (wake === "idle" || repeat) {
     if (index >= 0) pending.splice(index, 1);
-  } else if (index < 0) pending.push(pass);
-  else pending[index] = pass;
+  } else {
+    // The archive keeps every pass. Only the latest report for each project
+    // needs a seat receipt, including corrections published after a retry.
+    pending = pending.filter(row => row.project !== pass.project);
+    pending.push(pass);
+  }
   writeJsonDurably(pendingFile(), { pending, archive: pass } satisfies PendingReportWrite);
   writeArchive(pass, reports);
   writeJsonDurably(pendingFile(), pending);
@@ -140,7 +144,7 @@ export async function diskCleanerSignals(project: string, shown: readonly string
     if (!fs.existsSync(pendingPath) && !fs.existsSync(diskCleanerReportsFile())) return [];
     return await withFileTransactionAsync(pendingPath, "disk cleaner pending reports", () => {
       const pending = readPending();
-      const signals: SeatTickSignalInput[] = [];
+      let latest: DiskCleanerPass | undefined;
       const seen = new Set(shown);
       // Also drain idle passes and duplicate retries queued before upgrade.
       let lastRetained: string | undefined;
@@ -150,11 +154,17 @@ export async function diskCleanerSignals(project: string, shown: readonly string
         if (typeof wake === "object" && lastRetained === wake.retained) return false;
         lastRetained = typeof wake === "object" ? wake.retained : undefined;
         if (wake === "idle") return false;
-        const signal = { id: `disk-cleaner:${pass.id}`, actionable: true, label: diskCleanerReport(pass) };
-        if (seat && seen.has(seatTickSignalVersion(signal, seat))) return false;
-        signals.push(signal);
-        return true;
+        latest = pass;
+        return false;
       });
+      const signals: SeatTickSignalInput[] = [];
+      if (latest) {
+        const signal = { id: `disk-cleaner:${latest.id}`, actionable: true, label: diskCleanerReport(latest) };
+        if (!seat || !seen.has(seatTickSignalVersion(signal, seat))) {
+          remaining.push(latest);
+          signals.push(signal);
+        }
+      }
       if (remaining.length !== pending.length) writeJsonDurably(pendingFile(), remaining);
       return signals;
     }, { waitMs: STATE_LOCK_WAIT_MS });

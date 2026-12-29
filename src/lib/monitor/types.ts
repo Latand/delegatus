@@ -276,8 +276,8 @@ export interface SeatTickItem {
   legatusMessage?: { fullTextPath: string | null };
   reminderKind?: "task" | "pause" | "overdue" | "waiting" | "stopped";
   occurredAt?: string | null;
-  /** Journal identity of a merge this visible line announces on delivery. */
-  mergeEventSeq?: number;
+  /** Journal identity of the event announced by this line. */
+  eventSeq?: number;
   diskPressureEpisode?: string;
   /** Version credited only by delivery of this visible item. */
   itemVersion?: string;
@@ -390,8 +390,10 @@ export type SeatTickVerdict =
     /** Current stall episodes let a landed wake retire stale episode history
         without evicting an unchanged conversation behind unrelated wakes. */
     activeStallTokens?: string[];
-    /** All owed merges in this page, including those the item bound cut. */
-    pendingMergeSeqs?: number[];
+    /** Advisory journal entries share a single line outside the item page. */
+    languageHints?: number[];
+    /** All owed events, including any the item or text limit cut. */
+    pendingEventSeqs?: number[];
     deferred: number;
     /** Terminal children this wake deliberately did NOT list (#1749, #1783),
         by reason and as counts of CHILDREN rather than of owed outcomes.
@@ -1536,6 +1538,8 @@ export interface SeatTickWorkerAskInput {
   /** The conversation id (or transcript path), lane id or task id. */
   id: string;
   label: string;
+  /** Zero-based slot when one lane carries multiple pages of waiting tasks. */
+  handoffPage?: number;
   /** Waiting tasks carried by this task or lane line. */
   waitingTaskIds?: readonly string[];
   /** Original wait time, used for oldest-first detail selection. */

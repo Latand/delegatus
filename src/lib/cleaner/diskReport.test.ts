@@ -50,7 +50,7 @@ test("a retry metadata rename failure still archives and signals the completed p
   expect(signal!.label).toContain(`Журнал disk-cleaner/${id}.ndjson`);
 });
 
-test("Cleaner completions stay pending past 24 later reports until the intended seat receipt appears", async () => {
+test("26 Cleaner completions share one pending report until the intended seat receipt appears", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-report-receipts-")); roots.push(root);
   const env = isolatedEnvironment(root, process.env);
   process.env.HOME = env.HOME!; process.env.XDG_CONFIG_HOME = env.XDG_CONFIG_HOME!; process.env.TMPDIR = env.TMPDIR!;
@@ -63,15 +63,16 @@ test("Cleaner completions stay pending past 24 later reports until the intended 
   });
   for (let i = 0; i < 26; i++) await recordDiskCleanerReport(pass(i));
   const pending = await diskCleanerSignals(project);
-  expect(pending).toHaveLength(26);
+  expect(pending).toHaveLength(1);
+  expect(pending[0]!.id).toBe(`disk-cleaner:${pass(25).id}`);
+  expect(JSON.parse(fs.readFileSync(diskCleanerReportsFile(), "utf8"))).toHaveLength(26);
   const otherSeat = { conversationId: "other-seat", seatEpoch: 7 };
   const wrongSeatVersion = seatTickSignalVersion(pending[0]!, otherSeat);
-  expect(await diskCleanerSignals(project, [wrongSeatVersion], seat)).toHaveLength(26);
+  expect(await diskCleanerSignals(project, [wrongSeatVersion], seat)).toEqual(pending);
   const firstVersion = seatTickSignalVersion(pending[0]!, seat);
   const afterFirstDelivery = await diskCleanerSignals(project, [firstVersion], seat);
-  expect(afterFirstDelivery).toHaveLength(25);
-  expect(afterFirstDelivery.some(signal => signal.id === pending[0]!.id)).toBeFalse();
-  expect(await diskCleanerSignals(project)).toHaveLength(25);
+  expect(afterFirstDelivery).toEqual([]);
+  expect(await diskCleanerSignals(project)).toEqual([]);
   expect(await diskCleanerSignals("repo-another-project")).toEqual([]);
 });
 
@@ -147,6 +148,23 @@ function outcomeQueue() {
   const lookup = (shown: string[] = []) => diskCleanerSignals("repo-cleaner-outcomes", shown, seat);
   return { lookup, seat };
 }
+
+test("finished passes leave one pending report per project and an older landing cannot clear a newer pass", async () => {
+  const { lookup, seat } = outcomeQueue();
+  const pass = (id: string) => cleanerOutcome(id, { removedCount: 1 });
+  await recordDiskCleanerReport(pass("early"));
+  const [early] = await lookup();
+  await recordDiskCleanerReport(pass("latest"));
+  const archive = diskCleanerReportsFile();
+  expect(JSON.parse(fs.readFileSync(archive, "utf8"))).toHaveLength(2);
+  expect(JSON.parse(fs.readFileSync(archive + ".pending", "utf8"))).toEqual([pass("latest")]);
+  fs.writeFileSync(archive + ".pending", JSON.stringify([pass("early"), pass("latest")]));
+  const reports = await lookup();
+  expect(reports.map(row => row.id)).toEqual(["disk-cleaner:latest"]);
+  expect(await lookup([seatTickSignalVersion(early!, seat)])).toEqual(reports);
+  expect(await lookup([seatTickSignalVersion(reports[0]!, seat)])).toEqual([]);
+  expect(await lookup()).toEqual([]);
+});
 
 test("idle Cleaner retries never wake the seat and old pending idle reports drain", async () => {
   const { lookup } = outcomeQueue();
