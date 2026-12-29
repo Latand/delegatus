@@ -2,7 +2,7 @@ import { hostControlFactsFromHealth } from "@/lib/agentState/control";
 import { SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
 import { nativeQueueInputMatches } from "./nativeQueueContent";
 import type { RuntimeHostClient } from "./client";
-import { StructuredDispatchDeferredError, StructuredSendRefusedError, type EngineHost } from "./engineHost";
+import { StartupDispatchDeferredError, StructuredDispatchDeferredError, StructuredSendRefusedError, type EngineHost } from "./engineHost";
 import { NativeQueueNotSubmittedError, NativeQueueProtocolRefusal, type NativeCodexQueue, type NativeQueueInput } from "./nativeCodexQueue";
 import { sameNativeQueueBinding, type NativeQueueBinding, type NativeQueueCommand, type NativeQueueProof, type NativeQueueRecord, type NativeQueueVersion } from "./nativeQueueContracts";
 import type { DeliveryWaitReason } from "./deliveryWaitReason";
@@ -42,6 +42,7 @@ export interface NativeQueueExecutorPort {
   resolveHost(conversationId: string): EngineHost | null;
   binding(conversationId: string): NativeQueueBinding | null;
   writerClaim?(conversationId: string): string | null;
+  checkStartupRecipient?(conversationId: string, operationId: string): void;
   /** Synchronous account admission after journal/health waits. Cleanup stays available. */
   authorizeDispatch?(conversationId: string, operationId: string, origin?: NativeQueueCommand["origin"]): void;
   dispatchRefused?(conversationId: string, operationId: string, reason: string): Promise<void>;
@@ -207,7 +208,10 @@ export class NativeQueueExecutor {
       // Atomic journal CAS: a second executor cannot pass this boundary.
       if (command.action === "add") note("dispatching", "handing the message to Codex's queue");
       assertCurrent();
-      await transition({ phase: "prepared", input, ...(rebinding ? { binding } : {}) });
+      const checkStartup = () => this.port.checkStartupRecipient?.(command.conversationId, entry?.entryId ?? command.operationId);
+      if (command.action === "add") checkStartup();
+      await client.nativeQueueTransition!(command.operationId, { phase: "prepared", input, ...(rebinding ? { binding } : {}) },
+        command.action === "add" ? checkStartup : undefined);
       prepared = true;
       const dispatchHealth = assertCurrent();
       if (command.action !== "delete" && command.action !== "reorder") this.port.authorizeDispatch?.(command.conversationId, entry?.entryId ?? command.operationId, version?.origin ?? command.origin);
@@ -295,7 +299,7 @@ export class NativeQueueExecutor {
     } catch (error) {
       if (error instanceof StructuredDispatchDeferredError && !actuated) {
         if (prepared) await transition({ phase: "deferred", reason: error.message });
-        note("evidence-unreadable", error.message);
+        note(error instanceof StartupDispatchDeferredError ? "startup" : "evidence-unreadable", error.message);
         return false;
       }
       // A journal CAS failure is another executor's ownership, never a new attempt.

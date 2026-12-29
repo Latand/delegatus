@@ -65,6 +65,8 @@ export interface DeliveryRefusalEvidence {
 }
 
 export interface DeliveryProgressRecord {
+  /** The executor refused this exact journal claim before calling the host. */
+  startupRefusal?: { executorId: string; revision: number };
   /** Latest allowlisted refusal survives phase-history truncation and settlement. */
   refusal?: DeliveryRefusalEvidence;
   operationId: string;
@@ -113,6 +115,7 @@ export interface DeliveryProgressRecord {
 }
 
 export interface DeliveryProgressNote {
+  startupRefusal?: DeliveryProgressRecord["startupRefusal"];
   waitReason: DeliveryWaitReason;
   detail?: string | null;
   /** The queue looks again within this many milliseconds. */
@@ -272,6 +275,7 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
       this.put({
         ...withPhase(null, { phase: note.waitReason, reason: detail, at: since }),
         ...(refusal ? { refusal } : {}),
+        ...(note.startupRefusal ? { startupRefusal: note.startupRefusal } : {}),
         operationId,
         conversationId,
         originalKey: note.originalKey ?? null,
@@ -296,7 +300,7 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
     }
     if (current.terminal) return;
     const reasonChanged = current.waitReason !== note.waitReason;
-    const changed = refusal !== current.refusal || reasonChanged
+    const changed = !!note.startupRefusal || refusal !== current.refusal || reasonChanged
       || note.attempted === true
       || note.progressed === true
       || detail !== current.detail
@@ -308,6 +312,7 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
     const advanced = reasonChanged || note.attempted === true || note.progressed === true;
     this.put({
       ...current,
+      ...(note.startupRefusal ? { startupRefusal: note.startupRefusal } : {}),
       ...(advanced || detail !== current.detail ? withPhase(current, { phase: note.waitReason, reason: detail, at: since }) : {}),
       ...(refusal ? { refusal } : {}),
       conversationId,

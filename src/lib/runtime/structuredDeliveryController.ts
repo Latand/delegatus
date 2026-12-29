@@ -74,7 +74,7 @@ import { runtimeHostKindForEngine, runtimeSettingsCapability, runtimeSteerCapabi
 import { DELIVERY_NEVER_HANDED_OVER } from "./unverifiedDeliveryReasons";
 import { MissingDeliveryTranscript, readConfirmedSendEvidence, type ConfirmationPage } from "./confirmedSend";
 import { readEvidence } from "./evidence";
-import { normalizeViewerMcpObservation, type ViewerMcpObservation, StructuredDispatchDeferredError, StructuredSendRefusedError, type EngineHost, type HostState } from "./engineHost";
+import { normalizeViewerMcpObservation, type ViewerMcpObservation, StartupDispatchDeferredError, StructuredDispatchDeferredError, StructuredSendRefusedError, type EngineHost, type HostState } from "./engineHost";
 import { StructuredDeliveryQueue, TEAMMATE_EDIT_HELD, TELEGRAM_HELD_FOR_OWNER, type StructuredDeliveryQueueTiming } from "./structuredDeliveryQueue";
 import type { MessageOrigin } from "./messageOrigin";
 import { isTeammateInput, recordTurnInput, teammateInputHeldFromNativeQueue, telegramWithheld } from "./telegramAuthority";
@@ -1153,7 +1153,7 @@ export async function bindStructuredDeliveryQueue(
           refused.delete(operationId);
           throw new StructuredSendRefusedError(STARTUP_RECIPIENT_UNAVAILABLE);
         }
-        throw new StructuredDispatchDeferredError("recipient startup authority changed before dispatch");
+        throw new StartupDispatchDeferredError("recipient startup authority changed before dispatch");
       }
     }
   };
@@ -1204,6 +1204,7 @@ export async function bindStructuredDeliveryQueue(
   const nativeQueueExecutor = new NativeQueueExecutor({
     client,
     writerClaim: currentHostClaim,
+    checkStartupRecipient,
     requiresDispatchGuard: (conversationId, origin, id) => id?.startsWith("project-start-message-") === true
       || (origin?.role === "legatus" && !!origin.project)
       || pipelineRequiresReaderUpgrade(conversationId, registry)

@@ -238,7 +238,7 @@ test("a conversation whose own host is adopted answers while global startup adop
   } finally { prepare.mockRestore(); await f.cleanup(); }
 });
 
-for (const outcome of ["renew", "ready", "stopped"]) test(`a queued send behind a refused startup proof waits for ${outcome}`, async () => {
+for (const outcome of ["renew", "ready", "stopped", "connection", "postclaim"]) test(`a queued send behind a refused startup proof waits for ${outcome}`, async () => {
   const status = await import("./startupStatus");
   const renewable = outcome === "renew";
   status.markStructuredHostStartupRetryStarted();
@@ -267,6 +267,27 @@ for (const outcome of ["renew", "ready", "stopped"]) test(`a queued send behind 
       if (options?.force && renewable) current = true;
     },
   }));
+  const { DeliveryProgressStore } = await import("./deliveryProgress");
+  const progressPath = path.join(f.root, "startup-progress.sqlite");
+  let progress = new DeliveryProgressStore(progressPath);
+  const late = outcome === "connection" || outcome === "postclaim";
+  const transition = f.client.transitionOperation.bind(f.client);
+  let interrupted = false;
+  f.client.transitionOperation = async (id, state, details, options) => {
+    if (late && id === operationId && state === "delivering") {
+      await Promise.resolve();
+      if (outcome === "connection") current = false;
+      options?.authorizeBeforeWrite?.();
+      const result = await transition(id, state, details, options);
+      current = false;
+      return result;
+    }
+    if (outcome === "postclaim" && id === operationId && state === "queued" && !current) {
+      interrupted = true;
+      throw new Error("journal disconnected before requeue");
+    }
+    return transition(id, state, details, options);
+  };
   const transitions = spyOn(f.journal, "transitionOperation");
   try {
     f.journal.append({ scope: { type: "session", id: f.conversation.id }, kind: "session-status",
@@ -275,19 +296,46 @@ for (const outcome of ["renew", "ready", "stopped"]) test(`a queued send behind 
         provenance: "structured", accountId: null, parentConversationId: null, cwd: f.root,
         artifactPath: f.conversation.generations.at(-1)!.path, capabilities: { steer: true, structuredAttention: true }, activeTurnId: null,
       } });
-    await bindStructuredDeliveryQueue([], { registry: f.registry, client: f.client, deferStartupWork: true,
+    await bindStructuredDeliveryQueue([], { registry: f.registry, client: f.client, progress, deferStartupWork: true,
       watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0, now: () => clock,
       recover: async () => {
         await publishStructuredDeliveryHost({ key: f.key, host: f.host });
         // Startup authority moves after the proof was taken (a host adopted,
         // a membership revised) and the pass that took it never ends.
-        current = false;
+        current = late;
         return { target: null, path: f.conversation.generations.at(-1)!.path, conversationId: f.conversation.id,
           spawned: true, admissionGuard: guard };
       },
     });
     f.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
       conversationId: f.conversation.id, text: "queued across the deploy", policy: "queue" });
+    if (late) {
+      try { await kickStructuredDeliveryQueue(); } catch (error) { if (!interrupted) throw error; }
+      expect(refusals).toBeGreaterThan(0);
+      expect(f.host.ledger.writes).toHaveLength(0);
+      expect(interrupted).toBe(outcome === "postclaim");
+      expect(transitions.mock.calls.filter(([id, state]) => id === operationId && state === "delivering"))
+        .toHaveLength(interrupted ? 1 : 0);
+      await bindStructuredDeliveryQueue([], { registry: f.registry, client: null });
+      progress.close();
+      progress = new DeliveryProgressStore(progressPath);
+      if (interrupted) {
+        const { revision } = f.journal.operationResult(operationId)!.receipt;
+        expect(progress.get(operationId)?.startupRefusal?.revision).toBe(revision);
+        expect(() => f.journal.transitionOperation(operationId, "queued", {}, { fromRevision: revision - 1 }))
+          .toThrow("runtime operation moved");
+      }
+      f.client.transitionOperation = transition;
+      const entry = f.registry.hostEntry(f.key)!;
+      f.registry.upsert({ ...entry, claimEpoch: 2, structuredHost: { ...entry.structuredHost!, writerClaimEpoch: 2 } });
+      await bindStructuredDeliveryQueue([{ key: f.key, host: f.host }], { registry: f.registry, client: f.client, progress,
+        watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0 });
+      await kickStructuredDeliveryQueue();
+      await kickStructuredDeliveryQueue();
+      expect(f.journal.operationResult(operationId)?.receipt.status).toBe("delivered");
+      expect(f.host.ledger.writes.map(write => write.id)).toEqual([operationId]);
+      return;
+    }
     await kickStructuredDeliveryQueue();
     await kickStructuredDeliveryQueue();
     expect(refusals).toBeGreaterThan(0);
@@ -374,7 +422,7 @@ for (const outcome of ["renew", "ready", "stopped"]) test(`a queued send behind 
     expect(f.journal.operationResult(`${operationId}-resend`)?.receipt.status).toBe("delivered");
     expect(f.journal.operationResult(operationId)?.receipt.status).toBe("failed");
     expect(f.host.ledger.writes.map(write => write.id)).toEqual([`${operationId}-resend`]);
-  } finally { status.markStructuredHostStartupReady(); transitions.mockRestore(); prepare.mockRestore(); await f.cleanup(); }
+  } finally { status.markStructuredHostStartupReady(); transitions.mockRestore(); prepare.mockRestore(); await f.cleanup(); progress.close(); }
 });
 
 for (const qualified of [false, true]) test(`${qualified ? "qualified" : "unqualified"} termination preserves a replacement host claimed during writer admission`, async () => {

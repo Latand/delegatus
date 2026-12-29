@@ -376,6 +376,10 @@ export class RuntimeHost {
         }
         const details = request.params?.details;
         const fromStatuses = request.params?.fromStatuses;
+        const fromRevision = request.params?.fromRevision;
+        if (fromRevision !== undefined && (typeof fromRevision !== "number" || !Number.isSafeInteger(fromRevision) || fromRevision < 1)) {
+          throw new Error("runtime operation revision is invalid");
+        }
         const requirePristineAdmission = request.method === "operation-transition-pristine"
           || request.method === "operation-transition-pristine-recipient"
           ? true : request.params?.requirePristineAdmission;
@@ -410,6 +414,7 @@ export class RuntimeHost {
           status as Exclude<RuntimeReceiptStatus, "pending">,
           details && typeof details === "object" ? details as RuntimeTransitionDetails : {},
           {
+            ...(typeof fromRevision === "number" ? { fromRevision } : {}),
             ...(fromStatuses ? { fromStatuses: fromStatuses as RuntimeReceiptStatus[] } : {}),
             ...(requirePristineAdmission === true ? { requirePristineAdmission: true } : {}),
             ...(preserveOnWriterReplacement === true ? { preserveOnWriterReplacement: true } : {}),

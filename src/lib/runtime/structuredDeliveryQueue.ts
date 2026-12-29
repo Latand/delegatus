@@ -30,7 +30,7 @@ import { captureProcessIdentity, processIdentityProvenDead, sameRecordedProcessI
 import { evidenceAgrees, readEvidence, readEvidenceSync, readEvidenceWithin, readOptionalEvidence, type Evidence } from "./evidence";
 import type { CompactCapableHost, DeliveryAcceptanceObservation, DeliveryReceipt, DeliveryTimingMark, DeliveryTimingObserver, EngineHost, FirstDispatchEvidence, QueueEntry, RuntimeInjectOutcome, RuntimeSteerOutcome } from "./engineHost";
 import { NATIVE_INJECT_CAPABILITY } from "./codexCapabilityFlags";
-import { hostSupportsCompact, hostSupportsInject, StructuredDispatchDeferredError, StructuredAnswerError, StructuredCompactError, StructuredInjectError, StructuredSendRefusedError } from "./engineHost";
+import { hostSupportsCompact, hostSupportsInject, StartupDispatchDeferredError, StructuredDispatchDeferredError, StructuredAnswerError, StructuredCompactError, StructuredInjectError, StructuredSendRefusedError } from "./engineHost";
 import {
   parseStructuredImageRefs,
   structuredContent,
@@ -132,7 +132,7 @@ export interface StructuredDeliveryQueuePort {
     operationId: string,
     status: StructuredDeliveryTransition,
     details?: RuntimeTransitionDetails,
-    options?: RuntimeTransitionOptions,
+    options?: RuntimeTransitionOptions & { authorizeBeforeWrite?: () => void },
   ): Promise<void>;
   /** Persist the concrete generation a fresh retry is about to reach. */
   bindDeliveryGeneration?(operationId: string, generationId: string): boolean | Promise<boolean>;
@@ -2731,6 +2731,16 @@ export class StructuredDeliveryQueue {
           this.noteWait(effect, "dispatching", { wake: "event", detail: "held by the executor that began its delivery" });
           continue;
         }
+        // The predecessor can lose its requeue after a proved pre-write
+        // refusal. A later attempt has its own revision, even on one writer.
+        const refused = progress?.startupRefusal;
+        if (refused && !durable.deliveryUnverified && progress?.conversationId === effect.conversationId
+          && refused.revision === durable.revision && refused.executorId === deliveringOwnership(durable.reason)?.executorId) {
+          await this.transitionUnlessSettled(effect.operationId, "queued", { reason: "startup" },
+            { fromStatuses: ["delivering"], fromRevision: refused.revision });
+          this.retrySoon();
+          return true;
+        }
         // Losing the executor says nothing about input already visible at the
         // recipient. Reconcile that exact operation before ending it unknown.
         const arrived = this.port.confirmedDelivery ? await readEvidenceWithin(
@@ -3121,7 +3131,7 @@ export class StructuredDeliveryQueue {
       }
       if (!this.holdsUnansweredFence(effect.operationId, durable)
         && !await this.checking(lane, effect, "writing the delivering fence to the journal", () => this.writeDeliveringFence(
-        effect.operationId,
+        effect,
         firstDispatch,
         {
           ...(attemptTurnFenceOnly ? {} : { turnId: deliveryFence }),
@@ -3279,6 +3289,7 @@ export class StructuredDeliveryQueue {
         assertOwner();
         this.assertHostRoute(host, health, { retryTurnChange, deferOnAttentionChange });
       };
+      let authorized = false;
       const authorize = () => {
         recoveryGuard?.();
         assertCurrent();
@@ -3294,7 +3305,19 @@ export class StructuredDeliveryQueue {
         if (effect.roleMemoryRevision && roleMemoryRevisionToken() !== effect.roleMemoryRevision) {
           throw new RoleMemoryRefusal("LESSON_PRIVACY_UNAVAILABLE", ROLE_MEMORY_CHANGED_MESSAGE);
         }
-        this.port.authorizeDispatch?.(effect.operationId, effect.conversationId, effect.origin, health.idle);
+        try {
+          this.port.authorizeDispatch?.(effect.operationId, effect.conversationId, effect.origin, health.idle);
+          authorized = true;
+        } catch (error) {
+          if (error instanceof StartupDispatchDeferredError && !authorized && !priorDeliveryUnverified
+            && durable?.revision && durable.status !== "delivering") {
+            this.port.progress?.note(effect.operationId, effect.conversationId, {
+              waitReason: "startup", startupRefusal: { executorId: this.executorId, revision: durable.revision + 1 },
+            });
+            this.port.progress?.flush?.();
+          }
+          throw error;
+        }
       };
       if (canCoalesce(effect)) {
         try { authorize(); }
@@ -3754,7 +3777,7 @@ export class StructuredDeliveryQueue {
     operationId: string,
     status: StructuredDeliveryTransition,
     details?: RuntimeTransitionDetails,
-    options?: RuntimeTransitionOptions,
+    options?: RuntimeTransitionOptions & { authorizeBeforeWrite?: () => void },
     canContinue: () => boolean = () => true,
   ): Promise<boolean> {
     if (!canContinue()) return false;
@@ -4064,7 +4087,7 @@ export class StructuredDeliveryQueue {
     }
     let deliveryClaimed: boolean;
     try {
-      deliveryClaimed = holdsFence || await this.writeDeliveringFence(effect.operationId, undefined, {
+      deliveryClaimed = holdsFence || await this.writeDeliveringFence(effect, undefined, {
         turnId: health.turnId,
         reason: deliveringOwnershipReason(wakeIfIdle ? `context:${this.executorId}` : this.executorId, { readable: true, value: binding.writerClaim }),
       },
@@ -4240,10 +4263,16 @@ export class StructuredDeliveryQueue {
       is then unknown, so nothing is handed over in this pass, and
       {@link unansweredFences} lets the next one continue. A refusal the journal
       did answer still throws. */
-  private async writeDeliveringFence(operationId: string, firstDispatch: FirstDispatchEvidence | undefined,
+  private async writeDeliveringFence(effect: SendEffect | InjectEffect, firstDispatch: FirstDispatchEvidence | undefined,
     details: RuntimeTransitionDetails, options: RuntimeTransitionOptions): Promise<boolean> {
+    const { operationId } = effect;
+    let refused = false;
+    const authorizeBeforeWrite = () => {
+      const error = this.startupRefusal(effect);
+      if (error) { refused = true; throw error; }
+    };
     try {
-      return await this.transitionUnlessSettled(operationId, "delivering", details, options);
+      return await this.transitionUnlessSettled(operationId, "delivering", details, { ...options, authorizeBeforeWrite }, () => !refused);
     } catch (error) {
       if (!isRuntimeHostTransportFailure(error)) throw error;
       this.unansweredFences.add(operationId);

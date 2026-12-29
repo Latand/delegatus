@@ -158,7 +158,7 @@ export interface RuntimeHostClient {
   /** Recheck the listener at a synchronous registry writer boundary. */
   startupListenerIdentity?(): string | null;
   nativeQueueRead?(conversationId: string): Promise<NativeQueueRecord[]>;
-  nativeQueueTransition?(operationId: string, transition: NativeQueueTransition): Promise<RuntimeOperationResult>;
+  nativeQueueTransition?(operationId: string, transition: NativeQueueTransition, authorizeBeforeWrite?: () => void): Promise<RuntimeOperationResult>;
   /** Canonical proof for an entry whose add operation was compacted (#1664).
       Answers the settled entry; there is no operation receipt to answer. */
   nativeQueueSettleCompacted?(request: NativeQueueCompactedProof): Promise<NativeQueueCompactedSettlement>;
@@ -234,8 +234,8 @@ export class UnixRuntimeHostClient implements RuntimeHostClient {
   nativeQueueRead(conversationId: string): Promise<NativeQueueRecord[]> {
     return this.call("native-queue-read", { conversationId }) as Promise<NativeQueueRecord[]>;
   }
-  nativeQueueTransition(operationId: string, transition: NativeQueueTransition): Promise<RuntimeOperationResult> {
-    return this.call("native-queue-transition", { operationId, transition }) as Promise<RuntimeOperationResult>;
+  nativeQueueTransition(operationId: string, transition: NativeQueueTransition, authorizeBeforeWrite?: () => void): Promise<RuntimeOperationResult> {
+    return this.call("native-queue-transition", { operationId, transition }, this.timeoutMs, undefined, false, authorizeBeforeWrite) as Promise<RuntimeOperationResult>;
   }
   nativeQueueSettleCompacted(request: NativeQueueCompactedProof): Promise<NativeQueueCompactedSettlement> {
     return this.call("native-queue-settle-compacted", { ...request }) as Promise<NativeQueueCompactedSettlement>;
@@ -376,6 +376,7 @@ export class UnixRuntimeHostClient implements RuntimeHostClient {
       operationId,
       status,
       ...(details ? { details } : {}),
+      ...(options.fromRevision !== undefined ? { fromRevision: options.fromRevision } : {}),
       ...(options.fromStatuses ? { fromStatuses: [...options.fromStatuses] } : {}),
       ...(options.requirePristineAdmission ? { requirePristineAdmission: true } : {}),
       ...(options.preserveOnWriterReplacement ? { preserveOnWriterReplacement: true } : {}),

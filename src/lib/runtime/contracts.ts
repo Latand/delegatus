@@ -382,6 +382,8 @@ export interface RuntimeTransitionOptions {
   retirementClaim?: RuntimeRetirementClaim;
   /** Compare-and-set fence evaluated inside the journal write transaction. */
   fromStatuses?: readonly RuntimeReceiptStatus[];
+  /** A pre-write refusal can release only the delivery attempt it observed. */
+  fromRevision?: number;
   /** A dead-host failure is safe only while the admission remains unclaimed.
       Checked atomically against the journal receipt revision. */
   requirePristineAdmission?: boolean;

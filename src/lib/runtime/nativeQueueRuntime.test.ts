@@ -1923,3 +1923,29 @@ test("the native add settled fence refuses a seat revoked after the drain check"
     expect(f.journal.operationResult(add.operationId)?.receipt).toMatchObject({ status: "failed", reason });
   } finally { f.journal.close(); }
 });
+
+test("an idle native Add refused by startup stays admitted without preparing", async () => {
+  const f = fixture();
+  try {
+    f.idle();
+    const add = command("native-startup-wait");
+    const initial = f.journal.executeOperation(add).receipt;
+    const phases: string[] = [];
+    const authorize = () => { throw new StructuredDispatchDeferredError("recipient startup authority changed before dispatch"); };
+    const executor = new NativeQueueExecutor({
+      client: { ...f.client, nativeQueueTransition: async (id, change) => {
+        phases.push(change.phase);
+        return f.client.nativeQueueTransition!(id, change);
+      } },
+      resolveHost: () => f.host, binding: () => binding,
+      checkStartupRecipient: authorize, authorizeDispatch: authorize,
+    });
+    for (let attempt = 0; attempt < 2; attempt++) expect(await executor.execute(add)).toBeFalse();
+    expect(phases).toEqual([]);
+    expect(f.journal.operationResult(add.operationId)?.receipt).toEqual(initial);
+    expect(f.calls).toEqual([]);
+    await f.executor.execute(add);
+    await f.executor.execute(add);
+    expect(f.calls).toEqual(["thread/queue/add"]);
+  } finally { f.journal.close(); }
+});
