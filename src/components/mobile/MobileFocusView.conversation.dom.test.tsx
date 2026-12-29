@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, mock, test } from "bun:test";
 import { Window } from "happy-dom";
+import { act } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
@@ -223,8 +224,20 @@ test("the bar carries the title on one line and a meta line under it, with `stag
   const { host } = browser();
   const nav = createMobileNav(host);
   detach = nav.attach();
-  mount(nav, [stageConversation], stageConversation.path, [pipeline]);
-  await settle();
+  const pane = () => dom.document.querySelector('[data-testid="mobile-focused-pane"]');
+  const previous = G.IS_REACT_ACT_ENVIRONMENT;
+  G.IS_REACT_ACT_ENVIRONMENT = true;
+  try {
+    await act(async () => {
+      mount(nav, [stageConversation], stageConversation.path, [pipeline]);
+      // The title is in the first commit, before the reader and composer.
+      expect(barTitle()).toBe("Rebuild the board status projection");
+      expect(pane()).toBeNull();
+    });
+  } finally {
+    G.IS_REACT_ACT_ENVIRONMENT = previous;
+  }
+  expect(pane()).not.toBeNull();
 
   expect(barTitle()).toBe("Rebuild the board status projection");
   /* The state phrase leads the meta line and is the one thing on it that survives any width, its

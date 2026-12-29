@@ -43,6 +43,7 @@ import { openConversationView } from "./onDemand/conversation";
 import { readPlace } from "./mobile/phoneKanbanPlace";
 import { parseTimelinePreference, timelineStorageKey } from "./kanban/boardTimelineStore";
 import { openingColumn } from "./mobile/openingColumn";
+import { FeedSkeleton } from "./skeletons";
 import { BootShell } from "./BootShell";
 import { AttentionIsland } from "./attention/AttentionIsland";
 import { AttentionToast } from "./attention/AttentionToast";
@@ -274,6 +275,12 @@ function readStored(key: string): string | null {
 export function Viewer() {
   const { ready } = useLanguage();
   const mobile = useIsMobile();
+  // Start the reader for a pasted link before the dashboard's effects
+  // fill the browser's connections with API requests.
+  useLayoutEffect(() => {
+    const initial = readHash();
+    if (initial.filePath || initial.conversationId) openConversationView();
+  }, []);
   // Give React a chance to yield between the shell, dashboard and columns.
   const mounted = useDeferredValue(ready, mobile ? false : ready);
   return ready && (!mobile || mounted) ? <ViewerApp /> : <BootShell />;
@@ -309,6 +316,7 @@ function ViewerApp() {
     const initial = readHash();
     return initial.filePath || initial.conversationId ? initial : null;
   });
+  const [initialLink] = useState(pendingHash);
   const [pendingTaskLink, setPendingTaskLink] = useState(() => taskLinkId(location.hash));
   /* A task link inside a conversation (an MCP call card, a report, a seat
      tick) whose task the catalog does not hold. It stands for the reader, the
@@ -1954,6 +1962,10 @@ function ViewerApp() {
     return null;
   }, [isMobile, cancelPendingIntent, openNoticeConversation, mobileNav, files, railCatalog, projectDisplayNames, pipelines, workflows, archivedProjects, crownedProjects, project, clock, needsYouByProject, loaded, catalogFailures, selectProject, createProject, projectRowActions, toggleCrown, projectCwds, noticeRows, needsOnly, needsOnlyAvailable, workspaceState, clearNotice, markNoticesSeen, railSystem, legatus.read?.project, waitingCount]);
 
+  // Skip mounting the saved board while a pasted phone link resolves.
+  // A slow lookup gets the normal board and its opening/retrying notice.
+  const openingLink = isMobile && initialLink && pendingHash === initialLink && pendingNoticeFor !== initialLink;
+
   const mobileArrival = useMemo(() => isMobile && toastFile ? (
     <AttentionToast file={toastFile} mobile onOpen={() => {
       if (project === OVERVIEW) openOverOverview(toastFile);
@@ -2117,7 +2129,7 @@ function ViewerApp() {
             </div>
           );
         }}>
-        {newAgentScreen ? null : relayIdOfChatsProject(project) && !liftedProject ? (
+        {openingLink ? <FeedSkeleton /> : newAgentScreen ? null : relayIdOfChatsProject(project) && !liftedProject ? (
           <RelayChatsView relayId={relayIdOfChatsProject(project)!} payload={relayChats} mobileShell={mobileShell} />
         ) : project === OVERVIEW && !liftedProject && legatusOpen ? (
           <LegatusScreen
