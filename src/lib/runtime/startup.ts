@@ -2984,7 +2984,9 @@ export async function pipelineStartupMembershipsAsync(
         // projected and proved in the same turn, even with a writer every turn.
         if (rebase) await yieldToRuntime();
         assertStartupBudget(budget, deadline);
-        const snapshot = prepared && registryStartupSelectionUnchanged(prepared) === true ? prepared
+        // A pending runtime operation can add a cold host without a registry
+        // write. A valid revision alone cannot prove the old selection covers it.
+        const snapshot = !workMoved && prepared && registryStartupSelectionUnchanged(prepared) === true ? prepared
           : await readStartupRegistry(registry, budget, deadline);
         if (!membershipSnapshotIsCurrent(registry, snapshot)) throw new StartupMembershipChangedError();
         const parts = prior ? rebaseStartupMembershipParts(prior, snapshot) : { hosts: new Map(), receipts: new Map() };
