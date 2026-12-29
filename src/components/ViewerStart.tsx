@@ -11,6 +11,7 @@ import { readPlace } from "./mobile/phoneKanbanPlace";
 import { sameReader, useSignInRequired, useTeamView } from "./team/teamClient";
 import { ALL_WORKSPACES, effectiveWorkspace } from "./team/workspaceFilter";
 import { readConfirmedWorkspaces, readWorkspacesAsked, subscribeConfirmedWorkspaces, useStoredWorkspace, useWorkspaces, WORKSPACE_STORAGE_KEY, workspacesOvertaken } from "./team/workspacesClient";
+import { projectHasIdentity, startOpeningSeat } from "./orchestrator/openingSeat";
 import { BootShell } from "./BootShell";
 import { FirstCardsContext } from "./skeletons";
 import { FailureToast, onDemand } from "./onDemand/onDemand";
@@ -46,6 +47,27 @@ export function ViewerStart() {
     && (view.mode === "solo" || shown === confirmed) && !workspacesOvertaken(view, readWorkspacesAsked())
     ? workspacesAuthority(view) : null;
   const stamp = reader ? filesAuthorityStamp(reader.owner, reader.signature) : null;
+  // Overlap designation discovery with the dashboard download. A deep link
+  // has its own intent and must never start the saved project's read here.
+  const askedSeat = useRef(false);
+  useLayoutEffect(() => {
+    if (!stamp || askedSeat.current || document.hidden) return;
+    const hash = location.hash;
+    if (hash && !/^#p=[^&]+$/.test(hash)) return;
+    let project: string;
+    try { project = hash ? decodeURIComponent(hash.slice(3)) : localStorage.getItem("llvProject") ?? ""; }
+    catch { return; }
+    if (!projectHasIdentity(project)) return;
+    askedSeat.current = true;
+    const cancel = startOpeningSeat(project);
+    if (!cancel) return;
+    const events = ["pagehide", "hashchange", "popstate", "visibilitychange"];
+    for (const event of events) window.addEventListener(event, cancel);
+    return () => {
+      cancel();
+      for (const event of events) window.removeEventListener(event, cancel);
+    };
+  }, [stamp, workspace]);
   // One opening read. A new reader or selection ends it, even if the
   // previous one returns before the fetch completes.
   const opening = useRef(false);

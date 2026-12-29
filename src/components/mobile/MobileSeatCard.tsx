@@ -252,7 +252,7 @@ export function MobileSeatCard({
 
   const seatConversationId = status?.seat?.conversationId ?? null;
   const seated = Boolean(seatConversationId && status?.seat);
-  const { file, transcriptMissing, transcriptPending, transcriptUnavailable, retryTranscript } =
+  const { file, transcriptMissing, transcriptPending, transcriptUnavailable, transcriptDenied, retryTranscript } =
     useConversationEntry(project, status?.seat, files);
   /* A seat that is still being launched has a window on the board before it has
      a transcript, and the tap opens that one. */
@@ -301,7 +301,7 @@ export function MobileSeatCard({
     hostLive: !readStale && incumbentHostLive(incumbent),
     unboundForMs,
     transcriptMissing,
-    transcriptPending, transcriptUnavailable,
+    transcriptPending, transcriptUnavailable, transcriptDenied,
   });
   const ownView = seatCardView(state, { conversationReady: Boolean(openable) });
   /* Legatus is started from its own screen and never from a project's create

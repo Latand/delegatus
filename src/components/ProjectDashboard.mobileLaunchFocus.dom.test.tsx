@@ -5,6 +5,8 @@ import { flushSync } from "react-dom";
 import { useEffect, useMemo, useState } from "react";
 
 import { emptyStore } from "@/components/runtime/runtimeModel";
+import { applyBoardMutations, type BoardMutationV1 } from "@/lib/board/mutations";
+import type { BoardProjectStateV1 } from "@/lib/view/types";
 import type { FileEntry } from "@/lib/types";
 
 /*
@@ -90,10 +92,11 @@ const OVERRIDES: Record<string, unknown> = {
     }
     if (url.startsWith("/api/orchestrator/seat")) return jsonResponse(seatBody);
     if (url.startsWith("/api/board")) {
-      return jsonResponse({ board: {
-        schemaVersion: 1, revision: 1, updatedAt: new Date(0).toISOString(), pathAliases: {}, explicitManual: [],
-        prefs: { manual: [], hidden: [], expanded: [], favorites: [], foldedEngineChildIds: [], expandedEngineTrayParentIds: [], viewMode: null, taskPanelOpen: false, seenAt: {} },
-      } });
+      if (init?.method === "PATCH") {
+        const { mutations } = JSON.parse(String(init.body)) as { mutations?: BoardMutationV1[] };
+        board = { ...applyBoardMutations(board, mutations ?? []), revision: board.revision + 1 };
+      }
+      return jsonResponse({ board });
     }
     if (url === "/api/spawn" && init?.method === "POST") {
       return jsonResponse({
@@ -199,7 +202,13 @@ function Host() {
 }
 
 let roots: Root[] = [];
+let board: BoardProjectStateV1;
 beforeEach(() => {
+  // Acknowledge the mutations so reconciliation can settle and React can mount the deferred reader.
+  board = {
+    schemaVersion: 1, revision: 1, updatedAt: new Date(0).toISOString(), pathAliases: {}, explicitManual: [],
+    prefs: { manual: [], hidden: [], expanded: [], favorites: [], foldedEngineChildIds: [], expandedEngineTrayParentIds: [], viewMode: null, taskPanelOpen: false, seenAt: {} },
+  };
   roots = [];
   initialFiles = [previous];
   resetOrchestratorSeatCacheForTests();
@@ -248,7 +257,7 @@ test("launching from the draft screen lands on the new agent, never the previous
   /* The draft screen became the conversation: one entry over the board, not
      the conversation pushed over a draft that stays underneath it. */
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: `spawn:${LAUNCH_ID}` }]);
-  expect(q(host, '[data-testid="mobile-focused-pane"]')).not.toBeNull();
+  expect(await waitFor(() => q(host, '[data-testid="mobile-focused-pane"]') !== null)).toBe(true);
   expect(shownTitle(host)).not.toBe(previous.title);
 });
 
@@ -291,7 +300,7 @@ test("opening a provisional seat without a draft retains its identity across a s
   flushSync(() => row.click());
   await settle();
   expect(topScreen(getMobileNav().getState())).toEqual({ kind: "chat", id: provisional.path });
-  expect(q(host, '[data-testid="mobile-focused-pane"]')).not.toBeNull();
+  expect(await waitFor(() => q(host, '[data-testid="mobile-focused-pane"]') !== null)).toBe(true);
   const frames: string[] = [];
   const observer = new dom.MutationObserver(() => frames.push(shownTitle(host)));
   observer.observe(container, { childList: true, subtree: true, characterData: true });
@@ -299,12 +308,12 @@ test("opening a provisional seat without a draft retains its identity across a s
   flushSync(() => setScanned([previous]));
   await settle();
   expect(shownTitle(host)).not.toBe(previous.title);
-  expect(q(host, '[data-testid="mobile-focused-pane"]')).not.toBeNull();
+  expect(await waitFor(() => q(host, '[data-testid="mobile-focused-pane"]') !== null)).toBe(true);
   entryAnswer = () => scanned;
   flushSync(() => setScanned([{ ...previous, mtime: NOW + 100 }, scanned]));
   await settle();
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: NEW_PATH }]);
-  expect(q(host, '[data-testid="mobile-focused-pane"]')).not.toBeNull();
+  expect(await waitFor(() => q(host, '[data-testid="mobile-focused-pane"]') !== null)).toBe(true);
   expect(frames.includes(previous.title)).toBe(false);
   observer.disconnect();
   // A later deliberate choice is authoritative even while seat polling continues.
@@ -344,7 +353,7 @@ test("rotation from the conversation menu replaces navigation once and follows t
   flushSync(() => setScanned([{ ...previous, mtime: NOW + 100 }, scanned]));
   await settle();
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: NEW_PATH }]);
-  expect(q(host, '[data-testid="mobile-focused-pane"]')).not.toBeNull();
+  expect(await waitFor(() => q(host, '[data-testid="mobile-focused-pane"]') !== null)).toBe(true);
   expect(frames.includes(previous.title)).toBe(false);
   observer.disconnect();
   flushSync(() => root.unmount()); roots = [];
@@ -377,6 +386,7 @@ async function openSeatChat(): Promise<HTMLElement> {
   flushSync(() => q(host, "[data-mobile2-seat-open]")!.click());
   await settle();
   expect(topScreen(getMobileNav().getState())).toEqual({ kind: "chat", id: SEAT_PATH });
+  expect(await waitFor(() => q(host, '[data-testid="mobile-focused-pane"] textarea') !== null)).toBe(true);
   return host;
 }
 const write = (host: HTMLElement, text: string) => {
@@ -399,7 +409,7 @@ test("the open seat chat goes on at the seat's new path, with its draft, while a
   await settle();
   observer.disconnect();
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: moved }]);
-  expect(draft(host)).toBe("Half a thought");
+  expect(await waitFor(() => draft(host) === "Half a thought")).toBe(true);
   expect(frames.includes(previous.title)).toBe(false);
 }, 12_000);
 

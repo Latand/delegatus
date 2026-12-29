@@ -218,6 +218,7 @@ function stubFetch(
       right now. `overlay`: the rows only a pin admitted, as production names
       them in `pinOverlayPaths`. */
   scopes: {
+    entry?: () => Promise<Response> | Response;
     unavailable?: (pin: string) => boolean;
     overlay?: (pin: string) => string[];
     /** Holds a scope's answer until the returned promise settles, so a test
@@ -228,6 +229,7 @@ function stubFetch(
   globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     requestLog.push(url);
+    if (scopes.entry && url.startsWith("/api/conversations/entry?")) return scopes.entry();
     if (url.startsWith("/api/files")) {
       const pin = new URL(url, "http://localhost").searchParams.get("path") ?? "";
       /* A per-scope delay models a pinned fetch slower than the global one. */
@@ -1217,6 +1219,41 @@ for (const hash of [`#c=${CONVERSATION_ID}`, `#f=${encodeURIComponent(TARGET_PAT
     }
   });
 }
+
+test("a refused ID never falls through to a matching board row or a transcript pin", async () => {
+  dom.location.hash = `#c=${CONVERSATION_ID}`;
+  stubFetch(() => [targetRow], undefined, { entry: () => Response.json({}, { status: 403 }) });
+  const host = await mountViewer();
+  expect(await waitFor(() => !!host.querySelector("[data-stale-focus-notice]"))).toBe(true);
+  expect(host.textContent).toContain(en["orchPanel.accessDenied"]);
+  expect(openOnBoard(host, TARGET_PATH)).toBeNull();
+  expect(filesScopeRequests(CONVERSATION_ID)).toEqual([]);
+  expect(pathScopeRequests(TARGET_PATH)).toEqual([]);
+});
+
+test("a missing conversation says so while the board is still held", async () => {
+  dom.location.hash = `#c=${CONVERSATION_ID}`;
+  const held = deferred();
+  stubFetch(() => [], undefined, { hold: () => held.promise, entry: () => Response.json({}, { status: 404 }) });
+  const host = await mountViewer();
+  expect(await waitFor(() => host.textContent?.includes(en["orchPanel.transcriptNotFound"]) === true)).toBe(true);
+});
+
+test("a later navigation retires the ID even when its entry request ignores cancellation", async () => {
+  dom.location.hash = `#c=${CONVERSATION_ID}`;
+  const held = deferred();
+  stubFetch(() => [], undefined, { hold: () => held.promise, entry: async () => {
+    await held.promise;
+    return Response.json({ file: targetRow });
+  } });
+  const host = await mountViewer();
+  expect(requestLog.some(url => url.includes("/api/conversations/entry?"))).toBe(true);
+  await act(async () => { dom.location.hash = "#p=elsewhere"; await Bun.sleep(25); });
+  await act(async () => { held.release(); await Bun.sleep(25); });
+  expect(dom.location.hash).toBe("#p=elsewhere");
+  expect(openOnBoard(host, TARGET_PATH)).toBeNull();
+  expect(requestLog.some(url => url.includes("/api/orchestrator/seat?project=" + TARGET_PROJECT))).toBe(false);
+});
 
 onTestClock("a resolved #c= keeps the scope that resolved it and never asks for the transcript path", async () => {
   dom.location.hash = `#c=${encodeURIComponent(CONVERSATION_ID)}`;

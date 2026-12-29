@@ -816,19 +816,18 @@ export function readOrchestratorSeatClaims(query: SeatClaimQuery): SeatStoreRead
       for (const raw of projectAliasKeys(project, aliases)) for (const slot of slots) take(`${SLOT_PREFIX[slot]}${raw}`);
     };
     take(META_KEY);
-    const view = (): OrchestratorSeatFile | null => {
+    const view = (): CanonicalView => {
       const rows = [...read.values()].flatMap((held) => held ? [held] : [])
         .sort((left, right) => left.order - right.order || (left.row.key < right.row.key ? -1 : 1)).map((held) => held.row);
-      const shaped = snapshotDocument({
+      return buildView({
         database, identity: "", revision: established.revision, importGap: established.importGap, textKeys: null, bytes: 0, view: null,
         meta: rows.find((row) => row.key === META_KEY) ?? null,
         parts: new Map([["slots", rows.filter((row) => partOf(row.key) === "slots")], ["revocations", rows.filter((row) => partOf(row.key) === "revocations")]]),
-      });
-      return typeof shaped === "string" ? null : normalizeOrchestratorSeatDocument(shaped.document, resolve);
+      }, resolve);
     };
     const project = query.project === undefined ? null : resolve(query.project);
     if (project !== null) takeSlot(project, ["seats", "pending"]);
-    const winner = project === null ? null : view()?.seats[project] ?? null;
+    const winner = project === null ? null : view().file?.seats[project] ?? null;
     for (const id of new Set(query.conversations(winner))) {
       for (const row of claims.all(id)) {
         if (read.has(row.row_key)) continue;
@@ -837,14 +836,16 @@ export function readOrchestratorSeatClaims(query: SeatClaimQuery): SeatStoreRead
         if (row.row_key.startsWith(SLOT_PREFIX.seats)) takeSlot(row.row_key.slice(SLOT_PREFIX.seats.length), ["seats"]);
       }
     }
-    const file = view();
+    const { file, unreadable, damage } = view();
     db.exec("COMMIT");
     begun = false;
-    return { signature: `sqlite:${database}:claims:${established.revision}`, file };
+    // Every selected row is part of the grant decision. A damaged
+    // revocation cannot be treated as evidence that no revocation exists.
+    return { signature: `sqlite:${database}:claims:${established.revision}`, file: damage.length ? null : file, unreadable, damage };
   } catch (error) {
     if (begun) { try { db?.exec("ROLLBACK"); } catch { /* The connection already ended the read. */ } }
     console.error("[orchestrator seats] the seat claims could not be read", error instanceof Error ? error.message : String(error));
-    return { signature: null, file: null };
+    return { signature: null, file: null, unreadable: [], damage: [] };
   }
 }
 

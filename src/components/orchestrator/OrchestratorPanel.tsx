@@ -298,7 +298,7 @@ export function OrchestratorPanel({
      retired orchestrator's model and context in the successor's header. */
   const incumbent = read && read.conversationId === seatConversationId ? read : null;
   const telegramLine = telegramActionLine(t, incumbent?.telegram);
-  const { file, transcriptMissing, transcriptPending, transcriptUnavailable, attentionUnavailable, retryTranscript } =
+  const { file, transcriptMissing, transcriptPending, transcriptUnavailable, transcriptDenied, attentionUnavailable, retryTranscript } =
     useConversationEntry(project, status?.seat, files);
   const surface = useSeatSurface(file);
 
@@ -428,7 +428,7 @@ export function OrchestratorPanel({
     incumbentFresh: !readStale,
     hostLive,
     unboundForMs,
-    transcriptMissing, transcriptUnavailable,
+    transcriptMissing, transcriptUnavailable, transcriptDenied,
     transcriptPending,
     /* The seat «needs you» while a form of its project waits, as «Needs you» counts.
        Legatus's seat says only what its own turn does: its card's «Needs you N»
@@ -1634,7 +1634,7 @@ function BindFailure({ reason, seatPath, onRebind }: { reason: SeatBindFailure; 
     <div data-orchestrator-bind={reason} className="flex flex-col items-center gap-2">
       <TriangleAlert className="h-6 w-6 text-warning" aria-hidden />
       <p className="max-w-[300px] text-body font-semibold text-primary" role="status">
-        {t(reason === "catalog" ? "orchPanel.transcriptNotFound" : "orchPanel.bindStalled")}
+        {t(reason === "denied" ? "orchPanel.accessDenied" : reason === "catalog" ? "orchPanel.transcriptNotFound" : "orchPanel.bindStalled")}
       </p>
       {reason === "catalog" && seatPath ? <p className="max-w-full break-all font-mono text-ui text-muted">{seatPath}</p> : null}
       <RebindButton onRebind={onRebind} />

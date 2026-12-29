@@ -4834,6 +4834,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "orchPanel.resolvingHint": "Оркестратора призначено; його транскрипт ще не дійшов до цього вигляду.",
   "orchPanel.openOnBoard": "Відкрити на дошці",
   "orchPanel.bindStalled": "Досі не вдається відкрити цю розмову",
+  "orchPanel.accessDenied": "Ви більше не маєте доступу до цієї розмови.",
   "orchPanel.transcriptNotFound": "Транскрипт не знайдено",
   "orchPanel.bindStalledSurface": "Транскрипт видно, але рантайм ще не визначив для нього хост.",
   "orchPanel.attentionUnavailable": "Зараз не вдається перевірити, чи чекає тут питання до вас.",

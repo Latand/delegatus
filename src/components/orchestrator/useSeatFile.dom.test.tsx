@@ -303,7 +303,7 @@ test("a seat whose designation was revoked asks for nothing and opens nothing", 
   render();
   await flush();
   expect(asked).toEqual([]);
-  expect(latest()).toMatchObject({ file: null, transcriptPending: false, transcriptUnavailable: true });
+  expect(latest()).toMatchObject({ file: null, transcriptPending: false, transcriptUnavailable: true, transcriptDenied: true });
 });
 
 test("what waits on the operator is withheld while nobody can prove it, and comes back in place", async () => {

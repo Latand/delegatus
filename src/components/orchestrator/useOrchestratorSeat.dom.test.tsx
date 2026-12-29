@@ -13,6 +13,7 @@ Object.assign(globalThis, {
   HTMLElement: dom.HTMLElement, Event: dom.Event,
 });
 
+const { startOpeningSeat } = await import("./openingSeat");
 const { SEAT_POLL_MS, resetOrchestratorSeatCacheForTests, useOrchestratorSeat } = await import("./useOrchestratorSeat");
 
 type Read = ReturnType<typeof useOrchestratorSeat>;
@@ -85,6 +86,40 @@ async function seated(epoch: number, ...cwds: string[]) {
   for (const read of asked.filter(({ view }) => view === "identity")) await read.reply(identity(epoch, "ready"));
   for (const cwd of cwds.length ? cwds : [null]) await open("full", cwd).reply(full(epoch));
 }
+
+test("the first poll takes the shell's completed read once and still validates it in full", async () => {
+  const cancel = startOpeningSeat(PROJECT)!;
+  await open("identity").reply(identity(1, "ready"));
+  render();
+  await flush();
+  expect(shown()).toBe("conversation_1");
+  expect(asked.map(({ view }) => view)).toEqual(["identity", "full"]);
+  expect(startOpeningSeat(PROJECT)).toBeUndefined();
+  cancel();
+  await open("full").reply(full(2));
+  expect(shown()).toBe("conversation_2");
+});
+
+test.each(["navigation", "expired", "different project", "after handoff", "failed"])(
+  "the first poll discards a shell answer after %s", async mode => {
+    const cancel = startOpeningSeat(mode === "different project" ? `dir-${"b".repeat(32)}` : PROJECT)!;
+    const early = open("identity");
+    if (mode === "navigation") cancel();
+    if (mode === "expired") await pass(1_801);
+    render();
+    if (mode === "after handoff") cancel();
+    await early.reply(mode === "failed" ? refused() : identity(9, "ready"));
+    expect(shown()).toBeNull();
+    if (mode !== "after handoff" && mode !== "failed") {
+      expect(open("identity")).not.toBe(early);
+      await open("identity").reply(identity(1, "ready"));
+      expect(shown()).toBe("conversation_1");
+    }
+    await open("full").reply(full(2));
+    expect(shown()).toBe("conversation_2");
+    cancel();
+  },
+);
 
 test("the full read waits for the identity answer, and for no longer than its head start", async () => {
   render();

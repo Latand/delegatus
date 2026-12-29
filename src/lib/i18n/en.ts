@@ -4866,6 +4866,7 @@ export const en = {
   "orchPanel.resolvingHint": "The orchestrator is designated; its transcript hasn't reached this view yet.",
   "orchPanel.openOnBoard": "Open it on the board",
   "orchPanel.bindStalled": "Still can't open this conversation",
+  "orchPanel.accessDenied": "You no longer have access to this conversation.",
   "orchPanel.transcriptNotFound": "Transcript not found",
   "orchPanel.bindStalledSurface": "This transcript is in view, but the runtime plane hasn't resolved a host for it yet.",
   "orchPanel.attentionUnavailable": "Can't tell right now whether a question is waiting for you here.",

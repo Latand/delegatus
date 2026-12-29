@@ -8,6 +8,8 @@ import { emptyStore } from "@/components/runtime/runtimeModel";
 import { resetMobileNavForTests } from "./mobileNav";
 import { translate } from "@/lib/i18n";
 import { ORCHESTRATOR_PROMPT_VERSION } from "@/lib/orchestrator/prompt";
+import { applyBoardMutations, type BoardMutationV1 } from "@/lib/board/mutations";
+import type { BoardProjectStateV1 } from "@/lib/view/types";
 import type { FileEntry } from "@/lib/types";
 
 /*
@@ -75,7 +77,8 @@ const emptyPrefs = () => ({
   manual: [], hidden: [], expanded: [], favorites: [], foldedEngineChildIds: [],
   expandedEngineTrayParentIds: [], viewMode: null, taskPanelOpen: false,
 });
-const boardState = () => ({
+let acknowledged: BoardProjectStateV1 | null = null;
+const boardState = (): BoardProjectStateV1 => acknowledged ?? ({
   schemaVersion: 1, revision: boardRevision, updatedAt: new Date(0).toISOString(),
   pathAliases: {}, explicitManual: [], prefs: { ...emptyPrefs(), ...boardPrefs },
 });
@@ -104,9 +107,9 @@ const OVERRIDES: Record<string, unknown> = {
     const url = String(input);
     if (url.startsWith("/api/board")) {
       if (init?.method === "PATCH") {
-        const body = JSON.parse(String(init.body)) as { patch?: Record<string, unknown> };
-        if (body.patch) boardPrefs = { ...boardPrefs, ...body.patch };
-        boardRevision += 1;
+        const body = JSON.parse(String(init.body)) as { patch?: Partial<BoardProjectStateV1["prefs"]>; mutations?: BoardMutationV1[] };
+        const next = applyBoardMutations(boardState(), body.mutations ?? []);
+        acknowledged = { ...next, prefs: { ...next.prefs, ...body.patch }, revision: ++boardRevision };
       }
       return jsonResponse({ board: boardState() });
     }
@@ -179,6 +182,7 @@ beforeEach(() => {
   roots = [];
   boardRevision += 1;
   boardPrefs = {};
+  acknowledged = null;
   catalogRows = [];
   seatAnswer = { seat: null, pending: null, exists: true, viewerMcpRegistered: false };
   incumbentAnswer = {};

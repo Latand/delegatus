@@ -112,6 +112,10 @@ export function useSeatPanel(input: {
     incumbentFresh: !readStale,
     hostLive: !readStale && incumbentHostLive(incumbent),
     unboundForMs,
+    transcriptPending: entry.transcriptPending,
+    transcriptMissing: entry.transcriptMissing,
+    transcriptUnavailable: entry.transcriptUnavailable,
+    transcriptDenied: entry.transcriptDenied,
   });
 
   /* A rotation whose outcome is not yet settled KEEPS the draft; settled, the

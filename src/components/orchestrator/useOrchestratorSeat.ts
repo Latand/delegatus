@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from "react";
 import { documentHidden } from "@/lib/client/hiddenTraffic";
 import type { SeatRefs } from "@/lib/tasks/groupHide";
 
+import { IDENTITY_HEAD_START_MS, projectHasIdentity, readSeatIdentity, resetOpeningSeatForTests } from "./openingSeat";
 import { publishSeatDeputies, publishSeatProject } from "./seatDeputies";
 import { seedSeatTickSettings } from "./useSeatTickSettings";
 import { parseSeatStatus, seatConversationsOf, type OrchestratorSeatStatus } from "./seatState";
@@ -154,18 +155,12 @@ function settleSeat(project: string, cwd: string | undefined, answer: Orchestrat
   });
 }
 
-/** How long the full read waits for the identity answer it follows. The chat
-    needs only the identity, and the full read's names, notes and deputies cost
-    the server the project's tasks. */
-const IDENTITY_HEAD_START_MS = 1_800;
-
 /** Which conversation holds the project's seat, asked ahead of the full read
     while no full read has answered. A failure is silent: the full read follows. */
 async function loadSeatIdentity(project: string, signal: AbortSignal): Promise<void> {
   const started = ++clock;
   try {
-    const response = await fetch(`/api/orchestrator/seat?${new URLSearchParams({ project, view: "identity" })}`, { signal, cache: "no-store" });
-    const body = response.ok ? await response.json() as { state?: unknown } : null;
+    const body = await readSeatIdentity(project, signal);
     // A vacancy is the full read's to say: it is what offers the create form.
     if (signal.aborted || !["ready", "pending", "missing"].includes(body?.state as string)) return;
     if (admitDesignation(project, parseSeatStatus(body), started)) publishDesignation(project);
@@ -188,7 +183,7 @@ function loadSeat(project: string, cwd: string | undefined, key: string): void {
     }
   };
   const answered = answers.get(key);
-  const discover = /^(repo|dir)-[a-f0-9]{32}$/.test(project) && (answered ? answered.failed : !cachedSeat(project, cwd));
+  const discover = projectHasIdentity(project) && (answered ? answered.failed : !cachedSeat(project, cwd));
   void (discover ? headStart(loadSeatIdentity(project, signal)).then(full) : full()).finally(() => { poll.pending = false; });
 }
 
@@ -247,6 +242,7 @@ export function resetOrchestratorSeatCacheForTests(): void {
   answers.clear();
   identities.clear();
   settledAt.clear();
+  resetOpeningSeatForTests();
   validated.clear();
   seatConversations = null;
   seatConversationsListeners.clear();

@@ -28,7 +28,7 @@ const REFUSED: Record<number, EntryState> = { 401: "denied", 403: "denied", 404:
     generations, and a conversation it does not record is missing: no path kept
     with the seat can stand in for it. */
 async function readEntry(conversationId: string, signal: AbortSignal): Promise<{ state: EntryState } | { state: "ready"; answer: EntryAnswer }> {
-  const response = await fetch(`/api/conversations/entry?${new URLSearchParams({ conversationId })}`, { signal, cache: "no-store" });
+  const response = await fetch(`/api/conversations/entry?${new URLSearchParams({ conversationId })}`, { signal, cache: "no-store", priority: "high" });
   if (!response.ok) return { state: REFUSED[response.status] ?? "unavailable" };
   const answer = await response.json() as EntryAnswer;
   return answer.file?.path ? { state: "ready", answer } : { state: "unavailable" };
@@ -264,7 +264,7 @@ export function useConversationEntry(
     transcriptMissing: answer.state === "missing",
     transcriptPending: key !== null && (answer.state === "opening" || answer.state === "starting"),
     transcriptUnavailable: id !== null && (key === null || answer.state === "unavailable" || answer.state === "denied"),
-    transcriptDenied: answer.state === "denied",
+    transcriptDenied: answer.state === "denied" || !!seat?.revoked || (id !== null && principal === null),
     attentionUnavailable: file !== null && !answer.attentionKnown,
     retryTranscript,
   };

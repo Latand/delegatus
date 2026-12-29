@@ -17,9 +17,9 @@ The entry route, the keyed authority, the stored descriptor, the shared reader a
 | Persisted descriptor and the `PROJECT_SUMMARY_VERSION` bump | Implemented as version 5. A catalog row carries the transcript's facts and names the file and sidecar it was derived from by inode and change time. A row from another release, or about a replaced file, is a miss |
 | Read without a matching row | Implemented in `src/lib/scanner/transcriptWindow.ts`: at most 64 KiB each of head, tail and sidecar, with asynchronous I/O. A question that window cannot prove absent leaves `attention.complete` false |
 | One reader and one six-second clock for the dock, kanban seat, phone card, sheet, footer and focused conversation | Implemented in `src/components/orchestrator/useSeatFile.ts`. A board row adds listed decorative fields to an open entry of the same path, ID and generation, and cannot open one. A confirmed miss is asked about again only by Re-bind or a new designation. No path read follows a failed ID |
-| Order of seat answers in the client | Implemented in `src/components/orchestrator/useOrchestratorSeat.ts`. A reply is placed by when its read ran and by seat epoch, so a late one cannot restore a retired seat. The full status follows the identity answer, or 1.8 s if that is slower |
+| Order of seat answers in the client | Implemented in `src/components/orchestrator/useOrchestratorSeat.ts`. A reply is placed by when its read ran and by seat epoch, so a late one cannot restore a retired seat. On a plain project board, the shell can start discovery while the dashboard downloads. The first poll takes that answer once, for the same project and reader, within 1.8 s. The full status follows the identity answer or the end of its head start |
 | `GET /api/orchestrator/seat/transcript` | Kept for one release for tabs opened before the upgrade. No client code reads it |
-| Pinned files reads | Kept. Links, search, history and recovery still produce every pin variant |
+| Pinned files reads | Kept. A link to the current seat opens independently. Historical links, search, history and recovery still use pins |
 | Seat-open case in the candidate runner | Implemented as `--seat-open`, with `--phone`, `--records`, `--hold-board`, `--inline-board`, `--concurrent-board`, `--throttled`, `--rebind`, `--minute` and `--untouched` |
 
 ### Before and after, one seat open, at the first version of this change
@@ -152,11 +152,11 @@ On main the seat retries issue an **unpinned** refresh. Historical navigation ta
 
 | Link or gesture | Reader on main and disposition after the seat moves |
 | --- | --- |
-| Pasted `#c=` | Keep board pin. Resolve aliases and current generation against all files, then focus the board row. (`src/lib/accounts/identity.ts:208–222`, `src/components/Viewer.tsx:976–993`.) |
+| Pasted `#c=` | Read the authorized entry to learn its project, then check the designation. For the current seat, open the panel or phone chat by ID even while the catalog is pending. A refusal stops navigation. Historical links retain board resolution and pin recovery. See `ViewerApp` in `src/components/Viewer.tsx`. |
 | Transcript `#f=` | Keep board pin. Follow a recorded predecessor to the current row where available. Non-transcript paths already go to file preview. (`src/lib/accounts/identity.ts:97–112,223–229`.) |
 | Search result | Keep board pin. `openSearchResult` creates a transcript focus hash or a pending intent for the same path. (`src/components/Viewer.tsx:949–972,976–993`.) |
 | Catalog row | Keep board pin. `openCatalogFile` already has the row and calls `openPinnedFile` to retain it beyond the shortlist. (`src/components/Viewer.tsx:906–910,938–947`.) |
-| Back/Forward | Keep board pin for a typed conversation replay. Restore its focus and history entry, retaining the resolving scope across a slow read. Closing the addressed conversation releases it and rewrites the current history entry. (`src/components/Viewer.tsx:628–690,987–992,1036–1047`, `src/lib/navigation/focusHistory.ts:198–211`.) |
+| Back/Forward | Replay a current seat by ID. Keep the board pin for historical conversations. Restore its focus and history entry, retaining the resolving scope across a slow read. Closing the addressed conversation releases it and rewrites the current history entry. (`src/components/Viewer.tsx:628–690,987–992,1036–1047`, `src/lib/navigation/focusHistory.ts:198–211`.) |
 | `#question` on a transcript link | Keep board pin. The parser strips the scroll suffix and resolves the underlying path. Preserve the question scroll when focus lands. (`src/lib/accounts/identity.ts:97–112`.) |
 | Archive-only link | Keep board pin. The unfiltered array retains a predecessor for inspection when no current row is present. This landing has different behavior from opening a designated seat. (`src/components/Viewer.tsx:131–136,976–986`, `src/lib/accounts/identity.ts:223–229`.) |
 | Launch placeholder | Keep board pin. Use the board's launch receipt mapping to prefer a materialized conversation or show its pending placeholder. (`src/lib/accounts/identity.ts:182–205,214–217`.) |

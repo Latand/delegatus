@@ -8,6 +8,7 @@ import path from "node:path";
 import { expect, test } from "bun:test";
 
 import { emptyLaunchProfile } from "../accounts/migration/contracts";
+import { pinnedProjectAliases } from "../projects/aliases";
 import { persistedBoardProjects } from "../board/storeFixture";
 import { AgentRegistry, setAgentRegistryForTests } from "../agent/registry";
 import type { FileEntry, RootKey } from "../types";
@@ -167,7 +168,7 @@ test("a poisoned durable alias source defers only itself in the persist scan", a
 
     await discoverFilesWithProjectCatalog(roots, undefined, {});
 
-    const aliases = JSON.parse(await readFile(path.join(process.env.LLV_STATE_DIR, "project-aliases.json"), "utf8"));
+    const aliases = pinnedProjectAliases();
     expect(aliases.aliases).toEqual({ "legacy-clean": cleanProject });
     expect((storedCatalog() !== null)).toBe(true);
   } finally {

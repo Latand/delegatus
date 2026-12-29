@@ -756,7 +756,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
           onOpenTask={openPipelineTask}
         />
       </ConversationRoleScope>}
-      {seatClosed ? <SeatNotOpen state={seatClosed} onRebind={rebindSeat} /> : null}
+      {seatClosed ? <SeatNotOpen denied={seatDenied} state={seatClosed} onRebind={rebindSeat} /> : null}
       {/* No badge rail and no docked tray over the feed (README §3.4, §6):
           the desktop scheme's badges are laid out from a card rect the phone
           does not have, so mounted here they floated down the feed's left edge

@@ -30,11 +30,11 @@ export function AttentionUnavailable({ onRecheck }: { onRecheck: () => void }) {
 
 /** Stands where the composer would, while the seat's conversation is not open
     for this reader: what is typed there is kept, and nothing can be sent. */
-export function SeatNotOpen({ state, onRebind }: { state: "opening" | "missing" | "unavailable"; onRebind: () => void }) {
+export function SeatNotOpen({ state, denied, onRebind }: { denied: boolean; state: "opening" | "missing" | "unavailable"; onRebind: () => void }) {
   const { t } = useLocale();
   return (
     <Notice data-seat-not-open={state} {...(state === "opening" ? {} : { action: t("orchPanel.rebind"), onAction: onRebind })}>
-      {t(state === "opening" ? "orchPanel.resolving" : state === "missing" ? "orchPanel.transcriptNotFound" : "orchPanel.bindStalled")}
+      {t(denied ? "orchPanel.accessDenied" : state === "opening" ? "orchPanel.resolving" : state === "missing" ? "orchPanel.transcriptNotFound" : "orchPanel.bindStalled")}
     </Notice>
   );
 }

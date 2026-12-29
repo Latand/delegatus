@@ -82,6 +82,8 @@ import { LateCallHosts } from "./voice/LateCallHosts";
 import { VoiceComposerHost } from "./voice/VoiceComposerHost";
 import { VoiceCompanionHost } from "./voiceCompanion/VoiceCompanionHost";
 import { focusHandoffBus } from "./attention/focusHandoffBus";
+import { useConversationEntry } from "./orchestrator/useSeatFile";
+import { useOrchestratorSeat } from "./orchestrator/useOrchestratorSeat";
 import { expandKanbanSeat } from "./kanban/kanbanSeatStore";
 import { textField } from "./kanban/taskText";
 import { ConnectionPill } from "./ConnectionPill";
@@ -286,7 +288,8 @@ export function Viewer() {
   return ready && (!mobile || mounted) ? <ViewerApp /> : <BootShell />;
 }
 
-type ConversationIntent = ConversationHash & { fromNotice?: boolean };
+type ConversationIntent = ConversationHash & { fromNotice?: boolean; refused?: boolean };
+const NO_ROWS: FileEntry[] = [];
 
 function ViewerApp() {
   const { t, locale } = useLocale();
@@ -317,6 +320,18 @@ function ViewerApp() {
     return initial.filePath || initial.conversationId ? initial : null;
   });
   const [initialLink] = useState(pendingHash);
+  // An ID alone carries no project. Ask for the authorized entry first,
+  // then check its current designation before navigating to the seat.
+  // Historical conversations still use the board's reveal and recovery.
+  const link = useConversationEntry(pendingHash?.project ?? "", pendingHash?.conversationId
+    ? { conversationId: pendingHash.conversationId, seatEpoch: 0 } : null, NO_ROWS);
+  const linkedFile = link.file;
+  const linkedProject = linkedFile ? projectKey(linkedFile) : null;
+  const designation = useOrchestratorSeat(linkedProject);
+  const linkedSeat = designation.status?.seat;
+  const matchesSeat = !!linkedFile?.conversationId && linkedFile.conversationId === linkedSeat?.conversationId;
+  const checkingSeat = !!pendingHash?.conversationId && (link.transcriptPending || link.transcriptDenied
+    || (linkedProject !== null && !designation.status && !designation.failed) || matchesSeat);
   const [pendingTaskLink, setPendingTaskLink] = useState(() => taskLinkId(location.hash));
   /* A task link inside a conversation (an MCP call card, a report, a seat
      tick) whose task the catalog does not hold. It stands for the reader, the
@@ -1167,7 +1182,31 @@ function ViewerApp() {
 
   /* eslint-disable react-hooks/set-state-in-effect */
   useEffect(() => {
-    if (!pendingHash || allFiles.length === 0) return;
+    if (!pendingHash?.conversationId) return;
+    if (link.transcriptDenied || (matchesSeat && linkedSeat?.revoked)) {
+      setStaleFocusNotice({ ...pendingHash, refused: true });
+      setPendingHash(null);
+      return;
+    }
+    if (!matchesSeat || !linkedProject || !linkedFile) return;
+    if (project !== linkedProject) {
+      if (isMobile) mobileNav.home();
+      setProject(linkedProject);
+      localStorage.setItem(PROJECT_KEY, linkedProject);
+      return;
+    }
+    setStaleFocusNotice(false);
+    dispatchCatalogPin({ kind: "release" });
+    recordFocusNavigation(linkedFile, project, { restore: !pendingHash.fromNotice });
+    if (isMobile) {
+      const top = topScreen(mobileNav.getState());
+      if (top.kind !== "chat" || top.id !== linkedFile.path) mobileNav.push({ kind: "chat", id: linkedFile.path });
+    } else expandKanbanSeat(project);
+    setPendingHash(null);
+  }, [pendingHash, link.transcriptDenied, matchesSeat, linkedSeat, linkedProject, linkedFile, project, isMobile, mobileNav]);
+
+  useEffect(() => {
+    if (!pendingHash || checkingSeat || allFiles.length === 0) return;
     /* Resolves against the UNFILTERED payload (finding 6): a legacy `#f=` path
        may point at an archived predecessor, which `withoutArchivedPredecessors`
        has already folded out of `files`. Resolving against `allFiles` keeps that
@@ -1189,15 +1228,15 @@ function ViewerApp() {
       });
       setPendingHash(null);
     }
-  }, [pendingHash, wantsHashPin, allFiles, conversationAliases, launchRoutes, openPinnedFile]);
+  }, [pendingHash, checkingSeat, wantsHashPin, allFiles, conversationAliases, launchRoutes, openPinnedFile]);
   /* The plain catalog answered and does not carry the target (a conversation
      beyond its cap, an archived predecessor, an id it has never seen): only
      now does the link ask for the exact transcript. */
   useEffect(() => {
-    if (!pendingHash || wantsHashPin || !loaded || !scopeCertified) return;
+    if (!pendingHash || checkingSeat || wantsHashPin || !loaded || !scopeCertified) return;
     if (resolveConversationTarget(allFiles, pendingHash, conversationAliases, launchRoutes)) return;
     setHashPinFor(pendingHash);
-  }, [pendingHash, wantsHashPin, loaded, scopeCertified, allFiles, conversationAliases, launchRoutes]);
+  }, [pendingHash, checkingSeat, wantsHashPin, loaded, scopeCertified, allFiles, conversationAliases, launchRoutes]);
   /* eslint-enable react-hooks/set-state-in-effect */
 
   /* A deep-link intent no payload resolves (the id is absent from the corpus
@@ -2247,7 +2286,8 @@ function ViewerApp() {
             className={`shrink-0 border-t px-3 py-1.5 text-center text-[12px] font-semibold ${catalogFailures > 0 ? "border-warning/45 bg-warning-soft text-warning" : "border-border bg-card text-primary"}`}
             style={{ paddingBottom: "max(0.375rem, env(safe-area-inset-bottom))" }}
           >
-            {t(catalogFailures > 0 ? "viewer.linkRetrying" : "viewer.linkOpening")}
+            {t(link.transcriptMissing && !wantsHashPin ? "orchPanel.transcriptNotFound"
+              : catalogFailures > 0 ? "viewer.linkRetrying" : "viewer.linkOpening")}
           </div>
         ) : null}
       </main>
@@ -2331,7 +2371,7 @@ function ViewerApp() {
       {staleFocusNotice ? (
         <div className="pointer-events-none fixed left-1/2 top-10 z-40 -translate-x-1/2" role="status" data-stale-focus-notice>
           <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-warning/45 bg-warning-soft py-1.5 pl-3.5 pr-2 text-[12px] font-semibold text-warning shadow-1 backdrop-blur">
-            {t("viewer.staleFocusEntry")}
+            {t(staleFocusNotice.refused ? "orchPanel.accessDenied" : "viewer.staleFocusEntry")}
             {staleFocusNotice.fromNotice ? (
               <button type="button" className="underline" data-stale-focus-retry onClick={() => openConversationIntent({ ...staleFocusNotice })}>
                 {t("list.retry")}

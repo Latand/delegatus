@@ -596,7 +596,7 @@ export function seatIncidentShows(state: OrchestratorPanelState, incident: boole
  * still young, or the status read has not affirmed a live host — «opening» is
  * an honest answer in all three.
  */
-export type SeatBindFailure = "catalog" | "surface";
+export type SeatBindFailure = "catalog" | "surface" | "denied";
 
 /**
  * How long «opening the conversation…» is allowed to stand.
@@ -746,6 +746,7 @@ export function deriveOrchestratorPanelState(input: {
   transcriptMissing?: boolean;
   transcriptPending?: boolean;
   transcriptUnavailable?: boolean;
+  transcriptDenied?: boolean;
   /** Epoch SECONDS, for the one reading that ages: the attention queue's
       stalled tier. Defaults to the wall clock, exactly as `attentionId` does. */
   now?: number;
@@ -782,7 +783,7 @@ export function deriveOrchestratorPanelState(input: {
       liveness,
       attention: input.file ? seatTurnAsks(input.file, input.now) : null,
       formsWaiting: input.formsWaiting === true,
-      bindFailure: input.transcriptUnavailable ? "surface" : !input.file && input.transcriptMissing ? "catalog" : bindFailureOf({
+      bindFailure: active.revoked || input.transcriptDenied ? "denied" : input.transcriptUnavailable ? "surface" : !input.file && input.transcriptMissing ? "catalog" : bindFailureOf({
         liveness,
         hostLive: input.hostLive === true,
         /* Only a confirmed miss is «not found». A conversation that is still
