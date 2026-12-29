@@ -4,6 +4,7 @@ import { operatorDecisionColumnsCurrent, operatorDecisionSchema, operatorDecisio
 import { installTaskTimes, prepareTaskTimes, taskTimePendingCursor, taskTimesReady } from "./taskTimes";
 import { capacityQueueIndex } from "./capacityQueue";
 import { taskListIndex, taskListIndexCurrent, taskListIndexes } from "./taskListIndexes";
+import { installTaskBindingIndex, taskBindingIndexReady } from "./taskBindingIndex";
 import { observeRegistryWriter } from "@/lib/agent/registryWriter";
 import { assertOperationLease, awaitLeasedOperation } from "@/lib/operationLease";
 import { assertStateStartupMutation, mayRunStateStartupMutation } from "@/lib/stateOwnership";
@@ -1039,6 +1040,7 @@ function openRawDatabase(filename: string): Database {
           && (pipelineControllerReferencesCurrent(db) || !mayRunStateStartupMutation(path.dirname(filename)))
           && pipelineEvidenceIndexReady(db)
           && (pipelineTaskMembershipReady(names) || !mayRunStateStartupMutation(path.dirname(filename)))
+          && (taskBindingIndexReady(names) || !mayRunStateStartupMutation(path.dirname(filename)))
           && !outdatedTaskList.length
           && taskDueIndexCurrent(db)
           && db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode === "wal"
@@ -1085,6 +1087,7 @@ function openRawDatabase(filename: string): Database {
         installPipelineControllerReferences(db, path.dirname(filename));
         installPipelineEvidenceIndex(db, path.dirname(filename));
         installPipelineTaskMembership(db, names);
+        installTaskBindingIndex(db, names);
         assertSqliteInitializationAuthority(filename);
         assertStateStartupMutation(path.dirname(filename), "state database schema publication");
         db.exec("COMMIT");

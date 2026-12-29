@@ -1,4 +1,4 @@
-import { expect, test, harness, create, createPipelineFromRequest, BUILD_ONLY, loadPipelines, savePipelines, tickPipelines, pipelineIdentity, publishHarness, Database, path, fs, spawn, realWorktreeLane, stopFixtureProcess, defaultPipelinePorts, crypto, registerPipelineTick, reserveActivationOnly } from "./engine.fixture";
+import { expect, test, harness, boardTask, saveTasks, create, createPipelineFromRequest, BUILD_ONLY, loadPipelines, savePipelines, tickPipelines, pipelineIdentity, publishHarness, Database, path, fs, spawn, realWorktreeLane, stopFixtureProcess, defaultPipelinePorts, crypto, registerPipelineTick, reserveActivationOnly } from "./engine.fixture";
 import { FlowPipelineController, type FlowPipelineControllerHeartbeat } from "./controller";
 import { pipelinePublicationFence } from "./git";
 import { requestPipelineTick } from "./controllerSignal";
@@ -1828,6 +1828,155 @@ test("an off-window activation keeps its custody while the current attempt waits
   await tickPipelinesController([],h.ports);
   expect(spawns).toBe(0);
   expect(loadPipelines()[0]!.runs[0]!.attempts[64]!.activation?.id).toBe(original.activation!.id);
+});
+
+// The task module captures its root at import. The engine fixture then moves
+// the pipeline registry. Exercise the shared SQLite schema used in service.
+function bindingTest(name: string, run: () => Promise<void>) {
+  test(name, async () => {
+    const { TASKS_FILE } = await import("@/lib/tasks/store");
+    const { seedForgeCommitAccount } = await import("@/test-helpers/forgeCommitAccount");
+    const previous = process.env.LLV_STATE_DIR!;
+    process.env.LLV_STATE_DIR = path.dirname(TASKS_FILE);
+    try {
+      seedForgeCommitAccount();
+      await run();
+    } finally {
+      process.env.LLV_STATE_DIR = previous;
+      saveTasks([]);
+    }
+  });
+}
+
+bindingTest("an unbound controller lane reads no task list among 9000 cards and adopts a late fallback", async () => {
+  const h = harness();
+  const { buildPipeline } = await import("./store");
+  const { stages, repoDir, project } = await create(h.ports, BUILD_ONLY as never);
+  const lane = buildPipeline({ id: "unbound", task: "Waiting", stages, repoDir, project,
+    srcPath: null, srcConversationId: null, publication: "internal", now: "2026-10-20T00:00:00Z" });
+  lane.state = "needs_decision";
+  lane.cursor = null;
+  savePipelines([lane]);
+  const tasks = Array.from({ length: 9000 }, (_, i) => {
+    const task = boardTask(`unrelated-${i}`, lane.project);
+    task.origin = { kind: "pipeline", key: `other-${i}`, refinement: "pending" };
+    task.assignments = [{ conversationId: `conversation-${i}`, launchId: `launch-${i}`, path: `transcript-${i}`,
+      state: "linked", at: task.createdAt, error: null, panePid: null }];
+    return task;
+  });
+  saveTasks(tasks);
+  let now = Date.parse("2026-10-20T00:00:00Z");
+  h.ports.now = () => new Date(now).toISOString();
+  const samples = [];
+  for (let pass = 0; pass < 3; pass++) {
+    now += PARKED_BACKSTOP_MS;
+    let lists = 0, rows = 0, longestMs = 0, spans = 0;
+    const { loadReadonly, get } = SqliteStateCollection.prototype;
+    const full = spyOn(SqliteStateCollection.prototype, "loadReadonly").mockImplementation(function(this: SqliteStateCollection<unknown>) {
+      const result = loadReadonly.call(this);
+      if ((result[0] as { id?: string })?.id === tasks[0]!.id) { lists++; rows += result.length; }
+      return result;
+    });
+    const keyed = spyOn(SqliteStateCollection.prototype, "get").mockImplementation(function(this: SqliteStateCollection<unknown>, key) {
+      if (key.startsWith("t:")) rows++;
+      return get.call(this, key);
+    });
+    const sync = performanceSpans.sync;
+    performanceSpans.sync = ((site, work, count, bytes) => {
+      if (site !== "controller.task-note") return sync.call(performanceSpans, site, work, count, bytes);
+      const start = performance.now();
+      try { return sync.call(performanceSpans, site, work, count, bytes); }
+      finally { spans++; longestMs = Math.max(longestMs, performance.now() - start); }
+    }) as typeof sync;
+    let last = performance.now(), gapMs = 0;
+    const sample = () => { const at = performance.now(); gapMs = Math.max(gapMs, at - last); last = at; };
+    const timer = setInterval(sample, 1);
+    try { await tickPipelinesController([], h.ports); sample(); }
+    finally { clearInterval(timer); performanceSpans.sync = sync; full.mockRestore(); keyed.mockRestore(); }
+    samples.push({ lists, rows, spans, longestMs, gapMs });
+  }
+  if (process.env.LLV_CONTROLLER_FIX_EVIDENCE) console.log("binding samples", JSON.stringify(samples));
+  expect(samples.map(s => s.spans)).toEqual([1, 1, 1]);
+  expect(samples.map(s => s.lists)).toEqual([0, 0, 0]);
+  expect(samples.map(s => s.rows)).toEqual([0, 0, 0]);
+  expect(loadPipelines()[0]!.taskIds).toEqual([]);
+  saveTasks([{ ...tasks[0]!, origin: { kind: "pipeline", key: lane.id, refinement: "pending" } }, ...tasks.slice(1)]);
+  await tickPipelinesController([], h.ports);
+  expect(loadPipelines()[0]!.taskIds).toEqual([tasks[0]!.id]);
+});
+
+bindingTest("indexed fallback retries a changed lane and preserves assignment precedence, aliases and order", async () => {
+  const { h, lane } = await committing();
+  lane.state = "paused";
+  lane.cursor = null;
+  const attempt = lane.runs[0]!.attempts[0]!;
+  Object.assign(attempt, { conversationId: null, launchId: null, agentPath: null });
+  savePipelines([lane]);
+  const assignment = { path: null, panePid: null, state: "linked" as const, error: null, at: lane.createdAt };
+  const pathOnly = { ...assignment, path: "binding-path" };
+  const conversation = { ...assignment, conversationId: "binding-conversation" };
+  const launch = { ...assignment, launchId: "binding-launch" };
+  saveTasks([
+    { ...boardTask("path", lane.project), assignments: [pathOnly, pathOnly] },
+    { ...boardTask("wrong-conversation", lane.project), assignments: [{ ...launch, conversationId: "different" }] },
+    { ...boardTask("wrong-launch", lane.project), assignments: [{ ...pathOnly, launchId: "different" }] },
+    { ...boardTask("failed", lane.project), assignments: [{ ...conversation, state: "failed" }] },
+    { ...boardTask("foreign", "unrelated-board"), assignments: [conversation] },
+    { ...boardTask("conversation", "binding-predecessor"), assignments: [conversation] },
+    { ...boardTask("launch", lane.project), assignments: [launch] },
+  ]);
+  await tickPipelinesController([], h.ports);
+  expect(loadPipelines()[0]!.taskIds).toEqual([]);
+  const { persistProjectAliases } = await import("@/lib/projects/aliases");
+  expect(persistProjectAliases([{ source: "binding-predecessor", target: lane.project, displayName: "Board" }])).toBe(true);
+  Object.assign(attempt, { conversationId: conversation.conversationId, launchId: launch.launchId, agentPath: pathOnly.path });
+  savePipelines([lane]);
+  await tickPipelinesController([], h.ports);
+  expect(loadPipelines()[0]!.taskIds).toEqual(["path", "conversation", "launch"]);
+});
+
+bindingTest("indexed fallback sees a reservation before the attempt identities are persisted", async () => {
+  const h = harness();
+  const lane = await create(h.ports, BUILD_ONLY as never);
+  const spawn = h.ports.spawnAgent;
+  let bound: string[] | undefined;
+  h.ports.spawnAgent = (input, reserved) => spawn(input, async identity => {
+    saveTasks([{ ...boardTask("inherited", lane.project), assignments: [{
+      conversationId: identity.conversationId, path: null, panePid: null, state: "linked", error: null, at: lane.createdAt,
+    }] }]);
+    await reserved(identity);
+    bound = loadPipelines()[0]!.taskIds;
+  });
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  expect(bound).toEqual(["inherited"]);
+});
+
+test("a cold task store rebuilds binding keys and invalidates a miss on task edits", () => {
+  const root = fs.mkdtempSync(path.join(process.env.TMPDIR!, "binding-"));
+  const file = path.join(root, "tasks.json");
+  try {
+    const task = boardTask("prior");
+    task.assignments = [{ conversationId: "prior-conversation", path: null, panePid: null, state: "linked", at: task.createdAt, error: null }];
+    saveTasks([task], file);
+    const db = new Database(path.join(root, "state.sqlite"));
+    try {
+      db.exec("DROP INDEX task_binding_lookup; DELETE FROM task_binding_refs");
+    } finally { db.close(); }
+    const child = Bun.spawnSync([process.execPath, "-e", `
+      import { loadTasksByIds, loadPipelineBindingTasks, saveTasks } from "./src/lib/tasks/store";
+      const [task] = loadTasksByIds(new Set(["prior"]));
+      const read = () => loadPipelineBindingTasks("lane", "unchanged").map(t => t.id);
+      const inherited = loadPipelineBindingTasks("lane", { ...task.assignments[0], agentPath: null }).map(t => t.id);
+      const miss = read();
+      saveTasks([{ ...task, origin: { kind: "pipeline", key: "lane", refinement: "pending" } }]);
+      const added = read();
+      saveTasks([]);
+      console.log(JSON.stringify([inherited, miss, added, read()]));
+    `], { env: { ...process.env, LLV_STATE_DIR: root }, timeout: 10_000 });
+    expect(child.exitCode, child.stderr.toString()).toBe(0);
+    expect(JSON.parse(child.stdout.toString())).toEqual([["prior"], [], ["prior"], []]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test("indexed fallback membership preserves off-window conversation, launch and path precedence", async () => {

@@ -729,6 +729,51 @@ export function loadTasksByIds(ids: ReadonlySet<string>, filePath = TASKS_FILE, 
   return source.select(ids, limit);
 }
 
+// FIFO, at most one empty lookup per lane. The lane version includes the
+// database identity as well as the persisted row and scheduling generation.
+const bindingMisses = new Map<string, string>();
+
+/** Seek the fallback first. Persisted attempts include history outside the
+ * controller window. A reservation can also have identities not yet saved. */
+export function loadPipelineBindingTasks(id: string, lane: string | {
+  conversationId: string | null; launchId: string | null; agentPath: string | null;
+}): BoardTask[] {
+  const filename = legacyDatabasePath(TASKS_FILE);
+  const revision = readStateCollectionRevision(filename, TASK_COLLECTION);
+  if (revision === null) return [];
+  const version = typeof lane === "string" ? `${lane}:${revision}` : null;
+  if (version && bindingMisses.get(id) === version) return [];
+  const db = sharedStateReadonlyDatabase(filename);
+  const fallback = db.query<{ row_key: string }, [string]>(`
+    SELECT row_key FROM task_binding_refs INDEXED BY task_binding_lookup WHERE kind='pipeline' AND identity=?
+  `).all(id);
+  const rows = fallback.length ? fallback : db.query<{ row_key: string }, [string, string]>(`
+    WITH identities(kind,identity) AS (
+      SELECT kind,identity FROM pipeline_owner_refs WHERE collection='pipelines' AND row_key=?
+        AND kind IN ('conversationId','launchId','agentPath')
+      UNION ALL SELECT key,value FROM json_each(?) WHERE type='text'
+    )
+    SELECT DISTINCT t.row_key FROM identities i CROSS JOIN task_binding_refs t INDEXED BY task_binding_lookup
+    WHERE t.kind=i.kind AND t.identity=i.identity
+  `).all(id, typeof lane === "string" ? "{}" : JSON.stringify({
+    conversationId: lane.conversationId, launchId: lane.launchId, agentPath: lane.agentPath,
+  }));
+  if (!rows.length) {
+    // Only absence of keys is independent of aliases. Never cache a rejected
+    // candidate or let a mutable reservation consume a persisted miss.
+    if (version) {
+      bindingMisses.set(id, version);
+      if (bindingMisses.size > 4096) bindingMisses.delete(bindingMisses.keys().next().value!);
+    }
+    return [];
+  }
+  const source = taskSelectionSource();
+  if (!source) throw new StateSnapshotChangedError();
+  const tasks = source.select(new Set(rows.map(row => row.row_key.slice(2))), rows.length);
+  if (revision !== readStateCollectionRevision(filename, TASK_COLLECTION)) throw new StateSnapshotChangedError();
+  return tasks;
+}
+
 type TaskListSnapshot = { aliases: string; tasks: readonly BoardTask[]; projects: ReadonlySet<string>;
   byProject?: ReadonlyMap<string, readonly BoardTask[]> };
 const taskListOwner = globalThis as typeof globalThis & { __delegatusTaskListReaders?: {

@@ -152,7 +152,7 @@ import { captureProcessIdentity, processIdentityMayRun, processIdentityStatus, s
 import { parseReview, type ReviewFinding } from "@/lib/review";
 import { spawnStructuredConversation, stagedLaunchRecovery, recoverStagedStructuredLaunch, releaseFailedStagedLaunchContinuation, STAGED_RECOVERY_MAX_CHECKS, STAGED_RECOVERY_BUDGET_MS, type StagedLaunchRecovery } from "@/lib/runtime/structuredSpawn";
 import { projectForCwd } from "@/lib/scanner/describe";
-import { loadTasksByIds, loadTasksForList } from "@/lib/tasks/store";
+import { loadPipelineBindingTasks, loadTasksByIds, loadTasksForList } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
 import { claudeProjectRootFor, codexSessionRootFor } from "@/lib/scanner/roots";
 import { cleanTitle } from "@/lib/title";
@@ -5980,12 +5980,17 @@ export async function adoptPipelineAttemptFromSource(
 
 /** The task store as the pipeline controller reads it for bindings; an
     unreadable store binds nothing this tick and is retried on the next. */
-function tasksForBinding(): readonly BoardTask[] {
-  try {
-    return loadTasksForList();
-  } catch {
-    return [];
-  }
+function bindPipelineTask(pipeline: Pipeline, pending?: PipelineStageAttempt): boolean {
+  if (pipeline.taskIds.length) return false;
+  return performanceSpans.sync("controller.task-note", () => {
+    let tasks: readonly BoardTask[];
+    try {
+      tasks = loadPipelineBindingTasks(pipeline.id, pending ?? controllerPipelineVersionNow(pipeline.id));
+    } catch {
+      return false;
+    }
+    return adoptPipelineFallbackTask(pipeline, tasks);
+  });
 }
 
 /**
@@ -6012,12 +6017,9 @@ export function adoptPipelineFallbackTask(pipeline: Pipeline, tasks: readonly Bo
 }
 
 async function reconcilePipelineFallbackTasks(pipelines: readonly Pipeline[], persist: (records: readonly Pipeline[]) => void | Promise<void>): Promise<boolean> {
-  const unbound = pipelines.filter((pipeline) => !pipeline.taskIds.length && !pipeline.hiddenAt);
-  if (!unbound.length) return false;
-  const tasks = performanceSpans.sync("controller.task-note", tasksForBinding);
   let changed = false;
-  for (const pipeline of unbound) {
-    if (!adoptPipelineFallbackTask(pipeline, tasks)) continue;
+  for (const pipeline of pipelines) {
+    if (pipeline.hiddenAt || !bindPipelineTask(pipeline)) continue;
     await persist([pipeline]);
     changed = true;
   }
@@ -10622,7 +10624,7 @@ export async function drainStageActivations(ports: PipelinePorts, deferred?: Set
                 activation.fence = activationFence(live);
                 for (const key of Object.keys(current)) if (!(key in attempt)) Reflect.deleteProperty(current, key);
                 Object.assign(current, structuredClone(attempt));
-                adoptPipelineFallbackTask(live, tasksForBinding());
+                bindPipelineTask(live, current);
                 await persist([live]);
                 expectedAttempt = JSON.stringify(current);
                 if (activation.phase === "dispatching") dispatched = true;
@@ -11303,7 +11305,7 @@ async function spawnCorrelatedRunStage(
           /* The reservation committed this stage's membership (#1586); a
              fallback task it minted is the pipeline's task from here on,
              recorded before the agent is actuated. */
-          adoptPipelineFallbackTask(pipeline, tasksForBinding());
+          bindPipelineTask(pipeline, attempt);
           await persist();
           if (refused && !await refusalHostQuiet(refused, ports)) throw new StateSnapshotChangedError();
           assertProactivePipelineExecution(findPipelineRecord(pipeline.id) ?? pipeline, "dispatch", { id: reservation.accountId ?? null, engine: attempt.effectiveRole.engine, model: attempt.effectiveRole.model });
