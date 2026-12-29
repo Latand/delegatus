@@ -1,4 +1,4 @@
-import { expect, test, harness, boardTask, saveTasks, create, createPipelineFromRequest, BUILD_ONLY, loadPipelines, savePipelines, tickPipelines, pipelineIdentity, publishHarness, Database, path, fs, spawn, realWorktreeLane, stopFixtureProcess, defaultPipelinePorts, crypto, registerPipelineTick, reserveActivationOnly } from "./engine.fixture";
+import { AgentRegistry, expect, test, harness, boardTask, saveTasks, create, createPipelineFromRequest, BUILD_ONLY, loadPipelines, savePipelines, tickPipelines, pipelineIdentity, publishHarness, Database, path, fs, spawn, realWorktreeLane, stopFixtureProcess, defaultPipelinePorts, crypto, registerPipelineTick, reserveActivationOnly } from "./engine.fixture";
 import { FlowPipelineController, type FlowPipelineControllerHeartbeat } from "./controller";
 import { pipelinePublicationFence } from "./git";
 import { requestPipelineTick } from "./controllerSignal";
@@ -1848,11 +1848,11 @@ function bindingTest(name: string, run: () => Promise<void>) {
   });
 }
 
-async function measureBinding(h: ReturnType<typeof harness>, firstTaskId: string, advance: () => void) {
+async function measureBinding(h: ReturnType<typeof harness>, firstTaskId: string, advance: () => void, passes = 3) {
   const samples = [];
-  for (let pass = 0; pass < 3; pass++) {
+  for (let pass = 0; pass < passes; pass++) {
     advance();
-    let lists = 0, rows = 0, longestMs = 0, spans = 0;
+    let lists = 0, rows = 0, lookups = 0, longestMs = 0, spans = 0;
     const { loadReadonly, get } = SqliteStateCollection.prototype;
     const full = spyOn(SqliteStateCollection.prototype, "loadReadonly").mockImplementation(function(this: SqliteStateCollection<unknown>) {
       const result = loadReadonly.call(this);
@@ -1860,8 +1860,12 @@ async function measureBinding(h: ReturnType<typeof harness>, firstTaskId: string
       return result;
     });
     const keyed = spyOn(SqliteStateCollection.prototype, "get").mockImplementation(function(this: SqliteStateCollection<unknown>, key) {
-      if (key.startsWith("t:")) rows++;
-      return get.call(this, key);
+      const result = get.call(this, key);
+      if (key.startsWith("t:")) {
+        lookups++;
+        if (result != null) rows++;
+      }
+      return result;
     });
     const sync = performanceSpans.sync;
     performanceSpans.sync = ((site, work, count, bytes) => {
@@ -1875,7 +1879,7 @@ async function measureBinding(h: ReturnType<typeof harness>, firstTaskId: string
     const timer = setInterval(sample, 1);
     try { await tickPipelinesController([], h.ports); sample(); }
     finally { clearInterval(timer); performanceSpans.sync = sync; full.mockRestore(); keyed.mockRestore(); }
-    samples.push({ lists, rows, spans, longestMs, gapMs });
+    samples.push({ lists, rows, lookups, spans, longestMs, gapMs });
   }
   return samples;
 }
@@ -1950,6 +1954,114 @@ for (const kind of ["launchId", "agentPath", "conversationId"] as const) {
     expect(await selectPipelineControllerWork(Date.parse(now), [])).toEqual([]);
   });
 }
+
+bindingTest("an unrelated edit during binding leaves a parked launch eligible at the same time", async () => {
+  const { h, lane } = await committing();
+  const now = h.ports.now();
+  h.ports.now = () => now;
+  lane.state = "paused";
+  lane.cursor = null;
+  Object.assign(lane.runs[0]!.attempts[0]!, { conversationId: null, agentPath: null, launchId: "eligible" });
+  savePipelines([lane]);
+  const unrelated = boardTask("other", lane.project);
+  saveTasks([unrelated]);
+  await tickPipelinesController([], h.ports);
+  await tickPipelinesController([], h.ports);
+  expect(await selectPipelineControllerWork(Date.parse(now), [])).toEqual([]);
+
+  const card = boardTask("candidate", lane.project);
+  card.assignments = [{ launchId: "eligible", path: null, panePid: null, state: "linked", error: null, at: now }];
+  saveTasks([unrelated, card]);
+  const version = await controllerPipelineVersion(lane.id);
+  const { get } = SqliteStateCollection.prototype;
+  let edited = false;
+  const read = spyOn(SqliteStateCollection.prototype, "get").mockImplementation(function(this: SqliteStateCollection<unknown>, key) {
+    if (!edited && key === "t:candidate") {
+      edited = true;
+      saveTasks([{ ...unrelated, text: "Revised" }, card]);
+    }
+    return get.call(this, key);
+  });
+  try { await tickPipelinesController([], h.ports); }
+  finally { read.mockRestore(); }
+  expect(edited).toBe(true);
+  if (!loadPipelines()[0]!.taskIds.length) {
+    expect(await controllerPipelineVersion(lane.id)).toBe(version);
+    await tickPipelinesController([], h.ports);
+  }
+  expect(loadPipelines()[0]!.taskIds).toEqual([card.id]);
+});
+
+bindingTest("unbound activation admits membership after an alias change without reading 9000 cards", async () => {
+  const { persistProjectAliases } = await import("@/lib/projects/aliases");
+  const { prepareTaskRows, loadTasksByIds } = await import("@/lib/tasks/store");
+  const h = await reserveActivationOnly(BUILD_ONLY as never);
+  const lane = loadPipelines()[0]!;
+  expect(lane.taskIds).toEqual([]);
+  const tasks = Array.from({ length: 9000 }, (_, i) => boardTask(`other-${i}`, "other-board"));
+  saveTasks(tasks);
+  prepareTaskRows();
+  expect(persistProjectAliases([{ source: "older-board", target: lane.project, displayName: "Board" }])).toBe(true);
+  const registry = new AgentRegistry(path.join(stateDir(), "binding-registry.json"));
+  let admitted = false;
+  h.ports.spawnAgent = async (input, reserved) => {
+    const begun = await registry.beginSpawnRequestAsync({
+      engine: input.role.engine, cwd: lane.repoDir, transport: "structured", launchProfile: { project: lane.project, title: input.title },
+      clientAttemptId: input.clientAttemptId, requestDigest: "binding-request", memberships: [input.membership],
+      origin: { kind: "container", container: "pipeline", containerId: lane.id, creatorConversationId: null },
+    });
+    if (begun.kind !== "created") throw new Error("expected a fresh reservation");
+    const { launchId, conversationId } = begun.receipt;
+    admitted = registry.spawnReceiptForClientAttempt(input.clientAttemptId)?.membershipAdmitted === true;
+    const identity = { launchId, conversationId, accountId: null };
+    await reserved(identity);
+    return { ...identity, sessionId: "session", transcript: "stage.jsonl", paneId: null };
+  };
+  try {
+    const [sample] = await measureBinding(h, tasks[0]!.id, () => {}, 1);
+    if (process.env.LLV_CONTROLLER_FIX_EVIDENCE) console.log("reservation sample", JSON.stringify(sample));
+    expect(admitted, loadPipelines()[0]!.runs[0]!.attempts[0]!.error ?? "missing admission").toBe(true);
+    const [bound] = loadPipelines();
+    expect(bound!.taskIds).toHaveLength(1);
+    const [task] = loadTasksByIds(new Set(bound!.taskIds));
+    expect(task?.origin).toMatchObject({ kind: "pipeline", key: lane.id });
+    expect(task?.assignments[0]?.launchId).toBe(bound!.runs[0]!.attempts[0]!.launchId);
+    expect(sample!.lists).toBe(0);
+    expect(sample!.lookups).toBeLessThan(10);
+  } finally { registry.close(); }
+});
+
+bindingTest("a preparation change at membership commit retries the same reservation before recording it", async () => {
+  const { productionLaunchMembershipPorts } = await import("@/lib/tasks/launchMembership");
+  const { persistProjectAliases } = await import("@/lib/projects/aliases");
+  const { loadTasks, prepareTaskRows } = await import("@/lib/tasks/store");
+  const lane = await create(harness().ports, BUILD_ONLY as never);
+  saveTasks([boardTask("unrelated")]);
+  prepareTaskRows();
+  const registry = new AgentRegistry(path.join(stateDir(), "retry-registry.json"));
+  const launches: string[] = [];
+  const commit = productionLaunchMembershipPorts.commit;
+  const admission = spyOn(productionLaunchMembershipPorts, "commit").mockImplementation((input, mode) => {
+    launches.push(input.identity.launchId!);
+    if (launches.length === 1) persistProjectAliases([{ source: "prior-retry-board", target: lane.project, displayName: "Board" }]);
+    return commit(input, mode);
+  });
+  try {
+    const request = {
+      engine: "codex" as const, cwd: lane.repoDir, transport: "structured" as const,
+      launchProfile: { title: "Retry membership" }, clientAttemptId: "retry-membership", requestDigest: "retry-membership",
+      origin: { kind: "container" as const, container: "pipeline" as const, containerId: lane.id, creatorConversationId: null },
+    };
+    expect((await registry.beginSpawnRequestAsync(request)).kind).toBe("created");
+    const receipt = registry.spawnReceiptForClientAttempt(request.clientAttemptId)!;
+    expect(launches).toEqual([receipt.launchId, receipt.launchId]);
+    expect(receipt.membershipAdmitted).toBe(true);
+    expect((await registry.beginSpawnRequestAsync(request)).kind).toBe("replay");
+    const cards = loadTasks().filter(task => task.origin?.key === lane.id);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.assignments.map(row => row.launchId)).toEqual([receipt.launchId]);
+  } finally { admission.mockRestore(); registry.close(); }
+});
 
 bindingTest("a legacy authentication park skips 9000 unrelated cards and refuses a task running elsewhere", async () => {
   const { h, lane } = await committing();

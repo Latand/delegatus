@@ -5986,7 +5986,12 @@ function bindPipelineTask(pipeline: Pipeline, pending?: PipelineStageAttempt): b
     let tasks: readonly BoardTask[];
     try {
       tasks = loadPipelineBindingTasks(pipeline.id, pending ?? controllerPipelineVersionNow(pipeline.id));
-    } catch {
+    } catch (error) {
+      // A torn read must leave this generation ready for the controller's
+      // retry. Acknowledging a miss here can park it until the backstop.
+      // Reservation checkpoints already write a new generation. Throwing
+      // there would retire a fresh launch before dispatch.
+      if (!pending && error instanceof StateSnapshotChangedError) throw error;
       return false;
     }
     return adoptPipelineFallbackTask(pipeline, tasks);

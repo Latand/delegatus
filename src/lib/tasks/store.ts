@@ -1,14 +1,14 @@
 import { taskAccountingSchema, retainAccountingHold } from "./accounting";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { retainProactiveScope, validProactiveProvenance } from "./proactiveScope";
-import { waitForStateLock } from "@/lib/state/lockWait";
+import { StateLockDeferredError, waitForStateLock } from "@/lib/state/lockWait";
 import fs from "node:fs";
 import { readFindingKey, reconcileOpenFindings, validStoredFinding } from "./finding";
 import path from "node:path";
 import { createHash } from "node:crypto";
 
 import { isTaskNote } from "./note";
-import { lazyTaskMutationView, type TaskMutationView } from "./mutationView";
+import { lazyTaskMutationView, taskMutationView, type TaskMutationView } from "./mutationView";
 import { TaskAdmissionEvidence } from "./admissionEvidence";
 import { taskShowsOnBoard } from "./boardVisibility";
 import { isTaskSummary } from "./summary";
@@ -21,8 +21,8 @@ import { canonicalProject, projectAliasResolver, projectAliasSnapshot, withProje
 import { canonicalProjectKeys, replaceProjectKeySource } from "@/lib/projects/projectKeyIndex";
 import { FileTransactionBusyError, withFileTransactionAttempt } from "@/lib/state/fileTransaction";
 import { assertNotOperatorStateUnderTest, assertStateStartupMutation, mayRunStateStartupMutation } from "@/lib/stateOwnership";
-import { assertOperationLease, awaitLeasedOperation } from "@/lib/operationLease";
-import { backupDatabase, BACKUP_DIRECTORY, stateDatabases } from "@/lib/state/durability";
+import { assertOperationLease, awaitLeasedOperation, currentOperationLease } from "@/lib/operationLease";
+import { backupDatabase, BACKUP_DIRECTORY, prepareTaskRowsInWorker, stateDatabases } from "@/lib/state/durability";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import {
@@ -1369,16 +1369,26 @@ export async function withTaskPreparation<R>(operation: () => R | Promise<R>): P
   }
 }
 
+/** No registry or account writer is held while a changed alias or link
+ * requires the serving process to repeat collection-wide preparation. */
+export async function preparePipelineTaskWrite(deadline: number): Promise<void> {
+  if (preparedRevision(TASKS_FILE) === preparationRevision(TASKS_FILE)) return;
+  await awaitLeasedOperation("tasks.prepare.pipeline", () =>
+    prepareTaskRowsInWorker(path.dirname(TASKS_FILE), deadline, currentOperationLease()?.abort.signal));
+}
+
 function prepareTaskWrite(filePath: string): void {
   if (mayRunStateStartupMutation(path.dirname(path.resolve(filePath)))) prepareTaskRows(filePath);
   else if (preparedRevision(filePath) !== preparationRevision(filePath)) throw new TaskPreparationRequired("task rows require serving Viewer preparation");
 }
 
+type TaskPreparationOptions = { afterPersist?: () => void; warmReaders?: boolean };
+
 /** The old writer's first logical write, before keyed commands are admitted.
  * Task fields and revisions are produced by the existing pass. The marker
  * follows their commit: losing the marker repeats an idempotent pass.
  * Alias/link dependency changes use the same startup and release fences. */
-export function prepareTaskRows(filePath = TASKS_FILE, options: { afterPersist?: () => void } = {}): number {
+export function prepareTaskRows(filePath = TASKS_FILE, options: TaskPreparationOptions = {}): number {
   assertOperationLease();
   if (preparedRevision(filePath) === preparationRevision(filePath)) return 0;
   assertStateStartupMutation(path.dirname(path.resolve(filePath)), "task row preparation");
@@ -1388,7 +1398,7 @@ export function prepareTaskRows(filePath = TASKS_FILE, options: { afterPersist?:
     "task row preparation is busy", () => prepareTaskRowsLeased(filePath, options));
 }
 
-function prepareTaskRowsLeased(filePath: string, options: { afterPersist?: () => void }): number {
+function prepareTaskRowsLeased(filePath: string, options: TaskPreparationOptions): number {
   const directory = path.dirname(path.resolve(filePath));
   if (preparedRevision(filePath) === null) assertStateStartupMutation(directory, "task row preparation");
   taskCollection(filePath, "write");
@@ -1429,8 +1439,8 @@ function prepareTaskRowsLeased(filePath: string, options: { afterPersist?: () =>
   }, options);
   if (preparationRevision(filePath) !== revision) throw new FileTransactionBusyError("task preparation dependencies changed; retry");
   writeJsonDurably(path.join(directory, "tasks-row-preparation.json"), { revision });
-  // Preparation has released the tasks transaction before warming readers.
-  loadTasksForList(filePath);
+  // A one-shot preparation worker has no subsequent readers to warm.
+  if (options.warmReaders !== false) loadTasksForList(filePath);
   console.warn(`[tasks preparation] ${JSON.stringify({ changedRows: changed, effects: counts })}`);
   return changed;
 }
@@ -1438,14 +1448,16 @@ function prepareTaskRowsLeased(filePath: string, options: { afterPersist?: () =>
 /** Command writes have a keyed input/output plan. A callback that explicitly
  * traverses history still gets the existing array contract, resolved lazily. */
 function writeTaskCommands<R>(filePath: string,
-  mutate: (state: TasksFileState, sync: TaskSyncWrite | null) => { state: TasksFileState | undefined; result: R }, tasksOnly = false,
+  mutate: (state: TasksFileState, sync: TaskSyncWrite | null, db: import("bun:sqlite").Database) => { state: TasksFileState | undefined; result: R },
+  mode: "file" | "tasks" | "prepared-pipeline" = "file",
   receipt?: {
     read(db: import("bun:sqlite").Database): R | undefined;
     save(db: import("bun:sqlite").Database, result: R): R;
   },
 ): R {
   assertOperationLease();
-  prepareTaskWrite(filePath);
+  if (mode !== "prepared-pipeline") prepareTaskWrite(filePath);
+  const tasksOnly = mode !== "file";
   const collection = taskCollection(filePath, "write")!;
   const sync = taskSyncWrite(filePath);
   const prepared = preparationRevision(filePath);
@@ -1581,6 +1593,7 @@ function writeTaskCommands<R>(filePath: string,
             return [...rows.values()];
           },
           replace: task => makeView(new Map([...changes, [task.id, task]])),
+          replaceMany: tasks => makeView(new Map([...changes, ...tasks.map(task => [task.id, task] as const)])),
         };
         const tasks = lazyTaskMutationView(() => {
           const rows = readFull();
@@ -1613,7 +1626,7 @@ function writeTaskCommands<R>(filePath: string,
       const current: TasksFileState = { tasks: makeView(new Map()), recentCreates, migrations };
       assertOperationLease();
       let outcome: ReturnType<typeof mutate>;
-      try { outcome = mutate(current, sync?.write ?? null); }
+      try { outcome = mutate(current, sync?.write ?? null, admittedDb); }
       catch (error) {
         // A nested admission cannot replay an application callback's effects.
         if (error instanceof TaskPreparationRequired) throw new FileTransactionBusyError(error.message);
@@ -1700,6 +1713,39 @@ function writeTaskCommands<R>(filePath: string,
   return result!;
 }
 
+/** Resolve launch inputs under the same writer as admission. The membership
+ * resolver still decides precedence, failed assignments and related authority.
+ * Only its changed rows enter the command plan, never the surrounding history. */
+export function mutatePreparedPipelineTasks<R>(
+  references: readonly [string, string][], ids: readonly string[],
+  mutate: (tasks: BoardTask[]) => { tasks?: BoardTask[]; result: R },
+): R {
+  try {
+    return writeTaskCommands(TASKS_FILE, (current, _sync, db) => {
+      const keys = db.query<{ row_key: string }, [string, string]>(`
+        WITH candidates(row_key) AS (
+          SELECT t.row_key FROM json_each(?) i CROSS JOIN task_binding_refs t INDEXED BY task_binding_lookup
+          WHERE t.kind=json_extract(i.value,'$[0]') AND t.identity=json_extract(i.value,'$[1]')
+          UNION SELECT 't:' || value FROM json_each(?)
+        )
+        SELECT r.row_key FROM candidates c CROSS JOIN state_rows r
+        WHERE r.collection='tasks' AND r.row_key=c.row_key ORDER BY r.row_order,r.row_key
+      `).all(JSON.stringify(references), JSON.stringify(ids));
+      const view = taskMutationView(current.tasks)!;
+      const selected = keys.map(row => view.get(row.row_key.slice(2))!);
+      const outcome = mutate(selected);
+      if (!outcome.tasks) return { state: undefined, result: outcome.result };
+      const edits = outcome.tasks.filter((task, index) => task !== selected[index]);
+      return { state: { ...current, tasks: view.replaceMany(edits) }, result: outcome.result };
+    }, "prepared-pipeline");
+  } catch (error) {
+    // The dependency can move during account admission. Retry preparation
+    // outside the lease only when no membership callback has run.
+    if (error instanceof TaskPreparationRequired) throw new StateLockDeferredError("tasks.prepare.pipeline");
+    throw error;
+  }
+}
+
 export function saveTasks(tasks: BoardTask[], filePath = TASKS_FILE): void {
   writeTaskState(filePath, ({ tasks: current, recentCreates, migrations }, sync, _pristine, _originalDraft, admittedDb) => {
     /* Preserve the idempotency receipts a tasks-only save (patch/delete/send)
@@ -1742,7 +1788,7 @@ export function mutateLinkedTasks<R>(
   return writeTaskCommands(filePath, (current, sync) => {
     const outcome = mutate(current.tasks, sync);
     return { state: outcome.tasks ? { ...current, tasks: outcome.tasks } : undefined, result: outcome.result };
-  }, true);
+  }, "tasks");
 }
 
 /**
@@ -1906,7 +1952,7 @@ export function mutateTaskAppendAsync<R>(
   return withTaskPreparation(() => waitForStateLock("tasks.mutation", () => writeTaskCommands(TASKS_FILE, current => {
     const { tasks, answer } = mutate(current.tasks);
     return { state: tasks ? { ...current, tasks } : undefined, result: answer };
-  }, true, {
+  }, "tasks", {
     read(db) {
       const saved = appendAnswer(db, generation);
       if (saved === undefined) return undefined;

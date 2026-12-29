@@ -1,4 +1,4 @@
-import { expect, spyOn, test, path, AccountMutationBusyError, accountManager, engineModule, adoptAttempt, defaultPipelinePorts, tickPipelines, AgentRegistry, setAgentRegistryForTests, createPipelineFromRequest, loadPipelines, savePipelines, projectPipelineEvents, saveTasks, patchPipeline, RUN_STAGES, ORIGIN_MAIN_SHA, entry, harness, REMOTE_BRANCH, create, forbiddenSleep, frozenWallClock, PASS_TEXT, makeStructuredAttempt, pinStageHead, publishHarness, PUBLISH_STAGES, deliveryRefusalPark, HOST_UNAVAILABLE, failedReceipt, UNVERIFIED_DELIVERY, interruptedSpawnAttempt, legacySpawnAttempt, stageDigest, buildStageOf, stagedRecoveryHarness, aliveStagedLaunch } from "./engine.fixture";
+import { boardTask, expect, spyOn, test, path, AccountMutationBusyError, accountManager, engineModule, adoptAttempt, defaultPipelinePorts, tickPipelines, AgentRegistry, setAgentRegistryForTests, createPipelineFromRequest, loadPipelines, savePipelines, projectPipelineEvents, saveTasks, patchPipeline, RUN_STAGES, ORIGIN_MAIN_SHA, entry, harness, REMOTE_BRANCH, create, forbiddenSleep, frozenWallClock, PASS_TEXT, makeStructuredAttempt, pinStageHead, publishHarness, PUBLISH_STAGES, deliveryRefusalPark, HOST_UNAVAILABLE, failedReceipt, UNVERIFIED_DELIVERY, interruptedSpawnAttempt, legacySpawnAttempt, stageDigest, buildStageOf, stagedRecoveryHarness, aliveStagedLaunch } from "./engine.fixture";
 import type { PipelinePorts } from "./engine.fixture";
 import { afterEach } from "bun:test";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
@@ -147,6 +147,42 @@ test("a pipeline without a recorded task adopts the fallback task its admission 
   expect(engineModule.adoptPipelineFallbackTask({ ...bound, taskIds: [] }, [other])).toBe(false);
 });
 
+
+test("pipeline admission recovers legacy targets in order and refuses a changed target or missing authority", async () => {
+  const { commitPreparedPipelineMembership } = await import("@/lib/tasks/membership");
+  const { prepareTaskRows, loadTasks } = await import("@/lib/tasks/store");
+  const first = boardTask("second-key"), second = boardTask("first-key"), related = boardTask("related");
+  const row = { path: null, panePid: null, at: first.createdAt, state: "linked" as const, error: null };
+  first.assignments = [{ ...row, clientAttemptId: "attempt" }];
+  second.assignments = [{ ...row, launchId: "launch" }];
+  related.assignments = [{ ...row, state: "failed", conversationId: "parent" }];
+  const unrelated = boardTask("unrelated");
+  saveTasks([first, unrelated, second, related]);
+  prepareTaskRows();
+  const input = {
+    project: first.project, origin: { kind: "pipeline" as const, key: "lane" },
+    identity: { conversationId: "child", launchId: "launch", clientAttemptId: "attempt" },
+    admitRelated: { identities: [{ conversationId: "parent" }], taskIds: [first.id], admit: () => null },
+  };
+  try {
+    let checked: string[] = [];
+    const refused = commitPreparedPipelineMembership({ ...input, admitRelated: { ...input.admitRelated, admit: tasks => {
+      checked = tasks.map(task => task.id);
+      return { status: 403, code: "refused", error: "related work refused" };
+    } } });
+    expect(refused).toMatchObject({ ok: false, status: 403 });
+    expect(checked).toEqual([first.id, related.id]);
+    expect(commitPreparedPipelineMembership({ ...input, admitRelated: { ...input.admitRelated, taskIds: ["missing"] } }))
+      .toMatchObject({ ok: false, code: "PROACTIVE_EXECUTION_FENCED" });
+    expect(commitPreparedPipelineMembership({ ...input, explicitTaskIds: [second.id] })).toMatchObject({ ok: false, status: 409 });
+    expect(loadTasks().some(task => task.assignments.some(a => a.conversationId === "child"))).toBe(false);
+    expect(commitPreparedPipelineMembership(input)).toMatchObject({ ok: true, taskIds: [first.id, second.id], changed: true });
+    expect(commitPreparedPipelineMembership(input)).toMatchObject({ ok: true, taskIds: [first.id, second.id], changed: false });
+    expect(loadTasks().map(task => [task.id, task.assignments[0]?.conversationId])).toEqual([
+      [first.id, "child"], [unrelated.id, undefined], [second.id, "child"], [related.id, "parent"],
+    ]);
+  } finally { saveTasks([]); }
+});
 
 const retryRegistries: AgentRegistryInstance[] = [];
 afterEach(() => {

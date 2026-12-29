@@ -161,7 +161,7 @@ import { DELIVERY_NEVER_HANDED_OVER } from "@/lib/runtime/unverifiedDeliveryReas
 import { assertStructuredTextEnvelope, parseStructuredImageRefs, structuredContent, type StructuredImageRef } from "@/lib/runtime/structuredContent";
 import { admitRecoveredLaunch, admitReservedLaunch, productionLaunchMembershipPorts, settleFailedLaunch } from "@/lib/tasks/launchMembership";
 import { proactiveConversationTaskIds, proactiveConversationContext } from "@/lib/tasks/proactiveExecution";
-import { loadTasksByIds } from "@/lib/tasks/store";
+import { loadTasksByIds, preparePipelineTaskWrite } from "@/lib/tasks/store";
 import type { JournaledDeliveries } from "@/lib/lifecycle/journal";
 import type { LifecycleDelivery } from "@/lib/lifecycle/projector";
 import type { LaunchFailureReporting } from "@/lib/tasks/launchFailureReporting";
@@ -9869,11 +9869,16 @@ export class AgentRegistry {
         await new Promise<void>(resolve => setImmediate(resolve));
         // Reservation is durable. Retry only its idempotent prerequisite, with
         // no registry writer held while the task store takes its own writer.
+        const pipeline = input.origin?.kind === "container" && input.origin.container === "pipeline";
         const admission = await waitForStateLock(`${caller}.membership`, async () => {
+          if (pipeline) {
+            check("pipeline task preparation");
+            await preparePipelineTaskWrite(deadline);
+          }
           try {
             return await withAccountMutationLockAsync(() => {
               check(`${caller} membership`);
-              return this.admitSpawnMembership(input, result);
+              return this.admitSpawnMembership(input, result, pipeline);
             }, { caller: `${caller} membership`, waitMs: remaining() });
           } catch (error) {
             if (error instanceof AccountMutationBusyError) throw new StateLockDeferredError(`${caller}.membership`);
@@ -10018,12 +10023,17 @@ export class AgentRegistry {
     });
   }
 
-  private admitSpawnMembership(input: SpawnRequest, result: Extract<SpawnBeginResult, { kind: "created" | "replay" }>) {
+  private admitSpawnMembership(input: SpawnRequest, result: Extract<SpawnBeginResult, { kind: "created" | "replay" }>, preparedPipeline = false) {
     return admitReservedLaunch(input, result.receipt, (reason) => {
       if (result.kind !== "created") return;
       if (input.transport === "structured") this.failStructuredSpawn(result.receipt.launchId, reason, { announce: false });
       else this.failSpawn(result.receipt.launchId, reason);
-    }, { ...productionLaunchMembershipPorts, retainedTaskIds: ids => proactiveConversationTaskIds(ids, this), executionContext: id => proactiveConversationContext(id, this) });
+    }, {
+      ...productionLaunchMembershipPorts,
+      commit: membership => productionLaunchMembershipPorts.commit(membership, preparedPipeline ? "prepared-pipeline" : undefined),
+      retainedTaskIds: ids => proactiveConversationTaskIds(ids, this),
+      executionContext: id => proactiveConversationContext(id, this),
+    });
   }
 
   beginSpawnRequest(input: SpawnRequest): SpawnBeginResult {
