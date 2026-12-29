@@ -4733,13 +4733,17 @@ async function adoptStructuredHostsPass(
     );
     const waitingContinuationHostKeys = new Set(checkout.waiting);
     const completed = { publication: false, reconciliation: false };
+    // A row retry can run between attempts. Never replay a failure that
+    // the retry resolved or replaced, or charge the same failure twice.
+    const scheduledRows = new Map<string, ReturnType<typeof rowRetries.get>>();
     // Keep only one continuation per full pass. Earlier phases have already
     // claimed their hosts. A changed listener, controller or host custody
     // sends the next attempt through normal selection and adoption instead.
     const finish: StartupPassCheckpoint["finalization"] = checkpoint && client ? {
       controller: requireStructuredDeliveryControllerPublication(), client, work, phase: "delivery",
-      current: () => nextAdoptedHosts.every(item =>
-        (scoped && !resumeDeferred?.has(sessionKeyId(item.key))) || ownsStartupPublication(item)),
+      current: () => [...scheduledRows].every(([key, row]) => rowRetries.get(key) === row)
+        && nextAdoptedHosts.every(item =>
+          (scoped && !resumeDeferred?.has(sessionKeyId(item.key))) || ownsStartupPublication(item)),
       resume: () => finalize(),
     } : undefined;
     if (checkpoint) checkpoint.finalization = finish;
@@ -4921,6 +4925,7 @@ async function adoptStructuredHostsPass(
       const schedule = scheduleOutsidePass(dependencies);
       for (const entry of retryEntries) {
         const key = sessionKeyId(entry.key);
+        if (scheduledRows.has(key)) continue;
         const retired = codexBootAdoptionRetired(heldEntries[key] ?? entry);
         if (blockedRows.has(key) && !retired) {
           await rowRetries.failed(key, failures.get(key) ?? "incumbent-owned", Date.now(), assertActive);
@@ -4945,6 +4950,7 @@ async function adoptStructuredHostsPass(
         const retry = new StartupRowRetryJob(registry, entry,
           { signal: dependencies.signal, assertActive: dependencies.assertActive }, retryDependencies, schedule);
         rowRetries.schedule(key, schedule, retry.run);
+        scheduledRows.set(key, rowRetries.get(key));
       }
       /* An orphan this pass neither adopted nor quarantined would otherwise sit
          unreachable with no card at all: the eligibility filter passes over an

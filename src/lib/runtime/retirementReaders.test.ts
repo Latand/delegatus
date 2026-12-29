@@ -587,6 +587,7 @@ test("Viewer startup resumes predecessor transcript reads before refreshing host
 });
 
 test("a scheduled row retry cannot supply the result of full Viewer startup", async () => {
+  const { startupRowRetries } = await import("./startupRowRetries");
   const { RuntimeJournal } = await import("@/runtime-host/journal");
   const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-scoped-retry-"));
@@ -639,6 +640,7 @@ test("a scheduled row retry cannot supply the result of full Viewer startup", as
     finishRow.resolve();
     await retry;
     expect(refreshes).toBe(2);
+    expect(startupRowRetries(registry).get(key)).toBeUndefined();
     expect(structuredStartupStatus()?.state).toBe("ready");
   } finally {
     finishRow.resolve();
