@@ -13,11 +13,11 @@ compatibility raises the major version.
 ### Added
 - **New agent offers a usual agent or a clean one.** A clean Claude or Codex
   starts without Delegatus memory and learned rules, without your account's
-  instructions, and keeps the Delegatus tools. You can switch the project's own
-  instructions on, give it the memory of one role, and add up to ten rules of
-  your own. The window shows what the agent will get and, after the start, what
-  it received. The conversation goes on in the same window, on the desktop and
-  the phone ([#5636], [#5669]).
+  instructions, and keeps the Delegatus tools. You can switch on the project's
+  instructions and add up to ten rules of your own. The owner can also give
+  the agent one role's memory, preview its rules and check which rules it
+  received. The conversation continues in the same window on desktop and
+  phone ([#5636], [#5669]).
 - **A stage in Claude Cloud or Codex Cloud opens as a conversation,** on the
   same timeline as a local agent. It is read-only. Claude stages submitted
   before this version cannot be read this way ([#5552]).
@@ -38,9 +38,11 @@ compatibility raises the major version.
   draft and out of the merge queue until the creator, the project's orchestrator
   or you release it. `requirePublicationRetryGrant` makes every retry after a
   failed publication wait for a fresh approval ([#5398], [#5573]).
-- **Commits need no GitHub account when the work stays off GitHub.** They carry
-  the name and address from the repository's Git settings. A repository with a
-  GitHub remote still needs the account ([#5520]).
+- **Local-only pipelines can commit while you're signed out of GitHub.** With
+  `user.name` and `user.email` set, they can use your Git identity even if the
+  repository has a GitHub remote. Delegatus blocks pushes of those commits to
+  GitHub. Sign-in is required when GitHub is the destination or when the
+  destination is unknown and the repository has a GitHub remote ([#5520]).
 - **External relay: your requests reach further.** From your relay chat you can
   send a request to the orchestrator of a linked installation, and a decision
   you give there goes to the project it belongs to in your exact words. Where
@@ -59,10 +61,14 @@ compatibility raises the major version.
   and what stopped, with one search over projects, tasks and messages. The
   **Windows + priority** switch is gone; an account's name opens its limits, and
   its percentage opens the chart ([#5494], [#5669]).
-- **Review changes shows the result first.** Up to 10 files and 400 changed lines
-  open in full, together with the pictures of the work. A larger change shows its
-  size and a button to the pull request on GitHub. The window is now read-only:
-  comments on lines and **Send to agent** are gone, so write to the agent in its
+- **Review changes shows the result first.** The inline view shows the diff
+  alongside pictures of the work. It supports up to 10 text files and 400
+  changed lines in total, with a limit of 256,000 bytes per file before and
+  after the change. If any file is binary or the change exceeds a limit,
+  you get a summary of the whole comparison. The summary shows totals and a
+  link to GitHub if a pull request is available. Without one, you see file
+  paths and counts. The window is now read-only.
+  Comments on lines and **Send to agent** are gone, so write to the agent in its
   conversation. The file preview is redrawn too, and says why a file does not
   open and what to do ([#5572]).
 - **The seat tick panel is a short list.** Each section shows its current value
@@ -112,16 +118,26 @@ compatibility raises the major version.
 - **A person's message shows who wrote it and when again.** In a team the
   sender's name stands above the message, and the time follows its text, on the
   desktop and the phone. A picture sent without words has them too ([#5565]).
-- **Pause stops the agent.** Pausing a pipeline ends the stage's agent and the
-  processes it started. Closing it no longer leaves detached processes running
-  ([#5333], [#5577]).
+- **Pause stops a local stage's agent and the processes it started.** Closing
+  the pipeline also cleans up detached local processes. Pausing does not cancel
+  work already submitted to Codex Cloud. Delegatus keeps checking the task and
+  can save its changes while the pipeline is paused ([#5333], [#5577]).
+- **A failed cloud build leaves the checkout clean.** If the builder reports
+  failure with a valid patch, Delegatus saves it in the attempt's private
+  artifacts. A direct retry starts from the last accepted commit. Retrieve the
+  saved patch to continue the unfinished work ([#5382]).
+- **Delegatus checks merge stages when you create or edit a pipeline.** In a
+  repository with a remote, an internal build or a comparison pipeline cannot
+  open its own pull request. Adding a stage to merge that request returns
+  HTTP 409 before the stage can run. To merge existing pull requests, list
+  them in the merger's `prs` parameter. This check skips repositories without
+  a remote ([#5472]).
 - **Pipelines recover from more interruptions.** A missing checkout is rebuilt
   from its branch, a late report is accepted, a passed stage stays passed, and a
   skipped stage goes on once its publication is confirmed. A stuck engine
   switch, a launch without an answer and a stage that Codex refused as a
   cybersecurity risk can be retried or go on by themselves ([#5236], [#5278],
-  [#5280], [#5366], [#5367], [#5368], [#5382], [#5474], [#5575], [#5597],
-  [#5662]).
+  [#5280], [#5366], [#5367], [#5368], [#5474], [#5575], [#5597], [#5662]).
 - **Finished work gets published.** A repair made after a refused check stays on
   the pipeline's branch and is published, also when its turn ended or the branch
   was rebased. The pull request's description is refreshed after a fix
@@ -156,14 +172,20 @@ compatibility raises the major version.
   way that arrives ([#5489], [#5628], [#5629]).
 - **External relay.** An agent sees that a message answers an older one and,
   where the service allows it, reads that message. It learns why an action
-  failed, and pictures it finds no longer count against yours ([#5160], [#5205],
-  [#5209], [#5571]).
+  failed, and pictures it finds no longer count against yours. If the relay
+  explicitly rejects a formatted reply as malformed, you can still receive
+  the reply. Delegatus can retry without mentions or send plain text
+  ([#5160], [#5205], [#5209], [#5571]).
 - **Server upkeep.** An installation from npm can now compact its journal,
   database indexes that went missing are restored at the start, resources are
   shown on Linux hosts that refuse user namespaces, and expired working files
   are removed on macOS too ([#4792], [#5633], [#5635], [#5670]).
 
 ### Security
+- **Delegatus rechecks team sessions before orchestrator changes.** If a team
+  member's session is revoked while a request to start or replace an orchestrator
+  is pending, Delegatus returns HTTP 403 before recording the change. The
+  current orchestrator stays in place ([#5627]).
 - **A teammate's agents cannot reach your Telegram account.** An agent that a
   signed-in teammate starts gets no Telegram connector, and a request for it is
   refused. Voice tool replies go only to the conversation that may read them
@@ -172,7 +194,7 @@ compatibility raises the major version.
 ### Maintainer notes
 - **Publication.** Time spent waiting for a slot no longer uses up a check's own
   time, and waiting costs almost no processor time. Pull request tests are split
-  by the time each file takes ([#5524], [#5586], [#5605], [#5632], [#5673]).
+  by the time each file takes ([#5586], [#5605], [#5632], [#5673]).
 - **Rolling back.** The conversation search cache may now grow to 2 GB, and
   2.9.0 cannot add to one near or above 1 GB. Before you go back, stop
   Delegatus and delete `conversation-search-v1.sqlite` with its `-wal` and
@@ -9181,6 +9203,7 @@ Initial public release, packaged as `agent-log-viewer` with a `bunx` CLI.
 [#5398]: https://github.com/Latand/delegatus/pull/5398
 [#5426]: https://github.com/Latand/delegatus/pull/5426
 [#5465]: https://github.com/Latand/delegatus/pull/5465
+[#5472]: https://github.com/Latand/delegatus/pull/5472
 [#5474]: https://github.com/Latand/delegatus/pull/5474
 [#5489]: https://github.com/Latand/delegatus/pull/5489
 [#5494]: https://github.com/Latand/delegatus/pull/5494
@@ -9226,6 +9249,7 @@ Initial public release, packaged as `agent-log-viewer` with a `bunx` CLI.
 [#5624]: https://github.com/Latand/delegatus/pull/5624
 [#5625]: https://github.com/Latand/delegatus/pull/5625
 [#5626]: https://github.com/Latand/delegatus/pull/5626
+[#5627]: https://github.com/Latand/delegatus/pull/5627
 [#5628]: https://github.com/Latand/delegatus/pull/5628
 [#5629]: https://github.com/Latand/delegatus/pull/5629
 [#5632]: https://github.com/Latand/delegatus/pull/5632
