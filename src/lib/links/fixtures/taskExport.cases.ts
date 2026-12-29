@@ -363,3 +363,52 @@ test("a settled log skips worker jobs until the committed state changes", async 
     expect(JSON.stringify(result.page)).toContain(lesson);
   } finally { await worker.shutdown(); }
 });
+
+test("warm agent pages follow peer alias insertion and removal without another write", async () => {
+  const { agentFeed } = await import("../agentFeed");
+  const { canonicalProject } = await import("@/lib/projects/aliases");
+  const { forgetStateStamps } = await import("@/lib/state/stateStamp");
+  const { projectAliasStore } = await import("@/lib/projects/persistence");
+  const { buildPipeline, savePipelines } = await import("@/lib/pipelines/store");
+  const source = "dir-feed-source", key = "alias:" + source;
+  const { tasks, projects } = fixture(1);
+  setSystemTime(new Date(at));
+  projectAliasStore.mutate(path.join(root, "project-aliases.json"), current => ({ next: current, result: null }));
+  mutateTasks(() => ({ tasks: [{ ...tasks[0]!, project: source }], result: null }));
+  const lane = buildPipeline({ id: "abcd1234", task: "Sample", taskIds: [tasks[0]!.id], project, repoDir: "/repo",
+    srcPath: null, srcConversationId: null, now: at, spec: "Sample",
+    stages: [{ id: "build", kind: "run", prompt: "Sample", next: null, effectiveRole: {
+      roleId: null, engine: "codex", model: "gpt-6.1-sol", effort: "medium", access: "read-write", promptScaffold: null,
+    } }] });
+  lane.state = "running";
+  savePipelines([lane]);
+  const peer = new Database(path.join(root, "state.sqlite"));
+  try {
+    const commit = peer.transaction((insert: boolean) => {
+      const { revision } = peer.query<{ revision: number }, []>(
+        "UPDATE state_collections SET revision=revision+1 WHERE collection='project_aliases' RETURNING revision").get()!;
+      if (insert) peer.run(`INSERT INTO state_rows(collection,row_key,value_json,row_order,row_revision,controller_active)
+        VALUES('project_aliases',?,?,0,?,0)`, [key, JSON.stringify({ key, value: project }), revision]);
+      else peer.run("DELETE FROM state_rows WHERE collection='project_aliases' AND row_key=?", [key]);
+      peer.run("INSERT INTO state_changes VALUES('project_aliases',?,?,?)", [revision, key, insert ? "upsert" : "delete"]);
+    });
+    const page = (id = "warm") => agentFeed(id).page(null, projects).rows?.map(row => row.k);
+    expect(page()).toEqual([]);
+    for (const insert of [true, false]) {
+      await Promise.resolve();
+      const clock = spyOn(performance, "now").mockReturnValue(0);
+      let immediate;
+      try {
+        forgetStateStamps();
+        expect(canonicalProject(source)).toBe(insert ? source : project);
+        commit(insert);
+        immediate = page();
+      } finally { clock.mockRestore(); }
+      await Promise.resolve();
+      const expected = insert ? ["l:abcd1234"] : [];
+      expect(page("fresh-" + insert)).toEqual(expected);
+      expect(page()).toEqual(expected);
+      expect(immediate).toEqual(expected);
+    }
+  } finally { peer.close(); }
+});

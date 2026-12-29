@@ -12,6 +12,7 @@ import { lastScannedFiles } from "@/lib/scanner/scanCache";
 import { loadTasksForList, TASKS_FILE } from "@/lib/tasks/store";
 import { loadPipelinesForList } from "@/lib/pipelines/store";
 import { stateDir } from "@/lib/configDir";
+import { coalescedStateStamp } from "@/lib/state/stateStamp";
 import { fileRevision } from "@/lib/state/cachedJsonFile";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { Engine, FileEntry } from "@/lib/types";
@@ -200,6 +201,9 @@ export class AgentFeed {
       return;
     }
     this.sourceRevision = null;
+    // A peer may have changed aliases since this turn first read them.
+    // Rebuild membership against the database version we are about to cache.
+    if (revision !== null) coalescedStateStamp(path.join(stateDir(), "state.sqlite"), { refresh: true });
     this.refreshRows(files, projects, projectsKey);
     if (revision !== null && this.registrySources.revision?.() === revision) this.sourceRevision = revision;
   }
