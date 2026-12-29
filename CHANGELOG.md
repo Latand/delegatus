@@ -8,7 +8,7 @@ compatibility raises the major version.
 
 ## [Unreleased]
 
-## [2.10.0] — 2026-12-29
+## [2.10.0] — 2026-12-30
 
 ### Added
 - **New agent offers a usual agent or a clean one.** A clean Claude or Codex
@@ -116,6 +116,8 @@ compatibility raises the major version.
   the call began in, it reads only the orchestrator's conversation ([#5658]).
 
 ### Fixed
+- **After a restart or an update,** Delegatus no longer starts checking
+  conversations from the beginning each time it delivers a message ([#5732]).
 - **Your message survives a restart.** It arrives once after the agent is back,
   or it says **Not delivered** and offers **Send again**. A message to a busy
   orchestrator waits for its turn, and an urgent one from another orchestrator
@@ -182,7 +184,8 @@ compatibility raises the major version.
 - **Orchestrators.** A replacement no longer fails because the handoff is too
   long or the board is full. A finished release wakes the orchestrator once, and
   a finished pipeline is reported once. A replaced orchestrator can hand work
-  to its successor. It can no longer change tasks or pipelines
+  to its successor. Delegatus rejects its requests to change tasks or
+  pipelines through MCP
   ([#5302], [#5574], [#5616], [#5624], [#5661]).
 - **Updates.** The result names the agents that did not come back and leaves out
   work that only waits for you. The orchestrator can close a leftover row with a
@@ -9329,3 +9332,4 @@ Initial public release, packaged as `agent-log-viewer` with a `bunx` CLI.
 [#5684]: https://github.com/Latand/delegatus/pull/5684
 [#5690]: https://github.com/Latand/delegatus/pull/5690
 [#5716]: https://github.com/Latand/delegatus/pull/5716
+[#5732]: https://github.com/Latand/delegatus/pull/5732
