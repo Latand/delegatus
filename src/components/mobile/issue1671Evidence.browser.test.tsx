@@ -462,6 +462,10 @@ describe("projects sheet system line", () => {
             await body.evaluate((list) => { list.scrollTop = 0; });
             const text = (await open.textContent() ?? "").replace(/\s+/g, " ");
             for (const word of ["RAM", "CPU", "Swap", "Delegatus"]) if (!text.includes(word)) fail(`the open readings lack ${word}`);
+            const reason = translate(lang, "resources.memoryHigh");
+            if (!(await dot.getAttribute("aria-label"))?.includes(reason)) fail("the dot omits memory pressure");
+            const notes = await open.locator("[data-memory-pressure]").allTextContents();
+            if (notes.length !== 1 || notes[0] !== reason) fail("the readings must explain current pressure without cleanup");
             /* The fixture still sends a wrong service weight and /tmp's size; the block has no reading for either. */
             for (const word of ["/tmp", "20 ·", "100 ·"]) if (text.includes(word)) fail(`the open readings show ${word}`);
             /* The last words of the block come into view by scrolling the readings alone. */

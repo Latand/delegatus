@@ -39894,17 +39894,19 @@ describe("memory pressure on the System block", () => {
     const sockets = ownedBrowserSocketEnvironment();
     const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
     const readings: unknown[] = [];
+    const sizes = [{ width: 1280, height: 800 }, { width: 390, height: 844 }, { width: 415, height: 680 }];
+    const states = ["resident", "swap", "disk", "stalls", "calm", "tmp"] as const;
     try {
-      for (const density of ["window", "full"] as const)
-        for (const state of ["resident", "swap", "disk", "calm", "tmp"] as const)
+      for (const size of sizes)
+        for (const state of states)
           for (const lang of ["en", "uk"] as const)
             for (const scheme of ["light", "dark"] as const) {
-              const size = density === "full" ? { width: 390, height: 844 } : { width: 1280, height: 800 };
-              const frame = `${density}-${state}-${lang}-${scheme}`;
+              const density = size.width === 1280 ? "window" : "full";
+              const frame = `${density}-${size.width}-${state}-${lang}-${scheme}`;
               const highSwap = state === "resident" || state === "swap" || state === "disk";
               const loadState = state === "tmp" ? "over" : "calm";
               const disk = state === "disk" ? "&disk-role=all" : "";
-              const memory = state === "swap" || state === "tmp";
+              const memory = state === "swap" || state === "tmp" || state === "stalls";
               const reason = memory ? translate(lang, "resources.memoryHigh") : disk ? translate(lang, "resources.diskLow") : "";
               const { context, page, pageErrors } = await openFixture(browser,
                 `${server.base}?disk-density=${density}&memory=${state}&load=${loadState}&service-priority=io-warning${disk}`, size, scheme, lang, "reduce", density === "full", 2);
@@ -39916,13 +39918,13 @@ describe("memory pressure on the System block", () => {
                   expect(await dot.count(), frame).toBe(reason ? 1 : 0);
                   if (reason) {
                     expect(await dot.getAttribute("aria-label"), frame).toContain(reason);
-                    expect(await dot.getAttribute("data-resources-attention"), frame).toBe("danger");
+                    expect(await dot.getAttribute("data-resources-attention"), frame).toBe(state === "stalls" ? "warning" : "danger");
                   }
                   await openPhoneReadings(page);
                   expect(await dot.count(), frame).toBe(reason ? 1 : 0);
-                } else {
-                  expect(await block.evaluate(element => element.parentElement!.querySelector('[role="status"]')!.textContent), frame).toBe(reason);
                 }
+                const trigger = density === "window" ? block : block.locator("[data-resources-readings] button");
+                expect(await trigger.evaluate(element => document.getElementById(element.getAttribute("aria-describedby")!)?.textContent), frame).toBe(reason);
                 const reading = await block.evaluate((footer) => {
                   /* The ink of every text node, held against the window and every box that clips it. */
                   const cut: string[] = [];
@@ -39964,7 +39966,8 @@ describe("memory pressure on the System block", () => {
                 ]);
                 expect(reading.meters.slice(0, 3).map(({ bar }) => Math.round(bar! / 5) * 5), frame).toEqual([highSwap ? state === "swap" ? 95 : 40 : 70, loadState === "over" ? 100 : 25, highSwap ? 75 : 15]);
                 expect(reading.meters[2]!.color, frame).toBe(state === "swap" ? "var(--color-warning)" : "var(--color-muted)");
-                expect(reading.meters[0]!.color, frame).toBe(state === "swap" ? "var(--color-danger)" : "var(--color-muted)");
+                const ramColor = state === "swap" ? "danger" : state === "stalls" ? "warning" : "muted";
+                expect(reading.meters[0]!.color, frame).toBe(`var(--color-${ramColor})`);
                 expect(reading.meters.length, frame).toBe(disk ? 4 : 3);
                 if (disk) expect(await block.locator('[data-disk-level="critical"]').count(), frame).toBe(1);
                 expect({ frame, cut: reading.cut, overflows: reading.overflows }).toEqual({ frame, cut: [], overflows: false });
@@ -39974,13 +39977,18 @@ describe("memory pressure on the System block", () => {
                 if (notice) {
                   const words = await notice.innerText();
                   expect(words).toContain(translate(lang, "resources.memoryHigh"));
-                  expect(words).toContain(state === "swap" ? translate(lang, "resources.memorySwapHigh", { percent: "50" }) : translate(lang, "resources.memoryTmpHigh", { amount: "4 GB" }));
+                  if (state === "stalls") {
+                    expect(words, frame).toBe(reason);
+                    if (density === "window") await page.locator("[data-resources-panel]").screenshot({ path: path.join(out, `${frame}-details.png`) });
+                  } else {
+                    expect(words).toContain(state === "swap" ? translate(lang, "resources.memorySwapHigh", { percent: "50" }) : translate(lang, "resources.memoryTmpHigh", { amount: "4 GB" }));
+                  }
                 } else expect(await page.locator("[data-memory-pressure]").count()).toBe(0);
                 expect(pageErrors).toEqual([]);
                 readings.push({ frame, ...reading });
               } finally { await context.close(); }
             }
-      expect(readings).toHaveLength(40);
+      expect(readings).toHaveLength(sizes.length * states.length * 4);
       const record = path.join(out, "system-block.json");
       fs.mkdirSync(path.dirname(record), { recursive: true });
       fs.writeFileSync(record, JSON.stringify(readings, null, 2) + "\n");

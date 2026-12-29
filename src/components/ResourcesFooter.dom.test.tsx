@@ -588,6 +588,73 @@ function pollClock() {
 
 const nextPoll = async () => { await act(async () => { jest.advanceTimersToNextTimer(); }); };
 
+for (const scenario of ["stalls only", "critical disk only", "stalls with meters"] as const) {
+  test(`phone shows and clears pressure without cleanup: ${scenario}`, async () => {
+    const restore = pollClock();
+    const realFetch = globalThis.fetch;
+    const GiB = 1024 ** 3;
+    const disk = scenario === "critical disk only";
+    const system = scenario === "stalls with meters" ? {
+      ramTotal: 16 * GiB, ramAvailable: 6 * GiB, swapTotal: 8 * GiB, swapUsed: GiB, capturedAt: hoursAgo(0),
+    } : null;
+    let active = !system;
+    globalThis.fetch = (async () => Response.json({
+      sessions: [], system, memoryStalled: active && !disk,
+      diskPressure: active && disk ? { episode: hoursAgo(0), consumers: [], volumes: [
+        { roles: ["state"], freeBytes: GiB, totalBytes: 100 * GiB, level: "critical" },
+      ] } : undefined,
+    })) as unknown as typeof fetch;
+    const element = document.createElement("div");
+    document.body.append(element);
+    const root = createRoot(element);
+    const fold = () => element.querySelector<HTMLButtonElement>("[data-resources-fold]");
+    const dot = () => fold()?.querySelector("[data-resources-attention]");
+    const toggle = () => act(() => fold()!.click());
+    try {
+      setLocale("en");
+      await act(async () => root.render(<ResourcesFooter />));
+      const status = element.querySelector('[role="status"]');
+      await nextPoll();
+      if (system) {
+        expect(dot()).toBeNull();
+        toggle();
+        active = true;
+        await nextPoll();
+      }
+      const reason = translate("en", disk ? "resources.diskLow" : "resources.memoryHigh");
+      expect(dot()?.getAttribute("data-resources-attention")).toBe(disk ? "danger" : "warning");
+      expect(dot()?.getAttribute("aria-label")).toBe(reason);
+      if (!system) toggle();
+      const open = element.querySelector("[data-resources-readings]")!;
+      if (disk) expect(open.querySelector('[data-disk-level="critical"]')).not.toBeNull();
+      else {
+        const note = open.querySelector<HTMLElement>("[data-memory-pressure]");
+        expect(note?.textContent).toBe(reason);
+        expect(note?.title).toBe("");
+      }
+      expect(status?.textContent).toBe(reason);
+      expect(open.querySelector("button")?.getAttribute("aria-describedby")).toBe(status!.id);
+      active = false;
+      await nextPoll();
+      expect(status?.textContent).toBe("");
+      expect(element.querySelector("[data-resources-attention], [data-memory-pressure], [data-disk-pressure]")).toBeNull();
+      if (system) expect(open.textContent).toContain("1.0 GiB / 8.0 GiB");
+      else {
+        expect(fold()).toBeNull();
+        active = true;
+        await nextPoll();
+        expect(fold()?.getAttribute("aria-expanded")).toBe("false");
+        expect(status?.textContent).toBe(reason);
+      }
+    } finally {
+      act(() => root.unmount());
+      element.remove();
+      restore();
+      globalThis.fetch = realFetch;
+    }
+  });
+}
+
 for (const success of [true, false]) {
   test(`the phone paints its last sample before a refresh that ${success ? "succeeds" : "fails"}`, async () => {
     const realFetch = globalThis.fetch;

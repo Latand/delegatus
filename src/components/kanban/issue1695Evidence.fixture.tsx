@@ -6254,6 +6254,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const diskWarning = new URLSearchParams(location.search).get("disk-level") === "warning";
     /* The cleanup watch reports the same swap episode with and without kernel stalls. */
     const memory = resourceParams.get("memory");
+    const episode = memory !== "calm" && memory !== "stalls";
     const highSwap = memory === "swap" || memory === "resident" || memory === "disk";
     const swapUsed = (highSwap ? 6 : 1) * GiB;
     const ramTotal = (highSwap ? 126 : 32) * GiB;
@@ -6301,9 +6302,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
           : [{ kind: "worktrees", bytes: 90 * 1024 ** 3, measuredAt: iso(0) }],
       } } : {}),
       system: { ramTotal, ramAvailable, swapTotal: 8 * GiB, swapUsed, ...(loadAverage === undefined ? {} : { loadAverage, cpuCores: 24 }), capturedAt: iso(30) },
-      ...(memory ? { memoryStalled: memory === "swap", memoryPressure: {
+      ...(memory ? { memoryStalled: memory === "swap" || memory === "stalls", memoryPressure: {
         at: iso(0), swapWarnPercent: 50, tmpWarnBytes: 4e9,
-        episode: memory === "calm" ? null : iso(MIN), reasons: memory === "calm" ? [] : [highSwap ? "swap" : memory],
+        episode: episode ? iso(MIN) : null, reasons: episode ? [highSwap ? "swap" : memory] : [],
         ram: { usedBytes: ramTotal - ramAvailable, totalBytes: ramTotal }, swap: { usedBytes: swapUsed, totalBytes: 8 * GiB },
         tmp: memory === "tmp"
           ? { usedBytes: 5.5 * GiB, totalBytes: 16 * GiB, tmpfs: true, view: "host" }
