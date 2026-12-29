@@ -1593,7 +1593,7 @@ test("a message a failed account switch withdrew is not counted as unconfirmed",
   } finally { await f.cleanup(); }
 });
 
-test.each(["pending", "timeout", "binding", "new message", "running", "replacement"] as const)(
+test.each(["pending", "timeout", "binding", "writer exit", "new message", "running", "replacement"] as const)(
   "a startup retirement uses one conditional stop and checks the recorded process (%s)", async scenario => {
     const { Database } = await import("bun:sqlite");
     const { savePipelines } = await import("@/lib/pipelines/store");
@@ -1613,6 +1613,16 @@ test.each(["pending", "timeout", "binding", "new message", "running", "replaceme
       const entry = f.registry.hostEntry(f.key)!;
       const bindProcess = () => f.registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, process: identity } });
       if (scenario !== "binding") bindProcess();
+      if (scenario === "writer exit") {
+        const write = f.registry.deliveryWriteOrBusy.bind(f.registry);
+        f.registry.deliveryWriteOrBusy = (options, operation) => {
+          if (options.label === "registry.controller-stop-settle") {
+            expect(processIdentityStatus(identity)).toBe("dead");
+            expect(f.registry.releaseStructuredHostClaim(f.key, entry.claimOwner!, entry.claimEpoch)).toBe(true);
+          }
+          return write(options, operation);
+        };
+      }
       const conversationId = f.conversation.id;
       const publish = (turn: "idle" | "running") => f.journal.append({
         scope: { type: "session", id: conversationId }, kind: "session-status",
@@ -1675,7 +1685,7 @@ test.each(["pending", "timeout", "binding", "new message", "running", "replaceme
         await settled.promise;
         await kickStructuredDeliveryQueue();
       }
-      const stopped = scenario === "pending" || scenario === "timeout" || scenario === "binding";
+      const stopped = scenario === "pending" || scenario === "timeout" || scenario === "binding" || scenario === "writer exit";
       expect(f.journal.operationResult(operationId)?.receipt.status).toBe(stopped ? "delivered" : "failed");
       expect(claims).toBe(1);
       if (scenario !== "running") expect(checks).toBeGreaterThanOrEqual(2);

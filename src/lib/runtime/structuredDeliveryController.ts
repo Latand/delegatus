@@ -2015,8 +2015,22 @@ export async function bindStructuredDeliveryQueue(
             capturedRetirement = null;
           },
           retireRegistryEntry: (key, expected, confirmed, custody, confirmedScope) =>
-            registry.deliveryWriteOrBusy(stopWrite("registry.controller-stop-settle"),
-              () => registry.terminateStructuredHost(key, expected, confirmed, custody, confirmedScope)),
+            registry.deliveryWriteOrBusy(stopWrite("registry.controller-stop-settle"), () => {
+              // The host's exit callback can release the writer after capture.
+              // Accept that release only for our own captured, confirmed exit.
+              // The registry CAS still checks both epochs, process, scope and
+              // every retained survivor before it clears anything.
+              if (onlyIfIdle && controllerCapture && custody?.process && capturedRetirement) {
+                const current = registry.hostEntry(key);
+                if (current?.claimOwner === null && current.structuredTerminationCaptureId === controllerCapture.captureId
+                  && current.claimEpoch === capturedRetirement.claimEpoch
+                  && sameRecordedProcessIdentity(custody.process, expected)
+                  && processIdentityStatus(expected) === "dead") {
+                  custody = { ...custody, claimOwner: null };
+                }
+              }
+              return registry.terminateStructuredHost(key, expected, confirmed, custody, confirmedScope);
+            }),
         });
         if (!outcome.ok) {
           if (outcome.terminationStarted && outcome.survivors.length > 0) {
