@@ -87,6 +87,7 @@ import {
   operationReadDue,
   operationsToReconcile,
   outboxReceiptPatch,
+  OUTBOX_LIMIT,
   receiptHasUnknownFate,
   receiptHasAbsorbingOutcome,
   receiptEvidenceOrder,
@@ -244,8 +245,6 @@ const SENT_LIMIT = 8;
 /* A stable identity for "no canonical transcript yet", so the merge effect does
    not re-run on every render of a card that has never held a call. */
 const EMPTY_VOICE_TRANSCRIPT: readonly RuntimeVoiceTranscriptSegment[] = [];
-const SPAWN_TTL_MS = 90_000;
-const PANE_TTL_MS = 10 * 60_000;
 const RECOVERABLE_BUSY_RETRY_REASONS = new Set(["delivery-auto-retry", "interrupt-auto-retry"]);
 const sentKey = (id: string) => "llvSent:" + id;
 
@@ -1822,17 +1821,15 @@ export function attachmentsAfterDelivery(
   return remaining;
 }
 
-/** A receipt still awaiting durable delivery (a migration hold) must never be
-    pruned by the pane/spawn TTLs — its text lands on the successor, whose
-    transcript is a different file, so only an explicit resolve/dismiss clears it. */
+/** Success belongs in the feed, including old entries without a state. */
 function isPendingReceipt(entry: SentEntry): boolean {
-  return entry.state === "held" || entry.state === "queued" || entry.state === "recovering" || entry.state === "failed";
+  return entry?.state === "held" || entry?.state === "queued" || entry?.state === "recovering" || entry?.state === "failed";
 }
 
 function readSent(id: string): SentEntry[] {
   try {
     const raw = JSON.parse(sessionStorage.getItem(sentKey(id)) ?? "[]") as SentEntry[];
-    return Array.isArray(raw) ? raw : [];
+    return Array.isArray(raw) ? raw.filter(isPendingReceipt) : [];
   } catch {
     return [];
   }
@@ -1950,6 +1947,15 @@ function ComposerFocusContinuity({ claimKeys }: {
     const composerField = () => anchorRef.current?.closest("form")?.querySelector("textarea") ?? null;
     const el = composerField();
     const owner = el?.ownerDocument;
+    // Autofocus (for example after submitting photos) alone never starts
+    // an editing session. A restored session survives another swipe.
+    let editing = false;
+    const begin = () => { editing = true; };
+    const end = () => { editing = false; };
+    el?.addEventListener("input", begin);
+    el?.addEventListener("pointerdown", begin);
+    el?.addEventListener("keydown", begin);
+    el?.addEventListener("blur", end);
     const claim = owner && composerFocusClaims.get(owner);
     if (el && owner && claim && !el.closest("[hidden]") && keys.some(key => claim.keys.includes(key))) {
       composerFocusClaims.delete(owner);
@@ -1960,13 +1966,18 @@ function ComposerFocusContinuity({ claimKeys }: {
         const end = Math.min(claim.end, el.value.length);
         el.setSelectionRange(Math.min(claim.start, end), end, claim.direction);
         restoreScroll(el, claim.scrollTop, claim.byHand);
+        editing = true;
       }
     }
     /* The record runs in the deletion pass, while the textarea is still in the
        document — a plain re-render never reaches it, so polls that only update
        data cannot trigger any focus side effect. */
     return () => {
-      rememberComposerFocus(composerField(), keys);
+      if (editing && el?.value) rememberComposerFocus(el, keys);
+      el?.removeEventListener("input", begin);
+      el?.removeEventListener("pointerdown", begin);
+      el?.removeEventListener("keydown", begin);
+      el?.removeEventListener("blur", end);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keys is re-derived per render; keysSignature is its value identity
   }, [keysSignature]);
@@ -2685,14 +2696,14 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     structuredSession?.session.liveTurn?.turnId,
   );
   const assistantTurnMessageKey = assistantTurnReceipt?.idempotencyKey;
+  const assistantOperation = assistantTurnReceipt?.operationId;
   /* A live assistant delta proves the matching message reached its turn even
      while the receipt stream still projects `delivering`. Persist that causal
-     settlement so the optimistic bubble stays retired after the delta folds
-     into the transcript. */
+     settlement independently of the transcript taking over the row. */
   useEffect(() => {
     if (!assistantTurnMessageKey) return;
-    markOutboxResponded(cardId, assistantTurnMessageKey, nowMs());
-  }, [cardId, assistantTurnMessageKey]);
+    markOutboxResponded(cardId, assistantTurnMessageKey, nowMs(), assistantOperation);
+  }, [cardId, assistantTurnMessageKey, assistantOperation]);
   /* Send-latency slice 3: the message's OWN row carries its delivery state and
      its disclosure carries the evidence, so the recovery that belongs to that
      evidence is published from here for the feed's rows to call. The handlers
@@ -3596,6 +3607,28 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- setText/textRef/attachments/persistPendingDeliveries/finishReceiptReconciliation are hook-stable
   }, [displayedRuntimeReceipts, cardId]);
 
+  // A fresh tab has no session queue for a plain send. Recover only
+  // authoritative message receipts. A retained submission owns its full
+  // text and attachments until the payload effect hands them to the feed.
+  useEffect(() => {
+    if (!payloadHydrated) return;
+    const rows = displayedRuntimeReceipts.flatMap(receipt => {
+      if ((receipt.kind !== "send" && receipt.kind !== "steer") || typeof receipt.text !== "string" || !receipt.text
+        || !["delivered", "answered", "turn-started", "steered"].includes(receipt.status)
+        || !receipt.operationId || !receipt.idempotencyKey || retryParentOperationId(receipt)
+        || receipt.operationId.startsWith(UNCONFIRMED_RECEIPT_PREFIX)
+        || payloadRows.some(row => row.ref.key === receipt.idempotencyKey || row.operationId === receipt.operationId)) return [];
+      const settledAt = Date.parse(receipt.at);
+      if (!Number.isFinite(settledAt)) return [];
+      return [{
+        id: receipt.idempotencyKey, operationId: receipt.operationId, text: receipt.text, receiptSummary: true as const,
+        images: 0, at: Date.parse(receipt.admittedAt ?? "") || settledAt, settledAt,
+      }];
+    });
+    // Receipts are newest first. Insert recent history in submission order.
+    if (rows.length) restoreDeliveredSubmission(cardId, ...rows.slice(0, OUTBOX_LIMIT).reverse());
+  }, [cardId, displayedRuntimeReceipts, payloadHydrated, payloadRows]);
+
   /* Receipt-state progression for the outbox bubble (round-1 P1#4). The durable
      receipt stream is authoritative for a bubble's state: a `delivering` bubble
      advances to `delivered` when its delivery receipt lands (so it never sits
@@ -3694,32 +3727,6 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     window.addEventListener(COMPOSE_EVENT, onCompose);
     return () => window.removeEventListener(COMPOSE_EVENT, onCompose);
   }, [cardId, inputRef, setTextState, textRef, attachments, composer.draftRevision]);
-
-  /* The queue drains itself: a pane message is delivered once the transcript
-     grew after the send moment; a spawn prompt lands in a fresh window whose
-     transcript is a different file, so it expires by time instead. A pane
-     relay into a subagent that has since finished never grows its transcript
-     again, so pane entries also fall back to a TTL, just a longer one than
-     spawn entries since a live pane can legitimately go quiet for a while.
-     Pending migration receipts (held/queued/recovering/failed) are exempt: they
-     resolve on the successor, not this predecessor, so only an explicit
-     resolve/dismiss removes them. */
-  useEffect(() => {
-    if (!viewActive) return;
-    const prune = () =>
-      setSent((prev) => {
-        const next = prev.filter((entry) => {
-          if (isPendingReceipt(entry)) return true;
-          if (entry.via === "pane") return file.mtime * 1000 < entry.at + 2_000 && Date.now() - entry.at < PANE_TTL_MS;
-          return Date.now() - entry.at < SPAWN_TTL_MS;
-        });
-        if (next.length !== prev.length) sessionStorage.setItem(sentKey(cardId), JSON.stringify(next));
-        return next.length !== prev.length ? next : prev;
-      });
-    prune();
-    const timer = setInterval(prune, 5_000);
-    return () => clearInterval(timer);
-  }, [file.mtime, cardId, viewActive]);
 
   // A surface whose Send capability is hidden exposes NO message surface — no
   // Send, quick-ack, mic, or image path, and fires zero requests. This gates the
@@ -4166,6 +4173,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       return;
     }
     const requestedText = durable?.submission.text ?? overrideText ?? textRef.current;
+    const directRetry = !outboxId && retry?.receiptId !== undefined
+      ? { at: nowMs(), echoBaseline: transcriptEchoCount(cardId, requestedText) } : null;
     /* The generation snapshot: exactly the text and attachments this attempt
        carries onto the wire. Read through the ref so a submit racing a paste
        still sends and later clears the same set. A queued submission carries
@@ -4441,29 +4450,27 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     };
     const settleLegacySuccess = (result: ComposerSendResult) => {
       if (settledSendKeys.current.has(clientMessageId)) return;
-      const imgCount = sentImages.length;
-      const held = result.outcome === "held" || result.outcome === "queued" || result.outcome === "recovering";
-      const at = nowMs();
-      const entry: SentEntry = {
-        id: at,
-        text: payloadText.trim()
-          || (sentFiles.length ? t("composer.attachmentsCount", { count: sentFiles.length + imgCount }) : "")
-          || (imgCount ? t("composer.imagesCount", { count: imgCount }) : ""),
-        at,
-        via: result.outcome === "resumed" || result.spawned ? "spawn" : "pane",
-        state: held ? (result.outcome as DeliveryReceiptState) : "sent",
-        clientMessageId,
-      };
-      /* ONE delivery state per message. A queued submission's own bubble in the
-         feed is its delivery record, so the composer's receipt row and status
-         line belong to a DIRECT send, which has no bubble. Painting both put a
-         held message on the card three times at once — «queued» receipt,
-         «Delivering» bubble, and a «Held for …» line — and left the operator to
-         reconcile them. A direct send keeps both; they are all it has. */
-      const ownsDeliveryState = !outboxId || !held;
-      if (ownsDeliveryState) {
-        const prior = retry ? sent.filter((item) => item.id !== retry.receiptId) : sent;
+      const { outcome } = result;
+      const held = outcome === "held" || outcome === "queued" || outcome === "recovering";
+      // Direct holds still need controls. A successful retry removes the old failure.
+      const prior = retry ? sent.filter(item => item.id !== retry.receiptId) : sent;
+      if (held && !outboxId) {
+        const at = nowMs();
+        const entry: SentEntry = {
+          id: at, at, clientMessageId, state: outcome, via: result.spawned ? "spawn" : "pane",
+          text: payloadText.trim()
+            || (sentFiles.length ? t("composer.attachmentsCount", { count: sentFiles.length + sentImages.length }) : "")
+            || (sentImages.length ? t("composer.imagesCount", { count: sentImages.length }) : ""),
+        };
         persistSent([...prior, entry].slice(-SENT_LIMIT));
+      } else if (directRetry) {
+        if (!held && !result.spawned && outcome !== "resumed") {
+          restoreDeliveredSubmission(cardId, {
+            ...directRetry, id: clientMessageId, text: requestedText, images: sentImages.length,
+            files: sentFiles.length, settledAt: nowMs(),
+          });
+        }
+        persistSent(prior);
       }
       const attempt = pendingDeliveries.current.find((candidate) => candidate.key === clientMessageId);
       if (!held) persistPendingDeliveries(pendingDeliveries.current.filter((candidate) => candidate.key !== clientMessageId));
@@ -4479,7 +4486,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         void composerSubmissionPayloads.settle(durable.ref).then(() => refreshPayloads())
           .catch(() => setPayloadStorageError(t("composer.payloadCleanupPending")));
       }
-      if (ownsDeliveryState) {
+      if (!outboxId || (!held && (result.spawned || result.outcome === "resumed"))) {
         /* A `held` outcome does NOT imply an account switch: the registry fence
            also holds a delivery whose generation claim did not land. Only a card
            that is actually switching may promise the message "delivers after the

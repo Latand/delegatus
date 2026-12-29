@@ -870,7 +870,7 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
      admission — and is therefore already in hand when the record arrives. */
   const awaitingSubmissions = useMemo(
     () => outbox.filter((entry) => !entry.retiredEchoId
-      && entry.responseStartedAt === undefined
+      && (!entry.launchOwned || entry.responseStartedAt === undefined)
       && entry.adoptedAt === undefined).map((entry) => entry.id),
     [outbox],
   );

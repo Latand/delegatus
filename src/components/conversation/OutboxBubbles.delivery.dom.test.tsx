@@ -114,6 +114,26 @@ async function bubble(
   );
 }
 
+test.each(["match", "foreign", "different opening"])("a confirmed receipt loads full text only for its own operation and summary (%s)", async mode => {
+  const operationId = "cold-" + mode.replace(" ", "-");
+  const summary = "a".repeat(240);
+  const original = globalThis.fetch;
+  const requests: string[] = [];
+  globalThis.fetch = (async input => {
+    requests.push(String(input));
+    return Response.json({ texts: [{
+      operationId: mode === "foreign" ? "other" : operationId,
+      text: (mode === "different opening" ? "other" : summary) + " complete",
+    }] });
+  }) as typeof fetch;
+  try {
+    const host = await bubble({ operationId, receiptSummary: true, text: summary, state: "delivered" }, SUBMITTED_AT);
+    expect(requests).toEqual([`/api/runtime/delivery-progress?operationId=${operationId}&text=1`]);
+    expect(host.querySelector("[data-user-bubble]")?.textContent).toContain(summary + (mode === "match" ? " complete" : "…"));
+    expect(host.querySelector("[data-outbox-retry]")).toBeNull();
+  } finally { globalThis.fetch = original; }
+});
+
 test("#1213 an attempt on the wire keeps the wording it always had, as evidence", async () => {
   const host = await bubble({}, SUBMITTED_AT + 4_000);
   expect(phase(host)).toBe("handing-over");

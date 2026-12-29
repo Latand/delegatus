@@ -109,13 +109,13 @@ function fileWith(migration: ConversationMigration | undefined): FileEntry {
 
 /** The legacy pane route answers with the migration hold the coordinator took:
     admitted, not delivered, waiting for the successor. */
-function stubHeldSend(): { calls: number } {
+function stubHeldSend(outcome = "held"): { calls: number } {
   const state = { calls: 0 };
   globalThis.fetch = (async (input: string | URL | Request) => {
     const url = String(input);
     if (url === "/api/conversation-host") {
       state.calls += 1;
-      return { ok: true, json: async () => ({ ok: true, outcome: "held" }) } as Response;
+      return { ok: true, json: async () => ({ ok: true, outcome }) } as Response;
     }
     return { ok: true, json: async () => ({ ok: true }) } as Response;
   }) as unknown as typeof fetch;
@@ -154,6 +154,40 @@ function deliveryStatements(host: HTMLElement, locale: "en" | "uk"): string[] {
     .map((key) => translate(locale, key, { label: "" }))
     .filter((phrase) => phrase.length > 0 && text.includes(phrase));
 }
+
+test.each(["claude", "codex"] as const)("fresh and stored %s pane deliveries leave no success accessory", async engine => {
+  const wire = stubHeldSend("delivered-to-live");
+  sessionStorage.setItem(`llvSent:${CARD}`, JSON.stringify([
+    { id: 1, text: "prior success", at: 1, via: "pane", state: "sent" },
+    { id: 2, text: "older success", at: 2, via: "pane" },
+  ]));
+  enqueueOutbox(CARD, { id: "key-sent", text: "fresh success", images: 0, at: 3 });
+  const { host, root } = await renderInto(<ConversationComposer file={{ ...fileWith(undefined), engine }} />);
+  try {
+    await settle();
+    expect(wire.calls).toBe(1);
+    expect(readOutbox(CARD)[0]).toMatchObject({ id: "key-sent", state: "delivered" });
+    expect(host.querySelector("[data-testid=composer-deliveries]")).toBeNull();
+    expect(sessionStorage.getItem(`llvSent:${CARD}`)).not.toContain("fresh success");
+  } finally { await act(async () => root.unmount()); }
+});
+
+test("a successful direct pane retry replaces the old failure with a feed row", async () => {
+  const wire = stubHeldSend("delivered-to-live");
+  sessionStorage.setItem(`llvSent:${CARD}`, JSON.stringify([
+    { id: 1, text: "second try", at: 1, via: "pane", state: "failed", clientMessageId: "key-retry" },
+  ]));
+  const { host, root } = await renderInto(<ConversationComposer file={fileWith(undefined)} />);
+  try {
+    const retry = host.querySelector<HTMLButtonElement>(`button[aria-label="${translate("en", "composer.retrySend")}"]`);
+    await act(async () => retry!.click());
+    await settle();
+    expect(wire.calls).toBe(1);
+    expect(readOutbox(CARD)).toMatchObject([{ id: "key-retry", text: "second try", state: "delivered" }]);
+    expect(host.querySelector("[data-testid=composer-deliveries]")).toBeNull();
+    expect(sessionStorage.getItem(`llvSent:${CARD}`)).toBe("[]");
+  } finally { await act(async () => root.unmount()); }
+});
 
 test("a held delivery in the pending window never names an empty account", async () => {
   for (const locale of ["en", "uk"] as const) {

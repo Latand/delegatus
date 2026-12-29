@@ -191,6 +191,7 @@ export function useComposer({ initialText, persistText, submit, disabled = false
   // During composition the field still contains the overlay it started with.
   // Keep committed speech in the draft (including for recovery and remounts)
   // while each new IME input replaces only the part the keyboard owns.
+  const lastInsert = useRef<{ revision: number; draftEnd: number; afterComposition?: boolean } | null>(null);
   const composition = useRef<{ value: string; live: string; spoken: string } | null>(null);
   const setFieldText = (value: string, finished = false): boolean => {
     const ime = composition.current;
@@ -200,6 +201,11 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     if (next === null) {
       if (ime) for (const listener of textListeners.current) listener();
       return !!ime && !finished;
+    }
+    // The IME owned the field when the words arrived. The first render
+    // allowed to show them is this final revision, including its end caret.
+    if (finished && ime && (ime.spoken || ime.live !== liveTextRef.current)) {
+      lastInsert.current = { revision: draftRevision.current + 1, draftEnd: next.length, afterComposition: true };
     }
     setText(ime ? composeLiveField(next, ime.spoken) : next);
     return true;
@@ -283,7 +289,6 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     uploadProject,
   });
 
-  const lastInsert = useRef<{ revision: number; draftEnd: number } | null>(null);
   const takeSpokenInsert = useCallback(() => {
     const insert = lastInsert.current;
     lastInsert.current = null;

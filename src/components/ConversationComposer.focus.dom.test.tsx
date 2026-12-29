@@ -188,6 +188,7 @@ test("a committed path migration remounts the composer under a new key: focus, c
     const predecessor = fileFor({ path: "/predecessor.jsonl", conversationId });
     flushSync(() => root.render(board(predecessor)));
     const before = host.querySelector("textarea") as HTMLTextAreaElement;
+    before.dispatchEvent(new Event("pointerdown"));
     before.focus();
     before.setSelectionRange(6, 13, "backward");
     expect(document.activeElement).toBe(before);
@@ -228,6 +229,7 @@ test("адопційний флап (390px): фокус повертається
     flushSync(() => root.render(<ConversationComposer file={provisional} />));
     const before = host.querySelector("textarea") as HTMLTextAreaElement;
     expect(before.value).toBe(draft);
+    before.dispatchEvent(new Event("pointerdown"));
     before.focus();
     before.setSelectionRange(draft.length, draft.length);
 
@@ -261,7 +263,7 @@ test("адопційний флап (390px): фокус повертається
   }
 });
 
-test.each(["unchanged", "other field", "temporary button"] as const)("returning to a phone draft after a minute with focus %s", async choice => {
+test.each(["unchanged", "other field", "temporary button", "automatic", "empty"] as const)("returning to a phone draft after a minute with focus %s", async choice => {
   mobileViewport = true;
   const host = document.createElement("div");
   document.body.append(host);
@@ -272,13 +274,14 @@ test.each(["unchanged", "other field", "temporary button"] as const)("returning 
     flushSync(() => root.render(<div key={file.path}><ConversationComposer file={file} /></div>));
     return host.querySelector("textarea")!;
   };
-  const draft = "A long draft with a selection. ".repeat(30);
+  const draft = choice === "empty" ? "" : "A long draft with a selection. ".repeat(30);
   const start = Date.UTC(2026, 11, 12, 12);
   try {
     setSystemTime(new Date(start));
     sessionStorage.setItem("llvDraft:conv-focus-poll", draft);
     const field = open(first);
     field.focus();
+    if (choice !== "automatic" && choice !== "empty") field.dispatchEvent(new Event("input", { bubbles: true }));
     field.setSelectionRange(90, 101, "backward");
     field.scrollTop = 44;
     const other = open(second);

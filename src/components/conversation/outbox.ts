@@ -76,6 +76,8 @@ export interface OutboxEntry {
   dispatchedAt?: number;
   /** Original-operation evidence retained across reload and receipt-tail eviction. */
   deliveryReceipt?: RuntimeReceipt;
+  /** A receipt-only row can contain just the journal's opening words. */
+  receiptSummary?: true;
   /** Admission identity when the HTTP response has no receipt yet. */
   operationId?: string;
   /** Server-owned held admission; await its receipt without local replay. */
@@ -103,7 +105,7 @@ export interface OutboxEntry {
       time must never fall back to submission time, including after reload. */
   receiptSettlement?: "known" | "unknown";
   /** Assistant output began for the turn created by this submission. This is
-      causal delivery proof and permanently retires the optimistic bubble. */
+      causal delivery proof. A composer row still awaits its own echo. */
   responseStartedAt?: number;
   /** The server attached this launch to its materialized live transcript. That
       conversation replaces the optimistic launch bubble even when an image-only
@@ -570,14 +572,9 @@ function authoritativeReceiptTime(
     slot holds an unresolved operation a new submission is refused before its
     draft leaves the composer (see {@link outboxCanAdmit}). */
 export const OUTBOX_LIMIT = 32;
-/** A delivered entry stops rendering once the transcript grew past its
-    delivery moment: newer transcript records prove the agent has moved on, so
-    keeping the bubble in the window tail would paint the operator's message
-    BELOW output that came after it. The grace absorbs the echo's own write and
-    small clock skew. */
+/** Fallbacks for launches and context injections, which can lack an echo. */
 export const OUTBOX_MTIME_GRACE_MS = 2_000;
-/** Hard cap so a conversation whose transcript never grows again cannot keep
-    optimistic bubbles on screen forever. */
+/** Hard cap for launches and context injections whose transcript stops growing. */
 export const OUTBOX_DELIVERED_TTL_MS = 10 * 60_000;
 
 const storageKey = (cardId: string) => "llvOutbox:" + cardId;
@@ -1099,7 +1096,9 @@ export function outboxEntryUnresolved(entry: OutboxEntry): boolean {
 }
 
 /**
- * Bound a queue to {@link OUTBOX_LIMIT} by evicting the OLDEST settled entries
+ * Named deliveries awaiting their record have a separate recent-history
+ * allowance. Restoring those rows never displaces a pending submission.
+ * Bound each group to {@link OUTBOX_LIMIT} by evicting the oldest settled entries
  * first, in queue order. Unresolved entries are never evicted, so a queue whose
  * unresolved population alone exceeds the limit is returned intact; only
  * {@link enqueueOutbox} adds operator submissions, and it refuses admission in
@@ -1109,14 +1108,21 @@ export function outboxEntryUnresolved(entry: OutboxEntry): boolean {
 export function compactOutboxQueue(
   queue: readonly OutboxEntry[],
 ): { kept: OutboxEntry[]; evicted: OutboxEntry[] } {
-  let overflow = queue.length - OUTBOX_LIMIT;
-  if (overflow <= 0) return { kept: [...queue], evicted: [] };
+  if (queue.length <= OUTBOX_LIMIT) return { kept: [...queue], evicted: [] };
+  const awaitingEcho = (entry: OutboxEntry) => entry.state === "delivered" && !entry.launchOwned
+    && !entry.intent && !entry.retiredEchoId && submissionNamesItsDelivery(entry);
+  const awaiting = queue.filter(awaitingEcho).length;
+  let historyOverflow = awaiting - OUTBOX_LIMIT;
+  let overflow = queue.length - awaiting - OUTBOX_LIMIT;
+  if (overflow <= 0 && historyOverflow <= 0) return { kept: [...queue], evicted: [] };
   const kept: OutboxEntry[] = [];
   const evicted: OutboxEntry[] = [];
   for (const entry of queue) {
-    if (overflow > 0 && !outboxEntryUnresolved(entry)) {
+    const history = awaitingEcho(entry);
+    if ((history ? historyOverflow : overflow) > 0 && !outboxEntryUnresolved(entry)) {
       evicted.push(entry);
-      overflow -= 1;
+      if (history) historyOverflow--;
+      else overflow--;
       continue;
     }
     kept.push(entry);
@@ -1134,7 +1140,7 @@ export function compactOutboxQueue(
  */
 export function outboxCanAdmit(queue: readonly OutboxEntry[]): boolean {
   if (queue.length < OUTBOX_LIMIT) return true;
-  return queue.some((entry) => !outboxEntryUnresolved(entry));
+  return queue.filter(outboxEntryUnresolved).length < OUTBOX_LIMIT;
 }
 
 /** Compact recent queue/history while preserving older terminal occurrence owners
@@ -1166,16 +1172,25 @@ export function readOutbox(cardId: string): readonly OutboxEntry[] {
   return restored;
 }
 
-/** Restore a confirmed submission directly into feed history. It must never
-    pass through the dispatchable queue, even for one notification. */
+/** Restore confirmed submissions in one write. Never expose a dispatchable
+    intermediate state, even to a subscriber running during hydration. */
 export function restoreDeliveredSubmission(
   cardId: string,
-  entry: Pick<OutboxEntry, "id" | "at" | "text" | "images" | "files"> & { operationId: string; settledAt: number },
+  ...entries: (Pick<OutboxEntry, "id" | "at" | "text" | "images" | "files" | "receiptSummary">
+    & { settledAt: number } & ({ operationId: string } | { echoBaseline: number; operationId?: never }))[]
 ): void {
   const queue = readOutbox(cardId);
-  if (!outboxCanAdmit(queue) || queue.some(item => item.id === entry.id || item.operationId === entry.operationId)
-    || readOccurrenceTombstones(cardId).some(item => item.id === entry.id)) return;
-  writeBounded(cardId, [...queue, { ...entry, state: "delivered", receiptSettlement: "known" }]);
+  const known = new Set(queue.map(row => row.id));
+  for (const row of readOccurrenceTombstones(cardId)) known.add(row.id);
+  const operations = new Set(queue.flatMap(row => [row.operationId, row.deliveryReceipt?.operationId]));
+  const additions: OutboxEntry[] = [];
+  for (const entry of entries) {
+    if (known.has(entry.id) || (entry.operationId && operations.has(entry.operationId))) continue;
+    known.add(entry.id);
+    operations.add(entry.operationId);
+    additions.push({ ...entry, state: "delivered", receiptSettlement: "known" });
+  }
+  if (additions.length) writeBounded(cardId, [...queue, ...additions]);
 }
 
 /**
@@ -1377,8 +1392,8 @@ export function updateOutbox(cardId: string, id: string, patch: Partial<Omit<Out
 }
 
 /** Settle one submission when the assistant starts its matching runtime turn.
-    The entry remains in recent history while its optimistic bubble retires. */
-export function markOutboxResponded(cardId: string, id: string, at: number): void {
+    The feed keeps the row until the matching transcript record arrives. */
+export function markOutboxResponded(cardId: string, id: string, at: number, operationId?: string): void {
   const queue = readOutbox(cardId);
   const entry = queue.find((item) => item.id === id);
   if (!entry || entry.responseStartedAt !== undefined) return;
@@ -1387,6 +1402,9 @@ export function markOutboxResponded(cardId: string, id: string, at: number): voi
     state: "delivered" as const,
     settledAt: item.settledAt ?? at,
     responseStartedAt: at,
+    operationId: item.operationId ?? operationId,
+    deliveryUncertain: undefined,
+    awaitingTurn: undefined,
   } : item));
   const updated = next.find((item) => item.id === id);
   if (updated) recordCurrentLaunchEntry(cardId, updated, at);
@@ -2121,25 +2139,16 @@ export function transcriptEchoCount(cardId: string, text: string): number {
  * watermark (legacy/reloaded) treats the baseline as 0, so it still retires once
  * its text is present — preserving reload retirement.
  *
- * A `delivered` bubble whose echo never arrives (a lost poll, a finished pane)
- * still retires at a hard TTL so nothing lingers forever.
- *
- * A `delivered` bubble also retires the moment the rendered transcript holds a
- * record NEWER than its delivery (`newestTranscriptAtMs` past `settledAt` plus
- * {@link OUTBOX_MTIME_GRACE_MS}). The window tail renders outbox bubbles after
- * every flushed transcript row, so a delivered bubble whose echo was missed —
- * a scaffolded payload, a tail window attached after the echo, a capped tail —
- * would otherwise pin the operator's message BELOW the agent's newer tool
- * calls and reply until the TTL. Delivery is already proven; once the
- * transcript grew past it the bubble must leave the tail. Pending and failed
- * entries are untouched: they carry state the transcript cannot show.
+ * A matching assistant turn confirms delivery. Neither that turn, an
+ * unrelated transcript update nor elapsed time supplies the missing row.
+ * Launch and context entries retain their separate retirement rules.
  *
  * `transcriptEchoCounts` maps each trimmed transcript user-text to its occurrence
  * count in the rendered transcript. It answers only for a submission with no
  * identity of its own (#1950 round 3): one this browser can name the delivery
  * of leaves on `bound` — the submissions {@link transcriptEchoBindings} gave a
  * record in this same render, the one binding the feed also adopts rows by —
- * or on its persisted retirement, its turn, or its settled receipt. Counting
+ * or on its persisted retirement. Counting
  * words for it was how a second send's record hid the first send's row while
  * the first was still delivering.
  */
@@ -2199,6 +2208,10 @@ export function visibleOutbox(
       }
     }
     if (entry.adoptedAt !== undefined) continue;
+    if (!entry.launchOwned && !entry.intent) {
+      visible.push(entry);
+      continue;
+    }
     if (entry.responseStartedAt !== undefined) continue;
     if (entry.state === "delivered" && entry.receiptSettlement !== "unknown") {
       const settledAt = entry.receiptSettlement === "known" ? entry.settledAt : entry.settledAt ?? entry.at;

@@ -5,6 +5,7 @@ import { Window as HappyWindow } from "happy-dom";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
+import { deliveryDedupToken } from "@/lib/runtime/deliveryDedup";
 import type { FileEntry } from "@/lib/types";
 import { setLocale } from "@/lib/i18n";
 import { emptyStore } from "@/components/runtime/runtimeModel";
@@ -13,16 +14,7 @@ import { setConversationComposerRuntimeDependenciesForTests } from "./conversati
 import { capabilitiesFor } from "./agentCapabilities";
 import type { RuntimeSessionView } from "@/hooks/useRuntime";
 
-/**
- * The delivered-bubble ordering invariant (successor of the #922/#933 class):
- * the window tail renders outbox bubbles AFTER every flushed transcript row, so
- * a delivered operator bubble may only still render there while nothing in the
- * transcript is newer than its delivery. Rendered against the redacted
- * production Codex rollout fixture: a delivered entry whose echo was missed
- * must NOT render below the agent's newer tool calls and reply; a delivery
- * newer than the whole transcript still renders at the tail.
- */
-
+/** The operator's row stays in submission order while its echo is delayed. */
 const dom = new HappyWindow({ width: 1280, height: 800 });
 (dom as unknown as { matchMedia: (query: string) => unknown }).matchMedia = (query: string) => ({
   matches: false,
@@ -198,8 +190,10 @@ test("a delivered bubble whose echo was missed cannot render below newer transcr
   const host = render();
   /* The transcript rendered — including records newer than the delivery. */
   expect(host.querySelectorAll("[data-feed-kind]").length).toBeGreaterThan(0);
-  /* The delivered bubble retired instead of trailing the newer output. */
-  expect(host.querySelector("[data-outbox-entry]")).toBeNull();
+  const rows = [...host.querySelectorAll("[data-feed-kind]")];
+  const index = rows.findIndex(row => row.textContent?.includes("cadence acknowledged"));
+  expect(index).toBeGreaterThanOrEqual(0);
+  expect(index).toBeLessThan(rows.length - 1);
 });
 
 test("a delivery newer than the whole transcript still renders its bubble at the tail", () => {
@@ -310,8 +304,8 @@ test.each([
       // One echo belongs to the old request; an identical later submission remains.
       enqueueOutbox(file.conversationId!, { id: "next-tail-receipt", text: "Inspect queued work.", images: 0, at: NOW, echoBaseline: 1 });
       updateOutbox(file.conversationId!, "next-tail-receipt", { state: "delivering", echoText: scaffold });
-      tailLines = [JSON.stringify({ timestamp: new Date(serverAt).toISOString(), type: "response_item", payload: {
-        type: "message", id: "exact-scaffold-echo", role: "user", content: [{ type: "input_text", text: scaffold }],
+      tailLines = [JSON.stringify({ timestamp: new Date(serverAt).toISOString(), type: "event_msg", payload: {
+        type: "user_message", message: `<!-- llv:structured-user dedup=${deliveryDedupToken(receipt.operationId)} -->\n${scaffold}`,
       } }), ...fixtureLines];
     }
     const host = render(file, true);
@@ -325,7 +319,7 @@ test.each([
       expect(bubbles[0]?.dataset.outboxEntry).toBe("next-tail-receipt");
     } else if (status === "delivered") {
       expect(readOutbox(file.conversationId!)[0]?.settledAt).toBe(serverAt);
-      expect(host.querySelector("[data-outbox-entry]")).toBeNull();
+      expect(host.querySelector<HTMLElement>("[data-outbox-entry]")?.dataset.outboxState).toBe("delivered");
     } else {
       expect(host.querySelector<HTMLElement>("[data-outbox-entry]")?.dataset.outboxState).toBe("delivering");
     }

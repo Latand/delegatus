@@ -59,6 +59,10 @@ function publishRuntimeView(next: RuntimeSessionView | null): void {
 }
 import {
   enqueueOutbox,
+  nextDispatch,
+  publishTranscriptEchoes,
+  transcriptEchoBindings,
+  visibleOutbox,
   readOutbox,
   resetOutboxForTests,
   updateOutbox,
@@ -162,11 +166,12 @@ test("the standalone receipt stack excludes automatic lifecycle operations in ev
 
 const structuredRuntimeView = (
   liveTurn: { turnId: string; text: string } | null,
+  engine: "codex" | "claude" = "codex",
 ): RuntimeSessionView => ({
   session: {
     conversationId: "conv-quiet",
-    sessionKey: { engine: "codex", sessionId: "conv-quiet" },
-    hostKind: "codex-app-server",
+    sessionKey: { engine, sessionId: "conv-quiet" },
+    hostKind: engine === "codex" ? "codex-app-server" : "claude-broker",
     host: "hosted",
     turn: liveTurn ? "running" : "idle",
     provenance: "structured",
@@ -339,39 +344,52 @@ test("a dismissed failure stays dismissed across a composer remount", async () =
   await act(async () => second.root.unmount());
 });
 
-test("a streaming assistant reply retires its delivering outbox bubble", async () => {
-  mockTargets();
-  const responding = receipt({
-    operationId: "turn-replied",
-    idempotencyKey: "key-replied",
-    status: "delivering",
-    turnId: null,
-    text: "the assistant is answering this",
+for (const engine of ["codex", "claude"] as const) {
+  test.each(["live turn", "cold tab"])("%s before the delayed " + engine + " record keeps one row", async source => {
+    mockTargets();
+    const card = "conv-quiet";
+    const text = "the assistant is answering this ".repeat(12);
+    const responding = receipt({
+      operationId: "operation-replied", idempotencyKey: "key-replied",
+      at: "2026-07-18T10:00:00.000Z", status: source === "cold tab" ? "delivered" : "delivering",
+      turnId: engine === "codex" ? "native-turn" : null, text,
+    });
+    const id = responding.idempotencyKey;
+    const at = Date.parse(responding.at);
+    if (source === "live turn") {
+      enqueueOutbox(card, { id, text, images: 0, at });
+      updateOutbox(card, id, { state: "delivering" });
+    }
+    publishReceipts([responding, receipt({ operationId: "foreign", conversationId: "other" })]);
+    publishRuntimeView(structuredRuntimeView(null, engine));
+    const { host, root } = await renderInto(<ConversationComposer file={{ ...file(1), engine }} />);
+    try {
+      const row = { id: "native-record", text, submissionId: id };
+      const visible = (records: typeof row[] = []) => {
+        const bound = transcriptEchoBindings(card, records);
+        return visibleOutbox(readOutbox(card), new Map(), at + 900_000, null, at + 60_000, new Set(bound.values()));
+      };
+      if (source === "live turn") {
+        expect(visible()[0]?.state).toBe("delivering");
+        await settle(() => publishRuntimeView(structuredRuntimeView({
+          turnId: responding.turnId ?? responding.operationId, text: "streaming reply",
+        }, engine)));
+        expect(readOutbox(card)[0]!.responseStartedAt).toBeNumber();
+        expect(visible()).toHaveLength(1);
+        await settle(() => publishReceipts([{ ...responding, status: "delivered", revision: 2 }]));
+      }
+      expect(visible()).toMatchObject([{ id, text, state: "delivered" }]);
+      expect(nextDispatch(readOutbox(card))).toBeNull();
+      expect(host.querySelector("[data-testid=composer-deliveries]")).toBeNull();
+      expect(visible([{ ...row, submissionId: "another" }])).toHaveLength(1);
+      expect([...transcriptEchoBindings(card, [row]).values()]).toEqual([id]);
+      expect(visible([row])).toEqual([]);
+      await settle(() => publishTranscriptEchoes(card, [row]));
+      expect(visible()).toEqual([]);
+      expect(nextDispatch(readOutbox(card))).toBeNull();
+    } finally { await act(async () => root.unmount()); }
   });
-  enqueueOutbox("conv-quiet", {
-    id: responding.idempotencyKey,
-    text: responding.text!,
-    images: 0,
-    at: Date.parse(responding.at),
-  });
-  updateOutbox("conv-quiet", responding.idempotencyKey, { state: "delivering" });
-  publishReceipts([responding]);
-  publishRuntimeView(structuredRuntimeView(null));
-
-  const { root } = await renderInto(<ConversationComposer file={file(1)} />);
-  expect(readOutbox("conv-quiet")[0]).toMatchObject({ state: "delivering" });
-
-  await settle(() => publishRuntimeView(structuredRuntimeView({
-    turnId: responding.operationId,
-    text: "streaming reply",
-  })));
-  expect(readOutbox("conv-quiet")[0]).toMatchObject({
-    id: responding.idempotencyKey,
-    state: "delivered",
-  });
-  expect(readOutbox("conv-quiet")[0]!.responseStartedAt).toBeNumber();
-  await act(async () => root.unmount());
-});
+}
 
 test("visual acceptance: the delivery surfaces hold at desktop and 390px in both locales", async () => {
   /* No pixel browser in CI — acceptance is structural: the classes that carry

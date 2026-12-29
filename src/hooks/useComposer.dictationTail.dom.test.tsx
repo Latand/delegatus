@@ -293,7 +293,7 @@ test("the next partial keeps a new caret and accepts typing inside the previous 
   composer.dictation.discard();
 });
 
-test.each(["partial", "commit", "changed preview"])("a spoken %s waits for the IME to finish the draft", async kind => {
+test.each(["partial", "commit", "commit with selection", "changed preview"])("a spoken %s waits for the IME to finish the draft", async kind => {
   mount("openai", true);
   type("abc");
   await composer.dictation.start(); await tick();
@@ -312,7 +312,7 @@ test.each(["partial", "commit", "changed preview"])("a spoken %s waits for the I
   el.value = "abcに" + preview;
   el.setSelectionRange(4, 4);
   send("input");
-  if (kind === "commit") { phrase(); turn(ws, "first", "hello"); }
+  if (kind.startsWith("commit")) { phrase(); turn(ws, "first", "hello"); }
   else if (preview) delta(ws, "first", "lo");
   else {
     for (let i = 0; i < 4; i++) audio();
@@ -323,10 +323,14 @@ test.each(["partial", "commit", "changed preview"])("a spoken %s waits for the I
   el.value = "abc日" + preview;
   if (!preview) send("input");
   expect(el.value).toBe("abc日" + preview);
+  const start = kind === "commit with selection" ? 1 : 4;
+  el.setSelectionRange(start, 4, "backward");
+  el.scrollTop = 23;
   send("compositionend");
   await settleReact();
   expect(el.value).toBe("abc日 hello");
-  expect(draft()).toBe(kind === "commit" ? "abc日 hello" : "abc日");
+  expect([el.selectionStart, el.selectionEnd, el.selectionDirection, el.scrollTop]).toEqual([start, 4, "backward", 23]);
+  expect(draft()).toBe(kind.startsWith("commit") ? "abc日 hello" : "abc日");
   composer.dictation.discard();
 });
 

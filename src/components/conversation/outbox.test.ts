@@ -226,14 +226,14 @@ test("a bubble retires only on ITS OWN transcript echo, not on an unrelated mtim
   expect(visibleOutbox([{ ...entry, text: "  my message  " }], echoes("my message"), at + 3_000)).toHaveLength(0);
 });
 
-test("a delivered bubble whose echo never arrives still retires at the hard TTL", () => {
+test("a delivered message still owns its row beyond the launch TTL", () => {
   const at = 1_000_000;
   const entry: OutboxEntry = { id: "k1", text: "done", images: 0, at, state: "delivered", settledAt: at };
   expect(visibleOutbox([entry], echoes(), at + 3_000)).toHaveLength(1);
-  expect(visibleOutbox([entry], echoes(), at + OUTBOX_DELIVERED_TTL_MS + 1)).toHaveLength(0);
+  expect(visibleOutbox([entry], echoes(), at + OUTBOX_DELIVERED_TTL_MS + 1)).toHaveLength(1);
 });
 
-test("a delivered bubble retires once the transcript grew past its delivery, even without its echo", () => {
+test("a newer transcript record cannot replace the delivered message", () => {
   const at = 1_000_000;
   const entry: OutboxEntry = { id: "k1", text: "steer left", images: 0, at, state: "delivered", settledAt: at };
   /* No transcript evidence yet → the delivered bubble renders at the tail. */
@@ -243,9 +243,9 @@ test("a delivered bubble retires once the transcript grew past its delivery, eve
   expect(visibleOutbox([entry], echoes(), at + 3_000, undefined, at + OUTBOX_MTIME_GRACE_MS - 1))
     .toHaveLength(1);
   /* A transcript record newer than the delivery landed (a tool call, the
-     reply) while the echo was missed — the bubble must not trail it. */
+     reply) while the echo was missed. The operator still sees the send. */
   expect(visibleOutbox([entry], echoes(), at + 3_000, undefined, at + OUTBOX_MTIME_GRACE_MS))
-    .toHaveLength(0);
+    .toHaveLength(1);
 });
 
 test("transcript growth never retires queued, delivering, or failed bubbles", () => {
@@ -268,7 +268,7 @@ test("queued / delivering / launch-owned bubbles stay until their echo lands, ne
   expect(visibleOutbox([queued, delivering, launch], echoes("the launch prompt"), far).map((e) => e.id)).toEqual(["k1", "k2"]);
 });
 
-test("assistant reply evidence settles and retires its delivering outbox bubble", () => {
+test("assistant reply evidence settles the row without hiding it", () => {
   const submittedAt = 1_000_000;
   enqueueOutbox("conv", { id: "key-replied", text: "please inspect this", images: 0, at: submittedAt });
   updateOutbox("conv", "key-replied", { state: "delivering" });
@@ -282,7 +282,7 @@ test("assistant reply evidence settles and retires its delivering outbox bubble"
     settledAt: submittedAt + 2_000,
     responseStartedAt: submittedAt + 2_000,
   });
-  expect(visibleOutbox([responded!], echoes(), submittedAt + 2_001)).toEqual([]);
+  expect(visibleOutbox([responded!], echoes(), submittedAt + 2_001)).toEqual([responded!]);
 });
 
 test("assistant reply evidence leaves an unrelated pending outbox bubble visible", () => {
@@ -294,7 +294,7 @@ test("assistant reply evidence leaves an unrelated pending outbox bubble visible
   markOutboxResponded("conv", "key-replied", submittedAt + 2_000);
 
   expect(visibleOutbox(readOutbox("conv"), echoes(), submittedAt + 2_001).map((entry) => entry.id))
-    .toEqual(["key-pending"]);
+    .toEqual(["key-replied", "key-pending"]);
   expect(readOutbox("conv").find((entry) => entry.id === "key-pending")).toMatchObject({ state: "queued" });
 });
 
@@ -2048,14 +2048,14 @@ describe("authoritative receipt settlement", () => {
     updateOutbox("conv", entry.id, outboxReceiptPatch(restored[0]!, "delivered", receipt, now)!);
     resetOutboxForTests();
     expect(readOutbox("conv")[0]?.settledAt).toBe(terminalAt);
-    expect(visibleOutbox(readOutbox("conv"), echoes(), now, null, origin + 60_000)).toHaveLength(0);
+    expect(visibleOutbox(readOutbox("conv"), echoes(), now, null, origin + 60_000)).toHaveLength(1);
   });
 
-  test("legacy persisted deliveries retain their old retirement contract", () => {
+  test("legacy persisted deliveries wait for a matching record", () => {
     enqueueOutbox("conv", entry);
     updateOutbox("conv", entry.id, { state: "delivered" });
     resetOutboxForTests();
-    expect(visibleOutbox(readOutbox("conv"), echoes(), now, null, now)).toHaveLength(0);
+    expect(visibleOutbox(readOutbox("conv"), echoes(), now, null, now)).toHaveLength(1);
     // A fresh authoritative receipt also repairs a legacy browser-time stamp.
     const old = { ...entry, state: "delivered" as const, settledAt: now };
     expect(outboxReceiptPatch(old, "delivered", receipt, now)?.settledAt).toBe(terminalAt);
@@ -2787,8 +2787,7 @@ for (const unresolvedSubmission of [false, true]) test(`issue 641: a compacted l
 
 test("recovered delivery is visible through reload, never dispatches and yields to its own record", () => {
   const recovered = { id: "original", operationId: "operation", text: "same", images: 1, files: 1, at: 1000, settledAt: 2000 };
-  restoreDeliveredSubmission("conv", recovered);
-  restoreDeliveredSubmission("conv", { ...recovered, id: "alias" });
+  restoreDeliveredSubmission("conv", recovered, { ...recovered, id: "alias" });
   resetOutboxForTests();
   const queue = readOutbox("conv");
   expect(queue).toHaveLength(1);
@@ -2803,5 +2802,24 @@ test("recovery preserves the queue when every slot has a pending send", () => {
   for (let n = 0; n < OUTBOX_LIMIT; n++) enqueueOutbox("conv", { id: String(n), text: "wait", images: 0, at: n });
   const held = readOutbox("conv");
   restoreDeliveredSubmission("conv", { id: "prior", operationId: "operation", text: "earlier", images: 0, at: 1000, settledAt: 2000 });
-  expect(readOutbox("conv")).toBe(held);
+  resetOutboxForTests();
+  const restored = readOutbox("conv");
+  expect(restored.slice(0, OUTBOX_LIMIT)).toEqual(held);
+  expect(outboxCanAdmit(restored)).toBe(false);
+  expect(visibleOutbox(restored, echoes(), 900_000).at(-1)).toMatchObject({ id: "prior", state: "delivered" });
+  publishTranscriptEchoes("conv", [{ id: "row", text: "earlier", submissionId: "prior" }]);
+  expect(visibleOutbox(readOutbox("conv"), echoes(), 900_000)).toEqual(held);
+});
+
+test("confirmed history is bounded separately across reload and repeated receipt replay", () => {
+  for (let n = 0; n < OUTBOX_LIMIT; n++) enqueueOutbox("conv", { id: String(n), text: "wait", images: 0, at: n });
+  const held = readOutbox("conv");
+  const history = Array.from({ length: OUTBOX_LIMIT + 1 }, (_, n) => ({
+    id: "sent-" + n, operationId: "op-" + n, text: "earlier", images: 0, at: 1000 + n, settledAt: 2000 + n,
+  }));
+  restoreDeliveredSubmission("conv", ...history);
+  resetOutboxForTests();
+  restoreDeliveredSubmission("conv", ...history);
+  expect(readOutbox("conv").map(row => row.id)).toEqual([...held, ...history.slice(1)].map(row => row.id));
+  expect(outboxCanAdmit(readOutbox("conv"))).toBe(false);
 });
