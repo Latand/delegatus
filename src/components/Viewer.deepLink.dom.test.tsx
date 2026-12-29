@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, jest, mock, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, mock, spyOn, test } from "bun:test";
 import { Window } from "happy-dom";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -280,6 +280,34 @@ function stubFetch(
 }
 
 let mounted: { unmount: () => void } | null = null;
+
+for (const [hash, conversation] of [
+  [`#c=${CONVERSATION_ID}`, true],
+  [`#f=${encodeURIComponent(TARGET_PATH)}`, true],
+  ["#f=%2Freports%2Findex.html", false],
+  ["#p=atlas", false],
+  ["", false],
+] as const) {
+  test(`${hash || "the board"} ${conversation ? "loads" : "skips"} the conversation view before catalog requests`, async () => {
+    dom.location.hash = hash;
+    // Let happy-dom deliver the fixture's hashchange before the Viewer
+    // subscribes. A pasted URL has no navigation event at mount.
+    await new Promise<void>(resolve => dom.setTimeout(resolve, 0));
+    const held = new Promise<void>(() => {}); // Aborted on unmount.
+    stubFetch(() => [], undefined, { hold: () => held });
+    const download = spyOn(await import("./onDemand/conversation"), "openConversationView")
+      .mockImplementation(() => { requestLog.push("conversation view"); });
+    try {
+      await mountViewer();
+      const catalog = requestLog.findIndex(url => url.startsWith("/api/files"));
+      expect(catalog).toBeGreaterThanOrEqual(0);
+      if (conversation) expect(requestLog.slice(0, catalog)).toContain("conversation view");
+      else expect(download).not.toHaveBeenCalled();
+    } finally {
+      download.mockRestore();
+    }
+  });
+}
 
 test("a pasted task link opens the card on the desktop board of its owning project", async () => {
   const task = { id: "relay-task", project: TARGET_PROJECT, status: "assigned", placement: "unplaced",

@@ -274,6 +274,12 @@ function readStored(key: string): string | null {
 export function Viewer() {
   const { ready } = useLanguage();
   const mobile = useIsMobile();
+  // Start the reader for a pasted link before the dashboard's effects
+  // fill the browser's connections with API requests.
+  useLayoutEffect(() => {
+    const initial = readHash();
+    if (initial.filePath || initial.conversationId) openConversationView();
+  }, []);
   // Give React a chance to yield between the shell, dashboard and columns.
   const mounted = useDeferredValue(ready, mobile ? false : ready);
   return ready && (!mobile || mounted) ? <ViewerApp /> : <BootShell />;
