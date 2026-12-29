@@ -530,7 +530,14 @@ Bun and Codex fixtures are cached under
 `${XDG_CACHE_HOME:-$HOME/.cache}/delegatus-gate`. Dependency or allowlist changes
 also run the shared supply-chain check; CI audits weekly and by dispatch.
 
-Run heavy commands through `scripts/gate-slot.sh`. Individual Bun test and
+Run `dg-run` directly. The same applies to
+`bun scripts/stage-checkout.ts --job [<commit>] -- dg-run …`,
+`bun scripts/dg-run-step.ts` and `bun scripts/local-gate.ts check-step types`.
+The last command chooses the runner and requests local admission when needed.
+Use `scripts/gate-slot.sh` for local heavy commands, including shell scripts
+that combine them with remote work.
+
+Individual Bun test and
 TypeScript workers also share a machine-wide FIFO permit pool, including both
 sides of touched-test comparisons and nested owned runners. Its capacity is
 online logical CPUs minus `DELEGATUS_GATE_CPU_HEADROOM` (or
@@ -614,7 +621,7 @@ See `docs/design/cpu-placement.md#release-build-admission-and-deadlines`.
 The hook labels CPU admission for publication checks and prints its measured
 queue wait, excluded from the execution budget.
 
-For a command whose admission or execution can outlast a foreground tool call,
+For a local command whose admission or execution can outlast a foreground tool call,
 start one recording in the engine's background-command facility:
 
 ```sh

@@ -14,7 +14,7 @@ import { cpuBudgetTimer, cpuInheritedWaitMs, cpuWaitBudget, reportCpuWait } from
 import { cacheDirectory, checkEnvironment, createFileHasher, dependencyTreeFingerprint, environmentFingerprint, fileFingerprint, fingerprint, GateCache, gateToolFiles, installedFingerprint, shellStartupFingerprint, workingInputsFingerprint } from "./gate-cache";
 import { publicationHookDeadline, publicationPushBudgetMs } from "../src/lib/pipelines/gateBudget";
 import { publicationCheckBinding, consumePublicationCheckReceipt, writePublicationCheckReceipt } from "../src/lib/git/publicationCheckReceipt";
-import { publicationDeadlineOnly, PUBLICATION_CLOUD_FALLBACK, PUBLICATION_MEMORY_DEFERRAL } from "../src/lib/pipelines/publication";
+import { admissionExpiryCode, publicationDeadlineOnly, PUBLICATION_CLOUD_FALLBACK, PUBLICATION_MEMORY_DEFERRAL, STEP_ADMISSION_EXPIRED } from "../src/lib/pipelines/publication";
 import { incompleteComparisonCount, incompleteComparisonFiles, isSafeIncompleteTestPath, ownedTestCleanupRefusal } from "./touched-test-output";
 import { readSafeRegularFile } from "./privacy-safe-path";
 import { ciPublicationPlan, gatePlan, isTest, NATIVE_GROUP, pinnedBunVersion, proseOnly, stagedReadEnv, type Mode, type Step } from "./gate-plan";
@@ -405,7 +405,7 @@ export async function stopStep(pid: number | undefined, token: string): Promise<
 }
 
 /** `cancelled`: stopped by `cancel`, never by the deadline. */
-interface Outcome { code: number | null; stopped: boolean; ranMs: number | null; preparing?: boolean; leaked?: string; cancelled?: boolean; signal?: string; refusedBeforeStop?: boolean; incompleteComparison?: boolean; runnerNoVerdict?: string }
+interface Outcome { code: number | null; stopped: boolean; ranMs: number | null; preparing?: boolean; leaked?: string; cancelled?: boolean; signal?: string; refusedBeforeStop?: boolean; incompleteComparison?: boolean; runnerNoVerdict?: string; admissionExpired?: boolean }
 /** The step supervisor can disappear while its command remains an orphan.
  * Callers holding disposable inputs must keep them when this verdict is lost. */
 export class UnconfirmedStepExit extends Error {
@@ -817,7 +817,15 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
         const command = [...ready.command];
         const flags = ready.remote && command.includes("--") ? command.slice(0, command.indexOf("--")) : [];
         if (flags.length) command.splice(flags.length, 0, "--receipt-id", request);
-        const executed = await execute(command, ready.root ?? root, withBudget(ready.env), until, destination, cancel);
+        const env: NodeJS.ProcessEnv = withBudget(ready.env);
+        // gate-slot writes this marker before launching the command and
+        // removes it from the child's environment. A check can itself exit
+        // 76, even with the same diagnostic as the admission helper.
+        const started = destination && !ready.remote && env.LLV_GATE_PUBLICATION_ADMIT_BY &&
+          command[0] === "bash" && path.basename(command[1] ?? "") === "gate-slot.sh"
+          ? `${destination}.${request}.started` : undefined;
+        if (started) env.LLV_GATE_WAIT_STARTED = started;
+        const executed = await execute(command, ready.root ?? root, env, until, destination, cancel);
         const outcome = ready.remote ? remoteOutcome(executed, ready.remote.report, step.name, say, mode, request,
           flags.includes("--project") ? flags[flags.indexOf("--project") + 1] : undefined) : executed;
         const receipt = ready.completionReceipt;
@@ -831,11 +839,15 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
         if (outcome.runnerNoVerdict) return outcome;
         // A runner's deadline cannot erase a refusal it already printed. Use
         // the same full-output veto as publication, before logs are truncated.
-        const output = (outcome.stopped || compared(step)) && destination && existsSync(destination)
+        const waiting = started && !outcome.signal && !outcome.stopped && outcome.code !== 0 && !existsSync(started);
+        const output = (waiting || outcome.stopped || compared(step)) && destination && existsSync(destination)
           ? readFileSync(destination, "utf8") : "";
-        if (outcome.stopped && (ownedTestCleanupRefusal(output)
+        if ((waiting || outcome.stopped) && (ownedTestCleanupRefusal(output)
           || !publicationDeadlineOnly(`${output}\nowned runner: deadline expired`))) {
           return { ...outcome, stopped: false, cancelled: false, code: 1, refusedBeforeStop: true };
+        }
+        if (waiting && admissionExpiryCode(output.trimEnd().split("\n").at(-1)!) === outcome.code) {
+          return { ...outcome, admissionExpired: true };
         }
         return compared(step) && incompleteComparisonCount(output) ? { ...outcome, incompleteComparison: true } : outcome;
       };
@@ -870,6 +882,7 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
     };
     const settle = (step: Step, outcome: Outcome) => {
       if (outcome.leaked) throw new ContainmentFailed(`"${step.name}"`, outcome.leaked);
+      if (outcome.admissionExpired) throw new StepAdmissionExpired();
       if (!outcome.stopped || !deadline) return outcome.code === 0;
       if (!step.deferrable) throw new NoVerdict(step, deadline, outcome);
       say(deferredLine(mode, step, deadline, outcome, options.ref));
@@ -910,7 +923,7 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
         if (!outcome.stopped && !outcome.incompleteComparison && outcome.code === 0) options.passes?.passed(step);
         continue;
       }
-      // Grouped steps share machine admission and keep separate logs.
+      // Grouped steps keep separate logs and share the plan deadline.
       const members = group.map(member => ({ member, log: path.join(logDir, `${member.name.replace(/[^\w.-]+/g, "-")}.log`) }));
       // A member that cannot be prepared or started stops the rest of its group,
       // and the group is reported once every member has settled: nothing a
@@ -960,7 +973,7 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
         if (outcome?.leaked) throw new ContainmentFailed(`"${members[at]!.member.name}"`, outcome.leaked, outcome.cancelled);
       }
       if (errors.size) {
-        const unjudged = (error: unknown) => error instanceof NoVerdict || error instanceof RunnerNoVerdict;
+        const unjudged = (error: unknown) => error instanceof NoVerdict || error instanceof RunnerNoVerdict || error instanceof StepAdmissionExpired;
         const [first, error] = [...errors].find(([, error]) => !unjudged(error)) ?? [...errors][0]!, culprit = members[first]!.member.name;
         const reason = error instanceof Error ? error.message : String(error);
         if (!unjudged(error)) say(`${mode}: ${culprit}: failed (${reason})`);
@@ -970,7 +983,7 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
           const outcome = outcomes[at], other = errors.get(at);
           if (at !== first && other instanceof ContainmentFailed) leak ??= other;
           if (outcome?.leaked) leak ??= new ContainmentFailed(`"${member.name}"`, outcome.leaked, outcome.cancelled);
-          if (outcome?.cancelled) say(`${mode}: ${member.name}: stopped when "${culprit}" ${error instanceof RunnerNoVerdict ? "had no verdict" : "failed"}; nothing was judged`);
+          if (outcome?.cancelled) say(`${mode}: ${member.name}: stopped when "${culprit}" ${error instanceof RunnerNoVerdict || error instanceof StepAdmissionExpired ? "had no verdict" : "failed"}; nothing was judged`);
         });
         if (leak) throw leak;
         if (error instanceof ContainmentFailed) throw error;
@@ -996,6 +1009,9 @@ export function endingOf(mode: Mode, error: unknown): { line: string; code: numb
 /** Exits at once: a stopped step's survivor must not hold the push open. */
 class AdmittedGateFailed extends Error {
   constructor(readonly code: number, reason?: string) { super(reason ?? `admitted checks exited ${code}`); }
+}
+class StepAdmissionExpired extends AdmittedGateFailed {
+  constructor() { super(76, STEP_ADMISSION_EXPIRED); }
 }
 /** A step routed to the test machine that returned no verdict. The hook exits
     75, which the publication retries as an interruption and parks after its
@@ -1087,14 +1103,15 @@ function publicationPrivacyFiles(env: NodeJS.ProcessEnv): Record<string, string>
 
 const independentSteps = ["types", "eslint", "touched tests", "Linux backend", "Linux tests"];
 
-function readGatePlanHandoff(serialized: string | undefined): { planId: string; steps: string[]; runner?: string } | undefined {
+function readGatePlanHandoff(serialized: string | undefined): { planId: string; steps: string[]; runner?: string; routed?: boolean } | undefined {
   // Direct --admitted entry (including Cloud) can plan without a local parent.
   if (serialized === undefined) return;
   try {
     const value = JSON.parse(serialized);
     if (value.version === 1 && typeof value.planId === "string" && /^[a-f0-9]{64}$/.test(value.planId) &&
       Array.isArray(value.steps) && value.steps.every((step: unknown) => typeof step === "string") &&
-      (value.runner === undefined || typeof value.runner === "string")) return value;
+      (value.runner === undefined || typeof value.runner === "string") &&
+      (value.routed === undefined || typeof value.routed === "boolean")) return value;
   } catch { /* Refuse a damaged launch envelope before any member starts. */ }
   throw new Error("invalid admitted publication plan envelope");
 }
@@ -1177,10 +1194,9 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   if (handoff && (handoff.steps.length !== workerSteps.length || handoff.steps.some((name, index) => name !== workerSteps[index]))) {
     throw new Error("admitted selection is outside the current publication plan; retry from the parent");
   }
-  const planHandoff = JSON.stringify({ version: graph.version, planId: graph.planId, steps: workerSteps, runner: runnerPreference(process.env) });
   // The test machine takes the steps STEP_PLACES names when the gate runner's
   // configuration enables dg-run and the caller did not turn the runner off.
-  // The admitted half and the commit hook route; the parent learns which
+  // The dispatcher, independent checks and commit hook route. The parent learns which
   // steps its admitted half will send so it installs no tool for them here.
   // A commit hook started inside an owned runner has no envelope of its own
   // parent and reads the caller's choice from its environment.
@@ -1189,8 +1205,19 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
     try { return readFileSync(workerEnv.LLV_GATE_RUNNER_CONFIG || path.join(machineHome(), ".config", "delegatus", "gate-runner.json"), "utf8"); }
     catch { return undefined; }
   })()) : undefined;
-  const routesHere = admitted || mode === "pre-commit";
+  const routesHere = admitted || mode === "pre-commit" || !!requestedStep;
   const remoteStep = (step: Step) => routes(step.name, { runner: routeRunner, setting: dgRun });
+  const perStep = admitted && !requestedStep && process.argv[4] === "--per-step";
+  // The cleanup bootstrap also replans before admission. Preserve the
+  // original route across both launches, including a slotless check-step.
+  const routedPlan = steps.some(step => (!requestedStep || step.name === requestedStep) && remoteStep(step));
+  const planHandoff = JSON.stringify({ version: graph.version, planId: graph.planId, steps: workerSteps, runner: runnerPreference(process.env), routed: routedPlan });
+  if ((admitted && perStep !== routedPlan) || (handoff?.routed !== undefined && handoff.routed !== routedPlan)) {
+    throw new AdmittedGateFailed(75, "gate-runner: no verdict: remote-runner-unavailable: routing changed before the plan started");
+  }
+  // The recorder observes this dispatcher. Its local workers must never
+  // replace the hook's proof with their own, unrelated ticket.
+  if (perStep) delete workerEnv.LLV_GATE_RECORD_WAIT_ONLY;
   /** One Viewer build per invocation: its consumers restore exactly it. */
   const buildToken = randomUUID();
   const binding = publicationPrepare || transport ? publicationCheckBinding(process.env) : undefined;
@@ -1203,7 +1230,9 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   const canonicalTools = process.env.LLV_GATE_CANONICAL_TOOLS === "1";
   const slotScript = canonicalTools ? path.join(import.meta.dir, "gate-slot.sh") : "scripts/gate-slot.sh";
   const gateScript = canonicalTools ? import.meta.path : "scripts/local-gate.ts";
-  if (requestedStep && !admitted) {
+  // A routed check-step uses the hook's cleanup bootstrap below. Only a
+  // local check needs the whole-plan slot and its nested lease.
+  if (requestedStep && !admitted && selected && !remoteStep(selected)) {
     await runAdmittedChecks(["bash", "scripts/gate-slot.sh", process.execPath, gateScript, "check-step", requestedStep, "--admitted"],
       root, { ...workerEnv, LLV_GATE_RUNNER: "off", LLV_GATE_PLAN_HANDOFF: planHandoff }, deadline);
     return;
@@ -1356,6 +1385,10 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
         env.LLV_OWNED_RUN_COMPLETION_RECEIPT = completionReceipt.path;
         env.LLV_OWNED_RUN_COMPLETION_TOKEN = completionReceipt.token;
       }
+      if (perStep && step.capped && workerEnv.LLV_GATE_PUBLICATION_ADMIT_BY) {
+        // A routed plan has no outer gate to consume this admission bound.
+        env.LLV_GATE_PUBLICATION_ADMIT_BY = String(until + cpuInheritedWaitMs(waitEnv));
+      }
       const effectiveCommand = step.capped ? ["bash", slotScript, ...command] : command;
       return { command: runtimeConsumer ? [process.execPath, path.join(import.meta.dir, "owned-runner.ts"), ...effectiveCommand] : effectiveCommand,
         env, ...(completionReceipt ? { completionReceipt, requireCompletionReceipt: true as const } : {}), ...(usesBuild ? { root: runtimeTree } : {}),
@@ -1457,10 +1490,15 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
       await runSteps(mode, steps, options);
     } else if (mode === "pre-push" && !admitted) {
       const privacy = (cancel?: AbortSignal) => runSteps(mode, steps.filter(step => step.name === "privacy"), { ...options, cancel });
-      const memoryBytes = imagePreparation && steps.some(step => step.name === "types" || step.name === "Viewer build")
+      // The parent already owns cleanup. A routed plan dispatches directly
+      // under that owner. Every local capped step still goes through
+      // gate-slot in prepare(), releasing its claim before its successor.
+      // Keep the shared admission and memory reservation for local plans.
+      const dispatch = [process.execPath, gateScript, "pre-push", "--admitted"];
+      const memoryBytes = imagePreparation && !routedPlan && steps.some(step => step.name === "types" || step.name === "Viewer build")
         ? String(publicationMemoryBytes(process.env.NODE_OPTIONS)) : undefined;
       const localChecks = (cancel: AbortSignal) => runAdmittedChecks(
-          ["bash", slotScript, process.execPath, gateScript, "pre-push", "--admitted"], root,
+          routedPlan ? [...dispatch, "--per-step"] : ["bash", slotScript, ...dispatch], root,
           { ...workerEnv, LLV_GATE_RUNNER: "off", LLV_GATE_PUBLICATION_MEMORY_BYTES: memoryBytes, LLV_GATE_PLAN_HANDOFF: planHandoff,
             LLV_GATE_PUBLICATION_ADMIT_BY: publicationPrepare && deadline ? String(deadline.at + (deadline.cpuWaitMs ?? 0)) : undefined },
           deadline, cancel, publicationPrepare ? path.join(sandbox, "admitted-checks.log") : undefined);
