@@ -404,8 +404,9 @@ function mcpBundle(label: string) {
           ? { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "viewer", version: "1" } }
           : request.method === "tools/list"
             ? { tools: [{ name: "release", inputSchema: { type: "object" } }] }
-            : { content: [{ type: "text", text: "${label}" }] };
-        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\\n");
+            : request.method === "tools/call" ? { content: [{ type: "text", text: "${label}" }] } : undefined;
+        const answer = result ? { result } : { error: { code: -32601, message: "Method not found: " + request.method } };
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, ...answer }) + "\\n");
       }
     });
   `;
@@ -542,6 +543,169 @@ test("one MCP session starts the next installed release when the self-update poi
     if (session.process.exitCode === null) await new Promise<void>((resolve) => session.process.once("close", () => resolve()));
   }
 }, 15_000);
+
+const LAUNCH_GUARD = "  if (initializationComplete) delete env.LLV_MCP_INITIALIZE_DEADLINE_MS;\n";
+
+/** The published release's own server, started from its source, and a control
+    server that answers the launch capability the way Delegatus does. */
+function launchKeyFixture(checkoutBundle: string) {
+  const fixture = selfUpdateFixture(checkoutBundle);
+  const initializes: number[] = [];
+  const control = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async request => {
+    if (request.method !== "POST" || new URL(request.url).pathname !== "/api/mcp") return new Response(null, { status: 404 });
+    const body = await request.json() as { id: string; method: string };
+    if (body.method !== "initialize") return new Response(null, { status: 400 });
+    initializes.push(Date.now());
+    return Response.json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "viewer", version: "1" } } });
+  } });
+  const real = `await import(${JSON.stringify(path.resolve(import.meta.dir, "../src/lib/mcp/entry.ts"))});`;
+  const env = {
+    ...fixture.env, NODE_ENV: "test", LLV_STRUCTURED_HOST: "", LLV_VIEWER_DEPLOY_TARGET: "", LLV_TOKEN: "",
+    LLV_SPAWN_CAPABILITY: "L".repeat(43), LLV_VIEWER_CONTROL_URL: `http://127.0.0.1:${control.port}`,
+    // Already past: only a later child of an initialized session may ignore it.
+    LLV_MCP_INITIALIZE_DEADLINE_MS: String(Date.now() - 60_000),
+  };
+  const installId = path.basename(fixture.pointer).slice("release-".length, -".json".length);
+  const record = path.join(path.dirname(fixture.pointer), `launcher-${installId}.json`);
+  return { ...fixture, env, real, record, initializes, stop: () => control.stop(true) };
+}
+
+async function endSession(session: ReturnType<typeof stdioSession>) {
+  session.process.stdin.end();
+  if (session.process.exitCode === null && session.process.signalCode === null) await new Promise<void>(resolve => session.process.once("close", () => resolve()));
+}
+
+test.each(["install root", "install root before the launch guard", "serving release"])(
+  "an agent started through the %s launcher keeps its tools across a release change after its launch deadline", async started => {
+    const fixture = launchKeyFixture(mcpBundle("checkout"));
+    const { root, launcher, pointer, release, env, record, real } = fixture;
+    const first = release("first", mcpBundle("first"));
+    const second = release("second", real);
+    fs.writeFileSync(pointer, JSON.stringify(first));
+    fs.writeFileSync(record, JSON.stringify({ installRoot: root }));
+    if (started === "install root before the launch guard") {
+      const source = fs.readFileSync(launcher, "utf8");
+      expect(source).toContain(LAUNCH_GUARD);
+      fs.writeFileSync(launcher, source.replace(LAUNCH_GUARD, ""));
+    }
+    const session = stdioSession(process.execPath, started === "serving release" ? path.join(first.dir, "bin", "mcp-server.mjs") : launcher, root, env);
+    let diagnostics = "";
+    session.process.stderr.on("data", chunk => { diagnostics += String(chunk); });
+    try {
+      expect((await session.call(1, "initialize", {
+        protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "release-change-test", version: "1" },
+      })).result.serverInfo.name).toBe("viewer");
+      session.process.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+      expect((await session.call(2, "tools/call", { name: "release", arguments: {} })).result.content[0]!.text).toBe("first");
+      expect(fixture.initializes).toHaveLength(0);
+      fs.writeFileSync(pointer, JSON.stringify(second));
+      // The first bundle offers one tool named "release"; the real server never does.
+      let tools: string[] = [];
+      const until = Date.now() + 30_000;
+      for (let id = 3; Date.now() < until && (!tools.length || tools.includes("release")); id++) {
+        tools = (await session.call(id, "tools/list")).result?.tools?.map(tool => tool.name) ?? [];
+        await Bun.sleep(100);
+      }
+      expect(tools).toContain("list_tasks");
+      expect(fixture.initializes.length).toBeGreaterThan(0);
+      expect(diagnostics).not.toContain("initialization failed");
+      expect(session.process.exitCode).toBeNull();
+    } catch (error) { throw new Error(`${String(error)}\n${diagnostics}`); }
+    finally {
+      await endSession(session);
+      fixture.stop();
+    }
+  }, 60_000);
+
+test("a release launcher stays on its own release until the supervisor's record names the install root", async () => {
+  const { root, pointer, release, env, stateDir } = selfUpdateFixture(mcpBundle("checkout"));
+  const first = release("first", mcpBundle("first"));
+  const second = release("second", mcpBundle("second"));
+  const installId = path.basename(pointer).slice("release-".length, -".json".length);
+  fs.writeFileSync(pointer, JSON.stringify(second));
+  const session = stdioSession(process.execPath, path.join(first.dir, "bin", "mcp-server.mjs"), root, env);
+  try {
+    await session.call(1, "initialize");
+    expect((await session.call(2, "tools/call", { name: "release", arguments: {} })).result.content[0]!.text).toBe("first");
+    fs.writeFileSync(path.join(stateDir, "self-update", `launcher-${installId}.json`), JSON.stringify({ checkout: root }));
+    let served = "first";
+    for (let id = 3; id < 60 && served !== "second"; id++) {
+      served = (await session.call(id, "tools/call", { name: "release", arguments: {} })).result.content[0]!.text;
+      await Bun.sleep(50);
+    }
+    expect(served).toBe("second");
+  } finally { await endSession(session); }
+}, 15_000);
+
+test("a refused initialization stops the restart loop, answers calls with the reason and recovers on a later call", async () => {
+  const { root, launcher, pointer, release, env } = selfUpdateFixture(mcpBundle("checkout"));
+  const starts = path.join(root, "starts");
+  const reason = "spawn capability could not be resolved by the Viewer (HTTP 403, capability-unknown)";
+  const healthy = release("healthy", mcpBundle("healthy"));
+  const refusing = release("refusing", `
+    import fs from "node:fs";
+    fs.appendFileSync(process.env.LLV_TEST_STARTS, process.pid + "\\n");
+    const { createInterface } = await import("node:readline");
+    createInterface({ input: process.stdin }).on("line", line => {
+      const request = JSON.parse(line);
+      if (request.id === undefined) return;
+      console.log(JSON.stringify({ jsonrpc: "2.0", id: request.id, error: { code: -32002, message: ${JSON.stringify(reason)} } }));
+    });
+  `);
+  const count = () => { try { return fs.readFileSync(starts, "utf8").trim().split("\n").length; } catch { return 0; } };
+  fs.writeFileSync(pointer, JSON.stringify(healthy));
+  const session = stdioSession(process.execPath, launcher, root, { ...env, LLV_TEST_STARTS: starts });
+  let diagnostics = "";
+  session.process.stderr.on("data", chunk => { diagnostics += String(chunk); });
+  const call = (id: number) => session.call(id, "tools/call", { name: "release", arguments: {} });
+  try {
+    await session.call(1, "initialize");
+    expect((await call(2)).result.content[0]!.text).toBe("healthy");
+    fs.writeFileSync(pointer, JSON.stringify(refusing));
+    expect((await call(3)).result.isError).toBe(true);
+    const held = Date.now() + 40_000;
+    while (!diagnostics.includes("initialization-held") && Date.now() < held) await Bun.sleep(50);
+    const reached = count();
+    expect(diagnostics.match(/"reason":"initialization-held"/g)).toHaveLength(1);
+    expect(reached).toBe(6);
+    // Longer than the 5-second ceiling a refused session used to restart at.
+    await Bun.sleep(7_000);
+    expect(count()).toBe(reached);
+    expect(session.process.exitCode).toBeNull();
+
+    // The next call names the refusal and asks once more; a burst asks no further.
+    const refused = await call(4);
+    expect(refused.result.isError).toBe(true);
+    expect(refused.result.content[0]!.text).toContain(reason);
+    const retried = Date.now() + 5_000;
+    while (count() === reached && Date.now() < retried) await Bun.sleep(20);
+    for (let id = 5; id < 15; id++) expect((await call(id)).result.content[0]!.text).toContain(reason);
+    expect(count()).toBe(reached + 1);
+    expect(diagnostics.match(/"reason":"initialization-held"/g)).toHaveLength(1);
+
+    fs.writeFileSync(pointer, JSON.stringify(healthy));
+    let served = "";
+    const repaired = Date.now() + 20_000;
+    for (let id = 20; served !== "healthy" && Date.now() < repaired; id++) {
+      served = (await call(id)).result.content[0]!.text;
+      await Bun.sleep(200);
+    }
+    expect(served).toBe("healthy");
+  } catch (error) { throw new Error(`${String(error)}\n${diagnostics}`); }
+  finally { await endSession(session); }
+}, 90_000);
+
+test("a first initialize nobody answers is refused with the reason after the bounded attempts", async () => {
+  const { root, launcher } = installedPackage("process.exit(1);");
+  const session = stdioSession(process.execPath, launcher, root, { HOME: root, XDG_CONFIG_HOME: root,
+    LLV_STATE_DIR: path.join(root, "state"), LLV_STRUCTURED_HOST: "", LLV_SPAWN_CAPABILITY: "", LLV_VIEWER_DEPLOY_TARGET: "" });
+  try {
+    session.process.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+    const answer = await session.responseFor(1, 40_000);
+    expect(answer.error).toMatchObject({ code: -32002, message: expect.stringContaining("Viewer MCP child exited") });
+    expect(session.process.exitCode).toBeNull();
+  } finally { await endSession(session); }
+}, 60_000);
 
 async function launchInstalled(env: Record<string, string>): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const { root, launcher } = installedPackage();

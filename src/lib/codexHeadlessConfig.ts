@@ -5,6 +5,7 @@ import {
   viewerMcpServerEntry,
   viewerMcpServerEnv,
   VIEWER_SPAWN_CAPABILITY_ENV,
+  withReleaseLauncher,
   type ViewerMcpTransport,
 } from "@/lib/agent/spawnPolicy";
 import { grantedMcpServers } from "@/lib/agent/mcpAllowlist";
@@ -124,7 +125,7 @@ export function headlessCodexThreadConfig(
            Its predecessor owned the stdio child, so an enable flag alone
            leaves a resumed thread with no connector process to call (#1346). */
         ...(name === "viewer" || (name === "telegram" && enabled.has("telegram"))
-          ? withoutUnsetFields(server as JsonObject) : {}),
+          ? withoutUnsetFields(name === "viewer" ? withReleaseLauncher(server as JsonObject) : server as JsonObject) : {}),
         /* The thread runs under the agent's own config and state root
            (#1905); the Viewer server keeps the real ones, so the MCP link
            still finds this machine's release. The launching installation owns

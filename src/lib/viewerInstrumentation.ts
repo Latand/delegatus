@@ -160,6 +160,7 @@ interface CurrentReleaseControllerLoaders {
   loadSelfUpdateAuto?: () => Promise<{ startSelfUpdateAuto: () => Promise<void> | void }>;
   loadCloudEnvironmentController?: () => Promise<{ startCloudEnvironmentController: () => void }>;
   loadProjectStart?: () => Promise<{ startProjectController: () => void }>;
+  loadRegisteredLaunchers?: () => Promise<{ reportRegisteredLaunchers: () => Promise<void> }>;
 }
 
 interface ViewerRuntimeActivationSteps {
@@ -525,6 +526,7 @@ export async function startCurrentReleaseControllers(
     loadSelfUpdateAuto: () => import("@/lib/selfUpdate/auto"),
     loadCloudEnvironmentController: () => import("@/lib/projects/cloudEnvironmentController"),
     loadProjectStart: () => import("@/lib/projects/start"),
+    loadRegisteredLaunchers: () => import("@/lib/mcp/registeredLauncher"),
   },
   options: { beforeSeatTick?: Promise<unknown>; onStep?: () => void } = {},
 ): Promise<void> {
@@ -770,6 +772,10 @@ export async function startCurrentReleaseControllers(
   } catch (error) {
     console.error("[voice timers] start failed", error instanceof Error ? error.name : "unknown");
   }
+  /* One line per serving process about a registered MCP launcher older than
+     this release. Not awaited: it only reads configuration files. */
+  void loaders.loadRegisteredLaunchers?.().then(launchers => launchers.reportRegisteredLaunchers())
+    .catch(error => console.error("[mcp launcher] registration check failed", error instanceof Error ? error.name : "unknown"));
   if (env.LLV_ACCOUNT_CONTROLLER_DISABLED === "1") {
     /* The switch turns automatic account migration off. It must not take the
        delivery of already accepted sends with it: the account controller's

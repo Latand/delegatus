@@ -12,7 +12,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 
-import { viewerMcpStateContext } from "./mcp-state-paths.mjs";
+import { releaseInstallId, viewerMcpStateContext } from "./mcp-state-paths.mjs";
 import { mcpProcessIdentity, watchMcpOwner } from "./mcp-lifetime.mjs";
 import { installMcpLifecycle, logMcpLifecycle } from "./mcp-lifecycle.mjs";
 import {
@@ -37,14 +37,32 @@ const { configRoot, stateDirectory: stateDir } = viewerMcpStateContext(process.e
 process.env.XDG_CONFIG_HOME = configRoot;
 process.env.LLV_STATE_DIR = stateDir;
 const targetFile = process.env.LLV_VIEWER_DEPLOY_TARGET || join(stateDir, "viewer-release.json");
-const selfUpdateConfig = isGitCheckout(packageRoot) ? cliRuntimeHostConfig(packageRoot) : null;
-const selfUpdatePointer = selfUpdateConfig
+// Agents start the launcher of the release that serves them. It follows the
+// install that release belongs to, whose id is in its path.
+const servingInstallId = releaseInstallId(packageRoot);
+const installId = servingInstallId ?? (isGitCheckout(packageRoot) ? cliRuntimeHostConfig(packageRoot).installId : null);
+const selfUpdateFiles = installId
   ? selfUpdatePaths({
-      stateDirectory: selfUpdateConfig.stateDirectory,
+      stateDirectory: stateDir,
       cacheDirectory: process.env.XDG_CACHE_HOME?.trim() || join(homedir(), ".cache"),
-      installId: selfUpdateConfig.installId,
-    }).releasePointer
+      installId,
+    })
   : null;
+const selfUpdatePointer = selfUpdateFiles?.releasePointer ?? null;
+let recordedInstallRoot = null;
+/** `installedRelease` judges the pointer against the install root. A release
+    learns that root from the record its supervisor keeps while Delegatus runs,
+    and falls back to itself until the record names one. */
+function installRoot() {
+  if (!servingInstallId) return packageRoot;
+  if (recordedInstallRoot) return recordedInstallRoot;
+  try {
+    const record = JSON.parse(readFileSync(selfUpdateFiles.record, "utf8"));
+    const root = record?.installRoot ?? record?.checkout;
+    if (typeof root === "string" && existsSync(root)) recordedInstallRoot = root;
+  } catch { /* No supervisor has written a record yet. */ }
+  return recordedInstallRoot ?? packageRoot;
+}
 const capability = process.env.LLV_SPAWN_CAPABILITY;
 const heartbeatPath = !nativeHookMode && /^[A-Za-z0-9_-]{43}$/.test(capability || "")
   ? join(stateDir, "mcp-runtime", "sessions", `${createHash("sha256").update(capability).digest("hex")}.json`)
@@ -152,7 +170,7 @@ function selectedRuntime() {
      safe only while its already-verified child is still the one running. */
   if (child && signature === cachedTargetSignature && cachedRuntime && existsSync(cachedRuntime.entry)) return cachedRuntime;
   const selected = deployedPackageRoot() ?? {
-    root: selfUpdatePointer ? installedRelease(selfUpdatePointer, packageRoot).dir : packageRoot,
+    root: selfUpdatePointer ? installedRelease(selfUpdatePointer, installRoot()).dir : packageRoot,
     revision: null,
     releaseId: null,
   };
@@ -166,7 +184,8 @@ function selectedRuntime() {
     entry: existsSync(bundled) ? bundled : source,
   };
   if (!existsSync(runtime.entry)) throw new Error(`Viewer MCP runtime entry is missing: ${runtime.entry}; release target ${targetFile}`);
-  cachedTargetSignature = signature;
+  // An install root still unknown is looked up again on the next request.
+  cachedTargetSignature = servingInstallId && !recordedInstallRoot ? null : signature;
   cachedRuntime = runtime;
   return runtime;
 }
@@ -185,6 +204,17 @@ const bunRuntime = viewerServerBunRuntime();
 let child = null;
 let childKey = null;
 let nextStartAt = 0;
+/* A child that refuses initialization every time is a standing refusal: the
+   seventh identical start says nothing the sixth did not, and costs about a
+   CPU second. Restarts slow down after this many in a row. A tool call then
+   asks again, at most once per HELD_CALL_RETRY_MS. */
+const INITIALIZATION_ATTEMPTS = 6;
+const HELD_RETRY_MS = 60_000;
+const HELD_CALL_RETRY_MS = 5_000;
+let failedInitializations = 0;
+let initializationFailure = null;
+let heldCallAt = 0;
+const initializationHeld = () => failedInitializations >= INITIALIZATION_ATTEMPTS;
 let retryDelayMs = 200;
 let restartTimer = null;
 let initialization = null;
@@ -309,12 +339,28 @@ function unavailable(request, detail = "Viewer MCP is reconnecting after a relea
     reply({ jsonrpc: "2.0", id: request.id, error: { code: -32002, message: `${detail}; retry shortly.` } });
   }
 }
+function initializationFailed(detail) {
+  failedInitializations += 1;
+  initializationFailure = detail;
+  if (failedInitializations !== INITIALIZATION_ATTEMPTS) return;
+  logMcpLifecycle("initialization-held", { attempts: failedInitializations, detail, retryMs: HELD_RETRY_MS });
+  refuseHeldInitialization();
+}
+/** A client still waiting for its first initialize gets the reason instead of
+    a silent pipe. Later requests keep the session's own initialization. */
+function refuseHeldInitialization() {
+  if (initializationComplete || !initialization) return;
+  const request = initialization;
+  initialization = null;
+  unavailable(request, startupError(initializationFailure));
+}
 function scheduleRestart() {
   if (closing) return;
   if (restartTimer) clearTimeout(restartTimer);
-  const delay = retryDelayMs;
+  if (initializationHeld()) heldCallAt = Date.now() + HELD_CALL_RETRY_MS;
+  const delay = initializationHeld() ? HELD_RETRY_MS : retryDelayMs;
   nextStartAt = Date.now() + delay;
-  retryDelayMs = Math.min(delay * 2, 5_000);
+  retryDelayMs = Math.min(retryDelayMs * 2, 5_000);
   const arm = (waitMs) => {
     const timer = setTimeout(() => {
       if (restartTimer !== timer) return;
@@ -350,6 +396,9 @@ function disconnect(current, detail, planned = false) {
   child = null;
   childKey = null;
   ready = false;
+  // The child ended with its initialization still unanswered.
+  if (replayId !== null && !planned && !closing) initializationFailed(detail);
+  replayId = null;
   if (!planned) transportUnverified = true;
   unreadySince ??= new Date().toISOString();
   const interrupted = [...pending.values()];
@@ -434,6 +483,8 @@ function start(selected) {
         ready = true;
         if (!transportUnverified) unreadySince = null;
         retryDelayMs = 200;
+        failedInitializations = 0;
+        initializationFailure = null;
         if (initialized) writeChild(current, `${JSON.stringify(initialized)}\n`);
         if (child !== current) return;
         reply({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
@@ -443,7 +494,9 @@ function start(selected) {
             error: { code: -32002, message: startupError(message.error?.message || "initialization failed") } });
           initialization = null;
         }
-        disconnect(current, "Viewer MCP initialization failed");
+        const reason = `Viewer MCP initialization failed${message.error?.message ? `: ${message.error.message}` : ""}`;
+        initializationFailed(reason);
+        disconnect(current, reason);
       }
       heartbeat();
       return;
@@ -535,6 +588,9 @@ const input = createInterface({ input: process.stdin }).on("line", (line) => {
   try { request = JSON.parse(line); } catch { request = null; }
   if (request?.method === "initialize") initialization = request;
   if (request?.method === "notifications/initialized") initialized = request;
+  // A request ends the slow pace early, so a repaired release is found by the
+  // next call instead of by the timer.
+  if (!child && initializationHeld() && request?.id !== undefined && request?.id !== null && Date.now() >= heldCallAt) nextStartAt = 0;
   const error = ensureChild();
   if (request?.method === "initialize") {
     if (error && !error.recoverable) unavailable(request, startupError(error.message));
@@ -545,6 +601,7 @@ const input = createInterface({ input: process.stdin }).on("line", (line) => {
         writeChild(child, `${line}\n`);
       }
     }
+    if (!error && !child && initializationHeld()) refuseHeldInitialization();
     return;
   }
   /* Installed launcher consumers that do not speak MCP still get their
@@ -554,7 +611,8 @@ const input = createInterface({ input: process.stdin }).on("line", (line) => {
     return;
   }
   if (error || !child || !ready) {
-    if (request) unavailable(request, error ? startupError(error.message) : "Viewer MCP child is starting");
+    if (request) unavailable(request, error ? startupError(error.message)
+      : initializationHeld() ? initializationFailure : "Viewer MCP child is starting");
     return;
   }
   if (request?.id !== undefined && request?.id !== null) pending.set(JSON.stringify(request.id), request);

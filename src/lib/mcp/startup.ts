@@ -22,6 +22,10 @@ function plainSurface(result: { capabilities?: { experimental?: Record<string, u
     ? { instructions: result.instructions } : null;
 }
 
+/** The id prefix `bin/mcp-server.mjs` gives an initialize it replays into a
+ * new child after its client already has the first answer. */
+const REPLAYED_INITIALIZE = "llv-reinitialize-";
+
 /** The Viewer authenticates the launch capability, including successor
  * generations. No registry import, tool execution or local identity cache. */
 async function checkCapability(method: "initialize" | "tools/list", signal: AbortSignal, request: typeof controlFetch, remaining = Infinity): Promise<PlainSurface | null> {
@@ -82,8 +86,11 @@ export function guardViewerMcpStartup(transport: StdioServerTransport, request =
   const close = transport.close.bind(transport);
   transport.close = async () => { lifetime.abort(); await close(); };
   const launchDeadline = Number(process.env[MCP_INITIALIZE_DEADLINE_ENV]);
-  const check = async (method: "initialize" | "tools/list") => {
-    const coldLaunch = !verified && method === "initialize" && process.env.LLV_SPAWN_CAPABILITY !== undefined
+  const check = async (method: "initialize" | "tools/list", id: string | number) => {
+    // The launch deadline bounds the first start. A launcher older than this
+    // release still passes it to every later child, long after it expired.
+    const replayed = typeof id === "string" && id.startsWith(REPLAYED_INITIALIZE);
+    const coldLaunch = !verified && !replayed && method === "initialize" && process.env.LLV_SPAWN_CAPABILITY !== undefined
       && Number.isSafeInteger(launchDeadline) && launchDeadline > 0;
     if (!verified && !coldLaunch) {
       plain = await checkCapability(method, lifetime.signal, request);
@@ -145,7 +152,7 @@ export function guardViewerMcpStartup(transport: StdioServerTransport, request =
         return;
       }
       discovery.set(message.id, message.method);
-      void check(message.method as "initialize" | "tools/list").then(() => receive?.(message), error => transport.send({ jsonrpc: "2.0", id: message.id,
+      void check(message.method as "initialize" | "tools/list", message.id).then(() => receive?.(message), error => transport.send({ jsonrpc: "2.0", id: message.id,
         error: { code: -32002, message: `Viewer MCP: ${error instanceof Error ? error.message : "startup failed"}; state directory ${stateDir()}` } }))
         .catch(error => transport.onerror?.(error instanceof Error ? error : new Error("MCP startup reply failed")));
     };
