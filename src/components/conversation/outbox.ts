@@ -574,7 +574,7 @@ export const OUTBOX_LIMIT = 32;
     delivery moment: newer transcript records prove the agent has moved on, so
     keeping the bubble in the window tail would paint the operator's message
     BELOW output that came after it. The grace absorbs the echo's own write and
-    small clock skew. Mirrors DELIVERY_ECHO_MTIME_GRACE_MS. */
+    small clock skew. */
 export const OUTBOX_MTIME_GRACE_MS = 2_000;
 /** Hard cap so a conversation whose transcript never grows again cannot keep
     optimistic bubbles on screen forever. */
@@ -1164,6 +1164,18 @@ export function readOutbox(cardId: string): readonly OutboxEntry[] {
   const restored = persistedQueue(cardId);
   queues.set(cardId, restored);
   return restored;
+}
+
+/** Restore a confirmed submission directly into feed history. It must never
+    pass through the dispatchable queue, even for one notification. */
+export function restoreDeliveredSubmission(
+  cardId: string,
+  entry: Pick<OutboxEntry, "id" | "at" | "text" | "images" | "files"> & { operationId: string; settledAt: number },
+): void {
+  const queue = readOutbox(cardId);
+  if (!outboxCanAdmit(queue) || queue.some(item => item.id === entry.id || item.operationId === entry.operationId)
+    || readOccurrenceTombstones(cardId).some(item => item.id === entry.id)) return;
+  writeBounded(cardId, [...queue, { ...entry, state: "delivered", receiptSettlement: "known" }]);
 }
 
 /**
@@ -1758,9 +1770,6 @@ export type TranscriptEchoCounts = ReadonlyMap<string, number>;
  * the same stable conversation identity as the queue itself.
  */
 const echoSnapshots = new Map<string, TranscriptEchoCounts>();
-const echoListeners = new Set<() => void>();
-const EMPTY_ECHO_COUNTS: TranscriptEchoCounts = new Map();
-
 function countsFromLedger(ledger: readonly PersistedEchoObservation[]): TranscriptEchoCounts {
   const counts = new Map<string, number>();
   for (const echo of ledger) {
@@ -2064,7 +2073,6 @@ export function publishTranscriptEchoes(
     const counts = observations as TranscriptEchoCounts;
     if (sameCounts(echoSnapshots.get(cardId), counts)) return;
     echoSnapshots.set(cardId, counts);
-    for (const listener of echoListeners) listener();
     return;
   }
 
@@ -2084,10 +2092,8 @@ export function publishTranscriptEchoes(
       || echo.unresolvedSubmission !== ledger[index]?.unresolvedSubmission);
   if (ledgerChanged) persistEchoLedger(cardId, ledger);
   const counts = countsFromLedger(ledger);
-  const countsChanged = !sameCounts(echoSnapshots.get(cardId), counts);
-  if (countsChanged) echoSnapshots.set(cardId, counts);
+  if (!sameCounts(echoSnapshots.get(cardId), counts)) echoSnapshots.set(cardId, counts);
   reconcileEchoRetirements(cardId, ledger);
-  if (countsChanged) for (const listener of echoListeners) listener();
 }
 
 /** How many transcript echoes of `text` the feed has published for a
@@ -2099,20 +2105,6 @@ export function transcriptEchoCount(cardId: string, text: string): number {
     echoSnapshots.set(cardId, counts);
   }
   return counts.get(echoKey(text)) ?? 0;
-}
-
-/** Reactive transcript-echo snapshot for the composer. Delivery success can
-    arrive after its user bubble was already written, so exact feed evidence
-    retires the temporary receipt row immediately. */
-export function useTranscriptEchoes(cardId: string): TranscriptEchoCounts {
-  return useSyncExternalStore(
-    (listener) => {
-      echoListeners.add(listener);
-      return () => echoListeners.delete(listener);
-    },
-    () => echoSnapshots.get(cardId) ?? EMPTY_ECHO_COUNTS,
-    () => EMPTY_ECHO_COUNTS,
-  );
 }
 
 /**
@@ -2291,7 +2283,6 @@ export function resetOutboxForTests(): void {
   operationReads.clear();
   listeners.clear();
   echoSnapshots.clear();
-  echoListeners.clear();
   echoLedgers.clear();
   occurrenceTombstones.clear();
   currentLaunches.clear();

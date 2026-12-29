@@ -9175,3 +9175,59 @@ describe("figures in the feed", () => {
     await run("defaultBrowser", (driver, browser, server) => driver.measureDefaultBrowser(browser, server));
   }, 900_000);
 });
+
+describe("delivery before the transcript catches up", () => {
+  browserTest("a long send stays in the conversation with no duplicate over the field", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? os.tmpdir(), "delivery", process.env.LLV_EVIDENCE_PHASE ?? "current");
+    fs.mkdirSync(out, { recursive: true });
+    const text = "Please check why the search lane stopped after the last update. Compare the latest result with the previous run and tell me which checks are still waiting. Keep the current draft open until the release is ready.";
+    const failures: string[] = [];
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const [view, width, height] of [["wide", 1280, 800], ["phone", 390, 844], ["board", 1440, 900]] as const) {
+        const board = view === "board";
+        const bundle = fs.mkdtempSync(path.join(os.tmpdir(), "delivery-"));
+        const server = await serveEvidenceFixture(bundle, board ? undefined : FIXTURE);
+        try {
+          for (const theme of ["light", "dark"] as const) {
+            const query = board ? "scenario=seat-noise&case=v&delivered" : "case=lifecycle&frame=bounded&delivered";
+            const { context, page, pageErrors } = await openFixture(browser, server.base + "?" + query,
+              { width, height }, theme, "en", "reduce", view === "phone", 1, new Date("2026-10-12T12:15:00Z"));
+            try {
+              page.setDefaultTimeout(10000);
+              const scope = page.locator(board ? "[data-kanban-seat] [data-orchestrator-conversation]" : "[data-evidence-case=lifecycle]");
+              const row = scope.locator("[data-log-feed-scroller] [data-own-message]").filter({ hasText: text });
+              if (!board) {
+                await scope.locator("textarea").fill(text);
+                await scope.locator('button[type="submit"]').click();
+                await row.waitFor();
+                await page.waitForFunction(() => (window as unknown as { llvHost: { queue(): { state: string }[] } }).llvHost.queue()[0]?.state === "delivering");
+                await page.evaluate(() => (window as unknown as { llvHost: { settle(s: string): void } }).llvHost.settle("delivered"));
+              }
+              await row.waitFor();
+              await scope.locator("[data-operator-delivery=confirmed]").last().waitFor({ state: "attached" });
+              await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+              const tag = view + "-" + theme;
+              await page.screenshot({ path: path.join(out, tag + ".png") });
+              if (await scope.locator("[data-delivery-echo], [data-testid=composer-deliveries]").count()) failures.push(tag);
+              expect(await row.count()).toBe(1);
+              const box = (await row.boundingBox())!;
+              expect(box.y + box.height).toBeLessThanOrEqual((await scope.locator("textarea").boundingBox())!.y);
+              if (board) expect(box.width).toBeLessThan(600);
+              else {
+                await page.evaluate(() => (window as unknown as { llvHost: { echo(): void } }).llvHost.echo());
+                await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+                expect(await row.count()).toBe(1);
+              }
+              expect(pageErrors).toEqual([]);
+            } finally { await context.close(); }
+          }
+        } finally {
+          server.stop();
+          fs.rmSync(bundle, { recursive: true, force: true });
+        }
+      }
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); }
+  }, 120_000);
+});

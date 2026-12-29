@@ -988,6 +988,19 @@ if (SEAT_NOISE) {
   else if (NOISE_CASE === "iv") seatOn("codex", "gpt-5.6-sol", "low", "iv-old");
   else if (NOISE_CASE === "v") seatOn("codex", "gpt-5.6-sol", "high", "v");
 }
+const SEAT_DELIVERED = SEAT_NOISE && new URLSearchParams(location.search).has("delivered");
+if (SEAT_DELIVERED) {
+  localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ collapsed: {}, placement: "side", width: 360 }));
+  const card = orchestrator.conversationId!;
+  const text = "Please check why the search lane stopped after the last update. Compare the latest result with the previous run and tell me which checks are still waiting. Keep the current draft open until the release is ready.";
+  const id = "seat-delivered";
+  const at = Date.now();
+  const receipt = { operationId: "seat-send", idempotencyKey: id, conversationId: card,
+    kind: "send", status: "delivered", text, at: new Date(at).toISOString(), revision: 1 } as const;
+  enqueueOutbox(card, { id, text, images: 0, at });
+  updateOutbox(card, id, { operationId: receipt.operationId, state: "delivered", deliveryReceipt: receipt, settledAt: at });
+  seatUndeliveredReceipts = [receipt];
+}
 /* The first-message cases (p: a plain spawn's prompt, s: a seat's mandate with Confirm pressed, f: a failed launch).
    The raw recovery envelope rides in `error` on every pending step on purpose: the window must not print it. The
    window is the orchestrator's, whose LogFeed is the one every conversation renders. */
@@ -5068,6 +5081,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (answer) return answer;
   }
   const url = new URL(String(input), location.origin);
+  if (SEAT_DELIVERED && url.pathname === "/api/runtime/delivery-progress") {
+    return json({ operatorMessages: [{ conversationId: orchestrator.conversationId, submissionId: "seat-delivered",
+      operationId: "seat-send", state: "confirmed", proof: "codex-rollout" }] });
+  }
   if (url.pathname === "/api/activity/year") return serverFetch(input, init);
   if (CLOUD_PAIR && (url.pathname === "/api/logs" || url.pathname.endsWith("/transcript"))) return serverFetch(input, init);
   if (SCENARIO === "accepted-creation" && (url.pathname.startsWith("/api/pipelines") || url.pathname.startsWith("/fixture/")

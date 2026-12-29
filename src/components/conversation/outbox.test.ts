@@ -34,6 +34,7 @@ import {
   publishTranscriptEchoes,
   readOutbox,
   resetOutboxForTests,
+  restoreDeliveredSubmission,
   retireLaunchOutboxOnAdoption,
   retryOutbox,
   seedLaunchOutbox,
@@ -2782,4 +2783,25 @@ for (const unresolvedSubmission of [false, true]) test(`issue 641: a compacted l
   publishTranscriptEchoes(card, [echo]);
   expect(readOutbox(card).find(e => e.id === seed.id)?.retiredEchoId).toBeDefined();
   expect(readOutbox(card).find(e => e.id === "successor")?.retiredEchoId).toBeUndefined();
+});
+
+test("recovered delivery is visible through reload, never dispatches and yields to its own record", () => {
+  const recovered = { id: "original", operationId: "operation", text: "same", images: 1, files: 1, at: 1000, settledAt: 2000 };
+  restoreDeliveredSubmission("conv", recovered);
+  restoreDeliveredSubmission("conv", { ...recovered, id: "alias" });
+  resetOutboxForTests();
+  const queue = readOutbox("conv");
+  expect(queue).toHaveLength(1);
+  expect(queue[0]).toMatchObject({ ...recovered, state: "delivered" });
+  expect(nextDispatch(queue)).toBeNull();
+  expect(visibleOutbox(queue, echoes("same"), 2001)).toHaveLength(1);
+  publishTranscriptEchoes("conv", [{ id: "row", text: "same", submissionId: recovered.id }]);
+  expect(visibleOutbox(readOutbox("conv"), echoes("same"), 2001)).toEqual([]);
+});
+
+test("recovery preserves the queue when every slot has a pending send", () => {
+  for (let n = 0; n < OUTBOX_LIMIT; n++) enqueueOutbox("conv", { id: String(n), text: "wait", images: 0, at: n });
+  const held = readOutbox("conv");
+  restoreDeliveredSubmission("conv", { id: "prior", operationId: "operation", text: "earlier", images: 0, at: 1000, settledAt: 2000 });
+  expect(readOutbox("conv")).toBe(held);
 });

@@ -9,7 +9,7 @@ import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState,
 import { createPortal } from "react-dom";
 
 import { BookOpen } from "lucide-react";
-import { ArrowRight, ArrowUpToLine, Check, ChevronRight, Loader2, Play, RotateCw, Trash2, X } from "@/components/icons";
+import { ArrowRight, ArrowUpToLine, ChevronRight, Loader2, Play, RotateCw, Trash2, X } from "@/components/icons";
 import { ContextToggle } from "./ContextToggle";
 import { isLaunchPlaceholderPath, isSettledLaunchPlaceholder } from "./launchHistoryModel";
 import { turnReading, useContextMode } from "./composerContextMode";
@@ -101,7 +101,7 @@ import {
   transcriptEchoCount,
   updateOutbox,
   useOutbox,
-  useTranscriptEchoes,
+  restoreDeliveredSubmission,
   withdrawContextOutbox,
   type OutboxEntry,
   type OutboxState,
@@ -134,7 +134,6 @@ import { DeliveryCheckCard } from "./runtime/DeliveryCheckCard";
 import { ReceiptChip, runtimeReceiptStatusText } from "./runtime/ReceiptChip";
 import {
   deliveryAttemptGroups,
-  deliveryEchoes,
   deliveryProblem,
   dismissedReceiptsKey,
   isMessageReceipt,
@@ -2500,10 +2499,6 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     void refreshPayloads();
     return () => { payloadOwner.current = ""; };
   }, [cardId, refreshPayloads]);
-  /* Exact transcript user echoes are the authoritative retirement signal for
-     temporary delivered rows. The feed publishes them reactively because the
-     transcript write commonly precedes the final delivered receipt. */
-  const transcriptEchoCounts = useTranscriptEchoes(cardId);
   /* Attachment bytes for queued submissions. Memory-only: a refresh restores
      the queue's text but not its images, and the restore path marks any
      image-bearing entry as needing re-attachment rather than silently sending
@@ -2940,24 +2935,6 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     setDismissedReceiptIds(next);
     writeDismissedReceipts(cardId, next);
   };
-  const respondedMessageKeys = new Set(
-    outbox
-      .filter((entry) => entry.responseStartedAt !== undefined)
-      .map((entry) => entry.id),
-  );
-  if (assistantTurnMessageKey) respondedMessageKeys.add(assistantTurnMessageKey);
-  /* Successful sends whose bubble has not landed in the visible feed yet:
-     quiet one-line echoes derived from the receipt stream (issue #264 rule 2).
-     They self-clear the moment the transcript grows — the bubble in the feed
-     is the real confirmation — so success never accumulates chrome. */
-  const echoedReceipts = deliveryEchoes(
-    displayedRuntimeReceipts,
-    file.mtime * 1000,
-    dismissedReceipts,
-    nowMs(),
-    transcriptEchoCounts,
-    respondedMessageKeys,
-  );
 
   /* What the accessory region will actually draw this render, published for the
      field's ceiling above (#1629). Every one of these is a surface with its own
@@ -3223,7 +3200,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      at rest it is the chip in the composer's own row. */
   const receiptsInRegion = displayedRuntimeReceipts.length > 0 && receiptsDrawn;
   const renderedAccessorySurfaces = (callPanelDocked ? 1 : 0) + (queuePanelRendered ? 1 : 0)
-    + (sent.length || echoedReceipts.length ? 1 : 0) + (hasPayloadRecovery || receiptsInRegion ? 1 : 0);
+    + (sent.length ? 1 : 0) + (hasPayloadRecovery || receiptsInRegion ? 1 : 0);
   useEffect(() => {
     setAccessorySurfaces(renderedAccessorySurfaces);
   }, [renderedAccessorySurfaces]);
@@ -3496,6 +3473,14 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         // Disable every queue owner before the durable terminal marker and byte release.
         if (readOutbox(cardId).some(item => item.id === row.ref.key)) {
           updateOutbox(cardId, row.ref.key, { state: current.status === "delivered" ? "delivered" : "failed", originalOperationOnly: true });
+        } else if (current.status === "delivered") {
+          // A new tab has the saved submission but no session outbox. Hand
+          // its full text to the feed before releasing the recovery copy.
+          restoreDeliveredSubmission(cardId, {
+            id: row.ref.key, text: row.submission.text, at: row.ref.savedAt,
+            images: row.submission.images.length, files: row.submission.files.length,
+            operationId: current.operationId, settledAt: Date.parse(current.at ?? "") || row.ref.savedAt,
+          });
         }
         if (await composerSubmissionPayloads.settle(row.ref, current)) {
           // The durable terminal evidence also ends this key's pending generation.
@@ -5951,39 +5936,14 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         ? t("mobile2.composer.placeholderHeld")
         : null;
 
-  /* SENDS WAITING FOR AN ANSWER, and the quiet echoes of the ones that landed:
+  /* Sends waiting for an answer:
      a surface of the accessory region (#1629), where it shares one budget and
      one scrollport with the call, the queue and the receipts of the sends that
      failed. A run of them stacked above the field used to push the field and
      Send down past the pane's bottom edge inside a small card. Its own rows
      keep their order and their controls. */
-  const deliveries = sent.length || echoedReceipts.length ? (
+  const deliveries = sent.length ? (
     <div data-testid="composer-deliveries" className="flex flex-col gap-0.5 overflow-y-auto overscroll-contain" aria-label={t("composer.queueAria")}>
-      {echoedReceipts.map((receipt) => (
-        <div key={receipt.operationId} data-delivery-echo className="flex items-center justify-end gap-1.5">
-          <Check className="h-3 w-3 shrink-0 text-success" aria-hidden />
-          <span className="sr-only">{t("composer.deliveredEcho")}</span>
-          <span
-            className="min-w-0 max-w-[85%] truncate text-label text-secondary"
-            title={receipt.text ? receiptPreviewText(receipt.text) : undefined}
-          >
-            {receipt.text ? receiptPreviewText(receipt.text) : receipt.text}
-          </span>
-          <span className="inline-flex shrink-0 items-center gap-0.5 text-caption tabular-nums text-muted">
-            {hhmm(Date.parse(receipt.at))}
-          </span>
-          <button
-            type="button"
-            aria-label={t("runtime.receipt.dismiss")}
-            className={`inline-flex shrink-0 items-center justify-center rounded text-muted hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${
-              isMobile ? "h-11 w-11" : "px-0.5"
-            }`}
-            onClick={() => dismissReceipts([receipt.operationId])}
-          >
-            <X className={isMobile ? "h-4 w-4" : "h-3 w-3"} aria-hidden />
-          </button>
-        </div>
-      ))}
       {sent.map((entry) => {
         const receipt = receiptMeta(t, entry.state);
         return (

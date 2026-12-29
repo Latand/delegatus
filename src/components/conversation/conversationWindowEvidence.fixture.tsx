@@ -743,6 +743,14 @@ function installFakeTransport(): void {
   const realFetch = globalThis.fetch.bind(globalThis);
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    if (params.has("delivered") && url.startsWith("/api/runtime/delivery-progress?")) {
+      const query = new URL(url, location.origin).searchParams;
+      return Response.json({ operatorMessages: query.getAll("submissionId").map((submissionId, index) => ({
+        conversationId: LIFE_CARD, submissionId, operationId: query.getAll("operationId")[index],
+        ...(fakeHost.receipts.some(r => r.idempotencyKey === submissionId && r.status === "delivered")
+          ? { state: "confirmed", proof: "codex-rollout" } : { state: "accepted", wait: "handing-over" }),
+      })) });
+    }
     if (url.startsWith("/api/log/provenance")) {
       /* The review's own probe: the join held open for as long as the
          scenario says, so nothing about the row may depend on it arriving. */

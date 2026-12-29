@@ -28,13 +28,10 @@ quiet.
    attempts (same kind+text) whose *newest* attempt resolved disappears
    entirely — stale failures superseded by a successful resend of the same
    message go quiet with it.
-2. **The echo line bridges feed lag.** While the transcript's mtime has not
-   grown past the delivery moment, the delivered text shows as one quiet muted
-   line (✓ text · time) above the composer — derived from receipts, never
-   stored — and self-clears the instant the feed grows (the bubble landed), on
-   dismiss, or after a 10-minute cap. This keeps delivery truth visible during
-   the known feed-hydration lag (issue #264 repro of 2026-07-15) without a
-   second ambiguous "delivered" layer once the bubble exists.
+2. **The feed shows the message from submission.** Its outbox row stays in
+   the conversation through delivery and takes on the transcript record
+   when it arrives. A new tab recovering a saved submission restores the
+   confirmed message directly into history. Success takes no composer space.
 3. **Failures render once, attached to where the send originated.** Retry
    reuses the idempotency key; Edit mints a new one; Dismiss persists the
    operation ids in sessionStorage keyed by conversation identity and rides
@@ -48,8 +45,7 @@ quiet.
    (design system §3.5). Migration-fence states (held/queued/recovering/failed)
    keep persisting until resolved or dismissed — they are pending/problem, not
    success.
-6. Nothing delivery-related renders outside the composer block; the pane
-   header/minimap stay clear.
+6. The pane header and minimap stay clear.
 
 Both locales (EN/UK), desktop and 390 px: identical anatomy; the failure row's
 action chips wrap under the message text at 390 px as before.

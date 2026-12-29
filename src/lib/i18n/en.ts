@@ -1767,7 +1767,6 @@ export const en = {
   "composer.deliveryDiscardHandover": "The message is being handed over. Discard becomes available when the handover finishes.",
   "composer.deliveryRetryFailed": "Couldn't retry delivery. Your message is preserved. Check its status before trying again.",
   "composer.receiptFailed": "not delivered",
-  "composer.deliveredEcho": "Delivered — appearing in the feed",
   "composer.retrySend": "Retry send",
   "composer.placeholderRelay": "type — I'll relay through the root session…",
   /* Issue #702: no transport promise. */
