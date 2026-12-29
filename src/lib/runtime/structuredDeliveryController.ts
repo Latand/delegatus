@@ -1403,7 +1403,7 @@ export async function bindStructuredDeliveryQueue(
       terminalTurn: (conversationId) => registry.conversation(conversationId as ViewerConversationId)?.turn.state === "terminal",
       checkStartupRecipient,
       awaitingStartupProcess: (key, fence) => {
-        if (!startupPending) return false;
+        if (!startupPending || structuredStartupStatus()?.retryDisposition === "stopped") return false;
         const entry = registry.hostEntry(key);
         return !!entry?.structuredHost && entry.status === "idle" && !recordedScopeProcess(entry.structuredHost)
           && !entry.structuredHost.exitProcess && !entry.hostExitProcess

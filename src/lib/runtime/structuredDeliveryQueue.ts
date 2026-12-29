@@ -25,7 +25,7 @@ import { relayBinding } from "@/lib/monitor/legatusRelay";
 import { SEAT_QUOTA_RECOVERY_ROLE } from "./recoveryNotices";
 import { CHECKOUT_MERGER_OPERATION_PREFIX } from "./checkoutMergerRecovery";
 import type { RuntimeKillTarget, RuntimeRetirementClaim, RuntimeTransitionOptions, RuntimeInjectionBinding, RuntimeSendSettings, RuntimeTransitionDetails } from "./contracts";
-import { DELIVERY_REASON_LIMIT, INPUT_WINDOW_RECHECK_MS, pristineJournalAdmission, MODEL_CHANGE_AWAITS_CONTEXT } from "./contracts";
+import { DELIVERY_REASON_LIMIT, STARTUP_PROCESS_WAIT, INPUT_WINDOW_RECHECK_MS, pristineJournalAdmission, MODEL_CHANGE_AWAITS_CONTEXT } from "./contracts";
 import { captureProcessIdentity, processIdentityProvenDead, sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { evidenceAgrees, readEvidence, readEvidenceSync, readEvidenceWithin, readOptionalEvidence, type Evidence } from "./evidence";
 import type { CompactCapableHost, DeliveryAcceptanceObservation, DeliveryReceipt, DeliveryTimingMark, DeliveryTimingObserver, EngineHost, FirstDispatchEvidence, QueueEntry, RuntimeInjectOutcome, RuntimeSteerOutcome } from "./engineHost";
@@ -2170,7 +2170,16 @@ export class StructuredDeliveryQueue {
       }
       /* An account pick is an intent, and it waits for the next engagement however long that is (#1846):
          the settlement window is for a control that got stuck, which a switch nobody has engaged is not. */
-      const expired = isRuntimeControlEffect(effect) && !isParkableSwitch(effect, durable.value)
+      if (effect.kind === "kill" && effect.onlyIfIdle && effect.sessionKey && durable.value?.status === "queued"
+        && this.port.awaitingStartupProcess?.(effect.sessionKey, effect.onlyIfIdle)) {
+        if (durable.value.reason !== STARTUP_PROCESS_WAIT) {
+          await this.transitionUnlessSettled(effect.operationId, "queued", { reason: STARTUP_PROCESS_WAIT }, { fromStatuses: ["queued"] });
+        }
+        continue;
+      }
+      const heldStop = effect.kind === "kill" && effect.onlyIfIdle && durable.value?.status === "queued"
+        && durable.value.reason === STARTUP_PROCESS_WAIT;
+      const expired = !heldStop && isRuntimeControlEffect(effect) && !isParkableSwitch(effect, durable.value)
         ? expiredControlSettlement(effect, durable.value, this.timing.now())
         : null;
       if (expired) {
@@ -4734,6 +4743,7 @@ export class StructuredDeliveryQueue {
       if (effect.onlyIfIdle && effect.sessionKey && this.port.awaitingStartupProcess?.(effect.sessionKey, effect.onlyIfIdle)) {
         return { blocked: false, terminated: false };
       }
+      let fence = effect.onlyIfIdle;
       if (effect.onlyIfIdle) {
         this.retirementExecutor.pendingClaims.add(effect.operationId);
         retirementExecutors.set(this.executorId, this.retirementExecutor);
@@ -4756,6 +4766,8 @@ export class StructuredDeliveryQueue {
             { reason: "retirement claim protocol unavailable" });
           return { blocked: true, terminated: false };
         }
+        const renewed = claimed.value.retirementClaim.idleRevision;
+        if (renewed !== undefined) fence = { ...effect.onlyIfIdle, revision: renewed };
       }
       const transition = async (status: StructuredDeliveryTransition, details?: RuntimeTransitionDetails) => {
         const settled = await this.transitionUnlessSettled(effect.operationId, status, details,
@@ -4792,7 +4804,7 @@ export class StructuredDeliveryQueue {
       }
       if (!host) {
         try {
-          if (!await withHostStopOrigin({ path: effect.onlyIfIdle ? "idle-delivery-retirement" : "kill-action", operationId: effect.operationId }, () => this.terminateHost(effect.conversationId, effect.sessionKey!, effect.onlyIfIdle, authority, effect.providerRecovery))) {
+          if (!await withHostStopOrigin({ path: effect.onlyIfIdle ? "idle-delivery-retirement" : "kill-action", operationId: effect.operationId }, () => this.terminateHost(effect.conversationId, effect.sessionKey!, fence, authority, effect.providerRecovery))) {
             if (effect.onlyIfIdle) {
               await transition("failed", { reason: "idle-retirement-deferred" });
               return { blocked: false, terminated: false };
@@ -4814,7 +4826,7 @@ export class StructuredDeliveryQueue {
         return { blocked: false, terminated: false };
       }
       try {
-        if (!await withHostStopOrigin({ path: effect.onlyIfIdle ? "idle-delivery-retirement" : "kill-action", operationId: effect.operationId }, () => this.terminateHost(effect.conversationId, effect.sessionKey!, effect.onlyIfIdle, authority, effect.providerRecovery))) {
+        if (!await withHostStopOrigin({ path: effect.onlyIfIdle ? "idle-delivery-retirement" : "kill-action", operationId: effect.operationId }, () => this.terminateHost(effect.conversationId, effect.sessionKey!, fence, authority, effect.providerRecovery))) {
           await transition("failed", { reason: "structured host termination is unavailable" });
           return { blocked: false, terminated: false };
         }

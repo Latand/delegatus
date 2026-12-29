@@ -6,7 +6,7 @@ import { RuntimeDataCorruptionError } from "@/lib/runtime/dataCorruption";
 import { MIGRATION_DELIVERY_CANCELLATION_PREFIX } from "@/lib/accounts/migration/intentLiveness";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { performanceSpans } from "@/lib/performanceSpans";
-import { runtimeIdleKillMatches, VIEWER_DEPLOYMENT_CURSOR_RESTART } from "@/lib/runtime/contracts";
+import { STARTUP_PROCESS_WAIT, runtimeIdleKillMatches, VIEWER_DEPLOYMENT_CURSOR_RESTART } from "@/lib/runtime/contracts";
 import { parseSnapshotReadRequest, SNAPSHOT_ACTIVITY_FIELDS, SNAPSHOT_OWNER_FIELDS, type RuntimeSnapshotMetadata } from "@/lib/runtime/snapshotReads";
 import { measureBlocking } from "@/lib/blockingWaits";
 import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
@@ -1477,7 +1477,9 @@ export class RuntimeJournal {
       // release a barrier underneath a live signal ladder.
       const automaticKill = command.kind === "kill" && !!command.onlyIfIdle;
       const owner = previous.retirementClaim;
-      const claimant = options.retirementClaim;
+      let claimant: RuntimeTransitionOptions["retirementClaim"] = options.retirementClaim && {
+        executorId: options.retirementClaim.executorId, process: options.retirementClaim.process,
+      };
       if (automaticKill && previous.status === "delivering" && owner) {
         const owns = claimant?.executorId === owner.executorId
           && sameRecordedProcessIdentity(claimant.process, owner.process);
@@ -1495,6 +1497,9 @@ export class RuntimeJournal {
       }
       // Annotate a queued send once, under the same CAS as its claim.
       // Never allow another patch or an old retry to rewrite its evidence.
+      const bindingWait = this.structuredHosts && automaticKill && status === "queued" && previous.status === "queued"
+        && previous.reason !== STARTUP_PROCESS_WAIT && details.reason === STARTUP_PROCESS_WAIT
+        && Object.keys(details).length === 1 && options.fromStatuses?.includes("queued");
       const windowWait = this.structuredHosts && command.kind === "send" && status === "queued"
         && previous.status === "queued" && previous.reason !== "input-window-full"
         && details.reason === "input-window-full" && Object.keys(details).length === 1
@@ -1522,7 +1527,7 @@ export class RuntimeJournal {
         if (options.fromStatuses && !options.fromStatuses.includes(previous.status)) {
           throw new Error("runtime operation moved before its transition");
         }
-        if (previous.status === status && !nativeTransition && !windowWait) {
+        if (previous.status === status && !nativeTransition && !windowWait && !bindingWait) {
           this.db.exec("COMMIT");
           return { operationId, receipt: previous, replayed: true };
         }
@@ -1531,7 +1536,15 @@ export class RuntimeJournal {
       // A queued kill carries no reservation; delivering excludes new work.
       if (status === "delivering" && command.kind === "kill" && command.onlyIfIdle) {
         const session = this.entity<RuntimeSession>("session", command.conversationId);
-        if (!runtimeIdleKillMatches(session, command.sessionKey, command.onlyIfIdle)
+        // Waiting for the binding does not reserve the session. Reacquire
+        // the idle revision for the original writer under the work check.
+        let fence = command.onlyIfIdle;
+        if (previous.status === "queued" && previous.reason === STARTUP_PROCESS_WAIT && !fence.releasedSession
+          && claimant && session && session.revision >= fence.revision) {
+          fence = { ...fence, revision: session.revision };
+          claimant = { ...claimant, idleRevision: fence.revision };
+        }
+        if (!runtimeIdleKillMatches(session, command.sessionKey, fence)
           || this.retirementBlocked(command.conversationId)
           || (previous.status !== "delivering" && this.retirementInProgress(command.conversationId))) {
           status = "failed";
@@ -1559,7 +1572,7 @@ export class RuntimeJournal {
         throw new Error(MODEL_CHANGE_AWAITS_CONTEXT);
       }
       const queueing = status === "queued"
-        && (windowWait || previous.status === "delivering" || previous.status === "applying"
+        && (bindingWait || windowWait || previous.status === "delivering" || previous.status === "applying"
           || (this.structuredHosts && previous.status === "pending"));
       const beginning = (previous.status === "pending" || previous.status === "queued")
         && (status === "delivering" || (command.kind === "reconfigure" && status === "applying"));

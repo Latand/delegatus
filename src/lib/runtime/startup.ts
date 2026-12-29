@@ -2582,7 +2582,11 @@ export async function structuredStartupSignals(
       // candidate set cannot invalidate the completed session census.
       const proof = registryStartupSelectionProof(selected);
       if (proof === null) return new Set(candidates);
-      for (const id of candidates) if (!read.stamps.has(id)) changed.add(id);
+      // Journal-only owners have no registry session to stamp. Their
+      // pending work is covered by the operation digest above.
+      for (const id of candidates) {
+        if (!read.stamps.has(id) && registry.conversation(id as ViewerConversationId)) changed.add(id);
+      }
       for (const { collection, key } of proof?.changes ?? []) {
         if (collection === "conversations" || collection === "conversationAliases") {
           const prior = canonical(key);

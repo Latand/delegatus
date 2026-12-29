@@ -261,7 +261,11 @@ export interface RuntimeAttention {
   turnId?: string | null;
 }
 
+export const STARTUP_PROCESS_WAIT = "waiting for startup process binding";
+
 export interface RuntimeRetirementClaim {
+  /** The joint idle/work check at claim can renew a startup-held intent. */
+  idleRevision?: number;
   executorId: string;
   process: import("@/lib/processIdentity").ProcessIdentity;
 }

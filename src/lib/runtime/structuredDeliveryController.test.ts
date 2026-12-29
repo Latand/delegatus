@@ -1664,7 +1664,7 @@ test("a message a failed account switch withdrew is not counted as unconfirmed",
   } finally { await f.cleanup(); }
 });
 
-test.each(["pending", "timeout", "binding", "writer exit", "new message", "running", "replacement"] as const)(
+test.each(["pending", "timeout", "binding", "late binding", "idle publication", "late busy", "late writer", "late work", "writer exit", "new message", "running", "replacement"] as const)(
   "a startup retirement uses one conditional stop and checks the recorded process (%s)", async scenario => {
     const { Database } = await import("bun:sqlite");
     const { savePipelines } = await import("@/lib/pipelines/store");
@@ -1683,7 +1683,10 @@ test.each(["pending", "timeout", "binding", "writer exit", "new message", "runni
       const identity = captureProcessIdentity(child.pid)!;
       const entry = f.registry.hostEntry(f.key)!;
       const bindProcess = () => f.registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, process: identity } });
-      if (scenario !== "binding") bindProcess();
+      let clock = Date.now();
+      const veto = scenario === "late busy" || scenario === "late writer" || scenario === "late work";
+      const awaitingBinding = veto || scenario === "binding" || scenario === "late binding" || scenario === "idle publication";
+      if (!awaitingBinding) bindProcess();
       if (scenario === "writer exit") {
         const write = f.registry.deliveryWriteOrBusy.bind(f.registry);
         f.registry.deliveryWriteOrBusy = (options, operation) => {
@@ -1695,10 +1698,10 @@ test.each(["pending", "timeout", "binding", "writer exit", "new message", "runni
         };
       }
       const conversationId = f.conversation.id;
-      const publish = (turn: "idle" | "running") => f.journal.append({
+      const publish = (turn: "idle" | "running", writerClaim = "fixture:1") => f.journal.append({
         scope: { type: "session", id: conversationId }, kind: "session-status",
         payload: { conversationId, sessionKey: f.key, hostKind: "codex-app-server", host: "hosted", turn,
-          writerClaim: "fixture:1", activeTurnId: turn === "idle" ? null : "new-turn", provenance: "structured",
+          writerClaim, activeTurnId: turn === "idle" ? null : "new-turn", provenance: "structured",
           artifactPath: entry.artifactPath, capabilities: { steer: true, structuredAttention: true } },
       });
       publish("idle");
@@ -1722,7 +1725,10 @@ test.each(["pending", "timeout", "binding", "writer exit", "new message", "runni
         transitionOperation: async (id, state, details, options) => {
           if (id === operationId && state === "delivering") {
             claims++;
-            if (scenario === "running") publish("running");
+            if (scenario === "running" || scenario === "late busy") publish("running");
+            if (scenario === "late writer") publish("idle", "successor:2");
+            if (scenario === "late work") f.journal.executeOperation({ kind: "send", operationId: "late-send",
+              idempotencyKey: "late-send", conversationId, text: "work", policy: "queue" });
           }
           const result = f.journal.transitionOperation(id, state, details, options);
           if (id === operationId && state === "delivered") settled.resolve();
@@ -1731,7 +1737,7 @@ test.each(["pending", "timeout", "binding", "writer exit", "new message", "runni
       };
       status.markStructuredHostStartupRetryStarted();
       await bindStructuredDeliveryQueue([], { registry: f.registry, client, deferStartupWork: true,
-        watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0 });
+        now: () => clock, watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0 });
       if (scenario === "timeout") status.markStructuredHostStartupFailed("timeout", {
         deadline: "timeout", hostKey: null, nextRetryAt: "2030-01-01T00:00:00.000Z",
       });
@@ -1747,16 +1753,28 @@ test.each(["pending", "timeout", "binding", "writer exit", "new message", "runni
       expect(f.journal.executeOperation(command).receipt.status).toBe("queued");
       await kickStructuredDeliveryQueue();
       await kickStructuredDeliveryQueue();
-      if (scenario === "binding") {
+      if (awaitingBinding) {
         expect(claims).toBe(0);
         expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+        const held = f.journal.operationResult(operationId)!.receipt;
+        if (scenario !== "binding") clock = Date.parse(held.admittedAt ?? held.at) + 121_000;
+        await kickStructuredDeliveryQueue();
+        expect(f.journal.operationResult(operationId)!.receipt).toEqual(held);
+        if (scenario === "idle publication" || veto) publish("idle");
         bindProcess();
         const { allowStructuredStartupRecovery } = await import("./structuredDeliveryController");
         allowStructuredStartupRecovery(f.registry);
+        await kickStructuredDeliveryQueue();
+        if (veto) {
+          expect(f.journal.operationResult(operationId)?.receipt).toMatchObject({ status: "failed", reason: "idle-retirement-deferred" });
+          expect(processIdentityStatus(identity)).toBe("alive");
+          return;
+        }
+        expect(f.journal.operationResult(operationId)?.receipt.status).toBe("delivered");
         await settled.promise;
         await kickStructuredDeliveryQueue();
       }
-      const stopped = scenario === "pending" || scenario === "timeout" || scenario === "binding" || scenario === "writer exit";
+      const stopped = scenario === "pending" || scenario === "timeout" || awaitingBinding || scenario === "writer exit";
       expect(f.journal.operationResult(operationId)?.receipt.status).toBe(stopped ? "delivered" : "failed");
       expect(claims).toBe(1);
       if (scenario !== "running") expect(checks).toBeGreaterThanOrEqual(2);
