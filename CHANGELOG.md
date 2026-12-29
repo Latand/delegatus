@@ -193,8 +193,8 @@ compatibility raises the major version.
   ask for the microphone, and prototype videos have sound ([#5634]).
 - **Phone conversations.** A conversation link opens a loading screen.
   The title appears as soon as the conversation is found, while messages
-  load. If the lookup takes longer than a second, the saved board appears
-  under an opening or retrying notice. Live updates no longer send you
+  load. If the lookup takes longer than a second, the saved board reappears
+  above an opening or retrying notice. Live updates no longer send you
   back to the loading screen ([#5716]). **First request** in the conversation's menu
   opens the message a long history began with. The Memory page says **Paused**
   when picking is paused ([#5646]).
