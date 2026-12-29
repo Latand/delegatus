@@ -442,6 +442,8 @@ export interface ConversationMigration {
 }
 
 export interface ProjectCatalogEntry {
+  /** Suppress only the navigation row. Conversations remain addressable. */
+  listOmission?: "internal" | "service" | "missing" | "empty-seat";
   project: string;
   /** Human repository label; grouping and routing continue to use `project`. */
   displayName?: string;

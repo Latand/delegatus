@@ -426,13 +426,7 @@ async function canonicalProjectCatalog(
     if (canonicalByPath.has(canonical) && !openCodeSessionId(canonical)) canonicalByPath.set(canonical, project);
   });
   const groups = new Map<string, ProjectCatalogEntry>();
-  const sourceMetadata = new Map<string, Pick<ProjectCatalogEntry, "projectRoot" | "displayName">>();
-  await forEachCooperatively(sourceCatalog, (entry) => {
-    sourceMetadata.set(entry.project, {
-      projectRoot: entry.projectRoot,
-      displayName: entry.displayName,
-    });
-  });
+  const sourceMetadata = new Map(sourceCatalog.map(entry => [entry.project, entry]));
   await forEachCooperatively(conversationCatalog, (entry) => {
     if (excludedSummaryPaths?.has(entry.path)) return;
     const project = canonicalByPath.get(entry.path) ?? entry.project;
@@ -442,6 +436,7 @@ async function canonicalProjectCatalog(
     const group = groups.get(project) ?? {
       project,
       displayName: projectedMetadata?.displayName ?? source?.displayName ?? entry.projectName,
+      listOmission: sourceMetadata.get(project)?.listOmission,
       smt: 0,
       conversations: 0,
     };

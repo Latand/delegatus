@@ -1077,7 +1077,7 @@ if (holdPanels) {
   });
 }
 const RAIL_STATE = RAIL ? new URLSearchParams(location.search).get("railstate") : null;
-const railCatalog: { project: string; displayName: string; conversations: number; smt: number }[] = [];
+const railCatalog: { listOmission?: "missing" | "service"; project: string; displayName: string; conversations: number; smt: number }[] = [];
 const RAIL_LONG = "northwind-customer-data-platform-migration";
 const FLEET = RAIL === "fleet";
 if (RAIL && !FLEET) {
@@ -1095,6 +1095,17 @@ if (RAIL && !FLEET) {
   talk("ledger-ask", LEDGER, L("Ship the export with the rounding fix or without it?", "Випускати експорт з виправленням округлення чи без нього?"), { mtime: now - 4 * MIN, waitingInput: { since: now - 4 * MIN } });
   talk("harbor-quiet", "harbor-docs", "Indexed the handbook", { mtime: now - 3 * 60 * MIN });
   talk("northwind-build", RAIL_LONG, "Copying the customer tables", working({ pid: 4_513, mtime: now - 2 * MIN }));
+  if (RAIL === "folders") {
+    const grouped = new URLSearchParams(location.search).has("grouped");
+    for (const [project, displayName, reason] of [
+      ["run", "relay-run-23", "service"], ["temp", "tmp", "service"], ["past", "old-copy", "missing"],
+    ] as const) {
+      railCatalog.push({ project, displayName, smt: now - 20 * MIN, conversations: 1, ...(grouped && { listOmission: reason }) });
+      talk(project, project, "Indexed the report", { mtime: now - 20 * MIN });
+    }
+    if (!grouped) named("review", "harbor-docs-lane-review", 1, 21 * MIN);
+    talk("review", grouped ? "harbor-docs" : "review", "Reviewed the handbook", { mtime: now - 21 * MIN });
+  }
   if (RAIL === "many") {
     const quiet: [string, string, number, number][] = [
       ["tidal-forecast", "Tidal Forecast", 22, 40 * MIN], ["lantern-api", "Lantern API", 47, 95 * MIN], ["copper-relay", "Copper Relay", 6, 5 * 60 * MIN],
@@ -2370,6 +2381,7 @@ function task(id: string, status: TaskStatus, title: string, description: string
 }
 
 const tasks: BoardTask[] = [
+  ...(RAIL === "folders" ? [task("past-report", "done", "Garden inventory", "", 25 * MIN, [], { project: "past" })] : []),
   ...(SCENARIO === "finding-recurrence" ? [task("t-finding", "inbox", L("Investigate the recurring timeout", "Перевірити повторний тайм-аут"), L("The socket timed out again.", "Тайм-аут сокета повторився."), 2 * MIN, [], {
     findingKey: "socket-timeout", finding: { count: 3, lastSeenAt: iso(20 * MIN) },
   }), task("t-finding-held", "blocked", L("Review the recurring timeout", "Перевірити повторний тайм-аут у черзі"), L("The socket timed out again.", "Тайм-аут сокета повторився."), 45 * MIN, [], {

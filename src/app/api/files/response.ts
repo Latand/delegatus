@@ -32,6 +32,9 @@ import {
 } from "@/lib/agent/registry";
 import { projectLaunchConversations } from "@/lib/agent/spawnProjection";
 import { registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
+import { readOrchestratorSeatStore } from "@/lib/orchestrator/seatStore";
+import { readSeatTickSettings } from "@/lib/monitor/seatTickSettings";
+import { retainOwnedProjects, seatKeepsProject } from "@/lib/projects/listVisibility";
 import { readOrchestratorSeatFile } from "@/lib/orchestrator/seats";
 import { orchestratorMandateDeliveries, SPAWN_CLIENT_MESSAGE_PREFIX } from "@/lib/runtime/deliveredMessageOccurrences";
 import type { MandateDelivery } from "@/lib/runtime/messageOrigin";
@@ -81,6 +84,7 @@ interface FilesRouteDependencies {
 function projectedProjectCatalog(
   fallback: ProjectCatalogEntry[],
   snapshot: RegistryFile,
+  firstPath: Map<string, string>,
 ): ProjectCatalogEntry[] {
   const source = conversationCatalogSnapshot();
   if (!source.length) return fallback;
@@ -98,9 +102,11 @@ function projectedProjectCatalog(
     const group = groups.get(project) ?? {
       project,
       displayName: projectedMetadata?.displayName ?? metadata?.displayName ?? entry.projectName,
+      listOmission: fallbackMetadata.get(project)?.listOmission,
       smt: 0,
       conversations: 0,
     };
+    if (!group.conversations) firstPath.set(project, entry.path);
     group.smt = Math.max(group.smt, entry.mtime);
     group.conversations += 1;
     const projectRoot = projectedMetadata?.projectRoot ?? metadata?.projectRoot;
@@ -217,7 +223,8 @@ export function consolidateProjectCatalogByRepository(
       ?? group.find(({ aliasedProject }) => isCanonicalProjectId(aliasedProject))?.aliasedProject
       ?? group[0]!.aliasedProject;
     for (const { entry } of group) projectRemap.set(entry.project, canonical);
-    const preferred = group.find(({ aliasedProject }) => aliasedProject === canonical)?.entry ?? group[0]!.entry;
+    const preferred = group.find(({ entry }) => entry.project === canonical)?.entry
+      ?? group.find(({ aliasedProject }) => aliasedProject === canonical)?.entry ?? group[0]!.entry;
     const fallbackDisplayName = preferred.displayName === "Unresolved project" && canonical !== "project_unresolved"
       ? projectDisplayName(canonical)
       : preferred.displayName;
@@ -895,7 +902,8 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
     },
   );
   markTiming("files-project-rate-limits");
-  let effectiveProjectCatalog = projectedProjectCatalog(projectCatalog, registrySnapshot);
+  const firstPath = new Map<string, string>();
+  let effectiveProjectCatalog = projectedProjectCatalog(projectCatalog, registrySnapshot, firstPath);
   const projectAliases = projectAliasSnapshot();
   /* Operator-created projects (rail "create project"): catalog rows with zero
      conversations until real sessions land in their root, at which point the
@@ -927,7 +935,12 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
     projectAliases.displayNames,
   );
   effectiveProjectCatalog = consolidated.projectCatalog;
-  const remapProject = (project: string): string => consolidated.projectRemap.get(project) ?? project;
+  const remapProject = (project: string): string => {
+    const target = consolidated.projectRemap.get(project);
+    if (target) return target;
+    const alias = resolveCatalogAlias(project, projectAliases.aliases);
+    return consolidated.projectRemap.get(alias) ?? alias;
+  };
   projected.files = projected.files.map((file) => ({ ...file, project: remapProject(file.project) }));
   projected.flows = projected.flows.map((flow) => ({ ...flow, project: remapProject(flow.project) }));
   pipelines = pipelines.map((pipeline) => ({ ...pipeline, project: remapProject(pipeline.project) }));
@@ -962,6 +975,34 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
      conversation card. Visible pipelines may omit a closed or archived owner,
      so leaving this derivation to the client would keep the task assigned. */
   boardTasks = boardTasks.map(task => ({ ...task, status: finished.taskStatus(task) }));
+  if (effectiveProjectCatalog.some(entry => entry.listOmission || entry.project.startsWith("dir-"))) {
+    const slots = readOrchestratorSeatStore(["slots"]).file;
+    const registered = new Set(curation.crowned.map(remapProject));
+    const emptySeats = new Set<string>();
+    const entries = new Map(effectiveProjectCatalog.map(entry => [entry.project, entry]));
+    for (const seat of Object.values(slots?.seats ?? {})) {
+      const project = remapProject(seat.project);
+      const entry = entries.get(project);
+      if (!entry) continue;
+      const keep = seatKeepsProject(project, seat, key => readSeatTickSettings(key).enabled, (id, transcript) => {
+        if (!id.startsWith("conversation_")) return;
+        const conversation = conversationLookup.conversation(id as `conversation_${string}`);
+        const latest = conversation?.generations.at(-1);
+        if (!conversation || conversation.supersededBy || latest?.path !== transcript) return;
+        return registrySnapshot.entries[`${conversation.engine}:${latest.id}`]?.status;
+      }, transcript => probeMtime(transcript).kind === "gone");
+      if (keep) registered.add(project);
+      // An existing conversation independent of the dead seat still counts.
+      else if (!entry.conversations || (entry.conversations === 1 && firstPath.get(project) === seat.path)) emptySeats.add(project);
+    }
+    for (const key of Object.keys(slots?.pending ?? {})) registered.add(remapProject(key));
+    for (const manual of curation.manualProjects) {
+      const project = remapProject(manual.project);
+      if (!emptySeats.has(project)) registered.add(project);
+    }
+    effectiveProjectCatalog = retainOwnedProjects(effectiveProjectCatalog, slots && !pipelinesError ? registered : null,
+      boardTasks, terminalPipelines, remapProject, emptySeats);
+  }
   projected.files = projected.files.map(file => withFinishedAttention(file, Date.now() / 1000, finished));
   markTiming("files-finished-attention");
   /* Who answers each wait (docs/design/attention-auto-resolve.md): a worker's

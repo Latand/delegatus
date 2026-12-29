@@ -1,4 +1,5 @@
 import path from "node:path";
+import { projectListOmission, projectServiceRoots } from "@/lib/projects/listVisibility";
 
 import { migrateBoardProjects } from "@/lib/board/store";
 import { forEachCooperatively, mapCooperatively } from "@/lib/cooperative";
@@ -429,6 +430,8 @@ export async function projectCatalogSnapshotFromRaw(raw: RawEntry[], options: {
   const nextFiles: Record<string, CachedProjectFile> = {};
   const groups = new Map<string, ProjectCatalogEntry>();
   const rootCandidates = new Map<string, Map<string, { count: number; newest: number }>>();
+  const priorWorktrees = new Map<string, CachedProjectFile>();
+  const directoryFolders = new Map<string, string>();
   const projectByPath = new Map<string, string>();
   const previousProjects = new Map<string, string | undefined>();
   /* The folders a file's previous record named, read before it is
@@ -487,6 +490,12 @@ export async function projectCatalogSnapshotFromRaw(raw: RawEntry[], options: {
     }
     const previousProject = previousProjects.get(file.path);
     if (previousProject && previousProject !== file.project) {
+      // An index-only scan can resolve the full chain before recovery runs.
+      // Keep the source identity until its alias has been considered.
+      if (options.persist === false && file.worktree && previousProject.startsWith("dir-")
+        && isRepositoryProjectId(file.project) && file.cwd && state.files.get(file.path)?.cwd === file.cwd) {
+        priorWorktrees.set(file.path, state.files.get(file.path)!);
+      }
       const targets = changes.get(previousProject) ?? new Set<string>();
       targets.add(file.project);
       changes.set(previousProject, targets);
@@ -510,6 +519,7 @@ export async function projectCatalogSnapshotFromRaw(raw: RawEntry[], options: {
     }
     group.smt = Math.max(group.smt, file.mtimeMs / 1000);
     if (file.session) group.conversations += 1;
+    if (file.cwd && project.startsWith("dir-") && !directoryFolders.has(project)) directoryFolders.set(project, file.cwd);
     if (file.projectRoot && !options.excludedSummaryPaths?.has(file.path)) {
       const candidates = rootCandidates.get(project) ?? new Map<string, { count: number; newest: number }>();
       const candidate = candidates.get(file.projectRoot) ?? { count: 0, newest: 0 };
@@ -530,6 +540,17 @@ export async function projectCatalogSnapshotFromRaw(raw: RawEntry[], options: {
     const group = file ? groups.get(file.project || "other") : undefined;
     if (file?.session && group && group.conversations > 0) group.conversations -= 1;
   });
+  const roots = projectServiceRoots();
+  for (const group of groups.values()) {
+    const folder = directoryFolders.get(group.project) ?? group.projectRoot;
+    const omission = folder && projectListOmission(group.project, folder, roots);
+    if (!omission) continue;
+    // A temporary clone cannot hide the same remote's ordinary checkout.
+    const candidates = rootCandidates.get(group.project);
+    if (!directoryFolders.has(group.project) && candidates && candidates.size > 1
+      && [...candidates.keys()].some(root => !projectListOmission(group.project, root, roots))) continue;
+    group.listOmission = omission;
+  }
   const conversationCatalog: ConversationCatalogEntry[] = [];
   const summaryByPath = new Map<string, ParsedFileSummary>();
   await forEachCooperatively(files, (file, index) => {
@@ -662,20 +683,26 @@ export async function projectCatalogSnapshotFromRaw(raw: RawEntry[], options: {
        after the forge cooldown while the catalog keeps using local identity. */
     scheduleForgeRenames(forgeCandidates);
     if (boardHealed) {
-      try {
-        writeProjectCatalog({ resolutionVersion: PROJECT_RESOLUTION_VERSION, stateKey, files: nextFiles });
-      } catch (error) {
-        persistenceDiagnostic("write", "the project catalog", error);
-      }
       if (options.recoverWorktrees !== false) {
         try {
           const { recoverWorktreeProjects } = await import("@/lib/projects/worktreeBackfill");
-          const recovery = isProjectCatalogScanCurrent(scanToken)
-            && projectCatalogRuntime.__llvProjectCatalogPersistenceGeneration === scanToken.persistence
-            ? recoverWorktreeProjects("rescan", nextFiles) : null;
-          if (recovery?.folded.length) return projectCatalogSnapshotFromRaw(raw, { ...options, scanToken, recoverWorktrees: false });
+          if (isProjectCatalogScanCurrent(scanToken)
+            && projectCatalogRuntime.__llvProjectCatalogPersistenceGeneration === scanToken.persistence) {
+            const evidence = priorWorktrees.size ? { ...nextFiles, ...Object.fromEntries(priorWorktrees) } : nextFiles;
+            const recovery = recoverWorktreeProjects("rescan", evidence);
+            if (recovery.folded.length) return projectCatalogSnapshotFromRaw(raw, { ...options, scanToken, recoverWorktrees: false });
+          }
         } catch {
+          for (const [file, previous] of priorWorktrees) nextFiles[file] = { ...previous, stateKey: previous.stateKey ?? state.stateKey ?? "" };
           console.error("[worktree recovery] catalog recovery deferred; the next startup or full catalog scan retries");
+        }
+      }
+      // A newer read-only scan supersedes presentation, never a durable write.
+      if (projectCatalogRuntime.__llvProjectCatalogPersistenceGeneration === scanToken.persistence) {
+        try {
+          writeProjectCatalog({ resolutionVersion: PROJECT_RESOLUTION_VERSION, stateKey, files: nextFiles });
+        } catch (error) {
+          persistenceDiagnostic("write", "the project catalog", error);
         }
       }
     } else {

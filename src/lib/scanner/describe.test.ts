@@ -1710,3 +1710,33 @@ test("relay media refs are excluded from catalog titles and search prompts", asy
     expect(text.firstPrompt).toContain("Inspect"); expect(JSON.stringify(text)).not.toContain(ref);
   }
 });
+
+test("a deleted worktree still groups under its parent repo through a deleted checkout", () => {
+  useStateDirectory("chain");
+  const repo = path.join(SANDBOX, "outer");
+  const parent = path.join(SANDBOX, "middle");
+  const child = path.join(SANDBOX, "inner");
+  const identity = createRepository(repo);
+  for (const [cwd, target] of [[parent, repo], [child, parent]] as const) {
+    fs.mkdirSync(cwd);
+    fs.writeFileSync(path.join(cwd, ".git"), `gitdir: ${path.join(target, ".git", "worktrees", path.basename(cwd))}\n`);
+    expect(recordWorktreeResolution(cwd)?.repo).toBe(target);
+  }
+  expect(projectInfoFromCwd(child)).toMatchObject({ repo, project: identity.project, worktree: "inner" });
+  for (const cwd of [child, parent]) fs.rmSync(cwd, { recursive: true });
+  for (const cwd of [path.join(child, "src"), path.join(parent, ".worktrees", "inner")]) {
+    expect(projectInfoFromCwd(cwd)).toMatchObject({ repo, project: identity.project, worktree: "inner" });
+    expect(projectRootForCwd(cwd)).toBe(repo);
+  }
+});
+
+test("replayed cycles stop and a new independent repository owns a reused parent", () => {
+  useStateDirectory("chain-cycle");
+  const a = path.join(SANDBOX, "cycle-a");
+  const b = path.join(SANDBOX, "cycle-b");
+  recordRecoveredWorktrees([{ cwd: a, repo: b, worktree: "a" }, { cwd: b, repo: a, worktree: "b" }]);
+  expect(projectRootForCwd(a)).toBeUndefined();
+  expect(projectInfoFromCwd(a)?.project).toBe(directoryProjectId(a));
+  const identity = createRepository(b);
+  expect(projectInfoFromCwd(path.join(a, "src"))).toMatchObject({ repo: b, project: identity.project });
+});

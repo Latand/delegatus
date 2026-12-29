@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { systemScheduler, type DeadlineScheduler } from "@/lib/deadline";
 
+import { outerWorktreeRoot } from "@/lib/projects/worktreeChain";
 import { readWorktreeRecoveries } from "@/lib/projects/worktreeRecoveryStore";
 
 import { stateDir } from "@/lib/configDir";
@@ -608,7 +609,7 @@ function worktreeFromMemory(cwd: string, liveRepositoryRoot: string | null): Wor
       if (parent === current) return null;
     }
   };
-  return lookup(worktreeMap()) ?? lookup(refreshWorktreeMap());
+  return lookup(refreshWorktreeMap());
 }
 
 /** Writes what this process learned into the map on disk. The file is read
@@ -696,6 +697,16 @@ export function observeWorktreeResolution(cwd: string): WorktreeInfo | null {
     }
     if (path.dirname(current) === current) return null;
   }
+}
+
+/** Keep the leaf checkout label, including when a pure path recognizer
+    names a parent that was itself checked out beside the repository. */
+function outerWorktree(info: WorktreeInfo | null): WorktreeInfo | null {
+  if (!info?.repo) return info;
+  const map = worktreeMap();
+  const repo = outerWorktreeRoot(info.repo, root =>
+    (worktreeFromPath(root) ?? worktreeFromNested(root) ?? worktreeFromSharedCheckout(root) ?? map.get(root))?.repo);
+  return repo ? { ...info, repo } : null;
 }
 
 function worktreeFromGitFile(cwd: string): WorktreeInfo | null {
@@ -934,7 +945,8 @@ export function projectInfoFromCwd(cwd: string, requestedState?: string, verifyL
       ? { project: identity.project, displayName: identity.displayName, ...(worktree?.worktree ? { worktree: worktree.worktree } : {}) }
       : unresolvedProjectInfo(worktree?.worktree);
   };
-  const root = worktree?.repo || liveRepositoryRoot;
+  worktree = outerWorktree(worktree);
+  const root = worktree?.repo || (liveWorktree ? null : liveRepositoryRoot);
   if (!root) {
     const resolvedInfo = codexWorktree?.projectHint
       ? aliasedProjectInfo(codexWorktree.projectHint, worktree?.worktree)
@@ -1054,7 +1066,7 @@ export function projectRootForCwd(cwd: string): string | undefined {
     worktreeFromGitFile(cwd) ??
     worktreeFromMemory(cwd, liveRepositoryRoot) ??
     worktreeFromCodexPath(cwd);
-  return worktree?.repo || liveRepositoryRoot || undefined;
+  return outerWorktree(worktree)?.repo || liveRepositoryRoot || undefined;
 }
 
 function worktreeFromSlug(slug: string): { project: string; worktree: string; repo?: string; parentSlug?: string } | null {

@@ -2,6 +2,7 @@ import { isLegatusProject } from "./serviceProject";
 import { projectAliasStore, projectRemoteStore, worktreeMapStore, readProjectDocument } from "./persistence";
 import fs from "node:fs";
 
+import { outerWorktreeRoot } from "./worktreeChain";
 import { readWorktreeRecoveries } from "./worktreeRecoveryStore";
 
 import { statePath } from "@/lib/configDir";
@@ -135,6 +136,7 @@ function storedWorktreeRepositories(): ReadonlyMap<string, string> {
     const repo = (value as Record<string, unknown>).repo;
     if (typeof repo === "string" && repo.trim()) repositories.set(cwd, repo);
   }
+  for (const row of readWorktreeRecoveries()) repositories.set(row.cwd, row.repo);
   return repositories;
 }
 
@@ -228,7 +230,8 @@ export function durableProjectAliasCandidates(): DurableProjectAliasCandidates {
   const targets = new Map<string, Map<string, TargetEvidence>>();
   const remoteMoves = new Map<string, RemoteProjectMove>();
   for (const [source, candidatePath] of pairs) {
-    const root = repositoryRootForPath(candidatePath) ?? rememberedRepositories.get(candidatePath);
+    const recorded = rememberedRepositories.get(candidatePath);
+    const root = repositoryRootForPath(candidatePath) ?? (recorded && outerWorktreeRoot(recorded, cwd => rememberedRepositories.get(cwd)));
     const identity = root ? projectIdentityFromRepositoryRoot(root) : null;
     if (!identity) continue;
     /* A record whose checkout still mints its key is what fills the ledger on
