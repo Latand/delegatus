@@ -89,7 +89,7 @@ import { canonicalOrchestratorProject, orchestratorSeatEverHeld, orchestratorSea
 import type { RotationRecord } from "@/lib/orchestrator/authority";
 import { activeSeatsByCurrentProject } from "@/lib/orchestrator/seatProjectIdentity";
 import { pipelineCompletedUnreviewed, pipelineReviewSummary } from "@/lib/pipelines/failEdgeBudget";
-import { loadArchivedPipelinesForList, loadArchivedPipelinesForListAsync, loadPipelinesForList, loadPipelinesForListAsync } from "@/lib/pipelines/store";
+import { loadArchivedPipelinesForList, loadArchivedPipelinesForListAsync, loadBoardPipelines, loadPipelinesForListAsync } from "@/lib/pipelines/store";
 import { pipelineTreeContainsWork } from "@/lib/pipelines/git";
 import type { ExecPort } from "@/lib/workflows/provision";
 import { projectTaskPipelineIds } from "@/lib/pipelines/taskBinding";
@@ -895,7 +895,7 @@ export function defaultSeatTickSources(): SeatTickSources {
     activeSeats: () => activeSeatsByCurrentProject().map((seat) => seat.project),
     capacityGovernor: checkCapacity,
     workerCounts: projectWorkerCounts,
-    pipelines: () => deepFreeze(loadPipelinesForList()),
+    pipelines: () => deepFreeze(loadBoardPipelines()),
     archivedPipelines: () => loadArchivedPipelinesForList(),
     archivedPipelinesAsync: () => withViewerOperation("seat-tick.prepare", loadArchivedPipelinesForListAsync),
     tasks: () => loadTasksForList(),
