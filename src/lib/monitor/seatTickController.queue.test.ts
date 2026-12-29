@@ -5,7 +5,7 @@ import { sendReceiptFor } from "@/lib/runtime/sendSettlement";
 import type { DeadlineScheduler } from "@/lib/deadline";
 import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import { seatTickList } from "./seatTickSources";
-import { seatTickWorkDetail } from "./seatTickWork";
+import { outsideSeatTickWork, seatTickWorkDetail } from "./seatTickWork";
 
 function virtualClock() {
   let now = 0, next = 0;
@@ -451,11 +451,12 @@ test("release succession refuses a queued retry before it can dispatch", async (
   expect(rig.sent).toHaveLength(0);
 });
 
-test("nine enabled seats on a mixed 24-project clock stay within their interval through cuts", async () => {
+test.each([[24, 1], [24, 4], [27, 4]] as const)("nine enabled seats in %i projects through %i clustered cuts", async (count, interruptions) => {
   const rig = harness({ state: RECENT, turn: "busy" });
   const clock = virtualClock();
-  const projects = Array.from({ length: 24 }, (_, i) => `board-${String(i).padStart(2, "0")}`);
-  const enabled = projects.filter((_, i) => i % 3 === 1 || i === 23);
+  const projects = Array.from({ length: count }, (_, i) => `board-${String(i).padStart(2, "0")}`);
+  const enabled = projects.filter((_, i) => i % 3 === 1 || count === 24 && i === 23);
+  const starts = new Map(enabled.map(project => [project, [] as number[]]));
   const completed = new Map(enabled.map(project => [project, [] as number[]]));
   const empty = (project: string) => !completed.has(project) && projects.indexOf(project) % 3 === 2;
   const s = rig.deps.sources!, seat = s.seatFor;
@@ -465,17 +466,34 @@ test("nine enabled seats on a mixed 24-project clock stay within their interval 
   s.seatFor = project => empty(project) ? { active: null, pending: null, history: [] } : seat(project);
   s.settings = project => empty(project) || completed.has(project) ? defaultSeatTickSettings(project) : offSettings({ project });
   s.now = () => NOW + clock.now();
-  rig.deps.workStarted = work => { first = true; current = work.project; clock.advance(100); };
+  const cut = new Set(interruptions === 1 ? [4] : [1, 4, 7, 10]);
+  let retries = 0;
+  const observed = new Set<string>();
+  const lifecycle = s.lifecycleJournal;
+  s.lifecycleJournal = () => { observed.add(current); return lifecycle(); };
+  const board = seatTickList(() => "steady", async () => {}, s.tasks);
+  s.needsPreparation = () => !board.prepared();
+  s.tasks = board.read;
+  rig.deps.workStarted = work => {
+    first = true;
+    current = work.project;
+    const history = starts.get(current);
+    if (history?.length === round) history.push(clock.now());
+    clock.advance(100);
+  };
   // Charge the first read of each attempt, including 22 s for a retry.
-  // One live seat alternates a normal read, an overrun and a moved snapshot.
+  // Alternate a normal read, an overrun and a moved snapshot.
   s.prepareRead = async () => {
     if (!first) return;
     first = false;
     const i = projects.indexOf(current);
-    const seconds = !cold.delete(current) ? 22 : i === 4 ? [22, 85, 53][round % 3]!
+    const retry = !cold.delete(current);
+    if (retry) retries++;
+    const seconds = retry ? 22 : cut.has(i) ? [22, 85, 53][round % 3]!
       : completed.has(current) ? 22 : empty(current) ? 53 : i < 19 ? 85 : 36;
     clock.advance(seconds * 1000 - 100);
     if (seconds === 53) throw new StateSnapshotChangedError();
+    await board.prepare();
   };
   Object.assign(rig.deps, { ownsTraffic: () => true, recordSuccessions: () => [], reconcileSeat: async () => null,
     workClock: clock.now, workScheduler: clock.scheduler, curation: null, release: null });
@@ -494,14 +512,23 @@ test("nine enabled seats on a mixed 24-project clock stay within their interval 
     } });
   try {
     for (; round < 6; round++) {
-      if (round) { clock.advance(interval - clock.now() % interval); poll(); }
+      observed.clear();
+      if (round) { clock.advance(interval); poll(); }
       await sweep;
       await turn();
-      expect(cold.size).toBe(15);
+      expect([...observed].sort()).toEqual(enabled);
+      expect([...cold].filter(project => !completed.has(project))).toHaveLength(count - 9);
     }
+    expect(retries).toBe(4 * interruptions);
+    expect(rig.journal.filter(row => row.verdict === "error")).toHaveLength(retries);
+    const gaps = (times: number[]) => times.slice(1).map((at, i) => at - times[i]!);
+    const initial = [...starts.values()].flatMap(gaps).sort((a, b) => a - b);
+    expect(initial).toHaveLength(45);
+    expect(initial[22]).toBeLessThanOrEqual(330_000);
+    expect(initial[44]).toBeLessThanOrEqual(600_000);
     for (const times of completed.values()) {
       expect(times).toHaveLength(6);
-      const intervals = times.slice(1).map((at, i) => at - times[i]!).sort((a, b) => a - b);
+      const intervals = gaps(times).sort((a, b) => a - b);
       expect(intervals[2]).toBeLessThanOrEqual(330_000);
       expect(intervals[4]).toBeLessThanOrEqual(600_000);
     }
@@ -539,6 +566,7 @@ test("the production sources only prepare the changed collection after a task wr
     const before = sources.tasks();
     await sources.prepareRead!();
     await sources.prepareRead!();
+    expect(sources.needsPreparation!()).toBe(false);
     expect(readTasks).toHaveBeenCalledTimes(1);
     expect(readLanes).toHaveBeenCalledTimes(1);
     tasks.mutateTasksFile(({ tasks, recentCreates }) => {
@@ -547,6 +575,7 @@ test("the production sources only prepare the changed collection after a task wr
       if (!row.ok) throw new Error(row.error);
       return { state: { tasks: row.tasks, recentCreates: row.recentCreates }, result: true };
     });
+    expect(sources.needsPreparation!()).toBe(true);
     await sources.prepareRead!();
     expect(readTasks).toHaveBeenCalledTimes(2);
     expect(readLanes).toHaveBeenCalledTimes(1);
@@ -581,4 +610,120 @@ test("recovery while an alarm waits to write cannot reopen the closed episode", 
     expect(writes).not.toHaveBeenCalled();
     expect(clock.timers.size).toBe(0);
   } finally { reads.mockRestore(); writes.mockRestore(); }
+});
+
+const sweepPorts = { ownsTraffic: () => true, recordSuccessions: () => [], curation: null, release: null, maintenance: null };
+
+test("a transport return during retry evidence keeps its dispatch and settles by operation ID", async () => {
+  const clock = virtualClock();
+  const operationId = "fixture_operation_late";
+  const receipt = Promise.withResolvers<void>();
+  let attempts = 0, captured = false;
+  const rig = harness({ state: OVERDUE, pipelines: OPEN_LANE, wakeState: "unknown", deliverWith: async () => {
+    clock.advance(75_000);
+    await receipt.promise;
+    return { ok: true, target: "structured", outcome: "queued", structured: true, operationId };
+  } });
+  const deps = { ...rig.deps, ...sweepPorts, workClock: clock.now, workScheduler: clock.scheduler,
+    workStarted: () => { attempts++; } };
+  const read = () => deps.readState!(PROJECT).outstandingWake;
+  deps.sources!.tempSweep = async () => {
+    if (attempts === 2) {
+      receipt.resolve();
+      for (let i = 0; i < 50 && !read()?.operationId; i++) await turn();
+      captured = read()?.operationId === operationId && read()?.dispatch?.state === "returned";
+    }
+    return null;
+  };
+  await reconcileSeatTick(deps, [PROJECT]);
+  expect(captured).toBe(true);
+  expect(read()).toMatchObject({ operationId, dispatch: { state: "returned" }, clientMessageId: rig.sent[0]!.clientMessageId });
+  deps.sources!.wakeState = async wake => wake.operationId === operationId ? "landed" : "unknown";
+  await reconcileSeatTick(deps, [PROJECT]);
+  expect(read()).toBeNull();
+  expect(rig.journal.find(row => row.verdict === "landed")?.delivery?.clientMessageId).toBe(rig.sent[0]!.clientMessageId);
+  expect(rig.sent).toHaveLength(1);
+});
+
+test.each(["quota", "curation"])("demotion during %s fences continuations with no waiting project", async phase => {
+  const rig = harness({ state: RECENT, turn: "busy" });
+  let owns = true, reads = 0, launches = 0;
+  const guards: boolean[] = [];
+  const s = rig.deps.sources!, registry = s.registry, live = s.liveness;
+  s.registry = () => { if (!owns) reads++; return registry(); };
+  s.liveness = query => { if (!owns) reads++; return live(query); };
+  s.recoverQuota = async () => { await turn(); owns = phase !== "quota"; return false; };
+  await reconcileSeatTick({ ...rig.deps, ...sweepPorts, ownsTraffic: () => owns, curation: {
+    reconcile: async () => null,
+    launchIfDue: async input => {
+      guards.push(input.sweepIsCurrent!());
+      await turn();
+      owns = false;
+      if (input.sweepIsCurrent!()) launches++;
+      return null;
+    },
+  } }, [PROJECT]);
+  expect({ reads, launches, guards }).toEqual({ reads: 0, launches: 0, guards: phase === "quota" ? [] : [true] });
+  expect(rig.journal.filter(row => row.verdict === "refused")).toHaveLength(1);
+  expect(rig.sent).toHaveLength(0);
+});
+
+test("disabling a selected seat during admission spends the group's one inactive slot", async () => {
+  const rig = harness({ state: RECENT, turn: "busy" }), s = rig.deps.sources!;
+  const projects = ["a-gate", "b-switch", "c-paused", "d-foreground"];
+  const started: string[] = [], prepared = new Set<string>(), paused = new Set(["c-paused"]);
+  let foreground: Promise<unknown> | undefined;
+  const deps = { ...rig.deps, ...sweepPorts, workStarted: (work: { project: string }) => started.push(work.project) };
+  s.activeSeats = () => projects;
+  s.settings = project => {
+    if (project === "b-switch" && foreground) queueMicrotask(() => paused.add(project));
+    return paused.has(project) ? offSettings({ project }) : defaultSeatTickSettings(project);
+  };
+  s.prepareRead = async () => {
+    prepared.add(started.at(-1)!);
+    if (!foreground) {
+      foreground = outsideSeatTickWork(() => reconcileSeatTick(deps, ["d-foreground"]));
+      await turn();
+    }
+  };
+  await reconcileSeatTick(deps, projects.slice(0, 3));
+  await foreground;
+  expect(started).toEqual(["a-gate", "b-switch", "d-foreground", "c-paused"]);
+  expect([...prepared]).toEqual(["a-gate", "d-foreground"]);
+});
+
+test("rotation during report observation spends the last repeat on the successor", async () => {
+  const rig = harness({ state: OVERDUE, turn: "busy", pipelines: OPEN_LANE });
+  let attempts = 0;
+  rig.deps.sources!.prepareRead = async () => { if (attempts === 1) throw new StateSnapshotChangedError(); };
+  rig.deps.sources!.recordRuleReports = async () => {
+    await turn();
+    rig.seat = { ...rig.seat!, conversationId: SUCCESSOR, seatEpoch: 8 };
+  };
+  const rows = await reconcileSeatTick({ ...rig.deps, ...sweepPorts, workStarted: () => { attempts++; } }, [PROJECT]);
+  expect(attempts).toBe(3);
+  expect(rows[0]?.seatEpoch).toBe(8);
+  expect(rig.journal.slice(0, 2).map(row => row.verdict)).toEqual(["error", "error"]);
+  expect(rig.sent.map(message => message.conversationId)).toEqual([SUCCESSOR]);
+});
+
+test("PR eligibility churn and a moved task snapshot share two repeats and reuse stable lanes", async () => {
+  const rig = harness({ state: RECENT, turn: "busy" });
+  const s = rig.deps.sources!, journal = s.lifecycleJournal;
+  let attempts = 0, changed = false, reads = 0;
+  const lanes = seatTickList(() => "steady", async () => {}, () => { reads++; return Object.freeze([]); });
+  s.pipelines = lanes.read;
+  s.settings = project => ({ ...defaultSeatTickSettings(project), wakeIntervalMinutes: changed ? 30 : 60 });
+  s.lifecycleJournal = () => { changed = true; return journal(); };
+  s.prepareRead = async () => {
+    await lanes.prepare();
+    lanes.read();
+    if (changed) { changed = false; throw new StateSnapshotChangedError(); }
+  };
+  await reconcileSeatTick({ ...rig.deps, ...sweepPorts, workStarted: () => { attempts++; } }, [PROJECT]);
+  expect(rig.journal).toHaveLength(3);
+  expect(rig.journal[0]?.detail).toContain("Seat alarm sources changed");
+  expect(rig.journal[1]?.detail).toContain("controller snapshot changed");
+  expect(rig.journal[2]?.detail).toContain("Seat alarm sources changed");
+  expect({ attempts, reads }).toEqual({ attempts: 3, reads: 1 });
 });

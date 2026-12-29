@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { seatTickStateForEpoch } from "./seatTickState";
 import { openTaskWaits, PR_TITLE_LIMIT as PULL_REQUEST_TITLE_LIMIT, type ListLane } from "@/lib/pipelines/archiveList";
 import { checkCapacity } from "./capacityGovernor";
 import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, reconcileOperatorLaunchAgenda } from "./seatAgenda";
@@ -562,7 +564,10 @@ function overdueTaskInputs(sources: SeatTickSources, project: string, now: numbe
 export interface SeatTickSources extends SeatOrderPorts {
   wakeResponse?: (row: SeatWakeResponse, project?: string) => Promise<WakeResponseEvidence>;
   wakeResponseStart?: (conversationId: string) => Promise<WakeResponseStart | undefined>;
+  /** Optional global warm-up. The actual evidence ports always read live. */
   prepareRead?: () => Promise<void>;
+  /** Invalidate a shared warm-up when a backing list moved. */
+  needsPreparation?: () => boolean;
   /** Warm problem credit without preparing general history for a deploy wake. */
   prepareMemoryProblems?: () => Promise<void>;
   memoryProblems?: (project: string, shown: readonly string[], recipient: { conversationId: string; seatEpoch: number } | null) => SeatTickSignalInput[];
@@ -845,6 +850,7 @@ export function seatTickList<T>(version: () => string | null, prepare: () => Pro
   let prepared: string | null = null;
   let held: { version: string; rows: readonly T[] } | undefined;
   return {
+    prepared: () => prepared !== null && version() === prepared,
     async prepare() {
       const before = version();
       if (before !== null && before === prepared) return;
@@ -886,6 +892,7 @@ export function defaultSeatTickSources(): SeatTickSources {
     acknowledgeAgenda: acknowledgeSeatAgenda,
     rotationRecord: rotationRecordOrUnknown,
     prepareMemoryProblems,
+    needsPreparation: () => !lanes.prepared() || !board.prepared(),
     prepareRead: () => preparing ??= withViewerOperation("seat-tick.prepare", () => performanceSpans.wait("seat-tick.prepare", async () => {
       await lanes.prepare();
       await board.prepare();
@@ -3892,6 +3899,17 @@ async function gatherSeatTickInputWork(
   try { scratch = sources.attemptTempSweep?.() ?? null; } catch { /* The other observations still go in the wake. */ }
   const machine = seatTickMachineLine(memory, sweep, scratch);
   const persisted = state.accounting ? guardedSeatTickPort(new SeatTickAccounting(state.accounting.filename, canonical), "accounting.sources").readState() : undefined;
+  // Child accounting advances the same revision as the project. Carry the
+  // row that owns that revision, and repeat settlement if custody moved
+  // during collection (including a late transport return on a retired wake).
+  if (persisted && persisted.accounting?.revision !== state.accounting?.revision) {
+    if (!isDeepStrictEqual(persisted.outstandingWake, state.outstandingWake)
+      || !isDeepStrictEqual(persisted.retiredWakes, state.retiredWakes)
+      || persisted.lastWakeAt !== state.lastWakeAt || persisted.eventsThrough !== state.eventsThrough) {
+      throw new StateSnapshotChangedError();
+    }
+    state = seatTickStateForEpoch(persisted, state.seatEpoch);
+  }
   const releaseAlerts: NonNullable<SeatTickCheckInput["releaseAlerts"]> = [];
   try {
     const release = readReleaseProject(canonical);
@@ -3958,7 +3976,7 @@ async function gatherSeatTickInputWork(
        is what attempted the read, so the gather is what records what became of
        it, and the decision reads that row to know whether this is the outage
        worth putting on the board. */
-    state: { ...state, announcedLanes, eventsThrough: cursor, pullRequestGap, localFinishedLaneCursor: localScanCursor, childrenGap, harvestedChildren, accounting: persisted?.accounting },
+    state: { ...state, announcedLanes, eventsThrough: cursor, pullRequestGap, localFinishedLaneCursor: localScanCursor, childrenGap, harvestedChildren },
     policy,
     settings,
     ...await (async () => {
