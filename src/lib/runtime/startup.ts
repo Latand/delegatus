@@ -10,7 +10,7 @@ import { hasRuntimeSwitchKill } from "@/lib/pipelines/runtimeSwitch";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
 import { startupSnapshot, startupHostSnapshot, startupStructuredHostEntries, withStartupRowScope, startupHostInScope, startupStructuredHostKeys, startupWorkKeys, withStartupWork, outsideStartupWork, type StartupWorkKeys } from "./startupSnapshot";
-import { readStartupPendingOperationSet, startupPendingOperationSetDigest, type StartupOperationEvidence } from "./deploymentLedger";
+import { startupSessionStampsMatch, readStartupPendingOperationSet, startupPendingOperationSetDigest, type StartupOperationEvidence } from "./deploymentLedger";
 import { startupRowRetries, startupRowReason, startupRowNotice, type StartupRowReason } from "./startupRowRetries";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
 import { orphanedHostNoticeContext, unreachableOrphanedHost } from "./orphanedHost";
@@ -392,6 +392,7 @@ interface StructuredStartupSignals {
     pending: boolean;
   }[]>;
   evidenceIsCurrent?: () => Promise<boolean>;
+  claimProofs?: Map<string, { stamps: Map<string, string | number | null>; listener?: string | null; witness: StartupRuntimeWitness }>;
   changedForAdoption?: (candidates: ReadonlySet<string>) => Promise<Set<string>>;
 }
 
@@ -2483,6 +2484,7 @@ export async function structuredStartupSignals(
   let selection = prepared;
   for (;;) {
     if (!selection || registryStartupSelectionUnchanged(selection) !== true) selection = await preparedStartupSnapshot(registry);
+    const listener = client.startupListenerIdentity?.();
     const witness = await startupRuntimeWitness(client, checkpoint.effects?.version);
     // The selected conversations are read first, as before the census
     // change. Journal-wide pending work can then name a conversation outside
@@ -2532,6 +2534,15 @@ export async function structuredStartupSignals(
     if (!options?.adoption && !await evidenceIsCurrent()) continue;
     assertStartupReadActive();
     const canonical = (id: string) => resolveConversationAlias(selected, id as ViewerConversationId);
+    const claimProofs: StructuredStartupSignals["claimProofs"] = new Map();
+    if (options?.adoption && witness?.generation && read) {
+      for (const [key, stamp] of read.stamps) {
+        const id = canonical(key);
+        let proof = claimProofs.get(id);
+        if (!proof) claimProofs.set(id, proof = { stamps: new Map(), listener, witness });
+        proof.stamps.set(key, stamp);
+      }
+    }
     const changedForAdoption = async (candidates: ReadonlySet<string>) => {
       const changed = new Set<string>();
       if (!witness || !read || witness.generation === null) {
@@ -2539,17 +2550,22 @@ export async function structuredStartupSignals(
         return changed;
       }
       const keys = [...read.stamps.keys()].filter(id => candidates.has(canonical(id)));
-      let latest = witness;
-      for (let offset = 0; offset < Math.max(1, keys.length); offset += STARTUP_SESSION_VERSION_BATCH) {
-        const batch = keys.slice(offset, offset + STARTUP_SESSION_VERSION_BATCH);
-        const page = await client.startupSessionEvidence!(batch, startupRuntimeReadOptions());
-        assertStartupReadActive();
-        if (!page || page.generation !== witness.generation) return new Set(candidates);
-        latest = page;
-        for (const [index, id] of batch.entries()) {
-          if (read.stamps.get(id) !== page.sessions[index]) changed.add(canonical(id));
+      const checkStamps = async () => {
+        let latest = witness;
+        for (let offset = 0; offset < Math.max(1, keys.length); offset += STARTUP_SESSION_VERSION_BATCH) {
+          const batch = keys.slice(offset, offset + STARTUP_SESSION_VERSION_BATCH);
+          const page = await client.startupSessionEvidence!(batch, startupRuntimeReadOptions());
+          assertStartupReadActive();
+          if (!page || page.generation !== witness.generation) return null;
+          latest = page;
+          for (const [index, id] of batch.entries()) {
+            if (read.stamps.get(id) !== page.sessions[index]) changed.add(canonical(id));
+          }
         }
-      }
+        return latest;
+      };
+      const latest = await checkStamps();
+      if (!latest) return new Set(candidates);
       if (latest.effectsVersion !== witness.effectsVersion || predecessorOperations !== null) {
         const currentEffects = await readStartupRuntimeEffects(client, latest, checkpoint);
         const current = await startupOperations(client, latest, checkpoint);
@@ -2559,6 +2575,8 @@ export async function structuredStartupSignals(
         for (const id of new Set([...before.keys(), ...after.keys()])) {
           if (before.get(id) !== after.get(id) && (!only || only.has(id))) changed.add(id);
         }
+        // The operation read can itself span a session write.
+        if (keys.some(key => !changed.has(canonical(key))) && !await checkStamps()) return new Set(candidates);
       }
       // Adoption selects rows from a fresh snapshot. A launch outside that
       // candidate set cannot invalidate the completed session census.
@@ -2589,7 +2607,7 @@ export async function structuredStartupSignals(
       pendingOperationConversationIds,
       pendingCodexContinuationConversationIds: new Set([...effects.continuations].map(canonical)),
       admittedMessages,
-      ...(witness ? { evidenceIsCurrent, changedForAdoption } : {}),
+      ...(witness ? { evidenceIsCurrent, changedForAdoption, claimProofs } : {}),
     };
   }
 }
@@ -4269,6 +4287,9 @@ async function adoptStructuredHostsPass(
         }
         const messages = new Map(signals.admittedMessages);
         for (const id of changed) {
+          const proof = fresh.claimProofs?.get(id);
+          if (proof) signals.claimProofs?.set(id, proof);
+          else signals.claimProofs?.delete(id);
           const current = fresh.admittedMessages.get(id);
           if (current) messages.set(id, current);
           else messages.delete(id);
@@ -4347,6 +4368,15 @@ async function adoptStructuredHostsPass(
         }
         const current = startupHostSnapshot(registry, entry.key).entries[sessionKeyId(entry.key)];
         if (!current || !shouldAdopt(current)) return null;
+        const proof = id && signals.claimProofs?.get(id);
+        const deferChanged = () => {
+          movingHosts.add(sessionKeyId(entry.key));
+          skippedHostKeys.add(sessionKeyId(entry.key));
+          return null;
+        };
+        // Embedded clients have no local runtime ledger.
+        if (proof && client && !client.startupListenerIdentity
+          && !await startupRuntimeReadIsCurrent(client, proof.witness, proof.stamps, false)) return deferChanged();
         const socketOwner = current.structuredHost?.process && verifiedCodexSocketOwner({ endpoint: current.structuredHost.endpoint, process: current.structuredHost.process })
           ? { endpoint: current.structuredHost.endpoint, process: current.structuredHost.process, signalDomain: current.structuredHost.signalDomain, signalBoundary: current.structuredHost.signalBoundary } : undefined;
         return registry.deliveryWriteOrBusy({ label: "registry.claimStructuredHost" }, () => {
@@ -4356,8 +4386,15 @@ async function adoptStructuredHostsPass(
             deferredHostKeys.add(sessionKeyId(entry.key));
             return null;
           }
-          const latest = startupHostSnapshot(registry, entry.key).entries[sessionKeyId(entry.key)];
+          const snapshot = startupHostSnapshot(registry, entry.key);
+          const latest = snapshot.entries[sessionKeyId(entry.key)];
           if (!latest || !shouldAdopt(latest)) return null;
+          if (id && signals.claimProofs?.size) {
+            const aliases = conversationIdsResolvingTo(snapshot, id).filter(key => snapshot.conversations[key]);
+            if (!proof || aliases.length !== proof.stamps.size || aliases.some(key => !proof.stamps.has(key))
+              || (client?.startupListenerIdentity && (client.startupListenerIdentity() !== proof.listener
+                || !startupSessionStampsMatch(proof.stamps)))) return deferChanged();
+          }
           const requiredDelivery = eligible.requiredDelivery(latest, evidenceMoved(latest));
           const decision: StructuredHostClaimDecision = { refusal: null };
           const claimed = registry.claimStructuredHost(entry.key, owner, {

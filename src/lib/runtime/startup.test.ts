@@ -8083,3 +8083,90 @@ test.each(["timeout", "listener", "finalization", "full startup"] as const)("def
     fs.rmSync(directory, { recursive: true, force: true });
   }
 }, 15_000);
+
+test("adoption detects a candidate going idle during the last operation scan", async () => {
+  const { structuredStartupSignals } = await import("./startup");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "startup-late-stamp-"));
+  const { registry, conversation, sessionId, artifactPath } = structuredRestartFixture(directory, "codex");
+  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
+  const id = conversation.id;
+  const traffic = (operationId: string) => {
+    journal.executeOperation({ kind: "kill", conversationId: "conversation_background", operationId,
+      idempotencyKey: operationId, sessionKey: { engine: "codex", sessionId: operationId } });
+    journal.transitionOperation(operationId, "failed");
+  };
+  let scans = 0;
+  try {
+    projectHostedRestart(journal, "codex", id, sessionId, directory, artifactPath, "running");
+    const client: RuntimeHostClient = {
+      ...runtimeJournalClient(journal),
+      startupSessionEvidence: async (keys, options) => {
+        if (options?.pendingOperationsAfter && ++scans === 2) {
+          journal.append({ scope: { type: "session", id }, kind: "session-status", payload: { turn: "idle" } });
+          traffic("late");
+        }
+        return journal.startupSessionEvidence(keys, options?.includeEvidence, options?.pendingOperationsAfter);
+      },
+    };
+    const signals = await structuredStartupSignals(registry, client, new Set([id]), null, undefined, { adoption: {} });
+    expect(signals.hostedRunningConversationIds.has(id)).toBeTrue();
+    traffic("early");
+    const changed = await signals.changedForAdoption!(new Set([id]));
+    expect(scans).toBe(2);
+    expect(changed.has(id)).toBeTrue();
+  } finally {
+    journal.close();
+    registry.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test.each(["stamp", "unchanged"])("startup rechecks a queued send at writer admission (%s)", async change => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "startup-claim-"));
+  const { registry, conversation, sessionId, artifactPath } = structuredRestartFixture(directory, "codex", "unhosted");
+  const previous = process.env.LLV_RUNTIME_JOURNAL;
+  process.env.LLV_RUNTIME_JOURNAL = path.join(directory, "runtime.sqlite");
+  const journal = new RuntimeJournal(process.env.LLV_RUNTIME_JOURNAL, { structuredHosts: true });
+  const id = conversation.id;
+  const write = registry.deliveryWriteOrBusy.bind(registry);
+  let attempted = false;
+  try {
+    projectHostedRestart(journal, "codex", id, sessionId, directory, artifactPath, "running");
+    journal.executeOperation({ kind: "send", conversationId: id, operationId: "owed", idempotencyKey: "owed", text: "work", policy: "queue" });
+    const client: RuntimeHostClient = {
+      ...runtimeJournalClient(journal), startupListenerIdentity: () => "fixture",
+      startupSessionEvidence: async (keys, options) =>
+        journal.startupSessionEvidence(keys, options?.includeEvidence, options?.pendingOperationsAfter),
+    };
+    registry.deliveryWriteOrBusy = async (correlation, operation) => {
+      if (correlation.label === "registry.claimStructuredHost") {
+        attempted = true;
+        await Promise.resolve();
+        if (change === "stamp") journal.append({ scope: { type: "session", id }, kind: "session-status", payload: { turn: "idle" } });
+      }
+      return write(correlation, operation);
+    };
+    await adoptStructuredHostsAtStartup({
+      registry, client, orchestratorSeats: () => [], refreshTranscriptState: async () => {},
+      pipelineEvidence: () => ({ deferred: new Set(), settled: new Set() }),
+      adopt: async (received, _options, _env, filter, _processed, hooks) => {
+        const entry = received.hostEntry({ engine: "codex", sessionId })!;
+        expect(filter!(entry)).toBeTrue();
+        const claim = await hooks!.claimHost!(entry, captureProcessIdentity(process.pid));
+        expect(Boolean(claim)).toBe(change === "unchanged");
+        if (claim) registry.releaseStructuredHostClaim(entry.key, claim.claimOwner!, claim.claimEpoch);
+        return [];
+      }, adoptClaude: async () => [], schedule: () => ({ unref() {} }),
+    });
+    expect(attempted).toBeTrue();
+    expect(registry.hostEntry({ engine: "codex", sessionId })!.claimOwner).toBeNull();
+  } finally {
+    registry.deliveryWriteOrBusy = write;
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    journal.close();
+    registry.close();
+    if (previous === undefined) delete process.env.LLV_RUNTIME_JOURNAL;
+    else process.env.LLV_RUNTIME_JOURNAL = previous;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
