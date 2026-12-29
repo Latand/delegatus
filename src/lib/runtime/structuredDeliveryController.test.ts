@@ -331,6 +331,24 @@ for (const outcome of ["renew", "ready", "stopped"]) test(`a queued send behind 
     expect(f.journal.operationResult(operationId)?.receipt).toEqual(queued);
     expect(delivering()).toHaveLength(0);
     if (outcome === "ready") {
+      // Other launches keep changing the journal after the refusal bound.
+      // No drain may add a delivering/queued pair for the idle recipient.
+      for (let tick = 0; tick < 6; tick++) {
+        clock += 200;
+        const id = `traffic-${tick}`;
+        const revision = () => f.journal.startupSessionEvidence([]).effectsVersion;
+        const before = revision();
+        f.journal.executeOperation({ kind: "spawn", operationId: id, idempotencyKey: id,
+          conversationId: `conversation_traffic_${tick}`, cwd: f.root, engine: "codex",
+          ["prompt"]: id, accountId: null, parentConversationId: null });
+        f.journal.transitionOperation(id, "failed", { reason: "fixture settled" });
+        const moved = revision();
+        expect(moved).not.toBe(before);
+        await kickStructuredDeliveryQueue();
+        expect(revision()).toBe(moved);
+        expect(f.journal.operationResult(operationId)?.receipt).toEqual(queued);
+        expect(delivering()).toHaveLength(0);
+      }
       await completeStructuredDeliveryQueueStartup([]);
       await kickStructuredDeliveryQueue();
       expect(f.journal.operationResult(operationId)?.receipt.status).toBe("delivered");
@@ -1636,6 +1654,12 @@ test.each(["pending", "timeout", "binding", "new message", "running", "replaceme
       if (scenario === "timeout") status.markStructuredHostStartupFailed("timeout", {
         deadline: "timeout", hostKey: null, nextRetryAt: "2030-01-01T00:00:00.000Z",
       });
+      if (scenario === "timeout") {
+        const stale = f.journal.executeOperation({ kind: "kill", operationId: "stale", idempotencyKey: "stale",
+          conversationId, sessionKey: f.key, onlyIfIdle: { revision: 1, writerClaim: "previous:1" } });
+        expect(stale.receipt).toMatchObject({ status: "rejected", reason: "idle-retirement-deferred" });
+        expect(processIdentityStatus(identity)).toBe("alive");
+      }
       const session = f.journal.readSession({ conversationId })!;
       const command = { kind: "kill" as const, operationId, conversationId, idempotencyKey: operationId, sessionKey: f.key,
         onlyIfIdle: { revision: session.revision, writerClaim: session.writerClaim! } };

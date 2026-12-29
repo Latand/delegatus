@@ -3552,8 +3552,8 @@ test("viewer boot re-hosts the orchestrator seats whose own turn was severed and
         path: conversation.generations.at(-1)!.path,
         conversationId: session.conversationId,
         clientMessageId: receipt!.idempotencyKey,
-        /* The receipt keeps a preview; the replay carries the text delivered. */
-        text: writes.find((entry) => entry.text?.startsWith(receipt!.text ?? ""))?.text ?? "",
+        /* Both notices can share the entire preview. Replay the exact operation. */
+        text: writes.find(entry => entry.id === receipt!.operationId)?.text ?? "",
         images: [],
       }, {
         enabled: () => true,
