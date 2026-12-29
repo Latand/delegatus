@@ -149,8 +149,13 @@ function physicallyWithin(directory: string, root: string): boolean {
 
 function underTemp(directory: string, env: NodeJS.ProcessEnv = process.env): boolean {
   const resolved = path.resolve(directory);
+  const testRoots = ownershipPlatform[ownershipPathsKey]?.tempRoots;
+  // The standard POSIX temp trees are members of the default set. Avoid
+  // constructing the other roots for fixtures already inside one of them.
+  if (!testRoots && process.platform !== "win32" && (resolved === "/tmp" || resolved.startsWith("/tmp/")
+    || resolved === "/var/tmp" || resolved.startsWith("/var/tmp/"))) return true;
   const managed = managedAttemptConfigRoot(env, resolved);
-  const roots = ownershipPlatform[ownershipPathsKey]?.tempRoots ?? [os.tmpdir(), "/tmp", "/var/tmp"];
+  const roots = testRoots ?? [os.tmpdir(), "/tmp", "/var/tmp"];
   return (managed !== null && physicallyWithin(resolved, managed)) || uniqueStrings([...roots, env.TMPDIR])
     .map((root) => path.resolve(root))
     .some((root) => resolved === root || resolved.startsWith(root + path.sep));

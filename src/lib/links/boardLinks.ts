@@ -1,14 +1,16 @@
 import { randomUUID } from "node:crypto";
 
 import { statePath } from "@/lib/configDir";
-import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized } from "@/lib/state/sqliteStateStore";
-import type { SharedProject } from "./state";
+import { databaseFileIdentity } from "@/lib/state/currentDatabase";
+import { initializeStateCollections, readStateCollectionRevision, SqliteStateCollection, stateCollectionsInitialized } from "@/lib/state/sqliteStateStore";
+import { observeLinkDatabase, sharedDigest, type LinkDatabaseObservation, type SharedProject } from "./state";
 
 /** A's task cursors for one link (M.3 "Link state"): what it has pulled from
     and pushed to the peer store named by `store`, and the linked projects
     whose rows have fully crossed each way. */
 export type TaskCursor = { pull: [number] | [number, string] | null; pushed: [number] | [number, string] | null; pullCovered: string[]; pushCovered: string[]; boardReplayVersion?: number };
 type BoardLink = { key: string; store: string; shared: SharedProject[]; cursor?: TaskCursor; taskWireVersion?: number; titleRepair?: 1; label?: string };
+type RemoteBoard = { readonly store: string | null; readonly projects: readonly SharedProject[]; readonly digest: string };
 const seed = { collection: "board_links", schemaVersion: 1, migrationId: "linked-boards-m1", key: (row: BoardLink) => row.key, loadRecords: (): BoardLink[] => [] };
 const cache = new Map<string, SqliteStateCollection<BoardLink>>();
 
@@ -28,30 +30,60 @@ function collection(create: boolean): SqliteStateCollection<BoardLink> | null {
   return opened;
 }
 
-/* Point reads are answered from memory while the collection revision holds;
-   the revision comes from the store's cached file signature, so an idle sync
-   call reads no row on either side (M.9 "Idle call, work"). */
-const rows = new WeakMap<SqliteStateCollection<BoardLink>, { revision: number; rows: Map<string, BoardLink | null> }>();
-function readRow(key: string, opened = collection(false)): BoardLink | null {
+/* Point reads are answered from memory while the collection revision holds.
+   The database and WAL can change on an unrelated write. Read the collection
+   clock then, and include the inode so a restored store gets a fresh view. */
+const rows = new WeakMap<SqliteStateCollection<BoardLink>, { revision: string; rows: Map<string, BoardLink | null> }>();
+let observed: { file: string; stamp: string; revision: string } | undefined;
+function storeRevision(file: string, database?: LinkDatabaseObservation): string {
+  const stamp = database?.file === file ? database.stamp : observeLinkDatabase(file).stamp;
+  if (observed?.file === file && observed.stamp === stamp) return observed.revision;
+  const revision = `${file}:${databaseFileIdentity(file)}:${readStateCollectionRevision(file, seed.collection)}`;
+  observed = { file, stamp, revision };
+  return revision;
+}
+
+function readRow(key: string, opened = collection(false), database?: LinkDatabaseObservation): BoardLink | null {
   if (!opened) return null;
-  const revision = opened.revision();
+  const revision = storeRevision(opened.filename, database);
   let held = rows.get(opened);
   if (held?.revision !== revision) { held = { revision, rows: new Map() }; rows.set(opened, held); }
-  if (!held.rows.has(key)) held.rows.set(key, opened.get(key));
-  const row = held.rows.get(key)!;
-  return row && structuredClone(row);
+  if (!held.rows.has(key)) {
+    if (held.rows.size >= 256) held.rows.delete(held.rows.keys().next().value!);
+    held.rows.set(key, opened.get(key));
+  }
+  return held.rows.get(key)!;
 }
 
 /** Changes whenever a link row does; the linked-project cache keys on it. */
-export function boardLinksRevision(): number { return collection(false)?.revision() ?? -1; }
+export function boardLinksRevision(database?: LinkDatabaseObservation): string { return storeRevision(statePath("state.sqlite"), database); }
 
-export function remoteProjects(id: string): SharedProject[] { return readRow(`peer:${id}`)?.shared ?? []; }
+const emptyProjects: readonly SharedProject[] = Object.freeze([]);
+const emptyBoard: RemoteBoard = { store: null, projects: emptyProjects, digest: sharedDigest(emptyProjects) };
+const remoteBoards = new WeakMap<BoardLink, RemoteBoard>();
+
+export function remoteBoard(id: string, database?: LinkDatabaseObservation): RemoteBoard {
+  const row = readRow(`peer:${id}`, undefined, database);
+  if (!row) return emptyBoard;
+  const held = remoteBoards.get(row);
+  if (held) return held;
+  for (const project of row.shared) Object.freeze(project);
+  const projects = Object.freeze(row.shared);
+  const value = { store: row.store, projects, digest: sharedDigest(projects) };
+  remoteBoards.set(row, value);
+  return value;
+}
+
+export function remoteProjects(id: string): SharedProject[] {
+  const row = readRow(`peer:${id}`);
+  return row ? structuredClone(row.shared) : [];
+}
 export function remoteStore(id: string): string | null { return readRow(`peer:${id}`)?.store ?? null; }
 
 /** The board store has its own identity, separate from the install's self.json id. */
-export function ownBoardStoreId(): string {
+export function ownBoardStoreId(database?: LinkDatabaseObservation): string {
   const opened = collection(true)!;
-  const held = readRow("self", opened);
+  const held = readRow("self", opened, database);
   if (held) return held.store;
   return opened.boundedPatch(2, (tx) => {
     const current = tx.get("self");
@@ -63,15 +95,16 @@ export function ownBoardStoreId(): string {
 }
 
 /** The first exchange records the store; an identical idle exchange writes nothing. */
-export function updateRemoteProjects(id: string, list: SharedProject[], store: string): boolean {
+export function updateRemoteProjects(id: string, list: readonly SharedProject[], store: string, beforeWrite?: () => void): boolean {
   const key = `peer:${id}`;
   const current = readRow(key);
-  if (current?.store === store && JSON.stringify(current.shared) === JSON.stringify(list)) return false;
+  if (current?.store === store && (current.shared === list || JSON.stringify(current.shared) === JSON.stringify(list))) return false;
+  beforeWrite?.();
   const opened = collection(true)!;
   return opened.boundedPatch(2, (tx) => {
     const held = tx.get(key);
     if (held?.store === store && JSON.stringify(held.shared) === JSON.stringify(list)) return false;
-    tx.put({ key, store, shared: list });
+    tx.put({ key, store, shared: [...list] });
     return true;
   });
 }
@@ -88,7 +121,7 @@ export function readTaskCursor(id: string, store: string): TaskCursor | null {
   // Replay once even when both peers already advertised v3: a consumed log
   // cannot revisit a placeholder left by an older sender. Saved repaired
   // cursors make this bounded and idempotent, including across restarts.
-  return row?.cursor && row.store === store && row.titleRepair === 1 ? row.cursor : null;
+  return row?.cursor && row.store === store && row.titleRepair === 1 ? structuredClone(row.cursor) : null;
 }
 
 /** The peer's task encoding is known only after it advertises it in a reply. */
