@@ -259,6 +259,10 @@ export interface RuntimeEventSubscriber {
   closed: boolean;
 }
 
+export function hostFinished(state: HostState): boolean {
+  return state.pid === null && (state.status === "dead" || state.status === "unhosted");
+}
+
 type StateListener = (state: HostState) => void;
 type DeferredState = { state: HostState; listeners: Set<StateListener>; recipients: StateListener[] };
 
@@ -269,6 +273,7 @@ export class HostEventSync {
   private latest?: Promise<void>;
   private failed = false;
   private terminal = false;
+  private ended = false;
   private durableCursor = 0;
   private readonly batches = new Map<Promise<void>, { first: number; last: number; changes: DeferredState[] }>();
   private paused = false;
@@ -327,6 +332,7 @@ export class HostEventSync {
   }
 
   get waiting(): boolean { return !!this.latest && !this.terminal; }
+  get streamEnded(): boolean { return this.ended; }
   get inputPaused(): boolean { return this.paused; }
 
   through(seq?: number): Promise<void> | undefined {
@@ -346,8 +352,12 @@ export class HostEventSync {
   }
 
   publishState(listeners: Set<StateListener>, state: HostState, initial?: StateListener): void {
+    if (hostFinished(state)) this.ended = true;
     if (this.failed) {
-      this.publishReap(listeners, state);
+      // The one-time reap may predate a staged launch's recovery listener.
+      // Replay only to that subscriber, at the last durable cursor.
+      if (initial && this.terminal && hostFinished(state)) initial({ ...state, eventCursor: this.durableCursor });
+      else this.publishReap(listeners, state);
       return;
     }
     if (!listeners.size && state.status !== "dead" && state.status !== "unhosted") return;
@@ -372,7 +382,7 @@ export class HostEventSync {
   // Reaping is independent evidence. The registry still fences the terminal
   // checkpoint by owner and epoch. Never advance it over a failed event.
   private publishReap(listeners: Set<StateListener>, state: HostState): void {
-    if (this.terminal || state.pid !== null || (state.status !== "dead" && state.status !== "unhosted")) return;
+    if (this.terminal || !hostFinished(state)) return;
     this.terminal = true;
     for (const listener of listeners) listener({ ...state, eventCursor: this.durableCursor });
   }
@@ -410,7 +420,9 @@ export function attachRuntimeEvents(afterSeq: number, source: RuntimeEventSource
     afterSeq,
     queue: [],
     wake: null,
-    closed: false,
+    // A publisher can be awaiting the journal cursor when the host closes.
+    // Replay the durable tail, then finish without waiting for another wake.
+    closed: source.sync?.streamEnded ?? false,
   };
   source.subscribers.add(subscriber);
   const seat: Seat = { subscriber, subscribers: source.subscribers };

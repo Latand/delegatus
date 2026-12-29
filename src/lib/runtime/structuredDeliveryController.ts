@@ -74,6 +74,7 @@ import { runtimeHostKindForEngine, runtimeSettingsCapability, runtimeSteerCapabi
 import { DELIVERY_NEVER_HANDED_OVER } from "./unverifiedDeliveryReasons";
 import { MissingDeliveryTranscript, readConfirmedSendEvidence, type ConfirmationPage } from "./confirmedSend";
 import { readEvidence } from "./evidence";
+import { hostFinished } from "./hostEventWindow";
 import { normalizeViewerMcpObservation, type ViewerMcpObservation, StructuredDispatchDeferredError, StructuredSendRefusedError, type EngineHost, type HostState } from "./engineHost";
 import { StructuredDeliveryQueue, TEAMMATE_EDIT_HELD, TELEGRAM_HELD_FOR_OWNER, type StructuredDeliveryQueueTiming } from "./structuredDeliveryQueue";
 import type { MessageOrigin } from "./messageOrigin";
@@ -2461,6 +2462,7 @@ export async function bindStructuredDeliveryQueue(
     registered.cancelled = true;
     registrations.delete(key);
     hosts.delete(key);
+    permissionGuard.forget(key);
     const retry = inheritedRetries.get(key);
     if (retry !== undefined) {
       clearTimeout(retry);
@@ -2484,7 +2486,6 @@ export async function bindStructuredDeliveryQueue(
   const unregisterHost = async (key: string, host: EngineHost): Promise<void> => {
     const registered = takeRegistration(key, host);
     if (registered) {
-      permissionGuard.forget(key);
       await detachRegistration(key, registered);
     }
   };
@@ -2607,6 +2608,24 @@ export async function bindStructuredDeliveryQueue(
     if (abandoned()) return async () => {};
     if (superseded()) return await registerThroughSuccessor(item, ownsOperation, ownsStartupHost, stagedLaunchId);
     if (launchId && !ownsLaunchWriter()) throw new Error("staged launch writer changed before host registration");
+    return attachRegistration(key, item, seat, initialState, acknowledgedEventCursor, launchId, publicationConversationId);
+  };
+
+  // Keep the publication guards out of the long-lived subscription scope.
+  // A startup guard closes over every other host and the pass's snapshot.
+  const attachRegistration = (
+    key: string, item: StructuredDeliveryHost, seat: HostRegistration | null,
+    initialState: HostState, acknowledgedEventCursor: number, launchId: string | null, publicationConversationId: string | null,
+  ) => {
+    const registration: HostRegistration = seat ?? { ...item, attachment: null, cancelled: false };
+    const retire = () => {
+      if (registrations.get(key) !== registration || !takeRegistration(key, item.host)) return;
+      registration.attachment?.unsubscribe();
+      announceHostReleased(item.host);
+      // The child's stream closes after its last output. Let the pump drain it
+      // and the queued projections finish. Persistence owns the claim and any
+      // tree still holding the terminal checkpoint.
+    };
     const observable = item.host as ObservableEngineHost;
     let deliveryState = deliveryStateKey(initialState);
     let awaitingAnswer = initialState.status === "attention";
@@ -2615,6 +2634,9 @@ export async function bindStructuredDeliveryQueue(
     // A published host owns this ongoing projection work through its persisted
     // writer claim, which is checked again by each durable write.
     const unsubscribe = observable.onStateChange((state) => withoutOperationLease(() => {
+      // onStateChange can synchronously replay an already reaped host. Wait
+      // until the seat is installed, and check its identity again then.
+      if (hostFinished(state)) queueMicrotask(retire);
       const nextDeliveryState = deliveryStateKey(state);
       if (nextDeliveryState !== deliveryState) {
         registry.invalidateAccountCreditGuard();
@@ -2687,7 +2709,7 @@ export async function bindStructuredDeliveryQueue(
         }
         /* Before the journal append, which retries for as long as the runtime
            host is away: a request nobody can answer is answered now. */
-        permissionGuard.observe(key, item.host, conversationId, next.value);
+        if (!registration.cancelled) permissionGuard.observe(key, item.host, conversationId, next.value);
         const ledgerEvent = projectJournalEvent(next.value as RuntimeEvent) as typeof next.value;
         const pendingTails = next.value.kind === "turn-ended" ? projectJournalEvent.flushPendingEvents(next.value.turnId) : [];
         const projected = projectEngineHostEvent(conversationId, key, ledgerEvent);
@@ -2729,14 +2751,13 @@ export async function bindStructuredDeliveryQueue(
     /* The carried-over seat gains its attachment in place, so a concurrent
        registration of the same host sees a seat that is already filled in and
        stands down instead of installing a second subscription and pump. */
-    const registration: HostRegistration = seat
-      ?? { ...item, attachment: null, cancelled: false };
     registration.writerEpoch ??= item.writerEpoch;
     registration.mcpOwner ??= item.mcpOwner;
     registry.invalidateAccountCreditGuard();
     registration.attachment = { unsubscribe, stopEvents };
     seatRegistration(key, registration);
-    if (unpublishedLaunchHosts.get(key)?.host === item.host) unpublishedLaunchHosts.delete(key);
+    const unpublished = unpublishedLaunchHosts.get(key);
+    if (unpublished?.host === item.host) unpublished.forget();
     // File observers can wait for an invalidation. Delivery can use the
     // confirmed journal projection and registered writer immediately.
     if (launchId) invalidateStagedHostFiles(client);
@@ -2942,7 +2963,9 @@ export async function bindStructuredDeliveryQueue(
     settlementSweepTimer = null;
     for (const timer of inheritedRetries.values()) clearTimeout(timer);
     inheritedRetries.clear();
-    for (const registration of registrations.values()) {
+    for (const [key, registration] of registrations) {
+      registration.cancelled = true;
+      if (state.activeQueue === queue) permissionGuard.forget(key);
       registration.attachment?.unsubscribe();
       void registration.attachment?.stopEvents();
     }
@@ -3387,12 +3410,13 @@ export function structuredDeliveryLastError(conversationId: string): string | nu
 }
 
 type UnpublishedLaunchHost = StructuredDeliveryHost & { registry: AgentRegistry; release: () => Promise<void> };
+type PendingLaunch = UnpublishedLaunchHost & { forget(): void; finished: boolean };
 type UnpublishedLaunchRelease = { host: EngineHost; promise: Promise<boolean> };
 const unpublishedStore = process as typeof process & {
-  __llvUnpublishedLaunchHosts?: Map<string, UnpublishedLaunchHost>;
+  __llvUnpublishedLaunchHosts?: Map<string, PendingLaunch>;
   __llvUnpublishedLaunchReleases?: Map<string, UnpublishedLaunchRelease>;
 };
-const unpublishedLaunchHosts = unpublishedStore.__llvUnpublishedLaunchHosts ??= new Map<string, UnpublishedLaunchHost>();
+const unpublishedLaunchHosts = unpublishedStore.__llvUnpublishedLaunchHosts ??= new Map<string, PendingLaunch>();
 const unpublishedLaunchReleases = unpublishedStore.__llvUnpublishedLaunchReleases ??= new Map<string, UnpublishedLaunchRelease>();
 
 /** Lifecycle ownership only: an unpublished host must be releasable across
@@ -3401,8 +3425,17 @@ export function retainUnpublishedStructuredLaunchHost(item: UnpublishedLaunchHos
   const id = sessionKeyId(item.key);
   const prior = unpublishedLaunchHosts.get(id);
   if (prior && prior.host !== item.host) throw new Error("staged launch host already has a lifecycle owner");
-  unpublishedLaunchHosts.set(id, item);
-  return () => { if (unpublishedLaunchHosts.get(id) === item) unpublishedLaunchHosts.delete(id); };
+  prior?.forget();
+  const pending = { ...item, forget, finished: false };
+  function forget() {
+    unsubscribe?.();
+    if (unpublishedLaunchHosts.get(id) === pending) unpublishedLaunchHosts.delete(id);
+  }
+  const unsubscribe = item.host.onStateChange?.(state => {
+    if (hostFinished(state)) { pending.finished = true; queueMicrotask(forget); }
+  });
+  unpublishedLaunchHosts.set(id, pending);
+  return forget;
 }
 
 export async function publishStructuredDeliveryHost(
@@ -3481,10 +3514,11 @@ export async function releaseStructuredDeliveryHost(key: SessionKey, expectedHos
     try {
       await withHostStopOrigin({ path: "unpublished-host-release", operationId: id }, () => pending.release());
       await flushStructuredHostPersistence(pending.host);
+      pending.forget();
       return true;
     }
     catch (error) {
-      if (!unpublishedLaunchHosts.has(id)) unpublishedLaunchHosts.set(id, pending);
+      if (!pending.finished && !unpublishedLaunchHosts.has(id)) unpublishedLaunchHosts.set(id, pending);
       throw error;
     }
   });
