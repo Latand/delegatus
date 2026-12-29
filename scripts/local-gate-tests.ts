@@ -32,7 +32,13 @@ const normalizedOwnedIdentities = (text: string) => text
     (_whole, prefix: string, members: string) => prefix + normalizeMembers(members, scopedIdentity))
   .replace(/(owned test children survived teardown: )(.*?)(; guardian=)/g,
     (_whole, prefix: string, members: string, guardian: string) => prefix + normalizeMembers(members, /^\d+$/) + guardian);
-const diagnosticProvenance = (site: TestSite) => normalizedOwnedIdentities(site.provenance ?? "");
+function diagnosticProvenance(site: TestSite): string {
+  const evidence = normalizedOwnedIdentities(site.provenance ?? "");
+  if (site.kind !== "error" || !site.name.startsWith("<between-tests error> ")) return evidence;
+  // An insertion above a Bun stack frame moves its line on one revision.
+  // Keep the function, path, column and full message, and log the original stack.
+  return evidence.replace(/^([ \t]+at [^\r\n]+):\d+(:\d+\)?)$/gm, "$1:<line>$2");
+}
 // Keep the concrete identities in displayed evidence. A head/base comparison
 // of the same survivor failure must not depend on the different PIDs allocated
 // to those two isolated runs.

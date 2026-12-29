@@ -11,16 +11,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, expect, test } from "bun:test";
+import { setTestAccountHomes } from "@/lib/testing/accountHome.fixture";
 import { NextRequest } from "next/server";
 import { soloBrowserSession } from "@/lib/agent/operatorSession";
 
 const previousStateDir = process.env.LLV_STATE_DIR;
-const previousCodexHome = process.env.LLV_CODEX_HOME;
 const previousLockWait = process.env.LLV_PIPELINE_LOCK_WAIT_MS;
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-busy-http-"));
 process.env.LLV_STATE_DIR = path.join(sandbox, "state");
-process.env.LLV_CODEX_HOME = path.join(sandbox, "codex");
-fs.mkdirSync(path.join(process.env.LLV_CODEX_HOME, "sessions"), { recursive: true });
+const codexHome = path.join(sandbox, "codex");
+const restoreHomes = setTestAccountHomes({ codex: codexHome });
+fs.mkdirSync(path.join(codexHome, "sessions"), { recursive: true });
 // The source may be a read-only review export without Git metadata. Create
 // only this fixture's tiny repository; never initialize the checkout itself.
 const repoDir = path.join(sandbox, "repo");
@@ -72,10 +73,9 @@ function seedCallerPath(): string {
 const callerPath = seedCallerPath();
 
 afterAll(() => {
+  restoreHomes();
   if (previousStateDir === undefined) delete process.env.LLV_STATE_DIR;
   else process.env.LLV_STATE_DIR = previousStateDir;
-  if (previousCodexHome === undefined) delete process.env.LLV_CODEX_HOME;
-  else process.env.LLV_CODEX_HOME = previousCodexHome;
   if (previousLockWait === undefined) delete process.env.LLV_PIPELINE_LOCK_WAIT_MS;
   else process.env.LLV_PIPELINE_LOCK_WAIT_MS = previousLockWait;
   fs.rmSync(sandbox, { recursive: true, force: true });

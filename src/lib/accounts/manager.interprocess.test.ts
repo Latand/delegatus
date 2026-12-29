@@ -1,17 +1,16 @@
 import { seedAccountSource } from "./accountsStoreFixture";
 import { resetLegacyDocumentStoresForTests } from "@/lib/state/legacyDocumentStore";
 import { afterAll, beforeEach, expect, test } from "bun:test";
+import { setTestAccountHomes } from "@/lib/testing/accountHome.fixture";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-account-manager-process-"));
 const previousState = process.env.LLV_STATE_DIR;
-const previousCodexHome = process.env.LLV_CODEX_HOME;
-const previousClaudeHome = process.env.LLV_CLAUDE_HOME;
 process.env.LLV_STATE_DIR = path.join(sandbox, "state");
-process.env.LLV_CODEX_HOME = path.join(sandbox, "legacy-codex");
-process.env.LLV_CLAUDE_HOME = path.join(sandbox, "legacy-claude");
+const codexHome = path.join(sandbox, "legacy-codex");
+const restoreHomes = setTestAccountHomes({ codex: codexHome, claude: path.join(sandbox, "legacy-claude") });
 
 const { activeCodexAccountId, createManagedCodexAccount } = await import("./codex");
 const { activeClaudeAccountId, createManagedClaudeAccount, listClaudeAccounts } = await import("./claude");
@@ -34,12 +33,9 @@ beforeEach(() => {
 afterAll(() => {
   closeAgentRegistryForTests();
   resetLegacyDocumentStoresForTests();
+  restoreHomes();
   if (previousState === undefined) delete process.env.LLV_STATE_DIR;
   else process.env.LLV_STATE_DIR = previousState;
-  if (previousCodexHome === undefined) delete process.env.LLV_CODEX_HOME;
-  else process.env.LLV_CODEX_HOME = previousCodexHome;
-  if (previousClaudeHome === undefined) delete process.env.LLV_CLAUDE_HOME;
-  else process.env.LLV_CLAUDE_HOME = previousClaudeHome;
   fs.rmSync(sandbox, { recursive: true, force: true });
 });
 

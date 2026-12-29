@@ -13,17 +13,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, expect, spyOn, test } from "bun:test";
+import { setTestAccountHomes } from "@/lib/testing/accountHome.fixture";
 
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import type { BoardTask } from "@/lib/tasks/types";
 
 const previousStateDir = process.env.LLV_STATE_DIR;
-const previousCodexHome = process.env.LLV_CODEX_HOME;
 const previousLockWait = process.env.LLV_PIPELINE_LOCK_WAIT_MS;
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-busy-mcp-"));
 process.env.LLV_STATE_DIR = path.join(sandbox, "state");
-process.env.LLV_CODEX_HOME = path.join(sandbox, "codex");
-fs.mkdirSync(path.join(process.env.LLV_CODEX_HOME, "sessions"), { recursive: true });
+const codexHome = path.join(sandbox, "codex");
+const restoreHomes = setTestAccountHomes({ codex: codexHome });
+fs.mkdirSync(path.join(codexHome, "sessions"), { recursive: true });
 
 const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
 const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
@@ -42,10 +43,9 @@ const { productionDomainDependencies, viewerMcpBindings, viewerMcpRecoverableToo
 const { SqliteMcpReceiptStore, createMcpToolService } = await import("./server");
 
 afterAll(() => {
+  restoreHomes();
   if (previousStateDir === undefined) delete process.env.LLV_STATE_DIR;
   else process.env.LLV_STATE_DIR = previousStateDir;
-  if (previousCodexHome === undefined) delete process.env.LLV_CODEX_HOME;
-  else process.env.LLV_CODEX_HOME = previousCodexHome;
   if (previousLockWait === undefined) delete process.env.LLV_PIPELINE_LOCK_WAIT_MS;
   else process.env.LLV_PIPELINE_LOCK_WAIT_MS = previousLockWait;
   fs.rmSync(sandbox, { recursive: true, force: true });
@@ -83,12 +83,13 @@ beginOrchestratorSeatIntent({ project: busyProject, mandate: "own the board", cl
 completeOrchestratorSeatIntent({ project: busyProject, clientRequestId: "pipeline-busy-seat", conversationId: "conversation_pipeline_busy_seat", path: null });
 const receiptsPath = path.join(sandbox, "mcp-receipts.sqlite");
 const receipts = new SqliteMcpReceiptStore(receiptsPath);
-const recovery = viewerMcpRecoverableTools({ ...productionDomainDependencies,
+const domain = { ...productionDomainDependencies,
   registrySnapshot: () => agentRegistry().readOnlySnapshot(),
-  attentionAuthority: () => ({ kind: "worker", role: "builder", conversationId: caller.conversationId }),
-});
+  attentionAuthority: () => ({ kind: "worker", role: "builder", conversationId: caller.conversationId } as const),
+};
+const recovery = viewerMcpRecoverableTools(domain);
 const service = createMcpToolService(
-  viewerMcpBindings(),
+  viewerMcpBindings(undefined, undefined, domain),
   receipts,
   undefined,
   { recovery },
@@ -122,7 +123,7 @@ test("original-key recovery reconstructs a creation committed before its MCP rec
   const originalIds = pipelinesNamed("recover committed creation");
   expect(originalIds).toHaveLength(1);
   expect(receipts.lookup("create_pipeline:creation-recovery")?.stage).toBe("dispatching");
-  const restarted = createMcpToolService(viewerMcpBindings(), new SqliteMcpReceiptStore(receiptsPath), undefined, { recovery });
+  const restarted = createMcpToolService(viewerMcpBindings(undefined, undefined, domain), new SqliteMcpReceiptStore(receiptsPath), undefined, { recovery });
   const replay = await restarted.callTool("create_pipeline", { ...request, recoveryOnly: true });
   expect(replay).toMatchObject({ ok: true, replayed: true, outcome: "settled", pipelineId: originalIds[0] });
   expect(pipelinesNamed("recover committed creation")).toEqual(originalIds);

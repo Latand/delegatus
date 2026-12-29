@@ -1,4 +1,5 @@
 import { afterAll, expect, test, spyOn } from "bun:test";
+import { setTestAccountHomes } from "@/lib/testing/accountHome.fixture";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -8,16 +9,16 @@ import { NextRequest } from "next/server";
 import { soloBrowserSession } from "@/lib/agent/operatorSession";
 
 const previousStateDir = process.env.LLV_STATE_DIR;
-const previousCodexHome = process.env.LLV_CODEX_HOME;
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-route-"));
 process.env.LLV_STATE_DIR = path.join(sandbox, "state");
-process.env.LLV_CODEX_HOME = path.join(sandbox, "codex");
-const creatorPath = path.join(process.env.LLV_CODEX_HOME, "sessions", "creator.jsonl");
+const codexHome = path.join(sandbox, "codex");
+const restoreHomes = setTestAccountHomes({ codex: codexHome, codexCommandDir: path.join(sandbox, "bin") });
+const creatorPath = path.join(codexHome, "sessions", "creator.jsonl");
 fs.mkdirSync(path.dirname(creatorPath), { recursive: true });
 fs.writeFileSync(creatorPath, "{}\n");
 /* The sandbox's Codex account is signed in: a stage on an engine with nobody
    signed in is refused at start (#1876), and these cases start pipelines. */
-fs.writeFileSync(path.join(process.env.LLV_CODEX_HOME, "auth.json"), "{}\n");
+fs.writeFileSync(path.join(codexHome, "auth.json"), "{}\n");
 const { GET, POST } = await import("./route");
 const { agentRegistry } = await import("@/lib/agent/registry");
 const { registerPipelineTick } = await import("@/lib/pipelines/controllerSignal");
@@ -57,10 +58,9 @@ test("pipeline responses preserve full JSON and serialize only rows requested by
 });
 
 afterAll(() => {
+  restoreHomes();
   if (previousStateDir === undefined) delete process.env.LLV_STATE_DIR;
   else process.env.LLV_STATE_DIR = previousStateDir;
-  if (previousCodexHome === undefined) delete process.env.LLV_CODEX_HOME;
-  else process.env.LLV_CODEX_HOME = previousCodexHome;
   fs.rmSync(sandbox, { recursive: true, force: true });
 });
 

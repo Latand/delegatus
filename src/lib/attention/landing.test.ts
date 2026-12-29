@@ -1,4 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
+import { setTestAccountHomes } from "@/lib/testing/accountHome.fixture";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -26,12 +27,12 @@ import path from "node:path";
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-attention-landing-"));
 const previousStateDir = process.env.LLV_STATE_DIR;
-const previousCodexHome = process.env.LLV_CODEX_HOME;
 process.env.LLV_STATE_DIR = sandbox;
-process.env.LLV_CODEX_HOME = path.join(sandbox, "codex");
-fs.mkdirSync(process.env.LLV_CODEX_HOME, { recursive: true });
+const codexHome = path.join(sandbox, "codex");
+const restoreHomes = setTestAccountHomes({ codex: codexHome, codexCommandDir: path.join(sandbox, "bin") });
+fs.mkdirSync(codexHome, { recursive: true });
 // Admission requires a signed-in account; the fixture never launches its CLI.
-fs.writeFileSync(path.join(process.env.LLV_CODEX_HOME, "auth.json"), "{}\n");
+fs.writeFileSync(path.join(codexHome, "auth.json"), "{}\n");
 
 const PROJECT = "repo-fixture";
 const DEVICE = "device-desktop";
@@ -40,6 +41,9 @@ const NOW = 1_800_000_000;
 const REPO = path.join(sandbox, PROJECT);
 fs.mkdirSync(REPO, { recursive: true });
 execFileSync("git", ["init", "-q", "--initial-branch=main", REPO], { stdio: "ignore" });
+execFileSync("git", ["-C", REPO, "-c", "user.name=Fixture", "-c", "user.email=fixture.invalid",
+  "commit", "-q", "--allow-empty", "-m", "Seed fixture"]);
+execFileSync("git", ["-C", REPO, "remote", "add", "origin", "https://example.invalid/project.git"]);
 
 const { allCards, cardAnchors, conversationOwners, kanbanFocusIndex } = await import("@/components/kanban/kanbanFocus");
 const { buildKanbanModel } = await import("@/components/kanban/kanbanModel");
@@ -63,8 +67,7 @@ type FocusTarget = import("./types").FocusTarget;
 type FilesData = import("@/hooks/useFiles").FilesData;
 
 afterAll(() => {
-  if (previousCodexHome === undefined) delete process.env.LLV_CODEX_HOME;
-  else process.env.LLV_CODEX_HOME = previousCodexHome;
+  restoreHomes();
   if (previousStateDir === undefined) delete process.env.LLV_STATE_DIR;
   else process.env.LLV_STATE_DIR = previousStateDir;
   fs.rmSync(sandbox, { recursive: true, force: true });

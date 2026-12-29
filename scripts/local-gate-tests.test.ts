@@ -650,6 +650,39 @@ test("report errors are retained; incomplete reports and unidentifiable errors a
   expect(() => parseReport(xml, " 1 error\n", "f.test.ts", "/checkout")).toThrow();
 });
 
+function betweenTestsReport(root: string, diagnostics: string[]): TestRun {
+  const file = "example.test.ts";
+  const xml = '<testsuites tests="1" failures="0"><testcase file="example.test.ts" name="passing" /></testsuites>';
+  const output = diagnostics.map(body => `# Unhandled error between tests\n----------------\n${body}\n----------------\n`).join("")
+    + ` ${diagnostics.length} errors\n`;
+  return { ...parseReport(xml, output, file, root), completed: [file], elapsedMs: 0 };
+}
+
+const originalDiagnostic = "error: ledger unreadable\n      at <anonymous> (/base/read.ts:12:56)\n      at /base/caller.ts:7:2";
+const movedDiagnostic = "error: ledger unreadable\n      at <anonymous> (/head/read.ts:21:56)\n      at /head/caller.ts:10:2";
+
+test("between-tests line movement preserves the match and the reported locations", () => {
+  const base = betweenTestsReport("/base", [originalDiagnostic]);
+  const head = betweenTestsReport("/head", [movedDiagnostic]);
+  expect(compareTests(base, head)).toEqual({ introduced: [], preexisting: head.failures, fixed: [], absent: [] });
+  expect(base.failures[0]!.provenance).toContain("read.ts:12:56");
+  expect(head.failures[0]!.provenance).toContain("read.ts:21:56");
+});
+
+test.each([
+  ["message", movedDiagnostic.replace("unreadable", "missing")],
+  ["function", movedDiagnostic.replace("<anonymous>", "otherReader")],
+  ["file", movedDiagnostic.replace("read.ts", "write.ts")],
+  ["column", movedDiagnostic.replace(":56)", ":57)")],
+  ["count", movedDiagnostic],
+] as const)("between-tests line movement leaves a new failure for a changed %s", (change, extra) => {
+  const base = betweenTestsReport("/base", change === "count" ? [originalDiagnostic] : [originalDiagnostic, originalDiagnostic]);
+  const head = betweenTestsReport("/head", [movedDiagnostic, extra]);
+  expect(compareTests(base, head)).toEqual({
+    introduced: [head.failures[1]], preexisting: [head.failures[0]], fixed: base.failures.slice(1), absent: [],
+  });
+});
+
 test("diagnostic identity includes normalized throw-site provenance and file selection", () => {
   const report = (checkout: string, throwSite: string, filtered = false) => parseReport(
     '<testsuites tests="1" failures="0"><testcase file="f.test.ts" name="passing" /></testsuites>',
@@ -818,6 +851,7 @@ test("controller restart and isolated launch cases share a nested runner reserva
     "fencedMessage", "launchLease", "rolePrivacyEffects", "rolePrivacyEffects.part2", "rolePrivacyEffects.part3",
     "claudeLimit", "recovery", "rolePrivacy", "routing", "spawnSilence", "terminalBudget"]
     .map(name => `src/lib/pipelines/engine.${name}.test.ts`);
+  files.push("src/lib/pipelines/unconfirmedHosts.test.ts");
   expect(comparisonFileWorkers(files, 4)).toBe(1);
   const mixed = [...files, "src/lib/pipelines/engine.providerSignals.test.ts"];
   expect(comparisonFileWorkers(mixed, 4)).toBe(2);
