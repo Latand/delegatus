@@ -3,7 +3,8 @@ import { LaneReadNotice } from "@/components/kanban/FullRecordReader";
 import { AgentMemoryCapNote } from "@/components/AgentMemoryCapNote";
 
 import { Check, ChevronLeft, ChevronRight, Loader2, SlidersHorizontal } from "lucide-react";
-import { useState } from "react";
+import { browserPipelinePorts } from "@/components/kanban/pipelinePorts";
+import { useLayoutEffect, useRef, useState } from "react";
 
 import { RuntimeControlsView, type RuntimeApplyState, type RuntimeDraft } from "@/components/AgentRuntimeControls";
 import { effortTierLabel } from "@/components/builderCopy";
@@ -120,7 +121,17 @@ export function StagePlaceholderPane({ slot, interactive, flow = false }: { slot
   const [roleParams, setRoleParams] = useState<Record<string, string | number>>(stage.role?.params ?? {});
   /* The operator edits only the ADDITIONAL prompt — the {{task}}/{{prev.output}}
      wiring is automatic plumbing the card explains in plain words (issue #221 §5). */
-  const [extraPrompt, setExtraPrompt] = useState(() => stagePromptExtra(stage.prompt));
+  const target = JSON.stringify([pipeline.id, stage.id]);
+  const promptRead = !pipeline.omitted;
+  const prompt = stage.prompt;
+  const [draftPrompt, setDraftPrompt] = useState<{ target: string; revision?: string; base: string; text: string } | null>(null);
+  const edit = draftPrompt?.target === target ? draftPrompt : null;
+  const extraPrompt = edit?.text ?? (promptRead ? stagePromptExtra(prompt) : "");
+  const echoed = promptRead && edit && edit.base !== prompt && edit.text.trim() === stagePromptExtra(prompt);
+  if (echoed) setDraftPrompt(null);
+  const conflict = promptRead && edit && !echoed && (edit.base !== prompt || edit.revision !== pipeline.boardRevision);
+  const pending = useRef<typeof edit>(null);
+  useLayoutEffect(() => () => { pending.current = null; }, [target, promptRead, prompt, pipeline.boardRevision]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
@@ -144,13 +155,6 @@ export function StagePlaceholderPane({ slot, interactive, flow = false }: { slot
     setRoleId(stage.role?.roleId ?? "");
     setRoleParams(stage.role?.params ?? {});
   }
-  const [seenPrompt, setSeenPrompt] = useState(stage.prompt);
-  if (seenPrompt !== stage.prompt) {
-    const previous = stagePromptExtra(seenPrompt);
-    setSeenPrompt(stage.prompt);
-    setExtraPrompt((current) => (current === previous ? stagePromptExtra(stage.prompt) : current));
-  }
-
   /* A configuration save is drawn at once on every surface through the
      pipeline overlay, with no control lock; a refusal takes the overlay back,
      which re-seeds the controls above from the stored stage (audit B11). */
@@ -213,12 +217,35 @@ export function StagePlaceholderPane({ slot, interactive, flow = false }: { slot
     const params = sanitizeParams(next);
     void save({ role: { roleId: roleId as PipelineRoleId, ...(Object.keys(params).length ? { params } : {}) } });
   };
-  const promptDirty = extraPrompt.trim() !== stagePromptExtra(stage.prompt);
-  const savePrompt = () => {
-    if (!promptDirty) return;
-    const typed = extraPrompt;
-    /* A refused prompt keeps the words that were typed, beside the reason. */
-    void save({ prompt: buildStagePrompt(stage.prompt, typed, slot.index) }).then((fail) => { if (fail) setExtraPrompt(typed); });
+  const promptDirty = promptRead && extraPrompt.trim() !== stagePromptExtra(prompt);
+  const savePrompt = async () => {
+    if (!editable || busy || !edit || !promptDirty || conflict || pending.current) return;
+    pending.current = edit;
+    setError(null);
+    setSaved(false);
+    // Compare the draft's original wiring and words before taking a digest.
+    // The engine compares that digest again under the write lock.
+    const read = await browserPipelinePorts.read(pipeline.id);
+    if (pending.current !== edit) return;
+    const current = read?.pipeline.stages.find(row => row.id === stage.id);
+    const digest = read?.stageDigests[stage.id];
+    if (!read || read.pipeline.id !== pipeline.id || !current || !digest) {
+      setError(t("kanban.draft.failedRead"));
+    } else if (current.prompt !== edit.base || (edit.revision && read.revision !== edit.revision)) {
+      setError(t("kanban.draft.changed", { theirs: stagePromptExtra(current.prompt) }));
+      browserPipelinePorts.refresh();
+    } else {
+      const fail = await patchPipeline(pipeline.id, "override-stage", {
+        stageId: stage.id, expectedStageDigest: digest, prompt: buildStagePrompt(edit.base, edit.text, slot.index),
+      });
+      if (pending.current !== edit) return;
+      if (fail) setError(fail);
+      else {
+        setDraftPrompt(value => value === edit ? null : value);
+        setSaved(true);
+      }
+    }
+    pending.current = null;
   };
   /* Removing this stage must keep the chain startable: a removal that would
      orphan a review loop is disabled (same guard as the builder panel). */
@@ -451,10 +478,10 @@ export function StagePlaceholderPane({ slot, interactive, flow = false }: { slot
           {/* The wiring is automatic — say so in plain words instead of exposing
               {{task}}/{{prev.output}} plumbing (issue #221 §5). A review loop
               already explains itself in the pane body. */}
-          {!review ? (
+          {!review && promptRead ? (
             <span className="text-caption font-semibold text-secondary">
               {t(
-                slot.index > 0 && stageReceivesPrevOutput(stage.prompt)
+                slot.index > 0 && stageReceivesPrevOutput(prompt)
                   ? "pipelineSlot.wiringPrev"
                   : "pipelineSlot.wiringTask",
               )}
@@ -466,13 +493,17 @@ export function StagePlaceholderPane({ slot, interactive, flow = false }: { slot
           <textarea
             id={`slot-prompt-${slot.key}`}
             value={extraPrompt}
-            disabled={!editable || busy}
-            onChange={(event) => setExtraPrompt(event.target.value)}
+            disabled={!editable || busy || !promptRead}
+            onChange={(event) => {
+              const text = event.target.value;
+              setDraftPrompt(text === stagePromptExtra(prompt) ? null : { target, revision: edit ? edit.revision : pipeline.boardRevision, base: edit?.base ?? prompt, text });
+            }}
             onBlur={savePrompt}
-            placeholder={t("pipelineSlot.noPrompt")}
+            placeholder={t(promptRead ? "pipelineSlot.noPrompt" : "common.loadingCap")}
             className="min-h-[52px] w-full resize-y rounded-control border border-border bg-canvas px-2 py-1.5 text-ui text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60"
           />
-          {promptDirty ? (
+          {conflict ? <p role="alert" className="text-label text-danger">{t("kanban.draft.changed", { theirs: stagePromptExtra(prompt) })}</p> : null}
+          {promptDirty && !conflict ? (
             <div className="flex items-center justify-end">
               <button
                 type="submit"

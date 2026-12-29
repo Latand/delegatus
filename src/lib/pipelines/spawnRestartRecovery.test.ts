@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "stage-spawn-restart-"));
+process.env.LLV_CODEX_HOME = path.join(process.env.LLV_STATE_DIR, "codex");
 const { AgentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
 const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
 const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
@@ -32,6 +33,10 @@ const HEAD = "a".repeat(40);
 async function fixture(unstaged = false, admissionRestarts = 0, sqliteMode: "off" | "sqlite" = "off", privacyConflict = false) {
   savePipelines([]);
   const root = fs.mkdtempSync(path.join(process.env.LLV_STATE_DIR!, "launch-"));
+  // The missing-file check accepts only a native transcript root. Keep the
+  // simulated account inside this test's isolated session inventory.
+  const transcriptRoot = privacyConflict ? path.join(process.env.LLV_CODEX_HOME!, "sessions", path.basename(root)) : root;
+  if (privacyConflict) fs.mkdirSync(transcriptRoot, { recursive: true });
   const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode });
   setAgentRegistryForTests(registry);
   let clock = Date.parse("2026-10-19T12:00:00Z");
@@ -94,12 +99,12 @@ async function fixture(unstaged = false, admissionRestarts = 0, sqliteMode: "off
         }));
         return { launchId, conversationId: begun.receipt.conversationId, sessionId: null, transcript: null, paneId: null };
       }
-      artifactPath = path.join(root, `${starts + 1}.jsonl`);
+      artifactPath = path.join(transcriptRoot, `${starts + 1}.jsonl`);
       const threadId = randomUUID();
       const response = await spawnStructuredConversation({ engine: "codex", receipt: begun.receipt, registry, client, prompt: input.prompt,
         preparePrompt: privacyConflict ? async () => "Build with [learned rule]" : preparePrompt,
         spec: { engine: "codex", command: "codex", cwd: root, windowName: "fixture", launchProfile: profile },
-        account: { engine: "codex", accountId: "account-a", kind: "managed", home: root, transcriptRoot: root, env: { NODE_ENV: "test" } },
+        account: { engine: "codex", accountId: "account-a", kind: "managed", home: privacyConflict ? process.env.LLV_CODEX_HOME! : root, transcriptRoot, env: { NODE_ENV: "test" } },
       }, {
         now: () => clock,
         sleep: async ms => { clock += ms; },

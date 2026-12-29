@@ -41,6 +41,18 @@ const merge = (state: "blocked" | "merged" | "checking") => ({
 const classify = (row: BoardTask, lanes: Pipeline[] = [], dependencies: BoardTask[] = [], live = false, liveAssignments: ReadonlySet<string> = new Set()) =>
   waitingRoute(row, waitingRouteIndex([row, ...dependencies], lanes, liveAssignments), NOW, live);
 
+test.each([...TASK_HOLD_KINDS])("Waiting advice for %s names a field the hold can store", kind => {
+  const route = classify(task("waiting", kind, { note: "" }));
+  if (!route || !("action" in route)) throw new Error("Missing Waiting advice");
+  const fields = route.action.match(/hold\.(?:ref|until)\b/g);
+  if (kind === "limit" || kind === "postponed") expect(fields).toEqual(["hold.until"]);
+  else if (["operator", "task", "pr", "issue", "external"].includes(kind)) expect(fields).toEqual(["hold.ref"]);
+  else {
+    expect(route.action).toContain("switch to postponed for hold.until");
+    expect(route.action).toContain("task with the prerequisite task ID in hold.ref");
+  }
+});
+
 test.each([...TASK_HOLD_KINDS])("routes %s across lane states", kind => {
   const row = task("waiting", kind);
   const base = kind === "operator" ? { owner: "operator", rule: "operator-hold" } :

@@ -56,7 +56,7 @@ export function UnconfirmedDot({ failed = false }: { failed?: boolean }) {
  * that has no such row (`UnconfirmedMessageRows`). The composer's counter
  * opens the oldest one's menu through `requestMessageMenu`.
  */
-export function MessageDeliveryMenu({ scope, messageKey, text, at = null, dot, tone, state, label, words = label, detail, technical, actions, indicatorAttrs }: {
+export function MessageDeliveryMenu({ scope, messageKey, text, at = null, dot, tone, state, label, words = label, detail, technical, actions, inlineRetry, indicatorAttrs }: {
   /** The conversation the menu request is filed under (the composer's card). */
   scope?: string;
   messageKey: string;
@@ -74,6 +74,7 @@ export function MessageDeliveryMenu({ scope, messageKey, text, at = null, dot, t
   /** The runtime's own sentence, shown only when asked for. */
   technical?: string;
   actions: readonly MessageMenuAction[];
+  inlineRetry?: boolean;
   indicatorAttrs?: Record<`data-${string}`, string | undefined>;
 }) {
   const { t, locale } = useLocale();
@@ -85,6 +86,7 @@ export function MessageDeliveryMenu({ scope, messageKey, text, at = null, dot, t
   const [open, setOpen] = useState(false);
   const [explained, setExplained] = useState(false);
   const close = useCallback(() => { setOpen(false); setExplained(false); }, []);
+  const retry = inlineRetry && actions.find(action => action.id === "retry");
   const entries: MessageMenuAction[] = [...actions,
     { id: "copy", label: t("common.copy"), icon: Copy, attrs: { "data-message-copy": messageKey }, onSelect: () => { void copyText(text); } }];
 
@@ -166,6 +168,11 @@ export function MessageDeliveryMenu({ scope, messageKey, text, at = null, dot, t
           <span className={tone === "danger" ? "text-danger" : tone === "warning" ? "text-warning" : ""}>{words}</span>
         </span>
       </button>
+      {retry && <span className="ml-3 inline-flex items-center">
+        <button type="button" data-send-again={messageKey} disabled={retry.disabled || retry.busy}
+          className="min-h-11 whitespace-nowrap text-label font-medium text-accent underline underline-offset-2 disabled:opacity-50 sm:min-h-7"
+          onClick={retry.onSelect}>{retry.label}</button>
+      </span>}
       <span role="status" className="sr-only"><strong data-outbox-status>{label}</strong>
         {detail && <span data-delivery-evidence> · {detail}</span>}</span>
       {phone ? (open ? createPortal(

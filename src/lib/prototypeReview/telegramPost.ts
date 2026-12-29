@@ -15,6 +15,7 @@ import { readProjectCatalog } from "@/lib/scanner/projectCatalogStore";
 import crypto from "node:crypto";
 import sharp from "sharp";
 import { taskFeedSource } from "@/lib/tasks/store";
+import type { BoardTask } from "@/lib/tasks/types";
 import { telegramBotService, TelegramBotError, type TelegramRichMessage } from "@/lib/telegram/bot/service";
 import { isTelegramDestinationConfigurationReason, telegramPostFailureDetail } from "./telegramPostFailure";
 import { isTelegramBotError } from "@/lib/telegram/bot/http";
@@ -26,25 +27,16 @@ import { withFileTransaction } from "@/lib/state/fileTransaction";
 import type { OwnerDestinationFailure } from "@/lib/externalRelay/ownerDestination";
 import type { CloneSendLimits } from "@/lib/externalRelay/cloneMethods";
 import type { PrototypeTelegramPost } from "./types";
-import { backgroundPublicOrigin } from "@/lib/links/self";
-import { publicEntry } from "@/lib/links/publicEntry";
+import { formPublicationReference, revisionUrl } from "@/lib/forge/publicationReference";
 import { prototypeCopyLine, prototypeReference } from "./telegramAnswer";
 import type { PrototypeFrame, PrototypeReviewRound } from "./types";
+import { prototypeTelegramLink } from "./telegramLink";
 
 const inline = (text: string) => text.replace(/\s+/g, " ").replace(/([\\`*_{}\[\]()#+.!|<>~-])/g, "\\$1");
 const escapeText = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const attribute = (text: string) => escapeText(text).replace(/"/g, "&quot;");
 export interface PrototypeSlide { id: string; variantNumber: number; caption: string; blob: Blob }
 
-export function prototypeTelegramLink(round: PrototypeReviewRound): string {
-  // Telegram opens it on the owner's phone: the public origin when one is
-  // configured or saved; a local install keeps its own entry.
-  const url = new URL(backgroundPublicOrigin() ?? `http://localhost:${publicEntry().port}`);
-  if (round.taskId) url.searchParams.set("prototypeTask", round.taskId);
-  url.searchParams.set("prototypeReview", round.id);
-  url.searchParams.set("project", round.project);
-  return url.href;
-}
 // Bound the serialized Markdown as well as Telegram's parsed text.
 const RICH_TEXT_MAX_BYTES = 32_000;
 
@@ -111,7 +103,22 @@ function reviewProjectName(project: string, deny: PublicDenyList): string {
   return isOpaqueProjectKey(label) || reviewText(label, deny) !== label ? "Проєкт без назви" : shorten(label, 120);
 }
 
-function reviewCopy(round: PrototypeReviewRound, slides: readonly PrototypeSlide[], taskTitle: string) {
+type PostSubject = NonNullable<PrototypeTelegramPost["subject"]> | null;
+
+/** What the form is about, for the owner's private chat: its pull request and
+ * the revision a review judged. Without a pull request the form's own page,
+ * which every rendering already links, is the reference. */
+function subjectLines(reference: PostSubject): { markdown: string[]; plain: string[] } {
+  if (!reference?.pr) return reference?.revision
+    ? { markdown: [`Перевірена версія: \`${reference.revision.slice(0, 12)}\``, ""], plain: [`Перевірена версія: ${reference.revision.slice(0, 12)}`, ""] }
+    : { markdown: [], plain: [] };
+  const { number, url } = reference.pr;
+  const revision = revisionUrl(reference);
+  return { markdown: [`[${inline(`PR #${number}`)}](<${url}>)${revision ? ` · [перевірена версія](<${revision}>)` : ""}`, ""],
+    plain: [`PR #${number}: ${url}`, ...(revision ? [`Перевірена версія: ${revision}`] : []), ""] };
+}
+
+function reviewCopy(round: PrototypeReviewRound, slides: readonly PrototypeSlide[], taskTitle: string, reference: PostSubject = null) {
   const deny = reviewTextDenyList();
   const clean = (value: string) => reviewText(value, deny);
   return {
@@ -123,6 +130,7 @@ function reviewCopy(round: PrototypeReviewRound, slides: readonly PrototypeSlide
     slides: slides.map(s => ({ ...s, caption: clean(s.caption) })),
     taskTitle: shorten(clean(taskTitle.split("\n")[0]!), 200),
     projectName: reviewProjectName(round.project, deny),
+    subject: subjectLines(reference),
   };
 }
 type ReviewCopy = ReturnType<typeof reviewCopy>;
@@ -155,8 +163,9 @@ function renderCompact(copy: ReviewCopy, shortenOptions: boolean, sample = false
 }
 
 /** A definitive Telegram limit refusal uses this smaller rich carousel. */
-export function renderPrototypeTelegramSummary(round: PrototypeReviewRound, slides: readonly PrototypeSlide[], taskTitle = ""): TelegramRichMessage {
-  return renderCompact(reviewCopy(round, slides, taskTitle), true);
+export function renderPrototypeTelegramSummary(round: PrototypeReviewRound, slides: readonly PrototypeSlide[], taskTitle = "",
+  reference: PostSubject = null): TelegramRichMessage {
+  return renderCompact(reviewCopy(round, slides, taskTitle, reference), true);
 }
 
 /** First valid frame of each variant gets priority when the round exceeds 50. */
@@ -200,8 +209,9 @@ async function frameBlob(root: string, reviewId: string, frame: PrototypeFrame):
   } catch { return null; /* Missing, retired or invalid media still leaves the questions usable. */ }
 }
 
-export function renderPrototypeTelegram(round: PrototypeReviewRound, slides: readonly PrototypeSlide[], taskTitle = "", sample = false): TelegramRichMessage {
-  return renderBounded(reviewCopy(round, slides, taskTitle), sample);
+export function renderPrototypeTelegram(round: PrototypeReviewRound, slides: readonly PrototypeSlide[], taskTitle = "", sample = false,
+  reference: PostSubject = null): TelegramRichMessage {
+  return renderBounded(reviewCopy(round, slides, taskTitle, reference), sample);
 }
 
 function renderBounded(copy: ReviewCopy, sample = false, includeLink = true): TelegramRichMessage {
@@ -298,12 +308,12 @@ function renderRelaySlides(round: PrototypeReviewRound, slides: PrototypeSlide[]
     images: slides.map(({ id, blob }) => ({ id, blob })) };
 }
 
-function renderReview({ round, slides, taskTitle, projectName }: ReviewCopy, compact: boolean, sample = false, includeLink = true): TelegramRichMessage {
+function renderReview({ round, slides, taskTitle, projectName, subject }: ReviewCopy, compact: boolean, sample = false, includeLink = true): TelegramRichMessage {
   const title = `${sample ? "Зразок · " : ""}${round.variants.length ? "Прототип" : "Форма рішення"} · ${round.title}`;
   const reference = prototypeReference(round);
-  const lines = [`# 🧪 ${inline(title)}`, reference, `<p>Проєкт: <b>${escapeText(projectName)}</b></p>`, "",
+  const lines = [`# 🧪 ${inline(title)}`, reference, `<p>Проєкт: <b>${escapeText(projectName)}</b></p>`, "", ...subject.markdown,
     ...(taskTitle ? [`${inline(taskTitle)}`, ""] : [])];
-  const plain = [`🧪 ${title}`, reference, `Проєкт: ${projectName}`, "", ...(taskTitle ? [taskTitle, ""] : [])];
+  const plain = [`🧪 ${title}`, reference, `Проєкт: ${projectName}`, "", ...subject.plain, ...(taskTitle ? [taskTitle, ""] : [])];
   if (sample) {
     const notice = "Це зразок нового повідомлення для перегляду на телефоні.";
     lines.push(notice, "");
@@ -363,6 +373,15 @@ function renderReview({ round, slides, taskTitle, projectName }: ReviewCopy, com
   return { markdown: lines.join("\n"), plainText: plain.join("\n"), images: slides.map(({ id, blob }) => ({ id, blob })) };
 }
 
+/** A form whose reference cannot be read still goes out with its own page. */
+async function formSubject(round: PrototypeReviewRound, task: BoardTask | null): Promise<PostSubject> {
+  try {
+    const { pr, revision } = await withPrototypeState(() => formPublicationReference(round, task));
+    return { pr, revision };
+  }
+  catch { console.warn("prototype Telegram reference unavailable"); return null; }
+}
+
 export async function postPrototypeReviewToTelegram(round: PrototypeReviewRound, key = round.id): Promise<PrototypeTelegramPost | undefined> {
   return withViewerOperation("prototype.telegram", () => postRound(round, key));
 }
@@ -381,12 +400,18 @@ async function postRound(round: PrototypeReviewRound, requestedKey: string): Pro
     if (current.telegramPost?.key === key && current.telegramPost.state !== "pending"
       && !(current.telegramPost.state === "failed" && current.telegramPost.reason === "rate_limited")) return current.telegramPost;
     const priorReceiptMayBeUnresolved = !(current.telegramPost?.state === "failed" && current.telegramPost.reason === "rate_limited");
+    // The journal holds a retried key to its first message, and a pull request
+    // or a review can appear in between. A refused post without a stored
+    // subject was written before subjects existed and named nothing.
+    const earlier = current.telegramPost?.key === key ? current.telegramPost : undefined;
+    let subject = earlier?.subject === undefined && earlier?.state === "failed" ? null : earlier?.subject;
     const record = async (state: PrototypeTelegramPost["state"], reason?: string, destinationDetail?: PrototypeTelegramPost["destinationDetail"], reasonDetail?: string) => {
       const reconcileClientRequestId = current.telegramPost?.reconcileClientRequestId
         ?? (priorReceiptMayBeUnresolved && current.telegramPost?.key !== key ? current.telegramPost?.key : undefined);
       const needsFailureId = (state === "failed" || state === "uncertain") && !isTelegramDestinationConfigurationReason(reason);
       const post: PrototypeTelegramPost = { key, state, at: new Date().toISOString(),
         ...(reconcileClientRequestId ? { reconcileClientRequestId } : {}), ...(reason ? { reason } : {}),
+        ...(subject !== undefined && (state === "pending" || state === "failed" && reason === "rate_limited") ? { subject } : {}),
         ...(needsFailureId ? { failureId: crypto.randomUUID() } : {}),
         ...(destinationDetail ? { destinationDetail } : {}), ...(reasonDetail ? { reasonDetail } : {}) };
       await withPrototypeState(() => mutatePrototypeRound(round.taskId, round.id, held => { held.telegramPost = post; }));
@@ -395,8 +420,13 @@ async function postRound(round: PrototypeReviewRound, requestedKey: string): Pro
     await record("pending");
     try {
       const task = await withPrototypeState(() => round.taskId === null ? undefined : taskFeedSource()?.get(round.taskId));
+      if (subject === undefined) {
+        subject = await formSubject(current, task ?? null);
+        // Stored before the send, so a stopped process resumes the same message.
+        await record("pending");
+      }
       const slides = await prototypeSlides(current);
-      const copy = reviewCopy(current, slides, task?.text ?? "");
+      const copy = reviewCopy(current, slides, task?.text ?? "", subject);
       const fallback = renderBounded({ ...copy, slides: [] });
       let unavailable: OwnerDestinationFailure | undefined;
       const result = await telegramBotService().sendOwnerReview({ clientRequestId: key, publicationKind: "form",

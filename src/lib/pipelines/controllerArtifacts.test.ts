@@ -129,8 +129,9 @@ test.each([
   { name: "git-error", code: 128, stderr: "fatal: corrupt Git index", cause: "exit code 128: fatal: corrupt Git index" },
   { name: "output-limit", code: null, stderr: "command output exceeded its byte limit", cause: "command output exceeded its byte limit" },
   { name: "cancelled", code: null, stderr: "command cancelled", cause: "command cancelled" },
+  { name: "missing-git-bun", code: null, stderr: 'Executable not found in $PATH: "git"', cause: "Install Git before starting the agent" },
   { name: "missing-git", code: null, stderr: "spawn git ENOENT", cause: "spawn git ENOENT" },
-])("artifact inspection immediately refuses $name with the original diagnostic", async ({ name, code, stderr, cause }) => {
+])("artifact inspection immediately refuses $name with a specific diagnostic", async ({ name, code, stderr, cause }) => {
   const { repo } = repository(`permanent-${name}`);
   const timing = clock();
   let probes = 0;

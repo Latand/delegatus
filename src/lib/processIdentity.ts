@@ -89,6 +89,15 @@ export function bootEpochProvesExit(previous: string | null | undefined, current
   return true;
 }
 
+/** Whether the running Linux kernel booted after a recorded time. The kernel
+    reports its own boot time even where a container masks the boot ID. */
+export function kernelBootedAfter(recordedAt: string | undefined): boolean {
+  try {
+    const seconds = /^btime (\d+)$/m.exec(fs.readFileSync("/proc/stat", "utf8"))?.[1];
+    return !!recordedAt && !!seconds && Date.parse(recordedAt) < Number(seconds) * 1_000;
+  } catch { return false; }
+}
+
 const defaultProbe: ProcessIdentityProbe = {
   pidAlive: (pid) => procBackend.pidAlive(pid),
   processIdentity: (pid) => procBackend.processIdentity(pid),
@@ -153,6 +162,20 @@ export function processIdentityMayRun(
 ): boolean {
   if (processIdentityStatus(identity, probe) === "dead") return false;
   return !probe.processExited?.(identity.pid);
+}
+
+/** `processIdentityMayRun` for a caller that replaces the recorded process.
+    A pid read here says nothing about one recorded in another PID namespace:
+    a missing or reused local pid proves an exit only inside the domain that
+    recorded it, or after a proven reboot. */
+export function recordedProcessMayRun(
+  identity: Readonly<ProcessIdentity>,
+  probe: ProcessIdentityProbe = defaultProbe,
+): boolean {
+  const current = probe.bootEpoch();
+  if (!identity.bootEpoch || !current) return true;
+  if (identity.bootEpoch !== current) return !bootEpochProvesExit(identity.bootEpoch, current);
+  return processIdentityMayRun(identity, probe);
 }
 
 export function processIdentityProvenDead(

@@ -2,7 +2,7 @@
 
 import { GLOBAL_RUNTIME_GATES } from "@/hooks/runtimeSubscriptions";
 import { Cloud, ScrollText } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 
 import { taskRelationsByPath } from "@/components/tasks/taskRelations";
 import { accountIdFromPath } from "@/lib/accounts/badge";
@@ -29,7 +29,7 @@ import { DraftAgentPane } from "@/components/DraftAgentPane";
 import { dropLegacyWorkflowDrafts } from "@/components/workflows/workflowModel";
 import { RoundDeck } from "@/components/flows/RoundDeck";
 import { useServerReach } from "@/hooks/serverReach";
-import { BoardRowsSkeleton } from "../skeletons";
+import { BoardRowsSkeleton, FeedSkeleton } from "../skeletons";
 import { MIN_TRANSCRIPT_SHARE } from "./chatBudget";
 import { ChatEngineMark } from "./chatEngineMark";
 import { paneState, type PaneState } from "@/components/paneState";
@@ -38,7 +38,7 @@ import { draftWorkingDirectory } from "@/components/projectModel";
 import { cleanTitle, engineBadge, effortTitle, conversationModelLabel } from "@/components/utils";
 
 import { compactPipelineLayoutFlows } from "@/components/pipelines/pipelineModel";
-import { conversationIdentity } from "@/lib/accounts/identity";
+import { conversationIdentity, isLaunchPlaceholder } from "@/lib/accounts/identity";
 import { useFavorites } from "@/components/favorites/FavoritesContext";
 import { useOrchestratorSeat } from "@/components/orchestrator/useOrchestratorSeat";
 import { resolveSeatFile, seatLivenessOf } from "@/components/orchestrator/seatState";
@@ -57,7 +57,7 @@ import { WakeupChip, wakeupChipKey } from "@/components/WakeupChip";
 
 import { MobileBarTitle, MobileShell, ReachLine, useMobileShellChrome, type MobileShellHost, type SheetRenderer } from "./MobileShell";
 import { ConversationRoleScope, RoleAvatar } from "../brand/RoleAvatar";
-import { MobileBackgroundSheet, MobilePinnedSheet } from "./MobileChromeSheets";
+import { MobileBackgroundSheet, MobileFirstRequestSheet, MobilePinnedSheet } from "./MobileChromeSheets";
 import { DecisionStripLine, useOpenDecisionCount } from "@/components/decisions/DecisionColumn";
 import { openOperatorDecisions } from "@/components/decisions/decisionSurface";
 
@@ -404,9 +404,12 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
     const timer = window.setTimeout(() => setTaskChange(null), TASK_CHANGE_MS);
     return () => window.clearTimeout(timer);
   }, [taskChange]);
+  /* A launch still starting has no transcript yet, and a cloud attempt's is not on this machine. */
+  const hasFirstRequest = Boolean(activeFile && !isLaunchPlaceholder(activeFile) && !activeFile.cloudAttempt);
   /* A sheet whose contents are gone — the last task finished, the pinned task
      was closed, the swipe moved to a conversation with neither — leaves with them. */
-  const orphanSheet = (navState.sheet === "pinned" && pinnedRelations.length === 0) || (navState.sheet === "background" && backgroundTasks.length === 0);
+  const orphanSheet = (navState.sheet === "pinned" && pinnedRelations.length === 0) || (navState.sheet === "background" && backgroundTasks.length === 0)
+    || (navState.sheet === "first-request" && !hasFirstRequest);
   useEffect(() => {
     if (orphanSheet) nav.closeSheet();
   }, [orphanSheet, nav]);
@@ -696,6 +699,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
           backgroundCount={backgroundTasks.length}
           onOpenPinned={() => nav.openSheet("pinned")}
           onOpenBackground={() => nav.openSheet("background")}
+          onOpenFirstRequest={hasFirstRequest ? () => nav.openSheet("first-request") : undefined}
           attentionCount={host?.attentionCount ?? 0}
           onAttention={(host?.attentionCount ?? 0) > 0 ? () => nav.openSheet("attention") : undefined}
           onReports={holdsSeat ? () => nav.push({ kind: "reports" }) : undefined}
@@ -732,13 +736,18 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
     if (name === "pinned" && pinnedRelations.length > 0) {
       return <MobilePinnedSheet relations={pinnedRelations} onOpenTask={openPipelineTask} onClose={close} />;
     }
+    if (name === "first-request" && activeFile && hasFirstRequest) {
+      return <MobileFirstRequestSheet key={activeFile.path} file={activeFile} onClose={close} />;
+    }
     if (name === "background" && backgroundTasks.length > 0) {
       return <MobileBackgroundSheet tasks={backgroundTasks} onClose={close} />;
     }
     return boardSheet?.(name, close) ?? null;
   };
 
-  const leaf = activeNode ? (
+  // Give the title bar a paint before mounting an already downloaded reader and composer.
+  const showReader = useDeferredValue(true, false);
+  const leaf = activeNode && !showReader ? <FeedSkeleton /> : activeNode ? (
     /* One conversation, edge to edge under the bar: no pane header (the bar's
        title cell IS it), no strip, no docked tray — §3.4 spends 0 px here.
        The seat's own conversation keeps one line under the bar while

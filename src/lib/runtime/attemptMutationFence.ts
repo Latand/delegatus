@@ -1,3 +1,4 @@
+import { darwinMutationCurrent } from "./attemptDarwinFence";
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
@@ -34,6 +35,7 @@ export function attemptPathWatches(files: readonly string[], content: boolean | 
  * Read/access events are excluded; overflow, unmount and watch loss all refuse.
  * No watcher or descriptor survives the synchronous fence. */
 export function attemptMutationCurrent(directories: readonly AttemptMutationWatch[], validate: () => boolean, budgetMs = 30_000, authority?: () => boolean): boolean {
+  if (process.platform === "darwin") return darwinMutationCurrent(directories, validate, budgetMs, authority);
   if (process.platform !== "linux")
     throw new AttemptTempBudgetDeferred("attempt mutation fence unavailable on this platform");
   const until = performance.now() + Math.max(0, Math.min(30_000, budgetMs));

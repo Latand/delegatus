@@ -128,7 +128,10 @@ export function createCompanionBoardReadPaths(dependencies: { domain?: ViewerMcp
       return selected?.project ?? null;
     },
     projects: () => directoryData().projects,
-    recipient: project => orchestratorSeatFor(project).active?.conversationId ?? null,
+    recipient(project) {
+      const seat = orchestratorSeatFor(project).active;
+      return seat?.conversationId ? { conversationId: seat.conversationId, seatEpoch: seat.seatEpoch } : null;
+    },
     resolveProject(current, requested, seated = false) {
       if (!requested && !current) throw new Error("PROJECT_REQUIRED");
       const { directory, projects } = directoryData();

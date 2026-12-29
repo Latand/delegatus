@@ -46,7 +46,8 @@ import { projectCurationSnapshot } from "@/lib/projects/curation";
 import { isCanonicalProjectId, isRepositoryProjectId, projectIdentityFromRepositoryRoot, UNRESOLVED_PROJECT, UNRESOLVED_PROJECT_NAME } from "@/lib/projects/identity";
 import { projectRestoredFlows } from "@/lib/reviewHistory/visibility";
 import type { Pipeline } from "@/lib/pipelines/types";
-import { workLinksForBoard } from "@/lib/forge/resolve";
+import { forgeCacheView } from "@/lib/forge/cache";
+import { withBoardPublication, workLinksForBoard } from "@/lib/forge/resolve";
 import { pathForPanePid, reconcileTasks } from "@/lib/tasks/reconcile";
 import { projectSupersededTaskHandoffs } from "@/lib/tasks/supersedence";
 import { reportRunIdFromAttemptId, TELEGRAM_REPORT_PROJECT } from "@/lib/telegram/reportLineage";
@@ -1054,13 +1055,17 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
   const crownedProjects = [...new Set(
     curation.crowned.map((project) => remapProject(resolveCatalogAlias(project, projectAliases.aliases))),
   )];
-  const publicPipelines = pipelines.map(publicProvisioningPipeline);
+  const forge = forgeCacheView();
+  const fullWorkLinks = workLinksForBoard(pipelines, boardTasks, forge);
+  const publicPipelines = pipelines.map(pipeline => {
+    const links = fullWorkLinks.pipelines[pipeline.id];
+    return publicProvisioningPipeline(links ? withBoardPublication(pipeline, forge, links) : pipeline);
+  });
   const agentRead = request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER);
   const responseTasks = agentRead ? withoutPrototypeReviews(boardTasks) : summarizedTasks;
   const noticeRows = agentRead ? [] : withNoticeTimers(
     prototypeReviewNotices(boardTasks.filter(task => !runsElsewhere(task)), seatDecisions), boardTasks,
   );
-  const fullWorkLinks = workLinksForBoard(pipelines, boardTasks);
   /* The board summary (docs/design/board-cold-load-summary.md): the tasks the
      board can draw, the lanes they name, card fields only. The full catalog
      (no `view`) is unchanged. */

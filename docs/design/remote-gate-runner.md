@@ -1772,9 +1772,9 @@ out of time (the decision log recorded two such fallbacks on 2026-12-16).
 
 The operator's order of 2026-12-16 sends every compatible phase of the
 publication to the test machine through `dg-run`, with no fallback here. The
-parent still pins its admitted half here. The caller's choice travels in the
-plan envelope (`LLV_GATE_PLAN_HANDOFF`) as a `runner` field: `off` keeps
-every step here, as it does for any gate-slot command, and a test run
+parent keeps the dispatcher here. The caller's choice travels in the
+plan envelope (`LLV_GATE_PLAN_HANDOFF`) as a `runner` field. The value `off` keeps
+every planned step here, and a test run
 (`NODE_ENV=test`) or a non-Linux host sends `off`. Cloud and a direct
 `--admitted` entry carry no envelope and never route.
 
@@ -1815,6 +1815,23 @@ each admitted step, so no test file a change selects runs here.
 
 Git login and remote access (fetch, push) and the git hooks stay here
 unchanged, and so does the privacy-publication gate.
+
+**Local CPU admission.** Run `dg-run` and its two submission wrappers
+directly. For callers that still use `gate-slot.sh`, including recordings,
+`cpu-admission.ts` checks the executable and argument positions before a
+ticket is opened. It accepts the client on PATH, the gate's own
+`stage-checkout.ts --job [<commit>] -- dg-run …` and its
+`dg-run-step.ts --dg-run <client> … -- <command>` under Bun. The owned
+runner retains its deadline, cancellation and cleanup duties. A shell
+script containing a submission still queues like any other local command.
+
+Run `bun scripts/local-gate.ts check-step types` directly. When a plan
+routes work to dg-run, the hook supervises the plan without reserving
+a local place. Each capped local command, including a frozen install or
+supply-chain check, queues separately and releases its place after cleanup.
+Fully local plans keep their shared admission and compiler memory check.
+A declined SSH submission with local fallback goes through ordinary
+admission. A missing dg-run verdict still ends the step with exit 75.
 
 **A routed step.** `scripts/dg-run-step.ts` wraps the step's command:
 
@@ -1947,8 +1964,15 @@ unchanged, and so does the privacy-publication gate.
    retries, with the cause on the first line. The step never runs here
    instead.
 
-No gate-slot name, slot, owned-runner unit or cgroup layout changes, and no
-variable is exported beyond the envelope's new field.
+The recorder keeps the wrapper identity and scope. On Linux the drain
+check verifies the live `--per-step` dispatcher against that hook when
+there is no outer ticket. Local workers acquire their own tickets.
+A change of routing between planning and dispatch ends the attempt with
+exit 75 so a retry can plan admission again.
+
+`scripts/gate-slot.remote.test.ts` holds six stub clients at a barrier
+and probes each kernel lock, the ticket table and an independent local
+command. It also covers recorded hooks, cancellation and local fallback.
 
 Tests: `scripts/local-gate.runner.test.ts` drives the real wrapper and its
 remote script against a stub dg-run on a fixture repository. It covers:

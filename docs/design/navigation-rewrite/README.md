@@ -56,8 +56,9 @@ Legatus; the project list with its filter; the system block.
   (`kanbanLayoutMode`, `src/components/kanban/kanbanLayout.ts`).
 - **Hiding.** The whole panel goes (button, or `B`). One small control stays at
   the head of the page's bar and takes the keyboard's focus.
-- **New agent** is the only filled button. While its window is open the fill
-  passes to the window's Start.
+- **New agent** is a row of the same kind as Overview and Legatus and stands
+  first. While its window is open it has the look of a selected row. The sidebar
+  has no filled button; the only one on the screen is the open window's.
 - **Legatus** carries the number of open forms with a ringed dot, and nothing
   while there are none. A press leads to the one Legatus list.
 - **The filter** at the head of the list names the workspace on show. Its menu
@@ -106,7 +107,11 @@ chosen until another project is; a workspace member has no home folder to use
 and picks a project first. Enter starts, Shift+Enter makes a new line. Closing
 the window keeps the unsent text for the next press. A start goes on behind a
 closed window, and a refusal then says itself in a notice and in the window when
-it is opened again. A started conversation opens on its project's board.
+it is opened again. A started conversation goes on in the same window and is a
+card on its project's board.
+
+The window's figures, the clean start and the phone's screen are described in
+[clean-mode](../new-agent-window/clean-mode/README.md), «As built».
 
 The window has no dictation and no choice of effort or account; a draft on a
 project's board has them.
@@ -133,7 +138,7 @@ control (`DropMenu.tsx`) and the list that stops at whole rows
 | S5 | create-project square and its inline form | the folder control at the head of the list; the form opens in a window |
 | S6 | numbers on the Overview row | dropped; the Overview shows them |
 | S7 | working count and tick dot on the Legatus row | dropped; both are on the Legatus screen |
-| S8 | New agent as a plain row | the filled button on top |
+| S8 | New agent as a plain row | stays, as the first row; the filled button that replaced it drew too much attention (27 December) |
 | S9, S10 | section headings | dropped; the order and one line replace them |
 | S11 | amber pill, age and conversation count on a project row | dropped; the dot's popover has the questions, the working agents or, where nobody works, the last activity |
 | S12 | the row's menu | stays |

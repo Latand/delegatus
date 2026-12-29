@@ -5,7 +5,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { loadPipelineListRecords, projectPipelineCompactRows, selectPipelineListRecords } from "./listProjection";
-import { archiveSettledPipelines, buildPipeline, findPipelineRecord, loadArchivedPipelines, loadArchivedPipelinesForList, loadPipelinesForList, savePipelines } from "./store";
+import { archiveSettledPipelines, buildPipeline, findPipelineRecord, loadArchivedPipelines, loadArchivedPipelinesForList, loadArchivedPipelinesForListAsync, loadPipelinesForList, savePipelines } from "./store";
 import { projectKeyIndexSnapshot } from "@/lib/projects/projectKeyIndex";
 import type { Pipeline } from "./types";
 
@@ -158,7 +158,7 @@ test("done and seat readers share the frozen archive and task-local albums obser
     lane.state = "closed"; lane.cursor = null; lane.closedAt = "2026-07-02T00:00:00.000Z";
     savePipelines([lane]);
     await archiveSettledPipelines(Date.parse("2026-08-01T00:00:00Z"));
-    const frozen = loadArchivedPipelinesForList();
+    const frozen = await loadArchivedPipelinesForListAsync();
     expect(Object.isFrozen(frozen)).toBe(true);
     expect(Object.isFrozen(frozen[0]!.stages[0]!.effectiveRole)).toBe(true);
     const original = JSON.stringify(frozen);
@@ -171,11 +171,11 @@ test("done and seat readers share the frozen archive and task-local albums obser
     const album = productionAlbumWorld();
     const sources = defaultSeatTickSources();
     expect(sources.archivedPipelines()).toBe(frozen);
-    expect(album.pipelines("task-fixture")[0]).toEqual(frozen[0]!);
+    expect(album.pipelines("task-fixture")[0]).toEqual(findPipelineRecord(frozen[0]!.id)!);
     expect((await productionDoneWorld().pipelines())[0]).toBe(frozen[0]!);
     expect(taskAlbumTranscripts("task-fixture", { ...album,
       task: () => ({ assignments: [] } as unknown as import("@/lib/tasks/types").BoardTask) })).toEqual([]);
-    expect(pipelineSummary(frozen[0]!)).toBeDefined();
+    expect(pipelineSummary(findPipelineRecord(frozen[0]!.id)!)).toBeDefined();
     const world = () => ({ ...productionDoneWorld(), now: () => Date.parse("2026-08-01T00:00:00Z"),
       preserveFrame: undefined, removeFrames: undefined });
     expect(await runDoneSweepOnce({ ownsTraffic: async () => {
@@ -191,7 +191,7 @@ test("done and seat readers share the frozen archive and task-local albums obser
     next.state = "closed"; next.cursor = null; next.closedAt = lane.closedAt;
     savePipelines([next]);
     await archiveSettledPipelines(Date.parse("2026-08-01T00:00:00Z"));
-    const updated = loadArchivedPipelinesForList();
+    const updated = await loadArchivedPipelinesForListAsync();
     expect(updated).not.toBe(frozen);
     expect(updated.map(row => row.id)).toEqual([lane.id, next.id]);
     expect(productionAlbumWorld().pipelines("task-fixture")).toHaveLength(2);

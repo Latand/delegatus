@@ -1,3 +1,6 @@
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
+import path from "node:path";
 import { NextResponse } from "next/server";
 
 import { activeCodexAccountId, codexAccountsMutationLocked, codexInactiveAccountIds, codexLegacyAccountHidden, listCodexAccounts } from "@/lib/accounts/codex";
@@ -102,6 +105,24 @@ function partitionInactive<T extends { id: string }>(rows: T[], inactive: Readon
 /** Main the operator removed: no longer listed, offered back in account setup. */
 const HIDDEN_MAIN = { id: "default", label: "Main" } as const;
 
+/** A credential file can belong to an API-key login. Only expose that
+    incompatibility, never the document. Older files can omit auth_mode.
+    An unreadable or unfamiliar file leaves the existing status alone. */
+async function codexUsesApiKey(home: string): Promise<boolean> {
+  try {
+    const file = await open(path.join(home, "auth.json"), constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size > 64 * 1024) return false;
+      const buffer = Buffer.alloc(stat.size);
+      const { bytesRead } = await file.read(buffer);
+      const auth = JSON.parse(buffer.toString("utf8", 0, bytesRead));
+      return auth?.auth_mode === "apikey" || auth?.auth_mode === "api_key"
+        || (auth?.auth_mode == null && typeof auth?.OPENAI_API_KEY === "string" && Boolean(auth.OPENAI_API_KEY.trim()));
+    } finally { await file.close(); }
+  } catch { return false; }
+}
+
 /** Pure durable projection. Live auth/quota/login reconciliation runs in the controller. */
 export async function GET() {
   /* Whether each engine's command resolves (#1876): a bounded `--version`,
@@ -154,7 +175,7 @@ export async function GET() {
   const claudeAccountList = listClaudeAccounts();
   const claudeNextChosen = selectNext("claude", claudeAccountList);
   const codexLogins = managedCodexRuntime().peekLogins(codexAccountList);
-  const codexAccounts = codexAccountList.map((account) => {
+  const codexAccounts = await Promise.all(codexAccountList.map(async (account) => {
     const projection = accountProjection(codexObservations[account.id], account.authPresent, now);
     const authenticated = projection.auth.state === "authenticated";
     const login = codexLogins.get(account.id) ?? { state: "idle" as const, attemptState: null, deviceAuth: null };
@@ -166,6 +187,7 @@ export async function GET() {
       ...(codexNextChosen ? { nextChosen: codexNextChosen === account.id } : {}),
       kind: account.kind,
       authPresent: account.authPresent,
+      ...(account.authPresent && await codexUsesApiKey(account.home) ? { codexApiKey: true } : {}),
       loginPending: compatibilityPending || login.state === "pending",
       loginState: authenticated ? "authenticated" : compatibilityPending ? "pending" : login.state,
       attemptState: compatibilityPending ? "pending" : login.attemptState,
@@ -174,7 +196,7 @@ export async function GET() {
       ...(bindings ? { projects: accountProjectRows("codex", account.id, bindings, projectDisplayNames) } : {}),
       ...projection,
     };
-  });
+  }));
   const claudeLogins = claudeLoginSupervisor.forAccounts(claudeAccountList.map((account) => account.id));
   const claudeAccounts = claudeAccountList.map((account) => {
     const login = claudeLogins.get(account.id) ?? null;

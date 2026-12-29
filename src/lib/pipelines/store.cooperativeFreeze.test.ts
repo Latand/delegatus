@@ -65,10 +65,10 @@ for (const archived of [false, true]) {
       const fresh = after.find(row => row.id === added.id)!;
       expect(Object.isFrozen(after)).toBe(true);
       expect(Object.isFrozen(fresh.stages[0]!.effectiveRole)).toBe(true);
-      expect(() => { fresh.stages[0]!.prompt = "changed by reader"; }).toThrow();
-      // Each event-loop turn can contain unrelated server work. One changed
-      // record must not wait through a turn for every unchanged history row.
-      expect(turns).toBeLessThan(10);
+      expect(() => { fresh.stages[0]!.id = "changed by reader"; }).toThrow();
+      // The archive waits on a helper. Unchanged rows retain their identity.
+      if (archived) expect(after.slice(0, before.length).every((row, i) => row === before[i])).toBe(true);
+      else expect(turns).toBeLessThan(10);
     } finally {
       if (beat) clearImmediate(beat);
       if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;

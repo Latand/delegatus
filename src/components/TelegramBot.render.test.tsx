@@ -9,7 +9,7 @@ import { uk } from "@/lib/i18n/uk";
 
 import type { SettingsSub } from "./settings/openSettings";
 import { TelegramSectionView } from "./settings/TelegramSection";
-import { TelegramPanel } from "./TelegramConnect";
+import { TelegramPanel } from "./TelegramPanel";
 
 function stateFor(status: TelegramBotStatusPayload, failure: { code: string } | null = null): TelegramBotState {
   return {

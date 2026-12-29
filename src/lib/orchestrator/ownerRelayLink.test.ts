@@ -226,6 +226,27 @@ test("a live owner-tier run reaches the linked seat with the server-built owner 
   expect(seatMessageReceipt(String(second.operationId))).toMatchObject({ state: "queued" });
 });
 
+test("a linked seat gets the publication reference without this machine's form withdrawal; a local seat gets both", () => {
+  const sender = actor(); ownerRun(sender, "owner-link-publication");
+  const publication = (review: string, key: string) => ({ message_id: review, relation: "replied_to" as const, kind: "decision_form" as const,
+    project: { key, name: "widget" }, task_id: "task-widget", source_seat: null, pipeline_id: null, review_id: review, state: "open" as const,
+    pr: { number: 27, url: "https://code.example.test/acme/widget/pull/27", state: null }, link: null, checked_revision: null });
+  changeRun("owner-link-publication", row => ({ ...row, ownerTurn: { ...row.ownerTurn!,
+    publications: [publication("pr_widget", project.project), publication("pr_unshared", unshared.project)] } }));
+  const withdrawal = JSON.stringify({ kind: "prototype", taskId: "task-widget", reviewId: "pr_widget" });
+  const handoff = ownerRelayHandoff("context", sender.id).forProject!(project.project);
+  for (const text of [handoff.linkedText!, handoff.payload.text]) {
+    expect(text).toContain('"review_id":"pr_widget"');
+    expect(text).toContain("https://code.example.test/acme/widget/pull/27");
+    // Another project's item never travels to this seat.
+    expect(text).not.toContain("pr_unshared");
+  }
+  expect(handoff.payload.text).toContain(withdrawal);
+  expect(handoff.linkedText).not.toContain(withdrawal);
+  // A send that names no project carries no other seat's items.
+  expect(ownerRelayHandoff("context", sender.id).payload!.text).not.toContain("pr_widget");
+});
+
 test("recovery after a lost answer reads the outbox and never sends twice", async () => {
   const sender = actor(); ownerRun(sender, "owner-lost-answer");
   let lost = true;

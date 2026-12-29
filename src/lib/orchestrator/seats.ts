@@ -38,6 +38,7 @@ import {
   readOrchestratorSeatStore,
   readOrchestratorSeatStoreStrict,
   type SeatPart,
+  type SeatRowDamage,
   type SeatStoreCommit,
   type SeatStoreMutation,
 } from "./seatStore";
@@ -155,8 +156,9 @@ function readSeatParts(parts: readonly SeatPart[]): OrchestratorSeatFile | null 
  * seats".
  *
  * Individual malformed rows are still dropped rather than refused: a row that
- * does not normalize is not evidence of a seat, and the next designation
- * rewrites the record without it. The answer is the caller's own copy.
+ * does not normalize is not evidence of a seat. {@link orchestratorSeatWriteStanding}
+ * is the reader for a caller that would take a missing revocation for
+ * permission. The answer is the caller's own copy.
  */
 export function readOrchestratorSeatFileOrNull(): OrchestratorSeatFile | null {
   const file = readSeatParts(ALL_SEAT_PARTS);
@@ -202,7 +204,7 @@ function afterSeatCommit(commit: SeatStoreCommit): void {
 }
 
 /** One serialized read-modify-write of the record, under the store's lease. */
-function mutateSeats<R>(operation: (file: OrchestratorSeatFile) => SeatStoreMutation<R>): R {
+function mutateSeats<R>(operation: (file: OrchestratorSeatFile, damage: readonly SeatRowDamage[]) => SeatStoreMutation<R>): R {
   return mutateOrchestratorSeatStore(operation, afterSeatCommit);
 }
 
@@ -632,6 +634,11 @@ export interface BeginSeatIntentInput {
   /** Finish this key's own intent only: a mandate that failed preflight may
       still replay what its first attempt admitted, and never begins anew. */
   replayOnly?: boolean;
+  /** See `OrchestratorSeat.confirmsDesignation`. */
+  confirmsDesignation?: boolean;
+  /** This key's own pending intent predates that text, and no launch was ever
+      admitted under it: record this mandate in its place. */
+  refreshMandate?: boolean;
   now?: string;
 }
 
@@ -677,7 +684,15 @@ export function beginOrchestratorSeatIntent(input: BeginSeatIntentInput): BeginS
        holds where it matters: delivery is deduplicated by the clientRequestId-
        derived `clientMessageId` and a spawn by its `clientAttemptId` receipt. */
     if (pending && pending.intent.error === null && pending.intent.clientRequestId === input.clientRequestId) {
-      return { write: false, result: { kind: "replay", seat: pending } };
+      if (!input.refreshMandate || !input.confirmsDesignation || pending.confirmsDesignation) return { write: false, result: { kind: "replay", seat: pending } };
+      const seat: OrchestratorSeat = { ...pending, mandate: input.mandate, promptVersion: input.promptVersion ?? null, confirmsDesignation: true };
+      // The new text brings its own delivery; the old table or link format would garble it.
+      delete seat.roleTable;
+      delete seat.linkedRotation;
+      if (typeof input.roleTable === "string") seat.roleTable = input.roleTable;
+      if (input.linkedRotation) seat.linkedRotation = input.linkedRotation;
+      file.pending[project] = seat;
+      return { write: true, result: { kind: "replay", seat } };
     }
     let terminalized: OrchestratorSeatTerminalization | undefined;
     if (pending) {
@@ -714,6 +729,7 @@ export function beginOrchestratorSeatIntent(input: BeginSeatIntentInput): BeginS
       mandate: input.mandate,
       ...(input.linkedRotation ? { linkedRotation: input.linkedRotation } : {}),
       ...(typeof input.roleTable === "string" ? { roleTable: input.roleTable } : {}),
+      ...(input.confirmsDesignation ? { confirmsDesignation: true as const } : {}),
       promptVersion: input.promptVersion ?? null,
       predecessorConversationId: null,
       triggeredBy: input.triggeredBy ?? null,
@@ -787,25 +803,36 @@ export function completeOrchestratorSeatIntent(input: {
     ? input.preparedAuthCredentialBaseline !== undefined ? input.preparedAuthCredentialBaseline ?? undefined
       : captureSeatAuthCredentialBaseline(observed.engine ?? input.engine, input.path, `seat-auth-baseline:${canonicalOrchestratorProject(input.project)}:${observed.seatEpoch}`)
     : undefined;
-  return withAccountMutationLock(() => mutateSeats<CompleteSeatIntentResult>((file) => {
+  return withAccountMutationLock(() => mutateSeats<CompleteSeatIntentResult>((file, damage) => {
     const project = canonicalOrchestratorProject(input.project);
     const active = file.seats[project];
     if (active && active.intent.clientRequestId === input.clientRequestId) {
       return { write: false, result: { kind: "replay", seat: active } };
     }
     const pending = file.pending[project];
-    if (!pending || pending.seatEpoch !== observed?.seatEpoch || pending.intent.clientRequestId !== input.clientRequestId) return { write: false, result: { kind: "missing" } };
+    if (!pending || pending.seatEpoch !== observed?.seatEpoch || pending.intent.clientRequestId !== input.clientRequestId
+      || (active && active.seatEpoch >= pending.seatEpoch)) return { write: false, result: { kind: "missing" } };
     if (projectStartSeatOperation(input.clientRequestId)) {
       if (!input.assertProjectStart) return { write: false, result: { kind: "missing" } };
       input.assertProjectStart(project);
     }
     const now = input.now ?? new Date().toISOString();
+    // The slot will be overwritten in this transaction. Recover only the
+    // revocation identity, never an active seat, mandate or rollback grant.
+    const damaged = active ? undefined : damage.find(row => row.project === project && row.key.startsWith("seat:"));
+    let prior: { conversationId: string; seatEpoch: number } | undefined;
+    if (damaged) for (const entry of file.seatLineage ?? []) {
+      if (entry.project === project && entry.seatEpoch < pending.seatEpoch && entry.seatEpoch > (prior?.seatEpoch ?? 0)
+        && (!damaged.conversationId || entry.conversationId === damaged.conversationId)) prior = entry;
+    }
+    const predecessor = active?.conversationId ?? damaged?.conversationId ?? prior?.conversationId;
     let revoked: OrchestratorRevocation | null = null;
-    if (active && active.conversationId && active.conversationId !== input.conversationId) {
+    if (predecessor && predecessor !== input.conversationId) {
       revoked = {
         project,
-        conversationId: active.conversationId,
-        seatEpoch: active.seatEpoch,
+        conversationId: predecessor,
+        // With only an id left, fence through the last epoch before this designation.
+        seatEpoch: active?.seatEpoch ?? prior?.seatEpoch ?? damaged?.seatEpoch ?? Math.max(1, pending.seatEpoch - 1),
         revokedAt: now,
         /* Bidirectional lineage: the revocation names its successor, the
            successor seat names its predecessor, and both cards stay navigable. */
@@ -816,9 +843,9 @@ export function completeOrchestratorSeatIntent(input: {
            its request returned — an accepted spawn activates from the
            reconciler, which has no request to ask. */
         triggeredBy: pending.triggeredBy ?? null,
-        activatedAt: active.activatedAt,
-        path: active.path,
-        engine: active.engine ?? null,
+        activatedAt: active?.activatedAt ?? null,
+        path: active?.path ?? null,
+        engine: active?.engine ?? null,
       };
       file.revocations.push(revoked);
     }
@@ -848,6 +875,8 @@ export function completeOrchestratorSeatIntent(input: {
     };
     delete file.pending[project];
     file.seats[project] = seat;
+    // Keep an independent identity even if the slot tears before the next write.
+    file.seatLineage!.push({ project, conversationId: input.conversationId, seatEpoch: seat.seatEpoch });
     return { write: true, result: { kind: "activated", seat, revoked } };
   }));
 }
@@ -901,12 +930,15 @@ export function failOrchestratorSeatIntent(
   /** The guarded retirement outcome behind this terminalization, when its
       launch provably never reached a host; see `OrchestratorSeatIntent.launchRetired`. */
   launchRetired?: OrchestratorSeatIntent["launchRetired"],
+  close?: { expectedEpoch: number; cancelDesignation: boolean },
 ): OrchestratorSeatTerminalization | null {
   return withAccountMutationLock(() => mutateSeats<OrchestratorSeatTerminalization | null>((file) => {
     const canonical = canonicalOrchestratorProject(project);
     const pending = file.pending[canonical];
-    if (!pending || pending.intent.clientRequestId !== clientRequestId) return { write: false, result: null };
+    if (!pending || pending.intent.clientRequestId !== clientRequestId
+      || close && pending.seatEpoch !== close.expectedEpoch) return { write: false, result: null };
     pending.intent.error = error.slice(0, 500);
+    if (close?.cancelDesignation) pending.intent.designationCancelled = true;
     if (launchId) pending.intent.launchId = launchId;
     if (launchRetired) pending.intent.launchRetired = launchRetired;
     else delete pending.intent.launchRetired;
@@ -1009,6 +1041,7 @@ export function abandonStillbornOrchestratorSeat(input: {
       };
       file.nextSeatEpoch += 1;
       file.seats[project] = restored;
+      file.seatLineage!.push({ project, conversationId: predecessor.conversationId, seatEpoch: restored.seatEpoch });
     } else {
       delete file.seats[project];
     }
@@ -1174,6 +1207,50 @@ export function orchestratorSeatForOrUnknown(project: string): { active: Orchest
   return { active: active ? cloneOrchestratorSeat(active) : null, pending: pending ? cloneOrchestratorSeat(pending) : null };
 }
 
+/** How long a successor keeps asking whether its designation has committed, and
+    how often. A commit normally follows the launch within minutes. One that
+    waits longer, for the end of the incumbent's turn, reaches the successor as
+    its first wake, so nobody has to keep a turn open for it. */
+export const DESIGNATION_RECHECK_SECONDS = 60;
+export const DESIGNATION_WAIT_MS = 15 * 60_000;
+
+/** The wait bounds silence. Only settlement decides ownership. */
+export function designationDeadline(seat: Pick<OrchestratorSeat, "designatedAt">, launchedAt?: string | null): number {
+  return Math.max(Date.parse(seat.designatedAt), Date.parse(launchedAt ?? seat.designatedAt)) + DESIGNATION_WAIT_MS;
+}
+
+/** Where the designation behind one request key stands, for the conversation
+    it launched. Only `committed` gives it the seat, and only `pending` is worth
+    asking about again. */
+export type DesignationStanding =
+  | { state: "committed" }
+  | { state: "pending"; recheckAfterSeconds: number; giveUpAt: string }
+  /** Still launching, past the wait. */
+  | { state: "late" }
+  | { state: "abandoned"; reason: "failed" | "superseded" | "missing"; error: string | null }
+  /** The seat record could not be read; says nothing either way. */
+  | { state: "unknown"; recheckAfterSeconds: number };
+
+/** `launchedAt`: when the launch under this key was admitted, for an intent
+    that waited before it was dispatched. */
+export function designationStanding(project: string, clientRequestId: string, now: number, launchedAt: string | null = null): DesignationStanding {
+  const file = readSeatParts(["slots", "revocations", "history"]);
+  if (!file) return { state: "unknown", recheckAfterSeconds: DESIGNATION_RECHECK_SECONDS };
+  const canonical = canonicalOrchestratorProject(project);
+  const active = file.seats[canonical];
+  if (active?.intent.clientRequestId === clientRequestId) return { state: "committed" };
+  const pending = file.pending[canonical];
+  if (pending?.intent.clientRequestId === clientRequestId) {
+    if (pending.intent.error !== null) return { state: "abandoned", reason: "failed", error: pending.intent.error };
+    if (active && pending.seatEpoch < active.seatEpoch) return { state: "abandoned", reason: "superseded", error: null };
+    const giveUpAt = designationDeadline(pending, launchedAt);
+    return now < giveUpAt ? { state: "pending", recheckAfterSeconds: DESIGNATION_RECHECK_SECONDS, giveUpAt: new Date(giveUpAt).toISOString() } : { state: "late" };
+  }
+  const ended = file.history.findLast((entry) => entry.seat.project === canonical && entry.seat.intent.clientRequestId === clientRequestId);
+  if (ended) return { state: "abandoned", reason: ended.reason === "terminal_error" ? "failed" : "superseded", error: ended.seat.intent.error };
+  return { state: "abandoned", reason: "missing", error: null };
+}
+
 /** Active-seat evidence for the one-time identity migration. A missing store
  * is valid before any designation; unreadable or malformed durable evidence
  * must keep the migration marker open for a later retry. */
@@ -1251,6 +1328,126 @@ export function revokedOrchestratorSeatConversationsOrUnknown(
   const file = readSeatParts(["slots", "revocations"]);
   if (file === null) return null;
   return revokedOrchestratorSeatConversationsIn(file, resolveAlias);
+}
+
+/** Write standing of every conversation one record names, looked up by the id
+    each row was written with. */
+interface SeatWriteIndex {
+  /** Highest epoch an active seat names the conversation at. */
+  seated: Map<string, number>;
+  /** Its newest revocation. */
+  revoked: Map<string, OrchestratorRevocation>;
+  uncertain: Map<string, SeatRowDamage>;
+  unscoped: string[];
+  alerts: { key: string; project: string | null }[];
+}
+/* Keyed by the shared record itself: the store hands out another one the
+   moment the seats or the project aliases change, so an index is never stale
+   and an unchanged record is indexed once. */
+const seatWriteIndexes = new WeakMap<OrchestratorSeatFile, SeatWriteIndex>();
+
+/** Only a known revocation epoch can be superseded by a newer designation. */
+function damageEpoch(row: SeatRowDamage): number {
+  return row.key.startsWith("revocation:") ? row.seatEpoch ?? Infinity : Infinity;
+}
+
+function seatWriteIndex(file: OrchestratorSeatFile, damage: readonly SeatRowDamage[]): SeatWriteIndex {
+  const cached = seatWriteIndexes.get(file);
+  if (cached) return cached;
+  const index: SeatWriteIndex = { seated: new Map(), revoked: new Map(), uncertain: new Map(), unscoped: [], alerts: [] };
+  for (const seat of Object.values(file.seats)) {
+    if (seat.conversationId) index.seated.set(seat.conversationId, Math.max(index.seated.get(seat.conversationId) ?? 0, seat.seatEpoch));
+  }
+  for (const revocation of file.revocations) {
+    if (revocation.seatEpoch > (index.revoked.get(revocation.conversationId)?.seatEpoch ?? 0)) index.revoked.set(revocation.conversationId, revocation);
+  }
+  // Retain the strongest possible revocation until all aliases are known.
+  for (const row of damage) {
+    let project = row.project;
+    const suspectId = (id: string) => {
+      const known = index.uncertain.get(id);
+      if (!known || damageEpoch(row) > damageEpoch(known)) index.uncertain.set(id, row);
+    };
+    if (row.conversationId) {
+      suspectId(row.conversationId);
+    } else if (row.key === "seats" || row.key === "revocations") {
+      // A whole missing section has no individual identities to check.
+      index.unscoped.push(row.key);
+    } else {
+      // A lost id can still be recovered from the independent designation
+      // lineage or the successor's predecessor link. Never accept a caller's
+      // requested project as evidence of which seat it held.
+      const projects = new Set<string>();
+      const suspect = (owner: string, id: string | null, epoch?: number) => {
+        if (!id || row.project && owner !== row.project || row.seatEpoch && epoch && row.seatEpoch !== epoch) return;
+        if (row.key.startsWith("revocation:") && (index.seated.has(id) || index.revoked.has(id))) return;
+        projects.add(owner);
+        suspectId(id);
+      };
+      for (const seat of file.seatLineage ?? []) suspect(seat.project, seat.conversationId, seat.seatEpoch);
+      if (row.key.startsWith("revocation:")) {
+        for (const seat of Object.values(file.seats)) suspect(seat.project, seat.predecessorConversationId);
+        for (const revocation of file.revocations) suspect(revocation.project, revocation.successorConversationId ?? null);
+        // No surviving evidence can narrow an entirely lost revocation.
+        if (!projects.size) index.unscoped.push(row.key);
+      }
+      if (!project && projects.size === 1) project = [...projects][0]!;
+    }
+    index.alerts.push({ key: row.key, project });
+  }
+  seatWriteIndexes.set(file, index);
+  return index;
+}
+
+function readWriteStanding() {
+  const record = readOrchestratorSeatStore(["slots", "revocations"]);
+  return record.damage.length ? readOrchestratorSeatStore(["slots", "revocations", "lineage"]) : record;
+}
+
+/** The sweep also visits damage on projects whose active row disappeared. */
+export function seatRowAlerts() {
+  const { file, damage } = readWriteStanding();
+  if (!file) return null;
+  return damage.length ? seatWriteIndex(file, damage).alerts : [];
+}
+
+/** Whether a conversation may write as far as the seats are concerned:
+    `revoked` names the project it held and who holds that now. */
+export type SeatWriteStanding =
+  | { kind: "clear" }
+  | { kind: "revoked"; project: string; successorConversationId: string | null }
+  | { kind: "unknown"; unreadable: readonly string[] };
+
+/**
+ * The standing of ONE conversation for WRITE authority (#5490), given every id
+ * the record may name it by. The cost is those ids, never the revocations.
+ *
+ * It differs from {@link revokedOrchestratorSeatConversationsOrUnknown} in one
+ * rule: a pending designation keeps a replaced seat's host alive, because
+ * retiring it would kill the seat being created, but it has given that
+ * conversation nothing yet, so here it stays revoked until the commit. A
+ * store outage holds every write. Individual rows hold the identities they
+ * could revoke, including aliases.
+ */
+export function orchestratorSeatWriteStanding(conversationIds: readonly string[]): SeatWriteStanding {
+  const { file, unreadable, damage } = readWriteStanding();
+  if (!file) return { kind: "unknown", unreadable };
+  const index = seatWriteIndex(file, damage);
+  if (index.unscoped.length) return { kind: "unknown", unreadable: index.unscoped };
+  let seated = 0;
+  for (const id of conversationIds) seated = Math.max(seated, index.seated.get(id) ?? 0);
+  let revocation: OrchestratorRevocation | undefined;
+  for (const id of conversationIds) {
+    const damaged = index.uncertain.get(id);
+    if (damaged && damageEpoch(damaged) >= seated) {
+      return { kind: "unknown", unreadable: [damaged.key] };
+    }
+    const candidate = index.revoked.get(id);
+    if (candidate && candidate.seatEpoch > (revocation?.seatEpoch ?? 0)) revocation = candidate;
+  }
+  if (!revocation || revocation.seatEpoch < seated) return { kind: "clear" };
+  return { kind: "revoked", project: revocation.project,
+    successorConversationId: file.seats[revocation.project]?.conversationId ?? revocation.successorConversationId ?? null };
 }
 
 /* One cached read of slots and revocations, kept while the store signature

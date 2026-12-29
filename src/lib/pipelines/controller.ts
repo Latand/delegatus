@@ -64,6 +64,9 @@ export interface FlowPipelineControllerPorts {
   sweepForgeLinks?: () => void;
   /** Fire-and-forget merge runner (#2187 §4.4); it paces its own reads. */
   sweepAutoMerge?: () => void;
+  /** Fire-and-forget collection of finished cloud conversations
+      (docs/design/cloud-stage-conversation.md); it paces its own reads. */
+  sweepCloudTranscripts?: () => void;
   /** Fire-and-forget completion notices to spawn launchers
       (docs/design/spawn-completion-notice.md §3); one pass at a time. */
   sweepSpawnNotices?: () => void;
@@ -135,6 +138,11 @@ function productionPorts(): FlowPipelineControllerPorts {
     publishHeartbeat: writeFlowPipelineControllerHeartbeat,
     sweepForgeLinks: () => scheduleForgeSweep({ loadPipelines: loadPipelinesForList, loadTasks: loadTasksForList }),
     sweepAutoMerge: () => scheduleAutoMerge({ loadPipelines: loadPipelinesForList }),
+    sweepCloudTranscripts: () => {
+      void import("./cloudTranscriptCollector")
+        .then(({ scheduleCloudTranscriptCollection }) => scheduleCloudTranscriptCollection({ loadPipelines: loadPipelinesForList }))
+        .catch((error) => console.error("[cloud conversations] collection could not start", error));
+    },
     /* Loaded on first use: the sweep reaches the delivery layer, which this
        module's own import graph has no business carrying. */
     sweepSpawnNotices: () => {
@@ -176,6 +184,7 @@ export class FlowPipelineController {
       publishHeartbeat: ports.publishHeartbeat ?? (() => undefined),
       sweepForgeLinks: ports.sweepForgeLinks ?? (() => undefined),
       sweepAutoMerge: ports.sweepAutoMerge ?? (() => undefined),
+      sweepCloudTranscripts: ports.sweepCloudTranscripts ?? (() => undefined),
       sweepSpawnNotices: ports.sweepSpawnNotices ?? (() => undefined),
       sweepProviderRecovery: ports.sweepProviderRecovery ?? (() => undefined),
       log: ports.log ?? ((message, error) => {
@@ -305,6 +314,13 @@ export class FlowPipelineController {
       this.ports.sweepAutoMerge();
     } catch (error) {
       this.ports.log("[flow pipeline controller] merge runner failed to start", error);
+    }
+    /* Only attempts the pass above is done with; its own polling and failure
+       counts never see these reads. */
+    try {
+      this.ports.sweepCloudTranscripts();
+    } catch (error) {
+      this.ports.log("[flow pipeline controller] cloud conversation sweep failed to start", error);
     }
     /* The runtime host signals this controller on every published
        `turn-ended`, which is the moment a spawned child's notice is owed. */

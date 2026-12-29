@@ -12,6 +12,7 @@ import { useMeasuredHeight } from "@/hooks/useMeasuredHeight";
 import { usePhoneField } from "@/hooks/usePhoneField";
 import { cardComposerCeiling, caretAtEnd, keyboardInset, keyboardPan, PHONE_LINE_PX, visibleViewportHeight, wholeLineCeiling } from "@/lib/composerScroll";
 import { composeLiveField, draftFromLiveField } from "@/lib/composerLiveOverlay";
+import { getLocale, translate } from "@/lib/i18n";
 import { dictationAudioStore } from "@/lib/transcribe/dictationAudioStore";
 import type { RuntimeImageCapability } from "@/lib/runtime/structuredContent";
 
@@ -210,6 +211,8 @@ export function useComposer({ initialText, persistText, submit, disabled = false
 
   const [busy, setBusy] = useState(false);
   const [voiceSending, setVoiceSending] = useState(false);
+  // A second press can reach the same render before React disables the field.
+  const voiceInFlight = useRef(false);
   const [status, setStatus] = useState<ComposerStatus | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -348,7 +351,11 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     setStatus(null);
   };
   const dictation = useDictation({
-    onError: (message) => setStatus({ kind: "err", text: message }),
+    onError: (message, until) => {
+      const error: ComposerStatus = { kind: "err", text: message };
+      setStatus(error);
+      void until?.then(() => setStatus(current => current === error ? null : current));
+    },
     onUnclaimedText: insertSpoken,
     onLiveCommit: insertSpoken,
     onPendingText: trackPartial,
@@ -429,15 +436,23 @@ export function useComposer({ initialText, persistText, submit, disabled = false
      draft is read live through the ref: realtime commits and typing may have
      grown it while this closure's render was in flight. */
   const stopAndSend = () => performVoiceSend({
-    busy,
-    voiceSending,
-    setVoiceSending,
-    stop: dictation.stop,
+    busy: holdInputWhileBusy && busy,
+    voiceSending: voiceInFlight.current,
+    setVoiceSending: value => {
+      voiceInFlight.current = value;
+      setVoiceSending(value);
+    },
+    stop: () => dictation.stop("send"),
     currentText: () => textRef.current,
     setText,
-    // performVoiceSend already put the new tail in the field. An earlier
-    // incomplete recording still needs review, even if this Stop succeeded.
-    submit: text => { if (!readingPartials.current && !pendingWords.current.size) return submitDraft(text); },
+    submit: text => {
+      // A completed live recording can be silent. Check the draft as it stands after the drain.
+      if (!text?.trim() && !attachments.imagesRef.current.length && !attachments.filesRef.current.length) {
+        setStatus({ kind: "err", text: translate(getLocale(), "dictation.batch.noSpeech") });
+        return;
+      }
+      return submitDraft(text);
+    },
   });
 
   const dictationRecording = dictation.phase === "rec";

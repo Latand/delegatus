@@ -20,6 +20,7 @@ import type { AgentRegistryEntry, RegistryFile } from "../src/lib/agent/registry
 import type { Flow } from "../src/lib/flows/types";
 import { bindHostExitWriter, recordHostExit, recordHostStop } from "../src/lib/runtime/hostExit";
 import { AttemptTempStore } from "../src/lib/runtime/attemptTempRetention";
+import { checkoutBatchState } from "../src/lib/runtime/checkoutMergerRecovery";
 import { registryRetiredHostRows } from "../src/lib/agent/sqliteRegistryStore";
 import { AgentRegistry } from "../src/lib/agent/registry";
 import { emptyAgentStateMetrics } from "../src/lib/agentState/model";
@@ -160,21 +161,26 @@ test("census captures busy and quiet standalone merger custody and retains unloc
     const batchFile = path.join(directory, "tmp", "merge-batch.json");
     fs.mkdirSync(path.dirname(batchFile), { recursive: true });
     const batchId = ["00000000", "0000", "4000", "8000", "000000000001"].join("-");
-    const branch = `merge-batch/${batchId}`;
-    fs.writeFileSync(batchFile, JSON.stringify({ version: 3, branch, landed: false, rows: [{ status: "pending" }] }));
     const attempts = new AttemptTempStore(path.join(state, "attempt-temp.sqlite"));
     try { attempts.register({ directory, pipelineId: null, launchId: launch.launchId, retainUntilClose: false, createdAt: Date.parse(NOW) }); }
     finally { attempts.close(); }
-    const legacy = await censusSnapshot(f.sources, 2, TARGET, 30000, (registry, id) => capturedBatch(state, registry, id));
     const stat = fs.statSync(directory);
-    expect(legacy.conversations.find(row => row.conversationId === busy.id)?.merger).toMatchObject({
-      claimEpoch: 2, batch: { directory, identity: `${stat.dev}:${stat.ino}`, branch },
-    });
+    const identity = `${stat.dev}:${stat.ino}`;
+    const branches = [`merge-batch/${batchId}`, `batch/${batchId}`];
+    for (const [index, branch] of branches.entries()) {
+      fs.writeFileSync(batchFile, JSON.stringify({ version: 3, branch, landed: false, rows: [{ status: "pending" }] }));
+      const result = await censusSnapshot(f.sources, 2 + index, TARGET, 30000, (registry, id) => capturedBatch(state, registry, id));
+      expect(result.conversations.find(row => row.conversationId === busy.id)?.merger).toMatchObject({
+        claimEpoch: 2, batch: { directory, identity, branch },
+      });
+      expect(checkoutBatchState(directory, identity, branch)).toMatchObject({ branch, active: true });
+      expect(checkoutBatchState(directory, identity, branches[1 - index]!)).toBeNull();
+    }
     f.file.memberships = { ...f.file.memberships, [busy.id]: [{
       kind: "pipeline", conversationId: busy.id as `conversation_${string}`, containerId: "fixture-lane",
       stageId: "merge", stageOrder: 0, round: 1, role: "merger", slot: "merge", createdAt: NOW, parentConversationId: null,
     }] };
-    const pipeline = await censusSnapshot(f.sources, 3, TARGET, 30000);
+    const pipeline = await censusSnapshot(f.sources, 4, TARGET, 30000);
     expect(pipeline.conversations.find(row => row.conversationId === busy.id)?.merger).toBeNull();
   } finally { f.close(); }
 });

@@ -4,6 +4,13 @@ import { useLayoutEffect } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
+import { ConversationComposer } from "@/components/ConversationComposer";
+import { readOutbox, resetOutboxForTests } from "@/components/conversation/outbox";
+import { setRuntimeUiEnabledForTests } from "@/hooks/runtimeBus";
+import { withComposerSubmission } from "@/lib/composerSubmissionPayloads";
+import type { FileEntry } from "@/lib/types";
+import { KanbanTaskComposer } from "@/components/kanban/KanbanDrafts";
+import { TaskSheet } from "@/components/tasks/TaskSheet";
 import { ComposerBar } from "@/components/ComposerBar";
 import { useComposer, type UseComposerReturn } from "@/hooks/useComposer";
 import { invalidateLiveToken } from "@/hooks/useDictation";
@@ -24,6 +31,7 @@ import { installComposerStorageForTests, type ComposerStorageForTests } from "@/
  * the status, so a warning raised before the insert is lost.
  */
 
+let phone = false;
 const dom = new Window();
 const saved = new Map<string, PropertyDescriptor | undefined>();
 const originalNow = Date.now;
@@ -36,7 +44,7 @@ const originalWindowClear = dom.clearTimeout.bind(dom);
 dom.setTimeout = ((run: () => void, ms = 0) => { const id = ++nextTimer; timers.set(id, { at: now + ms, run }); return id; }) as unknown as typeof dom.setTimeout;
 dom.clearTimeout = ((id: number) => { timers.delete(id); }) as unknown as typeof dom.clearTimeout;
 (dom as unknown as { matchMedia(query: string): unknown }).matchMedia = (query: string) => ({
-  matches: false, media: query, addEventListener() {}, removeEventListener() {},
+  matches: phone && query.includes("max-width"), media: query, addEventListener() {}, removeEventListener() {},
 });
 Date.now = () => now;
 const tick = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
@@ -63,16 +71,16 @@ class AudioFixture {
   createAnalyser() { return { frequencyBinCount: 64, getByteFrequencyData() {} }; }
   async close() {}
 }
-class Socket extends EventTarget {
+class Socket extends dom.EventTarget {
   static CONNECTING = 0; static OPEN = 1;
   static latest: Socket | undefined;
   readyState = 0; bufferedAmount = 0; sent: Array<string | ArrayBuffer> = [];
   constructor() { super(); Socket.latest = this; }
   send(data: string | ArrayBuffer) { this.sent.push(data); }
   close() { this.readyState = 3; }
-  open() { this.readyState = 1; this.dispatchEvent(new Event("open")); }
-  emit(value: unknown) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(value) })); }
-  drop() { this.readyState = 3; this.dispatchEvent(Object.assign(new Event("close"), { code: 1006, reason: "fixture" })); }
+  open() { this.readyState = 1; this.dispatchEvent(new dom.Event("open")); }
+  emit(value: unknown) { this.dispatchEvent(new dom.MessageEvent("message", { data: JSON.stringify(value) })); }
+  drop() { this.readyState = 3; this.dispatchEvent(Object.assign(new dom.Event("close"), { code: 1006, reason: "fixture" })); }
 }
 let provider = "openai";
 /* A lost connection after Stop recovers through the batch route; by default that recovery fails too. */
@@ -81,6 +89,10 @@ const uploads: number[] = [];
 const uploadSizes: number[] = [];
 const fakeFetch = (async (url: unknown, init?: RequestInit) => {
   const target = String(url);
+  if (target.endsWith("/api/tasks") && init?.method === "POST") {
+    submitted.push(JSON.parse(String(init.body)).text);
+    return Response.json({ error: "Task refused" }, { status: 409 });
+  }
   if (target.endsWith("/diagnostics")) return new Response(null, { status: 204 });
   if (target.endsWith("/token") && provider === "chatgpt") return new Response(null, { status: 409 });
   if (target.endsWith("/token")) return Response.json({ provider, token: "fixture" });
@@ -89,6 +101,8 @@ const fakeFetch = (async (url: unknown, init?: RequestInit) => {
   throw new Error(`Unexpected fixture request ${target}`);
 }) as typeof fetch;
 for (const [key, value] of Object.entries({
+  Event: dom.Event, CustomEvent: dom.CustomEvent, sessionStorage: dom.sessionStorage, localStorage: dom.localStorage,
+  HTMLTextAreaElement: dom.HTMLTextAreaElement, HTMLButtonElement: dom.HTMLButtonElement,
   window: dom, document: dom.document, navigator: dom.navigator, HTMLElement: dom.HTMLElement, Node: dom.Node,
   requestAnimationFrame: () => 1, cancelAnimationFrame() {}, AudioContext: AudioFixture, WebSocket: Socket,
   fetch: fakeFetch,
@@ -109,19 +123,19 @@ function Harness() {
    scope, the composer keeps its dictation audio in IndexedDB under that draft key. */
 let scope: string | undefined;
 function BarHarness({ initial = "" }: { initial?: string }) {
-  const result = useComposer({ initialText: () => initial, persistText: () => {}, submit: (text?: string) => { submitted.push(text); }, dictationScope: scope });
+  const result = useComposer({ initialText: () => initial, persistText: () => {}, submit: (text?: string) => { submitted.push(text); }, dictationScope: scope, holdInputWhileBusy: false });
   useLayoutEffect(() => { composer = result; });
   return (
     <ComposerBar composer={result} placeholder="Prompt" textareaAriaLabel="Prompt" imageAriaLabel="Add images"
       leftSlot={null} sendLabelIdle="Send" sendLabelRecording="Stop" />
   );
 }
-function mount(which: string, bar = false, keepScope = false) {
+function mount(which: string, bar = false, keepScope = false, initial = "") {
   if (!keepScope) scope = undefined;
   provider = which; batchAnswer = () => new Response(null, { status: 503 }); uploads.length = 0; uploadSizes.length = 0;
   invalidateLiveToken(); AudioFixture.processors = []; Socket.latest = undefined; submitted.length = 0;
   const host = dom.document.createElement("div"); dom.document.body.append(host);
-  root = createRoot(host as unknown as HTMLElement); flushSync(() => root!.render(bar ? <BarHarness /> : <Harness />));
+  root = createRoot(host as unknown as HTMLElement); flushSync(() => root!.render(bar ? <BarHarness initial={initial} /> : <Harness />));
 }
 const field = () => dom.document.querySelector("textarea") as unknown as HTMLTextAreaElement;
 /* Types into the field through React's own change handler, the way the other
@@ -159,6 +173,7 @@ const settleAll = async () => { for (let i = 0; i < 5; i++) { await tick(); awai
 
 afterEach(() => {
   flushSync(() => root?.unmount()); root = undefined; timers.clear(); dom.document.body.replaceChildren();
+  phone = false;
   storage?.uninstall(); storage = null;
 });
 afterAll(async () => {
@@ -531,9 +546,10 @@ test("the operator's own discard deletes the stored audio and offers no retry", 
   expect(draft()).toBe("");
 });
 
-test("a long outage fills the buffer: recording continues into IndexedDB, and Stop transcribes everything from there", async () => {
-  storage = installComposerStorageForTests(); scope = "llvDraft:seat-telegram-posts";
+async function recordThroughOutage() {
+  storage = installComposerStorageForTests(); scope = "draft-outage";
   mount("soniox", true, true);
+  type("Typed");
   await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
   const second = () => AudioFixture.processors.at(-1)!.onaudioprocess?.({ inputBuffer: { getChannelData: () => new Float32Array(16000).fill(0.25) } });
   second(); ws.drop(); await settleReact();
@@ -544,13 +560,46 @@ test("a long outage fills the buffer: recording continues into IndexedDB, and St
   expect(composer.dictation.reconnecting).toBe(false);
   expect(dom.document.querySelector("[data-mic-offline]")?.textContent).toContain(en["mic.offline"]);
   expect(uploads).toHaveLength(0); expect(composer.status).toBeNull();
+}
+
+test.each(["Stop", "Send"])("after a long outage %s recovers the full recording into the draft without sending", async action => {
+  await recordThroughOutage();
   batchAnswer = () => Response.json({ text: "every word of the outage" });
-  expect(await composer.dictation.stop()).toBeNull(); await settleAll(); await settleAll();
+  if (action === "Send") flushSync(() => sendButton().click());
+  else expect(await composer.dictation.stop()).toBeNull();
+  await settleAll(); await settleAll();
   // Stop transcribed the stored audio at once: all of it, in one route-sized upload, and nothing waits any more.
   expect(uploads).toHaveLength(1); expect(uploadSizes[0]).toBe(44 + (DICTATION_BUFFER_SAMPLES + 20 * 16000) * 2);
-  expect(draft()).toBe("every word of the outage");
+  expect(submitted).toEqual([]);
+  expect(field().value).toBe("Typed every word of the outage");
   expect(notice()).toBeNull(); expect(composer.dictation.offline).toBe(false);
-  expect(await dictationAudioStore()!.pending(scope)).toEqual([]);
+  expect(await dictationAudioStore()!.pending(scope!)).toEqual([]);
+  const status = dom.document.querySelector("[data-testid=composer-status]");
+  if (action === "Send") expect(status?.textContent).toBe(en["dictation.recoveredUnsent"]);
+  else expect(status).toBeNull();
+});
+
+test("a failed automatic recovery after Send leaves the refusal and the audio available", async () => {
+  await recordThroughOutage();
+  await composer.stopAndSend(); await settleAll();
+  expect(submitted).toEqual([]);
+  expect(field().value).toBe("Typed");
+  expect(notice()?.textContent).toContain("HTTP 503");
+  expect(retryButton()?.disabled).toBe(false);
+});
+
+test("Send still explains the refusal if the stored recording disappears before recovery", async () => {
+  await recordThroughOutage();
+  const store = dictationAudioStore()!;
+  const load = store.load;
+  store.load = async id => { await store.remove(id); return load.call(store, id); };
+  try {
+    await composer.stopAndSend(); await settleAll();
+    expect(submitted).toEqual([]);
+    expect(field().value).toBe("Typed");
+    expect(notice()).toBeNull();
+    expect(dom.document.querySelector("[data-testid=composer-status]")?.textContent).toBe(en["dictation.failed"]);
+  } finally { store.load = load; }
 });
 
 test("a recording transcribed in full leaves nothing in the store", async () => {
@@ -728,31 +777,202 @@ async function reloadDraft(duringRead?: () => void) {
   await settleAll();
 }
 
+const sendButton = () => document.querySelector<HTMLButtonElement>("button[data-composer-send=recording]")!;
+function enter() {
+  const el = field();
+  const props = (el as unknown as Record<string, { onKeyDown(event: unknown): void }>)[Object.keys(el).find(key => key.startsWith("__reactProps$"))!]!;
+  props.onKeyDown({ key: "Enter", nativeEvent: { isComposing: false }, preventDefault() {} });
+}
+
+test.each([false, true])("Enter and repeated clicks queue once during a previous delivery (phone %s)", async mobile => {
+  phone = mobile;
+  mount("soniox", true);
+  type("Typed");
+  flushSync(() => composer.setBusy(true));
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
+  audio(); await settleReact();
+  const button = sendButton();
+  expect(button.hasAttribute("data-mobile2-send")).toBe(mobile);
+  flushSync(() => { enter(); button.click(); button.click(); });
+  await tick();
+  expect(ws.sent.filter(frame => frame === "")).toHaveLength(1);
+  expect(submitted).toEqual([]);
+  final(ws, "last words", 100); ws.emit({ finished: true }); await settleAll();
+  expect(submitted).toEqual(["Typed last words"]);
+});
+
+test.each(["free", "saving"])("a delayed voice send reaches the conversation outbox or explains the refusal (%s)", async state => {
+  const id = "voice-draft";
+  const file = {
+    path: "voice.jsonl", root: "codex-sessions", name: "voice.jsonl", project: "draft",
+    engine: "codex", kind: "session", fmt: "codex", parent: null, mtime: 1, size: 1,
+    activity: "idle", proc: "running", pid: null, conversationId: id, pendingQuestion: null, waitingInput: null,
+  } as FileEntry;
+  setRuntimeUiEnabledForTests(false);
+  const original = globalThis.fetch;
+  globalThis.fetch = ((url, init) => String(url).includes("/transcribe")
+    ? fakeFetch(url, init) : new Promise<Response>(() => {})) as typeof fetch;
+  try {
+    mount("soniox");
+    dom.sessionStorage.setItem("llvDraft:" + id, "Send");
+    flushSync(() => root!.render(<ConversationComposer file={file} />));
+    flushSync(() => document.querySelector<HTMLButtonElement>("[data-mic-phase=idle]")!.click());
+    await settleAll(); const ws = Socket.latest!; ws.open(); audio();
+    flushSync(enter); await settleReact();
+    const finish = async () => { final(ws, "this", 100); ws.emit({ finished: true }); await settleAll(); };
+    if (state === "saving") await withComposerSubmission(id, finish);
+    else await finish();
+    expect(readOutbox(id).map(entry => entry.text)).toEqual(state === "saving" ? [] : ["Send this"]);
+    expect(field().value).toBe(state === "saving" ? "Send this" : "");
+    if (state === "saving") expect(dom.document.querySelector("[data-testid=composer-status]")?.textContent).toBe(en["composer.previousSend"]);
+  } finally {
+    flushSync(() => root?.unmount()); root = undefined;
+    globalThis.fetch = original;
+    setRuntimeUiEnabledForTests(null);
+    resetOutboxForTests(); dom.sessionStorage.clear(); dom.localStorage.clear();
+  }
+});
+
+test.each(["board", "sheet"])("the %s task composer accepts its own voice send after a delayed final", async surface => {
+  mount("soniox");
+  dom.localStorage.clear();
+  flushSync(() => root!.render(surface === "board"
+    ? <KanbanTaskComposer project="draft" onCreated={() => {}} onCancel={() => {}} />
+    : <TaskSheet project="draft" initialView="new" files={[]} tasks={[]} onOpenTask={() => {}} onClose={() => {}} />));
+  type("Review");
+  flushSync(() => document.querySelector<HTMLButtonElement>("[data-mic-phase=idle]")!.click());
+  await settleAll(); const ws = Socket.latest!; ws.open(); audio();
+  flushSync(() => sendButton().click()); await settleReact();
+  expect(submitted).toEqual([]);
+  final(ws, "this", 100); ws.emit({ finished: true }); await settleAll();
+  expect(submitted).toEqual(["Review this"]);
+  expect(field().value).toBe("Review this");
+  expect(dom.document.querySelector("[data-testid=composer-status]")?.textContent).toBe("Task refused");
+});
+
+test.each(["text", "image", "file", "empty"])("Send after a silent live drain with %s", async content => {
+  mount("soniox", true);
+  if (content === "text") type("Typed");
+  if (content === "image") flushSync(() => composer.attachments.replace([{ id: "image", base64: "YQ==", mime: "image/png", preview: "data:image/png;base64,YQ==" }]));
+  if (content === "file") flushSync(() => composer.attachments.replace([], [{ id: "file", name: "note.txt", mime: "text/plain", base64: "YQ==" }]));
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open(); audio(0);
+  const sending = composer.stopAndSend(); await tick();
+  expect(submitted).toEqual([]);
+  ws.emit({ finished: true }); await sending; await settleAll();
+  const status = dom.document.querySelector("[data-testid=composer-status]");
+  if (content === "empty") {
+    expect(submitted).toEqual([]);
+    expect(status?.textContent).toBe(en["dictation.batch.noSpeech"]);
+  } else {
+    expect(submitted).toEqual([content === "text" ? "Typed" : ""]);
+    expect(status).toBeNull();
+  }
+});
+
+test("a file that fails during a silent live drain blocks Send and explains why", async () => {
+  mount("soniox", true);
+  type("Typed");
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open(); audio(0);
+  const sending = composer.stopAndSend(); await tick();
+  flushSync(() => composer.attachments.replace([], [{ id: "file", name: "note.txt" }]));
+  ws.emit({ finished: true }); await sending; await settleAll();
+  expect(submitted).toEqual([]);
+  expect(field().value).toBe("Typed");
+  expect(dom.document.body.textContent).toContain(en["attach.blockedFailed"]);
+});
+
+test("a live drain with unconfirmed words keeps them in the draft and refuses Send", async () => {
+  mount("soniox", true);
+  type("Typed");
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open(); audio();
+  soniox(ws, "tentative"); await settleReact();
+  const sending = composer.stopAndSend(); await tick(); ws.emit({ finished: true });
+  await sending; await settleAll();
+  expect(submitted).toEqual([]);
+  expect(field().value).toBe("Typed tentative");
+  expect(dom.document.querySelector("[data-testid=composer-status]")?.textContent).toContain(en["dictation.batch.noSpeech"]);
+});
+
+test("a failed transcription explains the refusal even while its storage write is pending", async () => {
+  storage = installComposerStorageForTests(); scope = "draft-saving";
+  mount("soniox", true, true);
+  const store = dictationAudioStore()!;
+  const fail = store.fail;
+  let finish!: () => void;
+  store.fail = (...args) => new Promise(resolve => { finish = () => resolve(fail.apply(store, args)); });
+  try {
+    await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open(); audio();
+    soniox(ws, "shown");
+    const sending = composer.stopAndSend(); await tick(); ws.drop();
+    await sending; await settleReact();
+    expect(submitted).toEqual([]);
+    expect(field().value).toBe("shown");
+    expect(dom.document.querySelector("[data-testid=composer-status]")?.textContent).toContain("HTTP 503");
+  } finally { store.fail = fail; finish?.(); await settleAll(); }
+  expect(notice()?.textContent).toContain("HTTP 503");
+  expect(composer.status).toBeNull();
+});
+
+test.each(["answered", "pending"])("Send includes the mounted draft and final words with the recording list %s", async state => {
+  storage = installComposerStorageForTests(); scope = "draft-mounted";
+  const store = dictationAudioStore()!;
+  const id = "previous";
+  await store.begin({ id, scope, sampleRate: 16_000, language: "en", startedAt: now });
+  store.append(id, new Int16Array(1600), 0);
+  expect(await store.fail(id, "back", "failed", 5)).toBe(true);
+  const pending = store.pending;
+  if (state === "pending") store.pending = () => new Promise(() => {});
+  try {
+    mount("soniox", true, true, "Call back"); await settleAll();
+    expect(field().value).toBe("Call back");
+    expect(Boolean(notice())).toBe(state === "answered");
+    await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
+    audio(); audio(); await settleReact();
+    flushSync(() => sendButton().click());
+    await tick();
+    expect(submitted).toEqual([]);
+    final(ws, "tomorrow.", 200); ws.emit({ finished: true }); await settleAll();
+    expect(submitted).toEqual(["Call back tomorrow."]);
+    expect((await store.load(id))?.pcm.length).toBeGreaterThan(0);
+    if (state === "answered") {
+      expect(retryButton()?.disabled).toBe(false);
+      expect(notice()?.querySelector<HTMLButtonElement>("button[aria-label]")?.disabled).toBe(false);
+      type(""); type("Call back later.");
+      batchAnswer = () => Response.json({ text: "again" });
+      flushSync(() => retryButton()!.click()); await settleAll();
+      expect(field().value).toBe("Call back later. again");
+      expect(submitted).toEqual(["Call back tomorrow."]);
+    }
+  } finally { store.pending = pending; }
+});
+
 test.each([false, true])("a later confirmation survives retry after deleting the original partial (reload %s)", async reload => {
   await failPartial();
   type("Call");
   await confirmAndSend("Alice tomorrow.");
   expect(draft()).toBe("Call Alice tomorrow.");
+  const sent = draft();
   if (reload) await reloadDraft();
   batchAnswer = () => Response.json({ text: "Robert" });
   flushSync(() => retryButton()!.click()); await settleAll();
   expect(field().value).toBe("Call Alice tomorrow. Robert");
   expect(notice()).toBeNull();
-  expect(submitted).toEqual([]);
+  expect(submitted).toEqual([sent]);
 });
 
-test.each([false, true])("voice send keeps later words for review until the partial is resolved (reload %s)", async reload => {
+test.each([false, true])("voice send includes the partial and retry only edits the draft (reload %s)", async reload => {
   await failPartial();
   if (reload) await reloadDraft();
   await confirmAndSend("tomorrow.");
   expect(field().value).toBe("Call Alice tomorrow.");
-  expect(submitted).toEqual([]);
+  const sent = draft();
+  expect(submitted).toEqual([sent]);
   batchAnswer = () => Response.json({ text: "Robert" });
   flushSync(() => retryButton()!.click()); await settleAll();
   expect(draft()).toBe("Call Robert tomorrow.");
   expect(notice()).toBeNull();
   await advance(1000); await confirmAndSend("Please.");
-  expect(submitted).toEqual(["Call Robert tomorrow. Please."]);
+  expect(submitted).toEqual([sent, draft()]);
 });
 
 test("edits during the initial recording read cannot give new words to a saved retry", async () => {

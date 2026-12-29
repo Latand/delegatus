@@ -2,10 +2,11 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { antigravityChildEnv } from "@/lib/runtime/antigravityAcpHost";
 import { AgentRegistry, failedUnstagedLaunchSetup } from "./registry";
-import { beginLegacySpawnFixture } from "./registryTestFixtures";
+import { beginLegacySpawnFixture, structuredHostFixture } from "./registryTestFixtures";
 import { captureSetupScope, type SetupScope } from "./setupTreeProof";
 
 const linux = test.skipIf(process.platform !== "linux");
@@ -22,6 +23,7 @@ let registry: AgentRegistry;
 let restore: () => void;
 let events: string;
 let onRead: (() => void) | undefined;
+let kernelStat: string;
 
 function open() {
   return new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined,
@@ -35,6 +37,7 @@ beforeEach(() => {
   fs.mkdirSync(path.dirname(events), { recursive: true });
   fs.writeFileSync(events, "populated 0\nfrozen 0\n");
   onRead = undefined;
+  kernelStat = `btime ${at / 1000 + 60}\n`;
   const files: {
     readFile(file: string, encoding: "utf8"): Promise<string>;
     stat(file: string, options: { bigint: true }): Promise<fs.BigIntStats>;
@@ -52,7 +55,10 @@ beforeEach(() => {
   });
   const statSpy = spyOn(files, "stat").mockImplementation((file, options) => stat(resolve(file), options));
   const listSpy = spyOn(files, "readdir").mockImplementation(file => list(resolve(file)));
-  restore = () => { readSpy.mockRestore(); statSpy.mockRestore(); listSpy.mockRestore(); };
+  const readSync = fs.readFileSync;
+  const kernelSpy = spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, ...args: unknown[]) =>
+    file === "/proc/stat" ? kernelStat : Reflect.apply(readSync, fs, [file, ...args])) as typeof fs.readFileSync);
+  restore = () => { kernelSpy.mockRestore(); readSpy.mockRestore(); statSpy.mockRestore(); listSpy.mockRestore(); };
 });
 
 afterEach(() => {
@@ -103,6 +109,8 @@ function script(args: string[] = []) {
   const preload = path.join(directory, "fixture.ts");
   fs.writeFileSync(preload, `
     import fs from "node:fs";
+    const readSync = fs.readFileSync;
+    fs.readFileSync = (file, ...args) => file === "/proc/stat" ? ${JSON.stringify(kernelStat)} : readSync(file, ...args);
     for (const method of ["readFile", "stat", "readdir"]) {
       const original = fs.promises[method].bind(fs.promises);
       fs.promises[method] = (file, ...args) => original(
@@ -374,5 +382,130 @@ for (const kind of ["live root", "live descendant", "unreadable scope", "live su
       expect(registry.spawnReceipt(launchId)).toMatchObject({ state: "failed", hostSetup: { cleanupConfirmed: true } });
       expect(registry.launchSetupBlocker()).toBeNull();
     }
+  });
+}
+
+const priorBoot = native.bootEpoch?.replace(/^linux:[^:]+:/, `linux:${["aaaaaaaa", "bbbb", "cccc", "dddd", "eeeeeeeeeeee"].join("-")}:`);
+
+/** A host shutdown refused the engine's scope after the exec permit: the
+    launch owner recorded the waiter alone and could not verify its tree. */
+function cutByShutdown(bootEpoch: string | null | undefined) {
+  const launch = begin();
+  const { launchId, admissionOwner } = launch;
+  registry.failStructuredSpawn(launchId, "setup failed", {
+    announce: false, releaseSetupOwner: admissionOwner, setupCleanupEvidence: { cleanupIncomplete: true },
+  });
+  registry.agentStateWrite(file => { file.receipts[launchId]!.hostSetup!.processes[0]!.bootEpoch = bootEpoch; });
+  const setup = registry.spawnReceipt(launchId)!.hostSetup!;
+  expect(setup).toMatchObject({ phase: "executing", execPermitGranted: true, cleanupTreeUnverified: true,
+    cleanupUnresolvedPids: [waiter.pid] });
+  expect(setup.processes).toHaveLength(1);
+  expect(setup.execProcessRecorded).toBeUndefined();
+  expect(setup.cleanupScope).toBeUndefined();
+  expect(registry.launchSetupBlocker()).toBe(launchId);
+  return launch;
+}
+
+for (const mode of ["deploy", "script"] as const) {
+  linux(`a waiter-only setup of an earlier boot is confirmed by ${mode}`, async () => {
+    const { launchId } = cutByShutdown(priorBoot);
+    const before = registry.spawnReceipt(launchId);
+    const proof = { launchId, proof: "previous boot", roots: [{ pid: waiter.pid, status: "dead" }] };
+    expect(JSON.parse(script(["--dry-run"]))).toEqual({ ...proof, verdict: "would-confirm" });
+    expect(registry.spawnReceipt(launchId)).toEqual(before);
+    expect(registry.launchSetupBlocker()).toBe(launchId);
+    if (mode === "deploy") await registry.reconcileFailedLaunchSetup(Date.now() + 5_000);
+    else expect(JSON.parse(script(["--apply"]))).toEqual({ ...proof, verdict: "confirmed" });
+    registry.close();
+    registry = open();
+    const saved = registry.spawnReceipt(launchId)!;
+    expect(saved).toMatchObject({ state: "failed", admissionOwner: null, hostSetup: { cleanupConfirmed: true } });
+    expect(failedUnstagedLaunchSetup(saved)).toBeTrue();
+    expect(registry.launchSetupBlocker()).toBeNull();
+    expect(script(["--apply"])).toBe("");
+  });
+}
+
+for (const kind of ["current boot", "no process", "null boot identity", "absent boot identity", "unreadable boot identity",
+  "mixed boots", "adopted", "live survivor", "a masked boot ID on the same kernel", "an unreadable kernel boot time",
+  "no setup start time"] as const) {
+  linux(`a waiter-only setup with ${kind} keeps holding deploy`, async () => {
+    const { launchId } = cutByShutdown(kind === "current boot" ? waiter.bootEpoch : kind === "null boot identity" ? null
+      : kind === "absent boot identity" ? undefined : kind === "unreadable boot identity" ? "unknown" : priorBoot);
+    registry.agentStateWrite(file => {
+      const setup = file.receipts[launchId]!.hostSetup!;
+      if (kind === "no process") setup.processes = [];
+      // The same waiter seen again on this boot is still one process record.
+      if (kind === "mixed boots") setup.processes.push(waiter);
+      if (kind === "adopted") setup.adoptionClaimEpoch = 1;
+      if (kind === "live survivor") setup.cleanupSurvivors = [captureProcessIdentity(process.pid)];
+      if (kind === "no setup start time") delete file.receipts[launchId]!.hostSetupStartedAt;
+    });
+    // The container shows another boot ID; its kernel was already running.
+    if (kind === "a masked boot ID on the same kernel") kernelStat = `btime ${at / 1000 - 60}\n`;
+    if (kind === "an unreadable kernel boot time") kernelStat = "";
+    await expectFenced(launchId);
+    if (kind === "a masked boot ID on the same kernel") {
+      expect(JSON.parse(script(["--apply"]))).toMatchObject({ launchId, verdict: "leave-alone", reason: "missing process evidence" });
+      expect(registry.launchSetupBlocker()).toBe(launchId);
+    }
+  });
+}
+
+linux("a waiter PID reused on this boot does not hold an earlier boot's setup", async () => {
+  const { launchId } = cutByShutdown(priorBoot);
+  registry.agentStateWrite(file => {
+    const setup = file.receipts[launchId]!.hostSetup!;
+    setup.processes[0]!.pid = process.pid;
+    setup.cleanupUnresolvedPids = [process.pid];
+  });
+  kernelStat = `btime ${at / 1000 - 60}\n`;
+  await expectFenced(launchId);
+  kernelStat = `btime ${at / 1000 + 60}\n`;
+  expect(await repair(true)).toMatchObject([{ launchId, verdict: "confirmed", proof: "previous boot" }]);
+  expect(registry.spawnReceipt(launchId)?.admissionOwner).toBeNull();
+  expect(registry.launchSetupBlocker()).toBeNull();
+});
+
+for (const holder of ["same", "successor"] as const) {
+  linux(`a resume cut by an earlier boot releases only its own writer claim (${holder})`, async () => {
+    const key = { engine: "claude" as const, sessionId: ["11111111", "1111", "4111", "8111", "111111111111"].join("-") };
+    const transcript = path.join(directory, key.sessionId + ".jsonl");
+    fs.writeFileSync(transcript, "");
+    const owner = captureProcessIdentity(process.pid);
+    const conversation = registry.ensureConversation("claude", transcript, "default");
+    registry.upsert({ key, artifactPath: transcript, cwd: directory, accountId: "default", host: null,
+      structuredHost: structuredHostFixture(null), launchProfile: emptyLaunchProfile({ cwd: directory, title: "Restore the seat" }),
+      status: "dead", claimOwner: null, claimEpoch: 1, pendingAction: null });
+    const begun = registry.beginSpawnRequest({ engine: "claude", cwd: directory, transport: "structured",
+      purpose: "resume-successor", expectedArtifactPath: transcript, conversationId: conversation.id,
+      accountId: "default", launchProfile: emptyLaunchProfile({ cwd: directory, title: "Restore the seat" }) });
+    if (begun.kind !== "created") throw new Error("expected a resume");
+    const { launchId } = begun.receipt;
+    const claim = registry.claimStructuredHost(key, owner, { allowUnhosted: true })!;
+    registry.beginStructuredHostSetup(launchId, owner, at);
+    registry.recordStructuredHostSetupWaiter(launchId, owner, waiter);
+    registry.recordStructuredHostSetup(launchId, owner);
+    registry.failStructuredSpawn(launchId, "setup failed", { announce: false, releaseSetupOwner: owner,
+      resumeClaimEpoch: claim.claimEpoch, setupCleanupEvidence: { cleanupIncomplete: true } });
+    // On its own boot the resume keeps the claim, so nobody else can write.
+    await expectFenced(launchId);
+    expect(registry.hostEntry(key)?.claimOwner).toBe(claim.claimOwner);
+    if (holder === "successor") {
+      expect(registry.releaseStructuredHostClaim(key, claim.claimOwner!, claim.claimEpoch)).toBeTrue();
+      expect(registry.claimStructuredHost(key, owner)?.claimEpoch).toBe(claim.claimEpoch + 1);
+    }
+    registry.agentStateWrite(file => { file.receipts[launchId]!.hostSetup!.processes[0]!.bootEpoch = priorBoot; });
+    // A different boot ID on the same kernel releases neither fence.
+    const held = registry.hostEntry(key)?.claimOwner;
+    kernelStat = `btime ${at / 1000 - 60}\n`;
+    await expectFenced(launchId);
+    expect(registry.hostEntry(key)?.claimOwner).toBe(held);
+    kernelStat = `btime ${at / 1000 + 60}\n`;
+    expect(await repair(false)).toMatchObject([{ launchId, verdict: "would-confirm", proof: "previous boot" }]);
+    expect(await repair(true)).toMatchObject([{ launchId, verdict: "confirmed", proof: "previous boot" }]);
+    expect(registry.spawnReceipt(launchId)).toMatchObject({ admissionOwner: null, hostSetup: { cleanupConfirmed: true } });
+    expect(registry.hostEntry(key)?.claimOwner).toBe(holder === "same" ? null : claim.claimOwner);
+    expect(registry.launchSetupBlocker()).toBeNull();
   });
 }

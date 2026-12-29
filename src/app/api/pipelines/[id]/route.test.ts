@@ -5,6 +5,11 @@ import type { BriefWarning } from "@/lib/pipelines/briefWarnings";
 import { soloBrowserSession } from "@/lib/agent/operatorSession";
 import { internalServiceHeaders } from "@/lib/agent/operatorAuthority";
 import { agentRegistry } from "@/lib/agent/registry";
+import { emptyRepositoryEntry, updateForgeCache } from "@/lib/forge/cache";
+import { laneState } from "@/components/kanban/cardState";
+import { laneSummary } from "@/lib/boardSummary";
+import { pipelineStateLabel } from "@/components/pipelines/pipelineModel";
+import { translate } from "@/lib/i18n";
 
 const pipeline = {
   id: "pipeline-1",
@@ -87,6 +92,35 @@ test("pipeline GET returns the full record for a known id", async () => {
   expect(response.status).toBe(200);
   /* #1695 C7 and graph slice 1: the stage digests and the plan's digest ride along, for guarded graph edits. */
   expect(await response.json()).toEqual({ ok: true, pipeline, revision: pipelineRevision(pipeline as never), stageDigests: { build: stageDigest(pipeline.stages[0] as never) }, graphDigest: graphDigest(pipeline.stages as never) });
+});
+
+test("the card and lane clear the publication wait only for a merged PR carrying the accepted head", async () => {
+  const repository = "acme/widgets";
+  const at = "2026-09-25T10:00:00Z";
+  const head = "a".repeat(40);
+  detail = Object.assign({}, pipeline, { state: "completed", createdAt: at, closedAt: at, taskIds: ["search"],
+    baseRef: "b".repeat(40), lastPassedCommit: head, publication: "internal",
+    workLinks: [{ kind: "pr", repository, number: 7, addedAt: at, addedBy: "operator" }] });
+  try {
+    for (const [state, headRefOid, delivered] of [["draft", head, false], ["merged", "c".repeat(40), false], ["merged", head, true]] as const) {
+      updateForgeCache(cache => {
+        cache.repositories[repository] = { ...emptyRepositoryEntry(), canonical: repository, prs: {
+          "7": { state, headRefOid, url: `https://github.com/${repository}/pull/7`, headRefName: "topic", createdAt: at, checkedAt: at, closes: [] },
+        } };
+      });
+      const response = await GET(new NextRequest(`http://127.0.0.1/api/pipelines/${pipeline.id}`), { params: Promise.resolve({ id: pipeline.id }) });
+      expect(response.status).toBe(200);
+      const row = (await response.json()).pipeline;
+      expect(row.publishedCommit).toBeUndefined();
+      expect(row.merge).toBeUndefined();
+      expect(laneState(laneSummary(row)).owner).toBe(delivered ? "done" : "waiting");
+      expect(pipelineStateLabel((key, params) => translate("en", key, params), row))
+        .toBe(translate("en", delivered ? "pipelineState.completed" : "taskHistory.unpublished"));
+    }
+  } finally {
+    detail = pipeline;
+    updateForgeCache(cache => { delete cache.repositories[repository]; });
+  }
 });
 
 test("pipeline GET only includes the publication retry challenge for a proven decision maker", async () => {
@@ -275,6 +309,18 @@ test("publish passes the admitted caller, which a custody acceptance authorizes"
     body: JSON.stringify({ action: "publish", acceptedSha: "a".repeat(40) }) }), { params: Promise.resolve({ id: "pipeline-1" }) });
   expect(response.status).toBe(200);
   expect(forwardedActor).toEqual({ kind: "operator" });
+});
+
+test.each(["anonymous", "service", "operator"])("replacement PR summary needs attributed HTTP authority (%s)", async kind => {
+  const before = patchCalls;
+  const headers = kind === "service" ? internalServiceHeaders("mcp")
+    : kind === "operator" ? { cookie: `llv_operator=${soloBrowserSession()}` } : {};
+  const response = await PATCH(new NextRequest("http://127.0.0.1/api/pipelines/pipeline-1", {
+    method: "PATCH", headers: { host: "127.0.0.1", ...headers },
+    body: JSON.stringify({ action: "publish", prSummary: "Summarize the fixture.", expectedRevision: "12345678" }),
+  }), { params: Promise.resolve({ id: "pipeline-1" }) });
+  expect(response.status).toBe(kind === "operator" ? 200 : 403);
+  expect(patchCalls).toBe(before + (kind === "operator" ? 1 : 0));
 });
 
 test("skip PATCH preserves the authenticated agent despite a submitted operator claim", async () => {

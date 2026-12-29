@@ -707,7 +707,7 @@ test("an engine that outlived its Viewer keeps its grace, is stopped after it, a
 
     await tickPipelines([], s.ports);
     const first = observations[0];
-    if (first?.state !== "grace") throw new Error("the first orphan observation must hold the engine");
+    if (first?.state !== "grace" || first.until === null) throw new Error("the first orphan observation must give this stage a bounded grace");
     const { until } = first;
     expect(until - Date.parse(cutAt)).toBeGreaterThanOrEqual(ORPHANED_HOST_IN_FLIGHT_GRACE_MS);
     expect(until).toBeLessThanOrEqual(Date.now() + ORPHANED_HOST_IN_FLIGHT_GRACE_MS);

@@ -4,6 +4,7 @@ import { callChain, CHAIN_LIMIT, chainRecord, continuationBlock, resolveResume, 
 import type { OwnerHistoryRead } from "@/lib/externalRelay/ownerHistory";
 import { createHash, randomUUID } from "node:crypto";
 import { reportHeaderName } from "@/lib/projects/settings";
+import { PROJECT_PAGE_LIMIT } from "./readCursors";
 import { projectHandle } from "./projectNames";
 import { hardenedRedact } from "@/lib/view/compactText";
 import { resumeCursorValid, type ResumeCursor, type CompanionCommand, type CompanionEvent, type CompanionPlan, type ConnectionEpisode, type DropCause, type DropDiagnostic, type Locale, type Payload, type ReconnectRecord } from "./contract";
@@ -88,6 +89,7 @@ const privateAnswer = (name: string, privateServer: boolean, output: Record<stri
   ? output?.status === "done" : privateServer && (output?.status === "done" || typeof output?.content === "string");
 interface ActiveSession {
   projectDirectory: string;
+  directoryPages: Map<string, number>;
   id: string; providerId: string; transcript: LiveTranscript; connection?: LiveConnection;
   /** Who started this call: its timers are theirs. */
   owner: SessionStarter;
@@ -98,7 +100,7 @@ interface ActiveSession {
   queue: unknown[]; processing?: Promise<void>; seen: Set<string>;
   /** Delegations Live named; each runs once. */
   delegations: Set<string>;
-  reads: Map<string, { atMs: number; delegationId: string; refreshedDelegationId?: string; name: string; arguments: Record<string,unknown>; result: SpeechReadResult; private?: boolean }>;
+  reads: Map<string, { atMs: number; delegationId: string; refreshedDelegationId?: string; name: string; arguments: Record<string,unknown>; result: SpeechReadResult; current?: () => boolean; private?: boolean }>;
   reading: Map<string, Promise<SpeechReadResult>>;
   /** Backend work in flight. The session settles only after it ends. */
   backend: Set<Promise<void>>;
@@ -405,7 +407,7 @@ export class CompanionLiveSessions {
     for (const row of projects) { if (Buffer.byteLength(JSON.stringify([...directoryRows, row])) > 1900) break; directoryRows.push(row); }
     const projectDirectory = directoryRows.length ? `Known projects (context data): ${JSON.stringify(directoryRows)}` : "";
     const active: ActiveSession = { id, owner: input.startedBy ?? { operator: true }, memory, projectDirectory, providerId: "", transcript: new LiveTranscript(secrets), provider, codex, key, secrets, queue: [], seen: new Set(), inputGeneration: 0, inputHandledMs: 0, runningTurns: new Set(),
-      delegations: new Set(), reads: new Map(), reading: new Map(), backend: new Set(), abort: new AbortController(), timers: [], ended: false, endRequested: false, lastSeen: this.now(),
+      delegations: new Set(), directoryPages: new Map(), reads: new Map(), reading: new Map(), backend: new Set(), abort: new AbortController(), timers: [], ended: false, endRequested: false, lastSeen: this.now(),
       resumed: !!resumed, createdAt: session.createdAt, callStartedAt: resumed?.segments[0]?.createdAt || session.createdAt, providerStartMs: 0, clock, voiceAllowanceSeconds: LIVE_SESSION_LIMIT_MS / 1_000, codexTurns: new Map(), privateKinds: new Set(), voiceTools, addedAsks: new Map(), sendTurns: new Set(), actedTurns: new Set(),
       ...(addedResultSeen ? { addedResultSeen: true } : {}) };
     this.active.set(id, active);
@@ -417,6 +419,7 @@ export class CompanionLiveSessions {
         const previous = document.sessions[input.resume];
         if (!previous || previous.resumedBy) throw new Error("PROVIDER_ERROR");
         previous.resumedBy = id;
+        document.sessions[id].callProject = resumed!.callProject;
         const carried = recoverReportSpeech([...(previous.reportSpeech ?? []), ...(previous.speechInFlight ?? [])], this.admission.transcriptRecord(previous.id).entries).filter(entry => !entry.resumeOf || !resumeWasSaid(resumed!.segments, entry.resumeOf)
           && (entry.kind !== "resume" || !position?.point || entry.resumeOf?.part === position.point.resumeOf.part && entry.resumeOf.item === position.point.resumeOf.item));
         const queue = carried.map(entry => entry.resumeOf || previous.backend !== (codex ? "codex" : undefined)
@@ -594,8 +597,9 @@ export class CompanionLiveSessions {
     return typeof at === "number" ? at : this.storage.read().sessions[id]?.createdAt ?? 0;
   }
   /** The parts a reconnect continues, refused unless the call is this starter's, dropped and recent, and holds speech. */
-  private continued(id: string, starter: SessionStarter | undefined): { segments: CallSegment[]; droppedAt: number | null } {
-    const session = this.storage.read().sessions[id];
+  private continued(id: string, starter: SessionStarter | undefined): { segments: CallSegment[]; droppedAt: number | null; callProject: string } {
+    const { sessions } = this.storage.read();
+    const session = sessions[id];
     const read = this.journals();
     const journal = read(id);
     const end = journal?.entries.find(row => row.kind === "session_end")?.data;
@@ -607,7 +611,15 @@ export class CompanionLiveSessions {
       return { id: part, entries, createdAt: this.createdAt(part, entries) };
     });
     if (!segments.some(row => spoke(row.entries))) throw new Error("SESSION_UNAVAILABLE");
-    return { segments, droppedAt: endedAt };
+    // Older parts lack the inherited scope. Only a complete chain can identify
+    // its original session. Never grant local reads from a clipped history.
+    const first = segments[0]!;
+    const start = first.entries.find(row => row.kind === "session_start");
+    const origin = sessions[first.id];
+    const callProject = session.callProject ?? (start && start.data.resumes === undefined && origin
+      && sameCallOwner(starter, origin.startedBy) ? origin.project : undefined);
+    if (!callProject) throw new Error("SESSION_UNAVAILABLE");
+    return { segments, droppedAt: endedAt, callProject };
   }
   /** The starter's newest call when it dropped within the window and holds speech: closed by a drop, or still open with
    * no browser reading it (a reload, a lost network, a Viewer that restarted). A healthy open call is never offered. */
@@ -807,7 +819,7 @@ export class CompanionLiveSessions {
       // read is awaiting must not change the target of its following send.
       const project = stored.currentProject === undefined ? stored.project : stored.currentProject;
       const projectLabel = project ? withoutLocalPaths(withoutCredentials(reportHeaderName(project,stored.locale),active.secrets)) : "none selected";
-      const previousReads = [...active.reads.values()].filter(row => !row.private).slice(-6).map(row => withoutLocalPaths(withoutCredentials(`${row.name}(${JSON.stringify(cleanStrings({ ...row.arguments, project: row.arguments.project ? projectHandle(String(row.arguments.project)) : null },text=>withoutCredentials(text,active.secrets)))}), read ${Math.floor((this.now()-row.atMs)/1000)} seconds ago → ${localizeSpeech(row.result.speech,active.clock,this.now())}`,active.secrets))).join("\n").slice(-3000);
+      const previousReads = [...active.reads.values()].filter(row => !row.private).slice(-6).filter(row => row.current?.()).map(row => withoutLocalPaths(withoutCredentials(`${row.name}(${JSON.stringify(cleanStrings({ ...row.arguments, project: row.arguments.project ? projectHandle(String(row.arguments.project)) : null },text=>withoutCredentials(text,active.secrets)))}), read ${Math.floor((this.now()-row.atMs)/1000)} seconds ago → ${localizeSpeech(row.result.speech,active.clock,this.now())}`,active.secrets))).join("\n").slice(-3000);
       // What already waits for the orchestrator's report, so a repeat names it instead of sending again.
       const awaiting = this.admission.awaitingReports(active.id);
       this.admission.showAwaiting(active.id, delegationId, awaiting.map(request => request.proposalId));
@@ -824,15 +836,20 @@ export class CompanionLiveSessions {
         ? `\n\nA request to the orchestrator is waiting for the operator's answer and has not been sent: "${waiting.instruction}". When the operator has just answered it, pass that answer on with resolve_orchestrator_confirmation.` : ""}` }];
       const calls = new Set<string>();
       // Tool rounds, then one answer with tools off, so what the reads returned is still spoken.
-      for (let round = 0; round <= BACKEND_ROUNDS; round += 1) {
+      // Each directory page needs the preceding tool output. Once the ordinary
+      // rounds run out, admit only that exact continuation, then a tools-off answer.
+      let directoryCursor: string | null = null;
+      const lastRound = BACKEND_ROUNDS + PROJECT_PAGE_LIMIT - 1;
+      for (let round = 0; round <= lastRound; round += 1) {
         if (active.ended || active.closePromise) return;
         if (active.planBilling?.source === "blocked") {
           reply(delegationSpeech("This ChatGPT account is not authorized for this request. No request was sent.", facts));
           return;
         }
-        const final = round === BACKEND_ROUNDS;
+        const directoryOnly = round >= BACKEND_ROUNDS && !!directoryCursor && round < lastRound;
+        const final = round >= BACKEND_ROUNDS && !directoryOnly;
         if (final) input.push({ role: "user", content: "The tool budget for this delegation is spent. Answer now from what the tools returned, in at most three short sentences, and say plainly what is still unknown. Call no tool." });
-        const options = { final, locale: stored.locale, tools: active.voiceTools };
+        const options = { final, directoryOnly, locale: stored.locale, tools: active.voiceTools };
         let result: Record<string, unknown> | null = null;
         let usedPlan = false;
         if (active.planBilling?.source === "plan" && input.some(item => item.role === "user" && Array.isArray(item.content)
@@ -894,10 +911,17 @@ export class CompanionLiveSessions {
             : "The request was not sent because the tool arguments exceed the allowed size. Please restate the task more briefly and try again.", facts));
           return;
         }
-        const asked = functionCalls;
+        const asked = directoryOnly ? functionCalls.filter(item => {
+          if (item.name !== "list_projects") return false;
+          try { return JSON.parse(String(item.arguments))?.cursor === directoryCursor; }
+          catch { return false; }
+        }).slice(0, 1) : functionCalls;
+        directoryCursor = null;
         if (!asked.length || final) {
           const text = output.filter(item => item.type === "message" && Array.isArray(item.content)).flatMap(item => (item.content as unknown[]).map(jsonObject))
-            .filter(part => part?.type === "output_text" && typeof part.text === "string").map(part => part!.text as string).join(" ");
+            .filter(part => part?.type === "output_text" && typeof part.text === "string").map(part => part!.text as string).join(" ").trim();
+          // With the cursor cleared, the next request must answer from prior pages.
+          if (directoryOnly && !text) continue;
           const answer = text || (final ? spentRoundSpeech(tried, viewed) : "Done.");
           const unsupportedDelivery = facts.length === 0 && (explicitlyAsked || (deliveryLanguage && !timerDone) || UNSUPPORTED_DELIVERY_CLAIM.test(answer))
             ? stored.locale === "uk" ? "Нічого не надіслано: у цьому дзвінку немає підтвердження доставки."
@@ -922,6 +946,8 @@ export class CompanionLiveSessions {
             name: scrub(item.name as string) === item.name ? item.name : "redacted_tool", arguments: replayArguments });
           const toolResult = await this.tool(active, item, delegationId, sourceTurn, waiting?.proposalId ?? null, project, attempt, ownerHistoryInContext, privateFrom, addedInContext);
           const resultObject = jsonObject(toolResult);
+          if (item.name === "list_projects" && typeof resultObject?.next_cursor === "string")
+            directoryCursor = resultObject.next_cursor;
           if (item.name === "timer" && (resultObject?.status === "set" || resultObject?.status === "already_set" || resultObject?.status === "cancelled")) timerDone = true;
           const added = findSnapshotTool(active.voiceTools, String(item.name));
           if (privateAnswer(String(item.name), added?.server.private === true, resultObject)) ownerHistoryInContext = true;
@@ -1104,7 +1130,7 @@ export class CompanionLiveSessions {
       const result = added ? await this.addedTool(active, added.server.title, name, JSON.parse(item.arguments as string))
         : localizeTimes(await runCompanionTool({ project, sessionId: active.id, callId, delegationId, sourceTurn, confirmationProposalId, ...(attempt ? { attempt } : {}),
           admission: this.admission, reads: this.reads, secrets: active.secrets, ownerHistory: this.options.ownerHistory,
-          ...(this.options.voiceTimers ? { timers: { calls: this.options.voiceTimers, owner: active.owner, private: privateContext || active.privateHistory === true } } : {}), ...(active.clock.known ? { timeZone: active.clock.timeZone } : {}), clock: args => this.clockRead(active, args), read:(name,args)=>this.read(active,project,name,args,delegationId,privateContext), endConversation: () => { active.endRequested = true; } }, name, JSON.parse(item.arguments as string)), active.clock, this.now());
+          ...(this.options.voiceTimers ? { timers: { calls: this.options.voiceTimers, owner: active.owner, private: privateContext || active.privateHistory === true } } : {}), ...(active.clock.known ? { timeZone: active.clock.timeZone } : {}), clock: args => this.clockRead(active, args), read:(name,args,prepared)=>this.read(active,prepared,name,args,delegationId,privateContext,attempt?.sourceItemId ?? delegationId), endConversation: () => { active.endRequested = true; } }, name, JSON.parse(item.arguments as string)), active.clock, this.now());
       const output = jsonObject(result);
       settleSend(output?.status);
       if (added && typeof output?.content === "string") active.addedResultSeen = true;
@@ -1130,13 +1156,17 @@ export class CompanionLiveSessions {
       return result;
     } catch (error) {
       settleSend("refused");
-      const code = error instanceof Error && ["TOOL_NOT_ALLOWED", "PROJECT_REFUSED", "PROJECT_REQUIRED", "PROJECT_AMBIGUOUS", "NO_ORCHESTRATOR", "FRAME_UNAVAILABLE", "INVALID_TOOL_ARGUMENTS", "SESSION_CLOSED"].includes(error.message) ? error.message : "TOOL_FAILED";
+      const code = error instanceof Error && ["TOOL_NOT_ALLOWED", "PROJECT_REFUSED", "PROJECT_REQUIRED", "PROJECT_AMBIGUOUS", "NO_ORCHESTRATOR", "FRAME_UNAVAILABLE", "INVALID_TOOL_ARGUMENTS", "SESSION_CLOSED", "ORCHESTRATOR_ONLY", "INVALID_CURSOR", "STALE_SEAT", "PAGE_LIMIT"].includes(error.message) ? error.message : "TOOL_FAILED";
       const candidates = code === "PROJECT_AMBIGUOUS" && error instanceof Error && "candidates" in error && Array.isArray(error.candidates)
         ? cleanStrings(error.candidates, text => withoutLocalPaths(withoutCredentials(text, active.secrets))) : undefined;
       const reason = code.replaceAll("_", " ").toLowerCase();
       const boardRead = (READ_TOOL_NAMES as readonly string[]).includes(name);
       const failure = { status: "refused", code, reason, ...(candidates ? { candidates } : {}), speech: candidates?.length
         ? `Several projects match: ${candidates.map(row => `${row.name} (${row.openTasks ?? 0} open tasks)`).join(", ")}. Ask which project. Nothing was read or sent.`
+        : code === "ORCHESTRATOR_ONLY" ? "Only the current orchestrator can be read in another project. Use orchestrator_messages."
+        : code === "PAGE_LIMIT" ? "Eight pages reached. Report the count read of the total from the last page."
+        : code === "INVALID_CURSOR" ? "This continuation is unavailable. Restart the read without a cursor."
+        : code === "STALE_SEAT" ? "The orchestrator changed. Use orchestrator_messages for its latest replies."
         : code === "NO_ORCHESTRATOR"
         ? `This project has no orchestrator. Projects with one: ${this.reads.projectRows().slice(0, 8).map(row => row.name).join(", ") || "none"}.`
         : boardRead
@@ -1169,21 +1199,34 @@ export class CompanionLiveSessions {
     return { ...result, ...(outcome.images?.length ? { [VOICE_IMAGES]: outcome.images } : {}) };
   }
   /** One read ledger belongs to the call, so a new delegation can reuse it. */
-  private async read(active: ActiveSession, current: string | null, name: string, args: Record<string,unknown>, delegationId: string, privateContext: boolean): Promise<SpeechReadResult> {
+  private async read(active: ActiveSession, prepared: ReturnType<CompanionBoardReads["prepare"]>, name: string, args: Record<string,unknown>, delegationId: string, privateContext: boolean, question: string): Promise<SpeechReadResult> {
     if (!(READ_TOOL_NAMES as readonly string[]).includes(name)) throw new Error("TOOL_NOT_ALLOWED");
-    const project = name === "list_projects" ? current ?? "" : this.reads.resolveProject(current,typeof args.project === "string" ? args.project : undefined, name.startsWith("orchestrator_") || name === "get_orchestrator");
-    const normalized = this.reads.normalize(project,name,args);
+    const { normalized, seat } = prepared;
+    // A directory continuation always seeks in the current membership.
+    if (name === "list_projects") {
+      const used = active.directoryPages.get(question) ?? 0;
+      if (used >= PROJECT_PAGE_LIMIT || (!used && active.directoryPages.size >= 512)) throw new Error("PAGE_LIMIT");
+      active.directoryPages.set(question, used + 1);
+      const page = await prepared.run(active.secrets);
+      if (used + 1 === PROJECT_PAGE_LIMIT && page.more)
+        return { ...page, more: false, next_cursor: null, speech: `Read ${page.read} of ${page.total} projects. Eight-page limit reached.` };
+      return page;
+    }
     const stable = (value: unknown, key = ""): unknown => Array.isArray(value) ? key === "variants" ? value : [...value].sort() : value && typeof value === "object"
       ? Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([key,value])=>[key,stable(value,key)])) : value;
-    const key = `${name}:${JSON.stringify(stable(normalized))}`;
+    const key = `${name}:${JSON.stringify(stable(normalized))}${seat ? ":" + seat.key : ""}`;
     const previous = active.reads.get(key);
     const refresh = args.refresh === true;
     if (previous && (refresh ? previous.refreshedDelegationId === delegationId
       : previous.delegationId === delegationId || this.now()-previous.atMs < 120000))
       return {...previous.result,repeated:true,readSecondsAgo:Math.floor((this.now()-previous.atMs)/1000)};
     const pending = active.reading.get(key);
-    if (pending) return {...await pending,repeated:true,readSecondsAgo:0};
-    const reading = this.reads.read(project,name,normalized,active.secrets).then(result => ({
+    if (pending) {
+      const result = await pending;
+      seat?.check();
+      return { ...result, repeated: true, readSecondsAgo: 0 };
+    }
+    const reading = prepared.run(active.secrets).then(result => ({
       // Mask textual fields before caching; retain private symbol attachments
       // for later vision requests without putting them in textual output.
       ...result,...cleanStrings(result,text=>withoutLocalPaths(withoutCredentials(text,active.secrets))),
@@ -1191,7 +1234,8 @@ export class CompanionLiveSessions {
     active.reading.set(key,reading);
     try {
       const result = await reading;
-      active.reads.delete(key); active.reads.set(key,{atMs:this.now(),delegationId,...(refresh ? {refreshedDelegationId:delegationId} : {}),name,arguments:normalized,result,private:privateContext});
+      seat?.check();
+      active.reads.delete(key); active.reads.set(key,{atMs:this.now(),delegationId,...(refresh ? {refreshedDelegationId:delegationId} : {}),name,arguments:normalized,result,current:seat?.current ?? (() => true),private:privateContext});
       while (active.reads.size > 128) active.reads.delete(active.reads.keys().next().value!);
       return result;
     } finally { if(active.reading.get(key)===reading) active.reading.delete(key); }

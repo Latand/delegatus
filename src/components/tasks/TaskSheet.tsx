@@ -46,7 +46,8 @@ function NewTaskView({
 
   const save = async (overrideText?: string) => {
     const payloadText = (overrideText ?? composer.textRef.current).trim();
-    if (composer.busy || composer.voiceSending) return;
+    // The latest save sees voiceSending during the recording's own handoff.
+    if (composer.busy || (composer.voiceSending && overrideText === undefined)) return;
     if (!payloadText) {
       composer.setStatus({ kind: "err", text: t("tasks.composerNeedsText") });
       return;
