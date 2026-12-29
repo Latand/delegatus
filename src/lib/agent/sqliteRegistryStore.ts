@@ -1389,7 +1389,12 @@ export function registryStartupSelectionUnchanged(file: RegistryFile): boolean |
 }
 
 const startupSelectionCollections = ["entries", "conversations", "receipts", "memberships", "conversationAliases"] as const;
-type StartupSelectionChange = { collection: typeof startupSelectionCollections[number]; key: string };
+type StartupSelectionChange = {
+  collection: typeof startupSelectionCollections[number];
+  key: string;
+  /** New rows only. A replacement or removal must invalidate its old bindings. */
+  inserted?: { sessions: string[]; paths: string[] };
+};
 type StartupSelectionProof = {
   identity: string | null;
   revision: number;
@@ -5950,7 +5955,17 @@ export class SqliteAgentRegistryStore {
             const current = raw ? parseSqliteJson(raw.value_json,this.db) : undefined;
             const previous = (file[change.collection] as Record<string, unknown>)[change.row_key];
             if (startupSelectionFacts(change.collection,current) !== startupSelectionFacts(change.collection,previous)) {
-              changed.push({ collection: change.collection, key: change.row_key });
+              const delta: StartupSelectionChange = { collection: change.collection, key: change.row_key };
+              if (previous === undefined && current) {
+                if (change.collection === "entries") {
+                  const entry = current as RegistryFile["entries"][string];
+                  delta.inserted = { sessions: [entry.key.sessionId], paths: [entry.artifactPath] };
+                } else if (change.collection === "conversations") {
+                  const row = current as RegistryFile["conversations"][string];
+                  delta.inserted = { sessions: row.generations.map(g => g.id), paths: row.generations.map(g => g.path) };
+                }
+              }
+              changed.push(delta);
               if (change.collection === "memberships" && current !== undefined) memberships[change.row_key] = current;
             }
           }

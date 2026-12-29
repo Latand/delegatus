@@ -2994,11 +2994,16 @@ function currentStartupMemberships(registry: AgentRegistry, selection: ReturnTyp
   if (!proof) return null;
   const { base } = selection;
   if (!proof.changes.length) return selection.memberships === base.memberships ? selection : { ...selection, ...base };
-  if (!proof.membershipRows || proof.changes.some(change => change.collection !== "memberships")) return null;
+  // A newly launched host outside this cut gets its own keyed admission.
+  // Never reuse a binding across an alias, a moved generation or a pending spawn.
+  if (!proof.membershipRows || proof.changes.some(({ collection, key, inserted }) =>
+    collection !== "memberships" && (!inserted || selection.selectedIds.has(key as ViewerConversationId)
+      || inserted.sessions.some(id => selection.bySessionId.has(id))
+      || inserted.paths.some(path => selection.byAgentPath.has(path))))) return null;
   const rows = proof.membershipRows();
   const memberships = { ...base.memberships };
   const byPipeline = new Map(base.byPipeline);
-  const changed = new Set(proof.changes.map(change => change.key));
+  const changed = new Set(proof.changes.filter(change => change.collection === "memberships").map(change => change.key));
   const affected = new Map<string, string[]>();
   for (const id of changed) {
     if (!selection.selectedIds.has(id as ViewerConversationId)) continue;

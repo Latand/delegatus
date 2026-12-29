@@ -31,6 +31,7 @@ import { buildPipeline, loadPipelinesForStartup, savePipelines, withPipelineMuta
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import * as startupActivity from "@/lib/scanner/activity";
 import { turnStateFromRecords } from "@/lib/scanner/activity";
+import * as pipelineStore from "@/lib/pipelines/store";
 import * as pipelineState from "@/lib/state/sqliteStateStore";
 import { stateLockProcessKind } from "@/lib/state/lockWait";
 import { RuntimeJournal } from "@/runtime-host/journal";
@@ -7887,12 +7888,27 @@ test.each(["dead", "unhosted"] as const)("deployment census includes the busy %s
 
 test("one startup pass reaches ready under steady sends, launches and kills", async () => {
   const previous = process.env.LLV_STATE_DIR;
-  const run = async (loaded: boolean) => {
+  const run = async (loaded: boolean | "admission") => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "startup-stream-"));
     process.env.LLV_STATE_DIR = directory;
     const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
     const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
     let ticks = 0, pages = 0, reads = 0, passes = 0;
+    let admissions = 0;
+    const launch = (n: number) => {
+      const sessionId = `cccccccc-cccc-0ccc-0ccc-${String(n).padStart(12, "0")}`;
+      addStructuredRestartConversation(registry, directory, { sessionId, status: "idle", turn: "idle" });
+      registry.markUnhosted({ engine: "codex", sessionId });
+    };
+    const original = pipelineStore.withPipelineStartupAdmission;
+    const admission = spyOn(pipelineStore, "withPipelineStartupAdmission").mockImplementation((admit, phase, ...args) =>
+      original(async (available, refusal) => {
+        if (phase === "reading startup signals") {
+          if (++admissions > 12) throw new Error("startup kept restarting membership admission");
+          if (loaded) launch(100 + admissions);
+        }
+        return admit(available, refusal);
+      }, phase, ...args));
     try {
       projectHostedRestart(journal, "codex", "conversation_traffic_sender", "sender", directory, path.join(directory, "sender.jsonl"));
       savePipelines([]);
@@ -7907,12 +7923,8 @@ test("one startup pass reaches ready under steady sends, launches and kills", as
           if (options?.includeEvidence) reads++;
           if (options?.pendingOperationsAfter && ++pages > 12) throw new Error("startup kept restarting the operation scan");
           ticks++;
-          if (loaded) {
-            if (options?.pendingOperationsAfter) {
-              const sessionId = `cccccccc-cccc-0ccc-0ccc-${String(ticks).padStart(12, "0")}`;
-              addStructuredRestartConversation(registry, directory, { sessionId, status: "idle", turn: "idle" });
-              registry.markUnhosted({ engine: "codex", sessionId });
-            }
+          if (loaded === true) {
+            if (options?.pendingOperationsAfter) launch(ticks);
             const operationId = `traffic-${ticks}`;
             const command = { operationId, idempotencyKey: operationId, conversationId: ticks % 3 ? `conversation_traffic_${ticks}` : "conversation_traffic_sender" };
             const before = journal.startupSessionEvidence([]).effectsVersion;
@@ -7932,13 +7944,15 @@ test("one startup pass reaches ready under steady sends, launches and kills", as
         adopt: async () => [], adoptClaude: async () => [],
       }), console.log, { schedule: () => ({ unref() {} }) });
       const state = structuredStartupStatus()?.state;
-      console.log("startup stream", { loaded, elapsedMs: Math.round(performance.now() - start), simulatedMs: ticks * 200, reads, pages, state });
+      console.log("startup stream", { loaded, elapsedMs: Math.round(performance.now() - start), simulatedMs: ticks * 200, reads, pages, admissions, state });
       expect(state).toBe("ready");
       expect(passes).toBe(1);
+      expect(admissions).toBe(1);
       expect(reads).toBe(12);
       expect(pages).toBeLessThanOrEqual(2);
       return ticks * 200;
     } finally {
+      admission.mockRestore();
       await bindStructuredDeliveryQueue([], { registry, client: null });
       journal.close();
       registry.close();
@@ -7948,6 +7962,7 @@ test("one startup pass reaches ready under steady sends, launches and kills", as
     }
   };
   const quiet = await run(false);
+  expect(await run("admission")).toBeLessThan(quiet * 2);
   expect(await run(true)).toBeLessThan(quiet * 2);
 });
 
