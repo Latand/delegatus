@@ -210,6 +210,23 @@ test("hourly weekly readings keep both sides of resets and the onset of exhausti
   expect(readHistory().series).toEqual({ "claude|a|weekly": recent, "claude|a|session": [{ t: now, remaining: 80 }] });
 });
 
+test("fractional weekly readings preserve a four-point reset but exclude a 3.99-point rise", () => {
+  const now = START + 12 * DAY;
+  for (const [id, usedAfter, indices] of [["a", 32.4, [1, 2, 4, 6]], ["b", 32.41, [4, 6]]] as const) {
+    const raw = [35, 36.4, usedAfter, 33, 100, 100, 100].map((used, i) => {
+      const t = START + 300 * i;
+      recordLimitSample("claude", id, limits(0, used), "live", t * 1000);
+      return { t, remaining: 100 - used };
+    });
+    const kept = indices.map((i) => raw[i]!);
+    const offline = weeklyHistorySamples("claude", id, now);
+    recordLimitSample("claude", id, limits(0, 10), "live", now * 1000);
+    resetLimitsHistoryStoreForTests();
+    const reopened = weeklyHistorySamples("claude", id, now);
+    expect({ offline, reopened }).toEqual({ offline: kept, reopened: [...kept, { t: now, remaining: 90 }] });
+  }
+});
+
 test("the eight-day cutoff splits an hour without changing any recent reading or the five-minute gap", () => {
   const raw = Array.from({ length: 12 }, (_, i) => {
     const t = START + 300 * i;

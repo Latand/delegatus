@@ -323,7 +323,8 @@ export function historySamples(engine: EngineName, accountId: string, window: Wi
 }
 
 function resetBetween(before: LimitSample, after: LimitSample): boolean {
-  return after.remaining - before.remaining >= 4
+  // Allow for roundoff on the 0–100 scale (67.6 - 63.6 falls just below 4).
+  return after.remaining - before.remaining >= 4 - 100 * Number.EPSILON
     || (typeof before.resetsAt === "number" && typeof after.resetsAt === "number"
       && Math.abs(after.resetsAt - before.resetsAt) > 6 * HOUR_S);
 }
