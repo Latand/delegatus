@@ -151,7 +151,7 @@ const SEAT_TICK_MESSAGE_LIMIT = 4_000;
  * `trimEnd` are between them the one `trim` that join's result was given.
  */
 function boundedSeatTickMessage(dynamic: readonly string[], reserved: readonly string[], extra = 0,
-  messages?: { start: number; items: readonly SeatTickItem[] }): string {
+  messages?: { start: number; afterPriority: boolean; items: readonly SeatTickItem[] }): string {
   const tail = `\n${redactMonitorText(reserved.join("\n")).trimEnd()}`;
   const budget = Math.max(SEAT_TICK_MESSAGE_LIMIT + extra - tail.length, 0);
   if (messages?.items.length) {
@@ -162,7 +162,12 @@ function boundedSeatTickMessage(dynamic: readonly string[], reserved: readonly s
     let head = redactMonitorText(dynamic.slice(0, start).join("\n")).trimStart();
     for (const [index, item] of items.entries()) {
       const line = renderedSeatTickBullet(item);
-      if (index && head.length + 1 + line.length > budget) return head + tail;
+      if (head.length + 1 + line.length > budget) {
+        if (index) return head + tail;
+        // A long priority item can precede this page. Fit its summary first
+        // and retry the message with the remaining space.
+        if (messages.afterPriority) return boundedSeatTickMessage(dynamic.slice(0, start), reserved, extra);
+      }
       head += "\n" + line;
     }
     const rest = redactMonitorText(dynamic.slice(start + items.length).join("\n"));
@@ -213,6 +218,7 @@ export function renderedSeatTickBullet(item: SeatTickItem): string {
 
 function seatTickItemSummary(item: SeatTickItem, limit: number): SeatTickItem {
   const source = item.kind === "signal" && item.id.startsWith("memory-problem:") ? `seat_tick_settings verbose:true problemId=${item.id}`
+    : item.kind === "signal" && item.id.startsWith("disk-cleaner:") ? "disk-cleaner/reports.json"
     : item.kind === "maintenance" ? "seat_tick_settings verbose:true" : item.kind === "child"
     ? `get_conversation ${item.id}` : item.kind === "pipeline" || item.kind === "provisioning"
       ? `get_pipeline ${item.id}` : item.kind === "pull-request" ? `pull request ${item.id}` : "the board and current source";
@@ -280,30 +286,50 @@ function snapshotSection(snapshotAt: string | undefined, compact: boolean): stri
   return snapshotAt ? ["", `Snapshot at ${snapshotAt}${compact ? ". Re-read delayed work." : "; age = time since then. Re-read delayed agendas and notes."}`] : [];
 }
 
-/** The roster never spends detailed-item credit. Reserve every identity before
- * bounding the detail, shortening descriptive fields across all rows together. */
-function seatOwnedLaneSection(lanes: readonly SeatTickSeatOwnedLane[], now: number, budget: number, compact = false): string[] | null {
+/** A roster row never spends detail credit. When only a prefix fits, start
+ * with the oldest lane still awaiting detail on this wake. */
+function seatOwnedLaneSection(lanes: readonly SeatTickSeatOwnedLane[], now: number, budget: number, compact = false, pageFrom?: string): string[] | null {
   const flat = (value: string) => redactMonitorText(value).replace(/\s+/g, " ").trim();
   const clip = (value: string, limit: number) => value.length <= limit ? value : `${value.slice(0, limit - 1).trimEnd()}…`;
-  const rows = [...lanes].sort((a, b) => (a.sinceMs ?? Infinity) - (b.sinceMs ?? Infinity) || a.id.localeCompare(b.id));
+  if (budget <= 0) return null;
+  const rows = [...lanes].sort((a, b) => (a.sinceMs ?? Infinity) - (b.sinceMs ?? Infinity) || a.id.localeCompare(b.id))
+    .map(lane => ({ ...lane, id: flat(lane.id), title: flat(lane.title), reason: flat(lane.reason) }));
   for (const limit of compact ? [90, 60, 40, 24, 16, 12, 11, 10, 8, 4, 0] : [90, 60, 40, 24]) {
     const lines = ["", `Waiting on seat (${rows.length}${compact ? "" : "; oldest first"}):`, ...rows.map(lane => {
       const minutes = lane.sinceMs === null ? null : Math.max(0, Math.floor((now - lane.sinceMs) / 60_000));
       const age = minutes === null ? "age unknown" : minutes < 60 ? `${minutes}m`
         : `${Math.floor(minutes / 60)}h${minutes % 60 ? ` ${minutes % 60}m` : ""}`;
-      const reason = flat(lane.reason);
+      const reason = lane.reason;
       // Keep the stop class and a preview of its cause at every width.
       const colon = reason.indexOf(":");
       const why = colon < 0 ? clip(reason, Math.max(limit, 12))
         : `${reason.slice(0, colon)}: ${clip(reason.slice(colon + 1).trim(), Math.max(limit, 13))}`;
       // At the tightest bound the title preview yields to source diagnostics.
-      // Every identity, stop class, cause preview and age still reaches the seat;
-      // the agenda below carries a complete detail or explicit summary.
-      return [`- ${flat(lane.id)}`, ...(limit ? [clip(flat(lane.title), limit)] : []), why, age].join(compact ? "|" : " | ");
+      // Each visible row retains its identity, stop class, cause and age.
+      return [`- ${lane.id}`, ...(limit ? [clip(lane.title, limit)] : []), why, age].join(compact ? "|" : " | ");
     })];
     if (lines.join("\n").length <= budget) return lines;
+    if (limit === 0 && pageFrom !== undefined) {
+      const start = Math.max(0, rows.findIndex(row => row.id === pageFrom));
+      const ordered = [...lines.slice(start + 2), ...lines.slice(2, start + 2)];
+      const header = (count: number) => `Waiting on seat (${rows.length}, ${rows.length - count} omitted):`;
+      const page = ["", header(0)];
+      let used = 1;
+      for (const row of ordered) {
+        const heading = header(page.length - 1);
+        if (used + heading.length + 1 + row.length > budget) break;
+        page[1] = heading;
+        page.push(row);
+        used += row.length + 1;
+      }
+      if (page.join("\n").length <= budget) return page;
+    }
   }
   return null;
+}
+
+export function languageHintLine(count: number): string {
+  return `Publication language hints: ${count}`;
 }
 
 export function seatTickWakeMessage(input: {
@@ -324,6 +350,7 @@ export function seatTickWakeMessage(input: {
   snapshotAt?: string;
   reasons: readonly SeatTickWakeReason[];
   items: readonly SeatTickItem[];
+  languageHints?: readonly number[];
   seatOwnedLanes?: readonly SeatTickSeatOwnedLane[];
   deferred: number;
   /** Terminal children the check declined to list (#1749, #1783). Said as one
@@ -364,7 +391,11 @@ export function seatTickWakeMessage(input: {
   machine?: string;
 }, reservedAgendaItem?: SeatTickItem): string {
   const added = [...(input.taskPage?.lines.length ? ["", ...input.taskPage.lines] : []), ...(input.lanePage?.lines.length ? ["", ...input.lanePage.lines] : []), ...(input.formPage?.lines.length ? ["", ...input.formPage.lines] : [])];
-  const extra = (added.length ? redactMonitorText(added.join("\n")).length + 1 : 0) + (input.instructionReview ? input.instructionReview.length + 2 : 0) + (input.orders?.length ? redactMonitorText(input.orders.join("\n")).length + 2 : 0);
+  const instructions = seatTickInstructionSections({ reason: input.operatorInstructions ?? null,
+    instructionLines: input.instructionLines, instructionReview: input.instructionReview, orders: input.orders });
+  const instructionExtra = (input.instructionReview ? input.instructionReview.length + 2 : 0)
+    + (input.orders?.length ? redactMonitorText(input.orders.join("\n")).length + 2 : 0);
+  const extra = (added.length ? redactMonitorText(added.join("\n")).length + 1 : 0) + instructionExtra;
   const lines = input.seatOwnedLanes?.length ? [
     `Seat tick — ${input.project}; ${input.reasons.map(reason => reason.kind).join(", ")}.`,
   ] : [
@@ -384,8 +415,10 @@ export function seatTickWakeMessage(input: {
   const issues = input.issues?.length ? ["", "Open issues:", ...input.issues.map(issue => `- #${issue.number}${proposalObservation(issue, input.snapshotAt)} ${issue.title} [${issue.labels.join(", ")}]`)] : [];
   // Owed agenda items take space before the optional proposal page. Cached
   // observation labels must never crowd a terminal outcome out of its wake.
+  const firstMessage = input.items.findIndex(item => item.legatusMessage);
   const messages = {
-    start: lines.length + 2 + input.items.findIndex(item => item.legatusMessage),
+    start: lines.length + 2 + firstMessage,
+    afterPriority: firstMessage > 0,
     items: input.items.filter(item => item.legatusMessage),
   };
   lines.push("", "Items:", ...input.items.map(item => input.compactCatchUpManifest
@@ -438,13 +471,14 @@ export function seatTickWakeMessage(input: {
   const reservation = (compactRoster = false, compactRules = false) => {
     const sections = [
       ...(reservedAgendaItem ? [[seatTickBullet(reservedAgendaItem)]] : []),
+      (input.languageHints?.length ? [languageHintLine(input.languageHints.length)] : []),
       added,
       (input.sourceBudgetNote ? ["", input.sourceBudgetNote] : []),
       compactRules ? autonomyMandate(input.autonomy, input.now ?? Date.now(), input.autonomyUnchanged, true) : autonomy,
       compactRules ? turboMandate(input.turbo, input.now ?? Date.now(), input.turboUnchanged, undefined, true) : turbo,
       (compactRoster && input.snapshotAt ? ["", `Snapshot at ${input.snapshotAt}. Re-read if delayed.`] : snapshotSection(input.snapshotAt, !!input.workers)),
       (input.reportLines && input.reportLines.length > 0 ? ["", compactLedger ? "Reports:" : "Bridge reports:", ...input.reportLines.map((line) => `- ${line}`)] : []),
-      seatTickInstructionSections({ reason: input.operatorInstructions ?? null, instructionLines: input.instructionLines, instructionReview: input.instructionReview, orders: input.orders }),
+      instructions,
       (compactRoster && input.monitorPrompt
       ? ["", autonomyNote || input.monitorPromptUnchanged
         ? "Standing monitor note: seat_tick_settings verbose:true."
@@ -472,8 +506,7 @@ export function seatTickWakeMessage(input: {
   // scales with changed work; child transcript bodies are omitted by the caller.
   if (input.catchUp) {
     const roster = input.seatOwnedLanes?.length
-      ? seatOwnedLaneSection(input.seatOwnedLanes, input.now ?? Date.now(), MAX_STRUCTURED_TEXT_BYTES) : [];
-    if (!roster) throw new Error("seat-owned lane roster exceeds catch-up transport budget");
+      ? seatOwnedLaneSection(input.seatOwnedLanes, input.now ?? Date.now(), SEAT_TICK_MESSAGE_LIMIT, true, input.items.find(item => item.kind === "ask")?.id ?? "") ?? [] : [];
     return redactMonitorText([...lines, ...roster, ...reserved].join("\n")).trim();
   }
   if (input.seatOwnedLanes?.length) {
@@ -487,13 +520,22 @@ export function seatTickWakeMessage(input: {
     const headBudget = prefix.length + detailBudget + 2; // newline and truncation marker
     // The last form also compacts rules: combined autonomy, Turbo and a
     // legacy contract can otherwise consume the roster's entire budget.
+    const pageFrom = input.items.find(item => item.kind === "ask" && input.seatOwnedLanes!.some(lane => lane.id === item.id))?.id ?? "";
     for (const [compact, compactRules] of [[false, false], [true, false], [true, true]]) {
       const tail = compact ? reservation(true, compactRules) : reserved;
       const roster = seatOwnedLaneSection(input.seatOwnedLanes, input.now ?? Date.now(),
-        SEAT_TICK_MESSAGE_LIMIT + extra - redactMonitorText(tail.join("\n")).trimEnd().length - headBudget - 2, compact);
-      if (roster) return boundedSeatTickMessage(lines, [...roster, ...tail], extra, messages);
+        SEAT_TICK_MESSAGE_LIMIT + extra - redactMonitorText(tail.join("\n")).trimEnd().length - headBudget - 2, compact, compactRules ? pageFrom : undefined);
+      if (roster) {
+        const text = boundedSeatTickMessage(lines, [...roster, ...tail], extra, messages);
+        if (text.length <= SEAT_TICK_MESSAGE_LIMIT + extra) return text;
+      }
     }
-    throw new Error("seat-owned lane roster and first detail exceed wake budget after compaction");
+    // Even the prefix or reserved context alone can exhaust the page. Keep
+    // orders and the count, and let the next check retry every unprinted item.
+    const short = [lines[0]!, `Waiting on seat (${input.seatOwnedLanes.length} omitted).`,
+      ...(input.languageHints?.length ? [languageHintLine(input.languageHints.length)] : []),
+      "Items:", ...input.items.map(seatTickBullet)];
+    return boundedSeatTickMessage(short, [...instructions, ...wakeContract(true)], instructionExtra);
   }
   return boundedSeatTickMessage(lines, reserved, extra, messages);
 }
@@ -596,7 +638,8 @@ export function seatTickWakePayload(input: Parameters<typeof seatTickWakeMessage
     }
   }
   const first = input.items[0];
-  if (!first || first.kind === "agenda" || (input.monitorPrompt && !input.monitorPromptUnchanged && !input.seatOwnedLanes?.length)
+  const cleaner = first?.kind === "signal" && first.id.startsWith("disk-cleaner:");
+  if (!first || first.kind === "agenda" || (!cleaner && input.monitorPrompt && !input.monitorPromptUnchanged && !input.seatOwnedLanes?.length)
     || `\n${text}\n`.includes(`\n${redactMonitorText(seatTickBullet(first))}\n`)) return { text, items: input.items };
   // Fit against the real redacted renderer, including headings, all owed
   // keys, instructions and the mandate's contract. Later items remain owed.

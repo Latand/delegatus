@@ -320,7 +320,7 @@ test("pressure admission, cooldown, journal and seat report survive Viewer resta
     const later = await run(NOW + 1 + DISK_CLEANER_COOLDOWN_MS, 170e9, "warning", "new-critical-volume");
     expect(later.releases).toBe(0);
     expect(later.pass.id).toBe(newlyCritical.pass.id);
-    expect(later.signals).toHaveLength(3);
+    expect(later.signals.map((signal: { id: string }) => signal.id)).toEqual([`disk-cleaner:${newlyCritical.pass.id}`]);
     const rows = fs.readFileSync(path.join(env.LLV_STATE_DIR!, "disk-cleaner", `${first.pass.id}.ndjson`), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
     expect(rows).toEqual(["intent", "removed"].map(phase => expect.objectContaining({
       phase, class: "release", path: "/fixture/release", bytes: 4096, proof: "verified release",

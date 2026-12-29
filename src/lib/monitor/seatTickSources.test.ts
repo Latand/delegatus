@@ -3,6 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { type AgentFacts, evaluateAgentState, fact, unknown } from "@/lib/agentState/model";
+import { entryRevision, subjectId } from "@/lib/agentState/store";
 import { shortId } from "@/lib/shortIds";
 
 const SANDBOX = fs.mkdtempSync(path.join(os.tmpdir(), "llv-seat-tick-sources-"));
@@ -1460,6 +1462,24 @@ function openPullRequest(over: Partial<OpenPullRequest> = {}): OpenPullRequest {
   };
 }
 
+test("a repository with no remotes yields observed empty pull requests and preserves real read failures", async () => {
+  const cwd = fs.mkdtempSync(path.join(SANDBOX, "local-repo-"));
+  const git = (...args: string[]) => expect(Bun.spawnSync(["git", ...args], { cwd }).exitCode).toBe(0);
+  git("init", "--quiet");
+  const ports = sources({ pipelines: [finishedLane({ repoDir: cwd })] });
+  const evidence = await import("./githubEvidence");
+  ports.openPullRequests = (await import("./seatTickSources")).defaultSeatTickSources().openPullRequests;
+  const forge = spyOn(evidence, "openPullRequestsForRepo").mockResolvedValue({ ok: false, unavailable: "command-failed" });
+  try {
+    const read = () => gatherSeatTickInput(PROJECT, withCursor(0, OVERDUE), DEFAULT_SEAT_TICK_POLICY, ports);
+    expect(await read()).toMatchObject({ pullRequests: [], pullRequestsObserved: true, pullRequestsUnavailable: null });
+    expect(forge).not.toHaveBeenCalled();
+    git("remote", "add", "upstream", "../upstream");
+    expect(await read()).toMatchObject({ pullRequestsObserved: false, pullRequestsUnavailable: "command-failed" });
+    expect(forge).toHaveBeenCalledTimes(1);
+  } finally { forge.mockRestore(); }
+});
+
 test("a finished lane whose branch still has an open pull request is carried, named by its lane", async () => {
   const input = await gather(
     { pipelines: [finishedLane()], openPullRequests: [openPullRequest()] },
@@ -2695,7 +2715,7 @@ function childGather(fixture: Omit<ChildRegistry, "spawn">, over: Parameters<typ
 
 /** A production SQLite layout with fixed identities and clocks for recovery
  * regressions. The JSON seed is normalized by the production reader. */
-function replayChildren(name: string, cases: { title: string; unobserved?: boolean; host?: "dead" | "live"; ledger?: boolean | "partial"; generations?: number; admissionOwned?: boolean; turn?: "busy" | "idle" | "terminal" | "unknown" }[]) {
+function replayChildren(name: string, cases: { title: string; unobserved?: boolean; host?: "dead" | "live"; background?: true | "expired"; ledger?: boolean | "partial"; generations?: number; admissionOwned?: boolean; turn?: "busy" | "idle" | "terminal" | "unknown" }[]) {
   const dir = fs.mkdtempSync(path.join(SANDBOX, `${name}-`));
   const cwd = path.join(dir, "repo");
   fs.mkdirSync(cwd);
@@ -2734,6 +2754,19 @@ function replayChildren(name: string, cases: { title: string; unobserved?: boole
     Object.assign(file.conversations, seed.conversations);
     if (options.host) file.entries[`claude:${generation}`] = { key, artifactPath: childPath, cwd, accountId: null,
       status: options.host, host: null, claimEpoch: 0, claimOwner: null, pendingAction: null, updatedAt: createdAt };
+    if (options.background) {
+      const entry = file.entries[`claude:${generation}`]!;
+      const subject = subjectId(entry);
+      const evidence = { source: "registry-cache" as const, observedAt: NOW, subjectRevision: "current", ref: "job" };
+      const missing = unknown("unused", evidence);
+      const facts: AgentFacts = { subject, engine: "claude", revision: entryRevision(entry),
+        owner: missing, turn: fact({ state: "closed", nativeId: null, localRef: null, opening: null, closing: null,
+          at: NOW, tools: 0 }, evidence), attention: missing, transcript: missing, activity: missing,
+        process: fact({ status: "alive", identity: { pid: 10, startIdentity: "start", bootEpoch: "boot" } }, evidence),
+        obligations: fact(["background:build"], { ...evidence, validUntil: options.background === "expired" ? NOW - 1 : NOW + MINUTE_MS }) };
+      file.agentStates[subject] = { version: 1, subject, entryKey: `claude:${generation}`, conversationId: id,
+        revision: 1, pendingPublication: false, divergence: null, rssBytes: null, facts, verdict: evaluateAgentState(facts, NOW) };
+    }
     file.lineageEdges[id] = { childConversationId: id as never, parentConversationId: seatId as never, childSessionKey: options.unobserved ? null : key,
       parentSessionKey: null, childArtifactPath: options.unobserved ? null : childPath, parentArtifactPath: null,
       source: "viewer-spawn", kind: "spawn", role: null, reviewsConversationId: null, createdAt, evidence: { launchId, clientAttemptId: null } };
@@ -2788,6 +2821,27 @@ test("each kind of child is classified from the snapshot alone (#1465)", async (
   /* Liveness is asked by id, for the hosted open turns only: the stall the
      registry can see itself and the settled turns cost no read. */
   expect(livenessCalls).toEqual([{ conversationId: running.id, stallAfterMs: DEFAULT_SEAT_TICK_POLICY.stallAfterMs }]);
+});
+
+test.each(["terminal", "idle"] as const)("a hosted child with turn state %s and live background work keeps interval wakes after harvest", async turn => {
+  const fixture = replayChildren("background-" + turn, [
+    { title: "running build", host: "live", ledger: true, turn, background: true },
+    { title: "done", host: "live", ledger: true, turn },
+    { title: "expired build", host: "live", ledger: true, turn, background: "expired" },
+  ]);
+  const first = await childGather(fixture);
+  const accounting = new SeatTickAccounting(first.state.accounting!.filename, fixture.project);
+  const outcomes = accounting.ready(5);
+  expect(outcomes).toHaveLength(3);
+  const wake = { clientMessageId: "harvest-build", conversationId: fixture.seatId, seatEpoch: 7,
+    operationId: null, commit: { proposal: false, reasons: [], fingerprint: "build", eventsThrough: 0, children: outcomes.map(row => row.identity) } };
+  expect(accounting.prepare(accounting.readState(), wake)).toBe(true);
+  expect(accounting.settle(wake.clientMessageId, { ...accounting.readState(), ...OVERDUE }, "landed")).toBe(true);
+  const next = await childGather(fixture, {}, accounting.readState());
+  expect(next.children).toMatchObject([{ conversationId: fixture.workers[0]!.id, status: "running" }]);
+  const decision = seatTickDecision(next);
+  expect(reasonsOf(decision)).toEqual(["interval"]);
+  expect(decision.verdict.kind === "wake" && decision.verdict.items[0]?.id).toBe(fixture.workers[0]!.id);
 });
 
 test("a fresh launch inside its admission lease is a running child even before a host is recorded (#1465)", async () => {

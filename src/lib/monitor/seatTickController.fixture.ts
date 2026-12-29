@@ -288,6 +288,7 @@ function harness(options: {
             deliverySnapshotForOperation: registry.deliverySnapshotForOperation.bind(registry),
             hostEntry: registry.hostEntry.bind(registry),
             resumeFencedUntilReboot: registry.resumeFencedUntilReboot.bind(registry),
+            agentStateRead: registry.agentStateRead.bind(registry),
             pageSeatChildren: registry.pageSeatChildren.bind(registry),
             seatTickConversation: registry.seatTickConversation.bind(registry),
             seatMcpReceipt: registry.seatMcpReceipt.bind(registry),

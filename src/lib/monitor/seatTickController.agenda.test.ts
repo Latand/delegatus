@@ -295,6 +295,34 @@ test("bounded roster detail drains oldest first across fresh SQLite readers", as
   expect((await run(lastWake + 60)).kind).toBe("wake");
 });
 
+test("81 waiting lanes deliver whole oldest rows, an omitted count and later progress", async () => {
+  const rig = harness({ state: OVERDUE, settings: { ...defaultSeatTickSettings(PROJECT),
+    reason: "Inspect failed work. ".repeat(24).slice(0, 480) } });
+  const lanes = budgetLanes(true, 81).map(lane => ({ ...lane, id: "waiting-" + lane.id }));
+  rig.deps.sources!.workerAsks = async () => lanes.map(lane => ({ id: lane.id, key: lane.id,
+    label: lane.title, sinceMs: lane.sinceMs, seatOwnedLane: lane }));
+  let now = NOW;
+  rig.deps.sources!.now = () => now;
+  for (let page = 0; page < 2; page++) {
+    const before = rig.written.at(-1)?.itemsShown?.length ?? 0;
+    const record = await runSeatTickCheck(PROJECT, rig.deps);
+    expect(record?.verdict).toBe("wake");
+    expect(rig.sent).toHaveLength(page + 1);
+    const text = rig.sent[page]!.text;
+    expect(text.length).toBeLessThanOrEqual(wakeLimitWithReviews(text));
+    const rows = text.split("\n").filter(line => line.startsWith("- waiting-"));
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.length).toBeLessThan(81);
+    expect(text).toContain(`${81 - rows.length} omitted`);
+    expect(rows.map(row => row.split("|")[0])).toEqual(lanes.slice(before, before + rows.length).map(lane => "- " + lane.id));
+    for (const row of rows) expect(row).toMatch(/\|decision: .+\|\d+[hm]( \d+m)?$/);
+    const delivered = text.split("\n").filter(line => line.startsWith("- [ask] ") && !line.endsWith("…"));
+    expect(delivered.length).toBeGreaterThan(0);
+    expect(rig.written.at(-1)?.itemsShown).toHaveLength(before + delivered.length);
+    now += 5 * MINUTE;
+  }
+});
+
 test("the controller delivers the full seat-owned roster while detail remains capped", async () => {
   const rig = harness({ state: OVERDUE });
   const lanes = Array.from({ length: 20 }, (_, n) => ({
