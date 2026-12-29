@@ -4820,16 +4820,38 @@ async function adoptStructuredHostsPass(
             return conversation ? [registry.canonicalConversationId(conversation.id)] : [];
           }));
           if (scoped) {
+            // Registration can outlive the pass that released a pipeline.
+            // Keep the hold until this row has passed its last custody check.
+            const publications = new Map(nextAdoptedHosts.map(item => [sessionKeyId(item.key), item]));
             for (const entry of retryEntries) {
+              const key = sessionKeyId(entry.key);
               const conversation = registry.conversationForPath(entry.artifactPath);
-              if (!conversation) continue;
+              if (!conversation || !startupHostInScope(registry, key)) continue;
               const id = registry.canonicalConversationId(conversation.id);
-              updateStructuredStartupDeferral(registry, id, contestedConversations.has(id) || pipelineEvidence.deferred.has(id));
-            }
-            for (const item of nextAdoptedHosts) {
-              if (!startupHostInScope(registry, sessionKeyId(item.key))) continue;
-              assertActive();
-              await publishStructuredDeliveryHost(publicationItem(item), undefined, () => ownsStartupPublication(item));
+              if (contestedConversations.has(id) || pipelineEvidence.deferred.has(id)) {
+                updateStructuredStartupDeferral(registry, id, true);
+                continue;
+              }
+              const selected = recipientPipelineSelection(pipelineStartupMemberships(registry, entry));
+              const revision = () => recipientPipelineEvidenceRevision(statePath("state.sqlite"), selected);
+              const before = dependencies.pipelineEvidence ? null : revision();
+              const evidence = await admitState(available => available ? readEvidence(entry)
+                : pipelineStartupEvidence(registry, false, entry), "checking deferred host publication");
+              const current = () => {
+                assertActive();
+                const live = dependencies.pipelineEvidence?.(registry, entry) ?? evidence;
+                if (live.changed || live.deferred.has(id) || (live.settled.has(id) && !pipelineEvidence.settled.has(id))
+                  || (!dependencies.pipelineEvidence && (!before || revision() !== before))
+                  || (live.membershipIdentity !== undefined
+                    && live.membershipIdentity !== startupMembershipIdentity(pipelineStartupMemberships(registry, entry)))) {
+                  updateStructuredStartupDeferral(registry, id, true);
+                  throw new StartupMembershipChangedError();
+                }
+                return true;
+              };
+              const item = publications.get(key);
+              if (item) await publishStructuredDeliveryHost(publicationItem(item), undefined, () => current() && ownsStartupPublication(item));
+              if (current() && (!item || ownsStartupPublication(item))) updateStructuredStartupDeferral(registry, id, false);
             }
           } else {
             await completeStructuredDeliveryQueueStartup(nextAdoptedHosts.map(publicationItem), phase => {
@@ -5325,7 +5347,7 @@ async function reprobeDeferredStructuredStartup(
   if (deferredStartup !== state) return;
   const atCap = state.held.size > 0 && !held.moved && state.delayMs >= DEFERRED_STARTUP_REPROBE_MAX_MS;
   const admitPendingWork = atCap && (!state.capAdmitted || held.queuedDelivery);
-  if (!state.checkpoint && unchanged && !held.decidable && !admitPendingWork && state.retryHostKeys.size === 0) {
+  if ((!state.checkpoint || state.conversationIds.size > 0) && unchanged && !held.decidable && !admitPendingWork && state.retryHostKeys.size === 0) {
     state.delayMs = held.moved
       ? DEFERRED_STARTUP_REPROBE_INITIAL_MS
       : Math.min(state.delayMs * 2, DEFERRED_STARTUP_REPROBE_MAX_MS);

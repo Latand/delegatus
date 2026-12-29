@@ -8174,3 +8174,56 @@ test.each(["stamp", "supersedence", "unchanged"])("startup rechecks a queued sen
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("deferred registration waits again if the pipeline fence returns during backoff", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "startup-late-survivor-"));
+  const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
+  const key = { engine: "claude" as const, sessionId: "aaaaaaaa-aaaa-0aaa-0aaa-123456789112" };
+  const { conversation } = addStructuredRestartConversation(registry, directory, {
+    ...key, status: "live", turn: "busy", activeTurnRef: "unfinished",
+  });
+  const host = Object.assign(new FakeEngineHost(createFakeDeliveryLedger()), { onStateChange: () => () => {} });
+  const scheduled: (() => void)[] = [];
+  let fenced = true, interrupt = true, claims = 0;
+  const health = host.health.bind(host);
+  host.health = async () => {
+    if (interrupt) {
+      interrupt = false;
+      throw new StructuredStartupDeadlineError("structured startup read deadline exceeded");
+    }
+    return health();
+  };
+  try {
+    await adoptStructuredHostsAtStartup({
+      registry, client: runtimeJournalClient(journal), orchestratorSeats: () => [], refreshTranscriptState: async () => {},
+      schedule: callback => { scheduled.push(callback); return { unref() {} }; },
+      pipelineEvidence: () => ({ settled: new Set(), deferred: new Set(fenced ? [conversation.id] : []) }),
+      adopt: async () => [],
+      adoptClaude: async (_registry, _options, _env, filter) => {
+        if (!filter!(registry.hostEntry(key)!)) return [];
+        claims++;
+        return [{ key, host: host as never }];
+      },
+    });
+    expect(scheduled).toHaveLength(1);
+    fenced = false;
+    await scheduled.shift()!();
+    expect(interrupt).toBeFalse();
+    expect(hasStructuredDeliveryHost(key)).toBeFalse();
+    expect(scheduled).toHaveLength(1);
+    fenced = true;
+    await scheduled.shift()!();
+    expect(hasStructuredDeliveryHost(key)).toBeFalse();
+    expect(scheduled).toHaveLength(1);
+    fenced = false;
+    await scheduled.shift()!();
+    expect(hasStructuredDeliveryHost(key)).toBeTrue();
+    expect(claims).toBe(1);
+  } finally {
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    journal.close();
+    registry.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
