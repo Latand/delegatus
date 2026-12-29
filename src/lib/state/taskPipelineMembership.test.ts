@@ -19,12 +19,12 @@ function fixture(name: string) {
 const ids = (rows: unknown[] | null) => (rows as Lane[] | null)?.map(row => row.id) ?? null;
 
 /** Rows SQLite handed back to the reader while `work` ran. */
-function rowsRead<T>(work: () => T): { value: T; rows: number } {
+function rowsRead<T>(work: () => T, payloadOnly = false): { value: T; rows: number } {
   let rows = 0;
   const real = Database.prototype.query, wrapped = new WeakSet<object>();
   const spy = spyOn(Database.prototype, "query").mockImplementation(function (this: Database, sql: string) {
     const statement = real.call(this, sql) as Statement;
-    if (!wrapped.has(statement)) {
+    if (!wrapped.has(statement) && (!payloadOnly || /SELECT value_json FROM state_rows/.test(sql))) {
       wrapped.add(statement);
       const all = statement.all.bind(statement), get = statement.get.bind(statement);
       statement.all = ((...args: never[]) => { const found = all(...args); if (counting) rows += found.length; return found; }) as typeof statement.all;
@@ -214,4 +214,34 @@ test("seat agenda versions pin membership and payload through peer writes and di
     db.run("DELETE FROM state_rows WHERE row_key='pipelines_archive-4'");
     expect(select()).toEqual({ rows: pair.slice(0, 1), reads: 1 });
   } finally { db.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("the second agenda skips lane payloads with shipped Builder stages and attempts", async () => {
+  const { buildPipeline, loadSeatAgendaPipelines } = await import("../pipelines/store");
+  const { pipelineRoleLookup, resolvePipelineRole } = await import("../pipelines/roles");
+  const previous = process.env.LLV_STATE_DIR;
+  const { root, db } = fixture("agenda-builder");
+  process.env.LLV_STATE_DIR = root;
+  try {
+    const role = { roleId: "builder" as const };
+    const effectiveRole = resolvePipelineRole({ role }, "run", pipelineRoleLookup).role!;
+    const now = "2026-10-25T13:00:00Z";
+    const lane = buildPipeline({ id: "builder-lane", task: "Earlier work", taskIds: ["linked"], project: "fixture",
+      repoDir: "/fixture/repo", spec: "s".repeat(150_000), srcPath: null, srcConversationId: null, now,
+      stages: [{ id: "build", kind: "run", role, effectiveRole, next: null, prompt: "Build the fixture" }] });
+    lane.runs[0]!.attempts.push({ n: 1, state: "passed", effectiveRole, launchId: null, conversationId: null,
+      sessionId: null, agentPath: null, paneId: null, flowId: null, startedAt: now, completedAt: now,
+      input: null, activatedBy: null, output: "result".repeat(5000), verdict: { status: "pass" }, error: null });
+    db.run("INSERT INTO state_rows(collection,row_key,value_json,row_order,row_revision,controller_active) VALUES('pipelines_archive',?,?,500,1,0)",
+      [lane.id, JSON.stringify(lane)]);
+    const read = () => rowsRead(() => loadSeatAgendaPipelines(["linked"], []), true);
+    const first = read();
+    expect(first.rows).toBe(1);
+    expect(first.value.map(item => item.id)).toEqual([lane.id]);
+    expect(read()).toEqual({ value: first.value, rows: 0 });
+  } finally {
+    if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

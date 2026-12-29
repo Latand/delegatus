@@ -5,7 +5,7 @@
 The Viewer starts both threads and child processes. A file opened and
 immediately unlinked by a child disappears from a later directory listing.
 The following inventory distinguishes their SQLite reads from work in the
-serving process. Only the two paths in the next section changed.
+serving process. The two reads below run in separate children.
 
 | Worker and trigger | Reads that can grow with retained history | Plan or bound |
 | --- | --- | --- |
@@ -29,8 +29,8 @@ stores. They cannot identify a past process from its file size alone.
 ## Reproduction
 
 Use a private home, configuration, state and temporary directory per process,
-including SQLite's temporary directory. Reuse the same generated input files
-read-only. Use Bun 1.4.0 with SQLite 3.53.2 and the default `temp_store=0`.
+including SQLite's temporary directory. Reuse one generated dataset.
+Only the registry index installer and the receipt writer change that input. Use Bun 1.4.0 with SQLite 3.53.2 and the default `temp_store=0`.
 Use `EXPLAIN QUERY PLAN` with the same bindings and trace each worker separately
 with `strace -ff -yy -e trace=openat,unlink,unlinkat,pwrite64,close`. Sum
 successful writes by deleted `etilqs_*` filename. Time separate untraced runs.
@@ -38,8 +38,11 @@ successful writes by deleted `etilqs_*` filename. Time separate untraced runs.
 * Seed 3.01 GB of state with 71,000 history rows, 41,000 tick runs, 35,000
   catalog rows, 28,000 reaper rows, 22,000 rules, 10,700 tasks and 5,900
   lanes. Link 1,200 lanes (40 active collection rows) to 700 blocked tasks
-  round-robin. Use closed hidden lanes with 166,000 characters of specification
-  each, a fixed timestamp and permuted row orders with ties.
+  round-robin. Use closed hidden lanes, a fixed timestamp and permuted row
+  orders with ties. Start with 166,000 specification characters per lane.
+  Give each linked lane a run stage with the default Builder role from
+  `pipelineRoleLookup`. Shorten its specification by the added byte count.
+  The 1,200 linked lanes still occupy 200,240,450 bytes.
 * Seed a 5.10 GB registry with 36,000 entries and 38,384 conversations,
   including 27,000 and 28,000 cold mappings respectively, plus receipts,
   deliveries, owners and superseded archive versions. Spread all working
@@ -68,11 +71,13 @@ all matching payloads per call.
 `visitSeatAgendaRows` in `src/lib/state/sqliteStateStore.ts` joins each
 match to its evidence revision by primary key. It orders headers and reads
 missing values by key in the same transaction. The worker keeps at most
-4,096 validated records up to 8 KiB each in LRU order, omitting the unused
-specification. File, schema, collection, key and trigger revision identify
-each version. Missing evidence disables reuse. Project aliases, settlement
-and routes are resolved again. Forge and engine readers still receive full
-lanes.
+4,096 validated records up to 8 KiB each in LRU order. The projection
+drops the specification, prompt scaffolds, stage prompts, setup logs and
+attempt inputs and outputs. A connection generation, schema version,
+collection, key and trigger revision identify each version. The connection
+generation advances even when a replacement reuses an inode. Missing
+evidence disables reuse. Project aliases, settlement and routes are
+resolved again. Forge and engine readers still receive full lanes.
 
 ### Directory protection
 
@@ -86,15 +91,34 @@ in `src/lib/agent/sqliteRegistryStore.ts` merged equality and descendant
 branches over `registry_records`. The hot and archive cwd indexes seek
 `$.cwd` for entries and `$.generations[#-1].launchProfile.cwd` for
 conversations. Each range needed `USE TEMP B-TREE FOR ORDER BY` on
-`row_order` with the entire JSON attached. The new plan keeps the seeks,
-streams the branches and orders compact protection facts in memory. The
-store retains one frozen projection up to 32 MiB for identical roots and
-an unchanged connection stamp. Peer commits, local writes, schema changes
-and reopen invalidate it. Held deliveries are always read afresh.
+`row_order` with the entire JSON attached.
 
-On the older release an unscoped ordered registry read also spilled. The
-branch already streams both halves in order through `orderedRecordsSql`
-from `b293c3e317`. No new indexes, migrations or write paths are needed.
+The changed reader uses five partial indexes. Four cover the combinations
+of table (`registry_rows` or `registry_archive`) and collection
+(entries or conversations). Each seeks cwd equality and descendant ranges.
+The live branch excludes cold keys by primary key. The archive branch seeks
+the fifth index, `registry_archive_mapping_cwd_facts`, by version,
+collection and key.
+SQLite updates the indexes with every write, including peer writes.
+
+The indexes carry row order, key, scalar protection fields and a marker
+for rows that need full normalization. The worker orders compact facts by
+row order, branch, cwd and rowid to preserve ties. It opens JSON by key
+one row at a time for exceptions, including structured owners, survivors,
+migrations and multiple generations. The reader retains no projection
+between requests. Held deliveries are read in the same transaction. The
+guard skips inactive entries without ownership evidence before sorting
+keys, preserving dead-row timestamps when requested.
+
+If either table has at least 10,000 rows, a missing index starts
+`src/lib/agent/registryDirectory.worker.ts` after open. It takes writer
+admission separately per index. In the 5.10 GB upgrade check the store
+opened at 205 ms with all five new indexes absent. All five were ready
+at 4,962 ms from the same start. During preparation, on older stores and
+with the conserving archive view, directory reads stream the original
+ranges and normalize batches. On the older release an unscoped ordered
+registry read also spilled. The base already streams both halves through
+`orderedRecordsSql` from `b293c3e317`.
 
 ## File watch
 
@@ -125,47 +149,55 @@ peer writes and nonempty reservations.
 
 ## Timing
 
-Three rounds on 2026-12-29 from 00:48:26 to 00:49:35 UTC, alternating
-revision order and restarting each process each round. Load average over
-one minute ranged from 6.18 to 7.39. Each cell gives elapsed / process CPU
-milliseconds. The first call loads data after startup. Repeat samples average
-the next three identical agenda calls or two directory rechecks. Timing
-excludes input generation, result comparisons and tracing.
+Three rounds on 2026-12-29 from 05:12:38 to 05:13:53 UTC, reversing
+revision order in the middle round. One-minute load averages ranged from
+6.19 to 6.81. Each cell gives elapsed / process CPU milliseconds. Run a
+fresh process per revision per round. Time the agenda worker through its
+response after an empty request imports the modules. Average the three
+repeats after each first call. The first call validates the linked lanes.
+The second reads zero lane payloads.
 
-| Operation | Run 1 | Run 2 | Run 3 |
-| --- | ---: | ---: | ---: |
-| Agenda, release first | 592.4 / 675.6 | 544.7 / 640.7 | 550.9 / 636.3 |
-| Agenda, base first | 304.1 / 391.1 | 301.7 / 389.8 | 317.1 / 412.2 |
-| Agenda, changed first | 267.0 / 337.1 | 263.0 / 344.8 | 233.1 / 311.4 |
-| Agenda, release repeat | 451.2 / 494.1 | 463.6 / 512.5 | 473.2 / 520.5 |
-| Agenda, base repeat | 201.7 / 243.7 | 242.8 / 287.8 | 219.2 / 268.3 |
-| Agenda, changed repeat | 63.5 / 80.6 | 63.2 / 81.0 | 65.1 / 81.4 |
-| Directory check, base first | 1047.7 / 1358.3 | 1304.3 / 1627.0 | 1136.7 / 1474.1 |
-| Directory check, changed first | 948.2 / 1279.8 | 925.0 / 1256.1 | 907.9 / 1252.3 |
-| Directory check, base repeat | 971.9 / 1047.2 | 1086.6 / 1166.2 | 1285.1 / 1366.0 |
-| Directory check, changed repeat | 41.1 / 70.5 | 46.1 / 75.9 | 36.5 / 65.3 |
-| Registry writes, base | 3126.2 / 3004.4 | 3882.5 / 3807.7 | 3907.3 / 3841.5 |
-| Registry writes, changed | 3452.6 / 3322.2 | 3729.6 / 3611.6 | 3595.4 / 3510.0 |
-| State writes, base | 684.0 / 575.3 | 749.4 / 683.1 | 796.3 / 685.8 |
-| State writes, changed | 915.4 / 805.1 | 832.5 / 746.3 | 802.0 / 727.6 |
+Time the directory snapshot and `conversationCwdStatus` together,
+excluding filesystem walks and deletion. Use the same generated registry
+after index preparation. Before each of two rechecks per round, update
+one unrelated receipt on a peer connection and verify the stamp changed.
+Average those two rechecks. Exclude peer writes, generation, output
+comparisons and tracing from read timings.
 
-The agenda measurement covers the worker request through its response
-after an empty request imports the modules. The directory check covers the
-worker's protection snapshot and `conversationCwdStatus` in isolation,
-excluding filesystem walks and deletion. Repeated work against unchanged
-inputs took 7.3 times less elapsed time and 6.3 times less CPU for agendas
-against the spilling release, and 26.4 and 16.5 times less for directory
-checks against the spilling base, by median. The agenda gain over the
-already improved base was 3.5 and 3.3 times. First calls and full cache
-invalidations still pay to read and normalize the selected rows. The
-fourfold improvement applies to recurring reads on stable data.
+| Operation | Run 1 | Run 2 | Run 3 | Median |
+| --- | ---: | ---: | ---: | ---: |
+| Agenda, release first | 676.7 / 742.8 | 647.4 / 731.3 | 832.1 / 947.0 | 676.7 / 742.8 |
+| Agenda, release repeats | 564.1 / 612.7 | 649.0 / 702.3 | 716.1 / 779.1 | 649.0 / 702.3 |
+| Agenda, base first | 374.4 / 454.3 | 404.6 / 493.5 | 394.6 / 472.5 | 394.6 / 472.5 |
+| Agenda, base repeats | 284.2 / 339.5 | 340.5 / 393.2 | 319.3 / 366.0 | 319.3 / 366.0 |
+| Agenda, changed first | 307.9 / 391.5 | 278.8 / 367.7 | 283.5 / 359.4 | 283.5 / 367.7 |
+| Agenda, changed repeats | 53.2 / 63.1 | 54.9 / 71.5 | 53.6 / 66.4 | 53.6 / 66.4 |
+| Archive and mapping base write | 645.7 / 503.2 | 731.0 / 684.9 | 553.9 / 507.4 | 645.7 / 507.4 |
+| Archive and mapping changed write | 734.8 / 620.1 | 721.3 / 612.9 | 763.9 / 710.5 | 734.8 / 620.1 |
+| Directory base first | 1002.0 / 1192.9 | 1059.4 / 1362.0 | 951.3 / 1204.2 | 1002.0 / 1204.2 |
+| Directory base after peer | 901.5 / 968.1 | 1105.2 / 1182.9 | 903.5 / 975.8 | 903.5 / 975.8 |
+| Directory changed first | 159.1 / 214.6 | 150.3 / 201.7 | 141.3 / 180.8 | 150.3 / 201.7 |
+| Directory changed after peer | 130.0 / 141.9 | 129.4 / 139.4 | 123.5 / 130.8 | 129.4 / 139.4 |
+| Registry base write | 3289.5 / 3191.6 | 2945.1 / 2908.4 | 3503.2 / 3409.8 | 3289.5 / 3191.6 |
+| Registry changed write | 3329.3 / 3215.9 | 3460.1 / 3352.1 | 3417.0 / 3390.8 | 3417.0 / 3352.1 |
+| State base write | 547.1 / 451.4 | 506.3 / 457.2 | 574.6 / 467.5 | 547.1 / 457.2 |
+| State changed write | 562.0 / 465.9 | 563.7 / 465.9 | 519.5 / 491.6 | 562.0 / 465.9 |
 
-For each write sample, create empty stores with the production schema
-and replay identical inserts and updates in one transaction per store.
-Use 4,096 entries, 4,096 conversations and 160 archive lanes from the
-generated inputs. Registry medians fell. State median elapsed time rose
-83.1 ms within the base spread of 112.3 ms. CPU rose 63.2 ms within
-the 110.5 ms spread.
+By median, repeated agendas ran 12.1× faster with 10.6× less CPU against
+the spilling release. Against the branch base the factors were 6.0× and
+5.5×. The first agenda still loads and validates the full selection,
+so its gains against the release were 2.4× and 2.0×.
+The first directory check ran 6.7× faster with 6.0× less CPU against base.
+After receipt changes the factors were 7.0× and 7.0×.
+
+For each write sample, create empty stores with the production schema.
+In one transaction per store insert and update 4,096 entries and 4,096
+conversations or 160 archive lanes from the generated inputs. Separately
+insert 8,192 archive versions and their cold mappings in one transaction.
+The median increases in elapsed / CPU milliseconds were 127.5 / 160.5 for
+registry rows, 89.1 / 112.7 for archive and mappings, and 14.9 / 8.7 for
+state rows. The corresponding base ranges were 558.1 / 501.4, 177.1 /
+181.7 and 68.3 / 16.1.
 
 The focused regressions live in `src/lib/state/sortSpill.test.ts`,
 `src/lib/state/taskPipelineMembership.test.ts`,

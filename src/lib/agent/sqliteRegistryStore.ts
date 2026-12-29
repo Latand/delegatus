@@ -14,6 +14,7 @@ import fs from "node:fs";
 import crypto from "node:crypto";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { Worker } from "node:worker_threads";
 
 import type { Database as BunDatabase, SQLQueryBindings } from "bun:sqlite";
 
@@ -25,6 +26,77 @@ import { recordBlockingWait, type BlockingWaitCorrelation } from "@/lib/blocking
 import { normalizeProjectOwnership, type HeldDelivery, type ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import type { CarrierSource } from "@/lib/accounts/projectAccountsView";
 import { agentStateMetricsForStorage, type AgentProjection, type AgentStateJournal, type AgentStateMetricsRow } from "@/lib/agentState/model";
+
+type ProtectionCollection = "entries" | "conversations";
+const directoryTables = ["registry_rows", "registry_archive"] as const;
+
+/** A covering range for the common case. A null shape calls for the full
+ * normalizer (notably legacy hosts, survivors, claims, migrations and profiles
+ * with validation). Preserve absent fields separately from explicit nulls. */
+function directoryColumns(collection: ProtectionCollection) {
+  const entry = collection === "entries";
+  const profile = entry ? "$.launchProfile" : "$.generations[#-1].launchProfile";
+  const cwd = `json_extract(value_json,'${entry ? "$.cwd" : profile + ".cwd"}')`;
+  const validProfile = `json_type(value_json,'${entry ? "$.cwd" : profile + ".cwd"}')='text'
+    AND json_type(value_json,'${profile}.agentMemoryMaxBytes') IS NULL
+    AND json_type(value_json,'${profile}.startContext') IS NULL`;
+  const shape = entry ? `CASE WHEN ${validProfile}
+    AND json_extract(value_json,'$.host') IS NULL AND json_extract(value_json,'$.structuredHost') IS NULL
+    AND json_type(value_json,'$.structuredTerminationSurvivors') IS NULL
+    AND json_extract(value_json,'$.pendingAction') IS NULL AND json_extract(value_json,'$.claimOwner') IS NULL
+    AND json_type(value_json,'$.status')='text'
+    AND coalesce(json_type(value_json,'$.updatedAt'),'text')='text'
+    THEN (json_type(value_json,'$.pendingAction') IS NOT NULL) + 2*(json_type(value_json,'$.claimOwner') IS NOT NULL) END`
+    : `CASE WHEN ${validProfile}
+    AND json_array_length(value_json,'$.generations')=1 AND json_extract(value_json,'$.migration') IS NULL
+    AND json_type(value_json,'$.engine')='text' AND json_type(value_json,'$.turn.state')='text'
+    AND json_type(value_json,'$.generations[#-1].id')='text' THEN 1 END`;
+  const paths: Record<string, string> = entry ? { status: "status", updatedAt: "updatedAt" }
+    : { engine: "engine", turn: "turn.state", generation: "generations[#-1].id" };
+  const fields = Object.entries(paths).map(([name, field]) => ({ name, sql: `json_extract(value_json,'$.${field}')` }));
+  return { cwd, shape, fields };
+}
+
+function directoryIndex(table: typeof directoryTables[number], collection: ProtectionCollection) {
+  return `registry_${table === "registry_archive" ? "archive_" : ""}${collection === "entries" ? "entries" : "conversations_launch"}_cwd_facts`;
+}
+
+type DirectoryRow = {
+  row_key: string; row_order: number;
+  branch: number; source_id: number; cwd: string; shape: number | null;
+  status: AgentRegistryEntry["status"]; updatedAt: string | null;
+  engine: string; turn: string; generation: string;
+};
+
+/** Keep the view's two halves and check the archive mapping by immutable
+ * version. Equal orders used to follow range, hot/cold, cwd and rowid. */
+function directoryQuery(collection: ProtectionCollection, within: readonly string[]) {
+  const { cwd, shape, fields } = directoryColumns(collection);
+  const bindings: string[] = [];
+  const branches: string[] = [];
+  for (const root of within) {
+    for (const exact of [true, false]) {
+      const lower = exact ? root : root + path.sep;
+      const upper = root + String.fromCharCode(path.sep.charCodeAt(0) + 1);
+      for (const table of directoryTables) {
+        const hot = table === "registry_rows";
+        const mapping = hot
+          ? `SELECT 1 FROM registry_cold c WHERE c.collection='${collection}' AND c.row_key=registry_rows.row_key`
+          : `SELECT 1 FROM registry_cold c INDEXED BY registry_archive_mapping_cwd_facts
+            WHERE c.archive_id=registry_archive.id AND c.collection IN ('entries','conversations')
+              AND c.collection='${collection}' AND c.row_key=registry_archive.row_key`;
+        branches.push(`SELECT row_key,row_order,${branches.length} branch,rowid source_id,${cwd} cwd,
+          ${fields.map(field => field.sql + " AS " + field.name).join(",")},${shape} shape
+          FROM ${table} INDEXED BY ${directoryIndex(table, collection)}
+          WHERE collection='${collection}' AND ${exact ? cwd + "=?" : cwd + ">=? AND " + cwd + "<?"}
+          AND ${hot ? "NOT " : ""}EXISTS (${mapping})`);
+        bindings.push(lower);
+        if (!exact) bindings.push(upper);
+      }
+    }
+  }
+  return { sql: branches.join(" UNION ALL "), bindings };
+}
 
 /** Build the exact indexed cwd lookup used by worktree protection snapshots. */
 export function buildWorktreeProtectionLookupQuery(source: string, collection: "entries" | "conversations",
@@ -126,7 +198,7 @@ import { sessionKeyId, type SessionKey } from "./sessionKey";
 import { NativeCallerArtifacts } from "./nativeCallerArtifacts";
 import { drainRegistryEndingChanges, endingInstant, OWNER_ENDINGS_CURSOR, prepareRegistryEndingsBatch, registryEndingChangesPending, registryEndingsPrepared, RETIRED_ENDING_TRIGGERS } from "./registryEndings";
 import { receiptAdmissionSql, receiptGrantSql, deliveryCollection, deliveryHeaderSql, deliveryVersionObjects, deliveryVersionSql, installDeliveryVersions, type DeliveryCollection } from "./registryDeliveryVersions";
-import { archiveCandidates, archiveInactiveRegistryRows, boundedArchiveCandidates, installRegistryArchive, orderedRecordsSql } from "./registryArchive";
+import { archiveCandidates, archiveInactiveRegistryRows, boundedArchiveCandidates, installRegistryArchive, orderedRecordsSql, RECORDS_VIEW } from "./registryArchive";
 import { observeSupersededArchive, retirementApproval, retirementDue, RETIREMENT_CYCLE_BATCHES, retireSupersededArchiveBatch, type RetirementObservation } from "./registryArchiveRetirement";
 import { protectionConversation, protectionDelivery, protectionEntry, type WorktreeProtection } from "./worktreeProtection";
 
@@ -643,7 +715,17 @@ const registryRowIndexes = declaredIndexes([
 // Archive expression indexes are created after the archive schema transaction.
 // Keeping them here lets an existing database acquire each index in its own
 // implicit SQLite transaction, after open has completed.
-const registryArchiveCwdIndexes = declaredIndexes([
+const directoryIndexes = declaredIndexes([
+  "CREATE INDEX IF NOT EXISTS registry_archive_mapping_cwd_facts ON registry_cold(archive_id,collection,row_key) WHERE collection IN ('entries','conversations')",
+  ...directoryTables.flatMap(table =>
+    (["entries", "conversations"] as const).map(collection => {
+      const { cwd, shape, fields } = directoryColumns(collection);
+      return `CREATE INDEX IF NOT EXISTS ${directoryIndex(table, collection)} ON ${table}(${cwd},row_order,row_key,${fields.map(field => field.sql).join(",")},${shape})
+        WHERE collection='${collection}'`;
+    })),
+]);
+const registryCwdIndexes = declaredIndexes([
+  ...directoryIndexes.statements,
   "CREATE INDEX IF NOT EXISTS registry_archive_entries_cwd ON registry_archive(collection,json_extract(value_json,'$.cwd'),row_order)",
   "CREATE INDEX IF NOT EXISTS registry_archive_conversations_launch_cwd ON registry_archive(collection,json_extract(value_json,'$.generations[#-1].launchProfile.cwd'),row_order)",
 ]);
@@ -2203,8 +2285,6 @@ export class SqliteAgentRegistryStore {
   private mutationBatch: false | "ordinary" | "inventory" = false;
   private onSnapshotLoad: (() => void) | undefined;
   private onRowPayloadRead: ((collection: RowCollection, count: number) => void) | undefined;
-  private scopedProtection?: { stamp: string; scope: string; value: Pick<WorktreeProtection, "entries" | "conversations"> };
-  private readonly protectionCharge = cacheCounter(this, "scoped-protection", "agent/sqliteRegistryStore", "projection-json-utf16");
   private readonly onWorktreeProtectionQuery: SqliteRegistryStoreOptions["onWorktreeProtectionQuery"];
   private onRowPayloadParse: ((collection: RowCollection, count: number) => void) | undefined;
   private onRevisionQuery: (() => void) | undefined;
@@ -2218,6 +2298,7 @@ export class SqliteAgentRegistryStore {
   /** Set on a prepared reader that shares its writer store's `rowCache`. */
   private rowCacheBorrowed = false;
   private cwdIndexesPreparation: Promise<void> | null = null;
+  private cwdIndexWorker?: Worker;
   private revisionCache: { signature: string; revision: number } | null = null;
   /** Stamped like the grant record: a complete snapshot is only ever handed
       out again over exactly the database it was loaded from. */
@@ -2720,17 +2801,18 @@ export class SqliteAgentRegistryStore {
     registryFailureRepairIndexes.install(this.db, path.dirname(filename));
     if (this.changesReady && !options.deferColdKeyInitialization) this.refreshColdKeys();
     if (!options.readOnly && options.allowArchiveMigration !== false) {
-      const hasMissingCwdIndex = registryArchiveCwdIndexes.statements.some(sql => {
-        const name = /^CREATE INDEX IF NOT EXISTS (\w+)/.exec(sql)?.[1];
-        return !name || !this.db.query("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?").get(name);
-      });
-      if (hasMissingCwdIndex && this.db.query("SELECT 1 FROM registry_archive LIMIT 1 OFFSET 9999").get()) {
-        // A large archive is indexed cooperatively after open; first reads stay
-        // correct on the records view while the background indexes are absent.
-        void this.prepareWorktreeProtectionIndexes().catch(error => {
-        if (!this.closed) console.error("[agent registry] cwd index preparation deferred", error instanceof Error ? error.message : String(error));
+      const installed = new Set(this.db.query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type='index'").all().map(row => row.name));
+      if (!registryCwdIndexes.ready(installed) && directoryTables.some(table =>
+        this.db.query(`SELECT 1 FROM ${table} LIMIT 1 OFFSET 9999`).get())) {
+        // CREATE INDEX is synchronous even after a yield. A separate
+        // connection builds the large indexes while reads use the view.
+        assertStateStartupMutation(path.dirname(filename), "registry cwd indexes");
+        this.cwdIndexesPreparation = this.buildDirectoryIndexes().finally(() => { this.cwdIndexesPreparation = null; });
+        void this.cwdIndexesPreparation.catch(error => {
+          if (!this.closed) console.error("[agent registry] cwd index preparation deferred", error);
         });
-      } else registryArchiveCwdIndexes.install(this.db, path.dirname(filename));
+      } else registryCwdIndexes.install(this.db, path.dirname(filename));
     }
     } catch (error) {
       try { this.db.close(); } catch { /* preserve the initialization failure */ }
@@ -2738,7 +2820,27 @@ export class SqliteAgentRegistryStore {
     }
   }
 
-  /** Build archive cwd indexes after the archive schema transaction, with a
+  private async buildDirectoryIndexes(): Promise<void> {
+    await yieldToRuntime();
+    if (this.closed) return;
+    const bundle = path.join(process.cwd(), ".next/server/registry-directory-worker.js");
+    const entry = fs.existsSync(bundle) ? bundle : path.join(process.cwd(), "src/lib/agent/registryDirectory.worker.ts");
+    const worker = this.cwdIndexWorker = new Worker(entry, { name: "registry-directory", workerData: this.filename });
+    const timeout = setTimeout(() => { void worker.terminate(); }, 30_000);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        worker.on("message", message => { if (message === "directory-indexes-ready") resolve(); });
+        worker.once("error", reject);
+        worker.once("exit", code => reject(new Error(`registry directory worker exited before completion (${code})`)));
+      });
+    } finally {
+      clearTimeout(timeout);
+      this.cwdIndexWorker = undefined;
+      await worker.terminate();
+    }
+  }
+
+  /** Build cwd indexes after the archive schema transaction, with a
    * cooperative yield between each index so concurrent registry writers get
    * separate admission windows. The lookup itself remains valid before these
    * optional indexes exist. */
@@ -2748,7 +2850,7 @@ export class SqliteAgentRegistryStore {
     if (this.cwdIndexesPreparation) return this.cwdIndexesPreparation;
     const run = async () => {
       const deadline = performance.now() + 30_000;
-      for (const sql of registryArchiveCwdIndexes.statements) {
+      for (const sql of registryCwdIndexes.statements) {
         signal?.throwIfAborted();
         if (this.closed) return;
         const name = /^CREATE INDEX IF NOT EXISTS (\w+)/.exec(sql)?.[1];
@@ -3072,7 +3174,7 @@ export class SqliteAgentRegistryStore {
     try {
       this.preserveIssuedSnapshots();
     } finally {
-      this.clearScopedProtection();
+      void this.cwdIndexWorker?.terminate();
       this.closed = true;
       // A reader closed after an aborted preparation must leave the parses
       // its writer store still shares; it only drops its own reference.
@@ -3131,7 +3233,6 @@ export class SqliteAgentRegistryStore {
   private resetReopenedDatabase(db: BunDatabase): void {
     this.fileIdentityRead = null;
     this.databaseReopens += 1;
-    this.clearScopedProtection();
     this.processlessArchiveEntries.clear();
     this.processlessArchiveSchemaVersion = null;
     // A restored file may have the same revision and counter stamp as the file
@@ -3279,9 +3380,43 @@ export class SqliteAgentRegistryStore {
       protection snapshot taken after the first one still holds. */
   worktreeProtectionStamp(): string { return this.storeStamp(); }
 
-  private clearScopedProtection(): void {
-    this.scopedProtection = undefined;
-    this.protectionCharge.set(0, 0);
+  private directoryIndexesReady(): boolean {
+    if (this.recordsSource !== "registry_records") return false;
+    const objects = this.db.query<{ name: string; sql: string }, []>(
+      "SELECT name,sql FROM sqlite_master WHERE name='registry_records' OR name GLOB 'registry_*_cwd_facts'").all();
+    return objects.some(row => row.sql === RECORDS_VIEW) && directoryIndexes.ready(new Set(objects.map(row => row.name)));
+  }
+
+  private readDirectoryFacts(collection: ProtectionCollection, within: readonly string[], result: WorktreeProtection): void {
+    const { sql, bindings } = directoryQuery(collection, within);
+    this.onRowPayloadRead?.(collection, 0);
+    this.onWorktreeProtectionQuery?.(collection, sql, bindings);
+    // Only the small index headers enter the sort. Read exceptional
+    // payloads individually by key in this same pinned snapshot.
+    const facts = this.db.query<DirectoryRow, string[]>(sql).all(...bindings);
+    const read = this.db.query<{ value_json: string }, [string, string]>(
+      "SELECT value_json FROM registry_records WHERE collection=? AND row_key=?");
+    facts.sort((a, b) => a.row_order - b.row_order || a.branch - b.branch ||
+      (a.cwd === b.cwd ? a.source_id - b.source_id : Buffer.compare(Buffer.from(a.cwd), Buffer.from(b.cwd))));
+    for (const row of facts) {
+      const key = row.row_key;
+      if (row.shape === null) {
+        const raw = read.get(collection, key)!;
+        this.onRowPayloadRead?.(collection, 1);
+        this.onRowPayloadParse?.(collection, 1);
+        const value = parseSqliteJson(raw.value_json, this.db);
+        const file = this.normalizePartial({ version: 2, entries: {}, receipts: {}, [collection]: { [key]: value } });
+        if (collection === "entries") result.entries[key] = protectionEntry(file.entries[key]!);
+        else result.conversations[key] = protectionConversation(file.conversations[key]!);
+      } else if (collection === "entries") {
+        result.entries[key] = { cwd: row.cwd, status: row.status,
+          pendingAction: row.shape & 1 ? null : undefined, updatedAt: row.updatedAt ?? undefined, host: null,
+          structuredHost: null, structuredTerminationSurvivors: undefined, claimOwner: row.shape & 2 ? null : undefined };
+      } else {
+        result.conversations[key] = { engine: row.engine, turn: { state: row.turn }, migration: null,
+          generations: [{ id: row.generation, launchProfile: { cwd: row.cwd } }] };
+      }
+    }
   }
 
   /** Filesystem retention needs current owner evidence, never historical
@@ -3294,18 +3429,14 @@ export class SqliteAgentRegistryStore {
     const admitted = this.db.inTransaction;
     if (!admitted) beginRegistryTransaction(this.db);
     try {
-      // Rechecks of the same directories can share one compact, immutable
-      // answer. Pin the stamp inside the read and never cache a writer's view.
-      const scope = !admitted && within?.length ? JSON.stringify(within) : undefined;
-      const stamp = scope ? this.storeStamp() : undefined;
-      const cached = scope && this.scopedProtection?.scope === scope && this.scopedProtection.stamp === stamp
-        ? this.scopedProtection.value : undefined;
-      if (scope && !cached) this.clearScopedProtection();
-      const capacity = 32 * 1024 * 1024;
-      let bytes = scope ? 2 * scope.length : 0;
-      const result: WorktreeProtection = { entries: cached?.entries ?? {}, conversations: cached?.conversations ?? {}, heldDeliveries: {} };
+      // SQLite permits 500 compound terms. Each root uses four.
+      const indexed = within && within.length && within.length <= 125 && this.directoryIndexesReady();
+      const result: WorktreeProtection = { entries: {}, conversations: {}, heldDeliveries: {} };
       for (const collection of ["entries", "conversations", "heldDeliveries"] as const) {
-        if (cached && collection !== "heldDeliveries") continue;
+        if (indexed && within && collection !== "heldDeliveries") {
+          this.readDirectoryFacts(collection, within, result);
+          continue;
+        }
         // The directory each guard reads from these rows. The character after
         // the separator closes the range of paths below a directory.
         const scoped = collection === "heldDeliveries" ? undefined : within;
@@ -3345,7 +3476,6 @@ export class SqliteAgentRegistryStore {
               for (const row of batch) {
                 const value = collection === "entries" ? protectionEntry(normalized.entries[row.row_key]!)
                   : protectionConversation(normalized.conversations[row.row_key]!);
-                if (scope && bytes <= capacity) bytes += 2 * JSON.stringify([row.row_key, value]).length;
                 facts.push({ key: row.row_key, order: row.row_order, value });
               }
             }
@@ -3371,11 +3501,6 @@ export class SqliteAgentRegistryStore {
         } finally { statement.finalize(); }
       }
       if (!admitted) this.db.exec("COMMIT");
-      if (!cached && scope && stamp && bytes <= capacity) {
-        const { entries, conversations } = result;
-        this.scopedProtection = { scope, stamp, value: deepFreeze({ entries, conversations }) };
-        this.protectionCharge.set(1, bytes);
-      }
       return result;
     } catch (error) {
       try { if (!admitted) this.db.exec("ROLLBACK"); } catch { /* already closed */ }

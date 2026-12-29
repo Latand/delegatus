@@ -97,6 +97,34 @@ describe("reading a whole registry collection in order", () => {
     } finally { reader.close(); db.close(); }
   }, 120_000);
 
+  test("a large registry opens before directory index repair and keeps the same answer across the upgrade", async () => {
+    const db = new Database(filename);
+    const index = "registry_conversations_launch_cwd_facts";
+    const installed = () => !!db.query("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?").get(index);
+    const reads: number[] = [];
+    let payloads = 0;
+    db.exec(`DROP INDEX ${index}`);
+    const store = new SqliteAgentRegistryStore(filename, {
+      initialSnapshot: () => { throw new Error("already imported"); }, normalize: normalizeRegistry,
+      onRowPayloadRead: (collection, count) => { if (collection === "conversations") payloads += count; },
+    });
+    try {
+      const read = () => {
+        payloads = 0;
+        const snapshot = store.worktreeProtectionSnapshot(["/fixture/3"]);
+        reads.push(payloads);
+        return Object.entries(snapshot.conversations);
+      };
+      expect(installed()).toBeFalse();
+      const before = read();
+      expect(before.length).toBeGreaterThan(0);
+      await store.prepareWorktreeProtectionIndexes();
+      expect(installed()).toBeTrue();
+      expect(read()).toEqual(before);
+      expect(reads).toEqual([before.length, 0]);
+    } finally { store.close(); db.close(); }
+  }, 60_000);
+
   test("a write that enumerates the collection and a cleanup guard write no temporary files", () => {
     const store = open();
     try {

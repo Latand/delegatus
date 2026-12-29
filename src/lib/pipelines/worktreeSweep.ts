@@ -770,8 +770,16 @@ export function conversationCwdStatus(
       else if (endedCwds) unsettled.add(key);
     }
   }
-  const entries = Object.entries(file.entries ?? {}).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
-  const ownersFor = (entry: NonNullable<(typeof entries)[number][1]>) => {
+  // An unowned, inactive entry can only contribute a dead-row timestamp
+  // to an ended-cwd walk. Discard the rest before sorting and probing.
+  const entries = file.entries ?? {};
+  const keys = Object.keys(entries).filter(key => {
+    const entry = entries[key];
+    return entry?.cwd && (entry.structuredHost?.process || entry.structuredTerminationSurvivors?.length
+      || entry.claimOwner || entry.pendingAction || entry.status === "starting" || entry.status === "live"
+      || entry.status === "idle" || entry.status === "handoff" || (endedCwds && entry.status === "dead"));
+  }).sort();
+  const ownersFor = (entry: (typeof entries)[string]) => {
     const owners = [entry.structuredHost?.process]
       .filter((identity): identity is ProcessIdentity => !!identity);
     const survivors = entry.structuredTerminationSurvivors ?? [];
@@ -788,10 +796,8 @@ export function conversationCwdStatus(
   const loadedProofs = [...cachedProofs];
   const cachedProofSet = new Set(cachedProofs);
   const currentIdentities = new Set<string>();
-  for (const row of entries) {
-    const entry = row[1];
-    if (!entry?.cwd) continue;
-    const { owners, survivors } = ownersFor(entry);
+  for (const key of keys) {
+    const { owners, survivors } = ownersFor(entries[key]!);
     const identities = [...owners, ...survivors];
     for (const identity of identities) currentIdentities.add(identityProofKey(identity));
   }
@@ -809,8 +815,9 @@ export function conversationCwdStatus(
     if (verdict === undefined) verdicts.set(proof, verdict = provenDead(identity));
     return verdict;
   };
-  for (const [key, entry] of entries) {
-    if (!entry?.cwd) continue;
+  for (const key of keys) {
+    const entry = entries[key]!;
+    if (!entry.cwd) continue;
     const { owners, survivors, unreadableClaim } = ownersFor(entry);
     if (unreadableClaim) {
       held.add(entry.cwd);

@@ -1640,7 +1640,24 @@ export function loadPipelinesForTasks(taskIds: readonly string[], laneIds?: read
 const agendaRows = new MeasuredCache<string, string>("agenda-rows", "pipelines/store",
   (value, key) => 2 * (key.length + value.length), "json-utf16");
 
-/** Only for the seat agenda, which never consumes the lane specification. */
+/** Keep movement, launch evidence, fail edges and decision summaries.
+ * The agenda never launches a stage or relays an attempt's input/output. */
+function agendaProjection(record: Pipeline): Pipeline {
+  return {
+    ...record, spec: undefined, inputContext: undefined, stageReports: undefined,
+    cursor: record.cursor && { ...record.cursor, input: null },
+    stages: record.stages.map(stage => ({
+      ...stage, prompt: "", effectiveRole: { ...stage.effectiveRole, promptScaffold: null },
+    })),
+    runs: record.runs.map(run => ({
+      ...run, attempts: run.attempts.map(attempt => ({
+        ...attempt, input: null, output: null, definition: undefined, setup: undefined,
+        effectiveRole: { ...attempt.effectiveRole, promptScaffold: null },
+      })),
+    })),
+  };
+}
+
 export function loadSeatAgendaPipelines(taskIds: readonly string[], laneIds: readonly string[]): Pipeline[] {
   const lanes = new Map<string, Pipeline>();
   visitSeatAgendaRows(stateDatabaseFile(), taskIds, laneIds, (version, read) => {
@@ -1658,7 +1675,7 @@ export function loadSeatAgendaPipelines(taskIds: readonly string[], laneIds: rea
       pipelineRecordIssue(record);
       return;
     }
-    const projected = { ...record, spec: undefined };
+    const projected = agendaProjection(record);
     if (version) {
       const compact = JSON.stringify(projected);
       if (version.length + compact.length <= 4096) {

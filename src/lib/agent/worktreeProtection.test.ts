@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { normalizeRegistry } from "./registry";
-import { SqliteAgentRegistryStore } from "./sqliteRegistryStore";
+import { buildWorktreeProtectionLookupQuery, SqliteAgentRegistryStore } from "./sqliteRegistryStore";
 import { worktreeProtection } from "./worktreeProtection";
 import { buildRegistryPerformanceDataset, scaledRegistryPerformanceShape } from "./registryPerformanceDataset";
 import { conversationCwdStatus } from "../pipelines/worktreeSweep";
@@ -78,7 +78,8 @@ test("a view scoped to a directory holds everything the whole view holds at or b
   expect(inside(scoped)).toEqual(inside(store.worktreeProtectionSnapshot()));
   expect(inside(scoped)).toEqual(placed.slice(0, 3));
   expect(store.worktreeProtectionSnapshot([scope])).toEqual(scoped);
-  expect(() => { scoped.entries[entries[0]!]!.cwd = sibling; }).toThrow();
+  scoped.entries[entries[0]!]!.cwd = sibling;
+  expect(store.worktreeProtectionSnapshot([scope]).entries[entries[0]!]!.cwd).toBe(scope);
   const writer = new Database(dataset.filename);
   try {
     writer.run("UPDATE registry_rows SET value_json=json_set(value_json,'$.cwd',?) WHERE collection='entries' AND row_key=?",
@@ -96,8 +97,9 @@ test("a scoped read keeps the previous order across tied live and archived entri
   let previous: string[] = [];
   const store = new SqliteAgentRegistryStore(filename, {
     initialSnapshot: normalizeRegistry({ version: 2, entries: {}, receipts: {} }), normalize: normalizeRegistry,
-    onWorktreeProtectionQuery: (kind, sql, bindings) => {
-      if (kind === "entries") previous = peer.query<{ row_key: string }, (string | null)[]>(
+    onWorktreeProtectionQuery: kind => {
+      const { sql, bindings } = buildWorktreeProtectionLookupQuery("registry_records", "entries", ["/root"]);
+      if (kind === "entries") previous = peer.query<{ row_key: string }, string[]>(
         sql + " ORDER BY row_order").all(...bindings).map(row => row.row_key);
     },
     onRowPayloadRead: (kind, count) => {
@@ -109,7 +111,7 @@ test("a scoped read keeps the previous order across tied live and archived entri
     for (let i = 0; i < 40; i++) {
       const key = "entry-" + i;
       peer.run("INSERT INTO registry_rows(collection,row_key,value_json,row_order) VALUES ('entries',?,?,?)",
-        [key, JSON.stringify({ cwd: "/root/" + (i % 3), status: "live" }), i % 2]);
+        [key, JSON.stringify({ cwd: "/root/" + (i % 3), status: "live", claimOwner: i === 0 ? "held" : null }), i % 2]);
     }
     peer.run("INSERT INTO registry_archive(collection,row_key,value_json,row_order) SELECT collection,row_key,value_json,row_order FROM registry_rows WHERE collection='entries' AND rowid%3=0");
     peer.run("INSERT INTO registry_cold SELECT collection,row_key,id FROM registry_archive WHERE collection='entries'");
@@ -187,5 +189,56 @@ test("a repaired malformed row can be read again through the same protection sto
     peer.query("UPDATE registry_rows SET value_json=? WHERE collection='entries' AND row_key=?").run(original.value_json, original.row_key);
     expect(store.worktreeProtectionSnapshot()).toEqual(worktreeProtection(store.readOnlySnapshot().file));
     expect(store.worktreeProtectionSnapshot().entries[original.row_key]).toBeDefined();
+  } finally { peer.close(); }
+});
+
+test("cold and peer-invalidated directory reads skip ordinary row bodies and still see new owners", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "directory-facts-")); roots.push(root);
+  const filename = path.join(root, "registry.sqlite");
+  let reads = 0;
+  const open = () => new SqliteAgentRegistryStore(filename, {
+    initialSnapshot: normalizeRegistry({ version: 2, entries: {}, receipts: {} }), normalize: normalizeRegistry,
+    onRowPayloadRead: (kind, count) => { if (kind === "entries" || kind === "conversations") reads += count; },
+  });
+  const seed = open();
+  seed.close();
+  const peer = new Database(filename);
+  try {
+    const put = peer.prepare("INSERT INTO registry_rows(collection,row_key,value_json,row_order) VALUES(?,?,?,?)");
+    for (let i = 0; i < 12; i++) {
+      const cwd = "/fixture/" + i;
+      put.run("entries", "entry-" + i, JSON.stringify({ cwd, status: "dead", pad: "x".repeat(2000) }), i);
+      put.run("conversations", "conversation-" + i, JSON.stringify({ engine: "codex", turn: { state: "idle" },
+        generations: [{ id: "generation-" + i, path: cwd + ".jsonl", launchProfile: { cwd, title: "x".repeat(2000) } }] }), i);
+    }
+    peer.exec("INSERT INTO registry_archive(collection,row_key,value_json,row_order) SELECT collection,row_key,value_json,row_order FROM registry_rows WHERE row_order<8; INSERT INTO registry_cold SELECT collection,row_key,id FROM registry_archive");
+    put.run("receipts", "receipt", "{}", 0);
+    const reader = open(); stores.push(reader);
+    const expected = reader.worktreeProtectionSnapshot();
+    const read = () => {
+      reads = 0;
+      const snapshot = reader.worktreeProtectionSnapshot(["/fixture", "/absent"]);
+      expect(reads).toBe(0);
+      return snapshot;
+    };
+    expect(read()).toEqual(expected);
+    peer.run("UPDATE registry_rows SET value_json=? WHERE collection='receipts'", [JSON.stringify({ state: "completed" })]);
+    expect(read()).toEqual(expected);
+    peer.run("UPDATE registry_rows SET value_json=json_set(value_json,'$.cwd','/away') WHERE collection='entries' AND row_key='entry-1'");
+    expect(read().entries["entry-1"]).toBeUndefined();
+    peer.run("UPDATE registry_rows SET value_json=json_set(value_json,'$.turn.state','busy') WHERE collection='conversations' AND row_key='conversation-2'");
+    expect(read().conversations["conversation-2"]?.turn?.state).toBe("busy");
+    // A structured owner needs the full validator. Corrupt evidence must
+    // still stop cleanup, and a later repair must take effect immediately.
+    const survivors = (value: unknown) => peer.run(`UPDATE registry_rows
+      SET value_json=json_set(value_json,'$.structuredTerminationSurvivors',json(?))
+      WHERE collection='entries' AND row_key='entry-2'`, [JSON.stringify(value)]);
+    survivors([{ pid: -1 }]);
+    expect(() => reader.worktreeProtectionSnapshot(["/fixture"])).toThrow("survivor identity");
+    survivors([{ pid: 42, startIdentity: "fixture" }]);
+    reads = 0;
+    const repaired = reader.worktreeProtectionSnapshot(["/fixture"]);
+    expect(reads).toBe(1);
+    expect(repaired.entries["entry-2"]).toEqual(reader.worktreeProtectionSnapshot().entries["entry-2"]);
   } finally { peer.close(); }
 });

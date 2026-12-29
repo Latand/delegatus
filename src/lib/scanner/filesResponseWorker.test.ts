@@ -1366,10 +1366,21 @@ test("retained lanes share the seat agenda's prerequisite rows and live assignme
   const parked: import("@/lib/pipelines/types").Pipeline = { ...retained("routed-lane", [delegated.id]), hiddenAt: null, closedAt: null, state: "needs_decision" };
   parked.attentionRoute = { key: laneRouteKey(parked, "lane-decision"), owner: "form", form: { taskId: delegated.id, reviewId: "open-round" } };
   try {
-    initializeStateCollections(path.join(state, "state.sqlite"), ["pipelines", "pipelines_archive"].map(collection => ({
-      collection, schemaVersion: 5, migrationId: "fixture", key: (lane: { id: string }) => lane.id,
-      loadRecords: () => collection === "pipelines_archive" ? [historical, merged] : [],
-    })));
+    const { Database } = await import("bun:sqlite");
+    const file = path.join(state, "state.sqlite");
+    const closed = retained(merged.id, [acceptance.id]);
+    function seed(filename: string, last: typeof merged | typeof closed) {
+      initializeStateCollections(filename, ["pipelines", "pipelines_archive"].map(collection => ({
+        collection, schemaVersion: 5, migrationId: "fixture", key: (lane: { id: string }) => lane.id,
+        loadRecords: () => collection === "pipelines_archive" ? [historical, last] : [],
+      })));
+      const db = new Database(filename);
+      try { db.exec("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE"); }
+      finally { db.close(); }
+    }
+    seed(file, merged);
+    seed(file + ".b", merged);
+    seed(file + ".c", closed);
     const body = { files: [worker], tasks: [prerequisite, dependent, working, acceptance, delegated], pipelines: [parked] };
     const read = (snapshot: typeof body) => seatAgendaInWorker(JSON.stringify(snapshot), project, SEAT_READ_NOW, runtime);
     expect((await read(body)).asks).toEqual([expect.objectContaining({ id: acceptance.id, label: expect.stringContaining("deployment_status") })]);
@@ -1379,16 +1390,29 @@ test("retained lanes share the seat agenda's prerequisite rows and live assignme
       expect.objectContaining({ id: working.id, label: expect.stringContaining("Verify the wait now") }),
       expect.objectContaining({ id: acceptance.id, label: expect.stringContaining("deployment_status") }),
     ]);
+    // A → B → C. Reuse A's inode deterministically after the worker
+    // reopened on B. All three stores have the same schema and revisions.
+    const original = fs.statSync(file).ino;
+    fs.renameSync(file, file + ".a");
+    fs.renameSync(file + ".b", file);
+    expect((await read(body)).asks).toEqual([expect.objectContaining({ label: expect.stringContaining("deployment_status") })]);
+    fs.writeFileSync(file + ".a", fs.readFileSync(file + ".c"));
+    fs.renameSync(file + ".a", file);
+    expect(fs.statSync(file).ino).toBe(original);
+    const replaced = await read(body);
+    expect(replaced.asks).toEqual([expect.objectContaining({ id: acceptance.id, label: expect.stringContaining("Verify the wait now") })]);
+    await stopTestWorker();
+    expect(await read(body)).toEqual(replaced);
+
     // A peer can change delivery evidence without touching row_revision
     // or the task links. The warm worker and a fresh worker must agree.
-    const { Database } = await import("bun:sqlite");
     const writer = new Database(path.join(state, "state.sqlite"));
     try {
       writer.run("UPDATE state_rows SET value_json=? WHERE collection='pipelines_archive' AND row_key=?",
-        [JSON.stringify(retained(merged.id, [acceptance.id])), merged.id]);
+        [JSON.stringify(merged), merged.id]);
     } finally { writer.close(); }
     const changed = await read(body);
-    expect(changed.asks.some(ask => ask.label.includes("deployment_status"))).toBeFalse();
+    expect(changed.asks.some(ask => ask.label.includes("deployment_status"))).toBeTrue();
     await stopTestWorker();
     expect(await read(body)).toEqual(changed);
   } finally { await stopTestWorker(); fs.rmSync(state, { recursive: true, force: true }); }

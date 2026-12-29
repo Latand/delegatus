@@ -12,7 +12,7 @@ import { backfillRolePanel, rolePanelSchema } from "@/lib/memory/rolePanelSchema
 import { legatusTimerSchema } from "@/lib/prototypeReview/legatusTimerSchema";
 import { IncompatibleSchemaError, schemaCompileFailure } from "./schemaCompatibility";
 import { blockingWaitRole, type StateLockHolder } from "@/lib/blockingWaits";
-import { observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
+import { observeSqlite, parseSqliteJson, sqliteReadCounters } from "@/lib/sqliteReadAttribution";
 import { applySqliteMemoryMap } from "@/lib/sqliteMemoryMap";
 import { performanceSpans } from "@/lib/performanceSpans";
 import crypto from "node:crypto";
@@ -1679,8 +1679,11 @@ export function visitSeatAgendaRows(filename: string, taskIds: readonly string[]
   try {
     const schema = db.query<{ schema_version: number }, []>("PRAGMA schema_version").get()!.schema_version;
     if (databaseFileIdentity(filename) !== identity) throw new StateSnapshotChangedError();
-    const scope = `${filename}:${identity}:${schema}`;
-    const indexed = identity && evidenceIndexReadyAt(db, scope);
+    // BEGIN has pinned the underlying connection. Its id advances even
+    // when a replacement reuses a previous inode and evidence clock.
+    const generation = sqliteReadCounters(db)?.connection;
+    const scope = `agenda:${generation}:${schema}`;
+    const indexed = identity && generation !== undefined && evidenceIndexReadyAt(db, scope);
     const rows = db.query<TaskPipelineKey & { row_order: number; revision: number | null }, [string, string]>(`
       ${taskPipelineMatches(db)}
       SELECT r.collection,r.row_key,r.row_order,${indexed ? "e.revision" : "NULL"} AS revision
