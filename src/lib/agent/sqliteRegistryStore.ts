@@ -27,39 +27,7 @@ import { normalizeProjectOwnership, type HeldDelivery, type ViewerConversationId
 import type { CarrierSource } from "@/lib/accounts/projectAccountsView";
 import { agentStateMetricsForStorage, type AgentProjection, type AgentStateJournal, type AgentStateMetricsRow } from "@/lib/agentState/model";
 
-type ProtectionCollection = "entries" | "conversations";
-const directoryTables = ["registry_rows", "registry_archive"] as const;
-
-/** A covering range for the common case. A null shape calls for the full
- * normalizer (notably legacy hosts, survivors, claims, migrations and profiles
- * with validation). Preserve absent fields separately from explicit nulls. */
-function directoryColumns(collection: ProtectionCollection) {
-  const entry = collection === "entries";
-  const profile = entry ? "$.launchProfile" : "$.generations[#-1].launchProfile";
-  const cwd = `json_extract(value_json,'${entry ? "$.cwd" : profile + ".cwd"}')`;
-  const validProfile = `json_type(value_json,'${entry ? "$.cwd" : profile + ".cwd"}')='text'
-    AND json_type(value_json,'${profile}.agentMemoryMaxBytes') IS NULL
-    AND json_type(value_json,'${profile}.startContext') IS NULL`;
-  const shape = entry ? `CASE WHEN ${validProfile}
-    AND json_extract(value_json,'$.host') IS NULL AND json_extract(value_json,'$.structuredHost') IS NULL
-    AND json_type(value_json,'$.structuredTerminationSurvivors') IS NULL
-    AND json_extract(value_json,'$.pendingAction') IS NULL AND json_extract(value_json,'$.claimOwner') IS NULL
-    AND json_type(value_json,'$.status')='text'
-    AND coalesce(json_type(value_json,'$.updatedAt'),'text')='text'
-    THEN (json_type(value_json,'$.pendingAction') IS NOT NULL) + 2*(json_type(value_json,'$.claimOwner') IS NOT NULL) END`
-    : `CASE WHEN ${validProfile}
-    AND json_array_length(value_json,'$.generations')=1 AND json_extract(value_json,'$.migration') IS NULL
-    AND json_type(value_json,'$.engine')='text' AND json_type(value_json,'$.turn.state')='text'
-    AND json_type(value_json,'$.generations[#-1].id')='text' THEN 1 END`;
-  const paths: Record<string, string> = entry ? { status: "status", updatedAt: "updatedAt" }
-    : { engine: "engine", turn: "turn.state", generation: "generations[#-1].id" };
-  const fields = Object.entries(paths).map(([name, field]) => ({ name, sql: `json_extract(value_json,'$.${field}')` }));
-  return { cwd, shape, fields };
-}
-
-function directoryIndex(table: typeof directoryTables[number], collection: ProtectionCollection) {
-  return `registry_${table === "registry_archive" ? "archive_" : ""}${collection === "entries" ? "entries" : "conversations_launch"}_cwd_facts`;
-}
+import { directoryQuery, directoryState, installDirectory, prepareDirectoryBatch, type ProtectionCollection } from "./registryDirectory";
 
 type DirectoryRow = {
   row_key: string; row_order: number;
@@ -67,36 +35,6 @@ type DirectoryRow = {
   status: AgentRegistryEntry["status"]; updatedAt: string | null;
   engine: string; turn: string; generation: string;
 };
-
-/** Keep the view's two halves and check the archive mapping by immutable
- * version. Equal orders used to follow range, hot/cold, cwd and rowid. */
-function directoryQuery(collection: ProtectionCollection, within: readonly string[]) {
-  const { cwd, shape, fields } = directoryColumns(collection);
-  const bindings: string[] = [];
-  const branches: string[] = [];
-  for (const root of within) {
-    for (const exact of [true, false]) {
-      const lower = exact ? root : root + path.sep;
-      const upper = root + String.fromCharCode(path.sep.charCodeAt(0) + 1);
-      for (const table of directoryTables) {
-        const hot = table === "registry_rows";
-        const mapping = hot
-          ? `SELECT 1 FROM registry_cold c WHERE c.collection='${collection}' AND c.row_key=registry_rows.row_key`
-          : `SELECT 1 FROM registry_cold c INDEXED BY registry_archive_mapping_cwd_facts
-            WHERE c.archive_id=registry_archive.id AND c.collection IN ('entries','conversations')
-              AND c.collection='${collection}' AND c.row_key=registry_archive.row_key`;
-        branches.push(`SELECT row_key,row_order,${branches.length} branch,rowid source_id,${cwd} cwd,
-          ${fields.map(field => field.sql + " AS " + field.name).join(",")},${shape} shape
-          FROM ${table} INDEXED BY ${directoryIndex(table, collection)}
-          WHERE collection='${collection}' AND ${exact ? cwd + "=?" : cwd + ">=? AND " + cwd + "<?"}
-          AND ${hot ? "NOT " : ""}EXISTS (${mapping})`);
-        bindings.push(lower);
-        if (!exact) bindings.push(upper);
-      }
-    }
-  }
-  return { sql: branches.join(" UNION ALL "), bindings };
-}
 
 /** Build the exact indexed cwd lookup used by worktree protection snapshots. */
 export function buildWorktreeProtectionLookupQuery(source: string, collection: "entries" | "conversations",
@@ -712,20 +650,7 @@ const registryRowIndexes = declaredIndexes([
   "CREATE INDEX IF NOT EXISTS registry_seat_children_order ON registry_rows(json_extract(value_json, '$.parentConversationId'), row_order) WHERE collection = 'lineageEdges' AND json_extract(value_json, '$.source') = 'viewer-spawn'",
   "CREATE INDEX IF NOT EXISTS registry_agent_state_journal_subject_order ON registry_rows(json_extract(value_json,'$.subject'),json_extract(value_json,'$.at') DESC,row_order DESC) WHERE collection='agentStateJournal'",
 ]);
-// Archive expression indexes are created after the archive schema transaction.
-// Keeping them here lets an existing database acquire each index in its own
-// implicit SQLite transaction, after open has completed.
-const directoryIndexes = declaredIndexes([
-  "CREATE INDEX IF NOT EXISTS registry_archive_mapping_cwd_facts ON registry_cold(archive_id,collection,row_key) WHERE collection IN ('entries','conversations')",
-  ...directoryTables.flatMap(table =>
-    (["entries", "conversations"] as const).map(collection => {
-      const { cwd, shape, fields } = directoryColumns(collection);
-      return `CREATE INDEX IF NOT EXISTS ${directoryIndex(table, collection)} ON ${table}(${cwd},row_order,row_key,${fields.map(field => field.sql).join(",")},${shape})
-        WHERE collection='${collection}'`;
-    })),
-]);
-const registryCwdIndexes = declaredIndexes([
-  ...directoryIndexes.statements,
+const registryArchiveCwdIndexes = declaredIndexes([
   "CREATE INDEX IF NOT EXISTS registry_archive_entries_cwd ON registry_archive(collection,json_extract(value_json,'$.cwd'),row_order)",
   "CREATE INDEX IF NOT EXISTS registry_archive_conversations_launch_cwd ON registry_archive(collection,json_extract(value_json,'$.generations[#-1].launchProfile.cwd'),row_order)",
 ]);
@@ -2800,19 +2725,26 @@ export class SqliteAgentRegistryStore {
     }
     registryFailureRepairIndexes.install(this.db, path.dirname(filename));
     if (this.changesReady && !options.deferColdKeyInitialization) this.refreshColdKeys();
-    if (!options.readOnly && options.allowArchiveMigration !== false) {
-      const installed = new Set(this.db.query<{ name: string }, []>(
-        "SELECT name FROM sqlite_master WHERE type='index'").all().map(row => row.name));
-      if (!registryCwdIndexes.ready(installed) && directoryTables.some(table =>
-        this.db.query(`SELECT 1 FROM ${table} LIMIT 1 OFFSET 9999`).get())) {
-        // CREATE INDEX is synchronous even after a yield. A separate
-        // connection builds the large indexes while reads use the view.
-        assertStateStartupMutation(path.dirname(filename), "registry cwd indexes");
+    if (options.allowArchiveMigration !== false) {
+      const directory = path.dirname(filename);
+      // A legacy archive range is useful during backfill, but building one
+      // over a populated archive would monopolize the same writer.
+      const legacy = registryArchiveCwdIndexes.ready(new Set(this.db.query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type='index'").all().map(row => row.name)));
+      if (!legacy && !this.db.query("SELECT 1 FROM registry_archive LIMIT 1").get()) {
+        assertStateStartupMutation(directory, "registry cwd indexes");
+        withStartupTransaction(this.db, () => {
+          if (!this.db.query("SELECT 1 FROM registry_archive LIMIT 1").get())
+            registryArchiveCwdIndexes.install(this.db, directory);
+        });
+      }
+      if (directoryState(this.db) !== "ready") {
+        assertStateStartupMutation(directory, "registry cwd indexes");
         this.cwdIndexesPreparation = this.buildDirectoryIndexes().finally(() => { this.cwdIndexesPreparation = null; });
         void this.cwdIndexesPreparation.catch(error => {
           if (!this.closed) console.error("[agent registry] cwd index preparation deferred", error);
         });
-      } else registryCwdIndexes.install(this.db, path.dirname(filename));
+      }
     }
     } catch (error) {
       try { this.db.close(); } catch { /* preserve the initialization failure */ }
@@ -2840,22 +2772,17 @@ export class SqliteAgentRegistryStore {
     }
   }
 
-  /** Build cwd indexes after the archive schema transaction, with a
-   * cooperative yield between each index so concurrent registry writers get
-   * separate admission windows. The lookup itself remains valid before these
-   * optional indexes exist. */
+  /** The worker never holds the writer across a yield. A stop loses at
+   * most the current range. Readers stream the original view until the last
+   * range commits, including on a release with no projection schema. */
   async prepareWorktreeProtectionIndexes(signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
     if (this.options.readOnly || this.options.allowArchiveMigration === false || this.closed) return;
     if (this.cwdIndexesPreparation) return this.cwdIndexesPreparation;
     const run = async () => {
+      if (directoryState(this.db) === "ready") return;
       const deadline = performance.now() + 30_000;
-      for (const sql of registryCwdIndexes.statements) {
-        signal?.throwIfAborted();
-        if (this.closed) return;
-        const name = /^CREATE INDEX IF NOT EXISTS (\w+)/.exec(sql)?.[1];
-        if (!name) throw new Error("cwd index declaration requires a name");
-        if (this.db.query("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?").get(name)) continue;
+      while (!this.closed) {
         await yieldToRuntime(signal);
         signal?.throwIfAborted();
         if (this.closed) return;
@@ -2863,11 +2790,21 @@ export class SqliteAgentRegistryStore {
         assertStateStartupMutation(path.dirname(this.filename), "registry cwd indexes");
         const result = await this.withWriter(() => {
           signal?.throwIfAborted();
-          performanceSpans.sync("registry.prepare.index", () => this.db.exec(sql));
+          if (this.closed) return true;
+          if (performance.now() >= deadline) throw new Error("registry cwd index preparation deadline exceeded");
+          const done = performanceSpans.sync("registry.prepare.index", () => {
+            if (directoryState(this.db) === "missing") installDirectory(this.db);
+            return prepareDirectoryBatch(this.db);
+          });
           this.db.exec("COMMIT");
           this.writerHeld = false;
+          return done;
         }, { deadlineMs: Math.max(0, deadline - performance.now()) });
         if (!result.acquired) throw new Error("registry cwd index preparation could not acquire its writer");
+        if (result.value) return;
+        // A competing withWriter probes every 5 ms. Leave a full probe
+        // interval after the commit instead of immediately racing it again.
+        await new Promise(resolve => setTimeout(resolve, 6));
       }
     };
     const preparation = run();
@@ -3382,9 +3319,9 @@ export class SqliteAgentRegistryStore {
 
   private directoryIndexesReady(): boolean {
     if (this.recordsSource !== "registry_records") return false;
-    const objects = this.db.query<{ name: string; sql: string }, []>(
-      "SELECT name,sql FROM sqlite_master WHERE name='registry_records' OR name GLOB 'registry_*_cwd_facts'").all();
-    return objects.some(row => row.sql === RECORDS_VIEW) && directoryIndexes.ready(new Set(objects.map(row => row.name)));
+    return this.db.query<{ sql: string }, []>(
+      "SELECT sql FROM sqlite_master WHERE name='registry_records'").get()?.sql === RECORDS_VIEW
+      && directoryState(this.db) === "ready";
   }
 
   private readDirectoryFacts(collection: ProtectionCollection, within: readonly string[], result: WorktreeProtection): void {
@@ -3429,8 +3366,8 @@ export class SqliteAgentRegistryStore {
     const admitted = this.db.inTransaction;
     if (!admitted) beginRegistryTransaction(this.db);
     try {
-      // SQLite permits 500 compound terms. Each root uses four.
-      const indexed = within && within.length && within.length <= 125 && this.directoryIndexesReady();
+      // SQLite permits 500 compound terms. Each root uses two.
+      const indexed = within && within.length && within.length <= 250 && this.directoryIndexesReady();
       const result: WorktreeProtection = { entries: {}, conversations: {}, heldDeliveries: {} };
       for (const collection of ["entries", "conversations", "heldDeliveries"] as const) {
         if (indexed && within && collection !== "heldDeliveries") {
@@ -8316,6 +8253,12 @@ export class SqliteAgentRegistryStore {
       const complete = this.meta("migration_complete");
       if (complete !== "1") {
         const source = this.decideAssembled(typeof initialSnapshot === "function" ? initialSnapshot() : initialSnapshot);
+        // The first import already owns the writer. Index the incoming rows
+        // as they arrive, including imports that immediately move the file.
+        if (this.options.allowArchiveMigration !== false && directoryState(this.db) === "missing") {
+          assertStateStartupMutation(path.dirname(this.filename), "registry cwd indexes");
+          installDirectory(this.db);
+        }
         this.persistAll(source, 1);
         this.setMeta("schema_version", "2");
         this.setMeta("migration_complete", "1");

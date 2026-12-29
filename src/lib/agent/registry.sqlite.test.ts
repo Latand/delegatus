@@ -9,7 +9,7 @@ import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { AgentRegistry, normalizeRegistry, RegistryParityError, type DeliveryOperationOwner, type SeatChildrenAnchor } from "./registry";
-import { RegistryMutationRetryLimitError, SqliteAgentRegistryStore } from "./sqliteRegistryStore";
+import { buildWorktreeProtectionLookupQuery, RegistryMutationRetryLimitError, SqliteAgentRegistryStore } from "./sqliteRegistryStore";
 
 const CHILD = path.join(import.meta.dir, "registry.sqliteChild.ts");
 
@@ -229,10 +229,18 @@ test("cwd protection lookup uses its index and reads only matching rows as unrel
 
     const db = new Database(sqliteFilename, { readonly: true });
     try {
-      const entryLookup = queries.get("entries")!;
+      for (const { sql, bindings } of queries.values()) {
+        const seeks = db.query<{ detail: string }, (string | null)[]>(`EXPLAIN QUERY PLAN ${sql}`).all(...bindings)
+          .filter(row => row.detail.includes("registry_directory_facts"));
+        expect(seeks).toHaveLength(4);
+        expect(seeks.every(row => row.detail.includes("collection=? AND cwd")), JSON.stringify(seeks)).toBeTrue();
+      }
+      expect(queries.size).toBe(2);
+      // The streaming path is still used during an interrupted backfill.
+      const entryLookup = buildWorktreeProtectionLookupQuery("registry_records", "entries", scratchNamespaces);
       const plan = db.query<{ detail: string }, (string | null)[]>(`EXPLAIN QUERY PLAN ${entryLookup.sql}`).all(...entryLookup.bindings);
       expect(plan.some(row => row.detail.includes("registry_entries_cwd") && row.detail.includes("<expr>")), JSON.stringify(plan)).toBeTrue();
-      const conversationLookup = queries.get("conversations")!;
+      const conversationLookup = buildWorktreeProtectionLookupQuery("registry_records", "conversations", scratchNamespaces);
       const conversationPlan = db.query<{ detail: string }, (string | null)[]>(`EXPLAIN QUERY PLAN ${conversationLookup.sql}`).all(...conversationLookup.bindings);
       expect(conversationPlan.some(row => row.detail.includes("registry_conversations_launch_cwd") && row.detail.includes("<expr>")), JSON.stringify(conversationPlan)).toBeTrue();
       expect(conversationPlan.some(row => row.detail.includes("registry_archive_conversations_launch_cwd") && row.detail.includes("<expr>")), JSON.stringify(conversationPlan)).toBeTrue();

@@ -7,6 +7,7 @@ import { admitTranscriptConversation } from "@/lib/conversation/transcriptAdmiss
 import { measureSpill, sortSteps, SPILL_LIMIT_BYTES } from "@/test-helpers/sortSpill";
 import type { FileEntry } from "@/lib/types";
 import { AgentRegistry, normalizeRegistry } from "./registry";
+import { directoryState } from "./registryDirectory";
 import { orderedRecordsSql } from "./registryArchive";
 import { SqliteAgentRegistryStore } from "./sqliteRegistryStore";
 
@@ -99,11 +100,31 @@ describe("reading a whole registry collection in order", () => {
 
   test("a large registry opens before directory index repair and keeps the same answer across the upgrade", async () => {
     const db = new Database(filename);
-    const index = "registry_conversations_launch_cwd_facts";
-    const installed = () => !!db.query("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?").get(index);
     const reads: number[] = [];
     let payloads = 0;
-    db.exec(`DROP INDEX ${index}`);
+    // Simulate an interrupted upgrade in a separate process. Leave the
+    // second range and its cursor update uncommitted at process exit.
+    const child = Bun.spawnSync([process.execPath, "-e", `
+      import { Database } from "bun:sqlite";
+      import { installDirectory, prepareDirectoryBatch } from "./src/lib/agent/registryDirectory";
+      const db = new Database(process.argv[1]);
+      db.exec("BEGIN IMMEDIATE");
+      installDirectory(db);
+      prepareDirectoryBatch(db);
+      db.exec("COMMIT; BEGIN IMMEDIATE");
+      prepareDirectoryBatch(db);
+      process.exit(23);
+    `, filename]);
+    expect(child.exitCode, child.stderr.toString()).toBe(23);
+    expect(directoryState(db)).toBe("pending");
+    expect(db.query("SELECT COUNT(*) n FROM registry_directory_facts").get()).toEqual({ n: 256 });
+    const checkpoint = db.query<{ last_key: string }, []>(
+      "SELECT last_key FROM registry_directory_progress WHERE source='registry_cold' AND collection='conversations'").get()!;
+    // A restart from the beginning would touch a committed fact twice.
+    db.exec(`CREATE TRIGGER reject_repeat BEFORE INSERT ON registry_directory_facts
+      WHEN EXISTS (SELECT 1 FROM registry_directory_facts WHERE row_key=NEW.row_key AND collection=NEW.collection)
+      BEGIN SELECT RAISE(ABORT,'repeated committed range'); END`);
+    expect(db.query("SELECT max(row_key) last_key FROM registry_directory_facts").get()).toEqual(checkpoint);
     const store = new SqliteAgentRegistryStore(filename, {
       initialSnapshot: () => { throw new Error("already imported"); }, normalize: normalizeRegistry,
       onRowPayloadRead: (collection, count) => { if (collection === "conversations") payloads += count; },
@@ -115,11 +136,12 @@ describe("reading a whole registry collection in order", () => {
         reads.push(payloads);
         return Object.entries(snapshot.conversations);
       };
-      expect(installed()).toBeFalse();
+      expect(directoryState(db)).toBe("pending");
       const before = read();
       expect(before.length).toBeGreaterThan(0);
       await store.prepareWorktreeProtectionIndexes();
-      expect(installed()).toBeTrue();
+      expect(directoryState(db)).toBe("ready");
+      db.exec("DROP TRIGGER reject_repeat");
       expect(read()).toEqual(before);
       expect(reads).toEqual([before.length, 0]);
     } finally { store.close(); db.close(); }

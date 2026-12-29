@@ -721,7 +721,6 @@ test("restricted registry opens refuse repair of every missing constructor index
       "registry_delivery_before_seq", "registry_hot_retired_host_cut", "registry_owner_endings_delivery",
       "registry_owner_endings_time", "registry_owner_endings_unparsed",
       "registry_launch_setup_by_key_v3", "registry_operator_launch_wakes",
-      "registry_entries_cwd_facts", "registry_conversations_launch_cwd_facts",
     ]);
     const deferredLookupIndexes = new Set([
       ...migrationLookups.map(lookupName),

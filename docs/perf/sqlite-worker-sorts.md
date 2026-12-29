@@ -93,34 +93,52 @@ branches over `registry_records`. The hot and archive cwd indexes seek
 conversations. Each range needed `USE TEMP B-TREE FOR ORDER BY` on
 `row_order` with the entire JSON attached.
 
-The changed reader uses five partial indexes. Four cover the combinations
-of table (`registry_rows` or `registry_archive`) and collection
-(entries or conversations). Each seeks cwd equality and descendant ranges.
-The live branch excludes cold keys by primary key. The archive branch seeks
-the fifth index, `registry_archive_mapping_cwd_facts`, by version,
-collection and key.
-SQLite updates the indexes with every write, including peer writes.
+The first revision (`2e27516c1e`) installed four partial expression indexes
+on hot and archive rows plus a covering cold mapping index. Each SQLite
+`CREATE INDEX` held writer admission for the entire scan. Moving those scans
+to a worker left the writer blocked. Existing indexes from that revision
+can stay in place.
 
-The indexes carry row order, key, scalar protection fields and a marker
-for rows that need full normalization. The worker orders compact facts by
-row order, branch, cwd and rowid to preserve ties. It opens JSON by key
-one row at a time for exceptions, including structured owners, survivors,
-migrations and multiple generations. The reader retains no projection
-between requests. Held deliveries are read in the same transaction. The
-guard skips inactive entries without ownership evidence before sorting
-keys, preserving dead-row timestamps when requested.
+### Resumable directory index
 
-If either table has at least 10,000 rows, a missing index starts
-`src/lib/agent/registryDirectory.worker.ts` after open. It takes writer
-admission separately per index. In the 5.10 GB upgrade check the store
-opened at 205 ms with all five new indexes absent. All five were ready
-at 4,962 ms from the same start. During preparation, on older stores and
-with the conserving archive view, directory reads stream the original
-ranges and normalize batches. On the older release an unscoped ordered
-registry read also spilled. The base already streams both halves through
-`orderedRecordsSql` from `b293c3e317`.
+`src/lib/agent/registryDirectory.ts` indexes the current entries and
+conversations in a compact `WITHOUT ROWID` table. Its primary key covers
+collection, cwd and row key. A unique key lets a writer replace the fact
+by row key and collection. The archive lookup follows each cold mapping
+by immutable version id and verifies its identity. It skips superseded
+versions. A cold mapping hides the compatibility copy.
 
-## File watch
+The worker starts with an empty index. One transaction installs the schema
+and the triggers on `registry_rows` and `registry_cold`. Every insert,
+update or delete refreshes the affected keys from the same projection,
+including writes from older connections and promotions back to hot rows.
+An empty new store installs the schema during initialization. Pre-existing
+archive cwd indexes support streaming reads during preparation. Missing
+legacy archive indexes are created only while the archive is empty.
+
+The worker takes asynchronous writer admission for at most 256 source
+keys at a time. Each transaction reads the next primary-key range and
+commits its facts and cursor together. A 6 ms interval between transactions
+gives a competing writer time for its 5 ms probe. The four cursors cover
+two collections in two sources. Each disappears when its range ends.
+Workers recheck progress under the lock, so another worker or a restart
+can continue. The 30 s limit still applies to each worker. An interruption
+rolls back only its unfinished transaction.
+
+Within the same read transaction, the reader checks the records view,
+schema definitions and completion. An incomplete index, an older store
+or the conserving archive view selects the streaming query. The worker
+orders compact facts by row order, branch, cwd and rowid to preserve ties.
+Exceptions such as survivors, claims, migrations and multiple generations
+still go through full normalization by key. Held deliveries share the same
+snapshot. No facts are retained in the reader across requests.
+
+## Historical measurements through 2e27516c1e
+
+The following file and timing tables describe the initial five-index
+revision. The paired upgrade measurements below cover its replacement.
+
+### File watch
 
 Bytes written to each file, in open order. Zero means no sorter file was
 written. The single child control returned 3,600 entries and 3,839
@@ -147,7 +165,7 @@ registry comparison checked every key and serialized fact in order, including
 the empty held-delivery result. The tests also exercise migration state,
 peer writes and nonempty reservations.
 
-## Timing
+### Timing
 
 Three rounds on 2026-12-29 from 05:12:38 to 05:13:53 UTC, reversing
 revision order in the middle round. One-minute load averages ranged from
@@ -205,3 +223,81 @@ The focused regressions live in `src/lib/state/sortSpill.test.ts`,
 `src/lib/agent/worktreeProtection.test.ts` and
 `src/lib/scanner/filesResponseWorker.test.ts`. On Linux they complement
 the plan assertions with a per-thread write budget of 8,000,000 bytes.
+
+## Paired upgrade rehearsal
+
+On 2026-12-29, run both installers in a single Linux light slot with Bun
+1.4.0, using separate processes and isolated state. Restore the store
+module and package version from `2e27516c1e` for the old runs and verify
+the module's Git blob before each switch. Reverse the order in round two.
+Reuse the same generated WAL database. Before each run remove only the
+experimental schema and checkpoint the WAL. Keep the legacy cwd indexes.
+
+* The checkpointed database occupied 4,979,974,144 bytes. Use 36,000
+  entries and 38,384 conversations with 6,000 padding characters per JSON
+  body. Assign orders in groups of three and spread cwd paths across ten
+  children of one root. Retain the hot compatibility copies.
+* Map 27,000 entries and 28,000 conversations to their fourth archive
+  versions. Give the three superseded versions 22,000 padding characters
+  each, for 220,000 archive rows in total.
+* Start a separate existing-writer store before opening the installer.
+  Every 50 ms after completion request `withWriter` with its standard
+  5 ms probe and a 60 s deadline. Time the entire operation through a
+  single `INSERT OR REPLACE` in `registry_meta` and commit. Check for
+  refused admissions. Await `prepareWorktreeProtectionIndexes` on the
+  opening store. Verify five indexes on the old revision and 74,384
+  facts with no pending cursors on the new one.
+
+### Writer distribution
+
+Use nearest-rank percentiles of writes overlapping preparation, from
+constructor return through worker completion. Count an overlapping write
+even if it completes later. The maxima also cover the broader window
+from 150 ms before open to 150 ms after preparation. Measurements ran
+from 08:43:05 to 08:44:16 UTC with one-minute load averages of 19.59 to
+21.59 at the endpoints. All times below are milliseconds.
+
+| Round | Installer | Open | Preparation | Writes | p50 | p95 | p99 | Max |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Five indexes | 4917 | 12094 | 11 | 0.64 | 6650.06 | 6650.06 | 6650.06 |
+| 1 | Batched | 2472 | 5651 | 107 | 0.47 | 10.89 | 11.34 | 18.44 |
+| 2 | Batched | 1784 | 5248 | 99 | 0.54 | 7.27 | 11.01 | 11.01 |
+| 2 | Five indexes | 1822 | 7461 | 10 | 0.50 | 4204.84 | 4204.84 | 4204.84 |
+| 3 | Five indexes | 1763 | 7698 | 9 | 0.49 | 3453.04 | 3453.04 | 3453.04 |
+| 3 | Batched | 2119 | 5727 | 108 | 0.55 | 8.19 | 12.52 | 18.97 |
+
+Sampling is serial, so a long wait reduces the sample count. In the
+first round the archive entry and conversation indexes appeared 6.72 s
+and 4.04 s apart from their respective predecessors (10 ms schema
+sampling). Either scan alone exceeded the two-second target. Six old
+writes exceeded it. All 314 writes during batched preparation completed
+within 19 ms. Store open time is separate and can still exceed two seconds.
+A row limit bounds work per transaction. Disk stalls or unusually large
+individual rows can still affect wall time.
+
+### Read and write controls
+
+After each preparation stop the competing writer. Time the scoped snapshot
+and `conversationCwdStatus` together for the entire root plus an absent
+root, twice more with a peer metadata change before each repeat, then for
+one child plus the absent root. Measure the reading thread's Linux
+`wchar` delta around each call. Compare hashes of the complete serialized
+snapshots outside the timed interval. All 24 reads wrote zero bytes and
+matched their respective hashes across revisions, including key order.
+The selective control returned 3,600 entries and 3,839 conversations.
+
+Each cell gives the three round values in milliseconds. Each repeat
+sample averages two calls. The update control changes padding in 512 hot
+rows per collection in one transaction, checks both row counts and rolls
+back outside the timed interval.
+
+| Operation | Five indexes | Batched |
+| --- | ---: | ---: |
+| First wide read | 552.2, 379.0, 375.6 | 287.2, 277.5, 231.8 |
+| Wide after peer write | 315.6, 320.6, 308.5 | 222.5, 215.6, 184.9 |
+| Single child | 24.9, 18.3, 21.3 | 12.3, 12.6, 13.0 |
+| Update 1,024 rows | 222.4, 194.9, 334.9 | 200.4, 190.2, 170.6 |
+
+In a separate single run on the same generated shape, streaming through
+the legacy indexes took 4,334 ms on first use and 1,772 ms on repeat.
+That cost motivated retaining a compact index for current rows.

@@ -6,6 +6,7 @@ import { Database } from "bun:sqlite";
 import { normalizeRegistry } from "./registry";
 import { buildWorktreeProtectionLookupQuery, SqliteAgentRegistryStore } from "./sqliteRegistryStore";
 import { worktreeProtection } from "./worktreeProtection";
+import { installDirectory, prepareDirectoryBatch } from "./registryDirectory";
 import { buildRegistryPerformanceDataset, scaledRegistryPerformanceShape } from "./registryPerformanceDataset";
 import { conversationCwdStatus } from "../pipelines/worktreeSweep";
 
@@ -241,4 +242,51 @@ test("cold and peer-invalidated directory reads skip ordinary row bodies and sti
     expect(reads).toBe(1);
     expect(repaired.entries["entry-2"]).toEqual(reader.worktreeProtectionSnapshot().entries["entry-2"]);
   } finally { peer.close(); }
+});
+
+test("directory backfill follows peer changes on either side of its cursor and never publishes a failed range", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "directory-backfill-")); roots.push(root);
+  const filename = path.join(root, "registry.sqlite");
+  const options = { initialSnapshot: normalizeRegistry({ version: 2, entries: {}, receipts: {} }), normalize: normalizeRegistry };
+  new SqliteAgentRegistryStore(filename, options).close();
+  const db = new Database(filename);
+  const writer = new SqliteAgentRegistryStore(filename, { ...options, existingWriter: true });
+  const reader = new SqliteAgentRegistryStore(filename, { ...options, readOnly: true });
+  try {
+    db.exec(`WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<520)
+      INSERT INTO registry_rows SELECT 'entries',printf('%04d',i),json_object('cwd','/root/'||i,'status','dead'),i FROM n`);
+    db.transaction(() => {
+      installDirectory(db);
+      expect(prepareDirectoryBatch(db)).toBeFalse();
+    }).immediate();
+    const checkpoint = () => db.query("SELECT last_key FROM registry_directory_progress").get();
+    expect(checkpoint()).toEqual({ last_key: "0255" });
+    db.exec(`UPDATE registry_rows SET row_key='0000a' WHERE row_key='0519';
+      UPDATE registry_rows SET value_json=json_set(value_json,'$.cwd','/outside') WHERE row_key='0000';
+      DELETE FROM registry_rows WHERE row_key IN ('0001','0500');
+      INSERT INTO registry_archive(collection,row_key,value_json,row_order)
+        SELECT collection,row_key,json_set(value_json,'$.cwd','/root/archive'),row_order FROM registry_rows WHERE row_key='0020';
+      INSERT INTO registry_cold SELECT collection,row_key,id FROM registry_archive;
+      CREATE TRIGGER reject_batch BEFORE INSERT ON registry_directory_facts WHEN NEW.row_key='0400'
+        BEGIN SELECT RAISE(ABORT,'fixture interrupted range'); END`);
+    const read = () => reader.worktreeProtectionSnapshot(["/root"]).entries;
+    const before = read();
+    expect(before["0020"]?.cwd).toBe("/root/archive");
+    expect(before["0000a"]?.cwd).toBe("/root/519");
+    expect(before["0000"]).toBeUndefined();
+    await expect(writer.prepareWorktreeProtectionIndexes()).rejects.toThrow("fixture interrupted range");
+    expect(checkpoint()).toEqual({ last_key: "0255" });
+    expect(db.query("SELECT 1 FROM registry_directory_facts WHERE row_key='0399'").get()).toBeNull();
+    expect(read()).toEqual(before);
+    db.exec("DROP TRIGGER reject_batch");
+    await writer.prepareWorktreeProtectionIndexes();
+    expect(checkpoint()).toBeNull();
+    expect(read()).toEqual(before);
+    db.exec("DELETE FROM registry_cold WHERE row_key='0020'");
+    expect(read()["0020"]?.cwd).toBe("/root/20");
+    db.exec("DROP TRIGGER registry_directory_registry_rows_delete; DELETE FROM registry_rows WHERE row_key='0020'");
+    expect(read()["0020"]).toBeUndefined();
+    await writer.prepareWorktreeProtectionIndexes();
+    expect(read()["0020"]).toBeUndefined();
+  } finally { reader.close(); writer.close(); db.close(); }
 });
