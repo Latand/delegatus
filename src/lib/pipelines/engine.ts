@@ -55,7 +55,7 @@ import { guardHostTerminationCheckpoint, hostTerminationKey } from "./hostTermin
 import { settleAttemptAccounting } from "./attemptAccounting";
 import { attemptEvidenceFloor, attemptAccountPin, currentRuntimeSeat, openRuntimeSwitch, pendingRuntimeSwitchRetry, recoverableRuntimeSwitch, parkRuntimeSwitch, requestRuntimeSwitchRetry, switchOperationKey, driveRuntimeSwitch, runtimeTargetsEqual, hasRuntimeSwitchKill, cancelPendingRuntimeSwitch, RuntimeSwitchSuperseded, runtimeSwitchControlAcknowledgement, runtimeSwitchReconfigureOutcome, RUNTIME_SWITCH_BUDGET_MS } from "./runtimeSwitch";
 import { hardenedRedact } from "@/lib/view/compactText";
-import { resolveSendReceipt, SEND_LOST_REASON, sendReceiptFor, type SendReceipt } from "@/lib/runtime/sendSettlement";
+import { firstMessageReceiptFor, resolveSendReceipt, SEND_LOST_REASON, type SendReceipt } from "@/lib/runtime/sendSettlement";
 import { FENCED_MESSAGE_RETRY_DELAYS_MS, fencedFirstMessageRetrySafe } from "./fencedFirstMessage";
 import { interruptedStageLaunch, interruptedStageLaunchFailure, prepublicationStageJournalProof, unstartedStageLaunchRefusal } from "./interruptedLaunch";
 import { stageRepairDelivery } from "./repairDelivery";
@@ -329,6 +329,8 @@ export type PipelineSpawnReceipt = PipelineStageSpawn & {
   generationMatches?: boolean;
   /** The native entry exists and records no writer claim. */
   writerClaimReleased?: boolean;
+  /** Failed launch custody outside the current host and its writer claim. */
+  launchCustodyPending?: true;
   /** Internal retry proof from the original receipt, current generation and
       native entry. It grants no public path resolution or execution completion. */
   retryIdentity?: { engine: string; sessionId: string; artifactPath: string } | null;
@@ -2101,6 +2103,9 @@ async function stopStageHostByRecordedIdentity(
   onCapture?: (capture: StructuredTerminationCapture | null) => void,
   /** Told once the stop has released the host or is about to signal it. */
   onFirstEffect?: () => void,
+  /** A launch that never published has no completed receipt to match its scope
+      by. Its caller binds the scope to the staged receipt instead. */
+  stagedLaunchOwned?: () => boolean,
 ): Promise<PipelineStageStopResult> {
   const registry = agentRegistry();
   const refused = (reason: string): PipelineStageStopResult => ({
@@ -2140,7 +2145,8 @@ async function stopStageHostByRecordedIdentity(
   const authorize = (): { status: 403 | 409; error: string } | null => {
     const changed = observationGuard?.();
     if (changed) return changed;
-    if (scope && (ref.conversationId !== probe.conversationId || agentPath !== probe.transcriptPath || !probe.launchMatches(launchId))) {
+    if (scope && (ref.conversationId !== probe.conversationId
+      || !(agentPath === probe.transcriptPath && probe.launchMatches(launchId)) && !stagedLaunchOwned?.())) {
       return { status: 409, error: "the stage launch no longer owns the recorded scope" };
     }
     const current = structuredHostKillRefFromRegistry(probe.key, { snapshot });
@@ -2589,6 +2595,11 @@ export function defaultPipelinePorts(
         currentGeneration: stageLaunchGenerationMatches(receipt, evidence.generation, evidence.entry),
         generationMatches: stageLaunchGenerationIdentityMatches(receipt, evidence.generation, evidence.entry),
         writerClaimReleased: evidence.entry?.claimOwner === null,
+        ...(receipt.state === "failed" && (receipt.admissionOwner && processIdentityStatus(receipt.admissionOwner) !== "dead"
+          || receipt.hostSetup?.cleanupTreeUnverified || receipt.hostSetup?.cleanupIncomplete
+          || receipt.hostSetup?.processes.some(identity => processIdentityMayRun(identity))
+          || receipt.hostSetup?.cleanupSurvivors?.some(identity => processIdentityMayRun(identity))
+          || evidence.entry && engineProcessMayRun(evidence.entry)) ? { launchCustodyPending: true as const } : {}),
         retryIdentity: receipt.transport === "structured" && !receipt.retryClaim
           && stageLaunchGenerationIdentityMatches(receipt, evidence.generation, evidence.entry)
           && receipt.key?.engine === receipt.engine && evidence.generation?.id === receipt.key?.sessionId
@@ -2725,6 +2736,13 @@ export function defaultPipelinePorts(
         const conversation = file.conversations[resolveConversationAlias(file, receipt.conversationId)];
         const generation = conversation?.generations.at(-1);
         const entry = receipt.key ? file.entries[sessionKeyId(receipt.key)] : null;
+        // The failure write ends only a never-attempted reservation. A send that
+        // may still arrive keeps the launch, whatever phase recovery reached.
+        if (reason.startsWith(UNANSWERED_STAGE_PREFIX)) {
+          const send = firstMessageReceiptFor(file, launchId);
+          if (outstandingDeliverySince(file, conversationId) !== null || send && (send.state === "in-flight"
+            || !options?.manualRetry && (send.state !== "failed" || send.duplicateRisk))) return false;
+        }
         if (absentDispatch) {
           const id = `spawn_message_${launchId}`;
           if (!roleMemoryDispatchFailed(receipt) || receipt.rejection || receipt.verifiedHost
@@ -2880,10 +2898,7 @@ export function defaultPipelinePorts(
         delivery.command.operationId === messageId
           && (delivery.attempts !== 0 || delivery.state !== "failed" || deliveryMayHaveArrived(deliveryEvidence, delivery)));
     },
-    firstMessageDelivery: (launchId) => {
-      const operationId = `spawn_message_${launchId}`;
-      return sendReceiptFor(registry.deliverySnapshotForOperation(operationId), operationId);
-    },
+    firstMessageDelivery: (launchId) => firstMessageReceiptFor(currentSnapshot(), launchId),
     fencedFirstMessageRetrySafe: (launchId, conversationId, eligible) => withViewerOperation("pipelines.evidence", async () => {
       const before = registry.spawnReceipt(launchId);
       if (before?.state !== "failed" || before.conversationId !== conversationId || before.error !== SEND_LOST_REASON) return false;
@@ -2943,6 +2958,24 @@ export function defaultPipelinePorts(
         if (control.ok && !runtimeHostSocket() && control.owner.status === "alive" && control.owner.identity
           && control.owner.identity.pid !== process.pid && processIdentityMayRun(control.owner.identity)
           && root && terminationIdentityStatus(root) !== "dead") return { outcome: "deferred" };
+        const stagedKey = sessionKeyId(receipt.key);
+        const ownsStagedLaunch = () => {
+          const file = registry.readOnlySnapshot();
+          const current = file.receipts[receipt.launchId];
+          const entry = file.entries[stagedKey];
+          const generation = file.conversations[probe.conversationId]?.generations.at(-1);
+          const process = entry?.structuredHost?.process;
+          return (!target.agentPath || target.agentPath === receipt.artifactPath)
+            && (receipt.state === "path-pending" || receipt.state === "failed") && current?.state === receipt.state
+            && current.transport === "structured" && !current.retryClaim && current.conversationId === receipt.conversationId
+            && current.artifactPath === receipt.artifactPath && !!current.key && sessionKeyId(current.key) === stagedKey
+            && generation?.id === probe.key.sessionId && generation.path === receipt.artifactPath
+            && entry?.structuredHostOperationId === receipt.launchId && entry.artifactPath === receipt.artifactPath
+            && entry.claimEpoch === writer?.claimEpoch
+            && (entry.claimOwner === writer.claimOwner || effectStarted && entry.claimOwner === null)
+            && (!!process && !!root && sameRecordedProcessIdentity(process, root) || effectStarted && !process)
+            && sameAgentScope(recordedAgentScope(entry.structuredHost), recordedAgentScope(writer.structuredHost));
+        };
         let stopped = await stopStageHostByRecordedIdentity(target, probe, { ...dependencies.termination, keepReleasedScopes: true }, () => {
           if (effectStarted) return null;
           const current = target.launchId ? registry.spawnReceipt(target.launchId) : null;
@@ -2957,7 +2990,7 @@ export function defaultPipelinePorts(
             return { status: 409, error: "stage launch changed or wrote its transcript before termination" };
           }
           return null;
-        }, undefined, () => { effectStarted = true; });
+        }, undefined, () => { effectStarted = true; }, ownsStagedLaunch);
         /* A stop that ends refused or unresolved has still finished when the
            recorded host is proven gone (its pid absent, or that pid now names
            another process), every process it captured is gone, the row names
@@ -3918,12 +3951,30 @@ async function unreservedStageRetryRefusal(pipeline: Pipeline, stage: PipelineSt
  * journal proof). Its agent may have run, so no-dispatch recovery can never
  * replace it inside the attempt.
  */
-function firstMessageMayHaveRun(ports: PipelinePorts, launchId: string, failure: string | null | undefined): FirstMessageBound | null {
-  const bound = firstMessageBound(ports, launchId);
+function firstMessageMayHaveRun(bound: FirstMessageBound, failure: string | null | undefined): FirstMessageBound | null {
   if (bound.kind === "arrived") return bound;
   const journalProof = failure === SEND_LOST_REASON || isPrepublicationSpawnFailure(failure ?? "")
     || isUnverifiedDeliverySpawnFailure(failure ?? "");
   return bound.kind === "uncertain" && !journalProof ? bound : null;
+}
+
+/** Only the failed send of this exact generation can explain an absent
+ * transcript. A redirection, successor or outstanding retry owns its own work. */
+function failedStagedSend(receipt: PipelineSpawnReceipt | null, delivery: SendReceipt | null): receipt is PipelineSpawnReceipt & { stagedTranscript: string } {
+  return receipt?.state === "failed" && receipt.staged === true && !!receipt.stagedTranscript
+    && receipt.generationMatches === true && receipt.currentGeneration === true && !receipt.retryClaimId
+    && delivery?.state === "failed" && delivery.kind === "send" && !delivery.redirectedTo
+    && delivery.operationId === `spawn_message_${receipt.launchId}` && delivery.conversationId === receipt.conversationId;
+}
+
+/** An earlier launch this attempt retired itself. The retirement proved that
+ * launch never ran, and its claim stops anything from publishing it again. */
+function ownRetiredLaunch(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
+  receipt: PipelineSpawnReceipt | null, delivery: SendReceipt | null): receipt is PipelineSpawnReceipt & { stagedTranscript: string } {
+  return receipt?.state === "failed" && receipt.launchId !== attempt.launchId && receipt.staged === true && !!receipt.stagedTranscript
+    && receipt.generationMatches === true && receipt.retryClaimId === `${pipeline.id}:${stage.id}:${receipt.launchId}`
+    && attempt.retiredLaunches?.some(row => row.launchId === receipt.launchId && row.conversationId === receipt.conversationId) === true
+    && (!delivery || delivery.state === "failed" && !delivery.redirectedTo && delivery.conversationId === receipt.conversationId);
 }
 
 export const DELIVERED_RELEASE_REASON = "its agent stopping after the first message was delivered";
@@ -3941,7 +3992,8 @@ export const DELIVERED_RELEASE_REASON = "its agent stopping after the first mess
  * reserved must then have no pending delivery and no recorded check holding
  * custody. A launch that staged a host must also have its host proven gone
  * with no host tree, a released writer claim and a transcript idle for the
- * quiet bound; a launch that failed before staging any host needs none of
+ * quiet bound or an exact failed send with a provably absent native file.
+ * A launch that failed before staging any host needs none of
  * those, since no host of it can exist. The decision is the creator's, the
  * project seat's or the operator's. Returns null when the path does not apply.
  */
@@ -3951,7 +4003,9 @@ async function releaseDeliveredStageAttempt(
   persist: (records?: readonly Pipeline[], withCommit?: (commit: () => void, stateFilename: string) => void) => Promise<void>,
   assertAuthority?: () => void,
 ): Promise<PipelinePatchResult | null> {
-  if (stage.kind !== "run" || pipeline.state !== "needs_decision" || attempt.report || attempt.verdict
+  const dispatchWait = pipeline.state === "running" && attempt.launchId && !attempt.completedAt
+    && (attempt.roleMemoryDispatchWait || roleMemoryDispatchFailed(ports.spawnReceipt(attempt.launchId)));
+  if (stage.kind !== "run" || pipeline.state !== "needs_decision" && !dispatchWait || attempt.report || attempt.verdict
     || attempt.historical || attempt.cloud) return null;
   const ids = new Set<string>();
   if (attempt.launchId) ids.add(attempt.launchId);
@@ -3969,7 +4023,9 @@ async function releaseDeliveredStageAttempt(
   const arrived = [...ids].flatMap(id => {
     const receipt = ports.spawnReceipt(id);
     if (receipt?.state !== "failed" && receipt?.state !== "conflicted") return [];
-    const bound = firstMessageMayHaveRun(ports, id, receipt.error);
+    const delivery = firstMessageBound(ports, id);
+    const bound = failedStagedSend(receipt, delivery.receipt) && absentStagedTranscriptAllowed(receipt.stagedTranscript)
+      ? delivery : firstMessageMayHaveRun(delivery, receipt.error);
     return bound ? [{ id, bound }] : [];
   });
   if (!arrived.length) return null;
@@ -3990,7 +4046,8 @@ async function releaseDeliveredStageAttempt(
     const artifactPath = receipt?.transcript ?? receipt?.stagedTranscript ?? (id === attempt.launchId ? attempt.agentPath : null);
     return { id, receipt, conversationId, artifactPath };
   });
-  const stamp = () => JSON.stringify(launches.map(({ id }) => [ports.spawnReceipt(id), firstMessageBound(ports, id).receipt?.state ?? null]));
+  const stamp = () => JSON.stringify(launches.map(({ id }) => [ports.spawnReceipt(id), firstMessageBound(ports, id).receipt]));
+  const absent = new Set<string>();
   const before = stamp();
   const evidenceFloor = attemptEvidenceFloor(attempt);
   /* A launch whose spawn failed before it staged any host: no session
@@ -4030,7 +4087,7 @@ async function releaseDeliveredStageAttempt(
     }
     if (neverStaged(launch, mayHaveRun)) continue;
     staged.add(launch.id);
-    if (ports.spawnReceipt(launch.id)?.writerClaimReleased !== true) {
+    if (launch.receipt?.launchCustodyPending || ports.spawnReceipt(launch.id)?.writerClaimReleased !== true) {
       return refuse(`launch ${launch.id} has unresolved registry writer custody; retry once it settles`);
     }
     let host = await ports.conversationHostProcess?.(conversationId, { requireProcessEvidence: true });
@@ -4050,6 +4107,17 @@ async function releaseDeliveredStageAttempt(
       if (mayHaveRun) return refuse(`launch ${launch.id} has no transcript to prove its agent idle`);
       continue;
     }
+    // A native transcript is created on the first turn. Keep every other
+    // custody check, including the final check under the registry writer.
+    const delivery = firstMessageBound(ports, launch.id).receipt;
+    if ((failedStagedSend(launch.receipt, delivery) || ownRetiredLaunch(pipeline, stage, attempt, launch.receipt, delivery))
+      && launch.artifactPath === launch.receipt?.stagedTranscript
+      && (launch.id !== attempt.launchId || launch.conversationId === attempt.conversationId
+        && (!attempt.agentPath || attempt.agentPath === launch.artifactPath))
+      && absentStagedTranscriptAllowed(launch.artifactPath)) {
+      absent.add(launch.id);
+      continue;
+    }
     const evidence = await ports.durableTurnEvidence(attempt.effectiveRole.engine, launch.artifactPath, undefined, evidenceFloor);
     if (!evidence) return refuse(`the transcript of launch ${launch.id} could not be read to prove its agent idle`);
     // Its host was proven gone above. A command it started may have outlived it.
@@ -4065,10 +4133,16 @@ async function releaseDeliveredStageAttempt(
   const first = arrived[0]!;
   attempt.state = "failed";
   attempt.completedAt ??= now;
-  attempt.error = `released by retry-stage: launch ${first.id} received its first message (delivery record: ${firstMessageDeliveryLabel(first.bound.receipt!)}) and its agent stopped; a fresh attempt continues on the preserved worktree`;
+  delete attempt.roleMemoryDispatchWait;
+  delete attempt.controllerWait;
+  const failedBeforeTranscript = absent.has(first.id);
+  attempt.error = failedBeforeTranscript
+    ? `released by retry-stage: launch ${first.id} stopped with a failed first message and no transcript; a fresh attempt continues on the preserved worktree`
+    : `released by retry-stage: launch ${first.id} received its first message (delivery record: ${firstMessageDeliveryLabel(first.bound.receipt!)}) and its agent stopped; a fresh attempt continues on the preserved worktree`;
   for (const launch of launches) await retireStageGitGuard(launch.id);
   if (attempt.effectiveRole.access === "read-write" && pipeline.cursor) {
-    pipeline.cursor.input = renderCutRetryInput(attempt.input, attempt.n, DELIVERED_RELEASE_REASON);
+    pipeline.cursor.input = renderCutRetryInput(attempt.input, attempt.n,
+      failedBeforeTranscript ? "its agent stopping before the first message was confirmed" : DELIVERED_RELEASE_REASON);
   }
   resetStageForRetry(pipeline, stage);
   if (pipeline.cursor) pipeline.cursor.admittedAt = now;
@@ -4088,6 +4162,7 @@ async function releaseDeliveredStageAttempt(
           if (ports.conversationDeliveryOutstanding?.(launch.conversationId) !== false
             || ports.stageHostTreeStillRunning?.([launch.conversationId])
             || recordedHostHeld(launch.conversationId)) throw changed;
+          if (absent.has(launch.id) && !absentStagedTranscriptAllowed(launch.artifactPath!)) throw changed;
           if (staged.has(launch.id) ? ports.spawnReceipt(launch.id)?.writerClaimReleased !== true
             : !neverStaged(launch, false)) throw changed;
         }
@@ -4722,6 +4797,10 @@ async function settleOnRecordedReport(
     && (durable.lastRecordAt ?? durable.message?.ts ?? 0) >= unixMs(attemptEvidenceFloor(attempt))) attempt.agentPath = pathname;
   attempt.completedAt = null;
   attempt.error = null;
+  if (attempt.suspension?.resumeRequestedAt) {
+    delete attempt.suspension.resumeRequestedAt;
+    pipeline.pausedState = null;
+  }
   pipeline.state = "running";
   pipeline.stateDetail = null;
   markVerdictRecoverySucceeded(attempt, ports.now(), durable?.message?.ts ?? unixMs(attempt.report.at));
@@ -5400,6 +5479,7 @@ export async function invalidateProviderContinuation(conversationId: string, cli
   if (!session || session.conversationId !== conversationId || !artifactPath || session.artifactPath !== artifactPath) {
     throw previous ? pending() : new Error("provider withdrawal cannot prove session authority");
   }
+  let replay: WithdrawalBinding | undefined;
   let retry: WithdrawalBinding | undefined;
   let dead: WithdrawalBinding | undefined;
   if (previous) {
@@ -5411,8 +5491,10 @@ export async function invalidateProviderContinuation(conversationId: string, cli
     if (session.revision > previous.revision && deadSession) dead = previous;
     if (!deadSession && (session.host !== "hosted" || session.turn !== "idle" || !session.writerClaim)) throw pending();
     if (session.revision === previous.revision) {
-      if ((session.writerClaim ?? null) !== previous.writerClaim || !await hasWithdrawalRefusal(previous, LEGACY_WITHDRAWAL_REFUSAL)) throw pending();
-      retry = previous;
+      if ((session.writerClaim ?? null) !== previous.writerClaim) throw pending();
+      if (await hasWithdrawalRefusal(previous, LEGACY_WITHDRAWAL_REFUSAL)) retry = previous;
+      else if (deadSession && owner.key.startsWith("stage-continuation-withdrawal:")) replay = previous;
+      else throw pending();
     }
     // Once the row has advanced, the journal cannot admit the old revision.
     // Read its producer receipt again to account for an append that won just
@@ -5430,7 +5512,11 @@ export async function invalidateProviderContinuation(conversationId: string, cli
       if (!await settleDeadWithdrawal(owner.key, dead)) throw pending();
       return null;
     }
-    const claim = retry
+    // An exited writer cannot confirm a lost append. Reissue only that
+    // identical event, fenced at the original session revision. The journal
+    // serializes the revision check and append in the same transaction.
+    if (replay && (await readWithdrawal(owner.key))?.producerPrefix !== replay.producerPrefix) throw pending();
+    const claim = replay ? { acquired: true, binding: replay } : retry
       ? { acquired: await consumeWithdrawalRefusal(retry, LEGACY_WITHDRAWAL_REFUSAL), binding: retry }
       : await claimWithdrawal(owner.key, { conversationId, sessionKey: session.sessionKey,
         artifactPath, revision: session.revision, writerClaim: session.writerClaim ?? null }, previous ?? undefined);
@@ -12129,6 +12215,22 @@ function suspensionStopKey(pipeline: Pipeline, stage: PipelineStage, attempt: Pi
   return `stage-suspend-${pipeline.id}-${stage.id}-${attempt.n}-${Date.parse(attempt.suspension!.requestedAt)}-${attempt.suspension!.stopRevision ?? 0}`;
 }
 
+const WITHDRAWAL_DECISION = "; retry-stage after confirming delivery settlement";
+
+/** A resumed stop that cannot go on by itself becomes a decision the guarded
+ * retry accepts. The attempt and its confirmed stop stay as they are. */
+async function parkSuspendedStage(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, detail: string): Promise<void> {
+  delete attempt.suspension!.retryRequestedAt;
+  delete attempt.suspension!.resumeRequestedAt;
+  await park(pipeline, detail, attempt);
+  setCursorState(pipeline, stage.id, "pending");
+}
+
+/** A resume whose stopped turn is still settling. No agent runs yet. */
+function resumeSettling(pipeline: Pipeline, attempt: PipelineStageAttempt | null | undefined): boolean {
+  return pipeline.state === "paused" && !!attempt?.suspension?.resumeRequestedAt && attempt.state === "running" && !attempt.verdict;
+}
+
 /** Persist the stop before contacting the runtime. Replays use the same key and
  * retain custody until termination and pending delivery settlement are proven. */
 async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
@@ -12142,7 +12244,10 @@ async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, atte
   await persist();
   const withdraw = async (): Promise<string | undefined> => {
     try {
-      const alreadyWithdrawn = attempt.providerWait?.retryCancelled && attempt.error === PROVIDER_RETRY_CANCELLED_BY_PAUSE;
+      // An authorized retry starts another agent, so it confirms the withdrawal
+      // itself. A pause can cancel a wait that never queued a continuation.
+      const alreadyWithdrawn = !suspension.retryRequestedAt && attempt.providerWait?.retryCancelled
+        && attempt.error === PROVIDER_RETRY_CANCELLED_BY_PAUSE;
       if (attempt.conversationId && !alreadyWithdrawn) {
         const withdrawalKey = `stage-continuation-withdrawal:${pipeline.id}:${stage.id}:${attempt.n}:${suspension.requestedAt}`;
         await ports.invalidateProviderContinuation?.(attempt.conversationId, { key: withdrawalKey, artifactPath: attempt.agentPath });
@@ -12198,28 +12303,70 @@ async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, atte
     }
     return true;
   };
+  const waitForWithdrawal = async (reason: string): Promise<false> => {
+    const since = suspension.retryRequestedAt ?? suspension.resumeRequestedAt;
+    if (since && unixMs(ports.now()) - unixMs(since) >= 60_000) {
+      // A deadline ends automatic polling. It can never prove a queued
+      // message harmless or authorize a second agent.
+      await parkSuspendedStage(pipeline, stage, attempt, reason + WITHDRAWAL_DECISION);
+    } else {
+      pipeline.stateDetail = reason;
+      ports.scheduleTick?.(1_000);
+    }
+    await persist();
+    return false;
+  };
   // A slow continuation withdrawal must never leave a running turn free
   // to launch more tools. Recheck residency after the withdrawal yields.
   if (!await stop()) return false;
   const withdrawalFailure = await withdraw();
   if (withdrawalFailure !== undefined) {
-    pipeline.stateDetail = `${detail}; host stopped, waiting to withdraw queued continuation: ${withdrawalFailure}`;
-    await persist(); ports.scheduleTick?.(1_000); return false;
+    return waitForWithdrawal(`${detail}; host stopped, waiting to withdraw queued continuation: ${withdrawalFailure}`);
   }
   if (!await stop()) return false;
   if (pipelineSurvivorRefusal(pipeline) || attempt.conversationId && ports.conversationDeliveryOutstanding?.(attempt.conversationId)) {
-    pipeline.stateDetail = `${detail}; host stopped, waiting for pending delivery settlement`;
-    await persist(); ports.scheduleTick?.(1_000); return false;
+    return waitForWithdrawal(`${detail}; host stopped, waiting for pending delivery settlement`);
   }
   return true;
 }
 
 async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
   ports: PipelinePorts, persist: () => void | Promise<void>): Promise<boolean> {
+  if (stage.kind === "run" && attempt.suspension && !attempt.report && !attempt.verdict) {
+    const suspension = attempt.suspension;
+    if (pipeline.state === "needs_decision" && !suspension.retryRequestedAt
+      && (suspension.reason === "pause" || attempt.error?.endsWith(WITHDRAWAL_DECISION))) return true;
+    // Older controllers restored running before the host's withdrawal settled.
+    if (suspension.reason === "pause" && pipeline.state === "running" && !suspension.retryRequestedAt && !openRuntimeSwitch(attempt)) {
+      suspension.resumeRequestedAt ??= pipeline.resumedAt ?? ports.now();
+      pipeline.pausedState = "running";
+      pipeline.state = "paused";
+      await persist();
+    }
+  }
   if (pipeline.state === "paused" && stage.kind === "run" && attempt.suspension && !attempt.suspension.stoppedAt) {
     // A report, account read failure or runtime switch cannot strand an
     // already requested pause. Paused attempts never select a replacement.
     await stopSuspendedStage(pipeline, stage, attempt, ports, persist);
+    return true;
+  }
+  // An open runtime switch settles its own cut and only runs in a running
+  // lane. Once the stop is confirmed, resume hands the attempt back to it.
+  if (pipeline.state === "paused" && stage.kind === "run" && attempt.suspension?.resumeRequestedAt
+    && !attempt.report && !attempt.verdict && openRuntimeSwitch(attempt)) {
+    delete attempt.suspension.resumeRequestedAt;
+    pipeline.state = "running";
+    pipeline.pausedState = null;
+    pipeline.stateDetail = "resumed; the runtime switch is settling";
+    await persist();
+    return false;
+  }
+  // A refused report can become durable one checkpoint before its verdict.
+  // A resumed suspension must finish that checkpoint even across a restart.
+  if (pipeline.state === "paused" && stage.kind === "run" && attempt.suspension?.resumeRequestedAt
+    && attempt.report && !attempt.verdict) {
+    if (await stopSuspendedStage(pipeline, stage, attempt, ports, persist)
+      && await settleOnRecordedReport(pipeline, stage, attempt, ports, persist)) await persist();
     return true;
   }
   if (stage.kind !== "run" || attempt.report || attempt.verdict || terminalCloudResultRejected(attempt) || openRuntimeSwitch(attempt)
@@ -12271,16 +12418,24 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
   attempt.suspension ??= { reason: "account", detail: blocked!, requestedAt: ports.now() };
   recordAccountHold(attempt, blocked, ports);
   if (!await stopSuspendedStage(pipeline, stage, attempt, ports, persist)) return true;
-  if (pipeline.state === "paused" || attempt.report) return true;
+  if (pipeline.state === "paused" && !attempt.suspension.resumeRequestedAt || attempt.report) return true;
   const retryCancelledByPause = attempt.error === PROVIDER_RETRY_CANCELLED_BY_PAUSE || attempt.error === SUSPENDED_RETRY_CANCELLED_BY_PAUSE;
   if (attempt.suspension.retryRequestedAt && retryCancelledByPause) attempt.error = null;
-  if (!attempt.suspension.retryRequestedAt && retryCancelledByPause) return true;
+  if (!attempt.suspension.retryRequestedAt && retryCancelledByPause) {
+    if (pipeline.state !== "needs_decision") {
+      await parkSuspendedStage(pipeline, stage, attempt, attempt.error!);
+      await persist();
+    }
+    return true;
+  }
   if (attempt.conversationId && ports.conversationOperatorStopped) {
     try {
-      if (attempt.suspension.operatorStoppedAt || await ports.conversationOperatorStopped(attempt.conversationId, attempt.suspension.retryRequestedAt ?? attempt.suspension.requestedAt,
+      if (attempt.suspension.operatorStoppedAt || await ports.conversationOperatorStopped(attempt.conversationId,
+        attempt.suspension.retryRequestedAt ?? attempt.suspension.resumeRequestedAt ?? attempt.suspension.requestedAt,
         [suspensionStopKey(pipeline, stage, attempt)])) {
         attempt.suspension.operatorStoppedAt ??= ports.now();
-        pipeline.stateDetail = "stage stopped by operator after suspension; retry-stage to authorize a replacement";
+        const stopped = "stage stopped by operator after suspension; retry-stage to authorize a replacement";
+        if (pipeline.state !== "needs_decision" || attempt.error !== stopped) await parkSuspendedStage(pipeline, stage, attempt, stopped);
         await persist(); return true;
       }
     } catch (error) {
@@ -12292,8 +12447,11 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
   const settleStoppedReport = async (): Promise<boolean> => {
     const durable = attempt.agentPath ? await ports.durableTurnEvidence(attempt.effectiveRole.engine, attempt.agentPath,
       undefined, attemptEvidenceFloor(attempt)) : null;
-    if (await settleOnRecordedReport(pipeline, stage, attempt, ports, persist, durable)) return true;
-    if (await settleOnRefusedReport(pipeline, stage, attempt, ports, persist)) return true;
+    if (await settleOnRecordedReport(pipeline, stage, attempt, ports, persist, durable)
+      || await settleOnRefusedReport(pipeline, stage, attempt, ports, persist)) {
+      await persist();
+      return true;
+    }
     const { running } = await stageBackgroundWork(attempt, durable?.backgroundTasks, ports);
     if (running.length) {
       pipeline.stateDetail = `${attempt.suspension!.detail}; host stopped, but its ${survivingCommandsText(running)} still runs in the worktree; the stage goes on once that process ends or is stopped`;
@@ -14749,6 +14907,23 @@ async function settleNeverStartedLaunch(pipeline: Pipeline, attempt: PipelineSta
 
 const UNANSWERED_STAGE_PREFIX = "stage spawn first message remained unanswered";
 
+// Leave one controller interval and teardown time inside the five-minute
+// launch bound. An observer without a writer can spend this entire window
+// without incrementing the owner's probe counter.
+function stageRecoveryBudget(recovery: StagedLaunchRecovery): number {
+  return recovery.phase === "unpublished" ? 4 * 60_000 : STAGED_RECOVERY_BUDGET_MS;
+}
+
+function stageRecoveryExpired(recovery: StagedLaunchRecovery, now: number): boolean {
+  return (recovery.phase === "unpublished" || recovery.checks > 0)
+    && now >= recovery.startedAt + stageRecoveryBudget(recovery);
+}
+
+function stagedRecoveryParkReason(recovery: StagedLaunchRecovery): string {
+  return recovery.stopped ? recovery.reason
+    : `${STAGED_RECOVERY_EXHAUSTED} after ${recovery.checks} checks; original launch and first-message operation retained; last result: ${recovery.reason}`;
+}
+
 /** The receipt failure can commit before the pipeline replacement. Resume that
  * handoff after a controller restart without spending another replacement. */
 function unansweredLaunchRecovery(attempt: PipelineStageAttempt, receipt: PipelineSpawnReceipt | null): StagedLaunchRecovery | null {
@@ -14761,7 +14936,7 @@ function unansweredLaunchRecovery(attempt: PipelineStageAttempt, receipt: Pipeli
   const checks = legacy ? Number(attempt.error?.match(/after (\d+) checks/)?.[1] ?? 0) : settled ? 1 : 0;
   return checks > 0 ? { phase: settled && !receipt?.staged ? "unpublished" : "uncertain",
     startedAt: unixMs(attempt.startedAt), checks, nextTryAt: 0, stopped: true,
-    reason: `${STAGED_RECOVERY_EXHAUSTED}; recorded silent launch settlement pending` } : null;
+    reason: `${STAGED_RECOVERY_EXHAUSTED} after ${checks} checks; recorded silent launch settlement pending` } : null;
 }
 
 function isCappedUnansweredReplacement(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt): boolean {
@@ -14789,9 +14964,37 @@ async function replaceUnansweredStageLaunch(
     || (attempt.completedAt && !retryingCappedReplacement)
     || attempt.activation || attempt.paneId || openRuntimeSwitch(attempt) || pipelineSurvivorRefusal(pipeline)
     || (recovery.stopped && !recovery.reason.startsWith(STAGED_RECOVERY_EXHAUSTED))
-    || (!recovery.stopped && (recovery.checks === 0 || unixMs(ports.now()) - recovery.startedAt < STAGED_RECOVERY_BUDGET_MS))) return false;
+    || (!recovery.stopped && !stageRecoveryExpired(recovery, unixMs(ports.now())))) return false;
+  const awaitingPublication = recovery.phase === "unpublished";
+  // Stopping the host cannot recall a send that is still queued or retried. An
+  // explicit retry may answer a settled one, since the stop below proves that
+  // the agent holding it is gone and wrote no turn.
+  const sendPending = () => {
+    if (ports.conversationDeliveryOutstanding?.(attempt.conversationId!)) return true;
+    const first = firstMessageBound(ports, attempt.launchId!);
+    return manual ? first.receipt?.state === "in-flight" : first.kind !== "clear";
+  };
+  const waitForProof = async (reason: string, prefix = `${UNANSWERED_STAGE_PREFIX}; `) => {
+    await park(pipeline, `${prefix}${reason}`, attempt);
+    const now = unixMs(ports.now());
+    const until = awaitingPublication ? Math.min(now + 5_000, recovery.startedAt + 5 * 60_000)
+      : Math.min(now + 30_000, recovery.startedAt + 3 * STAGED_RECOVERY_BUDGET_MS);
+    if (!manual && until > now) {
+      attempt.controllerWait = { startedAt: new Date(recovery.startedAt).toISOString(),
+        rounds: (attempt.controllerWait?.rounds ?? 0) + 1, retryAfter: new Date(until).toISOString() };
+      ports.scheduleTick?.(until - now);
+    }
+    return true;
+  };
+  // This park keeps the wording that lets a send confirmed later adopt the attempt.
+  const waitForSend = async () => {
+    const turn = await attemptTurnTranscript(pipeline, stage.id, attempt, ports);
+    if (turn?.pathname) { reopenDeliveredAttempt(pipeline, attempt, turn.pathname); return true; }
+    return waitForProof(`${stagedRecoveryParkReason(recovery)}; first-message delivery is still pending; original launch retained`,
+      SPAWN_RECOVERY_PARK_PREFIX);
+  };
   const observedState = pipeline.state;
-  const eligible = () => {
+  const owned = () => {
     const current = findPipelineRecord(pipeline.id);
     const latest = current && currentAttempt(current, stage.id);
     return current?.state === observedState && current.cursor?.stageId === stage.id
@@ -14799,6 +15002,14 @@ async function replaceUnansweredStageLaunch(
       && latest.completedAt === attempt.completedAt
       && (!latest.completedAt || retryingCappedReplacement && isCappedUnansweredReplacement(current, stage, latest))
       && !latest.report && !latest.verdict && !pipelineSurvivorRefusal(current);
+  };
+  const eligible = () => owned() && !sendPending();
+  // The delivery record answers for every send it reserved. Without one, only
+  // the journal can still hold the original operation.
+  const journalPending = async () => {
+    if (firstMessageBound(ports, attempt.launchId!).receipt) return false;
+    const operations = await ports.originalLaunchOperations?.(attempt.launchId!, attempt.conversationId!, owned);
+    return operations === "matched" || operations === "conflict" || operations === "delivered" && !manual;
   };
   const receipt = ports.spawnReceipt(attempt.launchId);
   if (!receipt || receipt.conversationId !== attempt.conversationId || receipt.staged && receipt.currentGeneration === false
@@ -14810,32 +15021,36 @@ async function replaceUnansweredStageLaunch(
     return provesNoNativeStageTurn(await ports.durableTurnEvidence(attempt.effectiveRole.engine, pathname));
   };
   if (!await stillUnanswered()) return false;
-  const host = await ports.conversationHostProcess?.(attempt.conversationId);
+  if (sendPending() || await journalPending() || sendPending()) return waitForSend();
+  let host = await ports.conversationHostProcess?.(attempt.conversationId, receipt.staged ? { requireProcessEvidence: true } : undefined);
+  if (host?.state === "unknown" && ports.conversationHostExited?.(attempt.conversationId, attempt.launchId) === true) {
+    host = await ports.conversationHostProcess?.(attempt.conversationId);
+  }
   if ((!host || host.state === "unknown") && (receipt.staged || recovery.phase !== "unpublished"
     || !neverStartedLaunch(pipeline, attempt, ports, true))) return false;
+  if (sendPending()) return waitForSend();
   const stopped = await ports.stopStageAgent({ stageId: stage.id, attempt: attempt.n, launchId: attempt.launchId,
     conversationId: attempt.conversationId, agentPath: attempt.agentPath, paneId: null }, { automatic: true, recordedIdentity: true, eligible });
   if (stopped.outcome === "unresolved") rememberUnresolvedTermination(attempt, stopped, ports.now());
   if (stopped.outcome !== "stopped" && stopped.outcome !== "not-running") {
     const turn = await attemptTurnTranscript(pipeline, stage.id, attempt, ports);
     if (turn?.pathname) { reopenDeliveredAttempt(pipeline, attempt, turn.pathname); return true; }
-    await park(pipeline, `${UNANSWERED_STAGE_PREFIX}; termination was not confirmed; retry-stage after resolving host ownership`, attempt);
-    return true;
+    if (sendPending()) return waitForSend();
+    return waitForProof("termination was not confirmed; retry-stage after resolving host ownership");
   }
   // Native work or a report that arrived during teardown retains this attempt.
   const turn = await attemptTurnTranscript(pipeline, stage.id, attempt, ports);
   if (turn?.pathname) { reopenDeliveredAttempt(pipeline, attempt, turn.pathname); return true; }
-  if (attempt.report || turn?.operationConflict || !await stillUnanswered()) return false;
+  if (attempt.report || turn?.operationConflict || !await stillUnanswered()
+    || ports.stageHostTreeStillRunning?.([attempt.conversationId]) || recordedHostHeld(attempt.conversationId)) return false;
+  if (sendPending() || await journalPending() || sendPending()) return waitForSend();
   const settled = await ports.failStoppedStageLaunch?.(attempt.launchId, attempt.conversationId,
-    `${UNANSWERED_STAGE_PREFIX}; recorded host stopped after bounded spawn recovery`, eligible);
+    `${UNANSWERED_STAGE_PREFIX}; recorded host stopped after bounded spawn recovery`, eligible, manual ? { manualRetry: true } : undefined);
   // The registry settlement may have committed before its acknowledgement or
   // before the pipeline replacement. The spawn layer verifies the exact failed
   // receipt before releasing the launch's retained host continuation.
   ports.releaseFailedStageLaunchContinuation?.(attempt.launchId, attempt.conversationId);
-  if (!settled) {
-    await park(pipeline, `${UNANSWERED_STAGE_PREFIX}; original launch settlement is pending; retry-stage to reconcile it`, attempt);
-    return true;
-  }
+  if (!settled) return sendPending() ? waitForSend() : waitForProof("original launch settlement is pending; retry-stage to reconcile it");
   const previous = attempt.restartContext?.previousAttempt;
   const prior = runFor(pipeline, stage.id)?.attempts.find(a => a.n === previous);
   if (!manual && prior?.error?.startsWith(UNANSWERED_STAGE_PREFIX)) {
@@ -14905,7 +15120,7 @@ async function waitForStagedLaunch(
       return;
     }
   }
-  if (recovery.stopped || recovery.checks > 0 && unixMs(ports.now()) - recovery.startedAt >= STAGED_RECOVERY_BUDGET_MS) {
+  if (recovery.stopped || stageRecoveryExpired(recovery, unixMs(ports.now()))) {
     const turn = await attemptTurnTranscript(pipeline, stage.id, attempt, ports);
     if (turn?.operationConflict) {
       await park(pipeline, "runtime operation identity conflicts with the staged launch; original launch retained", attempt);
@@ -14917,8 +15132,7 @@ async function waitForStagedLaunch(
       return;
     }
     if (await replaceUnansweredStageLaunch(pipeline, stage, attempt, recovery, ports)) return;
-    const reason = recovery.stopped ? recovery.reason
-      : `${STAGED_RECOVERY_EXHAUSTED} after ${recovery.checks} checks; original launch and first-message operation retained; last result: ${recovery.reason}`;
+    const reason = stagedRecoveryParkReason(recovery);
     if (!await settleNeverStartedLaunch(pipeline, attempt, ports, true)) {
       await park(pipeline, `${SPAWN_RECOVERY_PARK_PREFIX}${reason}; original launch retained`, attempt);
     }
@@ -14929,15 +15143,23 @@ async function waitForStagedLaunch(
   pipeline.state = "running";
   setCursorState(pipeline, stage.id, "spawning");
   const now = ports.now();
-  let nextTryAt = recovery.nextTryAt;
-  if (nextTryAt <= unixMs(now)) {
+  const budgetMs = stageRecoveryBudget(recovery);
+  const startedAt = new Date(recovery.startedAt).toISOString();
+  const deadline = recovery.startedAt + budgetMs;
+  let nextTryAt = Math.min(recovery.nextTryAt, deadline);
+  if (nextTryAt > unixMs(now)) {
+    // The durable controller queue reads the attempt, not the receipt. A
+    // process-local wake alone leaves this lane ineligible until the next sweep.
+    attempt.controllerWait = { startedAt, rounds: recovery.checks, retryAfter: new Date(nextTryAt).toISOString(),
+      budgetMs, retryMaxMs: SPAWN_HOST_RETRY_MAX_MS };
+  } else {
     // An observer may not own the local host yet. Its wait cannot mutate the
     // owner's receipt, and still needs durable backoff across controller ticks.
     if (!attempt.controllerWait || unixMs(attempt.controllerWait.retryAfter) <= unixMs(now)) {
-      bookControllerWaitRound(attempt, new Date(recovery.startedAt).toISOString(), now, ports,
-        { budgetMs: STAGED_RECOVERY_BUDGET_MS, retryMaxMs: SPAWN_HOST_RETRY_MAX_MS });
+      bookControllerWaitRound(attempt, startedAt, now, ports, { budgetMs, retryMaxMs: SPAWN_HOST_RETRY_MAX_MS });
     }
-    nextTryAt = Math.max(nextTryAt, unixMs(attempt.controllerWait?.retryAfter ?? now));
+    nextTryAt = Math.min(deadline, Math.max(nextTryAt, unixMs(attempt.controllerWait?.retryAfter ?? now)));
+    if (attempt.controllerWait) attempt.controllerWait.retryAfter = new Date(nextTryAt).toISOString();
   }
   pipeline.stateDetail = `waiting for the runtime host, attempt ${Math.min(recovery.checks + 1, STAGED_RECOVERY_MAX_CHECKS)} of ${STAGED_RECOVERY_MAX_CHECKS}, next try at ${new Date(nextTryAt).toISOString()}`;
   ports.scheduleTick?.(Math.max(1_000, nextTryAt - unixMs(now)));
@@ -15014,12 +15236,17 @@ async function recoverWaitingStageLaunches(ports: PipelinePorts): Promise<Map<st
       && (attempt.state === "spawning" || unresolvedSpawnPark(attempt));
     if ((!unresolved && (!recovery || recovery.stopped || receipt?.state !== "path-pending"))
       || unixMs(ports.now()) < Math.max(recovery?.nextTryAt ?? 0, unixMs(attempt.controllerWait?.retryAfter ?? ""))) continue;
+    // A timed-out owner may still answer an earlier probe. Recheck the
+    // original deadline at each publication/dispatch fence as well.
+    const signal = currentOperationLease()?.abort.signal;
+    const expired = () => !!ports.failStoppedStageLaunch && recovery?.phase === "unpublished" && stageRecoveryExpired(recovery, unixMs(ports.now()));
+    if (expired()) continue;
     const expected = { stageId: stage.id, attempt: attempt.n, launchId: attempt.launchId,
       conversationId: attempt.conversationId, state: pipeline.state, attemptState: attempt.state,
       stateDetail: pipeline.stateDetail, attemptError: attempt.error };
     const eligible = () => {
       const latest = findPipelineRecord(pipeline.id);
-      return !!latest && stagedRecoveryMatches(latest, expected) && !pipelineSurvivorRefusal(latest);
+      return !signal?.aborted && !expired() && !!latest && stagedRecoveryMatches(latest, expected) && !pipelineSurvivorRefusal(latest);
     };
     await ports.recoverStagedLaunch(attempt.launchId, eligible);
     observed.set(pipeline.id, expected);
@@ -18133,6 +18360,24 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
           changed = true;
           return;
         }
+        // The agent can file its report before the launch failure settles.
+        // Match the owner directly, independent of the failure's diagnostic.
+        if ((pipeline.state === "needs_decision" || pipeline.state === "running" && guardedAttempt?.roleMemoryDispatchWait)
+          && guardedStage?.kind === "run" && guardedAttempt?.launchId
+          && guardedAttempt.report?.actor.kind === "agent" && guardedAttempt.report.actor.conversationId === guardedAttempt.conversationId
+          && !guardedAttempt.verdict && !guardedAttempt.completedAt && !openRuntimeSwitch(guardedAttempt)
+          && !pipelineSurvivorRefusal(pipeline) && pipeline.remoteAction?.state !== "pending") {
+          const receipt = lanePorts.spawnReceipt(guardedAttempt.launchId);
+          if ((receipt?.state === "failed" || receipt?.state === "completed") && receipt.conversationId === guardedAttempt.conversationId
+            && receipt.currentGeneration === true && !receipt.retryClaimId
+            && await settleOnRecordedReport(pipeline, guardedStage, guardedAttempt, lanePorts, persistPipeline)) {
+            delete guardedAttempt.roleMemoryDispatchWait;
+            delete guardedAttempt.controllerWait;
+            await persistPipeline();
+            changed = true;
+            return;
+          }
+        }
         if (pipeline.state === "running" && guardedStage?.kind === "run" && guardedAttempt?.launchId
           && !guardedAttempt.roleMemoryDelivery && !guardedAttempt.verdict && !guardedAttempt.completedAt
           && roleMemoryDispatchFailed(lanePorts.spawnReceipt(guardedAttempt.launchId))) {
@@ -18866,13 +19111,16 @@ export function stageGuardShapeError(req: PatchPipelineRequest): PipelinePatchRe
   if (req.addRounds !== undefined && req.action !== "continue-review") {
     return { error: "addRounds applies only to continue-review", status: 400, field: "addRounds" };
   }
-  const stageBound = req.action === "retry-stage" || req.action === "skip-stage" || req.action === "resolve-decision";
+  if (req.stopNow !== undefined && (req.action !== "pause" || typeof req.stopNow !== "boolean"))
+    return { error: "stopNow requires a boolean on pause", status: 400 };
+  const stageBound = req.action === "retry-stage" || req.action === "skip-stage" || req.action === "resolve-decision"
+    || req.action === "pause" && req.stopNow === true;
   if (stated("expectedStageDigest")) {
     if (!GRAPH_EDIT_ACTIONS.has(req.action)) return { error: `expectedStageDigest applies only to graph edits (${[...GRAPH_EDIT_ACTIONS].join(", ")})`, status: 400, field: "expectedStageDigest" };
     if ((typeof req.expectedStageDigest !== "string" || !/^[0-9a-f]{7,64}$/i.test(req.expectedStageDigest))) return { error: "expectedStageDigest must be the digest returned by get_pipeline", status: 400, field: "expectedStageDigest" };
   }
   if (stated("expectedStageId")) {
-    if (!stageBound) return { error: "expectedStageId applies only to retry-stage, skip-stage and resolve-decision", status: 400, field: "expectedStageId" };
+    if (!stageBound) return { error: "expectedStageId applies only to retry-stage, skip-stage, resolve-decision and pause with stopNow", status: 400, field: "expectedStageId" };
     if (typeof req.expectedStageId !== "string" || !req.expectedStageId.trim()) return { error: "expectedStageId must be a non-empty stage id", status: 400, field: "expectedStageId" };
   }
   if (stated("expectedAttempt")) {
@@ -18904,9 +19152,12 @@ function expectedStageRefusal(pipeline: Pipeline, req: PatchPipelineRequest, ret
   if (req.expectedStageId === undefined) return null;
   const pendingRetry = req.action === "retry-stage" && ["running", "paused"].includes(pipeline.state)
     && pipeline.cursor?.state === "pending" && unstartedPendingAttempt(currentAttempt(pipeline, pipeline.cursor.stageId));
-  const waiting = pipeline.state === "needs_decision" || (req.action === "retry-stage"
+  const stopping = req.action === "pause" && req.stopNow && pipeline.state === "running"
+    && pipeline.cursor?.state === "running" && currentAttempt(pipeline, pipeline.cursor.stageId)?.state === "running";
+  const waiting = stopping || req.action !== "pause" && pipeline.state === "needs_decision" || (req.action === "retry-stage"
     && (pipeline.state === "running" && ["running", "spawning"].includes(pipeline.cursor?.state ?? "")
-      || pipeline.state === "paused" && pipeline.cursor?.state === "spawning")
+      || pipeline.state === "paused" && (pipeline.cursor?.state === "spawning"
+        || resumeSettling(pipeline, pipeline.cursor && currentAttempt(pipeline, pipeline.cursor.stageId))))
     && ["running", "spawning"].includes(currentAttempt(pipeline, pipeline.cursor!.stageId)?.state ?? "")) || pendingRetry || retryPublication
     ? pipeline.cursor?.stageId ?? null : null;
   if (waiting !== req.expectedStageId) {
@@ -21776,6 +22027,10 @@ async function applyPipelinePatch(
         }
       }
     } else if (req.action === "pause") {
+      if (req.stopNow && req.expectedStageId !== undefined) {
+        const refusal = expectedStageRefusal(pipeline, req);
+        if (refusal) return refusal;
+      }
       const pause = pipelinePauseInputSchema.safeParse({ reason: req.reason, resumeCondition: req.resumeCondition });
       if (!pause.success) return { error: "pause requires a nonempty reason up to 2000 characters and a valid resumeCondition (date or account-usage)", status: 400 };
       if (pipeline.state === "draft") return { error: "draft pipelines can only be started, edited, or deleted", status: 409 };
@@ -21800,7 +22055,8 @@ async function applyPipelinePatch(
         pipeline.stateDetail = pauseResumeDetail("paused", actor);
         if (flow && flow.state !== "paused" && flow.state !== "closed") ports.patchFlow(flow.id, "pause", undefined, actor);
       }
-      if (pipeline.state === "paused" && stage?.kind === "run" && attempt?.state === "running") {
+      if (attempt?.suspension) delete attempt.suspension.resumeRequestedAt;
+      if (req.stopNow === true && pipeline.state === "paused" && stage?.kind === "run" && attempt?.state === "running") {
         // A resident writer can still launch tools even if the runtime
         // reports no active turn. Do not wait on a remote read to stop it.
         let working = true;
@@ -21831,7 +22087,7 @@ async function applyPipelinePatch(
         && !attempt.historical && !attempt.flowId && (!attempt.cloud || attempt.cloud.fallback)
         // A host the pause itself stopped continues on resume. Only one that
         // had already exited when the lane was paused needs a decision.
-        && !attempt.suspension?.hostResident) {
+        && attempt.suspension?.reason !== "pause" && !attempt.suspension?.hostResident) {
         const exit = ports.pausedStageHostExit?.(attempt);
         if (exit) {
           attempt.pausedHostExit = exit.detail;
@@ -21856,8 +22112,8 @@ async function applyPipelinePatch(
       pipeline.resumedAt = ports.now();
       pipeline.controlGeneration = crypto.randomUUID();
       if (attempt?.suspension && !attempt.pausedHostExit) {
-        attempt.suspension.requestedAt = pipeline.resumedAt;
-        delete attempt.suspension.stoppedAt;
+        // A resume observes the original withdrawal, including an ack lost
+        // before the pause was persisted. A revived host gets a new stop revision.
         delete attempt.suspension.operatorStoppedAt;
       }
       /* #1938: a resumed needs_review lane still names its unreviewed head. */
@@ -21866,6 +22122,13 @@ async function applyPipelinePatch(
       } else {
         const timeout = pipeline.state === "needs_decision" && stage && attempt ? restoreDeliveryTimeoutError(stage.id, attempt) : null;
         pipeline.stateDetail = timeout ?? attempt?.pausedHostExit ?? pauseResumeDetail("resumed", actor);
+      }
+      if (pipeline.state === "running" && attempt?.suspension && !attempt.verdict) {
+        attempt.suspension.resumeRequestedAt ??= pipeline.resumedAt;
+        pipeline.pausedState = "running";
+        pipeline.state = "paused";
+        pipeline.stateDetail = "resume requested, waiting for the stopped turn to settle";
+        ports.scheduleTick?.(0);
       }
       if (resumedHead && passed) await parkMovedPassedPublication(pipeline, passed, resumedHead, ports);
       if (flow?.state === "paused") ports.patchFlow(flow.id, "resume", undefined, actor);
@@ -21985,6 +22248,14 @@ async function applyPipelinePatch(
       if (stage?.kind === "run" && attempt?.launchId && !attempt.verdict && !attempt.completedAt
         && ["running", "needs_decision"].includes(pipeline.state)
         && (attempt.roleMemoryDispatchWait || roleMemoryDispatchFailed(ports.spawnReceipt(attempt.launchId)))) {
+        // A failed send with a proven exit needs a fresh attempt even if
+        // prompt preparation changed. Never replay it inside the old attempt.
+        const failed = ports.spawnReceipt(attempt.launchId);
+        if (failedStagedSend(failed, firstMessageBound(ports, attempt.launchId).receipt)
+          && absentStagedTranscriptAllowed(failed.stagedTranscript)) {
+          const released = await releaseDeliveredStageAttempt(pipeline, stage, attempt, ports, actor, req.repeatReason, persist, assertAuthority);
+          if (released) return released;
+        }
         const priorWait = attempt.roleMemoryDispatchWait;
         attempt.roleMemoryDispatchWait ??= { launchId: attempt.launchId,
           deadline: new Date(unixMs(ports.now()) + STAGED_RECOVERY_BUDGET_MS).toISOString() };
@@ -22101,7 +22372,8 @@ async function applyPipelinePatch(
       // A released cloud-only task never had a local host to suspend or recover.
       const releasedCloudOnly = attempt?.cloud?.submissionAbandoned && !attempt.cloud.fallback
         && !attempt.launchId && !attempt.conversationId && !attempt.sessionId && !attempt.agentPath && !attempt.paneId;
-      if (!releasedCloudOnly && !unreservedSpawnRetry && stage?.kind === "run" && attempt && !terminalCloudRejection && !attempt.report && !attempt.verdict && ["running", "needs_decision"].includes(pipeline.state)
+      if (!releasedCloudOnly && !unreservedSpawnRetry && stage?.kind === "run" && attempt && !terminalCloudRejection && !attempt.report && !attempt.verdict
+        && (["running", "needs_decision"].includes(pipeline.state) || resumeSettling(pipeline, attempt))
         && (attempt.suspension || stageAccountBlocked(pipeline, attempt, ports))) {
         if (attempt.state === "failed" && attempt.suspension) {
           const { conversationId, launchId } = attempt;

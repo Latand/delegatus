@@ -478,7 +478,7 @@ export type PipelineStageAttempt = {
   cloudTaskSync?: { state: "started" | "returned"; taskIds: string[] };
   executionRuntime?: "local" | "cloud" | "cloud-then-local";
   /** Stop custody for pause or account evacuation. A replacement keeps this checkout. */
-  suspension?: { reason: "pause" | "account"; detail: string; requestedAt: string; stoppedAt?: string; stopRevision?: number; operatorStoppedAt?: string;
+  suspension?: { reason: "pause" | "account"; detail: string; requestedAt: string; stoppedAt?: string; resumeRequestedAt?: string; stopRevision?: number; operatorStoppedAt?: string;
     /** The host was up when the pause asked for its stop, so its exit is the
         pause's own and resume continues the stage. */
     hostResident?: true;
@@ -1766,6 +1766,8 @@ export type PatchPipelineRequest = {
   /** set-delivery-remote: configured Git remote name, default origin; fills an empty target only. */
   remote?: string;
   reason?: string;
+  /** Pause immediately stops the running turn only when explicitly requested. */
+  stopNow?: boolean;
   /** pause only: a date or a cached account usage window below a percentage. */
   resumeCondition?: import("./pauseMetadata").PipelineResumeCondition;
   action: PipelineAction;
@@ -1812,8 +1814,7 @@ export type PatchPipelineRequest = {
       and `get_pipeline` answer both. A plan that no longer has it answers 409
       `STAGE_CHANGED` and is left unchanged. */
   expectedStageDigest?: string;
-  /** for retry-stage, skip-stage and resolve-decision: the stage the caller saw the pipeline
-      waiting on. A pipeline no longer waiting on it answers 409 `STAGE_CHANGED`
+  /** For retry-stage, skip-stage, resolve-decision and immediate pause, the stage the caller saw. A pipeline no longer waiting on it answers 409 `STAGE_CHANGED`
       before anything is closed, reset or started. Deliberately not `stageId`,
       which on retry-stage names a launch-receipt retry. */
   expectedStageId?: string;

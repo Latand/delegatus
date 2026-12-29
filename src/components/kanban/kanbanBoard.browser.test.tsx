@@ -11590,11 +11590,11 @@ describe("#1695 K5b the Stages sheet and pipeline actions", () => {
         await page.click("[data-kanban-receipt].error .act");
         await page.waitForFunction(() => [...document.querySelectorAll('[data-kanban-receipt] .msg')].some((node) => node.textContent === 'Resumed «Redesign attachment upload for large files»'), undefined, { timeout: 5_000 });
         await page.waitForSelector(`${section}[data-lane-state="running"]`, { timeout: 5_000 });
-        /* The pause is carried out and its answer lost: not confirmed, and Check again only reads. */
+        /* The immediate pause is carried out and its answer lost: not confirmed, and Check again only reads. */
         await page.evaluate(() => { (window as unknown as Hook).evidence.loseNextPipelineAnswer = true; });
         await page.click(laneMenu);
         await openLaneActions(page);
-        await page.locator('.menu [role="menuitem"]', { hasText: "Pause" }).first().click();
+        await page.locator('.menu [role="menuitem"]', { hasText: "Stop now and pause" }).click({ timeout: 5_000 });
         await page.waitForFunction(() => [...document.querySelectorAll("[data-kanban-receipt].error .msg")].some((node) => node.textContent?.includes("is not confirmed")), undefined, { timeout: 5_000 });
         await page.waitForTimeout(350);
         const unknown = await page.evaluate(() => {
@@ -11608,11 +11608,12 @@ describe("#1695 K5b the Stages sheet and pipeline actions", () => {
         const readsAfter = await page.evaluate(() => (window as unknown as Hook).evidence.pipelineReads.length);
         const sent = await page.evaluate(() => (window as unknown as Hook).evidence.pipelinePatches.map((patch) => patch.body));
         flows.pipelineActions = { pending, pausedReceipt, refused, unknown, checkReads: readsAfter - readsBefore, sent };
-        if (unknown.text !== "Pause for «Redesign attachment upload for large files» is not confirmed: no answer came back, so it may or may not have run. Nothing is sent again." || unknown.action !== "Check again") failures.push(`lost answer: ${JSON.stringify(unknown)}`);
+        if (unknown.text !== "Stop now and pause for «Redesign attachment upload for large files» is not confirmed: no answer came back, so it may or may not have run. Nothing is sent again." || unknown.action !== "Check again") failures.push(`lost answer: ${JSON.stringify(unknown)}`);
         if (readsAfter - readsBefore !== 1) failures.push(`check again read ${readsAfter - readsBefore} times`);
         if (pending !== "paused" || pausedReceipt !== "Paused «Redesign attachment upload for large files»") failures.push(`pause: ${JSON.stringify({ pending, pausedReceipt })}`);
         if (refused !== "Resume was refused: the runtime host did not answer") failures.push(`refused resume: ${refused}`);
-        if (JSON.stringify(sent) !== JSON.stringify([{ action: "pause" }, { action: "resume" }, { action: "resume" }, { action: "pause" }])) failures.push(`pipeline writes: ${JSON.stringify(sent)}`);
+        if (JSON.stringify(sent) !== JSON.stringify([{ action: "pause" }, { action: "resume" }, { action: "resume" },
+          { action: "pause", stopNow: true, expectedStageId: "build-ui", expectedAttempt: 1 }])) failures.push(`pipeline writes: ${JSON.stringify(sent)}`);
       });
 
       await production("light", "moved cursor", async (page) => {

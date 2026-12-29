@@ -1734,6 +1734,9 @@ describe("delivered first message", () => {
       }
       const lockFailure = `${REGISTRY_WRITER_BUSY} (spawn.setup-custody); holder=inventory.reconcile pid=4243 age=1200ms`;
       expect(registry.failStructuredSpawn(relaunch, lockFailure).claimed).toBe(true);
+      // The spawn returns its admission lease, so only the host stays unproven.
+      const owner = registry.spawnReceipt(relaunch)?.admissionOwner;
+      if (owner) expect(registry.releaseStructuredSpawnAdmissionOwner(relaunch, owner).released).toBe(true);
       const production = defaultPipelinePorts();
       expect(production.spawnReceipt(relaunch)).toMatchObject({ state: "failed", conversationId: relaunchConversation, staged: stage });
       expect(production.conversationRegistered!(relaunchConversation)).toBe(stage);

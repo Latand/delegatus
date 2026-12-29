@@ -12178,6 +12178,7 @@ export class AgentRegistry {
     conversationId: ViewerConversationId,
     key: SessionKey,
     expected?: Readonly<{ process: ProcessIdentity; claimEpoch: number }>,
+    explicitKillEpoch?: number | null,
   ): false | "current" | "predecessor" {
     return this.mutate((file) => {
       const conversation = file.conversations[conversationId];
@@ -12194,10 +12195,20 @@ export class AgentRegistry {
       const retainedSurvivors = entry?.structuredTerminationSurvivors ?? [];
       const domain = entry?.structuredHost?.signalDomain;
       const staleStructuredWrapper = structuredProcess !== null && !this.ownerAlive(structuredProcess);
+      // A wrapper can exit between recording its exit and releasing its
+      // writer. Only an explicit kill admitted for this same epoch may retire
+      // that orphan, with independent proof for both recorded processes.
+      const exit = entry?.structuredHost?.exitProcess ?? entry?.hostExitProcess;
+      const owner = entry?.claimOwner && structuredClaimIdentity(entry.claimOwner);
+      const exitedWriter = explicitKillEpoch != null && entry?.claimEpoch === explicitKillEpoch
+        && !structuredProcess && exit && processIdentityStatus(exit) === "dead"
+        && owner && processIdentityStatus(owner) === "dead";
       if (!conversation
         || conversation.engine !== key.engine
         || !conversation.generations.some((generation) => generation.id === key.sessionId)
         || !entry
+        || (explicitKillEpoch !== undefined && (entry.claimEpoch !== explicitKillEpoch
+          || !structuredProcess && exit && processIdentityStatus(exit) !== "dead"))
         || (expected && (!structuredProcess
           || !sameRecordedProcessIdentity(structuredProcess, expected.process)
           || entry.claimEpoch !== expected.claimEpoch
@@ -12206,11 +12217,12 @@ export class AgentRegistry {
         || retainedSurvivors.length > 0
         || (domain && [domain.monitor, domain.bubblewrap, domain.init, domain.native].some(identity => processIdentityStatus(identity) !== "dead"))
         || (structuredProcess !== null && !staleStructuredWrapper)
-        || (entry.claimOwner && !staleStructuredWrapper)
+        || (entry.claimOwner && !staleStructuredWrapper && !exitedWriter)
         || (!staleStructuredWrapper && entry.status !== "dead" && entry.status !== "unhosted")) return false;
       const replacement = {
         ...entry,
         host: null,
+        hostExitProcess: entry.structuredHost?.exitProcess ?? structuredProcess ?? entry.hostExitProcess,
         structuredHost: domain ? { ...entry.structuredHost!, endpoint: "stdio:released", process: null, activeTurnRef: null,
           pendingAttention: [], activeFlags: [], signalDomain: { ...domain, retired: true as const } } : null,
         status: "dead" as const,

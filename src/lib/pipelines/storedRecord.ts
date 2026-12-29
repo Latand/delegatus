@@ -210,6 +210,7 @@ function isStageSuspension(value: unknown): boolean {
   const dated = (time: unknown) => typeof time === "string" && Number.isFinite(Date.parse(time));
   return (suspension.reason === "pause" || suspension.reason === "account") && typeof suspension.detail === "string"
     && dated(suspension.requestedAt)
+    && (suspension.resumeRequestedAt === undefined || dated(suspension.resumeRequestedAt))
     && (suspension.stoppedAt === undefined || dated(suspension.stoppedAt))
     && (suspension.stopRevision === undefined || Number.isSafeInteger(suspension.stopRevision) && (suspension.stopRevision as number) >= 0)
     && (suspension.operatorStoppedAt === undefined || dated(suspension.operatorStoppedAt))
