@@ -5,6 +5,9 @@ import path from "node:path";
 
 import { readProjectCatalogRecords } from "@/lib/scanner/projectCatalogStore";
 
+import { normalizeRegistry } from "@/lib/agent/registry";
+import { defaultRegistrySqliteFilename, resolveRegistryBackend } from "@/lib/agent/registryBackendIdentity";
+import { SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
 import { migrateBoardProjects } from "@/lib/board/store";
 import { lifecycleEventId, lifecycleJournalPath, readLifecycleJournal } from "@/lib/lifecycle/journal";
 import { operatorSafeSummary } from "@/lib/lifecycle/vocabulary";
@@ -144,6 +147,7 @@ function siblingSuffix(cwd: string, repo: string): string | null {
 export function planWorktreeBackfill(
   files: CatalogFiles, map: Record<string, WorktreeMapping>, project?: string,
   manualProjects: readonly ManualProject[] = [],
+  launchProject?: (filename: string, cwd: string) => string | undefined,
 ): WorktreeBackfillReport {
   const report: WorktreeBackfillReport = { dryRun: true, folded: [], leftAlone: [], rescanned: false };
   const resolveProject = projectAliasResolver();
@@ -168,14 +172,21 @@ export function planWorktreeBackfill(
     const identity = identityAt(entry.repo);
     if (identity) repositories.set(path.resolve(entry.repo), identity);
   }
+  const byFolder = new Map<string, Array<[string, CatalogFile]>>();
   const candidates = new Map<string, Array<[string, CatalogFile]>>();
   const hintsByFile = new Map<string, ReturnType<typeof transcriptHints>>();
   for (const [filename, file] of catalogEntries) {
-    if (!file.cwd || !file.project.startsWith("dir-")) continue;
+    if (!file.cwd) continue;
+    const folder = file.cwd;
+    const siblings = byFolder.get(folder) ?? [];
+    siblings.push([filename, file]);
+    byFolder.set(folder, siblings);
+    if (!file.project.startsWith("dir-")) continue;
     const entries = candidates.get(file.cwd) ?? [];
     entries.push([filename, file]);
     candidates.set(file.cwd, entries);
   }
+  const folders = [...byFolder].map(([folder, rows]) => ({ folder: path.resolve(folder), rows }));
   // Prove missing links first. A child can precede its parent in the
   // catalog. Only a successful plan may supply the last link in its chain.
   const proven = new Map<string, string>();
@@ -198,9 +209,8 @@ export function planWorktreeBackfill(
     if (!held && !removed(checkout)) { leave("checkout-present-or-unreadable"); continue; }
     // A root mapping applies to every descendant on the next scan. Validate
     // its entire catalog footprint, including records outside dir- projects.
-    const affected = catalogEntries.filter(([, file]) => file.cwd && (
-      path.resolve(file.cwd) === checkout || path.resolve(file.cwd).startsWith(checkout + path.sep)
-    ));
+    const affected = folders.flatMap(({ folder, rows }) =>
+      folder === checkout || folder.startsWith(checkout + path.sep) ? rows : []);
     const hints = affected.map(([filename]) => {
       let hint = hintsByFile.get(filename);
       if (!hint) { hint = transcriptHints(filename); hintsByFile.set(filename, hint); }
@@ -230,7 +240,14 @@ export function planWorktreeBackfill(
       } catch { return false; }
     });
     if (!held && !remotes.length && !branchProof) {
-      leave(branches.length ? "unproven-branch-hint" : "missing-native-evidence"); continue;
+      // Detached HEAD identifies no repository. Only accept this fallback
+      // for a unique deleted sibling when every native transcript records
+      // detached Git activity and its exact launch agrees on the repository.
+      const corroborated = hints.every(hint => hint.branches.length === 1 && hint.branches[0] === "HEAD")
+        && affected.every(([filename, file]) => launchProject?.(filename, file.cwd!) === identity.project);
+      if (!corroborated) {
+        leave(branches.length ? "unproven-branch-hint" : "missing-native-evidence"); continue;
+      }
     }
     const registrations = affected.filter(([, file]) => file.project.startsWith("dir-"))
       .map(([, file]) => ({ source: file.project, target: identity.project, displayName: identity.displayName }));
@@ -239,7 +256,8 @@ export function planWorktreeBackfill(
     if (!held) proven.set(checkout, repo);
     report.folded.push({ ...item, checkout, target: identity.project, repo, worktree: held?.worktree ?? path.basename(checkout),
       ...(held && held.repo !== repo ? { recordedParent: held.repo } : {}),
-      reason: held ? "recorded-worktree" : remotes.length ? "sibling-name-and-repository-hint" : "sibling-name-and-branch-hint" });
+      reason: held ? "recorded-worktree" : remotes.length ? "sibling-name-and-repository-hint"
+        : branchProof ? "sibling-name-and-branch-hint" : "detached-sibling-and-launch-repository" });
   }
   return report;
 }
@@ -264,9 +282,38 @@ function readRecoveryPlan(project?: string, files?: CatalogFiles): WorktreeBackf
     if (map[row.cwd] && map[row.cwd]!.repo !== row.repo) throw new Error("Worktree recovery conflicts with a recorded mapping");
     map[row.cwd] = { repo: row.repo, worktree: row.worktree };
   }
-  const report = planWorktreeBackfill(files, map, project, projectCurationSnapshot().manualProjects);
-  report.folded = report.folded.filter(item => canonicalProject(item.source) !== item.target);
-  return report;
+  // Opening the writer during a preview can import a registry. Use only
+  // its existing path index and close this reader before a recovery write.
+  const registryRead: { reader?: SqliteAgentRegistryStore } = {};
+  const launchProject = (filename: string, cwd: string) => {
+    try {
+      if (!registryRead.reader) {
+        const registry = statePath("agent-registry.json");
+        const backend = resolveRegistryBackend(registry);
+        if (backend.pendingJsonImport || (backend.mode !== "sqlite" && backend.mode !== "read")) return;
+        const database = backend.sqliteFilename ?? defaultRegistrySqliteFilename(registry);
+        if (!fs.existsSync(database)) return;
+        registryRead.reader = new SqliteAgentRegistryStore(database, {
+          readOnly: true, normalize: value => normalizeRegistry(value),
+          initialSnapshot: () => { throw new Error("Worktree recovery cannot import the registry"); },
+        });
+      }
+      const reader = registryRead.reader;
+      const owner = reader.inventoryPathOwner(filename);
+      if (!owner || reader.inventoryPathIsAmbiguous(filename)) return;
+      const conversation = reader.reaperRow("conversations", owner);
+      const latest = conversation?.generations.at(-1);
+      if (!latest || latest.path !== filename || latest.launchProfile.cwd !== cwd) return;
+      const key = latest.launchProfile.project;
+      if (conversation?.projectOwnership && conversation.projectOwnership.project !== key) return;
+      return key ?? undefined;
+    } catch { return undefined; }
+  };
+  try {
+    const report = planWorktreeBackfill(files, map, project, projectCurationSnapshot().manualProjects, launchProject);
+    report.folded = report.folded.filter(item => canonicalProject(item.source) !== item.target);
+    return report;
+  } finally { registryRead.reader?.close(); }
 }
 
 /** Automatic writes are admitted only under the startup fence. No evidence

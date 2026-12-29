@@ -430,3 +430,37 @@ test("an index-only rescan aliases a cached directory before replacing its key",
   expect(canonicalProject(old)).toBe(f.identity.project);
   expect(projectCatalogDocumentForTests(path.join(f.state, "project-catalog.json"))?.files[filename]?.project).toBe(f.identity.project);
 });
+
+test("detached lanes require every launch to agree on the exact transcript, cwd and repository", async () => {
+  const { AgentRegistry } = await import("@/lib/agent/registry");
+  const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
+  const f = fixture();
+  const lane = f.repo + "-lane-tiles";
+  const foreign = f.repo + "-lane-foreign";
+  const wrongCwd = f.repo + "-lane-elsewhere";
+  const noGit = f.repo + "-lane-plain";
+  const absent = f.repo + "-lane-unknown";
+  const registry = new AgentRegistry(path.join(f.state, "agent-registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  try {
+    f.transcript(absent, { branch: "HEAD" });
+    registry.reconcileConversations([lane, lane, foreign, foreign, wrongCwd, noGit].map((cwd, index) => ({
+      engine: "claude" as const,
+      path: f.transcript(cwd, cwd === noGit ? {} : { branch: "HEAD" }),
+      accountId: null,
+      launchProfile: emptyLaunchProfile({
+        cwd: cwd === wrongCwd ? lane : cwd,
+        project: index === 3 ? "repo-" + "c".repeat(32) : f.identity.project,
+      }),
+      turn: { state: "idle" as const, source: "empty" as const, terminalAt: null },
+      observedAt: new Date(1_700_000_000_000 + index).toISOString(),
+    })));
+  } finally { registry.close(); }
+  f.write();
+  const preview = await backfillWorktreeProjects();
+  expect(preview.folded).toMatchObject([{ cwd: lane, target: f.identity.project, sessions: 2 }]);
+  expect(preview.leftAlone.map(item => item.cwd).sort()).toEqual([absent, foreign, noGit, wrongCwd].sort());
+  expect(canonicalProject(directoryProjectId(lane))).toBe(directoryProjectId(lane));
+  await backfillWorktreeProjects({ dryRun: false }, async () => {});
+  expect(projectInfoFromCwd(lane)?.project).toBe(f.identity.project);
+  expect(canonicalProject(directoryProjectId(lane))).toBe(f.identity.project);
+});
