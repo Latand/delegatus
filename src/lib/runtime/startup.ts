@@ -2529,7 +2529,7 @@ export async function structuredStartupSignals(
         && identitiesCurrent();
     // Adoption validates at candidate selection below. Requiring a quiet
     // journal here as well can starve that boundary before it gets a turn.
-    if (options?.adoption ? !identitiesCurrent() : !await evidenceIsCurrent()) continue;
+    if (!options?.adoption && !await evidenceIsCurrent()) continue;
     assertStartupReadActive();
     const canonical = (id: string) => resolveConversationAlias(selected, id as ViewerConversationId);
     const changedForAdoption = async (candidates: ReadonlySet<string>) => {
@@ -2560,7 +2560,19 @@ export async function structuredStartupSignals(
           if (before.get(id) !== after.get(id) && (!only || only.has(id))) changed.add(id);
         }
       }
-      if (!identitiesCurrent()) return new Set(candidates);
+      // Adoption selects rows from a fresh snapshot. A launch outside that
+      // candidate set cannot invalidate the completed session census.
+      const proof = registryStartupSelectionProof(selected);
+      if (proof === null) return new Set(candidates);
+      for (const id of candidates) if (!read.stamps.has(id)) changed.add(id);
+      for (const { collection, key } of proof?.changes ?? []) {
+        if (collection === "conversations" || collection === "conversationAliases") {
+          const prior = canonical(key);
+          if (candidates.has(prior)) changed.add(prior);
+          const current = registry.canonicalConversationId(key as ViewerConversationId);
+          if (candidates.has(current)) changed.add(current);
+        }
+      }
       return changed;
     };
     const pendingOperationConversationIds = new Set([...effects.pending].map(canonical));

@@ -7908,6 +7908,11 @@ test("one startup pass reaches ready under steady sends, launches and kills", as
           if (options?.pendingOperationsAfter && ++pages > 12) throw new Error("startup kept restarting the operation scan");
           ticks++;
           if (loaded) {
+            if (options?.pendingOperationsAfter) {
+              const sessionId = `cccccccc-cccc-0ccc-0ccc-${String(ticks).padStart(12, "0")}`;
+              addStructuredRestartConversation(registry, directory, { sessionId, status: "idle", turn: "idle" });
+              registry.markUnhosted({ engine: "codex", sessionId });
+            }
             const operationId = `traffic-${ticks}`;
             const command = { operationId, idempotencyKey: operationId, conversationId: ticks % 3 ? `conversation_traffic_${ticks}` : "conversation_traffic_sender" };
             const before = journal.startupSessionEvidence([]).effectsVersion;
