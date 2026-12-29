@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import { launcherStartupDeadline, ROLLBACK_TIMEOUT_MS, rollbackSelectionMatches, STOP_TIMEOUT_MS, SWITCH_TIMEOUT_MS, TERMINAL_BOOTSTRAP_TIMEOUT_MS, startupHandoffSucceeded, terminalHealthPublishedBefore } from "./launcher-deadline.mjs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { childStopGraceMs, SHUTDOWN_TIMEOUT_MS, launcherStartupDeadline, ROLLBACK_TIMEOUT_MS, rollbackSelectionMatches, STOP_TIMEOUT_MS, SWITCH_TIMEOUT_MS, TERMINAL_BOOTSTRAP_TIMEOUT_MS, startupHandoffSucceeded, terminalHealthPublishedBefore } from "./launcher-deadline.mjs";
 import { waitForRuntimeHostStartup } from "./server-runtime.mjs";
 
 const healthyRecord = {
@@ -18,9 +21,19 @@ test("startup expiry yields supervision only to its live, recorded healthy child
   expect(startupHandoffSucceeded(41, true, false, { ...healthyRecord, launcher: { pid: 41, startIdentity: "", state: "healthy" } })).toBe(false);
 });
 
+test("launcher escalation leaves both relay processes their transport and completion budgets", () => {
+  const state = mkdtempSync(join(tmpdir(), "relay-exit-"));
+  try {
+    expect(childStopGraceMs(state)).toBe(2000);
+    mkdirSync(join(state, "external-relay"));
+    expect(childStopGraceMs(state)).toBeGreaterThan((25 + 15 + 5) * 1000);
+    expect(SHUTDOWN_TIMEOUT_MS).toBeGreaterThan(childStopGraceMs(state) + STOP_TIMEOUT_MS);
+  } finally { rmSync(state, { recursive: true, force: true }); }
+});
+
 test("the terminal bootstrap covers the switch, rollback, both combined shutdowns and a margin", () => {
-  expect(TERMINAL_BOOTSTRAP_TIMEOUT_MS).toBeGreaterThan(SWITCH_TIMEOUT_MS + ROLLBACK_TIMEOUT_MS + 4 * STOP_TIMEOUT_MS);
-  expect(TERMINAL_BOOTSTRAP_TIMEOUT_MS).toBe(SWITCH_TIMEOUT_MS + ROLLBACK_TIMEOUT_MS + 4 * STOP_TIMEOUT_MS + 30_000);
+  expect(TERMINAL_BOOTSTRAP_TIMEOUT_MS).toBeGreaterThan(SWITCH_TIMEOUT_MS + ROLLBACK_TIMEOUT_MS + 2 * SHUTDOWN_TIMEOUT_MS);
+  expect(TERMINAL_BOOTSTRAP_TIMEOUT_MS).toBe(SWITCH_TIMEOUT_MS + ROLLBACK_TIMEOUT_MS + 2 * SHUTDOWN_TIMEOUT_MS + 30_000);
 });
 
 test("terminal readiness is judged by the durable publication timestamp", () => {

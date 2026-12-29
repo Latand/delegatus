@@ -240,3 +240,144 @@ test("a marker or relay read that throws is logged and retried after a pause", a
   expect(h.sleeps).toEqual([5_000, 5_000]);
   expect(h.logs).toEqual(["pass failed", "pass failed"]);
 });
+
+test("the HTTP standby reads an assignment delivered after the five-second wait", async () => {
+  const { startTestRelay } = await import("./testRelay");
+  const { defaultStandbyPorts } = await import("./standby");
+  const controller = new AbortController();
+  const completions: unknown[] = [];
+  let claims = 0;
+  const server = await startTestRelay(async (req, body) => {
+    if (req.url?.endsWith("/claim")) {
+      claims++;
+      await Bun.sleep(4900);
+      const assigned = request("slow_wire", Date.now() + 120_000);
+      await Bun.sleep(250);
+      return { body: { request: assigned } };
+    }
+    completions.push(body);
+    return { body: { status: "accepted", duplicate: false } };
+  });
+  const events: string[] = [];
+  try {
+    await runRelayStandby(controller.signal, { ...defaultStandbyPorts(),
+      markers: () => [marker(10, "stopped", Date.now())], prune: () => {},
+      relays: async () => [relay("slow", { api_base: server.origin + "/v1" })],
+      log: (event, fields) => {
+        if (event === "claim failed" || event.startsWith("decline")) {
+          events.push(String(fields?.delivery ?? event));
+          controller.abort();
+        }
+      },
+    });
+    expect(claims).toBe(1);
+    expect(events).toEqual(["accepted"]);
+    expect(completions).toEqual([expect.objectContaining({ lease_id: "ls_slow_wire", outcome: "declined", reason: "busy" })]);
+  } finally { controller.abort(); await server.close(); }
+}, 30_000);
+
+test("a pending completion leaves another pairing its whole claim window", async () => {
+  const slow = relay("slow"), fast = relay("fast");
+  const h = harness({ markers: () => [marker(10, "stopped", T0)], relays: [slow, fast] });
+  const gate = Promise.withResolvers<void>();
+  const polls: string[] = [], accepted: string[] = [];
+  h.ports.claim = async pairing => {
+    polls.push(pairing.id);
+    if (pairing === fast && polls.filter(id => id === fast.id).length === 1) {
+      h.advance(1000);
+      return { status: 204, body: null };
+    }
+    if (h.now() >= T0 + 121_000 || polls.length > 3) { h.controller.abort(); return { status: 204, body: null }; }
+    return { status: 200, body: { request: request(pairing.id, T0 + (pairing === slow ? 300_000 : 121_000)) } };
+  };
+  h.ports.complete = async pairing => {
+    if (pairing === slow) await gate.promise;
+    accepted.push(pairing.id);
+    if (pairing === fast) { fast.paused = true; gate.resolve(); }
+    return { delivery: "accepted" };
+  };
+  const log = h.ports.log;
+  h.ports.log = (event, fields) => { log(event, fields); if (accepted.length === 2) h.controller.abort(); };
+  // Advance past expiry if the fast pairing cannot poll until the slow one settles.
+  const fallback = setImmediate(() => { h.advance(130_000); gate.resolve(); });
+  try {
+    await h.run();
+    expect(polls).toEqual(["slow", "fast", "fast"]);
+    expect(accepted).toEqual(["fast", "slow"]);
+  } finally { clearImmediate(fallback); gate.resolve(); h.controller.abort(); }
+});
+
+for (const phase of ["claim", "complete"] as const)
+test.skipIf(process.platform === "win32")(`the runtime host keeps the fence through a standby ${phase} on shutdown`, async () => {
+  const { startTestRelay } = await import("./testRelay");
+  const { updateRelayStore } = await import("./store");
+  const { markViewerClaiming, markViewerStopped } = await import("./claimers");
+  const { RuntimeHostFence } = await import("../../runtime-host/runtimeHostFence");
+  const gate = Promise.withResolvers<void>();
+  let entered = false;
+  const completions: unknown[] = [];
+  let claims = 0;
+  const server = await startTestRelay(async (req, body) => {
+    if (req.url?.endsWith("/claim")) {
+      claims++;
+      const assigned = request("handoff", Date.now() + 120_000);
+      if (phase === "claim") { entered = true; await gate.promise; }
+      return { body: { request: assigned } };
+    }
+    completions.push(body);
+    if (phase === "complete") { entered = true; await gate.promise; }
+    return { body: { status: "accepted", duplicate: false } };
+  });
+  const directory = fs.mkdtempSync(path.join(root, "host-"));
+  const fence = path.join(directory, "fence");
+  const socket = path.join(directory, "socket");
+  const predecessor = path.resolve(import.meta.dir, "../../runtime-host/main.ts");
+  // Observe the close callback after main has had a chance to release its fence.
+  const child = Bun.spawn([process.execPath, "-e", `
+    const { Server } = require("node:net"), fs = require("node:fs");
+    const close = Server.prototype.close;
+    Server.prototype.close = function (...args) {
+      const result = close.apply(this, args);
+      this.once("close", () => setImmediate(() => fs.writeFileSync("closed", "")));
+      return result;
+    };
+    await import(${JSON.stringify(predecessor)});
+    fs.writeFileSync("ready", "");`], {
+    cwd: directory, env: { ...process.env, LLV_STATE_DIR: root, LLV_RUNTIME_HOST_FENCE: fence,
+      LLV_RUNTIME_HOST_SOCKET: "socket", LLV_RUNTIME_JOURNAL: path.join(directory, "journal.sqlite") },
+    stderr: "pipe", stdout: "pipe",
+  });
+  const finished = Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  const deadline = AbortSignal.timeout(15_000);
+  async function until(predicate: () => boolean) {
+    while (!predicate()) {
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error((await finished)[2]);
+      deadline.throwIfAborted();
+      await Bun.sleep(10);
+    }
+  }
+  try {
+    await until(() => fs.existsSync(path.join(directory, "ready")));
+    updateRelayStore(store => ({ ...store, relays: [relay("handoff", { api_base: server.origin + "/v1" })] }));
+    markViewerClaiming(); markViewerStopped();
+    await until(() => entered);
+    expect(fs.existsSync(socket)).toBe(true);
+    child.kill("SIGTERM");
+    await until(() => fs.existsSync(path.join(directory, "closed")));
+    const contender = new RuntimeHostFence(fence);
+    try { expect(() => contender.acquire()).toThrow(); } finally { contender.release(); }
+    gate.resolve();
+    const [exit, output] = await finished;
+    expect(exit).toBe(0);
+    expect(output).toContain("accepted");
+    expect(claims).toBe(1);
+    expect(completions).toEqual([expect.objectContaining({ lease_id: "ls_handoff", reason: "busy" })]);
+  } finally {
+    gate.resolve();
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await finished;
+    updateRelayStore(store => ({ ...store, relays: [] }));
+    await server.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}, 25_000);

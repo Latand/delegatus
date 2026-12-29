@@ -426,28 +426,21 @@ holds the request in the gate. Three endings:
    shorter than the drain's bound, so most drain-held requests end at the
    request's own bound with `declined` / `busy` about 110 s after the start.
 2. **The drain is admitted and this Viewer is demoted.** `onDemoted`
-   (`viewerInstrumentation.ts`) awaits `releaseExternalRelay(5_000, { claims: "end" })`
-   (`poller.ts`) and then ends with `process.exit`. Held requests exist only
-   in memory and the successor cannot continue them. The release marks the
-   registry as releasing first, which turns every gate into an immediate
-   `declined` / `busy` (cause detail), then stops the pollers, sends those
-   completions in parallel, one attempt each with the existing 5 s call
-   timeout, and resolves when they settle or after 5 s, whichever is first.
-   Open claims get the same bounded shutdown as on a launcher stop.
-3. **The launcher stops the process** (SIGTERM, then SIGKILL after 2 s,
-   `stopChild` in `bin/cli.mjs`), as an in-place relaunch for a deploy and a
-   service stop do. That path never reaches `onDemoted`, so the Viewer
-   installs `installExternalRelayExitRelease` (`poller.ts`) once its
-   controllers start. `next start` installed its own SIGTERM handler before
-   that, which closes the server and calls `process.exit(143)`; run beside
-   the release, it could end the process first. The install therefore takes
-   over the SIGTERM listeners present at that moment: on SIGTERM it runs the
-   release within 1.5 s and only then hands the signal to them in their
-   order (with none, it exits 143 itself). The release here also lets the
-   claims on the wire return until 300 ms before its bound, declines what
-   they return, aborts the rest, and waits for requests claimed just before
-   the signal to reach their decline. Nothing arms the pollers again in that
-   process. A listener added after the install still runs at once.
+   (`viewerInstrumentation.ts`) awaits `releaseExternalRelay()` before
+   exiting. The Viewer stops scheduling claims and marks every admission
+   gate as releasing. Held requests get one immediate busy attempt. Running
+   requests and holds have six seconds to settle. In parallel each open
+   claim keeps its own deadline (up to 25 s plus 15 s for transport). If it
+   returns an assignment, its poll loop awaits the busy completion, with
+   a five-second HTTP timeout, before the release can finish.
+3. **The launcher stops the process.** An in-place relaunch can bypass
+   demotion. The Viewer installs `installExternalRelayExitRelease` when its
+   controllers start. It drains as above before forwarding SIGTERM to
+   the existing listeners in order, including Next's exit handler. With no
+   handler it exits 143. A listener added later still runs at once.
+   Neither stop path allows the Viewer to rearm. In `bin/cli.mjs`,
+   `stopChild` allows 60 s before SIGKILL for the Viewer and runtime host
+   when the installation has relay state. Other children keep two seconds.
 4. **The process dies without either** (crash, SIGKILL). Held requests vanish
    without a completion, and the service posts its generic error at its
    deadline. Durable holds are under Deferred.
@@ -481,8 +474,14 @@ request, holds no run ledger row and takes no slot.
   (`claimCapabilities.ts`) and each enabled target's full concurrency, so the
   service offers the standby every request it would offer the Viewer. A claim
   the service answered after a Viewer armed is still declined by the
-  standby, because only the lease holder can complete it; the short wait
-  bounds that overlap to about 5 s.
+  standby because only the lease holder can complete it. The socket and
+  overall deadline both include 15 s of transport margin. Each pairing has
+  one outstanding poll, completion or backoff. The next poll rechecks the
+  markers and settings even if another pairing is still busy.
+- **Host shutdown** stops new claims and wakes local sleeps. A sent claim
+  and its busy attempt drain before the host releases the singleton fence
+  or exits. A running standby retries until the request deadline. On stop
+  it finishes the current attempt and schedules no further retries.
 
 Known limit: a rollback to a Viewer release without markers, within 10
 minutes of a marked Viewer's stop, runs beside the standby, which then

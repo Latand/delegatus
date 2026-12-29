@@ -2,7 +2,7 @@
    install socket in their own environment. An occupied port alone owns no PID. */
 import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync, readlinkSync, realpathSync, rmSync } from "node:fs";
-import { probeBind } from "./launcher-deadline.mjs";
+import { probeBind, RELAY_DRAIN_MS } from "./launcher-deadline.mjs";
 import { join } from "node:path";
 import { installedRelease, readStartIdentity, runtimeHostStartIdentity } from "./self-update-supervisor.mjs";
 
@@ -70,7 +70,7 @@ export async function stopRecorded(candidate, socket, port = null, installRoot =
     try { process.kill(candidate.pid, value); } catch (error) { if (error.code !== "ESRCH") throw error; }
   };
   signal("SIGTERM");
-  const deadline = Date.now() + 10_000;
+  const deadline = Date.now() + RELAY_DRAIN_MS;
   while (alive(candidate.pid, candidate.startIdentity) && Date.now() < deadline) await wait(50);
   if (alive(candidate.pid, candidate.startIdentity)) signal("SIGKILL");
   const killedDeadline = Date.now() + 5_000;

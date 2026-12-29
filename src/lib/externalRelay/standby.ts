@@ -55,7 +55,7 @@ export type StandbyPorts = {
   relays(): Promise<PairedRelay[]>;
   markers(): ClaimerMarker[] | Promise<ClaimerMarker[]>;
   drainHeld(): boolean;
-  claim(relay: PairedRelay, body: unknown, signal: AbortSignal): Promise<ClaimResult>;
+  claim(relay: PairedRelay, body: unknown, signal: AbortSignal, timeoutMs: number): Promise<ClaimResult>;
   complete(relay: PairedRelay, requestId: string, body: ExternalRelayCompletion, until: () => number): Promise<{ delivery: string }>;
   prune(now: number): void | Promise<void>;
   log(event: string, fields?: Record<string, unknown>): void;
@@ -88,8 +88,8 @@ export function defaultStandbyPorts(): StandbyPorts {
     },
     markers: readClaimerMarkers,
     drainHeld: () => !!activeDrain(),
-    claim: (relay, body, signal) => relayCall<{ request?: unknown }>(relay.api_base, "/requests/claim", "POST", body, relay.credential, {
-      signal, detailedErrors: true, maxBytes: relay.limits.max_response_bytes,
+    claim: (relay, body, signal, timeoutMs) => relayCall<{ request?: unknown }>(relay.api_base, "/requests/claim", "POST", body, relay.credential, {
+      signal, timeoutMs, detailedErrors: true, maxBytes: relay.limits.max_response_bytes,
     }),
     complete: (relay, requestId, body, until) => completeRelayRequest(relay, requestId, body, until),
     prune: now => pruneClaimerMarkers(now, STANDBY_MAX_GAP_MS),
@@ -110,6 +110,7 @@ export async function declineClaimBusy(
   raw: unknown,
   detail: string,
   ports: Pick<StandbyPorts, "complete" | "now" | "log"> = defaultStandbyPorts(),
+  standby?: AbortSignal,
 ): Promise<string> {
   const value = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
   const requestId = value.request_id, leaseId = value.lease_id;
@@ -120,7 +121,9 @@ export async function declineClaimBusy(
   const deadline = relayRequestDeadline(raw, ports.now());
   const body: ExternalRelayCompletion = { lease_id: leaseId, outcome: "declined", reason: "busy", detail, retry_after_s: null };
   try {
-    const sent = await ports.complete(relay, requestId, body, () => deadline.at);
+    // A stopping generation finishes its attempt, including the first one
+    // for a late assignment. Only a running standby schedules further retries.
+    const sent = await ports.complete(relay, requestId, body, () => standby && !standby.aborted ? deadline.at : 0);
     ports.log("declined busy", { request: requestId.slice(0, 8), detail, delivery: sent.delivery });
     return sent.delivery;
   } catch (error) {
@@ -136,7 +139,9 @@ async function claimOnce(relay: PairedRelay, ports: StandbyPorts, signal: AbortS
   const body = { wait_s: waitS, ...relayClaimCapabilities(relay), slots };
   let result: ClaimResult;
   try {
-    result = await ports.claim(relay, body, AbortSignal.any([signal, AbortSignal.timeout((waitS + 15) * 1000)]));
+    // Stopping cancels local waits only. A sent POST can already own a lease.
+    const timeoutMs = (waitS + 15) * 1000;
+    result = await ports.claim(relay, body, AbortSignal.timeout(timeoutMs), timeoutMs);
   } catch (error) {
     if (signal.aborted) return;
     const status = error instanceof ExternalRelayError ? error.status : 0;
@@ -150,7 +155,7 @@ async function claimOnce(relay: PairedRelay, ports: StandbyPorts, signal: AbortS
   // A claim the service answered is served even when a Viewer armed meanwhile:
   // the lease is this process's, and only it can complete the request.
   if (result.status === 200 && result.body?.request)
-    await declineClaimBusy(relay, result.body.request, releaseBusyDetail(ports.drainHeld()), ports);
+    await declineClaimBusy(relay, result.body.request, releaseBusyDetail(ports.drainHeld()), ports, signal);
   // A service that answers an empty claim at once must not turn this into a spin.
   else await ports.sleep(STANDBY_EMPTY_CLAIM_PAUSE_MS, signal);
 }
@@ -159,6 +164,8 @@ async function claimOnce(relay: PairedRelay, ports: StandbyPorts, signal: AbortS
 export async function runRelayStandby(signal: AbortSignal, ports: StandbyPorts = defaultStandbyPorts()): Promise<void> {
   let gate: StandbyGate | null = null;
   let prunedAt = -Infinity;
+  const pending = new Map<string, Promise<void>>();
+  let wake: (() => void) | undefined;
   while (!signal.aborted) {
     try {
       const now = ports.now();
@@ -173,17 +180,33 @@ export async function runRelayStandby(signal: AbortSignal, ports: StandbyPorts =
       // A Viewer may have started while the settings read was pending.
       if (standbyGate(await ports.markers(), ports.now()) !== "gap" || signal.aborted) continue;
       if (!relays.length) { await ports.sleep(STANDBY_IDLE_MS, signal); continue; }
-      await Promise.all(relays.map(relay => claimOnce(relay, ports, signal)));
+      // Each pairing gets one outstanding claim, completion or backoff.
+      // Wake on the first free slot and periodically discover new pairings.
+      // A single wake callback avoids stacking listeners on slow completions.
+      for (const relay of relays) {
+        if (signal.aborted || pending.has(relay.id)) continue;
+        const task = claimOnce(relay, ports, signal).catch(async error => {
+          ports.log("pairing failed", { relay: relay.id.slice(0, 8), error: error instanceof Error ? error.name : "unknown" });
+          await ports.sleep(STANDBY_ERROR_BACKOFF_MS, signal);
+        }).finally(() => { pending.delete(relay.id); wake?.(); });
+        pending.set(relay.id, task);
+      }
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, STANDBY_IDLE_MS);
+        timer.unref();
+        wake = () => { clearTimeout(timer); resolve(); };
+      });
+      wake = undefined;
     } catch (error) {
       ports.log("pass failed", { error: error instanceof Error ? error.name : "unknown" });
       await ports.sleep(STANDBY_ERROR_BACKOFF_MS, signal);
     }
   }
+  await Promise.allSettled(pending.values());
 }
 
 /** The runtime host owns this loop only while it holds its fence. */
-export function startRelayStandby(controller: AbortController): void {
+export async function startRelayStandby(controller: AbortController): Promise<void> {
   if (isStagingMode() || controller.signal.aborted) return;
-  void runRelayStandby(controller.signal).catch(error =>
-    console.error("[relay standby] stopped", error instanceof Error ? error.name : "unknown"));
+  await runRelayStandby(controller.signal);
 }

@@ -84,6 +84,9 @@ export async function completeRelayRequest(
     try {
       await relayCall(relay.api_base, `/requests/${encodeURIComponent(requestId)}/complete`, "POST", body, relay.credential,
         { timeoutMs: 5000, onResponseStatus: status => { responseStatus = status; }, maxBytes: relay.limits.max_response_bytes, onHttpRefusal,
+          // Bound DNS and the entire response as well as socket inactivity
+          // when a release waits for the busy acknowledgement.
+          ...(body.outcome === "declined" && body.reason === "busy" ? { signal: AbortSignal.timeout(5000) } : {}),
           ...(allowOwnerReply || canComplete ? { prepareBody: () => {
             if (canComplete && !canComplete()) throw new ExternalRelayError("lease_lost", 409);
             return authorizedBody();

@@ -103,9 +103,15 @@ for (const cause of ["drain", "capacity", "chat"] as const) for (const release o
   test(`${cause} hold acknowledges, queues, then ${release ? "serves" : "declines busy at the bound"} without taking execution capacity`, async () => {
     const beats: { progress: { label: string } | null }[] = [];
     const completions: { outcome: string; reason?: string; detail?: string | null }[] = [];
-    const server = await startTestRelay((req, body) => {
+    const acknowledge = Promise.withResolvers<void>();
+    const firstAttempt = Promise.withResolvers<number>();
+    const server = await startTestRelay(async (req, body) => {
       if (req.url?.endsWith("/heartbeat")) beats.push(body as typeof beats[number]);
-      if (req.url?.endsWith("/complete")) completions.push(body as typeof completions[number]);
+      if (req.url?.endsWith("/complete")) {
+        completions.push(body as typeof completions[number]);
+        firstAttempt.resolve(Date.now());
+        if (!release) await acknowledge.promise;
+      }
       return { body: { status: "ok" } };
     });
     const relay = paired(`${server.origin}/v1`); if (cause === "chat") relay.targets[0]!.concurrency = 2;
@@ -115,9 +121,14 @@ for (const cause of ["drain", "capacity", "chat"] as const) for (const release o
     const clear = () => { releaseDrain(drainFile(), "hold-test"); if (conversationId) releaseConversation(conversationId); dropRun("blocker"); };
     if (cause === "drain") writeDrain(drainFile(), { id: "hold-test", target: "a".repeat(40), since: new Date().toISOString(), until: 0, persistent: true });
     else { reserveRun(blocker(relay, "blocker")); if (cause === "chat") conversationId = reserveChainConversation(relay, relay.targets[0]!, requestSchema.parse({ ...held, request_id: "blocker" }), "member")!.id; }
-    const start = performance.now();
+    const cutoff = Date.parse(held.deadline_at) - 10_000;
+    const enter = spyOn(await import("./hold"), "enterRelayHold");
+    let now = Date.parse(held.claimed_at) + 500;
+    const clock = spyOn(Date, "now").mockImplementation(() => now);
     const pending = runClaimedRequest(relay, held, undefined, { command });
     try {
+      await waitForHold(() => enter.mock.calls.length > 0);
+      now += 4000; // Allow the queued progress debounce before advancing to the cutoff.
       await waitForHold(() => beats.some(b => b.progress?.label === "queued"));
       expect(completions).toEqual([]);
       expect(beats[0]?.progress?.label).toBe("accepted");
@@ -125,14 +136,28 @@ for (const cause of ["drain", "capacity", "chat"] as const) for (const release o
       expect(runningCount(relay.id, "target_1")).toBe(0);
       expect(await runClaimedRequest(relay, held, undefined, { command })).toBeNull();
       if (release) clear();
+      else {
+        const holds = enter.mock.calls.length;
+        now = cutoff - 1;
+        await waitForHold(() => enter.mock.calls.length > holds || completions.length > 0);
+        expect(completions).toHaveLength(0);
+        const beforeCutoff = enter.mock.calls.length;
+        now = cutoff;
+        await waitForHold(() => completions.length > 0 || enter.mock.calls.length > beforeCutoff);
+        expect(enter.mock.calls.length).toBe(beforeCutoff);
+        expect(await firstAttempt.promise).toBe(cutoff);
+        // Delivery is still pending. Its acknowledgement can land well past admission.
+        now += 1250;
+        if (cause === "drain") await Bun.sleep(1250);
+        acknowledge.resolve();
+      }
       const result = await pending;
       if (release) expect(result).toMatchObject({ outcome: "answered", answer: { text: "Done" } });
-      else { expect(result).toMatchObject({ outcome: "declined", reason: "busy", detail: cause === "chat" ? "chat busy" : cause === "drain" ? UPDATE_BUSY_DETAIL : null });
-        expect(performance.now() - start).toBeGreaterThanOrEqual(7900); expect(performance.now() - start).toBeLessThan(9000); }
+      else expect(result).toMatchObject({ outcome: "declined", reason: "busy", detail: cause === "chat" ? "chat busy" : cause === "drain" ? UPDATE_BUSY_DETAIL : null });
       expect(completions).toHaveLength(1);
       expect(readRunLedger().runs.length).toBeLessThanOrEqual(relay.targets[0]!.concurrency);
-    } finally { clear(); await pending; setRelaySwitch("chain_conversations", false); await server.close(); }
-  }, 12000);
+    } finally { acknowledge.resolve(); clock.mockRestore(); enter.mockRestore(); clear(); await pending; setRelaySwitch("chain_conversations", false); await server.close(); }
+  }, 20000);
 
 test("capacity waiters take released slots in order within the configured limit", async () => {
   const server = await startTestRelay(() => ({ body: { status: "ok" } }));

@@ -10,7 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StringDecoder } from "node:string_decoder";
 import { agentStartupMessage } from "./agent-binaries.mjs";
-import { boundedWait, launcherStartupDeadline, rollbackSelectionMatches, startupHandoffSucceeded, STOP_TIMEOUT_MS, switchDeadline, SWITCH_OVERRUN, TERMINAL_BOOTSTRAP_TIMEOUT_MS, VIEWER_PAGE_CHECK_TIMEOUT_MS, writeLauncherRefusal } from "./launcher-deadline.mjs";
+import { boundedWait, childStopGraceMs, SHUTDOWN_TIMEOUT_MS, launcherStartupDeadline, rollbackSelectionMatches, startupHandoffSucceeded, STOP_TIMEOUT_MS, switchDeadline, SWITCH_OVERRUN, TERMINAL_BOOTSTRAP_TIMEOUT_MS, VIEWER_PAGE_CHECK_TIMEOUT_MS, writeLauncherRefusal } from "./launcher-deadline.mjs";
 
 /* The checkout may be older than this file. No checkout sibling is linked
    until the release decision has completed. */
@@ -599,6 +599,7 @@ function startServer(server, options, runtime, tailscaleProcessRef, runtimeHostS
   const generation = viewerGeneration(child.pid);
 
   const state = {
+    relayStateDirectory: launch.stateDirectory,
     sawAddressInUse: false,
     stopping: false,
     restarting: launch.restarting === true,
@@ -651,7 +652,7 @@ function startServer(server, options, runtime, tailscaleProcessRef, runtimeHostS
       await stopChild(tailscaleProcessRef.current);
     }
     try {
-      await boundedWait(Promise.all([runtimeHostSupervisor.stop(), state.retired]), 2 * STOP_TIMEOUT_MS, "Viewer shutdown timed out");
+      await boundedWait(Promise.all([runtimeHostSupervisor.stop(), state.retired]), SHUTDOWN_TIMEOUT_MS, "Viewer shutdown timed out");
     } catch (error) {
       console.error(error.message);
       process.exit(1);
@@ -794,6 +795,7 @@ function createRuntimeHostSupervisor(config, bunRuntime, environment, packageRoo
     }));
     const state = {
       command: bunRuntime,
+      relayStateDirectory: config.stateDirectory,
       readyAt: null,
       spawnedAt: Date.now(),
       spawnError: null,
@@ -990,6 +992,7 @@ async function stopChild(processHandle) {
     return;
   }
 
+  const grace = childStopGraceMs(state.relayStateDirectory);
   let timeout;
   let onExit;
   try {
@@ -998,7 +1001,7 @@ async function stopChild(processHandle) {
         if (child.exitCode === null && child.signalCode === null) {
           child.kill("SIGKILL");
         }
-      }, 2_000);
+      }, grace);
 
       onExit = () => {
         clearTimeout(timeout);
@@ -1009,7 +1012,7 @@ async function stopChild(processHandle) {
       if (!child.killed) {
         child.kill("SIGTERM");
       }
-    }), STOP_TIMEOUT_MS, "Launcher child exit was not observed before its deadline");
+    }), grace > 2000 ? grace + STOP_TIMEOUT_MS : STOP_TIMEOUT_MS, "Launcher child exit was not observed before its deadline");
   } finally {
     clearTimeout(timeout);
     if (onExit) child.removeListener("exit", onExit);
@@ -1024,7 +1027,7 @@ async function stopAll(serverProcess, tailscaleProcess, runtimeHostSupervisor) {
     serverProcess ? stopChild(serverProcess) : Promise.resolve(),
     tailscaleProcess ? stopChild(tailscaleProcess) : Promise.resolve(),
     runtimeHostSupervisor ? runtimeHostSupervisor.stop() : Promise.resolve(),
-  ]), 2 * STOP_TIMEOUT_MS, "Launcher child shutdown timed out");
+  ]), SHUTDOWN_TIMEOUT_MS, "Launcher child shutdown timed out");
 }
 
 /* `serverRef.current` is whichever web process runs at shutdown: a
@@ -1734,7 +1737,7 @@ function handOffLauncher({ checkout, entry, record }) {
               finish(true);
             }, STOP_TIMEOUT_MS);
             signalKillTimer.unref?.();
-          }, STOP_TIMEOUT_MS);
+          }, SHUTDOWN_TIMEOUT_MS + STOP_TIMEOUT_MS);
           signalStopTimer.unref?.();
         }
       }
@@ -1824,7 +1827,7 @@ function handOffLauncher({ checkout, entry, record }) {
       const matchingTrial = currentTrial?.requestId === trial?.requestId && currentTrial?.target === trial?.target;
       const decision = launcherStartupDeadline({ active, switchDeadline: persistedDeadline,
         trial: matchingTrial ? currentTrial : null, requestId: trial?.requestId, target: trial?.target,
-        bootstrapDeadline, teardownGraceMs: 2 * STOP_TIMEOUT_MS });
+        bootstrapDeadline, teardownGraceMs: SHUTDOWN_TIMEOUT_MS });
       if (!decision.expired && running) {
         scheduleDeadline(decision.deadline);
         return;
@@ -1875,7 +1878,7 @@ function handOffLauncher({ checkout, entry, record }) {
               stopRecorded(latest.runtimeHost, latest.socket),
             ]);
           });
-          await boundedWait(cleanup, STOP_TIMEOUT_MS + 5000, "The replacement launcher's recorded services did not stop before fallback");
+          await boundedWait(cleanup, SHUTDOWN_TIMEOUT_MS, "The replacement launcher's recorded services did not stop before fallback");
         } catch (error) { console.error(`[self-update] replacement service cleanup exceeded its deadline: ${error.message}`); }
       }
       if (child.pid && child.exitCode == null && child.signalCode == null) {

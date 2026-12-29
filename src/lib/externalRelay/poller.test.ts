@@ -17,6 +17,7 @@ import {
   stopExternalRelayPollers,
   sweepExternalRelayOrphans,
   installExternalRelayExitRelease,
+  releaseExternalRelay,
   waitForExternalRelayRuns,
   wakeExternalRelayPoller,
 } from "./poller";
@@ -1446,7 +1447,8 @@ function viewerSignals(events: string[]) {
   return { target: target as unknown as Parameters<typeof installExternalRelayExitRelease>[0], emitter: target, exit };
 }
 
-test("a claim on the wire when the launcher stops the Viewer returns its request declined busy with the reason before Next's handler exits", async () => {
+for (const stop of ["SIGTERM", "demotion"] as const)
+test(`a lease assigned before ${stop} and delivered after the former abort bound completes once before exit`, async () => {
   const { drainFile, writeDrain, releaseDrain } = await import("@/lib/selfUpdate/drain");
   const events: string[] = [];
   const completions: unknown[] = [];
@@ -1458,15 +1460,16 @@ test("a claim on the wire when the launcher stops the Viewer returns its request
     if (req.url?.endsWith("/targets")) return { body: { targets: [{ target_id: "target_1", name: "Target", answered_by: "install", fallback: "service" }] } };
     if (req.url?.endsWith("/requests/claim")) {
       if (++claims > 1) return { status: 204 };
+      const assigned = { ...sampleRequest, request_id: "rq_on_the_wire" };
       entered(); await gate;
-      return { body: { request: { ...sampleRequest, request_id: "rq_on_the_wire" } } };
+      return { body: { request: assigned } };
     }
     if (req.url?.endsWith("/complete")) { events.push("complete"); completions.push(body); return { body: { status: "accepted", duplicate: false } }; }
     return { status: 404 };
   });
   const originalRelays = readRelayStore().relays;
   const signals = viewerSignals(events);
-  const undo = installExternalRelayExitRelease(signals.target, { timeoutMs: 60_000 });
+  const undo = installExternalRelayExitRelease(signals.target);
   try {
     // The install takes Next's listener over; a second install changes nothing.
     expect(signals.emitter.listenerCount("SIGTERM")).toBe(1);
@@ -1476,11 +1479,12 @@ test("a claim on the wire when the launcher stops the Viewer returns its request
     writeDrain(drainFile(), { id: "on-the-wire", target: "a".repeat(40), since: new Date().toISOString(), until: 0, persistent: true });
     ensureExternalRelayPollers();
     await claimOpen;
-    signals.emitter.emit("SIGTERM", "SIGTERM");
-    // The service hands the open claim a request only after the signal.
+    const stopped = stop === "SIGTERM" ? signals.exit : releaseExternalRelay().then(() => { events.push("demoted"); });
+    if (stop === "SIGTERM") signals.emitter.emit("SIGTERM", "SIGTERM");
+    await Bun.sleep(stop === "SIGTERM" ? 1300 : 5100);
     answer();
-    await signals.exit;
-    expect(events).toEqual(["complete", "next:SIGTERM", "exit:143"]);
+    await stopped;
+    expect(events).toEqual(stop === "SIGTERM" ? ["complete", "next:SIGTERM", "exit:143"] : ["complete", "demoted"]);
     expect(completions).toEqual([{ lease_id: sampleRequest.lease_id, outcome: "declined", reason: "busy", detail: UPDATE_BUSY_DETAIL, retry_after_s: null }]);
     expect(claims).toBe(1);
     expect(relayPollerStatus("on-the-wire").state).toBe("paused");
@@ -1514,7 +1518,7 @@ test("a request held under the drain when the launcher stops the Viewer is decli
   const resolve = accountManager.resolveHeadlessSpawn;
   accountManager.resolveHeadlessSpawn = () => ({ kind: "available", account: { engine: "codex", accountId: "fixture", kind: "managed", home: root, transcriptRoot: root, env: { ...process.env } } });
   const signals = viewerSignals(events);
-  const undo = installExternalRelayExitRelease(signals.target, { timeoutMs: 60_000 });
+  const undo = installExternalRelayExitRelease(signals.target);
   try {
     updateRelayStore(store => ({ ...store, relays: [pairedRelay("held", server.origin, [configured("target_1")])] }));
     writeDrain(drainFile(), { id: "held", target: "a".repeat(40), since: new Date().toISOString(), until: 0, persistent: true });
@@ -1532,17 +1536,17 @@ test("a request held under the drain when the launcher stops the Viewer is decli
   }
 }, 20_000);
 
-test("a claim still open at the exit bound is ended, and the exit goes on without a completion", async () => {
+test("a failed HTTP claim drains without a completion or another poll", async () => {
   const events: string[] = [];
-  let closed!: () => void, entered!: () => void;
-  const ended = new Promise<void>(resolve => { closed = resolve; });
+  let drop!: () => void, entered!: () => void;
+  const dropped = new Promise<void>(resolve => { drop = resolve; });
   const claimOpen = new Promise<void>(resolve => { entered = resolve; });
   let claims = 0, completes = 0;
   const server = await startTestRelay(async req => {
     if (req.url?.endsWith("/targets")) return { body: { targets: [{ target_id: "target_1", name: "Target", answered_by: "install", fallback: "service" }] } };
     if (req.url?.endsWith("/requests/claim")) {
       claims++; entered();
-      await new Promise<void>(resolve => req.socket.once("close", () => { closed(); resolve(); }));
+      await dropped;
       return { drop: true };
     }
     if (req.url?.endsWith("/complete")) { completes++; return { body: { status: "accepted", duplicate: false } }; }
@@ -1556,12 +1560,12 @@ test("a claim still open at the exit bound is ended, and the exit goes on withou
     ensureExternalRelayPollers();
     await claimOpen;
     signals.emitter.emit("SIGTERM", "SIGTERM");
-    await Promise.all([signals.exit, ended]);
+    drop(); await signals.exit;
     expect(events).toEqual(["next:SIGTERM", "exit:143"]);
     expect(claims).toBe(1);
     expect(completes).toBe(0);
   } finally {
-    undo(); stopExternalRelayPollers(); await waitForExternalRelayRuns();
+    drop(); undo(); stopExternalRelayPollers(); await waitForExternalRelayRuns();
     updateRelayStore(store => ({ ...store, relays: originalRelays })); await server.close();
   }
 }, 20_000);

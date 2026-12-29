@@ -60,8 +60,6 @@ export type PollerState =
   | "paused";
 type PollLoop = {
   wake?: () => void;
-  /** Ends the claim on the wire; only a release that reached its bound uses it. */
-  abort?: AbortController;
   done?: Promise<void>;
   finished?: boolean;
   retiring?: boolean;
@@ -90,7 +88,7 @@ type PollerController = {
   exitReleaseInstalled?: boolean;
   /** Set by the exit release; nothing arms the pollers again in this process. */
   exiting?: boolean;
-  releaseDeclines?: Set<Promise<unknown>>;
+  activeRequests?: Set<Promise<void>>;
 };
 const globalRelay = globalThis as typeof globalThis & {
   __llvExternalRelayPoller?: PollerController;
@@ -101,7 +99,6 @@ const controller: PollerController = (globalRelay.__llvExternalRelayPoller ??= {
   armed: false,
 });
 const loops = controller.loops;
-const releaseDeclines = controller.releaseDeclines ??= new Set<Promise<unknown>>();
 const pollDiagnostics = controller.pollDiagnostics ??= new Map<string, RelayPollDiagnostics>();
 const targetRefreshes = (controller.targetRefreshes ??= new Map<
   string,
@@ -598,7 +595,7 @@ const FAST_EMPTY_CLAIM_MS = 1000;
 /** Fast empty answers in a row the loop tolerates before it paces its claims. */
 const FAST_EMPTY_CLAIMS_ALLOWED = 3;
 const FAST_EMPTY_MAX_WAIT_MS = 30_000;
-const activeRelayRequests = new Set<Promise<void>>();
+const activeRelayRequests = controller.activeRequests ??= new Set<Promise<void>>();
 async function poll(
   relay: PairedRelay,
   loop: PollLoop,
@@ -631,7 +628,7 @@ async function poll(
         relay.credential,
         {
           timeoutMs,
-          signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), (loop.abort ??= new AbortController()).signal]),
+          signal: AbortSignal.timeout(timeoutMs),
           detailedErrors: true,
           onResponseStatus: status => { responseStatus = status; },
           maxBytes: relay.limits.max_response_bytes,
@@ -646,11 +643,9 @@ async function poll(
         // This Viewer is stopping (a launcher stop or demotion) and a claim it
         // opened before still received a request: decline it busy with the
         // reason now, once, instead of running it in a process about to end.
-        const decline = declineClaimBusy(relay, result.body.request, releaseBusyDetail(!!activeDrain()))
+        await declineClaimBusy(relay, result.body.request, releaseBusyDetail(!!activeDrain()))
           .then(outcome => noteRelayOutcome(relay.id, outcome === "invalid" || outcome === "failed" ? "local_error" : "declined:busy"))
-          .catch(() => console.warn("[external relay] busy outcome unavailable"))
-          .finally(() => releaseDeclines.delete(decline));
-        releaseDeclines.add(decline);
+          .catch(() => console.warn("[external relay] busy outcome unavailable"));
         break;
       }
       const current = readRelayStore().relays.find((item) => item.id === relay.id);
@@ -835,54 +830,23 @@ export function stopExternalRelayPollers(): void {
     if (loop.finished) loops.delete(id);
   }
 }
-/** How long before its bound a release ends the claims still on the wire. */
-const RELEASE_CLAIM_ABORT_MARGIN_MS = 300;
-/** Ends this process's claiming for a demotion or a launcher stop, within
-    `timeoutMs`: it marks the release first, so a hold or a claim that
-    returns from here on is declined `busy` with the reason
-    (`releaseBusyDetail`); stops the pollers; and waits for the held
-    requests' completions. A demoted process lives on, so a claim still on
-    the wire declines whatever it returns whenever it returns. A process about
-    to exit (`claims: "end"`) waits for those claims until shortly before the
-    bound, aborts the rest, and waits for their completions too. Never throws. */
-export async function releaseExternalRelay(timeoutMs: number, options: { claims: "leave" | "end" } = { claims: "leave" }): Promise<void> {
+/** Stop admission first. A sent claim can have a lease even before its
+ * response arrives. Its poll loop owns the full transport timeout and the
+ * busy acknowledgement. Only already running work has a separate grace. */
+export async function releaseExternalRelay(timeoutMs = 6000): Promise<void> {
+  controller.exiting = true;
   beginRelayHoldRelease();
   stopExternalRelayPollers();
-  const open = options.claims === "end" ? [...loops.values()].filter(loop => !loop.finished) : [];
-  const timers: ReturnType<typeof setTimeout>[] = [];
-  const after = (ms: number, run: () => void) => new Promise<void>(resolve => {
-    const timer = setTimeout(() => { run(); resolve(); }, Math.max(0, ms));
-    timer.unref?.();
-    timers.push(timer);
-  });
-  const abortAt = after(timeoutMs - RELEASE_CLAIM_ABORT_MARGIN_MS, () => { for (const loop of open) loop.abort?.abort(); });
-  const settled = (async () => {
-    await Promise.allSettled([
-      declineHeldRelayRequests(timeoutMs),
-      Promise.race([Promise.allSettled(open.map(loop => loop.done)), abortAt]),
-    ]);
-    // A claim that returned a request before it ended is being declined now,
-    // and a request claimed just before the release may still be on its way
-    // into the hold, where the release declines it.
-    await Promise.allSettled([...open.map(loop => loop.done), ...releaseDeclines,
-      ...(options.claims === "end" ? activeRelayRequests : [])]);
-  })();
-  try {
-    await Promise.race([settled, after(timeoutMs, () => {})]);
-  } finally {
-    for (const timer of timers) clearTimeout(timer);
-  }
+  const open = [...loops.values()].map(loop => loop.done);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const active = Promise.race([
+    Promise.allSettled([...activeRelayRequests]),
+    new Promise<void>(resolve => { timer = setTimeout(resolve, timeoutMs); }),
+  ]).finally(() => clearTimeout(timer));
+  await Promise.allSettled([declineHeldRelayRequests(timeoutMs), active, ...open]);
 }
-/** The launcher stops a Viewer with SIGTERM and kills it two seconds later
-    (`stopChild` in `bin/cli.mjs`); an in-place relaunch for a deploy does the
-    same. Such a Viewer never reaches demotion, and what it holds lives only
-    in its memory. This release fits inside the two seconds. */
-export const EXTERNAL_RELAY_EXIT_RELEASE_MS = 1_500;
 type ExitReleaseOptions = { timeoutMs?: number };
-export function releaseExternalRelayForExit(timeoutMs = EXTERNAL_RELAY_EXIT_RELEASE_MS): Promise<void> {
-  controller.exiting = true;
-  return releaseExternalRelay(timeoutMs, { claims: "end" });
-}
+export const releaseExternalRelayForExit = releaseExternalRelay;
 type ExitSignalTarget = Pick<NodeJS.Process, "on" | "once" | "listeners" | "removeListener" | "listenerCount" | "exit">;
 /** Installed once per Viewer process when its controllers start. `next start`
     has already installed its own SIGTERM handler by then, which closes the

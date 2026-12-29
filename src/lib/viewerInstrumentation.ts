@@ -1575,7 +1575,7 @@ export async function registerViewerRuntime(): Promise<void> {
       (await import("@/lib/projects/cloudEnvironmentController")).stopCloudEnvironmentController();
       try {
         // Holds and claims still on the wire end busy with the reason before demotion continues.
-        await (await import("@/lib/externalRelay/poller")).releaseExternalRelay(5000, { claims: "end" });
+        await (await import("@/lib/externalRelay/poller")).releaseExternalRelay();
       } catch (error) {
         console.error("[external relay] poller stop failed", error instanceof Error ? error.name : "unknown");
       }

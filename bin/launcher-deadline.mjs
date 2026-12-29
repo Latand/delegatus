@@ -1,5 +1,5 @@
 import net from "node:net";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 // Covers load preflight, child retirement, host startup (5m), and Viewer
@@ -8,9 +8,16 @@ export const SWITCH_TIMEOUT_MS = 10 * 60_000;
 export const ROLLBACK_TIMEOUT_MS = 10 * 60_000;
 export const PROBE_TIMEOUT_MS = 2_000;
 export const STOP_TIMEOUT_MS = 10_000;
+// A Viewer can have a 25 s claim plus 15 s of transport time left.
+// Leave room for its busy completion and local cleanup before escalation.
+export const RELAY_DRAIN_MS = 60_000;
+export const SHUTDOWN_TIMEOUT_MS = RELAY_DRAIN_MS + 2 * STOP_TIMEOUT_MS;
+export function childStopGraceMs(stateDirectory) {
+  return stateDirectory && existsSync(join(stateDirectory, "external-relay")) ? RELAY_DRAIN_MS : 2_000;
+}
 export const RUNTIME_HOST_STARTUP_CEILING_MS = 300_000;
 export const VIEWER_PAGE_CHECK_TIMEOUT_MS = 90_000;
-export const TERMINAL_BOOTSTRAP_TIMEOUT_MS = SWITCH_TIMEOUT_MS + ROLLBACK_TIMEOUT_MS + 4 * STOP_TIMEOUT_MS + 30_000;
+export const TERMINAL_BOOTSTRAP_TIMEOUT_MS = SWITCH_TIMEOUT_MS + ROLLBACK_TIMEOUT_MS + 2 * SHUTDOWN_TIMEOUT_MS + 30_000;
 export const SWITCH_OVERRUN = "The launcher switch exceeded its 10 minute deadline";
 
 export function terminalHealthPublishedBefore(record, switchExpiry) {
