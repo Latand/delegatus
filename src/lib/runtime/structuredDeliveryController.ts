@@ -3327,12 +3327,13 @@ export function structuredDeliveryHeapCounts() {
 
 /** Only the published controller clears its own hosts. Identity and voice
  * bindings are read again after each host's asynchronous transcript read. */
-export async function releaseIdleStructuredHostEventWindows(): Promise<number> {
+export async function releaseIdleStructuredHostEventWindows(signal?: AbortSignal): Promise<number> {
   const registry = state.activeRegistry;
   const hosts = state.activeHosts;
   if (!registry || !hosts || structuredDeliveryPublicationState() !== "ready") return 0;
   let released = 0;
   for (const item of state.activeRegistrations?.() ?? []) {
+    signal?.throwIfAborted();
     if (!item.host.releaseIdleEventWindow) continue;
     const key = sessionKeyId(item.key);
     const entry = registry.hostEntry(item.key);
@@ -3343,7 +3344,7 @@ export async function releaseIdleStructuredHostEventWindows(): Promise<number> {
     const canRelease = () => {
       const current = registry.hostEntry(item.key);
       const currentProcess = recordedScopeProcess(current?.structuredHost);
-      return state.activeRegistry === registry && state.activeHosts === hosts
+      return !signal?.aborted && state.activeRegistry === registry && state.activeHosts === hosts
         && structuredDeliveryPublicationState() === "ready" && hosts.get(key) === item.host
         && current !== null && current.claimEpoch === entry.claimEpoch && current.claimOwner === entry.claimOwner
         && current.structuredHost?.writerClaimEpoch === entry.structuredHost?.writerClaimEpoch

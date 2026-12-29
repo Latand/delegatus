@@ -2020,3 +2020,35 @@ test("the persisted cursor round-trips Copilot after mixed and protected retirem
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a missed retirement deadline frees the timer and revokes late work", async () => {
+  let tick!: () => void;
+  let calls = 0;
+  const measure = Promise.withResolvers<{ bytes: null; measuredProcesses: number }>();
+  const entered = Promise.withResolvers<void>();
+  const alarm = Promise.withResolvers<void>();
+  const error = spyOn(console, "error").mockImplementation(() => alarm.resolve());
+  let pending!: Promise<SweepProbe>;
+  const stops: number[] = [];
+  startStructuredHostRetirement({
+    deadlineMs: 100,
+    scheduleInterval: callback => { tick = callback; return setInterval(() => {}, 60_000); },
+    sweep: signal => {
+      calls++;
+      if (calls > 1) return Promise.resolve();
+      pending = sweep({ signal, treePss: () => { entered.resolve(); return measure.promise; },
+        terminate: async ref => { stops.push(ref.pid); return { ok: true, via: "runtime", pids: [] }; } });
+      return pending;
+    },
+  });
+  try {
+    tick();
+    await entered.promise;
+    await alarm.promise;
+    tick();
+    expect(calls).toBe(2);
+    measure.resolve({ bytes: null, measuredProcesses: 0 });
+    await expect(pending).rejects.toThrow("deadline during sweep");
+    expect(stops).toEqual([]);
+  } finally { stopStructuredHostRetirement(); error.mockRestore(); }
+});

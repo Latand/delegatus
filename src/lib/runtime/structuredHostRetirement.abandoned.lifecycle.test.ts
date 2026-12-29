@@ -293,16 +293,17 @@ for (const scenario of ["settled", "late-native-flush", "idle-before-terminal", 
     };
     if (scenario !== "retry") writeLedger();
     const now = FIXTURE_NOW + (open || scenario === "late-native-flush" || scenario === "ledger-limit" || scenario === "retry" ? 7 : 1) * 3_600_000;
-    const reconcileOnce = async () => {
+    const reconcileOnce = async (unchanged = false) => {
       const successor = Bun.spawn([process.execPath, "--eval", reconcile, root, String(now), ""], { stdout: "pipe", stderr: "pipe" });
       identities.push(captureProcessIdentity(successor.pid));
       const [exit, stdout, stderr] = await Promise.all([successor.exited, new Response(successor.stdout).text(), new Response(successor.stderr).text()]);
       expect(stderr).toBe(""); expect(exit).toBe(0);
-      expect(Number(stdout.trim())).toBeGreaterThan(0);
+      if (unchanged) expect(stdout.trim()).toBe("0");
+      else expect(Number(stdout.trim())).toBeGreaterThan(0);
       expect(Number(stdout.trim())).toBeLessThanOrEqual(4 * 1024 * 1024 + 64);
     };
     await reconcileOnce();
-    if (scenario === "historical-active") await reconcileOnce();
+    if (scenario === "historical-active") await reconcileOnce(true);
     const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined,
       { sqliteMode: "sqlite", sqliteFilename: path.join(root, "registry.sqlite") });
     registries.push(registry); setAgentRegistryForTests(registry);

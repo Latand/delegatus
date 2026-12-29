@@ -1727,7 +1727,7 @@ const lastStaleMarkerOutcomes = new WeakMap<AgentRegistry, string>();
 export async function settleStaleSpawnMarkerBatch(
   registry: AgentRegistry,
   client: RuntimeHostClient | null,
-  options: { journalPath?: string; limit?: number } = {},
+  options: { journalPath?: string; limit?: number; assertActive?: () => void } = {},
 ): Promise<Awaited<ReturnType<typeof settleStaleSpawnMarkers>> | null> {
   try {
     const rows = await settleStaleSpawnMarkers(registry, client, { apply: true, ...options });

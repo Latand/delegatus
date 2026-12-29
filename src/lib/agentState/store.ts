@@ -1,3 +1,4 @@
+import type { SlowestStep } from "./pass";
 import crypto from "node:crypto";
 import type { AgentRegistry, AgentRegistryEntry, RegistryFile } from "@/lib/agent/registry";
 import {
@@ -192,7 +193,7 @@ function semantic(row: AgentProjection): string {
       return [key, factMeaning(value, semanticValue)];
     }));
   return JSON.stringify([row.subject, row.entryKey, row.conversationId, facts, row.observedEventCursor, row.handoffCoverageUnknown, row.handoffTurns, row.nativeConflicts, row.retainedBackground, row.verdict.state, row.verdict.reason,
-    row.verdict.stuck, row.verdict.missing, row.divergence, row.divergenceKey, row.rssBytes, row.publishable]);
+    row.verdict.stuck, row.verdict.missing, row.divergence, row.divergenceKey, row.rssBytes, row.publishable, row.busyConversationRevision]);
 }
 /** Inputs exposed by the board that can change even while the session stays idle. */
 function boardFacts(row: AgentProjection): string {
@@ -380,7 +381,27 @@ export function commitAgentObservation(registry: AgentRegistry, observation: Sta
   });
 }
 
-export function readAgentStateMetrics(registry: AgentRegistry): AgentStateMetrics {
+// Older releases reject unknown fields on *any* metrics row. Keep the
+// timing in a companion row with its own bounded string slot, so rollback
+// preserves both the series and the actual continuation key.
+export function recordPassTiming(file: RegistryFile, sample: string, metrics: AgentStateMetricsRow, step?: SlowestStep) {
+  const key = `latency:${sample}`;
+  if (!step) {
+    delete file.agentStateMetrics[key];
+    delete file.agentStateMetrics.latency;
+    return;
+  }
+  const row = { ...metrics, afterKey: `${step.name}:${step.durationMs}` };
+  file.agentStateMetrics[key] = row;
+  file.agentStateMetrics.latency = { ...row };
+}
+
+export function withPassTiming(metrics: AgentStateMetrics, timing?: AgentStateMetricsRow): AgentStateMetrics & { slowestStep?: SlowestStep } {
+  const match = /^([a-z-]{1,48}):(\d{1,15})$/.exec(timing?.afterKey ?? "");
+  return match ? { ...metrics, slowestStep: { name: match[1]!, durationMs: Number(match[2]) } } : metrics;
+}
+
+export function readAgentStateMetrics(registry: AgentRegistry) {
   return registry.agentStateMetricsRead();
 }
 export function readAgentProjection(registry: AgentRegistry, subject: string): AgentProjection | null {
@@ -410,8 +431,15 @@ export function readAgentStatePage(registry: AgentRegistry, collection: "agentSt
   const currentMetrics = collection === "agentStateMetrics" ? registry.agentStateMetricsRead() : null;
   return registry.agentStateRead(file => {
     const keys = registryCollectionPage(file, collection, after, limit);
+    const readMetrics = (key: string) => {
+      if (key === "current" && currentMetrics) return currentMetrics;
+      const metrics = normalizeAgentStateMetrics(file.agentStateMetrics[key]);
+      if (!metrics || !key.startsWith("series:")) return metrics;
+      const timing = file.agentStateMetrics[`latency:${key}`];
+      return timing?.at === metrics.at ? withPassTiming(metrics, timing) : metrics;
+    };
     return { rows: keys.map(key => collection === "agentStateMetrics"
-      ? key === "current" && currentMetrics ? currentMetrics : normalizeAgentStateMetrics(file.agentStateMetrics[key])
+      ? readMetrics(key)
       : copyAgentStateRow(file.agentStateJournal[key])), nextCursor: keys.length === limit ? keys.at(-1) : null };
   });
 }

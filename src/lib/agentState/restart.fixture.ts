@@ -19,7 +19,37 @@ const [role, root, engineValue, pidValue, portValue] = process.argv.slice(2);
 const engine = engineValue as FixtureEngine;
 const output = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const input = readline.createInterface({ input: process.stdin });
-if (role === "native") {
+if (role === "budget") {
+  const registry = new AgentRegistry(path.join(root!, "agent-registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  if (!registry.agentStateProcessEntries().length) {
+    const initial = fixtureRegistry(root!, "codex", captureProcessIdentity(process.ppid), null);
+    const records = fixtureRecords("codex");
+    fs.writeFileSync(path.join(root!, "native.jsonl"), records.open.map(row => JSON.stringify(row)).join("\n") + "\n");
+    const seed = initial.entries[`codex:${FIXTURE_SESSION}`]!;
+    const conversation = initial.conversations[FIXTURE_CONVERSATION]!;
+    await registry.deliveryWriteOrBusy({ label: "fixture.budget" }, () => registry.agentStateWrite(file => {
+      for (const id of "abcdefghijklABCDEJKLMNO") {
+        const entry = structuredClone(seed);
+        entry.key.sessionId = id;
+        file.entries[`codex:${id}`] = entry;
+        const copy = structuredClone(conversation);
+        copy.id = `conversation_budget-${id}`;
+        copy.generations[0]!.id = id;
+        file.conversations[copy.id] = copy;
+      }
+    }));
+  }
+  let elapsed = 0;
+  const visited: string[] = [];
+  const service = new AgentStateService({ registry, now: () => FIXTURE_NOW + 2000, monotonic: () => elapsed,
+    owns: () => true, process: processIdentityStatus, memory: () => null, release: "fixture",
+    publish: async row => { visited.push(row.entryKey); elapsed += 3000; return true; } });
+  await service.request();
+  output({ visited, metrics: readAgentStateMetrics(registry) });
+  service.stop();
+  registry.close();
+  input.close();
+} else if (role === "native") {
   const records = engine === "claude" ? currentClaudeRecords(40) : fixtureRecords(engine);
   const append = (rows: unknown[]) => fs.appendFileSync(path.join(root!, "native.jsonl"), rows.map(row => JSON.stringify(row)).join("\n") + "\n");
   let starts = 0;

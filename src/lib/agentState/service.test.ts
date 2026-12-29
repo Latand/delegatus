@@ -1,5 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
+import { spawn } from "node:child_process";
+import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
 import os from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
@@ -16,11 +18,12 @@ import { determined } from "@/lib/runtime/determinable";
 import { runtimeIdleKillMatches } from "@/lib/runtime/contracts";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import { FileRuntimeEventStore } from "@/lib/runtime/eventStore";
-import type { RuntimeHostClient } from "@/lib/runtime/client";
+import { publishAgentProjection } from "./publication";
+import { RuntimeHostUnavailableError, type RuntimeHostClient } from "@/lib/runtime/client";
 import { cachedAgentObservation, clearAgentObservations } from "./projectionCache";
 import { AGENT_STATE_POLICY, centralIdleEligible } from "./model";
-import { readAgentProjection, readAgentStateMetrics, subjectId } from "./store";
-import { VerifiedBackgroundWorkCache } from "@/lib/pipelines/backgroundTasks";
+import { readAgentProjection, readAgentStateMetrics, readAgentStatePage, subjectId } from "./store";
+import { VerifiedBackgroundWorkCache, type VerifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
 import { FIXTURE_CONVERSATION, FIXTURE_NOW, FIXTURE_SESSION, fixtureRegistry, fixtureRecords, currentClaudeRecords, type FixtureEngine } from "./testFixture";
 
 const roots: string[] = [], registries: AgentRegistry[] = [];
@@ -444,11 +447,17 @@ const retirementScenarios: { name: string; hours: number; held: boolean; closed:
   { name: "a held terminal without artifact binding", hours: 1, held: true, closed: true, operation: true, boundary: "unbound", clause: "turn-settled" },
 ];
 for (const scenario of retirementScenarios) test(`retirement with idle memory preserves ${scenario.name}`, async () => {
+  // The runner itself can own helper children. Abandonment requires a
+  // positively empty native tree, so give those cases their own root.
+  const native = !scenario.held && !scenario.closed ? spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"],
+    { stdio: "ignore" }) : null;
+  try {
   const f = fixture("claude"), rows = scenario.legacy ? fixtureRecords("claude") : currentClaudeRecords();
   fs.writeFileSync(f.transcript, [...rows.open, ...(scenario.closed ? rows.close : [])].map(row => JSON.stringify(row)).join("\n") + "\n");
   fs.utimesSync(f.transcript, new Date(FIXTURE_NOW), new Date(FIXTURE_NOW));
   await f.registry.deliveryWriteOrBusy({ label: "fixture.retirement-policy" }, () => f.registry.agentStateWrite(file => {
     const entry = file.entries[`claude:${FIXTURE_SESSION}`]!;
+    if (native) entry.structuredHost!.process = captureProcessIdentity(native.pid!);
     if (scenario.held) entry.claimOwner = `structured-host:${JSON.stringify(captureProcessIdentity(process.pid))}`;
     if (scenario.held && scenario.closed) {
       // The broker clears both references when idle, in currentState and
@@ -504,6 +513,7 @@ for (const scenario of retirementScenarios) test(`retirement with idle memory pr
     expect(readAgentProjection(f.registry, subjectId(f.entry()))!.facts.turn).toMatchObject({ determined: true,
       value: { state: turnState } });
   } finally { held.mockRestore(); memory.mockRestore(); setAgentRegistryForTests(null); }
+  } finally { if (native) await stopFixtureProcess(native); }
 });
 
 test("an unreported Claude background task remains a central obligation and blocks retirement", async () => {
@@ -719,3 +729,114 @@ test("demotion during production startup imports revokes the pending scheduler i
     expect(servingAgentStateService()).toBeNull();
   } finally { stopAgentStateService(); setAgentRegistryForTests(null); }
 });
+
+test.each(["session-read", "session-append"] as const)("one slow %s leaves all publications retryable while the census continues", async name => {
+  const f = fixture();
+  await f.registry.deliveryWriteOrBusy({ label: "fixture.peers" }, () => f.registry.agentStateWrite(file => {
+    for (const id of ["peer-A", "peer-B"]) {
+      const entry = JSON.parse(JSON.stringify(file.entries[`codex:${FIXTURE_SESSION}`]));
+      entry.key.sessionId = id;
+      file.entries[`codex:${id}`] = entry;
+      const conversation = JSON.parse(JSON.stringify(file.conversations[FIXTURE_CONVERSATION]));
+      conversation.id = `conversation_${id}`;
+      conversation.generations[0].id = id;
+      file.conversations[conversation.id] = conversation;
+    }
+  }));
+  let elapsed = 0, calls = 0;
+  f.service.ports.monotonic = () => elapsed;
+  const client = {
+    readSession: async () => {
+      calls++;
+      await Promise.resolve();
+      if (name === "session-append") return { sessionKey: f.entry().key, revision: 1 };
+      elapsed += 1500;
+      throw new RuntimeHostUnavailableError("runtime host request timed out");
+    },
+    appendSessionFenced: async () => {
+      elapsed += 1500;
+      throw new RuntimeHostUnavailableError("runtime host request timed out");
+    },
+  } as unknown as RuntimeHostClient;
+  f.service.ports.publish = (row, current, step) => publishAgentProjection(f.registry, client, row, current, step);
+  await f.service.request();
+  expect(calls).toBe(1);
+  const slowestStep = { name, durationMs: 1500 };
+  expect(readAgentStateMetrics(f.registry)).toMatchObject({ subjectsObserved: 3, pendingProjectionPublications: 3, slowestStep });
+  expect(readAgentStatePage(f.registry, "agentStateMetrics", "series:").rows).toMatchObject([{ slowestStep }]);
+  const reconcile = spyOn(f.service, "reconcile");
+  f.service.ports.publish = async (_row, current) => current();
+  await f.service.request();
+  expect(reconcile).not.toHaveBeenCalled();
+  expect(readAgentStateMetrics(f.registry).pendingProjectionPublications).toBe(0);
+  fs.appendFileSync(f.transcript, fixtureRecords("codex").open.map(row => JSON.stringify(row)).join("\n") + "\n");
+  await f.service.request();
+  expect(reconcile).toHaveBeenCalledTimes(3);
+  expect(readAgentProjection(f.registry, subjectId(f.entry()))!.facts.turn).toMatchObject({ value: { state: "open" } });
+});
+
+test("a publisher that never answers loses authority and releases the next pass", async () => {
+  const f = fixture();
+  const reply = Promise.withResolvers<boolean>();
+  let guard: (() => boolean) | undefined;
+  f.service.ports.subjectMs = 100;
+  f.service.ports.publish = async (_row, current) => { guard = current; return reply.promise; };
+  const pass = f.service.request();
+  expect(f.service.request()).toBe(pass);
+  await pass;
+  expect(guard?.()).toBe(false);
+  expect(readAgentStateMetrics(f.registry)).toMatchObject({ subjectsDeferred: 1, pendingProjectionPublications: 1,
+    slowestStep: { name: "publish" } });
+  reply.resolve(true);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(readAgentStateMetrics(f.registry).pendingProjectionPublications).toBe(1);
+  f.service.ports.publish = async () => true;
+  await f.service.request();
+  expect(readAgentStateMetrics(f.registry).pendingProjectionPublications).toBe(0);
+});
+
+test("a stalled background check cannot write after the subject deadline", async () => {
+  const reply = Promise.withResolvers<VerifiedBackgroundWork>();
+  const f = fixture("claude", () => reply.promise);
+  f.service.ports.subjectMs = 100;
+  await f.service.request();
+  expect(readAgentStateMetrics(f.registry)).toMatchObject({ subjectsDeferred: 1, slowestStep: { name: "background" } });
+  reply.resolve({ state: "read", names: [] });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(readAgentProjection(f.registry, subjectId(f.entry()))).toBeNull();
+  await f.service.request();
+  expect(readAgentProjection(f.registry, subjectId(f.entry()))).not.toBeNull();
+});
+
+test.each(["finished", "working", "held", "reopened", "unseen"] as const)(
+  "retirement uses independent evidence during a partial census (%s)", async kind => {
+    const f = fixture();
+    f.advance(8 * 3_600_000);
+    fs.utimesSync(f.transcript, new Date(FIXTURE_NOW), new Date(FIXTURE_NOW));
+    if (kind !== "unseen") await f.service.request();
+    if (kind === "held") f.registry.holdDelivery(FIXTURE_CONVERSATION, "work waiting", "held-work");
+    if (kind === "working" || kind === "reopened") {
+      await f.registry.deliveryWriteOrBusy({ label: "fixture.work" }, () => f.registry.agentStateWrite(file => {
+        if (kind === "working") file.entries[`codex:${FIXTURE_SESSION}`]!.structuredHost!.activeTurnRef = "fresh-turn";
+        else file.conversations[FIXTURE_CONVERSATION]!.turn.state = "busy";
+      }));
+    }
+    setAgentRegistryForTests(f.registry);
+    try {
+      await startAgentStateService();
+      const serving = servingAgentStateService()!;
+      await serving.request();
+      const joined = spyOn(serving, "request").mockRejectedValue(new Error("joined the unfinished census"));
+      let stops = 0;
+      const report = await runStructuredHostRetirementSweep({ publicationState: () => "ready", now: f.service.ports.now,
+        handoffRows: () => determined([]), durableEventTail: () => determined(0), realtimeBound: () => determined(false),
+        orchestratorSeatConversations: () => determined(new Set()), revokedSeatConversations: () => determined(new Set()),
+        readCursor: () => null, writeCursor: () => {}, record: () => {}, agentScopes: () => [],
+        treePss: () => ({ bytes: null, measuredProcesses: 0 }),
+        terminate: async () => { stops++; return { ok: true, via: "runtime", pids: [] }; } });
+      expect(joined).not.toHaveBeenCalled();
+      expect(report.evaluated).toBe(1);
+      expect(stops).toBe(kind === "finished" ? 1 : 0);
+      if (kind === "held") expect(report.refused[0]?.clause).toBe("handoff-queue-drained");
+    } finally { stopAgentStateService(); setAgentRegistryForTests(null); }
+  });

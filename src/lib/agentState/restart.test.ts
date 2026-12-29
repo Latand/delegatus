@@ -8,10 +8,10 @@ import { once } from "node:events";
 import type { AgentRegistryEntry } from "@/lib/agent/registry";
 import type { AgentProjection, AgentStateMetrics } from "./model";
 import type { StructuredHostRetirementReport } from "@/lib/runtime/structuredHostRetirement";
-import { FIXTURE_CONVERSATION, currentClaudeRecords, type FixtureEngine } from "./testFixture";
+import { FIXTURE_CONVERSATION, FIXTURE_NOW, currentClaudeRecords, type FixtureEngine } from "./testFixture";
 import { processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
 
-interface FixtureAnswer { port: number; ready: boolean; native?: ProcessIdentity; entry: AgentRegistryEntry; projection: AgentProjection; metrics: AgentStateMetrics; report: StructuredHostRetirementReport }
+interface FixtureAnswer { visited: string[]; port: number; ready: boolean; native?: ProcessIdentity; entry: AgentRegistryEntry; projection: AgentProjection; metrics: AgentStateMetrics; report: StructuredHostRetirementReport }
 const children: ChildProcess[] = [], roots: string[] = [];
 const natives: ProcessIdentity[] = [];
 afterEach(async () => {
@@ -164,3 +164,20 @@ for (const engine of ["codex", "claude", "copilot"] as FixtureEngine[]) {
     expect((await restarted.next()).metrics.unownedHosts).toBe(0);
   }, 45_000);
 }
+
+test("the 30 second cut resumes inside a page across real serving process restarts", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "central-budget-")); roots.push(root);
+  for (const dir of ["state", "home", "config"]) fs.mkdirSync(path.join(root, dir));
+  const keys = [..."ABCDEJKLMNOabcdefghijkl"].map(id => `codex:${id}`);
+  for (const offset of [0, 10, 20]) {
+    const observer = start("budget", root, "codex");
+    const exit = once(observer.child, "exit");
+    const { metrics, visited } = await observer.next();
+    expect(visited).toEqual(keys.slice(offset, offset + 10));
+    expect(metrics).toMatchObject({ afterKey: keys[offset + 9] ?? null,
+      subjectsDeferred: Math.max(0, keys.length - offset - 10),
+      lastCompleteReconciliationAt: offset === 20 ? FIXTURE_NOW + 2000 : null,
+      slowestStep: { name: "publish", durationMs: 3000 } });
+    expect((await exit)[0]).toBe(0);
+  }
+}, 30_000);
