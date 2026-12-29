@@ -3581,7 +3581,7 @@ function startStructuredHostPass(
     if (replaced || (current.checkpoint && current.checkpoint.generation !== generation)) current.restartCutObservations?.clear();
     if (current.ready && !resumeDeferred && !replaced) return current.ready;
     const isolatedRowRetry = rowRetry && !replaced;
-    const checkpoint = resumeDeferred || isolatedRowRetry ? undefined
+    const checkpoint: StartupPassCheckpoint | undefined = resumeDeferred || isolatedRowRetry ? undefined
       : current.checkpoint?.generation === generation && current.checkpoint.signal === dependencies.signal
         ? current.checkpoint
         : current.checkpoint = { generation, signal: dependencies.signal, restartCuts: new Map(), transcripts: new Map() };
