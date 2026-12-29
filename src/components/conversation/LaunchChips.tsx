@@ -97,7 +97,7 @@ export function LaunchChipsView({
           <span
             data-launch-chip="id"
             title={t("spawnCard.launch", { id: launch.launchId })}
-            className="inline-flex min-w-0 shrink items-center rounded-full border border-border/70 px-2 py-0.5 font-mono text-caption text-muted/80"
+            className={`inline-flex min-w-0 shrink items-center rounded-full border border-border/70 px-2 py-0.5 font-mono text-caption ${phone ? "text-primary" : "text-muted/80"}`}
           >
             <span className="truncate">{launch.launchId.slice(0, 8)}</span>
           </span>

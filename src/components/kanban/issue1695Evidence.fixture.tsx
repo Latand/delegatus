@@ -1895,6 +1895,8 @@ function laneAssignments(prefix: string, daysAgo: number, lanes: ReadonlyArray<r
   for (let round = 1; round <= rounds; round += 1) add(`flow_${prefix}${round}_round${round}`);
   return rows;
 }
+// Outside the initial catalog. Only a read pinned to the last assignment finds it.
+const sqliteAttempt = UNSTARTED ? conversation("sqlite-43", L("Verify the SQLite migration", "Перевірити перенесення до SQLite"), { mtime: now - 4 * 24 * 60 * MIN }) : null;
 const sqliteRows = UNSTARTED ? laneAssignments("sqlite", 5, [
   ["a1", ["design", "build", "review", "build", "review", "build", "review", "build", "review", "review"]],
   ["a2", ["build", "review", "build", "review"]],
@@ -3082,6 +3084,10 @@ function roleAvatarSeat(): string {
 }
 
 function transcriptOf(pathname: string): string {
+  if (sqliteAttempt && pathname === sqliteAttempt.path) return `${[
+    asked(now - sqliteAttempt.mtime + MIN, sqliteAttempt.title),
+    said(now - sqliteAttempt.mtime, L("All 43 SQLite checks passed.", "Усі 43 перевірки SQLite пройшли.")),
+  ].join("\n")}\n`;
   const file = files.find((entry) => entry.path === pathname);
   if (!file || file === pendingWorker) return "";
   if (FLEET) return `${[
@@ -5448,7 +5454,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
        an idle process and a turn that closed, nothing waits on the operator,
        and no pipeline is in flight. The projects and their tasks are the
        same ones. */
-    const shown = OVERVIEW_QUIET
+    const shown = sqliteAttempt && url.searchParams.get("path") === sqliteAttempt.conversationId
+      ? [...files, sqliteAttempt]
+      : OVERVIEW_QUIET
       ? files.map((file) => ({
         ...file,
         activity: "idle",
