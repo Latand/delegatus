@@ -11,7 +11,7 @@ type Base = { key: string; schemaVersion: 1; project: string };
 /** Which seat record its revocations were last read from: a record that has
     not changed is not read again, and one that could not be read keeps saying
     so until it changes. */
-type OwnerScan = { identity: string; gap: boolean };
+type OwnerScan = { identity: string; revision?: number; gap: boolean; after?: string };
 export type AccountingProject = Base & { kind: "project"; revision: number; sequence: number; /** Written by older versions only; nothing reads it. */ catchUpPollThrough?: number | null; ownerScan?: OwnerScan; state: SeatTickProjectState; migration: "ready" | "pending" | "unknown"; gap: string | null };
 /** A seat that owns children: the active one and every predecessor the seat
     file records. `after` is where its discovery sweep stands, and `pollKey`
@@ -60,9 +60,13 @@ export const LEGACY_STATE_LIMIT = 4 * 1024 * 1024;
 /** The orchestrator seat record's committed revocations, read on demand. */
 export interface SeatRevocationSource {
   /** Identity of the committed record; null when it cannot be read. */
-  identity(): string | null;
-  /** Its revocations, or null when the record cannot be established. */
-  revocations(): readonly unknown[] | null;
+  version(): { identity: string; revision: number } | null;
+  matches(project: string): boolean;
+  /** One snapshot page past `after`. `validatedThrough` is the revision the
+      scanned prefix is proven intact through (default: the version read). */
+  page(after: string | undefined, limit: number, validatedThrough?: number): {
+    after?: string; rows: readonly { key: string; value: unknown }[]; complete: boolean; revision?: number; validatedThrough?: number;
+  } | null;
 }
 /** Rows one transaction may touch importing legacy acknowledgments, so a
     crowd of them is imported in several bounded transactions rather than one
@@ -181,7 +185,9 @@ function decodeAccountingRow(raw: unknown): AccountingRow | null {
       const wake = state.outstandingWake;
       if (wake !== null && !validWake(wake)) return null;
       if (row.catchUpPollThrough !== undefined && row.catchUpPollThrough !== null && !integer(row.catchUpPollThrough)) return null;
-      if (row.ownerScan !== undefined && (!row.ownerScan || !string(row.ownerScan.identity) || typeof row.ownerScan.gap !== "boolean")) return null;
+      if (row.ownerScan !== undefined && (!row.ownerScan || !string(row.ownerScan.identity) || typeof row.ownerScan.gap !== "boolean"
+        || row.ownerScan.revision !== undefined && !integer(row.ownerScan.revision)
+        || row.ownerScan.after !== undefined && !string(row.ownerScan.after))) return null;
       /* Retired attempts (#1594) are absent on every row written before the
          slot existed, and absent is exactly what those rows mean: nothing has
          been retired. Reading them back as an empty list is the migration. */
@@ -444,54 +450,48 @@ export class SeatTickAccounting {
    * revocations, so their children are discovered too. Abandoned pending-seat
    * history grants no ownership.
    *
-   * The identity of the record last read is remembered on the project row,
-   * and an unchanged record is not read again. A record that cannot be read
-   * is a gap until it changes. Returns whether this check's owner discovery is
-   * incomplete.
+   * Commit the cursor with its tickets. A concurrent change invalidates
+   * the page and the next admission reads it again. Completed scans only
+   * check the version until the seat record or project aliases change.
    */
-  discoverRevokedOwners(source: SeatRevocationSource, matches: (project: string) => boolean): boolean {
+  discoverRevokedOwners(source: SeatRevocationSource): boolean {
     const opening = this.row()!;
-    const identity = source.identity();
-    if (identity === null) return true;
-    if (opening.ownerScan?.identity === identity) return opening.ownerScan.gap;
-    const revocations = source.revocations();
-    const gap = revocations === null;
-    // Filter the recorded prefix before applying the batch limit. Reading it
-    // inside the bounded patch would eventually exhaust its row budget too.
-    // The revision check below fences these reads against concurrent changes.
-    const owners: { conversationId: string; epoch: number }[] = [];
-    let capped = false;
-    for (const candidate of revocations ?? []) {
-      const row = (candidate ?? {}) as Record<string, unknown>;
-      if (typeof row.project === "string" && matches(row.project)
-        && typeof row.conversationId === "string" && row.conversationId.startsWith("conversation_")
-        && Number.isSafeInteger(row.seatEpoch) && Number(row.seatEpoch) >= 1
-        && typeof row.revokedAt === "string" && Number.isFinite(Date.parse(row.revokedAt))) {
-        const existing = this.get(key("owner", this.project, String(row.seatEpoch)));
-        if (existing?.kind === "owner" && existing.conversationId === row.conversationId) continue;
-        if (owners.length === OWNER_LIMIT) { capped = true; break; }
-        owners.push({ conversationId: row.conversationId, epoch: Number(row.seatEpoch) });
-      }
-    }
-    let raced = false;
+    const version = source.version();
+    if (!version) return true;
+    const scan = opening.ownerScan?.identity === version.identity ? opening.ownerScan : undefined;
+    if (scan?.revision === version.revision && (!scan.gap || !scan.after)) return scan.gap;
+    const page = source.page(scan?.after, OWNER_LIMIT, scan?.revision);
+    if (!page && scan?.after) return true;
+    let incomplete = true;
     this.mutate((tx, row) => {
-      // Another controller may have progressed while the file was read.
-      if (row.revision !== opening.revision) { raced = true; return; }
-      for (const owner of owners) {
-        const id = key("owner", this.project, String(owner.epoch));
+      if (row.revision !== opening.revision) return;
+      const current = source.version();
+      const revision = page?.revision ?? version.revision;
+      if (current?.identity !== version.identity || current.revision !== revision) return;
+      if (!page) { row.ownerScan = { ...version, gap: true }; return; }
+      for (const entry of page.rows) {
+        const owner = (entry.value ?? {}) as Record<string, unknown>;
+        if (typeof owner.project !== "string" || !source.matches(owner.project)
+          || typeof owner.conversationId !== "string" || !owner.conversationId.startsWith("conversation_")
+          || !Number.isSafeInteger(owner.seatEpoch) || Number(owner.seatEpoch) < 1
+          || typeof owner.revokedAt !== "string" || !Number.isFinite(Date.parse(owner.revokedAt))) continue;
+        const epoch = Number(owner.seatEpoch);
+        const id = key("owner", this.project, String(epoch));
         const existing = tx.get(id);
         if (existing) {
           if (existing.kind !== "owner" || existing.conversationId !== owner.conversationId) throw new Error("contradictory predecessor ownership");
           continue;
         }
-        const predecessor: AccountingOwner = { ...this.base("owner", String(owner.epoch)), kind: "owner", conversationId: owner.conversationId, epoch: owner.epoch, after: null, pollKey: "" };
+        const predecessor: AccountingOwner = { ...this.base("owner", String(epoch)), kind: "owner", conversationId: owner.conversationId, epoch, after: null, pollKey: "" };
         predecessor.pollKey = this.ticket(tx, row, "owner-poll", id);
         tx.put(predecessor);
       }
-      // Only a complete pass can suppress another read of this revision.
-      if (!capped) row.ownerScan = { identity, gap };
+      const validated = page.validatedThrough ?? revision;
+      const after = page.rows.at(-1)?.key ?? page.after;
+      incomplete = !page.complete || validated !== revision;
+      row.ownerScan = { identity: version.identity, revision: validated, gap: incomplete, ...(after ? { after } : {}) };
     });
-    return gap || capped || raced;
+    return incomplete;
   }
   /** Record one discovery page: the owner's sweep moves to `owner.after`, its
       ticket goes to the tail of the owner queue, and each child not yet known

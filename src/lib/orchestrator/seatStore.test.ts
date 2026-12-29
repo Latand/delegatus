@@ -25,7 +25,7 @@ import {
   revokedOrchestratorSeatConversationsOrUnknown,
 } from "./seats";
 import type { OrchestratorSeatFile } from "./seatRecords";
-import { importLegacyOrchestratorSeats, ORCHESTRATOR_SEAT_COLLECTION, resetOrchestratorSeatStoreForTests } from "./seatStore";
+import { importLegacyOrchestratorSeats, seatRevocationPage, ORCHESTRATOR_SEAT_COLLECTION, resetOrchestratorSeatStoreForTests } from "./seatStore";
 import { productionShapedSeatRecord, syntheticSeatProject } from "./seatStore.fixture";
 import { damageStoredSeatRecord } from "./seatStoreFixture";
 
@@ -304,4 +304,31 @@ test("a legacy file that does not descend from the recorded mirror removes nothi
   expect(outcome).toMatchObject({ incident: { kind: "legacy-reconciled", summary: { added: expect.any(Number), removed: 0 } } });
   expect(orchestratorSeatFor("beta").pending?.conversationId).toBe("conversation_beta");
   expect(orchestratorSeatFor("delta").active?.conversationId).toBe("conversation_delta");
+});
+
+test("revocations resume in key order and restart on a change inside the scanned prefix", () => {
+  fs.writeFileSync(seatsFile(), JSON.stringify(productionShapedSeatRecord()));
+  expect(seatRevocationPage(undefined, 1)?.rows).toHaveLength(1);
+  importLegacyOrchestratorSeats(seatsFile());
+  const first = seatRevocationPage(undefined, 200)!;
+  expect(first.complete).toBe(false);
+  expect(first.rows).toHaveLength(200);
+  const after = first.rows.at(-1)!.key;
+  resetOrchestratorSeatStoreForTests();
+  const next = seatRevocationPage(after, 200, first.revision)!;
+  expect(next.complete).toBe(true);
+  expect(next.rows).toHaveLength(184);
+  expect(next.rows[0]!.key > after).toBe(true);
+  const db = new Database(path.join(sandbox, "state.sqlite"));
+  try {
+    db.transaction(() => {
+      db.query("DELETE FROM state_rows WHERE collection=? AND row_key=?").run(ORCHESTRATOR_SEAT_COLLECTION, first.rows[0]!.key);
+      db.query("UPDATE state_collections SET revision=revision+1 WHERE collection=?").run(ORCHESTRATOR_SEAT_COLLECTION);
+      db.query("INSERT INTO state_changes(collection,revision,row_key,operation) VALUES(?,?,?,'delete')")
+        .run(ORCHESTRATOR_SEAT_COLLECTION, first.revision + 1, first.rows[0]!.key);
+    })();
+  } finally { db.close(); }
+  const restart = seatRevocationPage(after, 1, first.revision)!;
+  expect(restart.after).toBeUndefined();
+  expect(restart.rows[0]!.key).toBe(first.rows[1]!.key);
 });
