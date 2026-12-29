@@ -9784,6 +9784,59 @@ describe("native evidence with admission contained", () => {
     } finally { await host.release(); fs.rmSync(directory, { recursive: true, force: true }); }
   });
 
+  test.each(["predecessor", "competitor", "restart", "rollback"])("imported legacy dispatch excludes a %s retry", async scenario => {
+    const { importClaudeDeliveries } = await import("./claudeDeliveryStore");
+    const { exportClaudeDeliveries } = await import("../../../scripts/export-claude-deliveries");
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-retry-"));
+    const database = path.join(directory, "runtime-events.sqlite");
+    const source = path.join(directory, "claude-delivery-ledger");
+    const rollback = path.join(directory, "rollback");
+    const entry = { id: "retry", text: "send once" };
+    const legacy = new FileClaudeDeliveryLedger(source, false, "");
+    const current = () => new FileClaudeDeliveryLedger(source, false, database);
+    const opened = new Set<ClaudeStreamBrokerHost>();
+    const open = async (ledger: FileClaudeDeliveryLedger) => {
+      // Each host has its own event sequence. Only delivery is shared.
+      const broker = await openNative(directory, options => {
+        options.eventStore = new FileRuntimeEventStore(path.join(directory, "events-" + opened.size));
+      }, ledger);
+      opened.add(broker.host);
+      return broker;
+    };
+    try {
+      legacy.recordQueued(sessionId, entry, "turn-started");
+      let retry = scenario === "predecessor" ? await open(legacy) : null;
+      await importClaudeDeliveries(directory, database);
+      const first = await open(current());
+      if (scenario === "competitor") retry = await open(current());
+      const receipt = first.host.send(entry).catch(error => String(error));
+      const frame = await Promise.race([first.child.userFrameWritten, receipt.then(reason => { throw new Error(String(reason)); })]);
+      if (scenario === "predecessor") {
+        first.child.emitJson({ ...frame, uuid: resultUuid(12), isReplay: true });
+        expect(await receipt).toMatchObject({ turnId: entry.id });
+        expect((await current().loadDurable(sessionId))[0]?.delivered).toBeTrue();
+      } else if (scenario !== "competitor") {
+        first.child.kill("SIGKILL");
+        await receipt;
+        if (scenario === "rollback") exportClaudeDeliveries(database, rollback);
+        retry = await open(scenario === "rollback" ? new FileClaudeDeliveryLedger(rollback) : current());
+      }
+      const result = await Promise.race([retry!.host.send(entry).catch(error => String(error)),
+        retry!.child.userFrameWritten.then(() => "unexpected stdin")]);
+      expect([users(first.child).length, users(retry!.child).length]).toEqual([1, 0]);
+      expect(String(result)).toMatch(/ledger failed|uncertain/);
+      if (scenario === "competitor") {
+        first.child.emitJson({ ...frame, uuid: resultUuid(12), isReplay: true });
+        const confirmed = await receipt;
+        expect(confirmed, String(confirmed)).toMatchObject({ turnId: entry.id });
+      }
+    } finally {
+      for (const host of opened) await host.release();
+      if (fs.statSync(source, { throwIfNoEntry: false })?.isDirectory()) fs.chmodSync(source, 0o700);
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   test("a legacy CLI receives one input across a SQLite broker restart", async () => {
     const { importClaudeDeliveries } = await import("./claudeDeliveryStore");
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-delivery-"));

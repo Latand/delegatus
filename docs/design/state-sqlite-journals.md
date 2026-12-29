@@ -80,13 +80,11 @@ with the retired integration.
 A writable runtime host holds the release fence during import. A Viewer
 from the previous release can still own engine hosts. Drain those writers
 before upgrading. The importer also fences the file path on its worker
-before taking the final snapshot. On ordinary Unix installs it leaves
-`claude-delivery-ledger/*.jsonl` in place, makes the directory searchable
-and read-only (0500) and each ledger read-only (0400). All brokers must
-run under the same unprivileged user. For root or Windows, where mode
-bits cannot enforce that boundary, it keeps the original directory as
-`claude-delivery-ledger.preserved` and places a regular file at the old
-directory path. A fresh installation also gets this file. A competing
+before taking the final snapshot. It preserves the original directory and
+its files together as `claude-delivery-ledger.preserved` and places a
+regular file at the old directory path on every platform. A predecessor
+can send a matching pending id after a read alone, so even that lookup
+must fail. The gate also covers fresh installations. A competing
 directory creation or archive collision stops the switch.
 
 A writer can already have an append descriptor. Before reading, the worker
@@ -102,20 +100,31 @@ skips unchanged sources and can finish an interrupted first import before publis
 an incomplete tail. The same replay rules apply and an unresolved tail blocks
 appends. Each new append uses FULL durability. Receipt readers retry busy
 SQLite operations within one second, including worker queue time. An expired
-read fails and leaves the intent intact.
+read fails and leaves the intent intact. Activity ingest waits for the
+worker before classification. On failure it retries the same piece on
+the next pass without committing its cursor.
+
+Before writing legacy CLI input, the broker appends a queued record with
+`legacyDispatch: true` against the revision it read, including for an
+imported pending id. Replay retains the original queue position. An
+unconfirmed claim blocks another write across broker restarts, even
+if the broker stopped just before stdin. A matching echo can still
+establish delivery.
 
 The original ledger bytes stay intact. **A direct downgrade cannot see delivery
 evidence added after activation.** The release owner must quiesce delivery
 writers and fence dispatch before switching to a file-only broker. With the
 new release available, run
 `bun scripts/export-claude-deliveries.ts <runtime-journal> <fresh-directory>`
-offline. Use only a successful export. Move the read-only directory or
-gate file and any `.preserved` directory aside as a unit for safekeeping,
+offline. Use only a successful export. Move the gate file
+and any `.preserved` directory aside as a unit for safekeeping,
 then install the exported directory as `claude-delivery-ledger` before letting
 the previous release serve. Keep the matching runtime journal and receipts.
 The export includes possible writes and completed proofs. A previous release
 with the #5641 contract can reuse those proofs and keeps uncertain native
-inputs fenced. Without that handoff, keep affected sends fenced. Concurrent
+inputs fenced. For an outstanding legacy dispatch the export adds an
+unverified receipt without a recipient id, which that broker refuses
+to resend. Without that handoff, keep affected sends fenced. Concurrent
 file and SQLite writers are unsupported. On re-upgrade the importer accepts
 a matching prefix and adds any new suffix. Conflicting histories refuse
 activation and require reconciliation.

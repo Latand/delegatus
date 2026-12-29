@@ -29,16 +29,16 @@ function fenceFiles(directory: string, files: typeof fs): string {
   if (original && !original.isDirectory()) {
     if (!original.isFile() || files.readFileSync(directory, "utf8") !== marker) throw new Error("Unsafe Claude delivery fence");
     directory = archive;
-  } else if (!original || process.platform === "win32" || process.getuid?.() === 0) {
-    // A privileged writer can ignore mode bits. Preserve the whole source
-    // directory beside the gate in that case. An intervening mkdir fails wx.
+  } else {
+    // A matching queued id lets the predecessor write stdin after just a
+    // read. Make even that lookup fail with ENOTDIR. A racing mkdir fails wx.
     if (original) {
       if (stat(archive)) throw new Error("Preserve the previous Claude delivery archive before upgrading");
       files.renameSync(directory, archive);
     }
     files.writeFileSync(directory, marker, { flag: "wx", mode: 0o600 });
     directory = archive;
-  } else if ((original.mode & 0o777) !== 0o500) files.chmodSync(directory, 0o500);
+  }
   const source = stat(directory);
   if (!source) return directory;
   if (!source.isDirectory()) throw new Error("Unsafe Claude delivery source");
@@ -48,7 +48,6 @@ function fenceFiles(directory: string, files: typeof fs): string {
     const file = directory + "/" + name;
     const info = files.lstatSync(file);
     if (!info.isFile() || info.nlink !== 1) throw new Error("Expected a private regular Claude ledger");
-    if (directory !== archive && (info.mode & 0o777) !== 0o400) files.chmodSync(file, 0o400);
   }
 
   const busy = new Error("Claude delivery file still open; drain legacy brokers before activation");
@@ -77,8 +76,6 @@ function fenceFiles(directory: string, files: typeof fs): string {
       if (check.status !== 0) throw busy;
     }
   }
-  // Old appends fchmod after opening. Detect any such race before importing.
-  if (directory !== archive && names.some(name => files.lstatSync(directory + "/" + name).mode & 0o222)) throw busy;
   return directory;
 }
 

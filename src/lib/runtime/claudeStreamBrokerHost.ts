@@ -135,6 +135,7 @@ export interface ClaudeDeliveryState {
   disposition: "turn-started" | "queued-next-turn";
   delivered: boolean;
   queuedAt?: string;
+  legacyDispatch?: true;
   engineMessageId?: string | null;
   confirmation?: "operation-bound" | "inferred" | "unverified";
   native?: ClaudeNativeInput;
@@ -179,10 +180,12 @@ export type ClaudeDeliveryRecord =
   | { kind: "native-admission-restored"; entryId: string; inputUuid: string }
   | { kind: "native-result"; proof: ClaudeNativeResult }
   | { kind: "native-no-write"; entryId: string; inputUuid: string }
-  | { kind: "queued"; entry: NormalizedQueueEntry; disposition: ClaudeDeliveryState["disposition"]; queuedAt: string; native?: unknown }
+  | { kind: "queued"; entry: NormalizedQueueEntry; disposition: ClaudeDeliveryState["disposition"]; queuedAt: string; native?: unknown; legacyDispatch?: true }
   | { kind: "delivered"; entryId: string; engineMessageId: string | null; deliveredAt: string; confirmation?: "operation-bound" | "inferred" | "unverified" };
 
 /** A definite refusal before append has no unknown external effect. */
+class ClaudeLegacyDispatchConflict extends Error {}
+
 class ClaudeNativeCapacityRefusal extends Error {
   constructor(readonly current: number, readonly previous: number) {
     super("Claude native active input capacity is exhausted");
@@ -549,14 +552,18 @@ export class FileClaudeDeliveryLedger implements ClaudeDeliveryLedger {
     } finally { await file.close(); }
   }
 
-  private queueRecord(states: ClaudeDeliveryState[], entry: QueueEntry, disposition: ClaudeDeliveryState["disposition"]): ClaudeDeliveryRecord | undefined {
+  private queueRecord(states: ClaudeDeliveryState[], entry: QueueEntry, disposition: ClaudeDeliveryState["disposition"],
+    claim = false): ClaudeDeliveryRecord | undefined {
     const normalized = normalizeQueueEntry(entry);
     const existing = states.find(state => state.entry.id === normalized.id);
     if (existing) {
       if (!sameQueueEntry(existing.entry, normalized)) throw new Error("Claude delivery ledger entry id belongs to a different payload");
-      return;
+      if (!claim) return;
+      if (existing.delivered || existing.native || existing.nativeUnverified) throw new ClaudeLegacyDispatchConflict("Claude delivery outcome changed before dispatch");
+      if (existing.legacyDispatch) throw new ClaudeLegacyDispatchConflict("Claude delivery outcome is uncertain; input remains fenced");
     }
-    return { kind: "queued", entry: normalized, disposition, queuedAt: new Date().toISOString() };
+    return { kind: "queued", entry: normalized, disposition, queuedAt: existing?.queuedAt ?? new Date().toISOString(),
+      ...(claim ? { legacyDispatch: true } : {}) };
   }
 
   recordQueued(sessionId: string, entry: QueueEntry, disposition: ClaudeDeliveryState["disposition"]): void {
@@ -567,13 +574,17 @@ export class FileClaudeDeliveryLedger implements ClaudeDeliveryLedger {
 
   async queueDurable(sessionId: string, entry: QueueEntry, disposition: ClaudeDeliveryState["disposition"]): Promise<void> {
     const snapshot = await this.snapshot(sessionId);
-    if (!snapshot) return this.recordQueued(sessionId, entry, disposition);
-    const states = replayClaudeDeliveries(parseDeliveryRecords(snapshot.contents), sessionId);
-    const record = this.queueRecord(states, entry, disposition);
-    if (record) await this.appendNative(sessionId, record, snapshot.revision);
-    else if (states.some(row => row.entry.id === entry.id && (row.delivered || row.native || row.nativeUnverified))) {
-      throw new Error("Claude delivery outcome changed before dispatch");
+    if (!snapshot) {
+      // Stay on the file path for this attempt. If activation overtook the
+      // read, the path fence must refuse it rather than queue without a claim.
+      this.forgetNative(sessionId);
+      return new FileClaudeDeliveryLedger(this.directory, false, "").recordQueued(sessionId, entry, disposition);
     }
+    const states = replayClaudeDeliveries(parseDeliveryRecords(snapshot.contents), sessionId);
+    // Claim even a queued file-era retry with the replay revision before stdin.
+    const record = this.queueRecord(states, entry, disposition, true);
+    if (!record) throw new Error("Missing Claude dispatch claim");
+    await this.appendNative(sessionId, record, snapshot.revision);
   }
 
   private confirmationRecord(states: ClaudeDeliveryState[], entryId: string, engineMessageId: string | null,
@@ -2052,6 +2063,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
           || turn && this.turnQueue.some(id => id !== turn && id !== entry.id)) return { outcome: "rejected", reason: "stale-turn" };
       } else this.deliveryLedger.recordQueued(this.identity.sessionId, normalized, disposition);
     } catch (error) {
+      if (error instanceof ClaudeLegacyDispatchConflict) throw error;
       this.failWithoutLedger(new Error(`Claude delivery ledger failed: ${safeError(error)}`));
       throw new Error(`Claude delivery ledger failed: ${safeError(error)}`);
     }

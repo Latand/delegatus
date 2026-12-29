@@ -57,6 +57,34 @@ test("upgrade, process exit after intent, proof and rollback preserve one alloca
   expect(new FileClaudeDeliveryLedger().load(session).map(row => row.delivered)).toEqual([false, true]);
 });
 
+test("two imported retries that read the same revision cannot both claim stdin", async () => {
+  const entry = { id: "shared-retry", text: "once" };
+  new FileClaudeDeliveryLedger().recordQueued(session, entry, "turn-started");
+  await importClaudeDeliveries(root);
+  const db = new Database(filename);
+  let waiting = 0;
+  const release = (action: unknown) => {
+    if (action === "append" && ++waiting === 2) db.exec("ROLLBACK");
+  };
+  deliveryBusy.subscribe(release);
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    const attempts = await Promise.allSettled([new FileClaudeDeliveryLedger(), new FileClaudeDeliveryLedger()]
+      .map(ledger => ledger.queueDurable(session, entry, "turn-started")));
+    expect(waiting).toBe(2);
+    expect(attempts.filter(result => result.status === "fulfilled")).toHaveLength(1);
+    const refused = attempts.find(result => result.status === "rejected");
+    expect(String(refused?.reason)).toContain("changed before append");
+  } finally { deliveryBusy.unsubscribe(release); db.close(); }
+  const child = Bun.spawn([process.execPath, "-e", `
+    import { FileClaudeDeliveryLedger } from "./src/lib/runtime/claudeStreamBrokerHost";
+    const reason = await new FileClaudeDeliveryLedger().queueDurable("${session}", ${JSON.stringify(entry)}, "turn-started")
+      .then(() => "second claim", error => String(error));
+    process.exit(reason.includes("input remains fenced") ? 0 : 1);
+  `], { stderr: "inherit" });
+  expect(await child.exited).toBe(0);
+});
+
 test("exclusive reader contention yields, expires explicitly and recovers the entry", async () => {
   await importClaudeDeliveries(root);
   const ledger = new FileClaudeDeliveryLedger();

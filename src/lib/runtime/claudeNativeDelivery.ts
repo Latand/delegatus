@@ -269,6 +269,7 @@ export function replayClaudeDeliveries(records: ClaudeDeliveryRecord[], sessionI
       const input = nativeInput(row.native);
       const prior = states.find(state => state.entry.id === row.entry.id);
       if (prior) {
+        if (row.legacyDispatch === true) prior.legacyDispatch = true;
         if (prior.nativeNoWrite && input && input.sessionId === sessionId && prior.native?.inputUuid === input.inputUuid
           && sameNormalizedEntry(prior.entry, row.entry)) {
           prior.native = input; prior.nativeNoWrite = false; prior.disposition = row.disposition;
@@ -279,6 +280,7 @@ export function replayClaudeDeliveries(records: ClaudeDeliveryRecord[], sessionI
       const invalid = row.native !== undefined && (!input || input.sessionId !== sessionId
         || states.some(state => state.native?.inputUuid === input.inputUuid || state.delivered && state.engineMessageId === input.inputUuid));
       states.push({ entry: row.entry, disposition: row.disposition, queuedAt: row.queuedAt, delivered: false,
+        ...(row.legacyDispatch === true ? { legacyDispatch: true as const } : {}),
         ...(invalid ? { nativeUnverified: true } : input ? { native: input } : {}) });
     } else if (row.kind === "native-turn-boundary") {
       const proof = nativeTurnBoundary(row.evidence);
