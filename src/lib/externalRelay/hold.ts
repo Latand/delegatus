@@ -7,6 +7,10 @@ const registry = globalHolds.__llvRelayHolds ??= { rows: new Map(), releasing: f
 export function enterRelayHold(hold: Hold): void { registry.rows.set(hold.requestId, hold); }
 export function leaveRelayHold(requestId: string): void { registry.rows.delete(requestId); }
 export const releasingRelayHolds = () => registry.releasing;
+/** A release (demotion, a launcher stop) marks every later hold and claim of this process as leaving. */
+export function beginRelayHoldRelease(): void { registry.releasing = true; }
+/** Pollers armed again (a Viewer promoted after a demotion) end the release. */
+export function endRelayHoldRelease(): void { registry.releasing = false; }
 export function capacityWaiters(relayId: string, targetId: string): number {
   return [...registry.rows.values()].filter(h => h.relayId === relayId && h.targetId === targetId && h.cause === "capacity").length;
 }

@@ -7,7 +7,7 @@ import { accountManager } from "@/lib/accounts/manager";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { procBackend } from "@/lib/proc";
 import { drainFile, writeDrain, releaseDrain } from "@/lib/selfUpdate/drain";
-import { runClaimedRequest, runningCount, advertisedSlots } from "./runner";
+import { runClaimedRequest, runningCount, advertisedSlots, UPDATE_BUSY_DETAIL } from "./runner";
 import { reserveRun, dropRun, readRunLedger, externalRelayFile, updateRelayStore, type PairedRelay } from "./store";
 import { reserveChainConversation, releaseConversation } from "./conversations";
 import { capacityWaiters, declineHeldRelayRequests } from "./hold";
@@ -42,6 +42,14 @@ function blocker(relay: PairedRelay, id: string) {
   return { requestId: id, leaseId: "fixture-lease", relayId: relay.id, targetId: "target_1", childPid: null, childIdentity: null,
     ownerPid: process.pid, ownerIdentity: procBackend.processIdentity(process.pid), runDir: root, startedAt: new Date().toISOString() };
 }
+// The independent lease worker sends changed progress on its next heartbeat.
+async function waitForHold(predicate: () => boolean) {
+  const until = performance.now() + 7000;
+  while (!predicate() && performance.now() < until) await Bun.sleep(10);
+  expect(predicate()).toBe(true);
+}
+const frequentBeats = { ...contextRequest.liveness, heartbeat_interval_s: 2 };
+
 test("two owner chains in one chat run together; a reply waits for only its chain", async () => {
   setRelaySwitch("chain_conversations", true);
   let queued = false, queuedBot = false;
@@ -55,7 +63,7 @@ test("two owner chains in one chat run together; a reply waits for only its chai
   updateRelayStore(store => ({ ...store, relays: [relay] }));
   let launches = 0, sends = 0; const observed = new Set<string>();
   let release!: () => void; const gate = new Promise<void>(r => { release = r; });
-  const make = (id: string, parent: string | null) => ({ ...claim(id, 20000), input: { ...claim(id).input,
+  const make = (id: string, parent: string | null) => ({ ...claim(id, 30000), liveness: frequentBeats, input: { ...claim(id).input,
     requester: { ...contextRequest.input.requester, is_owner: true }, respond_to: id,
     conversation: [{ ...contextRequest.input.conversation[0]!, id, reply_to: parent }] } });
   const ports: import("./ownerRun").OwnerRunPorts = {
@@ -64,33 +72,32 @@ test("two owner chains in one chat run together; a reply waits for only its chai
     observe: async turn => { observed.add(turn.conversationId!); await gate; return { state: "ended", finalText: relayReply("Done") }; },
     stop: async () => {}, pollMs: 1,
   };
-  const wait = async (predicate: () => boolean) => { const until = Date.now() + 5000; while (!predicate() && Date.now() < until) await Bun.sleep(10); expect(predicate()).toBe(true); };
   const pending: Promise<unknown>[] = [];
   try {
     pending.push(runClaimedRequest(relay, make("root-a", null), undefined, { ownerPorts: ports }));
-    await wait(() => observed.size === 1);
+    await waitForHold(() => observed.size === 1);
     pending.push(runClaimedRequest(relay, make("root-b", null), undefined, { ownerPorts: ports }));
-    await wait(() => observed.size === 2);
+    await waitForHold(() => observed.size === 2);
     expect(launches).toBe(2); expect(runningCount(relay.id, "target_1")).toBe(2);
     const reply = make("reply-a", "bot-a");
     const bot = { ...reply.input.conversation[0]!, id: "bot-a", author: { key: "fixture-bot", name: "Assistant", self: true }, reply_to: "root-a" };
     reply.input.conversation.unshift(make("root-a", null).input.conversation[0]!, bot as never);
     pending.push(runClaimedRequest(relay, reply, undefined, { ownerPorts: ports }));
     // The reply cannot reserve a third conversation while its parent is live.
-    await wait(() => queued);
+    await waitForHold(() => queued);
     expect(launches).toBe(2); expect(sends).toBe(0);
     // This window lost the ancestor. Learning the bot anchor while the first
     // reply is held must already be durable, before either turn can resume.
     const truncated = make("reply-bot", "bot-a");
     truncated.input.conversation.unshift({ ...bot, reply_to: null } as never);
     pending.push(runClaimedRequest(relay, truncated, undefined, { ownerPorts: ports }));
-    await wait(() => queuedBot || launches > 2);
+    await waitForHold(() => queuedBot || launches > 2);
     expect(launches).toBe(2); expect(queuedBot).toBe(true);
     release();
     for (const result of await Promise.all(pending)) expect(result).toMatchObject({ outcome: "answered" });
     expect(launches).toBe(2); expect(sends).toBe(2);
-  } finally { release(); await Promise.allSettled(pending); await server.close(); }
-}, 15000);
+  } finally { release(); await Promise.allSettled(pending); setRelaySwitch("chain_conversations", false); await server.close(); }
+}, 25000);
 
 for (const cause of ["drain", "capacity", "chat"] as const) for (const release of [true, false])
   test(`${cause} hold acknowledges, queues, then ${release ? "serves" : "declines busy at the bound"} without taking execution capacity`, async () => {
@@ -102,7 +109,7 @@ for (const cause of ["drain", "capacity", "chat"] as const) for (const release o
       return { body: { status: "ok" } };
     });
     const relay = paired(`${server.origin}/v1`); if (cause === "chat") relay.targets[0]!.concurrency = 2;
-    const held = { ...claim(`${cause}-${release}`, release ? 15000 : 14000), liveness: { ...contextRequest.liveness, heartbeat_interval_s: cause === "drain" && release ? 2 : 10 } };
+    const held = { ...claim(`${cause}-${release}`, release ? 20000 : 18000), liveness: frequentBeats };
     setRelaySwitch("chain_conversations", cause === "chat");
     let conversationId: string | undefined;
     const clear = () => { releaseDrain(drainFile(), "hold-test"); if (conversationId) releaseConversation(conversationId); dropRun("blocker"); };
@@ -111,18 +118,17 @@ for (const cause of ["drain", "capacity", "chat"] as const) for (const release o
     const start = performance.now();
     const pending = runClaimedRequest(relay, held, undefined, { command });
     try {
-      await Bun.sleep(3300);
+      await waitForHold(() => beats.some(b => b.progress?.label === "queued"));
       expect(completions).toEqual([]);
       expect(beats[0]?.progress?.label).toBe("accepted");
-      expect(beats.some(b => b.progress?.label === "queued")).toBe(true);
       expect(readRunLedger().runs.filter(r => r.requestId === held.request_id)).toEqual([]);
       expect(runningCount(relay.id, "target_1")).toBe(0);
       expect(await runClaimedRequest(relay, held, undefined, { command })).toBeNull();
       if (release) clear();
       const result = await pending;
       if (release) expect(result).toMatchObject({ outcome: "answered", answer: { text: "Done" } });
-      else { expect(result).toMatchObject({ outcome: "declined", reason: "busy", detail: cause === "chat" ? "chat busy" : null });
-        expect(performance.now() - start).toBeGreaterThanOrEqual(3900); expect(performance.now() - start).toBeLessThan(5000); }
+      else { expect(result).toMatchObject({ outcome: "declined", reason: "busy", detail: cause === "chat" ? "chat busy" : cause === "drain" ? UPDATE_BUSY_DETAIL : null });
+        expect(performance.now() - start).toBeGreaterThanOrEqual(7900); expect(performance.now() - start).toBeLessThan(9000); }
       expect(completions).toHaveLength(1);
       expect(readRunLedger().runs.length).toBeLessThanOrEqual(relay.targets[0]!.concurrency);
     } finally { clear(); await pending; setRelaySwitch("chain_conversations", false); await server.close(); }
@@ -156,9 +162,10 @@ fs.rmSync(${JSON.stringify(path.join(live, id))});await Bun.write(a[a.indexOf('-
     pending.push(runClaimedRequest(relay, claim("order-a", 60000), undefined, { command: controlled("a") }));
     await waitOrder("a\n");
     pending.push(runClaimedRequest(relay, claim("order-b", 60000), undefined, { command: controlled("b") }));
-    await Bun.sleep(100);
+    await waitForHold(() => capacityWaiters(relay.id, "target_1") === 1);
     pending.push(runClaimedRequest(relay, claim("order-c", 60000), undefined, { command: controlled("c") }));
-    await Bun.sleep(100); fs.writeFileSync(releaseFiles[0]!, "go");
+    await waitForHold(() => capacityWaiters(relay.id, "target_1") === 2);
+    fs.writeFileSync(releaseFiles[0]!, "go");
     await pending[0]; expect(advertisedSlots(relay)).toEqual([{ target_id: "target_1", free: 0 }]);
     await waitOrder("b\n"); fs.writeFileSync(releaseFiles[1]!, "go"); await pending[1];
     await waitOrder("c\n"); fs.writeFileSync(releaseFiles[2]!, "go"); await pending[2];
@@ -187,7 +194,6 @@ for (const stallSeconds of [14, 10]) test(`shrinking stall window ${stallSeconds
   let completions = 0;
   const server = await startTestRelay(req => {
     if (req.url?.endsWith("/heartbeat")) {
-      now += 11000;
       return { status: 503, body: { error: { code: "unavailable" } } };
     }
     completions++;
@@ -195,13 +201,17 @@ for (const stallSeconds of [14, 10]) test(`shrinking stall window ${stallSeconds
   });
   const relay = paired(`${server.origin}/v1`);
   reserveRun(blocker(relay, "stall-blocker"));
+  const pending = runClaimedRequest(relay, { ...claim(`stall-${stallSeconds}`),
+    liveness: { ...contextRequest.liveness, stall_window_s: stallSeconds } }, undefined, { command });
   try {
-    const result = await runClaimedRequest(relay, { ...claim(`stall-${stallSeconds}`),
-      liveness: { ...contextRequest.liveness, stall_window_s: stallSeconds } }, undefined, { command });
+    // Advance a held lease after the worker reports the failed initial beat.
+    await waitForHold(() => capacityWaiters(relay.id, "target_1") === 1);
+    now += 11000;
+    const result = await pending;
     if (stallSeconds === 10) { expect(result).toBeNull(); expect(completions).toBe(0); }
     else { expect(result).toMatchObject({ outcome: "declined", reason: "busy" }); expect(completions).toBe(1); }
     expect(runningCount(relay.id, "target_1")).toBe(0);
-  } finally { dropRun("stall-blocker"); clock.mockRestore(); await server.close(); }
+  } finally { dropRun("stall-blocker"); clock.mockRestore(); await pending; await server.close(); }
 });
 
 for (const outcome of ["no_capacity", "member_limit"] as const) test(`${outcome} is explicit before a drain hold and after capacity returns`, async () => {
@@ -254,7 +264,7 @@ test("acknowledgements, lock waits, reentry after a drain and completion failure
   }) as typeof previous;
   reserveRun(blocker(relay, "nonrenew-blocker"));
   const start = performance.now();
-  const pending = runClaimedRequest(relay, claim("nonrenew", 15000), undefined, { command });
+  const pending = runClaimedRequest(relay, { ...claim("nonrenew", 15000), liveness: frequentBeats }, undefined, { command });
   let unlock: ReturnType<typeof setTimeout> | undefined;
   const lock = `${externalRelayFile("runs")}.lock`;
   try {

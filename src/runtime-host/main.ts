@@ -190,6 +190,15 @@ await acquireRuntimeHostFence({
   report: (line) => console.error(line),
 });
 startup.record("fence-acquired");
+/* While no Viewer claims external relay requests (a release succession, a
+   Viewer restart), this host claims them and declines each one busy with the
+   reason, so none waits out the relay service's window in silence
+   (docs/design/relay-request-deadline.md §4.5). It runs beside everything
+   below and can never stop this host: it catches its own failures. */
+const relayStandby = new AbortController();
+void import("@/lib/externalRelay/standby")
+  .then(standby => standby.startRelayStandby(relayStandby))
+  .catch(error => console.error("[relay standby] unavailable", error instanceof Error ? error.name : "unknown"));
 // Capture this container's identity independently of the shared release target.
 const bootGeneration = currentRuntimeHostGeneration();
 const { performanceProcess } = await import("@/lib/performanceSpans");
@@ -388,6 +397,7 @@ const journalMaintenanceTimer = journal.isWritable() ? setInterval(() => {
 }, JOURNAL_MAINTENANCE_INTERVAL_MS) : null;
 
 function stop(): void {
+  relayStandby.abort();
   if (legacyTimer) clearInterval(legacyTimer);
   if (receiptSweepTimer) clearInterval(receiptSweepTimer);
   if (journalMaintenanceTimer) clearInterval(journalMaintenanceTimer);
@@ -432,6 +442,7 @@ let handoffStarted = false;
 function handOffToStagedSuccessor(context: { deploymentId: string; revision: string; successor: { image: string } }): void {
   if (handoffStarted) return;
   handoffStarted = true;
+  relayStandby.abort();
   console.error(`[runtime host] deployment ${context.deploymentId} staged successor ${context.successor.image} (${context.revision}); handing off this generation`);
   if (legacyTimer) clearInterval(legacyTimer);
   if (receiptSweepTimer) clearInterval(receiptSweepTimer);
