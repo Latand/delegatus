@@ -2466,8 +2466,14 @@ export async function structuredStartupSignals(
     let read = witness && (witness.generation !== null || client.readSession)
       ? await readCheckpointedStartupRuntime(client, selectedIds, witness, checkpoint, options?.onProgress) : undefined;
     if (read === null) continue;
-    const effects = await readStartupRuntimeEffects(client, witness, checkpoint);
-    const operations = await startupOperations(client, witness, checkpoint);
+    // Delivery can advance the queue on every session scan. Adoption rechecks
+    // session stamps per candidate, so only the host generation must still
+    // match when we sample the queue for the effects and receipt pages.
+    const queueWitness = options?.adoption && read && witness?.generation != null
+      ? await startupRuntimeWitness(client) : witness;
+    if (queueWitness?.generation !== witness?.generation) continue;
+    const effects = await readStartupRuntimeEffects(client, queueWitness, checkpoint);
+    const operations = await startupOperations(client, queueWitness, checkpoint);
     if (!operations) continue;
     const { pendingOperations, predecessorOperations } = operations;
     const workConversationIds = new Set(effects.pending);
@@ -2481,8 +2487,8 @@ export async function structuredStartupSignals(
     // Only now is the selection complete. The first read on a retry
     // must keep sessions found through pending work on the previous pass.
     pruneStartupSessions(checkpoint, ids);
-    if (read && witness && workIds.length) {
-      read = await readCheckpointedStartupRuntime(client, ids, witness, checkpoint, options?.onProgress);
+    if (read && queueWitness && workIds.length) {
+      read = await readCheckpointedStartupRuntime(client, ids, queueWitness, checkpoint, options?.onProgress);
       if (read === null) continue;
     }
     const runtime = read ?? await readStartupRuntime(client, ids);
@@ -2496,7 +2502,7 @@ export async function structuredStartupSignals(
       return proof === undefined || (proof !== null && proof.changes.every(change => change.collection === "memberships"));
     };
     const evidenceIsCurrent = async () =>
-      (!witness || await startupRuntimeReadIsCurrent(client, witness, read?.stamps ?? new Map(), true))
+      (!queueWitness || await startupRuntimeReadIsCurrent(client, queueWitness, read?.stamps ?? new Map(), true))
         && (predecessorOperations === null || startupPendingOperationSetDigest(readStartupPendingOperationSet()) === predecessorOperations)
         && identitiesCurrent();
     // Adoption validates at candidate selection below. Requiring a quiet
@@ -2506,23 +2512,23 @@ export async function structuredStartupSignals(
     const canonical = (id: string) => resolveConversationAlias(selected, id as ViewerConversationId);
     const changedForAdoption = async (candidates: ReadonlySet<string>) => {
       const changed = new Set<string>();
-      if (!witness || !read || witness.generation === null) {
+      if (!queueWitness || !read || queueWitness.generation === null) {
         if (!await evidenceIsCurrent()) return new Set(candidates);
         return changed;
       }
       const keys = [...read.stamps.keys()].filter(id => candidates.has(canonical(id)));
-      let latest = witness;
+      let latest = queueWitness;
       for (let offset = 0; offset < Math.max(1, keys.length); offset += STARTUP_SESSION_VERSION_BATCH) {
         const batch = keys.slice(offset, offset + STARTUP_SESSION_VERSION_BATCH);
         const page = await client.startupSessionEvidence!(batch, startupRuntimeReadOptions());
         assertStartupReadActive();
-        if (!page || page.generation !== witness.generation) return new Set(candidates);
+        if (!page || page.generation !== queueWitness.generation) return new Set(candidates);
         latest = page;
         for (const [index, id] of batch.entries()) {
           if (read.stamps.get(id) !== page.sessions[index]) changed.add(canonical(id));
         }
       }
-      if (latest.effectsVersion !== witness.effectsVersion || predecessorOperations !== null) {
+      if (latest.effectsVersion !== queueWitness.effectsVersion || predecessorOperations !== null) {
         const currentEffects = await readStartupRuntimeEffects(client, latest, checkpoint);
         const current = await startupOperations(client, latest, checkpoint);
         if (!current) return new Set([...candidates, ...[...read.stamps.keys()].map(canonical)]);
@@ -2549,7 +2555,7 @@ export async function structuredStartupSignals(
       pendingOperationConversationIds,
       pendingCodexContinuationConversationIds: new Set([...effects.continuations].map(canonical)),
       admittedMessages,
-      ...(witness ? { evidenceIsCurrent, changedForAdoption } : {}),
+      ...(queueWitness ? { evidenceIsCurrent, changedForAdoption } : {}),
     };
   }
 }
