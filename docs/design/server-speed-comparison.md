@@ -61,9 +61,9 @@ The shared runner load changed during development. Both revisions were dispatche
 | #5211 | 2228.459, 1896.742, 1597.659 | 2191074, 2180209, 2169793 | 977500160, 566082560, 809564160 |
 | #5466 | 2961.628, 3077.655, 3058.969 | 717918466, 717919899, 717919635 | 4236288, 4241408, 4245504 |
 
-## Branch
+## Branch before review
 
-Measured at `a04a455530` with startup renewed at `07b1b14fdc`. The remaining changes after that set of measurements affect only tests and documentation. Each median is within the main median plus its three-run range or faster, against both the original and the paired main samples. The cold membership read varied within this margin. No speedup is claimed for it or for the already keyed general settings read.
+Measured at `a04a455530` with startup renewed at `07b1b14fdc`. The post-review measurements below supersede these rows for #4766, #5211 and #5466. Each median is within the main median plus its three-run range or faster, against both the original and the paired main samples. The cold membership read varied within this margin. No speedup is claimed for it or for the already keyed general settings read.
 
 | Path | Wall ms | Read B | JS allocation B (est.) |
 |---|---|---|---|
@@ -80,7 +80,7 @@ Measured at `a04a455530` with startup renewed at `07b1b14fdc`. The remaining cha
 
 ## Startup variation and recovery
 
-Two earlier pairs at the same final code revision ran with longer wall times. The first pair used the same timing probe, the second recorded the additional identity digest described above. All rows show three runs. Compared to the first pre-port main sample, the 01:14 branch median exceeded its range. Main in that window slowed to 4,911 ms from 3,414 ms. Compare contemporaneous runs for the effect of selection. Each pair saved about 158 MB of reads and reduced median time.
+Two earlier pairs at the same pre-review code revision ran with longer wall times. The first pair used the same timing probe, the second recorded the additional identity digest described above. All rows show three runs. Compared to the first pre-port main sample, the 01:14 branch median exceeded its range. Main in that window slowed to 4,911 ms from 3,414 ms. Compare contemporaneous runs for the effect of selection. Each pair saved about 158 MB of reads and reduced median time.
 
 | UTC start and revision | Wall ms | Read B | JS allocation B (est.) |
 |---|---|---|---|
@@ -90,3 +90,29 @@ Two earlier pairs at the same final code revision ran with longer wall times. Th
 | 01:15:33 branch | 5960.482, 4686.35, 4581.579 | 1053535654, 1053514730, 1053522858 | 1782993920, 1715011584, 1661002752 |
 
 The archived-host fixture in `src/lib/runtime/startupHostCensus.replay.test.ts` also produced the same recovery digest, 22 membership rows, 21 runtime reads and eight appends on each revision. The additional validation has a cost on that fixture. Its entry payload reads went from 287 to 355.
+
+## After the startup, sharing and backup repairs
+
+On 29 December 2026 from 06:47:49 to 06:50:58 UTC, each affected path ran three times on
+`d6f4665a5a` followed by three times on `cb8b1f8a18`. These jobs used the same generated
+state size, runtime, test server and counters described above. The startup probe included
+the eligible-host comparison. Compare each pair within this window because server load varies.
+
+| Path and revision | Wall ms | Read B | JS allocation B (est.) |
+|---|---|---|---|
+| #4766 main | 3172.706, 3130.315, 3296.12 | 1210993805, 1210993166, 1211004992 | 1713027072, 1699181568, 1606335488 |
+| #4766 revised | 2843.56, 2833.384, 2846.542 | 1053345655, 1053354384, 1053348244 | 1537195008, 1564260352, 1589299200 |
+| #5211 main | 1158.521, 1097.706, 1121.229 | 2153158, 2151040, 2151945 | 530868224, 596147200, 545487872 |
+| #5211 revised | 187.278, 195.8, 186.934 | 11742, 11986, 11793 | 124654592, 243438592, 133882880 |
+| #5466 main | 2884.386, 2890.705, 2894.603 | 717917422, 717917553, 717917682 | 4226048, 4224000, 4228096 |
+| #5466 revised | 0.873, 0.893, 0.866 | 331, 331, 331 | 32768, 32768, 32768 |
+
+Both installations retained the same shared task and status. Eligible hosts and recovered
+sessions matched across all six startup runs. The separate archived-host replay also returned
+the same digest, 22 membership rows, 21 runtime reads and eight appends. Its entry payload reads
+rose from 287 on main to 375 with the extra identity validation.
+
+The backup probe renewed the external success marker. Both large stores skipped the scheduled
+copy in all three revised runs. The staggered restart test in `src/lib/state/durability.test.ts`
+also checks the fallback when the external job fails to renew and a receipts backup occupies
+the worker just before the 43-minute threshold.
