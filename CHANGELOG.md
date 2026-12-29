@@ -21,11 +21,10 @@ compatibility raises the major version.
 - **A stage in Claude Cloud or Codex Cloud opens as a conversation,** on the
   same timeline as a local agent. It is read-only. Claude stages submitted
   before this version cannot be read this way ([#5552]).
-- **Cloud work is counted.** A column's header names the cards working on this
-  machine and those in the cloud, and a task leaves the Inbox when its cloud
-  stage starts. Activity counts the tokens of Claude Cloud stages and shows a
-  separate estimate of Codex use outside this machine ([#5498], [#5501],
-  [#5550]).
+- **Cloud work is counted.** A task leaves the Inbox when its cloud stage starts,
+  and the timeline counts it as working while the stage runs. Activity counts the
+  tokens of Claude Cloud stages and shows a separate estimate of Codex use
+  outside this machine ([#5498], [#5501], [#5550]).
 - **Codex Cloud environments are set up for more projects.** The generated setup
   installs Rust and Python in the versions the repository names, the system
   packages listed in `.delegatus/apt-packages`, and the dependencies of lockfiles
@@ -110,9 +109,9 @@ compatibility raises the major version.
   0.180.0 lets its own automatic reviewer answer. Delegatus now names you as
   the reviewer, unless the account's Codex config names another one. A
   project's own Codex config no longer changes who answers ([#5562]).
-- **A person's message shows who wrote it and when again.** The name and the
-  time stand above every message, on the desktop and the phone, and a picture
-  sent without words has them too ([#5565]).
+- **A person's message shows who wrote it and when again.** In a team the
+  sender's name stands above the message, and the time follows its text, on the
+  desktop and the phone. A picture sent without words has them too ([#5565]).
 - **Pause stops the agent.** Pausing a pipeline ends the stage's agent and the
   processes it started. Closing it no longer leaves detached processes running
   ([#5333], [#5577]).
