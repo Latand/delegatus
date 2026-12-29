@@ -225,6 +225,30 @@ test.each(["failed", "unconfirmed"] as const)("a %s stop keeps the original laun
   } finally { setAgentRegistryForTests(null); await f.host.end(); }
 });
 
+test("retry-stage alone replaces the unanswered launch once the original host is proven gone", async () => {
+  const f = await silentLaunch();
+  try {
+    const stop = f.h.ports.stopStageAgent;
+    const launchId = f.attempt().launchId!;
+    f.h.ports.stopStageAgent = async () => ({ outcome: "unconfirmed", operationId: null, detail: "termination not confirmed" });
+    f.advance(BUDGET);
+    await f.wake();
+    const lane = loadPipelines()[0]!;
+    expect(lane.stateDetail).toContain("first message remained unanswered; termination was not confirmed");
+    const retry = () => patchPipeline(lane.id, { action: "retry-stage" }, f.h.ports);
+    expect(await retry()).toMatchObject({ status: 409 });
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+    await f.host.end();
+    f.h.ports.stopStageAgent = stop;
+    expect((await retry()).error).toBeUndefined();
+    const attempts = loadPipelines()[0]!.runs[0]!.attempts;
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0]).toMatchObject({ launchId, state: "failed" });
+    expect(attempts[1]!.restartContext?.previousAttempt).toBe(1);
+    expect(f.registry.spawnReceipt(launchId)?.state).toBe("failed");
+  } finally { setAgentRegistryForTests(null); await f.host.end(); }
+});
+
 test("replacement budget survives a fresh controller process", async () => {
   const input = process.env.LLV_SPAWN_RESTART_CASE;
   if (input) {
