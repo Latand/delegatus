@@ -151,7 +151,6 @@ test.each(["different", "missing"])("proactive automatic merge requires evidence
 
 test.each(["assigned", "done"] as const)("retained live lane occupies worker capacity with card status %s", async status => {
   const f = await fixture(`card-capacity-${status}`);
-  setProjectWorkerLimit(f.project, 1, { kind: "operator", via: "fixture" }, null);
   const ordinary = mutateTasks(tasks => {
     const made = createTask(tasks, { project: f.project, text: "Requested filter correction", placement: "unplaced" }, [],
       { id: () => `ordinary-${status}`, now: () => f.at });
@@ -161,6 +160,8 @@ test.each(["assigned", "done"] as const)("retained live lane occupies worker cap
   const made = await createPipelineFromRequest({ task: ordinary.text, repoDir: "/repo", taskIds: [ordinary.id], publication: "internal",
     stages: [{ id: "work", kind: "run", role: { roleId: "builder" }, prompt: "Apply the requested correction", next: null }] }, f.h.ports);
   if (!made.pipeline) throw new Error(made.error);
+  // Lower the limit after both admissions to exercise retained custody at dispatch.
+  setProjectWorkerLimit(f.project, 1, { kind: "operator", via: "fixture" }, null);
   const ordinaryLane = made.pipeline;
   const registry = agentRegistry();
   const begun = beginLegacySpawnFixture(registry, { engine: "codex", cwd: ordinaryLane.worktreeDir, taskIds: [ordinary.id],

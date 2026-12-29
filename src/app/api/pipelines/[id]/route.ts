@@ -19,6 +19,7 @@ import { requestPipelineTick } from "@/lib/pipelines/controllerSignal";
 import { readPipelineCreationReceipt } from "@/lib/pipelines/creationQueue";
 import { getPipeline, patchPipeline, type PipelineCloseReport, type PipelinePatchResult } from "@/lib/pipelines/engine";
 import type { LegacyReviewPreview } from "@/lib/pipelines/legacyReviewDefinition";
+import { stageDecision } from "@/lib/pipelines/decisionRevision";
 import { loadPipelines, pipelineRevision } from "@/lib/pipelines/store";
 import { loadTasks } from "@/lib/tasks/store";
 import { graphDigest, stageDigests } from "@/lib/pipelines/stageDigest";
@@ -42,6 +43,7 @@ type PipelineApiError = ApiError & {
     | "WORK_LINK_INVALID" | "WORK_LINK_AUTO" | "WORK_LINK_LIMIT" | "orchestrator_seat_revoked" | "orchestrator_seat_authority_unavailable" | "TASK_RUNS_ELSEWHERE" | "STAGE_KIND_RETIRED" | "PIPELINE_ARCHIVED";
   /** With ENGINE_NOT_CONNECTED: the stage, role and engine (#1876). */
   details?: EngineNotConnectedDetails;
+  currentDecision?: PipelinePatchResult["currentDecision"];
   /** #1766: set when the registry lock refused before the action was admitted,
       so the identical request may be repeated. */
   retryable?: true;
@@ -78,7 +80,7 @@ function pipelineCallerProven(req: NextRequest) {
 async function workspaceGET(
   req: NextRequest,
   ctx: { params: Promise<{ id: string }> },
-): Promise<NextResponse<{ ok: true; pipeline: Pipeline; publicationRetryChallenge?: string; revision: string; stageDigests: Record<string, string>; graphDigest: string } | ApiError>> {
+): Promise<NextResponse<{ ok: true; pipeline: Pipeline; publicationRetryChallenge?: string; revision: string; decisionRevision?: string; stageDigests: Record<string, string>; graphDigest: string } | ApiError>> {
   const { id } = await ctx.params;
   try {
     let pipeline = getPipeline(id);
@@ -108,7 +110,7 @@ async function workspaceGET(
       assertWorkspaceProject(req, project);
       return admission.actor;
     }, retrySha);
-    return NextResponse.json({ ok: true, pipeline: publicProvisioningPipeline(pipeline), publicationRetryChallenge, ...(warnings.length ? { briefWarnings: warnings } : {}), revision: pipelineRevision(pipeline), stageDigests: stageDigests(pipeline.stages), graphDigest: graphDigest(pipeline.stages) });
+    return NextResponse.json({ ok: true, pipeline: publicProvisioningPipeline(pipeline), publicationRetryChallenge, ...(warnings.length ? { briefWarnings: warnings } : {}), revision: pipelineRevision(pipeline), decisionRevision: stageDecision(pipeline)?.decisionRevision, stageDigests: stageDigests(pipeline.stages), graphDigest: graphDigest(pipeline.stages) });
   } catch (error) {
     if (error instanceof WorkspaceRefusal) throw error;
     return NextResponse.json({ error: error instanceof Error ? error.message : "pipeline registry unreadable" }, { status: 500 });
@@ -172,6 +174,7 @@ async function workspacePATCH(
       /* A malformed guard names its field without a code: each travels on its own. */
       ...(result.code ? { code: result.code } : {}),
       ...(result.field ? { field: result.field } : {}),
+      ...(result.currentDecision ? { currentDecision: result.currentDecision } : {}),
       ...(result.path ? { path: result.path } : {}),
       ...(result.details ? { details: result.details } : {}),
       /* #1026: a draft stage edit runs the same batched stage validation the

@@ -226,3 +226,22 @@ test("an accepted answer says it waits for its stage, then that the stage is sta
   await act(async () => root!.render(<LaneAnswerDeliveryLine pipeline={answered("running")} nameOf={() => "Збирач"} />));
   expect($("[data-lane-answer-delivery]")).toBeNull();
 });
+
+test("the form uses the guard for the displayed question", async () => {
+  const decisionRevision = "d".repeat(64);
+  const port = ports([{ ...read(parked()), decisionRevision }], []);
+  await mount(port);
+  await type("Yes");
+  await press("[data-lane-question-send]");
+  expect(port.patches[0]?.expectedRevision).toBe(decisionRevision);
+});
+
+test("a replacement question on the same attempt cannot receive the displayed question's answer", async () => {
+  const changed = parked();
+  changed.runs[0]!.attempts[0]!.report!.summary = "Wait for the certificate?";
+  const port = ports([read(changed)], []);
+  await mount(port);
+  await type("Yes");
+  expect(sendButton().disabled).toBe(true);
+  expect(port.patches).toEqual([]);
+});

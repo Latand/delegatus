@@ -255,6 +255,7 @@ import { queuedPipelineCreationMessage, queuedPipelineCreationStatus } from "@/l
 import type { TaskPipelineReadModel } from "@/lib/pipelines/taskBinding";
 import { PIPELINE_LIST_DEFAULT_LIMIT, pipelineCompactRow, pipelineListRow } from "@/lib/pipelines/listProjection";
 import { graphDigest, stageDigests } from "@/lib/pipelines/stageDigest";
+import { stageDecision } from "@/lib/pipelines/decisionRevision";
 import { loadPipelinesForList, pipelineSelectionSource, pipelineDeliveryLookup, pipelineRevision } from "@/lib/pipelines/store";
 import { withMergeHoldDetail, type CreatePipelineRequest, type PatchPipelineRequest, type Pipeline, type PipelineAction, type PipelineCloseReport, type PipelineMergeState } from "@/lib/pipelines/types";
 import type { PauseResumeActor } from "@/lib/pauseResumeActor";
@@ -3230,8 +3231,9 @@ async function pipelineAction(args: McpToolArgs, dependencies: ViewerMcpDomainDe
     if (action === "set-merge-hold") throw new McpToolRefusal(message, { status: result.status, retryable: false });
     if (action === "publish" || action === "takeover" || action === "set-delivery-remote") throw new McpToolRefusal(message, { code: "delivery_refused", status: result.status });
     if (action === "attach-link" || action === "detach-link") throw new McpToolRefusal(message, { code: result.code ?? "WORK_LINK_INVALID", field: "link", status: result.status });
-    /* A stale guard names what moved, so the caller re-reads before retrying. */
-    if (result.code === "STAGE_CHANGED") throw new McpToolRefusal(message, { code: result.code, field: result.field, status: result.status, retryable: false });
+    /* Decision conflicts carry the same redacted text as a fresh read. */
+    if (result.code === "STAGE_CHANGED") throw new McpToolRefusal(message, { code: result.code, field: result.field, status: result.status, retryable: false,
+      ...(result.currentDecision ? { currentDecision: redactPayload(projectReadText(result.currentDecision, context ?? {})) } : {}) });
     throw result.close ? new McpToolRefusal(message, { close: result.close }) : new Error(message);
   }
   if (PIPELINE_CONTROLLER_ACTIONS.has(action)) requestPipelineTick();
@@ -7243,7 +7245,8 @@ async function getPipeline(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
   /* Stage conclusions and graph guards stay reachable without retained bodies. */
   const stageId = text(args.stageId);
   const retrySha = typeof args.publicationRetrySha === "string" ? args.publicationRetrySha : undefined;
-  const retry = retryChallengeFields(pipeline, dependencies, retrySha);
+  const decisionRevision = stageDecision(pipeline)?.decisionRevision;
+  const retry = { ...retryChallengeFields(pipeline, dependencies, retrySha), ...(decisionRevision ? { decisionRevision } : {}) };
   if (stageId) {
     const attempt = typeof args.attempt === "number" ? args.attempt : undefined;
     return redactPayload({ ...pipelineStageRead(projectReadText(pipeline, context), stageId, attempt), ...retry, task: pipeline.task, revision: recordRevision(pipeline) });
@@ -10599,7 +10602,9 @@ export function viewerMcpBindings(
           : domainDependencies.getPipelines?.().pipelines.find((item) => item.id === id);
         if (!pipeline) return args;
         const accepted = pipeline.decisionAnswers?.find((entry) => entry.clientRequestId === args.clientRequestId);
-        const retained = accepted?.expectedRevision ?? pipelineRevision(pipeline);
+        const decision = !accepted && stageDecision(pipeline);
+        const retained = accepted?.expectedRevision ?? (decision && decision.decisionRevision.startsWith(args.expectedRevision.toLowerCase())
+          ? decision.decisionRevision : pipelineRevision(pipeline));
         if (!/^[a-f0-9]{7,64}$/i.test(args.expectedRevision) || !retained.toLowerCase().startsWith(args.expectedRevision.toLowerCase())) return args;
         return { ...args, expectedRevision: retained };
       }, authorizeReceipt: (args: McpToolArgs, context?: McpToolCallContext) => {

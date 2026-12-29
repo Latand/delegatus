@@ -1444,6 +1444,8 @@ export type Pipeline = {
       identical prompt. */
   cursor: { repeatReason?: import("./accounting").RepeatReason; admittedAt?: string; stageId: string; state: PipelineCursorState; input: string | null; activatedBy: PipelineEdgeActivation | null; launchedBy?: PipelineHandLaunch } | null;
   state: PipelineState;
+  /** A capacity pause restores the accepted work automatically when a worker is free. */
+  workerWait?: { detail: string | null };
   pausedState: Exclude<PipelineState, "paused" | "draft"> | null;
   /** When the pipeline was last paused, and when it was last resumed. Durable
       because they are the only record a pause/resume transition leaves: the

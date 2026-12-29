@@ -10,7 +10,7 @@ import type { FileEntry } from "@/lib/types";
 process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "llv-decision-continuation-"));
 const { createPipelineFromRequest, reportStageCompletion, tickPipelines, patchPipeline } = await import("./engine");
 const { registerPipelineTick } = await import("./controllerSignal");
-const { loadPipelines, savePipelines, pipelineRevision } = await import("./store");
+const { loadPipelines, savePipelines, pipelineRevision, pipelineIdentity } = await import("./store");
 const { viewerMcpBindings } = await import("@/lib/mcp/bindings");
 const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
 const { clearStoredSeatRecord } = await import("@/lib/orchestrator/seatStoreFixture");
@@ -347,7 +347,8 @@ test("concurrent answers admit one winner under the same revision", async () => 
     patchPipeline(h.id, { ...h.request, clientRequestId: "other-answer", answer: "Use HTML." }, h.ports, manager),
   ]);
   expect(replies.filter((reply) => reply.pipeline)).toHaveLength(1);
-  expect(replies.filter((reply) => reply.status === 409)).toHaveLength(1);
+  expect(replies.find(reply => reply.status === 409)).toMatchObject({ code: "STAGE_CHANGED",
+    currentDecision: { state: "running", stageId: "build", attempt: 2, answered: true, revision: pipelineRevision(current()) } });
   expect(attemptsOf("build")).toHaveLength(2);
   expect(current().decisionAnswers).toHaveLength(1);
 });
@@ -564,3 +565,121 @@ test("the board reads the engine's question, the operator answers it while the s
     clearStoredSeatRecord();
   }
 });
+
+function decisionService(h: Awaited<ReturnType<typeof parked>>) {
+  const dependencies: Partial<ViewerMcpDomainDependencies> = {
+    readPipelineRecord: () => current(),
+    patchPipeline: (id, req, _ports, actor) => patchPipeline(id, req, h.ports, actor),
+    callerAttribution: () => ({ kind: "manager", conversationId: manager.conversationId, role: "orchestrator" }),
+  };
+  return createMcpToolService(viewerMcpBindings(undefined, undefined, dependencies as ViewerMcpDomainDependencies),
+    new FileMcpReceiptStore(path.join(process.env.LLV_STATE_DIR!, `decision-${h.id}.json`)));
+}
+
+test("all decision reads survive controller bookkeeping and replay the winning answer", async () => {
+  const h = await parked();
+  const service = decisionService(h);
+  const read = async (extra = {}) => {
+    const result = await service.callTool("get_pipeline", { pipelineId: h.id, ...extra });
+    if (!result.ok) throw new Error(result.error);
+    return result;
+  };
+  const full = await read({ full: true });
+  const short = await read();
+  const stageRead = await read({ stageId: "build" });
+  const seen = short.decisionRevision ?? short.revision;
+  const snapshot = current();
+  snapshot.stateDetail = "Controller cleanup finished";
+  savePipelines([snapshot]);
+  expect(pipelineRevision(current())).not.toBe(h.request.expectedRevision);
+  const answer = { ...h.request, pipelineId: h.id, expectedRevision: seen };
+  const accepted = await service.callTool("pipeline_action", answer);
+  expect(accepted).toMatchObject({ ok: true });
+  expect(typeof full.decisionRevision).toBe("string");
+  expect(short.decisionRevision).toBe(String(full.decisionRevision).slice(0, 8));
+  expect(stageRead.decisionRevision).toBe(seen);
+  expect(current().decisionAnswers?.[0]?.expectedRevision).toBe(full.decisionRevision as string);
+  expect(await decisionService(h).callTool("pipeline_action", { ...answer, expectedRevision: full.decisionRevision }))
+    .toMatchObject({ ok: true, replayed: true });
+  expect(attemptsOf("build")).toHaveLength(2);
+});
+
+test("replacing the question on the same attempt returns the new question and usable guards", async () => {
+  const h = await parked();
+  const service = decisionService(h);
+  const read = await service.callTool("get_pipeline", { pipelineId: h.id });
+  if (!read.ok) throw new Error(read.error);
+  const replacement = current();
+  const attempt = replacement.runs[0]!.attempts[0]!;
+  attempt.output = attempt.report!.summary = "Which language?";
+  savePipelines([replacement]);
+  const before = current();
+  const args = { ...h.request, pipelineId: h.id, expectedRevision: read.decisionRevision ?? read.revision };
+  const stale = await service.callTool("pipeline_action", args);
+  expect(stale).toMatchObject({ ok: false, code: "STAGE_CHANGED", details: { currentDecision: {
+    state: "needs_decision", stageId: "build", attempt: 1, question: "Which language?", decisionRevision: expect.any(String),
+  } } });
+  expect(current()).toEqual(before);
+  if (stale.ok) throw new Error("replacement was answered");
+  const updated = stale.details?.currentDecision as { decisionRevision: string };
+  expect(updated.decisionRevision).not.toBe(args.expectedRevision);
+  expect(await service.callTool("pipeline_action", { ...args, clientRequestId: "language", answer: "English", expectedRevision: updated.decisionRevision }))
+    .toMatchObject({ ok: true });
+});
+
+const actions = ["resolve-decision", "resume", "retry-stage", "create"] as const;
+for (const [index, first] of actions.entries()) for (const second of actions.slice(index + 1)) {
+  test(`${first} and ${second} share the last worker and the waiting lane starts on release`, async () => {
+    const { setProjectWorkerLimit } = await import("@/lib/operator/workerLimit");
+    const { projectWorkerCounts } = await import("@/lib/orchestrator/workerCount");
+    const h = await parked();
+    const template = current();
+    const contenders = [first, second];
+    const lanes = contenders.filter(action => action !== "create").map(action => {
+      const row = structuredClone(template);
+      row.id = `lane-${action}`;
+      Object.assign(row, pipelineIdentity(row.id, row.task, row.repoDir));
+      delete row.delivery;
+      if (action === "resume") {
+        row.runs[0]!.attempts = [];
+        row.cursor!.state = "pending";
+        row.state = "paused";
+        row.pausedState = "running";
+      }
+      return row;
+    });
+    savePipelines(lanes);
+    const limit = (value: number | null) => setProjectWorkerLimit(template.project, value, { kind: "operator", via: "fixture" }, null);
+    const count = () => projectWorkerCounts().byProject.get(template.project) ?? 0;
+    const starts: string[] = [];
+    const spawn = h.ports.spawnAgent;
+    h.ports.spawnAgent = async (...args) => {
+      starts.push(args[0].membership.containerId);
+      return spawn(...args);
+    };
+    limit(1);
+    try {
+      const results = await Promise.all(contenders.map(async action => {
+        if (action === "create") return createPipelineFromRequest({ task: "Another job", repoDir: "/repo", publication: "internal",
+          stages: [stage("another", null)] as never, src: "/codex/creator.jsonl" }, h.ports);
+        const row = loadPipelines().find(lane => lane.id === `lane-${action}`)!;
+        return patchPipeline(row.id, action === "resolve-decision" ? { ...h.request, expectedRevision: pipelineRevision(row) } : { action }, h.ports, manager);
+      }));
+      expect(results.map(result => result.error)).toEqual([undefined, undefined]);
+      expect(count()).toBe(1);
+      const drive = async () => {
+        for (let i = 0; i < 4; i++) {
+          await tickPipelines([], h.ports);
+          expect(count()).toBe(1);
+        }
+      };
+      await drive();
+      expect(starts).toHaveLength(1);
+      const waiting = loadPipelines().find(row => row.id !== starts[0])!;
+      expect(waiting.stateDetail).toContain("worker");
+      expect((await patchPipeline(starts[0]!, { action: "pause", reason: "Release worker" }, h.ports, manager)).error).toBeUndefined();
+      await drive();
+      expect(starts).toEqual([starts[0]!, waiting.id]);
+    } finally { limit(null); }
+  });
+}

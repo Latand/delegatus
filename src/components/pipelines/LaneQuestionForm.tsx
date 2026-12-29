@@ -46,7 +46,7 @@ interface HeldAnswer {
   sent?: { requestId: string; answer: string; revision: string };
 }
 const held = new Map<string, HeldAnswer>();
-const questionKey = (question: LaneQuestion) => `${question.pipelineId}\u0000${question.stage.id}\u0000${question.attempt}`;
+const questionKey = (question: LaneQuestion) => `${question.pipelineId}\u0000${question.stage.id}\u0000${question.attempt}\u0000${question.text}`;
 
 export function resetLaneQuestionDraftsForTests(): void {
   held.clear();
@@ -96,11 +96,11 @@ export function LaneQuestionForm({ question, stageName, showText = true, ports =
       if (!current) return;
       if (!answer?.revision) { setRead({ kind: "unread" }); return; }
       const now = laneQuestion(answer.pipeline);
-      if (!now || now.stage.id !== question.stage.id || now.attempt !== question.attempt) { setRead({ kind: "moved" }); return; }
-      setRead({ kind: "ready", revision: answer.revision });
+      if (!now || now.stage.id !== question.stage.id || now.attempt !== question.attempt || now.text !== question.text) { setRead({ kind: "moved" }); return; }
+      setRead({ kind: "ready", revision: answer.decisionRevision ?? answer.revision });
     });
     return () => { current = false; };
-  }, [ports, question.pipelineId, question.stage.id, question.attempt, nonce]);
+  }, [ports, question.pipelineId, question.stage.id, question.attempt, question.text, nonce]);
 
   const edit = (value: string) => {
     setText(value);

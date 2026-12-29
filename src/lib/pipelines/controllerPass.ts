@@ -120,7 +120,7 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
           // A settled paused or needs_decision lane has nothing to observe until a
           // write, a capacity grant or one of its explicit deadlines below wakes
           // it, so only a long backstop re-arms it.
-          const parked = fresh?.state === "paused" || fresh?.state === "needs_decision";
+          const parked = (fresh?.state === "paused" && !fresh.workerWait) || fresh?.state === "needs_decision";
           let due = now + (parked ? PARKED_BACKSTOP_MS : fresh?.state === "running" && fresh.cursor?.state === "pending"
             && isCpuPressureDetail(fresh.stateDetail, "stage start") ? CPU_STAGE_POLL_MS : 30_000);
           const provisionRetry = Date.parse(fresh?.provisioningWait?.retryAfter ?? "");

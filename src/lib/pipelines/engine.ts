@@ -211,6 +211,8 @@ import { conversationRuntime } from "@/lib/agent/conversationRuntime";
 import { normalizeStageOutputPath } from "./stageAccess";
 import { settlePendingStageProvenance, stageProvenanceFence } from "./stageProvenance";
 import { commitAndAdoptStageBranch, observeStageBranchProtection, StageBranchOwnershipChange, stageBranchOwnershipReader, type StageBranchProtection } from "./stageBranch";
+import { admitPipelineWorker, wakePipelineWorker } from "./workerAdmission";
+import { stageDecision } from "./decisionRevision";
 import { graphDigest, stageDigest } from "./stageDigest";
 import { matchesShortId, resolveShortId, shortId } from "@/lib/shortIds";
 import { pipelineStageRuntimeProfile, type PipelineStageRuntimeProfile } from "./stageSandbox";
@@ -17113,6 +17115,7 @@ export async function settlePendingRemoteActions(ports: PipelinePorts = defaultP
           recordHandLaunch(pipeline, action.actor, ports.now());
         }
         if (action.action === "retry-stage" || pipeline.stateDetail === "delivery takeover accepted; remote reconciliation pending") pipeline.stateDetail = null;
+        if (action.action === "retry-stage") admitPipelineWorker(pipeline);
         await persist();
       });
     } finally { clearInterval(watch); releasePublicationFileLock(descriptor); }
@@ -18029,6 +18032,17 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
       let changed = await reconcilePipelineFallbackTasks(pipelines, persist) || closedLaunchesChanged || provisioningChanged;
       await forEachCooperatively(pipelines, pipeline => withViewerOperation("pipelines.controller-lane", async () => {
         if (snapshotDeferrals.has(pipeline.id) || scoped && pipelineControllerJobLanes().includes(pipeline.id)) return;
+        if (pipeline.workerWait && pipeline.state === "paused") {
+          // A peer may have taken the last worker or paused the lane since selection.
+          const admitted = await withDeliveryMutationAsync(tx => {
+            const current = tx.get(pipeline.id);
+            if (!current || !wakePipelineWorker(current)) return false;
+            tx.put(current);
+            return true;
+          }, 2);
+          if (admitted) { changed = true; followUp = true; }
+          return;
+        }
         taskNoteAuthority.set(pipeline, () => assertCurrent(pipeline));
         const lanePorts = controllerSnapshotPorts(controllerPorts, () => assertCurrent(pipeline));
         watchHeldCloudTask(pipeline, ports, phaseDone);
@@ -19544,6 +19558,7 @@ async function admitPipelineFromRequest(
     const mergeRefusal = mergeStageRefusal(pipeline, target, targetInput?.comparison === true, activeOwner);
     if (mergeRefusal) return mergeRefusal;
     assignPipelineDelivery(pipeline, target, targetInput?.comparison);
+    admitPipelineWorker(pipeline);
     pipelines.push(pipeline);
     await persist();
     if (pipeline.state === "provisioning") reportProvisioningPhase(pipeline.id, { phase: "accepted", admission: "direct" });
@@ -20176,6 +20191,10 @@ export type PipelinePatchResult = Omit<PipelineMutationResult, "code" | "field">
   /** The journal entry an accepted graph edit wrote (graph slice 1). */
   graphEdit?: PipelineGraphEdit;
   decisionAnswer?: PipelineDecisionAnswer;
+  currentDecision?: {
+    state: Pipeline["state"]; stageId: string | null; attempt: number; answered: boolean;
+    revision: string; decisionRevision: string | null; question: string | null;
+  };
   /** The grant an accepted or replayed continue-review holds (#1938). */
   reviewContinuation?: PipelineReviewGrant;
   /** The acceptance an accepted or replayed accept-head holds (#2187). */
@@ -20396,15 +20415,24 @@ async function resolveDecision(
   }
   // Rollback disables admission; durable answers and pending attempts remain readable/drainable.
   if (process.env.LLV_PIPELINE_RESOLVE_DECISION === "0") return { error: "resolve-decision is disabled", status: 409 };
-  const answeredRevision = pipelineRevision(pipeline);
-  if (!matchesShortId(answeredRevision, req.expectedRevision!)) {
-    return { error: "the pipeline changed since it was read; read it again before answering", status: 409, code: "STAGE_CHANGED", field: "expectedRevision" };
-  }
   const stage = currentStage(pipeline);
   const attempt = stage ? currentAttempt(pipeline, stage.id) : null;
+  const asked = stageDecision(pipeline);
+  const revision = pipelineRevision(pipeline);
+  const answeredRevision = asked && matchesShortId(asked.decisionRevision, req.expectedRevision)
+    ? asked.decisionRevision : revision;
   const expectation = expectedStageRefusal(pipeline, req);
-  if (expectation) return pipeline.state === "running"
-    ? { ...expectation, error: `${expectation.error}; ${decisionRefusalHint(pipeline, stage, attempt)}` } : expectation;
+  if (expectation || !matchesShortId(answeredRevision, req.expectedRevision)) {
+    const answered = pipeline.decisionAnswers?.some(entry =>
+      entry.stageId === req.expectedStageId && entry.attempt === req.expectedAttempt) ?? false;
+    const reason = answered ? "the question was already answered" : expectation?.error ?? "the decision changed since it was read";
+    return {
+      error: pipeline.state === "running" ? `${reason}; ${decisionRefusalHint(pipeline, stage, attempt)}` : reason,
+      status: 409, code: "STAGE_CHANGED", field: expectation?.field ?? "expectedRevision",
+      currentDecision: { state: pipeline.state, stageId: stage?.id ?? null, attempt: attempt?.n ?? 0, answered,
+        revision, decisionRevision: asked?.decisionRevision ?? null, question: asked?.question ?? null },
+    };
+  }
   if (pipeline.state === "needs_decision" && stage && attempt && unresolvedClaudeSubmission(stage, attempt)) {
     if (pipelineControllerJobLanes().includes(pipeline.id)) return { error: "Claude Cloud submission recovery is still settling", status: 409 };
     const decision: PipelineDecisionAnswer = {
@@ -20453,7 +20481,7 @@ async function resolveDecision(
   const decision: PipelineDecisionAnswer = {
     clientRequestId: req.clientRequestId, expectedRevision: answeredRevision,
     stageId: stage.id, attempt: attempt.n, nextAttempt: runFor(pipeline, stage.id)!.attempts.length + 1,
-    question: attempt.pausedHostExit ?? providerError ?? (publicationDecision ? pipeline.stateDetail! : attempt.output ?? attempt.report?.summary ?? ""),
+    question: attempt.pausedHostExit ?? providerError ?? (publicationDecision ? pipeline.stateDetail! : asked?.question ?? attempt.output ?? attempt.report?.summary ?? ""),
     answer: req.answer,
     actor: structuredClone(actor!), at: ports.now(),
   };
@@ -20836,6 +20864,8 @@ async function applyPipelinePatch(
     assertAuthority?.();
     inputPrincipal(pipelines);
     const before = pipelines.find(item => item.id === id);
+    let needsWorker = before?.state !== "running" && before?.state !== "provisioning"
+      && ["start", "resume", "resolve-decision", "retry-stage"].includes(req.action);
     if (before) observeText?.(before);
     return mutate(pipelines, async (records, withCommit) => {
       assertAuthority?.();
@@ -20845,6 +20875,10 @@ async function applyPipelinePatch(
       // Keep the caller's revision guards over the original record. Authority
       // joins the accepted edit in its transaction, before any later launch.
       if (pipeline && principal) pipeline.workspace ??= principal;
+      if (pipeline && needsWorker && (pipeline.state === "running" || pipeline.state === "provisioning")) {
+        admitPipelineWorker(pipeline);
+        needsWorker = false;
+      }
       await persist(records, withCommit);
     });
   }, observeHold);
@@ -21282,6 +21316,7 @@ async function applyPipelinePatch(
         const expectation = expectedStageRefusal(current, req, true);
         if (expectation) return expectation;
         if (!restoreParkedPublishedPass(current)) return { error: "the lane changed during publication recovery; read it again", status: 409 };
+        admitPipelineWorker(current);
         tx.put(current);
         return { pipeline: current };
       });
@@ -21779,6 +21814,10 @@ async function applyPipelinePatch(
       const pause = pipelinePauseInputSchema.safeParse({ reason: req.reason, resumeCondition: req.resumeCondition });
       if (!pause.success) return { error: "pause requires a nonempty reason up to 2000 characters and a valid resumeCondition (date or account-usage)", status: 400 };
       if (pipeline.state === "draft") return { error: "draft pipelines can only be started, edited, or deleted", status: 409 };
+      if (pipeline.workerWait && pipeline.state === "paused" && pipeline.pausedState) {
+        pipeline.state = pipeline.pausedState;
+        delete pipeline.workerWait;
+      }
       if (!TERMINAL_STATES.has(pipeline.state) && pipeline.state !== "paused") {
         if (attempt?.conversationId && needsProviderContinuationCancellation(attempt)) {
           try { await ports.invalidateProviderContinuation?.(attempt.conversationId); }
@@ -23155,6 +23194,7 @@ async function applyPipelinePatch(
       retainCloseHosts(pipeline);
       delete pipeline.activationCloseRequested;
       pipeline.state = "closed";
+      delete pipeline.workerWait;
       pipeline.cursor = null;
       pipeline.pausedState = null;
       pipeline.closedAt ??= ports.now();

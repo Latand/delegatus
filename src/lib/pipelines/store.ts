@@ -8,6 +8,7 @@ import { mergeStageRefusal, MergeStageRefusedError } from "./mergeStageAdmission
 import { hostTerminationCheckpointCurrent, hostTerminationKey } from "./hostTerminationProof";
 import { settleAttemptAccounting } from "./attemptAccounting";
 import { declaredClassSchema } from "./accounting";
+import { admitPipelineWorker } from "./workerAdmission";
 import { settleClosedPipelineAttempts } from "./closeAttempts";
 import { assertPipelineNotRetiring, admitAttemptRetirement } from "./retirementClaim";
 import { captureProcessIdentity } from "@/lib/processIdentity";
@@ -1349,6 +1350,7 @@ export async function createPipelineWithDelivery(pipeline: Pipeline, target: Pip
     const refusal = mergeStageRefusal(pipeline, target, comparison, () => tx.pipelineLookup({ ...target, active: true }));
     if (refusal) throw new MergeStageRefusedError(refusal.error);
     assignPipelineDelivery(pipeline, target, comparison, tx.pipelineLookup);
+    admitPipelineWorker(pipeline);
     tx.put(pipeline);
     return pipeline;
   };

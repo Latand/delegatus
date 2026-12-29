@@ -1185,6 +1185,8 @@ function isPipelineShape(value: unknown): value is Pipeline {
     pipeline.runs.every(isRun) &&
     ["draft", "provisioning", "running", "needs_decision", "needs_review", "paused", "completed", "closed"].includes(String(pipeline.state)) &&
     (pipeline.pausedState === null || ["provisioning", "running", "needs_decision", "needs_review", "completed", "closed"].includes(String(pipeline.pausedState))) &&
+    (pipeline.workerWait === undefined || (pipeline.workerWait !== null && typeof pipeline.workerWait === "object"
+      && isNullableString(pipeline.workerWait.detail))) &&
     (pipeline.pausedAt === undefined || isNullableString(pipeline.pausedAt)) &&
     (pipeline.pause === undefined || (pipelinePauseInputSchema.safeParse(pipeline.pause).success
       && (pipeline.pause.actor === undefined || pipeline.pause.actor === null || isActor(pipeline.pause.actor)))) &&

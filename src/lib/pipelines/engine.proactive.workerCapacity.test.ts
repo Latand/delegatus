@@ -27,7 +27,6 @@ test.each([
   ["close", "unconfirmed"], ["close", "dead"], ["close", "unhosted"],
 ] as const)("%s lane worker capacity follows retained custody: %s", async (action, kind) => {
   const f = await fixture(`${action}-worker-${kind}`);
-  setProjectWorkerLimit(f.project, 1, { kind: "operator", via: "fixture" }, null);
   const ordinary = mutateTasks(tasks => {
     const made = createTask(tasks, { project: f.project, text: "Requested correction", placement: "unplaced" }, [],
       { id: () => `${action}-ordinary-${kind}`, now: () => f.at });
@@ -37,6 +36,8 @@ test.each([
   const made = await createPipelineFromRequest({ task: ordinary.text, repoDir: "/repo", taskIds: [ordinary.id], publication: "internal",
     stages: [{ id: "work", kind: "run", role: { roleId: "builder" }, prompt: "Apply the correction", next: null }] }, f.h.ports);
   if (!made.pipeline) throw new Error(made.error);
+  // Lower the limit after both admissions to exercise retained custody at dispatch.
+  setProjectWorkerLimit(f.project, 1, { kind: "operator", via: "fixture" }, null);
   const ordinaryId = made.pipeline.id;
   const registry = agentRegistry();
   const begun = beginLegacySpawnFixture(registry, { engine: "codex", cwd: made.pipeline.worktreeDir, taskIds: [ordinary.id],

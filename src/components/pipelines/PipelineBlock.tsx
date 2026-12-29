@@ -437,7 +437,7 @@ export function AnswerReport({ pipeline, answers, names, nameOf, reason = true, 
       {question
         ? <FindingList findings={stageFindings(pipeline, question.stage.id)} shown={ANSWER_FINDINGS} />
         : <DecisionReport pipeline={pipeline} stage={answers.stage} names={names} nameOf={nameOf} reason={reason} />}
-      {question ? <LaneQuestionForm key={`${question.pipelineId}:${question.stage.id}:${question.attempt}`} question={question} stageName={nameOf(question.stage)} showText={!questionShown} {...(ports ? { ports } : {})} /> : null}
+      {question ? <LaneQuestionForm key={`${question.pipelineId}:${question.stage.id}:${question.attempt}:${question.text}`} question={question} stageName={nameOf(question.stage)} showText={!questionShown} {...(ports ? { ports } : {})} /> : null}
     </>
   );
 }
