@@ -1027,3 +1027,45 @@ test("a failed refresh preserves aged exhaustion and explicit spending approval 
   setCodexAccountSpendCredits(reserved, true);
   expect(accountManager.resolveProjectSpawn("codex", request)).toMatchObject({ kind: "available", account: { accountId: reserved } });
 });
+
+test("a newer explicit Codex clearance supersedes an attributed rejection for the same week", async () => {
+  const { attributeQuotaFixture } = await import("@/lib/limitsQuota.fixture");
+  const { recordLiveObservation } = await import("./liveLimits");
+  const now = Date.parse("2026-07-12T10:00:00Z");
+  const reset = now / 1000 + 86_400;
+  const rejected = now - 600_000;
+  setSystemTime(new Date(now));
+  try {
+    registryWith(reserved, []);
+    bind(reserved);
+    const account = listCodexAccounts().find(row => row.id === reserved)!;
+    const file = path.join(account.sessionsDir, "2026", "07", "12", "rejection.jsonl");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, [
+      JSON.stringify({ timestamp: new Date(rejected - 1000).toISOString(),
+        payload: { type: "token_count", rate_limits: { primary: { used_percent: 70, window_minutes: 10_080, resets_at: reset } } } }),
+      JSON.stringify({ timestamp: new Date(rejected).toISOString(),
+        payload: { type: "task_complete", codex_error_info: "usage_limit_exceeded" } }),
+    ].join("\n") + "\n");
+    attributeQuotaFixture(file, reserved);
+    const read = (at: number, limitReached?: boolean, resetsAt = reset, authenticated = true) => codexObservationFromProbe(account, {
+      account: { account: { type: "chatgpt" }, requiresOpenaiAuth: true },
+      rateLimits: { primary: { usedPercent: 57, windowDurationMins: 10_080, resetsAt }, secondary: null, planType: "pro" },
+      resetCredits: null, authenticated, envelope: null, limitReached,
+    }, at);
+    for (const probe of [await read(now), await read(now, true), await read(rejected, false),
+      await read(now, false, reset - 1), await read(now, false, reset, false)]) {
+      expect(probe.limits?.weekly).toMatchObject({ usedPercent: 100, source: "transcript", observedAt: rejected / 1000 });
+    }
+    const choice = () => accountManager.resolveProjectSpawn("codex", { project: ATLAS });
+    recordLiveObservation(await read(now - 1000, true), account.kind);
+    expect(choice().kind).toBe("exhausted");
+    const fresh = await read(now, false);
+    recordLiveObservation(fresh, account.kind);
+    expect(fresh.limits?.weekly).toMatchObject({ usedPercent: 57, source: "live", resetsAt: reset });
+    expect(agentRegistry().quotaObservations("codex")).toMatchObject([
+      { accountId: reserved, limitReached: false, limits: { weekly: { usedPercent: 57, observedAt: now / 1000 } } },
+    ]);
+    expect(choice()).toMatchObject({ kind: "available", account: { accountId: reserved } });
+  } finally { setSystemTime(); }
+});

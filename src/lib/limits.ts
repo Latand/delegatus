@@ -924,6 +924,8 @@ export function mapAppServerRateLimits(rateLimits: AppServerRateLimits, captured
 export async function readCodexLimits(options: {
   account?: Pick<CodexAccount, "id" | "kind" | "home" | "sessionsDir">;
   liveReader?: CodexLiveLimitsReader;
+  /** An authenticated probe explicitly cleared the provider-wide limit. */
+  confirmedHeadroom?: boolean;
   now?: () => number;
 } = {}): Promise<LimitRead> {
   const account = options.account ?? accountForSpawn();
@@ -954,11 +956,25 @@ export async function readCodexLimits(options: {
     const credits = live.credits ?? transcript.data?.credits;
     const retainCredits = (data: EngineLimits | null): EngineLimits | null => data && credits ? { ...data, credits } : data;
     if (!transcriptLimits) return { data: live, reason: null, source: "live" };
-    const reconcile = (limits: EngineLimits) => reconcileQuotaReadings(
-      { limits: live, observedAt: live.capturedAt, stale: false, source: "live" },
-      { limits, observedAt: limits.capturedAt, stale: false, source: "transcript" },
-      observedAt,
-    );
+    // A newer provider clearance retires only matching transcript windows.
+    // Keep an unrelated window, a later rejection or an unconfirmed probe.
+    const reconcile = (limits: EngineLimits) => {
+      if (options.confirmedHeadroom) {
+        limits = { ...limits };
+        for (const key of ["session", "weekly"] as const) {
+          const prior = limits[key];
+          const fresh = live[key];
+          const at = prior?.observedAt ?? limits.capturedAt;
+          if (prior && prior.usedPercent >= 100 && prior.resetsAt !== null && fresh?.resetsAt === prior.resetsAt
+            && fresh.usedPercent >= 0 && fresh.usedPercent < 100 && at !== null && at < observedAt) limits[key] = null;
+        }
+      }
+      return reconcileQuotaReadings(
+        { limits: live, observedAt: live.capturedAt, stale: false, source: "live" },
+        { limits, observedAt: limits.capturedAt, stale: false, source: "transcript" },
+        observedAt,
+      );
+    };
     const reconciled = reconcile(transcriptLimits);
     const transcriptWon = quotaUsesSource(reconciled, "transcript");
     // What this read would have been without the rejection, so the cache keeps

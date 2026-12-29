@@ -363,3 +363,15 @@ test("headless selection honours a fresh reached-limit reading that carries no p
   expect(selectHeadlessAccount([accounts[0]!], [bare], "default", [], NOW + 5 * 60_000)).toEqual({ kind: "available", accountId: "default" });
   expect(selectHeadlessAccount([accounts[0]!], [{ ...bare, provenance: { source: "cache", reason: "quota-probe-failed", staleSince: null } }], "default", [], NOW)).toEqual({ kind: "available", accountId: "default" });
 });
+
+test("the provider hold reports the earliest account reset established by spent windows", () => {
+  const later = { ...observation("default", 100, RESET + 600), limitReached: true };
+  const earlier = { ...observation("spare", 100, RESET), limitReached: true };
+  const expected = { kind: "exhausted", resetsAt: RESET };
+  for (const limitReached of [true, false]) {
+    expect(selectHeadlessAccount(accounts, [{ ...later, limitReached }, earlier], null, [], NOW)).toEqual(expected);
+  }
+  expect(selectHeadlessAccount(accounts, [{ ...later, limits: null }, earlier], null, [], NOW)).toEqual(expected);
+  expect(selectHeadlessAccount(accounts, [later, earlier].map(row => ({ ...row, limits: null })), null, [], NOW))
+    .toEqual({ kind: "exhausted", resetsAt: null });
+});

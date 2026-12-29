@@ -64,6 +64,7 @@ export async function codexObservationFromProbe(account: CodexAccount, probe: Co
   const limits = await readCodexLimits({
     account,
     liveReader: async () => probe.rateLimits,
+    confirmedHeadroom: probe.authenticated && probe.limitReached === false,
     now: () => now,
   });
   return {
@@ -102,7 +103,9 @@ export function durableQuotaObservation(observation: QuotaObservation, bootId: s
     ...(observation.limitReached === undefined ? {} : { limitReached: observation.limitReached }),
     ...(observation.limitReached === undefined ? {} : {
       limitReachedObservedAt: new Date(observation.observedAt).toISOString(),
-      limitReachedSource: observation.provenance.source,
+      // The app-server supplies this flag even when a transcript wins a window.
+      limitReachedSource: observation.engine === "codex" && observation.provenance.reason === "transcript-reconciled"
+        ? "live" as const : observation.provenance.source,
     }),
     ...(observation.lastQuotaEventAt === undefined ? {} : { lastQuotaEventAt: observation.lastQuotaEventAt }),
   };
@@ -179,22 +182,31 @@ export function reconcileCodexQuota(
       next.limits = { ...quota.limits, session: mergedSession, weekly: mergedWeekly };
     }
   }
+  const verified = observation.authenticated === true && observation.provenance.source === "live";
+  const reachedAt = previous.limitReachedObservedAt ?? previous.observedAt;
+  const reachedSource = previous.limitReachedSource ?? previous.provenance.source;
+  const paidHold = previous.limitReached && reachedSource === "live" && previous.limits?.credits?.hasCredits;
   if (!keepQuota) {
     const prior = previous.limits && { ...previous.limits,
       session: codexWindow(previous, "session"), weekly: codexWindow(previous, "weekly") };
-    next.limits = retainCreditGuardEvidence(prior, next.limits,
-      observation.authenticated === true && observation.provenance.source === "live");
+    next.limits = retainCreditGuardEvidence(prior, next.limits, verified);
+    if (paidHold && !next.limits) next.limits = prior;
   }
-  if (!keepQuota && observation.provenance.source === "live") {
-    if (incoming.limitReached === undefined) {
-      delete next.limitReached;
-      delete next.limitReachedObservedAt;
-      delete next.limitReachedSource;
-    }
-  } else if (previous.limitReached === true && incoming.limitReached === undefined) {
+  // An empty or unverified read cannot release an unapproved balance. A
+  // retained flag keeps its own clock even when the quota row advances.
+  const headroom = paidHold && verified && (incoming.limits?.session || incoming.limits?.weekly)
+    && (["session", "weekly"] as const).every(key => {
+      const window = codexWindow(incoming, key);
+      if (!window) return !previous.limits?.[key];
+      return window.source === "live" && window.observedAt * 1000 > Date.parse(reachedAt)
+        && window.usedPercent >= 0 && window.usedPercent < 100;
+    });
+  if (!keepQuota && previous.limitReached && incoming.limitReached !== true
+    && ((paidHold && next.limits?.credits?.hasCredits && !headroom)
+      || (incoming.limitReached === undefined && observation.provenance.source !== "live"))) {
     next.limitReached = true;
-    next.limitReachedObservedAt = previous.limitReachedObservedAt ?? previous.observedAt;
-    next.limitReachedSource = previous.limitReachedSource ?? previous.provenance.source;
+    next.limitReachedObservedAt = reachedAt;
+    next.limitReachedSource = reachedSource;
   }
   if (next.limits && (next.limits.session?.observedAt != null || next.limits.weekly?.observedAt != null)) {
     const times = [next.limits.session, next.limits.weekly].flatMap(window =>

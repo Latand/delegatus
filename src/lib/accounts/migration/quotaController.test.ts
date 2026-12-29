@@ -1595,3 +1595,38 @@ test("a hung Codex probe admits only owned session windows after the weekly rese
       provenance: { source: "transcript" }, limits: { weekly: { usedPercent: 1 } } });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test("an aged paid hold survives incomplete evidence until verified room or an empty balance", async () => {
+  const { reconcileCodexQuota } = await import("./quotaController");
+  const at = Date.parse("2026-07-12T10:00:00Z");
+  const now = at + 360_000;
+  const credits = { hasCredits: true, balance: "10", unlimited: false };
+  const week = { usedPercent: 97, resetsAt: now / 1000 + 3600 };
+  const input = {
+    engine: "codex" as const, accountId: "account-a", authenticated: true, observedAt: at,
+    provenance: { source: "live" as const, reason: null, staleSince: null },
+    limits: { session: null, weekly: week, capturedAt: at / 1000, plan: "pro", credits },
+    limitReached: true,
+  };
+  const select = (row: ReturnType<typeof durableQuotaObservation>) =>
+    selectHeadlessAccount([{ id: input.accountId, authPresent: true }], [row], null, [], now).kind;
+  const initial = durableQuotaObservation(input, "fixture");
+  const clear = { ...input, observedAt: now, limitReached: false,
+    limits: { ...input.limits, weekly: { ...week, usedPercent: 57 }, capturedAt: now / 1000 } };
+  const partialWindow = { ...clear, limits: { ...clear.limits, weekly: null, session: { ...week, usedPercent: 10 } } };
+  expect(select(reconcileCodexQuota(partialWindow, initial, "fixture"))).toBe("exhausted");
+  let held = initial;
+  for (const partial of [
+    { ...clear, observedAt: at, limitReached: undefined },
+    { ...clear, observedAt: at + 1000, authenticated: null, provenance: { ...input.provenance, source: "transcript" as const } },
+    { ...clear, observedAt: at + 2000, limits: null },
+    { ...clear, observedAt: at + 3000, limits: { ...clear.limits, weekly: null }, limitReached: undefined },
+  ]) {
+    held = reconcileCodexQuota(partial, held, "fixture");
+    expect(held).toMatchObject({ limitReached: true, limitReachedObservedAt: new Date(at).toISOString(), limitReachedSource: "live" });
+    expect(select(held)).toBe("exhausted");
+  }
+  expect(select(reconcileCodexQuota(clear, held, "fixture"))).toBe("available");
+  expect(select(reconcileCodexQuota({ ...clear, limits: { ...clear.limits, weekly: null,
+    credits: { ...credits, balance: "0", hasCredits: false } } }, held, "fixture"))).toBe("available");
+});

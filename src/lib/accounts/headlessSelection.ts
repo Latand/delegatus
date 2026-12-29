@@ -95,7 +95,9 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   const reached = observation.engine === "codex" && observation.limitReached === true
     ? now >= reachedAt && now - reachedAt <= FRESH_QUOTA_MS && reachedSource === "live"
     : observationFresh && observation.provenance.source === "live" && observation.limitReached === true;
-  if (codex && reached) return { kind: "exhausted", resetsAt: null };
+  // Age can end the subscription refusal, but cannot authorize a paid charge.
+  const paidHold = codex && observation.limitReached === true && reachedSource === "live"
+    && observation.limits?.credits?.hasCredits && !paidCredits;
   if (authFresh && observationFresh && observation.authenticated === false) return { kind: "unavailable" };
   if ((codex || observation.engine === "claude") && (!paidCredits || ranking)) {
     // A terminal window has its own clock. It can hold while auth is unknown
@@ -126,6 +128,9 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
       observedAt: Math.max(...spent.map(window => quotaWindowTime(window, observedAt))),
     };
   }
+  // Keep the provider-wide refusal even without a window. A spent window
+  // above can supply a reset for the pool's retry time.
+  if (codex && (reached || paidHold)) return { kind: "exhausted", resetsAt: null };
   if (!Number.isFinite(observedAt) || !Number.isFinite(authCheckedAt) || now < observedAt || now < authCheckedAt) {
     return { kind: "unknown" };
   }
