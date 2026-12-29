@@ -17,6 +17,13 @@ const populate = (single: boolean) => {
 };
 
 const remove = `DELETE FROM task_binding_refs WHERE row_key=OLD.row_key AND ${tracked("OLD")};`;
+// Task updates reinsert even unchanged identities. A change of project or
+// assignment state can make a previously rejected match eligible. Include
+// historical attempts and leave alias and precedence checks to adoption.
+const unboundOwners = `SELECT o.row_key FROM pipeline_owner_refs o INDEXED BY pipeline_owner_lookup
+  CROSS JOIN pipeline_tick_work w ON w.row_key=o.row_key
+  WHERE o.kind=NEW.kind AND o.identity=NEW.identity AND o.collection='pipelines'
+    AND NOT EXISTS (SELECT 1 FROM pipeline_task_membership m WHERE m.collection=o.collection AND m.row_key=o.row_key)`;
 const triggers = [
   `CREATE TRIGGER task_binding_insert AFTER INSERT ON state_rows WHEN ${tracked("NEW")}
     BEGIN ${populate(true)} END`,
@@ -34,6 +41,13 @@ const triggers = [
       UPDATE pipeline_tick_clock SET revision=revision+1 WHERE id=1;
       UPDATE pipeline_tick_work SET dirty=1,due_at=0,generation=(SELECT revision FROM pipeline_tick_clock WHERE id=1)
         WHERE row_key=NEW.identity;
+    END`,
+  `CREATE TRIGGER task_binding_assignment_wake AFTER INSERT ON task_binding_refs
+    WHEN NEW.kind!='pipeline' AND EXISTS (${unboundOwners})
+    BEGIN
+      UPDATE pipeline_tick_clock SET revision=revision+1 WHERE id=1;
+      UPDATE pipeline_tick_work SET dirty=1,due_at=0,generation=(SELECT revision FROM pipeline_tick_clock WHERE id=1)
+        WHERE row_key IN (${unboundOwners});
     END`,
 ];
 

@@ -15530,7 +15530,7 @@ async function reconcileParkedProviderRetry(pipeline: Pipeline, ports: PipelineP
       let target: string | null = null;
       let failedAccounts: string[] = [];
       try {
-        if (pipelineTasksRunElsewhere(pipeline.taskIds, loadTasksForList())) return false;
+        if (pipelineTasksRunElsewhere(pipeline.taskIds)) return false;
         const pinned = attemptAccountPin(stage, attempt)?.trim() || (claudeStaysOnAccount(engine) ? attempt.claudeAccountKept : undefined);
         failedAccounts = authRefusal && attempt.accountId
           && ports.accountRecovered?.(engine, attempt.accountId, cutAt, attempt.effectiveRole.model, "auth_required") !== true
@@ -15654,7 +15654,7 @@ async function reconcileParkedProviderRetry(pipeline: Pipeline, ports: PipelineP
   }
   if (attempt.providerWait !== wait || !wait.stageRetry) return true;
   if (modelCapacity(wait.condition)) {
-    if (pipelineTasksRunElsewhere(pipeline.taskIds, loadTasksForList())) {
+    if (pipelineTasksRunElsewhere(pipeline.taskIds)) {
       await cancelProviderStageRetry(pipeline, attempt, "automatic provider retry cancelled because the task runs elsewhere; waiting for operator decision");
       return true;
     }
@@ -15667,7 +15667,7 @@ async function reconcileParkedProviderRetry(pipeline: Pipeline, ports: PipelineP
   if (wait.condition.kind === "auth_required" && !target) return false;
   const remaining = unixMs(wait.resumeAt) - unixMs(ports.now());
   if (remaining > 0 && !target) { scheduleProviderWake(ports, wait.resumeAt); return false; }
-  const elsewhere = pipelineTasksRunElsewhere(pipeline.taskIds, loadTasksForList());
+  const elsewhere = pipelineTasksRunElsewhere(pipeline.taskIds);
   if (elsewhere) {
     await cancelProviderStageRetry(pipeline, attempt, "automatic provider retry cancelled because the task runs elsewhere; waiting for operator decision");
     return true;
@@ -18937,10 +18937,10 @@ function expectedStageRefusal(pipeline: Pipeline, req: PatchPipelineRequest, ret
 
 /** M.4 seam 1: pipeline state that starts work refuses a task another linked
     machine runs (docs/design/linked-installs.md). */
-function pipelineTasksRunElsewhere(taskIds: readonly string[], tasks: readonly BoardTask[]): PipelineMutationResult | null {
+function pipelineTasksRunElsewhere(taskIds: readonly string[], tasks?: readonly BoardTask[]): PipelineMutationResult | null {
   if (!taskIds.length) return null;
   const wanted = new Set(taskIds);
-  const refusal = firstRunsElsewhere(tasks.filter((task) => wanted.has(task.id)));
+  const refusal = firstRunsElsewhere(tasks ? tasks.filter((task) => wanted.has(task.id)) : loadTasksByIds(wanted));
   return refusal ? { error: refusal.error, status: refusal.status, code: TASK_RUNS_ELSEWHERE } : null;
 }
 
