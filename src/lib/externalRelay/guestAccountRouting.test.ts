@@ -161,12 +161,19 @@ for (const scenario of [
   });
 }
 
-test("isolated guest delivery cannot reuse another requester's chain", async () => {
-  const fixture = setup(100, 20, spare);
+for (const late of [false, true])
+test(`isolated guest delivery keeps the spare separate from another requester's chain on ${late ? "late" : "early"} exhaustion`, async () => {
+  const fixture = setup(late ? 20 : 100, 20, spare);
   const completions: unknown[] = [];
   const service = await startTestRelay((req, body) => {
     if (req.url?.endsWith("/complete")) completions.push(body);
     return { body: { status: "accepted", duplicate: false } };
+  });
+  const original = accountManager.resolveHeadlessSpawn;
+  const select = spyOn(accountManager, "resolveHeadlessSpawn").mockImplementation((...args) => {
+    // An isolated turn first names an account at the final launch check.
+    if (late && args[1] === preferred) fixture.registry.recordQuotaObservation(observation(preferred, 100, 0));
+    return original(...args);
   });
   try {
     const relay = pairing(service.origin);
@@ -187,17 +194,24 @@ test("isolated guest delivery cannot reuse another requester's chain", async () 
       requester: { key: "member-one", is_owner: false }, delivery: "accepted",
     });
     expect(readConversations()).toEqual(before);
-  } finally { await service.close(); }
+  } finally { select.mockRestore(); await service.close(); }
 });
 
-test("a fresh probe can exhaust the replacement before the guest process starts", async () => {
-  const fixture = setup(100, 20, null);
+for (const scenario of [
+  { name: "launches the allowed spare", preferredUsage: 20, exhaust: preferred, expected: spare },
+  { name: "declines when the spare also runs out", preferredUsage: 100, exhaust: spare, expected: null },
+  { name: "rechecks the spare before starting it", preferredUsage: 20, exhaust: preferred, expected: null, exhaustBoth: true },
+]) test(`a fresh probe before the guest process starts ${scenario.name}`, async () => {
+  const fixture = setup(scenario.preferredUsage, 20, scenario.expected);
   const service = await startTestRelay(() => ({ body: { status: "accepted", duplicate: false } }));
   const original = accountManager.resolveHeadlessSpawn;
   let reservedSelections = 0;
   const select = spyOn(accountManager, "resolveHeadlessSpawn").mockImplementation((...args) => {
     const result = original(...args);
-    if (readConversations().some(row => row.runningRequestId === "next") && ++reservedSelections === 2) {
+    if (!readConversations().some(row => row.runningRequestId === "next")) return result;
+    if (++reservedSelections === 2) {
+      fixture.registry.recordQuotaObservation(observation(scenario.exhaust, 100, 0));
+    } else if (reservedSelections === 3 && scenario.exhaustBoth) {
       fixture.registry.recordQuotaObservation(observation(spare, 100, 0));
     }
     return result;
@@ -208,11 +222,11 @@ test("a fresh probe can exhaust the replacement before the guest process starts"
     releaseConversation(chain.id, { accountId: preferred });
     const input = turn("next", "member-one", "root");
     expect(await runClaimedRequest(relay, input, undefined, { leaseWorker: false, command: fixture.command, timeoutMs: 2_000 }))
-      .toMatchObject({ outcome: "declined", reason: "no_capacity" });
-    expect(reservedSelections).toBe(3);
-    expect(fixture.launches()).toEqual([]);
+      .toMatchObject(scenario.expected ? { outcome: "answered", answer: reply } : { outcome: "declined", reason: "no_capacity" });
+    expect(reservedSelections).toBe(scenario.exhaust === preferred ? 4 : 3);
+    expect(fixture.launches().map(run => run.account)).toEqual(scenario.expected ? [spare] : []);
     expect(readConversations().find(row => row.id === chain.id)).toMatchObject({
-      accountId: preferred, state: "idle", runningRequestId: null,
+      accountId: scenario.expected ?? preferred, state: "idle", runningRequestId: null,
     });
   } finally { select.mockRestore(); await service.close(); }
 });

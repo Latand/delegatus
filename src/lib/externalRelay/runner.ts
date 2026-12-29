@@ -1154,8 +1154,8 @@ export async function runClaimedRequest(
       }
     }
     if (!requesterLeaseAllowsAdmission()) { loseLease(); return null; }
-    const resolveAnswerAccount = (preferred: string | null) => guestAnswer()
-      ? accountManager.resolveHeadlessSpawn(target.engine!, preferred, [], target.project, target.model, undefined, "guest-relay")
+    const resolveAnswerAccount = (preferred: string | null, excluded: string[] = []) => guestAnswer()
+      ? accountManager.resolveHeadlessSpawn(target.engine!, preferred, excluded, target.project, target.model, undefined, "guest-relay")
       : accountManager.resolveHeadlessSpawn(target.engine!, preferred, [], target.project, target.model);
     const selectAccount = () => intentPending || prototype || usingCloud || owner && (conversation ?? preResolvedConversation)?.conversationId ? null
       : resolveAnswerAccount((conversation ?? preResolvedConversation)?.accountId ?? null);
@@ -1458,7 +1458,9 @@ export async function runClaimedRequest(
         const trigger = request.input.conversation.find(message => message.id === request.input.respond_to);
         const triggerContext = trigger ? promptConversationMessage(trigger) : undefined;
         const triggerText = (triggerContext?.text ?? "").trim().replace(/^\[(?:Media attached; description unavailable|Document attached; filename=[^\r\n]+; mime_type=[^\r\n]+; byte_size=\d+)\]\s*$/gm, "").trim();
-        if (refused.size && !inbound.files.length && !request.input.request_text?.trim()
+        const triggerRefused = trigger?.media?.some(media => refused.has(media.ref));
+        const deferredHistory = inbound.skipped.some(item => item.reason === "large_on_demand");
+        if (refused.size && (triggerRefused || !deferredHistory) && !inbound.files.length && !request.input.request_text?.trim()
           && !triggerText && !triggerContext?.media_description?.trim() && !trigger?.quote?.text.trim() && !trigger?.external_reply_context?.trim()) {
           const labels: Record<string, string> = { unsupported_media_type: "unsupported media type", too_large: "media too large",
             protected: "protected media", missing: "media unavailable", media_unavailable: "media unavailable",
@@ -1610,9 +1612,10 @@ export async function runClaimedRequest(
           }
           const continuing = !!conversation?.conversationId;
           if (owner && !prototype) ownerFailureBinding = record;
-          return prototype ? runPrototypeAnswer(prototype, owner!.messageId, () => {
+          if (prototype) return runPrototypeAnswer(prototype, owner!.messageId, () => {
             if (leaseUnavailable || callAbort.signal.aborted || !ownerRelayAuthorized(relay.id, target.id, requestId)) throw new Error("owner relay authorization revoked");
-          }, { telegramUserId: relay.owner.namespace === "telegram" ? relay.owner.id : undefined }) : owner ? runOwnerAgent({
+          }, { telegramUserId: relay.owner.namespace === "telegram" ? relay.owner.id : undefined });
+          if (owner) return runOwnerAgent({
             ...(conversation?.conversationId ? { continuation: { conversationId: conversation.conversationId, prompt: preparedOwner!.prompt } } : {}),
             authorize: () => { if ((cloud || requesterTier) && Date.now() >= executionDeadline || leaseUnavailable && !ownerExecution || callAbort.signal.aborted || !ownerRelayAuthorized(relay.id, target.id, requestId)) throw new Error("owner relay authorization revoked or execution deadline expired"); },
             credentials: ownerCredentials,
@@ -1646,7 +1649,12 @@ export async function runClaimedRequest(
               recorder?.bindConversation(conversationId);
             },
             ...(steps ? { onProgress: steps.observe } : {}),
-          }) : runEphemeralAgent({
+          });
+          // Authorization runs after command preparation, immediately before spawn.
+          // Rebuild only on this pre-spawn signal, once per eligible account.
+          const changedAccount = new Error("guest account changed before launch");
+          const excluded: string[] = [];
+          const launchEphemeral = (): Promise<EphemeralAgentRun> => runEphemeralAgent({
             ...(conversation ? { session: { mode: conversation.sessionId ? "resume" as const : "start" as const, id: conversation.sessionId ?? (localEngine === "claude" ? crypto.randomUUID() : null), cwd: conversation.cwd!, codexHome: conversationCodexHome(conversation) } } : {}),
             privateContext: request.delivery === "guest",
             key: loop ? `external-relay:${requestId}:${rounds}` : `external-relay:${requestId}`,
@@ -1658,7 +1666,8 @@ export async function runClaimedRequest(
             ...(inputFile ? { inputFile } : {}),
             ...(inputFiles.length ? { inputImages: inputFiles.map(file => file.path) } : {}),
             schema,
-            runDir: loop ? path.join(localRunDir, `round-${rounds}`) : localRunDir,
+            // Private command preparation may already have copied account files.
+            runDir: excluded.length && request.delivery === "guest" ? path.join(roundDirectory, `retry-${excluded.length}`) : roundDirectory,
             hardCapMs: target.hardCapMinutes * 60_000,
             webSearch: profile.webSearch,
             ...(caps?.generate ? { imageGeneration: { readableRoot: conversation?.cwd ?? path.join(loop ? path.join(localRunDir, `round-${rounds}`) : localRunDir, "cwd"), ...(inbound?.files.length ? { readableMediaRoot: path.dirname(inbound.files[0]!.path) } : {}) } } : {}),
@@ -1666,10 +1675,14 @@ export async function runClaimedRequest(
             ...(guestAnswer() ? { authorizeLaunch: () => {
               callAbort.signal.throwIfAborted();
               if (leaseUnavailable || releaseRequested) throw new ExternalRelayError("lease_lost", 409);
+              if (Date.now() >= deadline.at) throw new GuestAccountUnavailable(declined(leaseId, "busy"));
               const accountId = selectedAccount().accountId;
-              const verified = resolveAnswerAccount(accountId);
-              if (verified.kind !== "available" || verified.account.accountId !== accountId) {
-                throw new GuestAccountUnavailable(capacityDecline(verified) ?? declined(leaseId, "no_capacity"));
+              const verified = resolveAnswerAccount(accountId, excluded);
+              if (verified.kind !== "available") throw new GuestAccountUnavailable(capacityDecline(verified)!);
+              if (verified.account.accountId !== accountId) {
+                excluded.push(accountId);
+                selection = verified;
+                throw changedAccount;
               }
             } } : {}),
             onEvent: (event) => {
@@ -1685,7 +1698,18 @@ export async function runClaimedRequest(
                 transport?.progress(progress);
               }
             },
-          }).then(launched => {
+          }).catch(error => {
+            if (error !== changedAccount) throw error;
+            callAbort.signal.throwIfAborted();
+            if (leaseUnavailable || releaseRequested) throw new ExternalRelayError("lease_lost", 409);
+            if (conversation) {
+              const account = selectedAccount();
+              prepareConversationAccount(conversation, account);
+              conversation.accountId = account.accountId;
+            }
+            return launchEphemeral();
+          });
+          return launchEphemeral().then(launched => {
             if (guestAnswer() && conversation && launched.pid) guestConversationAccountId = selectedAccount().accountId;
             return launched;
           });

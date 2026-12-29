@@ -8,8 +8,8 @@ import { workflowEntries } from "./ci-platform-scope";
 const root = path.resolve(import.meta.dir, "..");
 function read(name: string) {
   return Bun.YAML.parse(readFileSync(path.join(root, ".github/workflows", name), "utf8")) as {
-    on: { pull_request?: { paths?: string[] }; push?: { branches?: string[]; tags?: string[] }; schedule?: { cron: string }[]; workflow_dispatch?: unknown };
-    jobs: Record<string, { if?: string; needs?: string; "timeout-minutes"?: number | string; steps?: { name?: string; run?: string; with?: Record<string, unknown> }[] }>;
+    on: { pull_request?: { paths?: string[]; types?: string[]; branches?: string[] }; push?: { branches?: string[]; tags?: string[] }; schedule?: { cron: string }[]; workflow_dispatch?: unknown };
+    jobs: Record<string, { name?: string; if?: string; needs?: string; "timeout-minutes"?: number | string; steps?: { name?: string; run?: string; with?: Record<string, unknown> }[] }>;
     concurrency: { group: string; "cancel-in-progress": boolean | string };
   };
 }
@@ -24,10 +24,31 @@ test("performance evidence is published only by release jobs and PR calibration 
     concurrency: { "cancel-in-progress": false }, "timeout-minutes": 150 });
   expect(workflow.jobs["dry-run"]?.permissions).toEqual({ contents: "read" });
 });
-test("each PR workflow cancels superseded runs in its own PR group", () => {
+test("every main PR receives the four required checks without an opt-in label or path filter", () => {
+  for (const [file, id] of [
+    ["privacy-publication.yml", "privacy-publication"],
+    ["privacy-tracker-audit.yml", "privacy-tracker-audit"],
+    ["memory-selection.yml", "typecheck"],
+    ["bun-runtime.yml", "runtime-gate"],
+  ] as const) {
+    const { on, jobs } = read(file);
+    expect(on, file).toHaveProperty("pull_request");
+    const trigger = on.pull_request;
+    expect(trigger?.branches ?? ["main"], file).toContain("main");
+    expect(trigger?.paths, file).toBeUndefined();
+    expect(trigger ?? {}, file).not.toHaveProperty("paths-ignore");
+    expect(trigger ?? {}, file).not.toHaveProperty("branches-ignore");
+    if (trigger?.types) expect(trigger.types, file).toEqual(expect.arrayContaining(["opened", "synchronize", "reopened"]));
+    const job = jobs[id]!;
+    expect(job.name ?? id, file).toBe(id);
+    expect(job.if ?? "", file).not.toContain("labels");
+  }
+});
+test("non-privacy PR workflows cancel superseded runs in their own PR group", () => {
   for (const file of readdirSync(path.join(root, ".github/workflows")).filter(name => /\.ya?ml$/.test(name))) {
     const { on, concurrency } = read(file);
-    if (!("pull_request" in on)) continue;
+    // The two trusted privacy workflows change only in privacy-only PRs.
+    if (!("pull_request" in on) || file === "privacy-publication.yml" || file === "privacy-tracker-audit.yml") continue;
     expect(concurrency.group, file).toMatch(/github\.(ref|event\.pull_request\.number)/);
     expect([true, "${{ github.event_name == 'pull_request' }}"], file).toContain(concurrency["cancel-in-progress"]);
     if (on.push) expect(concurrency.group, file).toContain("github.run_id");

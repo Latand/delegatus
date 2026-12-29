@@ -377,8 +377,9 @@ test("concurrent large transfers debit one disk budget shared with the owner med
   } finally { respond(); await server.close(); await fsp.rm(directory, { recursive: true, force: true }); }
 }, 60_000);
 
+for (const operation of ["open", "write"])
 for (const [code, reason] of [["ENOSPC", "insufficient_space"], ["EDQUOT", "insufficient_space"], ["EIO", "write_failed"]] as const)
-test(`a local ${code} during a large transfer skips only the video as ${reason}`, async () => {
+test(`a local ${code} on ${operation} during a large transfer skips only the video as ${reason}`, async () => {
   const now = Date.parse("2026-12-01T15:40:00Z");
   const jpeg = await (await import("sharp")).default({ create: { width: 2, height: 2, channels: 3, background: "red" } }).jpeg().toBuffer();
   const clip = largeClip(LARGE_VIDEO_BYTES);
@@ -390,6 +391,12 @@ test(`a local ${code} during a large transfer skips only the video as ${reason}`
     return { raw: body, headers: { "content-type": ref === refs.photo ? "image/jpeg" : "video/mp4", "content-length": String(body.length) } };
   });
   let videoPath = "";
+  const open = fsp.open;
+  const fault = operation === "open" ? spyOn(fsp, "open").mockImplementation((...args) => {
+    if (typeof args[0] !== "string" || !args[0].endsWith(".mp4")) return open(...args);
+    videoPath = args[0];
+    return Promise.reject(Object.assign(new Error(code), { code }));
+  }) : undefined;
   try {
     const prepared = await prepareInboundMedia({ api_base: `${server.origin}/v1`, credential: "fixture-credential" },
       largeRequest("request_enospc", [video(LARGE_VIDEO_BYTES), photo(jpeg.length)]), directory,
@@ -397,7 +404,7 @@ test(`a local ${code} during a large transfer skips only the video as ${reason}`
         freeBytes: async () => Number.MAX_SAFE_INTEGER,
         // Only the video write fails.
         writeStream: (handle, destination) => {
-          if (!destination.endsWith(".mp4")) return handle.createWriteStream();
+          if (operation !== "write" || !destination.endsWith(".mp4")) return handle.createWriteStream();
           videoPath = destination;
           return new Writable({ write(_chunk, _encoding, done) { done(Object.assign(new Error(code), { code })); } });
         } });
@@ -415,7 +422,7 @@ test(`a local ${code} during a large transfer skips only the video as ${reason}`
     const after = await reserveDiskSpace(dev, LARGE_VIDEO_BYTES, async () => LARGE_VIDEO_BYTES + LARGE_MEDIA_DISK_RESERVE_BYTES);
     expect(after.granted).toBe(true);
     if (after.granted) after.release(false);
-  } finally { await server.close(); await fsp.rm(directory, { recursive: true, force: true }); }
+  } finally { fault?.mockRestore(); await server.close(); await fsp.rm(directory, { recursive: true, force: true }); }
 }, 60_000);
 
 test("a service still preparing when the file's budget runs out skips the video as download_deadline; the request continues", async () => {
@@ -661,6 +668,19 @@ test("a textless trigger launches the agent when only a history video is deferre
   expect(f.downloads).toEqual([]);
   expect(f.inbound).toEqual([expect.objectContaining({ ref: refs.large, readable: false, reason: "large_on_demand" })]);
   expect(f.result).toMatchObject({ outcome: "answered", answer: { text: "Done." } });
+});
+
+test("a protected history photo leaves a deferred video available on a textless turn", async () => {
+  const f = await ownerRun("video/mp4", { large: true, configure(raw) {
+    const photo = raw.input.conversation[0]!;
+    textlessWithHistory(raw);
+    raw.input.conversation.unshift({ ...photo, reply_to: null,
+      media: [{ ref: refs.photo, kind: "photo", availability: "protected" }] });
+  } });
+  expect(f.downloads).toEqual([]);
+  expect(f.result).toMatchObject({ outcome: "answered", answer: { text: "Done." } });
+  expect(f.inbound.find(item => item.ref === refs.large)).toMatchObject({ readable: false, reason: "large_on_demand" });
+  expect(f.conversation.find(row => row.id === ids.secondVideo)?.media?.[0]?.availability).toBe("ready");
 });
 
 for (const large of [true, false]) {

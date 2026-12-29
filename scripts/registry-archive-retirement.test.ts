@@ -132,8 +132,12 @@ test("approval binds the target file and exact catch-up set and excludes later v
   expect(changed.ranges.at(-1)).toEqual([801,801]);
   expect(changed.counts).toEqual(original.counts);
   expect(changed.catchUpDigest).not.toBe(original.catchUpDigest);
-  expect((await run(root,["--approve",original.digest])).code).toBe(1);
-  expect(active(filename)).toBeNull();
+  for (const attempt of ["first approval", "retry"]) {
+    const stale = await run(root,["--approve",original.digest]);
+    expect(stale.code,attempt).toBe(1);
+    expect(stale.error).toContain("report digest changed");
+    expect(active(filename)).toBeNull();
+  }
   const accepted = await run(root,["--approve",changed.digest]);
   expect(accepted.code,accepted.error).toBe(0);
   expect(active(filename)?.digest).toBe(changed.digest);

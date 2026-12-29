@@ -331,30 +331,30 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
                     digest.update(chunk); content?.add(chunk); done(null, chunk);
                   } catch (error) { done(error as Error); }
                 } });
-                const handle = await fs.promises.open(destination, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW, 0o600);
+                let handle: FileHandle | undefined;
                 try {
+                  handle = await fs.promises.open(destination, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW, 0o600);
                   check(); downloadSignal.throwIfAborted();
-                  try { await pipeline(response, guard, options.writeStream?.(handle, destination) ?? handle.createWriteStream(), { signal: downloadSignal }); }
-                  catch (error) {
-                    // Preserve local write failures before the client classifies an interrupted response.
-                    if (largeTransfer && !downloadSignal.aborted) {
-                      const code = (error as NodeJS.ErrnoException)?.code;
-                      if (code === "ENOSPC" || code === "EDQUOT") fail("insufficient_space", 507);
-                      if (code === "EIO") fail("write_failed", 500);
-                    }
-                    throw error;
+                  await pipeline(response, guard, options.writeStream?.(handle, destination) ?? handle.createWriteStream(), { signal: downloadSignal });
+                } catch (error) {
+                  // Classify local creation and write failures before the client handles interruptions.
+                  if (largeTransfer && !downloadSignal.aborted) {
+                    const code = (error as NodeJS.ErrnoException)?.code;
+                    if (code === "ENOSPC" || code === "EDQUOT") fail("insufficient_space", 507);
+                    if (code === "EIO") fail("write_failed", 500);
                   }
-                  check(); downloadSignal.throwIfAborted();
-                  if (size !== length) {
-                    if (largeTransfer) fail("incomplete", 200);
-                    fail("malformed", 400);
-                  }
-                  content?.finish(); sha256 = digest.digest("hex");
-                  if (mime === "application/pdf") {
-                    try { await validatePdfStructure(destination, downloadSignal, check, options.pdfValidation); }
-                    catch (error) { if (downloadSignal.aborted) throw error; if (error instanceof ExternalRelayError) throw error; fail("unsupported_media_type", 415); }
-                  }
-                } finally { await handle.close().catch(() => {}); }
+                  throw error;
+                } finally { await handle?.close().catch(() => {}); }
+                check(); downloadSignal.throwIfAborted();
+                if (size !== length) {
+                  if (largeTransfer) fail("incomplete", 200);
+                  fail("malformed", 400);
+                }
+                content?.finish(); sha256 = digest.digest("hex");
+                if (mime === "application/pdf") {
+                  try { await validatePdfStructure(destination, downloadSignal, check, options.pdfValidation); }
+                  catch (error) { if (downloadSignal.aborted) throw error; if (error instanceof ExternalRelayError) throw error; fail("unsupported_media_type", 415); }
+                }
               }, { signal: downloadSignal, beforeSend: check, preparing: largeTransfer });
               break;
             } catch (error) {

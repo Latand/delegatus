@@ -12,11 +12,10 @@ There is no new expiry for any of those records. Compatibility copies remain.
 The seat runs every command from the installed revision with its normal
 installation environment, after deployment. `$STATE` is the state directory.
 
-1. [Report](#report) with `--dry-run`. The operator approves category A with
-   the reported row count and bytes.
+1. [Report](#report) with `--dry-run`. Keep the report. Ask the operator to approve
+   the exact category A versions it lists and record the approved digest.
 2. [Keep a backup aside](#keep-a-backup-aside).
-3. [Approve](#approve): a fresh dry run and `--approve` back to back, repeated
-   until one pair succeeds.
+3. [Approve](#approve) with the digest from the approved report.
 4. [Check](#check) that the approval is in force. Deletion starts an hour later.
 5. [Undo](#undo) with `--revoke` within that hour keeps every version.
 
@@ -50,7 +49,8 @@ explanation. A serving registry changes `collections`, `observed`, `retired`,
 A new, changed or no longer eligible version changes it, as does any later
 decision. An ordinary write to a cold record leaves its former version newly
 eligible, so on a serving registry a digest can expire at any moment. The operator
-therefore decides on category A and its totals, never on a digest.
+approves the set identified by the report digest. Equal totals can describe
+different versions.
 
 Sum `eligibleRows` and `eligibleBytes` across the collections for category A's
 reclaimable versions and payload bytes. `supersededRows` and `supersededBytes`
@@ -88,25 +88,20 @@ Versions superseded after that backup was taken are absent from it.
 
 ### Approve
 
-After the operator approved category A, put the approved totals in `ROWS` and
-`BYTES` and run the pair as one command:
+Set `APPROVED_DIGEST` to the `digest` recorded with the operator’s decision.
+Keep it fixed for every retry of that decision.
 
 ```sh
-ROWS=<approved eligibleRows> BYTES=<approved eligibleBytes> REPORT=$(mktemp)
-bun scripts/registry-archive-retirement.ts --dry-run > "$REPORT" &&
-jq -e --argjson rows "$ROWS" --argjson bytes "$BYTES" \
-  '([.collections[].eligibleRows] | add) <= $rows * 1.1 and
-   ([.collections[].eligibleBytes] | add) <= $bytes * 1.1' "$REPORT" &&
-bun scripts/registry-archive-retirement.ts --approve "$(jq -r .digest "$REPORT")"
+bun scripts/registry-archive-retirement.ts --approve "${APPROVED_DIGEST:?Supply the approved report digest}"
 ```
 
-- Exit 0 with `approved: true` is success, whatever cleanup warning it prints.
-- Exit 1 with `report digest changed` or `database is locked`: this command
-  approved nothing. Run the same command again. This needs no new decision from
-  the operator.
-- `false` from the middle step: the set grew by more than 10% in rows or bytes
-  over the approved totals. Show the operator the new totals and ask again.
-- `registry decision changed`, another error, or no report: go to
+- Exit 0 with `approved: true` is success, even with a cleanup warning.
+- On `report digest changed`, stop. Show the operator a fresh [report](#report)
+  and obtain explicit approval of the new set before using its digest.
+- On `database is locked`, [check](#check) the active decision. If the approval
+  is absent and the dry run still matches the approved digest, retry with that
+  same digest.
+- On `registry decision changed`, another error or no report, go to
   [Check](#check) before anything else.
 
 The CLI regenerates the report and checks its digest. It works while the Viewer
