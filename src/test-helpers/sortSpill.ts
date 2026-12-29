@@ -2,7 +2,7 @@ import type { Database, SQLQueryBindings } from "bun:sqlite";
 import fs from "node:fs";
 
 /** Largest temporary write a statement may cause on a store of the live shape. */
-export const SPILL_LIMIT_BYTES = 10_000_000;
+export const SPILL_LIMIT_BYTES = 8_000_000;
 
 /** Bytes this thread has passed to `write`. SQLite unlinks its sorter files as
  * it opens them, so the only trace a spill leaves is the counter it moved.

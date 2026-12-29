@@ -3,7 +3,7 @@ import { Database, type Statement } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { initializeStateCollections, readPipelineRowsForTask, readPipelineRowsForTasks } from "./sqliteStateStore";
+import { initializeStateCollections, readPipelineRowsForTask, readPipelineRowsForTasks, visitSeatAgendaRows } from "./sqliteStateStore";
 
 type Lane = { id: string; taskIds: string[] };
 const LANES = 120;
@@ -161,6 +161,15 @@ test("batched seat membership reads seek the same rows above the legacy cache li
       const plan = db.query<{ detail: string }, [string, string]>(`EXPLAIN QUERY PLAN ${selection}`).all(JSON.stringify(requested), JSON.stringify(referenced)).map(row => row.detail);
       expect(plan).toContainEqual(expect.stringContaining("SEARCH m USING COVERING INDEX pipeline_task_membership_lookup (task_id=?)"));
       expect(plan.filter(step => step.startsWith("SEARCH r"))).toHaveLength(2);
+      const agenda: unknown[] = [];
+      visitSeatAgendaRows(filename, requested, referenced, (_, read) => { agenda.push(read()); });
+      expect(ids(agenda)).toEqual(answer);
+      const steps = db.query<{ detail: string }, [string, string]>(`EXPLAIN QUERY PLAN ${selection}`)
+        .all(JSON.stringify(requested), JSON.stringify(referenced)).map(row => row.detail);
+      // The membership UNION may order keys. No sorter follows the payload lookup.
+      const lookup = steps.findLastIndex(step => step.startsWith("SEARCH r USING"));
+      expect(lookup).toBeGreaterThanOrEqual(0);
+      expect(steps.slice(lookup).filter(step => step.includes("TEMP B-TREE"))).toEqual([]);
     }
     db.query("UPDATE state_rows SET value_json=? WHERE collection='pipelines_archive' AND row_key='pipelines_archive-4'")
       .run(JSON.stringify({ id: "pipelines_archive-4", taskIds: "task-4" }));
@@ -170,3 +179,39 @@ test("batched seat membership reads seek the same rows above the legacy cache li
     expect(ids(readPipelineRowsForTasks(filename, requested, referenced))).toEqual(answer);
   } finally { spy.mockRestore(); db.close(); fs.rmSync(root, { recursive: true, force: true }); }
 }, 30_000);
+
+test("seat agenda versions pin membership and payload through peer writes and disable reuse on schema loss", () => {
+  const { root, filename, db } = fixture("agenda-versions");
+  const cached = new Map<string, Lane>();
+  const select = (during?: () => void) => {
+    const rows: unknown[] = [];
+    let reads = 0;
+    visitSeatAgendaRows(filename, ["task-4", "task-4"], ["pipelines-4"], (version, read) => {
+      if (!rows.length) during?.();
+      let row = version && cached.get(version);
+      if (!row) {
+        row = read() as Lane;
+        reads++;
+        if (version) cached.set(version, row);
+      }
+      rows.push(row);
+    });
+    return { rows, reads };
+  };
+  try {
+    const pair = readPipelineRowsForTasks(filename, ["task-4"]);
+    const rewrite = (id: string) => db.run("UPDATE state_rows SET value_json=? WHERE collection='pipelines_archive' AND row_key='pipelines_archive-4'",
+      [JSON.stringify({ id, taskIds: ["task-4"] })]);
+    expect(select(() => rewrite("changed"))).toEqual({ rows: pair, reads: 2 });
+    const updated = readPipelineRowsForTasks(filename, ["task-4"]);
+    expect(select()).toEqual({ rows: updated, reads: 1 });
+    expect(select()).toEqual({ rows: updated, reads: 0 });
+    expect(() => select(() => { throw new Error("interrupted"); })).toThrow("interrupted");
+    db.run("DROP TRIGGER pipeline_evidence_update");
+    expect(select()).toEqual({ rows: updated, reads: 2 });
+    rewrite("changed-again");
+    expect(select()).toEqual({ rows: readPipelineRowsForTasks(filename, ["task-4"]), reads: 2 });
+    db.run("DELETE FROM state_rows WHERE row_key='pipelines_archive-4'");
+    expect(select()).toEqual({ rows: pair.slice(0, 1), reads: 1 });
+  } finally { db.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});

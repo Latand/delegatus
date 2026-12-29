@@ -1630,11 +1630,7 @@ function byCollectionOrder(a: TaskPipelineKey & { row_order: number }, b: TaskPi
     || Buffer.compare(Buffer.from(a.row_key), Buffer.from(b.row_key));
 }
 
-/** Batch lookup for the seat agenda worker. Select each matching row once,
- * including prerequisites that directly reference a lane by id. */
-export function readPipelineRowsForTasks(filename: string, taskIds: readonly string[], laneIds: readonly string[] = []): unknown[] {
-  if ((!taskIds.length && !laneIds.length) || !fs.existsSync(filename)) return [];
-  const db = sharedStateReadonlyDatabase(filename);
+function taskPipelineMatches(db: Database): string {
   const names = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE name LIKE 'pipeline_task_membership%'").all().map(row => row.name));
   // A projection worker may still serve an installation before its fenced
   // schema upgrade. Read the old layout once per batch while it is current.
@@ -1646,18 +1642,62 @@ export function readPipelineRowsForTasks(filename: string, taskIds: readonly str
     WHERE collection IN ('pipelines','pipelines_archive') AND EXISTS (
       SELECT 1 FROM json_each(CASE WHEN json_valid(r.value_json) THEN r.value_json ELSE '{}' END,'$.taskIds')
       WHERE typeof(key)='integer' AND type='text' AND value IN (SELECT value FROM json_each(?)))`;
-  // Ordered in SQL, every matched lane's payload went through SQLite's sorter
-  // and out to temporary files. The rows are ordered here by reference.
-  const rows = db.query<TaskPipelineKey & { row_order: number; value_json: string }, [string, string]>(`
+  return `
     WITH matches AS MATERIALIZED (
       ${membership}
       UNION SELECT r.collection,r.row_key FROM state_rows r
       WHERE r.collection IN ('pipelines','pipelines_archive') AND r.row_key IN (SELECT value FROM json_each(?))
     )
+  `;
+}
+
+/** Batch lookup for callers that need complete lanes. Select each matching row once,
+ * including prerequisites that directly reference a lane by id. */
+export function readPipelineRowsForTasks(filename: string, taskIds: readonly string[], laneIds: readonly string[] = []): unknown[] {
+  if ((!taskIds.length && !laneIds.length) || !fs.existsSync(filename)) return [];
+  const db = sharedStateReadonlyDatabase(filename);
+  // Ordered in SQL, every matched lane's payload went through SQLite's sorter
+  // and out to temporary files. The rows are ordered here by reference.
+  const rows = db.query<TaskPipelineKey & { row_order: number; value_json: string }, [string, string]>(`
+    ${taskPipelineMatches(db)}
     SELECT r.collection,r.row_key,r.row_order,r.value_json FROM matches m CROSS JOIN state_rows r
     WHERE r.collection=m.collection AND r.row_key=m.row_key
   `).all(JSON.stringify(taskIds), JSON.stringify(laneIds));
   return rows.sort(byCollectionOrder).map(row => parseSqliteJson(row.value_json, db));
+}
+
+/** Seat agendas recheck the same blocked tasks on every poll. Resolve
+ * membership, order and evidence versions in one snapshot, opening a payload
+ * only when its projection is missing. A row_revision alone misses peer SQL
+ * writes. Without verified evidence triggers no version is reusable. */
+export function visitSeatAgendaRows(filename: string, taskIds: readonly string[], laneIds: readonly string[],
+  visit: (version: string | null, read: () => unknown) => void): void {
+  if ((!taskIds.length && !laneIds.length) || !fs.existsSync(filename)) return;
+  const identity = databaseFileIdentity(filename);
+  const db = sharedStateReadonlyDatabase(filename);
+  db.exec("BEGIN");
+  try {
+    const schema = db.query<{ schema_version: number }, []>("PRAGMA schema_version").get()!.schema_version;
+    if (databaseFileIdentity(filename) !== identity) throw new StateSnapshotChangedError();
+    const scope = `${filename}:${identity}:${schema}`;
+    const indexed = identity && evidenceIndexReadyAt(db, scope);
+    const rows = db.query<TaskPipelineKey & { row_order: number; revision: number | null }, [string, string]>(`
+      ${taskPipelineMatches(db)}
+      SELECT r.collection,r.row_key,r.row_order,${indexed ? "e.revision" : "NULL"} AS revision
+      FROM matches m CROSS JOIN state_rows r
+      ${indexed ? "LEFT JOIN pipeline_evidence_rows e ON e.collection=r.collection AND e.row_key=r.row_key" : ""}
+      WHERE r.collection=m.collection AND r.row_key=m.row_key
+    `).all(JSON.stringify(taskIds), JSON.stringify(laneIds));
+    const read = db.query<{ value_json: string }, [string, string]>("SELECT value_json FROM state_rows WHERE collection=? AND row_key=?");
+    for (const { collection, row_key, revision } of rows.sort(byCollectionOrder)) {
+      visit(revision === null ? null : JSON.stringify([scope, collection, row_key, revision]),
+        () => parseSqliteJson(read.get(collection, row_key)!.value_json, db));
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    rollbackQuietly(db);
+    throw error;
+  }
 }
 
 /** The facts filesystem retention reads from every active lane, cut out of

@@ -77,7 +77,52 @@ test("a view scoped to a directory holds everything the whole view holds at or b
   };
   expect(inside(scoped)).toEqual(inside(store.worktreeProtectionSnapshot()));
   expect(inside(scoped)).toEqual(placed.slice(0, 3));
+  expect(store.worktreeProtectionSnapshot([scope])).toEqual(scoped);
+  expect(() => { scoped.entries[entries[0]!]!.cwd = sibling; }).toThrow();
+  const writer = new Database(dataset.filename);
+  try {
+    writer.run("UPDATE registry_rows SET value_json=json_set(value_json,'$.cwd',?) WHERE collection='entries' AND row_key=?",
+      [sibling, entries[0]!]);
+    expect(Object.keys(store.worktreeProtectionSnapshot([scope]).entries)).toEqual(entries.slice(1, 3));
+    expect(Object.keys(store.worktreeProtectionSnapshot([sibling]).entries)).toEqual([entries[0]!, entries[3]!]);
+  } finally { writer.close(); }
   expect(store.worktreeProtectionSnapshot([])).toMatchObject({ entries: {}, conversations: {} });
+});
+
+test("a scoped read keeps the previous order across tied live and archived entries and notices a peer mid-read", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "worktree-protection-order-")); roots.push(root);
+  const filename = path.join(root, "registry.sqlite");
+  let during: (() => void) | undefined;
+  let previous: string[] = [];
+  const store = new SqliteAgentRegistryStore(filename, {
+    initialSnapshot: normalizeRegistry({ version: 2, entries: {}, receipts: {} }), normalize: normalizeRegistry,
+    onWorktreeProtectionQuery: (kind, sql, bindings) => {
+      if (kind === "entries") previous = peer.query<{ row_key: string }, (string | null)[]>(
+        sql + " ORDER BY row_order").all(...bindings).map(row => row.row_key);
+    },
+    onRowPayloadRead: (kind, count) => {
+      if (kind === "entries" && count && during) { const commit = during; during = undefined; commit(); }
+    },
+  }); stores.push(store);
+  const peer = new Database(filename);
+  try {
+    for (let i = 0; i < 40; i++) {
+      const key = "entry-" + i;
+      peer.run("INSERT INTO registry_rows(collection,row_key,value_json,row_order) VALUES ('entries',?,?,?)",
+        [key, JSON.stringify({ cwd: "/root/" + (i % 3), status: "live" }), i % 2]);
+    }
+    peer.run("INSERT INTO registry_archive(collection,row_key,value_json,row_order) SELECT collection,row_key,value_json,row_order FROM registry_rows WHERE collection='entries' AND rowid%3=0");
+    peer.run("INSERT INTO registry_cold SELECT collection,row_key,id FROM registry_archive WHERE collection='entries'");
+    during = () => peer.run(`UPDATE registry_rows SET value_json=json_set(value_json,'$.cwd','/away')
+      WHERE collection='entries' AND row_key NOT IN (SELECT row_key FROM registry_cold WHERE collection='entries')`);
+    const first = store.worktreeProtectionSnapshot(["/root"]);
+    expect(Object.keys(first.entries)).toEqual(previous);
+    expect(previous).toHaveLength(40);
+    const second = store.worktreeProtectionSnapshot(["/root"]);
+    expect(Object.keys(second.entries)).toEqual(previous);
+    expect(previous.length).toBeLessThan(40);
+    expect(previous.length).toBeGreaterThan(0);
+  } finally { peer.close(); }
 });
 
 test("one protection view pins all collections while a peer changes owners, and the next read sees the commit", () => {

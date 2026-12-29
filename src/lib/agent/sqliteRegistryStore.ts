@@ -35,7 +35,7 @@ export function buildWorktreeProtectionLookupQuery(source: string, collection: "
     `SELECT row_key,value_json,row_order FROM ${source} WHERE collection=? AND ${cwd}>=? AND ${cwd}<?`,
   ]);
   return {
-    sql: branches.length ? `${branches.join(" UNION ALL ")} ORDER BY row_order`
+    sql: branches.length ? branches.join(" UNION ALL ")
       : `SELECT row_key,value_json,row_order FROM ${source} WHERE 0`,
     bindings: within.flatMap(directory => [collection, directory, collection, directory + path.sep,
       directory + String.fromCharCode(path.sep.charCodeAt(0) + 1)]),
@@ -2203,6 +2203,8 @@ export class SqliteAgentRegistryStore {
   private mutationBatch: false | "ordinary" | "inventory" = false;
   private onSnapshotLoad: (() => void) | undefined;
   private onRowPayloadRead: ((collection: RowCollection, count: number) => void) | undefined;
+  private scopedProtection?: { stamp: string; scope: string; value: Pick<WorktreeProtection, "entries" | "conversations"> };
+  private readonly protectionCharge = cacheCounter(this, "scoped-protection", "agent/sqliteRegistryStore", "projection-json-utf16");
   private readonly onWorktreeProtectionQuery: SqliteRegistryStoreOptions["onWorktreeProtectionQuery"];
   private onRowPayloadParse: ((collection: RowCollection, count: number) => void) | undefined;
   private onRevisionQuery: (() => void) | undefined;
@@ -3070,6 +3072,7 @@ export class SqliteAgentRegistryStore {
     try {
       this.preserveIssuedSnapshots();
     } finally {
+      this.clearScopedProtection();
       this.closed = true;
       // A reader closed after an aborted preparation must leave the parses
       // its writer store still shares; it only drops its own reference.
@@ -3128,6 +3131,7 @@ export class SqliteAgentRegistryStore {
   private resetReopenedDatabase(db: BunDatabase): void {
     this.fileIdentityRead = null;
     this.databaseReopens += 1;
+    this.clearScopedProtection();
     this.processlessArchiveEntries.clear();
     this.processlessArchiveSchemaVersion = null;
     // A restored file may have the same revision and counter stamp as the file
@@ -3275,6 +3279,11 @@ export class SqliteAgentRegistryStore {
       protection snapshot taken after the first one still holds. */
   worktreeProtectionStamp(): string { return this.storeStamp(); }
 
+  private clearScopedProtection(): void {
+    this.scopedProtection = undefined;
+    this.protectionCharge.set(0, 0);
+  }
+
   /** Filesystem retention needs current owner evidence, never historical
    * delivery bodies or the complete immutable registry graph. Normalize one
    * stored row at a time and keep only the fields its existing guard reads.
@@ -3285,8 +3294,18 @@ export class SqliteAgentRegistryStore {
     const admitted = this.db.inTransaction;
     if (!admitted) beginRegistryTransaction(this.db);
     try {
-      const result: WorktreeProtection = { entries: {}, conversations: {}, heldDeliveries: {} };
+      // Rechecks of the same directories can share one compact, immutable
+      // answer. Pin the stamp inside the read and never cache a writer's view.
+      const scope = !admitted && within?.length ? JSON.stringify(within) : undefined;
+      const stamp = scope ? this.storeStamp() : undefined;
+      const cached = scope && this.scopedProtection?.scope === scope && this.scopedProtection.stamp === stamp
+        ? this.scopedProtection.value : undefined;
+      if (scope && !cached) this.clearScopedProtection();
+      const capacity = 32 * 1024 * 1024;
+      let bytes = scope ? 2 * scope.length : 0;
+      const result: WorktreeProtection = { entries: cached?.entries ?? {}, conversations: cached?.conversations ?? {}, heldDeliveries: {} };
       for (const collection of ["entries", "conversations", "heldDeliveries"] as const) {
+        if (cached && collection !== "heldDeliveries") continue;
         // The directory each guard reads from these rows. The character after
         // the separator closes the range of paths below a directory.
         const scoped = collection === "heldDeliveries" ? undefined : within;
@@ -3309,10 +3328,31 @@ export class SqliteAgentRegistryStore {
           this.onWorktreeProtectionQuery?.(collection as "entries" | "conversations", sql, bindings);
         // This read owns its statement. An interrupted iterator must not leave
         // a cached Bun statement unusable after the peer repairs the row.
-        const statement = this.db.prepare<{ row_key: string; value_json: string }, (string | null)[]>(sql);
+        const statement = this.db.prepare<Pick<StoredRow, "row_key" | "value_json" | "row_order">, (string | null)[]>(sql);
         this.onRowPayloadRead?.(collection, 0);
         try {
           const cursor = statement.iterate(...bindings);
+          if (cwdLookup && collection !== "heldDeliveries") {
+            // A descendant range spans many cwd values. Ordering it in SQL
+            // spills the entire payload of both the live and archived rows.
+            // Normalize bounded batches and order only the protection facts.
+            const facts: { key: string; order: number; value: WorktreeProtection[typeof collection][string] }[] = [];
+            for (const batch of payloadBatches(cursor)) {
+              this.onRowPayloadRead?.(collection, batch.length);
+              this.onRowPayloadParse?.(collection, batch.length);
+              const rows = Object.fromEntries(batch.map(row => [row.row_key, parseSqliteJson(row.value_json, this.db)]));
+              const normalized = this.normalizePartial({ version: 2, entries: {}, receipts: {}, [collection]: rows });
+              for (const row of batch) {
+                const value = collection === "entries" ? protectionEntry(normalized.entries[row.row_key]!)
+                  : protectionConversation(normalized.conversations[row.row_key]!);
+                if (scope && bytes <= capacity) bytes += 2 * JSON.stringify([row.row_key, value]).length;
+                facts.push({ key: row.row_key, order: row.row_order, value });
+              }
+            }
+            // Stable ties keep the order of the UNION ALL branches.
+            for (const fact of facts.sort((a, b) => a.order - b.order)) result[collection][fact.key] = fact.value;
+            continue;
+          }
           for (;;) {
             const next = cursor.next();
             if (next.done) break;
@@ -3331,6 +3371,11 @@ export class SqliteAgentRegistryStore {
         } finally { statement.finalize(); }
       }
       if (!admitted) this.db.exec("COMMIT");
+      if (!cached && scope && stamp && bytes <= capacity) {
+        const { entries, conversations } = result;
+        this.scopedProtection = { scope, stamp, value: deepFreeze({ entries, conversations }) };
+        this.protectionCharge.set(1, bytes);
+      }
       return result;
     } catch (error) {
       try { if (!admitted) this.db.exec("ROLLBACK"); } catch { /* already closed */ }

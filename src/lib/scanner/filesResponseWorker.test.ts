@@ -1379,6 +1379,18 @@ test("retained lanes share the seat agenda's prerequisite rows and live assignme
       expect.objectContaining({ id: working.id, label: expect.stringContaining("Verify the wait now") }),
       expect.objectContaining({ id: acceptance.id, label: expect.stringContaining("deployment_status") }),
     ]);
+    // A peer can change delivery evidence without touching row_revision
+    // or the task links. The warm worker and a fresh worker must agree.
+    const { Database } = await import("bun:sqlite");
+    const writer = new Database(path.join(state, "state.sqlite"));
+    try {
+      writer.run("UPDATE state_rows SET value_json=? WHERE collection='pipelines_archive' AND row_key=?",
+        [JSON.stringify(retained(merged.id, [acceptance.id])), merged.id]);
+    } finally { writer.close(); }
+    const changed = await read(body);
+    expect(changed.asks.some(ask => ask.label.includes("deployment_status"))).toBeFalse();
+    await stopTestWorker();
+    expect(await read(body)).toEqual(changed);
   } finally { await stopTestWorker(); fs.rmSync(state, { recursive: true, force: true }); }
 });
 

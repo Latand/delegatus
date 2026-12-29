@@ -15,6 +15,7 @@ import { agentRegistry } from "@/lib/agent/registry";
 import { defaultStageFailEdge, failEdgeExhaustion, passedBudgetFix } from "./failEdgeBudget";
 import { projectStoreSignature } from "@/lib/projects/persistence";
 import { mergePublicationRecovery, publicationInterrupted, PUBLICATION_RETRY_DELAYS_MS, recordPublicationFailure, recoverablePublication } from "./publicationHistory";
+import { MeasuredCache } from "@/lib/cacheTelemetry";
 import { deepFreeze } from "@/lib/deepFreeze";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { controllerPipelineKeys, controllerReferences, inheritControllerGuards } from "./controllerScope";
@@ -33,7 +34,7 @@ import { canonicalProject, projectAliasSnapshot, projectAliasResolver } from "@/
 import { canonicalProjectKeys, replaceProjectKeySource } from "@/lib/projects/projectKeyIndex";
 import { FileTransactionBusyError, refuseBusyBeforeAdmission, StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
 import { jsonArrayRecordBytes, preservedRecordJson, rememberRecordBytes, registryRecordKey, reportRegistryRecord, stringifyRegistryDocument, type RegistryRecordIssue } from "@/lib/state/registryRecords";
-import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readPipelineRetentionFacts, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, projectedOwners, type OwnerProjection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
+import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, visitSeatAgendaRows, readPipelineRetentionFacts, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, projectedOwners, type OwnerProjection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
 import type { BoardTask } from "@/lib/tasks/types";
 import { pipelineActivitySettled } from "./types";
 import type { Pipeline, PipelineCreationIntent, PipelineDeliveryTarget, PipelinePublication, PipelineStage } from "./types";
@@ -1630,6 +1631,44 @@ export function loadPipelinesForTasks(taskIds: readonly string[], laneIds?: read
     const lane = decodePipeline(row);
     if (lane && !lanes.has(lane.id)) lanes.set(lane.id, lane);
   }
+  return [...lanes.values()];
+}
+
+// Owned by the files response worker. Keep at most 4096 records of 8 KiB
+// each, evicting the least recently used. Retain the stored project, since
+// aliases and attention routes can change independently of the lane.
+const agendaRows = new MeasuredCache<string, string>("agenda-rows", "pipelines/store",
+  (value, key) => 2 * (key.length + value.length), "json-utf16");
+
+/** Only for the seat agenda, which never consumes the lane specification. */
+export function loadSeatAgendaPipelines(taskIds: readonly string[], laneIds: readonly string[]): Pipeline[] {
+  const lanes = new Map<string, Pipeline>();
+  visitSeatAgendaRows(stateDatabaseFile(), taskIds, laneIds, (version, read) => {
+    const cached = version && agendaRows.get(version);
+    if (version && cached) {
+      agendaRows.touch(version);
+      // The exact stored version passed admission on the first read.
+      // Reapply project aliases and closed-attempt evidence on every use.
+      const lane = reviveLoadedPipeline(JSON.parse(cached), canonicalProject, true);
+      if (!lanes.has(lane.id)) lanes.set(lane.id, lane);
+      return;
+    }
+    const record = read();
+    if (!isPipeline(record)) {
+      pipelineRecordIssue(record);
+      return;
+    }
+    const projected = { ...record, spec: undefined };
+    if (version) {
+      const compact = JSON.stringify(projected);
+      if (version.length + compact.length <= 4096) {
+        if (agendaRows.size >= 4096) agendaRows.delete(agendaRows.keys().next().value!);
+        agendaRows.set(version, compact);
+      }
+    }
+    const lane = reviveLoadedPipeline(projected, canonicalProject, true);
+    if (!lanes.has(lane.id)) lanes.set(lane.id, lane);
+  });
   return [...lanes.values()];
 }
 

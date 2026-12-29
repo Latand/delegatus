@@ -41,6 +41,7 @@ beforeAll(() => {
       INSERT INTO registry_rows(collection,row_key,value_json,row_order)
       SELECT '${COLLECTION}',id,json_set(?1,'$.id',id,
           '$.generations[0].id',printf('%08x-0000-4000-8000-%012x',x,x),'$.generations[0].path','/fixture/'||x||'.jsonl',
+          '$.generations[0].launchProfile.cwd','/fixture/'||(x%17),
           '$.generations[0].launchProfile.title',substr(printf('%06d ',x)||replace(hex(zeroblob(${PAYLOAD})),'0','p'),1,max(1,?3-length(?1)))),x
       FROM (SELECT x,printf('conversation_%08x-0000-4000-8000-%012x',x*2654435761%4294967296,x) AS id FROM n)`,
     [template, ROWS, PAYLOAD]);
@@ -74,6 +75,26 @@ describe("reading a whole registry collection in order", () => {
       expect(after.value.every((row, index) => row.row_key === before.value[index]!.row_key
         && row.value_json === before.value[index]!.value_json)).toBe(true);
     } finally { db.close(); }
+  }, 120_000);
+
+  test("scoped protection orders only the facts, including archived descendants and overlapping roots", () => {
+    const db = new Database(filename, { readonly: true });
+    const plans: string[][] = [];
+    const reader = new SqliteAgentRegistryStore(filename, {
+      readOnly: true, initialSnapshot: () => { throw new Error("already imported"); }, normalize: normalizeRegistry,
+      onWorktreeProtectionQuery: (_, sql, bindings) => { plans.push(sortSteps(db, sql, ...bindings)); },
+    });
+    try {
+      const expected = reader.worktreeProtectionSnapshot().conversations;
+      plans.length = 0;
+      for (const paths of [["/fixture"], ["/fixture/3", "/fixture"], ["/fixture", "/fixture"]]) {
+        const after = measureSpill(() => reader.worktreeProtectionSnapshot(paths).conversations);
+        expect(Object.keys(after.value)).toEqual(Object.keys(expected));
+        expect(after.value).toEqual(expected);
+        if (after.bytes !== null) expect(after.bytes).toBeLessThan(SPILL_LIMIT_BYTES);
+      }
+      expect(plans).toEqual([[], [], [], [], [], []]);
+    } finally { reader.close(); db.close(); }
   }, 120_000);
 
   test("a write that enumerates the collection and a cleanup guard write no temporary files", () => {
