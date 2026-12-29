@@ -719,6 +719,15 @@ integration branches through the script. A fetch failure uses
 the last `origin/main`; a missing merge base fails the push. The hook warns
 when main is ahead. The local hook and both required privacy checks inspect media metadata and provenance. macOS and Windows CI keep scoped
 jobs with timeouts, and Bun verification remains available by dispatch.
+
+To request macOS app, Linux app and Docker checks, apply the `full-ci` label
+to an open PR. A maintainer can create the label on first use. Adding it
+starts the existing input checks for that revision. Removing it or closing
+the PR cancels the optional runs. Unlabeled runs skip all three workflows'
+jobs before runner allocation. Main pushes and manual runs build the apps.
+Version tags build them through `publish.yml`. Manual Docker runs verify both
+architectures without publishing. See the [CI job list](docs/batch-branches.md#ci-jobs).
+
 Docker PR builds are limited to image inputs, push nothing, end at the
 45-minute job timeout, and are cancelled when superseded or closed. Merge-batch branches skip image verification. App changes verify
 amd64; image recipes and installation inputs verify both Linux

@@ -47,7 +47,7 @@ through the installed Next configuration loaders.
 PostCSS rc overrides and `Dockerfile.dockerignore`, which takes precedence over
 the root Docker ignore file, also trigger a build.
 
-Every PR reaches scope without a trigger paths filter, avoiding GitHub's
+Open PRs into main labeled `full-ci` outside `merge-batch/*` reach scope without a trigger paths filter, avoiding GitHub's
 300-file trigger-filter limit. A three-minute, read-only `scope` job evaluates
 the full `base...head` diff with Git. It uses immutable event SHAs, NUL-separated
 paths and disabled rename detection. Main-only changes do not count; deletions
@@ -55,13 +55,12 @@ and both sides of a rename do. A Git failure fails the scope job. A successful
 `build=false` skips the entire Docker job, including QEMU and Buildx setup.
 Pushes to main and version tags still build and publish both architectures.
 
-One shared job-level `docker-image-build` concurrency group admits at most one
-image build across all refs. `queue: max` retains up to 100 waiting jobs without
-occupying runners; a full queue cancels additional jobs according to GitHub's
-documented limit. Existing workflow-level per-ref cancellation still removes
-superseded branch/PR pushes; tags retain their existing protection. Release jobs
-share the queue and can wait behind a PR build. The PR timeout is 45 minutes and
-release timeout remains 360 minutes, matching #2452's updated approach.
+PR and manual verification share the `docker-image-build` slot. Manual runs
+verify both architectures without publishing. Main and release pushes share
+the separate `docker-image-publish-build` slot. Both queues use `queue: max`.
+A new PR revision, label removal or closure cancels the previous PR run.
+The timeout is 45 minutes for PR builds and 360 minutes for other builds.
+
 Thus Docker builds cannot consume all five observed runner slots. Short scope
 jobs and unrelated workflows still use runners; the capacity bound applies to Docker builds. Other workflows determine
 additional queue time.

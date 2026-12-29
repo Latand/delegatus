@@ -2,6 +2,9 @@ name: Linux app
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled, closed]
+  push:
+    branches: [main]
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -19,11 +22,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: linux-app-${{ inputs.tag || github.ref }}
+  group: linux-app-${{ github.event.pull_request.number && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   scope:
+    if: github.event_name != 'pull_request' || (github.event.pull_request.state == 'open' && contains(github.event.pull_request.labels.*.name, 'full-ci'))
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.scope.outputs.run }}
@@ -38,7 +42,7 @@ jobs:
         with:
           bun-version: '1.4.0'
       - id: scope
-        run: bun scripts/ci-platform-scope.ts --workflow .github/workflows/linux-app.yml --always "${{ inputs.mode == 'release' }}" --prefix linux/ --prefix scripts/linux-app/ --prefix scripts/mac-app/manifest --prefix scripts/mac-app/icon.ts --prefix bin/ --prefix src/app/api/onboarding/ --prefix src/proxy.ts --prefix Dockerfile --prefix .github/workflows/publish.yml
+        run: bun scripts/ci-platform-scope.ts --workflow .github/workflows/linux-app.yml --always "${{ github.event_name != 'pull_request' }}" --prefix linux/ --prefix scripts/linux-app/ --prefix scripts/mac-app/manifest --prefix scripts/mac-app/icon.ts --prefix bin/ --prefix src/app/api/onboarding/ --prefix src/proxy.ts --prefix Dockerfile --prefix .github/workflows/publish.yml
       - id: revision
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 

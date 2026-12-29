@@ -134,7 +134,7 @@ test("admitted PostCSS rc files override the checked-in config in installed Next
   }
 });
 
-test("every PR reaches scope even for inputs omitted by the former trigger", () => {
+test("every opted-in open non-batch PR reaches scope even for inputs omitted by the former trigger", () => {
   expect(workflow.on).toHaveProperty("pull_request");
   expect(workflow.on.pull_request?.paths).toBeUndefined();
   expect(workflow.on.pull_request?.["paths-ignore"]).toBeUndefined();
@@ -146,16 +146,12 @@ test("every PR reaches scope even for inputs omitted by the former trigger", () 
 
 test("workflow gates Docker steps and reserves capacity across different refs", () => {
   const { scope, build } = workflow.jobs;
-  expect(scope.if).toBe("github.event_name == 'pull_request'");
+  expect(scope.if).toBe("github.event_name == 'pull_request' && github.event.pull_request.state == 'open' && contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'merge-batch/')");
   expect(scope["timeout-minutes"]).toBe(3);
   expect(scope.steps[0].with?.["fetch-depth"]).toBe(0);
   expect(scope.outputs?.build).toBe("${{ steps.inputs.outputs.build }}");
   expect(scope.outputs?.platforms).toBe("${{ steps.inputs.outputs.platforms }}");
-  expect(workflow.on.pull_request?.types).toEqual(["opened", "synchronize", "reopened", "closed"]);
-  for (const step of scope.steps.slice(0, 2)) {
-    expect(step.if).toBe("github.event.pull_request.state == 'open' && !startsWith(github.head_ref, 'merge-batch/')");
-  }
-  expect(scope.steps[2].if).toBe("github.event.pull_request.state != 'open' || startsWith(github.head_ref, 'merge-batch/')");
+  expect(workflow.on.pull_request?.types).toEqual(["opened", "synchronize", "reopened", "labeled", "unlabeled", "closed"]);
   expect(scope.steps[1].env).toEqual({
     BASE_SHA: "${{ github.event.pull_request.base.sha }}",
     HEAD_SHA: "${{ github.event.pull_request.head.sha }}",
@@ -164,25 +160,26 @@ test("workflow gates Docker steps and reserves capacity across different refs", 
   expect(build.needs).toBe("scope");
   expect(build.if).toBe("${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.outputs.build == 'true') }}");
   expect(build.concurrency).toEqual({
-    group: "${{ github.event_name == 'pull_request' && 'docker-image-build' || 'docker-image-publish-build' }}",
+    group: "${{ github.event_name == 'push' && 'docker-image-publish-build' || 'docker-image-build' }}",
     "cancel-in-progress": false, queue: "max",
   });
-  expect(workflow.concurrency.group).toBe("docker-image-${{ github.event.pull_request.number && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.ref }}");
-  expect(workflow.concurrency["cancel-in-progress"]).toBe("${{ github.ref_type != 'tag' }}");
+  expect(workflow.concurrency.group).toBe("docker-image-${{ github.event.pull_request.number && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.run_id }}");
+  expect(workflow.concurrency["cancel-in-progress"]).toBe("${{ github.event_name == 'pull_request' }}");
   expect(workflow.on.push).toEqual({ branches: ["main"], tags: ["v*"] });
   expect(build["timeout-minutes"]).toBe("${{ github.event_name == 'pull_request' && 45 || 360 }}");
   const qemu = build.steps.find(step => step.uses === "docker/setup-qemu-action@v3");
   expect(qemu?.if).toBe("github.event_name != 'pull_request' || needs.scope.outputs.platforms == 'linux/amd64,linux/arm64'");
-  const verify = build.steps.find(step => step.name === "Verify PR image");
-  expect(verify?.if).toBe("github.event_name == 'pull_request'");
+  const verify = build.steps.find(step => step.name === "Verify image");
+  expect(workflow.on).toHaveProperty("workflow_dispatch");
+  expect(verify?.if).toBe("github.event_name != 'push'");
   expect(verify?.uses).toBe("docker/build-push-action@v6");
-  expect(verify?.with?.platforms).toBe("${{ needs.scope.outputs.platforms }}");
+  expect(verify?.with?.platforms).toBe("${{ needs.scope.outputs.platforms || 'linux/amd64,linux/arm64' }}");
   expect(verify?.with?.push).toBe(false);
   expect(verify?.with?.["cache-from"]).toBe("type=gha");
   expect(verify?.with?.["cache-to"]).toBeUndefined();
   expect(verify?.with?.tags).toBeUndefined();
   const image = build.steps.find(step => step.name === "Publish both architectures");
-  expect(image?.if).toBe("github.event_name != 'pull_request'");
+  expect(image?.if).toBe("github.event_name == 'push'");
   expect(image?.with?.platforms).toBe("linux/amd64,linux/arm64");
   expect(image?.with?.push).toBe(true);
 });
