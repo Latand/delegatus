@@ -2204,3 +2204,29 @@ test.each([0, false])("a legacy operation %j replays by delivery id and leaves l
     expect(replay.deliveryOperationOwners).toEqual(open().readOnlySnapshot().file.deliveryOperationOwners);
   } finally { db.close(); }
 });
+
+test("root lookup reads only the selected conversation across ties, rotation and a missing override", () => {
+  const { initial, open, conversation } = fixture();
+  for (let i = 0; i < 250; i++) {
+    const id = `conversation_history-${i}` as const;
+    const row = structuredClone(conversation);
+    row.id = id;
+    row.updatedAt = "2026-01-02T00:00:00.000Z";
+    row.generations[0]!.path = `/sessions/history-${i}.jsonl`;
+    row.generations[0]!.launchProfile.role = i < 2 ? "root" : "worker";
+    initial.conversations[id] = row;
+  }
+  let reads = 0;
+  const writer = open();
+  writer.archiveInactive(1000);
+  const reader = open({ onRowPayloadRead: (_, n) => { reads += n; } });
+  reads = 0;
+  expect(reader.liveRootSession("missing")).toEqual({ conversationId: "conversation_history-1", path: "/sessions/history-1.jsonl" });
+  expect(reader.liveRootSession(conversation.id)?.conversationId).toBe(conversation.id);
+  expect(reads).toBe(2);
+  writer.mutate(file => { file.conversations["conversation_history-1"]!.generations[0]!.launchProfile.role = "worker"; });
+  expect(reader.liveRootSession(null)?.conversationId).toBe("conversation_history-0");
+  writer.mutate(file => { file.conversations["conversation_history-0"]!.generations[0]!.launchProfile.role = "worker"; });
+  expect(reader.liveRootSession(null)).toBeNull();
+  expect(reads).toBe(3);
+});

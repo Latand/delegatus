@@ -2989,6 +2989,27 @@ export class SqliteAgentRegistryStore {
     return row ? this.parseRow(collection, key, row.value_json, true) : null;
   }
 
+  /** Resolve the configured id or the newest launch-profile root in one
+      read transaction. A legacy reader without the index needs the full view. */
+  liveRootSession(configuredRootId: string | null) {
+    return this.withCallerRead(() => {
+      if (this.meta("caller_indexes_version") !== "2") return undefined;
+      const read = (id: string) => {
+        const row = this.readMcpCallerRow("conversations", id) as RegistryFile["conversations"][string] | null;
+        return row?.id === id ? { conversationId: id, path: row.generations.at(-1)?.path ?? null } : null;
+      };
+      const configured = configuredRootId && read(configuredRootId);
+      if (configured) return configured;
+      const id = this.latestCallerRoot();
+      return id ? read(id) : null;
+    });
+  }
+
+  private latestCallerRoot(): string | null {
+    return this.db.query<{ conversation_id: string }, []>(
+      "SELECT conversation_id FROM registry_caller_roots ORDER BY updated_at DESC,row_order DESC LIMIT 1").get()?.conversation_id ?? null;
+  }
+
   private readMcpCallerSnapshot(configuredRootId: string | null, select: () => McpCallerRegistryRows | null): {
     snapshot: McpCallerRegistryRows | null; rootConversationId: string | null;
   } {
@@ -2996,8 +3017,7 @@ export class SqliteAgentRegistryStore {
       const snapshot = select();
       const configured = snapshot && configuredRootId
         && this.db.query("SELECT 1 FROM registry_rows WHERE collection='conversations' AND row_key=?").get(configuredRootId);
-      const rootConversationId = !snapshot ? null : configured ? configuredRootId : this.db.query<{ conversation_id: string }, []>(
-        "SELECT conversation_id FROM registry_caller_roots ORDER BY updated_at DESC,row_order DESC LIMIT 1").get()?.conversation_id ?? null;
+      const rootConversationId = !snapshot ? null : configured ? configuredRootId : this.latestCallerRoot();
       return { snapshot, rootConversationId };
     });
   }

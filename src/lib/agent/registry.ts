@@ -8848,6 +8848,15 @@ export class AgentRegistry {
     return { snapshot, rootConversationId: liveRootSession({ conversations: Object.values(snapshot.conversations), configuredRootId })?.conversationId ?? null };
   }
 
+  liveRootSession(configuredRootId: string | null = process.env.LLV_ROOT_CONVERSATION_ID?.trim() || null) {
+    if (this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")) {
+      const root = withViewerOperation("registry.read", () =>
+        performanceSpans.sync("registry.keyed", () => this.sqliteStore!.liveRootSession(configuredRootId)));
+      if (root !== undefined) return root;
+    }
+    return liveRootSession({ conversations: Object.values(this.readOnlySnapshot().conversations), configuredRootId });
+  }
+
   async prepareNativeCallerArtifacts(signal?: AbortSignal, options?: NativeCallerArtifactPreparationOptions): Promise<void> {
     if (this.sqliteMode === "read" || this.sqliteMode === "sqlite") {
       await this.sqliteStore?.prepareNativeCallerArtifacts(signal, options);
