@@ -2195,7 +2195,8 @@ test.each(["entry", "receipt"])("startup ignores edits to an omitted %s until it
   const { structuredStartupSignals } = await import("./startup");
   const fixture = await startupRegistryFixture(0, false, 20);
   const { db, filename, registry } = fixture;
-  const peer = new SqliteAgentRegistryStore(filename, { normalize: normalizeRegistry });
+  const peer = new SqliteAgentRegistryStore(filename, { normalize: normalizeRegistry,
+    initialSnapshot: () => { throw new Error("expected an initialized registry"); } });
   try {
     const key = db.query<{ row_key: string }, []>("SELECT row_key FROM registry_rows WHERE collection='entries' AND row_order=4").get()!.row_key;
     const { result: host } = peer.mutate(file => {
