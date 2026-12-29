@@ -4354,8 +4354,10 @@ async function adoptStructuredHostsPass(
           deferredHostKeys.add(sessionKeyId(entry.key));
           return null;
         }
-        const conversation = registry.conversationForPath(entry.artifactPath);
-        const id = conversation && registry.canonicalConversationId(conversation.id);
+        const conversation = registryConversationsForEntryKey(adoptionSnapshot, sessionKeyId(entry.key))
+          .find(row => row.generations.at(-1)?.id === entry.key.sessionId && !row.supersededBy);
+        if (!conversation) return null;
+        const id = conversation.id;
         // Selection deliberately admits owed work on already-settled stages.
         // Only a new settlement invalidates that selection. A new survivor or
         // unreadable authority always defers it, including owed work.
@@ -4398,7 +4400,7 @@ async function adoptStructuredHostsPass(
           const requiredDelivery = eligible.requiredDelivery(latest, evidenceMoved(latest));
           const decision: StructuredHostClaimDecision = { refusal: null };
           const claimed = registry.claimStructuredHost(entry.key, owner, {
-            allowUnhosted: true, reconnectCodex: socketOwner, requiredDelivery, decision,
+            allowUnhosted: true, reconnectCodex: socketOwner, startupConversation: id, requiredDelivery, decision,
           });
           if (decision.refusal === "work-settled") skippedHostKeys.add(sessionKeyId(entry.key));
           return claimed;

@@ -12378,6 +12378,8 @@ export class AgentRegistry {
       setupHost?: StructuredHostColumns;
       setupEntry?: Pick<AgentRegistryEntry, "artifactPath" | "cwd" | "accountId" | "launchProfile">;
       decision?: StructuredHostClaimDecision;
+      /** Every startup writer must still belong to the selected generation. */
+      startupConversation?: ViewerConversationId;
       /** Startup selected this generation solely because a send was open. */
       requiredDelivery?: ViewerConversationId;
     } = {},
@@ -12396,13 +12398,15 @@ export class AgentRegistry {
           claimEpoch: 0, claimOwner: null, pendingAction: "resume" as const, updatedAt: now() }
         : null);
       if (!entry) return refuse("missing-entry");
-      if (options.requiredDelivery) {
-        const conversation = file.conversations[options.requiredDelivery];
-        const canonical = resolveConversationAlias(file, options.requiredDelivery);
+      const selected = options.startupConversation ?? options.requiredDelivery;
+      if (selected) {
+        const conversation = file.conversations[selected];
+        const canonical = resolveConversationAlias(file, selected);
         if (!conversation || conversation.supersededBy || conversation.engine !== key.engine
           || conversation.generations.at(-1)?.id !== key.sessionId
-          || !conversationIdsResolvingTo(file, canonical).some(id =>
-            registryOpenDeliveryKeys(file, id, ["held", "assigned", "delivery-uncertain"], "", 1).length)) {
+          || (options.startupConversation && (canonical !== selected || conversation.generations.at(-1)?.path !== entry.artifactPath))
+          || (options.requiredDelivery && (options.requiredDelivery !== selected || !conversationIdsResolvingTo(file, canonical).some(id =>
+            registryOpenDeliveryKeys(file, id, ["held", "assigned", "delivery-uncertain"], "", 1).length)))) {
           return refuse("work-settled");
         }
       }

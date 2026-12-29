@@ -8121,7 +8121,7 @@ test("adoption detects a candidate going idle during the last operation scan", a
   }
 });
 
-test.each(["stamp", "unchanged"])("startup rechecks a queued send at writer admission (%s)", async change => {
+test.each(["stamp", "supersedence", "unchanged"])("startup rechecks a queued send at writer admission (%s)", async change => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "startup-claim-"));
   const { registry, conversation, sessionId, artifactPath } = structuredRestartFixture(directory, "codex", "unhosted");
   const previous = process.env.LLV_RUNTIME_JOURNAL;
@@ -8143,6 +8143,10 @@ test.each(["stamp", "unchanged"])("startup rechecks a queued send at writer admi
         attempted = true;
         await Promise.resolve();
         if (change === "stamp") journal.append({ scope: { type: "session", id }, kind: "session-status", payload: { turn: "idle" } });
+        if (change === "supersedence") {
+          const next = registry.ensureConversation("codex", path.join(directory, "successor.jsonl"), null);
+          registry.recordSupersedence(id, next.id, "recovery-spawn");
+        }
       }
       return write(correlation, operation);
     };
