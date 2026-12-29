@@ -1241,7 +1241,7 @@ type BackupPassOptions = { now?: Date; freeBytes?: (directory: string) => number
 /** The outside job publishes a local success marker for both large
  * databases. Its mtime is the snapshot time. An absent, future, stale or
  * unreadable marker never extends the local deadline. */
-function recentOutsideCopy(directory: string, now: Date): boolean {
+function recentOutsideCopy(directory: string, now: Date, refreshAfter: number): boolean {
   try {
     const file = path.join(directory, "state-backup-settings.json");
     const settings = fs.lstatSync(file, { throwIfNoEntry: false });
@@ -1252,15 +1252,15 @@ function recentOutsideCopy(directory: string, now: Date): boolean {
     if (!stat.isFile()) return false;
     fs.accessSync(marker, fs.constants.R_OK);
     const age = now.getTime() - stat.mtimeMs;
-    return age >= 0 && age < REFRESH_AFTER;
+    return age >= 0 && age < refreshAfter;
   } catch { return false; }
 }
 
 /** Only scheduled copies may use outside coverage. Startup migrations
  * still request their own immediate, checked local snapshots. */
-function scheduledDatabases(directory: string, now: Date): StateDatabase[] {
+function scheduledDatabases(directory: string, now: Date, refreshAfter = REFRESH_AFTER): StateDatabase[] {
   const databases = stateDatabases(directory);
-  const intervalMs = recentOutsideCopy(directory, now) ? 6 * HOUR : REFRESH_AFTER;
+  const intervalMs = recentOutsideCopy(directory, now, refreshAfter) ? 6 * HOUR : refreshAfter;
   for (const database of databases) {
     if (database.backup?.retention.kind === "tiered") database.backup.intervalMs = intervalMs;
   }
@@ -1289,7 +1289,11 @@ export async function runBackupPass(
       : !exists(database.filename) ? { state: "absent" } : { state: "failed", detail: errorText(error) }]));
   }
   try {
-    return await takeBackups(stateDirectory, backupDirectory, scheduledDatabases(stateDirectory, options.now ?? new Date()), lastRevisions, options);
+    const now = options.now ?? new Date();
+    // Ticks cannot dispatch a second worker while this pass is busy. Include
+    // stores that could reach their refresh threshold before it releases.
+    const reserve = backupsDue(stateDirectory, lastRevisions, now).length ? BACKUP_WORKER_TIMEOUT_MS : 0;
+    return await takeBackups(stateDirectory, backupDirectory, scheduledDatabases(stateDirectory, now, REFRESH_AFTER - reserve), lastRevisions, options);
   } finally { lock.close(); }
 }
 

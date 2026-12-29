@@ -1479,3 +1479,45 @@ test("outside success covers both stores until the hourly reserve, even across a
   expect(due(462)).toEqual(names);
   expect(due(-1)).toEqual(names);
 });
+
+test("a staggered receipts pass after restart keeps hourly coverage when outside renewal fails", async () => {
+  const directory = sandbox();
+  const names = ["state.sqlite", "agent-registry.sqlite"];
+  const at = (minute: number) => new Date(Date.parse("2026-09-19T10:00:00Z") + minute * 60_000);
+  for (const name of names) {
+    const db = new Database(path.join(directory, name), { create: true });
+    try { db.exec("CREATE TABLE state_collections(revision); INSERT INTO state_collections VALUES(1)"); }
+    finally { db.close(); }
+  }
+  await runBackupPass(directory, new Map(), { now: at(-120) });
+  const marker = path.join(directory, "success");
+  fs.writeFileSync(path.join(directory, "state-backup-settings.json"), JSON.stringify({ offsiteCopyMarker: marker }));
+  fs.writeFileSync(marker, "");
+  fs.utimesSync(marker, at(0), at(0));
+  const receipts = new Database(path.join(directory, "mcp-receipts.sqlite"), { create: true });
+  try { receipts.exec("CREATE TABLE receipts(n)"); } finally { receipts.close(); }
+  const checkCoverage = (minute: number) => {
+    for (const name of names) {
+      const local = listBackups(path.join(directory, "backups", "sqlite"), name)[0]!.at;
+      expect(+at(minute) - Math.max(local, fs.statSync(marker).mtimeMs)).toBeLessThan(HOUR);
+    }
+  };
+  const pass = (start: number) => {
+    const worker = Bun.spawnSync([process.execPath, "-e", `
+      import { runBackupPass } from "./src/lib/state/durability";
+      const result = await runBackupPass(process.env.LLV_STATE_DIR, new Map(), { now: new Date(${+at(start)}) });
+      for (const outcome of result.values()) if (outcome.state === "failed") throw Error(outcome.detail);
+    `], { env: { ...process.env, LLV_STATE_DIR: directory }, stderr: "pipe" });
+    if (worker.exitCode) throw new Error(worker.stderr.toString());
+  };
+  const due = (minute: number) => backupsDue(directory, new Map(), at(minute));
+  expect(due(42)).toContain("mcp-receipts.sqlite");
+  // The worker is occupied until 47.5. Intermediate ticks cannot dispatch.
+  for (let minute = 42; minute <= 47.5; minute += 0.25) checkCoverage(minute);
+  pass(42);
+  const queued = due(48);
+  for (let minute = 48; minute < 61; minute += 0.25) checkCoverage(minute);
+  if (queued.length) pass(48);
+  checkCoverage(61);
+  expect(due(61)).toEqual([]);
+});
