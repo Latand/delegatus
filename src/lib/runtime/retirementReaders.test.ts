@@ -2049,14 +2049,14 @@ test("hosted preparation resumes after expiry with fixed work after a warm peer 
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-async function startupRegistryFixture(archived: number, pages = false) {
+async function startupRegistryFixture(archived: number, pages = false, receipts = pages ? 40 : 0) {
   const { buildRegistryPerformanceDataset } = await import("@/lib/agent/registryPerformanceDataset");
   const { Database } = await import("bun:sqlite");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-rows-"));
   setSystemTime(NOW);
   const { filename } = buildRegistryPerformanceDataset(root, {
     startupCensus: { archived, failedDead: 0, failedUnhosted: 0, closedStaged: 0, live: 0, idle: 40 - archived, unhosted: 0 },
-    conversations: 40, entries: 40, receipts: pages ? 40 : 0, heldDeliveries: pages ? 40 : 0,
+    conversations: 40, entries: 40, receipts, heldDeliveries: pages ? 40 : 0,
     deliveryOperationOwners: 0, lineageEdges: 0, memberships: 0, migrationIntents: 0, activeEntries: 0,
     hotTerminalRows: 0, grantEvery: 50, pendingDeliveries: pages ? 16 : 0, uncertainDeliveries: pages ? 24 : 0,
     outstandingReceipts: 0, workers: 0, transcripts: 0, projects: 8,
@@ -2189,4 +2189,39 @@ test("root lookup follows full registry order after a tied root is retitled", as
     compare();
     expect(registry.liveRootSession(null)?.conversationId).toBe(second);
   } finally { fixture.close(); }
+});
+
+test.each(["entry", "receipt"])("startup ignores edits to an omitted %s until it enters the census", async kind => {
+  const { structuredStartupSignals } = await import("./startup");
+  const fixture = await startupRegistryFixture(0, false, 20);
+  const { db, filename, registry } = fixture;
+  const peer = new SqliteAgentRegistryStore(filename, { normalize: normalizeRegistry });
+  try {
+    const key = db.query<{ row_key: string }, []>("SELECT row_key FROM registry_rows WHERE collection='entries' AND row_order=4").get()!.row_key;
+    const { result: host } = peer.mutate(file => {
+      const saved = file.entries[key]!.structuredHost!;
+      delete file.entries[key]!.structuredHost;
+      return saved;
+    }, false);
+    const run = async (include: boolean) => {
+      let validations = 0, reads = 0;
+      const client = { readSession: async () => { reads++; return null; }, effectBatch: async () => [] } as unknown as RuntimeHostClient;
+      await structuredStartupSignals(registry, client, new Set(), null, undefined, { adoption: {}, beforeUse: async () => {
+        if (++validations > 6) throw new Error("unrelated writer stalled selection");
+        peer.mutate(file => {
+          if (kind === "entry") {
+            file.entries[key]!.claimEpoch++;
+            if (include) file.entries[key]!.structuredHost = host;
+          } else {
+            const receipt = file.receipts["performance-launch-13"]!;
+            receipt.launchProfile.title = `Edit ${reads}`;
+            if (include) receipt.state = "starting";
+          }
+        }, false);
+      } });
+      return { validations, reads };
+    };
+    expect(await run(false)).toEqual({ validations: 1, reads: 39 });
+    expect(await run(true)).toEqual({ validations: 2, reads: kind === "entry" ? 79 : 78 });
+  } finally { peer.close(); fixture.close(); }
 });

@@ -1388,6 +1388,7 @@ export function registryStartupSelectionUnchanged(file: RegistryFile): boolean |
   return proof === undefined ? undefined : proof?.changes.length === 0;
 }
 
+const startupLaunchStates = ["starting", "path-pending", "pane-bound", "host-verified", "prompt-delivered"];
 const startupSelectionCollections = ["entries", "conversations", "receipts", "memberships", "conversationAliases"] as const;
 type StartupSelectionChange = { collection: typeof startupSelectionCollections[number]; key: string };
 type StartupSelectionProof = {
@@ -1417,7 +1418,7 @@ function startupSelectionFacts(collection: string, row: unknown): string {
   }
   if (collection === "conversations") return JSON.stringify([value.id, value.engine,
     (value.generations as Array<{ id: unknown; path: unknown }> | undefined)?.map(generation => [generation.id, generation.path])]);
-  const pending = ["starting", "path-pending", "pane-bound", "host-verified", "prompt-delivered"].includes(String(value.state));
+  const pending = startupLaunchStates.includes(String(value.state));
   return JSON.stringify(pending ? [value.conversationId] : []);
 }
 
@@ -3475,7 +3476,7 @@ export class SqliteAgentRegistryStore {
     }
     for (const key of selection.work ?? []) yield* addHost(key);
     for (const id of selection.conversationIds ?? []) yield* conversation(id as ViewerConversationId);
-    for (const key of byField(this.db, "receipts", "state", ["starting", "pane-bound", "host-verified", "prompt-delivered", "path-pending"])) {
+    for (const key of byField(this.db, "receipts", "state", startupLaunchStates)) {
       if (key === null) { yield; continue; }
       const receipt = copy("receipts", key);
       if (receipt) yield* conversation(receipt.conversationId);
@@ -3506,7 +3507,7 @@ export class SqliteAgentRegistryStore {
       return Object.entries(file[collection]).filter(([, row]) => values.includes(lookupValue(row,field) as string)).map(([key]) => key);
     });
     for (const collection of ROW_COLLECTIONS) Object.freeze(file[collection]);
-    return { file: deepFreeze(file), dependencies: { copied, forEntry, paths } };
+    return { file: deepFreeze(file), dependencies: { copied, forEntry, paths, kinds: selection.scope ? [] : [...selection.kinds] } };
   }
 
   private startupDraft?: { reader: SqliteAgentRegistryStore; steps: ReturnType<SqliteAgentRegistryStore["startupRows"]>; signature: string; stamp: string; revision?: number };
@@ -6134,7 +6135,7 @@ export class SqliteAgentRegistryStore {
 
   private bindStartupProof(file: RegistryFile, coldGrantChangeId: number, identity: string | null,
     pinnedColdEntries?: Pick<ReadonlySet<string>, "has">,
-    partial?: { copied: ReadonlySet<string>; forEntry: ReadonlyMap<string, string[]>; paths: ReadonlyMap<string, string[]> }) {
+    partial?: { kinds: readonly string[]; copied: ReadonlySet<string>; forEntry: ReadonlyMap<string, string[]>; paths: ReadonlyMap<string, string[]> }) {
     let startupSelectionChecked = coldGrantChangeId;
     if (this.changesReady) startupSelectionReaders.set(file, () => {
       if (databaseFileIdentity(this.filename) !== identity) return null;
@@ -6161,6 +6162,19 @@ export class SqliteAgentRegistryStore {
               && hotStructuredEntry.get(change.row_key)) {
               changed.push({ collection: change.collection, key: change.row_key });
               continue;
+            }
+            // Only hot candidates can enter the partial census by kind or
+            // launch state. Explicit work and scoped keys are dependencies
+            // even when the entry was missing at selection time.
+            if (partial && change.collection === "entries" && !partial.forEntry.has(change.row_key)) {
+              const row = this.db.query<{ kind: string }, [string]>(`SELECT json_extract(value_json,'$.structuredHost.kind') AS kind
+                FROM registry_hot_rows WHERE collection='entries' AND row_key=?`).get(change.row_key);
+              if (!row || !partial.kinds.includes(row.kind)) continue;
+            }
+            if (partial && change.collection === "receipts" && !Object.hasOwn(file.receipts, change.row_key)) {
+              const row = this.db.query<{ state: string }, [string]>(`SELECT json_extract(value_json,'$.state') AS state
+                FROM registry_hot_rows WHERE collection='receipts' AND row_key=?`).get(change.row_key);
+              if (!row || !startupLaunchStates.includes(row.state)) continue;
             }
             const raw = read.get(change.collection,change.row_key);
             this.onRowPayloadRead?.(change.collection,raw ? 1 : 0);
