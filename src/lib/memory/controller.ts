@@ -1,3 +1,4 @@
+import { claudeTranscriptEvidence } from "@/lib/runtime/claudeMessageProvenance";
 import { resolveService } from "@/lib/openaiServices/policy";
 import { engineMemoryOff } from "@/lib/memory/source";
 import { registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
@@ -74,7 +75,7 @@ export async function offerForHook(request: Request, input: Record<string, unkno
         requestId = decoded.metadataRef;
       } else if (decoded.structured) { origin = decoded.origin?.kind ?? "unknown"; requestId = deliveryKey = decoded.deliveryDedup ?? ""; }
     } else {
-      const ledger = new FileClaudeDeliveryLedger().load(input.session_id);
+      const ledger = await new FileClaudeDeliveryLedger().loadDurable(input.session_id);
       if (typeof input.delegatus_delivery_id === "string") {
         const queued = ledger.find(r => r.entry.id === input.delegatus_delivery_id);
         if (!queued || queued.entry.content.text !== prompt) return "";
@@ -96,6 +97,7 @@ export async function offerForHook(request: Request, input: Record<string, unkno
     }
     if (requestId && origin !== "operator") { possibleOperator = origin === "unknown"; return ""; }
     const transcript = generation?.path ?? receipt?.artifactPath ?? undefined;
+    const provenance = engine === "claude" && transcript ? (await claudeTranscriptEvidence(transcript)).provenance : undefined;
     if (!requestId) {
       if (receipt?.transport !== "tmux") return "";
       if (engine === "claude" && input.source !== undefined && input.source !== "user") { possibleOperator = false; return ""; }
@@ -143,7 +145,7 @@ export async function offerForHook(request: Request, input: Record<string, unkno
       origin = terminalOrigin ?? "operator";
       const initialOperator = receipt.delegationDepth === 0 && receipt.launchDisplay?.echo === prompt;
       if (origin !== "operator" || (transcript ? !transcript.includes(input.session_id) : !initialOperator)) return "";
-      const priorTurns = transcript ? memoryTurnContext(transcript, engine, prompt, conversationId) : [];
+      const priorTurns = transcript ? memoryTurnContext(transcript, engine, prompt, conversationId, provenance) : [];
       if (!priorTurns.length && !initialOperator) return "";
       const cursor = transcript ? nativeHookCursor(transcript, engine, nativeId) : { offset: 0, digest: undefined };
       if (cursor.digest && cursor.digest !== messageTextDigest(prompt)) return "";
@@ -166,7 +168,7 @@ export async function offerForHook(request: Request, input: Record<string, unkno
     if (!key) { reason = "noKey"; return ""; }
     if (performance.now() >= deadline) { reason = "timeout"; return ""; }
     if (!index.claimHook(conversationId, requestId)) { possibleOperator = false; return ""; }
-    const context = transcript ? memoryTurnContext(transcript, engine as "claude" | "codex", prompt, conversationId) : [];
+    const context = transcript ? memoryTurnContext(transcript, engine as "claude" | "codex", prompt, conversationId, provenance) : [];
     // Recall terms follow the research order within the bounded transcript view.
     const recallQuery = [prompt, ...context.slice().reverse().map(turn => turn.text)].join("\n");
     const latestReply = context.findLast(turn => turn.role === "assistant");

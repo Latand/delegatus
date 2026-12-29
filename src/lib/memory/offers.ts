@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { agentRegistry, readOnlyConversationLookupFromSnapshot } from "@/lib/agent/registry";
-import { FileClaudeDeliveryLedger } from "@/lib/runtime/claudeStreamBrokerHost";
+import { FileClaudeDeliveryLedger, type ClaudeDeliveryState } from "@/lib/runtime/claudeStreamBrokerHost";
 import { nativeHookCursor } from "./native";
 import { memoryIndex } from "./service";
 
@@ -16,7 +16,7 @@ export interface TranscriptMemory {
 }
 
 /** Keys are the engine's occurrence identity, never the operator's words. */
-export function memoryForTranscript(filename: string): TranscriptMemory {
+export function memoryForTranscript(filename: string, deliveries?: ClaudeDeliveryState[]): TranscriptMemory {
   const result: TranscriptMemory = { offers: {}, paths: {}, none: [] };
   try {
     const conversation = readOnlyConversationLookupFromSnapshot(agentRegistry().readOnlySnapshot()).conversationForPath(filename);
@@ -33,7 +33,7 @@ export function memoryForTranscript(filename: string): TranscriptMemory {
       if (turn.occurrence !== cursor.key) index.bindNativeTurn(conversation.id, turn.request, cursor.key);
       native.set(turn.request, cursor.key);
     }
-    const ledger = conversation.engine === "claude" ? new FileClaudeDeliveryLedger().load(path.basename(filename, ".jsonl")) : [];
+    const ledger = conversation.engine === "claude" ? deliveries ?? new FileClaudeDeliveryLedger().load(path.basename(filename, ".jsonl")) : [];
     const keyFor = (requestId: string) => requestId.startsWith("native:") ? native.get(requestId)
       : conversation.engine === "claude" ? ledger.find(r => r.entry.id === requestId)?.engineMessageId : requestId;
     for (const offer of offered) {

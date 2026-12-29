@@ -69,7 +69,7 @@ async function legacyConfirmedSend(file: RegistryFile, operationId: string, cons
     if (conversation.engine !== "claude") return false;
     const { FileClaudeDeliveryLedger, scanClaudeTranscriptUsers } = await import("./claudeStreamBrokerHost");
     const ledger = preloaded?.ledger ?? new FileClaudeDeliveryLedger();
-    let states = preloaded?.states ?? ledger.load(generation.id);
+    let states = preloaded?.states ?? await ledger.loadForConfirmation(generation.id);
     const entryId = owner.batchId ?? operationId;
     const matches = (state: typeof states[number]) => state.entry.id === entryId
       && (owner.batchId ? verifyBatchMembership(state.entry, operationId, owner.contentDigest)
@@ -101,7 +101,7 @@ async function legacyConfirmedSend(file: RegistryFile, operationId: string, cons
     }
     // MCP and Viewer read in separate processes. The transcript read may have
     // overlapped another send's durable echo; allocate from the current ledger.
-    states = ledger.load(generation.id);
+    states = await ledger.loadForConfirmation(generation.id);
     target = states.find(matches);
     if (!target || target.entry.contentDigest !== entryDigest) return false;
     if (target.delivered && target.confirmation === "operation-bound" && target.engineMessageId) return true;
@@ -146,8 +146,8 @@ async function legacyConfirmedSend(file: RegistryFile, operationId: string, cons
     if (allocated || (matchingStates.length === 1 && matchingStates[0]?.entry.id === entryId)) {
       if (consumeCanonicalTurn) {
         page?.assertActive();
-        if (ledger.confirmDelivered(generation.id, entryId, user.uuid, "inferred") === "refused") return false;
-        const current = ledger.load(generation.id);
+        if (await ledger.confirmDurable(generation.id, entryId, user.uuid, states, () => page?.assertActive()) === "refused") return false;
+        const current = await ledger.loadForConfirmation(generation.id);
         const allocation = current.find((state) => state.entry.id === entryId);
         return Boolean(allocation?.delivered && allocation.engineMessageId === user.uuid
           && allocation.confirmation !== "unverified"
@@ -209,11 +209,11 @@ export async function readConfirmedSendEvidence(file: RegistryFile, operationId:
       page?.assertActive();
       const { FileClaudeDeliveryLedger } = await import("./claudeStreamBrokerHost");
       const ledger = page ? page.ledger ??= new FileClaudeDeliveryLedger(undefined, true) : new FileClaudeDeliveryLedger();
-      const states = ledger.load(generation.id);
+      const states = await ledger.loadForConfirmation(generation.id);
       let target = states.find(state => state.entry.id === (owner.batchId ?? operationId));
       if (target?.nativeUnverified) return null;
       if (target?.native) {
-        const durable = await ledger.loadDurable(generation.id);
+        const durable = ledger.usesSQLite ? states : await ledger.loadDurable(generation.id);
         target = durable.find(state => state.entry.id === (owner.batchId ?? operationId));
         if (!target?.native || target.nativeUnverified || target.nativeNoWrite) return null;
         if (owner.batchId ? !verifyBatchMembership(target.entry, operationId, owner.contentDigest)

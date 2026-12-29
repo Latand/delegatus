@@ -9761,6 +9761,65 @@ describe("native evidence with admission contained", () => {
     change?.(options, ledger, child);
     return { host: await ClaudeStreamBrokerHost.start(options), child, ledger, store };
   }
+  test("a legacy CLI receives one input across a SQLite broker restart", async () => {
+    const { importClaudeDeliveries } = await import("./claudeDeliveryStore");
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-delivery-"));
+    const database = path.join(directory, "runtime-events.sqlite");
+    const open = () => openNative(directory, options => {
+      options.readAuthStatus = () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: "legacy" });
+    }, new FileClaudeDeliveryLedger(path.join(directory, "claude-delivery-ledger"), false, database));
+    const entry = { id: "original", text: "send once" };
+    try {
+      await importClaudeDeliveries(directory, database);
+      const first = await open();
+      try {
+        const receipt = first.host.send(entry);
+        const frame = await Promise.race([first.child.userFrameWritten, receipt.then(() => { throw new Error("Missing input"); })]);
+        expect((await first.ledger.loadDurable(sessionId))[0]?.entry.id).toBe(entry.id);
+        first.child.emitJson({ ...frame, uuid: resultUuid(12), isReplay: true });
+        expect(await receipt).toMatchObject({ turnId: entry.id });
+        expect(users(first.child)).toHaveLength(1);
+      } finally { await first.host.release(); }
+      const second = await open();
+      try {
+        expect(await second.host.send(entry)).toMatchObject({ turnId: entry.id });
+        expect(users(second.child)).toHaveLength(0);
+      } finally { await second.host.release(); }
+      expect(fs.existsSync(path.join(directory, "claude-delivery-ledger"))).toBeFalse();
+    } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+  });
+
+  test("adoption after upgrade and offline rollback fences a possible write and reuses a proven result", async () => {
+    const { importClaudeDeliveries } = await import("./claudeDeliveryStore");
+    const { exportClaudeDeliveries } = await import("../../../scripts/export-claude-deliveries");
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "delivery-upgrade-"));
+    const legacy = path.join(directory, "claude-delivery-ledger");
+    const journal = path.join(directory, "runtime-events.sqlite");
+    const rollback = path.join(directory, "rollback");
+    const input = { version: 1 as const, sessionId, writerId: resultUuid(40), process: { pid: 4195150, startIdentity: "4195150:fixture" },
+      inputUuid: resultUuid(41), intent: "may-have-written" as const };
+    const entry = { id: "interrupted", text: "once" };
+    const newer = { id: "newer", text: "also once" };
+    try {
+      await new FileClaudeDeliveryLedger(legacy).recordNativeIntent(sessionId, entry, "turn-started", input);
+      await importClaudeDeliveries(directory, journal);
+      const current = new FileClaudeDeliveryLedger(legacy, false, journal);
+      await current.recordNativeIntent(sessionId, newer, "turn-started", { ...input, writerId: resultUuid(44), inputUuid: resultUuid(42) });
+      expect(await current.confirmNativeResult(sessionId, { ...input, writerId: resultUuid(44), resultUuid: resultUuid(43), inputUuids: [resultUuid(42)],
+        turnId: newer.id, status: "completed" })).toBe("accepted");
+      exportClaudeDeliveries(journal, rollback);
+      expect(() => exportClaudeDeliveries(journal, legacy)).toThrow();
+      for (const ledger of [new FileClaudeDeliveryLedger(legacy, false, journal), new FileClaudeDeliveryLedger(rollback)]) {
+        const { host, child } = await openNative(directory, undefined, ledger);
+        try {
+          expect(String(await host.send(entry).catch(error => error))).toContain("input remains fenced");
+          expect(await host.send(newer)).toMatchObject({ turnId: newer.id });
+          expect(users(child)).toHaveLength(0);
+        } finally { await host.release(); }
+      }
+    } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+  });
+
   async function until(check: () => boolean) {
     for (let i = 0; i < 1000 && !check(); i++) await Bun.sleep(1);
     expect(check()).toBe(true);

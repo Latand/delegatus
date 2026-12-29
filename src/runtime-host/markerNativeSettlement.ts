@@ -1,3 +1,4 @@
+import { deliverySnapshot } from "@/lib/runtime/claudeDeliveryStore";
 import fs from "node:fs";
 import path from "node:path";
 import { Database } from "bun:sqlite";
@@ -111,7 +112,7 @@ export function nativeMarkerCut(directory: string, entry: AgentRegistryEntry, ob
   const state = path.join(directory, "state.sqlite");
   const cuts = interruptionObligationDirectory(path.join(directory, "agent-registry.json"));
   const journal = process.env.LLV_RUNTIME_JOURNAL || path.join(directory, "runtime-events.sqlite");
-  if (!watchMarkerSources(witness, [entry.artifactPath, ledger, broker, slot + ".exit.json", slot + ".stop.json", slot + ".writer.json"],
+  if (!watchMarkerSources(witness, [entry.artifactPath, ledger, slot + ".exit.json", slot + ".stop.json", slot + ".writer.json"],
     [progress, state, journal, path.join(directory, "agent-registry.sqlite"), path.join(directory, "handoff-queue.sqlite")])) return null;
   const exit = JSON.parse(fs.readFileSync(slot + ".exit.json", "utf8"));
   if (!Number.isInteger(exit.code) || exit.code !== 0 || exit.signal !== null || fs.existsSync(slot + ".writer.json")
@@ -127,8 +128,11 @@ export function nativeMarkerCut(directory: string, entry: AgentRegistryEntry, ob
   const progressCut = observeMarkerProgress(progress, fence, "claude:" + session, ids, delivered);
   if (!progressCut) return null;
   // Larger histories need a resumable proof reader. Never accept a prefix.
-  if ([entry.artifactPath, ledger, broker].some(name => fs.statSync(name).size > 4 * 1024 * 1024)) return null;
-  const data = fs.readFileSync(broker, "utf8");
+  const delivery = deliverySnapshot({ filename: journal, session, action: "read", maxBytes: 4 * 1024 * 1024 });
+  if (!delivery && !watchMarkerSources(witness, [broker], [])) return null;
+  if ((delivery ? [entry.artifactPath, ledger] : [entry.artifactPath, ledger, broker]).some(name => fs.statSync(name).size > 4 * 1024 * 1024)) return null;
+  const data = delivery?.contents ?? fs.readFileSync(broker, "utf8");
+  if (Buffer.byteLength(data) > 4 * 1024 * 1024) return null;
   if (!data.endsWith("\n")) return null;
   const records = parseDeliveryRecords(data);
   const deliveries = replayClaudeDeliveries(records, session);
@@ -196,5 +200,5 @@ export function nativeMarkerCut(directory: string, entry: AgentRegistryEntry, ob
     || !starts.size || ends.size !== starts.size || deliveries.some(d => ends.get(d.nativeResult!.turnId) !== d.nativeResult!.resultUuid)
     || [...ends].some(([id, result]) => !deliveries.some(d => d.nativeResult!.turnId === id && d.nativeResult!.resultUuid === result))
     || !markerWitnessCurrent(witness)) return null;
-  return { token: witness.token, eventCursor: history.lastSeq, interruptionRevision: cut.revision, progressCut };
+  return { deliveryRevision: delivery?.revision ?? null, token: witness.token, eventCursor: history.lastSeq, interruptionRevision: cut.revision, progressCut };
 }

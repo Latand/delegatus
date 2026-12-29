@@ -263,6 +263,8 @@ if (remoteEntryProxy && viewerGatewayConfig?.remoteEntryPort) {
 
 const journalFilename = process.env.LLV_RUNTIME_JOURNAL || statePath("runtime-events.sqlite");
 const journal = await RuntimeJournal.open(journalFilename, { onStartupProgress: (progress) => startup.progress(progress) });
+const { importClaudeDeliveries } = await import("@/lib/runtime/claudeDeliveryStore");
+if (journal.isWritable()) await importClaudeDeliveries(stateDir(), journalFilename);
 if (rollbackResumed && !journal.isWritable()) {
   throw new Error("runtime-host rollback cannot complete while the deployment journal is read-only");
 }

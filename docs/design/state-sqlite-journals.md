@@ -56,16 +56,16 @@ legacy edits to other rows.
 | Lifecycle events | Moved (slice 8b): collection `lifecycle`, layout in `src/lib/lifecycle/journal.ts` and the migration design §4.2. Sequence, events, retired ids and spawn-failure receipts move together; recovery events still join on read and fold in with the next append; a trimmed event's replay is refused. An unparseable legacy file is refused at import, so the journal never restarts at sequence 0. |
 | Run journals | The seat tick journal moved (slice 8b): collection `seat_tick_runs` (another path is its own collection, named after the path), one row per check plus its timing, both legacy rings imported into one ordered list and mirrored back as both rings. In the Viewer the async append runs on a worker thread (`src/lib/monitor/seatTickJournalWorker.ts`), and seat tick commits use process durability, as the legacy rings were appended without an fsync. `conversation-monitor/runs.ndjson` stays a file: nothing writes it since the CLI monitor retired (#1245), the busiest installation has none, and its ring holds 200 small lines. |
 | Reset credits | Moved (slice 8b): collection `reset_credits`, the newest 4,096 entries in redemption order. The import reads the current file, which is all the legacy reader showed, and leaves the rotated `.1` beside it. A failed append still answers `recorded: false`. |
-| Claude delivery ledger | `src/lib/runtime/claudeStreamBrokerHost.ts` still owns per-session files in `claude-delivery-ledger`; `src/lib/runtime/runtimeImageStore.ts` includes them in reachability. Move complete records into `runtime-events.sqlite` and verify restart replay and reachability together. `src/runtime-host/journal.ts` already explicitly sets `synchronous = FULL`; retain it. |
+| Claude delivery ledger | Slice 9 stores each line of a session in order in `runtime-events.sqlite`. See [activation and rollback](#claude-delivery-activation-and-rollback). |
 | Durability and cleanup already shipped | `src/lib/state/durability.ts` implements checks, backups, retention, fallback incidents, `sweepStaleTempFiles` and `removeDeadStateFiles`; activation starts them. The dead-file list already covers `orchestrator.json` and empty `pipelines.sqlite` / `registry.sqlite`. Preserve this implementation. |
-| Cache work still needed | `src/app/api/files/operatorProjection.ts:363` persists response bodies and metadata with asynchronous write/rename pairs that have no file or directory fsync. Finish that durable publication protocol without blocking the serving loop. Audit direct readers' discard/rebuild semantics, including `src/lib/runtime/structuredHostRetirementStatus.ts` and `src/lib/accounts/subscriptionApiConsent.ts`. |
+| Files response cache | Rebuildable. A missing or interrupted persisted response leads to a live projection in `src/app/api/files/operatorProjection.ts`. The inputs are the scan and current state. The body and metadata need no additional durability for delivery. |
 
 The cache helper itself already exists in `src/lib/state/durableJson.ts`.
 `src/lib/scanner/links.ts` uses it for background-command, compact-chain and
 Codex-lineage writes. Limits, reaper reports, host-retirement reports,
-view-presence and controller heartbeats also use it. Project catalogs and
-scan snapshots use their own temp/file-fsync/rename/directory-fsync sequence;
-resource observations do the same. Keep these already-durable writers.
+view-presence and controller heartbeats also use it. The project catalog lives in SQLite.
+Scan snapshots and resource observations use a temp file, file fsync,
+rename and directory fsync. Keep these already-durable writers.
 No tracked product writer remains for `task-inbox-scan.json`.
 
 Issues #1870, #1872, #1873 and #1904 were still open at inventory time.
@@ -74,6 +74,33 @@ calls `readStateImport` directly; #1904 remains separate. No WakaTime sync
 implementation or `wakatime-state.json` reference exists in tracked product
 sources, scripts or launchers at this revision; retain #1873 for reconciliation
 with the retired integration.
+
+## Claude delivery activation and rollback
+
+After acquiring its fence, a writable runtime host imports the existing
+`claude-delivery-ledger/*.jsonl` files on a worker. Each session commits its
+ordered lines and source stamp together. A restart skips unchanged sources
+and can finish an interrupted first import before publishing
+`claude_delivery_ready`. SQLite retains the original line endings, including
+an incomplete tail. The same replay rules apply and an unresolved tail blocks
+appends. Each new append uses FULL durability. Receipt readers retry busy
+SQLite operations within one second, including worker queue time. An expired
+read fails and leaves the intent intact.
+
+The original files stay untouched. **A direct downgrade cannot see delivery
+evidence added after activation.** The release owner must quiesce delivery
+writers and fence dispatch before switching to a file-only broker. With the
+new release available, run
+`bun scripts/export-claude-deliveries.ts <runtime-journal> <fresh-directory>`
+offline. Use only a successful export. Preserve the old directory separately
+and install the exported directory as `claude-delivery-ledger` before letting
+the previous release serve. Keep the matching runtime journal and receipts.
+The export includes possible writes and completed proofs. A previous release
+with the #5641 contract can reuse those proofs and keeps uncertain native
+inputs fenced. Without that handoff, keep affected sends fenced. Concurrent
+file and SQLite writers are unsupported. On re-upgrade the importer accepts
+a matching prefix and adds any new suffix. Conflicting histories refuse
+activation and require reconciliation.
 
 ## Compatibility and concurrent work
 
