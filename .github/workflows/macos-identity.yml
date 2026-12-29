@@ -118,7 +118,7 @@ jobs:
             x86_64) arch=x64 ;;
             *) exit 1 ;;
           esac
-          npm install --prefix "$RUNNER_TEMP/claude-provider" --ignore-scripts --no-audit --no-fund --package-lock=false "@anthropic-ai/claude-code-darwin-$arch@2.1.337"
+          npm install --prefix "$RUNNER_TEMP/claude-provider" --ignore-scripts --no-audit --no-fund --package-lock=false "@anthropic-ai/claude-code-darwin-$arch@2.1.358"
           echo "LLV_TEST_CLAUDE_BINARY=$RUNNER_TEMP/claude-provider/node_modules/@anthropic-ai/claude-code-darwin-$arch/claude" >> "$GITHUB_ENV"
 
       - name: Preserve the legacy identity interpreter and resolve the image pin
@@ -149,6 +149,7 @@ jobs:
           # The Git fixtures remove both timeout utilities from the command PATH.
           # Executor cases also verify owned-child cleanup after deadline/abort.
           portable_tests = {
+              "src/lib/runtime/attemptDarwin.test.ts": "^scratch ",
               "src/lib/pipelines/git.test.ts": "^(portable |async exec reports|the approval's remote head read)",
               "src/lib/pipelines/engine.provisioning.test.ts": "^portable provisioning controller",
               "src/lib/pipelines/stageBranch.test.ts": "^portable stage protection",

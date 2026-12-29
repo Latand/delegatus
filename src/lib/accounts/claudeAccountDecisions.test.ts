@@ -5,7 +5,7 @@ import path from "node:path";
 import type { PrototypeReviewRound, PublishPrototypeInput } from "@/lib/prototypeReview/types";
 import {
   claudeAccountDecisionsPath, claudeAccountWaitReason, closeClaudeAccountDecisions, normalizeClaudeAccountDecisionRow,
-  readClaudeAccountDecisions, requestClaudeAccountDecision, CLAUDE_ACCOUNT_DECISION_ROWS_LIMIT, mutateClaudeAccountDecisions,
+  claudeSeatLimitEpisode, endClaudeSeatLimitEpisodes, readClaudeAccountDecisions, requestClaudeAccountDecision, CLAUDE_ACCOUNT_DECISION_ROWS_LIMIT, mutateClaudeAccountDecisions,
   type ClaudeAccountDecisionRow, type ClaudeAccountWork,
 } from "./claudeAccountDecisions";
 import {
@@ -30,6 +30,20 @@ afterEach(() => {
 const stage = (attempt = 1): ClaudeAccountWork => ({ kind: "stage", project: "repo-fixture", pipelineId: "pipe-1", stageId: "build", attempt, title: "Fix the board" });
 const seat: ClaudeAccountWork = { kind: "seat", project: "repo-fixture", seatEpoch: 4, conversationId: "conversation_seat", episode: "obligation-1" };
 const launch: ClaudeAccountWork = { kind: "launch", project: "repo-fixture", requesterConversationId: "conversation_agent", title: "Review it" };
+
+test("a seat's quota episode outlives the operator's answer and ends only on its own evidence", () => {
+  const limit: ClaudeAccountWork = { ...seat, refusedAt: NOW - 5 } as ClaudeAccountWork;
+  requestClaudeAccountDecision({ work: limit, accountId: "account-a", problem: "limit", resetsAt: RESET, now: NOW });
+  requestClaudeAccountDecision({ work: { ...seat, episode: "sign-in" } as ClaudeAccountWork, accountId: "account-a", problem: "login", now: NOW });
+  requestClaudeAccountDecision({ work: { ...limit, project: "repo-other" } as ClaudeAccountWork, accountId: "account-a", problem: "limit", now: NOW });
+  mutateClaudeAccountDecisions(rows => { rows[0]!.state = "answered"; });
+  const answeredAt = (at: number) => endClaudeSeatLimitEpisodes(["repo-fixture"], (_work, _account, refusedAt) => at > refusedAt, "answered", NOW);
+  answeredAt(NOW - 5);
+  expect(claudeSeatLimitEpisode("conversation_seat", "account-a")).toMatchObject({ episode: "obligation-1", refusedAt: NOW - 5 });
+  expect(claudeSeatLimitEpisode("conversation_seat", "account-b")).toBeNull();
+  answeredAt(NOW - 4);
+  expect(readClaudeAccountDecisions().map(row => row.state)).toEqual(["closed", "requested", "requested"]);
+});
 
 test("one episode records one request; a later attempt is a new episode", () => {
   const first = requestClaudeAccountDecision({ work: stage(), accountId: "account-a", problem: "limit", resetsAt: RESET, now: NOW })!;

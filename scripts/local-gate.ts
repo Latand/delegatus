@@ -11,13 +11,13 @@ import { closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openS
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { cpuBudgetTimer, cpuInheritedWaitMs, cpuWaitBudget, reportCpuWait } from "../src/lib/runtime/cpuAdmissionBudget";
-import { cacheDirectory, checkEnvironment, dependencyTreeFingerprint, environmentFingerprint, fileFingerprint, fingerprint, GateCache, gateToolFiles, installedFingerprint, shellStartupFingerprint, workingInputsFingerprint } from "./gate-cache";
+import { cacheDirectory, checkEnvironment, createFileHasher, dependencyTreeFingerprint, environmentFingerprint, fileFingerprint, fingerprint, GateCache, gateToolFiles, installedFingerprint, shellStartupFingerprint, workingInputsFingerprint } from "./gate-cache";
 import { publicationHookDeadline, publicationPushBudgetMs } from "../src/lib/pipelines/gateBudget";
 import { publicationCheckBinding, consumePublicationCheckReceipt, writePublicationCheckReceipt } from "../src/lib/git/publicationCheckReceipt";
 import { publicationDeadlineOnly, PUBLICATION_CLOUD_FALLBACK, PUBLICATION_MEMORY_DEFERRAL } from "../src/lib/pipelines/publication";
 import { incompleteComparisonCount, incompleteComparisonFiles, isSafeIncompleteTestPath, ownedTestCleanupRefusal } from "./touched-test-output";
 import { readSafeRegularFile } from "./privacy-safe-path";
-import { ciPublicationPlan, gatePlan, isTest, NATIVE_GROUP, pinnedBunVersion, proseOnly, type Mode, type Step } from "./gate-plan";
+import { ciPublicationPlan, gatePlan, isTest, NATIVE_GROUP, pinnedBunVersion, proseOnly, stagedReadEnv, type Mode, type Step } from "./gate-plan";
 import { publicationMemoryBytes, samplePublicationRss, waitForPublicationMemory } from "./publication-memory";
 import { TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
 import { machineHome } from "../src/lib/runtime/cpuAdmission";
@@ -125,8 +125,8 @@ export function createRuntimeCheckTree(root: string, sandbox: string): string {
   }
 }
 
-function git(root: string, args: string[]): string {
-  const result = spawnSync("git", args, { cwd: root, encoding: "utf8" });
+function git(root: string, args: string[], env = process.env): string {
+  const result = spawnSync("git", args, { cwd: root, env, encoding: "utf8" });
   if (result.status !== 0) throw new Error(`git ${args[0]} failed: ${result.stderr.trim()}`);
   return result.stdout.trimEnd();
 }
@@ -252,24 +252,56 @@ function ps(columns: string[], cleanup: Cleanup, environment = false): string[] 
   if (result.status !== 0 && Date.now() >= cleanup.ends) cleanup.late = true;
   return result.status === 0 ? result.stdout.split("\n").filter(line => line.trim()) : null;
 }
+/** Bracket the environment listing with plain argv. Only the appended suffix
+    of a stable PID, start time and command can establish ownership. */
+function psHolders(token: string, cleanup: Cleanup): number[] | null {
+  const columns = ["pid", "lstart", "command"];
+  const listing = (environment = false) => {
+    const lines = ps(columns, cleanup, environment);
+    if (!lines) return null;
+    const rows = new Map<number, string>();
+    for (const line of lines) {
+      const pid = Number(/^\s*(\d+)\s/.exec(line)?.[1]);
+      if (!Number.isSafeInteger(pid) || pid <= 0 || rows.has(pid)) return null;
+      rows.set(pid, line);
+    }
+    return rows;
+  };
+  const before = listing();
+  if (!before) return null;
+  const combined = listing(true);
+  if (!combined) return null;
+  const after = listing();
+  if (!after) return null;
+  const result: number[] = [];
+  for (const [pid, line] of combined) {
+    if (!line.includes(token)) continue;
+    const argv = before.get(pid);
+    if (!argv || argv !== after.get(pid) || !line.startsWith(argv + " ")) continue;
+    const prefix = `${STEP_TOKEN}=`;
+    const bindings = line.slice(argv.length + 1).split(" ").filter(field => field.startsWith(prefix));
+    if (bindings.length === 1 && bindings[0].slice(prefix.length).split(",").includes(token)) result.push(pid);
+  }
+  return result;
+}
 /** Every process that inherited this step's token, wherever it was reparented;
     null when no process table could be read. */
 function holders(token: string, cleanup: Cleanup): number[] | null {
-  const holds = (environment: string, separator: string) => {
-    const binding = `${separator}${STEP_TOKEN}=`;
-    const at = environment.indexOf(binding);
-    if (at < 0) return false;
-    const start = at + binding.length;
-    const end = environment.indexOf(separator, start);
-    return environment.slice(start, end < 0 ? undefined : end).split(",").includes(token);
-  };
   const entries = procEntries();
-  if (!entries) {
-    return ps(["pid", "command"], cleanup, true)?.flatMap(line =>
-      holds(line, " ") ? [Number(line.trim().split(/\s+/)[0])] : []) ?? null;
-  }
+  if (!entries) return psHolders(token, cleanup);
+  const binding = `\0${STEP_TOKEN}=`;
   return entries.filter(pid => {
-    try { return holds(`\0${readFileSync(`/proc/${pid}/environ`, "latin1")}`, "\0"); } catch { return false; }
+    try {
+      const environment = `\0${readFileSync(`/proc/${pid}/environ`, "latin1")}`;
+      for (let at = environment.indexOf(binding); at >= 0;) {
+        const start = at + binding.length;
+        const end = environment.indexOf("\0", start);
+        if (environment.slice(start, end < 0 ? undefined : end).split(",").includes(token)) return true;
+        if (end < 0) break;
+        at = environment.indexOf(binding, end);
+      }
+      return false;
+    } catch { return false; }
   });
 }
 function scopeMembers(scope: string): number[] {
@@ -313,7 +345,7 @@ function descendants(root: number, cleanup: Cleanup): number[] | null {
   return found;
 }
 /** Each started step carries its own token and those of its enclosing checks. */
-const STEP_TOKEN = "LLV_GATE_STEP";
+export const STEP_TOKEN = "LLV_GATE_STEP";
 /** Stops the step this hook started: its process tree, every process that
     inherited its token, and every owned service or transient scope those run
     in. Workers can occupy leaves below a service outside the step's first
@@ -324,7 +356,7 @@ const STEP_TOKEN = "LLV_GATE_STEP";
     table can be read in time, the step's helpers cannot be found, and that
     is what it resolves with. */
 const CLEANUP_MS = 3_000;
-async function stopStep(pid: number, token: string): Promise<string | null> {
+export async function stopStep(pid: number | undefined, token: string): Promise<string | null> {
   const own = cgroupOf("self");
   const scopes = new Set<string>(), signalled = new Map<number, ProcessIdentity>();
   const remember = (member: number) => {
@@ -333,13 +365,13 @@ async function stopStep(pid: number, token: string): Promise<string | null> {
   // Linux can prove that every thread has exited even before the parent reaps
   // the PID. Keep the identity check elsewhere to avoid a per-PID ps probe.
   const stillRunning = process.platform === "linux" ? processIdentityMayRun : processIdentityMayOwn;
-  remember(pid);
+  if (pid !== undefined) remember(pid);
   const cleanup: Cleanup = { ends: Date.now() + CLEANUP_MS, late: false };
   let blind = false;
   const sweep = () => {
-    const tree = descendants(pid, cleanup), inherited = holders(token, cleanup);
+    const tree = pid === undefined ? [] : descendants(pid, cleanup), inherited = holders(token, cleanup);
     if (!tree || !inherited) blind = true;
-    const members = [...new Set([pid, ...tree ?? [], ...inherited ?? []])].filter(live);
+    const members = [...new Set([...(pid === undefined ? [] : [pid]), ...tree ?? [], ...inherited ?? []])].filter(live);
     for (const member of members) {
       remember(member);
       const group = cgroupOf(member);
@@ -584,9 +616,20 @@ export function routes(step: string, route: { runner: string | undefined; settin
 
 /** The receipt dg-run-step.ts left for a routed step. A no-verdict exit is
  * marked with its cause; it is never a pass and never a refusal of the change. */
-function remoteOutcome(outcome: Outcome, report: string, step: string, say: (line: string) => void, mode: Mode = "pre-push"): Outcome {
-  let receipt: { job?: string; exit?: number; status?: string; queueSeconds?: number; kind?: string; cause?: string; privacy?: string; leftOut?: string[] } | undefined;
-  try { receipt = JSON.parse(readFileSync(report, "utf8")); } catch { /* no receipt: the wrapper was stopped */ }
+function remoteOutcome(outcome: Outcome, report: string, step: string, say: (line: string) => void, mode: Mode, request: string, project: string | undefined): Outcome {
+  let receipt: import("./dg-run-step").Receipt | undefined;
+  try { receipt = JSON.parse(readFileSync(report, "utf8")); } catch { /* Missing or incomplete report. */ }
+  if (outcome.code === 0 && !outcome.stopped && !outcome.leaked) {
+    const present = (value: unknown) => typeof value === "string" && value.trim().length > 0;
+    if (!receipt || receipt.request !== request || !project || receipt.project !== project
+      || !present(receipt.job) || !present(receipt.tree) || !present(receipt.runnerProject) || !present(receipt.status)
+      || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(receipt.headTree ?? "")
+      || !Number.isSafeInteger(receipt.attempts) || receipt.attempts <= 0
+      || !Number.isFinite(receipt.queueSeconds) || receipt.queueSeconds! < 0
+      || receipt.exit !== 0 || receipt.kind !== undefined || receipt.privacy !== undefined || receipt.cause !== undefined) {
+      return { ...outcome, code: 75, runnerNoVerdict: `remote-runner-unavailable: "${step}": missing or inconsistent success receipt` };
+    }
+  }
   if (receipt?.privacy) say(`${mode}: ${step}: the privacy gate refused the shipment; nothing was sent: ${receipt.privacy}`);
   const left = receipt?.leftOut;
   const leftOut = Array.isArray(left) && left.length ? `; left out ${left.length} tracked ${left.length === 1 ? "path" : "paths"} no check reads, first ${left[0]}` : "";
@@ -623,13 +666,16 @@ const isOutcome = (value: Prepared | Outcome): value is Outcome => "stopped" in 
 interface PassRecord { at: string }
 export interface StepPasses { reused(step: Step, until?: number): boolean; passed(step: Step): void }
 /** The bytes and configuration every local check actually consumes. */
-export function gateInputSnapshot(root: string, base: string, steps: readonly Step[], env: NodeJS.ProcessEnv = process.env) {
+export function gateInputSnapshot(root: string, base: string, steps: readonly Step[], env: NodeJS.ProcessEnv = process.env,
+  options: { reuseFileDigests?: boolean } = {}) {
   const checkEnv = checkEnvironment(env);
   // The caller's paths never reach a local step. Its executor allocates them.
   for (const key of ISOLATED_DIRECTORY_KEYS) delete checkEnv[key];
   delete checkEnv.LLV_GATE_RUNNER;
   const toolRoot = path.resolve(import.meta.dir, "..");
   const toolFiles = gateToolFiles(toolRoot);
+  const hashFile = options.reuseFileDigests ? createFileHasher(true) : undefined;
+  const digestFile = hashFile ?? fileFingerprint;
   const ciPlan = steps.some(step => step.name === "publication whitespace");
   const moduleRoots = [path.join(root, "node_modules"), ...(env.NODE_PATH ?? "").split(path.delimiter).filter(Boolean)];
   let unavailableReason = "dirty worktree";
@@ -654,17 +700,17 @@ export function gateInputSnapshot(root: string, base: string, steps: readonly St
       // The privacy scanner imports entities. Bind its local and fallback
       // installations to the receipt, even when the checkout has no compiler.
       const dependencies = ciPlan ? fingerprint(moduleRoots.map(directory => dependencyTreeFingerprint(directory, "entities")))
-        : installedFingerprint(root);
+        : installedFingerprint(root, hashFile);
       // Hash what the checks receive, never store its values. Execution roots,
       // deadlines and CPU tickets belong to a run, rather than its result.
-      const environment = fingerprint([environmentFingerprint(checkEnv), shellStartupFingerprint(root, env.BASH_ENV)]);
-      const toolchain = [...tools.map(file => file ? fileFingerprint(file) : "missing"), ...toolFiles.map(file => fileFingerprint(path.join(toolRoot, file)))];
+      const environment = fingerprint([environmentFingerprint(checkEnv, digestFile), shellStartupFingerprint(root, env.BASH_ENV, digestFile)]);
+      const toolchain = [...tools.map(file => file ? digestFile(file) : "missing"), ...toolFiles.map(file => digestFile(path.join(toolRoot, file)))];
       const components = {
         head: fingerprint(head), tree: fingerprint(tree), base: fingerprint(base),
         branch: fingerprint(spawnSync("git", ["symbolic-ref", "--short", "-q", "HEAD"], { cwd: root, encoding: "utf8" }).stdout),
         runtime: fingerprint([Bun.version, process.platform, process.arch]),
         toolchain: fingerprint(toolchain), dependencies,
-        "working inputs": workingInputsFingerprint(root), environment,
+        "working inputs": workingInputsFingerprint(root, hashFile), environment,
         "git config": fingerprint(git(root, ["config", "--list", "--show-origin"])),
       };
       return { head, tree, components, key: fingerprint([5, components]) };
@@ -766,8 +812,14 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
       let cleanupSafe = false;
       const run = async (destination: string | undefined) => {
         cleanupSafe = false;
-        const executed = await execute(ready.command, ready.root ?? root, withBudget(ready.env), until, destination, cancel);
-        const outcome = ready.remote ? remoteOutcome(executed, ready.remote.report, step.name, say, mode) : executed;
+        // Each attempt (including a comparator retry) needs its own acknowledgement.
+        const request = randomUUID();
+        const command = [...ready.command];
+        const flags = ready.remote && command.includes("--") ? command.slice(0, command.indexOf("--")) : [];
+        if (flags.length) command.splice(flags.length, 0, "--receipt-id", request);
+        const executed = await execute(command, ready.root ?? root, withBudget(ready.env), until, destination, cancel);
+        const outcome = ready.remote ? remoteOutcome(executed, ready.remote.report, step.name, say, mode, request,
+          flags.includes("--project") ? flags[flags.indexOf("--project") + 1] : undefined) : executed;
         const receipt = ready.completionReceipt;
         let completionConfirmed = !ready.requireCompletionReceipt && !receipt;
         if (receipt) {
@@ -840,7 +892,8 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
         if (log && existsSync(log)) {
           const output = readFileSync(log, "utf8").trimEnd();
           if (output) say(output);
-          if (step.name === "privacy" && outcome.code === 75 && !outcome.leaked && output === "privacy publication slot unavailable") {
+          if (step.name === "privacy" && outcome.code === 75 && !outcome.leaked
+            && /^(?:gate-runner: waiting for the privacy publication slot\r?\n)?privacy publication slot unavailable$/.test(output)) {
             throw new AdmittedGateFailed(75, "pre-push: no verdict from privacy admission");
           }
         }
@@ -1061,6 +1114,10 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   if (requestedStep && (!independentSteps.includes(requestedStep) || publicationPrepare || process.env.LLV_GATE_PUBLICATION_RECEIPT || process.env.LLV_SKIP_HOOKS === "1"))
     throw new Error("check-step requires an independent publication step and cannot authorize transport");
   if (process.env.LLV_SKIP_HOOKS === "1") return;
+  // The hook names Git's index for this commit. Only the staged reads and the
+  // owned second half of this hook receive it; no check inherits it.
+  const commitIndex = mode === "pre-commit" && process.env.LLV_GATE_COMMIT_INDEX || undefined;
+  delete process.env.LLV_GATE_COMMIT_INDEX;
   if (publicationPrepare || requestedStep) {
     // Match the native hook's Git isolation before discovery, planning or
     // fingerprinting. The transport's App rewrites never reach a check.
@@ -1113,7 +1170,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   const ciDecides = (publicationPrepare || transport) && process.env.LLV_GATE_PUBLICATION_POLICY === "github-ci";
   const runnerCap = testRunnerCap(mode === "pre-push" && !ciDecides ? workerEnv[TEST_RUNNER_CAP_ENV] : undefined);
   const graph = ciDecides ? ciPublicationPlan(root, publishedTree, workerEnv)
-    : gatePlan(root, { profile: mode, publishedTree }, workerEnv, process.execPath, handoff?.planId);
+    : gatePlan(root, { profile: mode, publishedTree, commitIndex }, workerEnv, process.execPath, handoff?.planId);
   const { base, changedPaths: files } = graph;
   const steps = graph.checks.map(check => check.step);
   const workerSteps = requestedStep ? [requestedStep] : steps.filter(step => step.name !== "privacy").map(step => step.name);
@@ -1167,7 +1224,8 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
     const parentProof = JSON.stringify(parent);
     // The dispatch marker binds this direct cleanup launch to its live parent.
     // Admission accepts it only beside that exact parent identity.
-    const env: NodeJS.ProcessEnv = { ...process.env, LLV_OWNED_RUN_PARENT_IDENTITY: parentProof, LLV_GATE_HOOK_DISPATCH: parentProof, LLV_GATE_PLAN_HANDOFF: planHandoff };
+    const env: NodeJS.ProcessEnv = { ...process.env, LLV_OWNED_RUN_PARENT_IDENTITY: parentProof, LLV_GATE_HOOK_DISPATCH: parentProof, LLV_GATE_PLAN_HANDOFF: planHandoff,
+      ...(commitIndex ? { LLV_GATE_COMMIT_INDEX: commitIndex } : {}) };
     const entry = publicationPrepare && !canonicalTools ? path.join(root, gateScript) : import.meta.path;
     if (publicationPrepare) {
       // The outer runner owns cleanup while its child queues for checks. Give
@@ -1217,7 +1275,17 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
       delete env.LLV_GATE_FULL_TYPES;
       if (step.name === "privacy") Object.assign(env, privacyEnv);
       delete env.LLV_GATE_PLAN_HANDOFF;
-      const remote = routesHere && remoteStep(step);
+      if (commitIndex && step.name === "staged whitespace") env.GIT_INDEX_FILE = commitIndex;
+      // A commit can take a file only in part. The test machine receives the
+      // checkout's text, so the lint of the committed text stays here.
+      const lintsTree = mode === "pre-commit" && step.name === "eslint" && "tree" in graph &&
+        git(root, ["--literal-pathspecs", "diff-files", "--name-only", "--", ...step.command.slice(4)], stagedReadEnv(commitIndex)) !== "";
+      if (lintsTree) {
+        command.splice(4, 0, "--tree", graph.tree);
+        env.LLV_GATE_RUNNER = "off";
+        console.error(`${mode}: ${step.name}: the checkout differs from the staged files; linting the staged text on this machine`);
+      }
+      const remote = routesHere && !lintsTree && remoteStep(step);
       // Installs use the npm the caller's PATH names, as the pinned Bun's own
       // install does. The pinned Bun's directory can hold another npm (a
       // system Bun in /usr/local/bin sits beside the image's npm).
@@ -1274,7 +1342,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
         console.error(`${mode}: ${step.name}: runs on the test machine through dg-run (no local fallback)`);
         return { command: routed.command, env: routed.env, remote: routed.remote };
       }
-      if (dgRun && routesHere) console.error(`${mode}: ${step.name}: stays on this machine: ${stepPlace(step.name) ?? "no place is recorded for this step"}`);
+      if (dgRun && routesHere && !lintsTree) console.error(`${mode}: ${step.name}: stays on this machine: ${stepPlace(step.name) ?? "no place is recorded for this step"}`);
       const usesBuild = isBuildStep(step.name);
       if (usesBuild && !runtimeTree) {
         runtimeTree = createRuntimeCheckTree(root, sandbox);

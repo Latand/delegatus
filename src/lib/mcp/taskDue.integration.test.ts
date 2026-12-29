@@ -35,17 +35,18 @@ completeOrchestratorSeatIntent({ project: PROJECT, clientRequestId: "due-seat", 
 
 for (const kind of ["external", "resource", "limit", "postponed", "banana"] as const) {
   for (const supplied of [true, false]) {
-    test(`MCP and HTTP report ignored hold dates for ${kind}, until supplied: ${supplied}`, async () => {
+    test(`MCP and HTTP report ignored hold fields for ${kind}, both fields supplied: ${supplied}`, async () => {
       const now = "2026-10-23T12:00:00.000Z";
       const until = "2026-10-24T12:00:00.000Z";
       const dueAt = "2026-10-25T12:00:00.000Z";
       const key = `hold-date-${kind}-${supplied}`;
       const supported = kind === "limit" || kind === "postponed";
       const normalized = kind === "banana" ? "unstated" : kind;
-      const hold = { kind, note: "Wait for dependency", ...(supplied ? { until } : {}) };
+      const hold = { kind, note: "Wait for dependency", ...(supplied ? { until, ref: "dependency" } : {}) };
       const notes = [
         ...(kind === "banana" ? ['Unknown hold kind "banana" normalized to unstated.'] : []),
         ...(supplied && !supported ? [`hold.until ignored for hold kind "${normalized}"; only limit and postponed store until. Use dueAt for the task deadline.`] : []),
+        ...(supplied && kind !== "external" ? [`hold.ref ignored for hold kind "${normalized}". Use operator, task, pr, issue or external to store a reference.`] : []),
       ];
       const receipts = new SqliteMcpReceiptStore(path.join(sandbox, `${key}.sqlite`));
       const server = createViewerMcpServer(createMcpToolService(viewerMcpBindings(), receipts));
@@ -65,6 +66,7 @@ for (const kind of ["external", "resource", "limit", "postponed", "banana"] as c
         expect(created.ok).toBe(true);
         const createdHold = created.task.hold;
         if (!createdHold) throw new Error("create_task omitted the requested hold");
+        expect(createdHold.ref).toBe(supplied && kind === "external" ? "dependency" : undefined);
         expect(createdHold.kind).toBe(normalized);
         expect(createdHold.until).toBe(supplied && supported ? until : undefined);
         expect(created.task.dueAt).toBe(dueAt);
@@ -196,8 +198,9 @@ test("MCP schema and raw binding enforce rescheduling; get_task returns history;
 test.each(["claim-writer", "locked-writer", "clock-slip", "clock-past"])("date refusal after %s releases only its receipt claim and retries the same key", async mode => {
   const now = "2026-10-23T12:00:00.000Z";
   const past = "2026-10-22T12:00:00.000Z";
-  const future = "2026-10-24T12:00:00.000Z";
-  const next = "2026-10-26T12:00:00.000Z";
+  // Cross the task deadlines while the MCP request still has time to commit.
+  const future = "2026-10-23T12:00:01.000Z";
+  const next = "2026-10-23T12:00:03.000Z";
   const initial: BoardTask = { id: `due-race-${mode}`, project: PROJECT, text: "Finish the due work", status: "inbox", placement: "unplaced",
     assignments: [], createdAt: past, updatedAt: past, dueAt: future, dueTz: "UTC" };
   const receiptsFile = path.join(sandbox, `receipts-${mode}.sqlite`);
@@ -235,7 +238,7 @@ test.each(["claim-writer", "locked-writer", "clock-slip", "clock-past"])("date r
           competingTask = loadTasks()[0];
           resolve();
         }, 0));
-      } else setSystemTime(new Date(mode === "clock-slip" ? "2026-10-25T12:00:00.000Z" : "2026-10-27T12:00:00.000Z"));
+      } else setSystemTime(new Date(mode === "clock-slip" ? "2026-10-23T12:00:02.000Z" : "2026-10-23T12:00:04.000Z"));
       return result;
     };
     const args = { clientRequestId: `due-race-${mode}`, full: true, taskId: initial.id, dueAt: next };

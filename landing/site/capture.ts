@@ -721,7 +721,7 @@ if (promptCheck) {
    named widths) and at 390×844, in both languages and under a dark and a light
    colour scheme. Each label, requirement line and the first-open note must lie
    whole inside its link or the window, read in the page's language, link to
-   the release asset, stay a comfortable target, and reach 4.5:1 against the
+   its download route, stay a comfortable target, and reach 4.5:1 against the
    page; the page must not scroll sideways. */
 async function checkDownloads(): Promise<string[]> {
   const failures: string[] = [];
@@ -740,6 +740,9 @@ async function checkDownloads(): Promise<string[]> {
         const errors: string[] = [];
         page.on("pageerror", (error) => errors.push(error.message));
         await page.goto(`${base}?lang=${lang}`);
+        await page.locator(".start-head").screenshot({ path: path.join(out, `start-${label}.png`) });
+        await page.locator(".start .legacy-link").click();
+        await page.locator(".start .legacy-box").screenshot({ path: path.join(out, `terminal-${label}.png`) });
         /* Measured as the window shows them, scrolled until the block is whole. */
         await page.locator(".get-app").evaluate((el) => el.scrollIntoView({ block: "center" }));
         await settle(page, 400);
@@ -759,8 +762,8 @@ async function checkDownloads(): Promise<string[]> {
             return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
           };
           const band = getComputedStyle(document.documentElement).backgroundColor;
-          const contrast = (el: Element) => {
-            const [a, b] = [luminance(getComputedStyle(el).color), luminance(band)].sort((x, y) => y - x);
+          const contrast = (el: Element, background = band) => {
+            const [a, b] = [luminance(getComputedStyle(el).color), luminance(background)].sort((x, y) => y - x);
             return Math.round(((a! + 0.05) / (b! + 0.05)) * 100) / 100;
           };
           const textRects = (el: Element) => {
@@ -793,13 +796,16 @@ async function checkDownloads(): Promise<string[]> {
           const sibling = linkLook(document.querySelector(".start .legacy-link")!);
           return {
             links, lines, firstOpen, sibling,
+            terminal: [...document.querySelectorAll(".legacy-box code")].map(el =>
+              contrast(el, getComputedStyle(el.closest(".legacy-box")!).backgroundColor)),
             expectedLines: ["app.lead", "app.macNeeds", "app.debNeeds"].map((key) => strings[lang]![key]!.replace(/\s+/g, " ")),
             overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
           };
         });
+        if (seen.terminal.length !== 2 || seen.terminal.some(ratio => ratio < 4.5)) failures.push(`${label}: terminal contrast ${seen.terminal}`);
         for (const link of seen.links) {
           if (link.text !== link.expected) failures.push(`${label}: the ${link.kind} button reads ${JSON.stringify(link.text)}, not ${JSON.stringify(link.expected)}`);
-          if (!/^https:\/\/github\.com\/Latand\/delegatus\/releases\/download\/v\d+\.\d+\.\d+\/[^/]+\.(dmg|deb)$/.test(link.href)) failures.push(`${label}: the ${link.kind} button links to ${link.href}`);
+          if (new URL(link.href).pathname !== `/download/${link.kind}`) failures.push(`${label}: the ${link.kind} button links to ${link.href}`);
           if (link.cutByLink) failures.push(`${label}: the ${link.kind} label runs out of its button`);
           if (link.cutByWindow) failures.push(`${label}: the ${link.kind} label runs out of the window`);
           if (link.height < 44) failures.push(`${label}: the ${link.kind} button is ${link.height}px tall`);

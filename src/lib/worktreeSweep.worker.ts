@@ -1,3 +1,4 @@
+import { darwinAttemptScan } from "./runtime/attemptDarwinScan";
 import { withAttemptTempDeadline, sweepMonotonicNow, sweepWallClock } from "./runtime/attemptTempDeadline";
 import { runTempSweepInHelper, scanProcesses } from "./tempSweep";
 import { runAttemptTempSweep } from "./runtime/attemptTempProduction";
@@ -163,10 +164,10 @@ async function runSweep(request: Exclude<SweepRequest, { kind: "disk-pressure" |
     return report;
   }
   if (request.kind === "attempt-temp-approved") {
-    return runApprovedAttemptTempSweep(request.approval, { scan: directories => scanProcesses("/proc", directories) });
+    return runApprovedAttemptTempSweep(request.approval, { scan: process.platform === "darwin" ? darwinAttemptScan : directories => scanProcesses("/proc", directories) });
   }
   if (request.kind === "attempt-temp") {
-    const report = await runAttemptTempSweep({ scan: directories => scanProcesses("/proc", directories) });
+    const report = await runAttemptTempSweep({ scan: process.platform === "darwin" ? darwinAttemptScan : directories => scanProcesses("/proc", directories) });
     if (!report && tempSweepMode()) throw new SweepWalkDeferred(pause() ? "memory" : "busy");
     return report;
   }

@@ -9,7 +9,7 @@ import { bindStructuredDeliveryQueue } from "@/lib/runtime/structuredDeliveryCon
 import { kickStructuredDeliveryQueue } from "@/lib/runtime/structuredDeliverySignal";
 import { FakeEngineHost } from "@/lib/runtime/fixtures/fakeEngineHost";
 
-export function migrationDeliveryFixture() {
+export function migrationDeliveryFixture<Engine extends "codex" | "claude" = "codex">(engine: Engine = "codex" as Engine) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-switch-"));
   const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
   const transcript = path.join(root, "source.jsonl");
@@ -17,12 +17,12 @@ export function migrationDeliveryFixture() {
     type: "task_complete", error: { codex_error_info: "usage_limit_exceeded" },
   } }) + "\n");
   const profile = emptyLaunchProfile({ cwd: root, model: "gpt-5.6-sol", effort: "high", fast: false });
-  registry.reconcileConversations([{ engine: "codex", path: transcript, accountId: "account-a", launchProfile: profile,
+  registry.reconcileConversations([{ engine, path: transcript, accountId: "account-a", launchProfile: profile,
     turn: { state: "terminal", source: "lifecycle", terminalAt: new Date().toISOString() }, observedAt: new Date().toISOString() }]);
   const conversation = registry.conversationForPath(transcript)!;
-  const key = { engine: "codex" as const, sessionId: conversation.generations.at(-1)!.id };
+  const key = { engine, sessionId: conversation.generations.at(-1)!.id };
   registry.upsert({ key, artifactPath: transcript, cwd: root, accountId: "account-a", launchProfile: profile,
-    status: "idle", host: null, structuredHost: { kind: "codex-app-server", endpoint: "fake:host", process: null,
+    status: "idle", host: null, structuredHost: { kind: engine === "codex" ? "codex-app-server" : "claude-broker", endpoint: "fake:host", process: null,
       eventCursor: 0, protocolVersion: "fake", writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
     claimEpoch: 1, claimOwner: "fixture", pendingAction: null });
   const journal = new RuntimeJournal(path.join(root, "journal.sqlite"), { structuredHosts: true });

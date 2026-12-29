@@ -83,24 +83,36 @@ test.each([false, true])("a dirty declined repair restores its accepted checkout
   } finally { h.cleanup(); }
 });
 
-test.each(["controller", "takeover"])("a superseded admission records no failed check or spent budget through %s and restart", async consumer => {
+const legacyAdmissions = [
+  "publication admission superseded before execution",
+  "publication admission superseded by the passed-stage settlement decision",
+];
+
+const admissions = ["controller", "takeover"].flatMap(consumer => [null, ...legacyAdmissions].map(error => ({ consumer, error })));
+test.each(admissions)("superseded admission through $consumer and restart spends no budget ($error)", async ({ consumer, error }) => {
   const h = fixture();
   try {
     const lane = h.current();
     lane.delivery!.operation = { id: "superseded-admission", epoch: 1, sha: h.accepted, state: "pending",
       requestKey: "pass:build:1", passedStage: true };
     const { publishPipelineBranch, pipelinePublicationFence } = await import("./git");
-    lane.delivery!.operation.fence = pipelinePublicationFence(lane);
-    savePipelines([lane]);
     const { patchPipeline } = await import("./engine");
-    expect((await patchPipeline(lane.id, { action: "pause", reason: "Suspend publication admission" }, h.ports)).error).toBeUndefined();
-    const result = await publishPipelineBranch(h.current(), h.ports.exec, { acceptedSha: h.accepted, now: h.ports.now });
-    expect(result).toMatchObject({ ok: false, outcome: "superseded" });
-    expect(h.current().delivery!.operation!.result).toEqual(result);
-    expect(h.pushes()).toBe(0);
-    await settlePendingStageGit(h.ports);
-    expect(h.current().state).toBe("paused");
-    expect(h.current().delivery!.operation!.id).toBe("superseded-admission");
+    if (error) {
+      lane.delivery!.operation.state = "settled";
+      lane.delivery!.operation.result = { ok: false, error };
+      savePipelines([lane]);
+    } else {
+      lane.delivery!.operation.fence = pipelinePublicationFence(lane);
+      savePipelines([lane]);
+      expect((await patchPipeline(lane.id, { action: "pause", reason: "Suspend publication admission" }, h.ports)).error).toBeUndefined();
+      const result = await publishPipelineBranch(h.current(), h.ports.exec, { acceptedSha: h.accepted, now: h.ports.now });
+      expect(result).toMatchObject({ ok: false, outcome: "superseded" });
+      expect(h.current().delivery!.operation!.result).toEqual(result);
+      expect(h.pushes()).toBe(0);
+      await settlePendingStageGit(h.ports);
+      expect(h.current().state).toBe("paused");
+      expect(h.current().delivery!.operation!.id).toBe("superseded-admission");
+    }
     let recordId = lane.id;
     if (consumer === "takeover") {
       const { buildPipeline, createPipelineWithDelivery, takeoverPipelineDelivery } = await import("./store");
@@ -110,16 +122,17 @@ test.each(["controller", "takeover"])("a superseded admission records no failed 
       expect((await takeoverPipelineDelivery(successor.id, lane.id, 1, "continue publication", null)).error).toBeUndefined();
       recordId = successor.id;
     } else {
-      expect((await patchPipeline(lane.id, { action: "resume" }, h.ports)).error).toBeUndefined();
+      if (!error) expect((await patchPipeline(lane.id, { action: "resume" }, h.ports)).error).toBeUndefined();
       await settlePendingStageGit(h.ports);
       expect(h.current().state).toBe("running");
-      expect(h.current().delivery!.operation).toMatchObject({ state: "pending", sha: h.accepted });
+      expect(h.current().delivery!.operation).toMatchObject({ state: "pending", sha: h.accepted, epoch: 1, requestKey: "pass:build:1" });
       expect(h.current().delivery!.operation!.id).not.toBe("superseded-admission");
-      expect(h.requests).toHaveLength(0);
       expect(h.current().runs[0]!.attempts[0]!.publicationRetry).toBeUndefined();
     }
+    expect(h.requests).toHaveLength(0);
     const recovery = findPipelineRecord(recordId)!.publicationRecovery![h.accepted]!;
-    expect(recovery).toMatchObject({ failures: 0, totalAttempts: 0, history: [{ cause: "superseded", retryAt: null }] });
+    expect(recovery).toMatchObject({ failures: 0, totalAttempts: 0,
+      history: [{ operationId: "superseded-admission", epoch: 1, cause: "superseded", retryAt: null }] });
     const reopened = spawnSync(process.execPath, ["-e", `
       const { findPipelineRecord } = await import("./src/lib/pipelines/store");
       console.log(JSON.stringify(findPipelineRecord(${JSON.stringify(recordId)}).publicationRecovery));
@@ -130,6 +143,23 @@ test.each(["controller", "takeover"])("a superseded admission records no failed 
   } finally { h.cleanup(); }
 });
 
+
+test.each(["executor", "failure", "different message"])("a check refusal still counts with %s", async guard => {
+  const h = fixture();
+  try {
+    const lane = h.current();
+    const error = legacyAdmissions[0]!;
+    lane.delivery!.operation = { id: "check-refusal", epoch: 1, sha: h.accepted, state: "settled",
+      requestKey: "pass:build:1", passedStage: true,
+      ...(guard === "executor" ? { executor: { pid: 1, identity: null, lock: "fixture", finished: true } } : {}),
+      result: { ok: false, error: guard === "different message" ? error + " during checks" : error,
+        ...(guard === "failure" ? { failure: { step: "push", code: 1, signal: null, durationMs: 1, outputTail: "check failed", changedFiles: 1 } } : {}) } };
+    savePipelines([lane]);
+    await settlePendingStageGit(h.ports);
+    expect(h.current().publicationRecovery![h.accepted]).toMatchObject({ totalAttempts: 1,
+      history: [{ operationId: "check-refusal", cause: "check-failure" }] });
+  } finally { h.cleanup(); }
+});
 
 test.each(["restore", "partial restore", "clean", "partial clean"])("refused repair cleanup resumes its durable intent in a new controller after %s interruption", async boundary => {
   const h = fixture();

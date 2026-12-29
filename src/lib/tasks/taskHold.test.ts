@@ -302,11 +302,12 @@ for (const [kind, expected] of [["PR", "pr"], [" Issue ", "issue"], [" Operator 
       const ref = expected === "unstated" ? undefined : String(hold.ref);
       expect(result.task.hold?.ref).toBe(ref);
       expect(result.task.steps?.[0]?.hold?.ref).toBe(ref);
-      if (kind === "banana") {
-        expect(result.notes).toEqual([
-          'Unknown hold kind "banana" normalized to unstated.',
-          'Unknown hold kind "banana" normalized to unstated.',
-        ]);
+      if (expected === "unstated") {
+        const perHold = [
+          ...(kind === "banana" ? ['Unknown hold kind "banana" normalized to unstated.'] : []),
+          expect.stringContaining('hold.ref ignored for hold kind "unstated"'),
+        ];
+        expect(result.notes).toEqual([...perHold, ...perHold]);
       } else expect(result.notes).toBeUndefined();
       const directory = fs.mkdtempSync(path.join(os.tmpdir(), "normalized-hold-"));
       try {

@@ -240,6 +240,42 @@ test("ancestry uses the fetched commit when the branch advances immediately afte
 });
 
 
+test("simultaneous fetches into one repository all succeed although they share the tip ref", async () => {
+  const sources = await Promise.all([firstSha, tipSha].map(async (sha, index) => {
+    const source = join(root, `shared-tip-${index}.git`);
+    await git(root, "init", "--bare", source);
+    await git(source, "fetch", remote, sha);
+    await git(source, "update-ref", "refs/heads/main", sha);
+    return pathToFileURL(source).href;
+  }));
+  const repo = join(root, "shared-tip.git");
+  await git(root, "init", "--bare", repo);
+  for (let round = 0; round < 5; round++) {
+    const answers = await Promise.all(Array.from({ length: 6 }, (_, index) =>
+      targetOnCurrentBranch(repo, sources[index % 2]!, "main", firstSha)));
+    expect(answers).toEqual(Array(6).fill(true));
+  }
+});
+
+test("a tip ref that stays locked fails the fetch with git's own reason after a bounded number of attempts", async () => {
+  let fetches = 0;
+  const locked: typeof runGit = async (args, cwd) => {
+    if (args[0] !== "fetch") return runGit(args, cwd);
+    fetches++;
+    return { code: 1, stdout: "", stderr: "error: cannot lock ref 'refs/self-update/tip': is at a but expected b\n" };
+  };
+  await expect(targetOnCurrentBranch(checkout, remote, "main", firstSha, locked)).rejects.toThrow("cannot lock ref");
+  expect(fetches).toBe(5);
+  fetches = 0;
+  const offline: typeof runGit = async (args, cwd) => {
+    if (args[0] !== "fetch") return runGit(args, cwd);
+    fetches++;
+    return { code: 128, stdout: "", stderr: "fatal: unable to access the remote\n" };
+  };
+  await expect(targetOnCurrentBranch(checkout, remote, "main", firstSha, offline)).rejects.toThrow("unable to access");
+  expect(fetches).toBe(1);
+});
+
 test("managed history follows first parents and honors an explicit page limit", async () => {
   const [tip, parent, side] = (await git(work, "rev-list", "--parents", "-n", "1", tipSha)).split(" ");
   expect(side).toBeDefined();

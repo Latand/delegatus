@@ -1,17 +1,14 @@
 /* Dark-theme conversation controls (operator, 2026-10-16: «Суцільний акцент»).
 
-   The feed's way back («↓ N нових»), the hint bubble, Send, the composer's
-   icon buttons, «мої N / M+» and the voice companion's «Говорити» and status
-   chip, in the dark theme only: the light theme keeps the component classes
-   as they are. Every value is an existing token; the contrast ratios are
+   The feed's way back («↓ N нових»), the hint bubble and the voice
+   companion's «Говорити» and status chip, in the dark theme only: the light
+   theme keeps the component classes as they are. The message field reads the
+   theme's own tokens (`composer/field.css`). Every value is an existing token; the contrast ratios are
    pinned in src/styles/darkControls.contrast.test.ts.
 
-   Hooks the rules read: `.hint-bubble` (Hint.tsx), `data-composer-send` and
-   `data-composer-send-visual` (ComposerBar.tsx), `.composer-ghost` on the
-   composer's icon buttons, and the existing `data-feed-jump-pill`,
-   `data-own-steps="composer"`, `.vc-talk`, `.vc-state`, `.vc-btn` and
-   `.pvc-row[data-tone="primary"]`. The active-call red (`aria-pressed`) and
-   the red dictation send are not matched. Same two scopes as tokens.css: the
+   Hooks the rules read: `.hint-bubble` (Hint.tsx), and the existing
+   `data-feed-jump-pill`, `.vc-talk`, `.vc-state`, `.vc-btn` and
+   `.pvc-row[data-tone="primary"]`. Same two scopes as tokens.css: the
    OS asks for dark and the app is not pinned light, or `data-theme="dark"`. */
 
 @media (prefers-color-scheme: dark) {
@@ -44,65 +41,6 @@
     scale: 0.97;
   }
   :root:not([data-theme="light"]) button:active > [data-feed-jump-pill] svg { color: var(--color-primary); }
-
-  /* Send: the desktop button is the control; on the phone its 32 px visual is.
-     Stop, a slot that cannot act and the red dictation send keep their own fills.
-     `--dc-send` is the fill: accent, or info (teal) while the composer shows the
-     Контекст mode (`data-composer-send-tone="info"`), whose glyph stays canvas. */
-  :root:not([data-theme="light"]) button[data-composer-send] { --dc-send: var(--color-accent); }
-  :root:not([data-theme="light"]) button[data-composer-send][data-composer-send-tone="info"] { --dc-send: var(--color-info); }
-  :root:not([data-theme="light"]) button[data-composer-send="send"]:not([data-mobile2-send]),
-  :root:not([data-theme="light"]) button[data-composer-send="queue"]:not([data-mobile2-send]),
-  :root:not([data-theme="light"]) [data-composer-send-visual="ready"] {
-    background: var(--dc-send);
-    color: var(--color-canvas);
-    border-color: var(--dc-send);
-  }
-  :root:not([data-theme="light"]) button[data-composer-send="send"]:not([data-mobile2-send]):hover:not(:disabled):not([aria-disabled="true"]),
-  :root:not([data-theme="light"]) button[data-composer-send="queue"]:not([data-mobile2-send]):hover:not(:disabled):not([aria-disabled="true"]),
-  :root:not([data-theme="light"]) button:hover:not(:disabled):not([aria-disabled="true"]) > [data-composer-send-visual="ready"] {
-    background: color-mix(in srgb, var(--dc-send) 88%, var(--color-primary));
-    border-color: color-mix(in srgb, var(--dc-send) 88%, var(--color-primary));
-    opacity: 1;
-  }
-  :root:not([data-theme="light"]) button[data-composer-send="send"]:not([data-mobile2-send]):active:not(:disabled):not([aria-disabled="true"]),
-  :root:not([data-theme="light"]) button[data-composer-send="queue"]:not([data-mobile2-send]):active:not(:disabled):not([aria-disabled="true"]),
-  :root:not([data-theme="light"]) button:active:not(:disabled):not([aria-disabled="true"]) > [data-composer-send-visual="ready"] {
-    background: color-mix(in srgb, var(--dc-send) 88%, var(--color-canvas));
-    border-color: color-mix(in srgb, var(--dc-send) 88%, var(--color-primary));
-  }
-  :root:not([data-theme="light"]) button[data-composer-send]:focus-visible:not([data-mobile2-send]),
-  :root:not([data-theme="light"]) button[data-mobile2-send]:focus-visible > [data-composer-send-visual] {
-    outline: 2px solid var(--color-accent);
-    outline-offset: 2px;
-  }
-
-  /* The composer's icon buttons: muted at rest, raised with an accent glyph on
-     hover (the sunken wash was darker than the card), strong when pressed.
-     A pressed toggle (a live call) and the mic while it connects keep their own colours. */
-  :root:not([data-theme="light"]) .composer-ghost:not([aria-pressed="true"]):not([data-mic-phase="starting"]) { color: var(--color-muted); }
-  :root:not([data-theme="light"]) .composer-ghost:not([aria-pressed="true"]):hover:not(:disabled) {
-    background: var(--color-raised);
-    color: var(--color-accent);
-  }
-  :root:not([data-theme="light"]) .composer-ghost:not([aria-pressed="true"]):active:not(:disabled) {
-    background: var(--color-strong);
-    color: var(--color-accent);
-  }
-  :root:not([data-theme="light"]) .composer-ghost:focus-visible {
-    outline: 2px solid var(--color-accent);
-    outline-offset: -2px;
-  }
-
-  /* «мої N / M+»: one segmented control with a strong ring. */
-  :root:not([data-theme="light"]) [data-own-steps="composer"] {
-    background: var(--color-card);
-    box-shadow: inset 0 0 0 1px var(--color-strong);
-  }
-  :root:not([data-theme="light"]) [data-own-steps="composer"] > span {
-    border-color: var(--color-strong);
-    color: var(--color-secondary);
-  }
 
   /* The voice companion: «Говорити» filled like Send, the status chip outlined. */
   :root:not([data-theme="light"]) .vc-talk,
@@ -171,15 +109,6 @@
     background-color: color-mix(in srgb, var(--color-accent) 88%, var(--color-canvas));
   }
 
-  /* The phone's Stop: a near-white slab in the send slot. Outlined on the
-     raised surface with a primary square, so it never reads as Send. */
-  :root:not([data-theme="light"]) [data-composer-send-visual="stop"] {
-    background: var(--color-raised);
-    border-color: var(--color-strong);
-    color: var(--color-primary);
-  }
-  :root:not([data-theme="light"]) button:active:not(:disabled):not([aria-disabled="true"]) > [data-composer-send-visual="stop"] { background: var(--color-strong); }
-
   /* The switch knob drawn white: the card on the accent track, muted off it. */
   :root:not([data-theme="light"]) .bg-accent > .bg-white.rounded-full { background-color: var(--color-card); }
   :root:not([data-theme="light"]) .bg-sunken > .bg-white.rounded-full { background-color: var(--color-muted); }
@@ -192,17 +121,14 @@
      surfaces; the dark theme draws them solid (5.3:1 or more). The danger,
      warning and info rings at 30–50 % read 1.6–3.1:1 and are drawn solid in
      their own colour (5.4:1 or more). Where a solid
-     outline is already drawn (the board's own, the composer's), the ring would
+     outline is already drawn (the board's own), the ring would
      double it and stays out. */
   :root:not([data-theme="light"]) :is(.focus-visible\:ring-accent\/35, .focus-visible\:ring-accent\/40, .focus-visible\:ring-accent\/45, .focus-visible\:ring-accent\/50, .focus-visible\:ring-accent\/55, .focus-visible\:ring-accent\/60):focus-visible,
   :root:not([data-theme="light"]) .focus-within\:ring-accent\/40:focus-within,
   :root:not([data-theme="light"]) :is(.group-focus-visible\:ring-accent\/40, .group-focus-visible\:ring-accent\/60):is(.group:focus-visible *) { --tw-ring-color: var(--color-accent); }
   :root:not([data-theme="light"]) :is(.focus-visible\:ring-danger\/30, .focus-visible\:ring-danger\/40, .focus-visible\:ring-danger\/50):focus-visible { --tw-ring-color: var(--color-danger); }
   :root:not([data-theme="light"]) :is(.focus-visible\:ring-warning\/40, .focus-visible\:ring-warning\/50):focus-visible { --tw-ring-color: var(--color-warning); }
-  :root:not([data-theme="light"]) .focus-within\:ring-info\/40:focus-within { --tw-ring-color: var(--color-info); }
-  :root:not([data-theme="light"]) .kb :focus-visible:not(:where(.reader-host *, .seat *, .kb-lead *, .bar-slot *)),
-  :root:not([data-theme="light"]) .composer-ghost:focus-visible,
-  :root:not([data-theme="light"]) button[data-composer-send]:focus-visible { --tw-ring-color: transparent; }
+  :root:not([data-theme="light"]) .kb :focus-visible:not(:where(.reader-host *, .seat *, .bar-slot *)) { --tw-ring-color: transparent; }
   /* A filled accent action draws its solid ring flush around an accent fill,
      which reads as the button growing. A canvas gap, as Send has, separates them. */
   :root:not([data-theme="light"]) :is(.bg-brand, .bg-accent.text-white):is(.focus-visible\:ring-accent\/35, .focus-visible\:ring-accent\/40, .focus-visible\:ring-accent\/45, .focus-visible\:ring-accent\/50, .focus-visible\:ring-accent\/55, .focus-visible\:ring-accent\/60):focus-visible {
@@ -276,65 +202,6 @@
 }
 :root[data-theme="dark"] button:active > [data-feed-jump-pill] svg { color: var(--color-primary); }
 
-/* Send: the desktop button is the control; on the phone its 32 px visual is.
-   Stop, a slot that cannot act and the red dictation send keep their own fills.
-   `--dc-send` is the fill: accent, or info (teal) while the composer shows the
-   Контекст mode (`data-composer-send-tone="info"`), whose glyph stays canvas. */
-:root[data-theme="dark"] button[data-composer-send] { --dc-send: var(--color-accent); }
-:root[data-theme="dark"] button[data-composer-send][data-composer-send-tone="info"] { --dc-send: var(--color-info); }
-:root[data-theme="dark"] button[data-composer-send="send"]:not([data-mobile2-send]),
-:root[data-theme="dark"] button[data-composer-send="queue"]:not([data-mobile2-send]),
-:root[data-theme="dark"] [data-composer-send-visual="ready"] {
-  background: var(--dc-send);
-  color: var(--color-canvas);
-  border-color: var(--dc-send);
-}
-:root[data-theme="dark"] button[data-composer-send="send"]:not([data-mobile2-send]):hover:not(:disabled):not([aria-disabled="true"]),
-:root[data-theme="dark"] button[data-composer-send="queue"]:not([data-mobile2-send]):hover:not(:disabled):not([aria-disabled="true"]),
-:root[data-theme="dark"] button:hover:not(:disabled):not([aria-disabled="true"]) > [data-composer-send-visual="ready"] {
-  background: color-mix(in srgb, var(--dc-send) 88%, var(--color-primary));
-  border-color: color-mix(in srgb, var(--dc-send) 88%, var(--color-primary));
-  opacity: 1;
-}
-:root[data-theme="dark"] button[data-composer-send="send"]:not([data-mobile2-send]):active:not(:disabled):not([aria-disabled="true"]),
-:root[data-theme="dark"] button[data-composer-send="queue"]:not([data-mobile2-send]):active:not(:disabled):not([aria-disabled="true"]),
-:root[data-theme="dark"] button:active:not(:disabled):not([aria-disabled="true"]) > [data-composer-send-visual="ready"] {
-  background: color-mix(in srgb, var(--dc-send) 88%, var(--color-canvas));
-  border-color: color-mix(in srgb, var(--dc-send) 88%, var(--color-primary));
-}
-:root[data-theme="dark"] button[data-composer-send]:focus-visible:not([data-mobile2-send]),
-:root[data-theme="dark"] button[data-mobile2-send]:focus-visible > [data-composer-send-visual] {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
-}
-
-/* The composer's icon buttons: muted at rest, raised with an accent glyph on
-   hover (the sunken wash was darker than the card), strong when pressed.
-   A pressed toggle (a live call) and the mic while it connects keep their own colours. */
-:root[data-theme="dark"] .composer-ghost:not([aria-pressed="true"]):not([data-mic-phase="starting"]) { color: var(--color-muted); }
-:root[data-theme="dark"] .composer-ghost:not([aria-pressed="true"]):hover:not(:disabled) {
-  background: var(--color-raised);
-  color: var(--color-accent);
-}
-:root[data-theme="dark"] .composer-ghost:not([aria-pressed="true"]):active:not(:disabled) {
-  background: var(--color-strong);
-  color: var(--color-accent);
-}
-:root[data-theme="dark"] .composer-ghost:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: -2px;
-}
-
-/* «мої N / M+»: one segmented control with a strong ring. */
-:root[data-theme="dark"] [data-own-steps="composer"] {
-  background: var(--color-card);
-  box-shadow: inset 0 0 0 1px var(--color-strong);
-}
-:root[data-theme="dark"] [data-own-steps="composer"] > span {
-  border-color: var(--color-strong);
-  color: var(--color-secondary);
-}
-
 /* The voice companion: «Говорити» filled like Send, the status chip outlined. */
 :root[data-theme="dark"] .vc-talk,
 :root[data-theme="dark"] .pvc-row[data-tone="primary"] {
@@ -402,15 +269,6 @@
   background-color: color-mix(in srgb, var(--color-accent) 88%, var(--color-canvas));
 }
 
-/* The phone's Stop: a near-white slab in the send slot. Outlined on the
-   raised surface with a primary square, so it never reads as Send. */
-:root[data-theme="dark"] [data-composer-send-visual="stop"] {
-  background: var(--color-raised);
-  border-color: var(--color-strong);
-  color: var(--color-primary);
-}
-:root[data-theme="dark"] button:active:not(:disabled):not([aria-disabled="true"]) > [data-composer-send-visual="stop"] { background: var(--color-strong); }
-
 /* The switch knob drawn white: the card on the accent track, muted off it. */
 :root[data-theme="dark"] .bg-accent > .bg-white.rounded-full { background-color: var(--color-card); }
 :root[data-theme="dark"] .bg-sunken > .bg-white.rounded-full { background-color: var(--color-muted); }
@@ -423,17 +281,14 @@
    surfaces; the dark theme draws them solid (5.3:1 or more). The danger,
    warning and info rings at 30–50 % read 1.6–3.1:1 and are drawn solid in
    their own colour (5.4:1 or more). Where a solid
-   outline is already drawn (the board's own, the composer's), the ring would
+   outline is already drawn (the board's own), the ring would
    double it and stays out. */
 :root[data-theme="dark"] :is(.focus-visible\:ring-accent\/35, .focus-visible\:ring-accent\/40, .focus-visible\:ring-accent\/45, .focus-visible\:ring-accent\/50, .focus-visible\:ring-accent\/55, .focus-visible\:ring-accent\/60):focus-visible,
 :root[data-theme="dark"] .focus-within\:ring-accent\/40:focus-within,
 :root[data-theme="dark"] :is(.group-focus-visible\:ring-accent\/40, .group-focus-visible\:ring-accent\/60):is(.group:focus-visible *) { --tw-ring-color: var(--color-accent); }
 :root[data-theme="dark"] :is(.focus-visible\:ring-danger\/30, .focus-visible\:ring-danger\/40, .focus-visible\:ring-danger\/50):focus-visible { --tw-ring-color: var(--color-danger); }
 :root[data-theme="dark"] :is(.focus-visible\:ring-warning\/40, .focus-visible\:ring-warning\/50):focus-visible { --tw-ring-color: var(--color-warning); }
-:root[data-theme="dark"] .focus-within\:ring-info\/40:focus-within { --tw-ring-color: var(--color-info); }
-:root[data-theme="dark"] .kb :focus-visible:not(:where(.reader-host *, .seat *, .kb-lead *, .bar-slot *)),
-:root[data-theme="dark"] .composer-ghost:focus-visible,
-:root[data-theme="dark"] button[data-composer-send]:focus-visible { --tw-ring-color: transparent; }
+:root[data-theme="dark"] .kb :focus-visible:not(:where(.reader-host *, .seat *, .bar-slot *)) { --tw-ring-color: transparent; }
 /* A filled accent action draws its solid ring flush around an accent fill,
    which reads as the button growing. A canvas gap, as Send has, separates them. */
 :root[data-theme="dark"] :is(.bg-brand, .bg-accent.text-white):is(.focus-visible\:ring-accent\/35, .focus-visible\:ring-accent\/40, .focus-visible\:ring-accent\/45, .focus-visible\:ring-accent\/50, .focus-visible\:ring-accent\/55, .focus-visible\:ring-accent\/60):focus-visible {
@@ -444,7 +299,7 @@
 :root[data-theme="dark"] .kb .reader.conv:focus-visible { box-shadow: inset 0 0 0 2px var(--color-accent); }
 /* The role-memory lesson button draws its outline at 40 % accent (2:1); solid it reads 5.3:1 or more. */
 :root[data-theme="dark"] .pblock .stage-lesson:focus-visible { outline-color: var(--color-accent); }
-/* A stage pane takes the keyboard when the Stages window opens and draws no ring of its own (see above). */
+/* A stage pane takes the keyboard when the Stages window opens and draws no ring of its own: its tone's rule is its one frame, and the selected tab shows where the keyboard is. */
 :root[data-theme="dark"] .kb .pane:focus-visible { box-shadow: var(--shadow-1); }
 /* A control with no focus style of its own (the seat and reader icon buttons,
    the feed's summaries, report links) shows the browser ring, near-white

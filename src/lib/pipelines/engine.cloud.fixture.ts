@@ -1,4 +1,4 @@
-import { expect, harness, create as fixtureCreate, loadPipelines, savePipelines, tickPipelines, path } from "./engine.fixture";
+import { expect, harness, create as fixtureCreate, loadPipelines, savePipelines, tickPipelines, path, spyOn } from "./engine.fixture";
 
 import crypto from "node:crypto";
 
@@ -108,3 +108,22 @@ export async function submitted(h: ReturnType<typeof harness>, expectedTaskId = 
   expect({ phase: attempt().cloud?.phase, error: attempt().error, cloudError: attempt().cloud?.error }).toEqual({ phase: "polling", error: null, cloudError: undefined });
   expect(attempt().cloud?.taskId).toBe(expectedTaskId);
 }
+
+/** Record the 30 second deadlines as they are armed, so a case can expire the
+ * one over its own read without waiting for it. */
+export function armedDeadlines() {
+  const armed: (() => void)[] = [], realTimer = globalThis.setTimeout;
+  const timer = spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, ms: number) => {
+    if (ms === 30_000) armed.push(callback);
+    return realTimer(callback, ms);
+  }) as typeof setTimeout);
+  return {
+    /** Settles once the read's own signal has aborted. */
+    expire: (signal: AbortSignal) => new Promise<never>((_, reject) => {
+      signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      while (!signal.aborted && armed.length) armed.pop()!();
+    }),
+    restore: () => timer.mockRestore(),
+  };
+}
+export type Deadlines = ReturnType<typeof armedDeadlines>;

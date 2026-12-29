@@ -1,3 +1,4 @@
+import { archiveEvidence } from "./archiveReader";
 import { isStoredPipeline } from "./store";
 import { statePath } from "@/lib/configDir";
 import { readCompactPipelineEvidence, pipelineStageAuthority, stateEvidenceVersion, type CompactEvidenceCache } from "@/lib/state/sqliteStateStore";
@@ -103,7 +104,7 @@ export function stageBranchOwnershipReader(owner: BranchAuthority, source?: stri
       const next = await readCompactPipelineEvidence(filename, branchAuthorityCache, (record, collection) => {
         if (collection === "pipelines" && !isStoredPipeline(record)) throw new Error("pipeline ownership is unreadable");
         return null;
-      });
+      }, undefined, archiveEvidence<null>(filename, { kind: "branch" }));
       if (next && next.rows.size <= MAX_BRANCH_AUTHORITY_ROWS
         && (branchAuthorityCache?.identity !== next.identity || (branchAuthorityCache.sourceRevision ?? -1) <= (next.sourceRevision ?? -1)))
         branchAuthorityCache = next;
@@ -183,6 +184,10 @@ export async function commitAndAdoptStageBranch(
   const source = adoption?.branch ?? checkedOut;
   const deliveryBranch = pipeline.delivery?.disposition === "owner"
     ? pipeline.delivery.target.branch.replace(/^refs\/heads\//, "") : null;
+  const retry = attempt?.artifactUnstageRetry;
+  if (retry && (adoption || checkedOut !== attempt?.report?.provenance.branch
+    || (source !== pipeline.branch && source !== deliveryBranch)))
+    return { ok: false, error: "the branch no longer matches the saved pass report" };
   const refused = (reason: string): PipelineGitResult => ({ ok: false, error: `adopting the stage branch: ${reason}` });
   const names = new Set([pipeline.branch, source, ...(deliveryBranch ? [deliveryBranch] : [])]);
   const deliveryTarget = pipeline.delivery?.target;
@@ -260,13 +265,15 @@ export async function commitAndAdoptStageBranch(
     });
     if (pushed) {
       if (!pushed.ok && pushed.deferred) pipeline.stateDetail = pushed.error;
-      if (pushed.ok && attempt.report) attempt.report.provenance = { ...attempt.report.provenance, head: pushed.sha };
+      if (pushed.ok && !retry && attempt.report) attempt.report.provenance = { ...attempt.report.provenance, head: pushed.sha };
       return pushed;
     }
   }
   // The proof and ordinary committer share one parent. Its existing head guard
   // also applies to clean worktrees, which otherwise accept a late foreign tip.
   const commitOwned = async (): Promise<PipelineGitResult> => {
+    // Keep the ownership checks above, but never commit edits made after the report.
+    if (retry) return commitPipelineStage(pipeline, stageId, false, exec, [], retry.head);
     const result = await commitPipelineStage(pipeline, stageId, true, exec, undefined, custodyHead, receiptFile, control);
     if (!result.ok && custodyHead !== null && result.error === `read-only stage ${stageId} created a commit`) {
       return { ...result, error: "settling the stage push: the lane head raced the attempt proof; both tips are preserved" };

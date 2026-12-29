@@ -3,8 +3,11 @@ import { settlePipelineControllerJobs } from "./controllerJobs";
 import { tickPipelinesController } from "./controllerPass";
 import { statePath } from "@/lib/configDir";
 import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
+import { wakePipelineReport } from "@/lib/state/sqliteStateStore";
+import { findPipelineRecord, pipelineIdentity, selectPipelineControllerWork } from "./store";
 
 const FINISHED = 400;
+const RUNNING = 43;
 const STAGES = [
   { id: "build", kind: "run", role: { roleId: "builder" }, access: "read-write", prompt: "Build {{task}}", next: "check" },
   { id: "check", kind: "run", role: { roleId: "reviewer" }, engine: "codex", access: "read-only", prompt: "Check {{prev.output}}", next: null },
@@ -15,12 +18,12 @@ const records = {
   claude: {
     open: (timestamp: string) => ({ type: "assistant", timestamp, message: { role: "assistant", stop_reason: "tool_use",
       content: [{ type: "tool_use", id: "tool", name: "Bash", input: { command: "true" } }] } }),
-    end: (timestamp: string) => ({ type: "assistant", timestamp, message: { role: "assistant", stop_reason: "end_turn",
-      content: [{ type: "text", text: "Done" }] } }),
+    end: (timestamp: string, text: string) => ({ type: "assistant", timestamp, message: { role: "assistant", stop_reason: "end_turn",
+      content: [{ type: "text", text }] } }),
   },
   codex: {
     open: (timestamp: string) => ({ type: "event_msg", timestamp, payload: { type: "task_started" } }),
-    end: (timestamp: string) => ({ type: "event_msg", timestamp, payload: { type: "task_complete", last_agent_message: "Done" } }),
+    end: (timestamp: string, text: string) => ({ type: "event_msg", timestamp, payload: { type: "task_complete", last_agent_message: text } }),
   },
 };
 
@@ -31,12 +34,14 @@ const database = <T>(run: (db: Database) => T): T => {
 const finishedQueued = () => database(db => db.query<{ n: number }, []>(
   "SELECT count(*) AS n FROM pipeline_tick_work WHERE row_key LIKE 'finished-%'").get()!.n);
 
-/* The clock advances one second per controller pass. The runtime host's
-   turn-end signal is left out, so this is the slowest supported path. */
+/* Each pass costs one simulated second. The report cases omit the host
+   signal to exercise the watchdog. A final message alone needs the signal. */
 test.each([
-  { engine: "claude", workSeconds: 6 }, { engine: "codex", workSeconds: 6 },
-  { engine: "claude", workSeconds: 180 }, { engine: "codex", workSeconds: 180 },
-] as const)("behind 400 due finished lanes the next stage starts within 15 seconds of a $engine turn that ends $workSeconds seconds after its report", async ({ engine, workSeconds }) => {
+  { engine: "claude", workSeconds: 6, source: "report" }, { engine: "codex", workSeconds: 6, source: "report" },
+  { engine: "claude", workSeconds: 180, source: "report" }, { engine: "codex", workSeconds: 180, source: "report" },
+  { engine: "claude", workSeconds: 6, source: "message" }, { engine: "codex", workSeconds: 6, source: "message" },
+  { engine: "codex", workSeconds: 6, source: "background" },
+] as const)("43 running and 400 finished lanes, $engine $source after $workSeconds seconds", async ({ engine, workSeconds, source }) => {
   const h = harness();
   const spawn = h.ports.spawnAgent;
   h.ports.spawnAgent = async (...args) => ({ ...await spawn(...args), paneId: null });
@@ -45,20 +50,27 @@ test.each([
   const { id } = await create(h.ports, [{ ...STAGES[0], engine }, STAGES[1]] as never);
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
-  const lane = () => loadPipelines().find(row => row.id === id)!;
+  const lane = () => findPipelineRecord(id)!;
   const build = () => lane().runs[0]!.attempts[0]!;
   const started = () => lane().runs.find(run => run.stageId === "check")!.attempts[0]?.agentPath;
   expect(build()).toMatchObject({ state: "running", effectiveRole: { engine } });
 
   let now = Date.parse(h.ports.now());
   h.ports.now = () => new Date(now).toISOString();
-  // Finished lanes as the preceding release leaves them: hosts retired, no
-  // retirement receipt, clean and overdue ahead of the reported lane.
+  const template = lane();
+  const running = Array.from({ length: RUNNING - 1 }, (_, i) => {
+    const peer = structuredClone(template);
+    const key = `running-${i}`;
+    Object.assign(peer, pipelineIdentity(key, peer.task, peer.repoDir), { id: key, taskIds: [key], delivery: undefined });
+    Object.assign(peer.runs[0]!.attempts[0]!, { launchId: key, conversationId: key, agentPath: `/codex/${key}.jsonl` });
+    return peer;
+  });
+  // Finished lanes retain their last Git obligation until the controller visits them.
   const finished = Array.from({ length: FINISHED }, (_, i) => {
-    const done = structuredClone(lane());
+    const done = structuredClone(template);
     Object.assign(done, { id: `finished-${i}`, state: i % 2 ? "closed" : "completed", cursor: null, taskIds: ["done"],
       closedAt: i % 2 ? h.ports.now() : null, hiddenAt: i % 2 ? h.ports.now() : null,
-      branch: done.branch.replace(id, `finished-${i}`), worktreeDir: done.worktreeDir.replace(id, `finished-${i}`),
+      ...pipelineIdentity(`finished-${i}`, done.task, done.repoDir), delivery: undefined,
       terminalReap: { rounds: 1, stopped: 1, lastAt: h.ports.now(), settledAt: h.ports.now(), settledAttempts: ["build:1"] } });
     Object.assign(done.runs[0]!.attempts[0]!, { state: "passed", launchId: `finished-launch-${i}`, conversationId: `finished-conversation-${i}`,
       agentPath: `/codex/finished-${i}.jsonl`, completedAt: h.ports.now(), verdict: { status: "pass" } });
@@ -70,11 +82,14 @@ test.each([
     const result = await exec(...args);
     return { ...result, stdout: result.stdout.replaceAll(finished[0]!.branch, branch) };
   };
-  savePipelines([...finished, lane()]);
-  database(db => db.query("UPDATE pipeline_tick_work SET dirty=0,due_at=? WHERE row_key LIKE 'finished-%'").run(now - 60_000));
+  const active = h.ports.conversationAgentActive;
+  h.ports.conversationAgentActive = async conversation =>
+    conversation.startsWith("running-") || active(conversation);
+  savePipelines([...finished, ...running, template]);
+  database(db => db.query("UPDATE pipeline_tick_work SET dirty=0,due_at=?").run(now - 60_000));
   expect(finishedQueued()).toBe(FINISHED);
 
-  const transcript = path.join(process.env.TMPDIR!, `report-handoff-${engine}-${workSeconds}.jsonl`);
+  const transcript = path.join(process.env.TMPDIR!, `report-handoff-${engine}-${workSeconds}-${source}.jsonl`);
   const append = (record: object) => fs.appendFileSync(transcript, JSON.stringify(record) + "\n");
   const stagePath = build().agentPath, evidence = h.ports.durableTurnEvidence;
   h.ports.durableTurnEvidence = (kind, pathname, ...args) => pathname === stagePath
@@ -87,9 +102,11 @@ test.each([
 
   now += 1_000;
   append(records[engine].open(h.ports.now()));
-  const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Built" },
-    { kind: "agent", conversationId: build().conversationId!, role: "builder" }, h.ports);
-  expect(report.error).toBeUndefined();
+  if (source !== "message") {
+    const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Built" },
+      { kind: "agent", conversationId: build().conversationId!, role: "builder" }, h.ports);
+    expect(report.error).toBeUndefined();
+  }
   for (let second = 0; second < workSeconds; second++) {
     if (second % 30 === 29) append(records[engine].open(h.ports.now()));
     await pass();
@@ -97,13 +114,37 @@ test.each([
     expect(started()).toBeUndefined();
   }
 
-  append(records[engine].end(h.ports.now()));
+  expect(loadPipelines().filter(row => row.state === "running")).toHaveLength(RUNNING);
+  const text = source === "message" ? 'Built.\n```json\n{"status":"pass","findings":[]}\n```' : "Done";
+  append(records[engine].end(h.ports.now(), text));
   const endedAt = now;
+  if (source !== "report") {
+    await wakePipelineReport(statePath("state.sqlite"), build().conversationId!);
+    expect((await selectPipelineControllerWork(now, []))[0]).toMatchObject({ row_key: id, priority: "report" });
+  }
+  if (source === "background") {
+    const read = h.ports.durableTurnEvidence;
+    h.ports.durableTurnEvidence = async (...args) => {
+      const result = await read(...args);
+      return result && { ...result, backgroundTasks: [{ id: "worker", kind: "command", startedAt: endedAt, expiresAt: null }] };
+    };
+    for (let i = 0; i < 16; i++) await pass();
+    expect(build()).toMatchObject({ state: "running", completedAt: null, verdict: null });
+    expect(build().backgroundWait).toBeDefined();
+    expect(started()).toBeUndefined();
+    return;
+  }
   while (!started() && now - endedAt < 15_000) await pass();
-  expect(build()).toMatchObject({ state: "passed", report: { verdict: { status: "pass" } } });
+  expect(build()).toMatchObject({ state: "passed", verdict: { status: "pass" } });
+  if (source === "message") expect(build().report).toBeFalsy();
+  else expect(build().report?.verdict.status).toBe("pass");
+  const settledMs = Date.parse(build().completedAt!) - endedAt;
+  console.info("handoff", { engine, source, workSeconds, settledMs, startedMs: started() ? now - endedAt : null });
+  expect(settledMs).toBeGreaterThanOrEqual(0);
+  expect(settledMs).toBeLessThanOrEqual(15_000);
   expect(started()).toBeString();
   if (workSeconds > FINISHED / 3) expect(finishedQueued()).toBe(0);
-}, 60_000);
+}, 240_000);
 
 const HEAD = "7".repeat(40);
 const delivery = (extra: object) => ({ target: { repository: "example.invalid/owner/repo", remote: "origin", branch: "refs/heads/pipeline/finished" },

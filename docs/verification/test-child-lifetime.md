@@ -310,8 +310,8 @@ readiness report to establish ownership. Disposition **synchronous**: the
 caller waits for the command; the runner contains any descendants if the
 synchronous call or its parent is interrupted.
 
-The recorded census contains 921 files: 650 with asynchronous primitives and
-271 with only synchronous primitives. These dispositions describe the verified
+The recorded census contains 925 files: 652 with asynchronous primitives and
+273 with only synchronous primitives. These dispositions describe the verified
 Linux path.
 
 Reconciliation on 2026-12-17: the census had drifted to 714 unrecorded launch
@@ -463,6 +463,7 @@ repeated for this inventory correction.
 | `src/lib/runtime/codexHistoryReader.test.ts` | 402, 502, 505 | owned |
 | `src/lib/runtime/codexSteerDelivery.integration.test.ts` | 62 | owned |
 | `src/lib/runtime/fixtures/nativeCodexRuntime.ts` | 167 | contained helper |
+| `src/lib/runtime/fixtures/nativeCodexToolHost.ts` | 72 | owned. The fixture returns the child handle to the Codex host and awaits host release after each turn. |
 | `src/lib/runtime/fixtures/ownedHostProcess.ts` | 11 | contained helper; identity before spawn event, named deadline, bounded handle cleanup and parent binding |
 | `src/lib/runtime/fixtures/releaseHandoverIncumbent.ts` | 50 | contained helper |
 | `src/lib/runtime/fixtures/seatSuccessorHost.ts` | 30 | contained helper |
@@ -515,6 +516,7 @@ repeated for this inventory correction.
 | `src/runtime-host/hostRollback.test.ts` | 253, 279 | owned |
 | `src/runtime-host/journal.test.ts` | 2201, 2306, 2371, 3957 | owned |
 | `src/runtime-host/journalStartup.test.ts` | 78 | owned; preload records the original Bun handle before return, the interrupted backfill child deliberately signals itself and its exit is awaited inside the private runner service |
+| `src/runtime-host/journalVacuum.test.ts` | 126, 240 | owned. The test stops the bundled host and the simulated parent through their Bun handles and awaits exit. It observes the worker by process identity while SQLite is locked. The runner contains descendants. Synchronous builds and probes at 82, 173 and 221 have timeouts. |
 | `src/runtime-host/mcpProbeStdioTransport.ts` | 70 | contained helper |
 | `src/runtime-host/mcpRuntimeRelease.test.ts` | 78, 120, 175, 280, 318 | owned |
 | `src/runtime-host/runtimeHostFence.test.ts` | 60, 115, 124 | owned |
@@ -566,7 +568,7 @@ repeated for this inventory correction.
 | `scripts/local-gate.hooks.test.ts` | 233, 260, 365, 387 | owned |
 | `scripts/mac-app/manifest.test.ts` | 364, 437 | owned |
 | `scripts/memory-weekly-metrics.test.ts` | 58 | owned |
-| `scripts/dg-run-step.test.ts` | 25, 44 | owned |
+| `scripts/dg-run-step.test.ts` | 27, 53, 99, 102 | owned. The transport records its PID and start ticks before readiness. The fixture checks that identity before signalling it. |
 | `scripts/merge-batch.recording.test.ts` | 109 | owned |
 | `scripts/owned-runner.cleanup.test.ts` | 10, 59 | owned |
 | `scripts/owned-runner.environment.test.ts` | 47 | owned |
@@ -1026,6 +1028,8 @@ repeated for this inventory correction.
 | `scripts/setup-whisper.test.ts` | 18, 62 | synchronous; original Python probe and setup-command results are consumed before afterEach removes the private fixture root; the setup command has a 30-second deadline, and the runner service contains interrupted installer and transcription descendants |
 | `scripts/supply-chain-check.test.ts` | 14 | synchronous |
 | `scripts/verify-bun-runtime-controls.ts` | 14 | synchronous; negative-control launches remain contained, synthetic build links verifier dependencies |
+| `scripts/verify-installed-updater.test.ts` | 22, 29 | synchronous Git fixture and verifier, runner contains the test |
+| `scripts/verify-installed-updater.ts` | 16 | synchronous Git commands, release inventory workers awaited by the released updater |
 | `scripts/verify-native-codex-delivery.mjs` | 132 | synchronous; installed Codex version probe has a five-second timeout. The separately imported native runtime fixture owns its handle; browser/runtime close in finally, 30-second scenario waits, owning verification service supplies interruption and the outer deadline |
 | `scripts/verify-native-codex-injection-races.mjs` | 96 | synchronous; installed Codex version probe has a five-second timeout. Imported native runtime fixture owns its handle; browser/runtime close in finally, 30-second scenario waits, owning verification service supplies interruption and the outer deadline |
 | `scripts/verify-native-codex-runtime.test.ts` | 33 | synchronous |
@@ -1217,7 +1221,7 @@ repeated for this inventory correction.
 | `src/lib/pipelines/store.schemaCompatibility.test.ts` | 155 | synchronous |
 | `src/lib/pipelines/worktreeBackup.test.ts` | 20 | synchronous |
 | `src/lib/pipelines/worktreeSweepDiscovery.test.ts` | 181 | synchronous |
-| `src/lib/projects/cloudEnvironmentSetup.test.ts` | 199, 203 | synchronous |
+| `src/lib/projects/cloudEnvironmentSetup.test.ts` | 200, 204, 533, 547 | synchronous |
 | `src/lib/projects/worktreeRecovery.test.ts` | 129, 430, 433, 436 | synchronous |
 | `src/lib/prototypeReview/deliveryWorker.test.ts` | 340 | synchronous |
 | `src/lib/prototypeReview/stateReads.test.ts` | 151, 219 | synchronous |
@@ -1341,6 +1345,7 @@ this disposition does not change their production process contract.
 | `src/lib/runtime/copilotAcpHost.ts` | Product structured host launch port; test calls captured before spawn returns and service owns descendants |
 | `src/lib/selfUpdate/git.ts` | Product revision queries; synchronous test calls contained, no long-lived fixture |
 | `src/lib/workflows/provision.ts` | Product workflow provisioning; real test primitive calls contained by preload/service |
+| `src/runtime-host/journalVacuum.ts` | Production journal maintenance launcher at 133. The launcher awaits the worker's exit and drains stderr. A parent-death signal configured by `setpriv` or an IPC disconnect stops the worker when the host exits. Test invocations stay in the owning test service. |
 | `src/runtime-host/main.ts` | Production runtime-host entry point; fixture/rehearsal/test launches contained by owning service |
 | `bin/helper-lease-windows.mjs` | Product or operational module named by a test; synchronous commands made while a test exercises it are contained by the owning test service |
 | `bin/helper-lease.mjs` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |

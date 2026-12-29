@@ -1,3 +1,4 @@
+import { darwinAttemptScan } from "@/lib/runtime/attemptDarwinScan";
 import fs from "node:fs";
 import path from "node:path";
 import { agentRegistry } from "@/lib/agent/registry";
@@ -41,6 +42,7 @@ export const OWNERS_UNREADABLE_HOLD = "process owners unreadable; items they may
 
 function productionScan(directories: readonly string[]) {
   if (retentionUnderTest()) throw new Error("disk cleaner tests must supply a private process scan");
+  if (process.platform === "darwin") return darwinAttemptScan(directories);
   const view = retentionProcessScan(path.dirname(directories[0]!));
   if (view.uncertain?.length) {
     // Keep only the operation and errno. The process id and paths stay private.
@@ -93,7 +95,11 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
   // item is asked again with a fresh inventory: one process that cannot be
   // read no longer ends the pass, and nothing it may hold is removed.
   const scan: AttemptTempSweepOptions["scan"] = directories => {
-    try { return read(directories); }
+    try {
+      const result = read(directories);
+      if (result.unverified && result.reason) unreadable ??= result.reason;
+      return result;
+    }
     catch (error) {
       if (!(error instanceof ProcessOwnersUnreadable)) throw error;
       if (!unreadable) console.error("[disk cleaner] owner unreadable; holding its items", error.message);

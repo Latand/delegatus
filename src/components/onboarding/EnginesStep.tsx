@@ -6,7 +6,7 @@ import { useState, type ReactNode } from "react";
 import type { EngineStatus } from "@/components/onboarding/AgentMappingTable";
 
 import { accountSessionLeft, accountSignInAvailable, accountSignInPhase, AccountSignInBlock, AddAccountForm, useAccountSignIn } from "@/components/AccountsPanel";
-import { copilotSignedIn, useCopilotAccounts, type CopilotAccounts } from "@/components/CopilotFooterRow";
+import { copilotSignedIn, useCopilotAccounts, type CopilotAccounts } from "@/components/CopilotAccounts";
 import { antigravityCardState, AntigravitySignIn, type AntigravityAccount, type AntigravityCliPresence } from "@/components/onboarding/AntigravityAccount";
 import { InstallFailureBody, installPhase, InstallProgress, InstallSourceLine, installStateWords, type RowInstall } from "@/components/onboarding/ProgramInstall";
 import { DotNotePlace, InstallCommand, ProgramHead, RowDot, TONE_INK, useNarrowRows, useOnHost, usePhoneRows, type ProgramId, type ProgramInstall, type ProgramInstalls, type ProgramStateWords } from "@/components/onboarding/ProgramRowParts";
@@ -14,6 +14,7 @@ import { NO_INSTALL, type AgentInstall } from "@/components/onboarding/useAgentI
 import { formatResetClock } from "@/components/rateLimit";
 import type { DotTone } from "@/components/settings/StatusDot";
 import { NONTERMINAL_CLAUDE_LOGIN_PHASES, type AccountOption, type EngineAccountsState } from "@/hooks/useEngineAccounts";
+import { CODEX_PROTOCOL_MANIFESTS, SUPPORTED_CODEX_VERSIONS } from "@/lib/accounts/codexVersions";
 import type { InstallProgram } from "@/lib/agentInstall/sources";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import { agentInstallCommand, type HostPlatform } from "@/lib/onboarding/agentInstallCommands";
@@ -39,9 +40,9 @@ import { agentInstallCommand, type HostPlatform } from "@/lib/onboarding/agentIn
 
 export type CliPresence = "found" | "missing" | null;
 
-/** Signed in, as the launch refusal counts it: a credential is present. */
+/** An API key cannot satisfy the Codex app-server subscription check. */
 export function accountConnected(account: AccountOption): boolean {
-  return account.authPresent || account.authHealth === "authenticated";
+  return !account.codexApiKey && (account.authPresent || account.authHealth === "authenticated");
 }
 
 export function engineConnected(state: Pick<EngineAccountsState, "accounts">): boolean {
@@ -58,7 +59,7 @@ export function engineReady(state: Pick<EngineAccountsState, "accounts">, cli: C
  * What the agent mapping (the Settings page, the guide's Roles step) knows of
  * Claude Code or Codex: the one place the three states are decided.
  *
- * - connected: a completed read shows an account with its credential present
+ * - connected: a completed read shows an account with a compatible credential
  *   (`authPresent`, or `authHealth` "authenticated"), and the command is not
  *   missing. Limits play no part: a stale reading, `loginState` "idle" or a
  *   window used up to 100 % leaves a signed-in account connected. A stale
@@ -180,7 +181,7 @@ export function accountsRowWords(state: Pick<EngineAccountsState, "engine" | "ac
   if (kind === "signing-in") return { words: t("onboarding.engines.signingIn"), tone: "warn", ...restated(t("onboarding.engines.note.accountSigningIn")) };
   if (kind === "signed-out") {
     if (state.status === "error") return { words: t("onboarding.engines.authUnknown"), tone: "warn", note: t("onboarding.engines.note.authUnknown") };
-    const words = t("onboarding.engines.signedOut");
+    const words = t(state.accounts[0]?.codexApiKey ? "onboarding.engines.codexNeedsChatGPT" : "onboarding.engines.signedOut");
     const found = installNote(install, t);
     if (found !== null) return { words, tone: "warn", note: found };
     /* With no version or path known, Claude Code's sentence still adds to the line; Codex's says the line again. */
@@ -347,14 +348,16 @@ function AccountLine({ state, account, now, signIn }: { state: EngineAccountsSta
   const limit = connected ? accountSessionLeft(account, now) : null;
   const low = limit !== null && limit.left < LOW_LIMIT;
   const tone: DotTone = connected && !low ? "ok" : "warn";
-  const words = !connected ? t(phase === "running" ? "onboarding.engines.accountSigningIn" : "onboarding.engines.accountNeedsSignIn") : low ? t("onboarding.engines.accountLimitLeft", { left: limit.left }) : null;
+  const words = !connected
+    ? t(phase === "running" ? "onboarding.engines.accountSigningIn" : account.codexApiKey ? "onboarding.engines.codexApiKey" : "onboarding.engines.accountNeedsSignIn")
+    : low ? t("onboarding.engines.accountLimitLeft", { left: limit.left }) : null;
   const note = !connected ? t(phase === "running" ? "onboarding.engines.note.accountSigningIn" : "onboarding.engines.note.accountSignedOut") : limit ? limitNote(limit, now, t) : t("onboarding.engines.note.connected");
   /* In a narrow card the note opens right under the account's own words, so there it adds only what they leave out:
      under the share of the limit, the hour it starts over. Words that say all of it ("needs sign-in", "signing in", a
      share with no hour known) leave the dot nothing to open. An account with room left has no words, and its note is whole. */
   const time = low ? resetClock(limit, now) : null;
   const inline = !connected ? null : !low ? undefined : time !== null ? t("onboarding.engines.note.resets", { time }) : null;
-  const plan = planName(account.plan);
+  const plan = account.codexApiKey ? null : planName(account.plan);
   const loginBusy = engine === "claude" && state.accounts.some((candidate) => candidate.login != null && NONTERMINAL_CLAUDE_LOGIN_PHASES.has(candidate.login.phase));
   const canSignIn = !connected && phase === null && accountSignInAvailable(engine, account);
   return (
@@ -432,7 +435,8 @@ function AccountsRow({ state, cli, install, installer, now, platform, primary, l
     } else if (!failed && accountSignInAvailable(engine, only)) {
       action = <button type="button" data-onboarding-sign-in={only.id} data-onboarding-row-action="" aria-label={t("mobile2.accounts.signInAria", { label: only.label })} disabled={busy} onClick={() => signIn.start(only)} className={`${BUTTON} ${face}`}>{t("onboarding.engines.signIn")}</button>;
     }
-    body = failed ? <AccountSignInBlock state={state} account={only} signIn={signIn} /> : form;
+    body = failed ? <AccountSignInBlock state={state} account={only} signIn={signIn} />
+      : only?.codexApiKey ? <p className="text-ui text-secondary">{t("onboarding.engines.codexApiKey")}</p> : form;
   } else if (kind === "signing-in" && only) {
     body = <AccountSignInBlock state={state} account={only} signIn={signIn} primary={lead} />;
   } else if (kind === "connected") {
@@ -454,7 +458,15 @@ function AccountsRow({ state, cli, install, installer, now, platform, primary, l
     body = <><div>{action}</div>{body}</>;
     action = null;
   }
-  return <ProgramRow program={engine} kind={kind} words={words} action={action}>{body}</ProgramRow>;
+  const version = engine === "codex" && cli === "found" ? install?.version : null;
+  const unreviewed = version && !CODEX_PROTOCOL_MANIFESTS.some(pin => pin.version === version);
+  if (unreviewed) {
+    body = <><p className="text-ui text-secondary">{t("onboarding.engines.codexUnreviewed", { version, tested: SUPPORTED_CODEX_VERSIONS[0]! })}</p>{body}</>;
+  }
+  if (engine === "codex" && kind === "signing-in" && (only?.deviceAuth || signIn.challenge?.deviceAuth)) {
+    body = <><p className="text-ui text-secondary">{t("onboarding.engines.deviceCode")}</p>{body}</>;
+  }
+  return <ProgramRow program={engine} kind={kind} words={unreviewed && words ? { ...words, tone: "warn" } : words} action={action}>{body}</ProgramRow>;
 }
 
 function AntigravityRow({ agy, cli, install, installer, platform, onHost, primary, stacked }: {

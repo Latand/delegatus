@@ -46,11 +46,11 @@ the cache or its keys.
 | `scanner/caches` via `session/reader`, `timeline`, `review/reviewOutcome`, `lifecycle/transcript` | Authorship checkpoints, timeline, review outcome, provider progress | Per-file replacement; provider progress caps at 4,096 |
 | `scanner/scanCache` | Full snapshot and pinned snapshots | One current generation; eight pins, oldest first |
 | `scanner/conversationCatalog` | Pagination and project-scoped slices | 16 pagination generations / 20,000 retained rows (one oversized generation can remain); eight slices per weak source/ownership pair |
-| `src/app/api/files/operatorProjection` | Full representations and weak gzip bodies | 32 scopes and 192 MiB of encoded bodies, oldest first; the newest body always stays, whatever its size. Eviction removes the scope's delta history. Gzip follows representation lifetime. |
+| `src/app/api/files/operatorProjection` | Full representations with their gzip bodies | 32 scopes and 192 MiB of encoded bodies and gzip, oldest first; the newest body always stays, whatever its size. Eviction removes the scope's delta history. Gzip follows representation lifetime. |
 | `boardEncoding` | Structured comparison bases | Four scopes / 96 MiB encoded size / 120 seconds |
 | `boardHistory` | Delta links and encoded/gzip answer reservations | 32 scopes, 32 links per scope, 16 MiB, 120 seconds |
 | `taskFiles/cache` | Committed-file lists per commit pair, resolved file identities, blob bytes | `lists` 128 entries / 8 MiB / 30 minutes idle; `resolved` 512 entries / 60 seconds; `blobs` 48 entries / 24 MiB / 8 MiB per entry / 10 minutes idle; oldest first, expiry checked on access, no timer |
-| `team/workspaceFilesResponse` | Authorized member response bytes | 16 entries / 32 MiB; oversized responses served without retention |
+| `team/workspaceFilesResponse` | Authorized member response, kept as gzip | 16 entries / 32 MiB of gzip; oversized responses served without retention |
 | `state/collectionReadCache` | Shared decoded collection and controller-row slots; archive generation | Eight hot slots / 256 MiB source; one archive / 1024 MiB source; oldest hot slot first |
 | `agent/sqliteRegistryStore` | Frozen normalized rows and recent mutable parses | One frozen value per current hot key. Each collection keeps up to 256 recent parses and 4 MiB of UTF-16 source, least recently used first. Closing the store clears its parses. |
 | `agent/sqliteRegistryStore` | Journal replay, archive headers and archived values | Replay retains up to 128 writes. Headers count the current archive view. Cold readers cap at 128 and stable rows keep their source-byte bound. |

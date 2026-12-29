@@ -39,6 +39,15 @@ export function stageAttempts(pipeline: Pipeline, stageId: string): PipelineStag
   return pipeline.runs.find((run) => run.stageId === stageId)?.attempts ?? [];
 }
 
+/** Whether a stage is still open to configuration: it never ran, in a pipeline
+    that is not over. The engine snapshots a stage's config at its first
+    attempt, so the desktop's placeholder pane, the strip's configure chip and
+    the phone's stage row all ask this one predicate rather than each keeping
+    its own copy of the rule. */
+export function stageConfigurable(pipeline: Pipeline, stageId: string): boolean {
+  return stageAttempts(pipeline, stageId).length === 0 && pipeline.state !== "completed" && pipeline.state !== "closed";
+}
+
 /** A saved cut waits until a continuation is accepted. Lifecycle remains
  * running so the controller can retry the same attempt. */
 export function currentProviderWait(pipeline: Pipeline): NonNullable<PipelineStageAttempt["providerWait"]> | null {

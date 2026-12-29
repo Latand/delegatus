@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { normalizeRegistry } from "./registry";
@@ -70,3 +71,33 @@ for (const cached of [false, true]) {
     expect(store.read(file => file.receipts.first!.error, options)).toBe("committed");
   });
 }
+
+test("the newest change outside a set of collections skips them and the revision, and counts what was trimmed unseen", () => {
+  const { store } = fixture();
+  const outside = () => store.latestChangeOutside(["agentStates", "agentStateMetrics"]);
+  const peer = new Database(store.filename);
+  const journal = () => peer.query<{ seq: number }, []>("SELECT MAX(seq) AS seq FROM registry_changes").get()!.seq;
+  const metrics = (revision: number) => store.mutate(file => { file.agentStateMetrics.current = { revision } as never; }, false, { operationName: "test" });
+  const receipt = (error: string) => store.mutate(file => { file.receipts.first!.error = error; }, false, { operationName: "test" });
+  receipt("one");
+  const first = outside();
+  metrics(1);
+  metrics(2);
+  expect(journal()).toBeGreaterThan(first!);
+  expect(outside()).toBe(first);
+  // Another set of collections has its own answer.
+  expect(store.latestChangeOutside([])).toBeGreaterThan(first!);
+  receipt("two");
+  metrics(3);
+  const second = outside();
+  expect(second).toBeGreaterThan(first!);
+  expect(second).toBeLessThan(journal());
+  metrics(4);
+  expect(outside()).toBe(second);
+  // The receipt's row is trimmed before this reader saw it.
+  receipt("three");
+  metrics(5);
+  peer.exec("DELETE FROM registry_changes WHERE seq<(SELECT MAX(seq) FROM registry_changes)");
+  expect(outside()).toBe(journal());
+  peer.close();
+});

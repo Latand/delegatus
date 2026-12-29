@@ -1,4 +1,4 @@
-import type { RuntimeSession } from "@/components/runtime/runtimeModel";
+import { turnSettled, type RuntimeSession } from "@/components/runtime/runtimeModel";
 import type { RuntimeBusState, RuntimeFrame } from "@/hooks/runtimeBus";
 import type { FilesData } from "@/hooks/useFiles";
 import { catalogPositions, shareCatalogPositions } from "@/lib/accounts/identity";
@@ -79,7 +79,7 @@ export function createRuntimeFilesStatusProjection() {
       }
       if (!owned?.size) ownedSettlements.delete(session.conversationId);
     }
-    if (session.turn !== "idle" && !(session.settledTurnId && (!session.activeTurnId || session.activeTurnId === session.settledTurnId))) return;
+    if (session.turn !== "idle" && !turnSettled(session)) return;
     const status: Status = {
       conversationId: session.conversationId, sessionKey: session.sessionKey, artifactPath: session.artifactPath,
       turn: session.turn, activeTurnId: session.activeTurnId, settledTurnId: session.settledTurnId,

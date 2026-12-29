@@ -11,9 +11,9 @@ import {
   useAgentLaunchDraft,
   useLaunchReadiness,
 } from "@/components/draft/AgentLaunchControls";
-import { DraftRuntimePill } from "@/components/draft/DraftRuntimePill";
+import { DraftRuntimePill, FeedMessageRow } from "@/components/onDemand/conversation";
 import { offeredEngines, useIsMember, useMemberLaunchCatalog, useProjectAccounts } from "@/components/team/projectAccountsClient";
-import { FeedMessageRow } from "@/components/conversation/OutboxBubbles";
+import { TimelineBox } from "@/components/feed/timeline/surface";
 import { FeedSkeleton, SKELETON_BAR } from "@/components/skeletons";
 import { Select } from "@/components/ui/Select";
 import { useIsMobile } from "@/hooks/useIsMobile";
@@ -57,6 +57,7 @@ import {
 import { draftWorkingDirectory } from "./projectModel";
 import { cleanTitle } from "@/lib/title";
 import { speedBody } from "@/components/ReasoningControls";
+import type { StartContext } from "@/lib/agent/startContext";
 
 type Engine = "claude" | "codex" | "copilot" | "antigravity";
 
@@ -102,6 +103,11 @@ function spawnImageNegotiationValue(value: unknown): SpawnImageNegotiation | nul
   const copilot = runtimeImageCapabilityValue(imageInput.copilot) ?? { ...claude, supported: false };
   const antigravity = runtimeImageCapabilityValue(imageInput.antigravity) ?? { ...claude, supported: false };
   return { spawnTransport: candidate.spawnTransport, imageInput: { claude, codex, copilot, antigravity } };
+}
+
+/** A fresh draft's id. `randomUUID` needs a secure context; a plain address on the local network gets the fallback. */
+export function newDraftId(): string {
+  return typeof crypto.randomUUID === "function" ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
 }
 
 const field = (id: string, name: string) => `llvDraftPane:${id}:${name}`;
@@ -267,6 +273,13 @@ export function clearDraftStorage(id: string) {
   for (const name of ["engine", "model", "cwd", "cwdSeed", "text", "boot", "src", "parentConversationId", "band", "effort", "speed", "accountId", "role", "roleParams", "reviews", "confirm"]) sessionStorage.removeItem(field(id, name));
 }
 
+/** The agent a failed launch asked for, given to the draft that asks again with the same words. */
+export function reopenDraft(from: string, to: string, text: string) {
+  for (const name of ["engine", "model", "effort", "speed", "accountId"]) writeField(to, name, readField(from, name));
+  writeField(to, "text", text);
+  clearDraftStorage(from);
+}
+
 /** Source transcript a handoff draft continues; empty for a plain draft. */
 export function draftSrc(id: string): string {
   return readField(id, "src");
@@ -303,6 +316,11 @@ export function setDraftBand(id: string, bandId: string) {
     a brand-new agent» path drops the task text here, launching nothing. */
 export function setDraftText(id: string, text: string) {
   writeField(id, "text", text);
+}
+
+/** What the draft's field holds, as last typed. */
+export function draftText(id: string): string {
+  return readField(id, "text");
 }
 
 /** Seeds a draft's editable cwd before its first render, recording it as the
@@ -350,6 +368,11 @@ function readAttempt(id: string): SpawnAttempt | null {
   }
 }
 
+/** Whether the draft was sent and its launch is not settled: a worker may exist. */
+export function draftInFlight(id: string): boolean {
+  return readAttempt(id) !== null;
+}
+
 /** A fresh idempotency key for one launch — a converging re-POST replays onto
     the same server receipt and prevents a duplicate worker. Matches the
     route's `^[A-Za-z0-9_-]{8,128}$` gate. */
@@ -394,36 +417,44 @@ function OpeningFeed({ text, images, at, status, phone }: { text: string; images
           <span className={`h-2.5 w-1/4 ${SKELETON_BAR}`} />
         </div>
       )}
-      <div data-draft-opening="" className={`draft-opening flex min-h-0 flex-1 flex-col gap-3 overflow-hidden ${phone ? "pt-1" : ""}`}>
-        <FeedMessageRow entry={images ? { id: "draft-opening", text, images, at, state: "delivering" } : null} canonical={{ text }} />
-        <FeedSkeleton latestOnly className="!flex-none !justify-start !px-0 !pb-1 !pt-0" />
-        {status}
+      <div data-draft-opening="" className={`draft-opening -mx-3 flex min-h-0 flex-1 flex-col gap-3 overflow-hidden ${phone ? "pt-1" : ""}`}>
+        <TimelineBox className="shrink-0"><FeedMessageRow entry={images ? { id: "draft-opening", text, images, at, state: "delivering" } : null} canonical={{ text, at }} /></TimelineBox>
+        <FeedSkeleton latestOnly className="!flex-none !justify-start !pb-1 !pt-0" />
+        {status ? <div className="px-3">{status}</div> : null}
       </div>
     </>
   );
 }
 
+/** The home folder's project as the spawn route names it; null when this
+    person may not start an agent there, undefined until the route answered. */
+export type DraftHome = { project: string; displayName: string } | null | undefined;
+
 /**
- * A conversation that does not exist yet: the conversation composer and
- * nothing else (docs/design/new-agent-redesign.md, variant 1). The prompt is
- * typed or dictated, the runtime pill picks the engine, model, tier and
- * account, and Send launches at once. The project and the working directory
- * come from where the draft was opened and are never shown. From the press the
- * pane is the conversation: the first message as the feed's own row above the
- * feed's loading shape, until the launched conversation takes the pane over.
+ * The launch behind every draft: the text and its attachments, the engine,
+ * model and account, the image negotiation, the one durable attempt with its
+ * recovery, and Send. The board's draft (`DraftAgentPane`) and the sidebar's
+ * New agent window (`newAgent/NewAgentHost`) draw it each in its own form.
+ *
+ * `folder` is given by the window alone, which stands on no board: the picked
+ * project's folder, "" while it is unknown. With no project picked ("") the
+ * agent starts in the home folder. `startContext` is that window's too: what
+ * the agent receives besides the question.
  */
-export function DraftAgentPane({
+export function useDraftLaunch({
   draftId,
   project,
   files,
-  onClose,
   onSpawned,
+  folder,
+  startContext,
 }: {
   draftId: string;
   project: string;
   files: FileEntry[];
-  onClose: () => void;
   onSpawned: (file: FileEntry) => void;
+  folder?: string;
+  startContext?: StartContext;
 }) {
   const { t } = useLocale();
   /* A handoff draft carries the transcript it continues; set by the opener
@@ -444,7 +475,6 @@ export function DraftAgentPane({
      launched in, whatever the feed still remembers. */
   const [answeredSource, setAnsweredSource] = useState<{ cwd: string; exists: boolean } | null>(null);
   const sourceRemoved = Boolean(src && answeredSource && !answeredSource.exists);
-  const isMobile = useIsMobile();
   /* The stored key is "" before the first negotiation and after an engine flip;
      the derived value below reads any mismatch as «loading», which is exactly
      what a not-yet-negotiated engine is. */
@@ -501,6 +531,10 @@ export function DraftAgentPane({
   const signInFirst = readiness.kind === "signed-out" ? readiness : null;
   const spawnImageNegotiationKey = `${project}\n${src ?? ""}\n${engine}`;
   const [spawnNegotiationAttempt, setSpawnNegotiationAttempt] = useState(0);
+  const [home, setHome] = useState<DraftHome>(undefined);
+  /* The project the launched conversation is drawn in before the feed carries it. */
+  const launchProject = project || (home?.project ?? "");
+  const launchProjectName = project ? undefined : home?.displayName;
   const spawnImageNegotiation: SpawnImageNegotiationState = storedSpawnImageNegotiation.requestKey === spawnImageNegotiationKey
     ? storedSpawnImageNegotiation
     : { status: "loading", requestKey: spawnImageNegotiationKey };
@@ -560,10 +594,11 @@ export function DraftAgentPane({
     fetch("/api/spawn?project=" + encodeURIComponent(project) + (src ? "&src=" + encodeURIComponent(src) : ""))
       .then(async (res) => {
         if (!res.ok) throw new Error("spawn capability request failed");
-        return await res.json() as { dirs?: string[]; cwd?: string | null; cwdExists?: boolean; spawnTransport?: unknown; imageInput?: unknown };
+        return await res.json() as { dirs?: string[]; cwd?: string | null; cwdExists?: boolean; home?: DraftHome; spawnTransport?: unknown; imageInput?: unknown };
       })
       .then((json) => {
         if (cancelled) return;
+        setHome(json.home);
         const inherited = typeof json.cwd === "string" ? json.cwd.trim() : "";
         const shouldInherit = Boolean(awaitingInheritedCwdRef.current && inherited);
         if (shouldInherit) awaitingInheritedCwdRef.current = false;
@@ -714,7 +749,8 @@ export function DraftAgentPane({
            conversation window now. The overlay makes every mounted board render
            the same `spawn:<launchId>` card the server projects; the files feed
            later confirms and replaces it, never gates the attach. */
-        const provisional = provisionalSpawnFile(candidate, outcome, project);
+        const opened = provisionalSpawnFile(candidate, outcome, launchProject);
+        const provisional = opened && launchProjectName ? { ...opened, projectName: launchProjectName } : opened;
         if (provisional) {
           markLaunchedConversation(provisional);
           applySpawnedConversationSnapshot(provisional);
@@ -748,7 +784,7 @@ export function DraftAgentPane({
     } finally {
       setBusy(false);
     }
-  }, [attachments, onSpawned, project, setAttempt, setBusy, setStatus, setText, t]);
+  }, [attachments, onSpawned, launchProject, launchProjectName, setAttempt, setBusy, setStatus, setText, t]);
 
   /* A reload during POST has the original payload already in session storage.
      Replaying that exact body returns its server receipt and never starts a
@@ -780,6 +816,7 @@ export function DraftAgentPane({
     : answeredSource?.cwd || (spawnImageNegotiation.status === "loading" ? "" : srcFile?.cwd?.trim() || "");
   const launchCwd = src
     ? sourceCwd
+    : folder !== undefined ? (project ? folder : home === null ? "" : "~")
     : seededCwd && seededCwd !== "/" ? seededCwd : draftWorkingDirectory(files, project);
   /* The level the launch carries is one the chosen model has; a stored level from another model is not sent. */
   const launchEffort = effort && (effortScale(engine, model) ?? []).includes(effort) ? effort : "";
@@ -791,15 +828,16 @@ export function DraftAgentPane({
       openLaunchSignIn(signInFirst);
       return;
     }
-    if (attachments.images.length && spawnImagesDisabled) {
+    const images = attachments.imagesRef.current;
+    if (images.length && spawnImagesDisabled) {
       setStatus({ kind: "err", text: spawnImagesReason ?? t("composer.structuredImagesUnavailable") });
       return;
     }
-    if (attachments.images.length && !attachments.validate()) return;
+    if (images.length && !attachments.validate()) return;
     if (!launchCwd) return;
-    if (!payloadText.trim() && !attachments.images.length) return;
+    if (!payloadText.trim() && !images.length) return;
     const candidate = createSpawnAttempt(newAttemptId(), Date.now(), {
-      title: draftSpawnTitle(engine, "", payloadText, attachments.images.length),
+      title: draftSpawnTitle(engine, "", payloadText, images.length),
       engine,
       model,
       cwd: launchCwd,
@@ -808,10 +846,11 @@ export function DraftAgentPane({
       ...speedBody(engine, speed),
       accountId: launch.launchAccountId,
       "prompt": payloadText,
-      images: attachments.images.map((image) => ({ base64: image.base64, mime: image.mime })),
+      images: images.map((image) => ({ base64: image.base64, mime: image.mime })),
       src,
       ...(parentConversationId ? { parentConversationId } : {}),
       ...(draftBand(draftId).startsWith("task:") ? { taskId: draftBand(draftId).slice("task:".length) } : {}),
+      ...(startContext ? { startContext } : {}),
     });
     /* Persist before POST: a navigation now has the launch id, timestamp, and
        exact recoverable payload needed to reconcile the original request. */
@@ -830,28 +869,64 @@ export function DraftAgentPane({
     }
   };
 
-  const fieldsDisabled = composer.fieldsDisabled;
   /* Display phase drives the status line. `busy` (POST in flight) shows as
      `launching`; a durable attempt shows booting/booting-slow/confirming/attention. */
   const phase = displayPhase(attempt, busy, slowBoot);
-  const sent = Boolean(attempt);
-  /* The launch speaks in words only once it needs the operator: it is slow, it
-     could not be confirmed, or it failed. Until then the loading shape says it. */
-  const launchStatus = attempt && (phase === "booting-slow" || phase === "confirming-slow" || phase === "attention" || attempt.error)
-    ? <DraftLaunchStatus ref={attentionRef} phase={phase} error={attempt.error ?? null} />
-    : null;
   const blockedReason = attempt
     ? undefined
     : signInFirst
       ? t("launch.accountSignedOut", { label: signInFirst.label, engine: launchEngineLabel(signInFirst.engine) })
       : launchCwd
         ? undefined
+        : folder !== undefined && !project
+          ? t("nav.start.choose")
         : !src
           ? t("draft.folderUnknown")
           : sourceRemoved
             ? t("draft.sourceFolderRemoved")
             : spawnImageNegotiation.status === "loading" ? t("draft.sourceFolderPending") : t("draft.sourceFolderUnknown");
 
+  return {
+    attempt, attentionRef, blockedReason, composer, cwd: launchCwd, home, launch, member, phase, projectAccounts, send, signInFirst,
+    images: { disabled: spawnImagesDisabled, reason: spawnImagesReason, failed: spawnImageNegotiation.status === "error", retry: () => {
+      setSpawnImageNegotiation({ status: "loading", requestKey: spawnImageNegotiationKey });
+      setSpawnNegotiationAttempt((attempt) => attempt + 1);
+    } },
+  };
+}
+
+/**
+ * A conversation that does not exist yet: the conversation composer and
+ * nothing else (docs/design/new-agent-redesign.md, variant 1). The prompt is
+ * typed or dictated, the runtime pill picks the engine, model, tier and
+ * account, and Send launches at once. The project and the working directory
+ * come from where the draft was opened and are never shown. From the press the
+ * pane is the conversation: the first message as the feed's own row above the
+ * feed's loading shape, until the launched conversation takes the pane over.
+ */
+export function DraftAgentPane({
+  draftId,
+  project,
+  files,
+  onClose,
+  onSpawned,
+}: {
+  draftId: string;
+  project: string;
+  files: FileEntry[];
+  onClose: () => void;
+  onSpawned: (file: FileEntry) => void;
+}) {
+  const { t } = useLocale();
+  const isMobile = useIsMobile();
+  const { attempt, attentionRef, blockedReason, composer, launch, member, phase, projectAccounts, send, signInFirst, images } = useDraftLaunch({ draftId, project, files, onSpawned });
+  const { textRef, attachments, fieldsDisabled } = composer;
+  const sent = Boolean(attempt);
+  /* The launch speaks in words only once it needs the operator: it is slow, it
+     could not be confirmed, or it failed. Until then the loading shape says it. */
+  const launchStatus = attempt && (phase === "booting-slow" || phase === "confirming-slow" || phase === "attention" || attempt.error)
+    ? <DraftLaunchStatus ref={attentionRef} phase={phase} error={attempt.error ?? null} />
+    : null;
   /* The title the launched card will carry: the launch's own title without the engine it leads with. */
   /* The count the launch seeds into the conversation's outbox (submitAttempt and the adoption above). */
   const openingImages = attempt?.request?.images.length ?? 0;
@@ -936,16 +1011,13 @@ export function DraftAgentPane({
           onClose();
         }}
       >
-        {spawnImageNegotiation.status === "error" ? (
+        {images.failed ? (
           <div role="alert" className="flex items-center justify-between gap-2 rounded-control bg-danger-soft px-2 py-1 text-caption text-danger">
             <span>{t("composer.imageCapabilityError")}</span>
             <button
               type="button"
               className="shrink-0 rounded-control border border-danger/30 bg-card px-2 py-1 font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-danger/30"
-              onClick={() => {
-                setSpawnImageNegotiation({ status: "loading", requestKey: spawnImageNegotiationKey });
-                setSpawnNegotiationAttempt((attempt) => attempt + 1);
-              }}
+              onClick={images.retry}
             >
               {t("composer.imageCapabilityRetry")}
             </button>
@@ -958,9 +1030,8 @@ export function DraftAgentPane({
           imageAriaLabel={t("draft.addImages")}
           sendLabelIdle={t("composer.launchAgent")}
           sendLabelRecording={t("draft.stopAndLaunch")}
-          sendIdleClassName="border-accent bg-accent hover:opacity-90"
-          imageDisabled={spawnImagesDisabled}
-          imageDisabledReason={spawnImagesReason}
+          imageDisabled={images.disabled}
+          imageDisabledReason={images.reason}
           sendDisabledReason={blockedReason}
           onSendBlockedRecover={signInFirst && !attempt ? () => openLaunchSignIn(signInFirst) : undefined}
           sendBlockedRecoverLabel={signInFirst ? t("launch.signInFirst", { engine: launchEngineLabel(signInFirst.engine) }) : undefined}

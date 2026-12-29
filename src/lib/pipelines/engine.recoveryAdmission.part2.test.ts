@@ -128,6 +128,8 @@ test.each(parkedAccountCases.flatMap(item => [false, true].map(pinned => ({ ...i
     const resumed = loadPipelines()[0]!;
     expect(f.h.spawnInputs).toHaveLength(2);
     expect(f.h.spawnInputs[1]!.requestedAccountId).toBe(LIMITED_ACCOUNT);
+    // Only a named account may pin the relaunched stage.
+    expect(f.h.spawnInputs[1]!.accountChosenAutomatically ?? false).toBe(!pinned);
     expect(f.h.spawnInputs[1]!.unavailableAccountIds).not.toContain(LIMITED_ACCOUNT);
     expect(resumed.runs[0]!.attempts[0]!.launchId).toBe(receipt);
     expect(resumed.worktreeDir).toBe(parked.worktreeDir);

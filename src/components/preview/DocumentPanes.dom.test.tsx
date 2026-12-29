@@ -17,6 +17,7 @@ Object.assign(globalThis, {
   document: dom.document,
   navigator: dom.navigator,
   Node: dom.Node,
+  Element: dom.Element,
   HTMLElement: dom.HTMLElement,
   Event: dom.Event,
   MouseEvent: dom.MouseEvent,
@@ -172,11 +173,17 @@ async function open(spelled: string): Promise<void> {
   await settle();
 }
 
+/** The file's name opens its facts and what can be done with it. */
+async function about(): Promise<HTMLElement> {
+  await act(async () => click(sheet().querySelector("[data-preview-about]")!));
+  return sheet().querySelector("[data-preview-facts]") as HTMLElement;
+}
+
 test("markdown renders as a document: headings, lists, table, code, quote, images and links", async () => {
   await open("/workspace/docs/guide.md");
   const doc = sheet().querySelector("[data-md-document]")!;
   expect(doc).not.toBeNull();
-  expect(sheet().textContent).toContain("Markdown document");
+  expect((await about()).querySelector("[data-preview-fact-line]")!.textContent).toContain("Markdown document");
 
   expect(doc.querySelector("h1")!.textContent).toBe("Release guide");
   expect(Array.from(doc.querySelectorAll("h2")).map((h) => h.getAttribute("data-md-anchor"))).toEqual(["checklist", "wide-table"]);
@@ -230,7 +237,8 @@ test("the link's anchor scrolls to its heading, and an in-document link scrolls 
 test("the raw source is one toggle away", async () => {
   await open("/workspace/docs/guide.md");
   const source = sheet().querySelector('[data-preview-mode="source"]')!;
-  expect(sheet().querySelector('[data-preview-mode="rendered"]')!.getAttribute("aria-pressed")).toBe("true");
+  /* One control, and it offers the face that is not on the screen. */
+  expect(sheet().querySelectorAll("[data-preview-mode]").length).toBe(1);
   await act(async () => {
     source.dispatchEvent(new dom.MouseEvent("click", { bubbles: true }) as unknown as Event);
   });
@@ -248,7 +256,8 @@ test("the owner's link opens the HTML report in a sandboxed frame at its anchor"
   await settle();
 
   expect(fetchLog[0]).toBe(`/api/artifact?path=${encodeURIComponent(path)}&mode=meta`);
-  expect(sheet().textContent).toContain("HTML page");
+  const facts = await about();
+  expect(facts.querySelector("[data-preview-fact-line]")!.textContent).toContain("HTML page");
   const frame = sheet().querySelector("iframe[data-preview-frame]")!;
   expect(frame.getAttribute("src")).toBe("/api/artifact/frame/SCOPE/index.html#decision-graph");
   const sandbox = (frame.getAttribute("sandbox") ?? "").split(/\s+/);
@@ -256,7 +265,7 @@ test("the owner's link opens the HTML report in a sandboxed frame at its anchor"
   expect(sandbox).not.toContain("allow-same-origin");
   expect(frame.getAttribute("referrerpolicy")).toBe("no-referrer");
 
-  const external = sheet().querySelector("[data-preview-open-external]")!;
+  const external = facts.querySelector("[data-preview-open-external]")!;
   expect(external.getAttribute("href")).toBe("/api/artifact/frame/SCOPE/index.html#decision-graph");
   expect(external.getAttribute("target")).toBe("_blank");
 
@@ -334,7 +343,7 @@ test("a link to the Viewer's own non-loopback host opens the same anchored repor
     const link = Array.from(sheet().querySelectorAll("a")).find((a) => a.textContent === "The report on this host")!;
     await act(async () => click(link));
     await settle();
-    expect(fetchLog.at(-1)).toBe(`/api/artifact?path=${encodeURIComponent("/workspace/reports/round-2/index.html")}&mode=meta`);
+    expect(fetchLog).toContain(`/api/artifact?path=${encodeURIComponent("/workspace/reports/round-2/index.html")}&mode=meta`);
     expect(sheet().getAttribute("data-artifact-state")).toBe("ready");
     expect(sheet().querySelector("iframe[data-preview-frame]")!.getAttribute("src")).toBe("/api/artifact/frame/SCOPE/index.html#decision-graph");
   } finally {
@@ -380,3 +389,54 @@ test("a sibling file with a :line or :line:col suffix opens with that line highl
     expect(scrolled).toContain(target);
   }
 });
+
+test("a search of a long file says how far it looked until the whole file is read", async () => {
+  const MIB = 1024 * 1024;
+  const line = `${"x".repeat(1023)}\n`;
+  const at = 2.5 * MIB;
+  const found = "the late word";
+  const body = line.repeat(3 * 1024);
+  files["/workspace/logs/run.log"] = { body: `${body.slice(0, at)}${found}${body.slice(at + found.length)}` };
+  /* Scrolling down is what reads on: the test scrolls when it says so. */
+  let reach: () => void = () => {};
+  class Tail {
+    constructor(seen: (entries: Array<{ isIntersecting: boolean }>) => void) { reach = () => seen([{ isIntersecting: true }]); }
+    observe() {}
+    disconnect() {}
+  }
+  const before = (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver;
+  (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver = Tail;
+  try {
+    await open("/workspace/logs/run.log");
+    await act(async () => click(sheet().querySelector("[data-preview-find-open]")!));
+    const says = () => sheet().querySelector("[data-preview-matches]")!.textContent;
+    const search = async (query: string) => {
+      const field = sheet().querySelector("[data-preview-find] input") as HTMLInputElement;
+      await act(async () => {
+        field.value = query;
+        field.dispatchEvent(new dom.Event("input", { bubbles: true }) as unknown as Event);
+      });
+      for (let round = 0; round < 10 && says() === "…"; round += 1) await settle();
+    };
+    const readOn = async () => { await act(async () => reach()); await settle(); };
+
+    await search(found);
+    expect(says()).toBe("not in the first 2.0\u00a0MiB");
+    await search("nowhere at all");
+    expect(says()).toBe("not in the first 2.0\u00a0MiB");
+
+    await search(found);
+    await readOn();
+    expect(says()).toBe("not in the first 2.3\u00a0MiB");
+    await readOn();
+    await readOn();
+    expect(says()).toBe("1 / 1+");
+    await readOn();
+    expect(says()).toBe("1 / 1");
+    /* The whole file has been read: now a miss is a miss. */
+    await search("nowhere at all");
+    expect(says()).toBe("not found");
+  } finally {
+    (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver = before;
+  }
+}, 60_000);

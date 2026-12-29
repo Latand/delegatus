@@ -1,6 +1,6 @@
+import type { ListLane } from "@/lib/pipelines/archiveList";
 import type { BridgeReportV1 } from "@/lib/bridge/types";
 import type { ForgeCacheFile } from "@/lib/forge/cache";
-import type { Pipeline } from "@/lib/pipelines/types";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { LimitSample } from "@/lib/types";
 
@@ -28,15 +28,15 @@ export interface DoneWorld extends DoneFramePorts {
   removeFrames?(keys: readonly string[]): Promise<void>;
   now(): number;
   forge(): ForgeCacheFile;
-  pipelines(): readonly Pipeline[] | Promise<readonly Pipeline[]>;
+  pipelines(): readonly ListLane[] | Promise<readonly ListLane[]>;
   tasks(): readonly BoardTask[];
   deployments(): readonly DoneDeployment[];
   reports(): readonly BridgeReportV1[];
   limits(): Readonly<Record<string, readonly LimitSample[]>>;
-  pipelineRepository(pipeline: Pipeline): string | null;
+  pipelineRepository(pipeline: ListLane): string | null;
   repositoryProject(repository: string): string | null;
   accountLabel(engine: string, accountId: string): string | null;
-  pipelineRecord?(pipelineId: string): Pipeline | null;
+  pipelineRecord?(pipelineId: string): ListLane | null;
 }
 
 /* On `globalThis` because Next bundles route handlers separately: a module

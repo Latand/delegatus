@@ -80,9 +80,18 @@ export async function stopRecorded(candidate, socket, port = null, installRoot =
 function json(file) {
   try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; }
 }
-export function assertLauncherAvailable(paths) {
-  const other = json(paths.record)?.launcher;
+export function assertLauncherAvailable(paths, lang) {
+  const record = json(paths.record);
+  const other = record?.launcher;
   if (other && other.pid !== process.pid && alive(other.pid, other.startIdentity)) {
+    // Only the default bind has a known local address. Never repeat a private link.
+    const { port, web } = record;
+    if (lang && other.defaultBind === true && Number.isInteger(port) && port > 0 && port <= 65535
+      && web?.state === "healthy" && Number.isSafeInteger(web.pid) && web.pid > 1
+      && typeof web.startIdentity === "string" && alive(web.pid, web.startIdentity)) {
+      const url = `http://127.0.0.1:${port}/`;
+      throw new Error(lang === "uk" ? `Delegatus уже працює. Відкрийте ${url}` : `Delegatus is already running. Open ${url}`);
+    }
     throw new Error("A live launcher already supervises this installation.");
   }
 }

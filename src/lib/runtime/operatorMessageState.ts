@@ -2,7 +2,7 @@ export type ArrivalProof = "claude-echo" | "claude-result" | "claude-input" | "c
 export type RefusalProof = "rejected" | "journal-fence" | "reservation-fence";
 
 export type OperatorMessageState =
-  | { state: "accepted"; wait?: "awaiting-turn" }
+  | { state: "accepted"; wait?: "awaiting-turn" | "recovering-host" | "awaiting-orchestrator" }
   | { state: "confirmed"; proof: ArrivalProof }
   | { state: "lost"; proof: RefusalProof }
   | { state: "unknown" };
@@ -15,7 +15,7 @@ export type OperatorMessage = OperatorMessageReference & OperatorMessageState;
 
 export function parseOperatorState(value: unknown): OperatorMessageState {
   const row = value as Partial<OperatorMessageState> | null;
-  if (row?.state === "accepted") return row.wait === "awaiting-turn"
+  if (row?.state === "accepted") return row.wait === "awaiting-orchestrator" || row.wait === "awaiting-turn" || row.wait === "recovering-host"
     ? { state: row.state, wait: row.wait } : { state: row.state };
   if (row?.state === "confirmed" && row.proof
     && ["claude-echo", "claude-result", "claude-input", "claude-transcript", "codex-rollout", "codex-queue"].includes(row.proof))

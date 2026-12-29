@@ -520,10 +520,13 @@ test("a committed SQLite mutation patches the read-only snapshot and parsed-row 
   expect(store.readOnlySnapshot().file.receipts[targetLaunchId]?.error).toBe("updated");
   expect(snapshotLoads).toBe(0);
 
+  receiptPayloadParses = 0;
   expect(() => store.mutate((file) => {
+    expect(file.receipts[targetLaunchId]!.error).toBe("updated");
     file.receipts[targetLaunchId]!.error = "rolled back";
     throw new Error("rollback");
   }, false)).toThrow("rollback");
+  expect(receiptPayloadParses).toBe(0);
   expect(store.readOnlySnapshot().file.receipts[targetLaunchId]?.error).toBe("updated");
 });
 

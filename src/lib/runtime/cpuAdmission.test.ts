@@ -202,6 +202,34 @@ function priorityTasks(file: string) {
   return { database, db, set, close, source: (taskIds: string[]) => ({ database, taskIds }) };
 }
 
+test("gate followers share one priority reader per store and wake on a promotion or a different slot option", () => {
+  const f = fixture(), q = f.open(), tasks = priorityTasks(f.file);
+  const owner = captureProcessIdentity(process.pid);
+  const first = "command:bounded:first", second = "command:bounded:second";
+  const poll = (key: string, cap = 6, firstSlotOnly = false) => q.check(key, false, owner, false,
+    tasks.source([key === first ? "first" : "raised"]), true, { cap, firstSlotOnly, lastBeforeProbe: null });
+  poll(first);
+  const close = spyOn(Database.prototype, "close");
+  try {
+    expect(poll(second)?.position).toBe(2);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(q.behindGatePeer(second)).toBe(true);
+    poll(first, 1);
+    expect(q.behindGatePeer(second)).toBe(false);
+    poll(first, 6, true);
+    expect(q.behindGatePeer(second)).toBe(false);
+    poll(first);
+    tasks.set("raised", "high");
+    expect(poll(first)?.position).toBe(2);
+    expect(q.behindGatePeer(second)).toBe(false);
+    expect(poll(second)?.position).toBe(1);
+    tasks.db.exec("DROP TABLE state_rows");
+    close.mockClear();
+    expect(() => poll(first)).toThrow();
+    expect(close).toHaveBeenCalledTimes(1);
+  } finally { close.mockRestore(); }
+});
+
 test("a waiting task raised by another writer moves ahead before its own next poll, retaining FIFO age", () => {
   const f = fixture(), q = f.open(), tasks = priorityTasks(f.file);
   try {

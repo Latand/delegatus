@@ -3,28 +3,28 @@
     "i-1440-light-en": {
       "launchLines": [
         {
-          "height": 21,
+          "height": 27,
           "chips": [
             {
               "kind": "state",
               "title": "Delivery is reconciling with the structured host.",
               "inside": true,
               "width": 91,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "initial",
               "title": "Initial message: queued",
               "inside": true,
               "width": 127,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "id",
               "title": "Launch launch-seat-noise",
               "inside": true,
-              "width": 58,
-              "tops": 234
+              "width": 66,
+              "tops": 233
             }
           ],
           "retry": false,
@@ -32,8 +32,7 @@
           "rowInside": true
         }
       ],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -49,54 +48,38 @@
     },
     "ii-1440-light-en": {
       "launchLines": [],
-      "mcpRows": [
+      "calls": [
         {
-          "height": 21,
+          "height": 28,
           "text": "Listing pipelines: atlas",
           "titleAttr": "Listing pipelines: atlas",
-          "cut": false,
-          "titleWidth": 437,
-          "links": []
+          "titleWidth": 127,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "titleAttr": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "cut": false,
-          "titleWidth": 344,
-          "links": [
-            {
-              "text": "Open task",
-              "title": "Open task",
-              "inside": true,
-              "width": 85,
-              "height": 24
-            }
-          ]
+          "text": "Opening task: task",
+          "titleAttr": "Opening task: task",
+          "titleWidth": 108,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "titleAttr": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "cut": true,
-          "titleWidth": 344,
-          "links": [
-            {
-              "text": "Open task",
-              "title": "Open task",
-              "inside": true,
-              "width": 85,
-              "height": 24
-            }
-          ]
-        }
-      ],
-      "shellRows": [
+          "text": "Updating task: assigned",
+          "titleAttr": "Updating task: assigned",
+          "titleWidth": 139,
+          "inside": true,
+          "failed": false
+        },
         {
-          "height": 21,
-          "titleAttr": "ls -d /workspace/demo/projects/atlas-pipeline-9c1d2e3f && git -C /workspace/demo/projects/atlas-pipeline-9c1d2e3f status --short --branch",
-          "cut": true,
-          "inside": true
+          "height": 28,
+          "text": "Check the worktree",
+          "titleAttr": "Check the worktree",
+          "titleWidth": 112,
+          "inside": true,
+          "failed": false
         }
       ],
       "envelope": false,
@@ -115,28 +98,28 @@
     "iii-1440-light-en": {
       "launchLines": [
         {
-          "height": 21,
+          "height": 27,
           "chips": [
             {
               "kind": "state",
               "title": "The launch ended with an error.",
               "inside": true,
               "width": 98,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "initial",
               "title": "Initial message: failed",
               "inside": true,
               "width": 117,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "id",
               "title": "Launch launch-seat-noise",
               "inside": true,
-              "width": 58,
-              "tops": 234
+              "width": 66,
+              "tops": 233
             }
           ],
           "retry": false,
@@ -144,8 +127,7 @@
           "rowInside": true
         }
       ],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -166,54 +148,38 @@
     },
     "iv-1440-light-en": {
       "launchLines": [],
-      "mcpRows": [
+      "calls": [
         {
-          "height": 21,
+          "height": 28,
           "text": "Listing pipelines: atlas",
           "titleAttr": "Listing pipelines: atlas",
-          "cut": false,
-          "titleWidth": 437,
-          "links": []
+          "titleWidth": 127,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "titleAttr": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "cut": false,
-          "titleWidth": 344,
-          "links": [
-            {
-              "text": "Open task",
-              "title": "Open task",
-              "inside": true,
-              "width": 85,
-              "height": 24
-            }
-          ]
+          "text": "Opening task: task",
+          "titleAttr": "Opening task: task",
+          "titleWidth": 108,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "titleAttr": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "cut": true,
-          "titleWidth": 344,
-          "links": [
-            {
-              "text": "Open task",
-              "title": "Open task",
-              "inside": true,
-              "width": 85,
-              "height": 24
-            }
-          ]
-        }
-      ],
-      "shellRows": [
+          "text": "Updating task: assigned",
+          "titleAttr": "Updating task: assigned",
+          "titleWidth": 139,
+          "inside": true,
+          "failed": false
+        },
         {
-          "height": 21,
-          "titleAttr": "ls -d /workspace/demo/projects/atlas-pipeline-9c1d2e3f && git -C /workspace/demo/projects/atlas-pipeline-9c1d2e3f status --short --branch",
-          "cut": true,
-          "inside": true
+          "height": 28,
+          "text": "Check the worktree",
+          "titleAttr": "Check the worktree",
+          "titleWidth": 112,
+          "inside": true,
+          "failed": false
         }
       ],
       "envelope": false,
@@ -233,8 +199,7 @@
     },
     "v-1440-light-en": {
       "launchLines": [],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -251,28 +216,28 @@
     "i-1280-light-en": {
       "launchLines": [
         {
-          "height": 21,
+          "height": 27,
           "chips": [
             {
               "kind": "state",
               "title": "Delivery is reconciling with the structured host.",
               "inside": true,
               "width": 91,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "initial",
               "title": "Initial message: queued",
               "inside": true,
               "width": 127,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "id",
               "title": "Launch launch-seat-noise",
               "inside": true,
-              "width": 58,
-              "tops": 234
+              "width": 66,
+              "tops": 233
             }
           ],
           "retry": false,
@@ -280,8 +245,7 @@
           "rowInside": true
         }
       ],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -297,54 +261,38 @@
     },
     "ii-1280-light-en": {
       "launchLines": [],
-      "mcpRows": [
+      "calls": [
         {
-          "height": 21,
+          "height": 28,
           "text": "Listing pipelines: atlas",
           "titleAttr": "Listing pipelines: atlas",
-          "cut": false,
-          "titleWidth": 397,
-          "links": []
+          "titleWidth": 127,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "titleAttr": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "cut": true,
-          "titleWidth": 304,
-          "links": [
-            {
-              "text": "Open task",
-              "title": "Open task",
-              "inside": true,
-              "width": 85,
-              "height": 24
-            }
-          ]
+          "text": "Opening task: task",
+          "titleAttr": "Opening task: task",
+          "titleWidth": 108,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "titleAttr": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "cut": true,
-          "titleWidth": 304,
-          "links": [
-            {
-              "text": "Open task",
-              "title": "Open task",
-              "inside": true,
-              "width": 85,
-              "height": 24
-            }
-          ]
-        }
-      ],
-      "shellRows": [
+          "text": "Updating task: assigned",
+          "titleAttr": "Updating task: assigned",
+          "titleWidth": 139,
+          "inside": true,
+          "failed": false
+        },
         {
-          "height": 21,
-          "titleAttr": "ls -d /workspace/demo/projects/atlas-pipeline-9c1d2e3f && git -C /workspace/demo/projects/atlas-pipeline-9c1d2e3f status --short --branch",
-          "cut": true,
-          "inside": true
+          "height": 28,
+          "text": "Check the worktree",
+          "titleAttr": "Check the worktree",
+          "titleWidth": 112,
+          "inside": true,
+          "failed": false
         }
       ],
       "envelope": false,
@@ -363,28 +311,28 @@
     "iii-1280-light-en": {
       "launchLines": [
         {
-          "height": 21,
+          "height": 27,
           "chips": [
             {
               "kind": "state",
               "title": "The launch ended with an error.",
               "inside": true,
               "width": 98,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "initial",
               "title": "Initial message: failed",
               "inside": true,
               "width": 117,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "id",
               "title": "Launch launch-seat-noise",
               "inside": true,
-              "width": 58,
-              "tops": 234
+              "width": 66,
+              "tops": 233
             }
           ],
           "retry": false,
@@ -392,8 +340,7 @@
           "rowInside": true
         }
       ],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -414,54 +361,38 @@
     },
     "iv-1280-light-en": {
       "launchLines": [],
-      "mcpRows": [
+      "calls": [
         {
-          "height": 21,
+          "height": 28,
           "text": "Listing pipelines: atlas",
           "titleAttr": "Listing pipelines: atlas",
-          "cut": false,
-          "titleWidth": 397,
-          "links": []
+          "titleWidth": 127,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "titleAttr": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "cut": true,
-          "titleWidth": 304,
-          "links": [
-            {
-              "text": "Open task",
-              "title": "Open task",
-              "inside": true,
-              "width": 85,
-              "height": 24
-            }
-          ]
+          "text": "Opening task: task",
+          "titleAttr": "Opening task: task",
+          "titleWidth": 108,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "titleAttr": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "cut": true,
-          "titleWidth": 304,
-          "links": [
-            {
-              "text": "Open task",
-              "title": "Open task",
-              "inside": true,
-              "width": 85,
-              "height": 24
-            }
-          ]
-        }
-      ],
-      "shellRows": [
+          "text": "Updating task: assigned",
+          "titleAttr": "Updating task: assigned",
+          "titleWidth": 139,
+          "inside": true,
+          "failed": false
+        },
         {
-          "height": 21,
-          "titleAttr": "ls -d /workspace/demo/projects/atlas-pipeline-9c1d2e3f && git -C /workspace/demo/projects/atlas-pipeline-9c1d2e3f status --short --branch",
-          "cut": true,
-          "inside": true
+          "height": 28,
+          "text": "Check the worktree",
+          "titleAttr": "Check the worktree",
+          "titleWidth": 112,
+          "inside": true,
+          "failed": false
         }
       ],
       "envelope": false,
@@ -481,8 +412,7 @@
     },
     "v-1280-light-en": {
       "launchLines": [],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -499,28 +429,28 @@
     "i-1440-dark-en": {
       "launchLines": [
         {
-          "height": 21,
+          "height": 27,
           "chips": [
             {
               "kind": "state",
               "title": "Delivery is reconciling with the structured host.",
               "inside": true,
               "width": 91,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "initial",
               "title": "Initial message: queued",
               "inside": true,
               "width": 127,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "id",
               "title": "Launch launch-seat-noise",
               "inside": true,
-              "width": 58,
-              "tops": 234
+              "width": 66,
+              "tops": 233
             }
           ],
           "retry": false,
@@ -528,8 +458,7 @@
           "rowInside": true
         }
       ],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -545,54 +474,38 @@
     },
     "ii-1440-dark-en": {
       "launchLines": [],
-      "mcpRows": [
+      "calls": [
         {
-          "height": 21,
+          "height": 28,
           "text": "Listing pipelines: atlas",
           "titleAttr": "Listing pipelines: atlas",
-          "cut": false,
-          "titleWidth": 437,
-          "links": []
+          "titleWidth": 127,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "titleAttr": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "cut": false,
-          "titleWidth": 344,
-          "links": [
-            {
-              "text": "Open task",
-              "title": "Open task",
-              "inside": true,
-              "width": 85,
-              "height": 24
-            }
-          ]
+          "text": "Opening task: task",
+          "titleAttr": "Opening task: task",
+          "titleWidth": 108,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "titleAttr": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "cut": true,
-          "titleWidth": 344,
-          "links": [
-            {
-              "text": "Open task",
-              "title": "Open task",
-              "inside": true,
-              "width": 85,
-              "height": 24
-            }
-          ]
-        }
-      ],
-      "shellRows": [
+          "text": "Updating task: assigned",
+          "titleAttr": "Updating task: assigned",
+          "titleWidth": 139,
+          "inside": true,
+          "failed": false
+        },
         {
-          "height": 21,
-          "titleAttr": "ls -d /workspace/demo/projects/atlas-pipeline-9c1d2e3f && git -C /workspace/demo/projects/atlas-pipeline-9c1d2e3f status --short --branch",
-          "cut": true,
-          "inside": true
+          "height": 28,
+          "text": "Check the worktree",
+          "titleAttr": "Check the worktree",
+          "titleWidth": 112,
+          "inside": true,
+          "failed": false
         }
       ],
       "envelope": false,
@@ -611,28 +524,28 @@
     "iii-1440-dark-en": {
       "launchLines": [
         {
-          "height": 21,
+          "height": 27,
           "chips": [
             {
               "kind": "state",
               "title": "The launch ended with an error.",
               "inside": true,
               "width": 98,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "initial",
               "title": "Initial message: failed",
               "inside": true,
               "width": 117,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "id",
               "title": "Launch launch-seat-noise",
               "inside": true,
-              "width": 58,
-              "tops": 234
+              "width": 66,
+              "tops": 233
             }
           ],
           "retry": false,
@@ -640,8 +553,7 @@
           "rowInside": true
         }
       ],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -662,54 +574,38 @@
     },
     "iv-1440-dark-en": {
       "launchLines": [],
-      "mcpRows": [
+      "calls": [
         {
-          "height": 21,
+          "height": 28,
           "text": "Listing pipelines: atlas",
           "titleAttr": "Listing pipelines: atlas",
-          "cut": false,
-          "titleWidth": 437,
-          "links": []
+          "titleWidth": 127,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "titleAttr": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "cut": false,
-          "titleWidth": 344,
-          "links": [
-            {
-              "text": "Open task",
-              "title": "Open task",
-              "inside": true,
-              "width": 85,
-              "height": 24
-            }
-          ]
+          "text": "Opening task: task",
+          "titleAttr": "Opening task: task",
+          "titleWidth": 108,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "titleAttr": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "cut": true,
-          "titleWidth": 344,
-          "links": [
-            {
-              "text": "Open task",
-              "title": "Open task",
-              "inside": true,
-              "width": 85,
-              "height": 24
-            }
-          ]
-        }
-      ],
-      "shellRows": [
+          "text": "Updating task: assigned",
+          "titleAttr": "Updating task: assigned",
+          "titleWidth": 139,
+          "inside": true,
+          "failed": false
+        },
         {
-          "height": 21,
-          "titleAttr": "ls -d /workspace/demo/projects/atlas-pipeline-9c1d2e3f && git -C /workspace/demo/projects/atlas-pipeline-9c1d2e3f status --short --branch",
-          "cut": true,
-          "inside": true
+          "height": 28,
+          "text": "Check the worktree",
+          "titleAttr": "Check the worktree",
+          "titleWidth": 112,
+          "inside": true,
+          "failed": false
         }
       ],
       "envelope": false,
@@ -729,8 +625,7 @@
     },
     "v-1440-dark-en": {
       "launchLines": [],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -747,28 +642,28 @@
     "i-1280-dark-en": {
       "launchLines": [
         {
-          "height": 21,
+          "height": 27,
           "chips": [
             {
               "kind": "state",
               "title": "Delivery is reconciling with the structured host.",
               "inside": true,
               "width": 91,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "initial",
               "title": "Initial message: queued",
               "inside": true,
               "width": 127,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "id",
               "title": "Launch launch-seat-noise",
               "inside": true,
-              "width": 58,
-              "tops": 234
+              "width": 66,
+              "tops": 233
             }
           ],
           "retry": false,
@@ -776,8 +671,7 @@
           "rowInside": true
         }
       ],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -793,54 +687,38 @@
     },
     "ii-1280-dark-en": {
       "launchLines": [],
-      "mcpRows": [
+      "calls": [
         {
-          "height": 21,
+          "height": 28,
           "text": "Listing pipelines: atlas",
           "titleAttr": "Listing pipelines: atlas",
-          "cut": false,
-          "titleWidth": 397,
-          "links": []
+          "titleWidth": 127,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "titleAttr": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "cut": true,
-          "titleWidth": 304,
-          "links": [
-            {
-              "text": "Open task",
-              "title": "Open task",
-              "inside": true,
-              "width": 85,
-              "height": 24
-            }
-          ]
+          "text": "Opening task: task",
+          "titleAttr": "Opening task: task",
+          "titleWidth": 108,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "titleAttr": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "cut": true,
-          "titleWidth": 304,
-          "links": [
-            {
-              "text": "Open task",
-              "title": "Open task",
-              "inside": true,
-              "width": 85,
-              "height": 24
-            }
-          ]
-        }
-      ],
-      "shellRows": [
+          "text": "Updating task: assigned",
+          "titleAttr": "Updating task: assigned",
+          "titleWidth": 139,
+          "inside": true,
+          "failed": false
+        },
         {
-          "height": 21,
-          "titleAttr": "ls -d /workspace/demo/projects/atlas-pipeline-9c1d2e3f && git -C /workspace/demo/projects/atlas-pipeline-9c1d2e3f status --short --branch",
-          "cut": true,
-          "inside": true
+          "height": 28,
+          "text": "Check the worktree",
+          "titleAttr": "Check the worktree",
+          "titleWidth": 112,
+          "inside": true,
+          "failed": false
         }
       ],
       "envelope": false,
@@ -859,28 +737,28 @@
     "iii-1280-dark-en": {
       "launchLines": [
         {
-          "height": 21,
+          "height": 27,
           "chips": [
             {
               "kind": "state",
               "title": "The launch ended with an error.",
               "inside": true,
               "width": 98,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "initial",
               "title": "Initial message: failed",
               "inside": true,
               "width": 117,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "id",
               "title": "Launch launch-seat-noise",
               "inside": true,
-              "width": 58,
-              "tops": 234
+              "width": 66,
+              "tops": 233
             }
           ],
           "retry": false,
@@ -888,8 +766,7 @@
           "rowInside": true
         }
       ],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -910,54 +787,38 @@
     },
     "iv-1280-dark-en": {
       "launchLines": [],
-      "mcpRows": [
+      "calls": [
         {
-          "height": 21,
+          "height": 28,
           "text": "Listing pipelines: atlas",
           "titleAttr": "Listing pipelines: atlas",
-          "cut": false,
-          "titleWidth": 397,
-          "links": []
+          "titleWidth": 127,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "titleAttr": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "cut": true,
-          "titleWidth": 304,
-          "links": [
-            {
-              "text": "Open task",
-              "title": "Open task",
-              "inside": true,
-              "width": 85,
-              "height": 24
-            }
-          ]
+          "text": "Opening task: task",
+          "titleAttr": "Opening task: task",
+          "titleWidth": 108,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "titleAttr": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "cut": true,
-          "titleWidth": 304,
-          "links": [
-            {
-              "text": "Open task",
-              "title": "Open task",
-              "inside": true,
-              "width": 85,
-              "height": 24
-            }
-          ]
-        }
-      ],
-      "shellRows": [
+          "text": "Updating task: assigned",
+          "titleAttr": "Updating task: assigned",
+          "titleWidth": 139,
+          "inside": true,
+          "failed": false
+        },
         {
-          "height": 21,
-          "titleAttr": "ls -d /workspace/demo/projects/atlas-pipeline-9c1d2e3f && git -C /workspace/demo/projects/atlas-pipeline-9c1d2e3f status --short --branch",
-          "cut": true,
-          "inside": true
+          "height": 28,
+          "text": "Check the worktree",
+          "titleAttr": "Check the worktree",
+          "titleWidth": 112,
+          "inside": true,
+          "failed": false
         }
       ],
       "envelope": false,
@@ -977,8 +838,7 @@
     },
     "v-1280-dark-en": {
       "launchLines": [],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -995,28 +855,28 @@
     "i-1440-light-uk": {
       "launchLines": [
         {
-          "height": 21,
+          "height": 27,
           "chips": [
             {
               "kind": "state",
               "title": "Доставка узгоджується зі структурованим хостом.",
               "inside": true,
               "width": 92,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "initial",
               "title": "Перше повідомлення: у черзі",
               "inside": true,
               "width": 164,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "id",
               "title": "Запуск launch-seat-noise",
               "inside": true,
-              "width": 58,
-              "tops": 234
+              "width": 66,
+              "tops": 233
             }
           ],
           "retry": false,
@@ -1024,8 +884,7 @@
           "rowInside": true
         }
       ],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -1041,54 +900,38 @@
     },
     "ii-1440-light-uk": {
       "launchLines": [],
-      "mcpRows": [
+      "calls": [
         {
-          "height": 21,
-          "text": "Listing pipelines: atlas",
-          "titleAttr": "Listing pipelines: atlas",
-          "cut": false,
-          "titleWidth": 434,
-          "links": []
+          "height": 28,
+          "text": "Список пайплайнів: atlas",
+          "titleAttr": "Список пайплайнів: atlas",
+          "titleWidth": 149,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "titleAttr": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "cut": false,
-          "titleWidth": 307,
-          "links": [
-            {
-              "text": "Відкрити задачу",
-              "title": "Відкрити задачу",
-              "inside": true,
-              "width": 119,
-              "height": 24
-            }
-          ]
+          "text": "Відкриття задачі: задача",
+          "titleAttr": "Відкриття задачі: задача",
+          "titleWidth": 148,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "titleAttr": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "cut": true,
-          "titleWidth": 307,
-          "links": [
-            {
-              "text": "Відкрити задачу",
-              "title": "Відкрити задачу",
-              "inside": true,
-              "width": 119,
-              "height": 24
-            }
-          ]
-        }
-      ],
-      "shellRows": [
+          "text": "Оновлення задачі: призначено",
+          "titleAttr": "Оновлення задачі: призначено",
+          "titleWidth": 186,
+          "inside": true,
+          "failed": false
+        },
         {
-          "height": 21,
-          "titleAttr": "ls -d /workspace/demo/projects/atlas-pipeline-9c1d2e3f && git -C /workspace/demo/projects/atlas-pipeline-9c1d2e3f status --short --branch",
-          "cut": true,
-          "inside": true
+          "height": 28,
+          "text": "Check the worktree",
+          "titleAttr": "Check the worktree",
+          "titleWidth": 112,
+          "inside": true,
+          "failed": false
         }
       ],
       "envelope": false,
@@ -1107,28 +950,28 @@
     "iii-1440-light-uk": {
       "launchLines": [
         {
-          "height": 21,
+          "height": 27,
           "chips": [
             {
               "kind": "state",
               "title": "Запуск завершився з помилкою.",
               "inside": true,
               "width": 120,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "initial",
               "title": "Перше повідомлення: помилка доставки",
               "inside": true,
               "width": 173,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "id",
               "title": "Запуск launch-seat-noise",
               "inside": true,
-              "width": 58,
-              "tops": 234
+              "width": 66,
+              "tops": 233
             }
           ],
           "retry": false,
@@ -1136,8 +979,7 @@
           "rowInside": true
         }
       ],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -1158,54 +1000,38 @@
     },
     "iv-1440-light-uk": {
       "launchLines": [],
-      "mcpRows": [
+      "calls": [
         {
-          "height": 21,
-          "text": "Listing pipelines: atlas",
-          "titleAttr": "Listing pipelines: atlas",
-          "cut": false,
-          "titleWidth": 434,
-          "links": []
+          "height": 28,
+          "text": "Список пайплайнів: atlas",
+          "titleAttr": "Список пайплайнів: atlas",
+          "titleWidth": 149,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "titleAttr": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "cut": false,
-          "titleWidth": 307,
-          "links": [
-            {
-              "text": "Відкрити задачу",
-              "title": "Відкрити задачу",
-              "inside": true,
-              "width": 119,
-              "height": 24
-            }
-          ]
+          "text": "Відкриття задачі: задача",
+          "titleAttr": "Відкриття задачі: задача",
+          "titleWidth": 148,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "titleAttr": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "cut": true,
-          "titleWidth": 307,
-          "links": [
-            {
-              "text": "Відкрити задачу",
-              "title": "Відкрити задачу",
-              "inside": true,
-              "width": 119,
-              "height": 24
-            }
-          ]
-        }
-      ],
-      "shellRows": [
+          "text": "Оновлення задачі: призначено",
+          "titleAttr": "Оновлення задачі: призначено",
+          "titleWidth": 186,
+          "inside": true,
+          "failed": false
+        },
         {
-          "height": 21,
-          "titleAttr": "ls -d /workspace/demo/projects/atlas-pipeline-9c1d2e3f && git -C /workspace/demo/projects/atlas-pipeline-9c1d2e3f status --short --branch",
-          "cut": true,
-          "inside": true
+          "height": 28,
+          "text": "Check the worktree",
+          "titleAttr": "Check the worktree",
+          "titleWidth": 112,
+          "inside": true,
+          "failed": false
         }
       ],
       "envelope": false,
@@ -1225,8 +1051,7 @@
     },
     "v-1440-light-uk": {
       "launchLines": [],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -1243,28 +1068,28 @@
     "i-1280-light-uk": {
       "launchLines": [
         {
-          "height": 21,
+          "height": 27,
           "chips": [
             {
               "kind": "state",
               "title": "Доставка узгоджується зі структурованим хостом.",
               "inside": true,
               "width": 92,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "initial",
               "title": "Перше повідомлення: у черзі",
               "inside": true,
               "width": 164,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "id",
               "title": "Запуск launch-seat-noise",
               "inside": true,
-              "width": 58,
-              "tops": 234
+              "width": 66,
+              "tops": 233
             }
           ],
           "retry": false,
@@ -1272,8 +1097,7 @@
           "rowInside": true
         }
       ],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -1289,54 +1113,38 @@
     },
     "ii-1280-light-uk": {
       "launchLines": [],
-      "mcpRows": [
+      "calls": [
         {
-          "height": 21,
-          "text": "Listing pipelines: atlas",
-          "titleAttr": "Listing pipelines: atlas",
-          "cut": false,
-          "titleWidth": 394,
-          "links": []
+          "height": 28,
+          "text": "Список пайплайнів: atlas",
+          "titleAttr": "Список пайплайнів: atlas",
+          "titleWidth": 149,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "titleAttr": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "cut": true,
-          "titleWidth": 267,
-          "links": [
-            {
-              "text": "Відкрити задачу",
-              "title": "Відкрити задачу",
-              "inside": true,
-              "width": 119,
-              "height": 24
-            }
-          ]
+          "text": "Відкриття задачі: задача",
+          "titleAttr": "Відкриття задачі: задача",
+          "titleWidth": 148,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "titleAttr": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "cut": true,
-          "titleWidth": 267,
-          "links": [
-            {
-              "text": "Відкрити задачу",
-              "title": "Відкрити задачу",
-              "inside": true,
-              "width": 119,
-              "height": 24
-            }
-          ]
-        }
-      ],
-      "shellRows": [
+          "text": "Оновлення задачі: призначено",
+          "titleAttr": "Оновлення задачі: призначено",
+          "titleWidth": 186,
+          "inside": true,
+          "failed": false
+        },
         {
-          "height": 21,
-          "titleAttr": "ls -d /workspace/demo/projects/atlas-pipeline-9c1d2e3f && git -C /workspace/demo/projects/atlas-pipeline-9c1d2e3f status --short --branch",
-          "cut": true,
-          "inside": true
+          "height": 28,
+          "text": "Check the worktree",
+          "titleAttr": "Check the worktree",
+          "titleWidth": 112,
+          "inside": true,
+          "failed": false
         }
       ],
       "envelope": false,
@@ -1355,28 +1163,28 @@
     "iii-1280-light-uk": {
       "launchLines": [
         {
-          "height": 21,
+          "height": 27,
           "chips": [
             {
               "kind": "state",
               "title": "Запуск завершився з помилкою.",
               "inside": true,
               "width": 120,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "initial",
               "title": "Перше повідомлення: помилка доставки",
               "inside": true,
               "width": 173,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "id",
               "title": "Запуск launch-seat-noise",
               "inside": true,
-              "width": 58,
-              "tops": 234
+              "width": 66,
+              "tops": 233
             }
           ],
           "retry": false,
@@ -1384,8 +1192,7 @@
           "rowInside": true
         }
       ],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -1406,54 +1213,38 @@
     },
     "iv-1280-light-uk": {
       "launchLines": [],
-      "mcpRows": [
+      "calls": [
         {
-          "height": 21,
-          "text": "Listing pipelines: atlas",
-          "titleAttr": "Listing pipelines: atlas",
-          "cut": false,
-          "titleWidth": 394,
-          "links": []
+          "height": 28,
+          "text": "Список пайплайнів: atlas",
+          "titleAttr": "Список пайплайнів: atlas",
+          "titleWidth": 149,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "titleAttr": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "cut": true,
-          "titleWidth": 267,
-          "links": [
-            {
-              "text": "Відкрити задачу",
-              "title": "Відкрити задачу",
-              "inside": true,
-              "width": 119,
-              "height": 24
-            }
-          ]
+          "text": "Відкриття задачі: задача",
+          "titleAttr": "Відкриття задачі: задача",
+          "titleWidth": 148,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "titleAttr": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "cut": true,
-          "titleWidth": 267,
-          "links": [
-            {
-              "text": "Відкрити задачу",
-              "title": "Відкрити задачу",
-              "inside": true,
-              "width": 119,
-              "height": 24
-            }
-          ]
-        }
-      ],
-      "shellRows": [
+          "text": "Оновлення задачі: призначено",
+          "titleAttr": "Оновлення задачі: призначено",
+          "titleWidth": 186,
+          "inside": true,
+          "failed": false
+        },
         {
-          "height": 21,
-          "titleAttr": "ls -d /workspace/demo/projects/atlas-pipeline-9c1d2e3f && git -C /workspace/demo/projects/atlas-pipeline-9c1d2e3f status --short --branch",
-          "cut": true,
-          "inside": true
+          "height": 28,
+          "text": "Check the worktree",
+          "titleAttr": "Check the worktree",
+          "titleWidth": 112,
+          "inside": true,
+          "failed": false
         }
       ],
       "envelope": false,
@@ -1473,8 +1264,7 @@
     },
     "v-1280-light-uk": {
       "launchLines": [],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -1491,28 +1281,28 @@
     "i-1440-dark-uk": {
       "launchLines": [
         {
-          "height": 21,
+          "height": 27,
           "chips": [
             {
               "kind": "state",
               "title": "Доставка узгоджується зі структурованим хостом.",
               "inside": true,
               "width": 92,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "initial",
               "title": "Перше повідомлення: у черзі",
               "inside": true,
               "width": 164,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "id",
               "title": "Запуск launch-seat-noise",
               "inside": true,
-              "width": 58,
-              "tops": 234
+              "width": 66,
+              "tops": 233
             }
           ],
           "retry": false,
@@ -1520,8 +1310,7 @@
           "rowInside": true
         }
       ],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -1537,54 +1326,38 @@
     },
     "ii-1440-dark-uk": {
       "launchLines": [],
-      "mcpRows": [
+      "calls": [
         {
-          "height": 21,
-          "text": "Listing pipelines: atlas",
-          "titleAttr": "Listing pipelines: atlas",
-          "cut": false,
-          "titleWidth": 434,
-          "links": []
+          "height": 28,
+          "text": "Список пайплайнів: atlas",
+          "titleAttr": "Список пайплайнів: atlas",
+          "titleWidth": 149,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "titleAttr": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "cut": false,
-          "titleWidth": 307,
-          "links": [
-            {
-              "text": "Відкрити задачу",
-              "title": "Відкрити задачу",
-              "inside": true,
-              "width": 119,
-              "height": 24
-            }
-          ]
+          "text": "Відкриття задачі: задача",
+          "titleAttr": "Відкриття задачі: задача",
+          "titleWidth": 148,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "titleAttr": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "cut": true,
-          "titleWidth": 307,
-          "links": [
-            {
-              "text": "Відкрити задачу",
-              "title": "Відкрити задачу",
-              "inside": true,
-              "width": 119,
-              "height": 24
-            }
-          ]
-        }
-      ],
-      "shellRows": [
+          "text": "Оновлення задачі: призначено",
+          "titleAttr": "Оновлення задачі: призначено",
+          "titleWidth": 186,
+          "inside": true,
+          "failed": false
+        },
         {
-          "height": 21,
-          "titleAttr": "ls -d /workspace/demo/projects/atlas-pipeline-9c1d2e3f && git -C /workspace/demo/projects/atlas-pipeline-9c1d2e3f status --short --branch",
-          "cut": true,
-          "inside": true
+          "height": 28,
+          "text": "Check the worktree",
+          "titleAttr": "Check the worktree",
+          "titleWidth": 112,
+          "inside": true,
+          "failed": false
         }
       ],
       "envelope": false,
@@ -1603,28 +1376,28 @@
     "iii-1440-dark-uk": {
       "launchLines": [
         {
-          "height": 21,
+          "height": 27,
           "chips": [
             {
               "kind": "state",
               "title": "Запуск завершився з помилкою.",
               "inside": true,
               "width": 120,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "initial",
               "title": "Перше повідомлення: помилка доставки",
               "inside": true,
               "width": 173,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "id",
               "title": "Запуск launch-seat-noise",
               "inside": true,
-              "width": 58,
-              "tops": 234
+              "width": 66,
+              "tops": 233
             }
           ],
           "retry": false,
@@ -1632,8 +1405,7 @@
           "rowInside": true
         }
       ],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -1654,54 +1426,38 @@
     },
     "iv-1440-dark-uk": {
       "launchLines": [],
-      "mcpRows": [
+      "calls": [
         {
-          "height": 21,
-          "text": "Listing pipelines: atlas",
-          "titleAttr": "Listing pipelines: atlas",
-          "cut": false,
-          "titleWidth": 434,
-          "links": []
+          "height": 28,
+          "text": "Список пайплайнів: atlas",
+          "titleAttr": "Список пайплайнів: atlas",
+          "titleWidth": 149,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "titleAttr": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "cut": false,
-          "titleWidth": 307,
-          "links": [
-            {
-              "text": "Відкрити задачу",
-              "title": "Відкрити задачу",
-              "inside": true,
-              "width": 119,
-              "height": 24
-            }
-          ]
+          "text": "Відкриття задачі: задача",
+          "titleAttr": "Відкриття задачі: задача",
+          "titleWidth": 148,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "titleAttr": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "cut": true,
-          "titleWidth": 307,
-          "links": [
-            {
-              "text": "Відкрити задачу",
-              "title": "Відкрити задачу",
-              "inside": true,
-              "width": 119,
-              "height": 24
-            }
-          ]
-        }
-      ],
-      "shellRows": [
+          "text": "Оновлення задачі: призначено",
+          "titleAttr": "Оновлення задачі: призначено",
+          "titleWidth": 186,
+          "inside": true,
+          "failed": false
+        },
         {
-          "height": 21,
-          "titleAttr": "ls -d /workspace/demo/projects/atlas-pipeline-9c1d2e3f && git -C /workspace/demo/projects/atlas-pipeline-9c1d2e3f status --short --branch",
-          "cut": true,
-          "inside": true
+          "height": 28,
+          "text": "Check the worktree",
+          "titleAttr": "Check the worktree",
+          "titleWidth": 112,
+          "inside": true,
+          "failed": false
         }
       ],
       "envelope": false,
@@ -1721,8 +1477,7 @@
     },
     "v-1440-dark-uk": {
       "launchLines": [],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -1739,28 +1494,28 @@
     "i-1280-dark-uk": {
       "launchLines": [
         {
-          "height": 21,
+          "height": 27,
           "chips": [
             {
               "kind": "state",
               "title": "Доставка узгоджується зі структурованим хостом.",
               "inside": true,
               "width": 92,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "initial",
               "title": "Перше повідомлення: у черзі",
               "inside": true,
               "width": 164,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "id",
               "title": "Запуск launch-seat-noise",
               "inside": true,
-              "width": 58,
-              "tops": 234
+              "width": 66,
+              "tops": 233
             }
           ],
           "retry": false,
@@ -1768,8 +1523,7 @@
           "rowInside": true
         }
       ],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -1785,54 +1539,38 @@
     },
     "ii-1280-dark-uk": {
       "launchLines": [],
-      "mcpRows": [
+      "calls": [
         {
-          "height": 21,
-          "text": "Listing pipelines: atlas",
-          "titleAttr": "Listing pipelines: atlas",
-          "cut": false,
-          "titleWidth": 394,
-          "links": []
+          "height": 28,
+          "text": "Список пайплайнів: atlas",
+          "titleAttr": "Список пайплайнів: atlas",
+          "titleWidth": 149,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "titleAttr": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "cut": true,
-          "titleWidth": 267,
-          "links": [
-            {
-              "text": "Відкрити задачу",
-              "title": "Відкрити задачу",
-              "inside": true,
-              "width": 119,
-              "height": 24
-            }
-          ]
+          "text": "Відкриття задачі: задача",
+          "titleAttr": "Відкриття задачі: задача",
+          "titleWidth": 148,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "titleAttr": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "cut": true,
-          "titleWidth": 267,
-          "links": [
-            {
-              "text": "Відкрити задачу",
-              "title": "Відкрити задачу",
-              "inside": true,
-              "width": 119,
-              "height": 24
-            }
-          ]
-        }
-      ],
-      "shellRows": [
+          "text": "Оновлення задачі: призначено",
+          "titleAttr": "Оновлення задачі: призначено",
+          "titleWidth": 186,
+          "inside": true,
+          "failed": false
+        },
         {
-          "height": 21,
-          "titleAttr": "ls -d /workspace/demo/projects/atlas-pipeline-9c1d2e3f && git -C /workspace/demo/projects/atlas-pipeline-9c1d2e3f status --short --branch",
-          "cut": true,
-          "inside": true
+          "height": 28,
+          "text": "Check the worktree",
+          "titleAttr": "Check the worktree",
+          "titleWidth": 112,
+          "inside": true,
+          "failed": false
         }
       ],
       "envelope": false,
@@ -1851,28 +1589,28 @@
     "iii-1280-dark-uk": {
       "launchLines": [
         {
-          "height": 21,
+          "height": 27,
           "chips": [
             {
               "kind": "state",
               "title": "Запуск завершився з помилкою.",
               "inside": true,
               "width": 120,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "initial",
               "title": "Перше повідомлення: помилка доставки",
               "inside": true,
               "width": 173,
-              "tops": 234
+              "tops": 233
             },
             {
               "kind": "id",
               "title": "Запуск launch-seat-noise",
               "inside": true,
-              "width": 58,
-              "tops": 234
+              "width": 66,
+              "tops": 233
             }
           ],
           "retry": false,
@@ -1880,8 +1618,7 @@
           "rowInside": true
         }
       ],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],
@@ -1902,54 +1639,38 @@
     },
     "iv-1280-dark-uk": {
       "launchLines": [],
-      "mcpRows": [
+      "calls": [
         {
-          "height": 21,
-          "text": "Listing pipelines: atlas",
-          "titleAttr": "Listing pipelines: atlas",
-          "cut": false,
-          "titleWidth": 394,
-          "links": []
+          "height": 28,
+          "text": "Список пайплайнів: atlas",
+          "titleAttr": "Список пайплайнів: atlas",
+          "titleWidth": 149,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "titleAttr": "Opening task: 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41",
-          "cut": true,
-          "titleWidth": 267,
-          "links": [
-            {
-              "text": "Відкрити задачу",
-              "title": "Відкрити задачу",
-              "inside": true,
-              "width": 119,
-              "height": 24
-            }
-          ]
+          "text": "Відкриття задачі: задача",
+          "titleAttr": "Відкриття задачі: задача",
+          "titleWidth": 148,
+          "inside": true,
+          "failed": false
         },
         {
           "height": 28,
-          "text": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "titleAttr": "Updating task 3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41: assigned",
-          "cut": true,
-          "titleWidth": 267,
-          "links": [
-            {
-              "text": "Відкрити задачу",
-              "title": "Відкрити задачу",
-              "inside": true,
-              "width": 119,
-              "height": 24
-            }
-          ]
-        }
-      ],
-      "shellRows": [
+          "text": "Оновлення задачі: призначено",
+          "titleAttr": "Оновлення задачі: призначено",
+          "titleWidth": 186,
+          "inside": true,
+          "failed": false
+        },
         {
-          "height": 21,
-          "titleAttr": "ls -d /workspace/demo/projects/atlas-pipeline-9c1d2e3f && git -C /workspace/demo/projects/atlas-pipeline-9c1d2e3f status --short --branch",
-          "cut": true,
-          "inside": true
+          "height": 28,
+          "text": "Check the worktree",
+          "titleAttr": "Check the worktree",
+          "titleWidth": 112,
+          "inside": true,
+          "failed": false
         }
       ],
       "envelope": false,
@@ -1969,8 +1690,7 @@
     },
     "v-1280-dark-uk": {
       "launchLines": [],
-      "mcpRows": [],
-      "shellRows": [],
+      "calls": [],
       "envelope": false,
       "rawRecords": false,
       "toolSearch": [],

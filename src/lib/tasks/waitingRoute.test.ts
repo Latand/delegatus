@@ -41,6 +41,18 @@ const merge = (state: "blocked" | "merged" | "checking") => ({
 const classify = (row: BoardTask, lanes: Pipeline[] = [], dependencies: BoardTask[] = [], live = false, liveAssignments: ReadonlySet<string> = new Set()) =>
   waitingRoute(row, waitingRouteIndex([row, ...dependencies], lanes, liveAssignments), NOW, live);
 
+test.each([...TASK_HOLD_KINDS])("Waiting advice for %s names a field the hold can store", kind => {
+  const route = classify(task("waiting", kind, { note: "" }));
+  if (!route || !("action" in route)) throw new Error("Missing Waiting advice");
+  const fields = route.action.match(/hold\.(?:ref|until)\b/g);
+  if (kind === "limit" || kind === "postponed") expect(fields).toEqual(["hold.until"]);
+  else if (["operator", "task", "pr", "issue", "external"].includes(kind)) expect(fields).toEqual(["hold.ref"]);
+  else {
+    expect(route.action).toContain("switch to postponed for hold.until");
+    expect(route.action).toContain("task with the prerequisite task ID in hold.ref");
+  }
+});
+
 test.each([...TASK_HOLD_KINDS])("routes %s across lane states", kind => {
   const row = task("waiting", kind);
   const base = kind === "operator" ? { owner: "operator", rule: "operator-hold" } :
@@ -77,8 +89,22 @@ test.each([...TASK_HOLD_KINDS])("routes %s across lane states", kind => {
   expect(classify(row, [], [], true)).toMatchObject(kind === "operator" ? base : { owner: "agents", rule: "running" });
 });
 
+const prerequisiteId = (n: number) => `aabbccdd-0000-4000-8000-${String(n).padStart(12, "0")}`;
+
+test.each([8, 16])("a %i-character task prefix leaves the wait for seat verification", length => {
+  const id = (n: number) => length === 8 ? prerequisiteId(n) : prerequisiteId(n).replaceAll("-", "");
+  const open = { ...task(id(1), null), status: "inbox" as const };
+  const ref = open.id.slice(0, length);
+  const held = task("waiting", "task", { ref });
+  const unresolved = { owner: "seat", rule: "unowned", carriedBy: "task" };
+  expect(classify(held, [], [open])).toMatchObject(unresolved);
+  expect(classify(held, [], [open, task(id(2), null)])).toMatchObject(unresolved);
+  expect(classify(held)).toMatchObject(unresolved);
+  expect(classify(held, [], [task(ref, null)])).toMatchObject({ owner: "agents", rule: "dependency" });
+});
+
 test("structured dates and refs tell a cleared wait from an open prerequisite", () => {
-  const dependency = { ...task("aabbccdd", null), status: "assigned" as const };
+  const dependency = { ...task(prerequisiteId(1), null), status: "assigned" as const };
   const held = task("ref", "task", { ref: dependency.id });
   const finished = { owner: "seat", rule: "wait-cleared", carriedBy: "task" };
   expect(classify(held, [], [dependency])).toMatchObject({ owner: "agents", rule: "dependency" });

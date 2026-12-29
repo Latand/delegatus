@@ -1,3 +1,4 @@
+import { withMergeHoldDetail } from "./types";
 import { provisioningStepView } from "./provisioningRecord";
 import { cloudEngine, hasCloudDiff, cloudWaitLimit, isCloudRuntime, stageExecution } from "./cloudStage";
 import { hardenedRedact } from "@/lib/view/compactText";
@@ -115,6 +116,7 @@ export type PipelineListRow = {
   /** Effective visibility of the current decision, as on the board. */
   hiddenFromBoard: boolean;
   pausedState: Pipeline["pausedState"];
+  mergeHeldBy?: Pipeline["mergeHeldBy"];
   /** Clamped. */
   stateDetail: string | null;
   provisioningStep?: Pipeline["provisioningStep"];
@@ -174,15 +176,15 @@ function boundedLimit(limit: number | null | undefined): number {
  * Filters and stops at `limit` in one pass, before any row is materialized, so
  * nested history is never touched for a record that was going to be dropped.
  */
-export function selectPipelineListRecords(
-  pipelines: readonly Pipeline[],
+export function selectPipelineListRecords<T extends Pick<Pipeline, "project" | "state" | "hiddenAt">>(
+  pipelines: readonly T[],
   filter: PipelineListFilter,
-): readonly Pipeline[] {
+): readonly T[] {
   const limit = boundedLimit(filter.limit);
   const project = filter.project || null;
   const state = filter.state || null;
   const includeClosed = filter.includeClosed === true;
-  const selected: Pipeline[] = [];
+  const selected: T[] = [];
   for (const pipeline of pipelines) {
     if (project && pipeline.project !== project) continue;
     if (state === PIPELINE_OPEN_STATE ? TERMINAL_PIPELINE_STATES.has(pipeline.state) : state && pipeline.state !== state) continue;
@@ -242,9 +244,10 @@ export function cloudAttemptRead(stage: PipelineStage, attempt: PipelineStageAtt
     ...(held ? { resultUnsettled: true as const } : {}),
     ...(hasCloudDiff(cloud) && !cloud.patch?.applied ? { diffSaved: true as const } : {}),
     // Tells a running turn from a stuck one while the attempt is unsettled (#4773).
-    ...(cloud.taskId && !attempt.verdict && execution.requestedRuntime === "codex-cloud" ? { remoteTurn: {
+    ...(cloud.taskId && !attempt.verdict ? { remoteTurn: {
       state: cloud.observed?.state ?? null, readAt: cloud.observed?.at ?? null,
-      limitAt: new Date(cloudWaitLimit(cloud)).toISOString() } } : {}),
+      limitAt: new Date(cloudWaitLimit(cloud)).toISOString(),
+      ...(cloud.limitMinutes ? { limitMinutes: cloud.limitMinutes } : {}) } } : {}),
     ...(cloud.submissionAbandoned ? { custodyReleased: { at: cloud.submissionAbandoned.at, reason: clampChars(hardenedRedact(cloud.submissionAbandoned.reason), 300) } } : {}),
     runtime: attempt.effectiveRole ? {
       engine: isCloudRuntime(execution.requestedRuntime) ? cloudEngine(execution.requestedRuntime) : attempt.effectiveRole.engine,
@@ -325,7 +328,8 @@ export function pipelineListRow(record: Pipeline): PipelineListRow {
     dismissedAt: pipeline.dismissedAt ?? null,
     hiddenFromBoard: pipelineHiddenFromBoard(pipeline),
     pausedState: pipeline.pausedState ?? null,
-    stateDetail: clampText(withDeliveryPublicationDetail(pipeline).stateDetail),
+    ...(pipeline.mergeHeldBy ? { mergeHeldBy: pipeline.mergeHeldBy } : {}),
+    stateDetail: clampText(withMergeHoldDetail(withDeliveryPublicationDetail(pipeline)).stateDetail),
     ...(pipeline.provisioningJob ? { provisioningStep: provisioningStepView(pipeline) } : {}),
     hasSpec: typeof pipeline.spec === "string" && pipeline.spec.length > 0,
     createdAt: pipeline.createdAt,
@@ -354,6 +358,7 @@ export type PipelineCompactRow = {
   /** Effective visibility of the current decision, as on the board. */
   hiddenFromBoard: boolean;
   cursor: { stageId: string; state: PipelineCursorState } | null;
+  mergeHeldBy?: Pipeline["mergeHeldBy"];
   /** Clamped. */
   stateDetail: string | null;
   provisioningStep?: Pipeline["provisioningStep"];
@@ -391,7 +396,8 @@ export function pipelineCompactRow(record: Pipeline): PipelineCompactRow {
     dismissedAt: pipeline.dismissedAt ?? null,
     hiddenFromBoard: pipelineHiddenFromBoard(pipeline),
     cursor: pipeline.cursor ? { stageId: pipeline.cursor.stageId, state: pipeline.cursor.state } : null,
-    stateDetail: clampChars(withDeliveryPublicationDetail(pipeline).stateDetail, COMPACT_DETAIL_CHARS),
+    ...(pipeline.mergeHeldBy ? { mergeHeldBy: pipeline.mergeHeldBy } : {}),
+    stateDetail: clampChars(withMergeHoldDetail(withDeliveryPublicationDetail(pipeline)).stateDetail, COMPACT_DETAIL_CHARS),
     ...(pipeline.provisioningJob ? { provisioningStep: provisioningStepView(pipeline) } : {}),
     ...reviewField(pipeline),
     stages: (pipeline.stages ?? []).map((stage) => {

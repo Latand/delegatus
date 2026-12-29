@@ -42,7 +42,7 @@ export function MandateCard({ item }: { item: MandateItem }) {
       ? tr("mandateCard.custom")
       : null;
   return (
-    <div className="@container my-3 ml-9 overflow-hidden rounded-surface border border-border bg-card shadow-1" data-mandate-card>
+    <div className="@container overflow-hidden rounded-surface border border-border bg-card shadow-1" data-mandate-card>
       {/* One line where the card is wide enough for it; where it is not (the
           phone, the dock), the title keeps its row with the copy control and
           the time, and the meta takes the line under the title. Before, the

@@ -72,6 +72,8 @@ let seatConversations: SeatRefs | null = null;
 interface SeatPoll {
   /** Every mount reading this key. Publishing answers all of them at once. */
   listeners: Set<(read: ScopedRead) => void>;
+  /** Subscribers that need the first validation even when nothing changed. */
+  waiting: Set<(read: ScopedRead) => void>;
   timer: ReturnType<typeof setInterval> | null;
   /** Aborted when the last mount leaves, so a read in flight for a scope nobody
       is watching any more does not settle behind them. */
@@ -106,14 +108,17 @@ function publishSeat(key: string, next: ScopedRead): void {
   const previous = answers.get(key);
   // Polls parse fresh objects even when the seat has not moved. Keep the
   // complete answer stable so its phone/board readers do no work for a tick.
-  if (previous && previous.failed === next.failed && previous.status === next.status) return;
-  if (previous && JSON.stringify(previous) === JSON.stringify(next)) {
+  const poll = polls.get(key);
+  if (previous && ((previous.failed === next.failed && previous.status === next.status)
+    || JSON.stringify(previous) === JSON.stringify(next))) {
     const revision = next.status && revisions.get(next.status);
     if (revision && previous.status) revisions.set(previous.status, revision);
-    return;
+    poll?.waiting.forEach((listener) => listener(previous));
+  } else {
+    answers.set(key, next);
+    poll?.listeners.forEach((listener) => listener(next));
   }
-  answers.set(key, next);
-  for (const listener of polls.get(key)?.listeners ?? []) listener(next);
+  poll?.waiting.clear();
 }
 
 function settleSeat(project: string, cwd: string | undefined, status: OrchestratorSeatStatus | null, failed: boolean): void {
@@ -139,10 +144,11 @@ function loadSeat(project: string, cwd: string | undefined, key: string): void {
   const poll = polls.get(key);
   if (!poll || poll.pending || !poll.controller) return;
   poll.pending = true;
-  void fetchOrchestratorSeat(project, cwd, poll.controller.signal)
-    .then((status) => settleSeat(project, cwd, status, false))
+  const { signal } = poll.controller;
+  void fetchOrchestratorSeat(project, cwd, signal)
+    .then((status) => { if (!signal.aborted) settleSeat(project, cwd, status, false); })
     .catch((cause: unknown) => {
-      if ((cause as { name?: string }).name !== "AbortError") settleSeat(project, cwd, null, true);
+      if (!signal.aborted && (cause as { name?: string }).name !== "AbortError") settleSeat(project, cwd, null, true);
     })
     .finally(() => { poll.pending = false; });
 }
@@ -155,11 +161,11 @@ function stopPoll(poll: SeatPoll): void {
 }
 
 /** Subscribe to `project`'s seat, starting the key's poll if it is the first. */
-function subscribeSeat(project: string, cwd: string | undefined, listener: (read: ScopedRead) => void): () => void {
+function subscribeSeat(project: string, cwd: string | undefined, listener: (read: ScopedRead) => void, fresh = false): () => void {
   const key = readKey(project, cwd);
   let poll = polls.get(key);
   if (!poll) {
-    poll = { listeners: new Set(), timer: null, controller: null, pending: false };
+    poll = { listeners: new Set(), waiting: new Set(), timer: null, controller: null, pending: false };
     polls.set(key, poll);
   }
   const started = poll;
@@ -167,7 +173,8 @@ function subscribeSeat(project: string, cwd: string | undefined, listener: (read
   // A mounted hook can leave this scope and return after another surface
   // refreshed its cache. Adopt that answer before an unchanged poll is skipped.
   const cached = answers.get(key);
-  if (cached) listener(cached);
+  if (fresh) started.waiting.add(listener);
+  else if (cached) listener(cached);
   if (started.timer === null) {
     started.controller = new AbortController();
     listenForSeatVisibility();
@@ -181,6 +188,7 @@ function subscribeSeat(project: string, cwd: string | undefined, listener: (read
      which is the doubling this guard exists for. */
   loadSeat(project, cwd, key);
   return () => {
+    started.waiting.delete(listener);
     started.listeners.delete(listener);
     if (started.listeners.size > 0) return;
     stopPoll(started);
@@ -268,6 +276,21 @@ export function useOrchestratorSeat(project: string | null, cwd?: string): Orche
   }, [cwd, project]);
 
   return { status: current?.status ?? null, failed: current?.failed ?? false, refresh };
+}
+
+/** Decisions that start a walk need a read from this visit. A new attempt
+    joins the shared poll and waits even if it validates the cached answer. */
+export function useValidatedOrchestratorSeat(project: string | null, cwd: string | undefined, attempt: object | null) {
+  const [answer, setAnswer] = useState<{ attempt: object | null; read: ScopedRead } | null>(null);
+  useEffect(() => {
+    if (!project) return;
+    return subscribeSeat(project, cwd, (read) => setAnswer({ attempt, read }), true);
+  }, [project, cwd, attempt]);
+  if (answer && (answer.attempt !== attempt || answer.read.project !== project || answer.read.cwd !== (cwd ?? ""))) {
+    setAnswer(null);
+    return null;
+  }
+  return answer?.read ?? null;
 }
 
 /**

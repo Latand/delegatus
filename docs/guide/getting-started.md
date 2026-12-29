@@ -9,8 +9,8 @@ explained in [Core concepts](concepts.md).
 Delegatus runs on your own machine and drives the agent command-line tools
 you already use.
 
-- Bun 1.4 or newer. On Linux the installer needs `unzip`; install it with
-  your package manager first if it is missing. Then install Bun:
+- Bun 1.4 or newer. On Ubuntu or Debian, run
+  `sudo apt install git curl unzip` first. Then install Bun:
 
   ```bash
   curl -fsSL https://bun.com/install | bash
@@ -32,7 +32,7 @@ you already use.
 - Claude Code or Codex. The orchestrator runs on one of them, so install
   at least one:
   - Claude Code: `curl -fsSL https://claude.ai/install.sh | bash`
-  - Codex: `curl -fsSL https://chatgpt.com/codex/install.sh | sh`
+  - Codex: `curl -fsSL https://chatgpt.com/codex/install.sh | sh -s -- --release 0.180.0`
 
   GitHub Copilot is optional: `bun add -g @github/copilot`. It runs single
   agents only and cannot run the orchestrator. When Delegatus reports Copilot
@@ -330,7 +330,8 @@ orchestrator.
    GitHub Copilot, reading **Connected**, **Installed, signed out** or **Not
    installed**; the dot before each state says more when pressed. **Sign in**
    on a Claude Code or Codex row starts the sign-in under that row, and **Add
-   an account** adds another one. Antigravity and Copilot sign in from their
+   an account** adds another one. For Codex, enter the displayed code on the
+   sign-in page that opens. Antigravity and Copilot sign in from their
    own terminal, and the row says how. On Linux a Claude Code, Codex or
    Antigravity row that reads **Not installed** holds **Install**, with one
    line saying where the program comes from and where it goes; it runs under
@@ -518,6 +519,10 @@ turn on **Merge when the review passes**; see
   pipelines](#prepare-a-project-for-pipelines).
 - **The pipeline is refused because an engine is not connected.** See [If only
   one engine is connected](#if-only-one-engine-is-connected).
+- **A commit is refused because Git does not know who makes it.** Without a
+  GitHub account, local commits carry your Git identity. In the repository,
+  run `git config user.name "Your name"` and `git config user.email "Your email"`
+  with your own values, then retry. Publishing to GitHub requires `gh auth login`.
 - **No pull request, or no merge.** Pull requests and merging need a GitHub
   `origin` and a signed-in `gh`. Run `gh auth login` and check
   `git remote -v`.

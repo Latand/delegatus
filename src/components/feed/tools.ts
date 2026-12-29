@@ -362,9 +362,8 @@ export function summarizeTool(
   }
 
   /* Harness self-scheduling tools (issue #161): render a human summary so their
-     arguments read as prose and never as a raw JSON blob. ScheduleWakeup gets a
-     dedicated countdown card upstream (see WakeupCard); this summary is its
-     collapsed/fallback line and the whole treatment for CronCreate/Monitor. */
+     arguments read as prose and never as a raw JSON blob. ScheduleWakeup,
+     CronCreate and Monitor all read by this one line. */
   const harness = harnessKind(tool);
   if (harness) {
     if (harness === "wakeup") {

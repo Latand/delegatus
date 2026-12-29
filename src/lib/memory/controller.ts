@@ -153,7 +153,10 @@ export async function offerForHook(request: Request, input: Record<string, unkno
     }
     if (origin !== "operator") { possibleOperator = false; return ""; }
     lastTurn.request = requestId;
-    if (!Number.isFinite(remaining) || remaining <= 0) { reason = "timeout"; return ""; }
+    // The hook's window starts in the hook process. A request that reaches the
+    // Viewer after it ended was late on arrival; no memory work has started.
+    if (!Number.isFinite(remaining)) { reason = "invalidTurn"; return ""; }
+    if (remaining <= 0) { reason = "late"; return ""; }
     if (request.signal.aborted) { reason = "cancelled"; return ""; }
     if (!viewerReleaseOwnsTraffic()) { reason = "notOwner"; return ""; }
     if (engineMemoryOff()) { reason = "memorySource"; return ""; }

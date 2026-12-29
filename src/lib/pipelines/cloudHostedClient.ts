@@ -6,15 +6,20 @@ import { spawn } from "node:child_process";
 import { gunzipSync } from "node:zlib";
 import { createHash, randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
-import WebSocket from "ws";
-import { HostedCloudError, HostedHeadChanged, HostedSessionTimeout, HostedRpcRefusal, HostedEnvironmentOffline, HostedRegistryConnectRefusal, hostedHttpFailure, hostedNetworkFailure, hostedPreparationFailure, hostedRpcFailure, scrubCloudText, cloudDiagnosticText,
+import type WebSocket from "ws";
+import { HostedCloudError, HostedHeadChanged, HostedSessionTimeout, HostedRpcRefusal, HostedEnvironmentOffline, HostedLoginChanged, HostedRateLimit, HostedRegistryConnectRefusal, HostedReplyTooLarge, hostedHttpFailure, hostedNetworkFailure, hostedPreparationFailure, hostedRpcFailure, scrubCloudText, cloudDiagnosticText, withoutSecrets,
   type HostedCloudFailure } from "./cloudHostedErrors";
 import { codexAccountBinary } from "@/lib/accounts/codexAppServer";
 import { signalDetachedProcessGroup } from "@/lib/processGroup";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { demandCloudEnvironment } from "@/lib/projects/cloudEnvironmentDemand";
-import { CLOUD_SAVE_COMMAND_MS, CLOUD_SAVE_STEP_MS, CLOUD_STAGE_TIMEOUT_MS, validCloudThreadReference, type CloudStageClient, type CloudTaskAccess } from "./cloudStage";
+import { CLOUD_SAVE_COMMAND_MS, CLOUD_SAVE_STEP_MS, CLOUD_STAGE_TIMEOUT_MS, validCloudThreadReference, type CloudStageClient, type CloudTaskAccess, type CloudTranscriptPage } from "./cloudStage";
+
+// Bun hoists static imports of ws in the runtime-host bundle. Load it when
+// this module initializes, after the entry point has dispatched vacuum mode.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const HostedWebSocket = require("ws") as typeof WebSocket;
 
 // Desktop app protocol, verified against the hosted service; not a public API.
 const ENDPOINT = "https://codex-cloud-backend.chatgpt.com";
@@ -107,7 +112,7 @@ async function catalogue(url: string, auth: Auth, scope: HostedCloudGuard, depen
   if (!response.ok) {
     try { await response.body?.cancel(); } catch { /* The HTTP refusal is already decisive. */ }
     if (response.status === 404) throw new CloudEnvironmentMissingError();
-    throw hostedHttpFailure(response.status);
+    throw hostedHttpFailure(response.status, response.headers.get("retry-after"));
   }
   let detail: Row;
   try { detail = await configuration(response); }
@@ -188,7 +193,8 @@ export class HostedConnection {
   private rerouted = false;
   private failure: HostedCloudError | undefined;
   constructor(private ws: WebSocket, private input: HostedCloudGuard, private secrets: readonly (string | undefined)[] = []) {
-    ws.on("error", () => this.fail("socket error", "unavailable"));
+    // A frame past `maxPayload` ends the socket here, before any message event.
+    ws.on("error", (error?: NodeJS.ErrnoException) => this.fail(error?.code === "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH" ? new HostedReplyTooLarge("Codex Cloud") : "socket error", "unavailable"));
     ws.on("close", () => this.fail("socket closed", "unavailable"));
     ws.on("message", bytes => {
       const data = Array.isArray(bytes) ? Buffer.concat(bytes) : Buffer.from(bytes as ArrayBuffer);
@@ -233,7 +239,7 @@ export class HostedConnection {
   }
   async open() {
     await new Promise<void>((resolve, reject) => {
-      if (this.ws.readyState === WebSocket.OPEN) return resolve();
+      if (this.ws.readyState === HostedWebSocket.OPEN) return resolve();
       const clean = () => {
         this.ws.off("open", opened); this.ws.off("error", failed); this.ws.off("close", closed);
         this.ws.off("unexpected-response", refused); this.input.signal.removeEventListener("abort", stopped);
@@ -245,7 +251,7 @@ export class HostedConnection {
       const stopped = () => finish(new HostedCloudError("Codex Cloud handshake stopped", "invalid"));
       const refused = (_request: unknown, response: import("node:http").IncomingMessage) => {
         // Preserve the HTTP cause before termination emits socket error/close.
-        finish(hostedHttpFailure(response.statusCode ?? 0));
+        finish(hostedHttpFailure(response.statusCode ?? 0, response.headers["retry-after"]));
         response.resume(); this.ws.terminate();
       };
       this.ws.once("open", opened); this.ws.once("error", failed); this.ws.once("close", closed);
@@ -280,7 +286,7 @@ export class HostedConnection {
 
 export const hostedCloudDependencies: HostedCloudDependencies = {
   authenticate,
-  socket: auth => new WebSocket(ENDPOINT.replace("https:", "wss:") + "/", ["codex-app-server", "codex-client.desktop", `openai-bearer.${auth.token}`], {
+  socket: auth => new HostedWebSocket(ENDPOINT.replace("https:", "wss:") + "/", ["codex-app-server", "codex-client.desktop", `openai-bearer.${auth.token}`], {
     headers: { "X-OpenAI-Product-Sku": "codex", ...(auth.account ? { "ChatGPT-Account-Id": auth.account } : {}) },
     handshakeTimeout: 15_000, perMessageDeflate: false, maxPayload: MAX_FRAME,
   }),
@@ -338,6 +344,15 @@ export async function openHostedCloudSession(input: HostedCloudGuard & { account
     // A transfer that keeps arriving restarts the deadline; a stalled one still ends.
     return { client, auth, scope, close, progress: () => { timer.refresh(); } };
   } catch (error) { close(); throw scope.signal.reason instanceof HostedSessionTimeout ? scope.signal.reason : error; }
+}
+
+/** A transcript continuation names its turn, so paging crosses from one turn to the one before it. */
+function transcriptPosition(before: string): [string, string | null] {
+  let value: unknown;
+  try { value = JSON.parse(before); } catch { value = null; }
+  requireCloud(Array.isArray(value) && value.length === 2 && typeof value[0] === "string" && /^[A-Za-z0-9_-]{1,160}$/.test(value[0])
+    && (value[1] === null || typeof value[1] === "string" && value[1].length > 0), "transcript position invalid");
+  return [value[0], value[1]];
 }
 
 /** Each controller job owns one bounded socket. There is no credential/session cache. */
@@ -417,6 +432,22 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
       cursor = turns.nextCursor;
     }
     throw new Error("Codex Cloud recorded turn not found");
+  }
+  /** The turn recorded before `turnId`, so a transcript reads past the turn it opened on. */
+  async function earlierTurn(client: HostedConnection, threadId: string, turnId: string): Promise<string | null> {
+    let cursor: unknown, found = false;
+    for (let page = 0; page < 100; page++) {
+      const turns = await client.rpc("thread/turns/list", { threadId, itemsView: "notLoaded", limit: 20, sortDirection: "desc", ...(cursor ? { cursor } : {}) });
+      requireCloud(Array.isArray(turns.data), "turn list changed");
+      for (const turn of turns.data.map(row)) {
+        if (found) return text(turn.id, "turn id missing");
+        found = turn.id === turnId;
+      }
+      if (!turns.nextCursor) return null;
+      requireCloud(JSON.stringify(cursor) !== JSON.stringify(turns.nextCursor), "turn cursor repeated");
+      cursor = turns.nextCursor;
+    }
+    return null;
   }
   return {
     prepareEnvironment: async input => {
@@ -562,6 +593,30 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
         requireCloud(JSON.stringify(cursor) !== JSON.stringify(items.nextCursor), "item cursor repeated"); cursor = items.nextCursor;
       }
       throw new Error("Codex Cloud item pagination limit");
+    }),
+    // Reads only: the thread, its turn list and one item page. A running turn
+    // is never resumed, steered or given a command for a person who watches it.
+    readTranscript: input => using<CloudTranscriptPage>(input, async (client, auth) => {
+      if (input.environmentPrincipal && input.environmentPrincipal !== hostedCloudPrincipal(auth)) throw new HostedLoginChanged("Codex Cloud");
+      const { threadId, turn } = await status(client, input);
+      const [turnId, cursor] = input.before ? transcriptPosition(input.before) : [text(turn.id, "turn id missing"), null];
+      const items = await client.rpc("thread/items/list", { threadId, turnId, limit: Math.min(100, input.limit), sortDirection: "desc", ...(cursor ? { cursor } : {}) });
+      requireCloud(Array.isArray(items.data), "item list changed");
+      requireCloud(!items.nextCursor || typeof items.nextCursor === "string" && items.nextCursor !== cursor, "item cursor repeated");
+      const time = (value: unknown) => typeof value === "number" && Number.isFinite(value) && Math.abs(value) < 8.64e15 ? new Date(value).toISOString() : null;
+      const entries = items.data.map(row).map(entry => {
+        requireCloud(entry.turnId === turnId, "item belongs to another turn");
+        const item = row(entry.item), started = time(entry.startedAtMs), completed = time(entry.completedAtMs);
+        // Item ids are only known to be unique within a turn, and an item without one is told apart by its content.
+        const id = typeof item.id === "string" && item.id ? item.id : createHash("sha256").update(JSON.stringify(item)).digest("hex").slice(0, 32);
+        return { id: `${turnId}:${id}`, at: started ?? completed, endedAt: completed, payload: item };
+      });
+      const older = items.nextCursor ? null : await earlierTurn(client, threadId, turnId);
+      return { entries, before: items.nextCursor ? JSON.stringify([turnId, items.nextCursor]) : older ? JSON.stringify([older, null]) : null,
+        scrub: value => withoutSecrets(value, [auth.token, auth.account]) };
+    }).catch(error => {
+      // The engine reads such a refusal by its kind; a window has to rest the account.
+      throw error instanceof HostedRpcRefusal && error.throttle ? new HostedRateLimit(error.message, error.category, error.throttle.retryAfterMs) : error;
     }),
     // Export all changed paths, including new files. The lane owns the commit.
     // A failed or interrupted turn is over too, and its edits exist only here.

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { NextRequest } from "next/server";
 
-import { filesReadSummary } from "@/lib/filesReadSummary";
+import { boardSummaryLanes } from "@/lib/boardSummary";
 import { pipelineRoleLookup, resolvePipelineRole } from "@/lib/pipelines/roles";
 import { buildPipeline, savePipelines } from "@/lib/pipelines/store";
 import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
@@ -93,7 +93,7 @@ test("real board summary records retain retries, settled lanes and frozen attemp
   running.accountId = "account-fixture";
   const source = [current, previous];
   const before = JSON.stringify(source);
-  const projected = read(filesReadSummary([], source).pipelines);
+  const projected = read(boardSummaryLanes([], source).pipelines);
   expect(projected).toEqual(read(source));
   const row = projected.tasks[0]!;
   expect(row).toMatchObject({ taskId: "task-main", createdAtMs: ms(-300), startedAtMs: ms(-230), endAtMs: NOW, live: false });
@@ -123,7 +123,7 @@ test.each(["completed", "needs_decision"] as const)("%s history retains a later 
   const members = resolvedTimelineMembers(projection, [task()]);
   expect(members.some(member => member.file === file)).toBe(true);
   expect(resolvedTimelineMembers(projection, [])).toEqual([]);
-  const input = { project: "repo-alpha", tasks: [task()], pipelines: filesReadSummary([], [pipeline]).pipelines, members };
+  const input = { project: "repo-alpha", tasks: [task()], pipelines: boardSummaryLanes([], [pipeline]).pipelines, members };
   const first = projectTaskTimelines({ ...input, nowMs: NOW }).tasks[0]!;
   expect(first).toMatchObject({ live: true, startedAtMs: ms(-30), endAtMs: NOW });
   expect(first.agents).toHaveLength(1);
@@ -139,7 +139,7 @@ test.each(["pause", "account"] as const)("a confirmed %s suspension freezes agen
   const pipeline = lane(); pipeline.state = "paused";
   const current = attempt(pipeline, 1, -30, null, "running");
   current.suspension = { reason, detail: "Host stopped", requestedAt: stamp(-10), stoppedAt: stamp(-9) };
-  const summary = filesReadSummary([], [pipeline]).pipelines;
+  const summary = boardSummaryLanes([], [pipeline]).pipelines;
   const first = read(summary).tasks[0]!;
   const later = read(summary, [task()], ms(10)).tasks[0]!;
   expect(first).toMatchObject({ live: false, startedAtMs: ms(-30), endAtMs: NOW });
@@ -211,7 +211,7 @@ test("resuming the same suspended attempt restores its live interval without dup
   current.conversationId = file.conversationId!; current.agentPath = file.path;
   current.suspension = { reason: "pause", detail: "Host stopped", requestedAt: stamp(-10), stoppedAt: stamp(-9) };
   const readCurrent = (nowMs: number) => projectTaskTimelines({ project: "repo-alpha", tasks: [task()],
-    pipelines: filesReadSummary([], [pipeline]).pipelines, members: [{ taskId: "task-main", file }], nowMs }).tasks[0]!;
+    pipelines: boardSummaryLanes([], [pipeline]).pipelines, members: [{ taskId: "task-main", file }], nowMs }).tasks[0]!;
   expect(readCurrent(NOW).pipelines[0]!.attempts[0]).toMatchObject({ live: false, endAtMs: ms(-9) });
   // The engine's resume writer reuses the attempt and clears the confirmed stop.
   pipeline.state = "running"; pipeline.resumedAt = stamp(-2);
@@ -245,7 +245,7 @@ test.each(["spawning", "running", "reviewing", "committing"] as const)("%s uses 
   // Later edits cannot alter the runtime captured by either stage's attempt.
   reviewStage.effectiveRole.engine = "codex";
   reviewStage.effectiveRole.roleId = "architect";
-  const rows = read(filesReadSummary([], [pipeline]).pipelines).tasks[0]!.pipelines[0]!.attempts;
+  const rows = read(boardSummaryLanes([], [pipeline]).pipelines).tasks[0]!.pipelines[0]!.attempts;
   expect(rows.map(row => [row.stageId, row.engine, row.roleId, row.startedAtMs, row.endAtMs, row.live])).toEqual([
     ["build", "codex", "builder", ms(-90), ms(-60), false],
     ["review", "claude", "reviewer", ms(-30), NOW, false],
@@ -426,7 +426,7 @@ test("existing board HTTP reads enforce workspace membership before timeline sha
     expect(allowed.pipelines.map(row => row.id)).toEqual(["lane-task-main"]);
     expect(read(allowed.pipelines, allowed.tasks).tasks[0]!.live).toBe(false);
     expect(read(allowed.pipelines, allowed.tasks).tasks[0]!.pipelines[0]!.attempts[0]!.activity).toBe("unknown");
-    const board = workspaceFiles(workspaceScope(store, member.id), { files: [], tasks, flows: [], pipelines: filesReadSummary([], pipelines).pipelines,
+    const board = workspaceFiles(workspaceScope(store, member.id), { files: [], tasks, flows: [], pipelines: boardSummaryLanes([], pipelines).pipelines,
       workflows: [], systemHealth: {}, readProjection: "board-summary" });
     expect(read(board.pipelines, board.tasks)).toEqual(read(allowed.pipelines, allowed.tasks));
     for (const route of ["tasks", "pipelines"]) {

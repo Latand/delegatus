@@ -113,6 +113,7 @@ function blockedText(blocked: NativeQueueBlocked, t: TFunction): string {
       : blocked.code === "delivered" ? t("queue.blocked.delivered")
         : blocked.code === "removed" ? t("queue.blocked.removed")
           : blocked.code === "withdrawn-running" ? t("queue.blocked.withdrawnRunning")
+            : blocked.code === "held" ? t("queue.blocked.held")
             : blocked.code === "unacknowledged" ? t("queue.blocked.unacknowledged")
               : blocked.code === "refused" ? t("queue.blocked.refused")
                 : t("queue.blocked.uncertain");
@@ -430,7 +431,7 @@ export function NativeQueuePanel({ view, error, thread, cardId, binding, unresol
                   A row that is finished, refused or unresolved is not going to
                   be dispatched, so saying which settings it would use is noise
                   on the one line the operator is reading for the reason. */}
-              {!row.blocked || row.blocked.code === "busy" || row.blocked.code === "unacknowledged"
+              {!row.blocked || row.blocked.code === "busy" || row.blocked.code === "held" || row.blocked.code === "unacknowledged"
                 ? <>{" · "}{profileText(row, thread, t)}</>
                 : null}
             </p>

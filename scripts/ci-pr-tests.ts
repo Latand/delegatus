@@ -1,10 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { nestedComparisonFile, nestedReservation, TEST_RUNNER_CAP_ENV, testRunnerCap } from "./gate-test-slots";
 import { discover, plan } from "./gate-plan";
-import { isolatedEnvironment } from "./local-gate";
-import { comparatorEnding, nestedComparisonFile, touchedTests } from "./local-gate-tests";
 
 export const browserDrivers = [
   { file: "src/components/kanban/kanbanBoard.browser.test.tsx", flag: "LLV_KANBAN_BROWSER_TEST" },
@@ -68,31 +67,151 @@ export function selectPullRequestTests(root: string, head: string, base: string)
   return { touched, linux: filesFor("Linux tests") };
 }
 
-/** Deterministic longest-first packing. Comparator fixtures run one at a time
- * on a hosted runner, so they are spread across shards before ordinary files;
- * file size stands in for duration within each class. */
-export function shardFiles(files: readonly string[], index: number, count: number, size: (file: string) => number): string[] {
-  if (!Number.isInteger(count) || count < 1 || !Number.isInteger(index) || index < 0 || index >= count) {
-    throw new Error(`Invalid shard ${index + 1}/${count}`);
+const enginePrefix = "src/lib/pipelines/engine.";
+const isEngine = (file: string) => file.startsWith(enginePrefix);
+const maxShards = 26;
+
+// Slowest complete head sample per file in #5629 and #5630, rounded up
+// to seconds. Engine keys omit the common prefix and .test.ts suffix.
+// Ordinary files at or below 20 seconds use the same floor as unseen ones.
+const engineSeconds: Record<string, number> = {
+  "accountGuard": 200, "accounting": 25, "activation": 78, "attemptGitCustody": 60, "capacity": 50,
+  "claudeAccountStays": 9, "claudeCloud": 74, "claudeCloud.wait": 46, "claudeLimit": 21, "closeAttempts": 13,
+  "cloud.collect.part2": 48, "cloud.collect.part3": 111, "cloud.collect": 78, "cloud.continuation": 270,
+  "cloud.deadline": 146, "cloud.lifecycle": 165, "cloud.taskStart": 71, "cloud": 132, "cloud.wait": 41,
+  "configuredRetry": 38, "containment": 119, "controllerPass.coldProvisioning": 56,
+  "controllerPass.restartStop": 11, "controllerPass.restartWithdrawal": 16,
+  "controllerPass.restartWithdrawalSettlement": 30, "controllerPass": 176, "controllerSnapshot": 11,
+  "cpuAdmissionPolling": 93, "cpuQueue": 7, "cpuStageRepoll": 4, "creation": 76, "deliveryConfirmation": 10,
+  "dependencies": 8, "fencedMessage": 50, "historyWrites": 13, "hostExit": 59, "inactiveAccount": 5,
+  "issueDelivery": 4, "launchLease": 52, "mechanicalRecovery.authority": 90, "mechanicalRecovery.launch": 41,
+  "mechanicalRecovery": 73, "missingWorktree": 70, "pause": 8, "pauseMetadata": 8, "ports.part2": 126,
+  "ports.part3": 189, "ports": 155, "privacyCorrelation": 4, "proactive.part2": 186, "proactive.pending": 45,
+  "proactive": 229, "proactive.workerCapacity": 90, "projectAliases": 5, "providerBudget": 63,
+  "providerBudgetChains.part2": 230, "providerBudgetChains.part3": 207, "providerBudgetChains": 226,
+  "providerBudgetKinds": 70, "providerBudgetOutput.part2": 25, "providerBudgetOutput.part3": 33,
+  "providerBudgetOutput": 25, "providerBudgetPoolOutput.part2": 25, "providerBudgetPoolOutput.part3": 30,
+  "providerBudgetPoolOutput": 26, "providerChains.part2": 79, "providerChains": 170,
+  "providerReset.part2": 192, "providerReset.part3": 113, "providerReset": 84, "providerSignals": 166,
+  "provisioning": 74, "publication": 121, "publicationLanguage": 3, "recoveredPending": 48,
+  "recovery.part2": 166, "recovery": 53, "recoveryAdmission.part2": 90, "recoveryAdmission": 84,
+  "recoveryAuthority.part2": 137, "recoveryAuthority": 174, "refreshCompletion": 12, "restartStages": 58,
+  "restoreContinuation": 167, "roleMemoryDispatch.custody": 85, "roleMemoryDispatch.recovery": 82,
+  "roleMemoryDispatch": 77, "rolePrivacy": 46, "rolePrivacyEffects.part2": 123,
+  "rolePrivacyEffects.part3": 125, "rolePrivacyEffects": 131, "routing": 118, "settlement.lifecycle": 52,
+  "settlement.publicationRetry": 47, "settlement.review": 103, "settlement": 111, "settlementAuthority": 10,
+  "settlementPreparation": 82, "setupRecipe": 126, "snapshotRetry": 25, "spawnRetry": 104, "spawnSilence": 25,
+  "succession.capacity": 10, "succession.part2": 96, "succession.part3": 146, "succession.part4": 27,
+  "succession.quotaRecovery": 68, "succession": 23, "suspendedRetry": 34, "terminalFixPublication": 17,
+  "watchdogRegression": 12, "workspaceRequirements": 14,
+};
+const otherSeconds: Record<string, number> = {
+  "scripts/owned-runner.portable.test.ts": 31,
+  "src/lib/accounts/migration/coordinator.budget.test.ts": 47,
+  "src/lib/accounts/migration/coordinator.test.ts": 23,
+  "src/lib/agent/registry.deliveryRead.test.ts": 25,
+  "src/lib/agent/registry.migrationStop.archivedHistory.test.ts": 95,
+  "src/lib/agent/registry.migrationStop.hotHistory.test.ts": 72,
+  "src/lib/agent/registry.migrationStop.orderingClocks.test.ts": 72,
+  "src/lib/agent/registry.migrationStop.orderings.test.ts": 92,
+  "src/lib/agent/registry.migrationStop.orderingsRemainder.test.ts": 77,
+  "src/lib/agent/registry.migrationStop.scope.test.ts": 29,
+  "src/lib/agent/registry.migrationStop.test.ts": 64,
+  "src/lib/agent/registry.servingWriters.test.ts": 26,
+  "src/lib/agent/registry.sqlite.test.ts": 99,
+  "src/lib/agent/registry.test.ts": 24,
+  "src/lib/agent/registry.writerWait.test.ts": 22,
+  "src/lib/agent/spawnCommand.contention.test.ts": 49,
+  "src/lib/agent/spawnCommand.registryLock.test.ts": 50,
+  "src/lib/agent/spawnCommand.telegram.test.ts": 47,
+  "src/lib/mcp/callCost.test.ts": 22,
+  "src/lib/mcp/stdio.admissionRecovery.integration.test.ts": 177,
+  "src/lib/mcp/stdio.integration.test.ts": 46,
+  "src/lib/mcp/stdio.nativeCaller.integration.test.ts": 143,
+  "src/lib/mcp/stdio.proxyRecovery.integration.test.ts": 231,
+  "src/lib/mcp/stdio.recovery.integration.test.ts": 123,
+  "src/lib/pipelines/parkedPublication.test.ts": 102,
+  "src/lib/pipelines/publicationProducerRepair.test.ts": 70,
+  "src/lib/pipelines/stageAttemptPush.attemptAncestry.test.ts": 79,
+  "src/lib/pipelines/stageAttemptPush.mainAncestry.test.ts": 25,
+  "src/lib/runtime/structuredMessageDelivery.test.ts": 29,
+  "src/lib/runtime/structuredSpawn.integration.test.ts": 44,
+};
+
+function fileSeconds(file: string) {
+  if (isEngine(file)) {
+    const key = file.slice(enginePrefix.length).replace(/\.test\.ts$/, "");
+    return Object.hasOwn(engineSeconds, key) ? engineSeconds[key]! : 180;
   }
-  const unique = [...new Set(files)].sort();
-  const weights = new Map(unique.map(file => [file, size(file)]));
-  const order = (group: string[]) => group.sort((a, b) => weights.get(b)! - weights.get(a)! || (a < b ? -1 : 1));
-  const shards = Array.from({ length: count }, () => ({ nested: 0, ordinary: 0, files: [] as string[] }));
-  const pack = (group: string[], key: "nested" | "ordinary") => {
-    for (const file of order(group)) {
-      // Ties go to the lowest shard index, so every job derives the same plan.
-      const target = shards.reduce((best, shard) => shard[key] < best[key] ? shard : best);
-      target[key] += weights.get(file)!;
-      target.files.push(file);
-    }
-  };
-  pack(unique.filter(nestedComparisonFile), "nested");
-  pack(unique.filter(file => !nestedComparisonFile(file)), "ordinary");
-  return shards[index]!.files.sort();
+  return otherSeconds[file] ?? (nestedComparisonFile(file) ? 120 : 20);
 }
 
-const fileSize = (root: string) => (file: string) => statSync(path.join(root, file), { throwIfNoEntry: false })?.size ?? 0;
+/** Replay the comparator's path order and FIFO slot reservations. At either
+ * hosted cap only one worker can claim a nested file at a time. While it
+ * waits or runs, other workers can already queue ordinary files behind it. */
+function headSeconds(files: readonly string[]) {
+  const cap = shardRunnerCap(files, "4");
+  const workers = Array<number>(cap).fill(0);
+  const slots = Array<number>(cap).fill(0);
+  const ordinary: string[] = [], nested: string[] = [];
+  for (const file of [...files].sort()) (nestedComparisonFile(file) ? nested : ordinary).push(file);
+  let i = 0, j = 0, nestedUntil = 0, start = 0;
+  while (i < ordinary.length || j < nested.length) {
+    const ready = workers[0]!;
+    const useNested = i === ordinary.length
+      || (j < nested.length && nestedUntil <= ready && nested[j]! < ordinary[i]!);
+    const file = useNested ? nested[j++]! : ordinary[i++]!;
+    const width = useNested ? nestedReservation(cap) : 1;
+    // Reservations start in request order, once all requested slots are free.
+    start = Math.max(start, ready, slots[width - 1]!, useNested ? nestedUntil : 0);
+    const end = start + fileSeconds(file);
+    if (useNested) nestedUntil = end;
+    workers[0] = end;
+    workers.sort((a, b) => a - b);
+    slots.fill(end, 0, width).sort((a, b) => a - b);
+  }
+  return workers[cap - 1]!;
+}
+
+/** Balance by weight first, then allow for idle slots in execution order. */
+export function packShards(files: readonly string[], count: number) {
+  if (!Number.isInteger(count) || count < 1 || count > maxShards) throw new Error(`Invalid shard count ${count}`);
+  const cap = shardRunnerCap(files, "4");
+  const shards = Array.from({ length: count }, () => ({ weight: 0, files: [] as string[] }));
+  const ordered = [...new Set(files)].sort().map(file => ({
+    file, nested: nestedComparisonFile(file), seconds: fileSeconds(file),
+  })).sort((a, b) => Number(b.nested) - Number(a.nested) || b.seconds - a.seconds);
+  for (const { file, nested, seconds } of ordered) {
+    const target = shards.reduce((best, shard) => shard.weight < best.weight ? shard : best);
+    const previous = target.files.at(-1);
+    target.weight += nested || !previous || nestedComparisonFile(previous) ? seconds : seconds / cap;
+    target.files.push(file);
+  }
+  return shards.map(({ files, weight }) => ({ files, seconds: Math.max(weight, headSeconds(files)) }));
+}
+
+export function planShards(files: readonly string[], changedFiles: number) {
+  const minimum = changedFiles > 150 ? maxShards : Math.min(6, Math.max(1, new Set(files).size));
+  for (let count = minimum; ; count++) {
+    const shards = packShards(files, count);
+    // Leave 40% of even the shortest (15 minute) head phase in reserve.
+    if (count === maxShards || shards.every(shard => shard.seconds <= 540)) return shards;
+  }
+}
+
+async function writePlan(root: string, head: string, base: string, changedFiles: number) {
+  const { touched, linux } = selectPullRequestTests(root, head, base);
+  const shards = planShards([...touched, ...linux], changedFiles);
+  await summarize([
+    `### Pull request test plan, ${shards.length} shards`,
+    "",
+    "| Shard | Files | Estimated head seconds |",
+    "| ---: | ---: | ---: |",
+    ...shards.map(({ files, seconds }, i) => `| ${i + 1} | ${files.length} | ${Math.ceil(seconds)} |`),
+  ]);
+  const ids = shards.map((_, i) => i + 1);
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `shards=${JSON.stringify(ids)}\n`);
+}
 
 async function owned(root: string, env: NodeJS.ProcessEnv, budget: number, ...args: string[]) {
   const command = Bun.spawn([process.execPath, path.join(import.meta.dir, "owned-runner.ts"),
@@ -107,10 +226,18 @@ async function summarize(lines: string[]) {
   if (process.env.GITHUB_STEP_SUMMARY) await Bun.write(process.env.GITHUB_STEP_SUMMARY, summary + "\n");
 }
 
+// Engine restart tests run another Bun interpreter under its own supervisor
+// and guardian. Leave room for those children on the hosted four-slot runner.
+export function shardRunnerCap(files: readonly string[], configured: string | undefined): number {
+  const cap = testRunnerCap(configured);
+  return files.some(isEngine) ? Math.min(cap, 2) : cap;
+}
+
 async function runPullRequestTests(root: string, head: string, base: string, shard: { index: number; count: number }) {
   const { touched, linux } = selectPullRequestTests(root, head, base);
-  const size = fileSize(root);
-  const mine = new Set(shardFiles([...touched, ...linux], shard.index, shard.count, size));
+  const { isolatedEnvironment } = await import("./local-gate");
+  const { touchedTests } = await import("./local-gate-tests");
+  const mine = new Set(packShards([...touched, ...linux], shard.count)[shard.index]!.files);
   const shardTouched = touched.filter(file => mine.has(file));
   const shardLinux = linux.filter(file => mine.has(file) && !shardTouched.includes(file));
   await summarize([
@@ -131,6 +258,7 @@ async function runPullRequestTests(root: string, head: string, base: string, sha
     // The backend check is one per selection, owned by the first shard.
     if (linux.length && shard.index === 0) await owned(root, env, 60_000, "scripts/verify-platform-backend.ts", "--expect", "linux");
     const files = [...shardTouched, ...shardLinux];
+    env[TEST_RUNNER_CAP_ENV] = String(shardRunnerCap(files, env[TEST_RUNNER_CAP_ENV]));
     if (files.length && (await touchedTests(root, base, files, { env, requireComplete: true })).introduced.length) return 1;
     return 0;
   } finally {
@@ -154,6 +282,7 @@ export function browserDriverEnvironment(driver: (typeof browserDrivers)[number]
 }
 
 async function runBrowserDriver(root: string, head: string, base: string, file: string, tests: string | undefined, budgetMinutes: number) {
+  const { isolatedEnvironment } = await import("./local-gate");
   const driver = browserDrivers.find(candidate => candidate.file === file);
   if (!driver) throw new Error(`Unknown browser driver ${file}`);
   for (const sha of [head, base]) {
@@ -183,13 +312,14 @@ async function runBrowserDriver(root: string, head: string, base: string, file: 
 }
 
 type PullRequestTestRequest = { head: string; base: string } & (
-  { browser: string; tests?: string; budgetMinutes: number } | { shard: { index: number; count: number } });
+  { changedFiles: number } | { browser: string; tests?: string; budgetMinutes: number } | { shard: { index: number; count: number } });
 
 export function parseArguments(args: readonly string[]): PullRequestTestRequest {
   const [head, base, mode, value, ...extra] = args;
-  const usage = "usage: ci-pr-tests.ts <head-sha> <base-sha> [--shard <k>/<n> | --browser <driver> [--budget-minutes <m>] [--tests <pattern>]]";
+  const usage = "usage: ci-pr-tests.ts <head-sha> <base-sha> [--plan <changed-files> | --shard <k>/<n> | --browser <driver> [--budget-minutes <m>] [--tests <pattern>]]";
   if (!head || !base || (mode !== undefined && value === undefined)) throw new Error(usage);
   if (mode === undefined) return { head, base, shard: { index: 0, count: 1 } };
+  if (mode === "--plan" && !extra.length && /^(0|[1-9]\d*)$/.test(value!)) return { head, base, changedFiles: Number(value) };
   if (mode === "--browser") {
     let budgetMinutes = 55, tests: string | undefined;
     for (let at = 0; at < extra.length; at += 2) {
@@ -201,20 +331,25 @@ export function parseArguments(args: readonly string[]): PullRequestTestRequest 
     return { head, base, browser: value!, budgetMinutes, ...(tests ? { tests } : {}) };
   }
   const match = mode === "--shard" ? /^([1-9]\d*)\/([1-9]\d*)$/.exec(value!) : null;
-  if (extra.length || !match || Number(match[1]) > Number(match[2])) throw new Error(usage);
+  if (extra.length || !match || Number(match[1]) > Number(match[2]) || Number(match[2]) > maxShards) throw new Error(usage);
   return { head, base, shard: { index: Number(match[1]) - 1, count: Number(match[2]) } };
 }
 
 if (import.meta.main) {
-  try {
-    const request = parseArguments(process.argv.slice(2));
-    const root = path.resolve(".");
-    process.exitCode = "browser" in request
-      ? await runBrowserDriver(root, request.head, request.base, request.browser, request.tests, request.budgetMinutes)
-      : await runPullRequestTests(root, request.head, request.base, request.shard);
-  } catch (error) {
-    const ending = comparatorEnding(error);
-    console.error(ending.line);
-    process.exitCode = ending.code;
+  const request = parseArguments(process.argv.slice(2));
+  const root = path.resolve(".");
+  if ("changedFiles" in request) {
+    await writePlan(root, request.head, request.base, request.changedFiles);
+  } else {
+    try {
+      process.exitCode = "browser" in request
+        ? await runBrowserDriver(root, request.head, request.base, request.browser, request.tests, request.budgetMinutes)
+        : await runPullRequestTests(root, request.head, request.base, request.shard);
+    } catch (error) {
+      const { comparatorEnding } = await import("./local-gate-tests");
+      const ending = comparatorEnding(error);
+      console.error(ending.line);
+      process.exitCode = ending.code;
+    }
   }
 }

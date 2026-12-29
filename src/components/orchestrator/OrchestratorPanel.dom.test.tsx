@@ -81,6 +81,7 @@ mock.module("@/hooks/useRuntime", () => ({
   useRuntime: () => ({ enabled: false, connection: "off", resyncedAt: null, store: emptyStore() }),
   useRuntimeEnabled: () => runtimePlaneOn,
   useRuntimeSession: () => runtimeSession,
+  useRuntimeSessionFact: ((_id, read) => read(runtimeSession, runtimePlaneOn)) as typeof actualRuntimeHooks.useRuntimeSessionFact,
   useRuntimeSessionForConversation: () => null,
   useRuntimeSessionByArtifact: () => null,
   useRuntimeReceiptsForArtifact: () => [],
@@ -875,6 +876,25 @@ test("an active seat mounts the REAL conversation column — feed and composer, 
   /* No draft on a seated project: a second create is not offered at all. */
   expect(confirmButton(host)).toBeNull();
 });
+
+for (const locale of ["en", "uk"] as const) {
+  test(`the desktop seat's composer asks what Legatus should do, and a project's seat what to do in the project (${locale})`, async () => {
+    setLocale(locale);
+    try {
+      seatStatus = { seat: activeSeat(), pending: null, exists: true };
+      const legatus = mount([{ ...orchestratorFile, project: "legatus:install-1" }]);
+      await settle();
+      flushSync(() => undefined);
+      expect((legatus.querySelector("textarea") as HTMLTextAreaElement).placeholder).toBe(locale === "uk" ? "що має зробити Легат?" : "what should Legatus get done?");
+      const project = mount([orchestratorFile]);
+      await settle();
+      flushSync(() => undefined);
+      expect((project.querySelector("textarea") as HTMLTextAreaElement).placeholder).toBe(locale === "uk" ? "що зробити в Atlas?" : "what should get done in Atlas?");
+    } finally {
+      setLocale("en");
+    }
+  });
+}
 
 test("the desktop panel opens an old seat from the single-record read", async () => {
   seatStatus = { seat: activeSeat(), pending: null, exists: true };
@@ -2118,7 +2138,7 @@ test("the dock renders the delivered mandate as the seat's own card, not as the 
   expect(host.textContent).not.toContain("You are replacing orchestrator conversation");
   expect(card!.textContent).toContain("Rotation handoff");
   /* The operator's bubble is gone from the row entirely. */
-  expect(host.innerHTML).not.toContain("bg-user");
+  expect(host.innerHTML).not.toContain("data-user-bubble");
 });
 
 test("the same row without that evidence stays the message it was", async () => {
@@ -2132,7 +2152,7 @@ test("the same row without that evidence stays the message it was", async () => 
   const host = await mountLive();
 
   expect(host.querySelector("[data-mandate-card]")).toBeNull();
-  expect(host.innerHTML).toContain("bg-user");
+  expect(host.innerHTML).toContain("data-user-bubble");
 });
 
 test("coming back to a project paints its conversation in the first commit, transcript and all", async () => {

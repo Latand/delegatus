@@ -61,3 +61,28 @@ Production paths and their records:
 
 No state schema, write contract, delivery policy or publication behaviour changes.
 This fix claims no performance improvement.
+
+## Second incident, 2026-12: native inputs
+
+The contract above covers inputs without a broker-assigned UUID. An input
+written during a turn with native admission settled only from the turn's result,
+under a fixed ten-minute timer. Messages that a working agent had read, but
+whose turn ran on for longer, were reported as uncertain.
+
+A run of CLI 2.1.354 against a loopback API, with inputs written while a tool
+call was running, shows the order of evidence:
+
+| Time from the start of the run | Evidence |
+| ---: | --- |
+| 767 ms | inputs handed over; the tool call is running |
+| 2297 ms | the tool call's result |
+| 2310 ms | stdout replay echo under the input's UUID, at the tool boundary |
+| 2416 ms at the latest | `queued_command` attachment and `absorbed_mid_turn` removal in the transcript, both naming that UUID |
+| 3953 ms | the turn's result frame |
+| 4057 ms | receipts settled, before this change |
+
+The attachment's timestamp is the time of the enqueue, not of the read, so it
+cannot be used to measure when the input was read. The rule that now settles
+such a receipt is in `docs/design/claude-native-queued-send.md`, "Arrival before
+the result". `src/lib/runtime/claudeTranscriptArrival.test.ts` reproduces the
+defect with synthetic records.

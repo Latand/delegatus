@@ -20,7 +20,7 @@ import { readLivenessTranscriptEvidence } from "@/lib/lifecycle/transcript";
 import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
 import { messageTextDigest } from "@/lib/team/events";
 import { heldDeliveryOccurrences } from "@/lib/runtime/deliveredMessageOccurrences";
-import { FeedItem } from "@/components/feed/FeedItem";
+import { TimelineItem } from "@/components/feed/timeline/Timeline";
 import { MessageProvenanceProvider, provenanceLookupFor } from "@/components/feed/messageProvenance";
 import { createFeedSession } from "@/components/feed/parse";
 import { setLocale } from "@/lib/i18n";
@@ -1173,21 +1173,21 @@ test("Codex MCP authors keep admitted identity and historical inline provenance"
     payload: { type: "user_message", message: "Actual builder delivery" } });
   fs.writeFileSync(transcriptPath, transcriptRows.map((row) => JSON.stringify(row)).join("\n") + "\n");
   const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-  const items = session.feed(fs.readFileSync(transcriptPath, "utf8").trimEnd().split("\n"), 0, false).items.map((entry) => entry.item);
+  const items = session.feed(fs.readFileSync(transcriptPath, "utf8").trimEnd().split("\n"), 0).items.map((entry) => entry.item);
   const lookup = provenanceLookupFor({ occurrences: heldDeliveryOccurrences(transcriptPath, registry.readOnlySnapshot()) }, items);
   for (const locale of ["uk", "en"] as const) {
     setLocale(locale);
     const html = items.map((item) => renderToStaticMarkup(createElement(
-      MessageProvenanceProvider, { value: lookup }, createElement(FeedItem, { item }),
+      MessageProvenanceProvider, { value: lookup }, createElement(TimelineItem, { item }),
     )));
-    expect(html[1]).toContain("bg-user");
+    expect(html[1]).toContain("data-user-bubble");
     expect(html[1]).not.toContain("data-agent-author");
     for (const agentHtml of html.slice(2)) {
       expect(agentHtml).toContain("data-agent-author");
       expect(agentHtml).toContain("data-agent-role=\"builder\"");
       expect(agentHtml).toContain("wardrobe-agent");
       expect(agentHtml).toContain("#c=conversation_builder");
-      expect(agentHtml).not.toContain("bg-user");
+      expect(agentHtml).not.toContain("data-user-bubble");
     }
   }
 }, 30_000);
@@ -1218,15 +1218,15 @@ test("a legacy Codex delivery treats a compact marker in its content as literal 
   const page = await bindings.conversation_messages({ clientRequestId: "literal-codex-marker-author", transcriptPath });
   expect(messageRecords(page)[0]?.author).toEqual(sender);
   const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-  const items = session.feed(fs.readFileSync(transcriptPath, "utf8").trimEnd().split("\n"), 0, false).items.map((entry) => entry.item);
+  const items = session.feed(fs.readFileSync(transcriptPath, "utf8").trimEnd().split("\n"), 0).items.map((entry) => entry.item);
   const lookup = provenanceLookupFor({ occurrences: heldDeliveryOccurrences(transcriptPath, registry.readOnlySnapshot()) }, items);
   const html = renderToStaticMarkup(createElement(
-    MessageProvenanceProvider, { value: lookup }, createElement(FeedItem, { item: items[0]! }),
+    MessageProvenanceProvider, { value: lookup }, createElement(TimelineItem, { item: items[0]! }),
   ));
   expect(html).toContain("data-agent-role=\"builder\"");
   expect(html).toContain("wardrobe-agent");
   expect(html).toContain("#c=conversation_builder");
-  expect(html).not.toContain("bg-user");
+  expect(html).not.toContain("data-user-bubble");
 }, 30_000);
 
 test("a member's identical turn keeps its name beside a real agent delivery on every MCP page", async () => {
@@ -3817,6 +3817,7 @@ test("a revoked root seat retains its historical instruction authorship without 
 test("send_message reports acceptance as unsettled, and message_receipt answers what became of it", async () => {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-mcp-send-receipt-"));
   sandboxes.push(sandbox);
+  process.env.LLV_STATE_DIR = path.join(sandbox, "state");
   const registry = new AgentRegistry(
     path.join(sandbox, "agent-registry.json"),
     undefined,
@@ -3866,6 +3867,23 @@ test("send_message reports acceptance as unsettled, and message_receipt answers 
   expect(await bindings.message_receipt({ clientRequestId: "receipt-read-1", operationId }))
     .toMatchObject({ operationId, state: "in-flight", resend: null, evidence: "delivery-record" });
 
+  const { deliveryProgressStore, setDeliveryProgressStoreForTests } = await import("@/lib/runtime/deliveryProgress");
+  const { updateOperatorSettings } = await import("@/lib/operator/settings");
+  const progress = deliveryProgressStore();
+  progress.note(operationId, conversation.id, { waitReason: "awaiting-orchestrator", admittedAt: reservation.createdAt });
+  try {
+    for (const [locale, detail] of [["en", "waiting for the orchestrator to finish its turn"],
+      ["uk", "чекає, поки оркестратор завершить хід"]] as const) {
+      updateOperatorSettings({ locale, source: "chosen" });
+      expect(await bindings.message_receipt({ operationId })).toMatchObject({
+        state: "in-flight", progress: { waitReason: "awaiting-orchestrator", detail },
+      });
+    }
+  } finally {
+    progress.settle(operationId, "failed", SEND_LOST_REASON);
+    progress.close();
+    setDeliveryProgressStoreForTests(null);
+  }
   registry.recordDeliveryOutcome(reservation.id, "failed", SEND_LOST_REASON);
   expect(await bindings.message_receipt({ clientRequestId: "receipt-read-2", operationId })).toMatchObject({
     operationId,

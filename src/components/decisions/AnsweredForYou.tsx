@@ -3,7 +3,7 @@
 import { LoaderCircle, Timer } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
-import { appendComposerDraft } from "@/components/ConversationComposer";
+import { appendComposerDraft } from "@/components/conversation/composerDraft";
 import { DecisionQuestions, selectPrototypeAnswer } from "@/components/prototypeReview/DecisionQuestions";
 import { fireTasksChanged, TASKS_CHANGED_EVENT } from "@/components/tasks/taskApi";
 import { useLocale, type TFunction } from "@/lib/i18n";

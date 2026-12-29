@@ -8,10 +8,10 @@ import { readHistoryProjection, historyAttemptCounts } from "@/lib/state/history
 import { listRoles, roleScaffoldBody, roleFenceBlock } from "@/lib/roles/registry";
 import { defaultRoleParameterValue } from "@/lib/roles/parameters";
 import { canonicalProject, projectAliasSnapshot, withProjectAliasSnapshot } from "@/lib/projects/aliases";
-import { canonicalScope, curatorScopeViews, roleMemoryCollection, RoleMemoryRefusal } from "../roleStore";
-import { scopeRole, scopeProject } from "../roleScopes";
-import { legacyDecisionPairs, scopeChars } from "../roleConsolidate";
-import { ROLE_MEMORY_BOUND, type RuleView, type ScopeView } from "../roleTypes";
+import { activeRules, canonicalScope, curatorScopeViews, roleMemoryCollection, RoleMemoryRefusal } from "../roleStore";
+import { crossProjectRoleScope, holdsPrinciples, MACHINE_SCOPE, scopeBound, scopeRole, scopeProject } from "../roleScopes";
+import { isPrinciple, legacyDecisionPairs, scopeChars } from "../roleConsolidate";
+import { type RuleView, type ScopeView } from "../roleTypes";
 import { leftRuleCounts, otherProjectRoleRules, roleScopeReadMetadata, ruleUsageCounts, scopeMembershipRows } from "../roleViewSource";
 import { swarmRulesForRole } from "../swarmPack";
 import { roleMemoryEnabled, swarmRulesEnabled } from "../settings";
@@ -21,6 +21,16 @@ import { readabilityHint } from "./readability";
 import { waitForStateLock } from "@/lib/state/lockWait";
 
 const PAGE_BYTES = 24_000;
+const PRINCIPLES_BYTES = 6_000;
+/** The principles a rule of this scope may name as its parent, from the wider
+    scopes every one of its readers also reads. A page lists its own scope's. */
+function parentPrinciples(scope: string, available: number) {
+  const role = scopeRole(scope);
+  const wider = [...(role ? [crossProjectRoleScope(role)] : []), MACHINE_SCOPE].filter(key => key !== scope);
+  let bytes = 0;
+  return wider.flatMap(key => activeRules(key).filter(isPrinciple).reverse().map(rule => ({ id: rule.id, scope: key, rule: rule.rule })))
+    .filter(row => (bytes += Buffer.byteLength(JSON.stringify(row)) + 1) <= Math.min(available, PRINCIPLES_BYTES));
+}
 function isPendingCorrection(rule: RuleView): boolean {
   return rule.operatorCorrection === true && rule.awaitingCuration === true && (rule.state === "active" || rule.reason === "budget");
 }
@@ -101,25 +111,31 @@ async function readRuleCurationOnce(pass: CuratorPass, scope: string | undefined
   const role = scopeRole(resolvedScope);
   const definition = role ? listRoles().find(r => r.id === role) : null;
   const scaffold = definition ? roleScaffoldBody(definition, Object.fromEntries(definition.parameters.map(parameter => [parameter.key, defaultRoleParameterValue(parameter)]))) + roleFenceBlock(definition) : null;
-  const meta = { pass: pass.id, scope: resolvedScope, revision, chars: rules.chars, bound: ROLE_MEMORY_BOUND, attempts, scaffold,
+  const meta = { pass: pass.id, scope: resolvedScope, revision, chars: rules.chars, bound: scopeBound(resolvedScope), attempts, scaffold,
+    holdsPrinciples: holdsPrinciples(resolvedScope),
     ...(swarmRulesEnabled() ? { swarmReceiving: true, swarm: role ? swarmRulesForRole(role).map(({ id, rule }) => ({ id, rule, readOnly: true })) : [] } : {}) };
-  const page: Record<string, unknown>[] = [];
-  let bytes = Buffer.byteLength(JSON.stringify(meta)) + 512;
-  const end = offset < reviewEnd ? reviewEnd : entries.length;
-  while (offset + page.length < end) {
-    const raw = entries[offset + page.length]!;
+  const cursorFor = (offset: number) => Buffer.from(JSON.stringify({ pass: pass.id, scope: resolvedScope, revision, order, offset })).toString("base64url");
+  const entryAt = (index: number): Record<string, unknown> => {
+    const raw = entries[index]!;
     const hint = readabilityHint(raw.rule);
-    const entry = { ...raw, ...(usage[raw.id] ?? { applied: 0, misled: 0 }), ...(hint ? { readabilityHint: hint } : {}) };
+    return { ...raw, ...(usage[raw.id] ?? { applied: 0, misled: 0 }), ...(hint ? { readabilityHint: hint } : {}) };
+  };
+  const end = offset < reviewEnd ? reviewEnd : entries.length;
+  // Reserve the first rule and the longest possible cursor before adding optional parents.
+  const page = offset < end ? [entryAt(offset)] : [];
+  const longestCursor = offset + page.length < entries.length ? cursorFor(entries.length) : null;
+  let bytes = Buffer.byteLength(JSON.stringify({ ...meta, principles: [], rules: page, reviewComplete: false, cursor: longestCursor }));
+  if (bytes > PAGE_BYTES) throw new RoleMemoryRefusal("CURATE_PAGE", "a rule exceeds the read budget; read its versions in the operator window");
+  const principles = parentPrinciples(resolvedScope, PAGE_BYTES - bytes);
+  bytes += Buffer.byteLength(JSON.stringify(principles)) - 2; // The empty array is already counted.
+  while (offset + page.length < end) {
+    const entry = entryAt(offset + page.length);
     const size = Buffer.byteLength(JSON.stringify(entry)) + 1;
-    if (bytes + size > PAGE_BYTES) {
-      if (!page.length) throw new RoleMemoryRefusal("CURATE_PAGE", "a rule exceeds the read budget; read its versions in the operator window");
-      break;
-    }
+    if (bytes + size > PAGE_BYTES) break;
     page.push(entry); bytes += size;
   }
   const next = offset + page.length;
-  return { ...meta, rules: page, reviewComplete: next >= reviewEnd, cursor: next < entries.length
-    ? Buffer.from(JSON.stringify({ pass: pass.id, scope: resolvedScope, revision, order, offset: next })).toString("base64url") : null };
+  return { ...meta, principles, rules: page, reviewComplete: next >= reviewEnd, cursor: next < entries.length ? cursorFor(next) : null };
 }
 
 function inventory(pass: CuratorPass, scopes: string[], views: ScopeView[]) {
@@ -138,8 +154,8 @@ function inventory(pass: CuratorPass, scopes: string[], views: ScopeView[]) {
     const revision = held?.revision ?? row?.revision ?? 0;
     const mark = held?.curationCheckpoint ?? row?.curationCheckpoint;
     const committed = mark?.revision === revision && (mark.pass === pass.id || pass.checkpoint?.[key] === revision);
-    return { scope: key, corrections: corrections(key), revision, chars: held?.chars ?? scopeChars(active), bound: ROLE_MEMORY_BOUND,
-      active: held?.active.length ?? active.length, left: held?.left.length ?? leftCounts.get(key) ?? 0,
+    return { scope: key, corrections: corrections(key), revision, chars: held?.chars ?? scopeChars(active), bound: scopeBound(key),
+      active: held?.active.length ?? active.length, unlayered: (held?.active ?? active).filter(rule => !rule.layer).length, left: held?.left.length ?? leftCounts.get(key) ?? 0,
       ...(committed ? { committed: true } : {}) };
   });
   const last = (key: string) => (byScope.get(key) ?? membership.get(key))?.curationCheckpoint?.at ?? "";

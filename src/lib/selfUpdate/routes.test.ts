@@ -9,7 +9,6 @@ import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "b
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { Worker } from "node:worker_threads";
 
 import { NextRequest } from "next/server";
 
@@ -112,7 +111,7 @@ async function until(predicate: (s: Snapshot) => boolean, timeoutMs = 10_000): P
     if (predicate(last)) return last;
     await Bun.sleep(20);
   }
-  throw new Error(`timed out: ${JSON.stringify({ check: last?.check.state, update: last?.update.state, busy: last?.busy })}`);
+  throw new Error(`timed out: ${JSON.stringify({ check: last?.check.state, error: last?.check.error, update: last?.update.state, busy: last?.busy })}`);
 }
 
 function baseDeps(dir: string, overrides: Partial<ServiceDeps>): ServiceDeps {
@@ -1345,7 +1344,7 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
       await h.service.check();
       const response = await postUpdate(post("/update", { key: "manual-required-ci" }));
       const body = await response.json();
-      expect(checkReads).toEqual([`https://api.github.com/repos/example/project/commits/${head}/check-runs?per_page=100`]);
+      expect(checkReads.map(url => new URL(url).pathname)).toEqual([`/repos/example/project/commits/${head}/check-runs`]);
       if (["optional-red", "empty-required-optional-red", "ruleset-required-green"].includes(scenario)) {
         expect(response.status).toBe(202);
         expect(body.optionalCheckFailures).toEqual(["Minimum macOS SQLite", "Windows (native)"]);
@@ -1822,6 +1821,66 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
     } finally { release.resolve(null); await attempt; }
   });
 
+  /** Real elapsed time on another process's clock, so a stalled Viewer loop
+   * cannot stop or skew it. */
+  async function independentClock() {
+    const child = Bun.spawn([process.execPath, "-e", `
+      const started = performance.now();
+      process.stdout.write("ready");
+      for await (const _ of process.stdin) {}
+      process.stdout.write(String(performance.now() - started));
+    `], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+    const output = child.stdout.getReader();
+    expect(new TextDecoder().decode((await output.read()).value)).toBe("ready");
+    return {
+      async stop() {
+        child.stdin.end();
+        const elapsed = Number(new TextDecoder().decode((await output.read()).value));
+        await child.exited;
+        return elapsed;
+      },
+      kill: () => { child.kill(); return child.exited; },
+    };
+  }
+
+  test.each(["finishes", "stays held"])("a queued request spends its admission budget from its own turn when its lookup %s", async lookup => {
+    const h = harness({ relaunch: true, holdBuild: true });
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const precedingMs = lookup === "finishes" ? 9_000 : 3_000;
+    let reads = 0;
+    h.deps.green = { read: async () => {
+      reads++;
+      if (reads === 1) { entered.resolve(); await Bun.sleep(precedingMs); return { state: "red", checks: ["audit"] }; }
+      if (reads === 2) await (lookup === "finishes" ? Bun.sleep(2_000) : release.promise);
+      return { state: "green" };
+    } } as unknown as GreenReader;
+    h.service.stop(); h.service = new SelfUpdateService(h.deps); setSelfUpdateServiceForTests(h.service);
+    const queued = { revision: tipSha, idempotencyKey: `queued-${precedingMs}` };
+    const clock = await independentClock();
+    const first = deployPost(post("/runtime/deployments", { revision: tipSha, idempotencyKey: `preceding-${precedingMs}` }));
+    try {
+      await entered.promise;
+      const second = deployPost(post("/runtime/deployments", queued));
+      expect(await (await first).json()).toMatchObject({ code: "deploy_not_green", green: { state: "red" } });
+      const answer = await (await second).json();
+      const elapsed = await clock.stop();
+      if (lookup === "finishes") {
+        expect(answer).toMatchObject({ state: "accepted" });
+        expect(elapsed).toBeGreaterThan(10_900);
+      } else {
+        expect(answer).toMatchObject({ code: "deploy_admission_timeout", retryable: true, nextAction: "retry-same-key" });
+        expect(elapsed).toBeGreaterThan(12_900);
+        expect(elapsed).toBeLessThan(20_000);
+        expect(checkoutDeployments(h.deps.dir)).toEqual([]);
+        expect(await (await deployPost(post("/runtime/deployments", queued))).json()).toMatchObject({ state: "accepted" });
+      }
+      expect(checkoutDeployments(h.deps.dir)).toHaveLength(1);
+    } finally {
+      release.resolve(); await clock.kill(); await first;
+      if (checkoutDeployments(h.deps.dir).length) await finishHeldBuild(h);
+    }
+  });
+
   test.each(["green", "host-health"])("admission expires during a held %s read and releases the next request", async heldRead => {
     const h = harness({ relaunch: true, holdBuild: true });
     const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
@@ -1837,62 +1896,100 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
     };
     h.service.stop(); h.service = new SelfUpdateService(h.deps); setSelfUpdateServiceForTests(h.service);
     const request = { revision: tipSha, idempotencyKey: `expired-${heldRead}` };
-    // Start the independent clock before the request so time spent before the
-    // callback resumes counts against the same admission budget.
-    const watchdog = new Worker("setTimeout(() => postMessage('expired'), 11_000)", { eval: true });
-    const deadline = new Promise<never>((_, reject) => watchdog.once("message", () => reject(new Error("independent admission deadline exceeded"))));
+    const lateFence = Promise.withResolvers<unknown>();
+    const admission = deploymentAdmission.checkoutAdmission;
+    let released = false;
+    const fence = spyOn(deploymentAdmission, "checkoutAdmission").mockImplementation((directory, input, authorize, write, options) => {
+      const result = admission(directory, input, authorize, write, options);
+      if (released) void result.then(lateFence.resolve, lateFence.resolve);
+      return result;
+    });
+    const clock = await independentClock();
     const attempt = deployPost(post("/runtime/deployments", request));
     try {
       await entered.promise;
-      const response = await Promise.race([attempt, deadline]);
-      expect(await response.json()).toMatchObject({ code: "deploy_not_admitted", outcome: "not-executed", nextAction: "new-request-permitted" });
+      const response = await attempt;
+      // A loop blocked before the budget starts would add to this span.
+      const elapsed = await clock.stop();
+      expect(elapsed).toBeGreaterThan(9_900);
+      expect(elapsed).toBeLessThan(16_000);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ code: "deploy_admission_timeout", outcome: "not-executed",
+        retryable: true, nextAction: "retry-same-key", error: expect.stringContaining("10000 ms") });
       expect(checkoutDeployments(h.deps.dir)).toEqual([]);
       hold = false;
-      expect(await (await deployPost(post("/runtime/deployments", { ...request, idempotencyKey: `after-${heldRead}` }))).json())
-        .toMatchObject({ state: "accepted" });
-      release.resolve();
-      expect(await (await deployPost(post("/runtime/deployments", request))).json()).toMatchObject({ code: "deploy_not_admitted" });
+      expect(await (await deployPost(post("/runtime/deployments", request))).json()).toMatchObject({ state: "accepted" });
+      await until(() => h.releaseBuild !== null);
+      const builds = h.spawned.filter(command => command.includes("build")).length;
+      expect(builds).toBe(1);
+      released = true; release.resolve();
+      // The retry's deployment owns this key, so the late attempt replays it.
+      const [current] = checkoutDeployments(h.deps.dir);
+      expect(await lateFence.promise).toMatchObject({ state: "accepted", replayed: true, deploymentId: current!.deploymentId });
       expect(checkoutDeployments(h.deps.dir)).toHaveLength(1);
+      expect(h.spawned.filter(command => command.includes("build"))).toHaveLength(builds);
     } finally {
-      await watchdog.terminate();
-      hold = false; release.resolve(); await attempt;
-      if (checkoutDeployments(h.deps.dir).length) {
-        await finishHeldBuild(h);
-      }
+      hold = false; release.resolve(); await clock.kill(); await attempt;
+      fence.mockRestore();
+      if (checkoutDeployments(h.deps.dir).length) await finishHeldBuild(h);
     }
   });
 
-  test("admission deadline includes a blocked event loop and fences the late callback", async () => {
+  test("a real pause of the server loop longer than the budget leaves the lookup's result and its key", async () => {
     const h = harness({ relaunch: true, holdBuild: true });
-    const release = Promise.withResolvers<GreenVerdict>();
-    let blockOnce = true;
-    h.deps.green = { read: () => {
-      if (blockOnce) {
-        blockOnce = false;
-        const until = Date.now() + 4_000;
-        while (Date.now() < until) { /* model a synchronous callback stall */ }
-        return release.promise;
-      }
-      return Promise.resolve({ state: "green" });
+    let reads = 0;
+    h.deps.green = { read: async () => {
+      if (reads++) return { state: "green" };
+      Bun.sleepSync(10_500);
+      await Bun.sleep(150);
+      return { state: "pending", checks: ["audit"] };
     } } as unknown as GreenReader;
     h.service.stop(); h.service = new SelfUpdateService(h.deps); setSelfUpdateServiceForTests(h.service);
-    const request = { revision: tipSha, idempotencyKey: "blocked-admission-budget" };
-    const startedAt = Date.now();
-    const watchdog = new Worker("setTimeout(() => postMessage('expired'), 11_000)", { eval: true });
-    const deadline = new Promise<never>((_, reject) => watchdog.once("message", () => reject(new Error("admission exceeded its absolute budget"))));
-    const attempt = deployPost(post("/runtime/deployments", request));
+    const request = { revision: tipSha, idempotencyKey: "real-server-pause" };
+    const clock = await independentClock();
     try {
-      const response = await Promise.race([attempt, deadline]);
-      expect(Date.now() - startedAt).toBeLessThan(11_000);
-      expect(await response.json()).toMatchObject({ code: "deploy_not_admitted", outcome: "not-executed", nextAction: "new-request-permitted" });
+      const answer = await (await deployPost(post("/runtime/deployments", request))).json();
+      expect(await clock.stop()).toBeGreaterThan(10_500);
+      expect(answer).toMatchObject({ code: "deploy_not_green", green: { state: "pending", checks: ["audit"] },
+        nextAction: "retry-same-key", error: expect.stringMatching(/audit.*Excluded 1\d{4} ms of server pause/) });
       expect(checkoutDeployments(h.deps.dir)).toEqual([]);
-      release.resolve({ state: "green" });
-      expect(await (await deployPost(post("/runtime/deployments", request))).json()).toMatchObject({ code: "deploy_not_admitted" });
-      expect(checkoutDeployments(h.deps.dir)).toEqual([]);
+      expect(await (await deployPost(post("/runtime/deployments", request))).json()).toMatchObject({ state: "accepted" });
+      expect(checkoutDeployments(h.deps.dir)).toHaveLength(1);
     } finally {
-      await watchdog.terminate();
-      release.resolve({ state: "green" });
-      await attempt;
+      await clock.kill();
+      if (checkoutDeployments(h.deps.dir).length) await finishHeldBuild(h);
+    }
+  });
+
+  test.each(["pending", "red", "green"] as const)("a server pause during a %s lookup preserves its result", async state => {
+    const h = harness({ relaunch: true, holdBuild: true });
+    let clock = 0;
+    h.deps.admissionNow = () => clock;
+    let first = true;
+    h.deps.green = { read: async () => {
+      if (!first) return { state: "green" };
+      first = false;
+      clock += 12_800;
+      return { state, checks: ["audit"] };
+    } } as unknown as GreenReader;
+    h.service.stop(); h.service = new SelfUpdateService(h.deps); setSelfUpdateServiceForTests(h.service);
+    const request = { revision: tipSha, idempotencyKey: `paused-admission-${state}` };
+    const call = async () => (await deployPost(post("/runtime/deployments", request))).json();
+    // Advance the wall clock too. A separate absolute cutoff at the
+    // write fence would otherwise pass this test while closing the key.
+    const wall = Date.now();
+    const date = spyOn(Date, "now").mockImplementation(() => wall + clock);
+    try {
+      if (state !== "green") {
+        const answer = await call();
+        expect(answer).toMatchObject({ code: "deploy_not_green", green: { state, checks: ["audit"] },
+          outcome: "not-executed", nextAction: "retry-same-key", error: expect.stringMatching(/audit.*server pause/) });
+        expect(checkoutDeployments(h.deps.dir)).toEqual([]);
+      }
+      expect(await call()).toMatchObject({ state: "accepted" });
+      expect(checkoutDeployments(h.deps.dir)).toHaveLength(1);
+    } finally {
+      date.mockRestore();
       if (checkoutDeployments(h.deps.dir).length) await finishHeldBuild(h);
     }
   });

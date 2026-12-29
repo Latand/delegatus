@@ -185,6 +185,21 @@ export function useRuntimeSession(conversationId: string | null): RuntimeSession
 }
 
 /**
+ * One fact read from a conversation's hosted session, for a reader that draws
+ * nothing else of it. A streamed answer replaces the session record with every
+ * piece of text; this reader renders only when `read` answers something new.
+ */
+export function useRuntimeSessionFact<T extends string | number | boolean | null>(
+  conversationId: string | null,
+  read: (view: RuntimeSessionView | null, runtimeEnabled: boolean) => T,
+): T {
+  return useRuntimeSelector(
+    (state) => read(runtimeSessionView(state, conversationId, null), state.enabled),
+    read(null, false), Object.is, true, useSessionSubscription(conversationId),
+  );
+}
+
+/**
  * The runtime session hosting a given transcript artifact (its `artifactPath`),
  * or null. Used to resolve a Claude subagent's canonical ROOT host liveness: the
  * scanner leaves child `proc`/`pid` null because the root process writes the

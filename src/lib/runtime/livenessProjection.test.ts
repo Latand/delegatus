@@ -16,6 +16,7 @@ import { cardStatus } from "@/components/cardStatus";
 import { activityDot } from "@/components/utils";
 
 import { projectStructuredFileLiveness } from "./livenessProjection";
+import { newLivenessWitness, transcriptStamp } from "./livenessWitness";
 
 const NOW = Date.parse("2026-08-30T03:00:00.000Z");
 const LAST_WRITE = new Date(NOW - 5 * 60_000);
@@ -85,6 +86,7 @@ test("a CPU-flat structured host projects stalled while its verified process rem
   try {
     const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
     const file = structuredFile(registry, directory, { pid: 71, startIdentity: "71:1000" });
+    const witness = newLivenessWitness();
 
     await projectStructuredFileLiveness([file], registry, registry.readOnlySnapshot(), {
       now: () => NOW,
@@ -93,7 +95,7 @@ test("a CPU-flat structured host projects stalled while its verified process rem
       processIdentity: () => "71:1000",
       processCpuMs: () => 1_700,
       observeCpuProgress: () => ({ consumedMs: 200, observedMs: 100_000 }),
-    });
+    }, witness);
 
     expect(file).toMatchObject({
       activity: "stalled",
@@ -101,6 +103,8 @@ test("a CPU-flat structured host projects stalled while its verified process rem
       proc: "running",
       pid: 71,
     });
+    // It weighed CPU over time, so no stamp says whether it still stands.
+    expect(witness).toEqual({ settled: false, transcripts: [], processes: [[71, "71:1000"]] });
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
@@ -112,12 +116,14 @@ test("a structured pid that has exited never projects running", async () => {
     const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
     const file = structuredFile(registry, directory, { pid: 72, startIdentity: "72:1000" });
 
+    const witness = newLivenessWitness();
     await projectStructuredFileLiveness([file], registry, registry.readOnlySnapshot(), {
       now: () => NOW,
       pidAlive: () => false,
       processIdentity: () => null,
       processCpuMs: () => null,
-    });
+    }, witness);
+    expect(witness).toEqual({ settled: true, transcripts: [[file.path, transcriptStamp(file.path)!]], processes: [[72, null]] });
 
     expect(file).toMatchObject({ activity: "stalled", proc: "killed", pid: null });
     expect(turnIsRunning(file)).toBe(false);

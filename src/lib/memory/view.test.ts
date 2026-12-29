@@ -53,6 +53,16 @@ test("status explains every blocker and permits ready injection", () => {
   fs.writeFileSync(path.join(root, "viewer-release.json"), JSON.stringify({ endpoint: "http://127.0.0.1:9875" }));
   expect(memorySettingView("fixture-project", now).reasons).toEqual(["notOwner"]);
 });
+test("the installation's own memory pauses picking from the moment engine memory is off, and not before", () => {
+  const source = (row: object) => fs.writeFileSync(path.join(root, "memory-source.json"), JSON.stringify({ schemaVersion: 1, changedAt: now.toISOString(), ...row }));
+  for (const [row, paused] of [
+    [{ source: "delegatus", phase: "importing" }, false], [{ source: "delegatus", phase: "draining" }, true],
+    [{ source: "delegatus", phase: "active" }, true], [{ source: "engines", phase: "active" }, false],
+  ] as const) {
+    source(row);
+    expect(memorySettingView("fixture-project", now).reasons).toEqual(paused ? ["memorySource"] : []);
+  }
+});
 test("current month ledger counts decisions separately from confirmed turns, with no text", async () => {
   const index = memoryIndex();
   for (const event of ["decisions", "decisions", "prepared", "skipped", "failed", "noMatches", "noCandidates"] as const) index.recordInjectionActivity(event, now);

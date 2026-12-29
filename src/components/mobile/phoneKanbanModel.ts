@@ -1,3 +1,4 @@
+import { linkedWaiting } from "@/lib/tasks/boardStatus";
 import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { TaskStatus } from "@/lib/tasks/types";
@@ -34,11 +35,8 @@ import { mobileRowState, pipelineAsks, type MobileRowState } from "./mobileBoard
  * i18n-free: it answers with facts, and `MobileKanban` says them.
  */
 
-/** How many Done cards show before «Show 20 more» (§3.2). */
-export const DONE_WINDOW = 20;
-
-/** The column a first visit opens on: where the work is (§2.4). */
-export const DEFAULT_COLUMN: TaskStatus = "assigned";
+import { DONE_WINDOW } from "./phoneKanbanDefaults";
+export { DEFAULT_COLUMN, DONE_WINDOW } from "./phoneKanbanDefaults";
 
 export type PhoneCardKind = "task" | "pipeline" | "conversation" | "flow";
 
@@ -81,6 +79,12 @@ export interface PhoneCard {
   firstAgent: FileEntry | null;
 }
 
+/** Ordering, presence and counts only need identity. Resolve the display
+    details once, when this row reaches the drawn slice or an open sheet. */
+export interface PhoneRow extends Pick<PhoneCard, "key" | "kind" | "card"> {
+  resolve(): PhoneCard;
+}
+
 export interface PhoneColumn {
   status: TaskStatus;
   /** The desktop column's count: every task it draws. A project's board draws
@@ -92,11 +96,11 @@ export interface PhoneColumn {
   /** Items that need the operator; they are the column's first `needsYou` items. */
   needsYou: number;
   /** Everything that needs the operator, in attention order. */
-  pinned: PhoneCard[];
+  pinned: PhoneRow[];
   /** The column's other task cards, in the desktop's order; Done windowed. */
-  cards: PhoneCard[];
+  cards: PhoneRow[];
   /** Inbox only: Not on a task, after the pin. */
-  unlinked: PhoneCard[];
+  unlinked: PhoneRow[];
   /** Done cards past the window. */
   more: number;
 }
@@ -172,7 +176,7 @@ function cardNeeds(card: KanbanCard, closing: ReadonlySet<string>): boolean {
   const motionReason = typeof card.motion.reason === "object" ? card.motion.reason : null;
   /* A stuck delivery or a failed launch is named on the card and pins nothing:
      the ⚠ counts what waits on the operator, as «Needs you» does. */
-  return live.some(needOwesAnswer) || prototypeWaits(card) || (card.motion.key === "needs-you"
+  return (card.task && linkedWaiting(card.task, card.status) === "operator") || live.some(needOwesAnswer) || prototypeWaits(card) || (card.motion.key === "needs-you"
     && (motionReason?.kind === "operator" || (card.stepSummary?.needsYou ?? 0) > 0));
 }
 
@@ -252,6 +256,10 @@ export function buildPhoneKanban({ model, attention = [], doneShown = DONE_WINDO
     if (kind === "pipeline" && card.pipelines.length > 0 && card.pipelines.every((summary) => closing.has(summary.pipeline.id))) return [];
     return [{ card, kind }];
   });
+  function row(card: KanbanCard, kind: PhoneCardKind): PhoneRow {
+    let details: PhoneCard | undefined;
+    return { key: card.id, kind, card, resolve: () => details ??= phoneCard(card, kind, rank, now, closing) };
+  }
   const columns = Object.fromEntries(KANBAN_STATUSES.map((status) => {
     const column = model.columns[status];
     /* The desktop's order is the tie-break inside the pin: a need the queue
@@ -264,7 +272,7 @@ export function buildPhoneKanban({ model, attention = [], doneShown = DONE_WINDO
       .filter((entry) => cardNeeds(entry.card, closing))
       .map((entry) => ({ ...entry, at: askRank(entry.card, rank, closing) }))
       .sort((a, b) => a.at - b.at || a.order - b.order)
-      .map((entry) => phoneCard(entry.card, entry.kind, rank, now, closing));
+      .map((entry) => row(entry.card, entry.kind));
     const rest = column.shown.filter((card) => !cardNeeds(card, closing));
     const windowed = status === "done" ? rest.slice(0, Math.max(0, doneShown)) : rest;
     const loose = status === "inbox" ? unlinked.filter((entry) => !cardNeeds(entry.card, closing)) : [];
@@ -275,8 +283,8 @@ export function buildPhoneKanban({ model, attention = [], doneShown = DONE_WINDO
       working: column.working + looseWorking,
       needsYou: pinned.length,
       pinned,
-      cards: windowed.map((card) => phoneCard(card, "task", rank, now, closing)),
-      unlinked: loose.map((entry) => phoneCard(entry.card, entry.kind, rank, now, closing)),
+      cards: windowed.map((card) => row(card, "task")),
+      unlinked: loose.map((entry) => row(entry.card, entry.kind)),
       more: rest.length - windowed.length,
     } satisfies PhoneColumn];
   })) as Record<TaskStatus, PhoneColumn>;

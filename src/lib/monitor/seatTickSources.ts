@@ -1,8 +1,12 @@
+import { openTaskWaits, PR_TITLE_LIMIT as PULL_REQUEST_TITLE_LIMIT, type ListLane } from "@/lib/pipelines/archiveList";
 import { checkCapacity } from "./capacityGovernor";
 import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, reconcileOperatorLaunchAgenda } from "./seatAgenda";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { captureSeatWakeResponseStart, observeSeatWakeResponse, type SeatWakeResponse, type WakeResponseEvidence, type WakeResponseStart } from "./seatWakeResponse";
 import { seatTickInstructionLines, seatTickInstructionReview } from "./seatTickInstructions";
+import type { SeatOrderPorts } from "./seatTickOrders";
+import { readOrdersInForce } from "@/lib/decisions/orderReads";
+import { compactionMark } from "@/lib/orchestrator/compactionScan";
 import { issueDeliverySeatSignals } from "@/lib/forge/issueDelivery";
 import { sendFailureSignals } from "@/lib/runtime/sendFailureNotice";
 import { createInterface } from "node:readline";
@@ -39,6 +43,7 @@ import { maintenanceRunIsLive, type MaintenanceRun } from "@/lib/boardMaintenanc
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { quotaWindowExpired } from "@/lib/accounts/migration/quotaPolicy";
 import { liveFreshObservation } from "@/lib/accounts/accountProjection";
 import { pauseReminderDue } from "@/lib/pipelines/pauseReminder";
 import { finishedLaneWorkDismissed, laneStoppedSinceMs } from "@/lib/pipelines/laneMovement";
@@ -90,7 +95,7 @@ import type { ExecPort } from "@/lib/workflows/provision";
 import { projectTaskPipelineIds } from "@/lib/pipelines/taskBinding";
 import { PIPELINE_MERGE_LIVE_STATES, type Pipeline, type PipelineStageAttempt } from "@/lib/pipelines/types";
 import { forgeCacheView } from "@/lib/forge/cache";
-import { canonicalRepository, lanePullRequest, pipelineWorkLinks } from "@/lib/forge/resolve";
+import { canonicalRepository, indexMergeHolds, lanePullRequest, pipelineWorkLinks } from "@/lib/forge/resolve";
 import type { ForgeCacheView } from "@/lib/forge/workLinks";
 import { runtimeHostClient, type RuntimeHostClient } from "@/lib/runtime/client";
 import type { RuntimeReceiptStatus, ViewerDeploymentStatus } from "@/lib/runtime/contracts";
@@ -185,8 +190,6 @@ const PULL_REQUEST_ENRICHMENT_BUDGET_MS = 5_000;
 const LOCAL_FINISHED_LANE_LIMIT = 60;
 const LOCAL_GIT_BATCH_SIZE = 8;
 const LOCAL_GIT_TIMEOUT_MS = 250;
-/** Bounded pull request title carried into a wake item. */
-const PULL_REQUEST_TITLE_LIMIT = 120;
 /** Liveness rows one project's check asks for. */
 const LIVENESS_LIMIT = 60;
 /** Bounded child title carried into a wake item. */
@@ -553,7 +556,7 @@ function overdueTaskInputs(sources: SeatTickSources, project: string, now: numbe
   });
 }
 
-export interface SeatTickSources {
+export interface SeatTickSources extends SeatOrderPorts {
   wakeResponse?: (row: SeatWakeResponse, project?: string) => Promise<WakeResponseEvidence>;
   wakeResponseStart?: (conversationId: string) => Promise<WakeResponseStart | undefined>;
   prepareRead?: () => Promise<void>;
@@ -571,7 +574,8 @@ export interface SeatTickSources {
   recoverQuota?: (project: string, rotate: Parameters<typeof recoverSeatQuotaFromTick>[1],
     reportRotationWait: NonNullable<Parameters<typeof recoverSeatQuotaFromTick>[2]>,
     ports?: Parameters<typeof recoverSeatQuotaFromTick>[3],
-    reconcilePendingRotation?: Parameters<typeof recoverSeatQuotaFromTick>[4]) => Promise<boolean>;
+    reconcilePendingRotation?: Parameters<typeof recoverSeatQuotaFromTick>[4],
+    reportWakes?: Parameters<typeof recoverSeatQuotaFromTick>[5]) => Promise<boolean>;
   /** Start a fresh host for a designated seat whose host is gone, without a
       model turn. Absent: the check records the loss and revives nothing. */
   reviveSeatHost?: import("./seatHostRecovery").SeatHostRevival;
@@ -599,8 +603,8 @@ export interface SeatTickSources {
       so it is read only once a check has decided it would pay for a `gh`
       subprocess anyway — and it has to be read at all because the obligation a
       finished lane leaves behind outlives the lane's three days of residence. */
-  archivedPipelines: () => readonly Pipeline[];
-  archivedPipelinesAsync?: () => Promise<readonly Pipeline[]>;
+  archivedPipelines: () => readonly ListLane[];
+  archivedPipelinesAsync?: () => Promise<readonly ListLane[]>;
   tasks: () => readonly BoardTask[];
   overdueTasks?: (project: string, now: number, shown: readonly string[], cursor: OverdueTaskCursor | null, known: readonly string[]) => readonly OverdueBoardTask[];
   registry: () => ReturnType<typeof agentRegistry>;
@@ -867,6 +871,11 @@ export function defaultSeatTickSources(): SeatTickSources {
       const { runSeatSourceInWorker } = await import("@/lib/scanner/filesResponseWorker");
       await runSeatSourceInWorker({ type: "seat-rule-reports", project, at });
     })),
+    operatorOrders: project => readOrdersInForce(project),
+    seatCompaction: (conversationId) => {
+      const generation = agentRegistry().conversation(conversationId as never)?.generations.at(-1);
+      return generation ? compactionMark(generation.path) : null;
+    },
     seatContextUsage: (conversationId) => readSeatContextUsage(agentRegistry().conversation(conversationId as never)),
     seatTurnOutcome: async (conversationId) => {
       const conversation = agentRegistry().conversation(conversationId as never);
@@ -1088,12 +1097,12 @@ function isOpen(pipeline: Pipeline): boolean {
  * discarded draft never ran, so nothing it names was ever published and there
  * is nothing for it to have left behind.
  */
-function isFinished(pipeline: Pipeline): boolean {
+function isFinished(pipeline: ListLane): boolean {
   return !pipeline.hiddenAt && (!!pipeline.closedAt || pipeline.state === "completed" || pipeline.state === "closed");
 }
 
-function showsLocalFinishedWork(pipeline: Pipeline): boolean {
-  return isFinished(pipeline) && pipeline.state !== "closed" && !finishedLaneWorkDismissed(pipeline);
+function showsLocalFinishedWork(pipeline: ListLane): boolean {
+  return isFinished(pipeline) && pipeline.state !== "closed" && !("archiveFacts" in pipeline ? pipeline.archiveFacts.dismissed : finishedLaneWorkDismissed(pipeline));
 }
 
 /** The projection `evidence.ts` correlates on, built in-process rather than
@@ -1213,8 +1222,8 @@ function laneMovedAt(pipeline: Pipeline): string | null {
  */
 /** How many other open pipelines a finished marked lane's task waits on
     (#2187 §5.3), the most over its tasks; absent when none waits. */
-export function taskWaitField(pipeline: Pipeline): { taskWaits?: number } {
-  const open = Math.max(0, ...(pipeline.taskFinishWaits ?? []).map((wait) => wait.open.length));
+export function taskWaitField(pipeline: ListLane): { taskWaits?: number } {
+  const open = "archiveFacts" in pipeline ? pipeline.archiveFacts.taskWaits : openTaskWaits(pipeline);
   return open > 0 ? { taskWaits: open } : {};
 }
 
@@ -1421,7 +1430,7 @@ function pauseInputs(pipelines: readonly Pipeline[], seat: SeatTickSeatInput | n
         }
         const observation = observations.get(condition.engine)?.find(row => row.engine === condition.engine && row.accountId === condition.accountId);
         const window = observation?.limits?.[condition.window];
-        pauseConditionMet = liveFreshObservation(observation, now) && !!window
+        pauseConditionMet = !!observation && liveFreshObservation(observation, now) && !!window && !quotaWindowExpired(window, now, Date.parse(observation.observedAt))
           && Number.isFinite(window.usedPercent) && window.usedPercent >= 0 && window.usedPercent < condition.belowPercent;
       }
       return [pipeline.id, { pausedBy: by, pausedAt: pipeline.pausedAt ?? pipeline.createdAt,
@@ -1947,7 +1956,7 @@ export function repoDirForProject(
       nothing because the hot store happens to be empty is the same silence
       read off a different shelf (#1289). Never read here on its own: the
       caller pays for the archive when it has already decided to. */
-  archived: readonly Pipeline[] = [],
+  archived: readonly ListLane[] = [],
 ): string | null {
   const canonicalProject = seatProjectResolver();
   const canonical = canonicalProject(project);
@@ -2169,7 +2178,7 @@ const execFileAsync = promisify(execFile);
 /** Internal output and comparison lanes owe no main-branch delivery. Legacy
  * local code lanes still work without a forge or a delivery remote. A linked
  * PR is an explicit delivery even when the lane otherwise stays internal. */
-function localLaneDelivery(pipeline: Pipeline, cache: ForgeCacheView): "none" | "merged" | "pending" {
+function localLaneDelivery(pipeline: ListLane, cache: ForgeCacheView): "none" | "merged" | "pending" {
   if (pipeline.delivery?.disposition === "comparison") return "none";
   if (pipeline.merge?.state === "merged") return "merged";
   // Only the explicitly recorded delivery PR proves the lane's delivery.
@@ -2215,7 +2224,7 @@ export async function localLaneContentMissing(base: string, sha: string, ref: st
  * forge account, remote, or `gh` response. The lane row and its accepted SHA
  * identify the exact work; the signal version includes that SHA so a later
  * accepted revision is a new item. */
-async function localFinishedLaneSignals(project: string, pipelines: readonly Pipeline[], cursor: string | null): Promise<{ signals: SeatTickSignalInput[]; cursor: string | null }> {
+async function localFinishedLaneSignals(project: string, pipelines: readonly ListLane[], cursor: string | null): Promise<{ signals: SeatTickSignalInput[]; cursor: string | null }> {
   const canonicalProject = seatProjectResolver();
   const cache = forgeCacheView();
   const finished = [...new Map(pipelines
@@ -2223,7 +2232,7 @@ async function localFinishedLaneSignals(project: string, pipelines: readonly Pip
       && !(pipeline.merge && (PIPELINE_MERGE_LIVE_STATES.has(pipeline.merge.state) || pipeline.merge.state === "refreshing")))
     .map((pipeline) => [pipeline.id, pipeline] as const)).values()]
     .sort((left, right) => {
-      const stamp = (pipeline: Pipeline) => {
+      const stamp = (pipeline: ListLane) => {
         const value = Date.parse(pipeline.closedAt ?? pipeline.createdAt);
         return Number.isFinite(value) ? value : 0;
       };
@@ -2395,7 +2404,7 @@ async function unmergedPullRequests(context: {
     return { pullRequests: [], localPending: [], observed: false, unavailable: standing.gap as SeatTickPullRequestGap, gap: standing };
   }
 
-  let archived: readonly Pipeline[];
+  let archived: readonly ListLane[];
   try {
     archived = await (context.sources.archivedPipelinesAsync ?? context.sources.archivedPipelines)();
   } catch {
@@ -2404,11 +2413,13 @@ async function unmergedPullRequests(context: {
     return failed("lanes-unreadable");
   }
   canonicalProject = seatProjectResolver();
-  const projectLanes = [...context.sources.pipelines(), ...archived]
-    .filter((pipeline) => canonicalProject(pipeline.project) === context.project && !pipeline.hiddenAt);
+  const allLanes = [...context.sources.pipelines(), ...archived]
+    .filter((pipeline) => canonicalProject(pipeline.project) === context.project);
+  const heldBy = indexMergeHolds(allLanes);
+  const projectLanes = allLanes.filter(pipeline => !pipeline.hiddenAt);
   const finished = projectLanes.filter(isFinished);
   if (finished.length === 0) return unasked;
-  const localScan = await localFinishedLaneSignals(context.project, projectLanes, localScanCursor);
+  const localScan = await localFinishedLaneSignals(context.project, projectLanes.filter(lane => !heldBy(lane)), localScanCursor);
   const localPending = localScan.signals;
   localScanCursor = localScan.cursor;
   const cwd = repoDirForProject(context.project, context.sources, archived);
@@ -2443,7 +2454,7 @@ async function unmergedPullRequests(context: {
   if (!result.ok) return failed(result.unavailable, localPending);
   const open = result.pullRequests;
   canonicalProject = seatProjectResolver();
-  const byBranch = new Map<string, Pipeline[]>();
+  const byBranch = new Map<string, ListLane[]>();
   for (const pipeline of projectLanes) {
     const delivery = pipeline.delivery?.target;
     const heads = [pipeline.branch];
@@ -2460,7 +2471,7 @@ async function unmergedPullRequests(context: {
   const found: SeatTickPullRequestInput[] = [];
   for (const pullRequest of open) {
     const lanes = byBranch.get(pullRequest.headRefName) ?? [];
-    const named = (lane: Pipeline) => (lane.delivery?.target.pr === pullRequest.number
+    const named = (lane: ListLane) => (lane.delivery?.target.pr === pullRequest.number
       && canonicalProject(lane.delivery.target.repository) === context.project)
       || lane.runs.some((run) => run.attempts.some((attempt) => attempt.report?.provenance?.pullRequest?.number === pullRequest.number));
     const openedAt = Date.parse(pullRequest.createdAt);
@@ -2472,7 +2483,7 @@ async function unmergedPullRequests(context: {
       return Number.isFinite(bornAt) && openedAt >= bornAt;
     });
     const lane = lanes.find(named) ?? owner;
-    if (!lane || !isFinished(lane)) continue;
+    if (!lane || !isFinished(lane) || heldBy(lane)) continue;
     /* #2187 §4.6: a pull request the merge runner is working on is the
        runner's, not the seat's; one it stopped on comes back with its reason. */
     if (lane.merge && (PIPELINE_MERGE_LIVE_STATES.has(lane.merge.state) || lane.merge.state === "refreshing")) continue;
@@ -2480,9 +2491,9 @@ async function unmergedPullRequests(context: {
       number: pullRequest.number,
       title: redactBounded(pullRequest.title, PULL_REQUEST_TITLE_LIMIT),
       pipelineId: lane.id,
-      pipelineTitle: redactBounded(lane.task.split("\n")[0] ?? "", PULL_REQUEST_TITLE_LIMIT),
+      pipelineTitle: "archiveFacts" in lane ? lane.archiveFacts.seatTitle : redactBounded(lane.task.split("\n")[0] ?? "", PULL_REQUEST_TITLE_LIMIT),
       updatedAt: pullRequest.updatedAt,
-      ...(pipelineCompletedUnreviewed(lane) ? { lastFixUnreviewed: true as const } : {}),
+      ...(("archiveFacts" in lane ? lane.archiveFacts.unreviewed : pipelineCompletedUnreviewed(lane)) ? { lastFixUnreviewed: true as const } : {}),
       ...(lane.merge?.state === "blocked" && lane.merge.reason ? { mergeBlocked: redactBounded(lane.merge.reason, PULL_REQUEST_TITLE_LIMIT) } : {}),
       ...taskWaitField(lane),
     });
@@ -3501,21 +3512,23 @@ export async function refreshSeatTickEvidence(input: SeatTickCheckInput, sources
   let fresh = await refreshSeatTickInputCooperatively(input, sources);
   const key = await pullRequestEvidenceKey(fresh, sources);
   fresh = await refreshSeatTickInputCooperatively(fresh, sources);
-  const currentlyOwned = (ids: ReadonlySet<string>) => {
+  const currentlyOwned = async (ids: ReadonlySet<string>) => {
+    const archived = await (sources.archivedPipelinesAsync ?? sources.archivedPipelines)();
     const canonicalProject = seatProjectResolver();
     const cache = forgeCacheView();
-    const currentLanes = [...sources.archivedPipelines(), ...sources.pipelines()]
-      .filter(lane => ids.has(lane.id) && canonicalProject(lane.project) === fresh.project);
-    return new Map(currentLanes.map(lane => {
-      const delivery = lane.hiddenAt ? "none"
+    const currentLanes = [...archived, ...sources.pipelines()]
+      .filter(lane => (ids.has(lane.id) || lane.mergeHeldBy) && canonicalProject(lane.project) === fresh.project);
+    const heldBy = indexMergeHolds(currentLanes);
+    return new Map(currentLanes.filter(lane => ids.has(lane.id)).map(lane => {
+      const delivery = heldBy(lane) ? "owned" : lane.hiddenAt ? "none"
         : lane.merge && (PIPELINE_MERGE_LIVE_STATES.has(lane.merge.state) || lane.merge.state === "refreshing")
           ? "owned" : localLaneDelivery(lane, cache);
       return [lane.id, { delivery, local: delivery === "pending" && showsLocalFinishedWork(lane) }] as const;
     }));
   };
-  const excludeCurrentlyOwned = (value: SeatTickCheckInput): SeatTickCheckInput => {
+  const excludeCurrentlyOwned = async (value: SeatTickCheckInput): Promise<SeatTickCheckInput> => {
     if (!value.pullRequests.length && !value.signals.some(signal => signal.id.startsWith("local-unmerged-lane:"))) return value;
-    const owners = currentlyOwned(new Set([...value.pullRequests.map(pr => pr.pipelineId), ...value.signals
+    const owners = await currentlyOwned(new Set([...value.pullRequests.map(pr => pr.pipelineId), ...value.signals
       .filter(signal => signal.id.startsWith("local-unmerged-lane:"))
       .map(signal => signal.id.slice("local-unmerged-lane:".length))]));
     return {
@@ -3711,13 +3724,6 @@ async function gatherSeatTickInputWork(
   try { endedMaintenance = sources.maintenanceRuns?.(canonical) ?? []; }
   catch { /* The maintenance controller journals its own store failure; unrelated seat work still wakes. */ }
   const settledMaintenance = endedMaintenance.filter(run => !maintenanceRunIsLive(run) && run.endedAt && now - Date.parse(run.endedAt) <= policy.backlogAfterMs && !(state.announcedMaintenance ?? []).includes(run.runId)).slice(catchUp ? 0 : -3);
-  const releaseAlerts: NonNullable<SeatTickCheckInput["releaseAlerts"]> = [];
-  try {
-    const release = readReleaseProject(canonical);
-    for (const run of release.history) if (now - run.at <= policy.backlogAfterMs) releaseAlerts.push({ kind: "release-settled", id: `release-settled:${run.key}:${run.at}`, label: `Release ${run.outcome}; task ${run.taskId}, lane ${run.pipelineId}. Read its stage summaries for any product defect seen in the README pictures.` });
-    if (settings.release?.enabled && release.blocked && now - release.blocked.since >= 24 * 3_600_000) releaseAlerts.push({ kind: "release-blocked", id: `release-blocked:${release.blocked.episode}`, label: `A due release has waited 24 hours: ${release.observation?.reason ?? "unreadable blocker"}. Read seat_tick_settings release status.` });
-  } catch { /* The release controller journals store failures; other seat work still wakes. */ }
-
 
   /* An unreadable board costs this check its routed asks, never the check:
      the waits stay routed and the next check reads them again. Routed asks are
@@ -3797,6 +3803,33 @@ async function gatherSeatTickInputWork(
   let scratch: ReturnType<typeof attemptTempSweepStatus> = null;
   try { scratch = sources.attemptTempSweep?.() ?? null; } catch { /* The other observations still go in the wake. */ }
   const machine = seatTickMachineLine(memory, sweep, scratch);
+  const persisted = state.accounting ? guardedSeatTickPort(new SeatTickAccounting(state.accounting.filename, canonical), "accounting.sources").readState() : undefined;
+  const releaseAlerts: NonNullable<SeatTickCheckInput["releaseAlerts"]> = [];
+  try {
+    const release = readReleaseProject(canonical);
+    const retained = new Set<string>();
+    const shown = new Set(state.itemsShown);
+    // Previous releases used the ordinary signal digest. A first rotation
+    // can already have filtered it from this tick's view of the stored row.
+    const prior = persisted?.itemsShown ?? state.itemsShown;
+    const digest = (value: unknown) => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
+    for (const run of release.history) {
+      const id = `release-settled:${run.key}:${run.at}`;
+      const label = `Release ${run.outcome}; task ${run.taskId}, lane ${run.pipelineId}. Read its stage summaries for any product defect seen in the README pictures.`;
+      retained.add(id);
+      if (!shown.has(id) && prior?.length) {
+        const legacy = `${digest(["signal", id])}@${digest([label, null])}`;
+        if (prior.includes(legacy)) {
+          shown.delete(legacy);
+          shown.add(id);
+        }
+      }
+      if (now - run.at <= policy.backlogAfterMs) releaseAlerts.push({ kind: "release-settled", id, label });
+    }
+    if (shown.size) state = { ...state, itemsShown: [...shown].filter(item => !item.startsWith("release-settled:") || retained.has(item)) };
+    if (settings.release?.enabled && release.blocked && now - release.blocked.since >= 24 * 3_600_000) releaseAlerts.push({ kind: "release-blocked", id: `release-blocked:${release.blocked.episode}`, label: `A due release has waited 24 hours: ${release.observation?.reason ?? "unreadable blocker"}. Read seat_tick_settings release status.` });
+  } catch { /* The release controller journals store failures; other seat work still wakes. */ }
+
   const gathered: SeatTickCheckInput = {
     project: canonical,
     now,
@@ -3837,7 +3870,7 @@ async function gatherSeatTickInputWork(
        is what attempted the read, so the gather is what records what became of
        it, and the decision reads that row to know whether this is the outage
        worth putting on the board. */
-    state: { ...state, announcedLanes, eventsThrough: cursor, pullRequestGap, localFinishedLaneCursor: localScanCursor, childrenGap, harvestedChildren, accounting: state.accounting ? guardedSeatTickPort(new SeatTickAccounting(state.accounting.filename, canonical), "accounting.sources").readState().accounting : undefined },
+    state: { ...state, announcedLanes, eventsThrough: cursor, pullRequestGap, localFinishedLaneCursor: localScanCursor, childrenGap, harvestedChildren, accounting: persisted?.accounting },
     policy,
     settings,
     ...await (async () => {

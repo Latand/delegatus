@@ -2,7 +2,7 @@ import "./frameSession";
 
 import { createRoot } from "react-dom/client";
 
-import { predictedRules } from "@/components/roleMemory/LearnedRules";
+import { pressedView, rolePanelAnswer } from "@/components/roleMemory/rolePanel.fixture";
 import { Viewer } from "@/components/Viewer";
 import { reportCardRefs } from "@/lib/bridge/reportCardRefs";
 import { setLocale, translate, type MessageKey } from "@/lib/i18n";
@@ -450,11 +450,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       if (action === "revert-pass") {
         rules = { ...rules, curation: rules.curation && { ...rules.curation, passes: rules.curation.passes.map((pass) => (pass.id === ruleId ? { ...pass, revertedAt: new Date().toISOString() } : pass)) } };
       } else if ((action === "delete" || action === "restore" || action === "revert") && typeof ruleId === "string") {
-        rules = predictedRules(rules, action, ruleId);
+        rules = pressedView(rules, action, ruleId, new Date().toISOString());
       }
-      return json(rules);
+      return json({ rule: { id: ruleId } });
     }
-    return json(url.searchParams.get("project") === PROJECT ? rules : { project: url.searchParams.get("project"), enabled: true, scopes: [] });
+    return rolePanelAnswer(url.searchParams.get("project") === PROJECT ? rules : { project: url.searchParams.get("project") ?? "", enabled: true, scopes: [] }, url.href);
   }
   if (path === "/api/tts/backend") return json({ error: "no speech in the demo" }, 503);
   if (path === "/api/transcribe/token") return json({ error: "no speech in the demo" }, 503);
@@ -902,6 +902,8 @@ async function navigateView(view: string) {
       const rulesWindow = await openRules(PROJECT_LEVEL, null);
       rulesWindow.querySelector<HTMLDetailsElement>("details[data-curation-history]")!.open = true;
       await press(() => rulesWindow.querySelector<HTMLElement>('[data-rules-history="project"][aria-expanded="false"]'));
+      /* What left the level is read once its list is opened. */
+      await waitFor(() => rulesWindow.querySelector("[data-left-rule]"));
       headToTop(rulesWindow.querySelector('[data-rules-section="project"]')!, 6);
     }
     /* The phone has no limit history; its frame shows the cards instead. */
@@ -915,17 +917,21 @@ async function navigateView(view: string) {
   /* The rail's visibility is kept in the frame's storage and outlives a view,
      so each view sets it: the accounts and the overview live in it. */
   const wantRail = view === "accounts" || view === "overview" || view === "history";
-  if (wantRail && byLabel(label("rail.show"))) await press(() => byLabel(label("rail.show")), 5);
-  if (!wantRail && view !== "orchestrator" && view !== "board" && byLabel(label("rail.hide"))) await press(() => byLabel(label("rail.hide")), 5);
+  if (wantRail && byLabel(label("nav.restore"))) {
+    await press(() => byLabel(label("nav.restore")), 5);
+    /* The sidebar takes the focus when it comes back; a picture needs no ring on it. */
+    (await waitFor(() => document.querySelector<HTMLElement>("[data-rail-hide]:focus"), 10).catch(() => null))?.blur();
+  }
+  if (!wantRail && view !== "orchestrator" && view !== "board" && byLabel(label("nav.hide"))) await press(() => byLabel(label("nav.hide")), 5);
   if (view === "overview") {
-    await press(() => document.querySelector<HTMLElement>(`nav[aria-label="${CSS.escape(label("rail.projects"))}"] button`));
+    await press(() => document.querySelector<HTMLElement>("[data-rail-overview]"));
     return;
   }
   if (view === "orchestrator" || view === "board" || view === "autonomy" || view === "decisions") {
     /* The hero's two faces: the orchestrator docked on top with its report
        log, or docked at the side of the board. Both without the project rail. */
     goBoard();
-    if (byLabel(label("rail.hide"))) await press(() => byLabel(label("rail.hide")), 5);
+    if (byLabel(label("nav.hide"))) await press(() => byLabel(label("nav.hide")), 5);
     if (byLabel(label("orchPanel.seatExpand"))) await press(() => byLabel(label("orchPanel.seatExpand")), 5);
     const want = view === "orchestrator" ? "top" : "side";
     await waitFor(() => document.querySelector<HTMLElement>("[data-seat-placement]"), 20);
@@ -953,6 +959,8 @@ async function navigateView(view: string) {
     const rulesWindow = await openRules(PROJECT_LEVEL, null);
     rulesWindow.querySelector<HTMLDetailsElement>("details[data-curation-history]")!.open = true;
     await press(() => rulesWindow.querySelector<HTMLElement>('[data-rules-history="project"][aria-expanded="false"]'));
+    /* What left the level is read once its list is opened. */
+    await waitFor(() => rulesWindow.querySelector("[data-left-rule]"));
     return;
   }
   if (view === "spend") {
@@ -971,12 +979,12 @@ async function navigateView(view: string) {
     return;
   }
   if (view === "history") {
-    const name = label("burndown.openAria", { engine: "Claude" });
-    await press(() => byLabel(name));
-    /* The chart names its account ("Claude · Main"), which the footer's opener does not. */
+    /* The chart opens from the account's card, behind its line in the system block. */
+    await press(() => document.querySelector<HTMLElement>("[data-engine-limits='claude'] [data-account-open]"));
+    await press(() => document.querySelector<HTMLElement>("[data-account-open-chart]"));
     const chart = await waitFor(() => document.querySelector<HTMLElement>('[role="dialog"][data-burndown-dialog]'));
     await waitFor(() => chart.querySelector("svg path"));
-    const rail = document.querySelector<HTMLElement>(`nav[aria-label="${CSS.escape(label("rail.projects"))}"]`);
+    const rail = document.querySelector<HTMLElement>("[data-project-rail]");
     if (rail) {
       document.documentElement.style.setProperty("--demo-rail-right", `${Math.round(rail.getBoundingClientRect().right)}px`);
       chart.dataset.demoChart = "";
@@ -995,21 +1003,20 @@ async function navigateView(view: string) {
   if (view === "conversation") {
     location.hash = `#c=${encodeURIComponent(`conversation_${step >= 3 ? "refunds-builder" : "webhook-retries"}`)}`;
     /* The link opens the conversation in the agent window. */
-    await waitFor(() => document.querySelector("[data-agent-window] [data-kanban-reader]"));
-    /* Unfold the builder's tool calls, so the edit reads as a diff and the test run shows its output. */
-    await waitFor(() => document.querySelector("[data-tool-row]"));
-    for (const details of document.querySelectorAll<HTMLDetailsElement>("details:not([open])")) {
-      if (details.querySelector("[data-tool-row]")) details.open = true;
-    }
+    /* Unfold the builder's steps, then its last two calls, so the edit reads as a diff and the test run shows its output. */
+    const reader = await waitFor(() => document.querySelector<HTMLElement>("[data-agent-window] [data-kanban-reader]:has([data-block-line], [data-tool-row])"));
+    for (const steps of reader.querySelectorAll<HTMLElement>('[data-block-line][aria-expanded="false"]')) steps.click();
+    await waitFor(() => reader.querySelector("[data-tool-row]"));
+    for (const call of [...reader.querySelectorAll<HTMLElement>("[data-tool-row] .tl-line")].slice(-2)) if (call.ariaExpanded === "false") call.click();
     return;
   }
   if (view === "accounts") {
-    await press(() => byLabel(label("accounts.triggerAria", { engine: "Claude" })));
+    await press(() => document.querySelector<HTMLElement>("[data-engine-limits='claude'] [data-account-open]"));
     /* The accounts popover floats over the middle of the board and would cut
        its cards mid-word; here it takes the board's whole place beside the
        rail, whose limits it details. */
     const panel = await waitFor(() => document.querySelector<HTMLElement>(`[role="dialog"][aria-label="${CSS.escape(label("accounts.titleFor", { engine: "Claude" }))}"]`), 20);
-    const rail = document.querySelector<HTMLElement>(`nav[aria-label="${CSS.escape(label("rail.projects"))}"]`);
+    const rail = document.querySelector<HTMLElement>("[data-project-rail]");
     if (panel && rail) {
       document.documentElement.style.setProperty("--demo-rail-right", `${Math.round(rail.getBoundingClientRect().right)}px`);
       panel.dataset.demoDocked = "";

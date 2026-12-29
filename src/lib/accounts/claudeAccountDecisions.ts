@@ -30,8 +30,9 @@ export type ClaudeAccountWork =
   /* A pipeline stage attempt. A new attempt that is cut again is a new episode. */
   | { kind: "stage"; project: string; pipelineId: string; stageId: string; attempt: number; title: string }
   /* The project's orchestrator seat; `episode` is the quota obligation or the
-     authentication incident that stopped it. */
-  | { kind: "seat"; project: string; seatEpoch: number; conversationId: string; episode: string }
+     authentication incident that stopped it, and `refusedAt` (Unix ms) the
+     quota refusal that opened it. */
+  | { kind: "seat"; project: string; seatEpoch: number; conversationId: string; episode: string; refusedAt?: number }
   /* A launch that named a Claude account which could not start. It never ran,
      so the answer goes back to whoever asked for it. */
   | { kind: "launch"; project: string; requesterConversationId: string | null; title: string };
@@ -86,7 +87,7 @@ const isWork = (value: unknown): value is ClaudeAccountWork => {
   if (work.kind === "stage") return typeof work.pipelineId === "string" && typeof work.stageId === "string"
     && Number.isSafeInteger(work.attempt) && typeof work.title === "string";
   if (work.kind === "seat") return Number.isSafeInteger(work.seatEpoch) && typeof work.conversationId === "string"
-    && typeof work.episode === "string";
+    && typeof work.episode === "string" && (work.refusedAt === undefined || Number.isFinite(work.refusedAt));
   if (work.kind === "launch") return (work.requesterConversationId === null || typeof work.requesterConversationId === "string")
     && typeof work.title === "string";
   return false;
@@ -219,6 +220,36 @@ export function closeClaudeAccountDecisions(match: (work: ClaudeAccountWork) => 
       return closed;
     });
   } catch { return 0; }
+}
+
+type SeatWork = Extract<ClaudeAccountWork, { kind: "seat" }>;
+/** A seat's quota episode lasts until its account answers, also after the
+    operator answered the form. */
+const seatLimit = (row: ClaudeAccountDecisionRow): SeatWork | null =>
+  row.work.kind === "seat" && row.problem === "limit" && row.state !== "closed" ? row.work : null;
+
+/** The quota episode this seat already asked about on this account. */
+export function claudeSeatLimitEpisode(conversationId: string, accountId: string): SeatWork | null {
+  try {
+    return readFile().rows.filter(row => row.accountId === accountId).map(seatLimit)
+      .findLast(work => work?.conversationId === conversationId) ?? null;
+  } catch { return null; }
+}
+
+/** Closes the project's seat quota episodes that `ended` names. Runs on every
+    seat check, so it takes the file's lock only when one ends. */
+export function endClaudeSeatLimitEpisodes(projects: readonly string[], ended: (work: SeatWork, accountId: string, refusedAt: number) => boolean,
+  reason: string, now = Date.now()): void {
+  const over = (row: ClaudeAccountDecisionRow) => {
+    const work = seatLimit(row);
+    return !!work && projects.includes(work.project) && ended(work, row.accountId, work.refusedAt ?? Date.parse(row.requestedAt));
+  };
+  try {
+    if (!readFile().rows.some(over)) return;
+    mutateClaudeAccountDecisions(rows => {
+      for (const row of rows) if (over(row)) Object.assign(row, { state: "closed", closedReason: reason, updatedAt: new Date(now).toISOString() });
+    });
+  } catch { /* The next check closes them. */ }
 }
 
 /** The account's known reset, formatted for the operator, or null. */

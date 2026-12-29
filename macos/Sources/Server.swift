@@ -46,6 +46,12 @@ enum Server {
         if listener.verified || (listener.absent && recheck == .free) { return .wait }
         return listener.owned ? .refuseOwner : .refuseOtherUser
     }
+    /// How many failed monitor probes in a row mean "stopped". A probe that got
+    /// no answer in time while this installation's own server still holds the
+    /// port is a slow server; it gets two minutes, so a hung one still surfaces.
+    static func stoppedAfter(_ probe: Probe, listener: ListenerCheck) -> Int {
+        probe == .waiting && listener.verified ? 8 : 2
+    }
     static func classify(status: Int, marker: String?, key: String?) -> Probe {
         status == 204 && marker == "1" ? .ready(key) : .busy
     }
