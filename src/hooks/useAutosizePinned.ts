@@ -149,28 +149,34 @@ export function useAutosizePinned(
   value: string,
   { maxPx, minPx = 0, pinned, active = true, field, liveTail }: AutosizePinnedOptions,
 ): void {
-  const native = useRef<{ element: HTMLTextAreaElement } | null>(null);
+  // Keep the cap installed between budgets. Removing it even for the layout
+  // cleanup fits the whole draft and clamps scrollTop to zero. A pending
+  // touch scroll would then mistake that clamp for the operator's movement.
+  const native = useRef<{ element: HTMLTextAreaElement; release: () => void } | null>(null);
+  useLayoutEffect(() => () => {
+    native.current?.release();
+    native.current = null;
+  }, [ref, field, active]);
+
   useLayoutEffect(() => {
     const el = ref.current;
     const view = el?.ownerDocument.defaultView;
     if (!active || !el || !view?.CSS?.supports("field-sizing", "content")
-      || view.getComputedStyle(el).getPropertyValue("field-sizing") !== "content") return;
+      || view.getComputedStyle(el).getPropertyValue("field-sizing") !== "content") {
+      native.current?.release();
+      native.current = null;
+      return;
+    }
     const style = el.style;
-    const previous = { height: style.height, min: style.minHeight, max: style.maxHeight };
-    style.height = "auto";
+    if (!native.current) {
+      const { height, minHeight, maxHeight } = style;
+      native.current = { element: el, release: () => { Object.assign(style, { height, minHeight, maxHeight }); } };
+      style.height = "auto";
+    }
     style.minHeight = `${minPx}px`;
     style.maxHeight = `${maxPx}px`;
-    // Removing the old cap during cleanup can briefly fit the whole draft
-    // and clamp its scroll offset to zero before the new cap takes effect.
     const top = fields.get(el)?.top;
     if (top != null) el.scrollTop = top;
-    native.current = { element: el };
-    return () => {
-      native.current = null;
-      style.height = previous.height;
-      style.minHeight = previous.min;
-      style.maxHeight = previous.max;
-    };
   }, [ref, field, active, minPx, maxPx]);
 
   useLayoutEffect(() => {
