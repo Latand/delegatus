@@ -3,7 +3,7 @@ import { Database, type Statement } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { initializeStateCollections, readPipelineRowsForTask, readPipelineRowsForTasks } from "./sqliteStateStore";
+import { initializeStateCollections, readPipelineRowsForTask, readPipelineRowsForTasks, visitSeatAgendaRows } from "./sqliteStateStore";
 
 type Lane = { id: string; taskIds: string[] };
 const LANES = 120;
@@ -19,12 +19,12 @@ function fixture(name: string) {
 const ids = (rows: unknown[] | null) => (rows as Lane[] | null)?.map(row => row.id) ?? null;
 
 /** Rows SQLite handed back to the reader while `work` ran. */
-function rowsRead<T>(work: () => T): { value: T; rows: number } {
+function rowsRead<T>(work: () => T, payloadOnly = false): { value: T; rows: number } {
   let rows = 0;
   const real = Database.prototype.query, wrapped = new WeakSet<object>();
   const spy = spyOn(Database.prototype, "query").mockImplementation(function (this: Database, sql: string) {
     const statement = real.call(this, sql) as Statement;
-    if (!wrapped.has(statement)) {
+    if (!wrapped.has(statement) && (!payloadOnly || /SELECT value_json FROM state_rows/.test(sql))) {
       wrapped.add(statement);
       const all = statement.all.bind(statement), get = statement.get.bind(statement);
       statement.all = ((...args: never[]) => { const found = all(...args); if (counting) rows += found.length; return found; }) as typeof statement.all;
@@ -161,6 +161,15 @@ test("batched seat membership reads seek the same rows above the legacy cache li
       const plan = db.query<{ detail: string }, [string, string]>(`EXPLAIN QUERY PLAN ${selection}`).all(JSON.stringify(requested), JSON.stringify(referenced)).map(row => row.detail);
       expect(plan).toContainEqual(expect.stringContaining("SEARCH m USING COVERING INDEX pipeline_task_membership_lookup (task_id=?)"));
       expect(plan.filter(step => step.startsWith("SEARCH r"))).toHaveLength(2);
+      const agenda: unknown[] = [];
+      visitSeatAgendaRows(filename, requested, referenced, (_, read) => { agenda.push(read()); });
+      expect(ids(agenda)).toEqual(answer);
+      const steps = db.query<{ detail: string }, [string, string]>(`EXPLAIN QUERY PLAN ${selection}`)
+        .all(JSON.stringify(requested), JSON.stringify(referenced)).map(row => row.detail);
+      // The membership UNION may order keys. No sorter follows the payload lookup.
+      const lookup = steps.findLastIndex(step => step.startsWith("SEARCH r USING"));
+      expect(lookup).toBeGreaterThanOrEqual(0);
+      expect(steps.slice(lookup).filter(step => step.includes("TEMP B-TREE"))).toEqual([]);
     }
     db.query("UPDATE state_rows SET value_json=? WHERE collection='pipelines_archive' AND row_key='pipelines_archive-4'")
       .run(JSON.stringify({ id: "pipelines_archive-4", taskIds: "task-4" }));
@@ -170,3 +179,69 @@ test("batched seat membership reads seek the same rows above the legacy cache li
     expect(ids(readPipelineRowsForTasks(filename, requested, referenced))).toEqual(answer);
   } finally { spy.mockRestore(); db.close(); fs.rmSync(root, { recursive: true, force: true }); }
 }, 30_000);
+
+test("seat agenda versions pin membership and payload through peer writes and disable reuse on schema loss", () => {
+  const { root, filename, db } = fixture("agenda-versions");
+  const cached = new Map<string, Lane>();
+  const select = (during?: () => void) => {
+    const rows: unknown[] = [];
+    let reads = 0;
+    visitSeatAgendaRows(filename, ["task-4", "task-4"], ["pipelines-4"], (version, read) => {
+      if (!rows.length) during?.();
+      let row = version && cached.get(version);
+      if (!row) {
+        row = read() as Lane;
+        reads++;
+        if (version) cached.set(version, row);
+      }
+      rows.push(row);
+    });
+    return { rows, reads };
+  };
+  try {
+    const pair = readPipelineRowsForTasks(filename, ["task-4"]);
+    const rewrite = (id: string) => db.run("UPDATE state_rows SET value_json=? WHERE collection='pipelines_archive' AND row_key='pipelines_archive-4'",
+      [JSON.stringify({ id, taskIds: ["task-4"] })]);
+    expect(select(() => rewrite("changed"))).toEqual({ rows: pair, reads: 2 });
+    const updated = readPipelineRowsForTasks(filename, ["task-4"]);
+    expect(select()).toEqual({ rows: updated, reads: 1 });
+    expect(select()).toEqual({ rows: updated, reads: 0 });
+    expect(() => select(() => { throw new Error("interrupted"); })).toThrow("interrupted");
+    db.run("DROP TRIGGER pipeline_evidence_update");
+    expect(select()).toEqual({ rows: updated, reads: 2 });
+    rewrite("changed-again");
+    expect(select()).toEqual({ rows: readPipelineRowsForTasks(filename, ["task-4"]), reads: 2 });
+    db.run("DELETE FROM state_rows WHERE row_key='pipelines_archive-4'");
+    expect(select()).toEqual({ rows: pair.slice(0, 1), reads: 1 });
+  } finally { db.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("the second agenda skips lane payloads with shipped Builder stages and attempts", async () => {
+  const { buildPipeline, loadSeatAgendaPipelines } = await import("../pipelines/store");
+  const { pipelineRoleLookup, resolvePipelineRole } = await import("../pipelines/roles");
+  const previous = process.env.LLV_STATE_DIR;
+  const { root, db } = fixture("agenda-builder");
+  process.env.LLV_STATE_DIR = root;
+  try {
+    const role = { roleId: "builder" as const };
+    const effectiveRole = resolvePipelineRole({ role }, "run", pipelineRoleLookup).role!;
+    const now = "2026-10-25T13:00:00Z";
+    const lane = buildPipeline({ id: "builder-lane", task: "Earlier work", taskIds: ["linked"], project: "fixture",
+      repoDir: "/fixture/repo", spec: "s".repeat(150_000), srcPath: null, srcConversationId: null, now,
+      stages: [{ id: "build", kind: "run", role, effectiveRole, next: null, prompt: "Build the fixture" }] });
+    lane.runs[0]!.attempts.push({ n: 1, state: "passed", effectiveRole, launchId: null, conversationId: null,
+      sessionId: null, agentPath: null, paneId: null, flowId: null, startedAt: now, completedAt: now,
+      input: null, activatedBy: null, output: "result".repeat(5000), verdict: { status: "pass" }, error: null });
+    db.run("INSERT INTO state_rows(collection,row_key,value_json,row_order,row_revision,controller_active) VALUES('pipelines_archive',?,?,500,1,0)",
+      [lane.id, JSON.stringify(lane)]);
+    const read = () => rowsRead(() => loadSeatAgendaPipelines(["linked"], []), true);
+    const first = read();
+    expect(first.rows).toBe(1);
+    expect(first.value.map(item => item.id)).toEqual([lane.id]);
+    expect(read()).toEqual({ value: first.value, rows: 0 });
+  } finally {
+    if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

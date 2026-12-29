@@ -7,7 +7,7 @@ import { ActivityStore, LOCAL_HOST_KEY } from "@/lib/activity/store";
 import { boardSelection } from "@/lib/mcp/boardSelection";
 import { storedRuleTexts } from "@/lib/memory/roleViewSource";
 import { measureSpill, SPILL_LIMIT_BYTES } from "@/test-helpers/sortSpill";
-import { initializeStateCollections, readPipelineRowsForTasks, readStateCollectionFields, readStateCollectionSelection, SqliteStateCollection } from "./sqliteStateStore";
+import { initializeStateCollections, visitSeatAgendaRows, readPipelineRowsForTasks, readStateCollectionFields, readStateCollectionSelection, SqliteStateCollection } from "./sqliteStateStore";
 
 /* Whole-collection reads of state.sqlite and the activity store at the row
    counts and sizes of a long-lived installation. Asked for a row order the
@@ -148,6 +148,12 @@ test("the lanes of a project's waiting tasks read in lane order without a tempor
   const check = (label: string, membership: string) => {
     const before = sorted<{ value_json: string }>(statement(membership), bindings, file);
     const now = measureSpill(() => readPipelineRowsForTasks(file, requested, named) as { id: string }[]);
+    let index = 0;
+    const agenda = measureSpill(() => visitSeatAgendaRows(file, requested, named, (_, read) => {
+      expect(JSON.stringify(read()) === before.value[index++]!.value_json).toBeTrue();
+    }));
+    expect(index).toBe(before.value.length);
+    bounded(label + " in the agenda worker", before.bytes, agenda.bytes);
     bounded(label, before.bytes, now.bytes);
     expect(now.value).toHaveLength(LINKED + 1);
     expect(now.value.map(lane => lane.id)).toEqual(before.value.map(row => (JSON.parse(row.value_json) as { id: string }).id));

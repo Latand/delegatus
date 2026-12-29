@@ -7,6 +7,7 @@ import { admitTranscriptConversation } from "@/lib/conversation/transcriptAdmiss
 import { measureSpill, sortSteps, SPILL_LIMIT_BYTES } from "@/test-helpers/sortSpill";
 import type { FileEntry } from "@/lib/types";
 import { AgentRegistry, normalizeRegistry } from "./registry";
+import { directoryState } from "./registryDirectory";
 import { orderedRecordsSql } from "./registryArchive";
 import { SqliteAgentRegistryStore } from "./sqliteRegistryStore";
 
@@ -41,6 +42,7 @@ beforeAll(() => {
       INSERT INTO registry_rows(collection,row_key,value_json,row_order)
       SELECT '${COLLECTION}',id,json_set(?1,'$.id',id,
           '$.generations[0].id',printf('%08x-0000-4000-8000-%012x',x,x),'$.generations[0].path','/fixture/'||x||'.jsonl',
+          '$.generations[0].launchProfile.cwd','/fixture/'||(x%17),
           '$.generations[0].launchProfile.title',substr(printf('%06d ',x)||replace(hex(zeroblob(${PAYLOAD})),'0','p'),1,max(1,?3-length(?1)))),x
       FROM (SELECT x,printf('conversation_%08x-0000-4000-8000-%012x',x*2654435761%4294967296,x) AS id FROM n)`,
     [template, ROWS, PAYLOAD]);
@@ -75,6 +77,75 @@ describe("reading a whole registry collection in order", () => {
         && row.value_json === before.value[index]!.value_json)).toBe(true);
     } finally { db.close(); }
   }, 120_000);
+
+  test("scoped protection orders only the facts, including archived descendants and overlapping roots", () => {
+    const db = new Database(filename, { readonly: true });
+    const plans: string[][] = [];
+    const reader = new SqliteAgentRegistryStore(filename, {
+      readOnly: true, initialSnapshot: () => { throw new Error("already imported"); }, normalize: normalizeRegistry,
+      onWorktreeProtectionQuery: (_, sql, bindings) => { plans.push(sortSteps(db, sql, ...bindings)); },
+    });
+    try {
+      const expected = reader.worktreeProtectionSnapshot().conversations;
+      plans.length = 0;
+      for (const paths of [["/fixture"], ["/fixture/3", "/fixture"], ["/fixture", "/fixture"]]) {
+        const after = measureSpill(() => reader.worktreeProtectionSnapshot(paths).conversations);
+        expect(Object.keys(after.value)).toEqual(Object.keys(expected));
+        expect(after.value).toEqual(expected);
+        if (after.bytes !== null) expect(after.bytes).toBeLessThan(SPILL_LIMIT_BYTES);
+      }
+      expect(plans).toEqual([[], [], [], [], [], []]);
+    } finally { reader.close(); db.close(); }
+  }, 120_000);
+
+  test("a large registry opens before directory index repair and keeps the same answer across the upgrade", async () => {
+    const db = new Database(filename);
+    const reads: number[] = [];
+    let payloads = 0;
+    // Simulate an interrupted upgrade in a separate process. Leave the
+    // second range and its cursor update uncommitted at process exit.
+    const child = Bun.spawnSync([process.execPath, "-e", `
+      import { Database } from "bun:sqlite";
+      import { installDirectory, prepareDirectoryBatch } from "./src/lib/agent/registryDirectory";
+      const db = new Database(process.argv[1]);
+      db.exec("BEGIN IMMEDIATE");
+      installDirectory(db);
+      prepareDirectoryBatch(db);
+      db.exec("COMMIT; BEGIN IMMEDIATE");
+      prepareDirectoryBatch(db);
+      process.exit(23);
+    `, filename]);
+    expect(child.exitCode, child.stderr.toString()).toBe(23);
+    expect(directoryState(db)).toBe("pending");
+    expect(db.query("SELECT COUNT(*) n FROM registry_directory_facts").get()).toEqual({ n: 256 });
+    const checkpoint = db.query<{ last_key: string }, []>(
+      "SELECT last_key FROM registry_directory_progress WHERE source='registry_cold' AND collection='conversations'").get()!;
+    // A restart from the beginning would touch a committed fact twice.
+    db.exec(`CREATE TRIGGER reject_repeat BEFORE INSERT ON registry_directory_facts
+      WHEN EXISTS (SELECT 1 FROM registry_directory_facts WHERE row_key=NEW.row_key AND collection=NEW.collection)
+      BEGIN SELECT RAISE(ABORT,'repeated committed range'); END`);
+    expect(db.query("SELECT max(row_key) last_key FROM registry_directory_facts").get()).toEqual(checkpoint);
+    const store = new SqliteAgentRegistryStore(filename, {
+      initialSnapshot: () => { throw new Error("already imported"); }, normalize: normalizeRegistry,
+      onRowPayloadRead: (collection, count) => { if (collection === "conversations") payloads += count; },
+    });
+    try {
+      const read = () => {
+        payloads = 0;
+        const snapshot = store.worktreeProtectionSnapshot(["/fixture/3"]);
+        reads.push(payloads);
+        return Object.entries(snapshot.conversations);
+      };
+      expect(directoryState(db)).toBe("pending");
+      const before = read();
+      expect(before.length).toBeGreaterThan(0);
+      await store.prepareWorktreeProtectionIndexes();
+      expect(directoryState(db)).toBe("ready");
+      db.exec("DROP TRIGGER reject_repeat");
+      expect(read()).toEqual(before);
+      expect(reads).toEqual([before.length, 0]);
+    } finally { store.close(); db.close(); }
+  }, 60_000);
 
   test("a write that enumerates the collection and a cleanup guard write no temporary files", () => {
     const store = open();

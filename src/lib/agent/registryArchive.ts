@@ -7,7 +7,7 @@ import { installRegistryEndings } from "./registryEndings";
    archive's expression indexes (`registry_archive_operation` and the rest) and
    confirm each hit through the mapping's full primary key; without them an
    operation-id lookup walked every cold row of its collection (#2761). */
-const RECORDS_VIEW = `CREATE VIEW registry_records AS
+export const RECORDS_VIEW = `CREATE VIEW registry_records AS
   SELECT collection,row_key,value_json,row_order FROM registry_hot_rows
   UNION ALL SELECT c.collection,c.row_key,a.value_json,a.row_order
   FROM registry_cold c JOIN registry_archive a ON a.id=c.archive_id AND a.collection=c.collection AND a.row_key=c.row_key`;
