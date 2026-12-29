@@ -650,23 +650,74 @@ test("report errors are retained; incomplete reports and unidentifiable errors a
   expect(() => parseReport(xml, " 1 error\n", "f.test.ts", "/checkout")).toThrow();
 });
 
-function betweenTestsReport(root: string, diagnostics: string[]): TestRun {
+function betweenTestsReport(root: string, diagnostics: string[], diff?: (file: string) => string): TestRun {
   const file = "example.test.ts";
   const xml = '<testsuites tests="1" failures="0"><testcase file="example.test.ts" name="passing" /></testsuites>';
   const output = diagnostics.map(body => `# Unhandled error between tests\n----------------\n${body}\n----------------\n`).join("")
     + ` ${diagnostics.length} errors\n`;
-  return { ...parseReport(xml, output, file, root), completed: [file], elapsedMs: 0 };
+  return { ...parseReport(xml, output, file, root, false, diff), completed: [file], elapsedMs: 0 };
 }
 
-const originalDiagnostic = "error: ledger unreadable\n      at <anonymous> (/base/read.ts:12:56)\n      at /base/caller.ts:7:2";
-const movedDiagnostic = "error: ledger unreadable\n      at <anonymous> (/head/read.ts:21:56)\n      at /head/caller.ts:10:2";
+const insertions = (file: string) => file === "caller.ts" ? "@@ -6,0 +7,3 @@" : "@@ -11,0 +12,9 @@";
+const originalDiagnostic = "12 | throw failure\n      ^\nerror: ledger unreadable\n      at <anonymous> (/base/read.ts:12:56)\n      at /base/caller.ts:7:2";
+const movedDiagnostic = "21 | throw failure\n      ^\nerror: ledger unreadable\n      at <anonymous> (/head/read.ts:21:56)\n      at /head/caller.ts:10:2";
+
+processTest.each(["insertion", "branch", "message"] as const)("between-tests CLI classifies a source insertion, separate branch or multiline message (%s)", change => {
+  const program = `import { basename } from "node:path";
+import { describe, test } from "bun:test";
+test("anchor", () => {});
+const base = basename(process.cwd()) === "baseline";
+const branch = base ? 1 : ${change === "branch" ? 2 : 1};
+const detail = base ? 12 : ${change === "message" ? 21 : 12};
+function read(n, offset) {
+  if (n === 1) {
+    throw new Error("invalid record\\n  at offset 0:" + offset + ":56");
+  }
+  if (n === 2) {
+    throw new Error("invalid record\\n  at offset 0:" + offset + ":56");
+  }
+}
+describe("load", () => read(branch, detail));`;
+  const f = fixture(program);
+  if (change === "insertion") writeFileSync(path.join(f.dir, "example.test.ts"), "// inserted above read\n" + program);
+  const result = cliAt(f, f.base);
+  const moved = change === "insertion";
+  expect(result.stdout, result.stderr).toContain(`${moved ? "PRE-EXISTING" : "NEW"} example.test.ts: <between-tests error> error: invalid record`);
+  expect(result.status).toBe(moved ? 0 : 1);
+});
 
 test("between-tests line movement preserves the match and the reported locations", () => {
   const base = betweenTestsReport("/base", [originalDiagnostic]);
-  const head = betweenTestsReport("/head", [movedDiagnostic]);
+  const head = betweenTestsReport("/head", [movedDiagnostic], insertions);
   expect(compareTests(base, head)).toEqual({ introduced: [], preexisting: head.failures, fixed: [], absent: [] });
   expect(base.failures[0]!.provenance).toContain("read.ts:12:56");
   expect(head.failures[0]!.provenance).toContain("read.ts:21:56");
+});
+
+test("between-tests comparison keeps frame-shaped message text above the throw", async () => {
+  const base = betweenTestsReport("/base", [originalDiagnostic.replace("unreadable",
+    "unreadable\n      at read (/base/read.ts:12:56)")]);
+  const head = betweenTestsReport("/head", [movedDiagnostic.replace("unreadable",
+    "unreadable\n      at read (/head/read.ts:21:56)")], insertions);
+  expect((await confirmFailures(base, head)).introduced).toEqual(head.failures);
+});
+
+test("between-tests comparison requires evidence for each moved frame", () => {
+  const base = betweenTestsReport("/base", [originalDiagnostic]);
+  for (const head of [
+    betweenTestsReport("/head", [movedDiagnostic]),
+    betweenTestsReport("/head", [movedDiagnostic.slice(movedDiagnostic.indexOf("error:"))], insertions),
+    betweenTestsReport("/head", [movedDiagnostic], file => file === "caller.ts" ? "" : insertions(file)),
+    betweenTestsReport("/head", [originalDiagnostic.replaceAll("/base/", "/head/")], insertions),
+  ]) expect(compareTests(base, head).introduced).toEqual(head.failures);
+});
+
+test("between-tests frames on either side of a deletion map to the surviving lines", () => {
+  const base = betweenTestsReport("/base", [originalDiagnostic]);
+  const head = betweenTestsReport("/head", [originalDiagnostic.replaceAll("/base/", "/head/")
+    .replace("12 |", "10 |").replace(":12:56", ":10:56")], file =>
+    file === "caller.ts" ? "@@ -8,2 +7,0 @@" : "@@ -10,2 +9,0 @@");
+  expect(compareTests(base, head).preexisting).toEqual(head.failures);
 });
 
 test.each([
@@ -677,7 +728,7 @@ test.each([
   ["count", movedDiagnostic],
 ] as const)("between-tests line movement leaves a new failure for a changed %s", (change, extra) => {
   const base = betweenTestsReport("/base", change === "count" ? [originalDiagnostic] : [originalDiagnostic, originalDiagnostic]);
-  const head = betweenTestsReport("/head", [movedDiagnostic, extra]);
+  const head = betweenTestsReport("/head", [movedDiagnostic, extra], insertions);
   expect(compareTests(base, head)).toEqual({
     introduced: [head.failures[1]], preexisting: [head.failures[0]], fixed: base.failures.slice(1), absent: [],
   });

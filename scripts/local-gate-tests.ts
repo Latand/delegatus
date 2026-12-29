@@ -17,7 +17,7 @@ import { claimDescendantTestSlots, DESCENDANT_TEST_ROOT_ENV, DESCENDANT_TEST_SLO
 
 export { nestedComparisonFile };
 
-export interface TestSite { file: string; suite: string; suitePath?: string[]; name: string; kind: "test" | "error"; occurrence?: number; selection?: string; provenance?: string; identity?: string; ambiguous?: boolean; registration?: string; sourceLine?: number; registrationFingerprint?: string }
+export interface TestSite { file: string; suite: string; suitePath?: string[]; name: string; kind: "test" | "error"; occurrence?: number; selection?: string; provenance?: string; comparisonProvenance?: string; identity?: string; ambiguous?: boolean; registration?: string; sourceLine?: number; registrationFingerprint?: string }
 export interface TestRun { failures: TestSite[]; passed: TestSite[]; skipped?: TestSite[]; elapsedMs: number; completed: string[]; selections?: Record<string, string>; incomplete?: Record<string, string> }
 const escapedTemporaryRoot = path.join(gateTemporaryRoot(), "delegatus-test-comparison-").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const privateTestRoot = new RegExp(`${escapedTemporaryRoot}[a-zA-Z0-9]{6}[/\\\\]test-[a-zA-Z0-9]{6}`, "g");
@@ -32,19 +32,52 @@ const normalizedOwnedIdentities = (text: string) => text
     (_whole, prefix: string, members: string) => prefix + normalizeMembers(members, scopedIdentity))
   .replace(/(owned test children survived teardown: )(.*?)(; guardian=)/g,
     (_whole, prefix: string, members: string, guardian: string) => prefix + normalizeMembers(members, /^\d+$/) + guardian);
-function diagnosticProvenance(site: TestSite): string {
-  const evidence = normalizedOwnedIdentities(site.provenance ?? "");
-  if (site.kind !== "error" || !site.name.startsWith("<between-tests error> ")) return evidence;
-  // An insertion above a Bun stack frame moves its line on one revision.
-  // Keep the function, path, column and full message, and log the original stack.
-  return evidence.replace(/^([ \t]+at [^\r\n]+):\d+(:\d+\)?)$/gm, "$1:<line>$2");
+
+type SourceDiff = (file: string) => string;
+
+// Zero-context hunks describe exactly which head lines have no predecessor.
+// A deletion's zero-length range points to the line *before* the gap.
+function baseFrameLine(diff: string, line: number): string {
+  let delta = 0;
+  for (const hunk of diff.matchAll(/^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)) {
+    const removed = Number(hunk[1] ?? 1), added = Number(hunk[3] ?? 1);
+    const start = Number(hunk[2]) + (added === 0 ? 1 : 0);
+    if (line < start) break;
+    if (line < start + added) return "<added-" + line + ">";
+    delta += removed - added;
+  }
+  return String(line + delta);
 }
+
+function betweenTestsProvenance(provenance: string, excerpt: string, sourceDiff: SourceDiff): string {
+  // Bun prints the throw line and caret before the exception. Walk back from
+  // the end of the stack to that frame so even frame-shaped message lines
+  // above it stay verbatim. Without an anchor keep exact locations.
+  const origin = /(?:^|\n)[ \t]*(\d+) \| [^\n]*\n[ \t]*\^[ \t]*\r?\n$/.exec(excerpt)?.[1];
+  if (!origin) return provenance;
+  const lines = provenance.split("\n");
+  for (let i = lines.length - 1; i > 0; i--) {
+    const frame = /^(      at (?:.+ \()?<checkout>\/([^\\\r\n]+):)(\d+)(:\d+\)?\r?)$/.exec(lines[i]!);
+    if (!frame) {
+      if (!lines[i]!.startsWith("      at ")) break;
+      continue;
+    }
+    const file = frame[2]!;
+    if (file.split("/").some(part => !part || part === "." || part === "..")) break;
+    const mapped = baseFrameLine(sourceDiff(file), Number(frame[3]));
+    lines[i] = frame[1] + mapped + frame[4];
+    if (frame[3] === origin) return lines.join("\n");
+  }
+  return provenance;
+}
+
 // Keep the concrete identities in displayed evidence. A head/base comparison
 // of the same survivor failure must not depend on the different PIDs allocated
 // to those two isolated runs.
 const key = (site: TestSite) => JSON.stringify([site.file, site.suitePath ?? site.suite,
   site.identity ?? (site.kind === "error" ? normalizedOwnedIdentities(diagnosticName(site))
-    : diagnosticName(site)), site.kind, site.selection ?? "full", diagnosticProvenance(site)]);
+    : diagnosticName(site)), site.kind, site.selection ?? "full",
+  normalizedOwnedIdentities(site.comparisonProvenance ?? site.provenance ?? "")]);
 const testIdentity = (site: TestSite) => [site.file, site.suitePath ?? site.suite, site.name, site.kind, site.selection ?? "full"];
 const testNameKey = (site: TestSite) => JSON.stringify(testIdentity(site));
 const occurrenceKey = (site: TestSite) => JSON.stringify([...testIdentity(site), site.occurrence ?? 0]);
@@ -536,7 +569,8 @@ export function compareTests(base: TestRun, head: TestRun, onMatch?: (head: Test
 /** Bun's JUnit format retains describe ancestry and handles multiline/escaped names.
  * Validate totals; a truncated report must never certify a baseline.
  */
-export function parseReport(xml: string, output: string, file: string, root: string, filtered: boolean | string = false): Omit<TestRun, "elapsedMs" | "completed"> & { cleanupFailure?: string } {
+export function parseReport(xml: string, output: string, file: string, root: string,
+  filtered: boolean | string = false, sourceDiff?: SourceDiff): Omit<TestRun, "elapsedMs" | "completed"> & { cleanupFailure?: string } {
   const selection = typeof filtered === "string" ? filtered : filtered ? "filtered" : "full";
   const failures: TestSite[] = [], passed: TestSite[] = [], skippedSites: TestSite[] = [];
   const sourcePath = path.resolve(root, file);
@@ -637,8 +671,10 @@ export function parseReport(xml: string, output: string, file: string, root: str
     if (!diagnostic) throw new Error("unidentified error between tests");
     cleanupFailure ??= ownedTestCleanupRefusal(body.slice(diagnostic.index));
     errors++;
+    const provenance = normalizePaths(body.slice(diagnostic.index), root);
+    const comparisonProvenance = sourceDiff && betweenTestsProvenance(provenance, body.slice(0, diagnostic.index), sourceDiff);
     failures.push({ file, suite: "", name: `<between-tests error> ${normalizePaths(diagnostic[0], root)}`, kind: "error",
-      selection, provenance: normalizePaths(body.slice(diagnostic.index), root) });
+      selection, provenance, comparisonProvenance });
   }
   const reportedErrors = Number([...output.matchAll(/^[ \t]*(\d+) errors?[ \t]*$/gm)].at(-1)?.[1] ?? 0);
   if (errors !== reportedErrors) throw new Error("incomplete between-tests error diagnostics");
@@ -694,6 +730,7 @@ export function testNameFilter(sites: readonly TestSite[]): string[] {
 
 interface TestBudgets { fileMs: number; runMs: number }
 interface FileRunOptions {
+  sourceDiff: SourceDiff;
   now: () => number;
   budgets: TestBudgets;
   comparisonDeadline: number;
@@ -809,7 +846,7 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
       let parsed: ReturnType<typeof parseReport> | undefined;
       let reportProblem = xml === undefined ? "missing JUnit report" : "";
       if (xml !== undefined) {
-        try { parsed = parseReport(xml, output, file, workingRoot); }
+        try { parsed = parseReport(xml, output, file, workingRoot, false, workingRoot === root ? options.sourceDiff : undefined); }
         catch (error) { reportProblem = error instanceof Error ? error.message : String(error); }
       }
       cleanupFailure = parsed ? parsed.cleanupFailure : ownedTestCleanupRefusal(output);
@@ -1128,7 +1165,18 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     for (const file of files) if (file.startsWith("../") || path.isAbsolute(file) || !/\.test\.[cm]?[jt]sx?$/.test(file) || file.includes(".browser.test.") || !statSync(path.join(root, file)).isFile()) throw new Error(`missing or invalid test path: ${file}`);
     const { headUntil, comparisonDeadline } = comparisonDeadlines(comparisonStart, files.length);
     const budgets = options.budgets ?? { fileMs: FILE_BUDGET_MS, runMs: comparisonPhaseBudgetMs(files.length) };
-    const runOptions = { now, budgets, comparisonDeadline, log, slots, runnerCap, workers: Math.min(runnerCap, BASELINE_FILE_WORKERS) };
+    // All head samples run the working tree, including retries. Only read
+    // diffs for files named by between-tests frames and retain just the hunks.
+    const hunks = new Map<string, string>();
+    const sourceDiff = (file: string) => {
+      if (!hunks.has(file)) {
+        const diff = git("--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+          "--no-color", "--ignore-space-at-eol", "--unified=0", "--inter-hunk-context=0", base, "--", file);
+        hunks.set(file, diff.match(/^@@ .*? @@/gm)?.join("\n") ?? "");
+      }
+      return hunks.get(file)!;
+    };
+    const runOptions = { sourceDiff, now, budgets, comparisonDeadline, log, slots, runnerCap, workers: Math.min(runnerCap, BASELINE_FILE_WORKERS) };
     const baseWorkers = stageComparison(request) ? 1 : BASELINE_FILE_WORKERS;
     // Let each side of a pair use at least one slot when the cap permits overlap.
     const pairedOptions = { ...runOptions, workers: Math.max(1, Math.min(runnerCap - 1, BASELINE_FILE_WORKERS)) };
