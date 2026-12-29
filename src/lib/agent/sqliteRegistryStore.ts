@@ -2998,10 +2998,20 @@ export class SqliteAgentRegistryStore {
       if (this.meta("caller_indexes_version") !== "2") return undefined;
       const read = (id: string) => {
         const row = this.readMcpCallerRow("conversations", id) as RegistryFile["conversations"][string] | null;
-        return row?.id === id ? { conversationId: id, path: row.generations.at(-1)?.path ?? null } : null;
+        if (row?.id !== id) return null;
+        // A shared position makes both the configured row's visibility and
+        // the role tie-break depend on full-view order. The derived index
+        // reinserts a root on profile edits, so its rowid cannot decide this.
+        const tied = this.db.query(`SELECT 1 FROM registry_rows WHERE collection='conversations'
+          AND row_order=(SELECT row_order FROM registry_rows WHERE collection='conversations' AND row_key=?)
+          LIMIT 1 OFFSET 1`).get(id);
+        if (tied) return undefined;
+        return { conversationId: id, path: row.generations.at(-1)?.path ?? null };
       };
-      const configured = configuredRootId && read(configuredRootId);
-      if (configured) return configured;
+      if (configuredRootId) {
+        const configured = read(configuredRootId);
+        if (configured !== null) return configured;
+      }
       const id = this.latestCallerRoot();
       return id ? read(id) : null;
     });

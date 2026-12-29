@@ -2163,3 +2163,30 @@ test("startup revives the same archived host for direct and aliased sends after 
     }
   } finally { fixture.close(); }
 });
+
+test("root lookup follows full registry order after a tied root is retitled", async () => {
+  const { liveRootSession } = await import("@/lib/root/adopt");
+  const fixture = await startupRegistryFixture(0);
+  const { db, registry, ownerAt } = fixture;
+  try {
+    const first = ownerAt(15), second = ownerAt(16);
+    db.exec(`UPDATE registry_rows SET row_order=15,value_json=json_set(value_json,
+      '$.generations[0].launchProfile.role','root','$.updatedAt','2026-10-16T00:00:00.000Z')
+      WHERE collection='conversations' AND row_order IN (15,16)`);
+    const compare = () => {
+      const conversations = Object.values(registry.readOnlySnapshot().conversations);
+      for (const configuredRootId of [null, "missing", first, second]) {
+        const expected = liveRootSession({ conversations, configuredRootId });
+        expect(expected?.path).toBeTruthy();
+        expect(registry.liveRootSession(configuredRootId)).toEqual(expected);
+      }
+    };
+    compare();
+    db.run(`UPDATE registry_rows SET value_json=json_set(value_json,'$.generations[0].launchProfile.title','Renamed')
+      WHERE collection='conversations' AND row_key=?`, [first]);
+    compare();
+    db.run("UPDATE registry_rows SET row_order=16 WHERE collection='conversations' AND row_key=?", [second]);
+    compare();
+    expect(registry.liveRootSession(null)?.conversationId).toBe(second);
+  } finally { fixture.close(); }
+});
