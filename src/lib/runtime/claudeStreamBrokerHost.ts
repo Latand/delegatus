@@ -628,6 +628,7 @@ const NATIVE_QUEUED_CONFIRMATION_MS = 10 * 60_000;
 const ARRIVAL_CHECK_MS = 2_000;
 /** The CLI flushes its transcript about 100 ms after the replay echo. */
 const ARRIVAL_AFTER_ECHO_MS = 150;
+const NOTIFICATION_DRAIN_MS = 3_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 1_000;
 const DEFAULT_TERMINATION_CAPTURE_RETRY_MS = 1_000;
 
@@ -1403,6 +1404,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private account: HostState["account"];
   private readonly memoryCell: AgentMemoryCell | null;
   private releasing = false;
+  private drainingNotification = false;
   private released = false;
   private dead = false;
   private reaped = false;
@@ -1966,9 +1968,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         process: { pid: nativeProcessId(this.child)!, startIdentity: this.childStartIdentity } } : null;
   }
 
-  private nativeCurrent(capturedStream = false): boolean {
+  private nativeCurrent(capturedStream = false, draining = false): boolean {
     const writer = this.nativeWriter;
-    if (!writer || this.dead || this.released || !capturedStream && (this.releasing || this.reaped || this.exitNoted)) return false;
+    if (!writer || this.dead || this.released || !capturedStream && (this.releasing && !draining || this.reaped || this.exitNoted)) return false;
     try { if (this.writerFence?.() === false) return false; } catch { return false; }
     // Captured frames retain the original pipe/process binding through exit.
     // Dispatch requires a live kernel identity; both retain the writer claim.
@@ -2496,7 +2498,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         for (const arrival of read.arrivals) {
           // A busy writer fence proves nothing about this read. Keep the
           // earlier offset so the same writer can retry without a new record.
-          if (!this.nativeCurrent()) return;
+          if (!this.nativeCurrent(false, this.drainingNotification)) return;
           this.acceptArrival(arrival);
         }
         // An input written during this read was not looked for in it.
@@ -4404,6 +4406,39 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     return pending;
   }
 
+  /** A graceful stop already cuts the foreground command. Ask Claude to
+   * end it first so its own stdin queue can open the next turn. Keep the
+   * pipe and transcript reader alive for the original receipts. Neither
+   * the interrupt acknowledgement nor expiry grants another write. */
+  private async drainNotificationInputs(): Promise<boolean> {
+    const pending: PendingDelivery[] = [];
+    let unread = false;
+    for (const [id, state] of this.nativeOutstanding) {
+      const delivery = this.pendingDeliveries.get(id);
+      if (!delivery?.queued || state.native?.backgroundTurnId !== this.activeTurnId || state.nativeArrival) continue;
+      pending.push(delivery);
+      unread ||= !state.nativeConsumed;
+    }
+    if (!pending.length || !this.nativeCurrent(false, true)) return false;
+    this.drainingNotification = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      if (unread) {
+        try { this.write({ type: "control_request", request_id: crypto.randomUUID(), request: { subtype: "interrupt" } }); }
+        catch { return true; } // write() failed the host. Still finish the authorized reap.
+      }
+      await Promise.race([
+        Promise.allSettled(pending.map(delivery => delivery.promise)),
+        this.reapedPromise,
+        new Promise<void>(resolve => { timer = setTimeout(resolve, NOTIFICATION_DRAIN_MS); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      this.drainingNotification = false;
+    }
+    return true;
+  }
+
   private async startTerminationAdmitted(): Promise<boolean> {
     if (this.memoryCell?.fatalMemoryExit) {
       if (this.terminationTimer) clearTimeout(this.terminationTimer);
@@ -4426,6 +4461,14 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     // closing stdin or signalling the native process.
     if (this.releaseGuard && await this.releaseGuard()) return false;
     if (!this.releaseFenceHolds()) return false;
+    if (this.releasing && !this.releaseFence && this.backgroundTurn(this.activeTurnId)
+      && await this.drainNotificationInputs()) {
+      if (this.terminationStarted || this.reaped) return true;
+      // The CLI could have launched another tool during the handoff.
+      this.treeCaptured = false;
+      if (!await this.captureTerminationTree()) { this.retryTerminationCapture(); return false; }
+      if (this.terminationStarted || this.reaped) return true;
+    }
     this.clearCaptureRetry();
     let withdrawEof: (() => void) | undefined;
     if (!this.reaped && this.childStartIdentity !== null && this.processIdentity(nativeProcessId(this.child)!) === this.childStartIdentity

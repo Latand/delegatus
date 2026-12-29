@@ -254,7 +254,15 @@ const ENDED_TURN_RECHECK_MS = 2_000;
 const UNKNOWN_TURN_RECHECK_MS = 3_000;
 const BACKGROUND_REFUSAL = "claude-native-broker/admission: background-turn";
 const BACKGROUND_RECHECK_MS = 4 * 60_000;
-const backgroundWait = (turn: string) => `waiting for ${turn} to end before writing to Claude`;
+// Keep the refusal local to the transport and capabilities seen at dispatch.
+// Old reasons lack this binding and cannot veto a newly writable recipient.
+function backgroundBinding(host: EngineHost, facts: HostControlFacts): string {
+  const identity = createHash("sha256").update(JSON.stringify([facts.sessionKey, facts.transport,
+    host.acceptsInputDuringTurn, host.supportsQueuedSend])).digest("hex").slice(0, 24);
+  return `turn=${facts.turnId}; host=${identity}`;
+}
+
+interface NativeWrite { written: boolean; waitingConversation?: string }
 const KILL_BOUNDARY_KIND = "runtime.kill-boundary";
 const DELIVERY_EFFECT_KINDS = ["runtime.native-queue", "runtime.send", "runtime.steer", "runtime.inject", "runtime.answer",
   "runtime.interrupt", "runtime.kill", KILL_BOUNDARY_KIND, "runtime.reconfigure", "runtime.compact"];
@@ -360,6 +368,7 @@ interface SendSettlementContext {
   steersIntoTurn: boolean;
   steerByInterrupt: boolean;
   activeTurnRef: string | null;
+  backgroundBinding?: string;
   interruptedTurnId: string | null;
   clearedRoute: RuntimeTransitionDetails;
 }
@@ -1004,7 +1013,7 @@ export class StructuredDeliveryQueue {
     nativeHost?: EngineHost;
     /** Shared by all members of one host input. Admission may still refuse
         without writing until the broker reports the end of the write. */
-    nativeWrite?: { written: boolean };
+    nativeWrite?: NativeWrite;
     /** A later native input reached the same engine, ending the boundary wait. */
     confirmationDue?: number;
     /** Written to a running turn that reads it at its next tool boundary. */
@@ -1716,13 +1725,13 @@ export class StructuredDeliveryQueue {
 
   // The controller wakes this recipient on turn changes. Unrelated passes
   // must not advance the refusal count, next wake or settlement window.
-  private waitForBackground(waiting: readonly DeliveryEffect[], turn: string): void {
+  private waitForBackground(waiting: readonly DeliveryEffect[], binding: string): void {
     const now = this.timing.now();
-    const detail = backgroundWait(turn);
+    const detail = `waiting for Claude to accept input; ${binding}`;
     for (const effect of waiting) {
       if (!isMessageEffect(effect)) continue;
       const prior = this.port.progress?.get(effect.operationId);
-      if (prior?.waitReason === "awaiting-turn" && (prior.detail === detail || prior.detail?.startsWith(BACKGROUND_REFUSAL))
+      if (prior?.waitReason === "awaiting-turn" && prior.executorId === this.executorId && prior.detail?.endsWith(binding)
         && Date.parse(prior.nextWakeAt ?? "") > now) continue;
       this.noteWait(effect, "awaiting-turn", { detail, wake: "background" });
       this.renewTurnBoundary([effect]);
@@ -1778,10 +1787,15 @@ export class StructuredDeliveryQueue {
     catch (error) { this.diagnosticError("[structured delivery] progress record failed", { error: failureReason(error) }); }
   }
 
-  private observeWrite(write: { written: boolean }, mark: DeliveryTimingMark): void {
+  private observeWrite(write: NativeWrite, mark: DeliveryTimingMark): void {
     if (mark !== "claude-write-end" || write.written) return;
     write.written = true;
-    if (!this.retirementExecutor.retired) this.retrySoon();
+    if (this.retirementExecutor.retired) return;
+    // A window vacancy can wake two followers together. The second may
+    // have found the first still preparing its write and no further vacancy
+    // event will fire. Resume that recipient when the write actually lands.
+    if (write.waitingConversation) void this.wakeConversation(write.waitingConversation).catch(() => this.retrySoon());
+    else this.retrySoon();
   }
 
   private markTiming(operationId: string, mark: DeliveryTimingMark, at = new Date(this.timing.now()).toISOString()): void {
@@ -2121,9 +2135,8 @@ export class StructuredDeliveryQueue {
         && prior.detail?.includes(CLAUDE_BACKGROUND_TURN_PREFIX) && Date.parse(prior.nextWakeAt ?? "") > this.timing.now()) {
         const host = this.resolveHost(only.conversationId);
         const current = host?.agentControlState?.();
-        if (current?.status === "active" && current.turnId?.startsWith(CLAUDE_BACKGROUND_TURN_PREFIX)
-          && (prior.detail === backgroundWait(current.turnId)
-            || prior.detail.startsWith(BACKGROUND_REFUSAL) && prior.detail.endsWith(`; turn=${current.turnId}`))) return true;
+        if (host && current?.status === "active" && current.turnId?.startsWith(CLAUDE_BACKGROUND_TURN_PREFIX)
+          && prior.detail.endsWith(backgroundBinding(host, current))) return true;
       }
     }
     const latestSwitch = effects.filter(isReconfigureEffect).reduce<StructuredReconfigureEffect | null>(
@@ -2717,6 +2730,9 @@ export class StructuredDeliveryQueue {
       const handedOver = this.activeSteers.get(effect.operationId);
       if (handedOver) {
         if (handedOver.nativeWrite && !handedOver.nativeWrite.written) {
+          if (effects.slice(index + 1).some(next => durableStatuses.get(next.operationId)?.reason === "input-window-full")) {
+            handedOver.nativeWrite.waitingConversation = effect.conversationId;
+          }
           blockRest("conversation-busy", "event", "an earlier native input is awaiting admission");
           return true;
         }
@@ -3037,11 +3053,12 @@ export class StructuredDeliveryQueue {
       }
       const background = health.turnId?.startsWith(CLAUDE_BACKGROUND_TURN_PREFIX) ? health.turnId : null;
       if (background && health.status === "active" && effect.kind === "send" && !steersIntoTurn && !shouldInterrupt) {
-        // Older brokers recorded the refusal without the observed turn.
-        const refused = durable?.status === "queued" && durable.reason?.startsWith(BACKGROUND_REFUSAL)
-          && (!durable.reason.includes("; turn=") || durable.reason.endsWith(`; turn=${background}`));
+        const binding = backgroundBinding(host, health);
+        const refused = durable?.status === "queued" && durable.reason === `${BACKGROUND_REFUSAL}; ${binding}`
+          && !(progress?.waitReason === "awaiting-turn" && progress.detail?.includes(CLAUDE_BACKGROUND_TURN_PREFIX)
+            && !progress.detail.endsWith(binding));
         if (!queuesDuringTurn && host.acceptsInputDuringTurn === false || refused) {
-          this.waitForBackground(effects.slice(index), background);
+          this.waitForBackground(effects.slice(index), binding);
           return true;
         }
       }
@@ -3076,10 +3093,14 @@ export class StructuredDeliveryQueue {
         blockRest("awaiting-turn", "event", "input-window-full");
         return true;
       }
-      if (!replacesTurn && [...this.activeSteers.values()].some(steer =>
+      const blocking = !replacesTurn && [...this.activeSteers.values()].find(steer =>
         steer.conversationId === effect.conversationId
         && !(nativeJoinsRunningTurn && steer.nativeHost === host && steer.nativeWrite?.written)
-        && (!steersIntoTurn || steer.turnId !== health.turnId))) {
+        && (!steersIntoTurn || steer.turnId !== health.turnId));
+      if (blocking) {
+        if (durable?.reason === "input-window-full" && blocking.nativeWrite && !blocking.nativeWrite.written) {
+          blocking.nativeWrite.waitingConversation = effect.conversationId;
+        }
         this.noteWait(effect, "conversation-busy", { detail: "a message handed to the running turn is still settling" });
         blockRest("conversation-busy");
         if (!health.idle && health.turnId) this.renewTurnBoundary(effects.slice(index));
@@ -3274,6 +3295,7 @@ export class StructuredDeliveryQueue {
       const settlement: SendSettlementContext = {
         priorDeliveryUnverified,
         steerOrQueue, steersIntoTurn, steerByInterrupt, activeTurnRef: health.turnId, clearedRoute,
+        ...(background && health.turnId === background ? { backgroundBinding: backgroundBinding(host, health) } : {}),
         interruptedTurnId: routedTurnId
           ?? (recordsRoute && durable?.delivery === "interrupt-then-turn-started" ? durable.interruptedTurnId ?? null : null),
       };
@@ -3349,8 +3371,10 @@ export class StructuredDeliveryQueue {
         }
         /* A lane let go while it waited must not hand anything over. */
         if (lane?.released) return true;
-        const backgroundJoin = joinsRunningTurn && background !== null;
-        this.noteWait(effect, "dispatching", backgroundJoin
+        const nativeDetached = host.supportsQueuedSend === true && host.coalescesQueuedInput === true
+          && host.sendWaitsForRunningTurn === true && effect.kind === "send";
+        const observeAdmission = nativeDetached && !shouldInterrupt && !steersIntoTurn;
+        this.noteWait(effect, "dispatching", observeAdmission
           ? { lane, wake: "none", detail: "waiting for Claude to accept the input" }
           : { lane, progressed: true, wake: "event" });
         // Consume before entering the host. A read retry, thrown result or
@@ -3372,14 +3396,13 @@ export class StructuredDeliveryQueue {
         }
         const nativeWrite = { written: false };
         const receiving = sendWithReadRetry(host, entry, firstDispatch, authorize, mark => {
-          if (backgroundJoin && mark === "claude-write-end") this.noteWait(effect, "dispatching", {
-            wake: "none", detail: "waiting for the engine to read this input at its next tool boundary",
+          if (observeAdmission && mark === "claude-write-end") this.noteWait(effect, "dispatching", {
+            wake: "none", detail: joinsRunningTurn ? "waiting for the engine to read this input at its next tool boundary"
+              : "input written to Claude, awaiting confirmation",
           });
           this.observeWrite(nativeWrite, mark);
           this.markTiming(effect.operationId, mark);
         });
-        const nativeDetached = host.supportsQueuedSend === true && host.coalescesQueuedInput === true
-          && host.sendWaitsForRunningTurn === true && effect.kind === "send";
         if ((queuesDuringTurn || nativeDetached) && !shouldInterrupt && !steersIntoTurn) {
           /* The engine confirms a queued input only when its own turn starts,
              which may wait on an answer to this conversation's attention. The
@@ -3400,7 +3423,7 @@ export class StructuredDeliveryQueue {
             ...(joinsRunningTurn ? { awaitsToolBoundary: true } : {}) });
           if (joinsRunningTurn) this.port.progress?.deadline(effect.operationId,
             new Date(this.timing.now() + SEND_SETTLEMENT_WINDOW_MS).toISOString(), "turn-boundary");
-          if (!backgroundJoin) this.noteWait(effect, "dispatching", { wake: "none", detail: joinsRunningTurn
+          if (!observeAdmission) this.noteWait(effect, "dispatching", { wake: "none", detail: joinsRunningTurn
             ? "waiting for the engine to read this input at its next tool boundary"
             : "queued in the engine behind the running turn; confirmed when its own turn starts" });
           void settling.catch(() => undefined);
@@ -3534,8 +3557,8 @@ export class StructuredDeliveryQueue {
         // The journal can stamp the running turn onto ordinary sends. A host
         // can refuse that same turn as backpressure and accept on the next pass.
         if ((effect.kind === "send" && effect.policy !== "steer-if-active") || context.steerByInterrupt) {
-          if (receipt.refusal?.startsWith(BACKGROUND_REFUSAL) && context.activeTurnRef?.startsWith(CLAUDE_BACKGROUND_TURN_PREFIX)) {
-            const reason = `${receipt.refusal}; turn=${context.activeTurnRef}`;
+          if (receipt.refusal?.startsWith(BACKGROUND_REFUSAL) && context.backgroundBinding) {
+            const reason = `${BACKGROUND_REFUSAL}; ${context.backgroundBinding}`;
             await this.transitionUnlessSettled(effect.operationId, "queued", { reason });
             this.noteWait(effect, "awaiting-turn", { wake: "background", detail: reason });
             return "stop";

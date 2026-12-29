@@ -1217,6 +1217,7 @@ test.skipIf(!binary).each(["legacy", "contained", "contained-seat", "native", "n
         ...(nativeEvidence ? { version: admittedVersion } : {}) }),
       eventStore: {
         load: id => store.load(id),
+        pendingSync: (id, seq) => store.pendingSync(id, seq),
         append: (id, frame) => {
           store.append(id, frame);
           const projected = projectEngineHostEvent(conversationId, `claude:${id}`, frame);
@@ -2088,11 +2089,12 @@ test.skipIf(!binary).each(["completed", "unconfirmed", "held-response", "running
   }
 }, 60_000);
 
-test.skipIf(!binary).each(["join", "late", "interrupt", "restart"] as const)(
+test.skipIf(!binary).each(["join", "late", "interrupt", "restart", "unread", "read"] as const)(
   "native Viewer sends during a notification turn (%s)", async cut => {
     const { startNativeClaudeRuntime } = await import("./fixtures/claudeNativeRuntime");
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-notification-"));
     const requests: string[] = [];
+    const enabled = cut !== "interrupt" && cut !== "restart";
     const held = Promise.withResolvers<void>();
     const event = (type: string, data: unknown) => `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
     const api = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
@@ -2101,7 +2103,7 @@ test.skipIf(!binary).each(["join", "late", "interrupt", "restart"] as const)(
       if (!body.tools) return new Response("{}", { status: 404 });
       const index = requests.push(JSON.stringify(body.messages));
       const tool = index === 1 || index === 3;
-      if (index === 4 && (cut === "join" || cut === "late")) await held.promise;
+      if (index === 4 && enabled) await held.promise;
       const message = { id: `msg_notification_${index}`, type: "message", role: "assistant", model: "fixture-model", content: [],
         stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } };
       const command = `touch started-${index}; for i in {1..600}; do if test -f release-${index}; then echo done; exit 0; fi; sleep 0.05; done; exit 1`;
@@ -2117,7 +2119,6 @@ test.skipIf(!binary).each(["join", "late", "interrupt", "restart"] as const)(
         event("message_stop", { type: "message_stop" }),
       ].join(""), { headers: { "content-type": "text/event-stream" } });
     } });
-    const enabled = cut === "join" || cut === "late";
     const options = { directory, api: api.url.origin, binary: binary!, version: admittedVersion!, enabled };
     let runtime: Awaited<ReturnType<typeof startNativeClaudeRuntime>> | undefined;
     type Snapshot = import("./fixtures/claudeNativeRuntime").NativeRuntimeSnapshot;
@@ -2144,6 +2145,11 @@ test.skipIf(!binary).each(["join", "late", "interrupt", "restart"] as const)(
       if (enabled) {
         const written = await until(s => s.wire.filter(frame => frame.type === "user").length === 2);
         expect(receipt(written)?.status).toBe("delivering");
+        if (cut === "read") {
+          release(3);
+          await until(() => requests.length === 4);
+          expect(requests[3]).toContain("fixture followup");
+        }
         if (cut === "join") {
           release(3);
           const read = await until(s => requests.length === 4 && receipt(s)?.status === "delivered");
@@ -2151,6 +2157,19 @@ test.skipIf(!binary).each(["join", "late", "interrupt", "restart"] as const)(
           expect(read.health.activeTurnRef).toBe(turnId);
           expect(receipt(read)?.turnId).toBe(turnId);
           expect(read.rows[1]?.nativeResult).toBeUndefined();
+        }
+        if (cut === "unread" || cut === "read") {
+          if (cut === "unread") expect(requests).toHaveLength(3);
+          await runtime.stop();
+          held.resolve();
+          runtime = await startNativeClaudeRuntime(options);
+          const resumed = await until(s => receipt(s)?.status === "delivered" || receipt(s)?.status === "uncertain");
+          expect(receipt(resumed)?.status).toBe("delivered");
+          await send("followup");
+          const replay = await runtime.call("/snapshot");
+          expect(replay.wire.filter(frame => frame.type === "user")).toHaveLength(0);
+          expect(requests.flatMap(body => body.match(/fixture followup/g) ?? [])).toHaveLength(1);
+          return;
         }
         held.resolve();
       } else {
