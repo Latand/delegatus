@@ -225,7 +225,19 @@ for (const route of ["ordinary", "cleaner"] as const) {
     } finally { child.stdin.end("done\n"); await closed; }
   }, 60000);
 
-  test.skipIf(!mac)(`scratch ${route} fits a 300-directory checkout under a 256 descriptor limit`, async () => {
+  const descriptorCase = `scratch ${route} fits a 300-directory checkout under a 256 descriptor limit`;
+  test.skipIf(!mac)(descriptorCase, async () => {
+    // RLIMIT_NOFILE covers the whole process. Give each route the same
+    // starting budget regardless of the fixtures that ran before it.
+    if (process.env.LLV_DARWIN_DESCRIPTOR_CASE !== route) {
+      const child = spawnSync(process.execPath, ["test", import.meta.path, "--test-name-pattern", `^${descriptorCase}$`], {
+        env: { ...process.env, LLV_DARWIN_DESCRIPTOR_CASE: route }, encoding: "utf8", timeout: 65_000,
+      });
+      if (child.error) throw child.error;
+      expect(child.status, child.stderr).toBe(0);
+      expect(child.stdout).toContain(descriptorCase);
+      return;
+    }
     const f = fixture(), repo = path.join(f.root, "checkout");
     fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
     const dirs = Array.from({ length: 300 }, (_, n) => path.join(repo, String(n)));
@@ -250,7 +262,9 @@ for (const route of ["ordinary", "cleaner"] as const) {
         return true;
       })).toBeFalse();
     } finally { lib.symbols.setrlimit(8, ptr(saved)); lib.close(); }
-  }, 60000);
+    // A filter matching no test must not count as a successful child.
+    console.log(descriptorCase);
+  }, process.env.LLV_DARWIN_DESCRIPTOR_CASE === route ? 60_000 : 70_000);
 
   test.skipIf(process.platform === "win32")(`scratch ${route} deletes quiet scratch and leaves the target of an outgoing symlink`, async () => {
     const f = fixture(), external = path.join(f.root, "outside");
