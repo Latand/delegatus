@@ -1538,6 +1538,8 @@ export interface SeatTickWorkerAskInput {
   /** The conversation id (or transcript path), lane id or task id. */
   id: string;
   label: string;
+  /** Zero-based slot when one lane carries multiple pages of waiting tasks. */
+  handoffPage?: number;
   /** Waiting tasks carried by this task or lane line. */
   waitingTaskIds?: readonly string[];
   /** Original wait time, used for oldest-first detail selection. */

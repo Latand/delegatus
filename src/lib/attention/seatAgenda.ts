@@ -213,7 +213,7 @@ export function seatAgendaAsks(
         const waiting = page?.length ? `Waiting task(s) ${page.join(", ")}: re-send or clear their holds after settling the lane. ` : "";
         const key = agendaKey(route) + (page ? `@waiting:${index + 1}:${waitingTaskIds!.length}:${page.join(",")}` : "");
         return { key, id: pipeline.id, label: clip(`${returnedNote(route)}${waiting}${laneLine(pipeline)}`, LABEL_MAX),
-          ...(page ? { waitingTaskIds: page } : {}), sinceMs: state.sinceMs,
+          ...(page ? { waitingTaskIds: page, handoffPage: index } : {}), sinceMs: state.sinceMs,
           seatOwnedLane: { id: pipeline.id, title: pipeline.task || pipeline.id, sinceMs: state.sinceMs,
             reason: `${kind}: ${pipeline.merge?.state === "blocked" ? clip(pipeline.merge.reason ?? "merge stopped", 120) : pipeline.stateDetail ?? state.stop?.kind ?? pipeline.state}` } };
       });

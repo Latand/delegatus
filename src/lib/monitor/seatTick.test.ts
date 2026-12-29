@@ -1,3 +1,4 @@
+import { cleanupAlarms } from "@/lib/maintenance/cleanupAlarm";
 import { readSeatTickState, writeSeatTickState } from "./seatTickState";
 import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
@@ -955,6 +956,69 @@ test("routine lane events do not wake on their own", () => {
   expect(decision.verdict.kind).toBe("quiet");
 });
 
+const queuedMessage = { seq: 1, id: "message", kind: "legatus-message", target: PROJECT,
+  source_project: "legatus:fixture", ref: "message", task_id: null, text: "Check storage.", sender: CONVERSATION, urgent: 0, pending: 1 } as const;
+
+function landedPage(check: SeatTickCheckInput) {
+  const { verdict, state } = seatTickDecision(check);
+  if (verdict.kind !== "wake") throw new Error(`expected wake, got ${verdict.kind}`);
+  const payload = seatTickWakePayload({ ...check, ...verdict, operatorInstructions: "Review work. ".repeat(40).slice(0, 480),
+    mandateCarriesContract: check.seat?.mandateCarriesTickContract, snapshotAt: new Date(check.now).toISOString() });
+  const planFor = (frozenText: string) => seatTickWakeCommitPlan({ ...verdict, items: [...payload.items] },
+    { fingerprint: check.changeFingerprint, eventsThrough: check.events.at(-1)?.seq ?? state.eventsThrough ?? 0, frozenText,
+      terminalChildren: check.children.filter(row => row.status === "terminal").map(row => row.conversationId) })!;
+  const commit = planFor(payload.text);
+  const landed = seatTickWakeCommit({ ...state, outstandingWake: { text: payload.text, commit,
+    conversationId: CONVERSATION, seatEpoch: check.seat!.seatEpoch, clientMessageId: "fixture-wake", operationId: null } }, commit, check.now);
+  return { verdict, text: payload.text, planFor, landed };
+}
+
+test("an agenda-only wake counts a settled lane hint before advancing the cursor", () => {
+  const events = [event({ type: "publication_language_hint", pipelineTerminal: true })];
+  const check = input({ events, state: stateWith({ eventsThrough: 41 }), seatAgenda: [queuedMessage] });
+  const { text, planFor, landed } = landedPage(check);
+  const line = "Publication language hints: 1";
+  expect(text.split("\n").filter(row => row === line)).toHaveLength(1);
+  expect(planFor(text.replace(line, "")).eventsThrough).toBe(41);
+  expect(landed.eventsThrough).toBe(42);
+  expect(landed.itemsShown).toContain("publication-language-hint:42");
+  expect(landedPage({ ...check, now: NOW + SEAT_TICK_WAKE_INTERVAL_MS, state: landed,
+    seatAgenda: [{ ...queuedMessage, id: "later" }] }).text).not.toContain(line);
+});
+
+test("identical event bullets earn one receipt per complete occurrence", () => {
+  const events = Array.from({ length: 4 }, (_, n) => event({ seq: n + 1,
+    at: new Date(NOW - (4 - n) * MINUTE).toISOString(), summary: "Build failed. ".repeat(14).slice(0, 189) }));
+  const check = input({ events, signals: [{ id: "disk-cleaner:pass", label: "Cleanup done. ".repeat(110).slice(0, 1462) }] });
+  const { verdict, text, landed } = landedPage(check);
+  const lines = text.split("\n");
+  expect(verdict.items.filter(item => item.kind === "event")).toHaveLength(4);
+  expect(lines.filter(line => line === seatTickBullet(verdict.items[1]!))).toHaveLength(3);
+  expect(landed.itemsShown?.filter(key => key.startsWith("lane-event:"))).toEqual(["lane-event:1", "lane-event:2", "lane-event:3"]);
+  expect(landed.eventsThrough).toBe(3);
+  const next = landedPage({ ...check, events: events.slice(landed.eventsThrough!), now: NOW + SEAT_TICK_WAKE_INTERVAL_MS, state: landed });
+  expect(next.landed.eventsThrough).toBe(4);
+  expect(next.landed.itemsShown).toContain("lane-event:4");
+});
+
+test("six simultaneous reasons defer the sixth with its item until the next check", () => {
+  const settledAt = new Date(NOW - MINUTE).toISOString();
+  const check = input({ events: [event()], pullRequests: [pullRequest()],
+    children: [child({ status: "terminal", outcome: "finished", terminalAt: settledAt })],
+    signals: [{ id: "disk-cleaner:alarm:pressure", label: "Cleanup stalled" }],
+    workerAsks: [{ id: "worker", key: "question", label: "Check review" }],
+    settledDeploys: [{ deploymentId: "deploy", phase: "succeeded", sha: "b".repeat(40), error: null, settledAt }] });
+  const { verdict, landed, text } = landedPage(check);
+  expect(verdict.items.map(item => item.kind)).toEqual(["signal", "deploy", "ask", "pull-request", "event"]);
+  expect(reasonsOf(verdict).sort()).toEqual(["deploy-settled", "disk-cleaner", "lane-event", "unmerged-pr", "worker-ask"]);
+  for (const item of verdict.items) expect(text).toContain(seatTickBullet(item));
+  expect(landed.harvestedChildren).toHaveLength(0);
+  expect(landed.announcedDeploys).toEqual(["deploy"]);
+  const next = landedPage({ ...check, now: NOW + 5 * MINUTE, state: landed, events: [], settledDeploys: [] });
+  expect(reasonsOf(next.verdict)).toEqual(["child-terminal"]);
+  expect(next.landed.harvestedChildren).toContain(check.children[0]!.conversationId);
+});
+
 test("167 publication hints and one cleaner completion land once without using hint slots", () => {
   const events = Array.from({ length: 167 }, (_, n) => event({ seq: n + 1, type: "publication_language_hint", pipelineTerminal: true }));
   const signal = { id: "disk-cleaner:pass", label: "Cleanup completed" };
@@ -995,8 +1059,7 @@ test("a long cleaner report with a new monitor note lands a bounded summary once
 
 test("a priority cleaner report cannot push a queued message beyond the wake limit", () => {
   const signal = { id: "disk-cleaner:large", label: "Cleanup completed. " + "Retained files. ".repeat(300), actionable: true };
-  const check = input({ signals: [signal], seatAgenda: [{ seq: 1, id: "message", kind: "legatus-message", target: PROJECT,
-    source_project: "legatus:fixture", ref: "message", task_id: null, text: "Check storage.", sender: CONVERSATION, urgent: 0, pending: 1 }] });
+  const check = input({ signals: [signal], seatAgenda: [queuedMessage] });
   const { verdict } = seatTickDecision(check);
   if (verdict.kind !== "wake") throw new Error("expected a cleaner wake");
   const payload = seatTickWakePayload({ ...check, ...verdict });
@@ -2807,6 +2870,108 @@ describe("seat-owned parked lane wakes", () => {
     return seatTickWakeCommit(decision.state, commit, now);
   };
 
+  const restartedDecision = async (check: SeatTickCheckInput): Promise<ReturnType<typeof seatTickDecision>> => {
+    const child = Bun.spawn([process.execPath, "--eval", `
+      const { seatTickDecision } = await import("./src/lib/monitor/seatTick.ts");
+      console.log(JSON.stringify(seatTickDecision(await Bun.stdin.json())));
+    `], { cwd: process.cwd(), env: process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    child.stdin.write(JSON.stringify(check));
+    child.stdin.end();
+    const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect({ exit, stderr }).toEqual({ exit: 0, stderr: "" });
+    return JSON.parse(stdout);
+  };
+
+  function mergeWaits(withWorker: boolean) {
+    const at = new Date(NOW - MINUTE).toISOString();
+    const tasks: BoardTask[] = Array.from({ length: 5 }, (_, i) => ({
+      id: `waiting-${i + 1}`, project: PROJECT, text: `Resume ${i + 1}`,
+      status: "blocked", placement: "unplaced", assignments: [], createdAt: at, updatedAt: at,
+      hold: { kind: "external", by: "agent", since: at, note: "Parked publication" },
+    }));
+    const pipelines = Array.from({ length: 81 }, (_, i) => {
+      const row = parked(i);
+      const blockedAt = new Date(NOW - (100 - i) * MINUTE).toISOString();
+      return { ...row, state: "completed", createdAt: blockedAt, closedAt: blockedAt,
+        taskIds: i ? [] : tasks.map(task => task.id),
+        merge: { state: "blocked", reason: "checks did not finish in time", blockedAt, updatedAt: blockedAt } } as Pipeline;
+    });
+    const worker = { project: PROJECT, conversationId: "conversation_worker", path: "worker.jsonl",
+      title: "Verify rollout", kind: "session", engine: "claude", activity: "idle", mtime: NOW / 1000 - 60,
+      durableLineage: { kind: "spawn", role: "deployer", parentConversationId: CONVERSATION, depth: 1, memberships: [] },
+      operatorAsk: { id: "ask-1", messageAt: NOW - MINUTE, gist: "Continue the rollout?", state: "open" },
+    } as unknown as FileEntry;
+    const files = withWorker ? [worker] : [];
+    stampAttentionRoutes(files, pipelines, NOW / 1000, routes);
+    return seatAgendaAsks({ files, pipelines, tasks: withWorker ? [] : tasks }, NOW / 1000, PROJECT);
+  }
+
+  for (const mode of ["question", "alarm", "alarm and message"]) test(`81 merges preserve the complete worker ${mode}`, () => {
+    const workerAsks = mergeWaits(true);
+    const question = workerAsks.find(ask => !ask.seatOwnedLane)!;
+    expect(question.label).toContain("Continue the rollout?");
+    expect(question.label).toContain("send_message to conversation_worker");
+    const signals = mode === "question" ? [] : cleanupAlarms({ now: NOW, servingSince: NOW - 300 * MINUTE, pressure: null,
+      passes: { temp: { last: null, failures: 0, notBefore: null } } });
+    if (mode !== "question") expect(signals).toHaveLength(1);
+    const check = input({ workerAsks, signals, seat: seat({ mandateCarriesTickContract: true }),
+      seatAgenda: mode === "alarm and message" ? [queuedMessage] : [],
+      state: stateWith({ lastWakeAt: new Date(NOW - 2 * MINUTE).toISOString() }) });
+    const { verdict, text, planFor, landed } = landedPage(check);
+    expect(verdict.seatOwnedLanes).toHaveLength(81);
+    if (mode === "alarm and message") {
+      expect(text).toContain(queuedMessage.text);
+      expect(landed.itemsShown).toContain("seat-agenda:message");
+    }
+    expect(text.length).toBeLessThanOrEqual(4_000);
+    const next = seatTickDecision({ ...check, state: landed, now: NOW + 5 * MINUTE }).verdict;
+    if (next.kind !== "wake") throw new Error("remaining lanes need detail");
+    for (const source of [...signals, question]) {
+      const item = verdict.items.find(item => item.id === source.id)!;
+      const line = seatTickBullet(item);
+      expect(text.split("\n")).toContain(line);
+      expect(text).not.toContain("disk-cleaner/reports.json");
+      expect(landed.itemsShown).toContain(item.itemVersion!);
+      expect(planFor(text.replace(line, "")).itemsShown).not.toContain(item.itemVersion!);
+      expect(next.items.some(candidate => candidate.id === source.id)).toBe(false);
+    }
+  });
+
+  test("sibling handoff receipts coexist when their details land separately", () => {
+    const workerAsks = mergeWaits(false).slice(0, 2);
+    const policy = { ...DEFAULT_SEAT_TICK_POLICY, itemsPerWake: 1 };
+    const first = landedPage(input({ workerAsks, policy }));
+    const second = landedPage(input({ workerAsks, policy, now: NOW + 5 * MINUTE, state: first.landed }));
+    expect(second.landed.itemsShown).toHaveLength(2);
+    expect(second.landed.itemsShown).toContain(first.landed.itemsShown![0]!);
+  });
+
+  test("sibling handoff pages survive restart and drain all 81 unique lanes before cadence resumes", async () => {
+    const workerAsks = mergeWaits(false);
+    expect(workerAsks.slice(0, 2).map(ask => ask.waitingTaskIds?.length)).toEqual([4, 1]);
+    let state = emptySeatTickState();
+    let now = NOW;
+    const settings = { ...input().settings, wakeIntervalMs: 60 * MINUTE };
+    for (const [index, ask] of workerAsks.entries()) {
+      const check = input({ workerAsks, state, now, settings, seat: seat({ mandateCarriesTickContract: true }) });
+      const decision = index === 2 ? await restartedDecision(check) : seatTickDecision(check);
+      if (decision.verdict.kind !== "wake") throw new Error(`missing detail ${index}`);
+      const first = decision.verdict.items[0]!;
+      expect(first.askKey).toBe(ask.key);
+      const payload = seatTickWakePayload({ ...check, ...decision.verdict, operatorInstructions: "Inspect failed work. ".repeat(24).slice(0, 480),
+        mandateCarriesContract: true });
+      expect(payload.text).toContain(seatTickBullet(first));
+      expect(payload.text).toContain("Waiting on seat (81,");
+      const commit = seatTickWakeCommitPlan({ ...decision.verdict, items: [...payload.items] },
+        { fingerprint: "fp", eventsThrough: 0, frozenText: payload.text })!;
+      state = seatTickWakeCommit(decision.state, commit, now);
+      expect(state.itemsShown).toHaveLength(index + 1);
+      now += 5 * MINUTE;
+    }
+    expect(seatTickDecision(input({ workerAsks, state, now, settings })).verdict.kind).toBe("quiet");
+    expect(seatTickDecision(input({ workerAsks, state, now: now + 55 * MINUTE, settings })).verdict.kind).toBe("wake");
+  });
+
   test("a closed or externally merged pull request clears only its own blocked merge wait", async () => {
     const { emptyRepositoryEntry, updateForgeCache } = await import("@/lib/forge/cache");
     const repository = "fixture/exports";
@@ -2899,17 +3064,6 @@ describe("seat-owned parked lane wakes", () => {
   test("an unchanged parked seat-owned lane keeps waking at the project cadence", async () => {
     const asks = agenda([parked(0)]);
     const settings = { ...input().settings, wakeIntervalMs: 20 * MINUTE };
-    const restartedDecision = async (check: SeatTickCheckInput): Promise<ReturnType<typeof seatTickDecision>> => {
-      const child = Bun.spawn([process.execPath, "--eval", `
-        const { seatTickDecision } = await import("./src/lib/monitor/seatTick.ts");
-        console.log(JSON.stringify(seatTickDecision(await Bun.stdin.json())));
-      `], { cwd: process.cwd(), env: process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
-      child.stdin.write(JSON.stringify(check));
-      child.stdin.end();
-      const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-      expect({ exit, stderr }).toEqual({ exit: 0, stderr: "" });
-      return JSON.parse(stdout);
-    };
     let state = deliver(seatTickDecision(input({ workerAsks: asks, settings })), NOW);
     for (let cycle = 1; cycle <= 4; cycle++) {
       const now = NOW + cycle * settings.wakeIntervalMs;

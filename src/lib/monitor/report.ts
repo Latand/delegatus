@@ -216,6 +216,11 @@ export function renderedSeatTickBullet(item: SeatTickItem): string {
   return file ? line + seatTextLink(file) : line;
 }
 
+function requiresFullBullet(item: SeatTickItem, roster?: readonly SeatTickSeatOwnedLane[]): boolean {
+  return (item.kind === "ask" && !roster?.some(lane => lane.id === item.id))
+    || (item.kind === "signal" && item.id.startsWith("disk-cleaner:alarm:"));
+}
+
 function seatTickItemSummary(item: SeatTickItem, limit: number): SeatTickItem {
   const source = item.kind === "signal" && item.id.startsWith("memory-problem:") ? `seat_tick_settings verbose:true problemId=${item.id}`
     : item.kind === "signal" && item.id.startsWith("disk-cleaner:") ? "disk-cleaner/reports.json"
@@ -510,17 +515,21 @@ export function seatTickWakeMessage(input: {
     return redactMonitorText([...lines, ...roster, ...reserved].join("\n")).trim();
   }
   if (input.seatOwnedLanes?.length) {
-    // Reserve the actual prefix (including evidence gaps) and enough room for
-    // a complete first item or the payload's explicit summary. The roster is
-    // never proof that an agenda item was delivered.
+    // A held question needs its answer path, and a live alarm needs its
+    // cause and action. Keep the first queued message whole alongside them.
+    // The roster can spend only the space left after those bullets.
+    const lanes = input.seatOwnedLanes;
     const prefix = redactMonitorText(lines.slice(0, lines.indexOf("Items:") + 1).join("\n")).trimStart();
+    const through = Math.max(firstMessage, input.items.findLastIndex(item => requiresFullBullet(item, lanes)));
     const first = input.items[0];
-    const detailBudget = first ? Math.min(redactMonitorText(seatTickBullet(first)).length,
-      redactMonitorText(seatTickBullet(seatTickItemSummary(first, 0))).length) + 1 : 0;
-    const headBudget = prefix.length + detailBudget + 2; // newline and truncation marker
+    const detailBudget = through >= 0
+      ? input.items.slice(0, through + 1).reduce((size, item) => size + renderedSeatTickBullet(item).length + 1, 0)
+      : first ? Math.min(renderedSeatTickBullet(first).length,
+        renderedSeatTickBullet(seatTickItemSummary(first, 600)).length) + 1 : 0;
+    const headBudget = prefix.length + detailBudget + 2;
     // The last form also compacts rules: combined autonomy, Turbo and a
     // legacy contract can otherwise consume the roster's entire budget.
-    const pageFrom = input.items.find(item => item.kind === "ask" && input.seatOwnedLanes!.some(lane => lane.id === item.id))?.id ?? "";
+    const pageFrom = input.items.find(item => item.kind === "ask" && lanes.some(lane => lane.id === item.id))?.id ?? "";
     for (const [compact, compactRules] of [[false, false], [true, false], [true, true]]) {
       const tail = compact ? reservation(true, compactRules) : reserved;
       const roster = seatOwnedLaneSection(input.seatOwnedLanes, input.now ?? Date.now(),
@@ -639,7 +648,8 @@ export function seatTickWakePayload(input: Parameters<typeof seatTickWakeMessage
   }
   const first = input.items[0];
   const cleaner = first?.kind === "signal" && first.id.startsWith("disk-cleaner:");
-  if (!first || first.kind === "agenda" || (!cleaner && input.monitorPrompt && !input.monitorPromptUnchanged && !input.seatOwnedLanes?.length)
+  if (!first || first.kind === "agenda" || requiresFullBullet(first, input.seatOwnedLanes)
+    || (!cleaner && input.monitorPrompt && !input.monitorPromptUnchanged && !input.seatOwnedLanes?.length)
     || `\n${text}\n`.includes(`\n${redactMonitorText(seatTickBullet(first))}\n`)) return { text, items: input.items };
   // Fit against the real redacted renderer, including headings, all owed
   // keys, instructions and the mandate's contract. Later items remain owed.

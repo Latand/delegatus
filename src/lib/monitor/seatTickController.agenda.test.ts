@@ -436,6 +436,18 @@ test("a drain beginning during proposal preparation holds the fresh wake until r
   } finally { resume(); releaseDrain(drainFile(), "inflight-seat"); }
 });
 
+test("an idle proposal leaves an uncounted hint pending for a subsequent wake", async () => {
+  const hint = { ...terminalEvent(42), type: "publication_language_hint" as const, pipelineId: FINISHED_LANE[0]!.id };
+  const rig = harness({ pipelines: FINISHED_LANE, events: [hint], state: { ...OVERDUE, eventsThrough: 41 } });
+  expect((await runSeatTickCheck(PROJECT, rig.deps))?.verdict).toBe("proactive");
+  const state = rig.written.at(-1)!;
+  expect(state.eventsThrough).toBe(41);
+  const later = harness({ pipelines: OPEN_LANE, events: [hint], state: { ...state, lastWakeAt: OVERDUE.lastWakeAt } });
+  expect((await runSeatTickCheck(PROJECT, later.deps))?.verdict).toBe("wake");
+  expect(later.sent[0]!.text).toContain("Publication language hints: 1");
+  expect(later.written.at(-1)?.eventsThrough).toBe(42);
+});
+
 test("the proactive slot delivers a proposal brief built from open issues", async () => {
   const rig = harness({});
   const record = await runSeatTickCheck(PROJECT, rig.deps);
