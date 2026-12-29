@@ -6,7 +6,8 @@ import { repositoryRootForPath } from "@/lib/projects/identity";
 import { projectAliasResolver } from "@/lib/projects/aliases";
 import { projectCurationSnapshot } from "@/lib/projects/curation";
 import { stateDir } from "@/lib/configDir";
-import { readStateCollectionRevision, readStateCollectionRows } from "@/lib/state/sqliteStateStore";
+import { databaseFileIdentity } from "@/lib/state/currentDatabase";
+import { readStateCollectionRevision, readStateCollectionRows, readStateRowProjections, type StateRowProjection } from "@/lib/state/sqliteStateStore";
 
 import { globalCache } from "./caches";
 import { PROJECT_CATALOG_FILE_NAME, projectCatalogSignature, readProjectCatalogFolders } from "./projectCatalogStore";
@@ -27,6 +28,7 @@ function projectStateIdentity(directory: string): string {
   const files = [projectCatalogSignature(path.join(directory, PROJECT_CATALOG_FILE_NAME))];
   files.push(projectStoreSignature("worktree-map.json", directory));
   const database = path.join(directory, "state.sqlite");
+  files.push(databaseFileIdentity(database) ?? "missing");
   for (const [collection, legacy] of [["flows", "flows.json"], ["pipelines", "pipelines.json"], ["workflows", "workflows.json"]] as const) {
     const revision = readStateCollectionRevision(database, collection);
     if (revision !== null) files.push(`${collection}:sqlite:${revision}`);
@@ -67,6 +69,35 @@ function recordPaths(
   }
 }
 
+// Only the files worker keeps these three projections. The ten-second
+// filesystem refresh must still notice directories appearing or disappearing,
+// even when no stored paths changed. Keep SQLite row order for first matches.
+const directoryRows = new Map<string, StateRowProjection>();
+const directoryBytes = 4 * 1024 * 1024;
+
+function directoryRecords(database: string, collection: string, fields: readonly string[]): unknown[] | null {
+  if (process.env.LLV_FILES_RESPONSE_WORKER !== "1") return readStateCollectionRows(database, collection);
+  const columns = fields.map(field => `'${field}', value_json -> '$.${field}'`);
+  const [next] = readStateRowProjections(database, [{
+    collection, prior: directoryRows.get(collection),
+    expression: `json_object('ordinal', row_order, ${columns.join(", ")})`,
+  }]);
+  if (!next?.rows) {
+    directoryRows.delete(collection);
+    return next ? readStateCollectionRows(database, collection) : null;
+  }
+  let bytes = 0;
+  const records = Array.from(next.rows, ([key, value]) => {
+    const json = String(value);
+    bytes += 2 * (key.length + json.length);
+    return { key, record: JSON.parse(json) as { ordinal: number } };
+  });
+  if (bytes <= directoryBytes) directoryRows.set(collection, next);
+  else directoryRows.delete(collection);
+  return records.sort((a, b) => a.record.ordinal - b.record.ordinal || Buffer.compare(Buffer.from(a.key), Buffer.from(b.key)))
+    .map(row => row.record);
+}
+
 function projectPathsFromState(directory: string): string[] {
   const paths = new Set<string>();
   for (const folder of readProjectCatalogFolders(path.join(directory, PROJECT_CATALOG_FILE_NAME)).paths) paths.add(folder);
@@ -76,7 +107,7 @@ function projectPathsFromState(directory: string): string[] {
     ["pipelines.json", "pipelines", ["repoDir", "worktreeDir"]],
     ["workflows.json", "workflows", ["repoDir", "worktreeDir"]],
   ] as const) {
-    const authoritative = readStateCollectionRows(database, collection);
+    const authoritative = directoryRecords(database, collection, fields);
     const values = authoritative ?? readObject(path.join(directory, filename))?.[collection];
     if (!Array.isArray(values)) continue;
     for (const value of values) recordPaths(value, fields, paths);
@@ -127,6 +158,7 @@ function localProjectDirectories(): ProjectDirectory[] {
 /** Deterministic cache isolation for focused scanner tests. */
 export function resetProjectDirectoryCacheForTests(): void {
   projectDirectoryCache.clear();
+  directoryRows.clear();
 }
 
 /** The distinct launch roots of every project the local state knows about;
