@@ -15,6 +15,8 @@ import { conversationWorkspacePrincipal, MEMBER_WORKSPACE_SET, workspacePrincipa
 import { agentRegistry } from "@/lib/agent/registry";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { currentLegatusSeat, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { agentSeatWriteRefusal } from "@/lib/orchestrator/seatAuthority";
+import { seatMutationRefusal } from "@/lib/orchestrator/seatMutationGate";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { openCodeSessionId } from "@/lib/scanner/opencodeNative";
 
@@ -514,6 +516,8 @@ async function targetedRead(route: string, request: Request, ctx: Context | unde
 export function workspaceRoute<F extends (...args: never[]) => unknown>(route: string, handler: F, collection = false): F {
   const invoke = handler as unknown as (...args: unknown[]) => Response | Promise<Response>;
   const wrapped = (request: Request, ...args: unknown[]): Response | Promise<Response> => {
+    const replaced = seatMutationRefusal(request, route, agentSeatWriteRefusal);
+    if (replaced) return replaced;
     if (isTranscriptRead(route, request) || isSeatRead(route, request)) {
       return targetedRead(route, request, args[0] as Context | undefined, () => invoke(request, ...args));
     }

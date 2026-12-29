@@ -53,18 +53,20 @@ import { operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { deliverConversationMessage, type DeliveryOutcome } from "@/lib/delivery";
-import { canonicalOrchestratorProject, orchestratorSeatFor, type StillbornSeatRollback } from "@/lib/orchestrator/seats";
+import { canonicalOrchestratorProject, designationDeadline, orchestratorSeatFor, seatRowAlerts, type StillbornSeatRollback } from "@/lib/orchestrator/seats";
 import { recordSeatProjectSuccessions, resolveSeatProject } from "@/lib/orchestrator/seatProjectIdentity";
 import { RUNTIME_IDEMPOTENCY_KEY_LIMIT, runtimeIdempotencyKeyAdmissible } from "@/lib/runtime/contracts";
 import { delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import { createTask, patchTask } from "@/lib/tasks/commands";
 import { loadTasksForList, mutateTasksFile } from "@/lib/tasks/store";
+import { linkedContext, runsHere } from "@/lib/links/linked";
 import type { BoardTask } from "@/lib/tasks/types";
 
 import {
   MONITOR_REF_PREFIX,
   monitorClientRequestId,
   monitorRefIn,
+  monitorResolutionTime,
   taskMonitorRef,
   orchestratorAlertCardText,
   seatTickRetryGuardCardText,
@@ -376,13 +378,43 @@ function cardFact(card: SeatTickCard): string {
   return crypto.createHash("sha256").update(JSON.stringify([card.ref, identity])).digest("hex");
 }
 
+/** A schedule belongs to the installation that runs it. A linked board also
+    carries the peer's schedule card, and that one is the peer's to keep. */
+function seatTickCardRunsHere(task: BoardTask, card: SeatTickCard): boolean {
+  return card.kind !== "tick-settings" || runsHere(task);
+}
+
+/** Closed by a monitor whose condition cleared, with no later board move. A
+    move replaces the timestamp or names its actor; hiding a card does neither,
+    so a hide of a closed schedule card is read from its own instant. */
+function monitorResolved(task: BoardTask, card: SeatTickCard): boolean {
+  if (task.statusBy) return false;
+  const close = card.kind === "tick-settings" && task.linkedScheduleClose;
+  const resolvedAt = close && close.statusStamp === task.sync?.s.status && close.updatedAt === task.updatedAt
+    ? close.resolvedAt : monitorResolutionTime(task);
+  if (!resolvedAt) return false;
+  return card.kind !== "tick-settings" || !task.groupHidden || Date.parse(task.groupHidden.at) <= Date.parse(resolvedAt);
+}
+
+/** Whether a closed schedule card carries the schedule again under its own id.
+    One taken off the board, by Hide or by its board choice, does so only when a
+    linked installation closed it: the schedule it was hidden under is still
+    running. Once this installation ended that schedule, the next one needs a
+    notice the operator can see. */
+function scheduleCardReturns(task: BoardTask, card: SeatTickCard): boolean {
+  if (!monitorResolved(task, card) || !seatTickCardRunsHere(task, card)) return false;
+  if (!task.groupHidden && task.board !== "hidden") return true;
+  const closed = task.sync?.s.status;
+  const self = linkedContext().self;
+  return Boolean(closed && self && !closed.endsWith(`.${self.prefix}`));
+}
+
 function completedSeatTickCard(tasks: readonly BoardTask[], project: string, card: SeatTickCard, at: string, recentCreates: readonly { taskId: string; clientRequestId: string }[] = []): boolean {
   const expected = cardFact(card);
   return tasks.some(task => {
-    if (task.status !== "done" || canonicalOrchestratorProject(task.project) !== project || taskMonitorRef(task) !== card.ref) return false;
-    // A monitor-resolved condition can recur. A later board move replaces its
-    // timestamp or names its actor, so a seat/operator dismissal still holds.
-    if (card.kind !== "auto-rotation" && !task.statusBy && task.details?.split("\n").includes(`monitor-resolved-at: ${task.updatedAt}`)) return false;
+    if (task.status !== "done" || canonicalOrchestratorProject(task.project) !== project || taskMonitorRef(task) !== card.ref || !seatTickCardRunsHere(task, card)) return false;
+    // A monitor-resolved condition can recur; a seat/operator dismissal holds.
+    if (card.kind !== "auto-rotation" && monitorResolved(task, card)) return false;
     const fact = task.details?.match(/^monitor-fact: ([a-f0-9]{64})$/m)?.[1];
     if (fact) return fact === expected;
     // Legacy creates stored their occurrence identity in the receipt. Use it
@@ -413,6 +445,10 @@ function completedSeatTickCard(tasks: readonly BoardTask[], project: string, car
   });
 }
 
+function instanceRef(ref: string, instance: string): string {
+  return `${ref}-${crypto.createHash("sha256").update(instance).digest("hex").slice(0, 32)}`;
+}
+
 /**
  * One board card per condition, found by its `monitor-ref:` line rather than by
  * a receipt — so the idempotency survives a restart, and an operator who edits
@@ -438,7 +474,7 @@ function completedSeatTickCard(tasks: readonly BoardTask[], project: string, car
 export function ensureSeatTickCard(project: string, card: SeatTickCard, at: string): boolean {
   // Authentication and automatic rotation notices are separate occurrences. An older owed card can
   // finish beside a newer incident without rewriting or closing its notice.
-  if ((card.kind === "auth-failed" || card.kind === "auto-rotation" || card.kind === "host-recovery" || card.kind === "disk-pressure" || card.kind === "memory-pressure") && card.instance) card = { ...card, ref: `${card.ref}-${crypto.createHash("sha256").update(card.instance).digest("hex").slice(0, 32)}` };
+  if ((card.kind === "auth-failed" || card.kind === "auto-rotation" || card.kind === "host-recovery" || card.kind === "disk-pressure" || card.kind === "memory-pressure") && card.instance) card = { ...card, ref: instanceRef(card.ref, card.instance) };
   /* The board file is resolved HERE, per call, rather than taken from the
      module-load default `mutateTasksFile` would otherwise use. That default is
      frozen the first time `@/lib/tasks/store` is imported anywhere in the
@@ -512,14 +548,17 @@ export function ensureSeatTickCard(project: string, card: SeatTickCard, at: stri
         /* The condition is on the board either way; only its wording is stale. */
         : unchanged;
     }
-    if ((card.kind === "mcp-unavailable" || card.kind === "auto-rotation" || card.kind === "host-recovery" || card.kind === "check-errors") && card.state === "open") {
+    if ((card.kind === "mcp-unavailable" || card.kind === "auto-rotation" || card.kind === "host-recovery" || card.kind === "check-errors" || card.kind === "tick-settings") && card.state === "open") {
       /* Reopen the same card after a later outage or when a recovery's terminal
          outcome follows a closed intermediate notice. Creating with its durable
-         receipt would replay the completed task without updating the notice. */
+         receipt would replay the completed task without updating the notice.
+         A schedule card returns only from a monitor's close, which is also how
+         a linked installation on an older release closes this one's card. */
       const completed = state.tasks.findLast((task) =>
         canonicalOrchestratorProject(task.project) === project
         && task.status === "done"
-        && taskMonitorRef(task) === card.ref);
+        && taskMonitorRef(task) === card.ref
+        && (card.kind !== "tick-settings" || scheduleCardReturns(task, card)));
       if (completed) {
         const reopened = patchTask(state.tasks, completed.id, { status: "inbox", text, details });
         if (!reopened.ok && card.kind === "auto-rotation") throw new Error(reopened.error);
@@ -550,7 +589,7 @@ function standingSeatTickCard(tasks: readonly BoardTask[], project: string, card
     const ref = taskMonitorRef(task);
     // Older long snapshots could lose the trailing ref to truncation. Their
     // durable episode fact still proves which alarm they describe.
-    return ref === card.ref || (fact !== null && task.details?.split("\n").includes(fact) === true);
+    return (ref === card.ref && seatTickCardRunsHere(task, card)) || (fact !== null && task.details?.split("\n").includes(fact) === true);
   });
 }
 
@@ -1572,6 +1611,7 @@ const reconcileQuotaPendingRotation = async (project: string, admission?: Pick<i
   (await import("@/lib/orchestrator/seatCommand")).reconcileOrchestratorSeatLaunch(project, undefined, admission);
 const SEAT_QUOTA_CARD = "seat-quota-recovery";
 const SEAT_QUOTA_WAIT = "Seat quota recovery is waiting.";
+const SUCCESSOR_LAUNCH_HOLD = "a successor launch is pending; the wake waits until it settles";
 
 /** Each check owns its deadline. A late source can finish, but its old
  * continuation cannot mutate accounting or enter delivery after this scope. */
@@ -2442,6 +2482,15 @@ async function check(
       console.error("[seat tick] host recovery alarm write deferred", error instanceof Error ? error.name : "unknown");
     });
   };
+  // Every admission guard reads the current intent again. A new launch has
+  // its own wait even if a previous one ran past the deadline in this tick.
+  const successorLaunch = () => {
+    const { active, pending } = sources.seatFor(canonical);
+    if (!pending || pending.intent.error !== null || (active && pending.seatEpoch <= active.seatEpoch)) return null;
+    const deadline = designationDeadline(pending);
+    return { epoch: pending.seatEpoch, late: !Number.isFinite(deadline) || sources.now() >= deadline };
+  };
+  const successorLaunching = () => successorLaunch()?.late === false;
   const deliverWake: typeof deliverConversationMessage = async message => {
     const dispatchState = readState(canonical);
     const caller = dispatchCall.getStore();
@@ -2451,6 +2500,9 @@ async function check(
       assertSeatTickWork();
       if (caller && (!dispatchStore || !dispatchStore.dispatchAdmitted(caller.clientMessageId, caller.token)))
         throw new DeliveryAdmissionRefusedError("wake-dispatch-fenced");
+      // After the token fence: a guard replayed once its dispatch returned must
+      // answer for the token, and this check's sources are closed by then.
+      if (successorLaunching()) throw new DeliveryAdmissionRefusedError("successor-launch-pending");
     };
     const admissionGuard = message.admissionGuard;
     const recoveryAuthorityGuard = message.recoveryAuthorityGuard;
@@ -2522,7 +2574,25 @@ async function check(
      launch it was activated on, so this check opens on the seat the operator
      can actually reach rather than on a provisional one whose launch died. */
   const rollbackDetail = await reconcileProvisionalSeat(canonical, dependencies);
-  const deployPending = await seatTickDeployPending(canonical, readState(canonical), policy, sources);
+  const launch = successorLaunch();
+  // Persist the obligation before touching the board. A refused write or
+  // close retries on the next tick, including after a change of seat.
+  const launchState = readState(canonical);
+  if (launch?.late || launchState.lateLaunchAlarm) {
+    try {
+      if (!launchState.lateLaunchAlarm) writeState(canonical, { ...launchState, lateLaunchAlarm: true });
+      // Service projects have no board of their own.
+      const updated = (dependencies.ensureCard ?? ensureSeatTickCard)(legatus ? "Delegatus" : canonical, {
+        kind: "host-recovery", ref: "seat-successor-late", instance: legatus ? canonical : undefined,
+        state: launch?.late ? "open" : "resolved",
+        detail: launch?.late ? `The ${legatus ? "Legatus " : ""}successor for seat epoch ${launch.epoch} is still pending after the designation wait. Wakes have resumed for the current orchestrator. If the incumbent cannot finish, the operator can close a settled manual replacement from the seat panel before retrying.` : "",
+      }, new Date(sources.now()).toISOString());
+      if (updated && !launch?.late) writeState(canonical, { ...readState(canonical), lateLaunchAlarm: undefined });
+    } catch (error) {
+      console.error("[seat tick] successor notice deferred", error instanceof Error ? error.name : "unknown");
+    }
+  }
+  const deployPending = await seatTickDeployPending(canonical, launch?.late || launchState.lateLaunchAlarm ? readState(canonical) : launchState, policy, sources);
   // Deploy settlement cannot wait for the global memory collection. Keep its
   // preparation alive and carry opening credit durably until it is ready.
   if (deployPending && sources.prepareMemoryProblems) {
@@ -2855,6 +2925,7 @@ async function check(
     },
     mayDispatch: async wake => {
       if (quotaHeld) { admissionDetail = "seat quota recovery retains the original request"; return false; }
+      if (successorLaunching()) { admissionDetail = SUCCESSOR_LAUNCH_HOLD; return false; }
       if (sources.wakeResponse && readState(canonical).wakeResponse && !wake.commit.urgentLegatus) {
         admissionDetail = "delivered wake response remains owed"; return false;
       }
@@ -3031,7 +3102,7 @@ async function check(
       console.error("[seat wakes] sign-in notice deferred", error instanceof Error ? error.name : "unknown");
     }
   }
-  const autoRotateDetail = priorityInput ? null : await runSeatAutoRotation(input, sources, readState, writeState, ensureCard, deliver, dependencies.seatAutoRotation ?? {});
+  const autoRotateDetail = priorityInput ? null : await runSeatAutoRotation(input, sources, readState, writeState, ensureCard, deliverWake, dependencies.seatAutoRotation ?? {});
   input = withAgenda(input);
   const agendaDecision = seatTickDecision(input);
   if (responseHeld && !(agendaDecision.verdict.kind === "wake" && agendaDecision.verdict.urgentLegatus)) {
@@ -3205,6 +3276,10 @@ async function check(
     // The prepared wake keeps its key until the holder proves its outcome.
     if (rotated) {
       delivery = { clientMessageId, outcome: "seat-rotated" };
+    } else if (successorLaunching()) {
+      // The same check may have launched it: auto-rotation runs above.
+      delivery = { clientMessageId, outcome: "successor-pending" };
+      fenceDetail = SUCCESSOR_LAUNCH_HOLD;
     } else if (activeDrain()) {
       // Proposal preparation may have awaited the forge while admission closed.
       // No attempt has entered transport; leave its work for the release tick.
@@ -3265,8 +3340,10 @@ async function check(
         if (!accounting) await seatTickMutation("writeState", () => writeState(input.project, state));
         // Preparation is durable before transport, and seat authority is re-read afterward.
         const authority = sources.seatFor(input.project).active;
-        if (!authority || authority.seatEpoch !== wake.seatEpoch || authority.conversationId !== wake.conversationId) {
-          delivery = { clientMessageId, outcome: "seat-rotated" };
+        const launching = successorLaunching();
+        if (launching || !authority || authority.seatEpoch !== wake.seatEpoch || authority.conversationId !== wake.conversationId) {
+          delivery = { clientMessageId, outcome: launching ? "successor-pending" : "seat-rotated" };
+          if (launching) fenceDetail = SUCCESSOR_LAUNCH_HOLD;
           // This invocation has not entered transport, so non-delivery is proven.
           if (accounting) {
             await seatTickMutation("cancelUndispatched", () => accounting.cancelUndispatched(wake));
@@ -3409,8 +3486,8 @@ async function reconcileProvisionalSeat(
 ): Promise<string | null> {
   try {
     const reconcile = dependencies.reconcileSeat ?? (async (target: string) => {
-      const { reconcileActiveOrchestratorSeat } = await import("@/lib/orchestrator/seatCommand");
-      return reconcileActiveOrchestratorSeat(target);
+      const { reconcileSeatLaunches } = await import("@/lib/orchestrator/seatCommand");
+      return reconcileSeatLaunches(target);
     });
     const rolledBack = await reconcile(project);
     if (!rolledBack) return null;
@@ -3419,7 +3496,7 @@ async function reconcileProvisionalSeat(
       ? `the project is designated on ${restored.conversationId} again at epoch ${restored.seatEpoch}`
       : "the project is left undesignated, which is what create_orchestrator answers"}`;
   } catch (error) {
-    console.error("[seat tick] the active seat could not be reconciled", error instanceof Error ? error.name : "unknown");
+    console.error("[seat tick] the seat launches could not be reconciled", error instanceof Error ? error.name : "unknown");
     return null;
   }
 }
@@ -3618,7 +3695,42 @@ export async function reconcileSeatTick(dependencies: SeatTickControllerDependen
   if (generation !== tickHost.__llvSeatTickGeneration) return [];
   followProjectSuccessions(dependencies.recordSuccessions);
   const records: SeatTickRunRecord[] = [];
-  const projects = new Set(requestedProjects?.map(canonicalOrchestratorProject) ?? seatTickProjects(sources));
+  const repairCards: BoardTask[] = [];
+  const projects = new Set(requestedProjects?.map(canonicalOrchestratorProject) ?? seatTickProjects(sources, task => {
+    if (task.status !== "done" && task.details?.includes("monitor-ref: seat-row-repair-")) repairCards.push(task);
+  }));
+  // Reuse the roster's board snapshot so a repair can close its card after
+  // a restart, even if the damaged project has no active seat. An unavailable
+  // seat store proves no repair.
+  const alerts = requestedProjects ? null : seatRowAlerts();
+  if (alerts) {
+    const open = new Set<string>();
+    const ensure = dependencies.ensureCard ?? ensureSeatTickCard;
+    const at = new Date(sources.now()).toISOString();
+    for (const { key, project } of alerts) {
+      const owner = project && !isLegatusProject(project) ? project : "Delegatus";
+      const ref = instanceRef("seat-row-repair", key);
+      open.add(`${owner}:${ref}`);
+      try {
+        ensure(owner, { kind: "host-recovery", ref, state: "open",
+          detail: `Orchestrator record ${key} cannot be read. Repair this row to restore verified write access for affected agents.`,
+        }, at);
+      } catch (error) {
+        console.error("[seat tick] seat repair notice deferred", error instanceof Error ? error.name : "unknown");
+      }
+    }
+    for (const task of repairCards) {
+      const ref = taskMonitorRef(task);
+      if (!ref || !/^seat-row-repair-[a-f0-9]{32}$/.test(ref)) continue;
+      const owner = canonicalOrchestratorProject(task.project);
+      if (open.has(`${owner}:${ref}`)) continue;
+      try {
+        ensure(owner, { kind: "host-recovery", ref, state: "resolved", detail: "" }, at);
+      } catch (error) {
+        console.error("[seat tick] seat repair close deferred", error instanceof Error ? error.name : "unknown");
+      }
+    }
+  }
   // Recovery must settle a curator whose project no longer has a seat or open work.
   const incumbent = machinePass();
   if (incumbent && !requestedProjects) projects.add(canonicalOrchestratorProject(incumbent.project));

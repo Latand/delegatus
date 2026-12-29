@@ -25,6 +25,11 @@ import { useSyncExternalStore } from "react";
  * back to the composer is what let one message be admitted twice.
  */
 
+export interface RetryProof {
+  operationId: string;
+  unclaimed: boolean;
+}
+
 export interface MessageRowRecovery {
   /**
    * Re-read delivery evidence under the message's ORIGINAL idempotency key.
@@ -40,7 +45,7 @@ export interface MessageRowRecovery {
   takeBack?: (key: string) => void;
   /** Replay the admitted operation itself, when the journal can start its next
       attempt from the recorded request. Absent for a row with no operation. */
-  retryOperation?: (key: string) => void;
+  retryOperation?: (key: string, proof?: RetryProof) => void;
   /** End the admitted operation: the operator decides it must not arrive. */
   discard?: (key: string) => void;
 }

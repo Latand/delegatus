@@ -48,6 +48,7 @@ const nextConfig: NextConfig = {
       ".next/server/state-backup-worker.js",
       ".next/server/role-memory-delivery-index-worker.js",
       ".next/server/worktree-sweep-worker.js",
+      ".next/server/archive-list-worker.js",
       ".next/server/retention-worker.js",
       ".next/server/self-update-work-worker.js",
       ".next/server/transcript-search-index-worker.js",
@@ -64,6 +65,12 @@ const nextConfig: NextConfig = {
     ],
   },
   webpack(config, { isServer, nextRuntime, dev }) {
+    if (!isServer) {
+      // The server holds both languages; the browser downloads the one on screen.
+      // By file path: Next resolves the "@/" paths before it reads this list.
+      config.resolve ??= {};
+      config.resolve.alias = { ...config.resolve.alias, [`${join(__dirname, "src/lib/i18n/dictionaries")}$`]: join(__dirname, "src/lib/i18n/dictionaries.browser.ts") };
+    }
     if (isServer && nextRuntime === "nodejs" && !dev) {
       // Embed provenance in the server bundle at build time. The launcher
       // expectation is runtime input and must never define what build answers.
@@ -107,6 +114,7 @@ const nextConfig: NextConfig = {
         "state-backup-worker": "./src/lib/stateBackup.worker.ts",
         "role-memory-delivery-index-worker": "./src/lib/roleMemoryDeliveryIndex.worker.ts",
         "worktree-sweep-worker": "./src/lib/worktreeSweep.worker.ts",
+        "archive-list-worker": "./src/lib/archiveList.worker.ts",
         "retention-worker": "./src/lib/retention.worker.ts",
         "memory-import-worker": "./src/lib/memoryImport.worker.ts",
         "voice-tools-probe-worker": "./src/lib/voiceTools/probe.worker.ts",

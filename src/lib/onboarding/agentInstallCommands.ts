@@ -14,8 +14,8 @@ export const AGENT_INSTALL_COMMANDS: Record<"claude" | "codex", { command: strin
     segments: ["curl -fsSL ", "https://claude.ai/", "install.sh | bash"],
   },
   codex: {
-    command: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
-    segments: ["curl -fsSL ", "https://chatgpt.com/", "codex/", "install.sh | sh"],
+    command: "curl -fsSL https://chatgpt.com/codex/install.sh | sh -s -- --release 0.180.0",
+    segments: ["curl -fsSL ", "https://chatgpt.com/", "codex/", "install.sh | sh -s -- ", "--release 0.180.0"],
   },
 };
 

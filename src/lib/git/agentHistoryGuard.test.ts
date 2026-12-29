@@ -223,6 +223,7 @@ test("body examples stay attributable while split footer credits normalize", () 
 const codexCredit = `Co-Authored-By: Codex <${["noreply", "openai.com"].join("@")}>`;
 
 test.each([
+  ["managed first", [DELEGATUS_COAUTHOR.toLowerCase(), codexCredit], [DELEGATUS_COAUTHOR, codexCredit]],
   ["Change-Id", ["Change-Id: fixture-change", codexCredit], ["Change-Id: fixture-change", codexCredit, DELEGATUS_COAUTHOR]],
   ["Bug", ["Bug: fixture-42", codexCredit, DELEGATUS_COAUTHOR], ["Bug: fixture-42", codexCredit, DELEGATUS_COAUTHOR]],
   ["See-also", ["See-also: related change"], ["See-also: related change", DELEGATUS_COAUTHOR]],

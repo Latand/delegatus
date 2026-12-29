@@ -7,17 +7,19 @@ import { releasePublishStages, releaseStages } from "./stages";
 import { appendReleaseOutcome, mutateReleaseProject, readReleaseProject, RELEASE_VERSION_REVERTED, type ReleaseRun, type ReleaseProject } from "./store";
 import type { ReleaseSetting } from "./settings";
 
+type ReleaseLane = { state: string; merged: boolean; declined: boolean; mergeBy?: "auto-merge" | "outside" | null; mergeActive?: boolean; mergeCancelled?: boolean; mergeStopReason?: string | null; mergeCommit?: string | null; pr?: number | null } | null;
+
 export interface ReleasePorts {
   now: () => number;
   settings: (project: string) => ReleaseSetting | null | undefined;
   observe: (project: string, frozenCut?: string) => Promise<{ policy: ReleaseInput; repoDir: string; src: string;
-    recovery?: { commit: string; pr: number; cut: string | null } | null; recoveryForPipeline?: string } | null>;
+    recovery?: { commit: string; pr: number; cut: string | null } | null; recoveryForPipeline?: string; capturePipelineId?: string } | null>;
   taskDone: (project: string, taskId: string) => boolean;
   supersedingTag: (project: string, run: ReleaseRun) => Promise<string | null>;
   task: (project: string, run: ReleaseRun, adopted?: string) => string;
   create: (request: CreatePipelineRequest, key: string) => Promise<string>;
   lookup?: (key: string) => string | null;
-  pipeline: (id: string) => { state: string; merged: boolean; declined: boolean; mergeBy?: "auto-merge" | "outside" | null; mergeActive?: boolean; mergeCancelled?: boolean; mergeStopReason?: string | null; mergeCommit?: string | null; pr?: number | null } | null;
+  pipeline: (id: string) => ReleaseLane | Promise<ReleaseLane>;
 }
 export interface ReleaseController {
   reconcile: (project: string) => Promise<string | null>;
@@ -179,7 +181,7 @@ async function reconcileRun(project: string, ports: ReleasePorts): Promise<strin
   }
 
   const pipelineId = run.pipelineId;
-  let lane = pipelineId ? ports.pipeline(pipelineId) : null;
+  let lane = pipelineId ? await ports.pipeline(pipelineId) : null;
   if (lane?.state === "completed" && run.phase !== "publish" && !lane.mergeActive
     && (lane.mergeCancelled || lane.mergeStopReason)) {
     const reason = lane.mergeCancelled ? "release-merge-cancelled" : `release-merge-stopped: ${lane.mergeStopReason}`;
@@ -188,7 +190,7 @@ async function reconcileRun(project: string, ports: ReleasePorts): Promise<strin
   // A separate publication can cover a completed preparation before its handoff.
   if (pipelineId && lane?.state === "completed" && !lane.mergeActive && run.phase !== "publish" && ports.settings(project)?.enabled) {
     const tag = await ports.supersedingTag(project, run);
-    lane = ports.pipeline(pipelineId);
+    lane = await ports.pipeline(pipelineId);
     if (lane?.state !== "completed" || lane.mergeActive || lane.mergeCancelled || lane.mergeStopReason) return null;
     if (tag) return settle(project, ports, run, "superseded", `published-tag: ${tag}`) ? "release: superseded" : null;
   }
@@ -198,13 +200,13 @@ async function reconcileRun(project: string, ports: ReleasePorts): Promise<strin
     const observed = await ports.observe(project, run.cut);
     const proof = observed?.recovery;
     if (observed && observed.recoveryForPipeline === run.pipelineId && proof?.cut === run.cut) {
-      const current = ports.pipeline(run.pipelineId!);
+      const current = await ports.pipeline(run.pipelineId!);
       if (current?.state === "completed" && !current.mergeActive && !current.mergeCancelled && !current.mergeStopReason) {
         if (observed.policy.mainVersion === observed.policy.lastTag.version) {
           if (observed.policy.lastTag.name !== run.lastTag || !ports.settings(project)?.enabled) return null;
           return settle(project, ports, run, "failed", RELEASE_VERSION_REVERTED) ? `release: ${RELEASE_VERSION_REVERTED}` : null;
         }
-        return handoff(project, ports, run, proof, current);
+        return handoff(project, ports, run, proof, current, observed.capturePipelineId);
       }
     }
   }
@@ -229,13 +231,13 @@ async function reconcileRun(project: string, ports: ReleasePorts): Promise<strin
   return admit(project, ports);
 }
 async function handoff(project: string, ports: ReleasePorts, claim: ReleaseRun, proof: { commit: string; pr: number },
-  lane: NonNullable<ReturnType<ReleasePorts["pipeline"]>>): Promise<string | null> {
+  lane: NonNullable<ReleaseLane>, capturePipelineId?: string): Promise<string | null> {
   const { commit, pr } = proof;
   if (!/^[a-f0-9]{40}$/.test(commit) || !Number.isSafeInteger(pr) || pr < 1 || !claim.request || !claim.pipelineId) return null;
   const setting = ports.settings(project);
   if (!setting?.enabled) return null;
   const request: CreatePipelineRequest = { ...claim.request, task: `${claim.request.task}: публікація`, baseRef: commit, finishesTask: true,
-    stages: releasePublishStages({ cut: claim.cut, lastTag: claim.lastTag, changes: [], commit, pr, preparationId: claim.pipelineId,
+    stages: releasePublishStages({ cut: claim.cut, lastTag: claim.lastTag, changes: [], commit, pr, capturePipelineId,
       askBeforePublish: setting.askBeforePublish,
       approval: !setting.askBeforePublish ? JSON.stringify(setting.publishApproval ?? { at: setting.updatedAt, by: setting.setBy, why: setting.why }) : undefined }) };
   const fromEngine = lane.merged && lane.mergeBy === "auto-merge" && lane.mergeCommit === commit && lane.pr === pr;
@@ -285,7 +287,7 @@ export function productionReleaseController(ports: ReleasePorts): ReleaseControl
         const request: CreatePipelineRequest = { task: `Release ${observed.policy.mainVersion}: publication recovery`, repoDir: observed.repoDir,
           src: observed.src, baseBranch: "main", baseRef: recovery.commit, autoStart: true, publication: "remote-branch", finishesTask: true,
           spec: `Recover the merged Release ${observed.policy.mainVersion} PR #${recovery.pr} at ${recovery.commit}. Production cut ${runCut}.`,
-          stages: releasePublishStages({ cut: runCut, lastTag: observed.policy.lastTag.name, changes: [], commit: recovery.commit, pr: recovery.pr, preparationId: observed.recoveryForPipeline,
+          stages: releasePublishStages({ cut: runCut, lastTag: observed.policy.lastTag.name, changes: [], commit: recovery.commit, pr: recovery.pr, capturePipelineId: observed.capturePipelineId,
             askBeforePublish: setting.askBeforePublish,
             approval: !setting.askBeforePublish ? JSON.stringify(setting.publishApproval ?? { at: setting.updatedAt, by: setting.setBy, why: setting.why }) : undefined }) };
         mutateReleaseProject(project, current => current.live ? current : { ...current, live: { key, cut: runCut,

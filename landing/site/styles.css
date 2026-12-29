@@ -63,7 +63,7 @@
     --shadow: 0 24px 60px -36px rgb(38 42 54 / 0.5);
   }
   /* What shows the product keeps the dark tokens. */
-  .cinema, .stage-wrap, .live-open, .live-auto, .handset, .install, .start-head pre, [data-fs] {
+  .cinema, .stage-wrap, .live-open, .live-auto, .handset, .install, .legacy-box, .start-head pre, [data-fs] {
     color-scheme: dark;
     --ground: #111218;
     --raised: #191b23;

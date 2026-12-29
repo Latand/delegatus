@@ -1,6 +1,6 @@
 import { bindVoiceSession, releaseVoiceSession } from "./voiceViewBinding";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
-import type { ViewerMcpObservation, QueueEntry, DeliveryReceipt } from "./engineHost";
+import type { HostState, ViewerMcpObservation, QueueEntry, DeliveryReceipt } from "./engineHost";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -203,6 +203,38 @@ for (const revoked of [false, true]) test(`an addressed startup host retains its
     expect(prepare.mock.calls[0]?.[3]).toBe(operationId);
     expect(f.host.ledger.writes).toHaveLength(revoked ? 0 : 1);
     expect(f.journal.operationResult(operationId)?.receipt.status).toBe(revoked ? "queued" : "delivered");
+  } finally { prepare.mockRestore(); await f.cleanup(); }
+});
+
+test("a conversation whose own host is adopted answers while global startup adoption is still pending", async () => {
+  const f = migrationDeliveryFixture();
+  const startup = await import("./startup");
+  const prepare = spyOn(startup, "prepareStructuredStartupRecipient");
+  let recoveries = 0;
+  try {
+    f.journal.append({ scope: { type: "session", id: f.conversation.id }, kind: "session-status",
+      producer: { kind: "codex-app-server" }, payload: {
+        conversationId: f.conversation.id, sessionKey: f.key, hostKind: "codex-app-server", host: "hosted", turn: "idle",
+        provenance: "structured", accountId: null, parentConversationId: null, cwd: f.root,
+        artifactPath: f.conversation.generations.at(-1)!.path, capabilities: { steer: true, structuredAttention: true }, activeTurnId: null,
+      } });
+    // Startup binds the controller first and seats hosts one by one; the
+    // global pass has not completed when this host is adopted.
+    await bindStructuredDeliveryQueue([], { registry: f.registry, client: f.client, deferStartupWork: true,
+      watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0,
+      recover: async () => { recoveries++; return null; },
+    });
+    await publishStructuredDeliveryHost({ key: f.key, host: f.host });
+    f.journal.executeOperation({ kind: "send", operationId: "own-host-send", idempotencyKey: "own-host-send",
+      conversationId: f.conversation.id, text: "answered before startup finishes", policy: "queue" });
+    await kickStructuredDeliveryQueue();
+    await kickStructuredDeliveryQueue();
+    expect(f.journal.operationResult("own-host-send")?.receipt.status).toBe("delivered");
+    expect(f.host.ledger.writes).toHaveLength(1);
+    // Its own adopted host answered: no startup recovery or recipient
+    // preparation stood between the message and the host.
+    expect(recoveries).toBe(0);
+    expect(prepare).not.toHaveBeenCalled();
   } finally { prepare.mockRestore(); await f.cleanup(); }
 });
 
@@ -434,6 +466,62 @@ test("accepted native release evidence survives a registry writer failure", asyn
     admission.mockRestore();
     await f.cleanup();
   }
+});
+
+test.each(["success", "retry", "new writer"] as const)("host publication preserves transitions during cursor bursts (%s)", async scenario => {
+  const f = migrationDeliveryFixture();
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const attempts: string[] = [];
+  const append = f.client.append.bind(f.client);
+  f.client.append = async event => {
+    if (event.kind === "session-status" && event.payload.activeTurnId) {
+      attempts.push(event.producer!.eventKey!);
+      if (attempts.length === 1) {
+        started.resolve();
+        await resume.promise;
+      }
+      if (scenario !== "success" && attempts.length <= 2) throw new Error("append unavailable");
+    }
+    return append(event);
+  };
+  let notify!: (state: HostState) => void;
+  const host = Object.assign(f.host, { onStateChange(listener: typeof notify) {
+    notify = listener;
+    return () => {};
+  } });
+  const snapshots = spyOn(f.registry, "readOnlySnapshot");
+  try {
+    await bindStructuredDeliveryQueue([], { registry: f.registry, client: f.client, deferStartupWork: true,
+      watchdogIntervalMs: 0, hostlessSettleIntervalMs: 0, settlementSweepMs: 0 });
+    snapshots.mockClear();
+    const detach = await publishStructuredDeliveryHost({ key: f.key, host });
+    const initial = await host.health();
+    notify({ ...initial, eventCursor: 1 });
+    expect(structuredDeliveryHeapCounts().pendingPublishChains).toBe(0);
+    const send = (eventCursor: number, activeTurnRef: string) =>
+      notify({ ...initial, eventCursor, status: "active", activeTurnRef });
+    send(2, "first");
+    await started.promise;
+    send(3, "first");
+    send(4, "first");
+    send(5, "second");
+    send(6, "second");
+    send(7, "first");
+    expect(structuredDeliveryHeapCounts().pendingPublishChains).toBe(1);
+    if (scenario === "new writer") {
+      const current = f.registry.hostEntry(f.key)!;
+      f.registry.upsert({ ...current, claimEpoch: 2, claimOwner: "replacement",
+        structuredHost: { ...current.structuredHost!, writerClaimEpoch: 2 } });
+    }
+    resume.resolve();
+    await waitForHistory(() => structuredDeliveryHeapCounts().pendingPublishChains === 0);
+    const prefix = `structured-host:codex:${f.key.sessionId}:1:`;
+    const expected = scenario === "new writer" ? [2] : scenario === "retry" ? [2, 3, 4, 5, 7] : [2, 5, 7];
+    expect(attempts).toEqual(expected.map(cursor => `${prefix}${cursor}:active:${cursor === 5 ? "second" : "first"}:`));
+    await detach();
+    expect(snapshots).not.toHaveBeenCalled();
+  } finally { resume.resolve(); snapshots.mockRestore(); await f.cleanup(); }
 });
 
 test("structured host projection publishes a files revision for connected viewers", async () => {

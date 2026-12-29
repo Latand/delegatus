@@ -74,6 +74,37 @@ import { cachedAgentObservation, clearAgentObservations } from "@/lib/agentState
 import { entryRevision, readAgentProjection, subjectId } from "@/lib/agentState/store";
 import { stopFixtureIdentity } from "@/lib/testing/fixtureProcess";
 
+test.skipIf(process.platform === "win32")("Claude starts from the detected home install outside PATH and respects explicit overrides", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-home-"));
+  const installed = path.join(home, ".local", "bin", "claude");
+  const original = { LLV_CLAUDE_BINARY: process.env.LLV_CLAUDE_BINARY, LLV_DOCKER_NSENTER_SHIMS: process.env.LLV_DOCKER_NSENTER_SHIMS };
+  const homedir = spyOn(os, "homedir").mockReturnValue(home);
+  try {
+    delete process.env.LLV_CLAUDE_BINARY;
+    delete process.env.LLV_DOCKER_NSENTER_SHIMS;
+    fs.mkdirSync(path.dirname(installed), { recursive: true });
+    fs.writeFileSync(installed, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    for (const binary of [undefined, "explicit-claude"]) {
+      let launched = "";
+      const start = fakeSpawn(new FakeClaude(new RecordingDeliveryLedger()), {});
+      const host = await ClaudeStreamBrokerHost.start({
+        cwd: home, binary, eventStore: new MemoryEventStore(), readTranscript: () => [],
+        readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+        spawnProcess(command, args, options) { launched = command; return start(command, args, options); },
+      });
+      try { expect(launched).toBe(binary ?? installed); }
+      finally { await host.release(); }
+    }
+  } finally {
+    homedir.mockRestore();
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 /* #1905: the config and state root a spawned agent runs under, plus the `gh`
    configuration pinned for it because it no longer inherits XDG_CONFIG_HOME.
    Built from the same inputs the boundary uses, never from its code. */
@@ -372,6 +403,44 @@ for (const resume of [false, true]) {
       expect(args[args.indexOf("--tools") + 1]).toBe("Read");
       expect(args[args.indexOf("--allowedTools") + 1]).toBe("Read(./**),mcp__viewer__send_message_to_orchestrator");
       expect(args).toContain("--restricted");
+    } finally {
+      await host?.release();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const resume of [false, true]) for (const home of ["named", "default"] as const) {
+  test(`Claude holds a read-only role to its scratch directory and reads the ${home} account home's instructions on ${resume ? "resume" : "start"}`, async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-claude-read-only-role-"));
+    const accountHome = path.join(directory, home === "named" ? "account" : ".claude");
+    const captured: { args?: string[]; options?: SpawnOptionsWithoutStdio } = {};
+    const sessionId = ["00000000", "0000", "4000", "8000", "000000000019"].join("-");
+    const options = {
+      sessionId, cwd: directory, readOnly: true, permissionMode: "bypassPermissions", tools: ["Bash"], mcpServers: ["viewer"],
+      readOnlyRole: { writable: ["/state/scratch/role"] },
+      env: { NODE_ENV: "test" as const, HOME: directory, PATH: process.env.PATH },
+      ...(home === "named" ? { claudeConfigDir: accountHome } : {}),
+      eventStore: new MemoryEventStore(), readTranscript: () => [],
+      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+      spawnProcess: fakeSpawn(new FakeClaude(new RecordingDeliveryLedger()), captured),
+    };
+    let host: ClaudeStreamBrokerHost | undefined;
+    try {
+      host = resume ? await ClaudeStreamBrokerHost.adopt(sessionId, options) : await ClaudeStreamBrokerHost.start(options);
+      const args = captured.args!;
+      for (const flag of ["--permission-mode", "--setting-sources", "--tools", "--allowedTools"]) {
+        expect(args.filter(arg => arg === flag)).toHaveLength(1);
+      }
+      expect(args[args.indexOf("--permission-mode") + 1]).toBe("dontAsk");
+      expect(args[args.indexOf("--setting-sources") + 1]).toBe("");
+      const added = args.slice(args.indexOf("--add-dir") + 1);
+      expect(added.slice(0, added.findIndex(arg => arg.startsWith("--")))).toEqual([directory, accountHome, "/state/scratch/role"]);
+      const allowed = args[args.indexOf("--allowedTools") + 1]!.split(",");
+      expect(allowed).toContain("mcp__viewer");
+      expect(allowed.filter(rule => rule.startsWith("Edit"))).toEqual(["Edit(//state/scratch/role/**)"]);
+      expect(args[args.indexOf("--disallowedTools") + 1]!.split(",")).not.toContain("Write");
+      expect(captured.options?.env?.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD).toBe("1");
     } finally {
       await host?.release();
       fs.rmSync(directory, { recursive: true, force: true });
@@ -2165,15 +2234,17 @@ describe("ClaudeStreamBrokerHost", () => {
     const append = events.append.bind(events);
     const write = fs.writeSync.bind(fs);
     const refused = mode === "write failure" || mode === "sync failure";
-    const sync = fs.fsyncSync.bind(fs);
+    await events.pendingSync(sessionId);
+    const sync = fs.fsync.bind(fs);
     let refuseSync: number | undefined;
-    const syncs = spyOn(fs, "fsyncSync").mockImplementation(fd => {
+    const syncs = spyOn(fs, "fsync").mockImplementation(((fd, done) => {
       if (fd === refuseSync) {
         refuseSync = undefined;
-        throw new Error("fixture sync refused");
+        queueMicrotask(() => done(new Error("fixture sync refused")));
+        return;
       }
-      sync(fd);
-    });
+      sync(fd, done);
+    }) as typeof fs.fsync);
     const writes = spyOn(fs, "writeSync").mockImplementation(((...args: unknown[]) => {
       if (refused && String(args[1]).includes('"task_id":"second"')) {
         if (mode === "write failure") throw new Error("fixture write refused");
@@ -9800,6 +9871,33 @@ describe("native evidence with admission contained", () => {
     return { dispatched, receipt };
   }
 
+  async function cleanupAdmission(host: Pick<ClaudeStreamBrokerHost, "release">, directory: string, spies: { mockRestore(): void }[]) {
+    try { await host.release(); }
+    finally {
+      for (const spy of spies) spy.mockRestore();
+      fs.rmSync(nativeFile(), { force: true });
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }
+
+  test("admission cleanup preserves release rejection and leaves the next fixture clean", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-native-cleanup-"));
+    const failure = new Error("release refused");
+    let restored = false;
+    fs.mkdirSync(path.dirname(nativeFile()), { recursive: true });
+    fs.writeFileSync(nativeFile(), "", { flag: "wx" });
+    try {
+      await expect(cleanupAdmission({ release: async () => { throw failure; } }, directory,
+        [{ mockRestore() { restored = true; } }])).rejects.toBe(failure);
+      expect(restored).toBeTrue();
+      expect(fs.existsSync(nativeFile())).toBeFalse();
+      expect(fs.existsSync(directory)).toBeFalse();
+    } finally {
+      fs.rmSync(nativeFile(), { force: true });
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   // Hold real persistence at each suspension point. The actual 500 ms timer
   // and stdout rejection handler acknowledge expiry; there is no sleep budget.
   for (const seam of ["lookup", "load-open", "load-read", "load-sync", "load-close", "mkdir", "open", "chmod", "stat", "read",
@@ -9933,8 +10031,7 @@ describe("native evidence with admission contained", () => {
         expect(users(child)).toHaveLength(3);
       } finally {
         hold.release(); armed = false;
-        await host.release(); onFailure.mockRestore(); consuming.mockRestore(); append.mockRestore(); open.mockRestore(); mkdir.mockRestore();
-        fs.rmSync(nativeFile(), { force: true }); fs.rmSync(directory, { recursive: true, force: true });
+        await cleanupAdmission(host, directory, [onFailure, consuming, append, open, mkdir]);
       }
     });
   }

@@ -260,6 +260,9 @@ test.each(["identity", "occupied", "binding"] as const)("refused quarantine canc
   const { claimAttemptRetirement } = await import("@/lib/pipelines/store");
   const { restoreRefusedAttemptTrash } = await import("@/lib/pipelines/retirementClaim");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "retention-cancel-fence-")); roots.push(root);
+  // Releasing with a pending journal consumes the admission. The refused
+  // claim must survive that release, so give each case its own claim store.
+  isolateState(root);
   const p = finishedLane(root, "2026-10-01T00:00:00Z"); savePipelines([p]);
   const directory = path.join(root, "llv-stage-cancel"), trash = path.join(root, ".delegatus-trash-llv-stage-cancel-replay");
   fs.mkdirSync(directory); fs.writeFileSync(path.join(directory, "payload"), "keep data");
@@ -275,7 +278,7 @@ test.each(["identity", "occupied", "binding"] as const)("refused quarantine canc
     expect(fs.existsSync(journal)).toBeTrue(); expect(fs.readFileSync(path.join(trash, "payload"), "utf8")).toBe("keep data");
     if (change === "occupied") expect(fs.readFileSync(path.join(directory, "payload"), "utf8")).toBe("replacement");
     release(); p.state = "running"; expect(() => savePipelines([p])).toThrow("retirement pending");
-  } finally { fs.unlinkSync(journal); release(); } // Only this test owns the intent; no remover was launched.
+  } finally { release(); }
 });
 
 test.each([null, "invalid-clock"])("unknown completed attempt clock preserves the real hold and automatic copy (%p)", async completedAt => {
@@ -352,6 +355,7 @@ test.each([["root", "retry"], ["root", "reopen"], ["copy", "retry"], ["copy", "r
 test.each([false, true])("a retirement claim recovers after owner death (pending journal=%p)", async pending => {
   const { AttemptTempStore } = await import("./attemptTempRetention");
   const now = Date.parse("2026-11-01T00:00:01Z"), root = fs.mkdtempSync(path.join(os.tmpdir(), "retention-claim-restart-")); roots.push(root);
+  isolateState(root);
   const directory = path.join(root, "llv-stage-restart"); fs.mkdirSync(directory);
   const p = finishedLane(root, "2026-10-01T00:00:00Z"); savePipelines([p]);
   const store = new AttemptTempStore(path.join(root, "owners.sqlite"));
@@ -370,15 +374,18 @@ test.each([false, true])("a retirement claim recovers after owner death (pending
       fs.writeFileSync(attemptTempJournalPath(directory), JSON.stringify({ directory, trash, uid: stat.uid,
         identity: `${stat.dev}:${stat.ino}`, disposable: true }));
     } else {
-      // A process may finish settlement but die before releasing its claim.
+      // Forgetting a ledger entry alone cannot prove removal.
       const settled = new AttemptTempStore(path.join(root, "owners.sqlite"));
       try { settled.forget(directory); } finally { settled.close(); }
     }
     owner.stdin.end(); expect(await owner.exited).toBe(0);
-    if (!pending) {
-      expect(() => savePipelines([reopened])).not.toThrow(); expect(fs.existsSync(directory)).toBeTrue(); return;
-    }
     expect(() => savePipelines([reopened])).toThrow("retirement pending");
+    if (!pending) {
+      expect(fs.existsSync(directory)).toBeTrue();
+      fs.rmSync(directory, { recursive: true });
+      expect(() => savePipelines([reopened])).not.toThrow();
+      return;
+    }
     const recovery = Bun.spawn([process.execPath, fixture, path.join(root, "owners.sqlite"), String(now), "expired"],
       { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
     const [output, error, exit] = await Promise.all([new Response(recovery.stdout).text(), new Response(recovery.stderr).text(), recovery.exited]);
@@ -937,8 +944,10 @@ test("absent allocation entries and recurring deferrals leave a path to the tail
     expect(fs.existsSync(deep)).toBeFalse();
     expect(fs.readFileSync(path.join(live, "payload"), "utf8")).toBe("live data");
     expect([...firstPage].every(directory => fs.existsSync(directory))).toBeTrue();
-  } finally { clock.mockRestore(); store.close(); }
-}, 180_000);
+  } finally { measureBatch.mockRestore(); clock.mockRestore(); store.close(); }
+  // Allow for all 66 scheduled pages on a busy disk. maxTicks still bounds
+  // the number of sweeps needed to reach the last allocation.
+}, 900_000);
 
 test("registered live allocation is measured over cap and a pending quarantine keeps its bytes", async () => {
   const { store } = workScratchFixture(0, 0);
@@ -1691,7 +1700,10 @@ test.each([false, true])("a process first seen by the quarantine scan reports it
     }, workMode);
     expect(injected).toBeTrue();
     expect(quarantineReads).toBe(replay ? 4 : 2);
-    expect(fs.readFileSync(path.join(trash ?? directory!, "payload"), "utf8")).toBe("fixture");
+    // A refused replay cancels its journaled rename, so a late holder finds
+    // the root and its data back at the original path.
+    if (trash) expect(fs.existsSync(trash)).toBeFalse();
+    expect(fs.readFileSync(path.join(directory!, "payload"), "utf8")).toBe("fixture");
     expect(report).toMatchObject({ removed: 0, errors: 0, liveHeld: 1, outcomes: [expect.objectContaining({
       directory, disposition: "live", reasonCode: "process_reference",
     })] });

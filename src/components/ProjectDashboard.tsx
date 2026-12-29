@@ -1,6 +1,5 @@
 "use client";
 
-import { takeNewAgentRequest, useNewAgentRequest } from "./legatus/newAgentRequest";
 import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { seatRole } from "@/lib/roleFrames";
@@ -53,7 +52,7 @@ import { openProjectReviewHistory } from "./flows/ReviewHistory";
 import { isDirectReviewFlow } from "./flows/directReviewGroups";
 import { claimedReviewerDescendantPaths, isActiveFlow, resolveFlowMemberPaths } from "./flows/flowModel";
 import { compactPipelineArtifactPaths, compactPipelineLayoutFlows, createDraftPipeline, excludeCompactPipelineArtifacts, patchPipeline, pipelineFullPanePaths, pipelinesForProject, replaceCompactPipelineEphemeral, resolvePipelineMemberPaths, type PipelineDraftSource, type PipelineTemplate } from "./pipelines/pipelineModel";
-import { PipelineTemplatePicker } from "./pipelines/PipelineTemplatePicker";
+import { PipelineTemplatePicker } from "./onDemand/dialogs";
 import { createProjectDashboardDerivation } from "./projectDashboardDerivation";
 import { buildSubagentTrays, subagentTraySignature } from "./scheme/subagentTray";
 import type { SubagentTrayApi } from "./scheme/subagentTray";
@@ -123,7 +122,7 @@ import { BridgeReportsRow } from "./BridgeReportsRow";
 import { MergeOnReviewRow } from "./MergeOnReviewRow";
 import { PipelineStageRuntimeRow } from "./PipelineStageRuntimeRow";
 import { ShareProjectRow } from "./links/ShareProjectRow";
-import { LearnedRulesRow } from "./roleMemory/LearnedRules";
+import { LearnedRulesRow } from "./roleMemory/rulesEntry";
 import { SoundToggle } from "./SoundToggle";
 import { BAR_MENU_ROW, BarMenuGroup, BarMenuSection, BarMoreMenu, BarPanelToggles, DashboardBar, type BarFitStep } from "./ProjectBar";
 
@@ -144,6 +143,8 @@ const NO_READING_PATHS: readonly string[] = [];
 const EMPTY_LAUNCHED: ReadonlyMap<string, FileEntry> = new Map();
 
 interface Props {
+  opening?: Pick<Props, "files" | "pipelines" | "tasks"> | null;
+  onFirstScreen?: () => void;
   files: FileEntry[];
   flows: Flow[];
   pipelines: Pipeline[];
@@ -376,12 +377,14 @@ function EmptyProjectLeaf({
 }
 
 function ProjectDashboardView({
-  files,
+  onFirstScreen,
+  opening: savedColumn,
+  files: catalogFiles,
   flows: rawFlows,
-  pipelines: rawPipelines,
+  pipelines: catalogPipelines,
   pipelinesError,
   workflows,
-  tasks,
+  tasks: catalogTasks,
   conversationAliases,
   projectCatalog: projectCatalogEntries = [],
   projectName: providedProjectName,
@@ -428,7 +431,7 @@ function ProjectDashboardView({
      and the footer. It runs over an open conversation too, so the chat opened
      from the card keeps its subscription through the hand-off. Null on the
      desktop, which has no board list to keep the seat out of. */
-  const projectDraftCwd = useMemo(() => draftWorkingDirectory(files, project), [files, project]);
+  const projectDraftCwd = useMemo(() => draftWorkingDirectory(catalogFiles, project), [catalogFiles, project]);
   const boardIsMobileLeaf = isMobile && topScreen(mobileNavState).kind !== "chat";
   const cachedSeatRead = useOrchestratorSeat(isMobile ? project : null, projectDraftCwd || undefined);
   // A failed revalidation retains a known incumbent, but cannot affirm vacancy.
@@ -446,7 +449,7 @@ function ProjectDashboardView({
   // runs while the seat or rotate sheet is open, and while the runtime snapshot
   // claims a host: after a Viewer restart that claim can outlive the engine, and
   // only this read lets the closed card show the confirmed exit.
-  const seatEntry = useConversationEntry(project, seatRead.status?.seat, files);
+  const seatEntry = useConversationEntry(project, seatRead.status?.seat, catalogFiles);
   const seatFile = seatEntry.file;
   const seatHostClaimed = useSeatHostClaimed(seatFile);
   const seatIncumbentRead = useOrchestratorIncumbent(isMobile ? project : null,
@@ -482,6 +485,20 @@ function ProjectDashboardView({
      that, a neutral ellipsis rather than a verdict. */
   const projectName = knownProjectName ?? (loaded ? t("dash.projectUnnamed") : "…");
   const projectTitleNode = knownProjectName ?? (loaded ? projectName : <TitleSkeleton />);
+  /* The board arrangement (which windows, hidden/expanded, view mode, task
+     panel) now lives in the shared server store, synced across devices, with a
+     one-time seed from the old per-browser localStorage (#38). Reads stay
+     optimistic — a local edit shows at once, then PATCHes. */
+  const board = useBoardState(project);
+  // Only the bare board can use a partial model. Sheets keep the board on
+  // the navigation stack, and the saved list never mounts MobileKanban.
+  const opening = board.prefs.viewMode !== "list" && !mobileNavState.sheet ? savedColumn : null;
+  const files = opening?.files ?? catalogFiles;
+  const rawPipelines = opening?.pipelines ?? catalogPipelines;
+  const tasks = opening?.tasks ?? catalogTasks;
+  useEffect(() => {
+    if (!opening) onFirstScreen?.();
+  }, [opening, onFirstScreen]);
   /* Durable flow/pipeline records freeze member transcript paths at launch; an
      account migration rotates a conversation onto a new path and every
      projection that string-matches the frozen one (halos, decks, claiming,
@@ -505,11 +522,6 @@ function ProjectDashboardView({
   /* Its own gate: placement and navigation are separate edges and one must
      never consume the other's nonce. */
   const placeEdge = useRef(createFocusEdgeGate());
-  /* The board arrangement (which windows, hidden/expanded, view mode, task
-     panel) now lives in the shared server store, synced across devices, with a
-     one-time seed from the old per-browser localStorage (#38). Reads stay
-     optimistic — a local edit shows at once, then PATCHes. */
-  const board = useBoardState(project);
   /* Gate the board's real content on the settled state (#172): hold a skeleton
      until the scan and the persisted board arrangement have both loaded, so the
      first painted board already reflects closes, worker-stack collapse and caps
@@ -1412,13 +1424,6 @@ function ProjectDashboardView({
     persistDrafts([...drafts, id]);
     pendingFocusRef.current = "draft::" + id;
   };
-  /* The phone sheet's «New agent» lands here as the board's own new draft. */
-  const newAgentNonce = useNewAgentRequest();
-  useEffect(() => {
-    /* eslint-disable-next-line react-hooks/set-state-in-effect -- the sheet's press opens one draft here */
-    if (loaded && takeNewAgentRequest()) addDraft();
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- one request opens one draft
-  }, [newAgentNonce, loaded]);
 
   /* Band-local «+ Agent» (#1586): the draft carries its band so the band layout
      seats it after the band's last member, and the launch request carries the
@@ -1769,8 +1774,8 @@ function ProjectDashboardView({
      project actions; the deletion flow loads its complete target set from the
      uncapped conversation catalog before confirmation. */
   const projectFiles = useMemo(
-    () => files.filter((file) => projectKey(file) === project).sort((a, b) => b.mtime - a.mtime),
-    [files, project],
+    () => catalogFiles.filter((file) => projectKey(file) === project).sort((a, b) => b.mtime - a.mtime),
+    [catalogFiles, project],
   );
   const historyRows = useMemo(() => quietHistoryRows(files, project), [files, project]);
   /* The archive fallback rebuilds from the full catalog, so it must honor the
@@ -2533,7 +2538,7 @@ function ProjectDashboardView({
                   {/* The shape of what is coming under the orchestrator: the
                       board's tabs and cards, or a conversation's feed when one
                       is on top. */}
-                  {catalogFailures > 0 ? <CatalogFailureNotice failures={catalogFailures} className="mt-[12vh]" /> : mobileConversationKey === null ? <PhoneKanbanSkeleton seat={false} /> : <FeedSkeleton />}
+                  {catalogFailures > 0 ? <CatalogFailureNotice failures={catalogFailures} className="mt-[12vh]" /> : mobileConversationKey === null ? <PhoneKanbanSkeleton project={project} seat={false} /> : <FeedSkeleton />}
                 </>
               ) : mobileBoardLeaf ? (
                 /* The phone's board is the desktop's status columns (#2072
@@ -2541,6 +2546,7 @@ function ProjectDashboardView({
                    column at a time. The orchestrator card stays above the
                    tabs and the dock below until the dock takes both (§3.6). */
                 <MobileKanban
+                  onFirstScreen={opening ? onFirstScreen : undefined}
                   layout={pipelineLayout}
                   project={project}
                   groups={layoutGroups}

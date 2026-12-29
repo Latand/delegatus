@@ -1087,19 +1087,22 @@ export interface DeploymentWorkItem {
   hostKey: string | null;
   stage: { pipelineId: string; stageId: string | null; attempt: number | null } | null;
   owner: "structured startup" | "pipeline controller" | "review flow" | "operator";
-  state: "recovered" | "owed" | "given_up";
+  state: "recovered" | "owed" | "given_up" | "closed";
+  /** Identifies an unresolved row across preview reordering and late recovery. */
+  rowId?: string;
   reason: string;
 }
 
 export interface DeploymentWorkVerdict {
   noRestart?: true;
-  state: "observing" | "recovered" | "needs_decision";
+  state: "observing" | "recovered" | "needs_decision" | "closed";
   cutAt: string;
   deadlineAt: string;
   settledAt: string | null;
   recovered: number;
   owed: number;
   givenUp: number;
+  closed?: number;
   inventoryError?: string;
   /** Status replies expand the stored preview to every counted identity, unresolved first. */
   items: DeploymentWorkItem[];

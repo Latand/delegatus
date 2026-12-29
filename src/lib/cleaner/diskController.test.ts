@@ -305,7 +305,7 @@ test("pressure admission, cooldown, journal and seat report survive Viewer resta
       pass: { finished: { removed: { release: 4096 }, uncertain: 0 } },
       tasks: [{ project: PROJECT, status: "done", board: "hidden" }] });
     expect(first.signals).toEqual([expect.objectContaining({
-      id: `disk-cleaner:${first.pass.id}`, actionable: true, label: expect.stringContaining("running (0.00 GiB, serving)"),
+      id: `disk-cleaner:${first.pass.id}`, actionable: false, label: expect.stringContaining("running (0.00 GiB, serving)"),
     })]);
     expect(first.pass.before).toContainEqual({ volume: "pressure-mount", roles: ["worktrees"], freeBytes: 150e9 - 1 });
     expect(first.pass.finished.after).toContainEqual({ volume: "pressure-mount", roles: ["worktrees"], freeBytes: 150e9 - 1 + 4096 });

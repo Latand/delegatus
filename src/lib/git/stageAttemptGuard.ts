@@ -275,6 +275,9 @@ stage_batch_retry() {
   echo "stage batch push stopped: $1; run land again to rebuild and retry" >&2
   exit 1
 }
+stage_batch_branch() {
+  printf '%s\\n' "$1" | grep -Eqx '(merge-batch|batch)/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+}
 stage_batch_check() {
   batch_file=$receipt/batches/$new
   [ "$1" = "$lane_url" ] || stage_batch_refuse 'the destination is not the lane repository'
@@ -283,7 +286,7 @@ stage_batch_check() {
   batch_main=$(sed -n 's/^main //p' "$batch_file")
   batch_members=$(sed -n 's/^member //p' "$batch_file")
   [ "$remote_ref" = "refs/heads/$batch_branch" ] || stage_batch_refuse 'its gate receipt names another branch'
-  printf '%s\\n' "$batch_branch" | grep -Eqx 'merge-batch/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' || stage_batch_refuse 'the branch is not merge-batch/<uuid>'
+  stage_batch_branch "$batch_branch" || stage_batch_refuse 'invalid batch branch'
   printf '%s\\n' "$batch_main" | grep -Eqx '[0-9a-f]{40}' || stage_batch_refuse 'its gate receipt is malformed'
   if [ -z "$batch_members" ] || printf '%s\\n' "$batch_members" | grep -Evqx '[1-9][0-9]* [0-9a-f]{40}'; then stage_batch_refuse 'its gate receipt is malformed'; fi
   set -- refs/heads/main
@@ -569,7 +572,10 @@ $expected_committer_email" ] || stage_refuse 'unpublished commit identity must m
       stage_public_mailboxes "$new" $tips || stage_refuse 'unpublished commit identity must be a noreply address'
     fi
     batch_ref=false
-    case "$remote_ref" in refs/heads/merge-batch/*) batch_ref=true ;; esac
+    case "$remote_ref" in
+      refs/heads/merge-batch/*) batch_ref=true ;;
+      refs/heads/batch/*) if stage_batch_branch "\${remote_ref#refs/heads/}"; then batch_ref=true; fi ;;
+    esac
     if [ "$batch_ref" = true ]; then
       stage_batch_check "$2"
     elif [ -f "$receipt/batches/$new" ]; then

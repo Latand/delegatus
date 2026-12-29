@@ -14,8 +14,8 @@ keep a `delegatus` command installed, run
 `bun add -g` installs into `~/.bun/bin` and needs no root, while
 `npm install -g` does on most systems.
 
-The command starts two processes: the web app, and the runtime host that
-launches and supervises agents. Ctrl-C stops both. Delegatus listens on
+The command starts the web app and the runtime host. Ctrl-C stops them and
+the agents launched by this installation. Delegatus listens on
 `127.0.0.1` unless you pass `--hostname`, and opens the page in your browser
 when it can. Set `DELEGATUS_DEBUG=1` to print startup diagnostics.
 
@@ -38,12 +38,11 @@ clients as `LLV_VIEWER_PORT`.
 
 ### Stopping everything
 
-Agent hosts start detached, so that a running agent survives a restart of
-Delegatus. Ctrl-C therefore leaves them running. `delegatus stop --all` stops
-this install's launcher, which stops the web app and the runtime host. Then
-it stops every agent host the agent registry records, together with the
-processes under each host. **Stop Delegatus** in the app menu (⋯; on a phone,
-under Settings) asks first and then runs the same stop. On a team install
+Agent hosts start detached so a Viewer restart or release handoff can keep
+them running. Ctrl-C fully stops the launcher and the agent hosts it owns.
+`delegatus stop --all` also stops recorded agent hosts and their processes
+after a crash. **Stop Delegatus** in the app menu (⋯; on a phone, under
+Settings) asks first and then runs the same stop. On a team install
 only the owner sees it. Its report goes to `stop-all.log` in the state
 folder, because the page stops answering soon after.
 
@@ -121,12 +120,11 @@ whenever any row is `blocked`, an agent CLI that is not installed for one, so
 it says nothing about the server alone.
 
 **Stop.** To stop what you started, send the process `SIGINT` or `SIGTERM`, as
-Ctrl-C does. It stops the web app and the runtime host; agents that are
-running keep running, as under [Stopping everything](#stopping-everything).
-`delegatus stop --all` stops this install's launcher and also every recorded
-agent host with its processes, so offer it as a separate, confirmed action. Do
-not stop a process by its port: a listener on the port may belong to another
-program.
+Ctrl-C does. The launcher stops the web app, the runtime host, and the agents
+it owns. It prints the number of agents stopped before it exits.
+`delegatus stop --all` also handles recorded agents left behind after a crash.
+See [Stopping everything](#stopping-everything). Always target the launcher by
+its recorded process identity.
 
 **The window.** The page ships a web app manifest, so a launcher that wants
 the browser's own app window can use the browser's install feature (see
@@ -252,7 +250,7 @@ Command-line updates still work: update a packaged installation with `bun add -g
 
 **Cleanup and lifecycle**
 
-- `DELEGATUS_HOST_RETIREMENT_IDLE_HOURS` — how many hours a hosted agent's transcript must stay quiet before Delegatus may stop its host (default `6`; `0` turns this off). Delegatus never stops a host that is mid-turn, has a pending question or holds an orchestrator seat.
+- `DELEGATUS_HOST_RETIREMENT_IDLE_HOURS` — The serving Viewer checks for idle hosts every five minutes. By default it requires two hours of transcript inactivity when the previous Viewer is confirmed dead and one hour otherwise. A positive value overrides both intervals. Set it to `0` to disable the sweep. The sweep protects active turns, pending questions and orchestrator seats. If every Viewer exits, checks resume on the next start.
 - `DELEGATUS_WORKTREE_SWEEP` — `0` turns off the hourly removal of merged pipelines' worktrees; `dry-run` only reports what it would remove, in `state/worktree-sweep-report.json`.
 - `DELEGATUS_WORKTREE_SWEEP_FOREIGN` — `1` lets that sweep also remove linked worktrees Delegatus did not create: ones you or another tool made with `git worktree add` in a repository Delegatus knows. Off by default: the sweep removes only checkouts that a pipeline, a workflow or a merge batch recorded creating, and reports every other one as kept with the reason `not-created-by-delegatus`. Turned on, the same guards still keep a checkout with uncommitted changes, commits that exist nowhere else, or a live process or conversation in it.
 - `DELEGATUS_TEMP_SWEEP_MAX_AGE_HOURS` — age in hours at which the hourly sweep removes an unused Delegatus temp directory (`llv-*`) (default `24`; `0` turns the sweep off). It looks in `/tmp`, `/var/tmp` and the state's `scratch` directory, and never touches a pipeline worktree. The last sweep is in `state/temp-sweep-report.json`.

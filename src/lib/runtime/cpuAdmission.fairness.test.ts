@@ -176,7 +176,12 @@ test("V2 and current connections preserve legacy rows and spacing while each cla
   f.open();
   const installed = schema();
   const addedTriggers = ["legacy_gate_retired", "tickets_linux_poll_reset"];
-  expect(installed.filter(row => !addedTriggers.includes(row.name))).toEqual(original);
+  expect(installed.filter(row => row.tbl_name === "deferred_publications")).toMatchObject([
+    { type: "index", name: "deferred_publications_expiry" },
+    { type: "index", name: "deferred_publications_fifo" },
+    { type: "index", name: "sqlite_autoindex_deferred_publications_1" },
+  ]);
+  expect(installed.filter(row => row.tbl_name !== "deferred_publications" && !addedTriggers.includes(row.name))).toEqual(original);
   expect(installed.filter(row => addedTriggers.includes(row.name))).toMatchObject(
     addedTriggers.map(name => ({ name, type: "trigger", tbl_name: "tickets" })));
   const upgraded = f.db.query("PRAGMA table_info(tickets)").all();

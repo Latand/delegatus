@@ -17,6 +17,8 @@ export const DELIVERY_WAIT_REASONS = [
   "conversation-busy",
   /** The agent is mid-turn and the message goes out when the turn ends. */
   "awaiting-turn",
+  /** Recovery must leave the orchestrator its surviving turn. */
+  "awaiting-orchestrator",
   /** The running turn was interrupted for this message; waiting for it to stop. */
   "interrupting",
   /** The interrupt made no progress for thirty seconds: the host's own evidence

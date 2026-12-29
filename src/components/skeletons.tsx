@@ -1,6 +1,10 @@
 "use client";
 
-import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { readPlace, writePlace } from "./mobile/phoneKanbanPlace";
+import type { FirstPhoneCards } from "./mobile/firstPhoneCards";
+import type { FirstBox } from "./mobile/firstPhoneCardRows";
+import { TASK_COLOR_HEX } from "./tasks/taskColorHex";
+import { createContext, useContext, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 
 import { useLocale, type MessageKey } from "@/lib/i18n";
 
@@ -148,7 +152,7 @@ const PILL_WIDTHS = [[88, 66], [76, 72], [44, 82, 72], [], [68, 74]] as const;
 /** One placeholder card of the phone's columns (`MobileKanban`'s card): two
     title bars, a row of stage-pill shapes with the link bar at the right, or
     the agents line on a card that has no pipeline. */
-function PhoneCardSkeleton({ index }: { index: number }) {
+export function PhoneCardSkeleton({ index }: { index: number }) {
   const pills = PILL_WIDTHS[index % PILL_WIDTHS.length]!;
   const oneLine = index % 3 === 1;
   return (
@@ -172,8 +176,67 @@ function PhoneCardSkeleton({ index }: { index: number }) {
  * with its real labels, Assigned selected as the board opens, and dimmed
  * count placeholders, then cards in the card's own anatomy.
  */
-export function PhoneKanbanSkeleton({ seat = true, active = "assigned", className = "" }: { seat?: boolean; active?: (typeof KANBAN_COLUMNS)[number]; className?: string }) {
+export const FirstCardsContext = createContext<FirstPhoneCards | null>(null);
+
+/** A card's rows before the card is drawn: its own classes, its words as bars. */
+function FirstBoxes({ boxes }: { boxes: readonly FirstBox[] }) {
+  return boxes.map((box, index) => (
+    <span key={index} aria-hidden className={`${box.c ?? ""}${box.w ? " inline-block flex-none rounded-[4px] bg-sunken" : ""}`} style={box.w ? { width: box.w, height: box.h } : undefined} {...box.d}>
+      {box.t !== undefined ? <span className={`${SKELETON_BAR} text-transparent [box-decoration-break:clone] select-none`}>{box.t}</span> : box.b ? <FirstBoxes boxes={box.b} /> : null}
+    </span>
+  ));
+}
+
+/** The card the phone draws first. Its title is a link at once, so nothing
+    under a finger may move when `MobileKanban` draws the same card over it:
+    the face, the icon's place, the badges and every row keep their size. */
+function FirstCard({ card }: { card: FirstPhoneCards["cards"][number] }) {
+  const colour = card.color ? { boxShadow: `inset 3px 0 0 ${TASK_COLOR_HEX[card.color]}, var(--shadow-1)` } : undefined;
+  const face = (
+    <a data-phone-card={card.key} data-first-link="" href={card.href} className={card.face} style={card.frame === null ? colour : undefined}>
+      {card.projectName ? <span className="-mb-0.5 min-w-0 truncate text-label font-semibold leading-tight text-muted">{card.projectName}</span> : null}
+      <span className="flex min-w-0 items-start gap-2">
+        {card.icon ? <span aria-hidden data-first-icon="" className="mt-[calc((1.25em-16px)/2)] h-4 w-4 shrink-0 rounded-[4px] bg-sunken text-body" /> : null}
+        <span data-phone-card-title="" className="min-w-0 flex-1 line-clamp-2 text-body font-semibold leading-[1.25] text-primary [overflow-wrap:anywhere]">{card.title}</span>
+        <FirstBoxes boxes={card.badges} />
+      </span>
+      <FirstBoxes boxes={card.rows} />
+    </a>
+  );
+  return (
+    <>
+      {card.heading ? <div className="flex min-h-[34px] shrink-0 items-center px-1 pt-1.5 text-label font-semibold text-secondary">{card.heading}</div> : null}
+      <div className="shrink-0">
+        {card.frame === null ? face : (
+          <div className={card.frame} style={colour}>
+            {card.dismiss ? <div className="flex w-full min-w-0 items-stretch">{face}<span aria-hidden className="h-11 w-11 shrink-0" /></div> : face}
+            <FirstBoxes boxes={card.foot} />
+          </div>
+        )}
+      </div>
+    </>
+  );
+}
+
+export function PhoneKanbanSkeleton({ project, seat = true, active = "assigned", className = "" }: { project?: string; seat?: boolean; active?: (typeof KANBAN_COLUMNS)[number]; className?: string }) {
   const { t } = useLocale();
+  const first = useContext(FirstCardsContext);
+  const cards = first && first.project === project ? first : null;
+  const list = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const element = list.current;
+    if (!element || !cards) return;
+    const { project, status } = cards;
+    element.scrollTop = readPlace(project).offsets[status] ?? 0;
+    const remember = () => writePlace(project, { offsets: { [status]: element.scrollTop } });
+    element.addEventListener("scroll", remember);
+    return () => {
+      element.removeEventListener("scroll", remember);
+      // A replacement may commit before the browser delivers its scroll event.
+      remember();
+    };
+  }, [cards]);
+  if (cards) active = cards.status;
   return (
     <Status testId="phone-kanban" label={t("dash.loadingBoard")} className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${className}`}>
       {seat ? <div className="shrink-0 pb-1 pt-1.5"><SkeletonSeat /></div> : null}
@@ -186,8 +249,9 @@ export function PhoneKanbanSkeleton({ seat = true, active = "assigned", classNam
           </span>
         ))}
       </div>
-      <div className="flex flex-col gap-2 px-3 pb-3 pt-2">
-        {Array.from({ length: 6 }, (_, index) => <PhoneCardSkeleton key={index} index={index} />)}
+      <div ref={list} data-first-list={cards ? "" : undefined} className="flex min-h-0 flex-col gap-2 overflow-y-auto px-3 pb-3 pt-2">
+        {cards ? cards.cards.map((card) => <FirstCard key={card.key} card={card} />)
+          : Array.from({ length: 6 }, (_, index) => <PhoneCardSkeleton key={index} index={index} />)}
       </div>
     </Status>
   );

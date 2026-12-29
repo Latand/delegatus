@@ -740,6 +740,9 @@ async function checkDownloads(): Promise<string[]> {
         const errors: string[] = [];
         page.on("pageerror", (error) => errors.push(error.message));
         await page.goto(`${base}?lang=${lang}`);
+        await page.locator(".start-head").screenshot({ path: path.join(out, `start-${label}.png`) });
+        await page.locator(".start .legacy-link").click();
+        await page.locator(".start .legacy-box").screenshot({ path: path.join(out, `terminal-${label}.png`) });
         /* Measured as the window shows them, scrolled until the block is whole. */
         await page.locator(".get-app").evaluate((el) => el.scrollIntoView({ block: "center" }));
         await settle(page, 400);
@@ -759,8 +762,8 @@ async function checkDownloads(): Promise<string[]> {
             return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
           };
           const band = getComputedStyle(document.documentElement).backgroundColor;
-          const contrast = (el: Element) => {
-            const [a, b] = [luminance(getComputedStyle(el).color), luminance(band)].sort((x, y) => y - x);
+          const contrast = (el: Element, background = band) => {
+            const [a, b] = [luminance(getComputedStyle(el).color), luminance(background)].sort((x, y) => y - x);
             return Math.round(((a! + 0.05) / (b! + 0.05)) * 100) / 100;
           };
           const textRects = (el: Element) => {
@@ -793,10 +796,13 @@ async function checkDownloads(): Promise<string[]> {
           const sibling = linkLook(document.querySelector(".start .legacy-link")!);
           return {
             links, lines, firstOpen, sibling,
+            terminal: [...document.querySelectorAll(".legacy-box code")].map(el =>
+              contrast(el, getComputedStyle(el.closest(".legacy-box")!).backgroundColor)),
             expectedLines: ["app.lead", "app.macNeeds", "app.debNeeds"].map((key) => strings[lang]![key]!.replace(/\s+/g, " ")),
             overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
           };
         });
+        if (seen.terminal.length !== 2 || seen.terminal.some(ratio => ratio < 4.5)) failures.push(`${label}: terminal contrast ${seen.terminal}`);
         for (const link of seen.links) {
           if (link.text !== link.expected) failures.push(`${label}: the ${link.kind} button reads ${JSON.stringify(link.text)}, not ${JSON.stringify(link.expected)}`);
           if (new URL(link.href).pathname !== `/download/${link.kind}`) failures.push(`${label}: the ${link.kind} button links to ${link.href}`);

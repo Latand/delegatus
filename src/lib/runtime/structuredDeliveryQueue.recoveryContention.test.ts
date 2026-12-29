@@ -724,7 +724,7 @@ test.each(["note missing", "flush refused"] as const)("host recovery waits for a
 });
 
 
-test.each(["orphan grace", "orphan stop hold", "release hold"] as const)("a classified %s can outlast twelve polls and still recover", async wait => {
+test.each(["orphan grace", "orphan stop hold", "seat turn", "release hold"] as const)("a classified %s can outlast twelve polls and still recover", async wait => {
   const { DeliveryProgressStore } = await import("./deliveryProgress");
   const filename = path.join(sandbox, `recovery-wait-${wait.replaceAll(" ", "-")}.sqlite`);
   const progress = new DeliveryProgressStore(filename);
@@ -732,6 +732,7 @@ test.each(["orphan grace", "orphan stop hold", "release hold"] as const)("a clas
   const tracked = trackedQueue({ effect: sendEffect(`recovery-wait-${wait}`), progress, recover: async () => {
     calls++;
     if (calls > 16) return false;
+    if (wait === "seat turn") throw new StructuredOrphanGraceError("turn is open", Date.now() + 120_000, true);
     if (wait === "orphan grace") throw new StructuredOrphanGraceError("native work is within its bounded grace");
     if (wait === "orphan stop hold") throw new StructuredOrphanStopRefusedError("stop is within its bounded hold", Date.now() + 120_000, true);
     throw new StructuredRecoveryHeldForUpdateError("release admission is held");
@@ -745,7 +746,12 @@ test.each(["orphan grace", "orphan stop hold", "release hold"] as const)("a clas
     // executor replacement must see the same remaining recovery budget.
     expect(progress.flush()).toBe(true);
     const reopened = new DeliveryProgressStore(filename);
-    try { expect(reopened.get(`recovery-wait-${wait}`)?.attempt).toBe(0); }
+    try {
+      const row = reopened.get(`recovery-wait-${wait}`);
+      expect(row?.attempt).toBe(0);
+      if (wait === "seat turn") expect(row?.waitReason).toBe("awaiting-orchestrator");
+      else expect(row?.orchestratorWaitAt).toBeUndefined();
+    }
     finally { reopened.close(); }
     await tracked.queue.drain();
     expect(calls).toBe(17);

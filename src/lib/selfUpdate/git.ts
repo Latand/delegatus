@@ -84,7 +84,24 @@ export async function lsRemote(repo: string, remote: string, branch: string): Pr
 /* The refspec is forced: a remote that was force-pushed (or a check against
    a different remote) must still move the local ref. */
 export async function fetchTip(repo: string, remote: string, branch: string): Promise<void> {
-  await git(repo, "fetch", "--no-tags", remote, `+refs/heads/${branch}:${TIP_REF}`);
+  await fetchToTip(repo, async () => [remote, `+refs/heads/${branch}:${TIP_REF}`]);
+}
+
+const TIP_REF_ATTEMPTS = 5;
+
+/* A check and a deployment admission can fetch into one repository at the
+   same time. Git then refuses the later write of the shared ref, although its
+   objects arrived. That refusal says nothing about the remote: ask again. The
+   arguments are read anew, since the refused fetch may have unshallowed. */
+async function fetchToTip(repo: string, args: () => Promise<string[]>, run = runGit): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    const result = await run(["fetch", "--no-tags", ...await args()], repo);
+    if (result.code === 0 || attempt === TIP_REF_ATTEMPTS || !result.stderr.includes(`cannot lock ref '${TIP_REF}'`)) {
+      gitOutput("fetch", result);
+      return;
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 50 * attempt));
+  }
 }
 
 /** Fetch the advertised commit into the install's object store. A later
@@ -92,8 +109,7 @@ export async function fetchTip(repo: string, remote: string, branch: string): Pr
 async function fetchCompleteBranchTip(repo: string, remote: string, branch: string, run = runGit): Promise<string> {
   const tip = await lsRemote(repo, remote, branch);
   const isShallow = async () => (await git(repo, "rev-parse", "--is-shallow-repository")).trim() === "true";
-  const shallow = await isShallow();
-  gitOutput("fetch", await run(["fetch", "--no-tags", ...(shallow ? ["--unshallow"] : []), remote, `+${tip}:${TIP_REF}`], repo));
+  await fetchToTip(repo, async () => [...(await isShallow() ? ["--unshallow"] : []), remote, `+${tip}:${TIP_REF}`], run);
   if (await isShallow()) throw new Error("The remote did not provide complete tracked branch history");
   return tip;
 }

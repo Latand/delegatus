@@ -17,8 +17,10 @@ const effects = new Set<unknown>(["open-cache", "prune-cache", "prepare-cache", 
   "install-in-place"]);
 
 export class ProvisionToolchainFailure extends Error {
-  constructor(readonly reason: "toolchain-start-failed" | "toolchain-reply-lost" | "private-install-unverified") {
-    super(reason);
+  constructor(readonly reason: "toolchain-start-failed" | "toolchain-reply-lost" | "private-install-unverified", missingBunLock = false) {
+    super(missingBunLock
+      ? "Delegatus could not copy the dependencies and needs a Bun lockfile to install them. Start a new pipeline from a revision with bun.lock."
+      : reason);
   }
 }
 
@@ -137,7 +139,7 @@ export async function runProvisionToolchain(request: ToolchainRequest): Promise<
         continue;
       } else if (frame.type === "result") {
         if (frame.outcome === "verified") return;
-        if (frame.outcome === "private-install-unverified") throw new ProvisionToolchainFailure(frame.outcome);
+        if (frame.outcome === "private-install-unverified") throw new ProvisionToolchainFailure(frame.outcome, frame.missingBunLock === true);
         throw new Error("invalid provisioning result");
       } else if (frame.type !== "payloadScanComplete") throw new Error("invalid provisioning worker request");
       await request.observeReply?.(String(frame.type),

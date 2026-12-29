@@ -176,15 +176,15 @@ function boundedLimit(limit: number | null | undefined): number {
  * Filters and stops at `limit` in one pass, before any row is materialized, so
  * nested history is never touched for a record that was going to be dropped.
  */
-export function selectPipelineListRecords(
-  pipelines: readonly Pipeline[],
+export function selectPipelineListRecords<T extends Pick<Pipeline, "project" | "state" | "hiddenAt">>(
+  pipelines: readonly T[],
   filter: PipelineListFilter,
-): readonly Pipeline[] {
+): readonly T[] {
   const limit = boundedLimit(filter.limit);
   const project = filter.project || null;
   const state = filter.state || null;
   const includeClosed = filter.includeClosed === true;
-  const selected: Pipeline[] = [];
+  const selected: T[] = [];
   for (const pipeline of pipelines) {
     if (project && pipeline.project !== project) continue;
     if (state === PIPELINE_OPEN_STATE ? TERMINAL_PIPELINE_STATES.has(pipeline.state) : state && pipeline.state !== state) continue;
@@ -244,9 +244,10 @@ export function cloudAttemptRead(stage: PipelineStage, attempt: PipelineStageAtt
     ...(held ? { resultUnsettled: true as const } : {}),
     ...(hasCloudDiff(cloud) && !cloud.patch?.applied ? { diffSaved: true as const } : {}),
     // Tells a running turn from a stuck one while the attempt is unsettled (#4773).
-    ...(cloud.taskId && !attempt.verdict && execution.requestedRuntime === "codex-cloud" ? { remoteTurn: {
+    ...(cloud.taskId && !attempt.verdict ? { remoteTurn: {
       state: cloud.observed?.state ?? null, readAt: cloud.observed?.at ?? null,
-      limitAt: new Date(cloudWaitLimit(cloud)).toISOString() } } : {}),
+      limitAt: new Date(cloudWaitLimit(cloud)).toISOString(),
+      ...(cloud.limitMinutes ? { limitMinutes: cloud.limitMinutes } : {}) } } : {}),
     ...(cloud.submissionAbandoned ? { custodyReleased: { at: cloud.submissionAbandoned.at, reason: clampChars(hardenedRedact(cloud.submissionAbandoned.reason), 300) } } : {}),
     runtime: attempt.effectiveRole ? {
       engine: isCloudRuntime(execution.requestedRuntime) ? cloudEngine(execution.requestedRuntime) : attempt.effectiveRole.engine,

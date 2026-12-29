@@ -201,9 +201,21 @@ merged commit and requires a successful `runtime-gate` from the matching
 GitHub Actions push workflow and check suite for that exact SHA. Branch
 protection must require that gate from GitHub Actions. Missing, running,
 failed, skipped or cancelled evidence keeps the update waiting or refused.
+A queued, running or cancelled repeat leaves an earlier success in force.
 An older running updater still needs an equal-tree PR to install this change;
 this rule takes effect after that updater is replaced. Cancelled main runs can
 leave their commits ineligible; a newer green tip may be used instead.
+
+### Repeats of a required check
+
+The deploy tool, the Update button and automatic updates share one rule. For
+one commit and one required check (an app's check runs by name, or a commit
+status context), only a success or a failure decides, and the newest of those
+wins. Cancelled, skipped and neutral results decide nothing, so a required
+check that never succeeded stays `pending`. An unfinished repeat hides neither
+an earlier success nor a failure that came after one; a check that has only
+failed shows `pending` while its retry runs. Optional checks keep the newest
+result, and skipped and neutral pass there.
 
 ### 1.2 Which checks vouch for the target
 
@@ -861,7 +873,7 @@ that from the dialog.
    holding only the fields read, with no logins, emails or avatars. Cases:
    merged, equal tree, all green → `green`; a head with no statuses (combined
    `pending`) but green check runs → `green`; a red non-required check →
-   `red` naming it; skipped and neutral pass; one in progress → `pending`,
+   `red` naming it; skipped and neutral pass when optional; one in progress → `pending`,
    and 90 minutes after the first read → `checks-timeout`; a required context
    absent → `pending`; no merged pull request → `no-pull-request`; a
    `merge_commit_sha` for another commit → `no-pull-request`; different trees

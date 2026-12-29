@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { ensureStagePullRequest } from "./stagePullRequest";
 import { publicationSummary } from "@/lib/forge/publicationLanguage";
 import type { ExecPort } from "@/lib/workflows/provision";
-import { fs, tickPipelines, loadPipelines, savePipelines } from "./engine.fixture";
+import { engineModule, pipelineRevision, fs, tickPipelines, loadPipelines, savePipelines } from "./engine.fixture";
 import { isBodyPatch, fixture, originalBudgetBody, fixSummary, finalBudgetFixFixture, publishedHeadFixture, startLegacyRecheck, unsafeSummary } from "./stagePullRequest.fixture";
 
 async function successorReviewFixture(body: (oldHead: string) => string) {
@@ -107,17 +107,82 @@ test("deferred verification retains its own public results when recovery receive
   } finally { f.close(); }
 }, 30_000);
 
-test("ordinary fixes refuse private results before editing the PR", async () => {
+test.each(["fix", "verification"])("a replacement after deferred publication removes private %s prose and keeps the verdict", async source => {
   const f = await ordinaryFixFixture();
   try {
-    const before = f.body();
-    const lane = await f.finish("Internal notes.", 3, "pass", unsafeSummary);
-    expect(lane.state).toBe("needs_decision");
-    expect(lane.stateDetail).toContain("privacy");
+    const exec = f.h.ports.exec;
+    f.h.ports.exec = async (...input) => input[0] === "gh" && input[1][1] === "view"
+      ? { code: 1, stdout: "", stderr: "unavailable" } : exec(...input);
+    const fixed = await f.finish("Internal notes.", 3, "pass", source === "fix" ? unsafeSummary : "Tests passed.");
+    expect(fixed.delivery!.pendingPullRequestRefresh?.kind).toBe("fix-review");
+    await tickPipelines([], f.h.ports);
+    f.h.ports.exec = exec;
+    const parked = await f.finish("Internal review.", 4, "pass", source === "verification" ? unsafeSummary : "Typecheck passed.");
+    expect(parked.state).toBe("needs_decision");
+    expect(parked.stateDetail).toContain("absolute-path");
     expect(f.calls.filter(isBodyPatch)).toHaveLength(0);
-    expect(f.body()).toBe(before);
+    const publish = { action: "publish" as const, expectedRevision: pipelineRevision(parked) };
+    expect((await engineModule.patchPipeline(f.id, { ...publish, prSummary: unsafeSummary }, f.h.ports)).status).toBe(400);
+    expect((await engineModule.patchPipeline(f.id, { ...publish, prSummary: "Public checks passed." }, f.h.ports)).error).toBeUndefined();
+    f.setLost();
+    await tickPipelines([], f.h.ports);
+    const lane = loadPipelines().find(row => row.id === f.id)!;
+    expect(lane.state, lane.stateDetail ?? undefined).toBe("completed");
+    expect(lane.publishedCommit).toBe(fixed.publishedCommit);
+    expect(lane.delivery!.pendingPullRequestRefresh).toBeUndefined();
+    expect(f.body()).toBe(ordinaryBody(fixed.publishedCommit!,
+      "**Review passed with no findings on this head.**\n\nResult: Public checks passed."));
+    expect(f.calls.filter(isBodyPatch)).toHaveLength(1);
   } finally { f.close(); }
 }, 30_000);
+
+for (const exhausted of [false, true]) {
+  test.each([false, true])(`a replacement keeps the ${exhausted ? "exhausted" : "ordinary"} fix verdict (deferred=%s)`, async deferred => {
+    const f = await (exhausted ? finalBudgetFixFixture() : ordinaryFixFixture());
+    try {
+      const before = f.body();
+      const parked = await f.finish("Internal notes.", 3, "pass", unsafeSummary);
+      expect(parked.state).toBe("needs_decision");
+      expect(parked.stateDetail).toContain("privacy");
+      expect(f.calls.filter(isBodyPatch)).toHaveLength(0);
+      expect(f.body()).toBe(before);
+      const exec = f.h.ports.exec;
+      if (deferred) f.h.ports.exec = async (...input) => input[0] === "gh" && input[1][1] === "view"
+        ? { code: 1, stdout: "", stderr: "unavailable" } : exec(...input);
+      const replacement = "Corrected public result.";
+      expect((await engineModule.patchPipeline(f.id, { action: "publish", expectedRevision: pipelineRevision(parked),
+        prSummary: replacement }, f.h.ports)).error).toBeUndefined();
+      await tickPipelines([], f.h.ports);
+      let lane = loadPipelines().find(row => row.id === f.id)!;
+      const initial = deferred ? lane.delivery!.pendingPullRequestRefresh!.summary : f.body();
+      expect(initial).toContain(replacement);
+      if (!exhausted) {
+        expect(initial).toContain("Awaiting verification");
+        expect(initial).not.toContain("review budget spent");
+        const fix = lane.runs.find(run => run.stageId === "build")!.attempts.at(-1)!;
+        const repair = fix.publicationTextRepair!;
+        for (const stale of [{ pullRequestHead: f.base }, { replacement: { ...repair.replacement!, epoch: lane.delivery!.epoch + 1 } }]) {
+          fix.publicationTextRepair = { ...repair, ...stale };
+          expect(await ensureStagePullRequest(lane, fix, exec)).toMatchObject({ ok: false, privacy: { kind: "absolute-path" } });
+        }
+        await tickPipelines([], f.h.ports);
+        lane = await f.finish("Internal review.", 4, "pass", "Typecheck passed.");
+      }
+      expect(lane.state, lane.stateDetail ?? undefined).toBe("completed");
+      if (deferred) {
+        const producer = lane.runs.find(run => run.stageId === "build")!.attempts.at(-1)!;
+        expect(lane.delivery!.pendingPullRequestRefresh?.summary).toContain(exhausted ? replacement : "Typecheck passed.");
+        expect(await ensureStagePullRequest(lane, producer, exec, lane.publishedCommit!, undefined,
+          { allowTerminalRefresh: true })).toEqual({ ok: true });
+        expect(lane.delivery!.pendingPullRequestRefresh).toBeUndefined();
+      }
+      expect(f.body()).toContain(exhausted ? "review budget spent" : "Review passed with no findings on this head.");
+      expect(f.body()).toContain(`Fix result: ${replacement}`);
+      expect(f.body()).not.toContain(unsafeSummary);
+      expect(f.calls.filter(isBodyPatch)).toHaveLength(deferred || exhausted ? 1 : 2);
+    } finally { f.close(); }
+  }, 30_000);
+}
 
 test("the successor's first review pass replaces the previous head's marked result", async () => {
   const f = await successorReviewFixture(head => reviewBody(head, "Last fix re-checked with 1 findings left (P1: 1)."));

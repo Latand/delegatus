@@ -1,9 +1,9 @@
 "use client";
 
-import { useId } from "react";
+import { useId, type CSSProperties } from "react";
 
 import { useLocale } from "@/lib/i18n";
-import { NeonTileSvg } from "@/components/EngineMark";
+import { EngineMark, NeonTileSvg } from "@/components/EngineMark";
 import { STAGE_MARK } from "@/components/pipelines/pipelineBlockModel";
 import { STAGE_TONES, type StageChipState } from "@/components/pipelines/pipelineModel";
 
@@ -132,6 +132,28 @@ export function StageGlyph({ state, model, live = false, motion = "still", fallb
     >
       <GlyphDrawing kind={kind} />
       {badge && (reading === "passed" || reading === "failed" || reading === "needs") ? <StateBadge reading={reading} /> : null}
+    </span>
+  );
+}
+
+/**
+ * A model's glyph where a model is CHOSEN rather than run: a picker's option.
+ * It carries no stage, so it has no state reading, no badge and no motion;
+ * the option beside it names the model in words. A model with no drawn glyph
+ * wears its engine's mark, so every option in a list has one.
+ */
+export function ModelMark({ engine, model, size = 14 }: { engine: string; model: string; size?: 14 | 16 }) {
+  const kind = modelGlyphKind(engine, model);
+  if (!kind) return <EngineMark engine={engine} size={size} />;
+  return (
+    <span
+      className={`mglyph g-${kind}${CELL_GLYPH_KINDS.includes(kind) ? " g-cell" : ""}`}
+      data-glyph={kind}
+      data-glyph-engine={engine}
+      aria-hidden="true"
+      style={{ "--glyph-size": `${size}px` } as CSSProperties}
+    >
+      <GlyphDrawing kind={kind} />
     </span>
   );
 }

@@ -35,7 +35,7 @@ export async function recordActualSpawnAccountOffLoop(
       },
       expectedTurnObservedAt: conversation.turn.observedAt,
       observedAt: new Date().toISOString(),
-    }]);
+    }], { snapshot: false });
     registry.upsert({ ...entry, accountId: actualAccountId });
   });
 }

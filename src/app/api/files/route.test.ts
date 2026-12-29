@@ -1114,7 +1114,8 @@ describe("registry-only advances coalesce under a rebuild floor", () => {
       /* A controller that rewrites hundreds of rows at once sends the next
          registry read through a replay in slices; a message held behind
          that burst still reaches its card at once, and confirming it clears
-         the banner at once. */
+         the banner at once. The 300 SQLite writes can exceed five seconds on a
+         busy runner. The controlled clock above measures the rebuild floor. */
       test("a not-confirmed message behind a burst of churn reaches its card, and its banner clears, without the floor", async () => {
         const transcriptPath = path.join(registryRoot, `burst-${view}.jsonl`);
         fs.writeFileSync(transcriptPath, "\n");
@@ -1142,7 +1143,7 @@ describe("registry-only advances coalesce under a rebuild floor", () => {
         registry.discardDelivery(held.id);
         const cleared = await arrivesAtOnce(sequence);
         expect(cleared.find((entry) => entry.path === transcriptPath)?.stuckDelivery).toBeUndefined();
-      });
+      }, 30_000);
 
       test("a new conversation message reaches the board without the floor", async () => {
         const transcriptPath = path.join(registryRoot, `messages-${view}.jsonl`);
@@ -4113,7 +4114,8 @@ test("summary clears scaffolds and attempt bodies while full reads retain frozen
   const role = { roleId: "builder" as const, engine: "codex" as const, model: "model", effort: "high", access: "read-write" as const, promptScaffold: "Stage instructions" };
   const lane = buildPipeline({ id: "summary-history", task: "Task", project: "project", repoDir: "/fixture",
     srcPath: null, srcConversationId: null, now: "2026-11-03T00:00:00Z",
-    stages: [{ id: "build", kind: "run", prompt: "Editable prompt", next: null, effectiveRole: role }] });
+    stages: [{ id: "build", kind: "run", prompt: "Started prompt", next: "check", effectiveRole: role },
+      { id: "check", kind: "run", prompt: "{{task}}\n\nReview the invoice", next: null, effectiveRole: role }] });
   lane.runs = [{ stageId: "build", attempts: [{
     n: 1, state: "failed", effectiveRole: { ...role, model: "historical-model", promptScaffold: "Frozen attempt instructions" },
     input: "Full input", output: "Full output", error: "Full failure", verdict: { status: "fail", findings: ["Full finding"] },
@@ -4132,7 +4134,7 @@ test("summary clears scaffolds and attempt bodies while full reads retain frozen
     const data = await summary.json();
     /* The board summary (docs/design/board-cold-load-summary.md): stage
        scaffolds have no browser reader, and an editable lane keeps its prompt. */
-    expect(data.pipelines[0].stages).toEqual(full.pipelines[0].stages.map((stage: { effectiveRole: object }) => ({ ...stage, effectiveRole: { ...stage.effectiveRole, promptScaffold: null } })));
+    expect(data.pipelines[0].stages).toEqual(full.pipelines[0].stages.map((stage: { id: string; prompt: string; effectiveRole: object }) => ({ ...stage, prompt: stage.id === "check" ? stage.prompt : "", effectiveRole: { ...stage.effectiveRole, promptScaffold: null } })));
     const { pipelineRevision } = await import("@/lib/pipelines/store");
     expect(data.pipelines[0].boardRevision).toBe(pipelineRevision(original));
     expect(data.pipelines[0].omitted).toEqual({ texts: true });
@@ -4546,6 +4548,29 @@ test("#1994: deltas are negotiated only within the exact summary scope that cert
   const unchanged = await GET(new Request("http://127.0.0.1/api/files?view=summary", { headers: { "if-none-match": current, "x-llv-files-delta": "1" } }));
   expect(unchanged.status).toBe(304);
   expect(await unchanged.text()).toBe("");
+});
+
+test("the full board and cold summary recognize an external merge of a manually linked head", async () => {
+  const at = "2026-09-25T10:00:00Z";
+  const repository = "acme/widgets";
+  const head = "a".repeat(40);
+  updateForgeCache(data => {
+    data.repositories[repository] = { ...emptyRepositoryEntry(), canonical: repository, prs: {
+      "31": { state: "merged", headRefOid: head, url: `https://github.com/${repository}/pull/31`, headRefName: "topic", createdAt: at, checkedAt: at, closes: [] },
+    } };
+  });
+  const lane = { id: "local", task: "Search", project: "repo-fixture", state: "completed", createdAt: at, closedAt: at,
+    taskIds: ["task-a"], runs: [], stages: [], publication: "internal", baseRef: "b".repeat(40), lastPassedCommit: head,
+    workLinks: [{ kind: "pr", repository, number: 31, addedBy: "operator", addedAt: at }] };
+  pipelinesStore = () => [lane, { ...lane, id: "later", lastPassedCommit: "c".repeat(40) }];
+  pipelineVisibility = rows => rows;
+  for (const suffix of ["", "?view=summary"]) {
+    const response = await GET(new Request(`http://127.0.0.1/api/files${suffix}`));
+    const { pipelines } = await response.json() as { pipelines: Pipeline[] };
+    expect(pipelines.find(row => row.id === "local")?.boardPublishedHead).toBe(head);
+    expect(pipelines.find(row => row.id === "later")?.boardPublishedHead).toBeUndefined();
+  }
+  expect(lane).not.toHaveProperty("boardPublishedHead");
 });
 
 test("the board carries each record's resolved PR and issue links, and leaves out records with none (#2059)", async () => {
@@ -5120,6 +5145,40 @@ describe("a browser's first board read after the server's own readers built the 
   });
   const inflight = () => (globalThis as typeof globalThis & { __llvFilesProjectionInflight: Map<string, Promise<unknown>> }).__llvFilesProjectionInflight;
   const plainScope = JSON.stringify([null, "summary"]);
+
+  test("a phone opening drops the held plain board after a task moves on the v2 board", async () => {
+    const { saveTasks } = await import("@/lib/tasks/store");
+    const { GET: read } = await import("./route");
+    const { FILES_AUTHORITY_HEADER, filesAuthorityStamp } = await import("@/lib/filesAuthority");
+    const at = "2026-10-18T12:00:00Z";
+    const place = (project: string) => saveTasks([{ id: "task_moving", project, text: "Check shipment", status: "assigned",
+      placement: "unplaced", assignments: [], createdAt: at, updatedAt: at }], path.join(stateDir, "tasks.json"));
+    const phone = () => read(new Request("http://localhost/api/files?view=phone-cards&project=first&status=assigned"));
+    setFilesResponseWorkerRuntimeForTests({
+      launch: { executable: process.execPath, workerPath: path.join(process.cwd(), "src/lib/filesResponse.worker.ts") },
+      env: { ...process.env, NODE_ENV: "production", LLV_STATE_DIR: stateDir, LLV_AGENT_REGISTRY_SQLITE: "off", LLV_FILES_RESPONSE_WORKER: "1",
+        HOME: path.join(stateDir, "home"), XDG_CONFIG_HOME: path.join(stateDir, "config"), TMPDIR: stateDir },
+      timeoutMs: 30_000,
+    });
+    try {
+      place("first");
+      await operatorBoardRepresentation();
+      const before = await phone();
+      expect(before.status).toBe(200);
+      expect(before.headers.get(FILES_AUTHORITY_HEADER)).toBe(filesAuthorityStamp("solo", "solo"));
+      expect(await before.text()).toContain("#task=task_moving");
+      place("second");
+      const fresh = await GET(boardRequest({ "x-llv-files-generation": "1" }));
+      expect(fresh.headers.get("x-llv-board-protocol")).toBe("2");
+      expect((await fresh.json()).tasks).toMatchObject([{ id: "task_moving", project: "second" }]);
+      const after = await phone();
+      expect(after.status).toBe(204);
+      expect(await after.text()).toBe("");
+    } finally {
+      setFilesResponseWorkerRuntimeForTests(null);
+      await stopTestWorker();
+    }
+  }, 60_000);
 
   test("it is answered with that board, marked stale, and its own board follows", async () => {
     scannedFiles = [file("/sessions/current.jsonl")];

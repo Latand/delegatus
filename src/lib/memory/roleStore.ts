@@ -250,11 +250,13 @@ export function activeRules(scope: string): RoleMemoryRule[] {
 }
 
 /** The block a new stage of this role and project starts with. */
-export function learnedRulesSnapshot(project: string, roleId: string | null, maxBytes = Infinity, reader?: "operator") {
+export function learnedRulesSnapshot(project: string, roleId: string | null, maxBytes = Infinity, reader?: "operator", roleOnly = false) {
   // A process start resolves aliases in its snapshot; it never joins or migrates state.
   // A moved project's predecessors still own scope rows until a writer joins
   // them. Enumerate those keys from aliases, never from foreign scope rows.
-  const wanted = readableScopes(project, roleId);
+  const wanted = roleOnly
+    ? (roleId ? [roleScope(project, roleId), crossProjectRoleScope(roleId)] : [])
+    : readableScopes(project, roleId);
   const projects = projectAliasKeys(project);
   const stored = scopeMembershipRows(wanted.flatMap(scope => scopeProject(scope) === null ? [scope]
     : projects.map(key => scopeKind(scope) === "role" ? `role:${key}:${scopeRole(scope)}` : `project:${key}`)));

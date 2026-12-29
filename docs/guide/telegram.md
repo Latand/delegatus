@@ -20,9 +20,15 @@ server.
 - **Report files.** Up to 20 MB (Markdown, text, log, JSON, CSV, HTML, PDF,
   an image, Excel `.xlsx`, Word `.docx` or PowerPoint `.pptx`).
 - **Where files come from.** Only from the **Document folders** set on that
-  page, `handoff/` in your home by default. Text and Office files holding a
-  detected password or key require the owner's confirmation for that exact
-  file and destination. Office files are decompressed in memory and every
+  page, `handoff/` in your home by default. Delegatus blocks text and Office
+  files when it detects a password or key. To send one, the operator, their
+  own session or a project's current seat must quote the operator's explicit
+  order in `operatorOrder`, leaving out the secret. The order can come directly
+  or through the owner relay. Delivery is limited to the paired owner's private
+  chat with the bot. Delegatus records the order and still checks the path,
+  filename and caption. Each order applies to one send.
+
+  Office files are decompressed in memory and every
   entry is scanned, including the text Office shows: runs joined across
   formatting and XML indentation, with paragraphs, cells and comments kept
   apart. Text Office does not show in the line (hidden text, either side of a
@@ -39,8 +45,7 @@ server.
   content across all levels. An Office file that cannot be fully inspected
   (encrypted, damaged, malformed XML, unsupported, carrying an archive
   comment, offering more than six compatibility namespaces in one part, or
-  holding an embedded OLE object) is refused. Confirmation grants no standing
-  permission.
+  holding an embedded OLE object) is refused.
 - **Reports.** The orchestrator can send its reports to one of these chats.
   When the installation's owner replies to a report there, the reply goes to
   that project's orchestrator.

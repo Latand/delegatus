@@ -721,12 +721,12 @@ async function runProvisioningJob(id: string, root: string, ports: ProvisionPort
     arm();
     read();
   };
-  const park = async (reason: string) => {
+  const park = async (reason: string, detail = reason) => {
     const bounded = reason.slice(0, 256);
     await write(current => {
       current.state = "needs_decision";
       current.pausedState = null;
-      current.stateDetail = bounded;
+      current.stateDetail = detail.slice(0, 256);
       current.dismissedAt = null;
       delete current.dismissedBy;
       delete current.dismissedNote;
@@ -1095,7 +1095,7 @@ async function runProvisioningJob(id: string, root: string, ports: ProvisionPort
     const timeout = error instanceof StepDeadline || signal.reason instanceof StepDeadline;
     const workerFailure = error instanceof ProvisionToolchainFailure && error.reason !== "private-install-unverified";
     if (!timeout && !workerFailure && !gitReason) {
-      await park(error instanceof ProvisionToolchainFailure ? error.reason : message);
+      await park(error instanceof ProvisionToolchainFailure ? error.reason : message, message);
       return true;
     }
     const now = clock.wallMs();

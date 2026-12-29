@@ -719,6 +719,62 @@ test("a waiting node opens its first message in the agent window, never on the c
   same(document.activeElement, panel.querySelector("[data-draft-edit]"));
 });
 
+/* A board row carries no stage prompt: the words come with the lane's full record. */
+const boardRow = (pipeline: Pipeline) => ({ ...pipeline, spec: undefined, stages: pipeline.stages.map((entry) => ({ ...entry, prompt: "" })), boardRevision: "row", omitted: { texts: true } }) as unknown as Pipeline;
+
+test("a waiting stage opened from a board row says it is loading, never shows an empty first message, and keeps the words once read", async () => {
+  const { host, update } = mount(boardRow(searchPipeline()));
+  await tick();
+  click(card(host).querySelector('.pb-pills [data-stage="merge"]'));
+  await tick();
+  const panel = () => draftPanel(host)!;
+  expect(panel().querySelector("[data-lane-read]")).toBeTruthy();
+  expect(panel().querySelector("[data-draft-message]")).toBeNull();
+  update(searchPipeline());
+  expect(panel().querySelector("[data-lane-read]")).toBeNull();
+  expect(panel().querySelector("[data-draft-message] .btext")?.textContent).toBe("Merge once the alias swap is verified.");
+  /* The lane moved and its new row is partial until it is read again. */
+  update({ ...boardRow(searchPipeline()), boardRevision: "row-2" } as Pipeline);
+  expect(panel().querySelector("[data-draft-message] .btext")?.textContent).toBe("Merge once the alias swap is verified.");
+});
+
+test("Edit the first message on a board row reads the lane first and opens on the stored words; a read that fails says so and offers Retry", async () => {
+  const { host, route } = mount(boardRow(searchPipeline()));
+  route.state.record = searchPipeline();
+  const read = route.ports.read;
+  route.ports.read = async () => null;
+  await tick();
+  click(card(host).querySelector("[data-open-stages]"));
+  await tick();
+  click(pick(host, "merge").querySelector("[data-pane-menu]"));
+  click(menuItem(host, "Edit the first message"));
+  await tick();
+  expect(host.querySelector("textarea.draft-edit")).toBeNull();
+  expect(receiptTexts(host)).toContain("The pipeline could not be read.");
+  route.ports.read = read;
+  click([...host.querySelectorAll<HTMLElement>("[data-kanban-receipt] button")].find((button) => button.textContent === "Retry"));
+  await tick();
+  expect(pane(host, "merge")!.querySelector<HTMLTextAreaElement>("textarea.draft-edit")?.value).toBe("Merge once the alias swap is verified.");
+});
+
+test("an edit its stage overtook is judged by the full lane, never by a board row", async () => {
+  const { host, update } = mount(searchPipeline());
+  await tick();
+  click(card(host).querySelector('.pb-pills [data-stage="merge"]'));
+  await tick();
+  click(draftPanel(host)!.querySelector("[data-draft-edit]"));
+  type(draftPanel(host)!.querySelector<HTMLTextAreaElement>("textarea.draft-edit")!, "Merge after one warm query.");
+  const started = searchPipeline();
+  started.runs = [...started.runs.filter((run) => run.stageId !== "merge"), { stageId: "merge", attempts: [{ ...started.runs[0]!.attempts[0]!, n: 1, state: "running", completedAt: null, conversationId: "conversation_unlisted", agentPath: null, launchId: "launch-unlisted" }] }];
+  update(boardRow(started));
+  await tick();
+  expect(host.querySelector("[data-draft-undelivered]")).toBeNull();
+  expect(draftPanel(host)!.querySelector<HTMLTextAreaElement>("textarea.draft-edit")?.value).toBe("Merge after one warm query.");
+  update(started);
+  await tick();
+  expect(draftPanel(host)!.querySelector("[data-draft-undelivered] .kept")?.textContent).toBe("Merge after one warm query.");
+});
+
 /* Audit B10: Save closes the editor at once and shows the new words; a refusal reopens it with the reason. */
 test("a save closes the editor at once and shows the new words while the write is held; a refusal reopens it with the words and the reason", async () => {
   const { host, route } = mount(searchPipeline());

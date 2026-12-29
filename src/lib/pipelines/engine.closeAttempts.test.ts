@@ -4,7 +4,7 @@ import type { AgentRegistry as Registry, SpawnRequest } from "@/lib/agent/regist
 import { stopPipelineStageAgent } from "./engine";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { buildPipeline, findPipelineRecord, loadPipelinesForProjection, loadPipelinesForList,
-  loadPipelinesForStartup, isStoredPipeline, pipelineRevision, loadArchivedPipelinesForList } from "./store";
+  loadPipelinesForStartup, isStoredPipeline, pipelineRevision, loadArchivedPipelinesForListAsync } from "./store";
 import { settleClosedPipelineAttempts } from "./closeAttempts";
 import type { Pipeline, PipelineStageAttempt } from "./types";
 
@@ -46,7 +46,7 @@ function stored(collection = "pipelines", id = "close-attempts"): { json: string
 }
 
 /** Capture the actual stage producer's reservation input before dispatch. */
-async function closeLaunchFixture(label: string) {
+async function closeLaunchFixture(label: string, shared = false) {
   const h = harness();
   const pipeline = lane(`close-produced-${label}`);
   pipeline.state = "running";
@@ -63,7 +63,7 @@ async function closeLaunchFixture(label: string) {
   const input = attempt.activation!.input;
   delete attempt.activation;
   Object.assign(attempt, { state: "pending", startedAt: START, spawnCalls: 1 });
-  const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR!, `close-produced-${label}.json`));
+  const registry = shared ? new AgentRegistry(undefined, undefined, undefined, { resolveBackendIdentity: true }) : new AgentRegistry(path.join(process.env.LLV_STATE_DIR!, `close-produced-${label}.json`));
   const request = (retry = false) => ({ engine: input.role.engine, cwd: input.cwd, transport: "structured" as const,
     accountId: input.requestedAccountId, role: input.role.roleId,
     clientAttemptId: retry ? `handshake_retry_1_${input.clientAttemptId}`.slice(0, 128) : input.clientAttemptId,
@@ -210,7 +210,8 @@ test("retained receipt custody is independent of a prior terminal attempt checkp
 });
 
 test("verified unadmitted launch-only evidence settles durably and through every reader", async () => {
-  const f = await closeLaunchFixture("no-host");
+  // The separate archive reader must see the same durable launch evidence.
+  const f = await closeLaunchFixture("no-host", true);
   try {
     const request = f.request();
     const begun = await reserveUnadmitted(f.registry, request);
@@ -241,9 +242,9 @@ test("verified unadmitted launch-only evidence settles durably and through every
       db.query("UPDATE state_rows SET collection='pipelines_archive' WHERE collection='pipelines' AND row_key=?").run(f.pipeline.id);
       db.exec("UPDATE state_collections SET revision=revision+1 WHERE collection IN ('pipelines','pipelines_archive')");
       const archived = f.stored("pipelines_archive");
-      for (const read of [loadArchivedPipelinesForList().find(row => row.id === f.pipeline.id)!, findPipelineRecord(f.pipeline.id)!]) {
-        expect(read.runs[0]!.attempts.at(-1)).toMatchObject({ state: "skipped", launchId: begun.launchId, completedAt: CLOSED });
-      }
+      const listed = (await loadArchivedPipelinesForListAsync()).find(row => row.id === f.pipeline.id)!;
+      expect(listed.runs[0]!.attempts.at(-1)).toMatchObject({ state: "skipped", completedAt: CLOSED });
+      expect(findPipelineRecord(f.pipeline.id)!.runs[0]!.attempts.at(-1)).toMatchObject({ state: "skipped", launchId: begun.launchId, completedAt: CLOSED });
       expect(f.stored("pipelines_archive")).toEqual(archived);
     } finally {
       db.query("UPDATE state_rows SET collection='pipelines' WHERE collection='pipelines_archive' AND row_key=?").run(f.pipeline.id);
@@ -520,7 +521,7 @@ test.each(["stopped", "failed"] as const)("close preserves launched host teardow
   expect(closed.hiddenAt === null).toBe(outcome === "failed");
 });
 
-test.each(["pipelines", "pipelines_archive"])("old closed %s read as skipped without rewriting durable history", (collection) => {
+test.each(["pipelines", "pipelines_archive"])("old closed %s read as skipped without rewriting durable history", async (collection) => {
   const pipeline = lane();
   pipeline.state = "closed";
   pipeline.cursor = null;
@@ -537,7 +538,12 @@ test.each(["pipelines", "pipelines_archive"])("old closed %s read as skipped wit
   const before = stored(collection);
   expect(before.pipeline.runs[0]!.attempts[1]!.state).toBe("pending");
   const reads = collection === "pipelines" ? [loadPipelines(), loadPipelinesForProjection(),
-    loadPipelinesForList(), loadPipelinesForStartup()] : [loadArchivedPipelinesForList()];
+    loadPipelinesForList(), loadPipelinesForStartup()] : [];
+  if (collection === "pipelines_archive") {
+    const listed = (await loadArchivedPipelinesForListAsync()).find(row => row.id === pipeline.id)!;
+    expect(listed.runs[0]!.attempts[1]).toMatchObject({ state: "skipped", completedAt: CLOSED });
+    expect(listed.runs[1]!.attempts[0]!.state).toBe("skipped");
+  }
   reads.push([findPipelineRecord(pipeline.id)!]);
   for (const rows of reads) {
     const read = rows.find(row => row.id === pipeline.id)!;
