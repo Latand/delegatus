@@ -502,7 +502,6 @@ test.each(["unconfirmed", "still running"] as const)("a legacy close report of %
     record.closeReport!.unconfirmed = record.unconfirmedHosts!.map(item => ({ ...item }));
     record.closeReport!.stillRunning = [];
   }
-  record.runs[0]!.attempts[0]!.gitRetiredLaunchId = f.target.launchId;
   delete record.unconfirmedHosts;
   savePipelines([record]);
   await tickPipelinesController([], ports());

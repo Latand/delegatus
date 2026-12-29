@@ -104,7 +104,7 @@ function installPriorityCursors(db: Database): void {
  * so an upgrade never puts live lanes behind a wave of dirty finished ones. */
 export function installPipelineControllerSchedule(db: Database, directory: string, refresh = false, keepClocks = false): void {
   const objects = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master").all().map(row => row.name));
-  if (!reportScheduleReady(objects) && mayRunStateStartupMutation(directory)) installReportSchedule(db, directory, objects);
+  if (!reportScheduleReady(db, objects) && mayRunStateStartupMutation(directory)) installReportSchedule(db, directory, objects);
   if (!pipelineHandoffWaitIndex.ready(objects) && mayRunStateStartupMutation(directory)) pipelineHandoffWaitIndex.install(db, directory);
   if (objects.has("pipeline_tick_work") && !objects.has("pipeline_tick_fair") && mayRunStateStartupMutation(directory)
     && !db.query("SELECT 1 FROM pragma_table_info('pipeline_tick_work') WHERE name='parked'").get()) {
@@ -135,28 +135,28 @@ export function installPipelineControllerSchedule(db: Database, directory: strin
   db.exec("CREATE TABLE IF NOT EXISTS pipeline_tick_clock (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL)");
   db.exec("INSERT OR IGNORE INTO pipeline_tick_clock SELECT 1,COALESCE(MAX(row_revision),0) FROM state_rows");
   const put = `UPDATE pipeline_tick_clock SET revision=revision+1 WHERE id=1;
-    DELETE FROM pipeline_tick_work WHERE row_key=NEW.row_key AND NOT (${pipelineControllerObligationSql("NEW.value_json")});
-    INSERT INTO pipeline_tick_work(row_key,row_order,generation) SELECT NEW.row_key,NEW.row_order,(SELECT revision FROM pipeline_tick_clock WHERE id=1) WHERE ${pipelineControllerObligationSql("NEW.value_json")}
+    DELETE FROM pipeline_tick_work WHERE row_key=NEW.row_key AND NOT (${pipelineControllerObligationSql("NEW.value_json", "NEW.row_key")});
+    INSERT INTO pipeline_tick_work(row_key,row_order,generation) SELECT NEW.row_key,NEW.row_order,(SELECT revision FROM pipeline_tick_clock WHERE id=1) WHERE ${pipelineControllerObligationSql("NEW.value_json", "NEW.row_key")}
     ON CONFLICT(row_key) DO UPDATE SET row_order=excluded.row_order,generation=excluded.generation,dirty=1,due_at=0;`;
   db.exec(`CREATE TRIGGER pipeline_tick_insert AFTER INSERT ON state_rows WHEN NEW.collection='pipelines' BEGIN ${put} END`);
   db.exec(`CREATE TRIGGER pipeline_tick_update AFTER UPDATE ON state_rows
     WHEN OLD.collection='pipelines' OR NEW.collection='pipelines' BEGIN
       UPDATE pipeline_tick_clock SET revision=revision+1 WHERE id=1;
       DELETE FROM pipeline_tick_work WHERE row_key=OLD.row_key AND OLD.collection='pipelines'
-        AND (NEW.collection!='pipelines' OR NEW.row_key!=OLD.row_key OR NOT (${pipelineControllerObligationSql("NEW.value_json")}));
+        AND (NEW.collection!='pipelines' OR NEW.row_key!=OLD.row_key OR NOT (${pipelineControllerObligationSql("NEW.value_json", "NEW.row_key")}));
       INSERT INTO pipeline_tick_work(row_key,row_order,generation) SELECT NEW.row_key,NEW.row_order,(SELECT revision FROM pipeline_tick_clock WHERE id=1)
-        WHERE NEW.collection='pipelines' AND (${pipelineControllerObligationSql("NEW.value_json")}) ON CONFLICT(row_key) DO UPDATE SET
+        WHERE NEW.collection='pipelines' AND (${pipelineControllerObligationSql("NEW.value_json", "NEW.row_key")}) ON CONFLICT(row_key) DO UPDATE SET
         row_order=excluded.row_order,generation=excluded.generation,dirty=1,due_at=0;
     END`);
   db.exec(`CREATE TRIGGER pipeline_tick_delete AFTER DELETE ON state_rows WHEN OLD.collection='pipelines'
     BEGIN DELETE FROM pipeline_tick_work WHERE row_key=OLD.row_key; END`);
   if (refresh) db.exec(`DELETE FROM pipeline_tick_work WHERE NOT EXISTS (
     SELECT 1 FROM state_rows r WHERE r.collection='pipelines' AND r.row_key=pipeline_tick_work.row_key
-      AND (${pipelineControllerObligationSql("r.value_json")})
+      AND (${pipelineControllerObligationSql("r.value_json", "r.row_key")})
   )`);
   db.exec(`INSERT INTO pipeline_tick_work(row_key,row_order,generation)
     SELECT row_key,row_order,row_revision FROM state_rows r WHERE collection='pipelines'
-      AND (${pipelineControllerObligationSql("r.value_json")})
+      AND (${pipelineControllerObligationSql("r.value_json", "r.row_key")})
     ON CONFLICT(row_key) DO ${keepClocks ? "NOTHING" : "UPDATE SET dirty=1,due_at=0"}`);
 }
 

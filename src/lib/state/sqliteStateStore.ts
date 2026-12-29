@@ -33,7 +33,7 @@ import { DEFERRED_TEXT_ACCESSOR_BYTES, deferLongText } from "./deferredText";
 import { cacheCounter } from "../cacheTelemetry";
 import { readAttribution } from "../readAttribution";
 import { forgeSelectionPage, forgeSuccessors, type ForgeSelection, pipelineObservationIndexes, installPipelineControllerSchedule, pipelineControllerScheduleIndexes, pipelineHandoffWaitIndex, selectPipelineHandoffWaits, selectPipelineTickWork, type PipelineTickWork } from "./pipelineControllerSchedule";
-import { pipelineControllerIndexCurrent, installPipelineControllerIndex, installProvisioningSlotIndex, installProvisioningWaitIndex, provisioningIndexes, type PipelineControllerSelection } from "./pipelineControllerIndex";
+import { checkpointLaunches, type LaunchCheckpoint, pipelineControllerIndexCurrent, installPipelineControllerIndex, installProvisioningSlotIndex, installProvisioningWaitIndex, provisioningIndexes, type PipelineControllerSelection } from "./pipelineControllerIndex";
 import { installPipelineControllerReferences, pipelineControllerReferenceIndexesCurrent, pipelineControllerReferencesCurrent, pipelineControllerReferencesReady, type PipelineAttemptReference } from "./pipelineControllerReferences";
 import { installPipelineEvidenceIndex, installPipelineTaskMembership, pipelineEvidenceIndexReady, pipelineEvidenceSchemaReady, pipelineTaskMembershipReady } from "./pipelineEvidenceIndex";
 import { databaseFileIdentity, databaseSwapMarker, databaseSwapInProgress, DatabaseReplacedError, openCurrentDatabase } from "./currentDatabase";
@@ -1024,14 +1024,14 @@ function openRawDatabase(filename: string): Database {
             db.exec("COMMIT");
           }
         };
-        const controllerUpgrade = !names.has("pipeline_controller_work_meta") || !pipelineControllerIndexCurrent(db);
+        const controllerUpgrade = !names.has("pipeline_report_wait") || !names.has("pipeline_controller_work_meta") || !pipelineControllerIndexCurrent(db);
         if ((!controllerUpgrade || !mayRunStateStartupMutation(path.dirname(filename))) && [...stateSchemaNames,
           "pipeline_controller_work", "pipeline_controller_work_order", "pipeline_controller_work_insert",
           "pipeline_controller_work_update", "pipeline_controller_work_delete", "pipeline_tick_delete", "pipeline_tick_priority_cursor"].every(name => names.has(name))
           && pipelineControllerScheduleIndexes.ready(names)
           && (pipelineObservationIndexes.ready(names) || !mayRunStateStartupMutation(path.dirname(filename)))
           && (pipelineHandoffWaitIndex.ready(names) || !mayRunStateStartupMutation(path.dirname(filename)))
-          && (reportScheduleReady(names) || !mayRunStateStartupMutation(path.dirname(filename)))
+          && (reportScheduleReady(db, names) || !mayRunStateStartupMutation(path.dirname(filename)))
           && (provisioningIndexes.ready(names) || !mayRunStateStartupMutation(path.dirname(filename)))
           && (names.has("pipeline_provision_wait_update") || !mayRunStateStartupMutation(path.dirname(filename)))
           && (names.has("pipeline_provision_slot_update") || !mayRunStateStartupMutation(path.dirname(filename)))
@@ -2539,7 +2539,12 @@ export async function wakePipelineReport(filename: string, conversation: string)
   { waitMs: 0 });
   if (!waiting) return;
   await stateTransactionAsync(filename, "pipelines.controller-schedule", db => {
-    db.query("UPDATE pipeline_report_wait SET due_at=-1 WHERE conversation=?").run(conversation);
+    // The durable controller clock orders committed wakes, even within a
+    // millisecond. Negative deadlines precede report probes and retries.
+    // Repeated signals before selection keep their original place.
+    db.exec("UPDATE pipeline_tick_clock SET revision=revision+1 WHERE id=1");
+    db.query(`UPDATE pipeline_report_wait SET due_at=(SELECT revision FROM pipeline_tick_clock WHERE id=1)-${WAIT_FOR_TURN_END}
+      WHERE conversation=? AND due_at>=0`).run(conversation);
   });
 }
 
@@ -2913,8 +2918,14 @@ export class SqliteStateCollection<T> {
     ).get()!.last;
   }
 
-  pipelineControllerVersion(key: string): string {
-    const row = sharedStateReadonlyDatabase(this.filename).query<{ row_revision: number; generation: number | null }, [string]>(`
+  async checkpointPipelineLaunches(key: string, version: string, receipts: readonly LaunchCheckpoint[]) {
+    await stateTransactionAsync(this.filename, "pipelines.controller-schedule", db => {
+      if (this.pipelineControllerVersion(key, db) === version) checkpointLaunches(db, key, receipts);
+    });
+  }
+
+  pipelineControllerVersion(key: string, db = sharedStateReadonlyDatabase(this.filename)): string {
+    const row = db.query<{ row_revision: number; generation: number | null }, [string]>(`
       SELECT r.row_revision,w.generation FROM state_rows r LEFT JOIN pipeline_tick_work w ON w.row_key=r.row_key
       WHERE r.collection='pipelines' AND r.row_key=?`).get(key);
     return `${databaseFileIdentity(this.filename)}:${row?.row_revision ?? "missing"}:${row?.generation ?? "missing"}`;
@@ -3101,7 +3112,7 @@ export class SqliteStateCollection<T> {
       // transcript lag, then wait for another turn end or the normal walk.
       await stateTransactionAsync(this.filename, "pipelines.controller-schedule", db => {
         db.query(`UPDATE pipeline_report_wait SET due_at=CASE
-          WHEN report_seq=0 AND due_at!=-1 THEN ${WAIT_FOR_TURN_END} ELSE ? END
+          WHEN report_seq=0 AND due_at>=0 THEN ${WAIT_FOR_TURN_END} ELSE ? END
           WHERE row_key=? AND due_at=?
           AND EXISTS (SELECT 1 FROM pipeline_tick_work WHERE row_key=? AND generation=?)`)
           .run(now + 2_000, work.row_key, work.reportDue!, work.row_key, work.generation);
@@ -4573,6 +4584,14 @@ export class SqliteStateCollection<T> {
     const identity = databaseFileIdentity(this.filename);
     const authority = this.options.decodeAuthority?.();
     const records: T[] = [];
+    // A terminal reap may already have cleared controller_active. An
+    // unscoped pass must also see tasks and transcripts that can arrive
+    // afterwards. Seek the same two ordered candidate sets as the scheduler.
+    const retained = !keys && this.options.collection === "pipelines"
+      ? ["cloud-withdrawal", "historical"].map(kind => `UNION
+        SELECT w.row_key, w.row_order, r.row_revision FROM pipeline_controller_work w
+        JOIN state_rows r ON r.collection='pipelines' AND r.row_key=w.row_key
+        WHERE w.kind='${kind}' AND (w.row_order,w.row_key)>(?,?)`) : [];
     let order = -1, key = "";
     for (;;) {
       // The pipeline scheduler already selected these exact keys from its
@@ -4587,8 +4606,9 @@ export class SqliteStateCollection<T> {
         WHERE collection = ? ${keys && this.options.collection === "pipelines" ? "" : "AND controller_active = 1"} AND row_order >= ?
           AND (row_order > ? OR row_key > ?)
           ${keys ? "AND row_key IN (SELECT value FROM json_each(?))" : ""}
+        ${retained.join(" ")}
         ORDER BY row_order, row_key LIMIT ?
-      `).all(this.options.collection, order, order, key, ...(keys ? [JSON.stringify(keys)] : []), 16));
+      `).all(this.options.collection, order, order, key, ...(keys ? [JSON.stringify(keys)] : []), ...retained.flatMap(() => [order, key]), 16));
       if (!rows.length) break;
       let sliceStarted = performance.now();
       for (let index = 0; index < rows.length; index++) {

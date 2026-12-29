@@ -1,3 +1,4 @@
+import { statePath } from "@/lib/configDir";
 import { Database } from "bun:sqlite";
 import { reopenStageGitGuard, retireStageGitGuard, stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { installPipelineControllerIndex } from "@/lib/state/pipelineControllerIndex";
@@ -19,7 +20,7 @@ test("a fresh controller database indexes terminal stage Git bindings on first s
     installPipelineControllerIndex(db, process.env.LLV_STATE_DIR!);
     const candidates = () => db.query("SELECT row_key FROM pipeline_controller_work WHERE kind='stage-git-retirement'").all();
     expect(candidates()).toEqual([{ row_key: "pipeline-fixture" }]);
-    expect(db.query("SELECT version FROM pipeline_controller_work_meta").get()).toEqual({ version: 3 });
+    expect(db.query("SELECT version FROM pipeline_controller_work_meta").get()).toEqual({ version: 4 });
     installPipelineControllerIndex(db, process.env.LLV_STATE_DIR!);
     expect(candidates()).toEqual([{ row_key: "pipeline-fixture" }]);
 
@@ -50,6 +51,14 @@ test("a scoped pass retires a legacy completed launch before dropping its last o
     pipeline.runs[0]!.attempts[0]!.completedAt = f.h.ports.now();
     pipeline.terminalReap = { rounds: 1, stopped: 1, lastAt: pipeline.createdAt, settledAt: pipeline.createdAt, settledAttempts: ["build:1"] };
     savePipelines([pipeline]);
+    const stored = () => {
+      const db = new Database(statePath("state.sqlite"), { readonly: true });
+      try {
+        return db.query("SELECT value_json,row_revision FROM state_rows WHERE collection='pipelines' AND row_key=?").get(f.id);
+      } finally { db.close(); }
+    };
+    const before = stored();
+    expect(before).not.toBeNull();
     const owner = path.join(f.receipt, "owner");
     const pass = () => withControllerPipelineScope([f.id], () => tickPipelines([], f.h.ports));
     expect(await queued()).toBe(true);
@@ -57,13 +66,15 @@ test("a scoped pass retires a legacy completed launch before dropping its last o
     fs.renameSync(owner, owner + ".saved");
     fs.mkdirSync(owner);
     await expect(pass()).rejects.toThrow();
-    expect(f.attempt().gitRetiredLaunchId).toBeUndefined();
+    expect(stored()).toEqual(before);
     expect(await queued()).toBe(true);
     fs.rmdirSync(owner);
     fs.renameSync(owner + ".saved", owner);
     await pass();
     expect(fs.readFileSync(owner, "utf8")).toBe("/dev/null");
-    expect(f.attempt().gitRetiredLaunchId).toBe(f.attempt().launchId!);
+    expect(stored()).toEqual(before);
+    await pass();
+    expect(stored()).toEqual(before);
     expect(await queued()).toBe(false);
   } finally { f.cleanup(); }
 });
@@ -89,10 +100,15 @@ test("closed launches retain the repair until the matching spawn receipt settles
     f.h.ports.spawnReceipt = () => ({ ...receipt, conversationId: "other", state: "completed" });
     await pass();
     expect(await candidate()).toBe(true);
+    const before = f.attempt();
     f.h.ports.spawnReceipt = () => ({ ...receipt, state: "completed" });
     await pass();
-    expect(f.attempt().closedLaunchSettledId).toBe(receipt.launchId);
+    expect(f.attempt()).toEqual(before);
     expect(await candidate()).toBe(false);
+    const replaced = f.current();
+    replaced.runs[0]!.attempts[0]!.conversationId = "other";
+    savePipelines([replaced]);
+    expect(await candidate()).toBe(true);
   } finally { f.cleanup(); }
 });
 

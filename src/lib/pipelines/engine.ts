@@ -224,7 +224,7 @@ import { recordedAgentScope, recordedScopeProcess, sameAgentScope } from "@/lib/
 import { recordedAttemptReceipts, recordedHostHeld } from "@/lib/recordedChecks/store";
 import { recordedReportReceipts } from "@/lib/recordedChecks/reportGate";
 import { pipelineRecordRevalidator } from "./revalidation";
-import { findControllerPipeline, controllerAttemptWindow, controllerOtherTerminalHosts, controllerHostHasLiveWork, pipelineArtifactsDir, pipelineRevision, assignPipelineDelivery, createPipelineWithDelivery, completedComparisonPass, deliveryJournal, deliveryOwnerError, pipelineDeliveryLookup, takeoverPipelineDelivery, controllerUnclaimedPublications, withDeliveryMutationAsync, buildPipeline, findPipelineRecord, isEffectiveRole, loadPipelines, loadPipelinesForList, loadPipelinesAsync, selectControllerPipelines as selectAllControllerPipelines, selectProvisioningSlice, controllerPipelineRowOrder, controllerPipelineVersion, controllerPipelineVersionNow, pendingCpuStageRevision, wakePipelineCpuStage, pipelineRecordReader, cloneControllerPipeline, pipelineGraphError, pipelineIdentity, pipelineTaskLinkError, PipelineStoreError, withPipelineControllerMutation as withAllPipelineControllerMutation, withPipelineMutation } from "./store";
+import { checkpointPipelineLaunches, findControllerPipeline, controllerAttemptWindow, controllerOtherTerminalHosts, controllerHostHasLiveWork, pipelineArtifactsDir, pipelineRevision, assignPipelineDelivery, createPipelineWithDelivery, completedComparisonPass, deliveryJournal, deliveryOwnerError, pipelineDeliveryLookup, takeoverPipelineDelivery, controllerUnclaimedPublications, withDeliveryMutationAsync, buildPipeline, findPipelineRecord, isEffectiveRole, loadPipelines, loadPipelinesForList, loadPipelinesAsync, selectControllerPipelines as selectAllControllerPipelines, selectProvisioningSlice, controllerPipelineRowOrder, controllerPipelineVersion, controllerPipelineVersionNow, pendingCpuStageRevision, wakePipelineCpuStage, pipelineRecordReader, cloneControllerPipeline, pipelineGraphError, pipelineIdentity, pipelineTaskLinkError, PipelineStoreError, withPipelineControllerMutation as withAllPipelineControllerMutation, withPipelineMutation } from "./store";
 import { withPipelineRecordMutation } from "./store";
 import { admitQueuedPipelineCreations, queuePipelineCreation } from "./creationQueue";
 import { projectIdentityFromRemote, localRepositoryProjectId } from "@/lib/projects/identity";
@@ -6065,7 +6065,6 @@ async function reconcileHistoricalAttempts(pipeline: Pipeline, entries: FileEntr
             attempt.accountId = receipt.accountId ?? attempt.accountId ?? null;
             if (receipt.state === "failed" || receipt.state === "conflicted") {
               await retireStageGitGuard(receipt.launchId);
-              attempt.gitRetiredLaunchId = receipt.launchId;
               attempt.state = "failed";
               attempt.completedAt = ports.now();
               attempt.error = `historical spawn ended in receipt state ${receipt.state}`;
@@ -6081,9 +6080,7 @@ async function reconcileHistoricalAttempts(pipeline: Pipeline, entries: FileEntr
         changed = JSON.stringify(attempt) !== before || changed;
         continue;
       }
-      const launchId = attempt.launchId;
-      await retireStageGitGuard(launchId);
-      if (launchId) attempt.gitRetiredLaunchId = launchId;
+      await retireStageGitGuard(attempt.launchId);
       const parsed = parsePipelineStageVerdict(durable.message!.text);
       attempt.completedAt = new Date(durable.message!.ts).toISOString();
       attempt.output = null;
@@ -17716,47 +17713,28 @@ export async function recoverPipelineProviderTurn(id: string, ports?: PipelinePo
   }
 }
 
-/** Records that a finished lane's stage bindings are retired, which is its last
- * Git obligation. An open lane stays queued without the record, and writing one
- * would move the revision a parked decision is answered against. The receipt is
- * read outside the mutation lease. A crash before the checkpoint leaves the same
- * idempotent retirement indexed for the next attempt window. */
+/** Retire outside the write lease. A crash before the derived checkpoint
+ * leaves the same idempotent retirement indexed for the next window. */
 async function reconcileStageGitRetirements() {
-  let changed = false;
   const finished = (pipeline: Pipeline) => pipeline.state === "closed" || pipeline.state === "completed";
   lanes: for (const snapshot of await selectControllerPipelines("stage-git-retirement")) {
+    const version = controllerPipelineVersionNow(snapshot.id);
     const lane = await findControllerPipeline(snapshot.id);
-    if (!lane || (!finished(lane) && controllerPipelineKeys())) continue;
-    const version = controllerPipelineVersionNow(lane.id);
+    if (!lane || (!finished(lane) && controllerPipelineKeys()) || controllerPipelineVersionNow(snapshot.id) !== version) continue;
     const repaired = lane.cursor && currentAttempt(lane, lane.cursor.stageId);
     const repairing = repaired && publicationRepairIsOpen(repaired.publicationRepair)
       ? publicationRepairWorker(lane, repaired)?.attempt.launchId : null;
     const retired = new Set<string>();
     for (const run of controllerRuns(lane)) for (const attempt of run.attempts) {
-      if (!controllerAttemptSelected(lane.id, run.stageId, attempt.n) || !attempt.launchId || attempt.gitRetiredLaunchId === attempt.launchId
+      if (!controllerAttemptSelected(lane.id, run.stageId, attempt.n) || !attempt.launchId
         || (!finished(lane) && (attempt.launchId === repairing || !["passed", "failed", "skipped"].includes(attempt.state)))) continue;
       await retireStageGitGuard(attempt.launchId);
       if (controllerPipelineVersionNow(lane.id) !== version) continue lanes;
       retired.add(attempt.launchId);
     }
-    if (!retired.size || !finished(lane)) continue;
-    await withDeliveryMutationAsync(tx => {
-      const current = tx.get(snapshot.id);
-      if (!current || !finished(current)) return;
-      let updated = false;
-      for (const run of controllerRuns(current)) for (const attempt of run.attempts) {
-        if (!controllerAttemptSelected(current.id, run.stageId, attempt.n) || !attempt.launchId
-          || !retired.has(attempt.launchId) || attempt.gitRetiredLaunchId === attempt.launchId) continue;
-        attempt.gitRetiredLaunchId = attempt.launchId;
-        updated = true;
-      }
-      if (updated) {
-        tx.put(current);
-        changed = true;
-      }
-    }, 2);
+    if (finished(lane)) await checkpointPipelineLaunches(lane.id, version,
+      [...retired].map(launchId => ({ launchId, retired: true })));
   }
-  return changed;
 }
 
 export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts = defaultPipelinePorts(), publicationPass = 0,
@@ -17987,7 +17965,7 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
     }
     await drainStageActivations(ports, snapshotDeferrals);
     const recoveredLaunches = await recoverWaitingStageLaunches(ports);
-    const retirementsChanged = await reconcileStageGitRetirements();
+    await reconcileStageGitRetirements();
     // Failed receipts can settle after boot. Keep checking only indexed parked
     // attempts until the original delivery is rejected, and stop probing after
     // its binding is retired.
@@ -18022,29 +18000,30 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
     // neverStartedLaunch. Settled attempts leave this set.
     let closedLaunchesChanged = false;
     for (const snapshot of await selectControllerPipelines("closed-launch")) {
+      const version = controllerPipelineVersionNow(snapshot.id);
+      const receipts: { launchId: string; closedConversation: string }[] = [];
       const settled = await withDeliveryMutationAsync(tx => {
         const pipeline = tx.get(snapshot.id);
         if (!pipeline || pipeline.state !== "closed") return [];
         const launches: string[] = [];
-        let updated = false;
         for (const run of controllerRuns(pipeline)) for (const attempt of run.attempts) {
           const id = attempt.launchId;
-          if (!controllerAttemptSelected(pipeline.id, run.stageId, attempt.n) || !id || attempt.closedLaunchSettledId === id
+          if (!controllerAttemptSelected(pipeline.id, run.stageId, attempt.n) || !id
             || attempt.state === "failed" || attempt.verdict || attempt.report || attempt.paneId || !attempt.conversationId) continue;
           const receipt = ports.spawnReceipt(id);
           if (!receipt || receipt.launchId !== id || receipt.conversationId !== attempt.conversationId) continue;
           if (["completed", "failed", "conflicted"].includes(receipt.state)) {
-            attempt.closedLaunchSettledId = id;
-            updated = true;
+            receipts.push({ launchId: id, closedConversation: attempt.conversationId });
           } else if (["starting", "path-pending"].includes(receipt.state)
             && settleNeverStartedLaunchState(pipeline, attempt, ports)) launches.push(id);
         }
-        if (updated || launches.length) {
+        if (launches.length) {
           tx.put(pipeline);
           closedLaunchesChanged = true;
         }
         return launches;
       }, 2);
+      await checkpointPipelineLaunches(snapshot.id, version, receipts);
       for (const launchId of settled) await retireStageGitGuard(launchId);
     }
     const ingressHeads = await collectReviewIngressHeads(ports);
@@ -18056,7 +18035,7 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
       return observed?.fence === reviewIngressFence(pipeline) ? observed.flowGit : null;
     } };
     const result = await withPipelineControllerMutation(async (pipelines, persist, assertCurrent) => {
-      let changed = await reconcilePipelineFallbackTasks(pipelines, persist) || retirementsChanged || closedLaunchesChanged || provisioningChanged;
+      let changed = await reconcilePipelineFallbackTasks(pipelines, persist) || closedLaunchesChanged || provisioningChanged;
       await forEachCooperatively(pipelines, pipeline => withViewerOperation("pipelines.controller-lane", async () => {
         if (snapshotDeferrals.has(pipeline.id) || scoped && pipelineControllerJobLanes().includes(pipeline.id)) return;
         taskNoteAuthority.set(pipeline, () => assertCurrent(pipeline));

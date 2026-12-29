@@ -189,6 +189,8 @@ test.each([
   savePipelines([lane]);
   const current = () => loadPipelines()[0]!;
   const queued = () => database(db => db.query("SELECT 1 FROM pipeline_tick_work WHERE row_key=?").get(lane.id) !== null);
+  const retired = () => database(db => !!db.query(
+    "SELECT 1 FROM pipeline_report_wait WHERE row_key=? AND launch_id=? AND git_retired=1").get(lane.id, launch));
   let now = Date.parse(at);
   h.ports.now = () => new Date(now).toISOString();
   const passes = async () => {
@@ -200,13 +202,13 @@ test.each([
   };
   await passes();
   expect(queued()).toBe(true);
-  expect(current().runs[0]!.attempts[0]!.gitRetiredLaunchId).toBe(git ? undefined : launch);
+  expect(retired()).toBe(!git);
 
   resident = false;
   if (git) fs.rmdirSync(owner);
   if (Object.keys(paid).length) savePipelines([{ ...current(), ...own(paid) } as never]);
   await passes();
   expect(current().terminalReap?.settledAt).toBeString();
-  expect(current().runs[0]!.attempts[0]!.gitRetiredLaunchId).toBe(launch);
+  expect(retired()).toBe(true);
   expect(queued()).toBe(false);
 });

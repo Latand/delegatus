@@ -181,6 +181,11 @@ export function controllerPipelineRowOrder(): number {
   return pipelineStore().pipelineControllerRowOrder();
 }
 
+export async function checkpointPipelineLaunches(id: string, version: string, receipts: readonly import("@/lib/state/pipelineControllerIndex").LaunchCheckpoint[]) {
+  if (!receipts.length) return;
+  await (await waitForStateLock("pipelines.controller-schedule", pipelineStore)).checkpointPipelineLaunches(id, version, receipts);
+}
+
 export async function selectControllerPipelines(kind: import("@/lib/state/pipelineControllerIndex").PipelineControllerSelection, throughOrder?: number): Promise<Pipeline[]> {
   return pipelineStore().pipelineControllerSelection(kind, throughOrder, controllerPipelineKeys());
 }

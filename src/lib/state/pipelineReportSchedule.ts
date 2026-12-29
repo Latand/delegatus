@@ -12,21 +12,36 @@ const reportIndexes = declaredIndexes([
   "CREATE INDEX IF NOT EXISTS pipeline_report_due ON pipeline_report_wait(due_at,row_key)",
 ]);
 
-export function reportScheduleReady(objects: ReadonlySet<string>) {
-  return reportObjects.every(name => objects.has(name)) && reportIndexes.ready(objects);
+// The previous insert/update triggers only indexed turns with a report.
+// Inspect both definitions even if a partial upgrade left all names present.
+function currentTriggers(db: Database, objects: ReadonlySet<string>) {
+  return reportObjects.every(name => objects.has(name)) && !!db.query(`SELECT count(*) FROM sqlite_master
+    WHERE type='trigger' AND name IN ('pipeline_report_insert','pipeline_report_update')
+      AND instr(sql,'launch_id')>0 AND instr(sql,'${WAIT_FOR_TURN_END}')>0
+    HAVING count(*)=2`).get();
+}
+
+export function reportScheduleReady(db: Database, objects: ReadonlySet<string>) {
+  return reportIndexes.ready(objects) && currentTriggers(db, objects);
 }
 
 export function installReportSchedule(db: Database, directory: string, objects: ReadonlySet<string>) {
-  // A missing index is repaired in place and keeps the recorded deadlines.
-  if (reportObjects.every(name => objects.has(name))) return reportIndexes.install(db, directory);
-  // A partial installation is rebuildable from the lane records.
+  if (currentTriggers(db, objects)) return reportIndexes.install(db, directory);
   db.exec(`DROP TRIGGER IF EXISTS pipeline_report_insert;
     DROP TRIGGER IF EXISTS pipeline_report_update;
-    DROP TRIGGER IF EXISTS pipeline_report_delete;
-    DROP TABLE IF EXISTS pipeline_report_wait;
-    CREATE TABLE pipeline_report_wait (
-      row_key TEXT PRIMARY KEY, conversation TEXT NOT NULL, report_seq INTEGER NOT NULL,
-      due_at INTEGER NOT NULL DEFAULT 0
+    DROP TRIGGER IF EXISTS pipeline_report_delete`);
+  // The empty launch key is the current conversation. Terminal lanes retain
+  // one derived receipt per launch until reopening, removal or archival.
+  if (objects.has("pipeline_report_wait")) {
+    const upgrade = !db.query("SELECT 1 FROM pragma_table_info('pipeline_report_wait') WHERE name='launch_id'").get();
+    db.exec(`CREATE TEMP TABLE old_report_wait AS SELECT * FROM pipeline_report_wait ${upgrade ? "" : "WHERE launch_id=''"};
+      ${upgrade ? "DROP TABLE pipeline_report_wait" : "DELETE FROM pipeline_report_wait WHERE launch_id=''"}`);
+  }
+  db.exec(`CREATE TABLE IF NOT EXISTS pipeline_report_wait (
+      row_key TEXT NOT NULL, conversation TEXT, report_seq INTEGER NOT NULL DEFAULT 0,
+      due_at INTEGER NOT NULL DEFAULT ${WAIT_FOR_TURN_END}, launch_id TEXT NOT NULL DEFAULT '',
+      git_retired INTEGER NOT NULL DEFAULT 0, closed_conversation TEXT,
+      PRIMARY KEY(row_key,launch_id)
     )`);
   reportIndexes.install(db, directory);
   const source = (key?: string) => `INSERT INTO pipeline_report_wait(row_key,conversation,report_seq,due_at)
@@ -44,8 +59,9 @@ export function installReportSchedule(db: Database, directory: string, objects: 
       AND json_extract(a.value,'$.verdict') IS NULL
       AND a.key=(SELECT MAX(t.key) FROM json_each(r.value,'$.attempts') t
         WHERE t.type='object' AND json_extract(t.value,'$.historical') IS NOT 1)
-    ON CONFLICT(row_key) DO UPDATE SET
-      due_at=CASE WHEN conversation=excluded.conversation AND report_seq=excluded.report_seq THEN due_at ELSE excluded.due_at END,
+    ON CONFLICT(row_key,launch_id) DO UPDATE SET
+      due_at=CASE WHEN conversation=excluded.conversation AND (report_seq=excluded.report_seq OR due_at<0)
+        THEN due_at ELSE excluded.due_at END,
       conversation=excluded.conversation, report_seq=excluded.report_seq`;
   // changes() here belongs to the preceding insert inside this trigger.
   // An unrelated lane write preserves the outstanding wake and its deadline.
@@ -55,9 +71,18 @@ export function installReportSchedule(db: Database, directory: string, objects: 
       BEGIN
         ${source("NEW.row_key")};
         DELETE FROM pipeline_report_wait WHERE row_key=OLD.row_key AND OLD.collection='pipelines'
-          AND (OLD.row_key!=NEW.row_key OR NEW.collection!='pipelines' OR changes()=0);
+          AND (OLD.row_key!=NEW.row_key OR NEW.collection!='pipelines' OR (launch_id='' AND changes()=0)
+            OR (launch_id!='' AND CASE WHEN json_valid(NEW.value_json)
+              THEN json_extract(NEW.value_json,'$.state') NOT IN ('closed','completed') ELSE 1 END));
       END;
     CREATE TRIGGER pipeline_report_delete AFTER DELETE ON state_rows WHEN OLD.collection='pipelines'
       BEGIN DELETE FROM pipeline_report_wait WHERE row_key=OLD.row_key; END;
     ${source()}`);
+  if (objects.has("pipeline_report_wait")) {
+    // Legacy urgent wakes shared -1. Serve that cohort before new arrivals.
+    db.exec(`UPDATE pipeline_report_wait AS w SET due_at=CASE WHEN old.due_at=-1 THEN -${WAIT_FOR_TURN_END} ELSE old.due_at END
+      FROM old_report_wait old WHERE w.launch_id='' AND w.row_key=old.row_key
+        AND w.conversation=old.conversation AND w.report_seq=old.report_seq;
+      DROP TABLE old_report_wait`);
+  }
 }
