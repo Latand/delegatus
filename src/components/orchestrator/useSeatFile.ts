@@ -24,11 +24,10 @@ const UNKNOWN = { parent: null, proc: null, pid: null, model: null, pendingQuest
 
 const REFUSED: Record<number, EntryState> = { 401: "denied", 403: "denied", 404: "missing", 409: "starting" };
 
-/** One read by durable id. The server resolves aliases, renames and older
-    generations, and a conversation it does not record is missing: no path kept
-    with the seat can stand in for it. */
-async function readEntry(conversationId: string, signal: AbortSignal): Promise<{ state: EntryState } | { state: "ready"; answer: EntryAnswer }> {
-  const response = await fetch(`/api/conversations/entry?${new URLSearchParams({ conversationId })}`, { signal, cache: "no-store", priority: "high" });
+/** A pasted path can identify a current conversation. A designated seat
+    always uses its ID, even when the lookup fails. */
+async function readEntry(query: string, signal: AbortSignal): Promise<{ state: EntryState } | { state: "ready"; answer: EntryAnswer }> {
+  const response = await fetch(`/api/conversations/entry?${query}`, { signal, cache: "no-store", priority: "high" });
   if (!response.ok) return { state: REFUSED[response.status] ?? "unavailable" };
   const answer = await response.json() as EntryAnswer;
   return answer.file?.path ? { state: "ready", answer } : { state: "unavailable" };
@@ -69,7 +68,7 @@ export function resetConversationEntriesForTests(): void {
   grants.clear();
 }
 
-function openSelection(key: string, conversationId: string, recordedPath: string | null, permitted: () => boolean) {
+function openSelection(key: string, query: string, recordedPath: string | null, permitted: () => boolean) {
   const listeners = new Set<() => void>();
   let snapshot = (solo() ? remembered.get(key) : undefined) ?? OPENING;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -114,7 +113,7 @@ function openSelection(key: string, conversationId: string, recordedPath: string
     };
     const deadline = setTimeout(() => { settle("unavailable"); controller.abort(); }, SEAT_TRANSCRIPT_TIMEOUT_MS);
     controller.signal.addEventListener("abort", () => clearTimeout(deadline), { once: true });
-    readEntry(conversationId, controller.signal).then((read) => {
+    readEntry(query, controller.signal).then((read) => {
       if (!("answer" in read)) return settle(read.state);
       const file = settled(snapshot.file, read.answer);
       // An older generation than the one on screen is a late answer.
@@ -140,7 +139,8 @@ function openSelection(key: string, conversationId: string, recordedPath: string
           if (selections.get(key) === shared) selections.delete(key);
           remembered.delete(key);
           if (!permitted()) forget();
-          else if (snapshot.file && solo()) remembered.set(key, snapshot);
+          // A pasted path can be reassigned before the next visit.
+          else if (snapshot.file && solo() && query.startsWith("conversationId=")) remembered.set(key, snapshot);
           if (remembered.size > REMEMBERED_SEATS) remembered.delete(remembered.keys().next().value!);
           document.removeEventListener("visibilitychange", schedule);
           clearTimeout(timer);
@@ -220,6 +220,8 @@ export interface ConversationEntryRead {
   transcriptMissing: boolean;
   /** Still opening, or the conversation has written nothing yet. */
   transcriptPending: boolean;
+  /** The server confirmed a launch without a readable transcript yet. */
+  transcriptStarting: boolean;
   /** The read failed, or this member may not read it. */
   transcriptUnavailable: boolean;
   transcriptDenied: boolean;
@@ -239,20 +241,24 @@ export function useConversationEntry(
   project: string,
   seat: Pick<NonNullable<OrchestratorSeatStatus["seat"]>, "conversationId" | "seatEpoch" | "revoked"> & { path?: string | null } | null | undefined,
   files: readonly FileEntry[],
+  linkPath?: string | null,
 ): ConversationEntryRead {
   const readReader = useCallback(() => reader(project), [project]);
   const principal = useSyncExternalStore(subscribeReader, readReader, () => null);
   const id = seat?.conversationId ?? null;
-  const recordedPath = seat?.path ?? null;
-  const key = principal !== null && id && !seat?.revoked ? JSON.stringify([principal, project, id, seat?.seatEpoch]) : null;
+  const recordedPath = seat?.path ?? linkPath ?? null;
+  const path = !seat && linkPath?.endsWith(".jsonl") ? linkPath : null;
+  const query = useMemo(() => id ? new URLSearchParams({ conversationId: id }).toString()
+    : path ? new URLSearchParams({ path }).toString() : null, [id, path]);
+  const key = principal !== null && query && !seat?.revoked ? JSON.stringify([principal, project, query, seat?.seatEpoch]) : null;
   const subscribe = useCallback((listener: () => void) => {
-    if (!key || !id) return () => {};
+    if (!key || !query) return () => {};
     let shared = selections.get(key);
-    if (!shared) selections.set(key, shared = openSelection(key, id, recordedPath, () => reader(project) === principal));
+    if (!shared) selections.set(key, shared = openSelection(key, query, recordedPath, () => reader(project) === principal));
     return shared.join(listener);
   // The recorded path may follow the seat's current file; the selection is its id.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, id]);
+  }, [key, query]);
   const answer = useSyncExternalStore(subscribe, () => (key ? selections.get(key)?.read() ?? (solo() ? remembered.get(key) : undefined) : undefined) ?? OPENING, () => OPENING);
   const entry = answer.file;
   const row = useMemo(() => (entry ? files.find((file) => file.path === entry.path && file.conversationId === entry.conversationId
@@ -262,9 +268,10 @@ export function useConversationEntry(
   return {
     file,
     transcriptMissing: answer.state === "missing",
+    transcriptStarting: answer.state === "starting",
     transcriptPending: key !== null && (answer.state === "opening" || answer.state === "starting"),
-    transcriptUnavailable: id !== null && (key === null || answer.state === "unavailable" || answer.state === "denied"),
-    transcriptDenied: answer.state === "denied" || !!seat?.revoked || (id !== null && principal === null),
+    transcriptUnavailable: query !== null && (key === null || answer.state === "unavailable" || answer.state === "denied"),
+    transcriptDenied: answer.state === "denied" || !!seat?.revoked || (query !== null && principal === null),
     attentionUnavailable: file !== null && !answer.attentionKnown,
     retryTranscript,
   };

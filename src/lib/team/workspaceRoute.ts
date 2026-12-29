@@ -1,3 +1,4 @@
+import type { Stats } from "node:fs";
 import { NextRequest, NextResponse } from "next/server";
 
 import { tokensMatch } from "@/lib/authToken";
@@ -139,38 +140,46 @@ async function conversationPlacementResolver(options?: { skipColdKeyInitializati
 
 /** The project a transcript the registry never recorded names in its own
     header. Only that one file is read. */
-async function describedTranscriptProject(identity: string, signal: AbortSignal): Promise<string | null> {
+async function describedTranscript(identity: string, signal: AbortSignal) {
   if (!identity.startsWith("/")) return null;
   const [{ agentRegistry }, { describeEntry }] = await Promise.all([import("@/lib/agent/registry"), import("@/lib/scanner/entry")]);
   try {
     const target = agentRegistry().conversationEntry({ path: identity });
     if (target.kind !== "legacy" || !target.allowed) return null;
-    return (await describeEntry(target, signal))?.project ?? null;
+    const entry = await describeEntry(target, signal);
+    return entry && { project: entry.project, stat: entry.stat };
   } catch { return null; }
 }
 
-/**
- * This request's authority over transcripts, for a handler that answers for
- * several at once. The names it will be asked about are resolved here; each
- * call of the returned function then reads the caller, the ownership and the
- * grant afresh and answers for one path, so a handler asks after its last read
- * and refuses exactly the paths that moved away.
- */
-export async function transcriptAuthority(request: Request, paths: readonly string[]): Promise<() => (path: string) => boolean> {
+/** Only uncatalogued paths need a header. Keep one version per subscribed
+    path and match it against the open descriptor before releasing a chunk.
+    A path can already point back to the original by the time a read ends. */
+export async function transcriptAuthority(request: Request, paths: readonly string[]) {
   const place = await conversationPlacementResolver({ skipColdKeyInitialization: true });
-  const described = new Map<string, string | null>();
+  const described = new Map<string, Awaited<ReturnType<typeof describedTranscript>>>();
   if (requestProjectReader(request)?.owner === false) {
-    for (const path of new Set(paths)) if (!place(path).project) described.set(path, await describedTranscriptProject(path, request.signal));
+    for (const path of new Set(paths)) if (!place(path).project) described.set(path, await describedTranscript(path, request.signal));
   }
-  return () => {
+  const authorizeBatch = () => {
     const reader = requestProjectReader(request);
-    return path => {
+    return (path: string) => {
       if (!reader || reader.owner) return true;
       const { project, owned } = place(path);
-      const named = project ?? described.get(path) ?? null;
+      const named = project ?? described.get(path)?.project ?? null;
       return memberTranscriptProject(named) && reader.decide(named, owned).access !== "none";
     };
   };
+  const verifyFile = described.size ? async (path: string, stat: Stats) => {
+    if (!described.has(path)) return true;
+    const matches = (file?: Stats) => file?.dev === stat.dev && file.ino === stat.ino
+      && file.ctimeMs === stat.ctimeMs && file.size === stat.size;
+    if (matches(described.get(path)?.stat)) return true;
+    const current = await describedTranscript(path, request.signal);
+    if (!current || !matches(current.stat) || !mayReadConversationProject(request, current.project, false)) return false;
+    described.set(path, current);
+    return true;
+  } : undefined;
+  return { authorizeBatch, verifyFile };
 }
 
 export async function workspaceConversationProject(identity: string): Promise<string | null> {
@@ -464,7 +473,7 @@ async function targetedDecision(route: string, request: Request, ctx?: Context):
   const projects = await targetProjects(route, request, ctx, async identity => {
     const placement = place(identity);
     if (placement.project && placement.owned) owned.add(placement.project);
-    return placement.project ?? (TRANSCRIPT_READS.has(route) ? await describedTranscriptProject(identity, request.signal) : null);
+    return placement.project ?? (TRANSCRIPT_READS.has(route) ? (await describedTranscript(identity, request.signal))?.project ?? null : null);
   });
   if (isSeatRead(route, request)) {
     const { discoverSeat } = await import("@/lib/orchestrator/seatDiscovery");

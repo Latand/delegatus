@@ -130,5 +130,5 @@ function entryAnswer(registered: Extract<EntryTarget, { kind: "ready" }> | null,
   };
   /* What waits on the operator is settled only when the transcript says so and
      the record of what they already dismissed could be read. */
-  return { file: answer, project, unchanged, attention: { complete: described.facts.questionProven && dismissalRead } };
+  return { file: answer, project, stat, unchanged, attention: { complete: described.facts.questionProven && dismissalRead } };
 }

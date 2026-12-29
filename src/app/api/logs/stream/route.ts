@@ -10,11 +10,11 @@ export const dynamic = "force-dynamic";
 
 async function memberGET(req: NextRequest): Promise<Response> {
   const subs = parseLogStreamSubs(req.nextUrl.searchParams.get("subs"));
-  const authorizeBatch = await transcriptAuthority(req, subs.map(sub => sub.path));
+  const { authorizeBatch, verifyFile } = await transcriptAuthority(req, subs.map(sub => sub.path));
   const readable = authorizeBatch();
   const feedAllowed = feedPathAllowed(req);
   const allowed = (path: string) => feedAllowed(path) && readable(path);
-  const stream = sessionBoundStream(req, req.signal, (signal) => createLogTailEventStream(subs, signal, allowed, authorizeBatch));
+  const stream = sessionBoundStream(req, req.signal, (signal) => createLogTailEventStream(subs, signal, allowed, authorizeBatch, verifyFile));
   return new Response(stream, {
     headers: {
       "content-type": "text/event-stream",

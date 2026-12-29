@@ -56,14 +56,14 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ chunks: R
   /* Sequential on purpose: the byte budget is spent in request order, and a
      dozen warm stat+read pairs cost far less than the parallelism would win. */
   const reqs = parseReqs(body);
-  const authority = await transcriptAuthority(req, reqs.map(entry => entry.path));
-  const readable = authority();
+  const { authorizeBatch, verifyFile } = await transcriptAuthority(req, reqs.map(entry => entry.path));
+  const readable = authorizeBatch();
   for (const { id, path, offset, revision } of reqs) {
     if (!readable(path)) {
       chunks[id] = { error: "path not allowed" };
       continue;
     }
-    const chunk = await readTailChunk(path, offset, budget, allowed, revision);
+    const chunk = await readTailChunk(path, offset, budget, allowed, revision, verifyFile);
     if (!chunk) {
       chunks[id] = { error: "path not allowed" };
       continue;
@@ -73,7 +73,7 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ chunks: R
   }
   /* A conversation can change hands while the files are read, so each path is
      decided again after the last byte and refused alone. */
-  const current = authority();
+  const current = authorizeBatch();
   for (const { id, path } of reqs) if (!current(path)) chunks[id] = { error: "path not allowed" };
   return NextResponse.json({ chunks });
 }

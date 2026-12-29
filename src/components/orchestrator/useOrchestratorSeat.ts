@@ -162,8 +162,15 @@ async function loadSeatIdentity(project: string, signal: AbortSignal): Promise<v
   try {
     const body = await readSeatIdentity(project, signal);
     // A vacancy is the full read's to say: it is what offers the create form.
-    if (signal.aborted || !["ready", "pending", "missing"].includes(body?.state as string)) return;
-    if (admitDesignation(project, parseSeatStatus(body), started)) publishDesignation(project);
+    if (signal.aborted || !["ready", "pending", "missing", "revoked"].includes(body?.state as string)) return;
+    // The identity route omits a revoked conversation. Keep the prior ID
+    // solely to close its pane and display the same refusal as a full read.
+    const status = parseSeatStatus(body);
+    if (body?.state === "revoked") {
+      const prior = identities.get(project)?.seat;
+      status.seat = prior ? { ...prior, revoked: true } : null;
+    }
+    if (admitDesignation(project, status, started)) publishDesignation(project);
   } catch { /* The full read answers. */ }
 }
 
@@ -312,7 +319,7 @@ function admitDesignation(project: string, status: OrchestratorSeatStatus, start
 /** The identity read leaves out what only the full read knows; the same
     designation keeps what is already known about it. */
 function fuller<T extends NonNullable<OrchestratorSeatStatus["seat"]>>(known: T | null | undefined, next: T | null): T | null {
-  return known && next && !next.mandate && known.conversationId === next.conversationId && known.seatEpoch === next.seatEpoch
+  return known && next && !next.mandate && known.revoked === next.revoked && known.conversationId === next.conversationId && known.seatEpoch === next.seatEpoch
     && known.intent.clientRequestId === next.intent.clientRequestId ? { ...known, path: next.path, state: next.state } : next;
 }
 

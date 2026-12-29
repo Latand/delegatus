@@ -153,7 +153,7 @@ On main the seat retries issue an **unpinned** refresh. Historical navigation ta
 | Link or gesture | Reader on main and disposition after the seat moves |
 | --- | --- |
 | Pasted `#c=` | Read the authorized entry to learn its project, then check the designation. For the current seat, open the panel or phone chat by ID even while the catalog is pending. A refusal stops navigation. Historical links retain board resolution and pin recovery. See `ViewerApp` in `src/components/Viewer.tsx`. |
-| Transcript `#f=` | Keep board pin. Follow a recorded predecessor to the current row where available. Non-transcript paths already go to file preview. (`src/lib/accounts/identity.ts:97–112,223–229`.) |
+| Transcript `#f=` | Resolve a transcript path through the authorized entry. A current seat opens by ID even from a former path while the board loads. Historical links retain the board pin. Other files open in preview. (`src/lib/accounts/identity.ts:97–112,223–229`.) |
 | Search result | Keep board pin. `openSearchResult` creates a transcript focus hash or a pending intent for the same path. (`src/components/Viewer.tsx:949–972,976–993`.) |
 | Catalog row | Keep board pin. `openCatalogFile` already has the row and calls `openPinnedFile` to retain it beyond the shortlist. (`src/components/Viewer.tsx:906–910,938–947`.) |
 | Back/Forward | Replay a current seat by ID. Keep the board pin for historical conversations. Restore its focus and history entry, retaining the resolving scope across a slow read. Closing the addressed conversation releases it and rewrites the current history entry. (`src/components/Viewer.tsx:628–690,987–992,1036–1047`, `src/lib/navigation/focusHistory.ts:198–211`.) |

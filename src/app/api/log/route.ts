@@ -1,4 +1,4 @@
-import { workspaceRoute } from "@/lib/team/workspaceRoute";
+import { transcriptAuthority, workspaceRoute } from "@/lib/team/workspaceRoute";
 import fs from "node:fs/promises";
 
 import { NextRequest, NextResponse } from "next/server";
@@ -46,15 +46,12 @@ async function workspaceGET(
     return NextResponse.json(await transcriptLineage(path, allowed));
   }
 
+  const { authorizeBatch, verifyFile } = await transcriptAuthority(req, [path]);
   const beforeParam = req.nextUrl.searchParams.get("before");
-  if (beforeParam !== null) {
-    const chunk = await readHistoryChunk(path, Number(beforeParam), historyReadBytes(req.nextUrl.searchParams.get("bytes")), allowed, revision);
-    if (!chunk) return NextResponse.json({ error: "path not allowed" }, { status: 403 });
-    return NextResponse.json(chunk);
-  }
-
-  const chunk = await readTailChunk(path, Number(req.nextUrl.searchParams.get("offset") ?? "0"), undefined, allowed, revision);
-  if (!chunk) return NextResponse.json({ error: "path not allowed" }, { status: 403 });
+  const chunk = beforeParam !== null
+    ? await readHistoryChunk(path, Number(beforeParam), historyReadBytes(req.nextUrl.searchParams.get("bytes")), allowed, revision, verifyFile)
+    : await readTailChunk(path, Number(req.nextUrl.searchParams.get("offset") ?? "0"), undefined, allowed, revision, verifyFile);
+  if (!chunk || !authorizeBatch()(path)) return NextResponse.json({ error: "path not allowed" }, { status: 403 });
   return NextResponse.json(chunk);
 }
 

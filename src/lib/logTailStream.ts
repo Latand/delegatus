@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 
-import { readTailChunk as defaultReadTailChunk } from "@/lib/logRead";
+import { readTailChunk as defaultReadTailChunk, type VerifyLogFile } from "@/lib/logRead";
 import { MAX_CHUNK } from "@/lib/scanner/roots";
 import type { ApiError, LogChunk } from "@/lib/types";
 
@@ -272,7 +272,7 @@ function encodeComment(comment: string): Uint8Array {
 }
 
 /** `allowed` is the request's own admission of paths beyond the scanner's roots (see `readTailChunk`). */
-export function createLogTailEventStream(subs: LogStreamSub[], signal?: AbortSignal, allowed?: (pathname: string) => boolean, authorizeBatch?: () => (pathname: string) => boolean): ReadableStream<Uint8Array> {
+export function createLogTailEventStream(subs: LogStreamSub[], signal?: AbortSignal, allowed?: (pathname: string) => boolean, authorizeBatch?: () => (pathname: string) => boolean, verifyFile?: VerifyLogFile): ReadableStream<Uint8Array> {
   let session: LogTailStreamSession | null = null;
   let stopped = false;
   return new ReadableStream<Uint8Array>({
@@ -299,7 +299,7 @@ export function createLogTailEventStream(subs: LogStreamSub[], signal?: AbortSig
       session = new LogTailStreamSession(subs, {
         signal,
         authorizeBatch,
-        ...(allowed ? { readTailChunk: (pathname, offset, budget, _allowed, revision) => defaultReadTailChunk(pathname, offset, budget, allowed, revision) } : {}),
+        ...(allowed ? { readTailChunk: (pathname, offset, budget, _allowed, revision) => defaultReadTailChunk(pathname, offset, budget, allowed, revision, verifyFile) } : {}),
         onEvent: (event) => enqueue(encodeChunk(event)),
         onComment: (comment) => enqueue(encodeComment(comment)),
       });

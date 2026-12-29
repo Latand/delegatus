@@ -211,6 +211,26 @@ test("a full read that is refused hides neither an earlier nor a later identity"
   expect(shown()).toBe("conversation_2");
 });
 
+test("identity revocation closes a cached seat through full outages and an earlier delayed reply", async () => {
+  await seated(1);
+  const late = read().refresh();
+  const earlier = open("full");
+  await pass(SEAT_POLL_MS);
+  await open("full").reply(refused());
+  expect(shown()).toBe("conversation_1");
+  await pass(SEAT_POLL_MS);
+  await open("identity").reply(identity(null, "revoked"));
+  expect(read().status?.seat?.revoked).toBe(true);
+  await open("full").reply(refused());
+  await earlier.reply(full(1));
+  await late;
+  expect(read().status?.seat?.revoked).toBe(true);
+  await pass(SEAT_POLL_MS);
+  await open("full").reply(full(2));
+  expect(shown()).toBe("conversation_2");
+  expect(read().status?.seat?.revoked).toBeUndefined();
+});
+
 test("a first launch shows at once while the full read stalls, and both its ends arrive unasked", async () => {
   const pending = seat(1, { conversationId: null, path: null, state: "pending" });
   for (const end of ["launched", "failed"] as const) {

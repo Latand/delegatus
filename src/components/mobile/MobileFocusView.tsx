@@ -141,6 +141,7 @@ interface Props {
   /** Path an opener wants on screen (same signal the scheme camera gets). */
   focus: string | null;
   onSelect: (file: FileEntry) => void;
+  onSeatSuccessor?: (file: FileEntry) => void;
   onClose: (path: string) => void;
   /** Restore durable board membership by path from a Close card receipt. */
   onReopen?: (path: string) => void;
@@ -201,7 +202,7 @@ interface Props {
  * not loaded — the same shell renders the board leaf, which lane 2 fills with
  * the board list.
  */
-export function MobileFocusView({ project, projectName, groups, manual, files, flows, reviewGroups = [], pipelines, surfacePipelines = [], tasks, sheetTasks, drafts, favorites, isolatedManualPaths = EMPTY_PATHS, loaded, focus, onSelect, onClose, onReopen, onDraftClose, onDraftSpawned, onConversationOpened, shellHost = null, renderBoardSheet, onOpenSearch, hostTaskCount = 0, onHandoff, onOpenTask, alert }: Props) {
+export function MobileFocusView({ project, projectName, groups, manual, files, flows, reviewGroups = [], pipelines, surfacePipelines = [], tasks, sheetTasks, drafts, favorites, isolatedManualPaths = EMPTY_PATHS, loaded, focus, onSelect, onSeatSuccessor = onSelect, onClose, onReopen, onDraftClose, onDraftSpawned, onConversationOpened, shellHost = null, renderBoardSheet, onOpenSearch, hostTaskCount = 0, onHandoff, onOpenTask, alert }: Props) {
   const { t } = useLocale();
   /* The screen is mounted INSIDE the project board's shell (lane 2 pushes it
      when a conversation reaches the top of the stack), so the badge, the
@@ -512,7 +513,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
      close puts the seat sheet back. */
   const [tickSheetOpen, setTickSheetOpen] = useState(false);
   const [reportsSheetOpen, setReportsSheetOpen] = useState(false);
-  const [seatHandoff, setSeatHandoff] = useState(false);
+  const [seatHandoff, setSeatHandoff] = useState<string | null>(null);
   const holdsSeat = resolvedKey !== null && seatKey !== null && resolvedKey === seatKey;
   /* The board awards the seat by its id, before and after the entry does. Until
      the entry is open for this reader the screen offers nothing that acts on
@@ -533,26 +534,26 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
     ? seatPanel.state.kind === "live" && seatPanel.state.liveness === "waiting"
     : seatConversationId !== null
       && seatLivenessOf({ file: seatFile, surface: seatSurface, incumbent: null, hostLive: false }) === "waiting";
-  /* A rotation confirmed from here lands in the SUCCESSOR: the incumbent stays
-     live under the draft for as long as the rotation takes, so the phone waits
-     for the seat read to name a conversation other than this one — and for the
-     files feed to actually carry it, since pinning a key the layout has not
-     got yet would land nowhere. */
+  /* The dashboard can mount the authorized successor directly. Only the
+     provisional launch, which has no transcript yet, comes from the layout. */
   useEffect(() => {
-    if (!seatHandoff || !seatKey || seatKey === resolvedKey || !byKey.has(seatKey)) return;
+    if (!seatHandoff || seatHandoff === seatConversationId || !seatKey || seatKey === resolvedKey) return;
+    const listed = byKey.get(seatKey)?.file;
+    const file = seatFile ?? (entry.transcriptStarting && listed && isLaunchPlaceholder(listed) ? listed : null);
+    const current = topScreen(nav.getState());
+    if (!file || current.kind !== "chat" || current.id !== resolvedKey) return;
     setSeatSheetOpen(false);
-    setSeatHandoff(false);
-    const file = byKey.get(seatKey)?.file;
-    if (topScreen(navState).kind === "chat") nav.replace({ kind: "chat", id: seatKey });
-    if (file) onSelect(file);
-    setFocusPath(seatKey);
-  }, [seatHandoff, seatKey, resolvedKey, byKey, setFocusPath, nav, navState, onSelect]);
+    setSeatHandoff(null);
+    nav.replace({ kind: "chat", id: file.path });
+    onSeatSuccessor(file);
+    setFocusPath(file.path);
+  }, [seatHandoff, seatConversationId, seatKey, resolvedKey, seatFile, entry.transcriptStarting, byKey, setFocusPath, nav, onSeatSuccessor]);
   /* And it is armed for THAT rotation only. A rotation that failed, or a draft
      the operator abandoned, closes the sheet without a successor; leaving the
      wait armed would hand the phone's focus to whatever seat change happened
      next, on another surface, minutes later and unasked. */
   useEffect(() => {
-    if (!seatSheetOpen && seatHandoff) setSeatHandoff(false);
+    if (!seatSheetOpen && seatHandoff) setSeatHandoff(null);
   }, [seatSheetOpen, seatHandoff]);
   useEffect(() => {
     /* The tick sheet cannot outlive the seat sheet it was opened from. */
@@ -880,7 +881,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
           incumbent={seatPanel.incumbent}
           pendingMandate={seatPanel.pendingMandate}
           submitting={false}
-          rotate={{ ...seatPanel.rotate, onConfirm: (input) => { setSeatHandoff(true); seatPanel.rotate.onConfirm(input); } }}
+          rotate={{ ...seatPanel.rotate, onConfirm: (input) => { setSeatHandoff(seatConversationId); seatPanel.rotate.onConfirm(input); } }}
           tick={{ onOpen: () => setTickSheetOpen(true), onClose: () => setTickSheetOpen(false) }}
           reports={{ onOpen: () => setReportsSheetOpen(true), onClose: () => setReportsSheetOpen(false) }}
           /* Create and resume belong to the surface that exists without a seat

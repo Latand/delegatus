@@ -1220,8 +1220,8 @@ for (const hash of [`#c=${CONVERSATION_ID}`, `#f=${encodeURIComponent(TARGET_PAT
   });
 }
 
-test("a refused ID never falls through to a matching board row or a transcript pin", async () => {
-  dom.location.hash = `#c=${CONVERSATION_ID}`;
+for (const hash of [`#c=${CONVERSATION_ID}`, `#f=${encodeURIComponent(TARGET_PATH)}`]) test(`a refused ${hash} never falls through to a matching board row or a transcript pin`, async () => {
+  dom.location.hash = hash;
   stubFetch(() => [targetRow], undefined, { entry: () => Response.json({}, { status: 403 }) });
   const host = await mountViewer();
   expect(await waitFor(() => !!host.querySelector("[data-stale-focus-notice]"))).toBe(true);

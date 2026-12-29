@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { NextRequest } from "next/server";
 
+import { GET as logGET } from "@/app/api/log/route";
 import { POST as logsPOST } from "@/app/api/logs/route";
 import { GET as logStreamGET } from "@/app/api/logs/stream/route";
 import { GET as seatGET } from "@/app/api/orchestrator/seat/route";
@@ -403,6 +404,71 @@ test("a transcript that moves to another workspace while it is read gives its fi
     expect(JSON.parse(body)).toEqual({ chunks: { "pane-0": { error: "path not allowed" }, "pane-1": expect.objectContaining({ data: expect.stringContaining("Still readable") }) } });
   } finally { moving.spy.mockRestore(); }
   expect((await session(seat.path, headers)).status).toBe(403);
+});
+
+for (const transport of ["stream", "stream restored", "poll", "poll restored", "tail restored", "history restored"]) test(`${transport} binds a header grant to the file actually read`, async () => {
+  const stream = transport.startsWith("stream");
+  const local = (message: string) => [{ ...user(message), cwd: sandbox }];
+  const moving = transcript("moving.jsonl", local("Allowed"));
+  const kept = transcript("kept.jsonl", local("Still readable"));
+  const other = path.join(sandbox, "elsewhere");
+  fs.mkdirSync(other);
+  const replacement = transcript("replacement.jsonl", [{ ...user("Private"), cwd: other }, { ...user("Private"), cwd: other }]);
+  const { store, owner, member, headers } = team();
+  const { workspace } = createWorkspace(store, owner, { id: `w_${"a".repeat(32)}`, name: "Fixture", projects: [projectForCwd(sandbox)] });
+  createWorkspace(store, owner, { id: `w_${"b".repeat(32)}`, name: "Other", projects: [projectForCwd(other)] });
+  store.putWorkspaceMember(workspace.id, member.id, "member", owner.id, timestamp);
+  expect(await (await tails([moving], headers)).text()).toContain("Allowed");
+  const stop = new AbortController();
+  const open = fs.promises.open.bind(fs.promises);
+  let armed = !stream;
+  let swapped = false;
+  const spy = spyOn(fs.promises, "open").mockImplementation((async (...args: Parameters<typeof fs.promises.open>) => {
+    if (!armed || args[0] !== moving || args[1] !== "r" || swapped) return open(...args);
+    swapped = true;
+    fs.renameSync(moving, moving + ".saved");
+    fs.renameSync(replacement, moving);
+    const handle = await open(...args);
+    // Restore the allowed pathname before the reader gets its descriptor.
+    if (transport.endsWith("restored")) {
+      fs.renameSync(moving, replacement);
+      fs.renameSync(moving + ".saved", moving);
+    }
+    return handle;
+  }) as typeof fs.promises.open);
+  try {
+    let heard = "";
+    if (transport.startsWith("poll")) heard = await (await tails([moving, kept], headers)).text();
+    else if (!stream) {
+      const query = new URLSearchParams({ path: moving });
+      if (transport.startsWith("history")) query.set("before", "1024");
+      const response = await logGET(new NextRequest(`http://localhost/api/log?${query}`, { headers }));
+      heard = await response.text();
+      expect(response.status).toBe(403);
+    } else {
+      const subs = JSON.stringify([{ id: "moving", path: moving }, { id: "kept", path: kept }]);
+      const response = await logStreamGET(new NextRequest(`http://localhost/api/logs/stream?${new URLSearchParams({ subs })}`, { headers, signal: stop.signal })) as Response;
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      const receive = async () => {
+        const next = await reader.read();
+        expect(next.done).toBe(false);
+        return new TextDecoder().decode(next.value);
+      };
+      const first = await receive() + await receive();
+      expect(first).toContain("Allowed");
+      expect(first).toContain("Still readable");
+      armed = true;
+      fs.appendFileSync(moving, JSON.stringify(local("Another line")[0]) + "\n");
+      fs.appendFileSync(kept, JSON.stringify(local("Still readable")[0]) + "\n");
+      heard = await receive() + await receive();
+      await reader.cancel();
+    }
+    expect(swapped).toBe(true);
+    expect(heard).not.toContain("Private");
+    expect(heard).toContain("path not allowed");
+    if (stream || transport.startsWith("poll")) expect(heard).toContain("Still readable");
+  } finally { stop.abort(); spy.mockRestore(); }
 });
 
 test("the stream refuses a transcript that moved after its subscription and keeps the others", async () => {

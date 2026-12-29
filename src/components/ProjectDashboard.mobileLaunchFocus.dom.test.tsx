@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { Window } from "happy-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { flushSync } from "react-dom";
@@ -83,7 +83,8 @@ const OVERRIDES: Record<string, unknown> = {
   requestAnimationFrame: (cb: (t: number) => void) => setTimeout(() => cb(0), 0) as unknown as number,
   cancelAnimationFrame: (id: number) => clearTimeout(id),
   ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
-  IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } },
+  // The focused pane is visible, so its real log subscription must run.
+  IntersectionObserver: undefined,
   fetch: (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     if (url === "/api/orchestrator/rotate" && init?.method === "POST") {
@@ -107,6 +108,15 @@ const OVERRIDES: Record<string, unknown> = {
     if (url.startsWith("/api/spawn?")) return jsonResponse(negotiation);
     if (url === "/api/accounts") return jsonResponse({ claude: { active: "main", accounts: [] } });
     if (url === "/api/roles") return jsonResponse({}, 404);
+    if (url === "/api/logs" && init?.body) {
+      const { reqs } = JSON.parse(String(init.body)) as { reqs: { path: string; id: string; offset: number }[] };
+      const message = JSON.stringify({ type: "assistant", timestamp: "2026-11-01T10:00:00.000Z",
+        message: { role: "assistant", content: [{ type: "text", text: "Successor is ready." }] } }) + "\n";
+      return jsonResponse({ chunks: Object.fromEntries(reqs.map(({ id, path, offset }) => {
+        const data = path === NEW_PATH && !offset ? message : "";
+        return [id, { start: offset, data, size: offset + data.length, offset: offset + data.length }];
+      })) });
+    }
     if (url.startsWith("/api/conversations/entry?")) {
       const answer = entryAnswer(new URL(url, "http://localhost").searchParams.get("conversationId") ?? "");
       return typeof answer === "number" ? jsonResponse({ error: "refused" }, answer) : jsonResponse({ file: answer, attention: { complete: true } });
@@ -140,7 +150,7 @@ afterAll(async () => {
   mock.module("@/hooks/useFiles", () => actualFiles);
 });
 
-const PROJECT = "atlas";
+const PROJECT = `repo-${"a".repeat(32)}`;
 const DRAFT = "launch-focus-draft";
 const LAUNCH_ID = "launch-2410";
 const NEW_CONVERSATION = "conversation_new_agent";
@@ -326,11 +336,15 @@ test("opening a provisional seat without a draft retains its identity across a s
 });
 
 
-test("rotation from the conversation menu replaces navigation once and follows the successor without a predecessor frame", async () => {
+for (const held of [true, false]) test(`rotation from the conversation menu replaces navigation once with a ${held ? "held" : "provisional"} board`, async () => {
   const seat = (file: FileEntry) => ({ exists: true, pending: null, seat: { project: PROJECT, seatEpoch: file === previous ? 1 : 2, conversationId: file.conversationId, path: file.path, state: "active", mandate: "Run the board", promptVersion: 44, designatedAt: new Date().toISOString(), intent: { launchId: file === previous ? null : LAUNCH_ID, clientRequestId: "rotation-menu-fixture", mode: "spawn" } } });
   seatBody = seat(previous);
   const provisional = entry({ path: `spawn:${LAUNCH_ID}`, title: "The rotated seat", conversationId: NEW_CONVERSATION });
-  rotateSeat = () => { seatBody = seat(provisional); flushSync(() => setScanned([previous, provisional])); };
+  rotateSeat = () => {
+    seatBody = seat(held ? scanned : provisional);
+    if (held) entryAnswer = id => id === NEW_CONVERSATION ? scanned : previous;
+    else flushSync(() => setScanned([previous, provisional]));
+  };
   getMobileNav().push({ kind: "chat", id: previous.path });
   const container = dom.document.createElement("div"); dom.document.body.appendChild(container);
   const root = createRoot(container as unknown as Element); roots.push(root);
@@ -343,9 +357,13 @@ test("rotation from the conversation menu replaces navigation once and follows t
   await click('[data-mobile2-open="menu"]');
   await click('[data-testid="mobile-menu-seat"]');
   await click('[data-orchestrator-rotate]');
+  using replace = spyOn(getMobileNav(), "replace");
   await click('[data-orchestrator-confirm]');
-  expect(await waitFor(() => (topScreen(getMobileNav().getState()) as { id?: string }).id === provisional.path)).toBe(true);
-  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: provisional.path }]);
+  const target = held ? NEW_PATH : provisional.path;
+  expect(await waitFor(() => (topScreen(getMobileNav().getState()) as { id?: string }).id === target)).toBe(true);
+  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: target }]);
+  if (held) expect(await waitFor(() => q(host, '[data-testid="mobile-focused-pane"]')?.textContent?.includes("Successor is ready.") === true)).toBe(true);
+  expect(replace.mock.calls.map(([screen]) => screen)).toEqual([{ kind: "chat", id: target }]);
   const frames: string[] = [];
   const observer = new dom.MutationObserver(() => frames.push(shownTitle(host)));
   observer.observe(container, { childList: true, subtree: true, characterData: true });
@@ -355,6 +373,7 @@ test("rotation from the conversation menu replaces navigation once and follows t
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: NEW_PATH }]);
   expect(await waitFor(() => q(host, '[data-testid="mobile-focused-pane"]') !== null)).toBe(true);
   expect(frames.includes(previous.title)).toBe(false);
+  if (held) expect(replace).toHaveBeenCalledTimes(1);
   observer.disconnect();
   flushSync(() => root.unmount()); roots = [];
   initialFiles = [previous, scanned];
@@ -426,3 +445,26 @@ test("a refusal empties the open seat chat in place, and another conversation st
   expect(shownTitle(host)).toBe(previous.title);
   expect(q(host, "[data-seat-not-open]")).toBeNull();
 }, 12_000);
+
+test("an identity revocation during a full-status outage removes the composer and explains why", async () => {
+  const host = await openSeatChat();
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname !== "/api/orchestrator/seat") return original(input, init);
+      return url.searchParams.get("view") === "identity"
+        ? Response.json({ project: PROJECT, state: "revoked", seat: null, pending: null, exists: false })
+        : new Response(null, { status: 503 });
+    }) as typeof fetch;
+    // The failed poll retains the last answer. The next one rediscovers it.
+    for (let tick = 0; tick < 2; tick++) {
+      dom.document.dispatchEvent(new dom.Event("visibilitychange"));
+      await settle();
+    }
+    expect(await waitFor(() => q(host, "[data-seat-not-open]") !== null)).toBe(true);
+    expect(q(host, "[data-seat-not-open]")!.textContent).toContain("You no longer have access to this conversation.");
+    expect(q(host, "textarea")).toBeNull();
+    expect(host.innerHTML).not.toContain(seatConversation.title);
+  } finally { globalThis.fetch = original; }
+});

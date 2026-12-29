@@ -320,17 +320,17 @@ function ViewerApp() {
     return initial.filePath || initial.conversationId ? initial : null;
   });
   const [initialLink] = useState(pendingHash);
-  // An ID alone carries no project. Ask for the authorized entry first,
+  // A link may carry only an ID or a former path. Ask for the authorized entry first,
   // then check its current designation before navigating to the seat.
   // Historical conversations still use the board's reveal and recovery.
   const link = useConversationEntry(pendingHash?.project ?? "", pendingHash?.conversationId
-    ? { conversationId: pendingHash.conversationId, seatEpoch: 0 } : null, NO_ROWS);
+    ? { conversationId: pendingHash.conversationId, seatEpoch: 0 } : null, NO_ROWS, pendingHash?.filePath);
   const linkedFile = link.file;
-  const linkedProject = linkedFile ? projectKey(linkedFile) : null;
+  const linkedProject = linkedFile?.conversationId ? projectKey(linkedFile) : null;
   const designation = useOrchestratorSeat(linkedProject);
   const linkedSeat = designation.status?.seat;
   const matchesSeat = !!linkedFile?.conversationId && linkedFile.conversationId === linkedSeat?.conversationId;
-  const checkingSeat = !!pendingHash?.conversationId && (link.transcriptPending || link.transcriptDenied
+  const checkingSeat = !!pendingHash && (link.transcriptPending || link.transcriptDenied
     || (linkedProject !== null && !designation.status && !designation.failed) || matchesSeat);
   const [pendingTaskLink, setPendingTaskLink] = useState(() => taskLinkId(location.hash));
   /* A task link inside a conversation (an MCP call card, a report, a seat
@@ -1182,7 +1182,7 @@ function ViewerApp() {
 
   /* eslint-disable react-hooks/set-state-in-effect */
   useEffect(() => {
-    if (!pendingHash?.conversationId) return;
+    if (!pendingHash) return;
     if (link.transcriptDenied || (matchesSeat && linkedSeat?.revoked)) {
       setStaleFocusNotice({ ...pendingHash, refused: true });
       setPendingHash(null);

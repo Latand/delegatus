@@ -441,6 +441,7 @@ function ProjectDashboardView({
   // waits for a seat-specific failure or a long outage.
   const seatRead = cachedSeatRead.failed
     && reach.kind !== "reconnecting"
+    && !cachedSeatRead.status?.seat?.revoked
     && !(cachedSeatRead.status?.exists && cachedSeatRead.status.seat?.conversationId)
     ? { ...cachedSeatRead, status: null }
     : cachedSeatRead;
@@ -2621,6 +2622,7 @@ function ProjectDashboardView({
                      other conversation's pane before replacing it. */
                   focus={mobileLaunchSuccessor?.path ?? mobileSeatSuccessor?.path ?? mobileConversationKey ?? highlight}
                   onSelect={openSwitchboardFile}
+                  onSeatSuccessor={openSeatConversation}
                   onClose={(path) => swipeCardRef.current?.close(path)}
                   onReopen={(path) => swipeCardRef.current?.reopen(path)}
                   onDraftClose={removeDraft}

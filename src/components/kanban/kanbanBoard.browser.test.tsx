@@ -273,6 +273,7 @@ describe("#4273 seat transcript recovery rendering", () => {
     const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "seat-transcript-recovery", "board-held");
     fs.mkdirSync(out, { recursive: true });
     const conversationId = "conversation_orchestrator";
+    const formerPath = "/transcripts/former-seat.jsonl";
     const seatPath = "/transcripts/quiet-seat.jsonl";
     const reply = "The board is moving; two lanes wait for review.";
     const draft = "Start with the upload lane";
@@ -302,8 +303,11 @@ describe("#4273 seat transcript recovery rendering", () => {
       pending: null, exists: true, lastFailure: null, previous: [], currentTask: null, all: null }),
       "/api/orchestrator/seat/status": () => Response.json({ project: "atlas", designated: true, conversationId, transcriptPath: seatPath,
         engine: "claude", model: "opus", liveness: { lifecycle: "idle", hostState: "alive", silentForMs: 0 } }),
-      "/api/conversations/entry": (request: Request) => new URL(request.url).searchParams.get("conversationId") === conversationId
-        ? Response.json({ file }) : Response.json({}, { status: 404 }),
+      "/api/conversations/entry": (request: Request) => {
+        const query = new URL(request.url).searchParams;
+        return query.size === 1 && (query.get("conversationId") === conversationId || query.get("path") === formerPath)
+          ? Response.json({ file }) : Response.json({}, { status: 404 });
+      },
     });
     const browser = await chromium.launch(LAUNCH);
     try {
@@ -370,6 +374,10 @@ describe("#4273 seat transcript recovery rendering", () => {
           await chat.waitFor({ state: "detached", timeout: 10_000 });
           await tab.goForward();
           await shown("forward");
+          await tab.goto(url + "&start=former#f=" + encodeURIComponent(formerPath), { waitUntil: "domcontentloaded" });
+          await shown("former");
+          await tab.reload({ waitUntil: "domcontentloaded" });
+          await shown("former-reload");
           expect(linked.pageErrors, label).toEqual([]);
         } finally { release(); await linked.context.close(); }
       }
