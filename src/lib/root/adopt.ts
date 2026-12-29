@@ -89,7 +89,13 @@ export function adoptLiveRootSession(
   source: RootSessionSource,
   options: { filePath?: string; now?: Date } = {},
 ): RootAdoption | null {
-  const candidate = liveRootSession(source);
+  return adoptRootCandidate(liveRootSession(source), options);
+}
+
+export function adoptRootCandidate(
+  candidate: RootSessionCandidate | null,
+  options: { filePath?: string; now?: Date } = {},
+): RootAdoption | null {
   if (!candidate) return null;
   const filePath = options.filePath ?? rootLineageFile();
   const head = readRootHead(filePath);

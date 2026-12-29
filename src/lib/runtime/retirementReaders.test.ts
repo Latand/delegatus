@@ -2036,3 +2036,361 @@ test("RPCs at the pass deadline retry promptly while reads advance and back off 
   expect(delays).toEqual([5_000, 5_000, 5_000, 5_000, 10_000, 20_000]);
   expect(saved.size).toBe(50);
 }, 60_000);
+
+test("hosted preparation resumes after expiry with fixed work after a warm peer write", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-resume-"));
+  const counts: number[] = [];
+  try {
+    for (const history of [32, 320]) {
+      const dir = path.join(root, String(history));
+      fs.mkdirSync(dir);
+      const initial = seeded(dir, history);
+      for (let n = 1; n < 16; n++) initial.entries[`codex:reader-${n}`]!.structuredHost = initial.entries["codex:reader-0"]!.structuredHost;
+      let reads = 0;
+      const filename = path.join(dir, "registry.sqlite");
+      const store = new SqliteAgentRegistryStore(filename, { normalize: normalizeRegistry, initialSnapshot: initial,
+        onRowPayloadRead: (_, count) => { reads += count; } });
+      const peer = new SqliteAgentRegistryStore(filename, { normalize: normalizeRegistry, initialSnapshot: initial });
+      try {
+        while (store.archiveInactive(1000)) { /* seed retained history */ }
+        const options = { startup: { kinds: ["codex-app-server"] } };
+        await store.prepareReadOnlySnapshot(undefined, options);
+        peer.mutate(file => { file.entries["codex:reader-0"]!.claimEpoch++; }, false);
+        reads = 0;
+        const abort = new AbortController();
+        await expect(store.prepareReadOnlySnapshot(abort.signal, { ...options, onSlice: () => abort.abort(new Error("deadline")) })).rejects.toThrow("deadline");
+        expect(reads).toBeGreaterThan(0);
+        const resumed = await store.prepareReadOnlySnapshot(undefined, options);
+        counts.push(reads);
+        expect(Object.keys(resumed.file.entries)).toHaveLength(16);
+        expect(resumed.file.entries["codex:reader-0"]?.claimEpoch).toBe(1);
+        expect(registryStartupSelectionUnchanged(resumed.file)).toBe(true);
+        expect(Object.keys(resumed.file.receipts)).toEqual(["pending"]);
+        expect(resumed.file.conversationAliases.conversation_reader_alias).toBe("conversation_reader_0");
+        expect(resumed.file.memberships.conversation_reader_pending?.[0]?.containerId).toBe("lane-pending");
+        peer.mutate(file => { file.entries["codex:reader-0"]!.claimEpoch++; }, false);
+        reads = 0;
+        await store.prepareReadOnlySnapshot(undefined, options);
+        expect(reads).toBe(counts.at(-1)!);
+        // A peer can commit while a slice is suspended. Never resume its
+        // earlier prefix under the new revision.
+        peer.mutate(file => { file.entries["codex:reader-0"]!.claimEpoch++; }, false);
+        const retired = new AbortController();
+        await expect(store.prepareReadOnlySnapshot(retired.signal, { ...options, onSlice: () => {
+          peer.mutate(file => { file.entries["codex:reader-0"]!.claimEpoch++; }, false);
+          retired.abort(new Error("retired"));
+        } })).rejects.toThrow("retired");
+        const current = await store.prepareReadOnlySnapshot(undefined, options);
+        expect(current.file.entries["codex:reader-0"]?.claimEpoch).toBe(4);
+        expect(resumed.file.entries["codex:reader-0"]?.claimEpoch).toBe(1);
+      } finally { peer.close(); store.close(); }
+    }
+    expect(counts[0]).toBe(counts[1]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+async function startupRegistryFixture(archived: number, pages = false, receipts = pages ? 40 : 0) {
+  const { buildRegistryPerformanceDataset } = await import("@/lib/agent/registryPerformanceDataset");
+  const { Database } = await import("bun:sqlite");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-rows-"));
+  setSystemTime(NOW);
+  const { filename } = buildRegistryPerformanceDataset(root, {
+    startupCensus: { archived, failedDead: 0, failedUnhosted: 0, closedStaged: 0, live: 0, idle: 40 - archived, unhosted: 0 },
+    conversations: 40, entries: 40, receipts, heldDeliveries: pages ? 40 : 0,
+    deliveryOperationOwners: 0, lineageEdges: 0, memberships: 0, migrationIntents: 0, activeEntries: 0,
+    hotTerminalRows: 0, grantEvery: 50, pendingDeliveries: pages ? 16 : 0, uncertainDeliveries: pages ? 24 : 0,
+    outstandingReceipts: 0, workers: 0, transcripts: 0, projects: 8,
+  });
+  const db = new Database(filename);
+  const registry = new AgentRegistry(path.join(root, "agent-registry.json"), undefined, undefined, { sqliteMode: "sqlite", sqliteFilename: filename });
+  const ownerAt = (order: number) => db.query<{ row_key: `conversation_${string}` }, [number]>(
+    "SELECT row_key FROM registry_rows WHERE collection='conversations' AND row_order=?").get(order)!.row_key;
+  return { db, registry, filename, ownerAt, close() {
+    registry.close(); db.close(); setSystemTime(); fs.rmSync(root, { recursive: true, force: true });
+  } };
+}
+
+for (const indexed of [true, false]) test(`startup pages keep tied hosts, launches and reservations once (indexed ${indexed})`, async () => {
+  const fixture = await startupRegistryFixture(0, true);
+  const { db, registry } = fixture;
+  try {
+    db.exec(`UPDATE registry_rows SET value_json=json_set(value_json,'$.state',CASE WHEN row_order%2 THEN 'starting' ELSE 'path-pending' END)
+      WHERE collection='receipts';
+      UPDATE registry_rows SET value_json=json_set(value_json,'$.conversationId',(SELECT row_key FROM registry_rows
+        WHERE collection='conversations' AND row_order=0)) WHERE collection='heldDeliveries';
+      UPDATE registry_rows SET row_order=15 WHERE collection IN ('entries','receipts','heldDeliveries') AND row_order BETWEEN 16 AND 33`);
+    if (indexed) await registry.prepareReadOnlySnapshot();
+    else db.exec("DROP INDEX IF EXISTS registry_lookup_structuredHost_kind; DROP INDEX IF EXISTS registry_lookup_state");
+    expect(db.query("SELECT name FROM sqlite_master WHERE type='index' AND name IN ('registry_lookup_structuredHost_kind','registry_lookup_state')").all())
+      .toHaveLength(indexed ? 2 : 0);
+    const snapshot = await registry.prepareReadOnlySnapshot(undefined, { startup: { kinds: ["codex-app-server"] } });
+    for (const collection of ["entries", "receipts", "heldDeliveries"] as const) {
+      const expected = db.query<{ row_key: string }, [string]>("SELECT row_key FROM registry_rows WHERE collection=? ORDER BY row_order,rowid")
+        .all(collection).map(row => row.row_key);
+      expect(expected).toHaveLength(40);
+      expect(Object.keys(snapshot[collection])).toEqual(expected);
+    }
+  } finally { fixture.close(); }
+});
+
+test("startup completes amid unrelated writes and retries a selected generation change", async () => {
+  const { structuredStartupSignals } = await import("./startup");
+  const fixture = await startupRegistryFixture(23);
+  const { registry, filename, ownerAt } = fixture;
+  const peer = new SqliteAgentRegistryStore(filename, { normalize: normalizeRegistry,
+    initialSnapshot: () => { throw new Error("expected an initialized registry"); } });
+  try {
+    const omitted = ownerAt(4), selected = ownerAt(39);
+    const client = { readSession: async () => null, effectBatch: async () => [] } as unknown as RuntimeHostClient;
+    const run = async (move: boolean) => {
+      let validations = 0;
+      await structuredStartupSignals(registry, client, new Set(), null, undefined, { adoption: {}, beforeUse: async () => {
+        if (++validations > 3) throw new Error("unrelated writer stalled selection");
+        peer.mutate(file => {
+          file.conversations[omitted]!.updatedAt = new Date(NOW + validations * 1000).toISOString();
+          if (move && validations === 1) file.conversations[selected]!.generations[0]!.id = "replacement";
+        }, false);
+      } });
+      return validations;
+    };
+    expect(await run(false)).toBe(1);
+    expect(await run(true)).toBe(2);
+    const snapshot = await registry.prepareReadOnlySnapshot(undefined, { startup: { kinds: ["codex-app-server"] } });
+    peer.mutate(file => {
+      file.conversations[omitted]!.generations[0]!.id = file.conversations[ownerAt(38)]!.generations[0]!.id;
+    }, false);
+    expect(registryStartupSelectionUnchanged(snapshot)).toBe(false);
+  } finally { peer.close(); fixture.close(); }
+});
+
+test("startup revives the same archived host for direct and aliased sends after retry", async () => {
+  const { structuredStartupSignals, structuredStartupAdoptionFilter } = await import("./startup");
+  const { withStartupWork } = await import("./startupSnapshot");
+  const fixture = await startupRegistryFixture(40);
+  const { registry, db, ownerAt } = fixture;
+  try {
+    const owner = ownerAt(4), prior = "conversation_prior";
+    db.query("INSERT INTO registry_rows(collection,row_key,row_order,value_json) VALUES('conversationAliases',?,0,?)")
+      .run(prior, JSON.stringify(owner));
+    const key = "codex:" + registry.conversation(owner)!.generations.at(-1)!.id;
+    expect(db.query("SELECT 1 FROM registry_cold WHERE collection='entries' AND row_key=?").get(key)).toBeTruthy();
+    for (const conversationId of [owner, prior]) {
+      const work = new Set<string>();
+      await withStartupWork(work, async () => {
+        const client = { readSession: async () => null, effectPage: async () => ({ version: "stable" }), effectBatch: async () => [
+          { kind: "runtime.send", id: "send", eventSeq: 1, payload: { conversationId, operationId: "pending-send" } },
+        ] } as unknown as RuntimeHostClient;
+        const checkpoint = { sessions: new Map() };
+        for (let pass = 0; pass < 2; pass++) {
+          const signals = await structuredStartupSignals(registry, client, new Set(), null, undefined, { checkpoint, adoption: {} });
+          for (const id of signals.pendingOperationConversationIds) {
+            const row = registry.conversation(id as `conversation_${string}`, { skipColdKeyInitialization: true })!;
+            work.add(row.engine + ":" + row.generations.at(-1)!.id);
+          }
+          const eligible = await structuredStartupAdoptionFilter(registry, signals, undefined, new Map(), () => []);
+          const entry = registry.readOnlySnapshot().entries[key]!;
+          expect([[...signals.pendingOperationConversationIds], [...work], eligible.pendingWork(entry), eligible(entry)])
+            .toEqual([[owner], [key], true, true]);
+          expect(await signals.changedForAdoption!(new Set([owner]))).toEqual(new Set());
+          if (!pass && conversationId === prior) {
+            db.run("UPDATE registry_rows SET value_json=? WHERE collection='conversationAliases' AND row_key=?", [JSON.stringify(ownerAt(5)), prior]);
+            expect(await signals.changedForAdoption!(new Set([owner]))).toEqual(new Set([owner]));
+            db.run("UPDATE registry_rows SET value_json=? WHERE collection='conversationAliases' AND row_key=?", [JSON.stringify(owner), prior]);
+          }
+          work.clear();
+        }
+      });
+    }
+  } finally { fixture.close(); }
+});
+
+test("root lookup follows full registry order after a tied root is retitled", async () => {
+  const { liveRootSession } = await import("@/lib/root/adopt");
+  const fixture = await startupRegistryFixture(0);
+  const { db, registry, ownerAt } = fixture;
+  try {
+    const first = ownerAt(15), second = ownerAt(16);
+    db.exec(`UPDATE registry_rows SET row_order=15,value_json=json_set(value_json,
+      '$.generations[0].launchProfile.role','root','$.updatedAt','2026-10-16T00:00:00.000Z')
+      WHERE collection='conversations' AND row_order IN (15,16)`);
+    const compare = () => {
+      const conversations = Object.values(registry.readOnlySnapshot().conversations);
+      for (const configuredRootId of [null, "missing", first, second]) {
+        const expected = liveRootSession({ conversations, configuredRootId });
+        expect(expected?.path).toBeTruthy();
+        expect(registry.liveRootSession(configuredRootId)).toEqual(expected);
+      }
+    };
+    compare();
+    db.run(`UPDATE registry_rows SET value_json=json_set(value_json,'$.generations[0].launchProfile.title','Renamed')
+      WHERE collection='conversations' AND row_key=?`, [first]);
+    compare();
+    db.run("UPDATE registry_rows SET row_order=16 WHERE collection='conversations' AND row_key=?", [second]);
+    compare();
+    expect(registry.liveRootSession(null)?.conversationId).toBe(second);
+  } finally { fixture.close(); }
+});
+
+test.each(["entry", "receipt"])("startup ignores edits to an omitted %s until it enters the census", async kind => {
+  const { structuredStartupSignals } = await import("./startup");
+  const fixture = await startupRegistryFixture(0, false, 20);
+  const { db, filename, registry } = fixture;
+  const peer = new SqliteAgentRegistryStore(filename, { normalize: normalizeRegistry,
+    initialSnapshot: () => { throw new Error("expected an initialized registry"); } });
+  try {
+    const key = db.query<{ row_key: string }, []>("SELECT row_key FROM registry_rows WHERE collection='entries' AND row_order=4").get()!.row_key;
+    const { result: host } = peer.mutate(file => {
+      const saved = file.entries[key]!.structuredHost!;
+      delete file.entries[key]!.structuredHost;
+      return saved;
+    }, false);
+    const run = async (include: boolean) => {
+      let validations = 0, reads = 0;
+      const client = { readSession: async () => { reads++; return null; }, effectBatch: async () => [] } as unknown as RuntimeHostClient;
+      await structuredStartupSignals(registry, client, new Set(), null, undefined, { adoption: {}, beforeUse: async () => {
+        if (++validations > 6) throw new Error("unrelated writer stalled selection");
+        peer.mutate(file => {
+          if (kind === "entry") {
+            file.entries[key]!.claimEpoch++;
+            if (include) file.entries[key]!.structuredHost = host;
+          } else {
+            const receipt = file.receipts["performance-launch-13"]!;
+            receipt.launchProfile.title = `Edit ${reads}`;
+            if (include) receipt.state = "starting";
+          }
+        }, false);
+      } });
+      return { validations, reads };
+    };
+    expect(await run(false)).toEqual({ validations: 1, reads: 39 });
+    expect(await run(true)).toEqual({ validations: 2, reads: kind === "entry" ? 79 : 78 });
+  } finally { peer.close(); fixture.close(); }
+});
+
+test.each(["omitted", "new host", "buffered host removed"] as const)(
+  "startup advances across repeated deadlines and omitted writes (%s)", async mode => {
+  const fixture = await startupRegistryFixture(0);
+  const { db, filename, registry } = fixture;
+  const peer = new SqliteAgentRegistryStore(filename, { normalize: normalizeRegistry,
+    initialSnapshot: () => { throw new Error("expected an initialized registry"); } });
+  const time = spyOn(performance, "now").mockReturnValue(0);
+  try {
+    const keys = db.query<{ row_key: string }, []>(
+      "SELECT row_key FROM registry_rows WHERE collection='entries' ORDER BY row_order").all().map(row => row.row_key);
+    const key = keys[0]!;
+    const { result: host } = peer.mutate(file => {
+      const saved = file.entries[key]!.structuredHost!;
+      delete file.entries[key]!.structuredHost;
+      return saved;
+    }, false);
+    let result: RegistryFile | undefined;
+    for (let attempt = 1; attempt <= 32; attempt++) {
+      const abort = new AbortController();
+      const deadline = new Error("slice expired");
+      try {
+        result = await registry.prepareReadOnlySnapshot(abort.signal, {
+          startup: { kinds: ["codex-app-server"] }, onSlice: () => abort.abort(deadline),
+        });
+        break;
+      } catch (error) { expect(error).toBe(deadline); }
+      if (mode !== "new host" || attempt <= 3) peer.mutate(file => {
+        file.entries[key]!.claimEpoch++;
+        if (mode === "new host" && attempt === 3) file.entries[key]!.structuredHost = host;
+        if (mode === "buffered host removed" && attempt === 1) delete file.entries[keys[14]!]!.structuredHost;
+      }, false);
+      expect(db.query("PRAGMA wal_checkpoint(TRUNCATE)").get()).toMatchObject({ busy: 0 });
+    }
+    expect(result).toBeDefined();
+    const expected = keys.filter((_, index) => (index !== 0 || mode === "new host")
+      && (index !== 14 || mode !== "buffered host removed"));
+    expect(Object.keys(result!.entries)).toEqual(expected);
+    expect(registryStartupSelectionUnchanged(result!)).toBe(true);
+  } finally { time.mockRestore(); peer.close(); fixture.close(); }
+});
+
+test.each(["completed", "reopened", "settled"] as const)(
+  "startup progresses through completed receipt edits and rechecks launch eligibility (%s)", async mode => {
+  const fixture = await startupRegistryFixture(0, false, 20);
+  const { db, filename, registry } = fixture;
+  const peer = new SqliteAgentRegistryStore(filename, { normalize: normalizeRegistry,
+    initialSnapshot: () => { throw new Error("expected an initialized registry"); } });
+  const time = spyOn(performance, "now").mockReturnValue(0);
+  try {
+    const key = "performance-launch-13";
+    if (mode === "settled") peer.mutate(file => { file.receipts[key]!.state = "starting"; }, false);
+    const startup = { kinds: ["codex-app-server"] };
+    const control = await peer.prepareReadOnlySnapshot(undefined, { startup });
+    expect(Object.keys(control.file.entries)).toHaveLength(40);
+    expect(Object.keys(control.file.receipts)).toEqual(mode === "settled" ? [key] : []);
+    let result: RegistryFile | undefined;
+    for (let attempt = 1; attempt <= 32; attempt++) {
+      const abort = new AbortController();
+      const deadline = new Error("slice expired");
+      try {
+        result = await registry.prepareReadOnlySnapshot(abort.signal, {
+          startup, onSlice: () => abort.abort(deadline),
+        });
+        break;
+      } catch (error) { expect(error).toBe(deadline); }
+      // Seven full slices take the cursor past launches and into the final
+      // host checks. A newly eligible launch is now behind the cursor.
+      if (mode === "completed" || attempt === 7) peer.mutate(file => {
+        const receipt = file.receipts[key]!;
+        receipt.launchProfile.title = `Edit ${attempt}`;
+        if (mode === "reopened") receipt.state = "starting";
+        if (mode === "settled") receipt.state = "completed";
+      }, false);
+      expect(db.query("PRAGMA wal_checkpoint(TRUNCATE)").get()).toMatchObject({ busy: 0 });
+    }
+    expect(result).toBeDefined();
+    expect(result!.entries).toEqual(control.file.entries);
+    expect(Object.keys(result!.receipts)).toEqual(mode === "reopened" ? [key] : []);
+    expect(registryStartupSelectionUnchanged(result!)).toBe(true);
+  } finally { time.mockRestore(); peer.close(); fixture.close(); }
+});
+
+test.each(["omitted", "new owner", "lost owner", "new continuity path"] as const)(
+  "startup resumes through conversation edits and rechecks ownership (%s)", async mode => {
+  const fixture = await startupRegistryFixture(0);
+  const { db, filename, registry, ownerAt } = fixture;
+  const peer = new SqliteAgentRegistryStore(filename, { normalize: normalizeRegistry,
+    initialSnapshot: () => { throw new Error("expected an initialized registry"); } });
+  const time = spyOn(performance, "now").mockReturnValue(0);
+  try {
+    const omitted = "conversation_omitted";
+    const source = peer.readOnlySnapshot().file;
+    const owner = source.conversations[ownerAt(7)]!;
+    const startup = { kinds: ["codex-app-server"], scope: mode === "new continuity path" ? Object.keys(source.entries) : undefined };
+    peer.mutate(file => {
+      file.conversations[omitted] = { ...owner, id: omitted, generations: mode === "lost owner" ? [...owner.generations] : [], continuityPaths: [] };
+    }, false);
+    const before = (await peer.prepareReadOnlySnapshot(undefined, { startup })).file;
+    expect(Object.keys(before.entries)).toHaveLength(40);
+    expect(Boolean(before.conversations[omitted])).toBe(mode === "lost owner");
+    let result: RegistryFile | undefined;
+    for (let attempt = 1; attempt <= 32; attempt++) {
+      const abort = new AbortController();
+      const deadline = new Error("slice expired");
+      try {
+        result = await registry.prepareReadOnlySnapshot(abort.signal, {
+          startup, onSlice: () => abort.abort(deadline),
+        });
+        break;
+      } catch (error) { expect(error).toBe(deadline); }
+      if (mode === "omitted" || attempt <= 3) peer.mutate(file => {
+        const row = file.conversations[omitted]!;
+        row.updatedAt = new Date(NOW + attempt * 1000).toISOString();
+        if (attempt === 3 && mode === "new owner") row.generations = [...owner.generations];
+        if (attempt === 3 && mode === "lost owner") row.generations = [];
+        if (attempt === 3 && mode === "new continuity path") row.continuityPaths = [owner.generations[0]!.path];
+      }, false);
+      expect(db.query("PRAGMA wal_checkpoint(TRUNCATE)").get()).toMatchObject({ busy: 0 });
+    }
+    const after = (await peer.prepareReadOnlySnapshot(undefined, { startup })).file;
+    expect(Boolean(after.conversations[omitted])).toBe(mode === "new owner" || mode === "new continuity path");
+    if (mode === "omitted") expect(after).toEqual(before);
+    expect(result).toBeDefined();
+    expect(result).toEqual(after);
+    expect(registryStartupSelectionUnchanged(result!)).toBe(true);
+  } finally { time.mockRestore(); peer.close(); fixture.close(); }
+});

@@ -9,7 +9,7 @@ import { checkoutMergerCustody, checkoutMergerHostKey, checkoutMergerOperationId
 import { hasRuntimeSwitchKill } from "@/lib/pipelines/runtimeSwitch";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
-import { startupSnapshot, startupHostSnapshot, startupStructuredHostEntries, withStartupRowScope, startupHostInScope, startupStructuredHostKeys, startupWorkKeys, withStartupWork, outsideStartupWork, type StartupWorkKeys } from "./startupSnapshot";
+import { startupPreparation, startupSnapshot, startupHostSnapshot, startupStructuredHostEntries, withStartupRowScope, startupHostInScope, startupStructuredHostKeys, startupWorkKeys, withStartupWork, outsideStartupWork, type StartupWorkKeys } from "./startupSnapshot";
 import { readStartupPendingOperationSet, startupPendingOperationSetDigest, type StartupOperationEvidence } from "./deploymentLedger";
 import { startupRowRetries, startupRowReason, startupRowNotice, type StartupRowReason } from "./startupRowRetries";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
@@ -800,14 +800,16 @@ function assertStartupReadActive(hostKey?: string): void {
   assertStartupBudget(startupReadBudget.getStore(), "structured startup read deadline exceeded", hostKey);
 }
 
-async function readStartupRegistry(registry: AgentRegistry, budget: StartupReadBudget = {}, deadline: StructuredStartupDeadline) {
+async function readStartupRegistry(registry: AgentRegistry, budget: StartupReadBudget = {}, deadline: StructuredStartupDeadline,
+  conversationIds?: string[]) {
   assertStartupBudget(budget, deadline);
   const remaining = budget.deadline === undefined ? undefined : Math.ceil(budget.deadline - performance.now());
   const cutoff = remaining === undefined ? undefined : AbortSignal.timeout(Math.max(1, remaining));
   const signal = budget.signal && cutoff ? AbortSignal.any([budget.signal, cutoff]) : budget.signal ?? cutoff;
   try {
+    const { startup } = startupPreparation(registry);
     const file = typeof registry.prepareReadOnlySnapshot === "function"
-      ? await registry.prepareReadOnlySnapshot(signal) : registry.readOnlySnapshot();
+      ? await registry.prepareReadOnlySnapshot(signal, { startup: { ...startup, conversationIds } }) : registry.readOnlySnapshot();
     assertStartupBudget(budget, deadline);
     return file;
   } catch (error) {
@@ -2114,7 +2116,6 @@ async function admittedRuntimeMessages(
   runtime: StartupRuntimeRead,
 ): Promise<StructuredStartupSignals["admittedMessages"]> {
   const admittedMessages = new Map<string, { idempotencyKey: string; deliveredAt: number | null; pending: boolean }[]>();
-  let snapshot: RegistryFile | undefined;
   for (const receipt of [...runtime.recentOperations, ...runtime.sessions.flatMap((session) => session.recentReceipts ?? [])]) {
     if (receipt.kind !== "send" && receipt.kind !== "steer") continue;
     /* `at` moves with status; only it can prove the send arrived after the
@@ -2127,7 +2128,8 @@ async function admittedRuntimeMessages(
     const messages = admittedMessages.get(conversationId) ?? [];
     // Only an ambiguous failure needs the registry's settlement evidence.
     // Delivered, pending and explicitly safe outcomes consume no registry row.
-    if (receipt.status === "failed" && receipt.resend !== "safe") snapshot ??= await preparedStartupSnapshot(registry);
+    const snapshot = receipt.status === "failed" && receipt.resend !== "safe"
+      ? registry.deliverySnapshotForOperation?.(receipt.operationId) ?? await preparedStartupSnapshot(registry) : undefined;
     const safeFailure = receipt.status === "rejected" || (receipt.status === "failed"
       && (receipt.resend === "safe" || sendReceiptFor(snapshot!, receipt.operationId)?.resend === "safe"));
     messages.push({
@@ -2147,12 +2149,10 @@ async function admittedRuntimeMessages(
     matched by canonical id. The rest of the retained history is a read per
     conversation that no decision consumes. */
 async function startupRuntimeConversationIds(
-  registry: AgentRegistry,
   owedConversationIds: ReadonlySet<string>,
-  prepared: RegistryFile | undefined = undefined,
-  scope: ReadonlySet<string> | null = null,
+  snapshot: RegistryFile,
+  scope: ReadonlySet<string> | null,
 ): Promise<string[]> {
-  const snapshot = prepared ?? await preparedStartupSnapshot(registry);
   const selected = new Set<string>();
   const take = (canonicalId: ViewerConversationId) => {
     for (const id of conversationIdsResolvingTo(snapshot, canonicalId)) {
@@ -2452,17 +2452,26 @@ export async function structuredStartupSignals(
     };
   }
   const checkpoint: RuntimeStartupCheckpoint = options?.checkpoint ?? { sessions: new Map() };
+  const only = options?.adoption?.only;
+  const includeOwners = async (file: RegistryFile, ids: ReadonlySet<string>) => {
+    for (const id of ids) {
+      if (!file.conversations[id] && !file.conversationAliases[id]) {
+        return readStartupRegistry(registry, startupReadBudget.getStore(), "structured startup read deadline exceeded", [...ids]);
+      }
+    }
+    return file;
+  };
   let selection = prepared;
   for (;;) {
     if (!selection || registryStartupSelectionUnchanged(selection) !== true) selection = await preparedStartupSnapshot(registry);
+    selection = await includeOwners(selection, only ?? owedConversationIds);
     const witness = await startupRuntimeWitness(client, checkpoint.effects?.version);
     // The selected conversations are read first, as before the census
     // change. Journal-wide pending work can then name a conversation outside
     // the selection (an archived row), which one more checkpointed read adds.
-    const only = options?.adoption?.only;
     const selectedIds = only
       ? [...only].flatMap(id => conversationIdsResolvingTo(selection!, id as ViewerConversationId).filter(alias => selection!.conversations[alias]))
-      : await startupRuntimeConversationIds(registry, owedConversationIds, selection, scope);
+      : await startupRuntimeConversationIds(owedConversationIds, selection, scope);
     let read = witness && (witness.generation !== null || client.readSession)
       ? await readCheckpointedStartupRuntime(client, selectedIds, witness, checkpoint, options?.onProgress) : undefined;
     if (read === null) continue;
@@ -2478,11 +2487,18 @@ export async function structuredStartupSignals(
     const { pendingOperations, predecessorOperations } = operations;
     const workConversationIds = new Set(effects.pending);
     for (const receipt of pendingOperations) if (receipt.kind !== "kill") workConversationIds.add(receipt.conversationId);
-    const alreadySelected = new Set(selectedIds);
-    const workIds = !only && workConversationIds.size
-      ? (await startupRuntimeConversationIds(registry, new Set([...owedConversationIds, ...workConversationIds]), selection, scope))
-        .filter(id => !alreadySelected.has(id))
-      : [];
+    // Journal work can introduce an archived owner or an old spelling
+    // absent from the host census. Pin the whole alias chain in the same
+    // selection used for signal keys, retries and change validation.
+    let workIds: string[] = [];
+    if (!only && workConversationIds.size) {
+      const required = new Set([...owedConversationIds, ...workConversationIds]);
+      const prior = selection;
+      selection = await includeOwners(selection, required);
+      if (selection !== prior && registryStartupSelectionUnchanged(prior) === false) continue;
+      const alreadySelected = new Set(selectedIds);
+      workIds = (await startupRuntimeConversationIds(required, selection, scope)).filter(id => !alreadySelected.has(id));
+    }
     const ids = [...selectedIds, ...workIds];
     // Only now is the selection complete. The first read on a retry
     // must keep sessions found through pending work on the previous pass.
@@ -2986,7 +3002,9 @@ export async function pipelineStartupMembershipsAsync(
         // projected and proved in the same turn, even with a writer every turn.
         if (rebase) await yieldToRuntime();
         assertStartupBudget(budget, deadline);
-        const snapshot = prepared && registryStartupSelectionUnchanged(prepared) === true ? prepared
+        // A pending runtime operation can add a cold host without a registry
+        // write. A valid revision alone cannot prove the old selection covers it.
+        const snapshot = !workMoved && prepared && registryStartupSelectionUnchanged(prepared) === true ? prepared
           : await readStartupRegistry(registry, budget, deadline);
         if (!membershipSnapshotIsCurrent(registry, snapshot)) throw new StartupMembershipChangedError();
         const parts = prior ? rebaseStartupMembershipParts(prior, snapshot) : { hosts: new Map(), receipts: new Map() };
@@ -3729,7 +3747,6 @@ async function adoptStructuredHostsPass(
     }
     assertActive();
   }
-  const initialSnapshot = await preparedStartupSnapshot(registry);
   const orchestratorSeats = dependencies.orchestratorSeats ?? activeOrchestratorSeats;
   /* Capture hosted seat ownership before any awaited startup work can refresh
      a terminal transcript or reconcile away the predecessor host wrapper. */
@@ -3771,8 +3788,9 @@ async function adoptStructuredHostsPass(
     if (!rows.some(row => row.state === "submitted")) return rows;
     return admitInterruptions(store => settleSubmittedInterruptionObligations(registry, store, store.list().filter(include)));
   };
-  const addConversationWork = (snapshot: RegistryFile, id: string) => {
-    const conversation = snapshot.conversations[resolveConversationAlias(snapshot, id as ViewerConversationId)];
+  const addConversationWork = (id: string, snapshot?: RegistryFile) => {
+    const conversation = snapshot ? snapshot.conversations[resolveConversationAlias(snapshot, id as ViewerConversationId)]
+      : registry.conversation(id as ViewerConversationId, { skipColdKeyInitialization: true });
     const generation = conversation?.generations.at(-1);
     if (conversation && generation) work.add(sessionKeyId({ engine: conversation.engine, sessionId: generation.id }));
   };
@@ -3781,15 +3799,16 @@ async function adoptStructuredHostsPass(
     if (interruptionObligationUnresolved(obligation)) work.add(obligation.hostKey);
   }
   for (const seat of orchestratorSeats()) {
-    if (seat.conversationId) addConversationWork(initialSnapshot, seat.conversationId);
-  }
-  for (const [, delivery] of hotRegistryRows(initialSnapshot, "heldDeliveries")) {
-    if (delivery.state === "held" || delivery.state === "assigned" || delivery.state === "delivery-uncertain") {
-      addConversationWork(initialSnapshot, delivery.conversationId);
-    }
+    if (seat.conversationId) addConversationWork(seat.conversationId);
   }
   for (const key of await rowRetries.discover()) work.add(key);
   for (const key of orphanedHostAlarmKeys(registry)) work.add(key);
+  const initialSnapshot = await preparedStartupSnapshot(registry);
+  for (const [, delivery] of hotRegistryRows(initialSnapshot, "heldDeliveries")) {
+    if (delivery.state === "held" || delivery.state === "assigned" || delivery.state === "delivery-uncertain") {
+      addConversationWork(delivery.conversationId, initialSnapshot);
+    }
+  }
   const inSelection = (key: string) => (!resumeDeferred || resumeDeferred.has(key)) && !retainedFromPreviousGeneration?.has(key);
   if (retainedFromPreviousGeneration) {
     resumeDeferred = new Set([...startupStructuredHostKeys(initialSnapshot)].filter(inSelection));
@@ -3812,14 +3831,15 @@ async function adoptStructuredHostsPass(
   /* Revalidate every capture after the final awaited transcript read and
      immediately before the durable writes. No later seat's I/O may leave an
      earlier seat's stale claim recorded as owed. */
-  const recoveryBoundarySnapshot = capturedOrchestratorRecoveries.length || startupPasses.get(registry)?.recoveries?.length
+  const capturedWorkSize = work.size;
+  const captureSnapshot = capturedOrchestratorRecoveries.length || startupPasses.get(registry)?.recoveries?.length
     ? await preparedStartupSnapshot(registry) : initialSnapshot;
   const recoveryBoundarySeats = orchestratorSeats();
   let orchestratorRecoveries = mergeOrchestratorRestartRecoveries(
     startupPasses.get(registry)?.recoveries ?? [],
     capturedOrchestratorRecoveries,
   ).filter((target) => !startupHostInScope(registry, target.hostKey) || orchestratorRestartRecoveryCaptureIsCurrent(
-    registry, target, recoveryBoundarySeats, recoveryBoundarySnapshot,
+    registry, target, recoveryBoundarySeats, captureSnapshot,
   ));
   if (orchestratorRecoveries.some(target => startupHostInScope(registry, target.hostKey))) {
     orchestratorRecoveries = await admitInterruptions(store => {
@@ -3845,6 +3865,9 @@ async function adoptStructuredHostsPass(
     work.add(key);
     if (retainedFromPreviousGeneration && !retainedFromPreviousGeneration.has(key)) (resumeDeferred as Set<string>).add(key);
   }
+  // A checkout merger or recovered seat can name an archived host. Carry
+  // the expanded selection into transcript, membership and runtime reads too.
+  const recoveryBoundarySnapshot = work.size === capturedWorkSize ? captureSnapshot : await preparedStartupSnapshot(registry);
   const recognition = await restartCutTargets(
     registry,
     orchestratorSeats(),
@@ -4123,8 +4146,7 @@ async function adoptStructuredHostsPass(
     // Resolve runtime work against a current view only when there is some;
     // an idle runtime leaves the validated selection as the pass's view.
     if (signals.pendingOperationConversationIds.size) {
-      const runtimeWorkSnapshot = await preparedStartupSnapshot(registry);
-      for (const id of signals.pendingOperationConversationIds) addConversationWork(runtimeWorkSnapshot, id);
+      for (const id of signals.pendingOperationConversationIds) addConversationWork(id);
     }
     if (retainedFromPreviousGeneration) {
       for (const key of work) if (!retainedFromPreviousGeneration.has(key)) (resumeDeferred as Set<string>).add(key);

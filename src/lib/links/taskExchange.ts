@@ -10,7 +10,7 @@ import { sharedLinkState } from "./runtimeState";
 import { readPeerTaskWireVersion, readTaskCursor, writeTaskCursor, type TaskCursor } from "./boardLinks";
 import { installPrefix } from "./stamp";
 import { applyTaskRows } from "./taskApply";
-import { isPosition, PAGE_ROWS, type Position } from "./taskFeed";
+import { isPosition, PAGE_ROWS, type LogPage, type Position } from "./taskFeed";
 import { readLogPageInWorker as readLogPage, readScanPageInWorker as readScanPage } from "./taskPageWorker";
 import { decodeWireRow, MalformedRow, TASK_BOARD_WIRE_VERSION, TASK_OPERATOR_WAIT_WIRE_VERSION, TASK_PROTOTYPE_WIRE_VERSION, type WireRow } from "./taskWire";
 import { linkStoreStep } from "./syncFailure";
@@ -108,7 +108,7 @@ export class TaskExchange {
   }
 
   /** The parts of the next request, or none while nothing is linked. */
-  async request(linked: ReadonlySet<string>): Promise<TaskRequest> {
+  request(linked: ReadonlySet<string>): TaskRequest | Promise<TaskRequest> {
     if (!linked.size) return {};
     // Sharing may become agreed midway through the connect-time exchange.
     // The page worker finishes the repair before reading its first scan.
@@ -134,26 +134,39 @@ export class TaskExchange {
     if (this.pushScan && !sameSet(linked, this.pushScan.p)) this.pushScan = null;
     const filter = { self: this.self, skipPrefix: this.peerPrefix, peerTaskWireVersion: this.peerTaskWireVersion, includeBoard: this.peerTaskWireVersion >= TASK_BOARD_WIRE_VERSION, includePrototypeReview: this.peerTaskWireVersion >= TASK_PROTOTYPE_WIRE_VERSION };
     if (this.pushScan) {
-      const page = await readScanPage(this.pushScan.after, { ...filter, projects: new Set(this.pushScan.p), skipPrefix: null });
-      if (this.pushScan.full && this.pushScan.at === null) this.pushScan.at = page.at;
-      this.inflight = { kind: "scan", next: page.next, rows: page.rows.length };
-      request.push = { rows: page.rows, scan: page.next };
-    } else if (this.pushed) {
-      const page = await readLogPage(this.pushed, { ...filter, projects: linked });
-      if (page.kind === "resync") {
-        this.pushed = null;
-        this.pushCovered.clear();
-        this.dirty = true;
-        this.pushMore = true;
-      } else if (page.rows.length) {
-        this.inflight = { kind: "log", through: page.cursor, rows: page.rows.length, more: page.more };
-        request.push = { rows: page.rows, through: page.cursor };
-      } else {
-        if (JSON.stringify(page.cursor) !== JSON.stringify(this.pushed)) this.moved = true;
-        this.pushed = page.cursor;
-        this.pushMore = page.more;
-      }
+      const scan = this.pushScan;
+      return readScanPage(scan.after, { ...filter, projects: new Set(scan.p), skipPrefix: null }).then(page => {
+        if (scan.full && scan.at === null) scan.at = page.at;
+        this.inflight = { kind: "scan", next: page.next, rows: page.rows.length };
+        request.push = { rows: page.rows, scan: page.next };
+        return this.confirmPush(request);
+      });
     }
+    if (this.pushed) {
+      const page = readLogPage(this.pushed, { ...filter, projects: linked });
+      return page instanceof Promise ? page.then(result => this.requestLog(request, result)) : this.requestLog(request, page);
+    }
+    return request;
+  }
+
+  private requestLog(request: TaskRequest, page: LogPage): TaskRequest {
+    if (page.kind === "resync") {
+      this.pushed = null;
+      this.pushCovered.clear();
+      this.dirty = true;
+      this.pushMore = true;
+    } else if (page.rows.length) {
+      this.inflight = { kind: "log", through: page.cursor, rows: page.rows.length, more: page.more };
+      request.push = { rows: page.rows, through: page.cursor };
+    } else {
+      if (JSON.stringify(page.cursor) !== JSON.stringify(this.pushed)) this.moved = true;
+      this.pushed = page.cursor;
+      this.pushMore = page.more;
+    }
+    return this.confirmPush(request);
+  }
+
+  private confirmPush(request: TaskRequest): TaskRequest {
     // A peer can roll back between syncs while keeping its store. Hold only
     // pages containing the v8 field until this sync confirms the receiver.
     if (!this.waitConfirmed && Array.isArray(request.push?.rows) && request.push.rows.some(row => "operatorWait" in row)) {
@@ -167,7 +180,7 @@ export class TaskExchange {
   /** Folds one answer in: applies B's rows, then advances what B acknowledged.
       `still` throws when the link this answer came over no longer stands; it
       is asked after every wait for the store. */
-  async accept(body: Record<string, unknown>, linked: ReadonlySet<string>, still: () => void = () => {}): Promise<void> {
+  accept(body: Record<string, unknown>, linked: ReadonlySet<string>, still: () => void = () => {}): void | Promise<void> {
     const advertised = body.taskWireVersion;
     const peerVersion = typeof advertised === "number" && Number.isSafeInteger(advertised) && advertised > 0 ? advertised : 0;
     this.waitConfirmed = peerVersion >= TASK_OPERATOR_WAIT_WIRE_VERSION;
@@ -217,7 +230,17 @@ export class TaskExchange {
       return;
     }
     const rows = this.decode(tasks.rows);
-    if (rows.length) await linkStoreStep("task-apply", () => { still(); this.apply(rows, linked); });
+    if (rows.length) {
+      const applied = linkStoreStep("task-apply", () => { still(); this.apply(rows, linked); });
+      if (applied instanceof Promise) return applied.then(() => {
+        still();
+        this.advancePull(tasks, true, upgradeVersion, replayPull);
+      });
+    }
+    this.advancePull(tasks, rows.length > 0, upgradeVersion, replayPull);
+  }
+
+  private advancePull(tasks: Record<string, unknown>, moved: boolean, upgradeVersion: number | null, replayPull: boolean): void {
     if (this.pullScan && tasks.scan !== undefined) {
       if (tasks.scan !== null && typeof tasks.scan !== "string") throw new TaskSyncError("malformed", "task-scan");
       if (this.pullScan.full && this.pullScan.after === "") {
@@ -238,7 +261,7 @@ export class TaskExchange {
     if (JSON.stringify(tasks.cursor) !== JSON.stringify(this.pull)) this.moved = true;
     this.pull = tasks.cursor;
     this.pullMore = tasks.more === true;
-    if (rows.length) this.dirty = true;
+    if (moved) this.dirty = true;
     if (upgradeVersion !== null) this.confirmPeerTaskWireUpgrade(upgradeVersion, replayPull);
   }
 
@@ -303,9 +326,10 @@ export class TaskExchange {
   }
 
   /** Saves the cursor after data moved, else at most every 10 minutes. */
-  save(now = Date.now()): void {
+  save(now = Date.now(), still?: () => void): void {
     const key = `${this.link.id}:${this.link.store}`;
     if (!this.dirty && !(this.moved && now - (lastSaved.get(key) ?? 0) >= IDLE_CURSOR_SAVE_MS)) return;
+    still?.();
     const cursor: TaskCursor = { pull: this.pull, pushed: this.pushed, pullCovered: [...this.pullCovered].sort(), pushCovered: [...this.pushCovered].sort(), boardReplayVersion: this.boardReplayVersion };
     writeTaskCursor(this.link.id, this.link.store, cursor, this.peerTaskWireVersion);
     lastSaved.set(key, now);

@@ -308,6 +308,9 @@ test("replay a retained structured-host registry", async () => {
       expect(runtimeIds.has(conversation(4))).toBe(true);
       expect(runtimeIds.has(conversation(5))).toBe(true);
       expect(runtimeIds.has(conversation(6))).toBe(true);
+      // The seven archived work hosts include the checkout merger and the
+      // host first identified by the pending runtime operation.
+      expect(membershipRows).toBeGreaterThanOrEqual(selected.length + census.closedStaged + 7);
       expect(runtimeIds.has(conversation(9))).toBe(false);
       // Without a watermark historical publication reads every archived
       // structured conversation once, as before this change.

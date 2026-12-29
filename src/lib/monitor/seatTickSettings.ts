@@ -14,6 +14,7 @@ import { ROTATION_THRESHOLD_FRACTION } from "@/lib/orchestrator/contextPolicy";
 import { applyLineEdits, type LineEdits, type LineTarget } from "@/lib/lineEdits";
 import type { Database } from "bun:sqlite";
 import { legacyDatabasePath, type LegacyImportHooks, type LegacyImportOutcome } from "@/lib/state/legacyImport";
+import { readStateImport, stateEvidenceVersion } from "@/lib/state/sqliteStateStore";
 import { LegacyDocumentStore } from "@/lib/state/legacyDocumentStore";
 
 import { seatMayInheritInstruction, hasUnknownAuthor, previewSeatTickInstructions, seatTickInstructionLines, type SeatNoteRemoval, type SeatTickInstructionLine } from "./seatTickInstructions";
@@ -543,6 +544,32 @@ export function readSeatTickSettingsFile(filePath = seatTickSettingsPath()): Rec
     .map(([project, row]) => [project, withInstructionLines(withValidatedMaintenanceWindow(withProjectTurbo(row, now)))]));
 }
 
+/** Single-project mutations spend one read and at most one write. Use
+ * the same authority conversion as the document reader and rollback mirror.
+ * Changes coupled to other tables retain the shared transaction callback. */
+function patchProjectSettings<R>(
+  filePath: string,
+  project: string,
+  update: (current: SeatTickSettings | undefined) => { next?: SeatTickSettings; result: R },
+  alongside?: (db: Database, result: R) => void,
+): R {
+  if (alongside) return settingsStore().mutate(filePath, file => {
+    const { next, result } = update(file.projects[project]);
+    return { next: next && { ...file, projects: { ...file.projects, [project]: next } }, result };
+  }, alongside);
+  const key = projectKey(project);
+  return settingsStore().patchRows(filePath, 2, tx => {
+    const held = tx.get(key);
+    const current = held && (held.value as SeatTickSettings);
+    const { next, result } = update(current ? mapTurboEpisodes({ ...current, project }, decodeTurboAuthority) : undefined);
+    if (next) {
+      const value = mapTurboEpisodes(next, encodeTurboAuthority);
+      if (!held || JSON.stringify(held.value) !== JSON.stringify(value)) tx.put({ key, value });
+    }
+    return result;
+  });
+}
+
 /** Serialized read-modify-write of one project's row. Only that row is
     written, so two writers of different projects cannot clobber each other. */
 export function writeSeatTickSettings(project: string, settings: SeatTickSettings, filePath = seatTickSettingsPath()): void {
@@ -550,10 +577,7 @@ export function writeSeatTickSettings(project: string, settings: SeatTickSetting
   const next = { ...settings, project };
   if (next.turbo && !turboBelongsToProject(next.turbo, project)) delete next.turbo;
   if (next.turboHistory) next.turboHistory = localTurboHistory(next.turboHistory, project);
-  settingsStore().mutate(filePath, (file) => ({
-    next: { ...file, projects: { ...file.projects, [project]: withInstructionLines(next) } },
-    result: undefined,
-  }));
+  patchProjectSettings(filePath, project, () => ({ next: withInstructionLines(next), result: undefined }));
 }
 
 /** Board maintenance is on unless someone turned it off; a record that cannot
@@ -565,6 +589,30 @@ function maintenanceEnabled(setting: SeatTickSettings["maintenance"]): boolean {
 export function effectiveCurationSetting(settings: Pick<SeatTickSettings, "curation">) {
   const intervalHours = settings.curation?.intervalHours ?? 6;
   return { enabled: settings.curation?.enabled ?? true, intervalHours, intervalMs: intervalHours * 3_600_000 };
+}
+
+// Curation status and rule selection repeatedly ask about the same project.
+// Keep only its three scalar values. A commit (even raw SQL), file swap or
+// evidence reader change invalidates them. Legacy files are never cached.
+let lastCuration: { version: string; project: string; setting: ReturnType<typeof effectiveCurationSetting> } | undefined;
+
+export function readSeatTickCurationSetting(project: string, filePath = seatTickSettingsPath()) {
+  const database = legacyDatabasePath(filePath);
+  const witness = () => {
+    try { return stateEvidenceVersion(database); }
+    catch { return "missing"; }
+  };
+  const version = witness();
+  if (lastCuration?.project === project && lastCuration.version === version) return { ...lastCuration.setting };
+  const setting = effectiveCurationSetting(readSeatTickSettings(project, filePath));
+  if (version !== "missing" && typeof setting.enabled === "boolean" && typeof setting.intervalHours === "number") {
+    try {
+      if (readStateImport(database, "seat_tick_settings") && witness() === version) {
+        lastCuration = { version, project, setting: { ...setting } };
+      }
+    } catch { /* Optional evidence. The regular reader already supplied the answer. */ }
+  }
+  return setting;
 }
 
 /**
@@ -1025,13 +1073,12 @@ export function applySeatTickNoteLineEdits(
 
 /** A report acknowledgement merges into the latest row, preserving concurrent edits. */
 export function markAutonomyReported(project: string, startedAt: string, at: string, filePath = seatTickSettingsPath()): void {
-  settingsStore().mutate(filePath, file => {
-    const current = file.projects[project];
+  patchProjectSettings(filePath, project, current => {
     if (!current) throw new Error("autonomy episode not found");
     const mark = (episode: AutonomySetting) => episode.startedAt === startedAt ? { ...endedAutonomy(episode, Date.parse(at))!, reportAt: at } : episode;
     const next = { ...current, ...(current.autonomy ? { autonomy: mark(current.autonomy) } : {}),
       ...(current.autonomyHistory ? { autonomyHistory: current.autonomyHistory.map(mark) } : {}) };
-    return { next: { ...file, projects: { ...file.projects, [project]: next } }, result: undefined };
+    return { next, result: undefined };
   });
 }
 
@@ -1044,9 +1091,9 @@ export function changeSeatTickSettings(project: string, change: SeatTickSettings
     const authorize = context.authorize;
     context = { ...context, authorize: () => seatTickSettingsActorCanReach(actor, project) && (authorize?.() ?? true) };
   }
-  return settingsStore().mutate(filePath, file => {
-    const result = applySeatTickSettingsChange(file.projects[project] ?? defaultSeatTickSettings(project), change, { ...context, activeSeat: orchestratorSeatFor(project).active });
-    return { next: result.ok ? { ...file, projects: { ...file.projects, [project]: result.settings } } : file, result };
+  return patchProjectSettings<SeatTickSettingsChangeResult>(filePath, project, current => {
+    const result = applySeatTickSettingsChange(current ?? defaultSeatTickSettings(project), change, { ...context, activeSeat: orchestratorSeatFor(project).active });
+    return result.ok ? { next: result.settings, result } : { result };
   }, alongside && ((db, result) => { if (result.ok) alongside(db); }));
 }
 
@@ -1077,33 +1124,30 @@ export function removeSeatNoteLines<R>(projects: readonly string[], lines: (proj
 }
 
 export function expireSeatAutonomy(project: string, now: number, filePath = seatTickSettingsPath()): void {
-  settingsStore().mutate(filePath, file => {
-    const current = file.projects[project];
-    if (!current?.autonomy?.enabled || autonomyActive(current.autonomy, now)) return { next: file, result: undefined };
+  patchProjectSettings(filePath, project, current => {
+    if (!current?.autonomy?.enabled || autonomyActive(current.autonomy, now)) return { result: undefined };
     const next = withProjectTurbo(current, now);
-    return { next: { ...file, projects: { ...file.projects, [project]: { ...next, autonomy: endedAutonomy(current.autonomy, now) } } }, result: undefined };
+    return { next: { ...next, autonomy: endedAutonomy(current.autonomy, now) }, result: undefined };
   });
 }
 
 /** Re-read under the store lock: schedule expiry must preserve intervening autonomy edits. */
 export function expireSeatSchedule(project: string, now: number, interval: number, filePath = seatTickSettingsPath()): void {
-  settingsStore().mutate(filePath, file => {
-    const current = file.projects[project];
-    if (!current) return { next: file, result: undefined };
+  patchProjectSettings(filePath, project, current => {
+    if (!current) return { result: undefined };
     const effective = effectiveSeatTickSettings(current, now, interval);
-    if (!effective.lapsed) return { next: file, result: undefined };
-    return { next: { ...file, projects: { ...file.projects, [project]: seatTickSettingsAfterLapse(project, effective) } }, result: undefined };
+    if (!effective.lapsed) return { result: undefined };
+    return { next: seatTickSettingsAfterLapse(project, effective), result: undefined };
   });
 }
 
 /** Form settlement is independently durable; retain failed attempts and allow the same id to retry. */
 export function markAutonomyDecisionReview(project: string, startedAt: string, id: string, reviewState: "decided" | "refused", filePath = seatTickSettingsPath()): void {
-  settingsStore().mutate(filePath, file => {
-    const current = file.projects[project];
+  patchProjectSettings(filePath, project, current => {
     if (!current) throw new Error("autonomy episode not found");
     const mark = (episode: AutonomySetting) => episode.startedAt === startedAt ? { ...episode, decisions: episode.decisions.map(d => d.id === id ? { ...d, reviewState } : d) } : episode;
     const next = { ...current, ...(current.autonomy ? { autonomy: mark(current.autonomy) } : {}), ...(current.autonomyHistory ? { autonomyHistory: current.autonomyHistory.map(mark) } : {}) };
-    return { next: { ...file, projects: { ...file.projects, [project]: next } }, result: undefined };
+    return { next, result: undefined };
   });
 }
 

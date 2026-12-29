@@ -8,6 +8,7 @@ import path from "node:path";
 import net from "node:net";
 
 import { statePath } from "@/lib/configDir";
+import { cachedJsonFile } from "@/lib/state/cachedJsonFile";
 import { publicEntry } from "@/lib/links/publicEntry";
 import { configuredPublicOrigin } from "@/lib/publicOrigin";
 import { LOOPBACK_PROBE_HOSTS } from "@/runtime-host/deploymentProxy";
@@ -24,10 +25,10 @@ export type LinkSelf = { v: 1; installId: string; label: string; publicUrl: stri
 export type SaveRefusal = "needs-access-key" | "needs-remote-entry" | "http-public" | "invalid-address" | "save-conflict";
 
 export const selfFile = () => statePath("links/self.json");
-
-export function readSelf(): LinkSelf | null {
+const selfSource = cachedJsonFile((raw): LinkSelf | null => {
   try {
-    const data: unknown = JSON.parse(fs.readFileSync(selfFile(), "utf8"));
+    if (raw === null) return null;
+    const data: unknown = JSON.parse(raw);
     if (typeof data !== "object" || data === null || Array.isArray(data)) return null;
     const value = data as Partial<LinkSelf>;
     if (value.v !== 1 || typeof value.installId !== "string" || typeof value.label !== "string" ||
@@ -35,6 +36,13 @@ export function readSelf(): LinkSelf | null {
     return { v: 1, installId: value.installId, label: value.label, publicUrl: value.publicUrl ?? null, check: value.check ?? null,
       revision: typeof value.revision === "string" ? value.revision : undefined,
       saveRevision: typeof value.saveRevision === "string" ? value.saveRevision : undefined };
+  } catch { return null; }
+}, "links/self");
+
+export function readSelf(): LinkSelf | null {
+  try {
+    const self = selfSource.read(selfFile());
+    return self && { ...self, check: self.check && structuredClone(self.check) };
   } catch { return null; }
 }
 
@@ -149,14 +157,24 @@ function parsedOrigin(input: string): URL | null {
   } catch { return null; }
 }
 
-export function currentSelf(): { self: LinkSelf | null; state: CheckCode | null; entry: ReturnType<typeof publicEntry> } {
-  const self = readSelf();
-  const entry = publicEntry();
+function selfState(self: LinkSelf | null, entry: ReturnType<typeof publicEntry>): CheckCode | null {
   let state: CheckCode | null = self?.check?.code ?? null;
   if (!process.env.LLV_TOKEN) state = "needs-access-key";
   if (self?.publicUrl && process.env.LLV_TOKEN && !entry.publishable &&
       !isLoopbackAddress(new URL(self.publicUrl).hostname)) state = "needs-remote-entry";
-  return { self, state, entry };
+  return state;
+}
+
+export function currentSelf(): { self: LinkSelf | null; state: CheckCode | null; entry: ReturnType<typeof publicEntry> } {
+  const self = readSelf();
+  const entry = publicEntry();
+  return { self, state: selfState(self, entry), entry };
+}
+
+export function currentSelfState(): CheckCode | null {
+  let self: LinkSelf | null = null;
+  try { self = selfSource.read(selfFile()); } catch { /* Missing or unreadable identity. */ }
+  return selfState(self, publicEntry());
 }
 
 export async function saveAddress(input: string, label?: string): Promise<{ self?: LinkSelf; refusal?: SaveRefusal }> {

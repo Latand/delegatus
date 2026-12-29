@@ -1,4 +1,3 @@
-import * as roleViewSource from "@/lib/memory/roleViewSource";
 import { afterAll, afterEach, expect, spyOn, setSystemTime, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -6,16 +5,14 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { Database } from "bun:sqlite";
 
-import type { BoardTask } from "@/lib/tasks/types";
-
 import type { RoleMemoryRule } from "@/lib/memory/roleTypes";
-
-
-
+import type { BoardTask } from "@/lib/tasks/types";
+import type { LogPage } from "../taskFeed";
 
 const original = process.env.LLV_STATE_DIR;
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "task-export-"));
 process.env.LLV_STATE_DIR = root;
+const roleViewSource = await import("@/lib/memory/roleViewSource");
 const { mutateTasks } = await import("@/lib/tasks/store");
 const { roleMemoryCollection, withoutStoredLessonsIn } = await import("@/lib/memory/roleStore");
 const { persistProjectAliases } = await import("@/lib/projects/aliases");
@@ -140,8 +137,10 @@ test("a replaced privacy database with unchanged size and mtime cannot reuse its
     collection.boundedPatch(1, tx => tx.put(f.collection.get("r:fixture")!));
     const database = new Database(filename);
     database.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-    database.query("VACUUM INTO ?").run(replacement);
     database.close();
+    // A compacted copy can have a different page count. Use the same image
+    // to exercise a replacement with unchanged length and timestamp.
+    fs.copyFileSync(filename, replacement);
     const other = new Database(replacement);
     const row = collection.get("r:fixture")!;
     other.query("UPDATE state_rows SET value_json = ? WHERE collection = ? AND row_key = ?")
@@ -189,14 +188,19 @@ test("a failed worker withholds export and a fresh worker retries successfully",
   const worker = new TaskPageWorker(runtime);
   const filter = { self, projects: f.projects, skipPrefix: null };
   try {
-    await expect(worker.build({ kind: "scan", after: "" }, filter)).rejects.toThrow("nothing was sent");
+    await expect(worker.build({ kind: "scan", after: "" }, filter)).rejects.toMatchObject({ code: "LESSON_PRIVACY_UNAVAILABLE" });
     runtime.launch = taskPageWorkerLaunch();
     const answer = await worker.build({ kind: "scan", after: "" }, filter);
     expect("rows" in answer.page && answer.page.rows.length).toBe(3);
     expect(JSON.stringify(answer.page)).toContain(lesson);
     await worker.shutdown();
-    const restarted = await worker.build({ kind: "scan", after: "" }, filter);
-    expect(restarted.builds).toBe(1);
+    await expect(worker.build({ kind: "scan", after: "" }, filter)).rejects.toMatchObject({ failure: "worker-shutdown" });
+    const fresh = new TaskPageWorker(runtime);
+    try {
+      const restarted = await fresh.build({ kind: "scan", after: "" }, filter);
+      expect(restarted.builds).toBe(1);
+      expect(restarted.page).toEqual(answer.page);
+    } finally { await fresh.shutdown(); }
   } finally { await worker.shutdown(); }
 });
 
@@ -299,6 +303,55 @@ test("a task page is built and served while role memory cannot be read", async (
   }
 });
 
+test("a settled log skips worker jobs until the committed state changes", async () => {
+  setSystemTime(new Date(at));
+  const f = fixture(1);
+  const { taskFeedSource } = await import("@/lib/tasks/store");
+  const { updateRemoteProjects } = await import("../boardLinks");
+  const { repairLinkedTasks } = await import("../taskRepair");
+  const { setShared, sha, writePeers } = await import("../state");
+  const { readLogPageInWorker, taskPageWorkerDiagnostics } = await import("../taskPageWorker");
+  const tasksFile = path.join(root, "tasks.json");
+  const remote = "code.example.test/acme/idle-export";
+  const key = `repo-${sha(remote).slice(0, 32)}`;
+  fs.mkdirSync(path.join(root, "links"), { recursive: true });
+  fs.writeFileSync(path.join(root, "links/self.json"), JSON.stringify({ v: 1, installId: selfId }));
+  fs.writeFileSync(path.join(root, "project-remotes.json"), JSON.stringify({ schemaVersion: 1, remotes: { [key]: remote } }));
+  const link = { ...peer, url: "http://127.0.0.1:1", token: "A".repeat(43), grantId: peerId,
+    label: "Fixture peer", state: "active" as const, lastCall: null, error: null };
+  writePeers({ v: 1, peers: [link] });
+  setShared({ v: 1, all: false, projects: [key] });
+  updateRemoteProjects(peerId, [{ key, name: "idle-export" }], peer.store);
+  mutateTasks(() => ({ tasks: f.tasks.map(task => ({ ...task, project: key })), result: null }), tasksFile);
+  expect(repairLinkedTasks(tasksFile)).toBe(true);
+
+  const after = [taskFeedSource(tasksFile)!.revision()] as [number];
+  const filter = { self, projects: new Set([key]), skipPrefix: null };
+  const pull = () => readLogPageInWorker(after, filter);
+  const lastJob = () => taskPageWorkerDiagnostics().privacy.rows.at(-1)?.jobId;
+  const idle: LogPage = { kind: "page", rows: [], cursor: after, more: false, withheld: [] };
+  // The first worker call can initialize eligibility bookkeeping.
+  expect(await pull()).toEqual(idle);
+  expect(await pull()).toEqual(idle);
+  const firstJob = lastJob();
+  expect(firstJob).toBeDefined();
+  expect(await pull()).toEqual(idle);
+  expect(lastJob()).toBe(firstJob);
+
+  // A commit can reach SQLite outside the collection's revision writers.
+  const db = new Database(path.join(root, "state.sqlite"));
+  try {
+    db.query("UPDATE state_rows SET value_json = json_set(value_json, '$.why', ?) WHERE collection = ? AND row_key = ?")
+      .run("Updated by a second database connection.", "role_memory", "r:fixture");
+  } finally { db.close(); }
+  expect(await pull()).toEqual(idle);
+  expect(lastJob()).not.toBe(firstJob);
+
+  mutateTasks(tasks => ({ tasks: tasks.map(task => ({ ...task, text: "Updated task", chosen: true })), result: null }), tasksFile);
+  const changed = await pull();
+  expect(changed.kind === "page" && changed.rows).toMatchObject([{ id: f.tasks[0]!.id, text: "Updated task" }]);
+});
+
 (process.env.LLV_TASK_PAGE_BUILT_TEST === "1" ? test : test.skip)("the compiled worker preserves payload bytes", async () => {
   const f = fixture();
   const { TaskPageWorker } = await import("../taskPageWorker");
@@ -309,4 +362,53 @@ test("a task page is built and served while role memory cannot be read", async (
     expect(JSON.stringify(result.page)).toBe(JSON.stringify(readScanPage("", filter)));
     expect(JSON.stringify(result.page)).toContain(lesson);
   } finally { await worker.shutdown(); }
+});
+
+test("warm agent pages follow peer alias insertion and removal without another write", async () => {
+  const { agentFeed } = await import("../agentFeed");
+  const { canonicalProject } = await import("@/lib/projects/aliases");
+  const { forgetStateStamps } = await import("@/lib/state/stateStamp");
+  const { projectAliasStore } = await import("@/lib/projects/persistence");
+  const { buildPipeline, savePipelines } = await import("@/lib/pipelines/store");
+  const source = "dir-feed-source", key = "alias:" + source;
+  const { tasks, projects } = fixture(1);
+  setSystemTime(new Date(at));
+  projectAliasStore.mutate(path.join(root, "project-aliases.json"), current => ({ next: current, result: null }));
+  mutateTasks(() => ({ tasks: [{ ...tasks[0]!, project: source }], result: null }));
+  const lane = buildPipeline({ id: "abcd1234", task: "Sample", taskIds: [tasks[0]!.id], project, repoDir: "/repo",
+    srcPath: null, srcConversationId: null, now: at, spec: "Sample",
+    stages: [{ id: "build", kind: "run", prompt: "Sample", next: null, effectiveRole: {
+      roleId: null, engine: "codex", model: "gpt-6.1-sol", effort: "medium", access: "read-write", promptScaffold: null,
+    } }] });
+  lane.state = "running";
+  savePipelines([lane]);
+  const peer = new Database(path.join(root, "state.sqlite"));
+  try {
+    const commit = peer.transaction((insert: boolean) => {
+      const { revision } = peer.query<{ revision: number }, []>(
+        "UPDATE state_collections SET revision=revision+1 WHERE collection='project_aliases' RETURNING revision").get()!;
+      if (insert) peer.run(`INSERT INTO state_rows(collection,row_key,value_json,row_order,row_revision,controller_active)
+        VALUES('project_aliases',?,?,0,?,0)`, [key, JSON.stringify({ key, value: project }), revision]);
+      else peer.run("DELETE FROM state_rows WHERE collection='project_aliases' AND row_key=?", [key]);
+      peer.run("INSERT INTO state_changes VALUES('project_aliases',?,?,?)", [revision, key, insert ? "upsert" : "delete"]);
+    });
+    const page = (id = "warm") => agentFeed(id).page(null, projects).rows?.map(row => row.k);
+    expect(page()).toEqual([]);
+    for (const insert of [true, false]) {
+      await Promise.resolve();
+      const clock = spyOn(performance, "now").mockReturnValue(0);
+      let immediate;
+      try {
+        forgetStateStamps();
+        expect(canonicalProject(source)).toBe(insert ? source : project);
+        commit(insert);
+        immediate = page();
+      } finally { clock.mockRestore(); }
+      await Promise.resolve();
+      const expected = insert ? ["l:abcd1234"] : [];
+      expect(page("fresh-" + insert)).toEqual(expected);
+      expect(page()).toEqual(expected);
+      expect(immediate).toEqual(expected);
+    }
+  } finally { peer.close(); }
 });

@@ -34,7 +34,8 @@ function readStamp(database: string): StateStamp {
  * so nothing it has been told can be newer than the answer. A commit of this
  * process drops it at once. A caller that checks for a change made while it reads
  * needs its own two checks and must not use this. */
-export function coalescedStateStamp(database: string): StateStamp {
+export function coalescedStateStamp(database: string, options?: { refresh: boolean }): StateStamp {
+  if (options?.refresh) shared.stamps.delete(database);
   const now = performance.now();
   const held = shared.stamps.get(database);
   if (held && now < held.until) return held.value;

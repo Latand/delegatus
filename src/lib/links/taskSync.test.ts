@@ -27,7 +27,7 @@ import { shutdownTaskPageWorker } from "./taskPageWorker";
 import { serveTasks } from "./taskServe";
 import { writeGrants, type Grant } from "./state";
 import { updateRemoteProjects, writeTaskCursor } from "./boardLinks";
-import { linkedContext, runsElsewhere } from "./linked";
+import { linkedContext, linkedPeer, runsElsewhere } from "./linked";
 import { installPrefix, nextStamp, STAMP_PATTERN } from "./stamp";
 import { applyTaskRows, resetRowBudgetsForTests } from "./taskApply";
 import { readLogPage, readScanPage, PAGE_BYTES } from "./taskFeed";
@@ -1064,7 +1064,7 @@ test("push and pull negotiate operator waits across upgrades, saved cursors and 
   const tasks = { after: null, scan: { p: [key], after: "" } };
   try {
     for (const version of [7, 8, 7]) {
-      const answer = await serveTasks(grant, { taskWireVersion: version, tasks }, true);
+      const answer = await serveTasks(grant, { taskWireVersion: version, tasks }, true, linkedPeer("grant", grant.id));
       if ("error" in answer) throw new Error(answer.error);
       expect((answer.parts.tasks as { rows: WireRow[] }).rows).toEqual([encodeTask(held, self, { peerTaskWireVersion: version }).row]);
     }

@@ -269,7 +269,7 @@ import { fileScanWarning } from "@/lib/scanner/fileScanPass";
 import { completedScanForMcp } from "./completedScan";
 import { readCachedResourceSessions, readResources, readResourcesWithDiagnostic } from "@/lib/resources";
 import { thermalPolicySection } from "@/lib/runtime/thermalPolicy";
-import { adoptLiveRootSession, conversationRole, type RootSessionSource } from "@/lib/root/adopt";
+import { adoptRootCandidate, conversationRole } from "@/lib/root/adopt";
 import { roleLaunchChoices, roleMappingRow, roleMappingViolations, roleRegistryAnswer } from "@/lib/roles/mcpMapping";
 import { listRoles, resolveSpawnRole } from "@/lib/roles/registry";
 import { spawnSizingRefusal } from "@/lib/roles/sizing";
@@ -1443,22 +1443,6 @@ function mcpSenderOrigin(
 }
 
 /**
- * The registry slice {@link adoptLiveRootSession} resolves the root from.
- *
- * Handed over verbatim: `RootSessionSource` is described structurally against
- * the registry's own conversation shape — id, updatedAt, and the generations
- * with their launch profiles — so there is no field mapping here to fall out of
- * step with what the registry actually stamps.
- */
-function rootSessionSource(): RootSessionSource {
-  const snapshot = agentRegistry().readOnlySnapshot();
-  return {
-    conversations: Object.values(snapshot.conversations),
-    configuredRootId: process.env.LLV_ROOT_CONVERSATION_ID?.trim() || null,
-  };
-}
-
-/**
  * Which conversations the registry can name a live host process for, and which
  * of them is the root — the evidence {@link attentionCallerAuthority} decides on.
  *
@@ -1728,7 +1712,7 @@ export const productionDomainDependencies: ViewerMcpDomainDependencies = {
   queryLifecycleEvents,
   pollLifecycleDigest,
   refreshLifecycleJournal,
-  adoptRootSession: () => { adoptLiveRootSession(rootSessionSource()); },
+  adoptRootSession: () => { adoptRootCandidate(agentRegistry().liveRootSession()); },
   raiseAttentionRequest,
   attentionAuthority: () => attentionCallerAuthority(attentionCallerSources()),
   callerAttribution: () => callerAttributionFrom(

@@ -53,12 +53,12 @@ export const BACKUP_BUDGET_BYTES = 2 * 1024 ** 3;
     Two: one generation is whole copies of every store, 9 GB on a measured
     installation, and a second copy covers a newest one that proves unreadable. */
 const PROTECTED_GENERATIONS = 2;
-/** The two large stores change all day, so every due pass copies them whole
-    (2.85 GB together on a measured installation). An hour bounds that write
-    volume; the loss bound for media corruption is the same hour. */
+const BACKUP_WORKER_TIMEOUT_MS = 15 * MINUTE;
+const BACKUP_TICK_MS = MINUTE;
 const LARGE_STORE_BACKUP_INTERVAL_MS = HOUR;
-/** The newest tier of the tiered retention: three hours at full cadence, which
-    ends before the four-hour tier begins. */
+// Leave a whole worker deadline, the next timer tick and one minute of
+// scheduling headroom before the last proven copy turns an hour old.
+const REFRESH_AFTER = HOUR - BACKUP_WORKER_TIMEOUT_MS - 2 * BACKUP_TICK_MS;
 const TIERED_NEWEST_GENERATIONS = 3;
 const INCIDENT_VISIBLE_MS = 7 * DAY;
 const INCIDENT_RECORD_CAP = 50;
@@ -279,6 +279,9 @@ function backupPrefix(database: string): string {
 }
 
 interface BackupFile {
+  epoch: number;
+  displaced?: number;
+  rollbackLink?: string;
   name: string;
   file: string;
   at: number;
@@ -295,16 +298,96 @@ export function listBackups(backupDirectory: string, database: string): BackupFi
   }
   const prefix = backupPrefix(database);
   const found: BackupFile[] = [];
+  const linked = new Map<string, BackupFile>();
   for (const name of entries) {
     if (!name.startsWith(prefix) || !name.endsWith(".sqlite")) continue;
-    const at = parseStamp(name.slice(prefix.length, -".sqlite".length));
-    if (at === null) continue;
+    const match = /^([^.]+)(?:\.([gd])([1-9]\d*))?$/.exec(name.slice(prefix.length, -".sqlite".length));
+    if (!match) continue;
+    const at = parseStamp(match[1]!);
+    const sequence = Number(match[3] ?? 0);
+    if (at === null || !Number.isSafeInteger(sequence)) continue;
+    const epoch = match[2] === "g" ? sequence : 0;
     const file = path.join(backupDirectory, name);
-    let bytes = 0;
-    try { bytes = fs.statSync(file).size; } catch { continue; }
-    found.push({ name, file, at, bytes });
+    let stat: fs.BigIntStats;
+    try { stat = fs.lstatSync(file, { bigint: true }); } catch { continue; }
+    if (!stat.isFile()) continue;
+    const copy: BackupFile = { name, file, at, bytes: Number(stat.size), epoch, ...(match[2] === "d" ? { displaced: sequence } : {}) };
+    if (stat.nlink === BigInt(1)) {
+      found.push(copy);
+      continue;
+    }
+    // A rollback link and its displaced generation are one physical
+    // snapshot. Before the displacement rename the original still wins.
+    const key = `${stat.dev}:${stat.ino}`;
+    const other = linked.get(key);
+    if (!other) linked.set(key, copy);
+    else if (copy.displaced || (!other.displaced && (copy.epoch - other.epoch || copy.at - other.at) > 0)) {
+      copy.rollbackLink = other.file;
+      linked.set(key, copy);
+    } else other.rollbackLink = copy.file;
   }
-  return found.sort((left, right) => right.at - left.at);
+  found.push(...linked.values());
+  // Current copies come first. Preserve the order of earlier .g writers
+  // until the next publication folds those files into the displaced set.
+  return found.sort((left, right) => {
+    if (left.displaced || right.displaced) return (right.displaced ?? Infinity) - (left.displaced ?? Infinity);
+    return right.epoch - left.epoch || right.at - left.at;
+  });
+}
+
+function rejectBackup(candidate: BackupFile, detail: string): void {
+  // Only confirmed corruption retires a generation. Keep the original
+  // outside listBackups' namespace before a restart can count it again.
+  try {
+    if (candidate.rollbackLink) fs.unlinkSync(candidate.rollbackLink);
+    fs.renameSync(candidate.file, `${candidate.file}.rejected-${crypto.randomUUID()}`);
+    fsyncPath(path.dirname(candidate.file));
+  } catch (error) {
+    throw new SchemaRecoveryError(`Could not set aside rejected backup ${candidate.name} (${detail}): ${errorText(error)}`, { cause: error });
+  }
+}
+
+/** One replaceable verification record per large store, beside the locks.
+    A missing or unreadable record costs a worker check. Never scan a large
+    backup on the Viewer thread or in the activation deadline. */
+function verificationFile(file: string, database: string): string {
+  return `${path.dirname(file)}.${database}.verified.json`;
+}
+
+function backupIdentity(file: string): string {
+  const stat = fs.lstatSync(file, { bigint: true });
+  if (!stat.isFile()) throw new Error("expected a regular backup file");
+  return `${path.basename(file)}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+function rememberVerification(file: string, database: string, identity?: string): void {
+  try { writeJsonDurably(verificationFile(file, database), identity ?? backupIdentity(file), { sync: false }); }
+  catch (error) { console.error(`[state durability] could not cache verification for ${database}: ${errorText(error)}`); }
+}
+
+function coversInterval(candidate: BackupFile | undefined, database: StateDatabase, now: Date, recheck: boolean): boolean {
+  if (!candidate || candidate.displaced || !candidate.bytes || !database.backup) return false;
+  const age = now.getTime() - candidate.at;
+  if (age < 0 || age >= database.backup.intervalMs) return false;
+  // A verified .g copy can be restored here, but the rollback release
+  // needs a timestamp-only copy on the first pass.
+  const readableOnRollback = candidate.epoch === 0;
+  if (database.backup.retention.kind !== "tiered") return readableOnRollback;
+  const file = candidate.file;
+  let identity: string;
+  try { identity = backupIdentity(file); } catch { return false; }
+  const record = verificationFile(file, database.name);
+  try {
+    const stat = fs.lstatSync(record);
+    if (stat.isFile() && stat.size <= 1024 && JSON.parse(fs.readFileSync(record, "utf8")) === identity) return readableOnRollback;
+  } catch { /* Older copies and lost records need verification. */ }
+  if (!recheck) return false;
+  const verdict = inspect(file, "integrity_check", true);
+  if (backupIdentity(file) !== identity) return false;
+  if (verdict.verdict === "corrupt") rejectBackup(candidate, verdict.detail);
+  if (verdict.verdict !== "ok") return false;
+  rememberVerification(file, database.name, identity);
+  return readableOnRollback;
 }
 
 /* ---- incidents ------------------------------------------------------------ */
@@ -535,6 +618,9 @@ function prepareNewestGoodBackup(database: StateDatabase, backupDirectory: strin
       }
       if (verdict.verdict === "incompatible") {
         throw new IncompatibleSchemaError(candidate.name, verdict);
+      }
+      if (verdict.verdict === "corrupt" && !schemaRepair) {
+        rejectBackup(candidate, verdict.detail);
       }
       if (verdict.verdict !== "ok" || exists(`${restoring}-wal`)) {
         throw new Error(verdict.verdict === "ok" ? "it left a WAL behind" : verdict.detail);
@@ -933,14 +1019,17 @@ function lockBackups(directory: string, scope: "pass" | "sync" | "publish", wait
   }
 }
 
-type PreparedBackup = { state: "ready"; source: string; partial: string; target: string; revision: string };
+type PreparedBackup = {
+  state: "ready"; database: StateDatabase; source: string; partial: string; target: string;
+  revision: string; displace?: { expected: string; fallback: string };
+};
 
 function prepareBackup(database: StateDatabase, options: BackupOptions): BackupOutcome | PreparedBackup {
   if (!database.backup) return { state: "disabled" };
   if (!exists(database.filename)) return { state: "absent" };
   const now = options.now ?? new Date();
-  const newest = listBackups(options.backupDirectory, database.name)[0];
-  if (newest && now.getTime() - newest.at < database.backup.intervalMs) return { state: "not-due" };
+  const latest = listBackups(options.backupDirectory, database.name)[0];
+  if (coversInterval(latest, database, now, true)) return { state: "not-due" };
   const revision = readRevision(database);
   if (options.lastRevision && options.lastRevision === revision) return { state: "unchanged", revision };
 
@@ -951,6 +1040,7 @@ function prepareBackup(database: StateDatabase, options: BackupOptions): BackupO
   const size = fs.statSync(source).size + walBytes(source);
   const free = (options.freeBytes ?? defaultFreeBytes)(options.backupDirectory);
   if (free !== null && free < 2 * size) {
+    const newest = listBackups(options.backupDirectory, database.name).find(copy => copy.at <= now.getTime() && copy.bytes > 0);
     const incident: StorageIncident = {
       kind: "backup-skipped-low-space",
       database: database.name,
@@ -967,11 +1057,16 @@ function prepareBackup(database: StateDatabase, options: BackupOptions): BackupO
     return { state: "skipped-low-space", incident };
   }
 
-  const name = `${backupPrefix(database.name)}${stamp(now)}.sqlite`;
-  const target = path.join(options.backupDirectory, name);
+  const destination = (date: Date) => path.join(options.backupDirectory, `${backupPrefix(database.name)}${stamp(date)}.sqlite`);
+  const target = destination(now);
+  // A prior .g snapshot can have been rejected by the integrity check.
+  const current = latest?.epoch ? listBackups(options.backupDirectory, database.name)[0] : latest;
+  const displace = current && (current.displaced ? current.rollbackLink : current.epoch || current.at > now.getTime())
+    ? { expected: current.name, fallback: destination(new Date(now.getTime() - 1)) }
+    : undefined;
   // Leave room for the startup copy and SQLite sidecars on long state paths.
   const partial = path.join(options.backupDirectory, `${database.name}.${crypto.randomUUID()}.partial`);
-  return { state: "ready", source, partial, target, revision };
+  return { state: "ready", database, source, partial, target, revision, displace };
 }
 
 const SYNC_COPY = "copy.partial";
@@ -1057,7 +1152,7 @@ async function copySnapshot(filename: string, partial: string): Promise<void> {
   }
 }
 
-function publishBackup({ partial, target, revision }: PreparedBackup): BackupOutcome {
+function publishBackup({ database, partial, target, revision, displace }: PreparedBackup): BackupOutcome {
   /* A backup is one self-contained file: no WAL to lose beside it. */
   const copy = observeSqlite(new (sqliteDatabase())(partial, { readwrite: true }), "state-durability");
   try { copy.exec("PRAGMA journal_mode = DELETE"); } finally { copy.close(); }
@@ -1071,9 +1166,53 @@ function publishBackup({ partial, target, revision }: PreparedBackup): BackupOut
   // retention and other publishers. Each writer still owns its partial.
   const lock = lockBackups(path.dirname(target), "publish", true);
   try {
-    installBackup(partial, target);
+    if (displace) installAfterClockChange(partial, target, database.name, displace.expected, displace.fallback);
+    else installBackup(partial, target);
+    if (database.backup?.retention.kind === "tiered") rememberVerification(target, database.name);
   } finally { lock.close(); }
   return { state: "taken", file: target, revision, bytes };
+}
+
+/** Under the publication lock, number the old timeline from oldest to
+    newest. Every prefix of the moves preserves the old recovery order.
+    Finish and sync the displacement before publishing the corrected copy. */
+function installAfterClockChange(partial: string, target: string, database: string, expected: string, fallback: string): void {
+  const directory = path.dirname(target);
+  const copies = listBackups(directory, database);
+  const [latest, ...older] = copies;
+  if (!latest || latest.name !== expected) throw new Error("latest backup changed during clock correction");
+  // A stopped writer may already have completed the displacement. If
+  // the clock moved back again, keep the old release's fallback behind us.
+  if (latest.displaced) {
+    if (latest.rollbackLink && latest.rollbackLink >= target) {
+      if (exists(fallback)) throw new Error("rollback backup name unavailable");
+      fs.renameSync(latest.rollbackLink, fallback);
+      fsyncPath(directory);
+    }
+    return installBackup(partial, target);
+  }
+  let sequence = copies.find(copy => copy.displaced)?.displaced ?? 0;
+  const move = (copy: BackupFile) => {
+    const file = path.join(directory, `${backupPrefix(database)}${stamp(new Date(copy.at))}.d${++sequence}.sqlite`);
+    if (!Number.isSafeInteger(sequence) || exists(file)) throw new Error("displaced backup name unavailable");
+    fs.renameSync(copy.file, file);
+  };
+  // The earlier release sorts only plain timestamps. Give it a fallback
+  // immediately behind the new copy without copying a large database or
+  // losing the actual time on the displaced name. Retire obsolete links
+  // while the previous latest is still in place, including after a retry.
+  for (const copy of copies) if (copy.rollbackLink) fs.unlinkSync(copy.rollbackLink);
+  for (const copy of older.reverse()) if (!copy.displaced) move(copy);
+  fs.linkSync(latest.file, fallback);
+  try {
+    fsyncPath(directory);
+    move(latest);
+  } catch (error) {
+    fs.unlinkSync(fallback);
+    throw error;
+  }
+  fsyncPath(directory);
+  installBackup(partial, target);
 }
 
 function installBackup(partial: string, target: string): void {
@@ -1102,24 +1241,29 @@ export function pruneBackups(
   const removed: string[] = [];
   const remove = (backup: BackupFile) => {
     try {
+      if (backup.rollbackLink) fs.rmSync(backup.rollbackLink, { force: true });
       fs.rmSync(backup.file, { force: true });
       removed.push(backup.name);
     } catch (error) {
       console.error(`[state durability] could not evict ${backup.name}: ${errorText(error)}`);
     }
   };
-  const kept: { backup: BackupFile; evictable: boolean }[] = [];
+  const kept: { backup: BackupFile; evictable: boolean; order: number }[] = [];
   for (const database of databases) {
     if (!database.backup) continue;
-    const backups = listBackups(backupDirectory, database.name);
+    const backups = listBackups(backupDirectory, database.name).filter(copy => copy.at <= now);
     const keep = retained(backups, database.backup.retention, now);
+    // The shared byte budget must preserve each store's generation order
+    // even when an older copy carries a later wall time.
+    let order = Infinity;
     backups.forEach((backup, index) => {
+      order = Math.min(order - 1, backup.at);
       if (!keep.has(backup)) remove(backup);
-      else kept.push({ backup, evictable: index >= PROTECTED_GENERATIONS });
+      else kept.push({ backup, evictable: index >= PROTECTED_GENERATIONS, order });
     });
   }
   let total = kept.reduce((sum, entry) => sum + entry.backup.bytes, 0);
-  const evictable = kept.filter((entry) => entry.evictable).sort((left, right) => left.backup.at - right.backup.at);
+  const evictable = kept.filter((entry) => entry.evictable).sort((left, right) => left.order - right.order);
   for (const entry of evictable) {
     if (total <= budget) break;
     remove(entry.backup);
@@ -1238,8 +1382,37 @@ export function removeDeadStateFiles(directory: string): string[] {
 
 type BackupPassOptions = { now?: Date; freeBytes?: (directory: string) => number | null; budgetBytes?: number };
 
-/** One backup pass over every database, then retention. `lastRevisions`
-    carries what this process last copied, so an unchanged database is skipped. */
+/** The outside job publishes a local success marker for both large
+ * databases. Its mtime is the snapshot time. An absent, future, stale or
+ * unreadable marker never extends the local deadline. */
+function recentOutsideCopy(directory: string, now: Date, refreshAfter: number): boolean {
+  try {
+    const file = path.join(directory, "state-backup-settings.json");
+    const settings = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!settings?.isFile() || settings.size > 4096) return false;
+    const marker = JSON.parse(fs.readFileSync(file, "utf8"))?.offsiteCopyMarker;
+    if (typeof marker !== "string" || !path.isAbsolute(marker)) return false;
+    const stat = fs.lstatSync(marker);
+    if (!stat.isFile()) return false;
+    fs.accessSync(marker, fs.constants.R_OK);
+    const age = now.getTime() - stat.mtimeMs;
+    return age >= 0 && age < refreshAfter;
+  } catch { return false; }
+}
+
+/** Only scheduled copies may use outside coverage. Startup migrations
+ * still request their own immediate, checked local snapshots. */
+function scheduledDatabases(directory: string, now: Date, refreshAfter = REFRESH_AFTER): StateDatabase[] {
+  const databases = stateDatabases(directory);
+  const intervalMs = recentOutsideCopy(directory, now, refreshAfter) ? 6 * HOUR : refreshAfter;
+  for (const database of databases) {
+    if (database.backup?.retention.kind === "tiered") database.backup.intervalMs = intervalMs;
+  }
+  return databases;
+}
+
+/** One backup pass over every database, then retention. The two large
+ * stores need a fresh copy even when a revision counter repeats. */
 export async function runBackupPass(
   stateDirectory: string,
   lastRevisions: Map<string, string>,
@@ -1256,7 +1429,11 @@ export async function runBackupPass(
       : !exists(database.filename) ? { state: "absent" } : { state: "failed", detail: errorText(error) }]));
   }
   try {
-    return await takeBackups(stateDirectory, backupDirectory, databases, lastRevisions, options);
+    const now = options.now ?? new Date();
+    // Ticks cannot dispatch a second worker while this pass is busy. Include
+    // stores that could reach their refresh threshold before it releases.
+    const reserve = backupsDue(stateDirectory, lastRevisions, now).length ? BACKUP_WORKER_TIMEOUT_MS : 0;
+    return await takeBackups(stateDirectory, backupDirectory, scheduledDatabases(stateDirectory, now, REFRESH_AFTER - reserve), lastRevisions, options);
   } finally { lock.close(); }
 }
 
@@ -1281,7 +1458,7 @@ async function takeBackups(
         backupDirectory,
         ...(options.now ? { now: options.now } : {}),
         ...(options.freeBytes ? { freeBytes: options.freeBytes } : {}),
-        lastRevision: lastRevisions.get(database.name) ?? null,
+        lastRevision: database.backup?.retention.kind === "tiered" ? null : lastRevisions.get(database.name) ?? null,
       });
       if (plan.state === "ready") {
         const fd = fs.openSync(plan.partial, "wx", 0o600);
@@ -1330,16 +1507,15 @@ async function takeBackups(
   return outcomes;
 }
 
-/** The databases due for a copy that changed since this process last copied
-    them. This is the cheap part of a pass (a directory listing and one
-    revision query each), so the Viewer runs it on its own thread and starts
-    the backup worker only when something needs copying. */
+/** Cheap Viewer preflight. The worker repeats the schedule check with a
+ * fresh observation under its pass lock, including after a restart. */
 export function backupsDue(stateDirectory: string, lastRevisions: ReadonlyMap<string, string>, now = new Date()): string[] {
   const backupDirectory = path.join(stateDirectory, BACKUP_DIRECTORY);
-  return stateDatabases(stateDirectory).filter((database) => {
+  return scheduledDatabases(stateDirectory, now).filter((database) => {
     if (!database.backup || !exists(database.filename)) return false;
     const newest = listBackups(backupDirectory, database.name)[0];
-    if (newest && now.getTime() - newest.at < database.backup.intervalMs) return false;
+    if (coversInterval(newest, database, now, false)) return false;
+    if (database.backup.retention.kind === "tiered") return true;
     const last = lastRevisions.get(database.name);
     return !last || last !== readRevision(database);
   }).map((database) => database.name);
@@ -1378,8 +1554,6 @@ export async function answerBackupWorkerRequest(request: BackupWorkerRequest, on
   const outcomes = await runBackupPass(request.stateDirectory, new Map(request.lastRevisions));
   return { outcomes: [...outcomes] };
 }
-
-const BACKUP_WORKER_TIMEOUT_MS = 15 * MINUTE;
 
 class DurabilityWorkerTimeoutError extends Error {}
 
@@ -1667,8 +1841,6 @@ interface DurabilityTimerStore {
   __llvStateDurabilityTimer?: ReturnType<typeof setInterval>;
 }
 
-const BACKUP_TICK_MS = MINUTE;
-
 /**
  * After activation: sweep dead files, raise the board card for each fallback,
  * and arm the backup timer. The timer belongs to the release that owns
@@ -1699,7 +1871,7 @@ export function startStateDurability(options: {
   const lastRevisions = new Map<string, string>();
   const runPass = options.runPass ?? runBackupPassInWorker;
   let running = false;
-  const timer = setInterval(() => {
+  const tick = () => {
     if (!options.ownsTraffic()) {
       clearInterval(timer);
       if (store.__llvStateDurabilityTimer === timer) delete store.__llvStateDurabilityTimer;
@@ -1718,9 +1890,11 @@ export function startStateDurability(options: {
     void runPass(options.stateDirectory, lastRevisions)
       .catch((error: unknown) => console.error(`[state durability] backup pass failed: ${errorText(error)}`))
       .finally(() => { running = false; });
-  }, options.tickMs ?? BACKUP_TICK_MS);
+  };
+  const timer = setInterval(tick, options.tickMs ?? BACKUP_TICK_MS);
   timer.unref?.();
   store.__llvStateDurabilityTimer = timer;
+  if (options.ownsTraffic()) tick();
   return {
     stop() {
       clearInterval(timer);

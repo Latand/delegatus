@@ -3,11 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 
 import { recordRevision } from "@/lib/mcp/listAnswers";
 import { resetLegacyDocumentStoresForTests } from "@/lib/state/legacyDocumentStore";
-import { readStateCollectionRevision, readStateCollectionRows, readStateImport } from "@/lib/state/sqliteStateStore";
+import { SqliteStateCollection, readStateCollectionRevision, readStateCollectionRows, readStateImport } from "@/lib/state/sqliteStateStore";
 
 import {
   changeSeatTickSettings,
@@ -15,6 +15,7 @@ import {
   defaultSeatTickSettings,
   effectiveSeatTickSettings,
   importLegacySeatTickSettings,
+  readSeatTickCurationSetting,
   readSeatTickSettings,
   readSeatTickSettingsFile,
   readTurboSettings,
@@ -369,4 +370,50 @@ test("a pre-snapshot deadline remains linked until an explicit operator duration
   expect(detached).toMatchObject({ ok: true, settings: { autonomy: { enabled: false },
     turbo: { enabled: true, startedAt: TURBO_START, until: "2026-10-23T13:00:00.000Z" } } });
   expect(readTurboSettings(TURBO_PROJECT, file).turbo?.autonomyEpisode).toBeUndefined();
+});
+
+test("single-project edits avoid collection snapshots and identical writes preserve the revision", () => {
+  seedLegacy();
+  importLegacySeatTickSettings(file);
+  const original = readSeatTickSettings("repo-alpha", file);
+  const next = { ...original, monitorPrompt: "Review the release" };
+  const snapshots = spyOn(SqliteStateCollection.prototype, "snapshot");
+  try {
+    writeSeatTickSettings("repo-alpha", next, file);
+    const revision = readStateCollectionRevision(db(), "seat_tick_settings");
+    writeSeatTickSettings("repo-alpha", next, file);
+    expect(readStateCollectionRevision(db(), "seat_tick_settings")).toBe(revision);
+    expect(snapshots).not.toHaveBeenCalled();
+  } finally { snapshots.mockRestore(); }
+  resetLegacyDocumentStoresForTests();
+  expect(readSeatTickSettings("repo-alpha", file).monitorPrompt).toBe(next.monitorPrompt);
+  expect(() => changeSeatTickSettings("repo-alpha", { enabled: true },
+    { at: "2026-10-01T10:00:00.000Z", actor: OPERATOR }, file, () => { throw new Error("rollback"); })).toThrow("rollback");
+  expect(readSeatTickSettings("repo-alpha", file).enabled).toBe(false);
+});
+
+test("curation reuses the last project until a raw commit, returning independent settings", () => {
+  writeSeatTickSettings(QUIET.project, QUIET);
+  const read = () => readSeatTickCurationSetting(QUIET.project);
+  const held = read();
+  held.enabled = false;
+  const original = SqliteStateCollection.prototype.get;
+  const get = spyOn(SqliteStateCollection.prototype, "get");
+  const peer = new Database(db());
+  try {
+    expect(read()).toEqual({ enabled: true, intervalHours: 6, intervalMs: 21_600_000 });
+    expect(get).not.toHaveBeenCalled();
+    peer.query(`UPDATE state_rows SET value_json = json_set(value_json, '$.value.curation', json(?))
+      WHERE collection = 'seat_tick_settings' AND row_key = ?`)
+      .run(JSON.stringify({ enabled: false, intervalHours: 2 }), `p:${QUIET.project}`);
+    expect(read()).toEqual({ enabled: false, intervalHours: 2, intervalMs: 7_200_000 });
+    expect(readSeatTickCurationSetting("other").enabled).toBe(true);
+    get.mockImplementationOnce(function (this: SqliteStateCollection<unknown>, key) {
+      const row = original.call(this, key);
+      peer.query("UPDATE state_rows SET value_json = json_remove(value_json, '$.value.curation') WHERE collection = 'seat_tick_settings' AND row_key = ?").run(key);
+      return row;
+    });
+    expect(read().enabled).toBe(false);
+    expect(read().enabled).toBe(true);
+  } finally { get.mockRestore(); peer.close(); }
 });

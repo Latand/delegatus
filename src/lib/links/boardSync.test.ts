@@ -632,6 +632,7 @@ test("an idle call costs at most 2 ms of CPU on each side, and 1 000 calls grow 
   const cpuBefore = await cpu();
   for (let i = 0; i < 1_000; i++) await sync(a, peerId);
   const cpuAfter = await cpu();
+  console.info("Ordinary idle CPU per 1 000 syncs (ms):", cpuAfter.map((after, side) => after - cpuBefore[side]!));
   expect(cpuAfter[0]! - cpuBefore[0]!).toBeLessThanOrEqual(2_000);
   expect(cpuAfter[1]! - cpuBefore[1]!).toBeLessThanOrEqual(2_000);
   /* Bun's heap after a forced collection keeps growing for the first few
@@ -713,7 +714,10 @@ test("M3 link RSS and heap are measured with 2 000 tasks, 200 agents per side, e
         if (mode === "on") {
           await work(fixture.sides, fixture.editIds, 1_100, 3_100, fixture.peerId);
           const before = await heap(fixture.sides);
-          await work(fixture.sides, fixture.editIds, 3_100, 4_100, fixture.peerId);
+          // A running/done cycle spans 400 calls. Compare the same agent
+          // state and edit parity after five cycles. Keep the absolute heap
+          // limit unchanged over twice as many calls.
+          await work(fixture.sides, fixture.editIds, 3_100, 5_100, fixture.peerId);
           const after = await heap(fixture.sides);
           for (let side = 0; side < 2; side++) growth[side]!.push(after[side]!.heapUsed - before[side]!.heapUsed);
         }
@@ -730,7 +734,7 @@ test("M3 link RSS and heap are measured with 2 000 tasks, 200 agents per side, e
       heapUsed: pair.on[stage]![side]!.heapUsed - pair.off[stage]![side]!.heapUsed }));
     console.log(`M.9 ${stages[stage]} side ${side}: median RSS ${rss} B, median heapUsed ${heapUsed} B, off-pair side RSS spread ${control} B, runs ${JSON.stringify(runs)}`);
   }
-  console.log(`M.9 warmed heap growth over 1 000 further calls, three runs per side: ${JSON.stringify(growth)} B`);
+  console.log(`M.9 warmed heap growth over 2 000 further calls, three runs per side: ${JSON.stringify(growth)} B`);
   for (const side of growth) expect(median(side)).toBeLessThan(256 * 1024);
 }, 600_000);
 

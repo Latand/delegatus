@@ -130,3 +130,57 @@ test("scheduler and API bundles share freshness, cursors and per-link serializat
     }
   }
 }, 30_000);
+
+test.each(["alias", "remote"])("sharing observes a peer %s commit in the same turn and on later requests", async change => {
+  const { Database } = await import("bun:sqlite");
+  const { canonicalProject } = await import("@/lib/projects/aliases");
+  const { projectAliasStore, projectRemoteStore } = await import("@/lib/projects/persistence");
+  const { forgetStateStamps } = await import("@/lib/state/stateStamp");
+  const { setShared, sha, sharedDigest, sharedProjectSelection } = await import("./state");
+  const original = process.env.LLV_STATE_DIR;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sharing-revision-"));
+  process.env.LLV_STATE_DIR = root;
+  const before = "example.test/team/before", after = "example.test/team/after";
+  const a = "repo-" + sha(before).slice(0, 32), b = "repo-" + sha(after).slice(0, 32);
+  try {
+    projectRemoteStore.mutate(path.join(root, "project-remotes.json"), () => ({ next: { [a]: before, [b]: after }, result: true }));
+    projectAliasStore.mutate(path.join(root, "project-aliases.json"), () => ({ next: { aliases: {}, displayNames: {} }, result: true }));
+    setShared({ v: 1, all: false, projects: [a] });
+    const read = () => {
+      const { projects, digest } = sharedProjectSelection();
+      return { projects, digest };
+    };
+    expect(read().projects).toEqual([{ key: a, name: "before" }]);
+    const peer = new Database(path.join(root, "state.sqlite"));
+    try {
+      const collection = change === "alias" ? "project_aliases" : "project_remotes";
+      const key = change === "alias" ? "alias:" + a : a;
+      const commit = peer.transaction(() => {
+        const { revision } = peer.query<{ revision: number }, [string]>(
+          "UPDATE state_collections SET revision=revision+1 WHERE collection=? RETURNING revision").get(collection)!;
+        if (change === "alias") peer.run(`INSERT INTO state_rows(collection,row_key,value_json,row_order,row_revision,controller_active)
+          VALUES(?,?,?,0,?,0)`, [collection, key, JSON.stringify({ key, value: b }), revision]);
+        else peer.run("DELETE FROM state_rows WHERE collection=? AND row_key=?", [collection, key]);
+        peer.run("INSERT INTO state_changes VALUES(?,?,?,?)", [collection, revision, key, change === "alias" ? "upsert" : "delete"]);
+      });
+      await Promise.resolve();
+      const clock = spyOn(performance, "now").mockReturnValue(0);
+      let immediate;
+      try {
+        forgetStateStamps();
+        expect(canonicalProject(a)).toBe(a);
+        commit();
+        immediate = read();
+      } finally { clock.mockRestore(); }
+      await Promise.resolve();
+      const projects = change === "alias" ? [{ key: b, name: "after" }] : [];
+      const expected = { projects, digest: sharedDigest(projects) };
+      expect(read()).toEqual(expected);
+      expect(immediate).toEqual(expected);
+    } finally { peer.close(); }
+  } finally {
+    if (original === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = original;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -27,7 +27,7 @@ export const syncDetail = (value: unknown): string | undefined => typeof value =
     refusal raised before the write was admitted is retried, so the step runs
     at most once to completion. A step that finds the store free costs nothing
     beyond itself; `onWait` runs when it has to wait. */
-export async function linkStoreStep<T>(site: string, operation: () => T, onWait?: () => void): Promise<T> {
+export function linkStoreStep<T>(site: string, operation: () => T, onWait?: () => void): T | Promise<T> {
   try { return operation(); }
   catch (error) { if (!stateLockDeferral(error)) throw error; }
   onWait?.();
