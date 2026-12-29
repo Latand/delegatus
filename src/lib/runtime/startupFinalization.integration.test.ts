@@ -857,3 +857,59 @@ test("phase boundaries prepare invalidated registry views after runtime reads", 
     peer.close(); f.registry.close(); f.journal.close();
   }
 }, 30_000);
+
+test.each(["publication", "drain", "spawns", "replacement", "rebind"] as const)(
+  "a startup deadline resumes finalization only for the same listener and controller (%s)", async scenario => {
+    const { StructuredStartupDeadlineError } = await import("./startupWork");
+    const f = fixture(0);
+    let generation = "original";
+    let refreshes = 0, adoptions = 0, witnesses = 0, publications = 0;
+    let interrupt = true;
+    const client: RuntimeHostClient = {
+      ...f.client, startupGeneration: async () => generation,
+      startupSessionEvidence: async (ids, options) => {
+        witnesses++;
+        return f.journal.startupSessionEvidence(ids, options?.includeEvidence, options?.pendingOperationsAfter);
+      },
+    };
+    let reconciliations = 0;
+    let previousPhase: string | undefined;
+    const boot = () => adoptStructuredHostsAtStartup({
+      registry: f.registry, client, orchestratorSeats: () => [],
+      refreshTranscriptState: async () => { refreshes++; },
+      adopt: async () => { adoptions++; return []; }, adoptClaude: async () => [],
+      assertActive: () => {
+        const phase = structuredStartupStatus()?.phase;
+        if (phase !== previousPhase && phase === "finalizing structured delivery") publications++;
+        if (phase !== previousPhase && phase === "reconciling terminal delivery receipts") reconciliations++;
+        previousPhase = phase;
+        const cutoff = scenario === "publication" ? "publishing historical host fallbacks"
+          : scenario === "drain" ? "draining startup delivery queue" : "recovering pending spawns";
+        if (interrupt && phase === cutoff) {
+          interrupt = false;
+          throw new StructuredStartupDeadlineError("structured startup pass deadline exceeded");
+        }
+      },
+    });
+    try {
+      await expect(boot()).rejects.toThrow("deadline exceeded");
+      const firstReads = witnesses;
+      expect(firstReads).toBeGreaterThan(0);
+      if (scenario === "replacement") generation = "successor";
+      if (scenario === "rebind") await bindStructuredDeliveryQueue([], { registry: f.registry, client, deferStartupWork: true });
+      await runStructuredHostStartup(boot, () => {}, { schedule: () => ({ unref() {} }) });
+      expect(structuredStartupStatus()?.state).toBe("ready");
+      const restart = scenario === "replacement" || scenario === "rebind";
+      expect(refreshes).toBe(restart ? 2 : 1);
+      expect(adoptions).toBe(refreshes);
+      if (restart) expect(witnesses).toBeGreaterThan(firstReads);
+      else expect(witnesses).toBe(firstReads);
+      expect(publications).toBe(scenario === "spawns" ? 1 : 2);
+      expect(reconciliations).toBe(restart ? 2 : 1);
+    } finally {
+      await bindStructuredDeliveryQueue([], { registry: f.registry, client: null });
+      f.journal.close();
+      f.registry.close();
+    }
+  },
+);

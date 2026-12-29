@@ -138,6 +138,7 @@ interface HostAttachment {
 }
 
 type PreparedStartupPublication = {
+  completed?: { publication: boolean; reconciliation: boolean };
   work?: ReadonlySet<string>;
   deferUnselected?: boolean;
   registry: AgentRegistry;
@@ -3023,6 +3024,8 @@ export async function bindStructuredDeliveryQueue(
     const phase = async (name: StructuredHostStartupPhase) => {
       progress?.(name);
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      assertActive();
+      if (superseded()) throw new StructuredDeliveryControllerUnavailableError();
     };
     completion = completion.catch(() => {}).then(async () => {
       /* A generation that has been swapped out cannot register anything, but it
@@ -3033,9 +3036,11 @@ export async function bindStructuredDeliveryQueue(
       if (stopped || state.activeQueue !== queue) {
         const successor = state.completeActive;
         if (!successor || successor === complete) throw new StructuredDeliveryControllerUnavailableError();
-        await successor(items, progress, assertActive, deferredConversationIds, prepared);
+        await successor(items, progress, assertActive, deferredConversationIds, prepared && { ...prepared, completed: undefined });
         return;
       }
+      const completed = prepared?.completed;
+      if (completed?.publication) return finishDelivery();
       /* A route-recovered structured launch can predate this controller and
          leave its own `spawn` marker behind. Repair only exact, completed,
          live rows while this publication is active; an unavailable/shutting
@@ -3072,7 +3077,7 @@ export async function bindStructuredDeliveryQueue(
       if (superseded()) {
         const successor = state.completeActive;
         if (!successor || successor === complete) throw new StructuredDeliveryControllerUnavailableError();
-        await successor(items, progress, assertActive, deferredConversationIds, prepared);
+        await successor(items, progress, assertActive, deferredConversationIds, prepared && { ...prepared, completed: undefined });
         return;
       }
       // Marker repair changes no membership or generation. This selection is
@@ -3129,7 +3134,7 @@ export async function bindStructuredDeliveryQueue(
       if (superseded()) {
         const successor = state.completeActive;
         if (!successor || successor === complete) throw new StructuredDeliveryControllerUnavailableError();
-        await successor(items, progress, assertActive, deferredConversationIds, prepared);
+        await successor(items, progress, assertActive, deferredConversationIds, prepared && { ...prepared, completed: undefined });
         return;
       }
       if (sweep?.journal) {
@@ -3141,14 +3146,22 @@ export async function bindStructuredDeliveryQueue(
         });
       }
       publishedFallbacks.clear();
-      await phase("reconciling terminal delivery receipts");
-      await reconcileTerminalDeliveries(registry, client, isCurrent, assertActive, history, failureCutoff());
-      await phase("draining startup delivery queue");
-      assertActive();
-      startupPending = false;
-      startupRecipientGuards.clear();
-      await queue.drain();
-      if (isCurrent() && history.ready && history.pending.size) void state.reconcileOlderFailures?.(history.ready);
+      if (completed) completed.publication = true;
+      return finishDelivery();
+
+      async function finishDelivery() {
+        if (!completed?.reconciliation) {
+          await phase("reconciling terminal delivery receipts");
+          await reconcileTerminalDeliveries(registry, client!, isCurrent, assertActive, history, failureCutoff());
+          if (completed) completed.reconciliation = true;
+        }
+        await phase("draining startup delivery queue");
+        assertActive();
+        startupPending = false;
+        startupRecipientGuards.clear();
+        await queue.drain();
+        if (isCurrent() && history.ready && history.pending.size) void state.reconcileOlderFailures?.(history.ready);
+      }
     });
     return completion;
   };

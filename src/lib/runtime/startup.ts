@@ -77,6 +77,7 @@ import {
   updateStructuredStartupDeferral,
   allowStructuredStartupRecovery,
   hasStructuredDeliveryController,
+  requireStructuredDeliveryControllerPublication,
   hasStructuredDeliveryHost,
   structuredDeliveryRegistration,
   structuredDeliveryRegistrations,
@@ -167,6 +168,14 @@ interface StartupPassCheckpoint extends StartupMembershipCheckpoint {
   transcripts: Map<string, TranscriptRefreshCheckpoint>;
   runtime?: RuntimeStartupCheckpoint;
   continuationSessions?: RuntimeStartupCheckpoint;
+  finalization?: {
+    controller: ReturnType<typeof requireStructuredDeliveryControllerPublication>;
+    client: RuntimeHostClient;
+    work: StartupWorkKeys;
+    phase: "delivery" | "continuations" | "spawns" | "cleanup";
+    current: () => boolean;
+    resume: () => Promise<AdoptedStructuredHost[]>;
+  };
 }
 // Instrumentation and routes can load separate module instances in standalone.
 const processStartup = process as typeof process & {
@@ -3519,6 +3528,7 @@ function startupCheckpointReads(checkpoint: StartupPassCheckpoint): Set<unknown>
     }
     if (runtime.effects) reads.add(`effects:${runtime.effects.version ?? ""}:${runtime.effects.afterEventSeq}:${runtime.effects.complete}`);
   }
+  if (checkpoint.finalization) reads.add(checkpoint.finalization.phase);
   const census = checkpoint.census;
   if (census) {
     reads.add(census);
@@ -3581,7 +3591,10 @@ function startStructuredHostPass(
     });
     // Publish launch admission before the registry census and transcript I/O.
     // Existing queued work stays fenced until startup evidence admits recovery.
-    if (client && (replaced || !hasStructuredDeliveryController(registry))) {
+    const finish = checkpoint?.finalization;
+    const sameController = finish && client && (generation !== null || finish.client === client)
+      && hasStructuredDeliveryController(registry) && requireStructuredDeliveryControllerPublication() === finish.controller;
+    if (client && !sameController && (replaced || !hasStructuredDeliveryController(registry))) {
       if (fullStartup) markStructuredHostStartupProgress({ phase: "binding structured delivery controller", completedHosts: 0, totalHosts: null });
       assertDarwinStructuredRuntime();
       dependencies.signal?.throwIfAborted();
@@ -3592,6 +3605,10 @@ function startStructuredHostPass(
     }
     const readBefore = checkpoint ? startupCheckpointReads(checkpoint) : null;
     const hosts = await startupReadBudget.run(budget, () => withViewerOperation(isolatedRowRetry ? "runtime.startup-row" : "runtime.startup", async () => {
+      if (finish && sameController && finish.current()) {
+        return withStartupRowScope(registry, null, () => withStartupWork(finish.work, finish.resume));
+      }
+      if (checkpoint) checkpoint.finalization = undefined;
       const retained = replaced ? new Set(current.ready!.map(item => sessionKeyId(item.key))) : null;
       const work: StartupWorkKeys = new Set(resumeDeferred ?? []);
       return withStartupRowScope(registry, isolatedRowRetry ? resumeDeferred : null, () => withStartupWork(work, () =>
@@ -3606,6 +3623,7 @@ function startStructuredHostPass(
       const deadline = rpcDeadline
         ? Object.assign(new StructuredStartupDeadlineError("structured startup pass deadline exceeded"), { cause: error })
         : error;
+      if (checkpoint && !(deadline instanceof StructuredStartupDeadlineError)) checkpoint.finalization = undefined;
       if (deadline instanceof StructuredStartupDeadlineError && checkpoint && readBefore
         && current.checkpoint === checkpoint && startupCheckpointAdvanced(readBefore, checkpoint)) {
         throw Object.assign(deadline, { resumable: true });
@@ -3698,14 +3716,16 @@ async function adoptStructuredHostsPass(
   work: StartupWorkKeys,
   retainedFromPreviousGeneration: ReadonlySet<string> | null,
 ): Promise<AdoptedStructuredHost[]> {
-  const passDeadline = startupReadBudget.getStore()?.deadline ?? performance.now() + STRUCTURED_STARTUP_PASS_DEADLINE_MS;
-  /* Row retry timers outlive this pass and its deadline: they check only the
-     release's lifetime, and each run carries a deadline of its own. */
-  const activeUntil = (deadline: number) => (hostKey?: string) => assertStartupBudget(
-    { signal: dependencies.signal, assertActive: dependencies.assertActive, deadline },
-    "structured startup pass deadline exceeded", hostKey,
+  // A resumed phase runs under the new attempt's budget. Work already in
+  // flight retains its original async context and cannot borrow that time.
+  const initialBudget = startupReadBudget.getStore() ?? {
+    signal: dependencies.signal, assertActive: dependencies.assertActive,
+    deadline: performance.now() + STRUCTURED_STARTUP_PASS_DEADLINE_MS,
+  };
+  const passDeadline = () => startupReadBudget.getStore()?.deadline ?? initialBudget.deadline!;
+  const assertActive = (hostKey?: string) => assertStartupBudget(
+    startupReadBudget.getStore() ?? initialBudget, "structured startup pass deadline exceeded", hostKey,
   );
-  const assertActive = activeUntil(passDeadline);
   let authorityUnavailable = false;
   const admitState = <T>(admit: (available: boolean) => Promise<T>, phase = "startup evidence") => {
     assertActive();
@@ -3721,14 +3741,14 @@ async function adoptStructuredHostsPass(
     // Preserve all pipeline members until the deferred-evidence probe recovers.
     return authorityUnavailable ? checked(false) : withPipelineStartupAdmission(
       checked, phase, dependencies.observeLeaseHold, true,
-      { signal: dependencies.signal, waitMs: Math.max(0, passDeadline - performance.now()) });
+      { signal: dependencies.signal, waitMs: Math.max(0, passDeadline() - performance.now()) });
   };
   assertActive();
   assertDarwinStructuredRuntime();
   const registry = dependencies.registry ?? agentRegistry();
   const client = dependencies.client === undefined ? runtimeHostClient() : dependencies.client;
   const interruptionDirectory = interruptionObligationDirectory(registry.filename);
-  const journalAdmission = { signal: dependencies.signal, deadline: passDeadline };
+  const journalAdmission = { signal: dependencies.signal, get deadline() { return passDeadline(); } };
   const reportCensusPhase = (phase: StructuredHostStartupPhase) => {
     if (!resumeDeferred) markStructuredHostStartupProgress({ phase, completedHosts: 0, totalHosts: null });
   };
@@ -3989,7 +4009,7 @@ async function adoptStructuredHostsPass(
           assertActive();
           reportCensusPhase("reading startup memberships");
           const value = await pipelineStartupMembershipsAsync(registry, {
-            signal: dependencies.signal, assertActive: dependencies.assertActive, deadline: passDeadline, checkpoint: membershipCheckpoint,
+            signal: dependencies.signal, assertActive: dependencies.assertActive, deadline: passDeadline(), checkpoint: membershipCheckpoint,
             onProgress: (completed, remaining) => {
               if (!resumeDeferred) markStructuredHostStartupProgress({
                 phase: "reading startup memberships", completedHosts: 0, totalHosts: null, membership: { completed, remaining },
@@ -4695,258 +4715,280 @@ async function adoptStructuredHostsPass(
         && !neverNudged.has(sessionKeyId(item.key))
         && !heldHostKeys.has(sessionKeyId(item.key)),
     );
-    await reportProgress("finalizing structured delivery");
-    await Promise.all(publicationTails.values());
-    assertActive();
-    /* `controllerBoundEarly` is exactly "this pass has a runtime client", so the
-       only way past it is a viewer that cannot host at all. Rebinding there would
-       retire a publication this pass has no client to replace — and every spawn
-       in the process would fail until some later pass rebound it (#1191). */
-    if (controllerBoundEarly) {
-      const contestedSnapshot = contestedHostKeys.length || delayedRows.size || movingHosts.size
-        ? await preparedStartupSnapshot(registry) : undefined;
-      const contestedConversations = new Set([...contestedHostKeys, ...delayedRows, ...movingHosts].flatMap(key => {
-        const entry = contestedSnapshot!.entries[key];
-        /* A row whose retry is not yet due, quarantined as incumbent-owned
-           before its owner was known dead, is no less an orphan: its sends
-           go to recovery now rather than when the retry comes due. */
-        if (entry && delayedRows.has(key) && entry.pendingAction !== "handoff" && unreachableOrphanedHost(entry)) return [];
-        const conversation = entry && registry.conversationForPath(entry.artifactPath);
-        return conversation ? [registry.canonicalConversationId(conversation.id)] : [];
-      }));
-      if (rowRetry) {
-        for (const entry of retryEntries) {
-          const conversation = registry.conversationForPath(entry.artifactPath);
-          if (!conversation) continue;
-          const id = registry.canonicalConversationId(conversation.id);
-          updateStructuredStartupDeferral(registry, id, contestedConversations.has(id));
+    const waitingContinuationHostKeys = new Set(checkout.waiting);
+    const completed = { publication: false, reconciliation: false };
+    // Keep only one continuation per full pass. Earlier phases have already
+    // claimed their hosts. A changed listener, controller or host custody
+    // sends the next attempt through normal selection and adoption instead.
+    const finish: StartupPassCheckpoint["finalization"] = checkpoint && client ? {
+      controller: requireStructuredDeliveryControllerPublication(), client, work, phase: "delivery",
+      current: () => nextAdoptedHosts.every(ownsStartupPublication),
+      resume: () => finalize(),
+    } : undefined;
+    if (checkpoint) checkpoint.finalization = finish;
+    const finalize = async (): Promise<AdoptedStructuredHost[]> => {
+      if (!finish || finish.phase === "delivery") {
+        await reportProgress("finalizing structured delivery");
+        await Promise.all(publicationTails.values());
+        assertActive();
+        /* `controllerBoundEarly` is exactly "this pass has a runtime client", so the
+           only way past it is a viewer that cannot host at all. Rebinding there would
+           retire a publication this pass has no client to replace — and every spawn
+           in the process would fail until some later pass rebound it (#1191). */
+        if (controllerBoundEarly) {
+          const contestedSnapshot = contestedHostKeys.length || delayedRows.size || movingHosts.size
+            ? await preparedStartupSnapshot(registry) : undefined;
+          const contestedConversations = new Set([...contestedHostKeys, ...delayedRows, ...movingHosts].flatMap(key => {
+            const entry = contestedSnapshot!.entries[key];
+            /* A row whose retry is not yet due, quarantined as incumbent-owned
+               before its owner was known dead, is no less an orphan: its sends
+               go to recovery now rather than when the retry comes due. */
+            if (entry && delayedRows.has(key) && entry.pendingAction !== "handoff" && unreachableOrphanedHost(entry)) return [];
+            const conversation = entry && registry.conversationForPath(entry.artifactPath);
+            return conversation ? [registry.canonicalConversationId(conversation.id)] : [];
+          }));
+          if (rowRetry) {
+            for (const entry of retryEntries) {
+              const conversation = registry.conversationForPath(entry.artifactPath);
+              if (!conversation) continue;
+              const id = registry.canonicalConversationId(conversation.id);
+              updateStructuredStartupDeferral(registry, id, contestedConversations.has(id));
+            }
+            for (const item of nextAdoptedHosts) {
+              if (!startupHostInScope(registry, sessionKeyId(item.key))) continue;
+              assertActive();
+              await publishStructuredDeliveryHost(publicationItem(item), undefined, () => ownsStartupPublication(item));
+            }
+          } else {
+            await completeStructuredDeliveryQueueStartup(nextAdoptedHosts.map(publicationItem), phase => {
+              if (!resumeDeferred) markStructuredHostStartupProgress({ phase, completedHosts, totalHosts });
+            }, assertActive, contestedConversations, {
+              registry, snapshot: publicationSnapshot, ownsHost: ownsStartupPublication, work, completed,
+              deferUnselected: authorityUnavailable || pipelineEvidence.deferUnselected,
+            });
+          }
+          nextAdoptedHosts = await revalidateRetainedStartupHosts(
+            registry, nextAdoptedHosts, retainedRecoveryHostKeys(), orchestratorSeats, onReplacement,
+          );
+          rememberStructuredStartupRetry(registry, nextAdoptedHosts, orchestratorRecoveries);
+          requireReplacementAdopted();
+          assertAdoptedHostsAreClaimed(nextAdoptedHosts, item => {
+            if (dependencies.hostClaimed) return dependencies.hostClaimed(item.key);
+            const entry = registry.hostEntry(item.key);
+            return !!entry && hasCurrentRegistration(entry, item.host);
+          });
         }
-        for (const item of nextAdoptedHosts) {
-          if (!startupHostInScope(registry, sessionKeyId(item.key))) continue;
-          assertActive();
-          await publishStructuredDeliveryHost(publicationItem(item), undefined, () => ownsStartupPublication(item));
-        }
-      } else {
-        await completeStructuredDeliveryQueueStartup(nextAdoptedHosts.map(publicationItem), reportProgress, assertActive, contestedConversations,
-          { registry, snapshot: publicationSnapshot, ownsHost: ownsStartupPublication, work, deferUnselected: authorityUnavailable || pipelineEvidence.deferUnselected });
+        if (finish) finish.phase = "continuations";
       }
+      if (client && (!finish || finish.phase === "continuations")) {
+        await reportProgress("recovering orchestrator deliveries");
+        /* Re-read: identity, a seat rotation or a message admitted while this
+           pass adopted can each discharge an obligation it adopted for. The
+           runtime's receipts are read again too — adoption can take tens of
+           seconds, and a send it admitted in that time is not in `signals`. A
+           pass with nothing owed skips that snapshot. */
+        const eligibleInterruption = (obligation: InterruptionObligation) =>
+          interruptionObligationUnresolved(obligation)
+            && interruptedHostKeys.has(obligation.hostKey)
+            && !deferredHostKeys.has(obligation.hostKey)
+            /* A held row's proposal waits for its evidence, even where pending
+               work took the row after the re-probe's cap. */
+            && !heldHostKeys.has(obligation.hostKey);
+        const unresolvedAfterAdoption = (await readInterruptions()).filter(eligibleInterruption);
+        if (checkpoint && unresolvedAfterAdoption.length > 0) checkpoint.continuationSessions ??= { sessions: new Map() };
+        const latestMessages = unresolvedAfterAdoption.length === 0 ? new Map()
+          : await readStartupContinuationMessages(registry, client,
+            [...new Set(unresolvedAfterAdoption.map(item => item.conversationId))],
+            checkpoint?.continuationSessions ?? { sessions: new Map() },
+          );
+        const readIds = new Set(unresolvedAfterAdoption.map(row => row.id));
+        const owedInterruptions = unresolvedAfterAdoption.length === 0 ? [] : await admitInterruptions(store => dischargeInterruptionObligations(
+          registry, store, store.list().filter(row => readIds.has(row.id) && eligibleInterruption(row)),
+          orchestratorSeats(), latestMessages, pipelineEvidence.settled,
+        ));
+        const readyInterruptions = owedInterruptions.filter(obligation => {
+          if (obligation.state !== "owed") return true;
+          const snapshot = typeof registry.livenessConversationSnapshot === "function"
+            ? registry.livenessConversationSnapshot(obligation.conversationId) : startupSnapshot(registry);
+          if (!newerInterruptionMessages(registry, obligation, snapshot, latestMessages).some(message => message.pending)) return true;
+          waitingContinuationHostKeys.add(obligation.hostKey);
+          return false;
+        });
+        const continuationFailures = await deliverInterruptionContinuations(
+          registry, client, admitInterruptions, readyInterruptions, finalHostKeys, checkout.captured, assertActive,
+        );
+        await reportProgress("recovering interrupted deliveries");
+        const codexContinuationFailures = await enqueueInterruptedCodexContinuations(
+          registry,
+          client,
+          finalCodexHosts,
+          interruptedCodex,
+          existingCodexContinuations,
+          signals.pendingCodexContinuationConversationIds,
+        );
+        await reportProgress("kicking recovered deliveries");
+        await kickStructuredDeliveryQueue();
+        if (checkoutKeys.size) {
+          const unresolved = await settleInterruptions(row => checkoutKeys.has(row.hostKey) && interruptionObligationUnresolved(row));
+          for (const row of unresolved) waitingContinuationHostKeys.add(row.hostKey);
+        }
+        /* The pass retries until every owed continuation is admitted; each retry
+           replays the same key, so a slow admission never becomes a second one. */
+        if (continuationFailures.length > 0) {
+          throw new RuntimeHostUnavailableError(
+            `interrupted turn continuation admission failed: ${continuationFailures.join("; ")}`,
+          );
+        }
+        if (codexContinuationFailures.length > 0) {
+          throw new RuntimeHostUnavailableError(
+            `interrupted Codex continuation admission failed: ${codexContinuationFailures.join("; ")}`,
+          );
+        }
+        if (finish) finish.phase = "spawns";
+      }
+      /* A pending launch receipt reserved for a fenced pipeline conversation is
+         provisioning for that pipeline: replaying it would seat a writer beside
+         the survivor, and settling it would move the attempt's evidence. Recovery
+         is the one place that does either, so while such a receipt exists the
+         whole of it waits for the re-probe; without one it runs now, so an
+         unrelated lane's queued or superseded launch is reconciled by this boot
+         whatever another pipeline's survivor is doing. */
+      const pendingReceipts = typeof registry.openSpawnReceipts === "function" ? registry.openSpawnReceipts()
+        : registryOpenSpawnReceipts(await preparedStartupSnapshot(registry));
+      pipelineEvidence = await readBulkEvidence("recovering pending spawns");
+      const fencedReceipts = fencedPendingSpawnReceipts(registry, pipelineEvidence.deferred,
+        pendingReceipts);
+      if (client && finish?.phase !== "cleanup" && fencedReceipts.length === 0 && !rowRetry) {
+        await reportProgress("recovering pending spawns");
+        await withViewerOperation("runtime.spawn-recovery", () => recoverPendingStructuredSpawns(registry, client, {
+          assertActive, signal: dependencies.signal,
+          reportProgress: async recovery => {
+            if (!resumeDeferred) markStructuredHostStartupProgress({ phase: "recovering pending spawns", completedHosts, totalHosts, recovery });
+            await startupTurn();
+            assertActive();
+          },
+        }));
+      }
+      if (finish) finish.phase = "cleanup";
+      assertActive();
+      const retryEntryKeys = new Map(retryEntries.map(entry => [sessionKeyId(entry.key), entry.key] as const));
+      for (const entry of await startupStructuredHostEntries(publicationSnapshot, assertActive)) {
+        const key = sessionKeyId(entry.key);
+        if (!retryEntryKeys.has(key) && inSelection(key)) {
+          retryEntryKeys.set(key, entry.key);
+          retryEntries.push(entry);
+        }
+      }
+      for (const key of new Set([...heldHostKeys, ...failures.keys()])) {
+        const entry = publicationSnapshot.entries[key] ?? initialSnapshot.entries[key];
+        if (entry) retryEntryKeys.set(key, entry.key);
+      }
+      const heldEntries: RegistryFile["entries"] = {};
+      await forEachStartupBatch(retryEntryKeys, async ([key, identity]) => {
+        const entry = startupHostSnapshot(registry, identity).entries[key];
+        if (entry) heldEntries[key] = entry;
+      }, assertActive);
+      const held = new Map([...heldHostKeys].flatMap((key) => {
+        const stamp = stamps.get(key);
+        const entry = heldEntries[key];
+        return stamp && entry && !finalHostKeys.has(key)
+          ? [[key, { ...stamp, value: currentRestartCutStamp(stamp, entry) }] as const]
+          : [];
+      }));
+      const retryHostKeys = new Set([...waitingContinuationHostKeys, ...movingHosts]);
+      const failedRows = [...failures.keys()].filter(key => {
+        const entry = heldEntries[key];
+        return entry?.key.engine === "codex" && !codexBootAdoptionRetired(entry);
+      });
+      const blockedRows = new Set([...contestedHostKeys, ...failedRows, ...(rowRetry ? [...deferredHostKeys, ...held.keys(), ...waitingContinuationHostKeys] : [])]);
+      const schedule = scheduleOutsidePass(dependencies);
+      for (const entry of retryEntries) {
+        const key = sessionKeyId(entry.key);
+        const retired = codexBootAdoptionRetired(heldEntries[key] ?? entry);
+        if (blockedRows.has(key) && !retired) {
+          await rowRetries.failed(key, failures.get(key) ?? "incumbent-owned", Date.now(), assertActive);
+        } else if ((!delayedRows.has(key) && rowRetries.get(key))
+          || retired) {
+          try {
+            await startupRowNotice(entry, null, assertActive);
+            await rowRetries.clear(key, assertActive);
+          } catch {
+            await rowRetries.failed(key, rowRetries.get(key)?.reason ?? "missing-rollout", Date.now(), assertActive, true);
+            console.error("[structured hosts] quarantine card resolution deferred", { key });
+          }
+        }
+        const row = rowRetries.get(key);
+        if (!row) continue;
+        if (row.quarantined && !row.resolved && row.noticePending !== false) {
+          try {
+            await startupRowNotice(entry, row, assertActive, orphanedHostNoticeContext(startupHostSnapshot(registry, entry.key), key));
+            await rowRetries.notified(row, assertActive);
+          } catch { console.error("[structured hosts] quarantine card publication deferred", { key }); }
+        }
+        const retry = new StartupRowRetryJob(registry, entry,
+          { signal: dependencies.signal, assertActive: dependencies.assertActive }, retryDependencies, schedule);
+        rowRetries.schedule(key, schedule, retry.run);
+      }
+      /* An orphan this pass neither adopted nor quarantined would otherwise sit
+         unreachable with no card at all: the eligibility filter passes over an
+         idle one, and the Claude adopter leaves lost stdio alone. */
+      const adoptedKeys = new Set(nextAdoptedHosts.map(item => sessionKeyId(item.key)));
+      try {
+        const incumbentOwned = await surfaceOrphanedHosts({
+          registry, rows: retryEntries,
+          adopted: new Set([...adoptedKeys, ...retryEntries.filter(entry => {
+            const current = registry.hostEntry(entry.key);
+            return current && hasCurrentRegistration(current);
+          }).map(entry => sessionKeyId(entry.key))]),
+          retry: key => rowRetries.get(key), sweepAbsent: !rowRetry && resumeDeferred === null, assertActive,
+        });
+        /* A row with a startup retry is looked at again by its own scoped pass,
+           whose scan raises the alarm; only the others need a follow-up. */
+        scheduleOrphanFollowUp(dependencies, registry, incumbentOwned.filter(key => !rowRetries.get(sessionKeyId(key))), 0);
+      } catch (error) {
+        assertActive();
+        console.error("[structured hosts] orphaned host scan deferred", error);
+      }
+      // Publication, health and recovery all await. Re-read designation after
+      // the final await so a seat changed during those phases leaves no adapter.
       nextAdoptedHosts = await revalidateRetainedStartupHosts(
         registry, nextAdoptedHosts, retainedRecoveryHostKeys(), orchestratorSeats, onReplacement,
       );
+      adoptedHosts = unreleasedStartupHosts(nextAdoptedHosts);
       rememberStructuredStartupRetry(registry, nextAdoptedHosts, orchestratorRecoveries);
-      requireReplacementAdopted();
-      assertAdoptedHostsAreClaimed(nextAdoptedHosts, item => {
-        if (dependencies.hostClaimed) return dependencies.hostClaimed(item.key);
-        const entry = registry.hostEntry(item.key);
-        return !!entry && hasCurrentRegistration(entry, item.host);
-      });
-    }
-    const waitingContinuationHostKeys = new Set(checkout.waiting);
-    if (client) {
-      await reportProgress("recovering orchestrator deliveries");
-      /* Re-read: identity, a seat rotation or a message admitted while this
-         pass adopted can each discharge an obligation it adopted for. The
-         runtime's receipts are read again too — adoption can take tens of
-         seconds, and a send it admitted in that time is not in `signals`. A
-         pass with nothing owed skips that snapshot. */
-      const eligibleInterruption = (obligation: InterruptionObligation) =>
-        interruptionObligationUnresolved(obligation)
-          && interruptedHostKeys.has(obligation.hostKey)
-          && !deferredHostKeys.has(obligation.hostKey)
-          /* A held row's proposal waits for its evidence, even where pending
-             work took the row after the re-probe's cap. */
-          && !heldHostKeys.has(obligation.hostKey);
-      const unresolvedAfterAdoption = (await readInterruptions()).filter(eligibleInterruption);
-      if (checkpoint && unresolvedAfterAdoption.length > 0) checkpoint.continuationSessions ??= { sessions: new Map() };
-      const latestMessages = unresolvedAfterAdoption.length === 0 ? new Map()
-        : await readStartupContinuationMessages(registry, client,
-          [...new Set(unresolvedAfterAdoption.map(item => item.conversationId))],
-          checkpoint?.continuationSessions ?? { sessions: new Map() },
-        );
-      const readIds = new Set(unresolvedAfterAdoption.map(row => row.id));
-      const owedInterruptions = unresolvedAfterAdoption.length === 0 ? [] : await admitInterruptions(store => dischargeInterruptionObligations(
-        registry, store, store.list().filter(row => readIds.has(row.id) && eligibleInterruption(row)),
-        orchestratorSeats(), latestMessages, pipelineEvidence.settled,
-      ));
-      const readyInterruptions = owedInterruptions.filter(obligation => {
-        if (obligation.state !== "owed") return true;
-        const snapshot = typeof registry.livenessConversationSnapshot === "function"
-          ? registry.livenessConversationSnapshot(obligation.conversationId) : startupSnapshot(registry);
-        if (!newerInterruptionMessages(registry, obligation, snapshot, latestMessages).some(message => message.pending)) return true;
-        waitingContinuationHostKeys.add(obligation.hostKey);
-        return false;
-      });
-      const continuationFailures = await deliverInterruptionContinuations(
-        registry, client, admitInterruptions, readyInterruptions, finalHostKeys, checkout.captured, assertActive,
-      );
-      await reportProgress("recovering interrupted deliveries");
-      const codexContinuationFailures = await enqueueInterruptedCodexContinuations(
-        registry,
-        client,
-        finalCodexHosts,
-        interruptedCodex,
-        existingCodexContinuations,
-        signals.pendingCodexContinuationConversationIds,
-      );
-      await reportProgress("kicking recovered deliveries");
-      await kickStructuredDeliveryQueue();
-      if (checkoutKeys.size) {
-        const unresolved = await settleInterruptions(row => checkoutKeys.has(row.hostKey) && interruptionObligationUnresolved(row));
-        for (const row of unresolved) waitingContinuationHostKeys.add(row.hostKey);
-      }
-      /* The pass retries until every owed continuation is admitted; each retry
-         replays the same key, so a slow admission never becomes a second one. */
-      if (continuationFailures.length > 0) {
-        throw new RuntimeHostUnavailableError(
-          `interrupted turn continuation admission failed: ${continuationFailures.join("; ")}`,
-        );
-      }
-      if (codexContinuationFailures.length > 0) {
-        throw new RuntimeHostUnavailableError(
-          `interrupted Codex continuation admission failed: ${codexContinuationFailures.join("; ")}`,
-        );
-      }
-    }
-    /* A pending launch receipt reserved for a fenced pipeline conversation is
-       provisioning for that pipeline: replaying it would seat a writer beside
-       the survivor, and settling it would move the attempt's evidence. Recovery
-       is the one place that does either, so while such a receipt exists the
-       whole of it waits for the re-probe; without one it runs now, so an
-       unrelated lane's queued or superseded launch is reconciled by this boot
-       whatever another pipeline's survivor is doing. */
-    const pendingReceipts = typeof registry.openSpawnReceipts === "function" ? registry.openSpawnReceipts()
-      : registryOpenSpawnReceipts(await preparedStartupSnapshot(registry));
-    pipelineEvidence = await readBulkEvidence("recovering pending spawns");
-    const fencedReceipts = fencedPendingSpawnReceipts(registry, pipelineEvidence.deferred,
-      pendingReceipts);
-    if (client && fencedReceipts.length === 0 && !rowRetry) {
-      await reportProgress("recovering pending spawns");
-      await withViewerOperation("runtime.spawn-recovery", () => recoverPendingStructuredSpawns(registry, client, {
-        assertActive, signal: dependencies.signal,
-        reportProgress: async recovery => {
-          if (!resumeDeferred) markStructuredHostStartupProgress({ phase: "recovering pending spawns", completedHosts, totalHosts, recovery });
-          await startupTurn();
-          assertActive();
-        },
-      }));
-    }
-    assertActive();
-    const retryEntryKeys = new Map(retryEntries.map(entry => [sessionKeyId(entry.key), entry.key] as const));
-    for (const entry of await startupStructuredHostEntries(publicationSnapshot, assertActive)) {
-      const key = sessionKeyId(entry.key);
-      if (!retryEntryKeys.has(key) && inSelection(key)) {
-        retryEntryKeys.set(key, entry.key);
-        retryEntries.push(entry);
-      }
-    }
-    for (const key of new Set([...heldHostKeys, ...failures.keys()])) {
-      const entry = publicationSnapshot.entries[key] ?? initialSnapshot.entries[key];
-      if (entry) retryEntryKeys.set(key, entry.key);
-    }
-    const heldEntries: RegistryFile["entries"] = {};
-    await forEachStartupBatch(retryEntryKeys, async ([key, identity]) => {
-      const entry = startupHostSnapshot(registry, identity).entries[key];
-      if (entry) heldEntries[key] = entry;
-    }, assertActive);
-    const held = new Map([...heldHostKeys].flatMap((key) => {
-      const stamp = stamps.get(key);
-      const entry = heldEntries[key];
-      return stamp && entry && !finalHostKeys.has(key)
-        ? [[key, { ...stamp, value: currentRestartCutStamp(stamp, entry) }] as const]
-        : [];
-    }));
-    const retryHostKeys = new Set([...waitingContinuationHostKeys, ...movingHosts]);
-    const failedRows = [...failures.keys()].filter(key => {
-      const entry = heldEntries[key];
-      return entry?.key.engine === "codex" && !codexBootAdoptionRetired(entry);
-    });
-    const blockedRows = new Set([...contestedHostKeys, ...failedRows, ...(rowRetry ? [...deferredHostKeys, ...held.keys(), ...waitingContinuationHostKeys] : [])]);
-    const schedule = scheduleOutsidePass(dependencies);
-    for (const entry of retryEntries) {
-      const key = sessionKeyId(entry.key);
-      const retired = codexBootAdoptionRetired(heldEntries[key] ?? entry);
-      if (blockedRows.has(key) && !retired) {
-        await rowRetries.failed(key, failures.get(key) ?? "incumbent-owned", Date.now(), assertActive);
-      } else if ((!delayedRows.has(key) && rowRetries.get(key))
-        || retired) {
-        try {
-          await startupRowNotice(entry, null, assertActive);
-          await rowRetries.clear(key, assertActive);
-        } catch {
-          await rowRetries.failed(key, rowRetries.get(key)?.reason ?? "missing-rollout", Date.now(), assertActive, true);
-          console.error("[structured hosts] quarantine card resolution deferred", { key });
-        }
-      }
-      const row = rowRetries.get(key);
-      if (!row) continue;
-      if (row.quarantined && !row.resolved && row.noticePending !== false) {
-        try {
-          await startupRowNotice(entry, row, assertActive, orphanedHostNoticeContext(startupHostSnapshot(registry, entry.key), key));
-          await rowRetries.notified(row, assertActive);
-        } catch { console.error("[structured hosts] quarantine card publication deferred", { key }); }
-      }
-      const retry = new StartupRowRetryJob(registry, entry,
-        { signal: dependencies.signal, assertActive: dependencies.assertActive }, retryDependencies, schedule);
-      rowRetries.schedule(key, schedule, retry.run);
-    }
-    /* An orphan this pass neither adopted nor quarantined would otherwise sit
-       unreachable with no card at all: the eligibility filter passes over an
-       idle one, and the Claude adopter leaves lost stdio alone. */
-    const adoptedKeys = new Set(nextAdoptedHosts.map(item => sessionKeyId(item.key)));
-    try {
-      const incumbentOwned = await surfaceOrphanedHosts({
-        registry, rows: retryEntries,
-        adopted: new Set([...adoptedKeys, ...retryEntries.filter(entry => {
-          const current = registry.hostEntry(entry.key);
-          return current && hasCurrentRegistration(current);
-        }).map(entry => sessionKeyId(entry.key))]),
-        retry: key => rowRetries.get(key), sweepAbsent: !rowRetry && resumeDeferred === null, assertActive,
-      });
-      /* A row with a startup retry is looked at again by its own scoped pass,
-         whose scan raises the alarm; only the others need a follow-up. */
-      scheduleOrphanFollowUp(dependencies, registry, incumbentOwned.filter(key => !rowRetries.get(sessionKeyId(key))), 0);
-    } catch (error) {
       assertActive();
-      console.error("[structured hosts] orphaned host scan deferred", error);
-    }
-    // Publication, health and recovery all await. Re-read designation after
-    // the final await so a seat changed during those phases leaves no adapter.
-    nextAdoptedHosts = await revalidateRetainedStartupHosts(
-      registry, nextAdoptedHosts, retainedRecoveryHostKeys(), orchestratorSeats, onReplacement,
-    );
-    adoptedHosts = unreleasedStartupHosts(nextAdoptedHosts);
-    rememberStructuredStartupRetry(registry, nextAdoptedHosts, orchestratorRecoveries);
-    assertActive();
-    requireReplacementAdopted(true);
-    if (rowRetry) {
+      requireReplacementAdopted(true);
+      if (rowRetry) {
+        if (deferredHostKeys.size > 0 || fencedReceipts.length > 0 || held.size > 0 || retryHostKeys.size > 0) {
+          rememberDeferredStructuredStartup(
+            dependencies, registry, [...deferredHostKeys], pipelineEvidence.deferred, fencedReceipts.length, held, admitHeldPendingWork, retryHostKeys, true,
+          );
+        }
+        return adoptedHosts;
+      }
       if (deferredHostKeys.size > 0 || fencedReceipts.length > 0 || held.size > 0 || retryHostKeys.size > 0) {
+        /* The rows are retained exactly as a retry would retain them: the next
+           pass continues through the hosts this one published. The pass itself
+           completes — throwing here made the boot's retry loop rerun the whole
+           adoption every second for as long as one stray process lived, kept the
+           startup axis failed and never reached pending-spawn recovery. */
+        retryAdoptedHosts = unreleasedStartupHosts(nextAdoptedHosts);
+        retryOrchestratorRecoveries = [...orchestratorRecoveries];
         rememberDeferredStructuredStartup(
-          dependencies, registry, [...deferredHostKeys], pipelineEvidence.deferred, fencedReceipts.length, held, admitHeldPendingWork, retryHostKeys, true,
+          dependencies, registry, [...deferredHostKeys], pipelineEvidence.deferred, fencedReceipts.length, held, admitHeldPendingWork, retryHostKeys,
         );
+        return adoptedHosts;
+      }
+      setRestartCutHeldRows([]);
+      retryAdoptedHosts = [];
+      retryOrchestratorRecoveries = [];
+      if (deferredStartup) {
+        console.error("[structured hosts] deferred rows admitted", { hosts: deferredStartup.hostKeys });
+        deferredStartup = null;
       }
       return adoptedHosts;
-    }
-    if (deferredHostKeys.size > 0 || fencedReceipts.length > 0 || held.size > 0 || retryHostKeys.size > 0) {
-      /* The rows are retained exactly as a retry would retain them: the next
-         pass continues through the hosts this one published. The pass itself
-         completes — throwing here made the boot's retry loop rerun the whole
-         adoption every second for as long as one stray process lived, kept the
-         startup axis failed and never reached pending-spawn recovery. */
-      retryAdoptedHosts = unreleasedStartupHosts(nextAdoptedHosts);
-      retryOrchestratorRecoveries = [...orchestratorRecoveries];
-      rememberDeferredStructuredStartup(
-        dependencies, registry, [...deferredHostKeys], pipelineEvidence.deferred, fencedReceipts.length, held, admitHeldPendingWork, retryHostKeys,
-      );
-      return adoptedHosts;
-    }
-    setRestartCutHeldRows([]);
-    retryAdoptedHosts = [];
-    retryOrchestratorRecoveries = [];
-    if (deferredStartup) {
-      console.error("[structured hosts] deferred rows admitted", { hosts: deferredStartup.hostKeys });
-      deferredStartup = null;
-    }
-    return adoptedHosts;
+    };
+    return finalize();
   }
 }
 
