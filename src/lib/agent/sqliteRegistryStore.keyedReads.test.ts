@@ -22,6 +22,7 @@ function fixture() {
     ["first", "second", "third"].map(launchId => [launchId, {
       launchId, conversationId: `conversation_${launchId}`, engine: "codex", cwd: "/registry-fixture",
       createdAt: "2026-10-01T00:00:00.000Z", state: "starting", error: null,
+      proactiveTaskIds: ["initial"],
       pathCorrelation: { cwd: "/registry-fixture", startedAt: "2026-10-01T00:00:00.000Z" },
       launchProfile: emptyLaunchProfile({ cwd: "/registry-fixture", title: "Exercise keyed registry reads", mcpServers: ["viewer"] }),
     }]),
@@ -51,7 +52,7 @@ for (const cached of [false, true]) {
       let rows: ReturnType<typeof read>;
       try {
         rows = read();
-        expect(clones).toHaveBeenCalledTimes(cached ? (enumerate ? 3 : 1) : 0);
+        expect(clones).not.toHaveBeenCalled();
       } finally { clones.mockRestore(); }
       expect(JSON.stringify(rows)).toBe(expected);
       for (const row of rows) row.pathCorrelation!.cwd = "/caller-mutation";
@@ -71,6 +72,159 @@ for (const cached of [false, true]) {
     expect(store.read(file => file.receipts.first!.error, options)).toBe("committed");
   });
 }
+
+test("keyed, enumerated and descriptor reads share one draft, even across a rollback", () => {
+  const { store, initial } = fixture();
+  const revision = store.revision();
+  const retained = store.read(file => file.receipts.first!);
+  expect(() => store.mutate(file => {
+    const row = file.receipts.first!;
+    const correlation = row.pathCorrelation!;
+    const tasks = row.proactiveTaskIds!;
+    correlation.cwd = "/discarded";
+    tasks.push("discarded");
+    expect(Object.values(file.receipts).find(r => r.launchId === "first")).toBe(row);
+    expect(Object.getOwnPropertyDescriptor(file.receipts, "first")!.value).toBe(row);
+    expect(Object.getOwnPropertyDescriptor(row, "pathCorrelation")!.value).toBe(correlation);
+    expect(row.proactiveTaskIds).toEqual(["initial", "discarded"]);
+    expect(store.read(inner => inner.receipts.first)).toEqual(initial.receipts.first);
+    throw new Error("discard draft");
+  }, false)).toThrow("discard draft");
+  expect(store.revision()).toBe(revision);
+  expect(store.read(file => file.receipts.first)).toEqual(initial.receipts.first);
+  expect(retained).toEqual(initial.receipts.first);
+});
+
+test("nested changes persist once, retain their JSON order and leave earlier readers alone", () => {
+  const { store, initial } = fixture();
+  const retained = store.read(file => file.receipts.first!);
+  const revision = store.revision();
+  const db = new Database(store.filename, { readonly: true });
+  try {
+    const cursor = db.query<{ seq: number }, []>("SELECT MAX(seq) AS seq FROM registry_changes").get()!.seq;
+    const mutation = store.mutate(file => {
+      const row = file.receipts.first!;
+      const tasks = row.proactiveTaskIds!;
+      const descriptor = Object.getOwnPropertyDescriptor(row, "pathCorrelation")!;
+      descriptor.value.cwd = "/changed";
+      tasks.push("added");
+      expect(tasks).toBe(row.proactiveTaskIds!);
+      expect(Object.keys(tasks)).toEqual(["0", "1"]);
+      expect(tasks.length).toBe(2);
+      expect(Object.values(file.receipts).find(r => r.launchId === "first")).toBe(row);
+      return row;
+    }, false);
+    expect(mutation.revision).toBe(revision + 1);
+    const expected = structuredClone(initial.receipts.first!);
+    expected.pathCorrelation!.cwd = "/changed";
+    expected.proactiveTaskIds!.push("added");
+    expect(db.query<{ value_json: string }, []>(
+      "SELECT value_json FROM registry_rows WHERE collection='receipts' AND row_key='first'",
+    ).get()!.value_json).toBe(JSON.stringify(expected));
+    expect(db.query("SELECT row_key FROM registry_changes WHERE collection='receipts' AND seq>?").all(cursor))
+      .toEqual([{ row_key: "first" }]);
+    expect(retained).toEqual(initial.receipts.first);
+    mutation.result.proactiveTaskIds!.pop();
+    expect(store.read(file => file.receipts.first)).toEqual(expected);
+    store.mutate(file => {
+      const row = file.receipts.first!;
+      Object.defineProperty(row.pathCorrelation!, "cwd", { value: "/later" });
+      delete row.proactiveTaskIds;
+    }, false);
+    expect(mutation.result.pathCorrelation!.cwd).toBe("/changed");
+    expect(store.read(file => file.receipts.first!.pathCorrelation!.cwd)).toBe("/later");
+    expect(store.read(file => file.receipts.first!.proactiveTaskIds)).toBeUndefined();
+  } finally { db.close(); }
+});
+
+test("a row retained verbatim by normalization is isolated through its collection descriptor", () => {
+  const { store } = fixture();
+  const at = "2026-10-01T00:00:00.000Z";
+  store.mutate(file => {
+    file.migrationIntents.intent = { id: "intent", engine: "codex", targetId: "target", origin: "manual",
+      revision: 1, state: "draining", createdAt: at, updatedAt: at, requestIds: ["first"], evidence: null, stoppedAt: null };
+  }, false);
+  const old = store.read(file => file.migrationIntents.intent!);
+  const before = store.revision();
+  const clones = spyOn(globalThis, "structuredClone");
+  try {
+    store.mutate(file => {
+      expect(file.migrationIntents.intent!.requestIds[0]).toBe("first");
+    }, false);
+    expect(clones).not.toHaveBeenCalled();
+  } finally { clones.mockRestore(); }
+  expect(store.revision()).toBe(before);
+  store.mutate(file => {
+    const row = Object.getOwnPropertyDescriptor(file.migrationIntents, "intent")!.value as typeof old;
+    const ids = row.requestIds;
+    row.revision++;
+    ids.push("second");
+    expect(row.requestIds).toBe(ids);
+    expect(store.read(inner => inner.migrationIntents.intent!.revision)).toBe(1);
+  }, false);
+  expect(store.read(file => file.migrationIntents.intent)).toEqual({ ...old, revision: 2, requestIds: ["first", "second"] });
+  expect(old.revision).toBe(1);
+  expect(old.requestIds).toEqual(["first"]);
+});
+
+test("a rejected replacement keeps the loaded row isolated and its pending changes intact", () => {
+  const { store, initial } = fixture();
+  const invalid = Object.defineProperty(structuredClone(initial.receipts.first!), "error", {
+    enumerable: true, get() { throw new Error("unreadable field"); },
+  });
+  store.mutate(file => {
+    const row = file.receipts.first!;
+    row.error = "pending";
+    expect(() => { file.receipts.first = invalid; }).toThrow("unreadable field");
+    expect(() => Object.defineProperty(file.receipts, "first", { value: invalid })).toThrow("unreadable field");
+    expect(file.receipts.first).toBe(row);
+    file.receipts.first!.pathCorrelation!.cwd = "/changed";
+    expect(store.read(inner => inner.receipts.first)).toEqual(initial.receipts.first);
+  }, false);
+  expect(store.read(file => file.receipts.first!.error)).toBe("pending");
+});
+
+test("a replacement and its children remain the writer's own objects", () => {
+  const { store, initial } = fixture();
+  const replacement = structuredClone(initial.receipts.first!);
+  const added = ["added"];
+  store.mutate(file => {
+    file.receipts.first = replacement;
+    file.receipts.first.pathCorrelation!.cwd = "/replacement";
+    expect(replacement.pathCorrelation!.cwd).toBe("/replacement");
+    const second = file.receipts.second!;
+    const detached = second.proactiveTaskIds!;
+    second.proactiveTaskIds = added;
+    second.proactiveTaskIds.push("pushed");
+    detached.push("discarded");
+    expect(added).toEqual(["added", "pushed"]);
+    expect(second.proactiveTaskIds).toEqual(added);
+  }, false);
+  expect(store.read(file => file.receipts.first)).toEqual(replacement);
+  expect(store.read(file => file.receipts.second!.proactiveTaskIds)).toEqual(added);
+});
+
+test("synthesized owners stay separate from the held delivery and survive enumeration", () => {
+  const { store } = fixture();
+  const initial = normalizeRegistry({ version: 2, entries: {}, receipts: {}, heldDeliveries: {
+    delivery: { id: "delivery", conversationId: "conversation_fixture", state: "held",
+      createdAt: "2026-10-01T00:00:00.000Z", text: "pending", requestDigest: "fixture",
+      command: { operationId: "operation", kind: "send", policy: "queue" } },
+  } });
+  store.mutate(file => { file.heldDeliveries.delivery = initial.heldDeliveries.delivery!; }, false);
+  const owner = store.read(file => file.deliveryOperationOwners.operation!);
+  owner.command.policy = "interrupt-active";
+  store.mutate(file => {
+    const draft = file.deliveryOperationOwners.operation!;
+    expect(draft.command.policy).toBe("queue");
+    draft.command.policy = "context-or-queue";
+    expect(Object.values(file.deliveryOperationOwners)).toEqual([draft]);
+    expect(file.heldDeliveries.delivery!.command.policy).toBe("queue");
+  }, false);
+  expect(owner.command.policy).toBe("interrupt-active");
+  expect(store.read(file => file.deliveryOperationOwners.operation!.command.policy)).toBe("context-or-queue");
+  expect(store.read(file => file.heldDeliveries.delivery!.command.policy)).toBe("queue");
+});
 
 test("the newest change outside a set of collections skips them and the revision, and counts what was trimmed unseen", () => {
   const { store } = fixture();

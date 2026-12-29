@@ -2123,32 +2123,91 @@ function writableDescriptor(descriptor: PropertyDescriptor): PropertyDescriptor 
   return "value" in descriptor ? { ...descriptor, value: writableJson(descriptor.value) } : descriptor;
 }
 
-function trackMutableJson<T>(
-  value: T,
-  markDirty: () => void,
-  seen: WeakMap<object, object>,
-): T {
-  if (value === null || typeof value !== "object") return value;
-  const object = value as object;
-  const cached = seen.get(object);
-  if (cached) return cached as T;
-  const proxy = new Proxy(object, {
-    get: (target, property, receiver) => trackMutableJson(Reflect.get(target, property, receiver), markDirty, seen),
-    set: (target, property, next) => {
-      markDirty();
-      return Reflect.set(target, property, writableJson(next));
-    },
-    deleteProperty: (target, property) => {
-      markDirty();
-      return Reflect.deleteProperty(target, property);
-    },
-    defineProperty: (target, property, descriptor) => {
-      markDirty();
-      return Reflect.defineProperty(target, property, writableDescriptor(descriptor));
-    },
-  });
-  seen.set(object, proxy);
-  return proxy as T;
+/** A cached parse can survive this transaction and can be frozen. Each
+ * object or array gets an empty proxy target of the same kind. Read from
+ * the original until the first write to that node, even through a descriptor. */
+class RowDraft implements ProxyHandler<object> {
+  readonly proxy: object;
+
+  private constructor(
+    private current: object,
+    private readonly markDirty: () => void,
+    private readonly seen: WeakMap<object, RowDraft>,
+    shared: boolean,
+  ) {
+    const target = shared ? (Array.isArray(current) ? [] : {}) : current;
+    this.proxy = new Proxy(target, this);
+    seen.set(current, this);
+    seen.set(this.proxy, this);
+  }
+
+  static track(value: object, markDirty: () => void, seen: WeakMap<object, RowDraft>, shared: boolean): object {
+    return (seen.get(value) ?? new RowDraft(value, markDirty, seen, shared)).proxy;
+  }
+
+  // Serializing through the traps would create drafts and descriptors for
+  // every untouched descendant. Resolve just the nodes already visited,
+  // whether the parent still holds the original child or its proxy.
+  static stringify(value: unknown, seen?: WeakMap<object, RowDraft>): string {
+    if (!seen) return JSON.stringify(value);
+    return JSON.stringify(value, (_, child) =>
+      child && typeof child === "object" ? seen.get(child)?.current ?? child : child);
+  }
+
+  private child(target: object, value: unknown) {
+    return value && typeof value === "object"
+      ? RowDraft.track(value, this.markDirty, this.seen, this.current !== target)
+      : value;
+  }
+
+  private write(target: object) {
+    if (this.current !== target) {
+      // Retain the same drafts for children already handed out. New values
+      // assigned after this point belong to the writer and need no copy.
+      for (const key of Object.keys(this.current)) {
+        const value = this.child(target, Reflect.get(this.current, key));
+        Reflect.defineProperty(target, key, { value, configurable: true, enumerable: true, writable: true });
+      }
+      this.current = target;
+    }
+    this.markDirty();
+  }
+
+  get(target: object, property: PropertyKey, receiver: unknown) {
+    return this.child(target, Reflect.get(this.current, property, receiver));
+  }
+
+  has(_: object, property: PropertyKey) { return Reflect.has(this.current, property); }
+  ownKeys() { return Reflect.ownKeys(this.current); }
+
+  getOwnPropertyDescriptor(target: object, property: PropertyKey) {
+    const descriptor = Reflect.getOwnPropertyDescriptor(this.current, property);
+    if (!descriptor || !("value" in descriptor)) return descriptor;
+    if (this.current !== target) {
+      descriptor.writable = true;
+      descriptor.configurable = !(Array.isArray(target) && property === "length");
+    }
+    descriptor.value = this.child(target, descriptor.value);
+    return descriptor;
+  }
+
+  set(target: object, property: PropertyKey, next: unknown) {
+    this.write(target);
+    return Reflect.set(target, property, writableJson(next));
+  }
+
+  deleteProperty(target: object, property: PropertyKey) {
+    this.write(target);
+    return Reflect.deleteProperty(target, property);
+  }
+
+  defineProperty(target: object, property: PropertyKey, descriptor: PropertyDescriptor) {
+    this.write(target);
+    return Reflect.defineProperty(target, property, writableDescriptor(descriptor));
+  }
+
+  preventExtensions(target: object) { this.write(target); return Reflect.preventExtensions(target); }
+  setPrototypeOf(target: object, prototype: object | null) { this.write(target); return Reflect.setPrototypeOf(target, prototype); }
 }
 
 export interface RegistrySnapshotPreparationOptions {
@@ -8203,6 +8262,7 @@ export class SqliteAgentRegistryStore {
     const loadedCollections = new Map<RowCollection, RegistryFile[RowCollection]>();
     const baselineCollections = new Map<RowCollection, Map<string, string | null>>();
     const dirtyRows = new Map<RowCollection, Set<string>>();
+    const drafts = new Map<RowCollection, Map<string, WeakMap<object, RowDraft>>>();
     const reorderedCollections = new Set<RowCollection>();
     /* Nothing this transaction wrote yet: the file is exactly the stored
        revision, so the decision over it is the one recorded for that revision. */
@@ -8488,33 +8548,6 @@ export class SqliteAgentRegistryStore {
           input[collection] = storedValue;
           if (collection === "deliveryOperationOwners") input.heldDeliveries = file.heldDeliveries;
           value = this.normalizePartial(input)[collection] as typeof value;
-          if (trackMutations) {
-            const rowProxies = new Map<string, WeakMap<object, object>>();
-            value = new Proxy(value as Record<string, unknown>, {
-              get: (target, property, receiver) => {
-                const row = Reflect.get(target, property, receiver);
-                if (typeof property !== "string" || !Object.hasOwn(target, property)) return row;
-                let seen = rowProxies.get(property);
-                if (!seen) {
-                  seen = new WeakMap<object, object>();
-                  rowProxies.set(property, seen);
-                }
-                return trackMutableJson(row, () => dirty.add(property), seen);
-              },
-              set: (target, property, next) => {
-                if (typeof property === "string") dirty.add(property);
-                return Reflect.set(target, property, writableJson(next));
-              },
-              deleteProperty: (target, property) => {
-                if (typeof property === "string") dirty.add(property);
-                return Reflect.deleteProperty(target, property);
-              },
-              defineProperty: (target, property, descriptor) => {
-                if (typeof property === "string") dirty.add(property);
-                return Reflect.defineProperty(target, property, writableDescriptor(descriptor));
-              },
-            }) as typeof value;
-          }
           loadAllBaseline = () => {};
         } else {
           const rows = {} as Record<string, unknown>;
@@ -8523,8 +8556,14 @@ export class SqliteAgentRegistryStore {
           let storedKeySet: Set<string> | null = null;
           let allRowsLoaded = false;
           let storedPayloadRows: Pick<StoredRow, "row_key" | "value_json">[] | null = null;
-          const rowProxies = new Map<string, WeakMap<object, object>>();
-          rawRows.set(collection, key => deleted.has(key) || !Object.hasOwn(rows, key) ? undefined : rows[key]);
+          const rowProxies = new Map<string, WeakMap<object, RowDraft>>();
+          drafts.set(collection, rowProxies);
+          const replacements = new Set<string>();
+          const currentRow = (key: string) => {
+            const row = rows[key];
+            return dirty.has(key) && row && typeof row === "object" ? rowProxies.get(key)?.get(row)?.proxy ?? row : row;
+          };
+          rawRows.set(collection, key => deleted.has(key) || !Object.hasOwn(rows, key) ? undefined : currentRow(key));
           const storedRow = this.db.query<Pick<StoredRow, "value_json">, [string, string]>(
             `SELECT value_json FROM ${this.recordsSource} WHERE collection = ? AND row_key = ?`,
           );
@@ -8565,9 +8604,8 @@ export class SqliteAgentRegistryStore {
               const stored = readBaseline(key);
               if (stored === null && collection !== "deliveryOperationOwners") return undefined;
               const input: Record<string, unknown> = { version: 2, entries: {}, receipts: {} };
-              // Uncached parses already belong to this read; cached rows must stay isolated.
               const parsed = stored === null ? undefined : this.parseRow(collection, key, stored, useRowCache);
-              input[collection] = stored === null ? {} : { [key]: useRowCache ? structuredClone(parsed) : parsed };
+              input[collection] = stored === null ? {} : { [key]: parsed };
               if (stored === null && collection === "deliveryOperationOwners") {
                 const delivery = registryRowsMatching(file, "heldDeliveries", "command.operationId", key)[0] ?? file.heldDeliveries[key];
                 if (delivery?.command.operationId !== key) return undefined;
@@ -8582,9 +8620,13 @@ export class SqliteAgentRegistryStore {
               if (!Object.hasOwn(normalized, key)) return undefined;
               rows[key] = normalized[key];
             }
-            /* The decision rewrites `rows[key]` in place where it denies, so the
-               caller never holds the undecided object. */
-            return admitRow(collection, key, baseline.get(key), rows[key]);
+            // Admission reads the current draft. Normalization builds fresh
+            // launch profiles, but can retain other children or even a whole row.
+            const row = admitRow(collection, key, baseline.get(key), currentRow(key));
+            if (!row || typeof row !== "object") return row;
+            let seen = rowProxies.get(key);
+            if (!seen) rowProxies.set(key, seen = new WeakMap());
+            return RowDraft.track(row, () => dirty.add(key), seen, useRowCache && !replacements.has(key));
           };
           const loadAllRows = () => {
             if (allRowsLoaded) return;
@@ -8598,7 +8640,7 @@ export class SqliteAgentRegistryStore {
                   row.value_json,
                   useRowCache,
                 );
-                unloaded[row.row_key] = useRowCache ? structuredClone(parsed) : parsed;
+                unloaded[row.row_key] = parsed;
               }
             }
             const input: Record<string, unknown> = { version: 2, entries: {}, receipts: {} };
@@ -8623,41 +8665,41 @@ export class SqliteAgentRegistryStore {
           value = new Proxy(rows, {
             get: (target, property, receiver) => {
               if (typeof property !== "string") return Reflect.get(target, property, receiver);
-              const row = readRow(property);
-              if (row === undefined) return undefined;
-              let seen = rowProxies.get(property);
-              if (!seen) {
-                seen = new WeakMap<object, object>();
-                rowProxies.set(property, seen);
-              }
-              return trackMutableJson(row, () => dirty.add(property), seen);
+              return readRow(property);
             },
             set: (target, property, next) => {
+              if (typeof property === "string") readBaseline(property);
+              if (!Reflect.set(target, property, writableJson(next))) return false;
               if (typeof property === "string") {
-                readBaseline(property);
                 dirty.add(property);
                 deleted.delete(property);
+                replacements.add(property);
                 rowProxies.delete(property);
               }
-              return Reflect.set(target, property, writableJson(next));
+              return true;
             },
             deleteProperty: (target, property) => {
+              if (typeof property === "string") readBaseline(property);
+              if (!Reflect.deleteProperty(target, property)) return false;
               if (typeof property === "string") {
-                readBaseline(property);
                 dirty.add(property);
                 deleted.add(property);
                 rowProxies.delete(property);
               }
-              return Reflect.deleteProperty(target, property);
+              return true;
             },
             defineProperty: (target, property, descriptor) => {
+              if (typeof property === "string") readBaseline(property);
+              if (!Reflect.defineProperty(target, property, writableDescriptor(descriptor))) return false;
               if (typeof property === "string") {
-                readBaseline(property);
                 dirty.add(property);
                 deleted.delete(property);
-                rowProxies.delete(property);
+                if ("value" in descriptor || descriptor.get) {
+                  replacements.add(property);
+                  rowProxies.delete(property);
+                }
               }
-              return Reflect.defineProperty(target, property, writableDescriptor(descriptor));
+              return true;
             },
             has: (_target, property) => typeof property === "string"
               ? readRow(property) !== undefined
@@ -8804,9 +8846,8 @@ export class SqliteAgentRegistryStore {
               continue;
             }
             const row = current[key];
-            let json = JSON.stringify(collection === "entries" || collection === "conversations"
-              ? rowForStorage(collection, row)
-              : row);
+            const stored = rowForStorage(collection, row);
+            let json = RowDraft.stringify(stored, reorderedCollections.has(collection) ? undefined : drafts.get(collection)?.get(key));
             if (json === previous) continue;
             if (collection === "agentStateMetrics") {
               json = JSON.stringify(agentStateMetricsForStorage(row as AgentStateMetricsRow));

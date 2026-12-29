@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { heapStats } from "bun:jsc";
+import { heapStats, profile } from "bun:jsc";
 
 import { AgentRegistry, normalizeRegistry } from "../src/lib/agent/registry";
 import { SqliteAgentRegistryStore } from "../src/lib/agent/sqliteRegistryStore";
@@ -12,6 +12,11 @@ import { createViewerLoopMonitor } from "../src/lib/viewerLoopMonitor";
 // LLV_STATE_DIR. The input is an offline backup; it is copied before opening.
 const [input, output, label, countText = "12"] = process.argv.slice(2);
 const root = process.env.LLV_STATE_DIR;
+if (input === "--row-cache" && root) {
+  fs.mkdirSync(root, { recursive: true });
+  rowCacheBenchmark(root);
+  process.exit(0);
+}
 const count = Number(countText);
 if (!input || !output || !label || !root || !Number.isSafeInteger(count) || count < 1) {
   throw new Error("usage: registry-write-benchmark.ts <offline-db> <output-json> <label> [iterations]");
@@ -232,3 +237,101 @@ const report = { schemaVersion: 1, label, runtime: Bun.version, at: new Date().t
     scope: "Viewer registry executor and Viewer loop monitor in isolation; no browser or whole-application traffic" }, results };
 fs.writeFileSync(output, `${JSON.stringify(report, null, 2)}\n`);
 console.log(JSON.stringify(report));
+
+// --row-cache uses generated rows only. Keep GC enabled for timing and sampling.
+// A short separate process with GC disabled measures JSC heap allocation,
+// including temporary objects which a post-collection delta would miss.
+function rowCacheBenchmark(root: string) {
+  const allocations = process.argv[3] === "--allocations";
+  if (allocations && (process.env.BUN_JSC_useGC !== "false" || !fs.existsSync(path.join(root, ".generated-rows")))) {
+    throw new Error("Expected an isolated generated registry with GC disabled");
+  }
+  const directory = allocations ? root : fs.mkdtempSync(path.join(root, "row-cache-"));
+  const filename = path.join(directory, "registry.sqlite");
+  let parses = 0;
+  const store = new SqliteAgentRegistryStore(filename, {
+    onRowPayloadParse: (_, n) => { parses += n; },
+    initialSnapshot: normalizeRegistry({ version: 2, entries: {}, receipts: {} }), normalize: normalizeRegistry,
+  });
+  const key = (i: number) => "launch-" + String(i).padStart(6, "0");
+  const size = (i: number) => i % 100 === 0 ? 102400 : i % 20 === 0 ? 16384 : i % 4 === 0 ? 4096 : 1024;
+  // Only active receipts are resident. Spread them across the same size
+  // distribution as the settled history and verify residency after warmup.
+  const keys = Array.from({ length: 200 }, (_, i) => key(i * 1701));
+  try {
+    if (!allocations) {
+      const active = new Set(keys);
+      const db = new Database(filename);
+      try {
+        const insert = db.prepare("INSERT INTO registry_rows(collection,row_key,value_json,row_order) VALUES('receipts',?,?,?)");
+        const startedAt = "2026-01-01T00:00:00.000Z";
+        const batch = db.transaction((start: number) => {
+          for (let i = start; i < start + 1000; i++) {
+            const launchId = key(i);
+            const row = { launchId, conversationId: "conversation_" + launchId, engine: "codex",
+              cwd: "/fixture", createdAt: startedAt, state: active.has(launchId) ? "starting" : "failed",
+              pathCorrelation: { cwd: "/fixture", startedAt },
+              launchProfile: { cwd: "/fixture", title: "Keyed receipt", mcpServers: ["viewer"] },
+              proactiveTaskIds: Array.from({ length: Math.min(64, size(i) / 256) }, (_, n) => "task-" + n),
+              launchDisplay: { prompt: "", echo: "", images: 0 } };
+            row.launchDisplay.prompt = "x".repeat(size(i) - JSON.stringify(row).length);
+            insert.run(launchId, JSON.stringify(row), i);
+          }
+        });
+        for (let i = 0; i < 350000; i += 1000) batch(i);
+      } finally { db.close(); }
+    }
+    let checksum = 0;
+    for (const kind of ["read", "mixed", "write"]) {
+      const run = (count: number) => {
+        for (let i = 0; i < count; i++) {
+          const id = keys[i % keys.length]!;
+          if (kind === "read" || (kind === "mixed" && i % 20 !== 1)) {
+            checksum += store.read(file => file.receipts[id]!.pathCorrelation!.cwd.length);
+          } else {
+            const { revision } = store.mutate(file => {
+              const correlation = file.receipts[id]!.pathCorrelation!;
+              correlation.cwd = correlation.cwd === "/fixture" ? "/changed" : "/fixture";
+            }, false);
+            checksum += revision;
+          }
+        }
+      };
+      run(400);
+      parses = 0;
+      if (allocations) {
+        const before = process.memoryUsage().heapUsed;
+        run(1000);
+        const allocatedBytesPerTx = (process.memoryUsage().heapUsed - before) / 1000;
+        if (parses) throw new Error("Allocation run missed the row cache");
+        console.log(JSON.stringify({ kind, allocatedBytesPerTx }));
+        continue;
+      }
+      const count = kind === "read" ? 20000 : kind === "mixed" ? 4000 : 400;
+      for (let trial = 1; trial <= 5; trial++) {
+        const cpu = process.cpuUsage();
+        const start = performance.now();
+        run(count);
+        const usPerTx = (performance.now() - start) * 1000 / count;
+        const used = process.cpuUsage(cpu);
+        const cpuUsPerTx = (used.user + used.system) / count;
+        const capture = profile(() => run(count), 200);
+        const { traces } = capture.stackTraces as unknown as { traces: { frames: { name: string }[] }[] };
+        if (parses) throw new Error("Timing or sampling run missed the row cache");
+        const clone = traces.filter(t => t.frames.some(f => f.name === "structuredClone")).length;
+        if (!traces.length) throw new Error("No JSC samples");
+        console.log(JSON.stringify({ kind, trial, count, usPerTx, cpuUsPerTx, clone, samples: traces.length, checksum }));
+      }
+    }
+    if (!allocations) {
+      fs.writeFileSync(path.join(directory, ".generated-rows"), "");
+      const child = Bun.spawnSync([process.execPath, import.meta.path, "--row-cache", "--allocations"], {
+        env: { ...process.env, BUN_JSC_useGC: "false", LLV_STATE_DIR: directory }, stdout: "inherit", stderr: "inherit",
+      });
+      if (child.exitCode !== 0) throw new Error("Allocation measurement failed");
+    }
+  } finally {
+    store.close();
+    if (!allocations) fs.rmSync(directory, { recursive: true, force: true });
+  }
+}
