@@ -1,6 +1,7 @@
 import { relayReply } from "./request.fixture";
 import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
+import http from "node:http";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -137,12 +138,15 @@ function paired(origin: string, extra: string[] = []): PairedRelay {
       engine: "claude", model: "fixture", ownerTier: true, memberLimitPerHour: null }] } as PairedRelay;
 }
 
-async function ownerRun(videoType = "video/mp4", options: { large?: boolean; clipBytes?: number; preparing?: number } = {}) {
+async function ownerRun(videoType = "video/mp4", options: { large?: boolean; clipBytes?: number; preparing?: number; configure?: (raw: ExternalRelayRequest) => void } = {}) {
   const jpeg = await (await import("sharp")).default({ create: { width: 2, height: 2, channels: 3, background: "red" } }).jpeg().toBuffer();
   const clip = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from("ftypisom"), Buffer.alloc((options.clipBytes ?? 64) - 12, 7)]);
   const extra = options.large ? [RELAY_MEDIA_LARGE] : [];
   const raw = recordedClaim({ photoBytes: jpeg.length, videoBytes: clip.length, features: [...RECORDED_MEDIA_FEATURES, RELAY_MEDIA_VIDEO, ...extra] });
   const downloads: string[] = [];
+  if (options.large) raw.input.tools = [{ name: "get_media", summary: "Read a message attachment", mode: "direct",
+    effect: "read", parameters: { type: "object", properties: { message_id: { type: "string" } } } }];
+  options.configure?.(raw);
   let preparing = options.preparing ?? 0;
   const server = await startTestRelay(req => {
     if (req.url?.includes("/media/")) {
@@ -157,10 +161,12 @@ async function ownerRun(videoType = "video/mp4", options: { large?: boolean; cli
   });
   updateRelayStore(store => ({ ...store, relays: [paired(server.origin, extra)] }));
   let inbound: { ref: string; kind: string; availability: string; local_path?: string; readable?: boolean; reason?: string }[] = [];
+  let conversation: ExternalRelayRequest["input"]["conversation"] = [];
   const contents = new Map<string, Buffer>();
   const ports: OwnerRunPorts = {
     launch: async body => {
       const prompt = String(body.prompt);
+      conversation = JSON.parse(prompt.split("<conversation>\n").at(-1)!.split("</conversation>")[0]!);
       inbound = JSON.parse(prompt.split("<inbound_media>")[1]!.split("</inbound_media>")[0]!);
       for (const item of inbound) if (item.local_path) contents.set(item.ref, fs.readFileSync(item.local_path));
       return { status: 202, body: { conversationId: "conversation_video" } };
@@ -169,7 +175,7 @@ async function ownerRun(videoType = "video/mp4", options: { large?: boolean; cli
   };
   try {
     const result = await runClaimedRequest(paired(server.origin, extra), raw, undefined, { leaseWorker: false, ownerPorts: ports });
-    return { result, inbound, contents, downloads, jpeg, clip };
+    return { result, inbound, conversation, contents, downloads, jpeg, clip };
   } finally { await server.close(); }
 }
 
@@ -373,7 +379,9 @@ test("concurrent large transfers debit one disk budget shared with the owner med
   } finally { respond(); await server.close(); await fsp.rm(directory, { recursive: true, force: true }); }
 }, 60_000);
 
-test("a full disk during a large transfer skips the video as insufficient_space and the request continues", async () => {
+for (const operation of ["open", "write"])
+for (const [code, reason] of [["ENOSPC", "insufficient_space"], ["EDQUOT", "insufficient_space"], ["EIO", "write_failed"]] as const)
+test(`a local ${code} on ${operation} during a large transfer skips only the video as ${reason}`, async () => {
   const now = Date.parse("2026-12-01T15:40:00Z");
   const jpeg = await (await import("sharp")).default({ create: { width: 2, height: 2, channels: 3, background: "red" } }).jpeg().toBuffer();
   const clip = largeClip(LARGE_VIDEO_BYTES);
@@ -385,22 +393,28 @@ test("a full disk during a large transfer skips the video as insufficient_space 
     return { raw: body, headers: { "content-type": ref === refs.photo ? "image/jpeg" : "video/mp4", "content-length": String(body.length) } };
   });
   let videoPath = "";
+  const open = fsp.open;
+  const fault = operation === "open" ? spyOn(fsp, "open").mockImplementation((...args) => {
+    if (typeof args[0] !== "string" || !args[0].endsWith(".mp4")) return open(...args);
+    videoPath = args[0];
+    return Promise.reject(Object.assign(new Error(code), { code }));
+  }) : undefined;
   try {
     const prepared = await prepareInboundMedia({ api_base: `${server.origin}/v1`, credential: "fixture-credential" },
       largeRequest("request_enospc", [video(LARGE_VIDEO_BYTES), photo(jpeg.length)]), directory,
       { signal: new AbortController().signal, deadlineAt: now + 600_000, now: () => now, authorize: () => {}, skipRejected: true,
         freeBytes: async () => Number.MAX_SAFE_INTEGER,
-        // The filesystem fills up under the video's write; the photo still fits.
+        // Only the video write fails.
         writeStream: (handle, destination) => {
-          if (!destination.endsWith(".mp4")) return handle.createWriteStream();
+          if (operation !== "write" || !destination.endsWith(".mp4")) return handle.createWriteStream();
           videoPath = destination;
-          return new Writable({ write(_chunk, _encoding, done) { done(Object.assign(new Error("no space left on device"), { code: "ENOSPC" })); } });
+          return new Writable({ write(_chunk, _encoding, done) { done(Object.assign(new Error(code), { code })); } });
         } });
     expect(downloads).toEqual([refs.video, refs.photo]);
-    expect(prepared.skipped).toEqual([{ ref: refs.video, reason: "insufficient_space" }]);
+    expect(prepared.skipped).toEqual([{ ref: refs.video, reason }]);
     expect(prepared.files.map(file => [file.ref, fs.readFileSync(file.path).equals(jpeg)])).toEqual([[refs.photo, true]]);
     const inbound = inboundOf(prepared.prompt);
-    expect(inbound.find(item => item.ref === refs.video)).toMatchObject({ readable: false, reason: "insufficient_space" });
+    expect(inbound.find(item => item.ref === refs.video)).toMatchObject({ readable: false, reason });
     expect(inbound.find(item => item.ref === refs.photo)!.local_path).toBe(prepared.files[0]!.path);
     expect(videoPath).not.toBe("");
     expect(fs.existsSync(videoPath)).toBe(false);
@@ -410,7 +424,7 @@ test("a full disk during a large transfer skips the video as insufficient_space 
     const after = await reserveDiskSpace(dev, LARGE_VIDEO_BYTES, async () => LARGE_VIDEO_BYTES + LARGE_MEDIA_DISK_RESERVE_BYTES);
     expect(after.granted).toBe(true);
     if (after.granted) after.release(false);
-  } finally { await server.close(); await fsp.rm(directory, { recursive: true, force: true }); }
+  } finally { fault?.mockRestore(); await server.close(); await fsp.rm(directory, { recursive: true, force: true }); }
 }, 60_000);
 
 test("a service still preparing when the file's budget runs out skips the video as download_deadline; the request continues", async () => {
@@ -498,3 +512,192 @@ test("a lease lost during the preparing pause stops the request with lease_lost"
     if (after.granted) after.release(false);
   } finally { await server.close(); await fsp.rm(directory, { recursive: true, force: true }); }
 });
+
+test("the claim budgets the trigger first, then its parent and newest history, keeping overflow readable:false", async () => {
+  const size = 1536 * 1024 ** 2;
+  const raw = recordedClaim({ features: LARGE_FEATURES, videoMedia: [video(size)], secondVideoMedia: [] });
+  const trigger = raw.input.conversation.at(-1)!;
+  trigger.media = [video(size, refs.large)];
+  const parsed = requestSchema.parse(raw);
+  expect(mediaOf(parsed, ids.trigger)).toEqual(trigger.media);
+  expect(mediaOf(parsed, ids.video)![0]).toMatchObject({ ref: refs.video, availability: "too_large" });
+  expect(requestSchema.parse(parsed)).toEqual(parsed);
+  expect(() => validateMediaInput(raw)).toThrow("too_large");
+  const duplicate = structuredClone(raw);
+  duplicate.input.conversation[4]!.media = [video(size)];
+  const repeated = requestSchema.parse(duplicate);
+  expect(mediaOf(repeated, ids.secondVideo)).toEqual(mediaOf(repeated, ids.video));
+  duplicate.input.conversation.at(-1)!.media!.push(video(size - 1));
+  expect(requestSchema.safeParse(duplicate).success).toBe(false);
+
+  const directory = await fsp.mkdtemp(path.join(root, "overflow-"));
+  try {
+    const prepared = await prepareInboundMedia(paired("http://127.0.0.1:1"), parsed, directory, {
+      signal: new AbortController().signal, deadlineAt: Date.parse(EXPIRES), authorize: () => {}, skipRejected: true,
+      freeBytes: async () => 0, seenMessageIds: new Set([ids.photo]),
+    });
+    expect(inboundOf(prepared.prompt)[1]).toMatchObject({ ref: refs.video, readable: false, reason: "too_large" });
+    await prepared.dispose();
+  } finally { await fsp.rm(directory, { recursive: true, force: true }); }
+
+  trigger.media = [];
+  raw.input.conversation[4]!.media = [video(size, refs.large)];
+  expect(mediaOf(requestSchema.parse(raw), ids.secondVideo)![0]!.availability).toBe("too_large");
+  trigger.reply_to = null;
+  for (const conversation of [raw.input.conversation, [...raw.input.conversation].reverse()]) {
+    const history = requestSchema.parse({ ...raw, input: { ...raw.input, conversation } });
+    expect(mediaOf(history, ids.secondVideo)![0]!.availability).toBe("ready");
+    expect(mediaOf(history, ids.video)![0]!.availability).toBe("too_large");
+    expect(mediaOf(history, ids.photo)![0]!.availability).toBe("ready");
+  }
+});
+
+test("a mid-stream reset after video headers removes the partial file and still delivers the photo", async () => {
+  const now = Date.parse("2026-12-01T15:40:00Z");
+  const jpeg = await (await import("sharp")).default({ create: { width: 2, height: 2, channels: 3, background: "red" } }).jpeg().toBuffer();
+  const directory = await fsp.mkdtemp(path.join(root, "reset-"));
+  let interrupt!: () => void, partial = "";
+  const server = http.createServer((req, res) => {
+    req.socket.on("error", () => {});
+    if (req.url!.endsWith(refs.photo)) {
+      res.writeHead(200, { "content-type": "image/jpeg", "content-length": jpeg.length });
+      res.end(jpeg);
+      return;
+    }
+    interrupt = () => res.destroy();
+    res.writeHead(200, { "content-type": "video/mp4", "content-length": LARGE_VIDEO_BYTES });
+    res.write(largeClip(1024));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("missing port");
+    const prepared = await prepareInboundMedia(paired(`http://127.0.0.1:${address.port}`),
+      largeRequest("request_reset", [video(LARGE_VIDEO_BYTES), photo(jpeg.length)]), directory,
+      { signal: new AbortController().signal, deadlineAt: now + 600_000, now: () => now, authorize: () => {}, skipRejected: true,
+        freeBytes: async () => Number.MAX_SAFE_INTEGER,
+        writeStream: (handle, destination) => {
+          if (!destination.endsWith(".mp4")) return handle.createWriteStream();
+          partial = destination;
+          return new Writable({ write(chunk, _encoding, done) {
+            handle.write(chunk).then(() => { done(); interrupt(); }, done);
+          } });
+        } });
+    expect(partial).not.toBe("");
+    expect(fs.existsSync(partial)).toBe(false);
+    expect(prepared.skipped).toEqual([{ ref: refs.video, reason: "incomplete" }]);
+    expect(prepared.files.map(file => [file.ref, fs.readFileSync(file.path).equals(jpeg)])).toEqual([[refs.photo, true]]);
+    await prepared.dispose();
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await fsp.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("large history uses no startup transfer budget and get_media downloads the same ref once", async () => {
+  const now = Date.parse("2026-12-01T15:40:00Z");
+  const jpeg = await (await import("sharp")).default({ create: { width: 2, height: 2, channels: 3, background: "red" } }).jpeg().toBuffer();
+  const clip = largeClip(MAX_INPUT_MEDIA_FILE_BYTES + 1), item = video(clip.length, refs.large);
+  const request = requestSchema.parse(recordedClaim({ features: LARGE_FEATURES, videoMedia: [], photoBytes: jpeg.length, secondVideoMedia: [item] }));
+  const directory = await fsp.mkdtemp(path.join(root, "on-demand-"));
+  const downloads: string[] = [], timers: number[] = [];
+  const server = await startTestRelay(req => {
+    const ref = req.url!.split("/").at(-1)!; downloads.push(ref);
+    const raw = ref === refs.photo ? jpeg : clip;
+    return { raw, headers: { "content-type": ref === refs.photo ? "image/jpeg" : "video/mp4", "content-length": String(raw.length) } };
+  });
+  const relay = paired(server.origin);
+  const options = { signal: new AbortController().signal, deadlineAt: now + 600_000, now: () => now, authorize: () => {},
+    canFetchHistory: true, freeBytes: async () => Number.MAX_SAFE_INTEGER, timer: (ms: number) => { timers.push(ms); return AbortSignal.timeout(ms); } };
+  try {
+    const prepared = await prepareInboundMedia(relay, request, directory, { ...options, skipRejected: true });
+    expect(timers).toEqual([30_000]);
+    expect(downloads).toEqual([refs.photo]);
+    expect(inboundOf(prepared.prompt)[0]).toMatchObject({ ref: refs.large, message_id: ids.secondVideo, readable: false, reason: "large_on_demand" });
+    const tools = createToolResultMedia(relay, request, directory, options, prepared);
+    try {
+      const result = (): ToolProjection => ({ round: 1, tool: "get_media", status: "ok", truncated: false, output: JSON.stringify({ media: [item] }) });
+      const changed = { ...result(), output: JSON.stringify({ media: [{ ...item, byte_size: 1 }] }) };
+      const unrelated = { ...result(), tool: "get_profile_photo" };
+      const renewed = { ...result(), output: JSON.stringify({ media: [{ ...item, expires_at: "2099-02-01T00:00:00Z" }] }) };
+      await tools.collect([changed, renewed, unrelated]);
+      expect(renewed.media_notes).toEqual(["Video unavailable: malformed."]);
+      expect(changed.media_notes).toEqual(["Video unavailable: malformed."]);
+      expect(downloads).toEqual([refs.photo]);
+      const first = result(), second = result();
+      await tools.collect([first, second]);
+      expect(downloads).toEqual([refs.photo, refs.large]);
+      expect(first.media_notes).toEqual(second.media_notes);
+      expect(fs.readFileSync(tools.attachment(refs.large).path).equals(clip)).toBe(true);
+    } finally { await tools.dispose(); }
+  } finally { await server.close(); await fsp.rm(directory, { recursive: true, force: true }); }
+});
+
+test("the runner keeps a protected parent and the ready ref of a deferred video on their conversation rows", async () => {
+  const f = await ownerRun("video/mp4", { large: true, configure(raw) {
+    raw.input.conversation[2]!.media = [{ ref: refs.video, kind: "video", availability: "protected" }];
+    raw.input.conversation[4]!.media = [video(LARGE_VIDEO_BYTES, refs.large)];
+  } });
+  expect(f.result?.outcome).toBe("answered");
+  expect(f.downloads).toEqual([refs.photo]);
+  expect(f.conversation.find(row => row.id === ids.video)?.media?.[0]?.availability).toBe("protected");
+  expect(f.conversation.find(row => row.id === ids.secondVideo)?.media).toEqual([video(LARGE_VIDEO_BYTES, refs.large)]);
+  expect(f.inbound.find(item => item.ref === refs.large)).toMatchObject({ readable: false, reason: "large_on_demand" });
+});
+
+test("a skipped-only video gets an accurate reply without launching an agent", async () => {
+  const f = await ownerRun("video/mp4", { large: true, configure(raw) {
+    const trigger = raw.input.conversation.at(-1)!;
+    raw.input.conversation = [{ ...trigger, text: "", reply_to: null, media: [largeVideo()] }];
+    raw.input.request_text = null;
+  } });
+  expect(f.downloads).toEqual([]);
+  expect(f.result).toMatchObject({ outcome: "answered", answer: { text: "Media could not be read: media too large. Send a smaller video or a text request." } });
+  expect(f.inbound).toEqual([]);
+});
+
+function textlessWithHistory(raw: ExternalRelayRequest) {
+  raw.input.request_text = null;
+  raw.input.conversation = [
+    { ...raw.input.conversation[4]!, reply_to: null, media: [video(20 * 1024 * 1024 + 1, refs.large)] },
+    { ...raw.input.conversation.at(-1)!, kind: "voice", text: "", reply_to: null },
+  ];
+}
+
+test("a textless trigger launches the agent when only a history video is deferred", async () => {
+  const f = await ownerRun("video/mp4", { large: true, configure: textlessWithHistory });
+  expect(f.downloads).toEqual([]);
+  expect(f.inbound).toEqual([expect.objectContaining({ ref: refs.large, readable: false, reason: "large_on_demand" })]);
+  expect(f.result).toMatchObject({ outcome: "answered", answer: { text: "Done." } });
+});
+
+test("a protected history photo leaves a deferred video available on a textless turn", async () => {
+  const f = await ownerRun("video/mp4", { large: true, configure(raw) {
+    const photo = raw.input.conversation[0]!;
+    textlessWithHistory(raw);
+    raw.input.conversation.unshift({ ...photo, reply_to: null,
+      media: [{ ref: refs.photo, kind: "photo", availability: "protected" }] });
+  } });
+  expect(f.downloads).toEqual([]);
+  expect(f.result).toMatchObject({ outcome: "answered", answer: { text: "Done." } });
+  expect(f.inbound.find(item => item.ref === refs.large)).toMatchObject({ readable: false, reason: "large_on_demand" });
+  expect(f.conversation.find(row => row.id === ids.secondVideo)?.media?.[0]?.availability).toBe("ready");
+});
+
+for (const large of [true, false]) {
+  test(`a protected trigger photo keeps image advice ${large ? "with a deferred video" : "without large media"}`, async () => {
+    const f = await ownerRun("video/mp4", { large, configure(raw) {
+      textlessWithHistory(raw);
+      if (!large) raw.input.conversation.shift();
+      const trigger = raw.input.conversation.at(-1)!;
+      delete trigger.kind;
+      trigger.media = [{ ref: refs.photo, kind: "photo", availability: "protected" }];
+    } });
+    expect(f.downloads).toEqual([]);
+    expect(f.inbound).toEqual([]);
+    expect(f.result).toMatchObject({ outcome: "answered", answer: {
+      text: "Media could not be read: protected media. Send a JPEG/PNG image or a text request.",
+    } });
+  });
+}

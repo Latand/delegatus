@@ -13,7 +13,7 @@ import { privateOwnerQuotaRequest } from "./ownerQuota";
 import { createOwnerRunDirectory, resolveOwnerRunDirectory } from "./runDirectory";
 import { hasInboundMedia, prepareInboundMedia, writeInboundAgentInput } from "./mediaInput";
 import { createToolResultMedia } from "./toolResultMedia";
-import { isInboundImage, MAX_INPUT_MEDIA_REFS, RELAY_HISTORY_MEDIA, validateMediaInput } from "./mediaInputValidation";
+import { isInboundImage, isVideoMedia, MAX_INPUT_MEDIA_REFS, RELAY_HISTORY_MEDIA, validateMediaInput } from "./mediaInputValidation";
 import { validateAnswerComposition } from "./composition";
 import { answerCapabilities, checkedAnswerV2, checkedRoundV2, withAnswerParts, answerFiles, type AnswerDrop } from "./answerV2";
 import { ownerAnswerFileInstructions, stageGeneratedAttachments, uploadAnswerAttachments, type StagedAttachment } from "./attachments";
@@ -75,7 +75,7 @@ import {
   type ExternalRelayCompletion,
   type ExternalRelayProgress,
 } from "./protocol";
-import { callableTools, RELAY_TOOL_ROUNDS, createToolLoop, toolSleep, type ToolLoopRuntime } from "./toolLoop";
+import { callableReads, callableTools, RELAY_TOOL_ROUNDS, createToolLoop, toolSleep, type ToolLoopRuntime } from "./toolLoop";
 import { json, answerPrompt, toolRoundPrompt, conversationTurnPrompt, conversationRoundPrompt, knownMessageIds, promptConversationMessage, promptReplyContext, type AnswerPromptOptions } from "./prompt";
 import { relayClock } from "./relayClock";
 import { progressForEvent, withoutProgressNote } from "./progress";
@@ -242,6 +242,11 @@ const failed = (lease_id: string, reason: string): ExternalRelayCompletion => ({
 });
 export { completeRelayRequest } from "./relayCompletion";
 const OWNER_INTENT_TIMEOUT_MS = 15_000;
+class GuestAccountUnavailable extends Error {
+  constructor(readonly completion: ExternalRelayCompletion) {
+    super("relay account unavailable");
+  }
+}
 type RelayRuntime = HeadlessReviewRuntime & ToolLoopRuntime & {
   timeoutMs?: number; ownerPorts?: OwnerRunPorts; cloudTransport?: CloudTransport; ownerIntentCommand?: string;
   ownerLegatusPorts?: OwnerLegatusPorts;
@@ -781,8 +786,10 @@ export async function runClaimedRequest(
     return finish(declined(leaseId, "not_configured"));
   if (relay.paused || !target.enabled)
     return finish(declined(leaseId, "disabled"));
+  const guestRequest = request.delivery === "guest" || effectiveRequester(request)?.is_owner === false;
   let conversation = null as RelayConversation | null;
   let conversationEvidence: { sessionId?: string | null; promptTokens?: number | null; compacted?: boolean } = {};
+  let guestConversationAccountId: string | undefined;
   let turn: ReturnType<typeof conversationTurnPrompt> | null = null;
   let conversationBroken = false;
   let runDir: string | null = null;
@@ -1133,6 +1140,7 @@ export async function runClaimedRequest(
     let usingCloud = !intentOwner && cloud && (!owner || repositoryBoundOwner && !!cloudEnvironment(configuredTarget!, true));
     if (repositoryBoundOwner && !usingCloud && !prototype) cloudOwnerDirectory(target.project);
     const authority = conversationAuthority(request, owner?.entry ?? !!owner);
+    const guestAnswer = () => guestRequest && !owner;
     const canUseConversation = () => request.delivery !== "guest" && !recovery && !usingCloud && !prototype && readRelaySwitches().chain_conversations && request.chat && authority;
     let usesConversation = !intentOwner && canUseConversation();
     let intentPending = !!intentOwner;
@@ -1146,16 +1154,18 @@ export async function runClaimedRequest(
       }
     }
     if (!requesterLeaseAllowsAdmission()) { loseLease(); return null; }
-    const selectAccount = () => intentPending || prototype || usingCloud || owner && (conversation ?? preResolvedConversation)?.conversationId ? null : accountManager.resolveHeadlessSpawn(target.engine!,
-      conversation?.accountId ?? preResolvedConversation?.accountId ?? null,
-      [], target.project, target.model);
+    const resolveAnswerAccount = (preferred: string | null, excluded: string[] = []) => guestAnswer()
+      ? accountManager.resolveHeadlessSpawn(target.engine!, preferred, excluded, target.project, target.model, undefined, "guest-relay")
+      : accountManager.resolveHeadlessSpawn(target.engine!, preferred, [], target.project, target.model);
+    const selectAccount = () => intentPending || prototype || usingCloud || owner && (conversation ?? preResolvedConversation)?.conversationId ? null
+      : resolveAnswerAccount((conversation ?? preResolvedConversation)?.accountId ?? null);
     let selection = selectAccount();
     const selectedAccount = () => {
       if (!selection || selection.kind !== "available") throw new Error("relay account unavailable");
       return selection.account;
     };
-    const capacityDecline = () => selection && selection.kind !== "available" ? declined(leaseId, "no_capacity",
-      selection.kind === "exhausted" && selection.resetsAt ? Math.max(0, selection.resetsAt - Math.floor(Date.now() / 1000)) : null) : null;
+    const capacityDecline = (candidate = selection) => candidate && candidate.kind !== "available" ? declined(leaseId, "no_capacity",
+      candidate.kind === "exhausted" && candidate.resetsAt ? Math.max(0, candidate.resetsAt - Math.floor(Date.now() / 1000)) : null) : null;
     const earlyCapacityDecline = capacityDecline();
     if (earlyCapacityDecline) return await finish(earlyCapacityDecline);
     const createAnswerDirectory = () => fs.promises.mkdtemp(path.join(externalRelayTempRoot(), "llv-external-relay-"));
@@ -1267,7 +1277,7 @@ export async function runClaimedRequest(
           if (admissionDecline) return false;
           selection = selectAccount(); admissionDecline = capacityDecline();
           if (admissionDecline) return false;
-          if (conversation && !owner && selection?.kind === "available") { prepareConversationAccount(conversation, selection.account); conversation.accountId = selection.account.accountId; }
+          if (conversation && !owner && !guestAnswer() && selection?.kind === "available") { prepareConversationAccount(conversation, selection.account); conversation.accountId = selection.account.accountId; }
           return true;
         }
         lastCause = cause;
@@ -1408,6 +1418,9 @@ export async function runClaimedRequest(
       executionTimer = setTimeout(() => { run?.cancel(); resolve("expired"); }, Math.max(0, executionDeadline - now));
       executionTimer.unref();
     }) : null;
+    const canFetchHistory = !prototype && callableReads(request).some(tool => tool.name === "get_media");
+    const restartSession = new Error("guest session lost during account fallback");
+    let excluded: string[] = [];
     for (rounds = 1; rounds <= (loop ? RELAY_TOOL_ROUNDS : 1); rounds++) {
       if (executionExpired && Date.now() >= executionDeadline) return await finishOwnerTimeout(started);
       if (!ownerExecution && Date.now() >= deadline.at) return await finish(declined(leaseId, "busy"));
@@ -1424,10 +1437,29 @@ export async function runClaimedRequest(
         await releaseAdmission();
         if (!await admit()) return admissionDecline ? await finish(admissionDecline) : null;
       }
-      if (rounds === 1 && hasInboundMedia(request)) {
+      // Resolve the session before using its cursor to skip messages or attachments.
+      if (guestAnswer() && (!usingCloud || cloudFailed)) {
+        selection = resolveAnswerAccount(conversation?.accountId ?? null, excluded);
+        const unavailable = capacityDecline();
+        if (unavailable) return await finish(unavailable);
+        if (conversation) {
+          const account = selectedAccount();
+          if (rounds === 1 || account.accountId !== conversation.accountId) prepareConversationAccount(conversation, account);
+          conversation.accountId = account.accountId;
+          // A prior attempt may have cleared a lost session and then declined
+          // before starting its replacement. Its saved cursor has no reader.
+          if (!conversation.sessionId) {
+            conversation.seen = [];
+            conversation.staticDigest = null;
+            conversationEvidence = {};
+          }
+        }
+      }
+      const fullTurn = rounds === 1 || !!conversation && guestAnswer() && !conversation.sessionId;
+      if (fullTurn && hasInboundMedia(request)) {
         if (!await lease.ack()) return null;
         await inbound?.dispose();
-        inbound = await prepareInboundMedia(relay, request, runDir, { signal: callAbort.signal, deadlineAt: Math.min(deadline.at, serviceDeadline.at), skipRejected: true,
+        inbound = await prepareInboundMedia(relay, request, runDir, { canFetchHistory, signal: callAbort.signal, deadlineAt: Math.min(deadline.at, serviceDeadline.at), skipRejected: true,
           // An owner Codex session reads a video by its path (Video Understanding or its own digest).
           ...(owner && target.engine === "codex" ? {} : { videoDigest: {} }),
           ...(conversation && request.delivery !== "guest" ? { seenMessageIds: new Set(conversation.seen) } : {}),
@@ -1436,21 +1468,36 @@ export async function runClaimedRequest(
         if (toolMedia) toolMedia.replaceInbound(inbound);
         // Rejected originals must not remain seed candidates or contribute a
         // stale extraction to the text answer.
-        const refused = new Map(inbound.skipped.map(item => [item.ref, item.reason]));
+        const refused = new Map(inbound.skipped.filter(item => item.reason !== "large_on_demand").map(item => [item.ref, item.reason]));
         for (const message of request.input.conversation) for (const media of message.media ?? []) {
           const reason = refused.get(media.ref);
-          if (reason) media.availability = reason === "too_large" ? "too_large" : "unsupported_type";
+          // Preserve service refusals and the ready descriptor for get_media.
+          // The inbound list carries the precise reason for local failures.
+          if (!reason || media.availability !== "ready") continue;
+          media.availability = reason === "too_large" ? "too_large" : reason === "unsupported_media_type" ? "unsupported_type" : "missing";
         }
         request.input.documents = request.input.documents.filter(document => !document.media_ref || !refused.has(document.media_ref));
         const trigger = request.input.conversation.find(message => message.id === request.input.respond_to);
         const triggerContext = trigger ? promptConversationMessage(trigger) : undefined;
         const triggerText = (triggerContext?.text ?? "").trim().replace(/^\[(?:Media attached; description unavailable|Document attached; filename=[^\r\n]+; mime_type=[^\r\n]+; byte_size=\d+)\]\s*$/gm, "").trim();
-        if (inbound.skipped.length && !inbound.files.length && !request.input.request_text?.trim()
+        const triggerRefused = trigger?.media?.some(media => refused.has(media.ref));
+        const deferredHistory = inbound.skipped.some(item => item.reason === "large_on_demand");
+        if (refused.size && (triggerRefused || !deferredHistory) && !inbound.files.length && !request.input.request_text?.trim()
           && !triggerText && !triggerContext?.media_description?.trim() && !trigger?.quote?.text.trim() && !trigger?.external_reply_context?.trim()) {
           const labels: Record<string, string> = { unsupported_media_type: "unsupported media type", too_large: "media too large",
-            protected: "protected media", missing: "media unavailable", media_unavailable: "media unavailable" };
-          const reasons = [...new Set(inbound.skipped.map(item => labels[item.reason] ?? "media unavailable"))];
-          const text = `Media could not be read: ${reasons.join(", ")}. Send a JPEG/PNG image or a text request.`;
+            protected: "protected media", missing: "media unavailable", media_unavailable: "media unavailable",
+            incomplete: "download interrupted", download_deadline: "download timed out", insufficient_space: "insufficient disk space",
+            write_failed: "file could not be saved" };
+          const codes = [...refused.values()];
+          const reasons = [...new Set(codes.map(reason => labels[reason] ?? "media unavailable"))];
+          const failed = request.input.conversation.flatMap(message => message.media ?? []).filter(media => refused.has(media.ref));
+          const videos = failed.filter(isVideoMedia);
+          const imageAdvice = failed.every(media => media.kind === "photo")
+            || !videos.length && codes.every(reason => reason === "unsupported_media_type" || reason === "too_large");
+          const advice = videos.some(media => refused.get(media.ref) === "too_large") ? "Send a smaller video or a text request."
+            : imageAdvice
+              ? "Send a JPEG/PNG image or a text request." : "Describe what you need in a text request.";
+          const text = `Media could not be read: ${reasons.join(", ")}. ${advice}`;
           const brief = reasons[0]!.replace("unsupported media type", "unsupported media");
           const notice = text.length <= request.answer.max_chars ? text : `${brief[0]!.toUpperCase()}${brief.slice(1)}.`;
           return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - started,
@@ -1458,7 +1505,7 @@ export async function runClaimedRequest(
         }
       }
       if (rounds === 1 && !toolMedia) {
-        toolMedia = createToolResultMedia(relay, request, runDir, { signal: callAbort.signal, deadlineAt: Math.min(deadline.at, serviceDeadline.at),
+        toolMedia = createToolResultMedia(relay, request, runDir, { canFetchHistory, signal: callAbort.signal, deadlineAt: Math.min(deadline.at, serviceDeadline.at),
           authorize: () => { if (leaseUnavailable || releaseRequested) throw new ExternalRelayError("lease_lost", 409); } }, inbound ?? undefined);
         if (owner && !prototype && callableTools(request).length) ownerTools = openOwnerServiceTools(relay, target, request, hydrated.guidance, lease, runtime ?? {},
           async () => {
@@ -1528,21 +1575,25 @@ export async function runClaimedRequest(
           if (unavailable) return await finish(unavailable);
           cloudFailed = true;
         }
-        if (conversation && rounds === 1) turn = preparedOwner ?? conversationTurnPrompt(request, conversation, frame, clock, profile.pageRead);
-        const persistentPrompt = preparedOwner?.prompt ?? (conversation ? rounds === 1 ? turn!.prompt
-          : conversationRoundPrompt(loop!.results.filter((r) => r.round === rounds - 1), frame, clock) : roundPrompt);
+        if (conversation && fullTurn) turn = preparedOwner ?? conversationTurnPrompt(request, conversation, frame, clock, profile.pageRead);
+        // A replacement session needs the whole turn, including completed tool results.
+        const persistentPrompt = preparedOwner?.prompt ?? (!conversation ? roundPrompt
+          : rounds === 1 ? turn!.prompt
+          : fullTurn ? roundPrompt
+          : conversationRoundPrompt(loop!.results.filter(r => r.round === rounds - 1), frame, clock));
         if (conversation) {
           const promptBytes = Buffer.byteLength(persistentPrompt);
-          chain = rounds === 1 ? { continued: owner ? !!conversation.conversationId : !!conversation.sessionId, promptBytes }
+          chain = fullTurn ? { continued: owner ? !!conversation.conversationId : !!conversation.sessionId, promptBytes }
             : { continued: chain!.continued, promptBytes: chain!.promptBytes + promptBytes };
         }
         if (conversation && owner && rounds === 1 && conversation.conversationId && turn) {
           await releaseConversationAsync(conversation.id, { state: "running", runningRequestId: requestId,
             pendingCursor: { operationId: `relay-owner-${requestId}`, seen: turn.seen, staticDigest: turn.digest } }, ownerRelayStoreDeadline(), requestId);
         }
-        const turnInbound = !conversation || rounds === 1 ? inbound : null;
+        const turnInbound = !conversation || fullTurn ? inbound : null;
         const agentPrompt = persistentPrompt + (!owner && turnInbound?.prompt ? "\n" + turnInbound.prompt : "");
-        const roundDirectory = loop ? path.join(runDir, `round-${rounds}`) : runDir;
+        const baseDirectory = loop ? path.join(runDir, `round-${rounds}`) : runDir;
+        const roundDirectory = excluded.length ? path.join(baseDirectory, `retry-${excluded.length}`) : baseDirectory;
         // A fresh turn can replay a full album alongside new tool images.
         // Reserve preview space for those images without removing any seeds.
         const toolImages = (toolMedia?.files ?? []).filter(file => isInboundImage(file.mime_type));
@@ -1557,7 +1608,7 @@ export async function runClaimedRequest(
           callAbort.signal.throwIfAborted();
         }
         steps?.observe({});
-        stepLog = path.join(loop ? path.join(runDir, `round-${rounds}`) : runDir, "stdout.log");
+        stepLog = path.join(roundDirectory, "stdout.log");
         const schema = withAnswerParts(request.delivery === "guest" ? guestAnswerSchema : loop ? (final ? (loop.sawUnknown ? replyAnswerSchema : loop.actionSent || !offersHandoff(request) ? answerSchema : handoffAnswerSchema) : roundSchema(loop.tools, { handoff: !loop.actionSent && offersHandoff(request) }))
             : ownerTools ? (ownerTools.sawUnknown ? replyAnswerSchema : ownerTools.actionSent ? answerSchema : offersHandoff(request) ? handoffAnswerSchema : answerSchema)
               : offersHandoff(request) ? handoffAnswerSchema : answerSchema, caps!);
@@ -1577,9 +1628,10 @@ export async function runClaimedRequest(
           }
           const continuing = !!conversation?.conversationId;
           if (owner && !prototype) ownerFailureBinding = record;
-          return prototype ? runPrototypeAnswer(prototype, owner!.messageId, () => {
+          if (prototype) return runPrototypeAnswer(prototype, owner!.messageId, () => {
             if (leaseUnavailable || callAbort.signal.aborted || !ownerRelayAuthorized(relay.id, target.id, requestId)) throw new Error("owner relay authorization revoked");
-          }, { telegramUserId: relay.owner.namespace === "telegram" ? relay.owner.id : undefined }) : owner ? runOwnerAgent({
+          }, { telegramUserId: relay.owner.namespace === "telegram" ? relay.owner.id : undefined });
+          if (owner) return runOwnerAgent({
             ...(conversation?.conversationId ? { continuation: { conversationId: conversation.conversationId, prompt: preparedOwner!.prompt } } : {}),
             authorize: () => { if ((cloud || requesterTier) && Date.now() >= executionDeadline || leaseUnavailable && !ownerExecution || callAbort.signal.aborted || !ownerRelayAuthorized(relay.id, target.id, requestId)) throw new Error("owner relay authorization revoked or execution deadline expired"); },
             credentials: ownerCredentials,
@@ -1613,7 +1665,11 @@ export async function runClaimedRequest(
               recorder?.bindConversation(conversationId);
             },
             ...(steps ? { onProgress: steps.observe } : {}),
-          }) : runEphemeralAgent({
+          });
+          // Authorization runs after command preparation, immediately before spawn.
+          // Rebuild only on this pre-spawn signal, once per eligible account.
+          const changedAccount = new Error("guest account changed before launch");
+          const launchEphemeral = (): Promise<EphemeralAgentRun> => runEphemeralAgent({
             ...(conversation ? { session: { mode: conversation.sessionId ? "resume" as const : "start" as const, id: conversation.sessionId ?? (localEngine === "claude" ? crypto.randomUUID() : null), cwd: conversation.cwd!, codexHome: conversationCodexHome(conversation) } } : {}),
             privateContext: request.delivery === "guest",
             key: loop ? `external-relay:${requestId}:${rounds}` : `external-relay:${requestId}`,
@@ -1625,11 +1681,25 @@ export async function runClaimedRequest(
             ...(inputFile ? { inputFile } : {}),
             ...(inputFiles.length ? { inputImages: inputFiles.map(file => file.path) } : {}),
             schema,
-            runDir: loop ? path.join(localRunDir, `round-${rounds}`) : localRunDir,
+            // Private command preparation may already have copied account files.
+            runDir: excluded.length && request.delivery === "guest" ? path.join(roundDirectory, `retry-${excluded.length}`) : roundDirectory,
             hardCapMs: target.hardCapMinutes * 60_000,
             webSearch: profile.webSearch,
             ...(caps?.generate ? { imageGeneration: { readableRoot: conversation?.cwd ?? path.join(loop ? path.join(localRunDir, `round-${rounds}`) : localRunDir, "cwd"), ...(inbound?.files.length ? { readableMediaRoot: path.dirname(inbound.files[0]!.path) } : {}) } } : {}),
             runtime,
+            ...(guestAnswer() ? { authorizeLaunch: () => {
+              callAbort.signal.throwIfAborted();
+              if (leaseUnavailable || releaseRequested) throw new ExternalRelayError("lease_lost", 409);
+              if (Date.now() >= deadline.at) throw new GuestAccountUnavailable(declined(leaseId, "busy"));
+              const accountId = selectedAccount().accountId;
+              const verified = resolveAnswerAccount(accountId, excluded);
+              if (verified.kind !== "available") throw new GuestAccountUnavailable(capacityDecline(verified)!);
+              if (verified.account.accountId !== accountId) {
+                excluded.push(accountId);
+                selection = verified;
+                throw changedAccount;
+              }
+            } } : {}),
             onEvent: (event) => {
               if (event.type === "violation") profileViolation ??= event.detail;
               if (event.type === "note" && progressNote && progressNoteText === null) progressNoteText = event.text;
@@ -1643,6 +1713,22 @@ export async function runClaimedRequest(
                 transport?.progress(progress);
               }
             },
+          }).catch(error => {
+            if (error !== changedAccount) throw error;
+            callAbort.signal.throwIfAborted();
+            if (leaseUnavailable || releaseRequested) throw new ExternalRelayError("lease_lost", 409);
+            if (conversation) {
+              const account = selectedAccount();
+              const session = conversation.sessionId;
+              prepareConversationAccount(conversation, account);
+              conversation.accountId = account.accountId;
+              if (session && !conversation.sessionId) throw restartSession;
+            }
+            return launchEphemeral();
+          });
+          return launchEphemeral().then(launched => {
+            if (guestAnswer() && conversation && launched.pid) guestConversationAccountId = selectedAccount().accountId;
+            return launched;
           });
         };
         const launchCloud = usingCloud && !cloudFailed && !prototype;
@@ -1685,13 +1771,16 @@ export async function runClaimedRequest(
               if (Date.now() >= executionDeadline) throw new Error("Owner execution deadline expired before local fallback");
               cloudOwnerDirectory(target.project);
             }
-            selection = accountManager.resolveHeadlessSpawn(target.engine!, null, [], target.project, target.model);
+            selection = resolveAnswerAccount(null);
+            const unavailable = guestAnswer() ? capacityDecline() : null;
+            if (unavailable) throw new GuestAccountUnavailable(unavailable);
             const local = await localRun();
             await changeRunAsync(requestId, current => ({ ...current, childPid: local.pid, childIdentity: local.identity }), ownerRelayStoreDeadline());
             return local;
           },
         }) : localRun();
         run = pendingRun instanceof Promise ? await pendingRun : pendingRun;
+        excluded = [];
         const settledRun = () => {
           runFinished = true;
           // Settled stop custody releases execution independently of the
@@ -1709,6 +1798,13 @@ export async function runClaimedRequest(
         };
         void run.done.then(settledRun, settledRun);
       } catch (error) {
+        if (error === restartSession) {
+          // No process started. Retry this round with the cleared cursor and
+          // the same exclusions, lease, deadline and tool history.
+          rounds--;
+          continue;
+        }
+        if (error instanceof GuestAccountUnavailable) throw error;
         if (error instanceof EphemeralProfileError)
           return await finish(declined(leaseId, "profile_error"));
         if (!diagnostic) {
@@ -1900,6 +1996,7 @@ export async function runClaimedRequest(
       return null;
     }
     if (callAbort.signal.aborted) return null;
+    if (error instanceof GuestAccountUnavailable) return await finish(error.completion);
     if ((cloud || owner?.entry?.tier === "requester") && boundedOwnerTurn && Date.now() >= executionDeadline) {
       run?.cancel();
       return await finishOwnerTimeout(deadline.receivedAt);
@@ -1985,13 +2082,16 @@ export async function runClaimedRequest(
       }
       if (conversation && releasePin) {
         const compacted = conversationEvidence.compacted;
+        const hasTurnEvidence = conversationEvidence.sessionId || owner && conversation.conversationId && resultDelivered;
+        const bindingAccountId = guestRequest && !owner ? guestConversationAccountId : hasTurnEvidence ? conversation.accountId : undefined;
         await releaseConversationAsync(conversation.id, { state: conversationBroken ? "broken" : "idle", sessionId: conversation.sessionId,
           ...(owner && resultDelivered && completionAccepted && terminal.completion?.outcome === "answered"
             && terminal.completion.answer.action === "reply" && conversation.conversationId
             ? { answerWitness: { conversationId: conversation.conversationId, inReplyTo: owner.messageId,
               textSha256: createHash("sha256").update(terminal.completion.answer.text).digest("hex") } } : {}),
           ...(quarantined ? { pendingCursor: undefined } : {}),
-          ...(conversationEvidence.sessionId || owner && conversation.conversationId && resultDelivered ? { accountId: conversation.accountId, turns: conversation.turns + 1, turnsSinceCompaction: compacted ? 0 : conversation.turnsSinceCompaction + 1,
+          ...(bindingAccountId !== undefined ? { accountId: bindingAccountId } : {}),
+          ...(hasTurnEvidence ? { turns: conversation.turns + 1, turnsSinceCompaction: compacted ? 0 : conversation.turnsSinceCompaction + 1,
             lastTurnAt: new Date().toISOString(), seen: compacted ? [] : turn?.seen ?? [], staticDigest: compacted ? null : turn?.digest ?? null,
             lastPromptTokens: conversationEvidence.promptTokens ?? null, compactions: conversation.compactions + (compacted ? 1 : 0), pendingCursor: undefined } : {}) }, ownerRelayStoreDeadline(), requestId);
       }

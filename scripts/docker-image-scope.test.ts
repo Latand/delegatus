@@ -134,7 +134,7 @@ test("admitted PostCSS rc files override the checked-in config in installed Next
   }
 });
 
-test("every PR reaches scope even for inputs omitted by the former trigger", () => {
+test("every opted-in open non-batch PR reaches scope even for inputs omitted by the former trigger", () => {
   expect(workflow.on).toHaveProperty("pull_request");
   expect(workflow.on.pull_request?.paths).toBeUndefined();
   expect(workflow.on.pull_request?.["paths-ignore"]).toBeUndefined();
@@ -144,18 +144,45 @@ test("every PR reaches scope even for inputs omitted by the former trigger", () 
   ]) expect(isImageInput(file), file).toBe(true);
 });
 
+test("only the newest overlapping main push and the release reach the Docker publication queue", () => {
+  function run(run_id: number, ref: string, event_name = "push", number?: number) {
+    const github = { run_id, ref, event_name, event: { pull_request: { number } } };
+    const format = (pattern: string, value: number) => pattern.replace("{0}", String(value));
+    const evaluate = (value: string) => value.replace(/\$\{\{\s*(.*?)\s*\}\}/g, (_, expression) =>
+      String(new Function("github", "format", `return (${expression})`)(github, format)));
+    return { run_id, group: evaluate(workflow.concurrency.group),
+      cancel: evaluate(workflow.concurrency["cancel-in-progress"]) === "true",
+      slot: evaluate(workflow.jobs.build.concurrency!.group) };
+  }
+  const main = "refs/heads/main";
+  const pushes = [1, 2, 3].map(id => run(id, main));
+  const tag = run(4, "refs/tags/v1.0.0");
+  const active = new Set<typeof tag>();
+  for (const next of [...pushes, tag]) {
+    if (next.cancel) for (const prior of active) if (prior.group === next.group) active.delete(prior);
+    active.add(next);
+  }
+  for (const order of [pushes, [...pushes].reverse()]) {
+    const queue = [...order, tag].filter(job => active.has(job) && job.slot === tag.slot);
+    expect(queue.map(job => job.run_id)).toEqual([3, 4]);
+  }
+  expect(tag.cancel).toBeFalse();
+  expect(tag.group).not.toBe(run(5, "refs/tags/v1.0.0").group);
+  expect(run(6, main, "workflow_dispatch").group).not.toBe(pushes[0]!.group);
+  const closed = run(7, main, "pull_request", 42);
+  expect(closed.cancel).toBeTrue();
+  expect(closed.group).toBe(run(8, "refs/pull/42/merge", "pull_request", 42).group);
+  expect(closed.group).not.toBe(pushes[0]!.group);
+});
+
 test("workflow gates Docker steps and reserves capacity across different refs", () => {
   const { scope, build } = workflow.jobs;
-  expect(scope.if).toBe("github.event_name == 'pull_request'");
+  expect(scope.if).toBe("github.event_name == 'pull_request' && github.event.pull_request.state == 'open' && contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'merge-batch/')");
   expect(scope["timeout-minutes"]).toBe(3);
   expect(scope.steps[0].with?.["fetch-depth"]).toBe(0);
   expect(scope.outputs?.build).toBe("${{ steps.inputs.outputs.build }}");
   expect(scope.outputs?.platforms).toBe("${{ steps.inputs.outputs.platforms }}");
-  expect(workflow.on.pull_request?.types).toEqual(["opened", "synchronize", "reopened", "closed"]);
-  for (const step of scope.steps.slice(0, 2)) {
-    expect(step.if).toBe("github.event.pull_request.state == 'open' && !startsWith(github.head_ref, 'merge-batch/')");
-  }
-  expect(scope.steps[2].if).toBe("github.event.pull_request.state != 'open' || startsWith(github.head_ref, 'merge-batch/')");
+  expect(workflow.on.pull_request?.types).toEqual(["opened", "synchronize", "reopened", "labeled", "unlabeled", "closed"]);
   expect(scope.steps[1].env).toEqual({
     BASE_SHA: "${{ github.event.pull_request.base.sha }}",
     HEAD_SHA: "${{ github.event.pull_request.head.sha }}",
@@ -164,25 +191,24 @@ test("workflow gates Docker steps and reserves capacity across different refs", 
   expect(build.needs).toBe("scope");
   expect(build.if).toBe("${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.outputs.build == 'true') }}");
   expect(build.concurrency).toEqual({
-    group: "${{ github.event_name == 'pull_request' && 'docker-image-build' || 'docker-image-publish-build' }}",
+    group: "${{ github.event_name == 'push' && 'docker-image-publish-build' || 'docker-image-build' }}",
     "cancel-in-progress": false, queue: "max",
   });
-  expect(workflow.concurrency.group).toBe("docker-image-${{ github.event.pull_request.number && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.ref }}");
-  expect(workflow.concurrency["cancel-in-progress"]).toBe("${{ github.ref_type != 'tag' }}");
   expect(workflow.on.push).toEqual({ branches: ["main"], tags: ["v*"] });
   expect(build["timeout-minutes"]).toBe("${{ github.event_name == 'pull_request' && 45 || 360 }}");
   const qemu = build.steps.find(step => step.uses === "docker/setup-qemu-action@v3");
   expect(qemu?.if).toBe("github.event_name != 'pull_request' || needs.scope.outputs.platforms == 'linux/amd64,linux/arm64'");
-  const verify = build.steps.find(step => step.name === "Verify PR image");
-  expect(verify?.if).toBe("github.event_name == 'pull_request'");
+  const verify = build.steps.find(step => step.name === "Verify image");
+  expect(workflow.on).toHaveProperty("workflow_dispatch");
+  expect(verify?.if).toBe("github.event_name != 'push'");
   expect(verify?.uses).toBe("docker/build-push-action@v6");
-  expect(verify?.with?.platforms).toBe("${{ needs.scope.outputs.platforms }}");
+  expect(verify?.with?.platforms).toBe("${{ needs.scope.outputs.platforms || 'linux/amd64,linux/arm64' }}");
   expect(verify?.with?.push).toBe(false);
   expect(verify?.with?.["cache-from"]).toBe("type=gha");
   expect(verify?.with?.["cache-to"]).toBeUndefined();
   expect(verify?.with?.tags).toBeUndefined();
   const image = build.steps.find(step => step.name === "Publish both architectures");
-  expect(image?.if).toBe("github.event_name != 'pull_request'");
+  expect(image?.if).toBe("github.event_name == 'push'");
   expect(image?.with?.platforms).toBe("linux/amd64,linux/arm64");
   expect(image?.with?.push).toBe(true);
 });

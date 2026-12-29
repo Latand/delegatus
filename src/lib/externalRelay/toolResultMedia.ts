@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { ExternalRelayError } from "./client";
 import { prepareInboundMedia, previewImageContent, type InboundFile } from "./mediaInput";
-import { hasInboundMedia, hasVideoMedia, isInboundImage, isInboundVideo, MAX_INPUT_MEDIA_REFS, maxInputMediaTotalBytes, normalizeInputMediaDescriptor, validateMediaInput, type InputMedia, type MediaRequest } from "./mediaInputValidation";
+import { hasInboundMedia, hasVideoMedia, isInboundImage, isInboundVideo, MAX_INPUT_MEDIA_REFS, maxInputMediaTotalBytes, normalizeInputMediaDescriptor, onDemandHistoryMedia, validateMediaInput, type InputMedia, type MediaRequest } from "./mediaInputValidation";
 import type { PairedRelay } from "./store";
 import { canonical, type ToolProjection } from "./toolLoop";
 
@@ -15,7 +15,7 @@ const descriptor = z.object({
   mime_type: z.string().max(100).optional(), byte_size: z.number().optional(),
   filename: z.string().max(256).optional(), expires_at: z.string().max(64).optional(),
 });
-const safeCauses = new Set(["not_found", "protected", "too_large", "unsupported_media_type", "malformed", "media_unavailable", "download_deadline", "unauthorized", "rate_limited", "insufficient_space"]);
+const safeCauses = new Set(["not_found", "protected", "too_large", "unsupported_media_type", "malformed", "media_unavailable", "download_deadline", "unauthorized", "rate_limited", "insufficient_space", "write_failed", "incomplete"]);
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 
 /** Request-local files, shared byte budget with inbound originals, and no URL path.
@@ -31,16 +31,20 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
     return canonical(parsed.success ? parsed.data : media);
   };
   const seen = new Map(initial.map(media => [media.ref, identityOf(media)]));
+  // Keep the identity check for deferred refs. Only charge them and cache
+  // a result when get_media actually requests the original.
+  const deferred = onDemandHistoryMedia(request, options.canFetchHistory);
+  const eager = initial.filter(media => !deferred.has(media.ref));
   let toolImages = 0, toolVideos = 0;
   // A counted ref has no entry until attempted. Null marks a download in progress.
-  const outcomes = new Map<string, string | null>(initial.map(media => [media.ref, "Image supplied as inbound media."]));
-  let bytes = initial.reduce((sum, media) => sum + (media.byte_size ?? 0), 0);
+  const outcomes = new Map<string, string | null>(eager.map(media => [media.ref, "Image supplied as inbound media."]));
+  let bytes = eager.reduce((sum, media) => sum + (media.byte_size ?? 0), 0);
   const files: InboundFile[] = [];
   const expiry = new Map(initial.map(media => [media.ref, Date.parse(media.expires_at ?? "")]));
   const now = options.now ?? Date.now;
   const frameRefs = new Set<string>();
   const videoRefs = new Set<string>();
-  for (const media of initial) if (media.kind === "video" || isInboundVideo(media.mime_type)) {
+  for (const media of eager) if (media.kind === "video" || isInboundVideo(media.mime_type)) {
     videoRefs.add(media.ref); outcomes.set(media.ref, "Video supplied as inbound media.");
   }
   const seedRefs = new Set(initialFiles.filter(file => isInboundImage(file.mime_type)).map(file => file.ref));
@@ -159,6 +163,7 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
               continue;
             }
             if (video) {
+              if (deferred.has(media.ref) && result.tool !== "get_media") { notes.push("Video available through get_media."); continue; }
               if (toolVideos >= MAX_TOOL_MEDIA_REFS) { notes.push(`Video unavailable: maximum ${MAX_TOOL_MEDIA_REFS} tool videos per request.`); continue; }
               seen.set(media.ref, identity);
               toolVideos++;

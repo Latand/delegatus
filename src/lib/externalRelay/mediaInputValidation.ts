@@ -84,8 +84,9 @@ export function normalizeInputMediaDescriptor(media: InputMedia, features?: stri
     return { ...media, availability: "unsupported_type" };
   return media;
 }
-/** Validate the final claimed projection, never an earlier history/tool map. */
-export function validateMediaInput(request: MediaRequest): InputMedia[] {
+/** Only the schema's fresh projection may turn aggregate overflow into item refusals.
+ * Downloads and tools always validate the final projection strictly. */
+export function validateMediaInput(request: MediaRequest, mode: "strict" | "claim" = "strict"): InputMedia[] {
   if (!hasInboundMedia(request)) return [];
   if (!request.features?.includes("requester_context")) fail("malformed", 400);
   const trigger = request.input.conversation.find(message => message.id === request.input.respond_to);
@@ -99,7 +100,8 @@ export function validateMediaInput(request: MediaRequest): InputMedia[] {
     if (previous && JSON.stringify(previous) !== JSON.stringify(media)) fail("malformed", 400);
     if (!previous) { refs.set(media.ref, media); bytes += media.byte_size ?? 0; }
   }
-  if (bytes > maxInputMediaTotalBytes(request.features)) fail("too_large", 413);
+  const limit = maxInputMediaTotalBytes(request.features);
+  if (bytes > limit && (mode !== "claim" || !hasLargeMedia(request))) fail("too_large", 413);
   let extracted = 0;
   for (const doc of request.input.documents) {
     if (!doc.message_id || !allowed.has(doc.message_id) || !doc.media_ref || !refs.has(doc.media_ref)
@@ -118,7 +120,38 @@ export function validateMediaInput(request: MediaRequest): InputMedia[] {
     ...(hasHistoryMedia(request) ? [...request.input.conversation].sort((a, b) =>
       (Date.parse(b.sent_at ?? "") || 0) - (Date.parse(a.sent_at ?? "") || 0)) : [])])
     for (const media of message?.media ?? []) if (!seen.has(media.ref)) { seen.add(media.ref); ordered.push(refs.get(media.ref)!); }
+  if (bytes > limit) {
+    // All copies have been checked for conflicts. Budget each ready ref once,
+    // then update every copy so a second parse sees the same projection.
+    let remaining = limit;
+    const admitted = new Set<string>();
+    for (const media of ordered) {
+      if (media.availability !== "ready" || media.byte_size! > remaining) continue;
+      admitted.add(media.ref);
+      remaining -= media.byte_size!;
+    }
+    for (const message of request.input.conversation) for (const media of message.media ?? []) {
+      if (admitted.has(media.ref)) continue;
+      if (media.availability === "ready") media.availability = "too_large";
+      delete media.byte_size;
+    }
+  }
   return ordered;
+}
+
+/** Source message for get_media. A ref shared with either anchor is eager. */
+export function onDemandHistoryMedia(request: MediaRequest, canFetchHistory = false): Map<string, string> {
+  const deferred = new Map<string, string>();
+  if (!canFetchHistory || request.delivery === "guest" || !hasLargeMedia(request)) return deferred;
+  const { conversation, respond_to } = request.input;
+  const parent = conversation.find(message => message.id === respond_to)?.reply_to;
+  for (const message of conversation) for (const media of message.media ?? []) {
+    if (media.availability === "ready" && media.byte_size! > MAX_INPUT_MEDIA_FILE_BYTES)
+      deferred.set(media.ref, message.id);
+  }
+  for (const message of conversation) if (message.id === respond_to || message.id === parent)
+    for (const media of message.media ?? []) deferred.delete(media.ref);
+  return deferred;
 }
 
 /** Seed adaptation grants ready inbound images and successfully downloaded read images in this request.

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
@@ -8,9 +8,9 @@ import { workflowEntries } from "./ci-platform-scope";
 const root = path.resolve(import.meta.dir, "..");
 function read(name: string) {
   return Bun.YAML.parse(readFileSync(path.join(root, ".github/workflows", name), "utf8")) as {
-    on: { pull_request?: { paths?: string[] }; push?: { branches?: string[]; tags?: string[] }; schedule?: { cron: string }[]; workflow_dispatch?: unknown };
-    jobs: Record<string, { if?: string; needs?: string; "timeout-minutes"?: number | string; steps?: { name?: string; run?: string; with?: Record<string, unknown> }[] }>;
-    concurrency: { "cancel-in-progress": boolean | string };
+    on: { pull_request?: { paths?: string[]; types?: string[]; branches?: string[] }; push?: { branches?: string[]; tags?: string[] }; schedule?: { cron: string }[]; workflow_dispatch?: unknown };
+    jobs: Record<string, { name?: string; if?: string; needs?: string; "timeout-minutes"?: number | string; steps?: { name?: string; run?: string; with?: Record<string, unknown> }[] }>;
+    concurrency: { group: string; "cancel-in-progress": boolean | string };
   };
 }
 test("performance evidence is published only by release jobs and PR calibration has read-only credentials", () => {
@@ -23,7 +23,49 @@ test("performance evidence is published only by release jobs and PR calibration 
   expect(workflow.jobs.measure).toMatchObject({ permissions: { contents: "read", actions: "read", checks: "write" },
     concurrency: { "cancel-in-progress": false }, "timeout-minutes": 150 });
   expect(workflow.jobs["dry-run"]?.permissions).toEqual({ contents: "read" });
-  expect(workflow.jobs["dry-run"]?.concurrency["cancel-in-progress"]).toBeTrue();
+});
+test("every main PR receives the four required checks without an opt-in label or path filter", () => {
+  for (const [file, id] of [
+    ["privacy-publication.yml", "privacy-publication"],
+    ["privacy-tracker-audit.yml", "privacy-tracker-audit"],
+    ["memory-selection.yml", "typecheck"],
+    ["bun-runtime.yml", "runtime-gate"],
+  ] as const) {
+    const { on, jobs } = read(file);
+    expect(on, file).toHaveProperty("pull_request");
+    const trigger = on.pull_request;
+    expect(trigger?.branches ?? ["main"], file).toContain("main");
+    expect(trigger?.paths, file).toBeUndefined();
+    expect(trigger ?? {}, file).not.toHaveProperty("paths-ignore");
+    expect(trigger ?? {}, file).not.toHaveProperty("branches-ignore");
+    if (trigger?.types) expect(trigger.types, file).toEqual(expect.arrayContaining(["opened", "synchronize", "reopened"]));
+    const job = jobs[id]!;
+    expect(job.name ?? id, file).toBe(id);
+    expect(job.if ?? "", file).not.toContain("labels");
+  }
+});
+const cancellation = (file: string) => file === "docker-image.yml"
+  ? "${{ github.event_name == 'pull_request' || github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
+  : "${{ github.event_name == 'pull_request' }}";
+
+test("non-privacy PR workflows cancel superseded runs in their own PR group", () => {
+  for (const file of readdirSync(path.join(root, ".github/workflows")).filter(name => /\.ya?ml$/.test(name))) {
+    const { on, concurrency } = read(file);
+    // The two trusted privacy workflows change only in privacy-only PRs.
+    if (!("pull_request" in on) || file === "privacy-publication.yml" || file === "privacy-tracker-audit.yml") continue;
+    expect(concurrency.group, file).toMatch(/github\.(ref|event\.pull_request\.number)/);
+    expect([true, cancellation(file)], file).toContain(concurrency["cancel-in-progress"]);
+    if (on.push) expect(concurrency.group, file).toContain("github.run_id");
+  }
+});
+test("optional builds require an open labeled PR and keep main and manual runs", () => {
+  for (const name of ["linux-app.yml", "macos-app.yml", "docker-image.yml"]) {
+    const workflow = read(name);
+    expect(workflow.on).toHaveProperty("workflow_dispatch");
+    expect(workflow.on.push?.branches).toEqual(["main"]);
+    expect(workflow.jobs.scope?.if).toContain("github.event.pull_request.state == 'open' && contains(github.event.pull_request.labels.*.name, 'full-ci')");
+    expect(workflow.concurrency["cancel-in-progress"]).toBe(cancellation(name));
+  }
 });
 test("Docker publishing stays on main and tags; PR scope admits image inputs and rejects unrelated paths", () => {
   const docker = read("docker-image.yml");
@@ -31,7 +73,6 @@ test("Docker publishing stays on main and tags; PR scope admits image inputs and
   // Admission moved from GitHub's truncated paths filter to the complete diff.
   expect(docker.on).toHaveProperty("pull_request");
   expect(docker.on.pull_request?.paths).toBeUndefined();
-  expect(docker.jobs.scope?.if).toBe("github.event_name == 'pull_request'");
   expect(docker.jobs.scope?.steps?.[1]?.run).toBe('node scripts/docker-image-scope.cjs "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"');
   expect(docker.jobs.build?.needs).toBe("scope");
   expect(docker.jobs.build?.if).toBe("${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.outputs.build == 'true') }}");
@@ -43,7 +84,6 @@ test("Docker publishing stays on main and tags; PR scope admits image inputs and
   expect(isImageInput("scripts/local-gate-capabilities.json")).toBeTrue();
   expect(isImageInput(".githooks/pre-push")).toBeTrue();
   expect(docker.jobs.build!["timeout-minutes"]).toBe("${{ github.event_name == 'pull_request' && 45 || 360 }}");
-  expect(docker.concurrency["cancel-in-progress"]).toBe("${{ github.ref_type != 'tag' }}");
   const build = docker.jobs.build!.steps!.find(step => step.name === "Publish both architectures")!;
   expect(build.with!.push).toBe(true);
   expect(build.with!.platforms).toBe("linux/amd64,linux/arm64");

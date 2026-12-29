@@ -247,6 +247,7 @@ export async function relayDownloadMedia<T>(apiBase: string, requestId: string, 
   options.signal.throwIfAborted(); options.beforeSend();
   if (!url.pathname.endsWith("/v1")) throw new ExternalRelayError("invalid_address");
   return new Promise<T>((resolve, reject) => {
+    let largeBody: http.IncomingMessage | undefined;
     const request = (url.protocol === "https:" ? https : http).request({
       hostname: address, port: url.port || (url.protocol === "https:" ? 443 : 80),
       servername: net.isIP(bare(url.hostname)) ? undefined : bare(url.hostname),
@@ -282,14 +283,26 @@ export async function relayDownloadMedia<T>(apiBase: string, requestId: string, 
             typeof retry === "number" && Number.isFinite(retry) ? retry : null, leaseLoss);
         }
         options.signal.throwIfAborted(); options.beforeSend();
+        if (options.preparing) largeBody = response;
         const result = await consume(response);
         options.signal.throwIfAborted(); options.beforeSend();
-        if (!response.complete) throw new ExternalRelayError("malformed", 400);
+        if (!response.complete) throw largeBody ? new ExternalRelayError("incomplete", 200) : new ExternalRelayError("malformed", 400);
         return result;
-      })().then(resolve, error => { response.destroy(); reject(error instanceof ExternalRelayError || options.signal.aborted ? error : new ExternalRelayError("malformed", 400)); });
+      })().then(resolve, error => {
+        response.destroy();
+        if (error instanceof ExternalRelayError || options.signal.aborted) reject(error);
+        else if (largeBody && !response.complete) reject(new ExternalRelayError("incomplete", 200));
+        else reject(new ExternalRelayError("malformed", 400));
+      });
     });
-    request.on("error", error => reject(options.signal.aborted ? error : new ExternalRelayError("malformed", 400)));
-    request.setTimeout(30000, () => request.destroy(new ExternalRelayError("malformed", 400)));
+    request.on("error", error => {
+      // After 200 headers the consumer must finish closing the partial file
+      // before the caller removes it and returns its disk reservation.
+      if (largeBody) largeBody.destroy(error);
+      else reject(options.signal.aborted ? error : new ExternalRelayError("malformed", 400));
+    });
+    request.setTimeout(30000, () => request.destroy(largeBody
+      ? new ExternalRelayError("incomplete", 200) : new ExternalRelayError("malformed", 400)));
     request.end();
   });
 }
