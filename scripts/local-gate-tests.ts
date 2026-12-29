@@ -58,10 +58,8 @@ function withoutBunAnnotation(provenance: string): string {
   if (!annotation) return provenance;
   const diagnostic = provenance.slice(0, start);
   const [title, ...detail] = diagnostic.split("\n");
-  // Bun makes the file relative to GITHUB_WORKSPACE. For a fixture
-  // outside it, normalizePaths replaced the slash after the last ".."
-  // along with the checkout root. Only strip that exact parent chain.
-  const file = annotation[1]!.replace(/^(?:\.\.\/)*\.\.<checkout>\//, "");
+  // The normalized checkout can follow a chain of parent directories.
+  const file = annotation[1]!.replace(/^(?:(?:\.\.\/)*\.\.)?<checkout>\//, "");
   const location = `<checkout>/${file}:${annotation[2]}:${annotation[3]}`;
   if (!detail.some(line => line.startsWith("      at ") && (line.endsWith(location) || line.endsWith(location + ")")))) return provenance;
   // With a single-line message Bun starts the annotation body with the
@@ -223,6 +221,17 @@ const RUNNER_ERROR = "<runner error> ";
 const isRunnerAbort = (site: TestSite) => site.kind === "error" && site.name.startsWith(RUNNER_ERROR);
 const comparableSite = (site: TestSite) => !site.ambiguous && (!isRunnerAbort(site) || !!site.identity);
 const normalizePaths = (text: string, root: string) => {
+  // Bun reports annotation files relative to the Actions workspace. When
+  // both directories share a parent, that path omits part of the checkout.
+  const workspace = process.env.GITHUB_WORKSPACE;
+  if (workspace && text.includes("::error file=")) {
+    const relative = path.relative(workspace, root);
+    if (relative) {
+      const prefix = "::error file=" + relative + path.sep;
+      text = text.split("\n").map(line => line.startsWith(prefix)
+        ? "::error file=" + root + path.sep + line.slice(prefix.length) : line).join("\n");
+    }
+  }
   const checkout = root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const pattern = new RegExp(`${privateTestRoot.source}|${checkout}|[\\\\<>]`, "g");
   return text.replace(pattern, token => {
@@ -1004,7 +1013,8 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
         // through the strict comparison. A missing report with no terminal
         // cause can be retried, even if the child exited with zero.
         const noTerminalDetail = output.split("\n").every(line =>
-          !line.trim() || /^bun test v/.test(line) || line.trim() === `${file}:` || line.trim() === `./${file}:`);
+          !line.trim() || /^bun test v/.test(line) || line.trim() === `${file}:` || line.trim() === `./${file}:`
+          || (env.GITHUB_ACTIONS === "true" && line === `::group::${file}:`));
         const partialStatus = /^\s*(?:\(pass\)|\(fail\)|\(skip\)|✓|✔|✗|×) .+/m.test(output);
         const missingSummary = xml === undefined && !concrete && [0, 1].includes(exitCode)
           && !result.signalCode && (noTerminalDetail || observed.length > 0 || partialStatus);

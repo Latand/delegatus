@@ -1,5 +1,19 @@
 import { cliAt, expect, fixture, path, processTest, writeFileSync } from "./local-gate-tests.fixture";
 
+processTest.each([false, true])("Actions annotations from sibling checkouts retain changed messages (changed: %s)", changed => {
+  const script = (message: string) => `import { describe, test } from "bun:test";
+test("anchor", () => {});
+describe("load", () => { throw new Error("${message}"); });
+`;
+  const f = fixture(script("offline"));
+  f.env.GITHUB_ACTIONS = "true";
+  f.env.GITHUB_WORKSPACE = path.join(f.scratch, "workspace");
+  writeFileSync(path.join(f.dir, "example.test.ts"), "// inserted\n" + script(changed ? "changed" : "offline"));
+  const result = cliAt(f, f.base);
+  expect(result.stdout, result.stderr).toContain(`${changed ? "NEW" : "PRE-EXISTING"} example.test.ts: <between-tests error>`);
+  expect(result.status).toBe(changed ? 1 : 0);
+});
+
 processTest.each(["insertion", "branch", "message"] as const)("between-tests CLI classifies a source insertion, separate branch or multiline message (%s)", change => {
   const program = `import { basename } from "node:path";
 import { describe, test } from "bun:test";
