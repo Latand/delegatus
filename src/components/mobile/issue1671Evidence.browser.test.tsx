@@ -306,6 +306,27 @@ describe("projects sheet system line", () => {
     { name: "solo", query: "scenario=projects-sheet" },
   ] as const;
 
+  browserTest("a missing project folder is labelled on the phone", async () => {
+    const server = await serveFixture({ "/api/resources": readings, "/api/projects/directories": { dirs: [] } });
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, env: sockets.env, args: ["--no-sandbox"] });
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of SCHEMES) {
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}/?overview=1&scenario=projects-sheet&missing`,
+          { width: 390, height: 844 }, theme, lang, "reduce", true, 1, new Date("2026-11-30T10:00:01Z"));
+        try {
+          await page.locator('[data-mobile2-open="projects"]').first().click();
+          const row = page.locator("[data-mobile2-project]").filter({ hasText: "forge-api" });
+          const label = translate(lang, "rail.folderMissing");
+          await row.getByText(label, { exact: true }).waitFor({ timeout: 5000 });
+          expect(await row.getAttribute("aria-label")).toContain(label);
+          await page.screenshot({ path: path.join(process.env.LLV_EVIDENCE_DIR ?? OUT, `projects-phone-${lang}-${theme}.png`) });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); sockets.close(); server.stop(); }
+  }, 90_000);
+
   browserTest("the list takes the sheet, the system block is one line that opens and folds", async () => {
     const out = path.join(process.env.LLV_EVIDENCE_DIR ?? OUT, "projects-sheet");
     fs.mkdirSync(out, { recursive: true });

@@ -58649,35 +58649,44 @@ describe("Project list membership", () => {
     const server = await serveEvidenceFixture(directory);
     const browser = await chromium.launch(LAUNCH);
     try {
-      for (const state of ["before", "after"] as const) {
-        const { page, context, pageErrors } = await openFixture(browser,
-          `${server.base}?rail=folders&load=calm${state === "after" ? "&grouped" : ""}`,
-          { width: 1440, height: 1000 }, "light", "uk", "reduce");
-        try {
-          await page.waitForSelector("[data-rail-project='paper-kite']");
-          await page.waitForSelector("[data-rail-project='harbor-docs']");
-          for (const key of ["run", "past", "temp", "review"]) {
-            expect(await page.locator(`[data-rail-project='${key}']`).count()).toBe(state === "before" ? 1 : 0);
-          }
-          await page.evaluate(() => document.fonts.ready.then(() => undefined));
-          await page.locator("aside").first().screenshot({
-            path: path.join(process.env.LLV_EVIDENCE_DIR ?? directory, `projects-${state}.png`), animations: "disabled",
-          });
-          if (state === "after") {
-            await page.click("[data-rail-overview]");
-            await page.fill("[data-overview-search]", "Garden inventory");
-            await page.click("[data-found='task:past-report']");
-            await page.waitForSelector("[data-kanban-board]");
-            await page.getByText("Garden inventory").first().waitFor({ state: "visible", timeout: 5000 });
-            await page.click("[data-rail-overview]");
-            await page.waitForSelector("[data-overview-search]");
-            await page.evaluate(() => { location.hash = "task=past-report"; });
-            await page.waitForSelector("[data-kanban-board]");
-            await page.getByText("Garden inventory").first().waitFor({ state: "visible", timeout: 5000 });
-            expect(await page.locator("[data-rail-project='past']").count()).toBe(0);
-          }
-          expect(pageErrors).toEqual([]);
-        } finally { await context.close(); }
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        for (const state of ["before", "after"] as const) {
+          const { page, context, pageErrors } = await openFixture(browser,
+            `${server.base}?rail=folders&load=calm${state === "after" ? "&grouped" : ""}`,
+            { width: 1440, height: 1000 }, theme, lang, "reduce");
+          try {
+            await page.waitForSelector("[data-rail-project='paper-kite']");
+            await page.waitForSelector("[data-rail-project='harbor-docs']");
+            for (const key of ["run", "past", "temp", "review"]) {
+              expect(await page.locator(`[data-rail-project='${key}']`).count()).toBe(state === "before" ? 1 : 0);
+            }
+            await page.evaluate(() => document.fonts.ready.then(() => undefined));
+            const label = translate(lang, "rail.folderMissing");
+            for (const key of ["task", "seat", "lane"]) {
+              const row = page.locator(`[data-rail-project='${key}']`);
+              expect(await row.isVisible()).toBe(true);
+              expect(await row.getByText(label, { exact: true }).isVisible()).toBe(state === "after");
+              expect((await row.getAttribute("aria-label"))?.includes(label)).toBe(state === "after");
+            }
+            await page.locator("aside").first().screenshot({
+              path: path.join(process.env.LLV_EVIDENCE_DIR ?? directory, `projects-${state}-${lang}-${theme}.png`), animations: "disabled",
+            });
+            if (state === "after" && lang === "uk" && theme === "light") {
+              await page.click("[data-rail-overview]");
+              await page.fill("[data-overview-search]", "Garden inventory");
+              await page.click("[data-found='task:past-report']");
+              await page.waitForSelector("[data-kanban-board]");
+              await page.getByText("Garden inventory").first().waitFor({ state: "visible", timeout: 5000 });
+              await page.click("[data-rail-overview]");
+              await page.waitForSelector("[data-overview-search]");
+              await page.evaluate(() => { location.hash = "task=past-report"; });
+              await page.waitForSelector("[data-kanban-board]");
+              await page.getByText("Garden inventory").first().waitFor({ state: "visible", timeout: 5000 });
+              expect(await page.locator("[data-rail-project='past']").count()).toBe(0);
+            }
+            expect(pageErrors).toEqual([]);
+          } finally { await context.close(); }
+        }
       }
     } finally { await browser.close(); server.stop(); }
   }, 90_000);

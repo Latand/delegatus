@@ -97,7 +97,7 @@ import { fireTasksChanged } from "@/components/tasks/taskApi";
 import type { BoardTask, TaskStatus } from "@/lib/tasks/types";
 import { TaskSpendMarks } from "./TaskSpend";
 import type { TaskSpendAccount, TaskSpendProvider, TaskSpendSummary } from "@/lib/activity/taskLimitSpendTypes";
-import type { FileEntry } from "@/lib/types";
+import type { FileEntry, ProjectCatalogEntry } from "@/lib/types";
 import type { BoardProjectStateV1 } from "@/lib/view/types";
 import { YearDeck } from "@/components/activity/YearDeck";
 import { refreshTeamView } from "@/components/team/teamClient";
@@ -1077,7 +1077,7 @@ if (holdPanels) {
   });
 }
 const RAIL_STATE = RAIL ? new URLSearchParams(location.search).get("railstate") : null;
-const railCatalog: { listOmission?: "missing" | "service"; project: string; displayName: string; conversations: number; smt: number }[] = [];
+const railCatalog: ProjectCatalogEntry[] = [];
 const RAIL_LONG = "northwind-customer-data-platform-migration";
 const FLEET = RAIL === "fleet";
 if (RAIL && !FLEET) {
@@ -1102,6 +1102,9 @@ if (RAIL && !FLEET) {
     ] as const) {
       railCatalog.push({ project, displayName, smt: now - 20 * MIN, conversations: 1, ...(grouped && { listOmission: reason }) });
       talk(project, project, "Indexed the report", { mtime: now - 20 * MIN });
+    }
+    for (const [project, displayName] of [["task", "Orchard"], ["seat", "Tidepool"], ["lane", "Daylight"]] as const) {
+      railCatalog.push({ project, displayName, smt: now - 10 * MIN, conversations: 1, folderMissing: grouped });
     }
     if (!grouped) named("review", "harbor-docs-lane-review", 1, 21 * MIN);
     talk("review", grouped ? "harbor-docs" : "review", "Reviewed the handbook", { mtime: now - 21 * MIN });

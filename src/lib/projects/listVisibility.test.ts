@@ -3,6 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { closeAgentRegistryForTests } from "@/lib/agent/registry";
+import { orchestratorAlertCardText } from "@/lib/monitor/cards";
 import { ownerRunRoot } from "@/lib/externalRelay/runDirectory";
 import { buildProjectSummaries } from "@/components/projectModel";
 import { catalogEntryToFileEntry, paginateConversationCatalog } from "@/lib/scanner/conversationCatalog";
@@ -35,7 +37,13 @@ test("service roots respect boundaries, plain folders and remote-less repositori
       fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
       fs.writeFileSync(path.join(repo, ".git", "HEAD"), "ref: refs/heads/main\n");
       fs.writeFileSync(path.join(repo, ".git", "config"), "[core]\n");
-      expect(projectListOmission(projectIdentityFromRepositoryRoot(repo)!.project, repo, roots)).toBeUndefined();
+      const project = projectIdentityFromRepositoryRoot(repo)!.project;
+      const classifyRepo = () => projectListOmission(project, repo, roots);
+      expect(classifyRepo()).toBeUndefined();
+      fs.renameSync(repo, repo + "-away");
+      expect(classifyRepo()).toBe("missing");
+      fs.renameSync(repo + "-away", repo);
+      expect(classifyRepo()).toBeUndefined();
     }
   } finally { fs.rmSync(base, { recursive: true }); }
 });
@@ -45,9 +53,11 @@ test.each(["missing", "service"] as const)("%s membership follows ownership with
   const catalog = [{ project, smt: 100, conversations: 1, listOmission }];
   const canonical = (key: string) => key === "old" ? project : key;
   const listed = (owners: string[] | null, status: "assigned" | "done", state: "running" | "completed" | "closed") => {
-    const result = retainOwnedProjects(catalog, owners, [{ project: "old", status }], [{ project, state }], canonical);
+    const result = retainOwnedProjects(catalog, owners, [{ project: "old", status, text: "Review" }], [{ project, state }], canonical);
     expect(result).toHaveLength(1);
-    return buildProjectSummaries([], 200, [], result).length;
+    const summaries = buildProjectSummaries([], 200, [], result);
+    if (summaries.length) expect(!!summaries[0]?.folderMissing).toBe(listOmission === "missing");
+    return summaries.length;
   };
   expect(listed([], "assigned", "closed")).toBe(1);
   expect(listed([], "done", "closed")).toBe(0);
@@ -57,6 +67,55 @@ test.each(["missing", "service"] as const)("%s membership follows ownership with
   expect(listed(null, "done", "closed")).toBe(1);
 });
 
+test.each(["repository", "directory"])("a warm scan rechecks the %s while the transcript stays unchanged", async kind => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "warm-")));
+  const sessions = path.join(base, "sessions");
+  const repo = path.join(base, "orchard");
+  const old = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(base, "state");
+  try {
+    fs.mkdirSync(sessions);
+    fs.mkdirSync(repo);
+    if (kind === "repository") {
+      fs.mkdirSync(path.join(repo, ".git"));
+      fs.writeFileSync(path.join(repo, ".git", "HEAD"), "ref: refs/heads/main\n");
+      fs.writeFileSync(path.join(repo, ".git", "config"), "[core]\n");
+    }
+    const project = kind === "repository" ? projectIdentityFromRepositoryRoot(repo)!.project : directoryProjectId(repo);
+    const alert = orchestratorAlertCardText("Waiting for assignment", "2026-01-01T10:00:00Z");
+    const cards = [{ project, status: "inbox" as const, text: alert }];
+    const transcript = path.join(sessions, "orchard.jsonl");
+    const bytes = JSON.stringify({ type: "session_meta", payload: { cwd: repo } }) + "\n";
+    fs.writeFileSync(transcript, bytes);
+    const scan = async (missing: boolean) => {
+      const { projectCatalog, files } = await discoverFilesWithProjectCatalog([["codex-sessions", sessions]]);
+      expect(projectCatalog[0]?.project).toBe(project);
+      if (kind === "repository") expect(projectCatalog[0]?.projectRoot).toBe(repo);
+      const owned = retainOwnedProjects(projectCatalog, [project], cards, [], key => key);
+      const listed = buildProjectSummaries(files, 100, [], owned);
+      expect(listed.map(row => row.project)).toEqual([project]);
+      expect(!!listed[0]?.folderMissing).toBe(missing);
+      if (missing) {
+        expect(projectCatalog[0]?.listOmission).toBe("missing");
+        const unowned = retainOwnedProjects(projectCatalog, [], cards, [], key => key);
+        expect(buildProjectSummaries(files, 100, [], unowned)).toEqual([]);
+        expect(cards[0]?.text).toBe(alert);
+      }
+      expect(fs.readFileSync(transcript, "utf8")).toBe(bytes);
+    };
+    await scan(false);
+    fs.renameSync(repo, repo + "-away");
+    await scan(true);
+    fs.renameSync(repo + "-away", repo);
+    await scan(false);
+  } finally {
+    closeAgentRegistryForTests();
+    if (old === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = old;
+    fs.rmSync(base, { recursive: true });
+  }
+});
+
 test("old and fresh service conversations remain searchable and open by path without restoring a row", async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "catalog-"));
   const sessions = path.join(base, "sessions");
@@ -64,7 +123,7 @@ test("old and fresh service conversations remain searchable and open by path wit
   const old = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(base, "state");
   try {
-    const raw = [path.join(process.env.LLV_STATE_DIR, "scratch", "stage"), path.join(os.tmpdir(), "helper"),
+    const raw = [path.join(process.env.LLV_STATE_DIR, "scratch", "stage"), fs.mkdtempSync(path.join(base, "helper-")),
       path.join(ownerRunRoot(), "run")].map((cwd, index) => {
       const file = path.join(sessions, `session-${index}.jsonl`);
       fs.writeFileSync(file, JSON.stringify({ type: "session_meta", payload: { cwd } }) + "\n");
@@ -80,6 +139,7 @@ test("old and fresh service conversations remain searchable and open by path wit
     expect(files.map(file => file.path).sort()).toEqual(raw.map(entry => entry.path));
     expect(buildProjectSummaries(files, 100, [], discovered.projectCatalog)).toEqual([]);
   } finally {
+    closeAgentRegistryForTests();
     if (old === undefined) delete process.env.LLV_STATE_DIR;
     else process.env.LLV_STATE_DIR = old;
     fs.rmSync(base, { recursive: true });
@@ -94,7 +154,7 @@ test("internal scratch, cache and relay runs stay out even with a probe task", (
     const listOmission = projectListOmission(project, folder, roots);
     expect(listOmission).toBe("internal");
     const rows = retainOwnedProjects([{ project, listOmission, conversations: 1, smt: 0 }], [],
-      [{ project, status: "inbox" }], [], key => key);
+      [{ project, status: "inbox", text: "Review" }], [], key => key);
     expect(buildProjectSummaries([], 1, [], rows)).toEqual([]);
   }
 });
@@ -102,9 +162,14 @@ test("internal scratch, cache and relay runs stay out even with a probe task", (
 test("monitor cards alone do not retain a row, a designated seat does", () => {
   const project = "garden";
   const rows = [{ project, listOmission: "missing" as const, conversations: 1, smt: 0 }];
-  const cards = ["one", "two"].map(fact => ({ project, status: "inbox" as const, details: "monitor-fact: " + fact }));
+  const alert = orchestratorAlertCardText("Waiting for assignment", "2026-01-01T10:00:00Z");
+  const task = { project, status: "inbox" as const, text: "Check the report" };
+  const cards = [{ ...task, details: "monitor-fact: one" }, { ...task, text: alert }, { ...task, details: alert }];
+  const saved = structuredClone(cards);
   expect(retainOwnedProjects(rows, [], cards, [], key => key)[0]?.listOmission).toBe("missing");
-  expect(retainOwnedProjects(rows, [project], cards, [], key => key)[0]?.listOmission).toBeUndefined();
+  expect(retainOwnedProjects(rows, [project], cards, [], key => key)[0]?.folderMissing).toBe(true);
+  expect(retainOwnedProjects(rows, [], [...cards, task], [], key => key)[0]?.folderMissing).toBe(true);
+  expect(cards).toEqual(saved);
 });
 
 test("tasks under old keys retain only the canonical repository", async () => {
@@ -115,7 +180,7 @@ test("tasks under old keys retain only the canonical repository", async () => {
   const rows = [...old, target].map(project => ({ project, listOmission: "missing" as const, conversations: 1, smt: 0 }));
   const consolidated = consolidateProjectCatalogByRepository(rows, aliases);
   const retained = retainOwnedProjects(consolidated.projectCatalog, [],
-    old.map(project => ({ project, status: "assigned" })), [], key => aliases[key] ?? key);
+    old.map(project => ({ project, status: "assigned", text: "Review" })), [], key => aliases[key] ?? key);
   expect(buildProjectSummaries([], 1, [], retained).map(row => row.project)).toEqual([target]);
 });
 
@@ -127,7 +192,7 @@ test("only a paused plain seat with a dead agent and a missing transcript loses 
   const listed = (key: string, wakes: boolean, status: string | undefined, gone: boolean, work = false) => {
     const keep = seatKeepsProject(key, seat, () => wakes, () => status, () => gone);
     const entries = retainOwnedProjects([{ project: key, smt: 1, conversations: 0 }], keep ? [key] : [],
-      work ? [{ project: key, status: "inbox" }] : [], [], canonical, keep ? new Set() : new Set([key]));
+      work ? [{ project: key, status: "inbox", text: "Review" }] : [], [], canonical, keep ? new Set() : new Set([key]));
     return buildProjectSummaries([], 1, [], entries).length;
   };
   expect(listed(project, false, "dead", true)).toBe(0);

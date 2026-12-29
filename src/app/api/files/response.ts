@@ -34,7 +34,7 @@ import { projectLaunchConversations } from "@/lib/agent/spawnProjection";
 import { registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
 import { readOrchestratorSeatStore } from "@/lib/orchestrator/seatStore";
 import { readSeatTickSettings } from "@/lib/monitor/seatTickSettings";
-import { retainOwnedProjects, seatKeepsProject } from "@/lib/projects/listVisibility";
+import { folderMissing, retainOwnedProjects, seatKeepsProject } from "@/lib/projects/listVisibility";
 import { readOrchestratorSeatFile } from "@/lib/orchestrator/seats";
 import { orchestratorMandateDeliveries, SPAWN_CLIENT_MESSAGE_PREFIX } from "@/lib/runtime/deliveredMessageOccurrences";
 import type { MandateDelivery } from "@/lib/runtime/messageOrigin";
@@ -919,6 +919,7 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
         project,
         displayName: manual.displayName,
         projectRoot: manual.root,
+        folderMissing: folderMissing(manual.root),
         smt: manual.createdAt,
         conversations: 0,
       });

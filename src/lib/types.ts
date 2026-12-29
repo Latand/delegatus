@@ -442,6 +442,8 @@ export interface ConversationMigration {
 }
 
 export interface ProjectCatalogEntry {
+  /** A retained project can outlive its folder. */
+  folderMissing?: boolean;
   /** Suppress only the navigation row. Conversations remain addressable. */
   listOmission?: "internal" | "service" | "missing" | "empty-seat";
   project: string;

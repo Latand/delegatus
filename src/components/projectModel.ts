@@ -166,6 +166,7 @@ export function projectDraftWorkingDirectory(
 }
 
 export interface ProjectSummary {
+  folderMissing?: boolean;
   project: string;
   displayName: string;
   /** Agents working in the project now, by the one rule the board header,
@@ -223,6 +224,7 @@ export function buildProjectSummaries(
     const summary = summaryFor(entry.project, projectDisplayName(entry.project, entry.displayName));
     summary.conversations = Math.max(summary.conversations, entry.conversations);
     summary.smt = Math.max(summary.smt, entry.smt);
+    if (entry.folderMissing) summary.folderMissing = true;
     if (entry.recent) summary.catalogOnly = false;
   }
   /* Workflows keep their stamped project reachable even before any transcript

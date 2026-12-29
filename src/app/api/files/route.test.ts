@@ -3981,6 +3981,18 @@ test("crowned and manually created projects flow through the files payload", asy
     expect(body.crownedProjects).toEqual([created.entry.project]);
     expect(body.projectDisplayNames[created.entry.project]).toBe("Fresh Board");
     expect(body.projectCwds?.[created.entry.project]).toBe(created.entry.root);
+
+    const manualRow = async () => {
+      // The folder change becomes visible on the next scan.
+      resetFilesRouteCacheForTests();
+      resetFilesProjectionCacheForTests();
+      const current = await (await GET(new Request("http://127.0.0.1/api/files"))).json();
+      return current.projectCatalog.find((entry: { project: string }) => entry.project === created.entry.project);
+    };
+    fs.rmdirSync(manualRoot);
+    expect(await manualRow()).toMatchObject({ folderMissing: true, conversations: 0 });
+    fs.mkdirSync(manualRoot);
+    expect(await manualRow()).toMatchObject({ folderMissing: false, conversations: 0 });
   } finally {
     fs.rmSync(manualRoot, { recursive: true, force: true });
   }
