@@ -7992,6 +7992,11 @@ export class AgentRegistry {
     return this.scopedConversationSnapshot({ path: artifactPath }, "attribution");
   }
 
+  startupConversationIds(conversationId: ViewerConversationId): ViewerConversationId[] {
+    return this.readKeyed(file => conversationIdsResolvingTo(file, resolveConversationAlias(file, conversationId))
+      .filter(id => file.conversations[id]), { skipColdKeyInitialization: true });
+  }
+
   /** The inventory sidecar can write pages without maintaining a JSON mirror
       only when the authoritative store is SQLite. */
   usesPagedInventory(): boolean {

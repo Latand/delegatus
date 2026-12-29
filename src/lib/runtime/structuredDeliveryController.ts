@@ -11,7 +11,7 @@ import { withHostStopOrigin } from "./hostExit";
 import { checkoutMergerCutForOperation, currentCheckoutMerger } from "./checkoutMergerRecovery";
 import { prepareSeatQuotaDispatch } from "@/lib/monitor/seatQuotaRecovery";
 import { performanceSpans } from "@/lib/performanceSpans";
-import { startupHostSnapshot, startupStructuredHostKeys } from "./startupSnapshot";
+import { startupPreparation, startupHostSnapshot, startupStructuredHostKeys } from "./startupSnapshot";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 import { runtimeJournalPath } from "./deploymentLedger";
 import { verifiedBackgroundWork, type VerifiedBackgroundWorkCache, BACKGROUND_TASK_WAIT_CEILING_MS } from "@/lib/pipelines/backgroundTasks";
@@ -3026,7 +3026,7 @@ export async function bindStructuredDeliveryQueue(
       // This is a selection only. Marker repair, publication and terminal
       // settlement still read current ownership under their existing guards.
       const markerSnapshot = prepared?.registry === registry && registryStartupSelectionUnchanged(prepared.snapshot) === true
-        ? prepared.snapshot : await registry.prepareReadOnlySnapshot();
+        ? prepared.snapshot : await registry.prepareReadOnlySnapshot(undefined, startupPreparation(registry, prepared?.work));
       assertActive();
       const markerKeys = [...startupStructuredHostKeys(markerSnapshot, prepared?.work)];
       await forEachStartupBatch(markerKeys, async key => {
@@ -3063,7 +3063,7 @@ export async function bindStructuredDeliveryQueue(
         fallbackJournal = journal;
       }
       const sweep = registry.startupFallbackSweep?.(journal);
-      const startupSnapshot = sweep?.keys.length ? await registry.prepareReadOnlySnapshot() : markerSnapshot;
+      const startupSnapshot = sweep?.keys.length ? await registry.prepareReadOnlySnapshot(undefined, startupPreparation(registry, [...markerKeys, ...sweep.keys])) : markerSnapshot;
       const fallbackKeys = new Set([...markerKeys, ...(sweep?.keys ?? [])]);
       /* Read only to skip republishing a projection that already says what
          this pass would say. It decides nothing else: the state published

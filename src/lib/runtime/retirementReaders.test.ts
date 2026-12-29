@@ -1996,3 +1996,55 @@ test("RPCs at the pass deadline retry promptly while reads advance and back off 
   expect(delays).toEqual([5_000, 5_000, 5_000, 5_000, 10_000, 20_000]);
   expect(saved.size).toBe(50);
 }, 60_000);
+
+test("hosted preparation resumes after expiry with fixed work after a warm peer write", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-resume-"));
+  const counts: number[] = [];
+  try {
+    for (const history of [32, 320]) {
+      const dir = path.join(root, String(history));
+      fs.mkdirSync(dir);
+      const initial = seeded(dir, history);
+      for (let n = 1; n < 16; n++) initial.entries[`codex:reader-${n}`]!.structuredHost = initial.entries["codex:reader-0"]!.structuredHost;
+      let reads = 0;
+      const filename = path.join(dir, "registry.sqlite");
+      const store = new SqliteAgentRegistryStore(filename, { normalize: normalizeRegistry, initialSnapshot: initial,
+        onRowPayloadRead: (_, count) => { reads += count; } });
+      const peer = new SqliteAgentRegistryStore(filename, { normalize: normalizeRegistry, initialSnapshot: initial });
+      try {
+        while (store.archiveInactive(1000)) { /* seed retained history */ }
+        const options = { startup: { kinds: ["codex-app-server"] } };
+        await store.prepareReadOnlySnapshot(undefined, options);
+        peer.mutate(file => { file.entries["codex:reader-0"]!.claimEpoch++; }, false);
+        reads = 0;
+        const abort = new AbortController();
+        await expect(store.prepareReadOnlySnapshot(abort.signal, { ...options, onSlice: () => abort.abort(new Error("deadline")) })).rejects.toThrow("deadline");
+        expect(reads).toBeGreaterThan(0);
+        const resumed = await store.prepareReadOnlySnapshot(undefined, options);
+        counts.push(reads);
+        expect(Object.keys(resumed.file.entries)).toHaveLength(16);
+        expect(resumed.file.entries["codex:reader-0"]?.claimEpoch).toBe(1);
+        expect(registryStartupSelectionUnchanged(resumed.file)).toBe(true);
+        expect(Object.keys(resumed.file.receipts)).toEqual(["pending"]);
+        expect(resumed.file.conversationAliases.conversation_reader_alias).toBe("conversation_reader_0");
+        expect(resumed.file.memberships.conversation_reader_pending?.[0]?.containerId).toBe("lane-pending");
+        peer.mutate(file => { file.entries["codex:reader-0"]!.claimEpoch++; }, false);
+        reads = 0;
+        await store.prepareReadOnlySnapshot(undefined, options);
+        expect(reads).toBe(counts.at(-1)!);
+        // A peer can commit while a slice is suspended. Never resume its
+        // earlier prefix under the new revision.
+        peer.mutate(file => { file.entries["codex:reader-0"]!.claimEpoch++; }, false);
+        const retired = new AbortController();
+        await expect(store.prepareReadOnlySnapshot(retired.signal, { ...options, onSlice: () => {
+          peer.mutate(file => { file.entries["codex:reader-0"]!.claimEpoch++; }, false);
+          retired.abort(new Error("retired"));
+        } })).rejects.toThrow("retired");
+        const current = await store.prepareReadOnlySnapshot(undefined, options);
+        expect(current.file.entries["codex:reader-0"]?.claimEpoch).toBe(4);
+        expect(resumed.file.entries["codex:reader-0"]?.claimEpoch).toBe(1);
+      } finally { peer.close(); store.close(); }
+    }
+    expect(counts[0]).toBe(counts[1]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

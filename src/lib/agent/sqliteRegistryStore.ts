@@ -1,6 +1,6 @@
 import { legatusReservationSchema } from "@/lib/monitor/seatAgendaSchema";
 import { measureRegistryRead } from "./registryReadPerformance";
-import { MISSING_DELIVERY_TRANSCRIPT, compareDeliveryAdmission, seatViewerMcpOwner, seatViewerMcpObservation, type RegistryConversation, type SeatTickConversation } from "./registry";
+import { resolveConversationAlias, MISSING_DELIVERY_TRANSCRIPT, compareDeliveryAdmission, seatViewerMcpOwner, seatViewerMcpObservation, type RegistryConversation, type SeatTickConversation } from "./registry";
 import { cacheCounter, MeasuredCache } from "@/lib/cacheTelemetry";
 import { beginRegistryTransaction } from "./registryTransaction";
 import { observeRegistryWriter } from "./registryWriter";
@@ -2152,6 +2152,8 @@ function trackMutableJson<T>(
 }
 
 export interface RegistrySnapshotPreparationOptions {
+  /** Restricted to the structured host census. Other callers need a complete view. */
+  startup?: { kinds: readonly string[]; scope?: readonly string[]; work?: readonly string[] };
   recoveryIndexes?: boolean;
   onSlice?: () => void;
 }
@@ -3096,6 +3098,9 @@ export class SqliteAgentRegistryStore {
       if (!this.rowCacheBorrowed) for (const rows of this.rowCache.values()) rows.clear();
       this.rowCache = new Map();
       this.localRows.clear();
+      this.startupDraft?.reader.close();
+      this.startupDraft = undefined;
+      this.startupResult = undefined;
       this.resetNativeArtifacts();
       this.writerSnapshotCache = null;
       this.writerSnapshotStarted = false;
@@ -3363,9 +3368,186 @@ export class SqliteAgentRegistryStore {
       the complete view becomes visible only after validation. */
   prepareReadOnlySnapshot(signal?: AbortSignal, options: RegistrySnapshotPreparationOptions = {}): Promise<SqliteRegistrySnapshot> {
     return withViewerOperation("registry.prepare", async () => {
+      if (options.startup && this.changesReady && this.recordsSource === "registry_records") return this.prepareStartupRows(options.startup, signal, options.onSlice);
       if (options.recoveryIndexes !== false) await this.prepareRecoveryIndexes(signal, options.onSlice);
       return this.prepareReadOnlySnapshotWork(signal, options.onSlice);
     });
+  }
+
+  /** The startup reader enumerates only hosted entries, open launches and
+      reservations. It copies their conversation and membership evidence in the
+      same read transaction. No reader or SQLite statement escapes in a result. */
+  private *startupRows(selection: NonNullable<RegistrySnapshotPreparationOptions["startup"]>): Generator<void, RegistryFile> {
+    const source = this.loadLazyInTransaction(true, false, true, true).file;
+    const file = this.normalize({ version: 2, entries: {}, receipts: {} });
+    const copied = new Set<string>();
+    const forEntry = new Map<string, string[]>();
+    const paths = new Map<string, string[]>();
+    const aliases = new Map<string, string[]>();
+    const copy = <C extends RowCollection>(collection: C, key: string): RegistryFile[C][string] | undefined => {
+      const row = (source[collection] as Record<string, RegistryFile[C][string]>)[key];
+      if (row !== undefined) (file[collection] as Record<string, unknown>)[key] = deepFreeze(JSON.parse(JSON.stringify(row)));
+      return row;
+    };
+    const conversation = function* (id: ViewerConversationId) {
+      const canonical = resolveConversationAlias(source, id);
+      if (copied.has(canonical)) return;
+      copied.add(canonical);
+      const pending = [canonical];
+      const seen = new Set(pending);
+      const include = (related: ViewerConversationId) => {
+        const alias = copy("conversationAliases", related);
+        if (alias) {
+          const keys = aliases.get(alias) ?? [];
+          keys.push(related);
+          aliases.set(alias, keys);
+        }
+        copy("conversations", related);
+        copy("memberships", related);
+      };
+      include(canonical);
+      yield;
+      while (pending.length) {
+        const related = pending.pop()!;
+        for (const key of registryKeysMatching(source, "conversationAliases", "alias", related) as ViewerConversationId[]) {
+          if (!seen.has(key) && resolveConversationAlias(source, key) === canonical) {
+            seen.add(key);
+            include(key);
+            pending.push(key);
+          }
+          yield;
+        }
+      }
+    };
+    const byField = function* (db: BunDatabase, collection: RowCollection, field: string, values: readonly (string | null)[]) {
+      let after = -1;
+      const index = field === "structuredHost.kind" ? "registry_lookup_structuredHost_kind" : "registry_lookup_state";
+      const indexed = db.query("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?").get(index);
+      const extract = `json_extract(value_json,'$.${field}')`;
+      // Limit physical candidates before excluding cold mappings. On an older
+      // store the deferred kind index may still be under preparation.
+      const page = db.query<{ row_key: string; row_order: number; value: string | null; cold: number }, (number | string | null)[]>(`
+        SELECT row_key,row_order,${extract} AS value,
+          EXISTS (SELECT 1 FROM registry_cold c WHERE c.collection=r.collection AND c.row_key=r.row_key) AS cold
+        FROM registry_rows r INDEXED BY ${indexed ? index : "registry_rows_collection_order"}
+        WHERE collection='${collection}' AND ${indexed ? extract + " IS ? AND " : ""}row_order>? ORDER BY row_order LIMIT 16`);
+      for (;;) {
+        const rows = indexed ? values.flatMap(value => page.all(value, after))
+          .sort((a, b) => a.row_order - b.row_order).slice(0, 16) : page.all(after);
+        for (const row of rows) yield !row.cold && values.includes(row.value) ? row.row_key : null;
+        if (rows.length < 16) return;
+        after = rows.at(-1)!.row_order;
+      }
+    };
+    const addHost = function* (key: string) {
+      if (forEntry.has(key)) return;
+      const ids = registryConversationKeysForEntryKey(source, key)
+        ?? registryConversationsForEntryKey(source, key).map(row => row.id);
+      forEntry.set(key, ids);
+      const entry = copy("entries", key);
+      for (const id of ids) yield* conversation(id as ViewerConversationId);
+      if (selection.scope && entry && !paths.has(entry.artifactPath)) {
+        const owners = registryConversationsForPath(source, entry.artifactPath);
+        paths.set(entry.artifactPath, owners.map(row => row.id));
+        for (const row of owners) yield* conversation(row.id);
+      }
+      yield;
+    };
+    const hosts = selection.scope ?? byField(this.db, "entries", "structuredHost.kind", selection.kinds);
+    for (const key of hosts) {
+      if (key !== null) yield* addHost(key);
+      else yield;
+    }
+    for (const key of selection.work ?? []) yield* addHost(key);
+    for (const key of byField(this.db, "receipts", "state", ["starting", "pane-bound", "host-verified", "prompt-delivered", "path-pending"])) {
+      if (key === null) { yield; continue; }
+      const receipt = copy("receipts", key);
+      if (receipt) yield* conversation(receipt.conversationId);
+      yield;
+    }
+    for (const key of byField(this.db, "heldDeliveries", "state", [null, "held", "assigned", "delivery-uncertain"])) {
+      if (key === null) { yield; continue; }
+      const delivery = copy("heldDeliveries", key);
+      if (delivery) {
+        yield* conversation(delivery.conversationId);
+        const row = file.conversations[resolveConversationAlias(file, delivery.conversationId)];
+        const generation = row?.generations.at(-1);
+        if (!selection.scope && generation) yield* addHost(`${row!.engine}:${generation.id}`);
+      }
+      yield;
+    }
+    const cold = new Set<string>();
+    for (const key of forEntry.keys()) {
+      if (this.db.query("SELECT 1 FROM registry_cold WHERE collection='entries' AND row_key=?").get(key)) cold.add(key);
+      yield;
+    }
+    coldKeyReaders.set(file, collection => collection === "entries" ? cold : undefined);
+    entryKeyReaders.set(file, key => forEntry.get(key) ?? []);
+    if (selection.scope) pathReaders.set(file, path => paths.get(path) ?? []);
+    keyedReaders.set(file, (collection, field, value) => {
+      const values = typeof value === "string" ? [value] : value;
+      if (collection === "conversationAliases" && field === "alias") return values.flatMap(id => aliases.get(id) ?? []);
+      return Object.entries(file[collection]).filter(([, row]) => values.includes(lookupValue(row,field) as string)).map(([key]) => key);
+    });
+    for (const collection of ROW_COLLECTIONS) Object.freeze(file[collection]);
+    return deepFreeze(file);
+  }
+
+  private startupDraft?: { reader: SqliteAgentRegistryStore; steps: Generator<void, RegistryFile>; signature: string; stamp: string; revision?: number };
+  private startupResult?: { signature: string; stamp: string; snapshot: SqliteRegistrySnapshot };
+
+  private async prepareStartupRows(selection: NonNullable<RegistrySnapshotPreparationOptions["startup"]>,
+    signal?: AbortSignal, onSlice?: () => void): Promise<SqliteRegistrySnapshot> {
+    signal?.throwIfAborted();
+    const identity = databaseFileIdentity(this.filename);
+    const signature = JSON.stringify([identity, selection]);
+    const stamp = this.storeStamp();
+    if (this.startupResult?.signature === signature && this.startupResult.stamp === stamp) return this.startupResult.snapshot;
+    let draft = this.startupDraft;
+    this.startupDraft = undefined;
+    if (draft && (draft.signature !== signature || draft.stamp !== stamp)) {
+      draft.reader.close();
+      draft = undefined;
+    }
+    if (!draft) {
+      const reader = await waitForStateLock("registry.prepare.open", () => stateLockAttempt("registry.prepare.open", () =>
+        new SqliteAgentRegistryStore(this.filename, { ...this.options, readOnly: true })), { signal });
+      draft = { reader, steps: reader.startupRows(selection), signature, stamp };
+    }
+    const { reader } = draft;
+    try {
+      beginRegistryTransaction(reader.db);
+      const changeId = reader.changeId();
+      if (draft.revision !== undefined && draft.revision !== changeId) {
+        draft.steps = reader.startupRows(selection);
+      }
+      draft.revision = changeId;
+      const revision = Number(reader.meta("revision"));
+      for (;;) {
+        signal?.throwIfAborted();
+        if (this.closed) throw new Error("registry closed during startup selection");
+        const begin = performance.now();
+        for (let count = 0; count < 16 && (count === 0 || performance.now() - begin < 8); count++) {
+          const next = draft.steps.next();
+          if (next.done) {
+            if (identity !== databaseFileIdentity(this.filename)) throw new DatabaseReplacedError("startup registry replaced during selection");
+            this.bindStartupProof(next.value, changeId, identity, coldKeyReaders.get(next.value)?.("entries"));
+            const snapshot = { file: next.value, revision };
+            this.startupResult = { signature, stamp, snapshot };
+            return snapshot;
+          }
+        }
+        onSlice?.();
+        await yieldToRuntime(signal);
+      }
+    } finally {
+      if (reader.db.inTransaction) reader.db.exec("ROLLBACK");
+      if (signal?.aborted && !this.closed && this.storeStamp() === stamp && !this.startupDraft) {
+        // Keep only detached row work and the cursor. A paused draft owns no
+        // WAL transaction and a new stamp evicts it before the next slice.
+        this.startupDraft = draft;
+      } else reader.close();
+    }
   }
 
   private prepareReadOnlySnapshotWork(signal?: AbortSignal, onSlice?: () => void): Promise<SqliteRegistrySnapshot> {
@@ -5933,10 +6115,7 @@ export class SqliteAgentRegistryStore {
     return this.bindReadOnlyReaders(file, snapshot, coldGrantChangeId, identity, coldIds);
   }
 
-  /** Every immutable envelope carries the same indexed contracts, including
-      an envelope that replaces metadata without changing any row collection. */
-  private bindReadOnlyReaders(file: RegistryFile, snapshot: StampedSnapshot, coldGrantChangeId: number,
-    identity: string | null, coldIds: VersionIndexes): StampedSnapshot {
+  private bindStartupProof(file: RegistryFile, coldGrantChangeId: number, identity: string | null, pinnedColdEntries?: Pick<ReadonlySet<string>, "has">) {
     let startupSelectionChecked = coldGrantChangeId;
     if (this.changesReady) startupSelectionReaders.set(file, () => {
       if (databaseFileIdentity(this.filename) !== identity) return null;
@@ -5956,7 +6135,6 @@ export class SqliteAgentRegistryStore {
           const hotStructuredEntry = this.db.query(`SELECT 1 FROM registry_hot_rows
             WHERE collection='entries' AND row_key=? AND json_extract(value_json,'$.structuredHost.kind')
               IN ('codex-app-server','claude-broker','copilot-acp','antigravity-acp')`);
-          const pinnedColdEntries = coldIds.get("entries");
           const changed: StartupSelectionChange[] = [];
           const memberships: Record<string, unknown> = Object.create(null);
           for (const change of changes) {
@@ -5980,6 +6158,13 @@ export class SqliteAgentRegistryStore {
         })();
       } catch { return null; } // Unreadable evidence never validates a selection.
     });
+  }
+
+  /** Every immutable envelope carries the same indexed contracts, including
+      an envelope that replaces metadata without changing any row collection. */
+  private bindReadOnlyReaders(file: RegistryFile, snapshot: StampedSnapshot, coldGrantChangeId: number,
+    identity: string | null, coldIds: VersionIndexes): StampedSnapshot {
+    this.bindStartupProof(file, coldGrantChangeId, identity, coldIds.get("entries"));
     const pinnedReceipts = this.changesReady ? this.pinnedRowKeys(file, "receipts", coldGrantChangeId, identity, this.collectionOrders.get("receipts")?.orders) : null;
     const pinnedDeliveries = this.changesReady ? this.pinnedRowKeys(file, "heldDeliveries", coldGrantChangeId, identity) : null;
     const pinnedOwners = this.changesReady ? this.pinnedRowKeys(file, "deliveryOperationOwners", coldGrantChangeId, identity) : null;
