@@ -8,7 +8,7 @@ compatibility raises the major version.
 
 ## [Unreleased]
 
-## [2.10.0] — 2026-12-29
+## [2.10.0] — 2026-12-30
 
 ### Added
 - **New agent offers a usual agent or a clean one.** A clean Claude or Codex
@@ -116,6 +116,9 @@ compatibility raises the major version.
   the call began in, it reads only the orchestrator's conversation ([#5658]).
 
 ### Fixed
+- **Conversations come back after a restart even while agents keep working.**
+  Queued messages arrive as their recipients become ready. Finished agents
+  can stop while other conversations are still coming back.
 - **Your message survives a restart.** It arrives once after the agent is back,
   or it says **Not delivered** and offers **Send again**. A message to a busy
   orchestrator waits for its turn, and an urgent one from another orchestrator
