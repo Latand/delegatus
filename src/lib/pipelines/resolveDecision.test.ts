@@ -617,11 +617,12 @@ test("replacing the question on the same attempt returns the new question and us
   const args = { ...h.request, pipelineId: h.id, expectedRevision: read.decisionRevision ?? read.revision };
   const stale = await service.callTool("pipeline_action", args);
   expect(stale).toMatchObject({ ok: false, code: "STAGE_CHANGED", details: { currentDecision: {
-    state: "needs_decision", stageId: "build", attempt: 1, question: "Which language?", decisionRevision: expect.any(String),
+    state: "needs_decision", stageId: "build", attempt: 1, question: "Which language?",
   } } });
   expect(current()).toEqual(before);
   if (stale.ok) throw new Error("replacement was answered");
   const updated = stale.details?.currentDecision as { decisionRevision: string };
+  expect(updated.decisionRevision).toMatch(/^[a-f0-9]{8}$/);
   expect(updated.decisionRevision).not.toBe(args.expectedRevision);
   expect(await service.callTool("pipeline_action", { ...args, clientRequestId: "language", answer: "English", expectedRevision: updated.decisionRevision }))
     .toMatchObject({ ok: true });
