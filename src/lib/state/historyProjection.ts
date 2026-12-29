@@ -406,6 +406,10 @@ export async function readHistoryProjection<T>(read: (db: Database) => T, option
   allowPendingFlows?: boolean;
 } = {}): Promise<T> {
   const filename = options.filename ?? statePath("state.sqlite");
+  // Reuse the files worker's read-only handle for clean history. Only a
+  // pending projection needs a writer, and only until this batch finishes.
+  const workerReader = process.env.LLV_FILES_RESPONSE_WORKER === "1"
+    ? (await import("./sqliteStateStore")).sharedStateReadonlyDatabase : undefined;
   const collections = options.collections ?? ["pipelines","pipelines_archive","flows"];
   if (!collections.length) throw new Error("history projection requires a collection");
   const assertWriter = () => {
@@ -424,7 +428,7 @@ export async function readHistoryProjection<T>(read: (db: Database) => T, option
     let slice = performance.now();
     for (;;) {
       options.signal?.throwIfAborted();
-      const db = connection(filename);
+      let db = workerReader ? workerReader(filename) : connection(filename);
       if (pendingRows && databaseFileIdentity(filename) !== pendingIdentity) {
         throw new DatabaseReplacedError(`${filename} was replaced while history projection was draining`);
       }
@@ -461,6 +465,7 @@ export async function readHistoryProjection<T>(read: (db: Database) => T, option
           catch (error) { try { db.exec("ROLLBACK"); } catch { /* transaction already closed */ } throw error; }
         }
         assertWriter();
+        if (workerReader) db = connection(filename);
         try {
           db.exec("BEGIN IMMEDIATE");
           const pending = pendingRows![next];
@@ -517,7 +522,13 @@ export async function readHistoryProjection<T>(read: (db: Database) => T, option
       if (options.onYield) await options.onYield();
       if (performance.now() - slice >= 4) { await new Promise<void>(resolve => setTimeout(resolve,0)); slice = performance.now(); }
     }
-  }, { signal: options.signal, waitMs: Math.max(0,deadline-performance.now()) }));
+  }, { signal: options.signal, waitMs: Math.max(0,deadline-performance.now()) })).finally(() => {
+    if (workerReader) {
+      const writer = shared.connections.get(filename);
+      shared.connections.delete(filename);
+      writer?.close();
+    }
+  });
 }
 
 export function historyPipelineRef(db: Database, conversationId: string | null, path: string): AgentLivenessPipelineRef | null {

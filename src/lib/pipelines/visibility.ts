@@ -4,6 +4,7 @@ import type { FileEntry } from "@/lib/types";
 import type { RegistryFile } from "@/lib/agent/registry";
 import { currentConversationFile } from "@/lib/accounts/identity";
 
+import type { ListLane } from "./archiveList";
 import type { Pipeline } from "./types";
 
 /* Per-project visibility lives client-side in
@@ -20,15 +21,7 @@ export function filterPipelinesForFileScan(
     const current = currentConversationFile(files, conversationId);
     return current ? [[conversationId, current.path] as const] : [];
   }));
-  const pinnedConversationIds = new Set(files
-    .filter((file) => context.pinnedPaths.has(file.path) && file.conversationId)
-    .map((file) => file.conversationId!));
-  const restoredPipelineIds = new Set<string>();
-  for (const conversationId of pinnedConversationIds) {
-    for (const membership of context.memberships[conversationId] ?? []) {
-      if (membership.kind === "pipeline") restoredPipelineIds.add(membership.containerId);
-    }
-  }
+  const restored = restoredPipelinePredicate(files, context);
   return pipelines.flatMap((pipeline) => {
     const projected = {
       ...pipeline,
@@ -40,14 +33,29 @@ export function filterPipelinesForFileScan(
         }),
       })),
     };
-    const restored = restoredPipelineIds.has(pipeline.id) || pipeline.runs.some((run) => run.attempts.some((attempt) =>
-      Boolean((attempt.conversationId && pinnedConversationIds.has(attempt.conversationId)) || (attempt.agentPath && context.pinnedPaths.has(attempt.agentPath)))));
     /* A close that could not confirm its kill keeps the lane on the board: the
        possible survivor must stay addressable, never hidden behind a closed
        record (#670). It clears itself as soon as a close confirms the host. */
     if (pipeline.unconfirmedHosts?.length) return [{ ...projected, restored: true }];
-    if (pipeline.state === "closed" || pipeline.hiddenAt) return restored ? [{ ...projected, restored: true }] : [];
+    if (pipeline.state === "closed" || pipeline.hiddenAt) return restored(pipeline) ? [{ ...projected, restored: true }] : [];
     if ((pipeline.repoDir && fs.existsSync(pipeline.repoDir)) || (pipeline.worktreeDir && fs.existsSync(pipeline.worktreeDir))) return [projected];
     return projected.runs.some((run) => run.attempts.some((attempt) => Boolean(attempt.agentPath && scanned.has(attempt.agentPath)))) ? [projected] : [];
   });
+}
+
+export function restoredPipelinePredicate(
+  files: readonly FileEntry[],
+  context: { pinnedPaths: ReadonlySet<string>; memberships: RegistryFile["memberships"] },
+) {
+  const pinnedConversationIds = new Set(files
+    .filter((file) => context.pinnedPaths.has(file.path) && file.conversationId)
+    .map((file) => file.conversationId!));
+  const restoredPipelineIds = new Set<string>();
+  for (const conversationId of pinnedConversationIds) {
+    for (const membership of context.memberships[conversationId] ?? []) {
+      if (membership.kind === "pipeline") restoredPipelineIds.add(membership.containerId);
+    }
+  }
+  return (pipeline: ListLane) => restoredPipelineIds.has(pipeline.id) || pipeline.runs.some((run) => run.attempts.some((attempt) =>
+      Boolean((attempt.conversationId && pinnedConversationIds.has(attempt.conversationId)) || (attempt.agentPath && context.pinnedPaths.has(attempt.agentPath)))));
 }

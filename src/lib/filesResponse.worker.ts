@@ -1,4 +1,5 @@
 import { DeadlineExceededError } from "@/lib/deadline";
+import { closeStateWriterConnections } from "@/lib/state/sqliteStateStore";
 import { stateLockDeferral } from "@/lib/state/lockWait";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import crypto from "node:crypto";
@@ -414,9 +415,15 @@ async function handle(frame: string): Promise<void> {
     id = envelope.id;
     const request = workerRequest(envelope.request);
     if (!request) throw new Error("files response worker received an invalid request");
-    reply({ id, ok: true, result: await (request.type === "project" ? build(request) : seatSource(request)), rssBytes: residentBytes() });
+    const result = await (request.type === "project" ? build(request) : seatSource(request));
+    closeStateWriterConnections();
+    // A full board temporarily holds both the wire body and its objects.
+    // Ask Bun to reclaim those buffers between large builds in this worker.
+    if (request.type === "project" && residentBytes() > 720 * 1024 * 1024) Bun.gc(false);
+    reply({ id, ok: true, result, rssBytes: residentBytes() });
     if (request.type === "project") await writeCensus().catch(() => undefined);
   } catch (error) {
+    closeStateWriterConnections();
     reply({
       id,
       ok: false,

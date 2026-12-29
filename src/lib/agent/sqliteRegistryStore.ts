@@ -5398,7 +5398,10 @@ export class SqliteAgentRegistryStore {
     }
     row = deepFreeze(row);
     if (id < 0) return row;
-    const weak = this.deferSettled && deliveryCollection(collection);
+    // The files list revisits visible launch receipts on every scan. Keep
+    // them in the byte-bounded version cache across collections by the GC.
+    const weak = this.deferSettled && deliveryCollection(collection)
+      && !(collection === "receipts" && process.env.LLV_FILES_RESPONSE_WORKER === "1");
     if (!view || owner) {
       const cache = this.coldStable;
       const bytes = raw.value_json.length * 2; // Same UTF-16 charge as the cache metric.

@@ -45,6 +45,8 @@ import { projectAliasSnapshot } from "@/lib/projects/aliases";
 import { projectCurationSnapshot } from "@/lib/projects/curation";
 import { isCanonicalProjectId, isRepositoryProjectId, projectIdentityFromRepositoryRoot, UNRESOLVED_PROJECT, UNRESOLVED_PROJECT_NAME } from "@/lib/projects/identity";
 import { projectRestoredFlows } from "@/lib/reviewHistory/visibility";
+import { restoredPipelinePredicate } from "@/lib/pipelines/visibility";
+import type { ArchivedLane, ListLane } from "@/lib/pipelines/archiveList";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { forgeCacheView } from "@/lib/forge/cache";
 import { withBoardPublication, workLinksForBoard } from "@/lib/forge/resolve";
@@ -827,18 +829,18 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
   const summaryRead = new URL(request.url).searchParams.get("view") === "summary";
   const laneRevisions = new Map<string, string>();
   let pipelines: Pipeline[] = [];
-  let terminalPipelines: Pipeline[] = [];
+  let terminalPipelines: ListLane[] = [];
   let terminalOwnershipComplete = true;
   let pipelinesError: string | undefined;
   try {
     /* A GET never takes the pipeline lock and never persists (issue #798). */
+    const visibility = { pinnedPaths: visibilityPinnedPaths, memberships: registrySnapshot.memberships };
+    const closed: ArchivedLane[] = [];
     const loaded = routeDependencies.loadPipelinesForProjection(summaryRead
-      ? source => laneRevisions.set(source.id, storedLaneRevision(source)) : undefined);
-    pipelines = routeDependencies.filterPipelinesForFileScan(loaded, files, {
-      pinnedPaths: visibilityPinnedPaths,
-      memberships: registrySnapshot.memberships,
-    });
-    terminalPipelines = loaded;
+      ? source => laneRevisions.set(source.id, storedLaneRevision(source)) : undefined,
+    { closed, restored: restoredPipelinePredicate(files, visibility) });
+    pipelines = routeDependencies.filterPipelinesForFileScan(loaded, files, visibility);
+    terminalPipelines = [...loaded, ...closed];
     try {
       const archivedOwnerIds = new Set<string>();
       for (const file of files) {
@@ -852,9 +854,9 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
           if (membership.kind === "pipeline") archivedOwnerIds.add(membership.containerId);
         }
       }
-      const activeIds = new Set(loaded.map(pipeline => pipeline.id));
+      const activeIds = new Set(terminalPipelines.map(pipeline => pipeline.id));
       const archivedIds = [...archivedOwnerIds].filter(id => !activeIds.has(id));
-      terminalPipelines = [...loaded, ...routeDependencies.loadArchivedPipelinesForOwnership(archivedIds)];
+      terminalPipelines.push(...routeDependencies.loadArchivedPipelinesForOwnership(archivedIds));
     } catch (error) {
       terminalOwnershipComplete = false;
       console.error("[files] archived pipeline ownership unreadable; finished attention is unverified", error);

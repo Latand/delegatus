@@ -230,6 +230,8 @@ export interface SqliteStateCollectionOptions<T> {
   /** Opt-in version for identical decoders and rejection policies across
       separately compiled copies of a store. Bump when their semantics change. */
   readCacheKey?: string;
+  /** A projection may discard most of the stored row during decode. */
+  readCacheBytes?(value: T, storedBytes: number): number;
   /** The read cache keeps each record's structure and short values; a string
       longer than this many UTF-16 units is read from its stored row on
       access, so the cache grows with the record count and stays independent
@@ -1253,7 +1255,7 @@ export function initializeStateCollections(
   const allowFencedExisting = !options.reimportExisting && stateCollectionsInitialized(filename, seeds);
   // Hooks and other readers may use committed collections while a newer
   // release still owes derived indexes. Only the startup owner repairs them.
-  if (allowFencedExisting && !mayRunStateStartupMutation(path.dirname(filename))) {
+  if (allowFencedExisting && (process.env.LLV_FILES_RESPONSE_WORKER === "1" || !mayRunStateStartupMutation(path.dirname(filename)))) {
     assertSqliteInitializationAuthority(filename, true);
     return;
   }
@@ -2633,7 +2635,11 @@ export const OVERDUE_TASK_KEYS_SQL = `
 `;
 
 export class SqliteStateCollection<T> {
-  private readonly readDb: Database;
+  // The files worker serializes its requests. Its collection reads finish
+  // synchronously and can borrow the same guarded reader as metadata queries.
+  // Only an owner may close a connection on eviction or a failed open.
+  private readonly ownedReadDb?: Database;
+  private get readDb(): Database { return this.ownedReadDb ?? sharedStateReadonlyDatabase(this.filename); }
   private localCache: CollectionCache<T> | null = null;
   private cacheSlot?: ReadCacheSlot<CollectionCache<T>>;
   private cacheIdentity: string | null = null;
@@ -2676,10 +2682,6 @@ export class SqliteStateCollection<T> {
     return value.ordered;
   }
 
-  private commitReadCache(value: CollectionCache<T>, context: CollectionReadContext): readonly T[] {
-    this.readDb.exec("COMMIT");
-    return this.publishCache(value, context);
-  }
   private revisionCache: { signature: string; revision: number } | null = null;
   private readonly textSources = new Map<string, { version: TextVersion; value: T; bytes: number }>();
   private textSourceBytes = 0;
@@ -2688,7 +2690,9 @@ export class SqliteStateCollection<T> {
 
   constructor(readonly filename: string, private readonly options: SqliteStateCollectionOptions<T>) {
     const readOnly = options.readOnlyOpen || !mayRunStateStartupMutation(path.dirname(filename));
-    this.readDb = readOnly ? connectReadonlyDatabase(filename) : openDatabase(filename);
+    if (process.env.LLV_FILES_RESPONSE_WORKER !== "1") {
+      this.ownedReadDb = readOnly ? connectReadonlyDatabase(filename) : openDatabase(filename);
+    }
     try {
       const meta = this.collectionMeta();
       if (!meta) throw new Error(`SQLite state collection is not initialized: ${options.collection}`);
@@ -2696,7 +2700,7 @@ export class SqliteStateCollection<T> {
         throw new Error(`unsupported ${options.collection} SQLite schema: ${meta.schema_version}`);
       }
     } catch (error) {
-      this.readDb.close();
+      this.ownedReadDb?.close();
       throw error;
     }
   }
@@ -3366,7 +3370,7 @@ export class SqliteStateCollection<T> {
 
   /** Release an evicted document owner's connection. */
   close(): void {
-    this.readDb.close();
+    this.ownedReadDb?.close();
     this.localCache = null;
     this.revisionCache = null;
     this.textSources.clear();
@@ -3999,16 +4003,26 @@ export class SqliteStateCollection<T> {
 
   loadReadonly(): readonly T[] {
     const context = this.refreshReadCache();
-    this.readDb.exec("BEGIN");
+    // A decoder may read another collection on the worker's shared handle.
+    // Release just this read before validating and publishing its result.
+    const db = this.readDb;
+    const nested = !this.ownedReadDb && db.inTransaction;
+    db.exec(nested ? "SAVEPOINT collection_read" : "BEGIN");
+    let reading = true;
+    const finish = (value: CollectionCache<T>) => {
+      db.exec(nested ? "RELEASE collection_read" : "COMMIT");
+      reading = false;
+      if (value !== this.cache) return this.publishCache(value, context);
+      this.assertReadContext(context);
+      return value.ordered;
+    };
     try {
       const meta = this.readVersion();
       const revision = meta.revision;
       const cache = this.reusableCache(meta);
-      if (!cache) return this.commitReadCache(this.loadFull(meta), context);
+      if (!cache) return finish(this.loadFull(meta));
       if (cache.revision === revision && cache.archiveClock === meta.archiveClock) {
-        this.readDb.exec("COMMIT");
-        this.assertReadContext(context);
-        return cache.ordered;
+        return finish(cache);
       }
 
       const indexed = meta.archiveClock !== undefined && cache.archiveClock !== undefined
@@ -4026,9 +4040,9 @@ export class SqliteStateCollection<T> {
           if (change.revision > through + 1) break;
           through = change.revision;
         }
-        if (through !== revision) return this.commitReadCache(this.loadFull(meta), context);
+        if (through !== revision) return finish(this.loadFull(meta));
       }
-      if (!changes.length) return this.commitReadCache({ ...cache, ...meta }, context);
+      if (!changes.length) return finish({ ...cache, ...meta });
       this.options.onIncrementalReadSnapshot?.(revision);
 
       const changedKeys = [...new Set(changes.map((change) => change.row_key))];
@@ -4064,9 +4078,12 @@ export class SqliteStateCollection<T> {
       const ordered = orderChanged
         ? this.createCache(meta, next)
         : this.createCacheWithOrder(meta, next, cache.orderedKeys);
-      return this.commitReadCache(ordered, context);
+      return finish(ordered);
     } catch (error) {
-      rollbackQuietly(this.readDb);
+      if (reading && !nested) rollbackQuietly(db);
+      if (reading && nested) {
+        try { db.exec("ROLLBACK TO collection_read; RELEASE collection_read"); } catch { /* already released */ }
+      }
       throw error;
     }
   }
@@ -4579,20 +4596,26 @@ export class SqliteStateCollection<T> {
 
   private loadFull(version: ReadVersion): CollectionCache<T> {
     const records = new Map<string, CachedRecord<T>>();
-    for (const row of this.readDb.query<CollectionRow, [string]>(`
+    // A nested decode can run this same SQL on the shared reader. Keep
+    // cursors independent and release the iterator even if decoding throws.
+    const statement = this.readDb.prepare<CollectionRow, [string]>(`
       SELECT row_key, value_json, row_order, row_revision
       FROM state_rows WHERE collection = ? ORDER BY row_order, row_key
-    `).iterate(this.options.collection)) {
-      const decoded = this.decodeRow(row.value_json);
-      if (decoded === null) continue;
-      records.set(row.row_key, this.cachedRecord(row, decoded, version.archiveClock));
-    }
+    `);
+    try {
+      for (const row of statement.iterate(this.options.collection)) {
+        const decoded = this.decodeRow(row.value_json);
+        if (decoded === null) continue;
+        records.set(row.row_key, this.cachedRecord(row, decoded, version.archiveClock));
+      }
+    } finally { statement.finalize(); }
     return this.createCache(version, records);
   }
 
   /** What the read cache keeps for one decoded row. */
   private cachedRecord(row: Pick<CollectionRow, "row_key" | "value_json" | "row_order" | "row_revision">, value: T, archiveClock?: number): CachedRecord<T> {
-    let sourceBytes = row.value_json.length * 2;
+    const storedBytes = row.value_json.length * 2;
+    let sourceBytes = this.options.readCacheBytes?.(value, storedBytes) ?? storedBytes;
     const bound = this.options.deferTextLongerThan;
     if (bound !== undefined) {
       // The accessors keep the key, revision and database identity, never the
