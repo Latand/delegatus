@@ -7985,3 +7985,96 @@ test("operation pages that straddle a write are replaced together and only chang
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test.each(["timeout", "listener", "finalization", "full startup"] as const)("deferred startup limits reads to released rows and resumes after %s", async boundary => {
+  const { StructuredStartupDeadlineError } = await import("./startupWork");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "deferred-rows-"));
+  const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
+  const scheduled: (() => void)[] = [];
+  let active = false, interrupt = true, generation = "original", probes = 0, claims = 0, fallback = 0;
+  let revision = 0;
+  const details: string[] = [];
+  try {
+    const rows = Array.from({ length: 14 }, (_, i) => addStructuredRestartConversation(registry, directory, {
+      engine: "claude", sessionId: `bbbbbbbb-bbbb-0bbb-0bbb-${String(i).padStart(12, "0")}`,
+      status: i < 2 ? "live" : "dead", turn: i < 2 ? "busy" : "terminal", activeTurnRef: i < 2 ? "unfinished" : null,
+    }));
+    const ids = rows.slice(0, 2).map(row => row.conversation.id);
+    const deferred = new Set<string>(ids);
+    const client: RuntimeHostClient = {
+      ...runtimeJournalClient(journal), startupGeneration: async () => generation,
+      readSession: async request => {
+        if (active) fallback++;
+        return journal.readSession(request);
+      },
+      startupSessionEvidence: async (keys, options) => {
+        if (active) {
+          const op = `background-${++revision}`;
+          journal.executeOperation({ kind: "kill", conversationId: `conversation_load_${revision}`, operationId: op,
+            idempotencyKey: op, sessionKey: { engine: "codex", sessionId: op } });
+          journal.transitionOperation(op, "failed");
+          // Continuations require a separate fresh read after adoption.
+          if (options?.includeEvidence && !claims) details.push(...keys);
+          if (interrupt && options?.pendingOperationsAfter && (boundary === "timeout" || boundary === "listener")) {
+            interrupt = false;
+            throw new StructuredStartupDeadlineError("structured startup read deadline exceeded");
+          }
+        }
+        return { ...journal.startupSessionEvidence(keys, options?.includeEvidence, options?.pendingOperationsAfter), generation };
+      },
+    };
+    const dependencies: StructuredStartupDependencies = {
+      registry, client, orchestratorSeats: () => [], refreshTranscriptState: async () => {},
+      schedule: callback => { scheduled.push(callback); return { unref() {} }; },
+      pipelineEvidence: () => ({ settled: new Set<string>(), deferred }),
+      adopt: async () => [], adoptClaude: async () => { if (active) claims++; return []; },
+    };
+    const open = registry.openSpawnReceipts.bind(registry);
+    registry.openSpawnReceipts = () => {
+      if (active && claims && interrupt && (boundary === "finalization" || boundary === "full startup")) {
+        interrupt = false;
+        throw new StructuredStartupDeadlineError("structured startup pass deadline exceeded");
+      }
+      return open();
+    };
+    await adoptStructuredHostsAtStartup(dependencies);
+    expect(structuredStartupDeferral()?.hostKeys).toHaveLength(2);
+    deferred.clear();
+    active = true;
+    const run = async () => {
+      expect(scheduled).toHaveLength(1);
+      probes++;
+      await scheduled.shift()!();
+    };
+    await run();
+    expect(interrupt).toBeFalse();
+    expect(structuredStartupDeferral()?.hostKeys).toHaveLength(2);
+    const first = details.splice(0);
+    if (boundary === "full startup") {
+      const stale = scheduled.shift()!;
+      generation = "replacement";
+      await adoptStructuredHostsAtStartup(dependencies);
+      expect(structuredStartupDeferral()).toBeNull();
+      const before = { revision, claims, fallback };
+      await stale();
+      expect({ revision, claims, fallback }).toEqual(before);
+      return;
+    }
+    if (boundary === "listener") generation = "successor";
+    if (boundary === "timeout") projectHostedRestart(journal, "claude", ids[0]!, rows[0]!.conversation.generations.at(-1)!.id,
+      directory, rows[0]!.artifactPath);
+    await run();
+    console.log("deferred evidence", { boundary, probes, first: first.length, reread: details.length, fallback, claims, revision });
+    expect(structuredStartupDeferral()).toBeNull();
+    expect(first.sort()).toEqual([...ids].sort());
+    expect(details.sort()).toEqual(boundary === "listener" ? [...ids].sort() : boundary === "timeout" ? [ids[0]!] : []);
+    expect(claims).toBe(1);
+    if (boundary !== "listener") expect(fallback).toBeLessThanOrEqual(2);
+  } finally {
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    registry.close();
+    journal.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}, 15_000);

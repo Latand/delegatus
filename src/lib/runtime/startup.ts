@@ -232,6 +232,7 @@ onStructuredDeliveryHostReleased(forgetReleasedStartupHost);
     backoff, and the adoption pass runs again only when that evidence has
     changed. */
 interface DeferredStructuredStartup {
+  checkpoint?: StartupPassCheckpoint;
   hostKeys: readonly string[];
   pipelineHostKeys: readonly string[];
   conversationIds: ReadonlySet<string>;
@@ -3556,14 +3557,16 @@ function startStructuredHostPass(
       cap: pending work may adopt them. */
   admitHeldPendingWork = false,
   rowRetry = false,
+  deferred?: DeferredStructuredStartup,
 ): Promise<AdoptedStructuredHost[]> {
   dependencies.assertActive?.();
   const registry = dependencies.registry ?? agentRegistry();
   const state = startupPassState(registry);
   const fullStartup = resumeDeferred === null;
   if (state.pending) {
-    if (rowRetry || (fullStartup && state.pendingScope === "rows")) {
-      return state.pending.catch(() => {}).then(() => startStructuredHostPass(dependencies, resumeDeferred, admitHeldPendingWork, rowRetry));
+    if (deferred || rowRetry || (fullStartup && state.pendingScope === "rows")) {
+      return state.pending.catch(() => {}).then(() => deferred && deferredStartup !== deferred
+        ? state.ready ?? [] : startStructuredHostPass(dependencies, resumeDeferred, admitHeldPendingWork, rowRetry, deferred));
     }
     return state.pending;
   }
@@ -3580,11 +3583,20 @@ function startStructuredHostPass(
     const replaced = Boolean(current.ready && generation && current.generation && generation !== current.generation);
     if (replaced || (current.checkpoint && current.checkpoint.generation !== generation)) current.restartCutObservations?.clear();
     if (current.ready && !resumeDeferred && !replaced) return current.ready;
+    if (deferredStartup && (fullStartup || deferredStartup.checkpoint?.generation !== generation)) {
+      deferredStartup.checkpoint = undefined;
+    }
     const isolatedRowRetry = rowRetry && !replaced;
-    const checkpoint: StartupPassCheckpoint | undefined = resumeDeferred || isolatedRowRetry ? undefined
-      : current.checkpoint?.generation === generation && current.checkpoint.signal === dependencies.signal
-        ? current.checkpoint
-        : current.checkpoint = { generation, signal: dependencies.signal, restartCuts: new Map(), transcripts: new Map() };
+    // A held launch fences global spawn recovery. Other deferred hosts can
+    // use the same targeted publication and registry views as row retries.
+    const scoped = isolatedRowRetry || (!!deferred && !deferred.fencedReceipts && !replaced
+      && hasStructuredDeliveryController(registry));
+    const scope = scoped ? resumeDeferred : null;
+    const owner = deferred ?? current;
+    const checkpoint: StartupPassCheckpoint | undefined = rowRetry ? undefined
+      : owner.checkpoint?.generation === generation && owner.checkpoint.signal === dependencies.signal
+        ? owner.checkpoint
+        : owner.checkpoint = { generation, signal: dependencies.signal, restartCuts: new Map(), transcripts: new Map() };
     startupDiagnostic("error", isolatedRowRetry ? "[structured hosts] row retry admitted" : "[structured hosts] startup pass admitted", {
       trigger: replaced ? "runtime-host-replaced" : resumeDeferred ? "deferred-evidence-changed" : "startup-retry",
       completed: Boolean(current.ready), generationChanged: replaced,
@@ -3604,15 +3616,15 @@ function startStructuredHostPass(
       assertStartupBudget(budget, "structured startup pass deadline exceeded");
     }
     const readBefore = checkpoint ? startupCheckpointReads(checkpoint) : null;
-    const hosts = await startupReadBudget.run(budget, () => withViewerOperation(isolatedRowRetry ? "runtime.startup-row" : "runtime.startup", async () => {
+    const hosts = await startupReadBudget.run(budget, () => withViewerOperation(scoped ? "runtime.startup-row" : "runtime.startup", async () => {
       if (finish && sameController && finish.current()) {
-        return withStartupRowScope(registry, null, () => withStartupWork(finish.work, finish.resume));
+        return withStartupRowScope(registry, scope, () => withStartupWork(finish.work, finish.resume));
       }
       if (checkpoint) checkpoint.finalization = undefined;
       const retained = replaced ? new Set(current.ready!.map(item => sessionKeyId(item.key))) : null;
       const work: StartupWorkKeys = new Set(resumeDeferred ?? []);
-      return withStartupRowScope(registry, isolatedRowRetry ? resumeDeferred : null, () => withStartupWork(work, () =>
-        adoptStructuredHostsPass({ ...dependencies, registry, client }, resumeDeferred, admitHeldPendingWork, isolatedRowRetry, dependencies, checkpoint, work, retained)));
+      return withStartupRowScope(registry, scope, () => withStartupWork(work, () =>
+        adoptStructuredHostsPass({ ...dependencies, registry, client }, resumeDeferred, admitHeldPendingWork, isolatedRowRetry, dependencies, checkpoint, work, retained, scoped)));
     })).catch((error: unknown) => {
       /* A pass that ran out of budget keeps what it read in the checkpoint.
          When this attempt added to it, the next attempt continues from there
@@ -3623,14 +3635,17 @@ function startStructuredHostPass(
       const deadline = rpcDeadline
         ? Object.assign(new StructuredStartupDeadlineError("structured startup pass deadline exceeded"), { cause: error })
         : error;
-      if (checkpoint && !(deadline instanceof StructuredStartupDeadlineError)) checkpoint.finalization = undefined;
+      if (checkpoint && !(deadline instanceof StructuredStartupDeadlineError)) {
+        checkpoint.finalization = undefined;
+        if (deferred) deferred.checkpoint = undefined;
+      }
       if (deadline instanceof StructuredStartupDeadlineError && checkpoint && readBefore
-        && current.checkpoint === checkpoint && startupCheckpointAdvanced(readBefore, checkpoint)) {
+        && owner.checkpoint === checkpoint && startupCheckpointAdvanced(readBefore, checkpoint)) {
         throw Object.assign(deadline, { resumable: true });
       }
       throw error;
     });
-    if (current.checkpoint === checkpoint) current.checkpoint = undefined;
+    if (owner.checkpoint === checkpoint) owner.checkpoint = undefined;
     current.generation = generation;
     // A scoped retry can finish while the first full startup is backed off.
     // Full startup owns the readiness result and the global checkpoints.
@@ -3640,7 +3655,7 @@ function startStructuredHostPass(
     current.pending = undefined;
     current.pendingScope = undefined;
     current.recipientDependencies = undefined;
-    if (dependencies.signal?.aborted) current.checkpoint = undefined;
+    if (dependencies.signal?.aborted) (deferred ?? current).checkpoint = undefined;
   });
   return current.pending;
 }
@@ -3715,6 +3730,7 @@ async function adoptStructuredHostsPass(
   checkpoint: StartupPassCheckpoint | undefined,
   work: StartupWorkKeys,
   retainedFromPreviousGeneration: ReadonlySet<string> | null,
+  scoped: boolean,
 ): Promise<AdoptedStructuredHost[]> {
   // A resumed phase runs under the new attempt's budget. Work already in
   // flight retains its original async context and cannot borrow that time.
@@ -3754,7 +3770,7 @@ async function adoptStructuredHostsPass(
   };
   reportCensusPhase("reading structured startup registry");
   const rowRetries = startupRowRetries(registry);
-  if (!rowRetry && !dependencies.interruptions) {
+  if (!scoped && !dependencies.interruptions) {
     try { await initializeRecipientInterruptionIndex(interruptionDirectory, { ...journalAdmission, assertActive, recoverDamaged: true }); }
     catch (error) {
       if (error instanceof FileTransactionBusyError) throw new InterruptionJournalBusyError();
@@ -3768,9 +3784,9 @@ async function adoptStructuredHostsPass(
      a terminal transcript or reconcile away the predecessor host wrapper. */
   // A predecessor can still hold the interruption journal at appointment.
   // Let the startup retry handle contention so the serving loop stays available.
-  const scopeRows = (rows: InterruptionObligation[]) => rowRetry
+  const scopeRows = (rows: InterruptionObligation[]) => scoped
     ? rows.filter(item => startupHostInScope(registry, item.hostKey)) : rows;
-  const scopedStore = (store: InterruptionObligationStore): InterruptionObligationStore => !rowRetry && !dependencies.deploymentHandoff ? store : new Proxy(store, {
+  const scopedStore = (store: InterruptionObligationStore): InterruptionObligationStore => !scoped && !dependencies.deploymentHandoff ? store : new Proxy(store, {
     get(target, property) {
       if (property === "list") return () => scopeRows(target.list());
       if (property === "record" && dependencies.deploymentHandoff) return (...args: Parameters<typeof store.record>) => {
@@ -3837,7 +3853,7 @@ async function adoptStructuredHostsPass(
   const onFailure = (entry: AgentRegistryEntry, error: unknown) => failures.set(sessionKeyId(entry.key), startupRowReason(error));
   const capturedOrchestratorRecoveries = await orchestratorRestartRecoveryTargets(
     registry,
-    orchestratorSeats().filter(seat => !rowRetry || Boolean(seat.conversationId && initialSnapshot.conversations[seat.conversationId])),
+    orchestratorSeats().filter(seat => !scoped || Boolean(seat.conversationId && initialSnapshot.conversations[seat.conversationId])),
     initialSnapshot,
     dependencies.liveness ?? {},
     orchestratorSeats,
@@ -3886,9 +3902,9 @@ async function adoptStructuredHostsPass(
     dependencies.readHostTurnRecord ?? readHostTurnRecord,
     recoveryBoundarySnapshot,
     checkpoint?.restartCuts,
-    checkpoint && (completedHosts => markStructuredHostStartupProgress({
+    checkpoint && !resumeDeferred ? (completedHosts => markStructuredHostStartupProgress({
       phase: "recognizing interrupted hosts", completedHosts, totalHosts: null,
-    })),
+    })) : undefined,
     checkoutKeys,
   );
   assertActive();
@@ -4032,7 +4048,7 @@ async function adoptStructuredHostsPass(
       }
     }
   };
-  if (controllerBoundEarly && !rowRetry) {
+  if (controllerBoundEarly && !scoped) {
     const recoveryEvidence = await readBulkEvidence();
     assertActive();
     for (const id of recoveryEvidence.deferred) updateStructuredStartupDeferral(registry, id, true);
@@ -4052,7 +4068,7 @@ async function adoptStructuredHostsPass(
   // Each writer claim below re-resolves pipeline evidence in its own short hold.
   assertActive();
   let pipelineEvidence = await readBulkEvidence();
-  if (controllerBoundEarly && !rowRetry) {
+  if (controllerBoundEarly && !scoped) {
     assertActive();
     for (const id of pipelineEvidence.deferred) updateStructuredStartupDeferral(registry, id, true);
     allowStructuredStartupRecovery(registry);
@@ -4117,7 +4133,7 @@ async function adoptStructuredHostsPass(
     rememberStructuredStartupRetry(registry, nextAdoptedHosts, orchestratorRecoveries);
     /* Off the loop (rule c); refused, it is skipped this pass and the next
        startup pass runs it. */
-    const superseded = rowRetry ? [] : registry.deadSupersededHeldDeliveryCandidates();
+    const superseded = scoped ? [] : registry.deadSupersededHeldDeliveryCandidates();
     if (superseded.length > 0) {
       await registry.deliveryWrite({ label: "delivery.superseded", operationId: null },
         () => registry.drainDeadSupersededHeldDeliveryCandidates(superseded));
@@ -4369,7 +4385,7 @@ async function adoptStructuredHostsPass(
       rememberStartupHostCustody(registry, item);
       nextAdoptedHosts = retainAdoptedHosts(nextAdoptedHosts, [item]);
       rememberStructuredStartupRetry(registry, nextAdoptedHosts, orchestratorRecoveries);
-      if (!controllerBoundEarly || rowRetry) return;
+      if (!controllerBoundEarly || scoped) return;
       const key = sessionKeyId(item.key);
       if (!startupHostCustody.get(item.host)?.claimOwner) return;
       const owns = (): boolean => {
@@ -4722,7 +4738,8 @@ async function adoptStructuredHostsPass(
     // sends the next attempt through normal selection and adoption instead.
     const finish: StartupPassCheckpoint["finalization"] = checkpoint && client ? {
       controller: requireStructuredDeliveryControllerPublication(), client, work, phase: "delivery",
-      current: () => nextAdoptedHosts.every(ownsStartupPublication),
+      current: () => nextAdoptedHosts.every(item =>
+        (scoped && !resumeDeferred?.has(sessionKeyId(item.key))) || ownsStartupPublication(item)),
       resume: () => finalize(),
     } : undefined;
     if (checkpoint) checkpoint.finalization = finish;
@@ -4747,12 +4764,12 @@ async function adoptStructuredHostsPass(
             const conversation = entry && registry.conversationForPath(entry.artifactPath);
             return conversation ? [registry.canonicalConversationId(conversation.id)] : [];
           }));
-          if (rowRetry) {
+          if (scoped) {
             for (const entry of retryEntries) {
               const conversation = registry.conversationForPath(entry.artifactPath);
               if (!conversation) continue;
               const id = registry.canonicalConversationId(conversation.id);
-              updateStructuredStartupDeferral(registry, id, contestedConversations.has(id));
+              updateStructuredStartupDeferral(registry, id, contestedConversations.has(id) || pipelineEvidence.deferred.has(id));
             }
             for (const item of nextAdoptedHosts) {
               if (!startupHostInScope(registry, sessionKeyId(item.key))) continue;
@@ -4858,7 +4875,7 @@ async function adoptStructuredHostsPass(
       pipelineEvidence = await readBulkEvidence("recovering pending spawns");
       const fencedReceipts = fencedPendingSpawnReceipts(registry, pipelineEvidence.deferred,
         pendingReceipts);
-      if (client && finish?.phase !== "cleanup" && fencedReceipts.length === 0 && !rowRetry) {
+      if (client && finish?.phase !== "cleanup" && fencedReceipts.length === 0 && !scoped) {
         await reportProgress("recovering pending spawns");
         await withViewerOperation("runtime.spawn-recovery", () => recoverPendingStructuredSpawns(registry, client, {
           assertActive, signal: dependencies.signal,
@@ -5056,6 +5073,7 @@ function rememberDeferredStructuredStartup(
     capAdmitted: capAdmitted || (sameEvidence && previous?.capAdmitted === true), message, delayMs,
   };
   if (mergePrevious) {
+    state.checkpoint = undefined;
     state.hostKeys = hostKeys;
     state.pipelineHostKeys = mergedPipelineHostKeys;
     state.conversationIds = mergedConversationIds;
@@ -5225,9 +5243,11 @@ async function reprobeDeferredStructuredStartup(
   let unchanged = true;
   try {
     if (state.conversationIds.size > 0 || state.fencedReceipts > 0) {
-      const evidence = dependencies.pipelineEvidence ? dependencies.pipelineEvidence(registry) : await pipelineStartupEvidence(registry);
+      const evidence = dependencies.pipelineEvidence ? dependencies.pipelineEvidence(registry)
+        : await withStartupRowScope(registry, state.fencedReceipts ? null : new Set(state.hostKeys),
+          () => pipelineStartupEvidence(registry));
       unchanged = [...state.conversationIds].every((id) => evidence.deferred.has(id))
-        && fencedPendingSpawnReceipts(registry, evidence.deferred).length >= state.fencedReceipts;
+        && (!state.fencedReceipts || fencedPendingSpawnReceipts(registry, evidence.deferred).length >= state.fencedReceipts);
     }
   } catch (error) {
     console.error("[structured hosts] deferred pipeline evidence probe failed", {
@@ -5244,21 +5264,27 @@ async function reprobeDeferredStructuredStartup(
         error: error instanceof Error ? error.message : String(error),
       });
     }
-    if (deferredStartup !== state) return;
   }
+  if (deferredStartup !== state) return;
   const atCap = state.held.size > 0 && !held.moved && state.delayMs >= DEFERRED_STARTUP_REPROBE_MAX_MS;
   const admitPendingWork = atCap && (!state.capAdmitted || held.queuedDelivery);
-  if (unchanged && !held.decidable && !admitPendingWork && state.retryHostKeys.size === 0) {
+  if (!state.checkpoint && unchanged && !held.decidable && !admitPendingWork && state.retryHostKeys.size === 0) {
     state.delayMs = held.moved
       ? DEFERRED_STARTUP_REPROBE_INITIAL_MS
       : Math.min(state.delayMs * 2, DEFERRED_STARTUP_REPROBE_MAX_MS);
     scheduleDeferredStartupReprobe(dependencies, registry, state);
     return;
   }
+  const started = performance.now();
+  const durationMs = () => Math.round(performance.now() - started);
   try {
-    await startStructuredHostPass(dependencies, new Set(state.hostKeys), atCap);
+    await startStructuredHostPass(dependencies, new Set(state.hostKeys), atCap, false, state);
+    startupDiagnostic("error", "[structured hosts] deferred adoption pass completed", {
+      rows: state.hostKeys.length, durationMs: durationMs(),
+    });
   } catch (error) {
     console.error("[structured hosts] deferred adoption pass failed; re-probing", {
+      rows: state.hostKeys.length, durationMs: durationMs(),
       error: error instanceof Error ? error.message : String(error),
     });
     if (deferredStartup === state) {
