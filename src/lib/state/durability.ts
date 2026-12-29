@@ -281,6 +281,7 @@ function backupPrefix(database: string): string {
 interface BackupFile {
   epoch: number;
   displaced?: number;
+  rollbackLink?: string;
   name: string;
   file: string;
   at: number;
@@ -297,6 +298,7 @@ export function listBackups(backupDirectory: string, database: string): BackupFi
   }
   const prefix = backupPrefix(database);
   const found: BackupFile[] = [];
+  const linked = new Map<string, BackupFile>();
   for (const name of entries) {
     if (!name.startsWith(prefix) || !name.endsWith(".sqlite")) continue;
     const match = /^([^.]+)(?:\.([gd])([1-9]\d*))?$/.exec(name.slice(prefix.length, -".sqlite".length));
@@ -306,10 +308,25 @@ export function listBackups(backupDirectory: string, database: string): BackupFi
     if (at === null || !Number.isSafeInteger(sequence)) continue;
     const epoch = match[2] === "g" ? sequence : 0;
     const file = path.join(backupDirectory, name);
-    let bytes = 0;
-    try { bytes = fs.statSync(file).size; } catch { continue; }
-    found.push({ name, file, at, bytes, epoch, ...(match[2] === "d" ? { displaced: sequence } : {}) });
+    let stat: fs.BigIntStats;
+    try { stat = fs.lstatSync(file, { bigint: true }); } catch { continue; }
+    if (!stat.isFile()) continue;
+    const copy: BackupFile = { name, file, at, bytes: Number(stat.size), epoch, ...(match[2] === "d" ? { displaced: sequence } : {}) };
+    if (stat.nlink === BigInt(1)) {
+      found.push(copy);
+      continue;
+    }
+    // A rollback link and its displaced generation are one physical
+    // snapshot. Before the displacement rename the original still wins.
+    const key = `${stat.dev}:${stat.ino}`;
+    const other = linked.get(key);
+    if (!other) linked.set(key, copy);
+    else if (copy.displaced || (!other.displaced && (copy.epoch - other.epoch || copy.at - other.at) > 0)) {
+      copy.rollbackLink = other.file;
+      linked.set(key, copy);
+    } else other.rollbackLink = copy.file;
   }
+  found.push(...linked.values());
   // Current copies come first. Preserve the order of earlier .g writers
   // until the next publication folds those files into the displaced set.
   return found.sort((left, right) => {
@@ -322,6 +339,7 @@ function rejectBackup(candidate: BackupFile, detail: string): void {
   // Only confirmed corruption retires a generation. Keep the original
   // outside listBackups' namespace before a restart can count it again.
   try {
+    if (candidate.rollbackLink) fs.unlinkSync(candidate.rollbackLink);
     fs.renameSync(candidate.file, `${candidate.file}.rejected-${crypto.randomUUID()}`);
     fsyncPath(path.dirname(candidate.file));
   } catch (error) {
@@ -1003,7 +1021,7 @@ function lockBackups(directory: string, scope: "pass" | "sync" | "publish", wait
 
 type PreparedBackup = {
   state: "ready"; database: StateDatabase; source: string; partial: string; target: string;
-  revision: string; displace?: string;
+  revision: string; displace?: { expected: string; fallback: string };
 };
 
 function prepareBackup(database: StateDatabase, options: BackupOptions): BackupOutcome | PreparedBackup {
@@ -1039,11 +1057,13 @@ function prepareBackup(database: StateDatabase, options: BackupOptions): BackupO
     return { state: "skipped-low-space", incident };
   }
 
-  const name = `${backupPrefix(database.name)}${stamp(now)}.sqlite`;
+  const destination = (date: Date) => path.join(options.backupDirectory, `${backupPrefix(database.name)}${stamp(date)}.sqlite`);
+  const target = destination(now);
   // A prior .g snapshot can have been rejected by the integrity check.
   const current = latest?.epoch ? listBackups(options.backupDirectory, database.name)[0] : latest;
-  const displace = current && !current.displaced && (current.epoch || current.at > now.getTime()) ? current.name : undefined;
-  const target = path.join(options.backupDirectory, name);
+  const displace = current && (current.displaced ? current.rollbackLink : current.epoch || current.at > now.getTime())
+    ? { expected: current.name, fallback: destination(new Date(now.getTime() - 1)) }
+    : undefined;
   // Leave room for the startup copy and SQLite sidecars on long state paths.
   const partial = path.join(options.backupDirectory, `${database.name}.${crypto.randomUUID()}.partial`);
   return { state: "ready", database, source, partial, target, revision, displace };
@@ -1146,7 +1166,7 @@ function publishBackup({ database, partial, target, revision, displace }: Prepar
   // retention and other publishers. Each writer still owns its partial.
   const lock = lockBackups(path.dirname(target), "publish", true);
   try {
-    if (displace) installAfterClockChange(partial, target, database.name, displace);
+    if (displace) installAfterClockChange(partial, target, database.name, displace.expected, displace.fallback);
     else installBackup(partial, target);
     if (database.backup?.retention.kind === "tiered") rememberVerification(target, database.name);
   } finally { lock.close(); }
@@ -1155,27 +1175,44 @@ function publishBackup({ database, partial, target, revision, displace }: Prepar
 
 /** Under the publication lock, number the old timeline from oldest to
     newest. Every prefix of the moves preserves the old recovery order.
-    Keep the last old name until the new rollback-readable copy is durable. */
-function installAfterClockChange(partial: string, target: string, database: string, expected: string): void {
+    Finish and sync the displacement before publishing the corrected copy. */
+function installAfterClockChange(partial: string, target: string, database: string, expected: string, fallback: string): void {
   const directory = path.dirname(target);
   const copies = listBackups(directory, database);
-  const [latest, ...older] = copies.filter(copy => !copy.displaced);
+  const [latest, ...older] = copies;
   if (!latest || latest.name !== expected) throw new Error("latest backup changed during clock correction");
+  // A stopped writer may already have completed the displacement. If
+  // the clock moved back again, keep the old release's fallback behind us.
+  if (latest.displaced) {
+    if (latest.rollbackLink && latest.rollbackLink >= target) {
+      if (exists(fallback)) throw new Error("rollback backup name unavailable");
+      fs.renameSync(latest.rollbackLink, fallback);
+      fsyncPath(directory);
+    }
+    return installBackup(partial, target);
+  }
   let sequence = copies.find(copy => copy.displaced)?.displaced ?? 0;
   const move = (copy: BackupFile) => {
     const file = path.join(directory, `${backupPrefix(database)}${stamp(new Date(copy.at))}.d${++sequence}.sqlite`);
     if (!Number.isSafeInteger(sequence) || exists(file)) throw new Error("displaced backup name unavailable");
     fs.renameSync(copy.file, file);
   };
-  for (const copy of older.reverse()) move(copy);
-  installBackup(partial, target);
-  try { move(latest); }
-  catch (error) {
-    fs.unlinkSync(target);
-    try { fsyncPath(directory); } catch { /* Report the failed move. */ }
+  // The earlier release sorts only plain timestamps. Give it a fallback
+  // immediately behind the new copy without copying a large database or
+  // losing the actual time on the displaced name. Retire obsolete links
+  // while the previous latest is still in place, including after a retry.
+  for (const copy of copies) if (copy.rollbackLink) fs.unlinkSync(copy.rollbackLink);
+  for (const copy of older.reverse()) if (!copy.displaced) move(copy);
+  fs.linkSync(latest.file, fallback);
+  try {
+    fsyncPath(directory);
+    move(latest);
+  } catch (error) {
+    fs.unlinkSync(fallback);
     throw error;
   }
   fsyncPath(directory);
+  installBackup(partial, target);
 }
 
 function installBackup(partial: string, target: string): void {
@@ -1204,6 +1241,7 @@ export function pruneBackups(
   const removed: string[] = [];
   const remove = (backup: BackupFile) => {
     try {
+      if (backup.rollbackLink) fs.rmSync(backup.rollbackLink, { force: true });
       fs.rmSync(backup.file, { force: true });
       removed.push(backup.name);
     } catch (error) {

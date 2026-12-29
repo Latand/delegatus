@@ -1666,14 +1666,18 @@ test("activation keeps the live files in place if a rejected backup cannot be se
   expect(listBackups(backupDirectory(directory), database.name)).toEqual([]);
 });
 
-test.each(["state.sqlite", "agent-registry.sqlite"])("rollback activation restores the latest %s after clock correction and pruning", async name => {
+for (const damaged of [true, false]) test.each(["state.sqlite", "agent-registry.sqlite"])(
+  `rollback activation restores %s after clock correction ${damaged ? "with a damaged latest copy" : "and pruning"}`, async name => {
   const { directory, backups, at, filename } = hourlyStore(name);
-  for (const [index, minute] of [40, 0, 43, 86].entries()) {
+  const times = damaged ? [40, 0] : [40, 0, 43, 86];
+  for (const [index, minute] of times.entries()) {
     const db = new Database(filename);
     try { db.query("UPDATE state_collections SET revision=?").run(index + 1); } finally { db.close(); }
     expect((await runBackupPass(directory, new Map(), { now: at(minute) })).get(name)?.state).toBe("taken");
   }
-  expect(listBackups(backups, name).map(copy => copy.at)).toEqual([86, 43, 0].map(minute => +at(minute)));
+  const copies = listBackups(backups, name);
+  expect(copies.map(copy => copy.at)).toEqual((damaged ? [0, 40] : [86, 43, 0]).map(minute => +at(minute)));
+  if (damaged) fs.writeFileSync(copies[0]!.file, Buffer.alloc(8192, 0x41));
   // A rollback release sees only the original timestamp-only filenames.
   const legacy = path.join(directory, "rollback");
   fs.mkdirSync(legacy);
@@ -1683,10 +1687,11 @@ test.each(["state.sqlite", "agent-registry.sqlite"])("rollback activation restor
     }
   }
   fs.writeFileSync(filename, Buffer.alloc(8192, 0x41));
-  const incident = checkStateDatabasesAtActivation(directory, { now: at(87), backupDirectory: legacy })[0];
-  expect(incident).toMatchObject({ kind: "database-restored", backupAgeMs: 60_000 });
+  const incident = checkStateDatabasesAtActivation(directory, { now: at(damaged ? 1 : 87), backupDirectory: legacy })[0];
+  expect(incident?.kind).toBe("database-restored");
+  if (!damaged) expect(incident?.backupAgeMs).toBe(60_000);
   const restored = new Database(filename, { readonly: true });
-  try { expect(restored.query("SELECT revision FROM state_collections").get()).toEqual({ revision: 4 }); }
+  try { expect(restored.query("SELECT revision FROM state_collections").get()).toEqual({ revision: damaged ? 1 : 4 }); }
   finally { restored.close(); }
 });
 
@@ -1729,4 +1734,65 @@ test("a previous numbered clock epoch keeps its order when timestamp-only public
   const copies = listBackups(backups, name);
   expect(copies.map(copy => copy.at)).toEqual([+at(1), +at(0), +at(40)]);
   expect(copies[0]!.name).toBe("state-2026-10-15T12-01-00-000Z.sqlite");
+});
+
+test.each(["state.sqlite", "agent-registry.sqlite"])("first corrected %s backup survives interrupted publication", async name => {
+  const { directory, backups, at, filename } = hourlyStore(name);
+  expect((await runBackupPass(directory, new Map(), { now: at(40) })).get(name)?.state).toBe("taken");
+  const db = new Database(filename);
+  try { db.exec("UPDATE state_collections SET revision=2"); } finally { db.close(); }
+  const corrected = path.join(backups, name.replace(".sqlite", "-2026-10-15T12-00-00-000Z.sqlite"));
+  const damage = Buffer.alloc(8192, 0x41);
+  // Exit immediately after the directory sync that commits the corrected
+  // file. The worker cannot run cleanup or write its verification cache.
+  const child = Bun.spawnSync([process.execPath, "-e", `
+    import fs from "node:fs";
+    import { runBackupPass } from "./src/lib/state/durability";
+    const sync = fs.fsyncSync;
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (process.platform === "win32" && to === ${JSON.stringify(corrected)}) process.exit(73);
+    };
+    fs.fsyncSync = fd => {
+      sync(fd);
+      if (fs.existsSync(${JSON.stringify(corrected)})) process.exit(73);
+    };
+    await runBackupPass(process.env.LLV_STATE_DIR, new Map(), { now: new Date(${+at(0)}) });
+  `], { stdout: "pipe", stderr: "pipe" });
+  expect(child.exitCode, child.stderr.toString()).toBe(73);
+  // The synchronous writer verifies the file without the scheduled
+  // worker's 15-minute reserve. Then check the exact preflight boundary.
+  const database = stateDatabases(directory).find(db => db.name === name)!;
+  expect(backupDatabase(database, { backupDirectory: backups, now: at(41) }).state).toBe("not-due");
+  expect(backupsDue(directory, new Map(), at(42))).toEqual([]);
+  const due = backupsDue(directory, new Map(), at(43));
+  fs.writeFileSync(filename, damage);
+  const incident = checkStateDatabasesAtActivation(directory, { now: at(61) })[0];
+  expect(incident).toMatchObject({ kind: "database-restored", backupAgeMs: 61 * 60_000 });
+  const restored = new Database(filename, { readonly: true });
+  try { expect(restored.query("SELECT revision FROM state_collections").get()).toEqual({ revision: 2 }); }
+  finally { restored.close(); }
+  expect(due).toEqual([name]);
+});
+
+test("a stopped correction keeps the fallback behind a second clock change", async () => {
+  const name = "state.sqlite";
+  const { directory, backups, at } = hourlyStore(name);
+  const pass = (minute: number) => runBackupPass(directory, new Map(), { now: at(minute) });
+  expect((await pass(40)).get(name)?.state).toBe("taken");
+  const rename = fs.renameSync;
+  const fail = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+    if (String(from).endsWith(".partial")) throw new Error("publication interrupted");
+    rename(from, to);
+  });
+  const result = await pass(0).finally(() => fail.mockRestore());
+  expect(result.get(name)).toEqual({ state: "failed", detail: "publication interrupted" });
+  expect(listBackups(backups, name).map(copy => copy.at)).toEqual([+at(40)]);
+  expect((await pass(-20)).get(name)?.state).toBe("taken");
+  const [current, previous] = listBackups(backups, name);
+  expect(current!.at).toBe(+at(-20));
+  expect(previous!.at).toBe(+at(40));
+  expect(previous!.rollbackLink! < current!.file).toBe(true);
+  expect(fs.existsSync(previous!.rollbackLink!)).toBe(true);
 });
