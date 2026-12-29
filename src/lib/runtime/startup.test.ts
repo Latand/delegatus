@@ -7923,7 +7923,12 @@ test("one startup pass reaches ready under steady sends, launches and kills", as
       original(async (available, refusal) => {
         if (phase === "reading startup signals") {
           if (++admissions > 12) throw new Error("startup kept restarting membership admission");
-          if (loaded) launch(100 + admissions);
+          if (loaded) {
+            launch(100 + admissions);
+            const begun = registry.beginSpawnRequest({ engine: "codex", cwd: directory, accountId: null,
+              transport: "structured", launchProfile: { title: "unrelated" }, conversationId: `conversation_new_launch_${admissions}` });
+            expect(begun.kind).toBe("created");
+          }
         }
         return admit(available, refusal);
       }, phase, ...args));
@@ -8239,7 +8244,7 @@ test.each(["stamp", "supersedence", "account", "unchanged"])("startup rechecks a
   }
 });
 
-test("deferred registration waits again if the pipeline fence returns during backoff", async () => {
+test.each(["full", "during health", "deferred"])("%s registration waits again if the pipeline fence returns during backoff", async mode => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "startup-late-survivor-"));
   const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
   const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
@@ -8249,18 +8254,20 @@ test("deferred registration waits again if the pipeline fence returns during bac
   });
   const host = Object.assign(new FakeEngineHost(createFakeDeliveryLedger()), { onStateChange: () => () => {} });
   const scheduled: (() => void)[] = [];
-  let fenced = true, interrupt = true, claims = 0;
+  let fenced = mode === "deferred", interrupt = true, claims = 0, restoreOnHealth = false;
   const health = host.health.bind(host);
   host.health = async () => {
     if (interrupt) {
       interrupt = false;
       throw new StructuredStartupDeadlineError("structured startup read deadline exceeded");
     }
+    if (restoreOnHealth) fenced = true;
     return health();
   };
   try {
-    await adoptStructuredHostsAtStartup({
-      registry, client: runtimeJournalClient(journal), orchestratorSeats: () => [], refreshTranscriptState: async () => {},
+    const client = runtimeJournalClient(journal);
+    const boot = () => adoptStructuredHostsAtStartup({
+      registry, client, orchestratorSeats: () => [], refreshTranscriptState: async () => {},
       schedule: callback => { scheduled.push(callback); return { unref() {} }; },
       pipelineEvidence: () => ({ settled: new Set(), deferred: new Set(fenced ? [conversation.id] : []) }),
       adopt: async () => [],
@@ -8270,18 +8277,24 @@ test("deferred registration waits again if the pipeline fence returns during bac
         return [{ key, host: host as never }];
       },
     });
-    expect(scheduled).toHaveLength(1);
-    fenced = false;
-    await scheduled.shift()!();
+    if (mode !== "deferred") await expect(boot()).rejects.toThrow("deadline");
+    else {
+      await boot();
+      expect(scheduled).toHaveLength(1);
+      fenced = false;
+      await scheduled.shift()!();
+    }
     expect(interrupt).toBeFalse();
     expect(hasStructuredDeliveryHost(key)).toBeFalse();
-    expect(scheduled).toHaveLength(1);
-    fenced = true;
-    await scheduled.shift()!();
+    restoreOnHealth = mode === "during health";
+    fenced = !restoreOnHealth;
+    if (mode !== "deferred") await expect(boot()).rejects.toThrow("membership revision changed");
+    else await scheduled.shift()!();
     expect(hasStructuredDeliveryHost(key)).toBeFalse();
-    expect(scheduled).toHaveLength(1);
+    restoreOnHealth = false;
     fenced = false;
-    await scheduled.shift()!();
+    if (mode !== "deferred") await boot();
+    else await scheduled.shift()!();
     expect(hasStructuredDeliveryHost(key)).toBeTrue();
     expect(claims).toBe(1);
   } finally {

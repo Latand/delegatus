@@ -1393,7 +1393,7 @@ type StartupSelectionChange = {
   collection: typeof startupSelectionCollections[number];
   key: string;
   /** New rows only. A replacement or removal must invalidate its old bindings. */
-  inserted?: { sessions: string[]; paths: string[] };
+  inserted?: { sessions: string[]; paths: string[]; pending?: ViewerConversationId };
 };
 type StartupSelectionProof = {
   identity: string | null;
@@ -1410,6 +1410,10 @@ export function registryStartupSelectionProof(file: RegistryFile): StartupSelect
   return startupSelectionReaders.get(file)?.();
 }
 
+function pendingStartupReceipt(state: unknown): boolean {
+  return ["starting", "path-pending", "pane-bound", "host-verified", "prompt-delivered"].includes(String(state));
+}
+
 function startupSelectionFacts(collection: string, row: unknown): string {
   if (row === undefined) return "absent";
   if (collection === "memberships" || collection === "conversationAliases") return JSON.stringify(row);
@@ -1422,8 +1426,7 @@ function startupSelectionFacts(collection: string, row: unknown): string {
   }
   if (collection === "conversations") return JSON.stringify([value.id, value.engine,
     (value.generations as Array<{ id: unknown; path: unknown }> | undefined)?.map(generation => [generation.id, generation.path])]);
-  const pending = ["starting", "path-pending", "pane-bound", "host-verified", "prompt-delivered"].includes(String(value.state));
-  return JSON.stringify(pending ? [value.conversationId] : []);
+  return JSON.stringify(pendingStartupReceipt(value.state) ? [value.conversationId] : []);
 }
 
 /** JSON snapshots are immutable and have no change journal. Compare the
@@ -5960,6 +5963,10 @@ export class SqliteAgentRegistryStore {
                 if (change.collection === "entries") {
                   const entry = current as RegistryFile["entries"][string];
                   delta.inserted = { sessions: [entry.key.sessionId], paths: [entry.artifactPath] };
+                } else if (change.collection === "receipts") {
+                  const receipt = current as RegistryFile["receipts"][string];
+                  delta.inserted = { sessions: [], paths: [], pending: pendingStartupReceipt(receipt.state)
+                    ? receipt.conversationId : undefined };
                 } else if (change.collection === "conversations") {
                   const row = current as RegistryFile["conversations"][string];
                   delta.inserted = { sessions: row.generations.map(g => g.id), paths: row.generations.map(g => g.path) };

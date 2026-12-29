@@ -2910,8 +2910,8 @@ function* pipelineStartupMembershipSteps(
     yield add(key, true);
   }
   const resolve = (id: string) => canonicalIds.get(id) ?? resolveConversationAlias(snapshot, id as ViewerConversationId);
-  const base = { memberships, byPipeline };
-  return { ...base, base, resolve, byAgentPath, bySessionId, selectedIds: new Set(canonicalIds.keys()), snapshot: sourceSnapshot };
+  const base = { memberships, byPipeline, selectedIds: new Set(canonicalIds.keys()) };
+  return { ...base, base, resolve, byAgentPath, bySessionId, snapshot: sourceSnapshot };
 }
 
 function rebaseStartupMembershipParts(census: StartupMembershipCensus, snapshot: RegistryFile): StartupMembershipParts {
@@ -3002,18 +3002,30 @@ function currentStartupMemberships(registry: AgentRegistry, selection: ReturnTyp
   const { base } = selection;
   if (!proof.changes.length) return selection.memberships === base.memberships ? selection : { ...selection, ...base };
   // A newly launched host outside this cut gets its own keyed admission.
-  // Never reuse a binding across an alias, a moved generation or a pending spawn.
+  // Newly reserved conversations still need their pipeline fence below.
   if (!proof.membershipRows || proof.changes.some(({ collection, key, inserted }) =>
-    collection !== "memberships" && (!inserted || selection.selectedIds.has(key as ViewerConversationId)
+    collection !== "memberships" && (!inserted || base.selectedIds.has(key as ViewerConversationId)
       || inserted.sessions.some(id => selection.bySessionId.has(id))
       || inserted.paths.some(path => selection.byAgentPath.has(path))))) return null;
   const rows = proof.membershipRows();
   const memberships = { ...base.memberships };
   const byPipeline = new Map(base.byPipeline);
   const changed = new Set(proof.changes.filter(change => change.collection === "memberships").map(change => change.key));
+  let selectedIds = base.selectedIds;
+  for (const { inserted } of proof.changes) {
+    if (!inserted?.pending || selectedIds.has(inserted.pending)) continue;
+    if (selectedIds === base.selectedIds) selectedIds = new Set(base.selectedIds);
+    for (const id of conversationIdsResolvingTo(selection.snapshot, selection.resolve(inserted.pending))) {
+      selectedIds.add(id);
+      if (changed.has(id)) continue;
+      const prior = selection.snapshot.memberships[id];
+      if (prior) rows[id] = prior;
+      changed.add(id);
+    }
+  }
   const affected = new Map<string, string[]>();
   for (const id of changed) {
-    if (!selection.selectedIds.has(id as ViewerConversationId)) continue;
+    if (!selectedIds.has(id as ViewerConversationId)) continue;
     if (rows[id]) memberships[id] = rows[id];
     else delete memberships[id];
     for (const member of base.memberships[id] ?? []) {
@@ -3032,7 +3044,7 @@ function currentStartupMemberships(registry: AgentRegistry, selection: ReturnTyp
     if (ids.length) byPipeline.set(pipeline, ids);
     else byPipeline.delete(pipeline);
   }
-  return { ...selection, memberships, byPipeline };
+  return { ...selection, memberships, byPipeline, selectedIds };
 }
 
 export async function pipelineStartupMembershipsAsync(
@@ -3183,7 +3195,7 @@ async function pipelineStartupEvidence(registry: AgentRegistry, available = true
     }
     for (const attempt of pipeline.attempts) {
       const ids = new Set<string>();
-      if (attempt.conversationId?.startsWith("conversation_") && selectedIds.has(attempt.conversationId)) ids.add(resolve(attempt.conversationId));
+      if (attempt.conversationId?.startsWith("conversation_") && current.selectedIds.has(attempt.conversationId)) ids.add(resolve(attempt.conversationId));
       for (const id of byAgentPath.get(attempt.agentPath ?? "") ?? []) ids.add(id);
       for (const id of bySessionId.get(attempt.sessionId ?? "") ?? []) ids.add(id);
       for (const id of ids) {
@@ -3681,7 +3693,7 @@ function startStructuredHostPass(
       const deadline = rpcDeadline
         ? Object.assign(new StructuredStartupDeadlineError("structured startup pass deadline exceeded"), { cause: error })
         : error;
-      if (checkpoint && !(deadline instanceof StructuredStartupDeadlineError)) {
+      if (checkpoint && !(deadline instanceof StructuredStartupDeadlineError) && !(deadline instanceof StartupMembershipChangedError)) {
         checkpoint.finalization = undefined;
         if (deferred) deferred.checkpoint = undefined;
       }
@@ -4058,7 +4070,7 @@ async function adoptStructuredHostsPass(
   let membershipSelection: ReturnType<typeof pipelineStartupMemberships> | undefined;
   const membershipCheckpoint = checkpoint ?? {};
   const readEvidence = async (entry?: AgentRegistryEntry) => {
-    if (dependencies.pipelineEvidence) return dependencies.pipelineEvidence(registry);
+    if (dependencies.pipelineEvidence) return dependencies.pipelineEvidence(registry, entry);
     if (entry) return pipelineStartupEvidence(registry, true, entry);
     return pipelineStartupEvidence(registry, true, undefined, membershipSelection);
   };
@@ -4816,10 +4828,13 @@ async function adoptStructuredHostsPass(
       current: () => [...scheduledRows].every(([key, row]) => rowRetries.get(key) === row)
         && nextAdoptedHosts.every(item =>
           (scoped && !resumeDeferred?.has(sessionKeyId(item.key))) || ownsStartupPublication(item)),
-      resume: () => finalize(),
+      resume: () => {
+        authorityUnavailable = false;
+        return finalize(true);
+      },
     } : undefined;
     if (checkpoint) checkpoint.finalization = finish;
-    const finalize = async (): Promise<AdoptedStructuredHost[]> => {
+    const finalize = async (resuming = false): Promise<AdoptedStructuredHost[]> => {
       if (!finish || finish.phase === "delivery") {
         await reportProgress("finalizing structured delivery");
         await Promise.all(publicationTails.values());
@@ -4840,6 +4855,25 @@ async function adoptStructuredHostsPass(
             const conversation = entry && registry.conversationForPath(entry.artifactPath);
             return conversation ? [registry.canonicalConversationId(conversation.id)] : [];
           }));
+          const publicationGuard = async (entry: AgentRegistryEntry, id: ViewerConversationId) => {
+            const selected = recipientPipelineSelection(pipelineStartupMemberships(registry, entry));
+            const revision = () => recipientPipelineEvidenceRevision(statePath("state.sqlite"), selected);
+            const before = dependencies.pipelineEvidence ? null : revision();
+            const evidence = await admitState(available => available ? readEvidence(entry)
+              : pipelineStartupEvidence(registry, false, entry), "checking deferred host publication");
+            return () => {
+              assertActive();
+              const live = dependencies.pipelineEvidence?.(registry, entry) ?? evidence;
+              if (live.changed || live.deferred.has(id) || (live.settled.has(id) && !pipelineEvidence.settled.has(id))
+                || (!dependencies.pipelineEvidence && (!before || revision() !== before))
+                || (live.membershipIdentity !== undefined
+                  && live.membershipIdentity !== startupMembershipIdentity(pipelineStartupMemberships(registry, entry)))) {
+                updateStructuredStartupDeferral(registry, id, true);
+                throw new StartupMembershipChangedError();
+              }
+              return true;
+            };
+          };
           if (scoped) {
             // Registration can outlive the pass that released a pipeline.
             // Keep the hold until this row has passed its last custody check.
@@ -4853,23 +4887,7 @@ async function adoptStructuredHostsPass(
                 updateStructuredStartupDeferral(registry, id, true);
                 continue;
               }
-              const selected = recipientPipelineSelection(pipelineStartupMemberships(registry, entry));
-              const revision = () => recipientPipelineEvidenceRevision(statePath("state.sqlite"), selected);
-              const before = dependencies.pipelineEvidence ? null : revision();
-              const evidence = await admitState(available => available ? readEvidence(entry)
-                : pipelineStartupEvidence(registry, false, entry), "checking deferred host publication");
-              const current = () => {
-                assertActive();
-                const live = dependencies.pipelineEvidence?.(registry, entry) ?? evidence;
-                if (live.changed || live.deferred.has(id) || (live.settled.has(id) && !pipelineEvidence.settled.has(id))
-                  || (!dependencies.pipelineEvidence && (!before || revision() !== before))
-                  || (live.membershipIdentity !== undefined
-                    && live.membershipIdentity !== startupMembershipIdentity(pipelineStartupMemberships(registry, entry)))) {
-                  updateStructuredStartupDeferral(registry, id, true);
-                  throw new StartupMembershipChangedError();
-                }
-                return true;
-              };
+              const current = await publicationGuard(entry, id);
               const item = publications.get(key);
               if (item) await publishStructuredDeliveryHost(publicationItem(item), undefined, () => current() && ownsStartupPublication(item));
               if (current() && (!item || ownsStartupPublication(item))) updateStructuredStartupDeferral(registry, id, false);
@@ -4879,6 +4897,18 @@ async function adoptStructuredHostsPass(
               if (!resumeDeferred) markStructuredHostStartupProgress({ phase, completedHosts, totalHosts });
             }, assertActive, contestedConversations, {
               registry, snapshot: publicationSnapshot, ownsHost: ownsStartupPublication, work, completed,
+              renewHost: resuming ? async item => {
+                const entry = registry.hostEntry(item.key);
+                const conversation = entry && registry.conversationForPath(entry.artifactPath);
+                if (!entry || !conversation) throw new StartupMembershipChangedError();
+                const id = registry.canonicalConversationId(conversation.id);
+                updateStructuredStartupDeferral(registry, id, true);
+                const current = await publicationGuard(entry, id);
+                return {
+                  current: () => current() && ownsStartupPublication(item),
+                  release: () => updateStructuredStartupDeferral(registry, id, false),
+                };
+              } : undefined,
               deferUnselected: authorityUnavailable || pipelineEvidence.deferUnselected,
             });
           }

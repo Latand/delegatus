@@ -144,6 +144,7 @@ type PreparedStartupPublication = {
   registry: AgentRegistry;
   snapshot: RegistryFile;
   ownsHost?: (item: StructuredDeliveryHost) => boolean;
+  renewHost?: (item: StructuredDeliveryHost) => Promise<{ current(): boolean; release(): void }>;
 };
 
 type RegisterStructuredDeliveryHost = (
@@ -3083,6 +3084,16 @@ export async function bindStructuredDeliveryQueue(
       await phase("registering structured delivery hosts");
       for (const item of items) {
         assertActive();
+        if (prepared?.renewHost) {
+          const key = sessionKeyId(item.key);
+          const prior = registrations.get(key);
+          if (prior?.host === item.host && prior.attachment) continue;
+          const guard = await prepared.renewHost(item);
+          await register(item, undefined, guard.current);
+          const registered = registrations.get(key);
+          if (registered?.host === item.host && registered.attachment) guard.release();
+          continue;
+        }
         await register(item, undefined, prepared?.ownsHost ? () => {
           assertActive();
           return prepared.ownsHost!(item);
