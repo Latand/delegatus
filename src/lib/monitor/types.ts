@@ -1315,6 +1315,8 @@ export interface SeatTickProjectState {
   wakeDecidedSince?: string | null;
   /** The standing quota card still needs a confirmed close. */
   quotaAlarmPending?: boolean;
+  /** The late successor card still needs a confirmed close. */
+  lateLaunchAlarm?: boolean;
   quotaAlarm?: { seatEpoch: number; reason: SeatQuotaWaitReason };
   /** The provider refusal holding this project's wakes, and who knows. */
   wakeStop?: SeatWakeStop;

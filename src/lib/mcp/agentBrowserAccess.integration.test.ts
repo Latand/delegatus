@@ -242,8 +242,9 @@ test("rotation revokes the old seat's grant and receipt access immediately", asy
   const f = await fixture();
   expect(await f.call({ clientRequestId: "before-rotation" })).toMatchObject({ ok: true });
   f.rotateToWorker();
-  expect(await f.call({ clientRequestId: "before-rotation" })).toMatchObject({ ok: false, code: "agent_browser_seat_required" });
-  expect(await f.call()).toMatchObject({ ok: false, code: "agent_browser_seat_required" });
+  // #5490: the replaced seat is refused before the tool's own seat check, and told who holds the project.
+  expect(await f.call({ clientRequestId: "before-rotation" })).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
+  expect(await f.call()).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
   expect(await f.call({}, f.workerClient)).toMatchObject({ ok: true, changed: false });
   expect(f.events()).toHaveLength(1);
 });
