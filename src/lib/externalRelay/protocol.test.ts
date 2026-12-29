@@ -566,6 +566,21 @@ test("one message over ten refs, or a request over its byte total, still refuses
   expect(requestSchema.safeParse({ ...historyDocumentBatch(1, 11), delivery: "guest" }).success).toBe(false);
 });
 
+for (const delivery of ["guest", undefined] as const) for (const mixed of [false, true])
+test(`${delivery ?? "member"}: video negotiation preserves the ordinary subtotal (mixed=${mixed})`, () => {
+  const features = [...(delivery ? GUEST_DOCUMENT_FEATURES : HISTORY_DOCUMENT_FEATURES), "relay_media_video", "relay_media_large"];
+  const raw = historyDocumentBatch(2, 5, features, { byte_size: MAX_INPUT_MEDIA_FILE_BYTES });
+  if (delivery) raw.delivery = delivery;
+  const [history, , parent] = raw.input.conversation;
+  history.media[0].byte_size -= parent.media[0].byte_size;
+  if (mixed) history.media.push(historyDocument("video", { kind: "video", mime_type: "video/mp4",
+    filename: "video.mp4", byte_size: MAX_INPUT_MEDIA_FILE_BYTES + 1 }));
+  expect(validateMediaInput(requestSchema.parse(raw))).toHaveLength(mixed ? 12 : 11);
+  history.media[0].byte_size++;
+  expect(refusal(raw)).toMatchObject({ code: "too_large", status: 413 });
+  expect(requestSchema.safeParse(raw).success).toBe(false);
+});
+
 test("without relay_history_documents the request keeps one count of ten", () => {
   const photos = (prefix: string, count: number) => Array.from({ length: count }, (_, item) => ({ ...historyDocument(`${prefix}_${item}`),
     kind: "photo", mime_type: "image/png", filename: undefined }));

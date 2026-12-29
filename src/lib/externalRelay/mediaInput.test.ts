@@ -426,7 +426,9 @@ test("stream byte budgets reset after restarting the real downloader process", a
       const child = Bun.spawn([process.execPath, "-e", script], { env: { ...process.env,
         HOME: path.join(sandbox, "home"), XDG_CONFIG_HOME: path.join(sandbox, "config"), LLV_STATE_DIR: path.join(sandbox, "state"), TMPDIR: path.join(sandbox, "tmp"), LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1",
       }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
-      child.stdin.write(JSON.stringify({ relay: f.relay, request: documentRequest(Array.from({ length: 10 }, (_, i) => ({ ...ref(`media_${i}`, 20 * MiB), mime_type: "application/octet-stream" }))), directory: f.directory }));
+      const input = documentRequest(Array.from({ length: 10 }, (_, i) => ({ ...ref(`media_${i}`, 20 * MiB), mime_type: "application/octet-stream" })));
+      input.features!.push("relay_history_media", "relay_history_documents", RELAY_MEDIA_VIDEO, "relay_media_large");
+      child.stdin.write(JSON.stringify({ relay: f.relay, request: input, directory: f.directory }));
       child.stdin.end();
       const [output, errors, status] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
       expect({ status, errors }).toEqual({ status: 0, errors: "" });
@@ -759,6 +761,10 @@ test("an eleventh ref or excess aggregate bytes sends no download", async () => 
       [...Array.from({ length: 10 }, (_, i) => ref(`media_${i}`, 20 * MiB)), ref("extra", 1)]]) {
       await expect(prepareInboundMedia(f.relay, request(items), f.directory, options())).rejects.toMatchObject({ code: "too_large", status: 413 });
     }
+    const full = request(Array.from({ length: 10 }, (_, i) => ref(`media_${i}`, 20 * MiB)));
+    full.features!.push("relay_history_media", "relay_history_documents", RELAY_MEDIA_VIDEO, "relay_media_large");
+    full.input.conversation.unshift({ ...full.input.conversation[0]!, id: "history", media: [ref("extra", 1)] });
+    await expect(prepareInboundMedia(f.relay, full, f.directory, options())).rejects.toMatchObject({ code: "too_large", status: 413 });
     expect(downloads).toBe(0); expect(await fs.readdir(f.directory)).toEqual([]);
   } finally { await f.close(); }
 });

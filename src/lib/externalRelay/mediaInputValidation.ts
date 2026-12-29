@@ -16,7 +16,7 @@ export const MAX_INPUT_MEDIA_REFS = 10;
  * messages (trigger, its parent and two history messages at the per-message
  * limit). It bounds the sequential download loop and the `<inbound_media>`
  * listing independently of the 200-message window; bytes stay bounded by
- * maxInputMediaTotalBytes. */
+ * inputMediaBudget. */
 export const MAX_REQUEST_MEDIA_REFS = 40;
 export const MAX_IMAGE_PREVIEW_BYTES = MiB;
 export const MAX_INPUT_MEDIA_FILE_BYTES = 20 * MiB;
@@ -59,8 +59,20 @@ export const isVideoMedia = (media: Pick<InputMedia, "kind" | "mime_type">) => m
 export const maxInputMediaFileBytes = (media: Pick<InputMedia, "kind" | "mime_type">, features?: string[]) =>
   hasLargeMedia({ features }) && isVideoMedia(media) ? MAX_LARGE_MEDIA_FILE_BYTES : MAX_INPUT_MEDIA_FILE_BYTES;
 /** Request budget: large media adds one large-media ceiling to the ordinary 200 MiB. */
-export const maxInputMediaTotalBytes = (features?: string[]) =>
-  MAX_INPUT_MEDIA_TOTAL_BYTES + (hasLargeMedia({ features }) ? MAX_LARGE_MEDIA_FILE_BYTES : 0);
+export function inputMediaBudget(features?: string[]) {
+  const large = hasLargeMedia({ features });
+  let remaining = MAX_INPUT_MEDIA_TOTAL_BYTES + (large ? MAX_LARGE_MEDIA_FILE_BYTES : 0);
+  let ordinary = MAX_INPUT_MEDIA_TOTAL_BYTES;
+  const available = (media: InputMedia) => large && isVideoMedia(media) ? remaining : Math.min(ordinary, remaining);
+  return {
+    available,
+    charge(media: InputMedia, bytes = media.byte_size ?? 0) {
+      if (bytes > available(media)) fail("too_large", 413);
+      remaining -= bytes;
+      if (!large || !isVideoMedia(media)) ordinary -= bytes;
+    },
+  };
+}
 /** History admits photos, videos once video input is negotiated, and
  * documents once history documents are negotiated. */
 export const historyMediaKind = (kind: string, features?: string[]) => kind === "photo" || kind === "video" && features?.includes(RELAY_MEDIA_VIDEO) === true
@@ -110,7 +122,8 @@ export function validateMediaInput(request: MediaRequest): InputMedia[] {
   if (!request.features?.includes("requester_context")) fail("malformed", 400);
   const trigger = request.input.conversation.find(message => message.id === request.input.respond_to);
   const allowed = new Set([trigger?.id, trigger?.reply_to].filter((id): id is string => !!id));
-  const refs = new Map<string, InputMedia>(); let count = 0, bytes = 0;
+  const refs = new Map<string, InputMedia>(); let count = 0;
+  const budget = inputMediaBudget(request.features);
   // History documents: at most MAX_INPUT_MEDIA_REFS per message and
   // MAX_REQUEST_MEDIA_REFS unique refs per request. Otherwise the request keeps
   // its single MAX_INPUT_MEDIA_REFS count over every listed item.
@@ -122,11 +135,10 @@ export function validateMediaInput(request: MediaRequest): InputMedia[] {
     const previous = refs.get(media.ref);
     if (previous && JSON.stringify(previous) !== JSON.stringify(media)) fail("malformed", 400);
     if (!previous) {
-      refs.set(media.ref, media); bytes += media.byte_size ?? 0;
+      refs.set(media.ref, media); budget.charge(media);
       if (historyDocuments && refs.size > MAX_REQUEST_MEDIA_REFS) fail("too_large", 413);
     }
   }
-  if (bytes > maxInputMediaTotalBytes(request.features)) fail("too_large", 413);
   let extracted = 0;
   // With history documents an extraction may name any message in the claim;
   // that message must still carry the named ref as a document.

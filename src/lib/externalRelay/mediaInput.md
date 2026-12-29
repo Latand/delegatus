@@ -247,7 +247,8 @@ originals, anchors, parents and history alike, from the Bot API's 20 MiB to the
 large-media ceiling of the owner media fetch (`MAX_LARGE_MEDIA_FILE_BYTES`,
 2 GiB, the same constant as `OWNER_MEDIA_LIMIT` in `ownerMedia.ts`; see
 `docs/design/relay-media-fetch.md` §4). Photos and documents keep 20 MiB. The
-request budget grows by one large-media ceiling. The file still comes from the
+request budget grows by one large-media ceiling for video only. All other
+originals together remain capped at 200 MiB across inbound and tool results. The file still comes from the
 lease-bound `GET /requests/{id}/media/{ref}`, which then answers with the
 owner media fetch's transfer contract: the service reads files above 20 MB
 through TDLib, and while it prepares one it answers

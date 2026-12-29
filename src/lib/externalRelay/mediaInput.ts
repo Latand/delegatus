@@ -12,7 +12,7 @@ import { reserveDiskSpace } from "./diskBudget";
 import type { FileHandle } from "node:fs/promises";
 import type { PairedRelay } from "./store";
 
-import { hasLargeMedia, inputMediaExtensions as extensions, isInboundImage, isVideoMedia, MAX_INPUT_MEDIA_REFS, MAX_IMAGE_PREVIEW_BYTES, MAX_INPUT_MEDIA_FILE_BYTES, maxInputMediaFileBytes, maxInputMediaTotalBytes, RELAY_MEDIA_ANY_DOCUMENT, validateMediaInput, videoExtensions, type MediaRequest } from "./mediaInputValidation";
+import { hasLargeMedia, inputMediaExtensions as extensions, isInboundImage, isVideoMedia, MAX_INPUT_MEDIA_REFS, MAX_IMAGE_PREVIEW_BYTES, MAX_INPUT_MEDIA_FILE_BYTES, maxInputMediaFileBytes, inputMediaBudget, RELAY_MEDIA_ANY_DOCUMENT, validateMediaInput, videoExtensions, type MediaRequest } from "./mediaInputValidation";
 export { hasInboundMedia, validateMediaInput } from "./mediaInputValidation";
 const MiB = 1024 * 1024;
 // A 1 MiB claim can expand sevenfold through prompt '<' escaping and JSONL
@@ -252,7 +252,7 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
     // Videos keep the service's bare media type, so the response must match it.
     const video = isVideoMedia;
     const large = hasLargeMedia(request);
-    const totalLimit = maxInputMediaTotalBytes(request.features);
+    const transfer = inputMediaBudget(request.features);
     const mimeOf = (media: (typeof refs)[number]) => anyDocument && media.kind === "document" || video(media)
       ? media.mime_type!.split(";")[0]!.trim().toLowerCase() : media.mime_type!;
     // The service serves an opaque document (a negotiated arbitrary type
@@ -277,7 +277,7 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
       anyDocument && media.kind === "document" && media.filename ? boundedBasename(documentBasename(media.filename))
         : `${index}${Object.hasOwn(extensions, media.mime_type!) ? extensions[media.mime_type!] : video(media) ? videoExtensions[mimeOf(media)] ?? ".video" : ".bin"}`]));
     const reserved = new Set([...basenames.values()].map(filenameKey)), used = new Set<string>();
-    let directory: string | null = null, total = 0;
+    let directory: string | null = null;
     const dispose = async () => { if (directory) { const owned = directory; directory = null; await fs.promises.rm(owned, { recursive: true, force: true }); } };
     try {
       for (const media of refs) {
@@ -335,7 +335,7 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
                 const declared = response.headers["content-length"];
                 if (typeof declared !== "string" || !/^[1-9][0-9]*$/.test(declared)) fail("malformed", 400);
                 const length = Number(declared);
-                if (length > fileLimit || total + length > totalLimit) fail("too_large", 413);
+                if (length > fileLimit || length > transfer.available(media)) fail("too_large", 413);
                 if (length !== media.byte_size) fail("malformed", 400);
                 const served = response.headers["content-type"]?.split(";")[0]?.trim().toLowerCase();
                 if (served !== mime && !(served === "application/octet-stream" && opaque(media)) || response.headers["content-encoding"]) fail("unsupported_media_type", 415);
@@ -345,8 +345,8 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
                   try {
                     check(); downloadSignal.throwIfAborted();
                     if (Date.parse(media.expires_at!) <= now()) fail("media_unavailable", 422);
-                    size += chunk.length; total += chunk.length;
-                    if (size > fileLimit || total > totalLimit) fail("too_large", 413);
+                    size += chunk.length; transfer.charge(media, chunk.length);
+                    if (size > fileLimit) fail("too_large", 413);
                     if (size > length) fail("malformed", 400);
                     digest.update(chunk); content?.add(chunk); done(null, chunk);
                   } catch (error) { done(error as Error); }
