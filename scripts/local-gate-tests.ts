@@ -49,13 +49,15 @@ function baseFrameLine(diff: string, line: number): string {
   return String(line + delta);
 }
 
-function betweenTestsProvenance(provenance: string, excerpt: string, sourceDiff: SourceDiff): string {
-  // Bun prints the throw line and caret before the exception. Walk back from
-  // the end of the stack to that frame so even frame-shaped message lines
-  // above it stay verbatim. Without an anchor keep exact locations.
-  const origin = /(?:^|\n)[ \t]*(\d+) \| [^\n]*\n[ \t]*\^[ \t]*\r?\n$/.exec(excerpt)?.[1];
-  if (!origin) return provenance;
+function betweenTestsProvenance(provenance: string, excerpt: string, root: string, sourceDiff: SourceDiff): string {
+  // Bun prints the throw line and caret before the exception. A caller in
+  // another file can share both coordinates. Check the source before deciding
+  // where the stack ends and frame-shaped message text begins.
+  const source = [...excerpt.matchAll(/^[ \t]*(\d+) \| ([^\r\n]*)\r?\n/gm)];
+  const origin = source.at(-1);
+  if (!origin || !/^[ \t]*\^[ \t]*\r?\n$/.test(excerpt.slice(origin.index + origin[0].length))) return provenance;
   const lines = provenance.split("\n");
+  const frames = [];
   for (let i = lines.length - 1; i > 0; i--) {
     const frame = /^(      at (?:.+ \()?<checkout>\/([^\\\r\n]+):)(\d+)(:\d+\)?\r?)$/.exec(lines[i]!);
     if (!frame) {
@@ -64,9 +66,18 @@ function betweenTestsProvenance(provenance: string, excerpt: string, sourceDiff:
     }
     const file = frame[2]!;
     if (file.split("/").some(part => !part || part === "." || part === "..")) break;
-    const mapped = baseFrameLine(sourceDiff(file), Number(frame[3]));
-    lines[i] = frame[1] + mapped + frame[4];
-    if (frame[3] === origin) return lines.join("\n");
+    const line = Number(frame[3]);
+    frames.push({ i, file, line, prefix: frame[1]!, suffix: frame[4]! });
+    if (frame[3] !== origin[1]) continue;
+    const target = path.join(root, file);
+    if (!lstatSync(target, { throwIfNoEntry: false })?.isFile()
+      || !realpathSync(target).startsWith(realpathSync(root) + path.sep)) return provenance;
+    const contents = readFileSync(target, "utf8").split(/\r?\n/, line);
+    if (!source.every(row => contents[Number(row[1]) - 1] === row[2])) continue;
+    for (const entry of frames) {
+      lines[entry.i] = entry.prefix + baseFrameLine(sourceDiff(entry.file), entry.line) + entry.suffix;
+    }
+    return lines.join("\n");
   }
   return provenance;
 }
@@ -672,7 +683,7 @@ export function parseReport(xml: string, output: string, file: string, root: str
     cleanupFailure ??= ownedTestCleanupRefusal(body.slice(diagnostic.index));
     errors++;
     const provenance = normalizePaths(body.slice(diagnostic.index), root);
-    const comparisonProvenance = sourceDiff && betweenTestsProvenance(provenance, body.slice(0, diagnostic.index), sourceDiff);
+    const comparisonProvenance = sourceDiff && betweenTestsProvenance(provenance, body.slice(0, diagnostic.index), root, sourceDiff);
     failures.push({ file, suite: "", name: `<between-tests error> ${normalizePaths(diagnostic[0], root)}`, kind: "error",
       selection, provenance, comparisonProvenance });
   }

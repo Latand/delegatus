@@ -1,5 +1,5 @@
 import { appendOwnershipFailure, cliAt, compareTests, execFileSync, expect, fixture, gateTemporaryRoot, mkdirSync, observedJUnitFailures, parseReport, path, readFileSync, root, roots, runnerAbortIdentity, source, spawnSync, spyOn, symlinkSync, canRunProcessFixtures, processTest, test, type TestRun, type TestSite, writeFileSync } from "./local-gate-tests.fixture";
-import { chmodSync, existsSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { GATE_TASKS_MAX } from "./gate-tasks";
 import { BudgetExhausted, comparatorEnding, comparisonDeadlines, comparisonFileWorkers, comparisonPhaseBudgetMs, confirmationBudgetMs, confirmedFileCleanup, confirmFailures } from "./local-gate-tests";
 import { effectiveTestRunnerCap } from "./gate-test-slots";
@@ -651,11 +651,15 @@ test("report errors are retained; incomplete reports and unidentifiable errors a
 });
 
 function betweenTestsReport(root: string, diagnostics: string[], diff?: (file: string) => string): TestRun {
+  const checkout = mkdtempSync(path.join(gateTemporaryRoot(), "diagnostic-"));
+  roots.push(checkout);
+  for (const name of ["read.ts", "write.ts"]) writeFileSync(path.join(checkout, name), "throw failure\n".repeat(21));
+  writeFileSync(path.join(checkout, "caller.ts"), "\n".repeat(20) + "throw failure\n");
   const file = "example.test.ts";
   const xml = '<testsuites tests="1" failures="0"><testcase file="example.test.ts" name="passing" /></testsuites>';
   const output = diagnostics.map(body => `# Unhandled error between tests\n----------------\n${body}\n----------------\n`).join("")
     + ` ${diagnostics.length} errors\n`;
-  return { ...parseReport(xml, output, file, root, false, diff), completed: [file], elapsedMs: 0 };
+  return { ...parseReport(xml, output.replaceAll(root, checkout), file, checkout, false, diff), completed: [file], elapsedMs: 0 };
 }
 
 const insertions = (file: string) => file === "caller.ts" ? "@@ -6,0 +7,3 @@" : "@@ -11,0 +12,9 @@";
@@ -686,12 +690,47 @@ describe("load", () => read(branch, detail));`;
   expect(result.status).toBe(moved ? 0 : 1);
 });
 
+processTest.each(["replacement", "insertion", "message"] as const)("between-tests CLI resolves a throw and caller at the same line in different files (%s)", change => {
+  const f = fixture(`import { describe, test } from "bun:test";
+import { read } from "./read";
+test("anchor", () => {});
+
+function getData() { read(); }
+describe("load", () => getData());`);
+  const reader = path.join(f.dir, "read.ts");
+  const detail = change === "message"
+    ? ' + "\\n      at read (" + import.meta.path + ":" + (process.cwd().endsWith("baseline") ? 4 : 5) + ":22)"'
+    : "";
+  const source = `export function read() {
+  const old = "failure"${detail};
+  const alt = "failure";
+  throw new Error(old);
+}`;
+  const shifted = "// inserted\n" + source;
+  writeFileSync(reader, change === "replacement" ? shifted : source);
+  f.git("add", "read.ts");
+  f.git("commit", "-m", "Add reader");
+  const base = f.git("rev-parse", "HEAD");
+  writeFileSync(reader, change === "replacement" ? shifted.replace("Error(old)", "Error(alt)") : shifted);
+  const result = cliAt(f, base);
+  const moved = change === "insertion";
+  expect(result.stdout, result.stderr).toContain(`${moved ? "PRE-EXISTING" : "NEW"} example.test.ts: <between-tests error> error: failure`);
+  expect(result.status).toBe(moved ? 0 : 1);
+});
+
 test("between-tests line movement preserves the match and the reported locations", () => {
   const base = betweenTestsReport("/base", [originalDiagnostic]);
   const head = betweenTestsReport("/head", [movedDiagnostic], insertions);
   expect(compareTests(base, head)).toEqual({ introduced: [], preexisting: head.failures, fixed: [], absent: [] });
   expect(base.failures[0]!.provenance).toContain("read.ts:12:56");
   expect(head.failures[0]!.provenance).toContain("read.ts:21:56");
+});
+
+test("between-tests comparison uses excerpt context when the caller shares the throw line's text", () => {
+  const base = betweenTestsReport("/base", [originalDiagnostic]);
+  const head = betweenTestsReport("/head", ["20 | throw failure\n" + movedDiagnostic.replace("caller.ts:10", "caller.ts:21")],
+    file => file === "caller.ts" ? "@@ -6,0 +7,14 @@" : insertions(file));
+  expect(compareTests(base, head).preexisting).toEqual(head.failures);
 });
 
 test("between-tests comparison keeps frame-shaped message text above the throw", async () => {
@@ -707,9 +746,12 @@ test("between-tests comparison requires evidence for each moved frame", () => {
   for (const head of [
     betweenTestsReport("/head", [movedDiagnostic]),
     betweenTestsReport("/head", [movedDiagnostic.slice(movedDiagnostic.indexOf("error:"))], insertions),
+    betweenTestsReport("/head", [movedDiagnostic.replace("throw failure", "throw other")], insertions),
     betweenTestsReport("/head", [movedDiagnostic], file => file === "caller.ts" ? "" : insertions(file)),
     betweenTestsReport("/head", [originalDiagnostic.replaceAll("/base/", "/head/")], insertions),
   ]) expect(compareTests(base, head).introduced).toEqual(head.failures);
+  const missing = betweenTestsReport("/head", [movedDiagnostic.replace("read.ts", "missing.ts")], insertions);
+  expect(missing.failures[0]!.comparisonProvenance).toBe(missing.failures[0]!.provenance);
 });
 
 test("between-tests frames on either side of a deletion map to the surviving lines", () => {
