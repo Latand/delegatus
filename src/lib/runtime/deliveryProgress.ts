@@ -65,6 +65,8 @@ export interface DeliveryRefusalEvidence {
 }
 
 export interface DeliveryProgressRecord {
+  /** A startup wait survives watchdog notes until the next handover. */
+  startupHeld?: boolean;
   /** The executor refused this exact journal claim before calling the host. */
   startupRefusal?: { executorId: string; revision: number };
   /** Latest allowlisted refusal survives phase-history truncation and settlement. */
@@ -281,6 +283,7 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
         originalKey: note.originalKey ?? null,
         kind: note.kind ?? "send",
         waitReason: note.waitReason,
+        ...(note.waitReason === "startup" ? { startupHeld: true } : {}),
         ...(note.waitReason === "awaiting-orchestrator" ? { orchestratorWaitAt: at } : {}),
         detail,
         attempt: note.attempted ? 1 : 0,
@@ -312,6 +315,8 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
     const advanced = reasonChanged || note.attempted === true || note.progressed === true;
     this.put({
       ...current,
+      ...(note.waitReason === "startup" ? { startupHeld: true }
+        : note.waitReason === "dispatching" ? { startupHeld: false } : {}),
       ...(note.startupRefusal ? { startupRefusal: note.startupRefusal } : {}),
       ...(advanced || detail !== current.detail ? withPhase(current, { phase: note.waitReason, reason: detail, at: since }) : {}),
       ...(refusal ? { refusal } : {}),

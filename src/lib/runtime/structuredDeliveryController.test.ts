@@ -238,7 +238,7 @@ test("a conversation whose own host is adopted answers while global startup adop
   } finally { prepare.mockRestore(); await f.cleanup(); }
 });
 
-for (const outcome of ["renew", "ready", "stopped", "connection", "postclaim"]) test(`a queued send behind a refused startup proof waits for ${outcome}`, async () => {
+for (const outcome of ["renew", "ready", "stopped", "connection", "postclaim", "settlement"]) test(`a queued send behind a refused startup proof waits for ${outcome}`, async () => {
   const status = await import("./startupStatus");
   const renewable = outcome === "renew";
   status.markStructuredHostStartupRetryStarted();
@@ -307,8 +307,12 @@ for (const outcome of ["renew", "ready", "stopped", "connection", "postclaim"]) 
           spawned: true, admissionGuard: guard };
       },
     });
+    const origin = outcome === "settlement" ? { kind: "agent" as const } : undefined;
+    const held = origin && f.registry.holdDelivery(f.conversation.id, "queued across the deploy", operationId, "text", [], null,
+      { operationId, kind: "send", policy: "queue", turnId: null, origin });
+    if (held) f.registry.beginDeliveryAttempt(held.id, held.generationId!);
     f.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
-      conversationId: f.conversation.id, text: "queued across the deploy", policy: "queue" });
+      conversationId: f.conversation.id, text: "queued across the deploy", policy: "queue", origin });
     if (late) {
       try { await kickStructuredDeliveryQueue(); } catch (error) { if (!interrupted) throw error; }
       expect(refusals).toBeGreaterThan(0);
@@ -343,6 +347,25 @@ for (const outcome of ["renew", "ready", "stopped", "connection", "postclaim"]) 
     expect(f.host.ledger.writes).toHaveLength(0);
 
     const delivering = () => transitions.mock.calls.filter(([id, state]) => id === operationId && state === "delivering");
+    if (held) {
+      const { resolveSendReceipt, settleDueSends, sendSettlementDue } = await import("./sendSettlement");
+      const ports = { progress, registry: f.registry, client: f.client, now: () => Date.parse(held.createdAt) + 600_000 };
+      for (let cycle = 1; cycle <= 2; cycle++) {
+        status.markStructuredHostStartupFailed("timeout", { hostKey: null, deadline: "timeout", nextRetryAt: new Date(clock + 5000).toISOString() });
+        await kickStructuredDeliveryQueue();
+        clock += 300_000;
+      }
+      await settleDueSends(ports);
+      expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+      expect(sendSettlementDue(operationId, ports)).toBeFalse();
+      expect((await resolveSendReceipt(operationId, ports))?.state).not.toBe("failed");
+      expect(delivering()).toHaveLength(0);
+      await completeStructuredDeliveryQueueStartup([]);
+      await kickStructuredDeliveryQueue();
+      expect(f.journal.operationResult(operationId)?.receipt.status).toBe("delivered");
+      expect(f.host.ledger.writes.map(write => write.id)).toEqual([operationId]);
+      return;
+    }
     expect(delivering()).toHaveLength(0);
     const queued = f.journal.operationResult(operationId)?.receipt;
     // Within one interval of the refusal only a new startup attempt renews it.

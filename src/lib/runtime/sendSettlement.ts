@@ -46,6 +46,7 @@ import {
   type RuntimeOperationResult,
   type RuntimeReceiptStatus,
 } from "./contracts";
+import { structuredStartupStatus } from "./startupStatus";
 import { isHostResumePhase, readDeliveryProgress, deliveryProgressPath, ownedDeliveryProgressStore, type DeliveryProgressRecord, type DeliveryProgressSink } from "./deliveryProgress";
 import { readEvidence, readEvidenceSync, readEvidenceWithin, unreadableEvidence, type Evidence } from "./evidence";
 import { DELIVERY_NEVER_HANDED_OVER, DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "./unverifiedDeliveryReasons";
@@ -158,10 +159,17 @@ export const SEND_UNSETTLEABLE_REASON =
 export const SEND_SETTLEMENT_WINDOW_MS = 10 * 60_000;
 export const OPERATOR_RESUME_LIMIT_MS = 15 * 60_000;
 
+function waitingForStartup(note: DeliveryProgressRecord | null | undefined): boolean {
+  if (!note?.startupHeld || note.terminal) return false;
+  const startup = structuredStartupStatus();
+  return !!startup && startup.state !== "ready" && startup.retryDisposition !== "stopped";
+}
+
 /** Startup may have seated the host before the first drain. A reservation
     predating this process crossed that boundary even without a wait note.
     Sends accepted during startup or a later recovery retain their marker. */
 export function operatorResumeDeadline(note: DeliveryProgressRecord | null | undefined, admittedAt?: string): number | null {
+  if (waitingForStartup(note)) return null;
   const start = parseTime(admittedAt ?? note?.admittedAt);
   if (start === null) return null;
   const resumed = start < performance.timeOrigin
@@ -969,7 +977,9 @@ function settlementSubjectForRow(
       : observed && Date.parse(observed) > Date.parse(assigned) ? observed : assigned,
     resumeDeadline: !failedSwitch && row.command.kind === "send" && row.command.origin?.kind === "operator"
       ? operatorResumeDeadline(retainedProgress, row.createdAt) : null,
-    settleable: "state" in row ? SETTLEABLE_DELIVERY_STATES.has(row.state) : row.terminalState === null,
+    settleable: ("state" in row ? SETTLEABLE_DELIVERY_STATES.has(row.state) : row.terminalState === null)
+      && (failedSwitch || !waitingForStartup(originalOperationId === row.command.operationId
+        ? retainedProgress : settlementProgress(ports, row.command.operationId))),
     failedSwitch,
   };
 }

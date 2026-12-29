@@ -1757,7 +1757,10 @@ export class StructuredDeliveryQueue {
       ...(options.progressed ? { progressed: true } : {}),
       ...(options.sinceMs !== undefined ? { sinceMs: options.sinceMs } : {}),
     };
-    try { progress.note(effect.operationId, effect.conversationId, note); }
+    try {
+      progress.note(effect.operationId, effect.conversationId, note);
+      if (reason === "startup") progress.flush?.();
+    }
     catch (error) { this.diagnosticError("[structured delivery] progress record failed", { error: failureReason(error) }); }
   }
 
@@ -3441,6 +3444,10 @@ export class StructuredDeliveryQueue {
       }
       if (error instanceof StructuredDispatchDeferredError) {
         await this.transitionUnlessSettled(effect.operationId, "queued", { reason });
+        if (error instanceof StartupDispatchDeferredError) {
+          this.noteWait(effect, "startup", { wake: "event", detail: reason });
+          return "stop";
+        }
         this.noteWait(effect, "evidence-unreadable", { wake: "retry", detail: reason });
         this.retrySoon();
         return "stop";
