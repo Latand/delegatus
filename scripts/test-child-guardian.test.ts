@@ -31,7 +31,17 @@ test.each([true, false])("a portable guardian credits its runner's queue ledger 
   fs.mkdirSync(budget);
   fs.writeFileSync(ledger, "");
   fs.writeFileSync(clock, String(start));
-  fs.writeFileSync(preload, `import fs from "node:fs"; Date.now = () => Number(fs.readFileSync(${JSON.stringify(clock)}, "utf8"));`);
+  // Keep the ledger read and expiry check on the same tick, even when the
+  // parent advances the clock as soon as the confirmation becomes visible.
+  fs.writeFileSync(preload, `import fs from "node:fs";
+    let tick;
+    Date.now = () => {
+      if (tick === undefined) {
+        tick = Number(fs.readFileSync(${JSON.stringify(clock)}, "utf8"));
+        queueMicrotask(() => { tick = undefined; });
+      }
+      return tick;
+    };`);
   const monitor = spawn(process.execPath, ["--preload", preload, guardian, ledger, JSON.stringify(captureProcessIdentity(process.pid)), String(15 * 60_000)], {
     env: { ...process.env, LLV_CPU_WAIT_ROOTS: JSON.stringify([budget]) }, stdio: "ignore",
   });

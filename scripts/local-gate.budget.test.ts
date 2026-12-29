@@ -81,6 +81,7 @@ function direct(f: Branch, extra: Partial<NodeJS.ProcessEnv> = {}, now = NOW) {
 /** With `runner`, the caller's gate runner settings, the publication stops
  * before its checks: only its budget is read. */
 async function published(f: Branch, { afterDeadline = false, runner }: { afterDeadline?: boolean; runner?: Partial<NodeJS.ProcessEnv> } = {}) {
+  const base = f.git("rev-parse", "origin/main").toString().trim();
   const http = await httpFixture(f), previous = loadPipelines();
   const plan = planned(f, runner);
   try {
@@ -104,7 +105,13 @@ async function published(f: Branch, { afterDeadline = false, runner }: { afterDe
     const result = await publishPipelineBranch(subject, exec, { acceptedSha: f.head });
     expect(result).toMatchObject(runner ? { ok: false } : { ok: true, sha: f.head });
     return { plan, budgetMs, journalAtStart };
-  } finally { savePipelines(previous); http.close(); }
+  } finally {
+    savePipelines(previous);
+    http.close();
+    // A successful push can advance the tracking ref. The direct hook must
+    // still see the same changed files when it prices the branch again.
+    f.git("update-ref", "refs/remotes/origin/main", base);
+  }
 }
 
 test("the publisher and the direct hook give a wide branch one budget above the path rule", async () => {
