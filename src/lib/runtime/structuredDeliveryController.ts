@@ -400,6 +400,17 @@ function hostResolver(
   };
 }
 
+/** An idle writer awaiting process binding is still resident. An exit
+    record or a replacement writer cannot inherit the pending stop. */
+export function startupBindingWriter(entry: AgentRegistryEntry | null | undefined): string | null {
+  const host = entry?.structuredHost;
+  if (!host || !entry?.claimOwner || entry.status !== "idle" || entry.claimEpoch !== host.writerClaimEpoch
+    || recordedScopeProcess(host) || host.exitProcess || entry.hostExitProcess) return null;
+  const startup = structuredStartupStatus();
+  return startup && startup.state !== "ready" && startup.retryDisposition !== "stopped"
+    ? `${entry.claimOwner}:${host.writerClaimEpoch}` : null;
+}
+
 /**
  * The writer claim that owns a conversation's structured host right now
  * (#1131).
@@ -1405,13 +1416,7 @@ export async function bindStructuredDeliveryQueue(
       terminalTurn: (conversationId) => registry.conversation(conversationId as ViewerConversationId)?.turn.state === "terminal",
       checkStartupRecipient,
       startupPending: () => startupPending,
-      awaitingStartupProcess: (key, fence) => {
-        if (!startupPending || structuredStartupStatus()?.retryDisposition === "stopped") return false;
-        const entry = registry.hostEntry(key);
-        return !!entry?.structuredHost && entry.status === "idle" && !recordedScopeProcess(entry.structuredHost)
-          && !entry.structuredHost.exitProcess && !entry.hostExitProcess
-          && `${entry.claimOwner}:${entry.structuredHost.writerClaimEpoch}` === fence.writerClaim;
-      },
+      awaitingStartupProcess: (key, fence) => startupPending && startupBindingWriter(registry.hostEntry(key)) === fence.writerClaim,
       deferTarget: async (conversationId) => {
         // An attached host skips recovery. Renew a refused startup proof
         // here, before dispatch, while the conversation lane owns the retry.

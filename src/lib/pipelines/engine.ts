@@ -130,7 +130,7 @@ import { readHostTurnRecord } from "@/lib/runtime/eventStore";
 import { restartCutEvidenceHolds, restartCutEvidenceUnresolved } from "@/lib/runtime/restartCutHold";
 import { conversationTurnLiveness, outstandingDeliverySince, readHostProcessEvidence, type TurnLivenessDependencies } from "@/lib/runtime/liveness";
 import { ORPHANED_HOST_IN_FLIGHT_GRACE_MS, ORPHANED_HOST_STOP_REFUSED_HOLD_MS, reconnectableCodexOrphan, structuredHostOrphaned } from "@/lib/runtime/orphanedHost";
-import { structuredDeliveryPublicationState } from "@/lib/runtime/structuredDeliveryController";
+import { startupBindingWriter, structuredDeliveryPublicationState } from "@/lib/runtime/structuredDeliveryController";
 import { tierCutState as tierCutStateSync } from "@/lib/runtime/tierSwitch";
 import { turnWorkspacePrincipal } from "@/lib/runtime/telegramAuthority";
 import { DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR } from "@/lib/runtime/structuredDeliveryQueue";
@@ -1359,6 +1359,7 @@ type StageHostProbe = {
   /** The conversation's current generation: the one registry row a stop may act on. */
   key: SessionKey;
   resident(includeScope?: boolean): boolean;
+  bindingWriter(): string | null;
   entryPresent(): boolean;
   launchMatches(launchId: string): boolean;
   stopIdentities(): ProcessIdentity[];
@@ -1622,6 +1623,7 @@ async function stageHostProbe(target: PipelineStageHostRef): Promise<StageHostPr
     transcriptPath: generation.path,
     key: { engine: conversation.engine, sessionId: generation.id },
     entryPresent: () => Boolean(registry.hostEntry(sessionKey)),
+    bindingWriter: () => startupBindingWriter(registry.hostEntry(sessionKey)),
     launchMatches: launchId => {
       const current = registry.conversation(conversation.id)?.generations.at(-1);
       return current?.id === generation.id && current.path === generation.path
@@ -1652,7 +1654,7 @@ async function stageHostProbe(target: PipelineStageHostRef): Promise<StageHostPr
          process is proven gone, the agent is still at work in the worktree. */
       if (capturedTreeMayRun(entry)) return true;
       if (entry.status === "dead" || entry.status === "unhosted") return false;
-      return Boolean(entry.host);
+      return Boolean(entry.host || startupBindingWriter(entry));
     },
     orphaned: () => {
       const entry = registry.hostEntry(sessionKey);
@@ -2049,11 +2051,14 @@ export async function retirePipelineStageAgent(
     }
     const client = probes.client === undefined ? runtimeHostClient() : probes.client;
     if (!client) return await reconcile();
+    const bindingWriter = probe.bindingWriter();
     const session = await client.readSession?.({ conversationId: probe.conversationId }, { signal });
     signal?.throwIfAborted();
     // Older runtime generations cannot prove the conditional-kill protocol.
     if (!session) return await reconcile();
-    if (session.artifactPath !== probe.transcriptPath || ownerKey && (session.conversationId !== probe.conversationId
+    if (bindingWriter && (session.writerClaim !== bindingWriter || probe.bindingWriter() !== bindingWriter))
+      return defer("startup writer changed during retirement");
+    if (session.artifactPath !== probe.transcriptPath || (ownerKey || bindingWriter) && (session.conversationId !== probe.conversationId
       || session.sessionKey.engine !== probe.key.engine || session.sessionKey.sessionId !== probe.key.sessionId)) {
       return defer("recorded host ownership changed");
     }

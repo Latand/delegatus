@@ -1679,7 +1679,7 @@ test("a message a failed account switch withdrew is not counted as unconfirmed",
   } finally { await f.cleanup(); }
 });
 
-test.each(["pending", "timeout", "binding", "late binding", "idle publication", "late busy", "late writer", "late work", "writer exit", "new message", "running", "replacement"] as const)(
+test.each(["pending", "timeout", "binding", "caller", "late binding", "idle publication", "late busy", "late writer", "late work", "writer exit", "new message", "running", "replacement"] as const)(
   "a startup retirement uses one conditional stop and checks the recorded process (%s)", async scenario => {
     const { Database } = await import("bun:sqlite");
     const { savePipelines } = await import("@/lib/pipelines/store");
@@ -1700,7 +1700,7 @@ test.each(["pending", "timeout", "binding", "late binding", "idle publication", 
       const bindProcess = () => f.registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, process: identity } });
       let clock = Date.now();
       const veto = scenario === "late busy" || scenario === "late writer" || scenario === "late work";
-      const awaitingBinding = veto || scenario === "binding" || scenario === "late binding" || scenario === "idle publication";
+      const awaitingBinding = scenario === "caller" || veto || scenario === "binding" || scenario === "late binding" || scenario === "idle publication";
       if (!awaitingBinding) bindProcess();
       if (scenario === "writer exit") {
         const write = f.registry.deliveryWriteOrBusy.bind(f.registry);
@@ -1720,7 +1720,7 @@ test.each(["pending", "timeout", "binding", "late binding", "idle publication", 
           artifactPath: entry.artifactPath, capabilities: { steer: true, structuredAttention: true } },
       });
       publish("idle");
-      const operationId = "retire-finished";
+      let operationId = "retire-finished";
       let claims = 0, checks = 0;
       const settled = Promise.withResolvers<void>();
       const client: RuntimeHostClient = {
@@ -1765,7 +1765,31 @@ test.each(["pending", "timeout", "binding", "late binding", "idle publication", 
       const session = f.journal.readSession({ conversationId })!;
       const command = { kind: "kill" as const, operationId, conversationId, idempotencyKey: operationId, sessionKey: f.key,
         onlyIfIdle: { revision: session.revision, writerClaim: session.writerClaim! } };
-      expect(f.journal.executeOperation(command).receipt.status).toBe("queued");
+      if (scenario === "caller") {
+        const { retirePipelineStageAgent } = await import("@/lib/pipelines/engine");
+        const { setAgentRegistryForTests } = await import("@/lib/agent/registry");
+        setAgentRegistryForTests(f.registry);
+        let dispatches = 0;
+        try {
+          const { terminalIdleStopKey } = await import("@/lib/pipelines/stageControlCustody");
+          const target = { stageId: "finished", attempt: 1, conversationId, agentPath: entry.artifactPath, paneId: null };
+          const retire = () => retirePipelineStageAgent(target,
+            { client, operationId: terminalIdleStopKey(target), budgetMs: 0, action: async request => {
+              dispatches++;
+              operationId = request.operationId!;
+              const { receipt } = f.journal.executeOperation({ ...command, operationId, idempotencyKey: operationId, onlyIfIdle: request.onlyIfIdle });
+              return { status: 200, body: { ok: true, operationId, receipt } };
+            } });
+          publish("idle", "different:2");
+          expect((await retire()).outcome).toBe("deferred");
+          expect(dispatches).toBe(0);
+          publish("idle");
+          expect((await retire()).outcome).toBe("unconfirmed");
+          await retire();
+          expect(dispatches).toBe(1);
+          expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+        } finally { setAgentRegistryForTests(null); }
+      } else expect(f.journal.executeOperation(command).receipt.status).toBe("queued");
       await kickStructuredDeliveryQueue();
       await kickStructuredDeliveryQueue();
       if (awaitingBinding) {
