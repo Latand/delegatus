@@ -1779,6 +1779,46 @@ test("startup host selection yields while materializing rows before its mutation
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test.each(["queue", "generation"])("adoption samples pending work after the session census (%s changes)", async change => {
+  const { structuredStartupSignals } = await import("./startup");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-queue-"));
+  const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  try {
+    const id = registry.ensureConversation("codex", path.join(root, retirementSession(0) + ".jsonl"), null).id;
+    let generation = "first", revision = 0, scans = 0, pending = true;
+    const client: Pick<RuntimeHostClient, "effectBatch" | "startupSessionEvidence"> = {
+      effectBatch: async () => [],
+      startupSessionEvidence: async (keys, options) => {
+        if (keys.length && !options?.includeEvidence) {
+          // An unrelated delivery advances the queue on every census, even
+          // when the session is cached. Bound the old retry loop in the test.
+          if (++scans > 3) throw new Error("startup keeps re-reading stable sessions");
+          revision++;
+        }
+        // A host replacement just after the detail read invalidates that read.
+        const observed = generation;
+        if (change === "generation" && options?.includeEvidence) generation = "second";
+        return {
+          generation: observed, version: "session", effectsVersion: String(revision), sessions: keys.map(() => 1),
+          pendingOperations: options?.pendingOperationsAfter && pending ? [{
+            operationId: "queued", idempotencyKey: "queued", kind: "send", status: "queued",
+            conversationId: id, revision: 1, at: CREATED,
+          }] : [],
+        };
+      },
+    };
+    const signals = await structuredStartupSignals(registry, client as RuntimeHostClient, new Set([id]), null, undefined, { adoption: {} });
+    expect(scans).toBe(change === "generation" ? 2 : 1);
+    expect(signals.pendingOperationConversationIds.has(id)).toBe(true);
+    pending = false;
+    revision++;
+    expect(await signals.changedForAdoption!(new Set([id]))).toEqual(new Set([id]));
+  } finally {
+    registry.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("startup adopts stable candidates while unrelated sessions stream and retries only a moving host", async () => {
   const { RuntimeJournal } = await import("@/runtime-host/journal");
   const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
