@@ -1,3 +1,4 @@
+import type { FileEntry } from "@/lib/types";
 import type { Pipeline, PipelineEdgeKind, PipelineStage, PipelineStageAttempt } from "@/lib/pipelines/types";
 import { latestAttempt, stageFailEdgeRoundsUsed, stagePromptExtra, type StageChipState } from "@/components/pipelines/pipelineModel";
 import { failEdgeMaxRounds, terminalReviewBudgetSpent, terminalReviewPark } from "@/lib/pipelines/failEdgeBudget";
@@ -177,4 +178,12 @@ export function actionObserved(action: PipelineActionKind, stageId: string | nul
   if (action === "retry-merge") return now.merge !== undefined && now.merge.state !== "blocked" && now.merge.state !== "cancelled";
   if (action === "dismiss") return Boolean(now.dismissedAt);
   return now.state !== "needs_decision" || now.cursor?.stageId !== stageId;
+}
+
+/** A failed receipt alone cannot authorize retry of a closed or superseded stage. */
+export function launchRetryEligible(file: FileEntry, owner?: { pipeline: Pipeline; stage: PipelineStage } | null): boolean {
+  if (!owner) return !file.durableLineage?.memberships.some((item) => item.kind === "pipeline");
+  const option = pipelineActionOptions(owner.pipeline).find((item) => item.action === "retry-stage");
+  return option?.refusal === null && option.stageId === owner.stage.id
+    && latestAttempt(owner.pipeline, owner.stage.id)?.launchId === file.spawn?.launchId;
 }

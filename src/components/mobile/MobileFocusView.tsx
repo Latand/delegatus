@@ -23,6 +23,8 @@ import type { BoardTask } from "@/lib/tasks/types";
 import { firstLineTitle } from "@/lib/tasks/helpers";
 import type { FileEntry } from "@/lib/types";
 
+import { stagesByPath } from "@/components/kanban/kanbanModel";
+import { launchRetryEligible } from "@/components/kanban/stagesModel";
 import { BranchPane } from "@/components/BranchPane";
 import { useCloudRead } from "@/hooks/cloudReadStatus";
 import { DraftAgentPane } from "@/components/DraftAgentPane";
@@ -143,6 +145,7 @@ interface Props {
   /** Restore durable board membership by path from a Close card receipt. */
   onReopen?: (path: string) => void;
   onDraftClose: (id: string) => void;
+  onSpawnRetry?: (file: FileEntry) => void;
   onDraftSpawned: (id: string, file: FileEntry) => void;
   /** The operator opened this conversation full-pane, the same signal
       `SchemeBoard` reports from a desktop expand. On the phone the gesture is a
@@ -199,7 +202,7 @@ interface Props {
  * not loaded — the same shell renders the board leaf, which lane 2 fills with
  * the board list.
  */
-export function MobileFocusView({ project, projectName, groups, manual, files, flows, reviewGroups = [], pipelines, surfacePipelines = [], tasks, sheetTasks, drafts, favorites, isolatedManualPaths = EMPTY_PATHS, loaded, focus, onSelect, onClose, onReopen, onDraftClose, onDraftSpawned, onConversationOpened, shellHost = null, renderBoardSheet, onOpenSearch, hostTaskCount = 0, onHandoff, onOpenTask, alert }: Props) {
+export function MobileFocusView({ project, projectName, groups, manual, files, flows, reviewGroups = [], pipelines, surfacePipelines = [], tasks, sheetTasks, drafts, favorites, isolatedManualPaths = EMPTY_PATHS, loaded, focus, onSelect, onClose, onReopen, onDraftClose, onDraftSpawned, onSpawnRetry, onConversationOpened, shellHost = null, renderBoardSheet, onOpenSearch, hostTaskCount = 0, onHandoff, onOpenTask, alert }: Props) {
   const { t } = useLocale();
   /* The screen is mounted INSIDE the project board's shell (lane 2 pushes it
      when a conversation reaches the top of the stack), so the badge, the
@@ -328,6 +331,8 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
   const activeDeck = useMemo(() => layout.decks.find((deck) => deck.key === resolvedKey) ?? null, [layout, resolvedKey]);
   const activeDraft = useMemo(() => layout.drafts.find((draft) => draft.key === resolvedKey) ?? null, [layout, resolvedKey]);
   const activeFile = activeNode?.file ?? null;
+  const retryEligible = useMemo(() => activeFile?.spawn
+    && launchRetryEligible(activeFile, stagesByPath(pipelines, files).get(activeFile.path)), [activeFile, pipelines, files]);
   /* The focused conversation's spawned children, for the `⋯` menu's rows. The
      desktop reads the same model for its badges; the state a row shows moves
      with this clock, so a child that goes quiet leaves «working» without a
@@ -753,6 +758,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
       <ConversationRoleScope value={frameRole}>
         <BranchPane
           file={activeNode.file}
+          onSpawnRetry={retryEligible ? onSpawnRetry : undefined}
           tasks={activeNode.tasks}
           isRoot={activeNode.isRoot}
           showFavorite

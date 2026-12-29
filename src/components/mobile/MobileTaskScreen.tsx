@@ -371,6 +371,43 @@ function AskCard({ file, now, onOpen }: { file: FileEntry; now: number; onOpen: 
   );
 }
 
+function RecordedConversations({ rows }: { rows: readonly KanbanRecordedConversation[] }) {
+  const { t } = useLocale();
+  return (
+    <ul className="m-0 flex max-h-[240px] list-none flex-col overflow-y-auto p-0">
+      {rows.map((ref, index) => (
+        <li key={ref.key} className="border-t border-border">
+          <button
+            type="button"
+            data-phone-task-not-loaded={ref.key}
+            aria-label={t("kanban.past.elsewhereOpenAria", { n: index + 1 })}
+            className="flex min-h-11 w-full items-center gap-2 py-1.5 pl-3 pr-2.5 text-left text-ui font-semibold text-primary active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40"
+            onClick={() => { window.location.hash = formatConversationHash({ conversationId: ref.conversationId ?? undefined, path: ref.path ?? "" }); }}
+          >
+            <span className="min-w-0 flex-1 truncate">{t("kanban.past.elsewhereRow", { n: index + 1 })}</span>
+            <ChevronRight className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function EarlierConversations({ taskId, rows }: { taskId: string; rows: readonly KanbanRecordedConversation[] }) {
+  const { t } = useLocale();
+  const [open, setOpen] = useMobileScreenState({ kind: "task", id: taskId }, "stageConversations", false);
+  return (
+    <div className="shrink-0 overflow-hidden rounded-[12px] bg-card shadow-1">
+      <button type="button" className={ROW} data-phone-task-earlier="" aria-expanded={open} onClick={() => setOpen(value => !value)}>
+        <ScrollText className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+        <span className="min-w-0 flex-1 text-ui font-semibold text-secondary">{t("mobile2.task.earlierConversations", { count: rows.length })}</span>
+        <ChevronRight className={`h-4 w-4 shrink-0 text-muted ${open ? "rotate-90" : ""}`} aria-hidden />
+      </button>
+      {open ? <RecordedConversations rows={rows} /> : null}
+    </div>
+  );
+}
+
 /** Earlier attempts and review rounds of the task's lanes, newest first,
     folded to one row (§3.5, 7). A row whose transcript is in the scan opens it. */
 function EarlierAttempts({ taskId, lanes, past, elsewhere, files, nowMs, onOpen }: {
@@ -447,22 +484,7 @@ function EarlierAttempts({ taskId, lanes, past, elsewhere, files, nowMs, onOpen 
             <ChevronRight className={`h-4 w-4 shrink-0 transition-transform motion-reduce:transition-none ${listed ? "rotate-90" : ""}`} aria-hidden />
           </button>
           {listed ? (
-            <ul className="m-0 flex max-h-[240px] list-none flex-col overflow-y-auto p-0">
-              {elsewhere.map((ref, index) => (
-                <li key={ref.key} className="border-t border-border">
-                  <button
-                    type="button"
-                    data-phone-task-not-loaded={ref.key}
-                    aria-label={t("kanban.past.elsewhereOpenAria", { n: index + 1 })}
-                    className="flex min-h-11 w-full items-center gap-2 py-1.5 pl-3 pr-2.5 text-left text-ui font-semibold text-primary active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40"
-                    onClick={() => { window.location.hash = formatConversationHash({ conversationId: ref.conversationId ?? undefined, path: ref.path ?? "" }); }}
-                  >
-                    <span className="min-w-0 flex-1 truncate">{t("kanban.past.elsewhereRow", { n: index + 1 })}</span>
-                    <ChevronRight className="h-4 w-4 shrink-0 text-muted" aria-hidden />
-                  </button>
-                </li>
-              ))}
-            </ul>
+            <RecordedConversations rows={elsewhere} />
           ) : null}
         </div>
       ) : null}
@@ -630,6 +652,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
   }, [card, task, files, now]);
   const partialRefs = Boolean(task?.omitted?.recorded);
   const notLoadedRefs = partialRefs ? [] : card?.notLoadedRefs ?? [];
+  const stageRefs = partialRefs ? [] : card?.stageRefs ?? [];
   const unstarted = card?.unstarted ?? [];
   const asks = agents.filter(({ file }) => {
     const badge = mobileRowState(file, now).badge;
@@ -1421,11 +1444,13 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
 
                 {/* 6. The agents, working first. */}
                 <section data-phone-task-agents={agents.length} className="flex shrink-0 flex-col gap-2">
-                  <h2 className={`${SECTION} m-0`}>
-                    {t("mobile2.task.agents")}
-                    <Sep />
-                    <span className="text-label font-semibold tabular-nums text-muted">{agents.length}</span>
-                  </h2>
+                  {agents.length || !stageRefs.length ? (
+                    <h2 className={`${SECTION} m-0`}>
+                      {t("mobile2.task.agents")}
+                      <Sep />
+                      <span className="text-label font-semibold tabular-nums text-muted">{agents.length}</span>
+                    </h2>
+                  ) : null}
                   {agents.map((agent) => {
                     const rowTitle = agentTitle(agent);
                     const row: MobileBoardConversation = {
@@ -1465,7 +1490,8 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
                       error, and opens its launch view, where Retry lives. Two or
                       more fold behind one summary row. */}
                   {unstarted.length ? <UnstartedLaunches taskId={taskId} title={title} launches={unstarted} onOpen={props.onOpenConversation} /> : null}
-                  {!remote && !agents.length && !unstarted.length && !card?.drafts.length && !partialRefs && !notLoadedRefs.length ? (
+                  {stageRefs.length ? <EarlierConversations taskId={taskId} rows={stageRefs} /> : null}
+                  {!remote && !agents.length && !stageRefs.length && !unstarted.length && !card?.drafts.length && !partialRefs && !notLoadedRefs.length ? (
                     <p className="m-0 px-1 text-ui text-muted">{t("mobile2.kanban.noAgents")}</p>
                   ) : null}
                 </section>
