@@ -402,7 +402,7 @@ test("a confirmed attachment survives byte release in a tab with every queue slo
     sessionStorage.clear();
     resetOutboxForTests();
     const held = Array.from({ length: OUTBOX_LIMIT }, (_, n) => ({
-      id: `pending-${n}`, text: "waiting", at: n, images: 0, state: "failed",
+      id: `pending-${n}`, text: "waiting", at: n, images: 0, state: "failed" as const,
     }));
     sessionStorage.setItem(`llvOutbox:${conversationId}`, JSON.stringify(held));
     fixture.publish([{ ...fixture.state.receipt!, at: "2026-07-18T10:00:00.000Z", text: "summary" }]);

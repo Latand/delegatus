@@ -9262,10 +9262,10 @@ describe("delivery before the transcript catches up", () => {
                     else await page.keyboard.press("Escape");
                   }
                   if (outcome === "accepted") {
-                    await page.evaluate(() => (window as Host).llvHost.settle("delivered"));
+                    await page.evaluate(() => (window as unknown as Host).llvHost.settle("delivered"));
                     await row.locator("[data-operator-delivery=confirmed]").waitFor({ state: "attached" });
                     expect(await capture("delivered")).toBe(key);
-                    await page.evaluate(() => (window as Host).llvHost.echo());
+                    await page.evaluate(() => (window as unknown as Host).llvHost.echo());
                     await row.locator("[data-outbox-entry]").waitFor({ state: "detached" });
                     expect(await capture("echo")).toBe(key);
                   }

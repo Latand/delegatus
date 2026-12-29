@@ -2800,7 +2800,7 @@ test("recovered delivery is visible through reload, never dispatches and yields 
 
 test("recovery preserves the queue when every slot has a pending send", () => {
   for (let n = 0; n < OUTBOX_LIMIT; n++) enqueueOutbox("conv", { id: String(n), text: "wait", images: 0, at: n });
-  const held = readOutbox("conv");
+  const held = [...readOutbox("conv")];
   restoreDeliveredSubmission("conv", { id: "prior", operationId: "operation", text: "earlier", images: 0, at: 1000, settledAt: 2000 });
   resetOutboxForTests();
   const restored = readOutbox("conv");
