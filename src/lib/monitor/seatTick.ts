@@ -1301,10 +1301,8 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
      is not a record of anything having been sent: it says this check looked at
      the history in front of the cursor and found nothing owed in it, which is
      a conclusion a quiet check is as entitled to as a wake. */
-  /* The report ledger (docs/design/orchestrator-reports.md §5.1) is kept on
-     every check that reaches here, the tick switched off included: owed
-     outcomes discharge when their report lands, and the digest remembers the
-     board it last saw reported. */
+  /* Checks with report evidence discharge reported outcomes and remember
+     the last reported board (docs/design/orchestrator-reports.md §5.1). */
   const shownItems = new Set(input.state.itemsShown);
   const base: SeatTickProjectState = reportLedger(input, {
     ...unchanged,
@@ -1433,13 +1431,8 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
 
   const observed: SeatTickProjectState = { ...base, stalledSeen: stalledNow };
 
-  /* Ticking is off for this project, so no wake and no proposal — and the
-     check still runs, still reads the board and still writes its journal line.
-     That is the difference the operator has to be able to see: a tick that is
-     off keeps saying so every check, while a tick that broke says nothing at
-     all. The stall memory above is kept fresh for the same reason: when the
-     tick is turned back on it decides from what it has been watching rather
-     than from a blank row. */
+  /* The controller journals disabled checks and keeps earlier stall
+     observations until it next gathers board evidence. */
   if (!input.settings.enabled && endReports.length === 0) {
     return {
       verdict: {

@@ -223,7 +223,9 @@ test("one catch-up crosses the ready-child page and projection limits", async ()
   const children = Array.from({ length: 70 }, (_, i) => f.spawn({ title: `held worker ${i}`, turn: "terminal", terminalAt: AT }));
   f.seed({ lastWakeAt: FROM, lastProposalAt: AT });
   const collect = childRig(f, { settings: { ...defaultSeatTickSettings(f.project), enabled: false } });
-  for (let pass = 0; pass < 10; pass++) await runSeatTickCheck(f.project, collect.deps);
+  // Seed the ready queue directly. An off tick no longer polls child ledgers.
+  const { gatherSeatTickInput } = await import("./seatTickSources");
+  for (let pass = 0; pass < 10; pass++) await gatherSeatTickInput(f.project, f.row(), collect.deps.policy!, collect.deps.sources!);
   expect(collect.sent).toHaveLength(0);
   const accounting = new SeatTickAccounting(f.row().accounting!.filename, f.project);
   expect(accounting.ready(100)).toHaveLength(70);

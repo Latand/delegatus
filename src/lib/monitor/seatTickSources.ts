@@ -18,6 +18,9 @@ import { performanceSpans } from "@/lib/performanceSpans";
 import { forEachCooperatively as forEachSharedRow } from "@/lib/cooperative";
 import { forEachSeatTickRow as forEachCooperatively, seatTickYield as yieldToRuntime, assertSeatTickWork, guardedSeatTickPort, seatTickMutation, seatTickWorkRemainingMs, seatTickWorkSignal } from "./seatTickWork";
 import { systemScheduler, type DeadlineScheduler } from "@/lib/deadline";
+import { databaseFileIdentity } from "@/lib/state/currentDatabase";
+import { readStateCollectionRevision, StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
+import { legacyDatabasePath } from "@/lib/state/legacyImport";
 import { deepFreeze } from "@/lib/deepFreeze";
 import { projectAliasResolver, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -89,7 +92,7 @@ import { canonicalOrchestratorProject, orchestratorSeatEverHeld, orchestratorSea
 import type { RotationRecord } from "@/lib/orchestrator/authority";
 import { activeSeatsByCurrentProject } from "@/lib/orchestrator/seatProjectIdentity";
 import { pipelineCompletedUnreviewed, pipelineReviewSummary } from "@/lib/pipelines/failEdgeBudget";
-import { loadArchivedPipelinesForList, loadArchivedPipelinesForListAsync, loadBoardPipelines, loadPipelinesForListAsync } from "@/lib/pipelines/store";
+import { loadArchivedPipelinesForList, loadArchivedPipelinesForListAsync, loadBoardPipelines, loadPipelinesForListAsync, pipelineListSignature } from "@/lib/pipelines/store";
 import { pipelineTreeContainsWork } from "@/lib/pipelines/git";
 import type { ExecPort } from "@/lib/workflows/provision";
 import { projectTaskPipelineIds } from "@/lib/pipelines/taskBinding";
@@ -118,7 +121,7 @@ import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { scanRootEntries } from "@/lib/scanner/roots";
 import { resolveProjectAttribution } from "@/lib/session/projectResolution";
 import type { StructuredHostRetirementReport } from "@/lib/runtime/structuredHostRetirement";
-import { loadTasks, loadTasksForList, loadTasksForListAsync, overdueTasks, type OverdueBoardTask } from "@/lib/tasks/store";
+import { loadTasks, loadTasksForList, loadTasksForListAsync, TASKS_FILE, overdueTasks, type OverdueBoardTask } from "@/lib/tasks/store";
 import { telegramPostSignals } from "@/lib/prototypeReview/telegramPostSignals";
 import { loadSeatRounds } from "@/lib/prototypeReview/seatRounds";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -835,8 +838,41 @@ function seatProjectResolver(): SeatProjectResolver {
   return resolver;
 }
 
+/** One frozen list and one preparation stamp per source per sweep. A cut
+ * between lists keeps the completed one. The stores apply their journals
+ * on a miss. Never reuse authority, delivery receipts or liveness here. */
+export function seatTickList<T>(version: () => string | null, prepare: () => Promise<unknown>, read: () => readonly T[]) {
+  let prepared: string | null = null;
+  let held: { version: string; rows: readonly T[] } | undefined;
+  return {
+    async prepare() {
+      const before = version();
+      if (before !== null && before === prepared) return;
+      await prepare();
+      if (before !== null && version() === before) prepared = before;
+    },
+    read() {
+      const before = version();
+      if (before !== null && held?.version === before) return held.rows;
+      const rows = read();
+      if (before !== null && Object.isFrozen(rows) && version() === before) held = { version: before, rows };
+      return rows;
+    },
+  };
+}
+
+function taskListVersion(): string | null {
+  const file = legacyDatabasePath(TASKS_FILE);
+  const identity = databaseFileIdentity(file);
+  const revision = readStateCollectionRevision(file, "tasks");
+  if (identity === null || revision === null) return null;
+  return JSON.stringify([file, identity, revision, projectAliasSnapshot().aliases]);
+}
+
 export function defaultSeatTickSources(): SeatTickSources {
   const admission = defaultSeatTickAdmissionSources();
+  const lanes = seatTickList(pipelineListSignature, loadPipelinesForListAsync, () => deepFreeze(loadBoardPipelines()));
+  const board = seatTickList(taskListVersion, loadTasksForListAsync, () => loadTasksForList());
   let preparing: Promise<void> | undefined;
   let preparingMemoryProblems: Promise<void> | undefined;
   const prepareMemoryProblems = () => preparingMemoryProblems ??= prepareMemoryProblemRead().finally(() => { preparingMemoryProblems = undefined; });
@@ -851,8 +887,8 @@ export function defaultSeatTickSources(): SeatTickSources {
     rotationRecord: rotationRecordOrUnknown,
     prepareMemoryProblems,
     prepareRead: () => preparing ??= withViewerOperation("seat-tick.prepare", () => performanceSpans.wait("seat-tick.prepare", async () => {
-      await loadPipelinesForListAsync();
-      await loadTasksForListAsync();
+      await lanes.prepare();
+      await board.prepare();
       await prepareMemoryProblems();
     })).finally(() => { preparing = undefined; }),
     liveness: query => query.project ? withViewerOperation("seat-tick.liveness", () => performanceSpans.wait("seat-tick.liveness", async () => {
@@ -895,10 +931,10 @@ export function defaultSeatTickSources(): SeatTickSources {
     activeSeats: () => activeSeatsByCurrentProject().map((seat) => seat.project),
     capacityGovernor: checkCapacity,
     workerCounts: projectWorkerCounts,
-    pipelines: () => deepFreeze(loadBoardPipelines()),
+    pipelines: lanes.read,
     archivedPipelines: () => loadArchivedPipelinesForList(),
     archivedPipelinesAsync: () => withViewerOperation("seat-tick.prepare", loadArchivedPipelinesForListAsync),
-    tasks: () => loadTasksForList(),
+    tasks: board.read,
     overdueTasks: (project, now, shown, cursor, known) => overdueTasks(project, now, undefined, shown, cursor, known),
     lifecycleJournal: readLifecycleJournal,
     seatDeployments: (conversationId) => seatDeploymentsFor(conversationId),
@@ -3636,6 +3672,43 @@ export async function gatherSeatTickDeployInput(project: string, state: SeatTick
     changeFingerprint: seatTickFingerprint(pipelines, [], [], [], null, [], settledDeploys, []),
     digestFingerprint: state.checkFingerprint ?? undefined,
   };
+}
+
+/** Only a report owed at the end of autonomy needs the forms source
+ * while wakes are off. Keep the existing turn and epoch guards for it. */
+export async function inactiveSeatTickInput(project: string, state: SeatTickProjectState,
+  policy: SeatTickPolicy, sources: SeatTickSources): Promise<SeatTickCheckInput | null> {
+  const now = sources.now();
+  const settings = effectiveSeatTickSettings(sources.settings(project), now, SEAT_TICK_WAKE_INTERVAL_MS);
+  const active = sources.seatFor(project).active;
+  if (active?.conversationId && settings.enabled) return null;
+  const report = pendingAutonomyReports(settings, now)[0];
+  const observeTurn = report || settings.autoRotate?.enabled || state.authIncident || state.authNoticesOwed?.length
+    || state.authTelegramOwed?.length || state.authCardsOwed?.length;
+  const seat = !active?.conversationId ? null : observeTurn ? await seatInput(project, policy, sources)
+    : { conversationId: active.conversationId, seatEpoch: active.seatEpoch, path: active.path,
+      designatedAt: active.designatedAt ?? null, turn: "unknown" as const, activity: null };
+  let workerAsksObserved = true;
+  let decisionForms: SeatTickCheckInput["decisionForms"];
+  if (seat && report && sources.workerAsks) {
+    try {
+      const read = await sources.workerAsks(project, seat.conversationId);
+      workerAsksObserved = read !== null;
+      if (read && "asks" in read) decisionForms = read.forms;
+    } catch { workerAsksObserved = false; }
+  }
+  if (active?.conversationId && observeTurn) {
+    const current = sources.seatFor(project).active;
+    const fresh = effectiveSeatTickSettings(sources.settings(project), sources.now(), SEAT_TICK_WAKE_INTERVAL_MS);
+    if (!seat || seat.conversationId !== active.conversationId || seat.seatEpoch !== active.seatEpoch
+      || current?.conversationId !== seat.conversationId || current?.seatEpoch !== seat.seatEpoch
+      || fresh.enabled || fresh.updatedAt !== settings.updatedAt
+      || pendingAutonomyReports(fresh, sources.now())[0]?.startedAt !== report?.startedAt) throw new StateSnapshotChangedError();
+  }
+  return { project, now, settings, state, policy, seat, workerAsksObserved, decisionForms,
+    ...(seat ? {} : { seatEverHeld: sources.seatEverHeld?.(project) ?? true }),
+    pipelines: [], tasks: [], events: [], ownLanes: [], pullRequests: [], pullRequestsUnavailable: null,
+    children: [], childrenUnavailable: null, signals: [], changeFingerprint: state.checkFingerprint ?? "inactive" };
 }
 
 export async function gatherSeatTickInput(
