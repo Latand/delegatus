@@ -280,6 +280,7 @@ function backupPrefix(database: string): string {
 
 interface BackupFile {
   epoch: number;
+  displaced?: number;
   name: string;
   file: string;
   at: number;
@@ -298,17 +299,23 @@ export function listBackups(backupDirectory: string, database: string): BackupFi
   const found: BackupFile[] = [];
   for (const name of entries) {
     if (!name.startsWith(prefix) || !name.endsWith(".sqlite")) continue;
-    const match = /^([^.]+)(?:\.g([1-9]\d*))?$/.exec(name.slice(prefix.length, -".sqlite".length));
+    const match = /^([^.]+)(?:\.([gd])([1-9]\d*))?$/.exec(name.slice(prefix.length, -".sqlite".length));
     if (!match) continue;
     const at = parseStamp(match[1]!);
-    const epoch = Number(match[2] ?? 0);
-    if (at === null || !Number.isSafeInteger(epoch)) continue;
+    const sequence = Number(match[3] ?? 0);
+    if (at === null || !Number.isSafeInteger(sequence)) continue;
+    const epoch = match[2] === "g" ? sequence : 0;
     const file = path.join(backupDirectory, name);
     let bytes = 0;
     try { bytes = fs.statSync(file).size; } catch { continue; }
-    found.push({ name, file, at, bytes, epoch });
+    found.push({ name, file, at, bytes, epoch, ...(match[2] === "d" ? { displaced: sequence } : {}) });
   }
-  return found.sort((left, right) => right.epoch - left.epoch || right.at - left.at);
+  // Current copies come first. Preserve the order of earlier .g writers
+  // until the next publication folds those files into the displaced set.
+  return found.sort((left, right) => {
+    if (left.displaced || right.displaced) return (right.displaced ?? Infinity) - (left.displaced ?? Infinity);
+    return right.epoch - left.epoch || right.at - left.at;
+  });
 }
 
 function rejectBackup(candidate: BackupFile, detail: string): void {
@@ -341,17 +348,20 @@ function rememberVerification(file: string, database: string, identity?: string)
 }
 
 function coversInterval(candidate: BackupFile | undefined, database: StateDatabase, now: Date, recheck: boolean): boolean {
-  if (!candidate || !candidate.bytes || !database.backup) return false;
+  if (!candidate || candidate.displaced || !candidate.bytes || !database.backup) return false;
   const age = now.getTime() - candidate.at;
   if (age < 0 || age >= database.backup.intervalMs) return false;
-  if (database.backup.retention.kind !== "tiered") return true;
+  // A verified .g copy can be restored here, but the rollback release
+  // needs a timestamp-only copy on the first pass.
+  const readableOnRollback = candidate.epoch === 0;
+  if (database.backup.retention.kind !== "tiered") return readableOnRollback;
   const file = candidate.file;
   let identity: string;
   try { identity = backupIdentity(file); } catch { return false; }
   const record = verificationFile(file, database.name);
   try {
     const stat = fs.lstatSync(record);
-    if (stat.isFile() && stat.size <= 1024 && JSON.parse(fs.readFileSync(record, "utf8")) === identity) return true;
+    if (stat.isFile() && stat.size <= 1024 && JSON.parse(fs.readFileSync(record, "utf8")) === identity) return readableOnRollback;
   } catch { /* Older copies and lost records need verification. */ }
   if (!recheck) return false;
   const verdict = inspect(file, "integrity_check", true);
@@ -359,7 +369,7 @@ function coversInterval(candidate: BackupFile | undefined, database: StateDataba
   if (verdict.verdict === "corrupt") rejectBackup(candidate, verdict.detail);
   if (verdict.verdict !== "ok") return false;
   rememberVerification(file, database.name, identity);
-  return true;
+  return readableOnRollback;
 }
 
 /* ---- incidents ------------------------------------------------------------ */
@@ -991,7 +1001,10 @@ function lockBackups(directory: string, scope: "pass" | "sync" | "publish", wait
   }
 }
 
-type PreparedBackup = { state: "ready"; database: StateDatabase; source: string; partial: string; target: string; revision: string };
+type PreparedBackup = {
+  state: "ready"; database: StateDatabase; source: string; partial: string; target: string;
+  revision: string; displace?: string;
+};
 
 function prepareBackup(database: StateDatabase, options: BackupOptions): BackupOutcome | PreparedBackup {
   if (!database.backup) return { state: "disabled" };
@@ -1026,14 +1039,14 @@ function prepareBackup(database: StateDatabase, options: BackupOptions): BackupO
     return { state: "skipped-low-space", incident };
   }
 
-  // Publish the order atomically with the snapshot. After a clock correction,
-  // keep every subsequent copy ahead of the old timeline, even at catch-up.
-  const epoch = latest ? latest.epoch + Number(latest.at > now.getTime()) : 0;
-  const name = `${backupPrefix(database.name)}${stamp(now)}${epoch ? `.g${epoch}` : ""}.sqlite`;
+  const name = `${backupPrefix(database.name)}${stamp(now)}.sqlite`;
+  // A prior .g snapshot can have been rejected by the integrity check.
+  const current = latest?.epoch ? listBackups(options.backupDirectory, database.name)[0] : latest;
+  const displace = current && !current.displaced && (current.epoch || current.at > now.getTime()) ? current.name : undefined;
   const target = path.join(options.backupDirectory, name);
   // Leave room for the startup copy and SQLite sidecars on long state paths.
   const partial = path.join(options.backupDirectory, `${database.name}.${crypto.randomUUID()}.partial`);
-  return { state: "ready", database, source, partial, target, revision };
+  return { state: "ready", database, source, partial, target, revision, displace };
 }
 
 const SYNC_COPY = "copy.partial";
@@ -1119,7 +1132,7 @@ async function copySnapshot(filename: string, partial: string): Promise<void> {
   }
 }
 
-function publishBackup({ database, partial, target, revision }: PreparedBackup): BackupOutcome {
+function publishBackup({ database, partial, target, revision, displace }: PreparedBackup): BackupOutcome {
   /* A backup is one self-contained file: no WAL to lose beside it. */
   const copy = observeSqlite(new (sqliteDatabase())(partial, { readwrite: true }), "state-durability");
   try { copy.exec("PRAGMA journal_mode = DELETE"); } finally { copy.close(); }
@@ -1133,10 +1146,36 @@ function publishBackup({ database, partial, target, revision }: PreparedBackup):
   // retention and other publishers. Each writer still owns its partial.
   const lock = lockBackups(path.dirname(target), "publish", true);
   try {
-    installBackup(partial, target);
+    if (displace) installAfterClockChange(partial, target, database.name, displace);
+    else installBackup(partial, target);
     if (database.backup?.retention.kind === "tiered") rememberVerification(target, database.name);
   } finally { lock.close(); }
   return { state: "taken", file: target, revision, bytes };
+}
+
+/** Under the publication lock, number the old timeline from oldest to
+    newest. Every prefix of the moves preserves the old recovery order.
+    Keep the last old name until the new rollback-readable copy is durable. */
+function installAfterClockChange(partial: string, target: string, database: string, expected: string): void {
+  const directory = path.dirname(target);
+  const copies = listBackups(directory, database);
+  const [latest, ...older] = copies.filter(copy => !copy.displaced);
+  if (!latest || latest.name !== expected) throw new Error("latest backup changed during clock correction");
+  let sequence = copies.find(copy => copy.displaced)?.displaced ?? 0;
+  const move = (copy: BackupFile) => {
+    const file = path.join(directory, `${backupPrefix(database)}${stamp(new Date(copy.at))}.d${++sequence}.sqlite`);
+    if (!Number.isSafeInteger(sequence) || exists(file)) throw new Error("displaced backup name unavailable");
+    fs.renameSync(copy.file, file);
+  };
+  for (const copy of older.reverse()) move(copy);
+  installBackup(partial, target);
+  try { move(latest); }
+  catch (error) {
+    fs.unlinkSync(target);
+    try { fsyncPath(directory); } catch { /* Report the failed move. */ }
+    throw error;
+  }
+  fsyncPath(directory);
 }
 
 function installBackup(partial: string, target: string): void {

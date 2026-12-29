@@ -1665,3 +1665,68 @@ test("activation keeps the live files in place if a rejected backup cannot be se
   expect(checkStateDatabasesAtActivation(directory, { now })[0]?.kind).toBe("database-fresh");
   expect(listBackups(backupDirectory(directory), database.name)).toEqual([]);
 });
+
+test.each(["state.sqlite", "agent-registry.sqlite"])("rollback activation restores the latest %s after clock correction and pruning", async name => {
+  const { directory, backups, at, filename } = hourlyStore(name);
+  for (const [index, minute] of [40, 0, 43, 86].entries()) {
+    const db = new Database(filename);
+    try { db.query("UPDATE state_collections SET revision=?").run(index + 1); } finally { db.close(); }
+    expect((await runBackupPass(directory, new Map(), { now: at(minute) })).get(name)?.state).toBe("taken");
+  }
+  expect(listBackups(backups, name).map(copy => copy.at)).toEqual([86, 43, 0].map(minute => +at(minute)));
+  // A rollback release sees only the original timestamp-only filenames.
+  const legacy = path.join(directory, "rollback");
+  fs.mkdirSync(legacy);
+  for (const file of fs.readdirSync(backups)) {
+    if (/-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z\.sqlite$/.test(file)) {
+      fs.copyFileSync(path.join(backups, file), path.join(legacy, file));
+    }
+  }
+  fs.writeFileSync(filename, Buffer.alloc(8192, 0x41));
+  const incident = checkStateDatabasesAtActivation(directory, { now: at(87), backupDirectory: legacy })[0];
+  expect(incident).toMatchObject({ kind: "database-restored", backupAgeMs: 60_000 });
+  const restored = new Database(filename, { readonly: true });
+  try { expect(restored.query("SELECT revision FROM state_collections").get()).toEqual({ revision: 4 }); }
+  finally { restored.close(); }
+});
+
+test("clock correction can retry a failed displacement when the timestamp already has a copy", async () => {
+  const name = "state.sqlite";
+  const { directory, backups, at, filename } = hourlyStore(name);
+  const pass = (minute: number) => runBackupPass(directory, new Map(), { now: at(minute) });
+  for (const minute of [0, 60]) expect((await pass(minute)).get(name)?.state).toBe("taken");
+  const latest = listBackups(backups, name)[0]!;
+  const rename = fs.renameSync;
+  const fail = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+    if (from === latest.file) throw new Error("cannot move previous snapshot");
+    rename(from, to);
+  });
+  const result = await pass(0).finally(() => fail.mockRestore());
+  expect(result.get(name)).toEqual({ state: "failed", detail: "cannot move previous snapshot" });
+  expect(listBackups(backups, name).map(copy => copy.at)).toEqual([+at(60), +at(0)]);
+  expect(fs.existsSync(latest.file)).toBe(true);
+  const db = new Database(filename);
+  try { db.exec("UPDATE state_collections SET revision=2"); } finally { db.close(); }
+  expect((await pass(0)).get(name)?.state).toBe("taken");
+  expect(listBackups(backups, name).map(copy => copy.at)).toEqual([+at(0), +at(60), +at(0)]);
+  fs.writeFileSync(filename, Buffer.alloc(8192, 0x41));
+  expect(checkStateDatabasesAtActivation(directory, { now: at(1) })[0]?.backupAgeMs).toBe(60_000);
+  const restored = new Database(filename, { readonly: true });
+  try { expect(restored.query("SELECT revision FROM state_collections").get()).toEqual({ revision: 2 }); }
+  finally { restored.close(); }
+});
+
+test("a previous numbered clock epoch keeps its order when timestamp-only publication resumes", async () => {
+  const name = "state.sqlite";
+  const { directory, backups, at } = hourlyStore(name);
+  const pass = (minute: number) => runBackupPass(directory, new Map(), { now: at(minute) });
+  expect((await pass(40)).get(name)?.state).toBe("taken");
+  const first = listBackups(backups, name)[0]!;
+  fs.copyFileSync(first.file, path.join(backups, "state-2026-10-15T12-00-00-000Z.g1.sqlite"));
+  expect(listBackups(backups, name).map(copy => copy.at)).toEqual([+at(0), +at(40)]);
+  expect(backupsDue(directory, new Map(), at(1))).toEqual([name]);
+  expect((await pass(1)).get(name)?.state).toBe("taken");
+  const copies = listBackups(backups, name);
+  expect(copies.map(copy => copy.at)).toEqual([+at(1), +at(0), +at(40)]);
+  expect(copies[0]!.name).toBe("state-2026-10-15T12-01-00-000Z.sqlite");
+});
