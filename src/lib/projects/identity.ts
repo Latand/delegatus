@@ -15,6 +15,7 @@ export const UNRESOLVED_PROJECT_NAME = "Unresolved project";
 export interface DirectoryProjectIdentity {
   project: string;
   displayName: string;
+  missingRoot?: string;
 }
 
 /** Both durable project id shapes the resolver mints: repository identities
@@ -31,19 +32,26 @@ export function isRepositoryProjectId(project: string): boolean {
   return /^repo-[0-9a-f]{32}$/.test(project);
 }
 
+export function resolveProjectRoot(folder: string): { resolved: string; missingRoot?: string } {
+  try { return { resolved: fs.realpathSync.native(folder) }; }
+  catch (error) {
+    const resolved = path.resolve(folder);
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? { resolved, missingRoot: resolved } : { resolved };
+  }
+}
+
 /** Stable identity for a cwd with no repository (operator decision,
     2026-08-04): the directory itself is the project, so sessions in plain
     folders group by folder instead of pooling in "Unresolved project". The
     home directory gets a `home-` prefixed name — bare "latand" would read
     like a repository. */
 export function projectIdentityFromDirectory(cwd: string): DirectoryProjectIdentity | null {
-  const resolved = (() => {
-    try { return fs.realpathSync.native(cwd); } catch { return path.resolve(cwd); }
-  })();
+  const { resolved, missingRoot } = resolveProjectRoot(cwd);
   const base = path.basename(resolved);
   if (!base || resolved === path.sep) return null;
   const displayName = resolved === os.homedir() ? `home-${base}` : base;
-  return { project: directoryProjectId(resolved), displayName };
+  return { project: directoryProjectId(resolved), displayName, ...(missingRoot ? { missingRoot } : {}) };
 }
 
 /** The durable id of a directory identity, over an already-resolved path.

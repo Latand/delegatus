@@ -10,7 +10,8 @@ import { afterAll, expect, spyOn, test } from "bun:test";
 import { z } from "zod";
 
 import { canonicalProject, persistProjectAliases, resetProjectAliasesForTests } from "@/lib/projects/aliases";
-import { directoryProjectId, projectIdentityFromRepositoryRoot } from "@/lib/projects/identity";
+import { directoryProjectId, localRepositoryProjectId, projectIdentityFromRepositoryRoot } from "@/lib/projects/identity";
+import { resolveProjectAttribution } from "@/lib/session/projectResolution";
 import { resetLegacyDocumentStoresForTests } from "@/lib/state/legacyDocumentStore";
 import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 import { resetStateReadonlyReaderForTests } from "@/lib/state/sqliteStateStore";
@@ -926,6 +927,20 @@ test("a wrong-HOME durable mapping is corrected by repository evidence after wor
   projectForCwd(worktree);
   process.env.LLV_STATE_DIR = state;
   expect(projectForCwd(worktree)).toBe(live);
+});
+
+test("a deleted worktree launch can prove only its missing local parent", () => {
+  const state = useStateDirectory("missing-local-parent");
+  const repo = path.join(SANDBOX, "orchard");
+  const cwd = path.join(SANDBOX, "sibling-checkout");
+  fs.writeFileSync(path.join(state, "worktree-map.json"), JSON.stringify({ [cwd]: { repo, worktree: "branch" } }));
+  const project = localRepositoryProjectId(repo)!;
+  const resolve = (launchProfileProject: string) => resolveProjectAttribution({ cwd, launchProfileProject });
+  expect(resolve(project)).toMatchObject({ project, worktree: "branch" });
+  expect(resolve(localRepositoryProjectId(cwd)!).project).toBe(directoryProjectId(cwd));
+  fs.mkdirSync(repo);
+  globalCache("project-info-cwd-v2").clear();
+  expect(resolve(project).project).toBe(directoryProjectId(cwd));
 });
 
 test("deleted worktrees retain a trusted parent project after the parent checkout is gone", () => {

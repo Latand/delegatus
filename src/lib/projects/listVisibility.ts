@@ -65,6 +65,18 @@ export function projectListOmission(project: string, folder: string, roots: Retu
   if (within(folder, roots.temporary) || (directory && within(folder, roots.data))) return "service";
 }
 
+/** When several checkout keys converge, a visible root keeps the project
+ * visible. Internal runs cannot mask a genuine missing project with work. */
+export function mergeListOmission(
+  left: ProjectCatalogEntry["listOmission"],
+  right: ProjectCatalogEntry["listOmission"],
+): ProjectCatalogEntry["listOmission"] {
+  if (!left || !right) return;
+  if (left === "internal") return right;
+  if (right === "internal") return left;
+  return left === "service" || right === "service" ? "service" : left;
+}
+
 /** A pause alone says nothing about abandonment. Require a terminal
  * registry entry for the same generation and a definite missing file. */
 export function seatKeepsProject(

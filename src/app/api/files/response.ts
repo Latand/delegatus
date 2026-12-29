@@ -34,7 +34,7 @@ import { projectLaunchConversations } from "@/lib/agent/spawnProjection";
 import { registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
 import { readOrchestratorSeatStore } from "@/lib/orchestrator/seatStore";
 import { readSeatTickSettings } from "@/lib/monitor/seatTickSettings";
-import { folderMissing, retainOwnedProjects, seatKeepsProject } from "@/lib/projects/listVisibility";
+import { folderMissing, mergeListOmission, retainOwnedProjects, seatKeepsProject } from "@/lib/projects/listVisibility";
 import { readOrchestratorSeatFile } from "@/lib/orchestrator/seats";
 import { orchestratorMandateDeliveries, SPAWN_CLIENT_MESSAGE_PREFIX } from "@/lib/runtime/deliveredMessageOccurrences";
 import type { MandateDelivery } from "@/lib/runtime/messageOrigin";
@@ -102,11 +102,12 @@ function projectedProjectCatalog(
     const group = groups.get(project) ?? {
       project,
       displayName: projectedMetadata?.displayName ?? metadata?.displayName ?? entry.projectName,
-      listOmission: fallbackMetadata.get(project)?.listOmission,
+      listOmission: metadata?.listOmission,
       smt: 0,
       conversations: 0,
     };
     if (!group.conversations) firstPath.set(project, entry.path);
+    else group.listOmission = mergeListOmission(group.listOmission, metadata?.listOmission);
     group.smt = Math.max(group.smt, entry.mtime);
     group.conversations += 1;
     const projectRoot = projectedMetadata?.projectRoot ?? metadata?.projectRoot;
@@ -231,6 +232,7 @@ export function consolidateProjectCatalogByRepository(
     projectCatalog.push({
       ...preferred,
       project: canonical,
+      listOmission: group.reduce((reason, { entry }) => mergeListOmission(reason, entry.listOmission), preferred.listOmission),
       displayName: repositoryIdentity?.displayName ?? displayNames[canonical] ?? fallbackDisplayName,
       smt: Math.max(...group.map(({ entry }) => entry.smt)),
       conversations: group.reduce((total, { entry }) => total + entry.conversations, 0),
