@@ -106,6 +106,11 @@ test("a plain reply carrying Markdown is sent formatted so its links stay clicka
   // A link written in brackets is formatting even when its label is the address.
   const explicit = "Prices: [https://example.com/a](https://example.com/a)";
   expect(checkedAnswerV2(reply(explicit, "plain"), request, caps)).toMatchObject({ format: "rich_markdown", text: explicit });
+  const url = "https://example.com/a";
+  for (const text of [`${url} [${url}](${url})`, `[${url}](${url}) ${url}`])
+    expect(checkedAnswerV2(reply(text, "plain"), request, caps)).toMatchObject({ format: "rich_markdown", text });
+  for (const text of [url, `${url} ${url}`])
+    expect(checkedAnswerV2(reply(text, "plain"), request, caps)).toMatchObject({ format: "plain", text });
   expect(checkedAnswerV2(reply("*Note:* see [b](https://example.com/b)", "plain"), request, caps)).toMatchObject({ format: "rich_markdown" });
   for (const text of ["see https://example.com/a for details", "- one\n- two", "5 * 3 * 2 = 30", "snake_case_name",
     "edit __init__ in the package", "rename _private_ helpers"])

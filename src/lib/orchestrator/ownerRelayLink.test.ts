@@ -453,9 +453,18 @@ test("the remote seat's answer to an owner relay reaches this install's seat", a
   expect(arrivals[0]).toMatchObject({ conversationId: localSeat.id, origin: { kind: "agent", role: "orchestrator" } });
   expect(arrivals[0]!.text).toContain(answer.t);
   expect(seatMessageReceipt(String(sent.operationId))).toMatchObject({ state: "accepted" });
-  const receipt = () => toolsFor(sender).service.callTool("message_receipt", { operationId: sent.operationId });
+  const tools = toolsFor(sender);
+  const receipt = () => tools.create().callTool("message_receipt", { operationId: sent.operationId, clientRequestId: "linked-read" });
   expect(await receipt()).toMatchObject({ reply: { text: "fixture-result" } });
   expect(await toolsFor(actor()).service.callTool("message_receipt", { operationId: sent.operationId })).not.toHaveProperty("reply");
+  setShared({ v: 1, all: false, projects: [unshared.project] });
+  try {
+    expect(await receipt()).not.toHaveProperty("reply");
+  } finally { setShared({ v: 1, all: false, projects: [project.project, unshared.project] }); }
+  expect(await receipt()).toMatchObject({ reply: { text: "fixture-result" }, replayed: false });
+  changeRun("owner-answer", row => ({ ...row, ownerTurn: { ...row.ownerTurn!,
+    leaseLoss: { at: "2026-10-01T00:00:00.000Z", delivery: "unconfirmed" } } }));
+  expect(await receipt()).not.toHaveProperty("reply");
   dropRun("owner-answer");
   ownerRun(sender, "owner-answer-next");
   expect(await receipt()).not.toHaveProperty("reply");

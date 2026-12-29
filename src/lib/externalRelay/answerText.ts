@@ -40,24 +40,6 @@ function literalIdentifier(source: string, children: string, marker: "_" | "__")
   return /^[\p{L}\p{N}_]+$/u.test(children) && source.includes(`${marker}${children}${marker}`) && !source.includes(`*${children}*`);
 }
 
-/** Reference definitions are syntax, never a bare address in the text. */
-const REFERENCE_DEFINITION = /^ {0,3}\[[^\]\n]+\]:[^\n]*$/gm;
-
-/** Whether an address appears in the text as itself: bare or as an
- * <autolink>, outside [label] and outside the (href) of a bracket link. */
-function bareAddress(body: string, address: string): boolean {
-  if (!address) return false;
-  for (let at = body.indexOf(address); at >= 0; at = body.indexOf(address, at + 1)) {
-    const before = body[at - 1] ?? "", after = body[at + address.length] ?? "";
-    if (before === "[" && after === "]") continue;
-    // Inside the (href) of a bracket link: no space or ")" since its "](".
-    const destination = body.lastIndexOf("](", at);
-    if (destination >= 0 && !/[\s)]/.test(body.slice(destination + 2, at))) continue;
-    return true;
-  }
-  return false;
-}
-
 /** Whether a plain chat would show Markdown syntax literally: a link written
  * in brackets, inline or by reference, even when its label is the address;
  * an image; emphasis with asterisks or underscores, including escaped or
@@ -67,17 +49,18 @@ function bareAddress(body: string, address: string): boolean {
 export function relayMarkdownFormatting(source: string): boolean {
   let found = false;
   const mark = (text: string) => { found = true; return text; };
-  const body = source.replace(REFERENCE_DEFINITION, "");
-  Bun.markdown.render(source, {
+  // Bun still parses CommonMark angle autolinks with GFM autolinks off.
+  // Mask just those tokens for detection. Every remaining link callback
+  // represents bracket syntax, even if the same URL occurs elsewhere.
+  const body = source.replace(/<(?:[a-z][a-z0-9+.-]{1,31}:[^<>\s]*|[^<>\s@]+@[^<>\s@]+)>/gi, "url");
+  Bun.markdown.render(body, {
     heading: mark, code: mark, codespan: mark, strikethrough: mark, table: mark, image: mark,
     strong: children => literalIdentifier(source, children, "__") ? children : mark(children),
     emphasis: children => literalIdentifier(source, children, "_") ? children : mark(children),
-    // The renderer reports <href>, a bare address and [href](href) alike; only
-    // the source tells the bracket form, which posts literally in a plain chat.
-    link: (label, { href }) => (label === href || href === `http://${label}` || href === `mailto:${label}`) && bareAddress(body, label) ? label : mark(label),
+    link: mark,
     paragraph: children => children, blockquote: children => children,
     list: children => children, listItem: children => children, tr: children => children, th: children => children, td: children => children,
     hr: () => "",
-  }, { noIndentedCodeBlocks: true });
+  }, { noIndentedCodeBlocks: true, autolinks: false });
   return found;
 }

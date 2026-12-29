@@ -3334,12 +3334,15 @@ export function createMcpToolService(
       const normalized = normalizeBoundedMcpNumerics(typedTool, args);
       let effectiveArgs = normalized.args;
       // These keyed reads depend on current authority, even when the request key repeats.
+      // A linked reply belongs to the current owner turn and live project share.
+      const linkedReceipt = typedTool === "message_receipt" && typeof effectiveArgs.operationId === "string"
+        && effectiveArgs.operationId.trim().startsWith("seatmsg_");
       const keyedLiveRead = (typedTool === "recorded_check" && effectiveArgs.action === "read")
         || (typedTool === "voice_tools" && (effectiveArgs.action === "status" || effectiveArgs.action === "list"));
       const liveHistory = Boolean(context.workspaceTranscript)
         && (typedTool === "get_conversation" || typedTool === "conversation_messages" || typedTool === "search_transcripts");
       const dismissalTarget = typedTool === "dismiss_attention" && isRecord(effectiveArgs.target) ? effectiveArgs.target : null;
-      const bypassReceipt = liveHistory || RECEIPT_FREE_READ_TOOLS.has(typedTool) || (typedTool === "curate_rules" && effectiveArgs.action === "read")
+      const bypassReceipt = linkedReceipt || liveHistory || RECEIPT_FREE_READ_TOOLS.has(typedTool) || (typedTool === "curate_rules" && effectiveArgs.action === "read")
         || (typedTool === "get_orchestrator" && effectiveArgs.seatTextPath !== undefined)
         || (dismissalTarget?.kind === "unconfirmed-delivery" && dismissalTarget.operationId === undefined)
         || (typedTool === "relay_clones" && (effectiveArgs.action === "list" || effectiveArgs.action === "status"
@@ -3447,7 +3450,7 @@ export function createMcpToolService(
       // Omitted keys on pure reads mean a fresh observation, without a receipt.
       // Private reads bypass receipts with explicit keys too; other keyed reads replay below.
       if (bypassReceipt) {
-        const responseRequestId = keyedLiveRead || liveHistory ? requestId : null;
+        const responseRequestId = linkedReceipt || keyedLiveRead || liveHistory ? requestId : null;
         if (keyedLiveRead && !requestId) return finish(failure(typedTool, null, "invalid_request", "clientRequestId is required", false), "failure");
         const verdict = permit();
         if (verdict && !verdict.allowed) return finish(failure(typedTool, responseRequestId, verdict.code, verdict.error, false), "failure");
