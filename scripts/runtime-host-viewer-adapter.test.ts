@@ -3635,6 +3635,52 @@ esac
   expect(repeated.dockerCalls.filter(line => line.startsWith("container rm"))).toEqual(expected);
 });
 
+test.each(["created", "replacement"] as const)("retirement cleanup uses Docker's ID after a failed start (%s)", async state => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "partial-launch-"));
+  mirrorSandboxes.push(sandbox);
+  const id = "d".repeat(64);
+  const port = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("fixture") });
+  const candidate = { ...release, endpoint: port.url.origin, hotStateBackend: HOT_STATE_BACKEND, artifactEvidence: true };
+  await port.stop(true);
+  const store = path.join(sandbox, "state", "deployments", "artifact-evidence");
+  const artifact = path.join(store, artifactKey(candidate.container) + ".json");
+  const created = await runAction({
+    sandbox, preserveSandbox: true, action: "start-candidate", input: { candidate }, snapshots: [candidate.container],
+    setupState: () => {
+      fs.mkdirSync(store, { recursive: true });
+      fs.writeFileSync(artifact, JSON.stringify({ candidateImage: "sha256:" + "a".repeat(64) }));
+    },
+    dockerScript: `#!/bin/sh
+if [ "$1 $2" = "container inspect" ]; then echo 'No such container' >&2; exit 1; fi
+if [ "$1" = "run" ]; then
+  while [ "$#" -gt 1 ]; do
+    if [ "$1" = "--cidfile" ]; then printf '%s' '${id}' > "$2"; break; fi
+    shift
+  done
+  echo 'failed to start after creation' >&2
+fi
+exit 1
+`,
+  });
+  expect(created.code).toBe(1);
+  expect(created.stderr).toContain("failed to start after creation");
+  const observation = { id: state === "created" ? id : "e".repeat(64), status: "created", managed: "1",
+    image: candidate.image, revision: candidate.revision, startedAt: "0001-01-01T00:00:00Z" };
+  const result = await runAction({
+    sandbox, preserveSandbox: true, action: "retire", input: { release: candidate },
+    dockerScript: `#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+if [ "$1 $2" = "container inspect" ]; then echo '${JSON.stringify(observation)}'; fi
+exit 0
+`,
+  });
+  expect(result.code).toBe(state === "created" ? 0 : 1);
+  expect(result.dockerCalls.filter(line => line.startsWith("container rm"))).toEqual(
+    state === "created" ? [`container rm -f ${id}`] : [],
+  );
+  expect(fs.existsSync(artifact)).toBe(state !== "created");
+});
+
 test("retirement cleanup clears staged artifacts after candidate creation failed", async () => {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "unstarted-candidate-"));
   mirrorSandboxes.push(sandbox);

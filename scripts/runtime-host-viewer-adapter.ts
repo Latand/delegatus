@@ -333,6 +333,10 @@ function artifactFile(container: string): string {
   return path.join(deploymentDir, "artifact-evidence", `${artifactKey(container)}.json`);
 }
 
+function launchIdFile(container: string): string {
+  return path.join(deploymentDir, "artifact-evidence", `${artifactKey(container)}.cid`);
+}
+
 function handoffFile(container: string): string {
   return path.join(deploymentDir, "artifact-evidence", `${artifactKey(container)}.handoff.json`);
 }
@@ -535,19 +539,19 @@ async function containerExists(container: string, timeoutMs = PROBE_TIMEOUT_MS):
 async function startCandidate(candidate: ViewerReleaseIdentity, beforeStart?: () => void): Promise<void> {
   const port = Number(new URL(candidate.endpoint).port);
   if (await containerExists(candidate.container)) {
-    await bindCandidateContainer(candidate, true);
-    const state = await command(["docker", "inspect", "--format", "{{.State.Status}}", candidate.container]);
+    const container = await bindCandidateContainer(candidate, true);
+    const state = await command(["docker", "inspect", "--format", "{{.State.Status}}", container]);
     if (state !== "running" && !await isCandidatePortAvailable(port)) throw new Error("candidate Viewer port is unavailable before restart");
     beforeStart?.();
-    await command(["docker", "start", candidate.container]);
+    await command(["docker", "start", container]);
     return;
   }
   await createCandidateContainer(candidate, beforeStart);
   await bindCandidateContainer(candidate, true);
 }
 
-async function bindCandidateContainer(candidate: ViewerReleaseIdentity, recordIfMissing = false): Promise<void> {
-  if (candidate.artifactEvidence !== true) return;
+async function bindCandidateContainer(candidate: ViewerReleaseIdentity, recordIfMissing = false): Promise<string> {
+  if (candidate.artifactEvidence !== true) return candidate.container;
   const filename = artifactFile(candidate.container);
   const saved = JSON.parse(fs.readFileSync(filename, "utf8")) as { candidateImage?: unknown; containerId?: unknown; evidence?: unknown };
   const built = await candidateImageBinding(candidate.image);
@@ -561,20 +565,26 @@ async function bindCandidateContainer(candidate: ViewerReleaseIdentity, recordIf
   const tree = await mirrorTree(candidate.revision);
   const verdict = candidateArtifactVerdict(parseCandidateArtifactEvidence(JSON.stringify(saved.evidence)), { revision: candidate.revision, tree });
   if (verdict.state !== "pass") throw new Error(`candidate container has no valid saved artifact envelope: ${verdict.detail}`);
-  if (typeof saved.containerId === "string" && saved.containerId !== actual.Id) {
+  if (artifactContainerId(candidate.container) !== actual.Id) {
     throw new Error("candidate container ID differs from the artifact-bound container");
   }
   if (typeof saved.containerId !== "string") {
     if (!recordIfMissing) throw new Error("artifact evidence has no bound candidate container ID");
     writeDurableJson(filename, { ...saved, containerId: actual.Id });
   }
+  fs.rmSync(launchIdFile(candidate.container), { force: true });
+  return actual.Id;
 }
 
 async function createCandidateContainer(candidate: ViewerReleaseIdentity, beforeStart?: () => void): Promise<void> {
   if (!await isCandidatePortAvailable(Number(new URL(candidate.endpoint).port))) throw new Error("candidate Viewer port is unavailable before start");
   const composeService = viewerComposeServiceFromConfig(fs.readFileSync(composeConfigFile(candidate.container), "utf8"));
+  const args = viewerCandidateDockerArgs(candidate, composeService, { runtimeSocket });
+  // Docker writes this ID at creation, before starting the entrypoint.
+  // A failed start can leave a container even if run returns no stdout.
+  if (candidate.artifactEvidence && !beforeStart) args.splice(2, 0, "--cidfile", launchIdFile(candidate.container));
   beforeStart?.();
-  await command(viewerCandidateDockerArgs(candidate, composeService, { runtimeSocket }));
+  await command(args);
 }
 
 interface RollbackIncumbent {
@@ -730,14 +740,21 @@ async function removeViewerContainer(id: string, force: boolean): Promise<void> 
 }
 
 function artifactContainerId(container: string): string | null | undefined {
-  let raw: string;
-  try { raw = fs.readFileSync(artifactFile(container), "utf8"); }
+  let created: string | undefined;
+  try { created = fs.readFileSync(launchIdFile(container), "utf8").trim(); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  const id = JSON.parse(raw)?.containerId;
-  if (id == null) return null;
+  let saved: unknown;
+  try { saved = JSON.parse(fs.readFileSync(artifactFile(container), "utf8"))?.containerId ?? null; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  if (created && saved != null && created !== saved) throw new Error("candidate container ID differs from its launch");
+  // Distinguish legacy releases (no evidence) from an unbound launch.
+  if (created === undefined && saved === undefined) return undefined;
+  const id = saved ?? created;
+  if (id == null || id === "") return null;
   if (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id)) throw new Error("candidate artifact container ID is invalid");
   return id;
 }
@@ -773,6 +790,7 @@ async function retireRelease(candidate: Omit<ViewerReleaseIdentity, "endpoint">,
     await removeCandidateGateImage(candidate.image);
   }
   fs.rmSync(artifactFile(candidate.container), { force: true });
+  fs.rmSync(launchIdFile(candidate.container), { force: true });
   fs.rmSync(handoffFile(candidate.container), { force: true });
   fs.rmSync(stopFile(candidate.container, "promote"), { force: true });
   fs.rmSync(candidateRehearsalDirectory(candidate.container), { recursive: true, force: true });
