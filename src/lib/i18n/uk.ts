@@ -5973,6 +5973,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "kanban.noMatch": "Тут нічого не знайдено",
   "kanban.noMatchHint": "Спробуйте коротший запит.",
   "kanban.summaryWorking": { one: "{count} працює", few: "{count} працюють", many: "{count} працюють", other: "{count} працюють" },
+  "kanban.summaryCloud": { one: "{count} картка працює в хмарі", few: "{count} картки працюють у хмарі", many: "{count} карток працюють у хмарі", other: "{count} картки працюють у хмарі" },
   "kanban.filesFailed": "Не вдалося завантажити розмови; на картках можуть бракувати учасників.",
   "kanban.loading": "Завантаження дошки…",
   "kanban.find": "Знайти задачу",

@@ -76,6 +76,14 @@
 .kb .bar { border-bottom: 1px solid var(--border-default); background: var(--surface-card); }
 .kb .bar .summary { color: var(--color-secondary); font-size: var(--text-ui); display: inline-flex; gap: 6px; align-items: center; }
 .kb .bar .summary .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--color-success); display: inline-block; }
+/* The cloud mark and its number stay together and whole, a step apart from the working pair. Their room
+   (the mark and two digits) is kept, empty, at zero, so no neighbour moves when the figure comes or goes. */
+.kb .bar .summary .bar-cloud { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; margin-left: 4px; min-width: calc(17px + 2.25ch); }
+.kb .bar .summary .bar-cloud > svg { width: 13px; height: 13px; }
+/* While «updating» shows, the note stands beside the number with no empty room between. Beside a cloud
+   figure it is the first thing a short row gives up (the tooltip keeps the words). */
+.kb .bar .summary > [data-bar-cloud-room]:has(~ [data-bar-updating]),
+.kb .bar[data-fit]:not([data-fit=""]) .summary > [data-bar-cloud] ~ [data-bar-updating] { display: none; }
 .kb .bar .bar-alert { color: var(--color-danger); font-size: var(--text-ui); font-weight: 600; }
 /* A quiet word beside the count: a restored answer being confirmed, or a reconnect in progress (#2071). */
 .kb .bar .bar-note { color: var(--color-muted); font-size: var(--text-ui); }

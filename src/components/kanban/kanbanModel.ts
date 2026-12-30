@@ -270,6 +270,8 @@ export interface KanbanModel {
     /** Agents working now in the files the board carries: the number the
         sidebar row of the same project shows (`workingAgentCount`). */
     working: number;
+    /** Cards with a lane whose current stage runs in a provider's cloud (`card.cloud`), hidden ones included. */
+    cloud: number;
     needsYou: number;
   };
 }
@@ -1152,6 +1154,7 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
          the header says so. A decision the operator hid is not counted as
          waiting on them. */
       working: workingAgentCount(workingFiles, now),
+      cloud: cards.filter((card) => card.cloud).length,
       needsYou: cards.filter((card) => card.motion.key === "needs-you" && !card.hide.hidden).length,
     },
   };

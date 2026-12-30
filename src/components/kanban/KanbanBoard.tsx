@@ -3,7 +3,7 @@ import { taskBoardStatus } from "@/lib/tasks/boardStatus";
 import { openOlderTaskRecord, readBoardTasks, useMaterializedCreationIds } from "@/hooks/useFiles";
 import { finishedPastRetention } from "@/lib/tasks/boardVisibility";
 
-import { History, ListPlus, Maximize2, MessageSquarePlus, Minimize2, Pin, Workflow } from "lucide-react";
+import { Cloud, History, ListPlus, Maximize2, MessageSquarePlus, Minimize2, Pin, Workflow } from "lucide-react";
 import { Component, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { flushSync } from "react-dom";
 
@@ -561,6 +561,10 @@ export function KanbanBoard(props: KanbanBoardProps) {
     () => buildKanbanModel({ bands, tasks: effectiveTasks, pipelines, projection, files, flows: props.flows, statusOverrides: statuses, reasonFilter, seat: seatRefs, query, openReaders: unfoldedReaders, launched: isLaunchedConversation, opened: openedOlder, now: modelNow }, held),
     [buildKanbanModel, bands, effectiveTasks, pipelines, projection, files, props.flows, statuses, reasonFilter, seatRefs, query, unfoldedReaders, openedOlder, modelNow, held],
   );
+  /* The bar's cloud figure is drawn, and spoken for, only while some card's lane runs there. */
+  const cloudWords = model.totals.cloud ? t("kanban.summaryCloud", { count: model.totals.cloud }) : null;
+  /* Beside a count of cards, the working number's words name the agents. */
+  const workingWords = t(cloudWords ? "nav.agentsWorking" : "kanban.summaryWorking", { count: model.totals.working });
   const cardsById = useMemo(() => {
     const map = new Map<string, KanbanCardModel>();
     for (const status of KANBAN_STATUSES) for (const card of model.columns[status].cards) map.set(card.id, card);
@@ -3332,12 +3336,14 @@ export function KanbanBoard(props: KanbanBoardProps) {
           (`barLead`, `barTrail`); the row's last item is the Viewer's attention island. */}
       <header ref={barRef} className="bar" data-bar="project" data-hidden-count={hiddenCount}>
         {props.barLead ? <div className="bar-slot bar-lead" data-bar-group="where">{props.barLead()}</div> : null}
-        {/* Who works is a dot and a number; the words are the tooltip's. */}
-        <span className="summary" data-bar-group="status" title={reachStatus ? undefined : t("kanban.summaryWorking", { count: model.totals.working })}>
+        {/* Who works is a dot and a number, work in the cloud a mark and a number; the words are the tooltip's. */}
+        <span className="summary" data-bar-group="status" title={reachStatus ? undefined : [workingWords, cloudWords, props.updating && t("dash.updating")].filter(Boolean).join(" · ")}>
           {reachStatus ?? (
             <>
               <span className="dot" aria-hidden="true" />
-              <span className="num" data-bar-working="" aria-label={t("kanban.summaryWorking", { count: model.totals.working })}>{model.totals.working}</span>
+              <span className="num" data-bar-working="" aria-label={workingWords}>{model.totals.working}</span>
+              {cloudWords ? <span className="bar-cloud" role="img" aria-label={cloudWords} data-bar-cloud=""><Cloud aria-hidden="true" /><span className="num">{model.totals.cloud}</span></span>
+                : <span className="bar-cloud" aria-hidden="true" data-bar-cloud-room="" />}
               {props.updating ? <span className="bar-note" data-bar-updating="" data-bar-whole="">{t("dash.updating")}</span> : null}
             </>
           )}

@@ -814,6 +814,30 @@ test("search narrows what is shown and never what is counted", () => {
   expect(result.totals.onBoard).toBe(3);
 });
 
+/* A running lane whose build stage was sent to a provider's cloud. */
+function cloudBuildingLane(id: string, taskId: string): Pipeline {
+  const lane = buildingLane(id, taskId, { startedAt: iso(NOW - 300) });
+  Object.assign(lane.runs[0]!.attempts[0]!, { executionRuntime: "cloud", cloud: { phase: "polling", taskId: "task_fixture", taskUrl: "https://example.com/task_fixture" } });
+  return lane;
+}
+
+test("the cloud total counts each card whose lane runs in the cloud once", () => {
+  const tasks = [task("a", "assigned"), task("b", "assigned"), task("c", "inbox")];
+  const local = buildingLane("local", "a", { startedAt: iso(NOW - 300) });
+  expect(model(tasks, [], { pipelines: [local] }).totals.cloud).toBe(0);
+  expect(model(tasks, [], { pipelines: [local, cloudBuildingLane("one", "b")] }).totals.cloud).toBe(1);
+  const several = [cloudBuildingLane("one", "a"), cloudBuildingLane("two", "a"), cloudBuildingLane("three", "b"), cloudBuildingLane("four", "c")];
+  expect(model(tasks, [], { pipelines: several }).totals.cloud).toBe(3);
+  // Search narrows what is shown and never this count.
+  expect(model(tasks, [], { pipelines: several, query: "absent" }).totals.cloud).toBe(3);
+});
+
+test("a card with work on this machine and in the cloud is in both totals", () => {
+  const worker = file(330, { activity: "live", proc: "running", mtime: NOW, lastTurn: { startedAt: (NOW - 60) * 1000, endedAt: null } });
+  const result = model([task("a", "assigned", [worker.path])], [worker], { pipelines: [cloudBuildingLane("mixed", "a")] });
+  expect(result.totals).toMatchObject({ working: 1, cloud: 1 });
+});
+
 test("an optimistic status puts the card in its new column before the server answers", () => {
   const tasks = [task("a", "inbox"), task("b", "inbox")];
   const result = model(tasks, [], { overrides: new Map([["a", "done"]]) });

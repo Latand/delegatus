@@ -6048,6 +6048,7 @@ export const en = {
   "kanban.noMatch": "No match here",
   "kanban.noMatchHint": "Try a shorter search.",
   "kanban.summaryWorking": { one: "{count} working", other: "{count} working" },
+  "kanban.summaryCloud": { one: "{count} card works in the cloud", other: "{count} cards work in the cloud" },
   // The Overview's bar keeps its three facts; the project board's bar says only who is working (#1801).
   "kanban.filesFailed": "Conversations could not be loaded; cards may be missing members.",
   "kanban.loading": "Loading the board…",

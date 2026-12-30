@@ -138,6 +138,46 @@ async function resumedLane(state: "completed" | "needs_decision") {
 }
 const noWrites: TaskMutationPorts = { patch: async () => { throw new Error("unexpected write"); }, read: async () => null, changed: () => {} };
 
+test("the bar names work in the cloud beside the working number, and draws nothing for it at zero", async () => {
+  const { translate } = await import("@/lib/i18n");
+  const { owner, lane } = await resumedLane("completed");
+  const bar = (host: HTMLElement) => host.querySelector<HTMLElement>('[data-bar-group="status"]')!;
+  const working = translate("en", "kanban.summaryWorking", { count: 0 });
+
+  const quiet = mount([owner], noWrites, { pipelines: [lane] });
+  expect(bar(quiet.host).querySelector("[data-bar-cloud]")).toBeNull();
+  expect(bar(quiet.host).querySelector(".lucide-cloud")).toBeNull();
+  // The room kept for the figure holds nothing and says nothing.
+  const room = bar(quiet.host).querySelector<HTMLElement>("[data-bar-cloud-room]")!;
+  expect([room.getAttribute("aria-hidden"), room.childNodes.length]).toEqual(["true", 0]);
+  expect(bar(quiet.host).getAttribute("title")).toBe(working);
+  expect(bar(quiet.host).querySelector("[data-bar-working]")!.getAttribute("aria-label")).toBe(working);
+
+  // A narrow row can give the «updating» note up, so the tooltip carries its words too.
+  const restoring = mount([owner], noWrites, { pipelines: [lane], updating: true });
+  expect(bar(restoring.host).getAttribute("title")).toBe(`${working} · ${translate("en", "dash.updating")}`);
+
+  // The same lane, its build stage now running in the provider's cloud.
+  const running = structuredClone(lane);
+  running.state = "running";
+  running.cursor = { stageId: "build", state: "running", input: null, activatedBy: null };
+  Object.assign(running.runs[0]!.attempts[0]!, { state: "running", completedAt: null, executionRuntime: "cloud",
+    cloud: { phase: "polling", taskId: "task_fixture", taskUrl: "https://example.com/task_fixture" } });
+  const busy = mount([owner], noWrites, { pipelines: [running] });
+  const cloud = translate("en", "kanban.summaryCloud", { count: 1 });
+  const figure = bar(busy.host).querySelector<HTMLElement>("[data-bar-cloud]")!;
+  expect(figure.textContent).toBe("1");
+  expect(figure.getAttribute("role")).toBe("img");
+  expect(figure.getAttribute("aria-label")).toBe(cloud);
+  expect(figure.querySelectorAll("svg.lucide-cloud")).toHaveLength(1);
+  expect(bar(busy.host).querySelector("[data-bar-cloud-room]")).toBeNull();
+  // Beside a count of cards the working number says it counts agents.
+  const agents = translate("en", "nav.agentsWorking", { count: 0 });
+  expect(bar(busy.host).getAttribute("title")).toBe(`${agents} · ${cloud}`);
+  expect(bar(busy.host).querySelector("[data-bar-working]")!.textContent).toBe("0");
+  expect(bar(busy.host).querySelector("[data-bar-working]")!.getAttribute("aria-label")).toBe(agents);
+});
+
 test.each(["completed", "needs_decision"] as const)("Timeline expands resumed work from a %s stage and keeps its completed bar", async state => {
   dom.localStorage.removeItem(timelineStorageKey("fixture"));
   try {
