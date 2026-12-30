@@ -3779,13 +3779,13 @@ esac
   expect(JSON.parse(fs.readFileSync(file + ".retirement.json", "utf8"))).toMatchObject({ id, retired: true });
 }, 20_000);
 
-test.each(["interrupted", "replaced", "stopped"] as const)("retention revisits only an unfinished retirement of the same container (%s)", async state => {
+test.each(["interrupted", "replaced", "stopped", "renamed"] as const)("retention revisits only an unfinished retirement of the same container (%s)", async state => {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "failed-retirement-"));
   mirrorSandboxes.push(sandbox);
   const id = "c".repeat(64);
   const candidate = { ...release, container: "viewer-retiring", image: "viewer:retiring", hotStateBackend: HOT_STATE_BACKEND, artifactEvidence: true };
   const observation = { id, image: candidate.image, revision: candidate.revision, managed: "1",
-    startedAt: "2026-01-01T00:00:00Z", status: state === "stopped" ? "exited" : "running" };
+    startedAt: "2026-01-01T00:00:00Z", status: state === "stopped" || state === "renamed" ? "exited" : "running" };
   const failed = await runAction({
     action: "retire", sandbox, preserveSandbox: true, input: { release: candidate },
     setupState: directory => {
@@ -3793,7 +3793,7 @@ test.each(["interrupted", "replaced", "stopped"] as const)("retention revisits o
       fs.mkdirSync(store, { recursive: true });
       const key = path.join(store, artifactKey(candidate.container));
       fs.writeFileSync(key + ".json", JSON.stringify({ containerId: id }));
-      if (state === "stopped") fs.writeFileSync(key + ".rollback-stop.json", JSON.stringify({ id, deadlineMs: Date.now(), refused: false }));
+      if (state === "stopped" || state === "renamed") fs.writeFileSync(key + ".rollback-stop.json", JSON.stringify({ id, deadlineMs: Date.now(), refused: false }));
     },
     dockerScript: `#!/bin/sh
 if [ "$1 $2" = "container inspect" ]; then echo '${JSON.stringify(observation)}'; exit 0; fi
@@ -3810,14 +3810,14 @@ exit 1
     dockerScript: `#!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_LOG"
 case "$1 $2" in
-  "container ls") echo '${actual} ${candidate.container}' ;;
+  "container ls") echo '${actual} ${state === "renamed" ? "renamed-retiring" : candidate.container}' ;;
   "container inspect")
     for last do :; done
     if [ "$last" = "viewer-backup" ]; then echo "No such container" >&2; exit 1; fi
     case "$4" in
       "{{.Id}}") echo ${actual} ;;
       "{{.Config.Image}}") echo ${candidate.image} ;;
-      *) echo '${JSON.stringify({ ...observation, id: actual })}' ;;
+      *) echo '${JSON.stringify({ ...observation, id: actual, ...(state === "renamed" ? { status: "running" } : {}) })}' ;;
     esac ;;
   "container rm"|"image rm") exit 0 ;;
   *) exit 1 ;;
@@ -3826,11 +3826,16 @@ esac
   });
   const completed = await sweep();
   expectAdapterSuccess(completed);
-  const expected = state === "replaced" ? [] : [`container rm ${state === "stopped" ? "" : "-f "}${id}`];
+  const expected = state === "replaced" || state === "renamed" ? [] : [`container rm ${state === "stopped" ? "" : "-f "}${id}`];
   expect(completed.dockerCalls.filter(line => line.startsWith("container rm"))).toEqual(expected);
   const repeated = await sweep();
   expectAdapterSuccess(repeated);
   expect(repeated.dockerCalls.filter(line => line.startsWith("container rm"))).toEqual(expected);
+  if (state === "renamed") {
+    const key = path.join(sandbox, "state", "deployments", "artifact-evidence", artifactKey(candidate.container));
+    expect(JSON.parse(fs.readFileSync(key + ".retirement.json", "utf8"))).toMatchObject({ id, retired: false });
+    expect(fs.existsSync(key + ".json")).toBeTrue();
+  }
 });
 
 test.each(["created", "replacement"] as const)("retirement cleanup uses Docker's ID after a failed start (%s)", async state => {
@@ -4102,7 +4107,28 @@ test("managed Viewer stop confirmation inherits the first adapter's deadline", a
   expect(child.stdout.toString().trim().split("\n")).toEqual(["wait 1000", "expired"]);
 });
 
-test.skipIf(process.platform !== "linux").each(["refused", "lost", "spawn-failed", "sync-failed", "missing-client"] as const)(
+test("managed Viewer stop carries an outstanding request across deployment IDs for the same activation", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "activation-stop-"));
+  mirrorSandboxes.push(dir);
+  const first = path.join(dir, artifactKey("first") + ".promote-stop.json");
+  const second = path.join(dir, artifactKey("second") + ".promote-stop.json");
+  const id = "e".repeat(64);
+  const activation = artifactKey("held-writer");
+  const calls: string[] = [];
+  const run = async (args: string[]) => {
+    calls.push(args[2]!);
+    return { code: 1, stdout: "", stderr: "unexpected EOF", timedOut: args[2] === "wait" };
+  };
+  await expect(stopManagedViewer(id, ms => ms, run, first, 5, activation)).rejects.toThrow("timed out waiting");
+  const original = JSON.parse(fs.readFileSync(first, "utf8"));
+  const deadlineMs = Date.now() - 100;
+  fs.writeFileSync(first, JSON.stringify({ ...original, deadlineMs }));
+  await expect(stopManagedViewer(id, ms => ms, run, second, 5, activation)).rejects.toThrow("timed out waiting");
+  expect(calls).toEqual(["stop", "wait"]);
+  expect(JSON.parse(fs.readFileSync(second, "utf8"))).toMatchObject({ id, deadlineMs });
+});
+
+test.skipIf(process.platform !== "linux").each(["refused", "lost", "spawn-failed", "sync-failed", "missing-client", "inner-exec"] as const)(
   "managed retirement resumes a held writer only after a definitive refusal (%s)", async fault => {
     const { retireFencedManagedViewer } = await import("../src/runtime-host/managedRetirement");
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "retirement-stop-"));
@@ -4124,6 +4150,13 @@ test.skipIf(process.platform !== "linux").each(["refused", "lost", "spawn-failed
         },
         recordBoundary: async () => {},
         stop: async selected => {
+          if (fault === "inner-exec") {
+            await stopManagedViewer(selected, limit => Math.min(limit, 200), async args => {
+              if (args[2] !== "stop") throw new Error("unexpected wait");
+              return { code: 127, stdout: "", stderr: "sh: line 1: /usr/bin/docker: No such file or directory", timedOut: false };
+            }, receipt);
+            return;
+          }
           if (fault === "missing-client") {
             // Launch the actual setsid/setpriv wrapper with no Docker binary.
             const saved = { PATH: process.env.PATH, DOCKER_HOST: process.env.DOCKER_HOST };
@@ -4156,7 +4189,7 @@ test.skipIf(process.platform !== "linux").each(["refused", "lost", "spawn-failed
         },
         stopOutstanding: () => outstanding || fs.existsSync(receipt),
       })).rejects.toThrow(fault === "spawn-failed" ? "cannot spawn Docker"
-        : fault === "missing-client" ? "failed to execute docker" : "stop did not complete");
+        : fault === "missing-client" ? "failed to execute docker" : fault === "inner-exec" ? "/usr/bin/docker" : "stop did not complete");
       for (let n = 0; !outstanding && held() && n < 100; n++) await Bun.sleep(5);
       expect(held()).toBe(outstanding);
       expect(fs.existsSync(receipt)).toBe(false);

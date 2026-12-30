@@ -12,7 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { appDirIn } from "../bin/appDir.mjs";
 import { probeHeadersFrom } from "../bin/internalService.mjs";
-import { captureProcessIdentity, processIdentityStatus, sameRecordedProcessIdentity } from "../src/lib/processIdentity";
+import { captureProcessIdentity, processIdentityStatus, sameRecordedProcessIdentity, type ProcessIdentity } from "../src/lib/processIdentity";
 import { retireFencedManagedViewer, type ManagedContainerIdentity } from "../src/runtime-host/managedRetirement";
 import { managedNativePreservationArgs } from "../src/runtime-host/managedNativePreservation";
 import { writeJsonDurably } from "../src/lib/state/durableJson";
@@ -916,6 +916,7 @@ async function retainOnly(releases: ViewerReleaseIdentity[]): Promise<void> {
   }
   const keep = releases.map(item => item.container);
   const retainedImages = new Set(releases.map((item) => item.image));
+  const pendingIds = new Map<string, string>();
   // Docker preserves the managed label across a rename. Check retained
   // identities before an obsolete-name sweep can touch either release.
   const protectedIds = new Map<string, string>();
@@ -947,6 +948,7 @@ async function retainOnly(releases: ViewerReleaseIdentity[]): Promise<void> {
       if (!/^[a-f0-9]{24}\.retirement\.json$/.test(file)) continue;
       const pending = JSON.parse(fs.readFileSync(path.join(evidence, file), "utf8"));
       const name = pending?.container;
+      if (pending?.retired === false && typeof pending.id === "string") pendingIds.set(pending.id, file);
       if (pending?.retired !== false || typeof name !== "string" || !/^[\w.-]+$/.test(name)
         || path.basename(retirementFile(name)) !== file || keep.includes(name) || containers.has(name)) continue;
       const prior = readRetirement(name);
@@ -956,6 +958,7 @@ async function retainOnly(releases: ViewerReleaseIdentity[]): Promise<void> {
   }
   for (const container of obsoleteManagedViewerContainers([...containers.keys()], keep)) {
     const id = containers.get(container)!;
+    if (pendingIds.has(id) && pendingIds.get(id) !== path.basename(retirementFile(container))) continue;
     // A health refusal may have reached its terminal write even though
     // Docker removal failed. Only resume cleanup for the original ID.
     const retirement = readRetirement(container);
@@ -2114,7 +2117,7 @@ async function preflightCandidateRollback(): Promise<ViewerReleaseIdentity> {
 // Each deployment has a unique candidate name. Promotion and rollback can
 // recover in fresh adapter processes, each with its own outgoing container.
 function readManagedStop(file: string): {
-  id: string; deadlineMs: number; refused: boolean; exitConfirmed?: true; restartAdmitted?: true; recreatedId?: string;
+  id: string; deadlineMs: number; refused: boolean; activation?: string; exitConfirmed?: true; restartAdmitted?: true; recreatedId?: string;
 } | null {
   let saved: string;
   try { saved = fs.readFileSync(file, "utf8"); }
@@ -2125,11 +2128,39 @@ function readManagedStop(file: string): {
   const prior = JSON.parse(saved);
   if (typeof prior?.id !== "string" || !/^[a-f0-9]{64}$/.test(prior.id) || typeof prior.refused !== "boolean"
     || !Number.isSafeInteger(prior.deadlineMs) || prior.deadlineMs <= 0
+    || (prior.activation !== undefined && (typeof prior.activation !== "string" || !/^[a-f0-9]{24}$/.test(prior.activation)))
     || (prior.exitConfirmed !== undefined && (prior.exitConfirmed !== true || prior.refused))
     || (prior.restartAdmitted !== undefined && (prior.restartAdmitted !== true || !prior.exitConfirmed))
     || (prior.recreatedId !== undefined && (!prior.restartAdmitted || typeof prior.recreatedId !== "string" || !/^[a-f0-9]{64}$/.test(prior.recreatedId)))) {
     throw new Error("managed Viewer stop receipt is invalid");
   }
+  return prior;
+}
+
+function stopActivation(source: ViewerReleaseIdentity, owner: ProcessIdentity): string {
+  return artifactKey(JSON.stringify([source.container, source.revision, owner.bootEpoch, owner.pid, owner.startIdentity]));
+}
+
+// A failed rollback can leave the same activation fenced under a later
+// deployment ID. The new attempt inherits the original admission and clock.
+function outstandingActivationStop(file: string, activation: string | undefined) {
+  if (!activation) return null;
+  const directory = path.dirname(file);
+  if (!fs.statSync(directory, { throwIfNoEntry: false })) return null;
+  for (const name of fs.readdirSync(directory)) {
+    if (!/^[a-f0-9]{24}\.(promote|rollback)-stop\.json$/.test(name)) continue;
+    const prior = readManagedStop(path.join(directory, name));
+    if (prior?.activation === activation && !prior.refused && !prior.restartAdmitted && !prior.exitConfirmed) return prior;
+  }
+  return null;
+}
+
+/** Called under the stop admission lock, including when resuming a fence. */
+function adoptStopReceipt(file: string, activation?: string) {
+  const own = readManagedStop(file);
+  if (own) return own;
+  const prior = outstandingActivationStop(file, activation);
+  if (prior) writeJsonDurably(file, prior);
   return prior;
 }
 
@@ -2159,6 +2190,7 @@ export async function stopManagedViewer(
   run = commandResult,
   receipt?: string,
   graceSeconds = 5,
+  activation?: string,
 ): Promise<void> {
   const started = performance.now();
   let deadlineMs = Date.now() + MANAGED_STOP_BUDGET_MS;
@@ -2167,7 +2199,7 @@ export async function stopManagedViewer(
   let timeoutMs: number | null;
   try {
     timeoutMs = !receipt ? budget() : withFileTransactionAttempt(path.join(path.dirname(receipt), "managed-stop"), "managed Viewer stop admission is busy", () => {
-      const prior = readManagedStop(receipt);
+      const prior = adoptStopReceipt(receipt, activation);
       if (prior) {
         if (prior.id !== id) throw new Error("managed Viewer stop identity changed");
         if (prior.refused) throw new Error("the managed Viewer stop was already refused");
@@ -2176,7 +2208,7 @@ export async function stopManagedViewer(
       }
       budget();
       preparing = true;
-      writeJsonDurably(receipt, { id, deadlineMs, refused: false });
+      writeJsonDurably(receipt, { id, deadlineMs, refused: false, activation });
       return budget();
     });
   } catch (error) {
@@ -2207,7 +2239,8 @@ export async function stopManagedViewer(
     // A wrapper that could not exec the next command never reached Docker.
     // A Docker error with the same exit code alone is still ambiguous.
     if (!stop.timedOut && (stop.code === 126 || stop.code === 127) && !stop.stdout
-      && /^(?:setpriv: failed to execute docker|setsid: failed to execute \/usr\/bin\/setpriv): [^\r\n]+$/.test(stop.stderr)) {
+      && (/^(?:setpriv: failed to execute (?:docker|\/bin\/sh)|(?:setsid|nsenter): failed to execute \/usr\/bin\/setpriv): [^\r\n]+$/.test(stop.stderr)
+        || /^(?:\/bin\/)?sh: (?:line )?\d+: (?:exec: )?\/usr\/bin\/docker: (?:No such file or directory|not found|Permission denied)$/.test(stop.stderr))) {
       if (receipt) removeDurableFile(receipt);
       throw new Error(stop.stderr.slice(0, 1000));
     }
@@ -2278,7 +2311,12 @@ function managedStopPath(source: ViewerReleaseIdentity): string | undefined {
 
 function priorManagedStop(source: ViewerReleaseIdentity) {
   const file = managedStopPath(source);
-  return file ? readManagedStop(file) : null;
+  if (!file) return null;
+  const prior = readManagedStop(file);
+  if (prior) return prior;
+  const authority = readHotStateAuthority(stateDir);
+  return authority?.activationOwner && authority.releaseRevision === source.revision
+    ? outstandingActivationStop(file, stopActivation(source, authority.activationOwner)) : null;
 }
 
 function stopOutstanding(source: ViewerReleaseIdentity): boolean {
@@ -2304,7 +2342,11 @@ async function retireProvisioningSource(
     return withinFence(limit, step);
   };
   const file = managedStopPath(source);
-  const prior = file && readManagedStop(file);
+  const activation = stopActivation(source, owner);
+  const prior = file && priorManagedStop(source) && withFileTransactionAttempt(
+    path.join(path.dirname(file), "managed-stop"), "managed Viewer stop admission is busy",
+    () => adoptStopReceipt(file, activation),
+  );
   if (file && prior) {
     if (prior.refused) throw new Error("the managed Viewer stop was already refused");
     // A dead owner alone cannot settle an interrupted Docker request. The
@@ -2331,7 +2373,7 @@ async function retireProvisioningSource(
       return JSON.parse(result) as ManagedContainerIdentity;
     },
     stop: async id => {
-      await stopManagedViewer(id, stopWithinFence, commandResult, file);
+      await stopManagedViewer(id, stopWithinFence, commandResult, file, 5, activation);
       stoppedId = id;
     },
     stopOutstanding: () => stopOutstanding(source),
