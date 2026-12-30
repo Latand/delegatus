@@ -12,6 +12,7 @@ import { tickPipelines, defaultPipelinePorts, type PipelinePorts } from "./engin
 import { deferredControllerCapacityLanes, pipelineControllerJobLanes, reportProvisioningPhase, retryControllerCapacityRead, takeControllerCapacityGrants, waitForPipelineControllerJob, takePipelineControllerJobChanges } from "./controllerJobs";
 import { withControllerPipelineScope } from "./controllerScope";
 import { requestPipelineTick } from "./controllerSignal";
+import { continuationPublicationUnsettled } from "./headContinuation";
 import { advanceProvisioningJob, hasSupersededProvisioningJob, provisioningDueAt, startExcludedProvisioningPass } from "./provisioningJob";
 import type { Pipeline, PipelineStageAttempt } from "./types";
 import { pipelineStopReadLanes, runControllerStopReadLane } from "./controllerStopRead";
@@ -31,10 +32,11 @@ const parkedLaneSweeps = owner.__llvParkedLaneSweeps ??= new Map();
 const PARKED_LANE_SWEEPS_MAX = 4096;
 
 /** Whether evidence that writes no row can still move a parked lane: the lock an
- * answered decision waits for, a late verdict after its recovery gave up, or an
- * allowed account that is added, logs in or regains capacity. */
+ * answered decision waits for, a late verdict after its recovery gave up, an
+ * allowed account that is added, logs in or regains capacity, or the end of a
+ * push a stopped Viewer left running, which the parked stage's retry waits for. */
 function awaitsUnwrittenEvidence(lane: Pipeline, attempt: PipelineStageAttempt | undefined): boolean {
-  if (lane.remoteAction?.state === "pending") return true;
+  if (lane.remoteAction?.state === "pending" || continuationPublicationUnsettled(lane)) return true;
   if (lane.state !== "needs_decision" || !attempt || attempt.verdict) return false;
   return attempt.verdictRecovery?.state === "exhausted"
     || ["usage_limit", "auth_required"].includes(attempt.providerWait?.condition.kind ?? "");
@@ -121,6 +123,10 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
           const parked = fresh?.state === "paused" || fresh?.state === "needs_decision";
           let due = now + (parked ? PARKED_BACKSTOP_MS : fresh?.state === "running" && fresh.cursor?.state === "pending"
             && isCpuPressureDetail(fresh.stateDetail, "stage start") ? CPU_STAGE_POLL_MS : 30_000);
+          // A launch created in this pass was outside the selected window.
+          // Its first timer still belongs to this acknowledgment.
+          const launchDue = Date.parse(attempt?.controllerWait?.retryAfter ?? "");
+          if (attempt?.state === "spawning" && launchDue > now) due = Math.min(due, launchDue);
           const provisionRetry = Date.parse(fresh?.provisioningWait?.retryAfter ?? "");
           if (provisionRetry > now) due = Math.min(due, provisionRetry);
           const jobDue = fresh ? provisioningDueAt(fresh) : undefined;

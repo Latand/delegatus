@@ -3,17 +3,17 @@
 (function () {
   "use strict";
 
-  function installScript(url, shell) {
-    return `(installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSL ${url} -o "$installer" && ${shell} "$installer" </dev/null)`;
+  function installScript(url, shell, setup = "") {
+    return `(${setup}installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSL ${url} -o "$installer" && ${shell} "$installer" </dev/null)`;
   }
 
   const promptHead = [
     "Install Delegatus on this machine and connect yourself to it.",
     "Project: https://github.com/Latand/delegatus",
     "",
-    "1. Before installing Bun on Linux, run `command -v unzip`. In Ubuntu or Debian",
-    "   on WSL, if it is missing, ask me to run `sudo apt-get install -y unzip` and",
-    "   enter my password, or use `wsl -d <distro> -u root -- apt-get install -y unzip`",
+    "1. Check for Git and curl, plus unzip on Linux. On Ubuntu or Debian,",
+    "   if needed, ask me to run `sudo apt-get install -y git curl unzip` and",
+    "   enter my password, or on WSL use `wsl -d <distro> -u root -- apt-get install -y git curl unzip`",
     "   from PowerShell with my approval. Substitute the actual distribution name.",
     "   Set the paths for this and every subsequent shell: `export BUN_INSTALL=\"$HOME/.bun\"`",
     "   `export PATH=\"$HOME/.bun/bin:$HOME/.local/bin:$PATH\"`",
@@ -32,7 +32,7 @@
       "2. Run `codex --version`. On macOS, if it is missing, check the executable",
       "   at /Applications/Codex.app/Contents/Resources/codex or the same path under ~/Applications.",
       "   If found, add that Resources directory to PATH for this session and verify `codex --version`.",
-      `   Otherwise install the native CLI: \`${installScript("https://chatgpt.com/codex/install.sh", "sh")}\``,
+      `   Otherwise install the native CLI: \`${installScript("https://chatgpt.com/codex/install.sh", "sh", "export CODEX_RELEASE=0.180.0 && ")}\``,
       "   Verify `codex --version` again. If it still fails, stop and show the error.",
     ],
   };
@@ -130,8 +130,9 @@
       "board.title": "See what’s holding up work",
       "board.text": "The Board shows what agents are working on and why a task is waiting. You can check progress without asking for a report.",
       "board.alt": "Project Board with four active tasks. Two others wait for finance to confirm a rounding rule and for merchants to switch versions.",
+      "install.requires": "Requires Git and Bun 1.4+. On Ubuntu or Debian, first install git, curl and unzip.",
       "start.title": "Start with one real bug",
-      "start.text": "Launch Delegatus locally in two commands. Hand the Orchestrator a reproducible bug in your project and ask for a tested fix.",
+      "start.text": "Hand the Orchestrator a reproducible bug in your project and ask for a tested fix.",
       /* The page below it, as before. */
       "demo.fullscreen": "Full screen",
       "demo.exitFullscreen": "Exit full screen",
@@ -178,7 +179,7 @@
       "use.title": "Know what each task spent.",
       "use.c1": "Once agents work on a task, its card shows the tokens they used, Claude and Codex counted apart.",
       "use.c2": "Open a mark or the One task view to see what that would cost at API prices.",
-      "use.c3": "On a computer, the account in use draws its week and its 5 hours against an even pace.",
+      "use.c3": "Open any Claude or Codex account to see its week and its 5 hours against an even pace, on a computer or a phone.",
       "use.views": "Limits",
       "use.tab1": "On the cards",
       "use.tab2": "One task",
@@ -195,8 +196,8 @@
       "install.more": "Read the whole prompt",
       "install.less": "Show less",
       "legacy.open": "I still use a terminal",
-      "legacy.title": "Legacy install",
-      "legacy.needs": "Needs Bun 1.4+:",
+      "legacy.title": "Run in a terminal",
+      "legacy.needs": "Install Bun 1.4+ and reopen the terminal:",
       "legacy.copy": "Copy the command",
       "legacy.copied": "Copied",
       "legacy.tease": "Hehe. Typing commands yourself? How vintage.",
@@ -210,6 +211,10 @@
       "reach.c1": "Your board on your phone, inside your tailnet.",
       "foot.line": "Free and open source. Runs on your machine with your own Claude Code or Codex.",
       "foot.version": "version",
+      "news.title": "New in 2.9.0",
+      "news.c1": "Claude and Codex conversations read the same way, and an agent can answer with a chart, a diagram or a sortable table.",
+      "news.c2": "The weekly limit chart marks each five-hour window and shows when the week would run out at your current pace.",
+      "news.c3": "Codex CLI 0.180.0 is supported, and the model list has Claude Opus 5.6 and Sonnet 5.6.",
       "compat": "Compatibility",
       "compat.osL": "Runs on",
       "compat.os": "macOS · Linux · Windows through WSL 2",
@@ -287,7 +292,8 @@
       "board.text": "Перевіряйте перебіг роботи, не чекаючи на звіт. На картках Дошки видно, над чим працюють агенти й що затримує інші задачі.",
       "board.alt": "На Дошці чотири активні задачі. Ще дві чекають, поки фінансисти підтвердять правило округлення, а мерчанти перейдуть на нову версію.",
       "start.title": "Перевірте на реальній помилці",
-      "start.text": "Запустіть Delegatus локально двома командами. Дайте Оркестратору помилку з кроками відтворення й попросіть виправлення з тестом.",
+      "install.requires": "Потрібні Git і Bun 1.4+. В Ubuntu або Debian спочатку встановіть git, curl та unzip.",
+      "start.text": "Дайте Оркестратору помилку з кроками відтворення й попросіть виправлення з тестом.",
       /* Сторінка під нею, як і раніше. */
       "demo.fullscreen": "На весь екран",
       "demo.exitFullscreen": "Вийти з повного екрана",
@@ -334,7 +340,7 @@
       "use.title": "Знайте, скільки витратила кожна задача.",
       "use.c1": "Щойно агенти попрацюють над задачею, її картка показує витрачені токени, Claude і Codex окремо.",
       "use.c2": "Відкрийте позначку або вкладку «Одна задача» — побачите, скільки це коштувало б за цінами API.",
-      "use.c3": "На комп’ютері видно, як акаунт у роботі витрачає тиждень і 5 годин проти рівного темпу.",
+      "use.c3": "Відкрийте будь-який акаунт Claude чи Codex: його тиждень і 5 годин видно проти рівного темпу, на комп’ютері й на телефоні.",
       "use.views": "Ліміти",
       "use.tab1": "На картках",
       "use.tab2": "Одна задача",
@@ -351,8 +357,8 @@
       "install.more": "Прочитати весь промпт",
       "install.less": "Згорнути",
       "legacy.open": "Я ще користуюсь терміналом",
-      "legacy.title": "Застаріле встановлення",
-      "legacy.needs": "Потрібен Bun 1.4+:",
+      "legacy.title": "Запуск у терміналі",
+      "legacy.needs": "Встановіть Bun 1.4+ і відкрийте термінал заново:",
       "legacy.copy": "Копіювати команду",
       "legacy.copied": "Скопійовано",
       "legacy.tease": "Хі-хі. Самі набираєте команди? Як вінтажно.",
@@ -366,6 +372,10 @@
       "reach.c1": "Ваша дошка на телефоні, у вашій мережі Tailscale.",
       "foot.line": "Безкоштовний, з відкритим кодом. Працює на вашій машині з вашим Claude Code або Codex.",
       "foot.version": "версія",
+      "news.title": "Що нового у 2.9.0",
+      "news.c1": "Розмови Claude і Codex читаються однаково, а агент може відповісти графіком, діаграмою чи таблицею із сортуванням.",
+      "news.c2": "Графік тижневого ліміту позначає кожне п’ятигодинне вікно й показує, коли ліміт скінчиться за нинішнього темпу.",
+      "news.c3": "Підтримується Codex CLI 0.180.0, а у списку моделей є Claude Opus 5.6 і Sonnet 5.6.",
       "compat": "Сумісність",
       "compat.osL": "Працює на",
       "compat.os": "macOS · Linux · Windows через WSL 2",

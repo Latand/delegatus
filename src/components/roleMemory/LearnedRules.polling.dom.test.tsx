@@ -5,7 +5,8 @@ import { Window } from "happy-dom";
 import { installActEnv } from "@/test-helpers/actEnv";
 import { setLocale, translate, type MessageKey } from "@/lib/i18n";
 import type { RoleMemoryProjectView, RuleView, ScopeView } from "@/lib/memory/roleTypes";
-import { LearnedRulesRow, LearnedRulesWindowHost, RulesWindow } from "./LearnedRules";
+import { RulesWindow } from "./LearnedRules";
+import { LearnedRulesRow, LearnedRulesWindowHost } from "./rulesEntry";
 import { pressedView, rolePanelAnswer } from "./rolePanel.fixture";
 
 /* How the window reads: bounded pages, one at a time per project, over a
@@ -329,4 +330,27 @@ test("the time of the next curator pass gives way to a level the reader opens", 
   expect(screen.ids()).toEqual(["r_kept"]);
   await screen.open()[0]!.answer(); await screen.settle();
   expect(screen.$("[role=alert]")).toBeNull();
+}));
+
+for (const fault of ["answers 503", "hangs"] as const) test(`a next-pass read that ${fault} leaves the rules drawn and only its own line missing`, () => withServer(rules(`schedule-${fault}`), async (screen) => {
+  screen.server.hold = read => fault === "hangs" && read.panel === "schedule";
+  screen.server.refuse = read => read.panel === "schedule";
+  const said = () => [...document.querySelectorAll("[data-rules-read-failed]")].map(line => line.firstElementChild!.textContent);
+  await screen.show(open(`schedule-${fault}`));
+  expect(screen.ids()).toEqual(["b2", "b1", "b0"]);
+  expect(screen.text("[data-curation-history] summary")).toContain(en("roleMemory.nextRun", { at: "…" }));
+  /* The rules stay usable while it hangs. */
+  await screen.press(levelRow(`project:schedule-${fault}`));
+  expect(screen.ids()).toEqual(["r_kept"]);
+  if (fault === "hangs") {
+    expect(said()).toEqual([]);
+    await screen.expire();
+  }
+  expect(said()).toEqual([en("roleMemory.failed.schedule")]);
+  expect(screen.ids()).toEqual(["r_kept"]);
+  /* The next poll asks again, and the line appears. */
+  screen.server.hold = () => false; screen.server.refuse = () => false;
+  await screen.poll();
+  expect(said()).toEqual([]);
+  expect(screen.text("[data-curation-history] summary")).not.toContain("…");
 }));

@@ -151,7 +151,7 @@ export function admitTranscriptConversation(
        root card. */
     parentArtifactPath: entry.parent,
     observedAt,
-  }]);
+  }], { snapshot: false });
   const conversation = registry.conversationForPath(entry.path);
   if (!conversation) return { ok: false, reason: "the viewer could not record an identity for this conversation" };
   return { ok: true, conversationId: conversation.id };

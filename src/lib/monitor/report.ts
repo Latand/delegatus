@@ -344,6 +344,8 @@ export function seatTickWakeMessage(input: {
   operatorInstructions?: string | null;
   instructionLines?: SeatTickInstructionLine[];
   instructionReview?: string;
+  /** The operator's orders; like the instructions, never cut. */
+  orders?: readonly string[];
   taskPage?: import("./types").SeatTickTaskPage;
   lanePage?: import("./types").SeatTickLanePage;
   formPage?: import("./types").SeatTickFormPage;
@@ -362,7 +364,7 @@ export function seatTickWakeMessage(input: {
   machine?: string;
 }, reservedAgendaItem?: SeatTickItem): string {
   const added = [...(input.taskPage?.lines.length ? ["", ...input.taskPage.lines] : []), ...(input.lanePage?.lines.length ? ["", ...input.lanePage.lines] : []), ...(input.formPage?.lines.length ? ["", ...input.formPage.lines] : [])];
-  const extra = (added.length ? redactMonitorText(added.join("\n")).length + 1 : 0) + (input.instructionReview ? input.instructionReview.length + 2 : 0);
+  const extra = (added.length ? redactMonitorText(added.join("\n")).length + 1 : 0) + (input.instructionReview ? input.instructionReview.length + 2 : 0) + (input.orders?.length ? redactMonitorText(input.orders.join("\n")).length + 2 : 0);
   const lines = input.seatOwnedLanes?.length ? [
     `Seat tick — ${input.project}; ${input.reasons.map(reason => reason.kind).join(", ")}.`,
   ] : [
@@ -442,7 +444,7 @@ export function seatTickWakeMessage(input: {
       compactRules ? turboMandate(input.turbo, input.now ?? Date.now(), input.turboUnchanged, undefined, true) : turbo,
       (compactRoster && input.snapshotAt ? ["", `Snapshot at ${input.snapshotAt}. Re-read if delayed.`] : snapshotSection(input.snapshotAt, !!input.workers)),
       (input.reportLines && input.reportLines.length > 0 ? ["", compactLedger ? "Reports:" : "Bridge reports:", ...input.reportLines.map((line) => `- ${line}`)] : []),
-      seatTickInstructionSections({ reason: input.operatorInstructions ?? null, instructionLines: input.instructionLines, instructionReview: input.instructionReview }),
+      seatTickInstructionSections({ reason: input.operatorInstructions ?? null, instructionLines: input.instructionLines, instructionReview: input.instructionReview, orders: input.orders }),
       (compactRoster && input.monitorPrompt
       ? ["", autonomyNote || input.monitorPromptUnchanged
         ? "Standing monitor note: seat_tick_settings verbose:true."
@@ -496,6 +498,30 @@ export function seatTickWakeMessage(input: {
   return boundedSeatTickMessage(lines, reserved, extra, messages);
 }
 
+function routineCleaner(signal: SeatTickSignalInput): boolean {
+  return signal.actionable === false && signal.id.startsWith("disk-cleaner:");
+}
+
+/** One bounded line on an ordinary wake or a daily proposal. Later reports
+ * stay in the queue until a subsequent delivery. */
+export function routineCleanerBatch(signals: readonly SeatTickSignalInput[], catchUp = false) {
+  const reports: SeatTickSignalInput[] = [];
+  for (const signal of signals) {
+    if (routineCleaner(signal)) reports.push(signal);
+    if (reports.length === 100) break;
+  }
+  if (!reports.length) return null;
+  const { id, label } = !catchUp && reports.length === 1 ? reports[0]! : {
+    id: "disk-cleaner:summary",
+    label: `Прибирання диска без помилок. Проходів із видаленнями: ${reports.length}. Звіти: disk-cleaner/reports.json.`,
+  };
+  return { reports, item: { kind: "signal" as const, id, label } };
+}
+
+function cleanerSummary(item: SeatTickItem): boolean {
+  return item.kind === "signal" && item.id === "disk-cleaner:summary";
+}
+
 /** A retry must make agenda progress even while a large report ledger stays
  * unpaid. Bind a complete, explicitly marked summary to the same item; its
  * source retains the full details and the landing earns its ordinary credit. */
@@ -536,6 +562,9 @@ export function seatTickWakePayload(input: Parameters<typeof seatTickWakeMessage
     }
     if (Buffer.byteLength(fullText, "utf8") <= MAX_STRUCTURED_TEXT_BYTES - 2_000) return { text: fullText, items: fullItems };
     const compact = (limit: number): SeatTickItem[] => input.items.map(item => {
+      // A batch identity alone carries neither its count nor its archive.
+      // Keep that short line whole, including on paginated manifests.
+      if (cleanerSummary(item)) return item;
       const raw = item.label.replace(/\s+/g, " ").trim();
       const withoutTime = item.occurredAt && raw.startsWith(`${item.occurredAt}: `)
         ? raw.slice(item.occurredAt.length + 2) : raw;
@@ -556,7 +585,7 @@ export function seatTickWakePayload(input: Parameters<typeof seatTickWakeMessage
     const timeBase = validTimes.length ? Math.min(...validTimes) : null;
     const timeBaseText = timeBase === null ? undefined : new Date(timeBase).toISOString();
     const items = dated.map(({ item, time }) => ({ ...item,
-      manifestLine: `- ${item.kind[0]} ${item.id} ${timeBase !== null && Number.isFinite(time) ? `+${time - timeBase}ms` : "time-unavailable"}` }));
+      manifestLine: cleanerSummary(item) ? seatTickBullet(item) : `- ${item.kind[0]} ${item.id} ${timeBase !== null && Number.isFinite(time) ? `+${time - timeBase}ms` : "time-unavailable"}` }));
     const text = seatTickWakeMessage({ ...input, items, compactCatchUpManifest: true, compactCatchUpTimeBase: timeBaseText });
     if (Buffer.byteLength(text, "utf8") <= MAX_STRUCTURED_TEXT_BYTES) return { text, items };
     // Reserve space for the actual envelope and final-page instructions. A
@@ -594,7 +623,7 @@ export function seatTickWakePayload(input: Parameters<typeof seatTickWakeMessage
     }
   }
   const first = input.items[0];
-  if (!first || first.kind === "agenda" || (input.monitorPrompt && !input.monitorPromptUnchanged && !input.seatOwnedLanes?.length)
+  if (!first || cleanerSummary(first) || first.kind === "agenda" || (input.monitorPrompt && !input.monitorPromptUnchanged && !input.seatOwnedLanes?.length)
     || `\n${text}\n`.includes(`\n${redactMonitorText(seatTickBullet(first))}\n`)) return { text, items: input.items };
   // Fit against the real redacted renderer, including headings, all owed
   // keys, instructions and the mandate's contract. Later items remain owed.
@@ -631,6 +660,8 @@ export function seatTickProposalMessage(input: {
   operatorInstructions?: string | null;
   instructionLines?: SeatTickInstructionLine[];
   instructionReview?: string;
+  /** The operator's orders; like the instructions, never cut. */
+  orders?: readonly string[];
   formPage?: import("./types").SeatTickFormPage;
   /** The project's own monitor prompt (#1280), or nothing. The proposal slot is
       a scheduler-fired wake like any other, so a note about what this project's
@@ -645,7 +676,7 @@ export function seatTickProposalMessage(input: {
   mandateCarriesContract?: boolean;
 }): string {
   const added = input.formPage?.lines.length ? ["", ...input.formPage.lines] : [];
-  const extra = (added.length ? redactMonitorText(added.join("\n")).length + 1 : 0) + (input.instructionReview ? input.instructionReview.length + 2 : 0);
+  const extra = (added.length ? redactMonitorText(added.join("\n")).length + 1 : 0) + (input.instructionReview ? input.instructionReview.length + 2 : 0) + (input.orders?.length ? redactMonitorText(input.orders.join("\n")).length + 2 : 0);
   const lines = [
     `Seat tick — ${input.project}. No lane is open and no board task is waiting, and the proposal slot is due.`,
     "",
@@ -654,8 +685,11 @@ export function seatTickProposalMessage(input: {
       ? input.issues.map((issue) => `- #${issue.number}${proposalObservation(issue, input.snapshotAt)} ${issue.title}${issue.labels.length > 0 ? ` [${issue.labels.join(", ")}]` : ""}`)
       : ["- (none readable; rank from the board and the signals below)"]),
   ];
-  if (input.signals.length > 0) {
-    lines.push("", "Signals:", ...input.signals.map((signal) => `- ${signal.label}`));
+  const signals = input.signals.filter(signal => !routineCleaner(signal));
+  const batch = routineCleanerBatch(input.signals);
+  if (signals.length || batch) {
+    lines.push("", "Signals:", ...signals.map(signal => `- ${signal.label}`));
+    if (batch) lines.push(seatTickBullet(batch.item));
   }
   /* The issue list is the half that grows with the repository; everything from
      the instructions down is fixed-size and load-bearing — the ref line is what
@@ -670,7 +704,7 @@ export function seatTickProposalMessage(input: {
     "Rank by what actually matters now: what is blocking, what is cheap and finishes something, what has been waiting longest.",
     `Put this exact line at the foot of the card so the next tick recognizes it: ${MONITOR_REF_PREFIX} ${seatTickProposalRef(input.slot)}`,
     "Open no GitHub issue and start no pipeline from this — the operator moves a card to assigned when they want it, and the next tick starts it.",
-    ...seatTickInstructionSections({ reason: input.operatorInstructions ?? null, instructionLines: input.instructionLines, instructionReview: input.instructionReview }),
+    ...seatTickInstructionSections({ reason: input.operatorInstructions ?? null, instructionLines: input.instructionLines, instructionReview: input.instructionReview, orders: input.orders }),
     ...seatTickPromptSection(input.monitorPrompt, input.monitorPromptUnchanged === true, SEAT_TICK_PROMPT_PREVIEW_LIMIT, !!input.workers),
     ...workerSection(input.workers),
     ...seatTickContractLines(input.mandateCarriesContract === true),

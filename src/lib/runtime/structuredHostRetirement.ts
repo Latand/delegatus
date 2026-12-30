@@ -5,7 +5,8 @@ import { entryRevision, readAgentProjection, subjectId } from "@/lib/agentState/
 import { fileSignature, NATIVE_SIZE_REFUSALS } from "@/lib/agentState/transcript";
 import { servingAgentStateService } from "@/lib/agentState/service";
 import { agentScopeCommand, differentKernelBoot, recordedAgentScope, recordedScopeProcess, sameAgentScope, stopAgentScope, type AgentScopeIdentity } from "./agentScope";
-import { agentScopeTaskCount, classifyAgentScopes, scanAgentScopes, type AgentScopeLeftover, type AgentScopeObservation } from "./agentScopeLeftovers";
+import { agentScopeTaskCount, classifyAgentScopes, describeAgentScope, forgetReleasedAgentScope, releasedAgentScopes, scanAgentScopes, type AgentScopeLeftover, type AgentScopeObservation, type RecordedAgentScope, type ReleasedAgentScope } from "./agentScopeLeftovers";
+import { agentScopeProcesses } from "./backgroundCommandSpare";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
@@ -97,9 +98,8 @@ import type { PipelineRetirementReason } from "@/lib/pipelines/hostRetirement";
  *   {@link startStructuredHostRetirement}.
  */
 
-/** Conservative default: well past the 2 h the resources dialog offers by
-    hand, well inside the 16–25 h the manual sweeps found hosts sitting at. */
 const DEFAULT_RETIREMENT_IDLE_HOURS = AGENT_STATE_POLICY.idleMs / 3_600_000;
+export const DEFAULT_ORPHAN_RETIREMENT_IDLE_HOURS = 2;
 /** How long a host may take to honour SIGTERM before its tree is force-killed.
     An unattended sweep can afford to wait far longer than the interactive kill
     does, so a host that is flushing its ledger gets to finish. */
@@ -621,7 +621,7 @@ function unflushedEvents(subject: StructuredHostRetirementSubject): StructuredHo
   };
 }
 
-type RetirementVerdictOptions = { now: number; idleMs: number; preservePipelineWaiver?: boolean };
+type RetirementVerdictOptions = { now: number; idleMs: number; orphanIdleMs?: number; preservePipelineWaiver?: boolean };
 
 function qualifiesForPipelineWaiver(standing: StructuredHostRetirementSubject["pipelineStanding"]): boolean {
   return standing?.determined === true && standing.value !== null && standing.value !== "held";
@@ -751,7 +751,8 @@ const CLAUSE_CHECKS: Record<
          that protects work in flight still had to pass to get here. */
       if (seatWasRevoked(subject)) return null;
       const idleMs = options.now - stat.mtimeMs;
-      return idleMs < options.idleMs
+      const threshold = subject.deadOwner ? options.orphanIdleMs ?? options.idleMs : options.idleMs;
+      return idleMs < threshold
         ? `the transcript was written ${Math.max(0, Math.round(idleMs / 1_000))}s ago`
         : null;
     });
@@ -984,6 +985,12 @@ export interface StructuredHostRetirementDependencies {
   stopScope?: typeof stopAgentScope;
   /** Tasks the scope holds, for the report; the kernel's pids.current by default. */
   scopeTasks?: (scope: AgentScopeIdentity) => number | null;
+  /** Pids a kept scope holds, named in its refusal; the scope's cgroup by
+      default. A caller with its own `snapshot` and no reader names none. */
+  scopeProcesses?: (scope: AgentScopeIdentity) => Promise<number[]>;
+  /** The registry file whose released scopes this sweep accounts for; the
+      serving registry's by default, none with an injected `snapshot`. */
+  releasedScopesOf?: string;
   /** Agent scopes the kernel shows now; production scans the agent slices.
       A caller that supplies its own `snapshot` and none of these scans nothing. */
   agentScopes?: () => readonly AgentScopeObservation[];
@@ -1001,6 +1008,7 @@ export interface StructuredHostRetirementDependencies {
   record?: (report: StructuredHostRetirementReport) => void;
   now?: () => number;
   idleMs?: number;
+  orphanIdleMs?: number;
   graceMs?: number;
   batch?: number;
 }
@@ -1009,13 +1017,14 @@ export interface StructuredHostRetirementDependencies {
     turned it off with `LLV_HOST_RETIREMENT_IDLE_HOURS=0`. */
 export function structuredHostRetirementIdleMs(
   env: Readonly<Record<string, string | undefined>> = process.env,
+  defaultHours = DEFAULT_RETIREMENT_IDLE_HOURS,
 ): number | null {
   const raw = env.LLV_HOST_RETIREMENT_IDLE_HOURS;
-  if (raw === undefined || raw.trim() === "") return DEFAULT_RETIREMENT_IDLE_HOURS * 3_600_000;
+  if (raw === undefined || raw.trim() === "") return defaultHours * 3_600_000;
   const hours = Number(raw);
   if (!Number.isFinite(hours) || hours < 0) {
-    console.warn(`[host retirement] LLV_HOST_RETIREMENT_IDLE_HOURS is not a duration; using ${DEFAULT_RETIREMENT_IDLE_HOURS}h`);
-    return DEFAULT_RETIREMENT_IDLE_HOURS * 3_600_000;
+    console.warn(`[host retirement] LLV_HOST_RETIREMENT_IDLE_HOURS is not a duration; using ${defaultHours}h`);
+    return defaultHours * 3_600_000;
   }
   return hours === 0 ? null : hours * 3_600_000;
 }
@@ -1731,6 +1740,9 @@ export async function runStructuredHostRetirementSweep(
   const idleMs = dependencies.idleMs
     ?? structuredHostRetirementIdleMs()
     ?? DEFAULT_RETIREMENT_IDLE_HOURS * 3_600_000;
+  const orphanIdleMs = dependencies.orphanIdleMs ?? dependencies.idleMs
+    ?? structuredHostRetirementIdleMs(process.env, DEFAULT_ORPHAN_RETIREMENT_IDLE_HOURS)
+    ?? DEFAULT_ORPHAN_RETIREMENT_IDLE_HOURS * 3_600_000;
   const graceMs = dependencies.graceMs ?? structuredHostRetirementGraceMs();
   const batch = dependencies.batch ?? structuredHostRetirementBatch(graceMs);
   const snapshot = dependencies.snapshot ?? (() => agentRegistry().readOnlySnapshot());
@@ -1859,13 +1871,13 @@ export async function runStructuredHostRetirementSweep(
         subject.nativeTurnSettled = originalSubject.nativeTurnSettled;
         for (const clause of STRUCTURED_HOST_RETIREMENT_CLAUSES) {
           if (clause === "process-identity" || clause === "turn-settled" || clause === "host-idle-or-dead") continue;
-          const answer = CLAUSE_CHECKS[clause](subject, { now: now(), idleMs, preservePipelineWaiver });
+          const answer = CLAUSE_CHECKS[clause](subject, { now: now(), idleMs, orphanIdleMs, preservePipelineWaiver });
           if (!answer.determined || answer.value !== null) return denied(`verdict ${clause}: ${answer.determined ? answer.value : answer.why}`, clause);
         }
         return null;
       }
       const verdict = structuredHostRetirementVerdict(retirementSubject(entry, inputs, readers,
-        observed), { now: now(), idleMs, preservePipelineWaiver });
+        observed), { now: now(), idleMs, orphanIdleMs, preservePipelineWaiver });
       if (!verdict.retire) return denied(`verdict ${verdict.clause}: ${verdict.reason}`);
       return null;
     };
@@ -1899,6 +1911,7 @@ export async function runStructuredHostRetirementSweep(
       ...(preservePipelineWaiver ? { authorizeAsync: async () => { await refreshPipelineEvidence(); return null; } } : {}),
       stopOrigin: { path: "idle-retirement-sweep", operationId: `${startedAtMs}:${ref.sessionId}` },
       orphanAlarmRegistry: agentRegistry(),
+      keepReleasedScopes: true,
       graceMs,
       deadlineMs: graceMs + TERMINATION_DEADLINE_MARGIN_MS,
       persistCapturedTree: preservePipelineWaiver ? async identities => {
@@ -1938,6 +1951,8 @@ export async function runStructuredHostRetirementSweep(
   const scopeLoadState = dependencies.scopeLoadState
     ?? ((scope: AgentScopeIdentity) => agentScopeCommand(["show", "--value", "-p", "LoadState", scope.unit]));
   const stopScope = dependencies.stopScope ?? (dependencies.snapshot ? null : stopAgentScope);
+  const scopeProcesses = dependencies.scopeProcesses ?? (dependencies.snapshot ? null : agentScopeProcesses);
+  const scopeTasks = dependencies.scopeTasks ?? ((scope: AgentScopeIdentity) => agentScopeTaskCount(scope.unit));
   const leftoverScopesStopped: StructuredHostRetirementLeftoverStop[] = [];
   /* The engine has exited, yet its scope is still loaded: processes the agent
      started outlived it (a detached shell loop left 2,515 spinning children
@@ -1949,8 +1964,9 @@ export async function runStructuredHostRetirementSweep(
      else keeps the scope and reports why. */
   const stopLeftoverScope = async (observed: RegistryFile["entries"][string], scope: AgentScopeIdentity,
     expected: ProcessIdentity): Promise<GoneHostReconciliation | null> => {
-    const kept = (reason: string): GoneHostReconciliation =>
-      ({ status: "failed", reason: `agent scope is still loaded; its leftover processes were kept: ${reason}` });
+    const kept = async (reason: string): Promise<GoneHostReconciliation> =>
+      ({ status: "failed", reason: `agent scope is still loaded; its leftover processes were kept: ${reason}${
+        scopeProcesses ? `; ${await describeAgentScope(scope, scopeProcesses)}` : ""}` });
     if (!stopScope) return { status: "failed", reason: "agent scope is still loaded or its boot identity differs" };
     const key = sessionKeyId(observed.key);
     const custody = (): string | null => {
@@ -1974,11 +1990,11 @@ export async function runStructuredHostRetirementSweep(
       // Proven above for the gone path: the recorded root exited on this boot,
       // which a runtime release also records as an unhosted status.
       if (clause === "process-identity" || clause === "host-idle-or-dead") continue;
-      const answer = CLAUSE_CHECKS[clause](subject, { now: now(), idleMs });
+      const answer = CLAUSE_CHECKS[clause](subject, { now: now(), idleMs, orphanIdleMs });
       if (!answer.determined) return kept(`verdict ${clause}: ${answer.why}`);
       if (answer.value !== null) return kept(`verdict ${clause}: ${answer.value}`);
     }
-    const tasks = dependencies.scopeTasks ? dependencies.scopeTasks(scope) : agentScopeTaskCount(scope.unit);
+    const tasks = scopeTasks(scope);
     try {
       await stopScope(scope, { authorize: () => {
         const changed = custody();
@@ -1989,6 +2005,58 @@ export async function runStructuredHostRetirementSweep(
     }
     leftoverScopesStopped.push({ key, conversationId: subject.conversationId, unit: scope.unit, tasks });
     return null;
+  };
+  /* A resume left these scopes behind so it could proceed beside the work
+     still running there. Their processes stay while the conversation is in use:
+     its newest generation must hold no engine, claim or action, and every
+     retirement clause that speaks for the conversation must pass. Clauses about
+     a host's own turn and event cursor have no host left to ask about. */
+  const releasedScopeHeld = (record: ReleasedAgentScope): boolean => {
+    if (publicationState() !== "ready") return true;
+    const file = snapshot();
+    if (sameAgentScope(recordedAgentScope(file.entries[record.key]?.structuredHost), record.scope)) return true;
+    const conversation = registryConversationsForEntryKey(file, record.key).at(-1);
+    const newest = conversation?.generations.at(-1)?.id;
+    if (!conversation || !newest) return true;
+    const key = `${conversation.engine}:${newest}`;
+    const entry = file.entries[key];
+    if (!entry || entry.status !== "dead" && entry.status !== "unhosted" || entry.claimOwner !== null || entry.pendingAction !== null
+      || recordedScopeProcess(entry.structuredHost) && processStatus(recordedScopeProcess(entry.structuredHost)!) !== "dead"
+      || (entry.structuredTerminationSurvivors?.length ?? 0) > 0) return true;
+    const inputs = retirementInputs({ ...sources, snapshot: () => file }, now(), [key]);
+    const subject = retirementSubject({ ...entry, structuredHost: { kind: "claude-broker", endpoint: "stdio:released", eventCursor: 0,
+      protocolVersion: null, writerClaimEpoch: entry.claimEpoch, activeTurnRef: null, pendingAttention: [], activeFlags: [],
+      process: record.root } }, inputs, readers);
+    return (["seat-free", "handoff-queue-drained", "no-open-operation", "no-realtime-binding", "resumable", "transcript-idle"] as const)
+      .some(clause => {
+        const answer = CLAUSE_CHECKS[clause](subject, { now: now(), idleMs, orphanIdleMs });
+        return !answer.determined || answer.value !== null;
+      });
+  };
+  /** Released scopes that still hold processes after this sweep, as census rows. */
+  const settleReleasedScopes = async (registryFile: string): Promise<RecordedAgentScope[]> => {
+    const remaining: RecordedAgentScope[] = [];
+    for (const record of await releasedAgentScopes(registryFile)) {
+      const { key, scope, root } = record;
+      try {
+        const boot = readers.bootEpoch();
+        const collected = boot.determined && scope.bootEpoch !== null && (differentKernelBoot(scope.bootEpoch, boot.value)
+          || scope.bootEpoch === boot.value && await scopeLoadState(scope) === "not-found");
+        if (!collected) {
+          if (!stopScope || releasedScopeHeld(record)) { remaining.push({ key, unit: scope.unit, root }); continue; }
+          const tasks = scopeTasks(scope);
+          await stopScope(scope, { authorize: () => {
+            if (releasedScopeHeld(record)) throw new Error("the conversation is in use again");
+          } });
+          leftoverScopesStopped.push({ key, conversationId: registryConversationsForEntryKey(snapshot(), key).at(-1)?.id ?? null, unit: scope.unit, tasks });
+        }
+        await forgetReleasedAgentScope(registryFile, scope.unit);
+      } catch (error) {
+        remaining.push({ key, unit: scope.unit, root });
+        console.error(`[host retirement] released scope ${scope.unit} of ${key} kept: ${safeReason(error)}`);
+      }
+    }
+    return remaining;
   };
   const reconcileGone = dependencies.reconcileGone ?? (async (observed: RegistryFile["entries"][string]): Promise<GoneHostReconciliation> => {
     const registry = agentRegistry();
@@ -2130,7 +2198,7 @@ export async function runStructuredHostRetirementSweep(
       refuse(report, subject, { retire: false, clause: "process-identity", reason: alive.why, undetermined: true }, false);
       continue;
     }
-    const verdict = structuredHostRetirementVerdict(subject, { now: startedAtMs, idleMs });
+    const verdict = structuredHostRetirementVerdict(subject, { now: startedAtMs, idleMs, orphanIdleMs });
     if (!verdict.retire) {
       refuse(report, subject, verdict, false, identity === "alive");
       continue;
@@ -2244,7 +2312,7 @@ export async function runStructuredHostRetirementSweep(
     }
     const checkedAt = now();
     const plannedWithWaiver = needsPipelineWaiver(planning, startedAtMs, idleMs);
-    const verdict = structuredHostRetirementVerdict(subject, { now: checkedAt, idleMs,
+    const verdict = structuredHostRetirementVerdict(subject, { now: checkedAt, idleMs, orphanIdleMs,
       preservePipelineWaiver: plannedWithWaiver });
     if (!verdict.retire) {
       refuse(report, subject, verdict, true, processStatus(subject.process) === "alive");
@@ -2407,18 +2475,24 @@ export async function runStructuredHostRetirementSweep(
       return [];
     });
   }
+  const releasedScopesOf = dependencies.releasedScopesOf ?? (dependencies.snapshot ? null : agentRegistry().filename);
+  let released: RecordedAgentScope[] = [];
+  if (releasedScopesOf && publicationState() === "ready") {
+    try { released = await settleReleasedScopes(releasedScopesOf); }
+    catch (error) { console.error("[host retirement] released scopes deferred", safeReason(error)); }
+  }
   if (leftoverScopesStopped.length > 0) report.scopesStopped = leftoverScopesStopped;
   // The census runs after every stop, so a scope reported here is one this
   // sweep left loaded. It reads the kernel and the start snapshot only.
   const census = dependencies.agentScopes ?? (dependencies.snapshot ? null : () => scanAgentScopes());
   if (census && publicationState() === "ready") {
     try {
-      const recorded = all.flatMap(entry => {
+      const recorded = [...released, ...all.flatMap(entry => {
         try {
           const scope = recordedAgentScope(entry.structuredHost);
           return scope ? [{ key: sessionKeyId(entry.key), unit: scope.unit, root: recordedScopeProcess(entry.structuredHost) }] : [];
         } catch { return []; }
-      });
+      })];
       const { leftovers, unrecorded } = classifyAgentScopes(census(), recorded, {
         rootExited: root => processStatus(root) === "dead", unrecordedBefore: unrecordedScopesBefore,
       });
@@ -2452,7 +2526,10 @@ export async function reconcileStructuredHostRetirement(dependencies: {
   const idleMs = structuredHostRetirementIdleMs(dependencies.env ?? process.env);
   if (idleMs === null) return null;
   const sweep = dependencies.sweep
-    ?? ((value: number) => runStructuredHostRetirementSweep({ idleMs: value }));
+    ?? ((value: number) => runStructuredHostRetirementSweep({
+      idleMs: value,
+      orphanIdleMs: structuredHostRetirementIdleMs(dependencies.env ?? process.env, DEFAULT_ORPHAN_RETIREMENT_IDLE_HOURS) ?? undefined,
+    }));
   try {
     return await sweep(idleMs);
   } catch (error) {

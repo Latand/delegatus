@@ -13,7 +13,7 @@ test("seat inbox parser splits a combined row only from its part evidence", asyn
   const batch = fixtureInboxBatch([{ id: "one", text: "exact operator", operator: true }, { id: "two", text: "exact relay" }]);
   const ledger = { load: () => [{ entry: batch, delivered: true, engineMessageId: "batch-uuid", disposition: "turn-started" }] } as unknown as ClaudeDeliveryLedger;
   const messages = claudeMessageProvenance("/fixtures/session.jsonl", { ledger, registrySnapshot: () => ({ deliveryOperationOwners: {} } as RegistryFile) });
-  const feed = createFeedSession({ engine: "claude", fmt: "claude", showSvc: true, lineFilter: "" }).feed([JSON.stringify({ type: "user", uuid: "batch-uuid", promptSource: "sdk", timestamp: "2026-10-17T06:00:00Z", message: { role: "user", content: batch.content!.text } })], 0, false);
+  const feed = createFeedSession({ engine: "claude", fmt: "claude", showSvc: true, lineFilter: "" }).feed([JSON.stringify({ type: "user", uuid: "batch-uuid", promptSource: "sdk", timestamp: "2026-10-17T06:00:00Z", message: { role: "user", content: batch.content!.text } })], 0);
   const split = subject.splitInboxBatchFeed(feed, id => messages[id]);
   expect(split.items.map(e => e.item.kind === "sysmsg" ? e.item.text : "unexpected")).toEqual(["exact operator", "exact relay"]);
   expect(subject.splitInboxBatchFeed(feed, () => undefined)).toBe(feed);
@@ -29,7 +29,7 @@ describe("a delivered Claude picture follows its ledger author", () => {
     type: "user", uuid, promptSource: "sdk", timestamp: "2026-10-17T06:00:00Z",
     message: { role: "user", content: [{ type: "text", text }, ...Array.from({ length: pictures }, () => ({ type: "image", source: { type: "base64", media_type: "image/png", data: PNG } }))] },
   });
-  const parsed = (line: string) => createFeedSession({ engine: "claude", fmt: "claude", showSvc: true, lineFilter: "" }).feed([line], 0, false);
+  const parsed = (line: string) => createFeedSession({ engine: "claude", fmt: "claude", showSvc: true, lineFilter: "" }).feed([line], 0);
   const ledgerOf = (states: unknown[]) => ({ load: () => states }) as unknown as ClaudeDeliveryLedger;
   /* For every picture in the split feed: the message it follows, and whether it is the operator's. */
   const pictures = (feed: ReturnType<typeof parsed>) => {

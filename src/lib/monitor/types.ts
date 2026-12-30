@@ -276,8 +276,8 @@ export interface SeatTickItem {
   legatusMessage?: { fullTextPath: string | null };
   reminderKind?: "task" | "pause" | "overdue" | "waiting" | "stopped";
   occurredAt?: string | null;
-  /** Journal identity of a merge this visible line announces on delivery. */
-  mergeEventSeq?: number;
+  /** Journal identity of an event this visible line announces on delivery. */
+  eventSeq?: number;
   diskPressureEpisode?: string;
   /** Version credited only by delivery of this visible item. */
   itemVersion?: string;
@@ -390,8 +390,8 @@ export type SeatTickVerdict =
     /** Current stall episodes let a landed wake retire stale episode history
         without evicting an unchanged conversation behind unrelated wakes. */
     activeStallTokens?: string[];
-    /** All owed merges in this page, including those the item bound cut. */
-    pendingMergeSeqs?: number[];
+    /** All owed events in this page, including those the item bound cut. */
+    pendingEventSeqs?: number[];
     deferred: number;
     /** Terminal children this wake deliberately did NOT list (#1749, #1783),
         by reason and as counts of CHILDREN rather than of owed outcomes.
@@ -411,7 +411,7 @@ export type SeatTickVerdict =
     reportLines?: string[];
   }
   /** No work, and the proposal slot is due. */
-  | { kind: "proactive"; detail: string; formPage?: SeatTickFormPage }
+  | { kind: "proactive"; detail: string; items?: SeatTickItem[]; formPage?: SeatTickFormPage }
   /**
    * The check could not establish that nothing is owed, and nothing else was
    * owed either.
@@ -968,6 +968,7 @@ export interface SeatTickPolicy {
  * from anything else would credit the seat with a different message.
  */
 export interface SeatTickWakeCommit {
+  rotationRefusalShown?: string;
   urgentLegatus?: { project: string; conversationId: string; senderEpoch?: number };
   responseBoundMs?: number;
   formPage?: SeatTickFormPage;
@@ -1016,6 +1017,8 @@ export interface SeatTickWakeCommit {
       wake shows the note again unless the seat actually received it. Absent
       on a plan written before this field existed, which records nothing. */
   noteShown?: string | null;
+  /** The list of the operator's orders shown whole, by version and compaction (seatTickOrders.ts). */
+  ordersShown?: string;
   /** Episode whose end-report request reached this seat. */
   autonomySummaryFor?: string;
   /** Revision of the autonomy rules shown in this seat epoch. */
@@ -1312,6 +1315,8 @@ export interface SeatTickProjectState {
   wakeDecidedSince?: string | null;
   /** The standing quota card still needs a confirmed close. */
   quotaAlarmPending?: boolean;
+  /** The late successor card still needs a confirmed close. */
+  lateLaunchAlarm?: boolean;
   quotaAlarm?: { seatEpoch: number; reason: SeatQuotaWaitReason };
   /** The provider refusal holding this project's wakes, and who knows. */
   wakeStop?: SeatWakeStop;
@@ -1453,6 +1458,8 @@ export interface SeatTickProjectState {
    * successor's first wake shows the note it never received.
    */
   noteShown?: string | null;
+  /** The list of the operator's orders shown whole, by version and compaction (seatTickOrders.ts). */
+  ordersShown?: string;
   /** Episode whose end-report request reached this seat. */
   autonomySummaryFor?: string;
   /** Revision of the autonomy rules shown in this seat epoch. */
@@ -1659,7 +1666,7 @@ export interface SeatTickCard {
   kind: "no-seat" | "retry-guard" | "tick-settings" | "source-unreadable" | "wake-unresolved" | "check-errors" | "mcp-unavailable" | "auth-failed" | "auto-rotation" | "host-recovery" | "disk-pressure" | "memory-pressure";
   detail: string;
   /** Update a disk warning with the cleaner's durable completion report. */
-  cleanupReport?: boolean;
+  cleanupReport?: "success" | "incomplete";
   /**
    * Whether the condition still holds.
    *

@@ -782,7 +782,11 @@ so a local run carries no extra process. Everything else is the client's job,
    caller that ends the command at a deadline of its own is found in the
    process ancestry (`scripts/gate-runner/callers.ts`): an owned runner, whose
    allowance is in its launch record or `LLV_OWNED_RUN_TIMEOUT_MS`, and a GNU
-   `timeout` command. The scan then gets at most half of what the tightest of
+   `timeout` command. The service deletes its launch record before starting
+   the command, whose initial environment retains the allowance. Each owned
+   runner appends a private wait ledger to its direct child's environment.
+   The client credits overlapping waits there once per supervisor. A GNU
+   `timeout` still measures wall time. The scan gets at most half of what the tightest of
    them has left, at least 10 s, so that deadline does not land inside the
    scan and a fallback here keeps the other half. On 2026-12-16, 14 of 37
    offers stayed here because such a deadline (a pre-commit's 900 s owned run,
@@ -1768,9 +1772,9 @@ out of time (the decision log recorded two such fallbacks on 2026-12-16).
 
 The operator's order of 2026-12-16 sends every compatible phase of the
 publication to the test machine through `dg-run`, with no fallback here. The
-parent still pins its admitted half here. The caller's choice travels in the
-plan envelope (`LLV_GATE_PLAN_HANDOFF`) as a `runner` field: `off` keeps
-every step here, as it does for any gate-slot command, and a test run
+parent keeps the dispatcher here. The caller's choice travels in the
+plan envelope (`LLV_GATE_PLAN_HANDOFF`) as a `runner` field. The value `off` keeps
+every planned step here, and a test run
 (`NODE_ENV=test`) or a non-Linux host sends `off`. Cloud and a direct
 `--admitted` entry carry no envelope and never route.
 
@@ -1811,6 +1815,23 @@ each admitted step, so no test file a change selects runs here.
 
 Git login and remote access (fetch, push) and the git hooks stay here
 unchanged, and so does the privacy-publication gate.
+
+**Local CPU admission.** Run `dg-run` and its two submission wrappers
+directly. For callers that still use `gate-slot.sh`, including recordings,
+`cpu-admission.ts` checks the executable and argument positions before a
+ticket is opened. It accepts the client on PATH, the gate's own
+`stage-checkout.ts --job [<commit>] -- dg-run …` and its
+`dg-run-step.ts --dg-run <client> … -- <command>` under Bun. The owned
+runner retains its deadline, cancellation and cleanup duties. A shell
+script containing a submission still queues like any other local command.
+
+Run `bun scripts/local-gate.ts check-step types` directly. When a plan
+routes work to dg-run, the hook supervises the plan without reserving
+a local place. Each capped local command, including a frozen install or
+supply-chain check, queues separately and releases its place after cleanup.
+Fully local plans keep their shared admission and compiler memory check.
+A declined SSH submission with local fallback goes through ordinary
+admission. A missing dg-run verdict still ends the step with exit 75.
 
 **A routed step.** `scripts/dg-run-step.ts` wraps the step's command:
 
@@ -1876,8 +1897,9 @@ unchanged, and so does the privacy-publication gate.
    account of the step's slot class, read with `dg-run -p NAME status` just
    before the launch: one typical job length (24 minutes regular, 8 light) for
    every wave of jobs ahead (the queued requests divided by the slots, plus
-   one when the class is full), plus one job length of headroom, at least 10
-   and at most 90 minutes, and 20 when the status names no load. Lane
+   one when the class is full), plus one job length of headroom. The minimum
+   is 10 minutes with a free slot and 24 minutes when queued. The maximum is
+   90 minutes. An unknown load gets 20 minutes. Lane
    publications and hand pushes get the same budget from the same rule, so a
    request keeps its place in the runner's first-come queue: on 2026-12-18 a
    fixed budget of about 400 seconds gave that place up on four of four
@@ -1897,7 +1919,17 @@ unchanged, and so does the privacy-publication gate.
    timeout is all that is left of the deadline at launch less a finish
    margin of up to 15 seconds, and the wrapper stops dg-run at that deadline
    moved by the credited wait. A later step's deadline includes the waits
-   already credited earlier in the plan. Without a ledger the wait cannot be
+   already credited earlier in the plan. Its privacy scan uses that same
+   deadline. Any new wait for privacy admission also moves the first launch.
+   Shared scans wait up to 30 minutes for the privacy slot. Each follower
+   credits the overlap between its own wait and the owner's measured slot
+   wait. The scan itself consumes each caller's own scan allowance.
+
+   The local queue timer starts at the slot request. Only elapsed queue time
+   confirmed by progress or admission records counts toward wait credit.
+   Setup and silence spend execution time. Cancellation and expiry drain
+   the client and its detached transport under the step cleanup bound.
+   Without a ledger the wait cannot be
    credited, so the queue comes out of the deadline and leaves the step's
    execution reserve (types 8 minutes, touched tests and Linux tests 6,
    eslint 2, Linux backend and audit retry tests 1, at most half). Without a
@@ -1908,6 +1940,9 @@ unchanged, and so does the privacy-publication gate.
    the runner's last queue position.
 5. **The verdict.** The exit status is the command's own, taken from dg-run's
    result record and only after the remote side said the command started.
+   The result must match the initial job, project and snapshot, and the
+   client's exit must agree. Each hook attempt requires a fresh matching
+   success report before it can record a reusable pass.
    The hook prints `pre-push: <step>: test machine receipt: dg-run job <id>,
    queued <n>s, exit <n>, status <line>`. The queued seconds come from the
    receipt's `queue_seconds`.
@@ -1929,8 +1964,15 @@ unchanged, and so does the privacy-publication gate.
    retries, with the cause on the first line. The step never runs here
    instead.
 
-No gate-slot name, slot, owned-runner unit or cgroup layout changes, and no
-variable is exported beyond the envelope's new field.
+The recorder keeps the wrapper identity and scope. On Linux the drain
+check verifies the live `--per-step` dispatcher against that hook when
+there is no outer ticket. Local workers acquire their own tickets.
+A change of routing between planning and dispatch ends the attempt with
+exit 75 so a retry can plan admission again.
+
+`scripts/gate-slot.remote.test.ts` holds six stub clients at a barrier
+and probes each kernel lock, the ticket table and an independent local
+command. It also covers recorded hooks, cancellation and local fallback.
 
 Tests: `scripts/local-gate.runner.test.ts` drives the real wrapper and its
 remote script against a stub dg-run on a fixture repository. It covers:

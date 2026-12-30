@@ -11,7 +11,7 @@ import { EffortScale } from "@/components/EffortPills";
 import { EngineMark } from "@/components/EngineMark";
 import { BAR_MENU_ROW, BarMenuGroup, BarMoreMenu } from "@/components/ProjectBar";
 import { SettingSwitch } from "@/components/ProjectSettingRow";
-import { MeterLine } from "@/components/railFooterDensity";
+import { MeterLine } from "@/components/meters";
 import { Select } from "@/components/ui/Select";
 import { accountConnected } from "@/components/onboarding/EnginesStep";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
@@ -25,7 +25,9 @@ import { useLocale, type TFunction } from "@/lib/i18n";
 import { offersCloneCreate } from "@/lib/externalRelay/cloneNames";
 
 import { CloneStatus } from "./CloneCreate";
+import { OwnerToolsLine, type OwnerToolsState } from "./OwnerTools";
 import type { RelayCloneCreated, RelayCloneRequest, RelayCloneResult } from "@/lib/externalRelay/store";
+import { outcomeText, relayErrorText } from "./relayWords";
 import { alertLine, call, Dot, FOCUS, LINK, openBlankWindow, ownerLine, PRIMARY, QUIET, safeLink } from "./relayUi";
 
 /**
@@ -97,38 +99,10 @@ export type RelayState = {
   pending: PendingView[];
   status: StatusRow[];
   reviewDestination?: { reason: OwnerDestinationReason } | { targetName: string; installationOwner: boolean };
+  /** The installation's owner-tools switch and an agent's open proposal (clone-telegram-hands.md D0). */
+  ownerTools?: OwnerToolsState;
 };
 type PairingStatus = { status: "pending" | "awaiting_install" | "completed" | "expired" | "denied" | "cancelled"; owner?: Owner; reason?: string };
-
-const ERROR_KEYS: Record<string, Parameters<TFunction>[0]> = {
-  invalid_address: "externalRelay.error.invalidAddress",
-  http_public: "externalRelay.error.httpPublic",
-  unreachable: "externalRelay.error.unreachable",
-  unavailable: "externalRelay.error.unavailable",
-  malformed: "externalRelay.error.malformed",
-  too_large: "externalRelay.error.malformed",
-  cross_origin: "externalRelay.error.crossOrigin",
-  invalid_api_path: "externalRelay.error.crossOrigin",
-  unsupported_version: "externalRelay.error.version",
-  owner_changed: "externalRelay.error.ownerChanged",
-  not_found: "externalRelay.error.notFound",
-  staging: "externalRelay.error.staging",
-  operator_only: "externalRelay.error.operatorOnly",
-  owner_required: "externalRelay.error.operatorOnly",
-  rate_limited: "externalRelay.error.rateLimited",
-  refused_here: "externalRelay.error.refusedHere",
-  local_error: "externalRelay.error.local",
-  clone_daily_limit: "externalRelay.error.cloneDailyLimit",
-  clone_create_unsupported: "externalRelay.error.cloneUnsupported",
-  clone_setup_pending: "externalRelay.error.cloneSetupPending",
-  photo_unreadable: "externalRelay.error.photoUnreadable",
-  photo_too_large: "externalRelay.error.photoTooLarge",
-  avatars_unreadable: "externalRelay.error.avatarsUnreadable",
-};
-export function relayErrorText(t: TFunction, code: string): string {
-  const key = ERROR_KEYS[code];
-  return key ? t(key) : t("externalRelay.error.other", { code });
-}
 
 const STATE_KEYS: Record<string, Parameters<TFunction>[0]> = {
   polling: "externalRelay.poller.polling",
@@ -138,36 +112,6 @@ const STATE_KEYS: Record<string, Parameters<TFunction>[0]> = {
   unsupported_version: "externalRelay.poller.unsupportedVersion",
   paused: "externalRelay.poller.paused",
 };
-const REASON_KEYS: Record<string, Parameters<TFunction>[0]> = {
-  invalid_request: "externalRelay.reason.invalidRequest",
-  unsupported_kind: "externalRelay.reason.invalidRequest",
-  not_configured: "externalRelay.reason.notConfigured",
-  disabled: "externalRelay.reason.disabled",
-  busy: "externalRelay.reason.busy",
-  no_capacity: "externalRelay.reason.noCapacity",
-  profile_error: "externalRelay.reason.profileError",
-  invalid_answer: "externalRelay.reason.invalidAnswer",
-  agent_error: "externalRelay.reason.agentError",
-  hard_cap: "externalRelay.reason.hardCap",
-  profile_violation: "externalRelay.reason.profileViolation",
-  install_restarted: "externalRelay.reason.installRestarted",
-  member_limit: "externalRelay.reason.memberLimit",
-};
-/** `answered`, `declined:<reason>`, `failed:<reason>`, `lease_lost`, `local_error` or `targets:<error code>`, as the poller records it. */
-export function outcomeText(t: TFunction, outcome: string): string {
-  const [kind, reason] = outcome.split(":");
-  if (kind === "targets") return t("externalRelay.outcome.targets", { reason: relayErrorText(t, reason ?? "") });
-  if (kind === "compacted" && ["compacted", "started_fresh", "nothing_to_compact"].includes(reason ?? "")) return t(`externalRelay.compact.${reason}` as Parameters<TFunction>[0]);
-  if (kind === "owner_stop_pending") return t("externalRelay.outcome.ownerStopPending");
-  if (kind === "answered") return t("externalRelay.outcome.answered");
-  if (kind === "failure_notice") return t("externalRelay.outcome.failureNotice");
-  if (kind === "lease_lost") return t("externalRelay.outcome.leaseLost");
-  if (kind === "local_error") return t("externalRelay.outcome.localError");
-  if (kind === "declined" && reason === "handoff") return t("externalRelay.outcome.handoff");
-  const why = reason ? (REASON_KEYS[reason] ? t(REASON_KEYS[reason]!) : reason) : "";
-  return t(kind === "declined" ? "externalRelay.outcome.declined" : "externalRelay.outcome.failed", { reason: why });
-}
-
 /** Times and dates in the UI's language on the board's 24-hour clock, to the minute; a date names its year only outside this one. */
 const localeTag = (locale: string) => locale === "uk" ? "uk-UA" : "en-US";
 const clock = (value: string, locale: string) => new Date(value).toLocaleTimeString(localeTag(locale), { hour: "2-digit", minute: "2-digit", hour12: false });
@@ -681,7 +625,7 @@ async function adoptTargets(relayId: string, targets: Target[], engine: RelayEng
  * the others (the sidebar's entry for the service) and open in the agent window.
  * For clone-capable relays the card also shows the agent's latest request.
  */
-function RelayCard({ relay: stored, projects = [], status, signedIn, onChanged }: { relay: RelayView; projects?: readonly RelayProjectOption[]; status: StatusRow | null; signedIn: Record<RelayEngine, boolean>; onChanged: () => Promise<void> }) {
+function RelayCard({ relay: stored, projects = [], status, signedIn, ownerTools, onChanged }: { relay: RelayView; projects?: readonly RelayProjectOption[]; status: StatusRow | null; signedIn: Record<RelayEngine, boolean>; ownerTools?: OwnerToolsState; onChanged: () => Promise<void> }) {
   const { t, locale } = useLocale();
   const [busy, setBusy] = useState(false);
   /* The last refused write: a target's own carries the control that asked. */
@@ -790,6 +734,7 @@ function RelayCard({ relay: stored, projects = [], status, signedIn, onChanged }
         <MeterLine label={t("externalRelay.lastOutcome")} value={<span data-external-relay-last-outcome="">{outcome}</span>} percent={null} color="" bar={false} />
         {alarm ? <MeterLine label={t("externalRelay.alarm")} value={<span data-external-relay-alarm={alarmKind ?? undefined} className="text-warning">{alarm}</span>} percent={null} color="" bar={false} /> : null}
         {progress ? <MeterLine label={t("externalRelay.lastProgress")} value={<span data-external-relay-last-progress="" title={progress.label}>{`${progressTarget} · ${clock(progress.at, locale)}`}</span>} percent={null} color="" bar={false} /> : null}
+        {ownerTools ? <OwnerToolsLine view={ownerTools} /> : null}
       </div>
       {relay.targets.length ? (
         <div className="flex min-w-0 flex-col">
@@ -851,8 +796,9 @@ export function ExternalRelaySection({ pairEngine = null, pairDisabled = false, 
           </p>
         ) : null;
         const connected = state.relays.map((relay) => relay.origin);
-        const cards = state.relays.map((relay) => (
-          <RelayCard key={relay.id} relay={relay} projects={state.projects} status={state.status.find((row) => row.id === relay.id) ?? null} signedIn={signedIn} onChanged={refresh} />
+        // The owner-tools switch is install-wide, so only the first pairing row carries its line.
+        const cards = state.relays.map((relay, index) => (
+          <RelayCard key={relay.id} relay={relay} projects={state.projects} status={state.status.find((row) => row.id === relay.id) ?? null} signedIn={signedIn} ownerTools={index === 0 ? state.ownerTools : undefined} onChanged={refresh} />
         ));
         const pairing = <RelayPairing key="pairing" resume={resume} disabled={pairDisabled} known={known} connected={connected} onPaired={paired} onChanged={() => void refresh()} />;
         // The one-button connection leads while a built-in relay is still to connect.

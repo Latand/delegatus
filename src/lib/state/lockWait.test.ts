@@ -333,3 +333,16 @@ test("four independent writers retain all 400 ordered writes, revisions and chan
   try { expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM state_leases").get()!.n).toBe(0); }
   finally { db.close(); }
 }, 30_000);
+
+test("a refused delivery step is logged separately from contention", async () => {
+  const logs: string[] = [];
+  resetBlockingWaitsForTests(line => logs.push(line));
+  const before = stateLockWaitDiagnostics();
+  await expect(waitForStateLock("runtime.delivery-transition", () => {
+    throw new Error("fixture refusal");
+  })).rejects.toThrow("fixture refusal");
+  expect(stateLockWaitDiagnostics().refused).toBe(before.refused);
+  expect(logs.join(" ")).toContain("state-write-step");
+  expect(logs.join(" ")).toContain("runtime.delivery-transition");
+  expect(logs.join(" ")).not.toContain("fixture refusal");
+});

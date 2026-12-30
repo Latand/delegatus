@@ -1,7 +1,10 @@
 # One memory per installation: a switch between Delegatus memory and the engines' own memory
 
-Implementation update, 2026-11-03: every scope now has a 15 000-code-point
-target from `ROLE_MEMORY_BOUND` in `src/lib/memory/roleTypes.ts`. Earlier
+Implementation update, 2026-12-22: a scope's target now depends on its kind,
+from `ROLE_MEMORY_BOUNDS` in `src/lib/memory/roleTypes.ts`: 20 000 code points
+for a role on one project, 30 000 for a role on every project, 15 000 for a
+project and for the machine. One start receives at most 24 000 bytes of them
+([role memory layers](role-memory-layers.md)). Earlier
 10 000-point measurements and decisions below describe their recorded dates.
 The curator rewrites compressed rules as plain sentences and archives the
 least valuable rules with reason `budget` when complete wording cannot fit.
@@ -204,9 +207,14 @@ every other stage read.
    which is a second memory. In `delegatus/draining` and `delegatus/active`
    the hook therefore offers nothing and records the new turn reason
    `memorySource`; the per-project Shared memory setting is kept as it is and
-   takes effect again in the other positions. The project's existing
-   last-turn line says so (`view.ts:17`, `memory.last.*` in `en.ts:27` and
-   `uk.ts:27`) with one more reason string, so no new control appears. Recall over curated rules stays
+   takes effect again in the other positions. The settings view
+   reports the same reason (`memorySource` in `reasons`, `view.ts`), and the
+   Memory page says it once: the header word reads "Paused", the project
+   switch's hint names the «Delegatus memory» switch that pauses picking, and
+   the last-message line stays away. The source's row tells the page what each
+   of its reads saw, so an import that finishes with no press pauses the page
+   at once, and a settings reading that fails or answers "unavailable" neither
+   drops a known pause nor names a model. No new control appears. Recall over curated rules stays
    deferred.
 9. **Budgets stay as they are through the trial.** The orchestrator's
    target rises only if the import shows a seat candidate dropped for room

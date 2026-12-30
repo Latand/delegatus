@@ -197,7 +197,7 @@ describe("POST /api/spawn and /api/roles for Antigravity", () => {
   });
 
   test("exposes Antigravity in /api/roles launchChoices, PUT overrides, MCP role choices, and MCP spawn/pipeline schemas", async () => {
-    const getResponse = await getRoles();
+    const getResponse = await getRoles(new NextRequest("http://127.0.0.1/api/roles"));
     expect(getResponse.status).toBe(200);
     const catalog = await getResponse.json() as {
       launchChoices: Array<{ engine: string; models: Array<{ id: string; efforts: string[] }> }>;

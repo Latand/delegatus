@@ -137,6 +137,28 @@ test.each(["en", "uk"] as const)("the state stands in words beside the time, wit
   } finally { await act(async () => root.unmount()); }
 });
 
+test("a restored receipt with a proven journal loss offers one explicit terminal retry", async () => {
+  const prior = globalThis.fetch;
+  const receipt = unknown("fenced", 4);
+  globalThis.fetch = (async (_input: RequestInfo | URL) => Response.json({ operatorMessages: [{
+    operationId: receipt.operationId, conversationId: CONVERSATION, submissionId: receipt.idempotencyKey,
+    state: "lost", proof: "journal-fence",
+  }] })) as typeof fetch;
+  const retried: unknown[] = [];
+  const { host, root } = await render(<Surface receipts={[receipt]} onRetry={(r, mode) => retried.push([r.operationId, mode])} />);
+  try {
+    expect(host.querySelector("[data-delivery-line]")?.textContent).toContain("Not delivered");
+    expect(host.querySelector("[data-unconfirmed-counter]")).toBeNull();
+    expect(host.querySelector("[data-lost-counter]")?.textContent).toContain("Not delivered");
+    expect(retried).toEqual([]);
+    await press(host.querySelector("[data-send-again]"));
+    expect(retried).toEqual([["fenced", undefined]]);
+  } finally {
+    await act(async () => root.unmount());
+    globalThis.fetch = prior;
+  }
+});
+
 test("a message longer than its receipt's summary is read in full; until then the cut is marked", async () => {
   const words = `${"One sentence of a long report. ".repeat(30)}The last word is here.`;
   const summary = words.slice(0, 240);
@@ -148,6 +170,7 @@ test("a message longer than its receipt's summary is read in full; until then th
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = new URL(String(input), "http://localhost");
     const operationId = url.searchParams.get("operationId")!;
+    if (url.searchParams.has("submissionId")) return Response.json({ operatorMessages: [] });
     asked.push(`${url.pathname} ${operationId} ${url.searchParams.get("text")}`);
     await opened;
     return Response.json({ texts: [{ operationId, text: answers[operationId] }] });
@@ -159,7 +182,7 @@ test("a message longer than its receipt's summary is read in full; until then th
     await act(async () => { release(); await Bun.sleep(20); });
     expect(bubble("long").textContent).toContain("The last word is here.");
     /* Unfolded: every word is on the screen, not behind a disclosure. */
-    expect(bubble("long").querySelector("details")!.hasAttribute("open")).toBe(true);
+    expect(bubble("long").querySelector("[data-closes-above]")!.getAttribute("aria-expanded")).toBe("true");
     /* Words that do not continue the receipt's own are another message's. */
     expect(bubble("other").textContent).not.toContain("Another message.");
     expect(asked.sort()).toEqual(["/api/runtime/delivery-progress long 1", "/api/runtime/delivery-progress other 1"]);
@@ -265,6 +288,7 @@ test("a Discard that did not take is said in its message's menu and turns the in
   const { root } = await render(<Surface receipts={[unknown("refused", 10)]} discardFailures={new Map([["refused", sentence]])} onDiscard={() => {}} />);
   try {
     expect(items("refused")[1]!.textContent).toContain(sentence);
+    expect(indicator("refused")!.querySelector("[data-delivery-dot]")!.getAttribute("data-delivery-dot")).toBe("failed");
     expect(indicator("refused")!.innerHTML).toContain("text-danger");
   } finally { await act(async () => root.unmount()); }
 });

@@ -138,9 +138,9 @@ const unmount = async () => {
 };
 const withOrigin = (node: React.ReactNode) => <DecisionOriginProvider value={{ projectName: originOf }}>{node}</DecisionOriginProvider>;
 
-test.each(["en", "uk"] as const)("%s: off says it is off, that every form waits for the operator, and where the switch is; the closed block already names the mode", async (locale) => {
+test.each([["en", null], ["uk", null], ["en", { enabled: false }], ["uk", { enabled: false }]] as const)("%s: off says it is off, that every form waits for the operator, and where the switch is; the closed block already names the mode (%j)", async (locale, legatus) => {
   setLocale(locale);
-  installation = { legatus: null, policy: null, answers: 0 };
+  installation = { legatus, policy: null, answers: 0 };
   const host = await render(withOrigin(<LegatusAutonomy seat />));
   await until(() => block(host).getAttribute("data-legatus-autonomy") === "off");
   expect(block(host).open).toBe(false);
@@ -164,7 +164,11 @@ test.each(["en", "uk"] as const)("%s: on with a running seat explains the answer
   await open(host);
   await until(() => lines(host).includes("stays"));
   expect(lines(host)).toEqual(["on", "stays"]);
-  expect(host.querySelector('[data-legatus-autonomy-line="on"]')!.textContent).toBe(translate(locale, "legatus.autonomy.on"));
+  const explanation = host.querySelector('[data-legatus-autonomy-line="on"]')!.textContent!;
+  expect(explanation).toContain(translate(locale, "decisions.answeredTab"));
+  expect(explanation).toContain(locale === "en" ? "If you haven’t answered" : "якщо ви ще не відповіли");
+  expect(explanation).toContain(locale === "en" ? "deadline" : "спливає час");
+  expect(explanation).toContain(locale === "en" ? "recommended options" : "рекомендовані варіанти");
   expect(host.querySelector('[data-legatus-autonomy-line="stays"]')!.textContent).toBe(translate(locale, "legatus.autonomy.stays"));
 });
 

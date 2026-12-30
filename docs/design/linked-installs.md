@@ -1862,6 +1862,16 @@ writes nothing. "Synced 12 s ago" is memory only.
   them with `runsOn: <label>` and outside the unstarted and backlog reasons, and
   `seatTickProjects` (`:1336-1346`) does not count them. The guard is the
   guarantee; the filter only saves wakes.
+- **Each machine keeps its own tick schedule card.** Both machines have their
+  own tick settings for a linked project, so the seat tick creates, rewrites
+  and closes only the `seat-tick-settings` card whose `machine` is this
+  install (`src/lib/monitor/seatTickController.ts`). When an older release on
+  the peer closes this machine's card, the next check here reopens it under
+  the same id; a card someone closed by hand stays closed. A card hidden while
+  its schedule was active, with Hide or with `board: "hidden"`, keeps that
+  through the close. A card hidden after it closed, or hidden under a schedule
+  this install has since ended, is left alone, and the next schedule opens a
+  visible card.
 - **An owner that is no longer linked.** A task whose owner is not a linked
   install here (revoked, removed, or an earlier install of a reinstalled peer)
   shows "runs on {label} (not linked)", and no machine launches it. There is no
@@ -1952,6 +1962,16 @@ A task row:
  "workLinks":[…],"machine":"<installId>","handover":{"to":"<installId>"},"createdAt":"…","updatedAt":"…",
  "s":{"text":"…","status":"…","look":"…","place":"…","links":"…","machine":"…","handover":"…"}}
 ```
+
+Task wire v8 adds the optional field `operatorWait: true`. Only the machine
+that runs a blocked task with an operator hold sends it, and only to a peer
+that advertises v8 or later. The hold text, reference, author and dates stay
+on the owner. Older rows remain valid. The receiver accepts the signal only
+from the current owner for the matching status and ownership stamps. An
+upgrade replays both directions so an existing task can receive the signal
+without an edit. A linked block without it appears in Inbox, or Assigned
+when it has an active assignment. Its stored status remains `blocked`.
+The owning seat handles follow-up in either case.
 
 A deleted one: `{"id":"…","project":"repo-…","gone":"<stamp>"}`.
 

@@ -29,6 +29,7 @@ export function fmtAgeWith(t: (key: "time.agoSec" | "time.agoMin" | "time.agoHou
 }
 
 const TIME_FORMATS: Partial<Record<Locale, Intl.DateTimeFormat>> = {};
+const CLOCK_FORMATS: Partial<Record<Locale, Intl.DateTimeFormat>> = {};
 
 export function hhmm(ts: unknown): string {
   if (typeof ts !== "string" && typeof ts !== "number") return "";
@@ -38,6 +39,17 @@ export function hhmm(ts: unknown): string {
   const formatter = TIME_FORMATS[locale] ??= new Intl.DateTimeFormat(locale === "uk" ? "uk-UA" : "en-US", {
     hour: "numeric", minute: "numeric", second: "numeric", hour12: false,
   });
+  return formatter.format(d);
+}
+
+/** The clock of a message: hours and minutes. */
+export function clockTime(ts: unknown): string {
+  if (typeof ts !== "string" && typeof ts !== "number") return "";
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return "";
+  const locale = getLocale();
+  // One formatter a language: a long conversation asks for a clock per message, and making one costs more than drawing the row.
+  const formatter = CLOCK_FORMATS[locale] ??= new Intl.DateTimeFormat(locale === "uk" ? "uk-UA" : "en-US", { hour12: false, hour: "2-digit", minute: "2-digit" });
   return formatter.format(d);
 }
 

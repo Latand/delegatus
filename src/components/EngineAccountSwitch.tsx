@@ -6,7 +6,7 @@ import { type EngineAccountsState, useEngineAccounts } from "@/hooks/useEngineAc
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useLocale } from "@/lib/i18n";
 
-import { AccountsPanel } from "./AccountsPanel";
+import { AccountsPanel } from "./onDemand/dialogs";
 import { ChevronDown, Loader2 } from "./icons";
 import { BAR_CONTROL, BAR_MENU_ROW, BAR_OUTLINED, BAR_PRESSED } from "./ProjectBar";
 import { getMobileNav } from "./mobile/mobileNav";

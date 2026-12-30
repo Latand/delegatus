@@ -9,7 +9,7 @@ import { OPERATOR_CORRECTION_RULE } from "@/lib/roles/defaults";
 import type { DeliveredMessageProvenance } from "@/lib/runtime/messageOrigin";
 import { messageTextDigest } from "@/lib/runtime/messageTextDigest";
 
-import { FeedItem } from "./FeedItem";
+import { TimelineItem } from "@/components/feed/timeline/Timeline";
 import { MandateCard, MandateConversationContext } from "./cards/MandateCard";
 import { MessageProvenanceProvider, provenanceLookupFor } from "./messageProvenance";
 import type { Item } from "./parse";
@@ -18,7 +18,7 @@ import type { Item } from "./parse";
  * #1166 end to end through the renderer: the delivered mandate stops posing as
  * the operator's own 8 KB bubble and becomes a card that names what it is and
  * opens on demand. Which row that is comes from the delivery evidence, so the
- * dock and the board's conversation pane — the same `FeedItem` reading the same
+ * dock and the board's conversation pane — the same feed row reading the same
  * provenance — render the same card, bespoke label included.
  */
 
@@ -78,7 +78,7 @@ function renderRow(text: string, provenance: DeliveredMessageProvenance | null):
   const lookup = provenanceLookupFor(provenance ? deliveredAs(text, provenance) : {}, [item]);
   return render(
     <MessageProvenanceProvider value={lookup}>
-      <FeedItem item={item} />
+      <TimelineItem item={item} />
     </MessageProvenanceProvider>,
   );
 }
@@ -97,7 +97,7 @@ test("the delivered mandate renders as a card in place of the operator's bubble"
   /* Delegatus wrote the mandate, so the card carries its mark. */
   expect(container.querySelector("[data-mandate-card] [data-brand-mark]")).not.toBeNull();
   /* The user bubble's own surface is gone: this is not the operator talking. */
-  expect(container.innerHTML).not.toContain("bg-user");
+  expect(container.innerHTML).not.toContain("data-user-bubble");
   /* And the 180-character teaser with a character count is gone with it. */
   expect(container.textContent).not.toContain(`${text.length} chars`);
 
@@ -166,7 +166,7 @@ test("a mandate nothing could name is still the card, claiming no version", () =
   expect(header).not.toContain("Mandate v");
   expect(header).not.toContain("custom");
   expect(header).toContain(`${text.split("\n").length} lines`);
-  expect(container.innerHTML).not.toContain("bg-user");
+  expect(container.innerHTML).not.toContain("data-user-bubble");
 });
 
 test("a bespoke rotation's appended status directive belongs to the mandate, not to the handoff", () => {
@@ -191,12 +191,12 @@ test("a bespoke rotation's appended status directive belongs to the mandate, not
 test("an ordinary operator message keeps its bubble, and so does a paste of the mandate itself", () => {
   const ordinary = renderRow("rerun the failing check and paste the output", null);
   expect(ordinary.querySelector("[data-mandate-card]")).toBeNull();
-  expect(ordinary.innerHTML).toContain("bg-user");
+  expect(ordinary.querySelector("[data-user-bubble]")).not.toBeNull();
 
   flushSync(() => root!.unmount());
   root = null;
   /* Same bytes as a mandate, delivered by the operator: still their message. */
   const pasted = renderRow(ORCHESTRATOR_SYSTEM_PROMPT, { origin: "operator" });
   expect(pasted.querySelector("[data-mandate-card]")).toBeNull();
-  expect(pasted.innerHTML).toContain("bg-user");
+  expect(pasted.querySelector("[data-user-bubble]")).not.toBeNull();
 });

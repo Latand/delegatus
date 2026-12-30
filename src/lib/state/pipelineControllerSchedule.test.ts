@@ -226,12 +226,14 @@ test("forge indexes page tied orders, include hidden custody and drop withdrawn 
     add("parent", { refreshOf: { pipelineId: "hidden" } });
     add("pending", { delivery: { pendingPullRequestRefresh: {} } });
     add("recovery", { merge: { state: "merged", postMergeWatch: {} } });
+    add("held", { mergeHeldBy: "creator" });
     add("task", { finishesTaskIds: ["project"] });
     const page = (kind: Parameters<typeof forgeSelectionPage>[1], key = "") =>
       forgeSelectionPage(db, kind, 1, key).map(row => row.row_key);
     expect(page("admission")).toHaveLength(16);
     expect(page("admission", "closed-25")).toEqual(["draft", "hidden", "parent", "pending", "recovery"]);
     expect(page("queue")).toEqual(["hidden", "parent", "recovery"]);
+    expect(page("holds")).toEqual(["held"]);
     expect(page("recovery")).toEqual(["recovery"]);
     expect(page("finishes")).toEqual(["task"]);
     db.exec("UPDATE state_rows SET value_json='{}' WHERE row_key='hidden'");
@@ -239,7 +241,7 @@ test("forge indexes page tied orders, include hidden custody and drop withdrawn 
     const work = db.query("SELECT * FROM pipeline_tick_work ORDER BY row_key").all();
     const indexes = db.query<{ name: string }, []>(`SELECT name FROM sqlite_master WHERE type='index'
       AND (name LIKE 'pipeline_forge_%' OR name='pipeline_tick_fair') ORDER BY name`).all();
-    expect(indexes.length).toBe(6);
+    expect(indexes.length).toBe(7);
     for (const { name } of indexes) {
       db.exec(`DROP INDEX ${name}`);
       installPipelineControllerSchedule(db, process.env.TMPDIR!);

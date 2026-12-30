@@ -1,8 +1,8 @@
 # Accounts of one project
 
 The panel under an engine's switch in the project header answers one question:
-which accounts may this project use. The accounts screen (the limits footer in
-the desktop rail, "Accounts & limits" on the phone) keeps everything about an
+which accounts may this project use. The accounts screen (opened from the account
+lines of the desktop sidebar, "Accounts & limits" on the phone) keeps everything about an
 account itself.
 
 ## The panel
@@ -58,5 +58,5 @@ account itself.
 Adding an account, signing in, hiding, removing, providers, cleanup, paid
 credits, limit resets, moving sign-ins between computers and copying the CLI
 command. The project panel links there from an account that needs a sign-in
-(a hidden rail or a folded system block opens for it),
+(a hidden sidebar or a folded system block opens for it),
 and Show brings a hidden account back in place.

@@ -1,4 +1,6 @@
+import type { ListLane } from "@/lib/pipelines/archiveList";
 import type { Pipeline } from "@/lib/pipelines/types";
+import { laneHasUnpublishedChanges } from "@/lib/pipelines/taskFinish";
 import { recordedProjectRemote } from "@/lib/projects/aliases";
 import type { TaskWorkLinkContext } from "@/lib/tasks/commands";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -26,7 +28,7 @@ import {
     delivery PR names (a fork PR's upstream, else the delivery remote's), else
     the remote this machine recorded behind its project key. */
 export function pipelineRepository(
-  pipeline: Pick<Pipeline, "delivery" | "project">,
+  pipeline: Pick<ListLane, "delivery" | "project">,
   recorded: (project: string) => string | null = recordedProjectRemote,
 ): string | null {
   return deliveryPullRequestRepository(pipeline.delivery?.target)
@@ -67,11 +69,22 @@ export function canonicalRepository(cache: ForgeCacheView = forgeCacheView()) {
 }
 
 export function pipelineWorkLinks(
-  pipeline: Pipeline,
+  pipeline: ListLane,
   cache: ForgeCacheView = forgeCacheView(),
   recorded: (project: string) => string | null = recordedProjectRemote,
 ): ResolvedWorkLinks {
   return resolvePipelineLinks(pipeline, pipelineRepository(pipeline, recorded), cache);
+}
+
+/** Project external publication without inventing a controller receipt.
+    A merged link proves publication only for the head the forge observed. */
+export function withBoardPublication(pipeline: Pipeline, cache?: ForgeCacheView, resolved?: ResolvedWorkLinks): Pipeline {
+  if (!laneHasUnpublishedChanges(pipeline)) return pipeline;
+  const view = cache ?? forgeCacheView();
+  const { links } = resolved ?? pipelineWorkLinks(pipeline, view);
+  const delivered = links.some(link => link.kind === "pr" && link.state === "merged"
+    && view.repository(link.repository)?.pr(link.number)?.headRefOid === pipeline.lastPassedCommit);
+  return delivered ? { ...pipeline, boardPublishedHead: pipeline.lastPassedCommit } : pipeline;
 }
 
 /** Whether a pipeline is associated with a specific PR, including every
@@ -85,7 +98,7 @@ export function pipelineHasPullRequest(pipeline: Pipeline, repository: string, n
 }
 
 /** The single PR identity used by refresh admission and durable creation. */
-export function lanePullRequest(pipeline: Pipeline): { repository: string; number: number } | null {
+export function lanePullRequest(pipeline: ListLane): { repository: string; number: number } | null {
   if (pipeline.delivery?.disposition === "comparison") return null;
   const deliveryPr = pipeline.delivery?.target.pr;
   if (deliveryPr) {
@@ -94,6 +107,41 @@ export function lanePullRequest(pipeline: Pipeline): { repository: string; numbe
   }
   const prs = pipelineWorkLinks(pipeline).links.filter((link) => link.kind === "pr");
   return prs.length === 1 ? { repository: prs[0]!.repository, number: prs[0]!.number } : null;
+}
+
+/** Only delivery evidence can extend a hold to another lane. A manual link
+ * can reference any PR, even from a draft that has never published. */
+export function indexHeldPullRequests(lanes: readonly ListLane[]) {
+  const held = new Map<string, Pipeline["mergeHeldBy"]>();
+  const owners = lanes.filter(lane => lane.mergeHeldBy && lane.delivery?.disposition !== "comparison");
+  if (!owners.length) return null;
+  const cache = forgeCacheView();
+  const canonical = canonicalRepository(cache);
+  const key = (repository: string, number: number) => `${canonical(repository).toLowerCase()}#${number}`;
+  for (const lane of owners) {
+    if (lane.merge?.prNumber) {
+      held.set(key(lane.merge.repository, lane.merge.prNumber), lane.mergeHeldBy);
+    } else if (lane.delivery?.target.pr) {
+      held.set(key(pipelineRepository(lane) ?? lane.delivery.target.repository, lane.delivery.target.pr), lane.mergeHeldBy);
+    } else {
+      const owned = pipelineWorkLinks(lane, cache).links.filter(link =>
+        link.kind === "pr" && link.via.some(via => via === "provenance" || via === "delivery-branch" || via === "lane-branch"));
+      if (owned.length === 1) held.set(key(owned[0]!.repository, owned[0]!.number), lane.mergeHeldBy);
+    }
+  }
+  return (repository: string, number: number) => held.get(key(repository, number));
+}
+
+export function indexMergeHolds<T extends ListLane>(lanes: readonly T[], pullRequestOf: (lane: T) => ReturnType<typeof lanePullRequest> = lanePullRequest) {
+  const lookup = indexHeldPullRequests(lanes);
+  return (lane: T) => {
+    if (lane.mergeHeldBy || !lookup) return lane.mergeHeldBy;
+    if (lane.merge?.prNumber) return lookup(lane.merge.repository, lane.merge.prNumber);
+    const pr = pullRequestOf(lane);
+    if (pr) return lookup(pr.repository, pr.number);
+    const target = lane.delivery?.target;
+    return target?.pr ? lookup(target.repository, target.pr) : undefined;
+  };
 }
 
 /** A lane's own PR evidence for decisions that must survive a cold forge cache. */

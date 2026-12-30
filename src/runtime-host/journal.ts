@@ -11,7 +11,7 @@ import { parseSnapshotReadRequest, SNAPSHOT_ACTIVITY_FIELDS, SNAPSHOT_OWNER_FIEL
 import { measureBlocking } from "@/lib/blockingWaits";
 import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
 import { processIdentityProvenDead, sameRecordedProcessIdentity } from "@/lib/processIdentity";
-import { SessionHostMetadata, SESSION_HOST_ACTIVE_FROM, SESSION_HOST_INACTIVE_FROM, SESSION_HOST_TERMINAL, SESSION_HOST_EXPIRY } from "./journalSessionMetadata";
+import { SessionHostMetadata, SESSION_HOST_ACTIVE_FROM, SESSION_HOST_INACTIVE_FROM, SESSION_HOST_TERMINAL, SESSION_HOST_EXPIRY, SESSION_HOST_EXPIRY_BY_EDGE } from "./journalSessionMetadata";
 import { IdleLiveTurnCompaction, installEntityWriteSchema, liveTurnStillOpen, markOwnSessionEvents } from "./journalEntityWrites";
 import { nativeReceipt, otherAntigravityProducer, observeHandoffTurnEnd, observeHandoffWriter, recoverHandoffWriterWork, type HandoffWriterWork } from "./handoffWriterWork";
 import { NativeQueueJournal } from "./nativeQueueJournal";
@@ -37,6 +37,8 @@ import {
   parseRuntimeScope,
   runtimeIdempotencyKeyAdmissible,
   runtimePresentationReceipt,
+  INPUT_WINDOW_RECHECK_MS,
+  pristineJournalAdmission,
   runtimeScopeKey,
   type RuntimeAttention,
   type RuntimeDeliveryAction,
@@ -592,12 +594,41 @@ const sessionArtifactIndexes = declaredIndexes([
   `CREATE INDEX IF NOT EXISTS session_artifact_path ON entities(json_extract(state_json, '$.artifactPath'), id) WHERE kind = 'session'`,
 ]);
 
+/* A snapshot rebuild lists every entity's stamp and asks whether a stale
+   edge still names an inactive child. checkpoint_seq is stored after
+   state_json, so the stamp list followed every row's overflow chain (110 MB
+   per rebuild), and the child lookup fetched every edge row. The covering
+   stamp index and the child index answer both from index pages. */
+const snapshotIndexes = declaredIndexes([
+  `CREATE INDEX IF NOT EXISTS entities_kind_stamp ON entities(kind, id, checkpoint_seq)`,
+  // kind leads so the planner prefers it to entities_kind_stamp for an edge lookup.
+  `CREATE INDEX IF NOT EXISTS entities_edge_child ON entities(kind, json_extract(state_json, '$.childConversationId')) WHERE kind = 'edge'`,
+]);
+
 const operationRetryIndexes = declaredIndexes([
+  `CREATE INDEX IF NOT EXISTS startup_active_operations_by_event ON operations(event_seq) WHERE ${activeStartupOperation()}`,
   `CREATE INDEX IF NOT EXISTS operations_retry_parent
         ON operations(json_extract(receipt_json, '$.retryOfOperationId'), event_seq DESC)`,
   `CREATE INDEX IF NOT EXISTS outbox_conversation_sequence
         ON outbox(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.conversationId') END, event_seq)
         WHERE state IN ('pending', 'retained')`,
+]);
+
+/* Compaction runs after every append once the event window is full, which on
+   a long-lived installation is every append. Without these its deletes and
+   its receipt count walked the whole outbox and every operation row; an
+   operation's event_seq is stored after its request and receipt JSON, so the
+   walk also followed each row's overflow chain. That was 46 MB of page-cache
+   reads per appended event. The search for stops admitted without an intent
+   boundary parsed every operation's request as well. */
+const compactionIndexes = declaredIndexes([
+  `CREATE INDEX IF NOT EXISTS outbox_state_sequence ON outbox(state, event_seq)`,
+  `CREATE INDEX IF NOT EXISTS operations_event_sequence ON operations(event_seq)`,
+  `CREATE INDEX IF NOT EXISTS operations_projection_pending
+        ON operations(event_seq) WHERE projection_pending IS NOT NULL`,
+  // The predicate is spelled as retainLegacyStopAdmissions spells it.
+  `CREATE INDEX IF NOT EXISTS operations_stop_requests
+        ON operations(event_seq) WHERE json_extract(request_json, '$.kind') IN ('kill', 'interrupt')`,
 ]);
 
 /** Positive native-turn evidence for a session entity: a recorded sighting, an
@@ -616,6 +647,8 @@ export class RuntimeJournal {
   private readonly now: () => number;
   private readonly structuredHosts: boolean;
   private readonly secretKey: Buffer;
+  private effectPublished = false;
+  private effectWake: (() => void) | null = null;
   private readonly waiters = new Set<() => void>();
   private fault: string | null = null;
   // Only the full and summary representations are retained. Targeted voice
@@ -648,6 +681,8 @@ export class RuntimeJournal {
   snapshotCacheHits = 0;
   snapshotRebuilds = 0;
   private receiptSweepCursor = 0;
+  /** Whether SESSION_HOST_EXPIRY may drive from sessions into the edge index. */
+  private edgeChildIndexed = false;
 
   private readonly startupOptions: RuntimeJournalOptions;
   private readonly initialization: Generator<void>;
@@ -715,6 +750,7 @@ export class RuntimeJournal {
       journalDeploymentIndexes.assertRepairAuthority(this.db, dirname(filename));
       journalEventIndexes.assertRepairAuthority(this.db, dirname(filename));
       operationRetryIndexes.assertRepairAuthority(this.db, dirname(filename));
+      compactionIndexes.assertRepairAuthority(this.db, dirname(filename));
       if (this.db.query("SELECT 1 FROM sqlite_master WHERE type='index' AND name='deployment_list_recent'").get()) {
         const version = this.db.query<{ version: string }, []>("SELECT sqlite_version() AS version").get()!.version.split(".").map(Number);
         if (version[0] === 3 && version[1]! < 42) {
@@ -751,7 +787,6 @@ export class RuntimeJournal {
           receipt_json TEXT NOT NULL, event_seq INTEGER NOT NULL, orphaned_since INTEGER,
           UNIQUE(conversation_id, idempotency_key)
         )`,
-        `CREATE INDEX IF NOT EXISTS startup_active_operations_by_event ON operations(event_seq) WHERE ${activeStartupOperation()}`,
         `CREATE TABLE IF NOT EXISTS delivery_operation_actions (
           operation_id TEXT PRIMARY KEY,
           winner TEXT NOT NULL CHECK(winner IN ('discard', 'retry')),
@@ -785,6 +820,7 @@ export class RuntimeJournal {
       this.migrateOperationOrphanedSince();
       this.migrateOperationProjectionPending();
       operationRetryIndexes.install(this.db, dirname(filename));
+      compactionIndexes.install(this.db, dirname(filename));
       this.migrateLegacyEvents();
       this.migrateEntityUpdatedAt();
       installEntityWriteSchema(this.db, dirname(filename));
@@ -822,6 +858,9 @@ export class RuntimeJournal {
     yield* this.verify();
     if (!this.fault) {
       sessionArtifactIndexes.install(this.db, dirname(this.db.filename));
+      snapshotIndexes.install(this.db, dirname(this.db.filename));
+      this.edgeChildIndexed = snapshotIndexes.ready(new Set(this.db.query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type='index'").all().map(row => row.name)));
       if (this.structuredHosts) this.installStartupEffectRevision();
       this.sessionHostMetadata.start();
       this.liveTurnCompaction.start();
@@ -1389,8 +1428,7 @@ export class RuntimeJournal {
       const row = this.db.query<{ request_json: string; receipt_json: string }, [string]>("SELECT request_json, receipt_json FROM operations WHERE operation_id = ?").get(operationId);
       if (!row) throw new Error("runtime operation is unknown");
       const previous = JSON.parse(row.receipt_json) as RuntimeOperationReceipt;
-      if (options.requirePristineAdmission && (previous.revision !== 1
-        || previous.deliveryUnverified === true || previous.reason === "delivery-auto-retry")) {
+      if (options.requirePristineAdmission && !pristineJournalAdmission(previous)) {
         throw new Error("runtime operation is no longer a pristine admission");
       }
       const command = JSON.parse(row.request_json) as RuntimeOperationCommand;
@@ -1452,6 +1490,12 @@ export class RuntimeJournal {
       } else if (nativeCommand) {
         throw new Error("native queue operations require their native transition and recovery path");
       }
+      // Annotate a queued send once, under the same CAS as its claim.
+      // Never allow another patch or an old retry to rewrite its evidence.
+      const windowWait = this.structuredHosts && command.kind === "send" && status === "queued"
+        && previous.status === "queued" && previous.reason !== "input-window-full"
+        && details.reason === "input-window-full" && Object.keys(details).length === 1
+        && options.fromStatuses?.includes("queued");
       const discarding = (command.kind === "send" || command.kind === "steer")
         && status === "failed"
         && details.reason === RUNTIME_DELIVERY_DISCARDED_REASON;
@@ -1475,7 +1519,7 @@ export class RuntimeJournal {
         if (options.fromStatuses && !options.fromStatuses.includes(previous.status)) {
           throw new Error("runtime operation moved before its transition");
         }
-        if (previous.status === status && !nativeTransition) {
+        if (previous.status === status && !nativeTransition && !windowWait) {
           this.db.exec("COMMIT");
           return { operationId, receipt: previous, replayed: true };
         }
@@ -1512,7 +1556,7 @@ export class RuntimeJournal {
         throw new Error(MODEL_CHANGE_AWAITS_CONTEXT);
       }
       const queueing = status === "queued"
-        && (previous.status === "delivering" || previous.status === "applying"
+        && (windowWait || previous.status === "delivering" || previous.status === "applying"
           || (this.structuredHosts && previous.status === "pending"));
       const beginning = (previous.status === "pending" || previous.status === "queued")
         && (status === "delivering" || (command.kind === "reconfigure" && status === "applying"));
@@ -1965,6 +2009,8 @@ export class RuntimeJournal {
   /** Older receipts recover kill authorship from their durable command. Audit
       events and their hashes remain intact; reasons never classify an origin. */
   private presentReceipt(receipt: RuntimeOperationReceipt): RuntimeOperationReceipt {
+    if (receipt.status === "queued" && receipt.reason === "input-window-full"
+      && this.now() - Date.parse(receipt.at) >= INPUT_WINDOW_RECHECK_MS) return { ...receipt, inputWindowOverdue: true };
     if (receipt.kind !== "kill" || receipt.origin !== undefined) return receipt;
     const row = this.db.query<{ automatic: number | null }, [string]>(`
       SELECT json_type(request_json, '$.onlyIfIdle') = 'object' AS automatic
@@ -2372,12 +2418,23 @@ export class RuntimeJournal {
   /** Register before accepting publications. This durable prefix hold also
    * protects appends made during restart before the consumer is reconstructed.
    * A new consumer starts at the retained anchor; registration never resets it. */
-  registerConsumer(consumer: string): void {
+  registerConsumer(consumer: string, onEffect?: () => void): void {
     this.assertHealthy();
     if (!consumer.trim()) throw new Error("runtime consumer name is required");
     this.db.query(`INSERT INTO consumer_cursors(consumer, completed_seq)
       VALUES (?, CAST((SELECT value FROM journal_meta WHERE key = 'anchor_seq') AS INTEGER))
       ON CONFLICT(consumer) DO NOTHING`).run(consumer);
+    // Runtime effects can be nested in any publication. Wake only after its
+    // transaction commits, through the same notification as replay readers.
+    if (onEffect) {
+      if (this.effectWake) this.waiters.delete(this.effectWake);
+      this.effectWake = () => {
+        if (!this.effectPublished) return;
+        this.effectPublished = false;
+        onEffect();
+      };
+      this.waiters.add(this.effectWake);
+    }
   }
 
   consumerCompleted(eventId: string, consumer: string, eventSeq?: number): boolean {
@@ -2394,13 +2451,19 @@ export class RuntimeJournal {
   }
 
   markConsumerCompleted(eventId: string, consumer: string): void {
+    this.markConsumerBatch([eventId], consumer);
+  }
+
+  markConsumerBatch(eventIds: readonly string[], consumer: string): void {
     this.assertHealthy();
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.registerConsumer(consumer);
-      this.db.query(`INSERT INTO consumer_checkpoints(event_id, consumer, completed_at)
+      const insert = this.db.query(`INSERT INTO consumer_checkpoints(event_id, consumer, completed_at)
         SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM events WHERE event_id = ?)
-        ON CONFLICT(event_id, consumer) DO NOTHING`).run(eventId, consumer, this.now(), eventId);
+        ON CONFLICT(event_id, consumer) DO NOTHING`);
+      const at = this.now();
+      for (const id of eventIds) insert.run(id, consumer, at, id);
       // Recursive projections may finish before their parent. Only advance over
       // a contiguous completed prefix, preserving every hole for ordered replay.
       const pending = this.db.query<{ seq: number }, [number, string]>(`
@@ -2417,18 +2480,18 @@ export class RuntimeJournal {
     }
   }
 
-  unconsumedEvents(consumer: string, limit = 128): RuntimeEvent[] {
+  unconsumedEvents(consumer: string, limit = 128, through = Number.MAX_SAFE_INTEGER): RuntimeEvent[] {
     this.assertHealthy();
-    return this.db.query<EventRow, [number, string, number]>(`
+    return this.db.query<EventRow, [number, number, string, number]>(`
       SELECT events.* FROM events
-      WHERE events.seq > ? AND NOT EXISTS (
+      WHERE events.seq > ? AND events.seq <= ? AND NOT EXISTS (
         SELECT 1 FROM consumer_checkpoints
         WHERE consumer_checkpoints.event_id = events.event_id
           AND consumer_checkpoints.consumer = ?
       )
       ORDER BY events.seq
       LIMIT ?
-    `).all(this.consumerCursor(consumer), consumer, Math.min(Math.max(limit, 1), 128)).map(toEvent);
+    `).all(this.consumerCursor(consumer), through, consumer, Math.min(Math.max(limit, 1), 128)).map(toEvent);
   }
 
   claimHostEpoch(): number {
@@ -3025,6 +3088,7 @@ export class RuntimeJournal {
     this.metaSet("seq", String(seq));
     this.metaSet("published_seq", String(seq));
     this.metaSet("hash", hash);
+    if (input.producer.kind === "runtime-effect") this.effectPublished = true;
     return toEvent(event);
   }
 
@@ -3162,11 +3226,17 @@ export class RuntimeJournal {
     } else if (this.structuredHosts
       && command.kind === "send"
       && isStructuredHostKind(session?.hostKind)) {
+      // A held drain can arrive between the resume and publication of its
+      // writer. A rejection here would own the key even after publication.
+      // Only ordinary operator messages can wait for that writer. A named
+      // turn or an idle condition still requires its original target.
+      const awaitingWriter = command.origin?.kind === "operator" && !command.turnId && !command.onlyIfIdle
+        && (session?.host === "registering" || session?.host === "recovering");
       if (command.policy === "queue" && session?.hostKind === "codex-app-server"
         && session.diagnostics?.queueCapability === "unknown") {
         status = "rejected";
         reason = "native-queue-capability-unknown";
-      } else if (!session || session.host !== "hosted") {
+      } else if (!awaitingWriter && session?.host !== "hosted") {
         status = "rejected";
         reason = session?.host === "dead" || session?.host === "unhosted" ? "dead-host" : "no-claim";
       /* A NAMED turn is the fence. An explicit `null` on an ordinary send has
@@ -4184,7 +4254,7 @@ export class RuntimeJournal {
 
   private snapshotEdgeExpiry(now: number): number | null {
     if (this.sessionHostMetadata.ready) {
-      return this.db.query<{ expires_at: number | null }, [number, number, number]>(SESSION_HOST_EXPIRY).get(
+      return this.db.query<{ expires_at: number | null }, [number, number, number]>(this.edgeChildIndexed ? SESSION_HOST_EXPIRY : SESSION_HOST_EXPIRY_BY_EDGE).get(
         RUNTIME_SNAPSHOT_STALE_EDGE_RETENTION_MS, RUNTIME_SNAPSHOT_STALE_EDGE_RETENTION_MS, now,
       )?.expires_at ?? null;
     }

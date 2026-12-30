@@ -119,13 +119,47 @@ for (const action of ["retry-stage", "resolve-decision"] as const) {
   );
 }
 
-test("a report from a settled provider cut directs the seat to retry", async () => {
-  const { f, lane, attempt } = await parkedProviderErrorFixture("report");
-  const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Stage finished" },
-    { kind: "agent", role: "builder", conversationId: attempt.conversationId }, f.h.ports);
-  expect(report).toMatchObject({ status: 409, code: "STAGE_REPORT_SETTLED", error: expect.stringContaining("retry-stage") });
-  expect(pipelineRevision(loadPipelines()[0]!)).toBe(pipelineRevision(lane));
-});
+async function lateReportFixture(name: string) {
+  const fixture = await parkedProviderErrorFixture(name);
+  const { attempt } = fixture;
+  fixture.f.h.ports.conversationGeneration = id => id === attempt.conversationId ? { engine: "codex", model: attempt.effectiveRole.model,
+    effort: attempt.effectiveRole.effort, serviceTier: null, accountId: attempt.accountId ?? null, sessionId: attempt.sessionId!, agentPath: attempt.agentPath } : null;
+  const report = () => engineModule.reportStageCompletion({ verdict: "pass", summary: "Stage finished" },
+    { kind: "agent", role: "builder", conversationId: attempt.conversationId! }, fixture.f.h.ports);
+  return { ...fixture, report };
+}
+
+for (const action of ["retry-stage", "resolve-decision"] as const) {
+  test(`a late report after a provider cut and ${action} settle the attempt once, whichever comes first`, async () => {
+    const first = await lateReportFixture(`report-then-${action}`);
+    expect((await first.report()).report?.verdict.status).toBe("pass");
+    expect(await first.recover(action)).toMatchObject({ status: 409 });
+    expect(first.stops).toHaveLength(0);
+    expect(loadPipelines()[0]).toMatchObject({ state: "running", cursor: { stageId: "plan", state: "running" } });
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+
+    const second = await lateReportFixture(`${action}-then-report`);
+    expect((await second.recover(action)).error).toBeUndefined();
+    const taken = loadPipelines();
+    expect(await second.report()).toMatchObject({ status: 409, code: "STAGE_REPORT_SETTLED" });
+    expect(loadPipelines()).toEqual(taken);
+  });
+
+  test(`a late report racing ${action} settles once`, async () => {
+    const f = await lateReportFixture(`report-races-${action}`);
+    const [report, recovered] = await Promise.all([f.report(), f.recover(action)]);
+    expect([!!report.report, !recovered.error].filter(Boolean)).toHaveLength(1);
+    const current = loadPipelines()[0]!;
+    if (report.report) {
+      expect(current.runs[0]!.attempts).toHaveLength(1);
+      expect(current.runs[0]!.attempts[0]).toMatchObject({ state: "running", report: { verdict: { status: "pass" } } });
+    } else {
+      expect(report.status).toBe(409);
+      expect(current.runs[0]!.attempts[0]!.report).toBeUndefined();
+      expect(current.cursor).toMatchObject({ stageId: "plan", state: "pending" });
+    }
+  });
+}
 
 test("an explicit launch retry uses the idle fence for a provider-cut attempt with a path-pending receipt", async () => {
   const { f, lane, stops } = await parkedProviderErrorFixture("path-pending", "path-pending");

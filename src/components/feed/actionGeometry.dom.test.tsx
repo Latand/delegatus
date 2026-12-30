@@ -8,8 +8,6 @@ import { translate } from "@/lib/i18n";
 
 import { ACTION_GUTTER, ACTION_INSET_PX, ACTION_SIZE_COARSE_PX, ACTION_SIZE_FINE_PX } from "./actionStyles";
 import { CodeBlock } from "./markdown";
-import type { ToolEvent } from "./parse";
-import { ToolBody } from "./cards/ToolCard";
 import { OutputPreview } from "./cards/OutputPreview";
 import { MOBILE_LAYOUT_QUERY } from "@/lib/attention/eligibility";
 
@@ -173,32 +171,12 @@ function anchoredActions(host: Element): { control: Element; body: Element }[] {
   return pairs;
 }
 
-function toolEvent(over: Partial<ToolEvent> = {}): ToolEvent {
-  return {
-    kind: "tool",
-    id: "call-1",
-    ts: "2026-07-10T10:00:00Z",
-    srcCall: 0,
-    family: "shell",
-    tool: "Bash",
-    icon: "shell",
-    summary: "ls -la",
-    chips: [],
-    status: "ok",
-    statusLabel: "ok",
-    outputPreview: "",
-    outputTruncated: false,
-    open: true,
-    ...over,
-  };
-}
-
 /* Each block that anchors an action over a body it pads: the fenced code block
-   from message markdown, and the command + output blocks of a tool card. */
+   from message markdown, and the output block of a stage's setup result. */
 function blocks(): ReactElement[] {
   return [
     <CodeBlock key="code" code={"const answer = 42;"} />,
-    <ToolBody key="tool" event={toolEvent({ command: "rg --files src", outputPreview: "src/index.ts\nsrc/app.ts" })} />,
+    <OutputPreview key="output" output={"src/index.ts\nsrc/app.ts"} truncated={false} />,
   ];
 }
 
@@ -231,48 +209,10 @@ for (const state of STATES) {
       root = null;
       dom.document.body.replaceChildren();
     }
-    /* A silent zero would make every assertion above vacuous. The command's
-       control ends its meta row at every pointer (#2148), so only the code
-       block and the output anchor one. */
+    /* A silent zero would make every assertion above vacuous. */
     expect(checked, "code block + output block each anchor one action").toBe(2);
   });
 }
-
-test("the command's one copy control follows its last word, never in the output's right-hand column (#4430)", async () => {
-  const event = toolEvent({ command: "rg --files src", outputPreview: "src/index.ts", exitCode: 0 });
-  const isCommandCopy = (button: Element) => button.getAttribute("aria-label") === en("tools.copyCommand");
-  const commandBlock = (host: Element) => Array.from(host.querySelectorAll("pre")).find((pre) => (pre.textContent ?? "").includes("rg --files src"))!;
-  for (const coarse of [false, true]) {
-    narrowViewport = coarse;
-    coarsePointer = coarse;
-    const host = mount(<ToolBody event={event} />);
-    const controls = Array.from(host.querySelectorAll("button")).filter(isCommandCopy);
-    expect(controls, "exactly one control copies the command").toHaveLength(1);
-    const block = commandBlock(host);
-    /* It sits on the command's own line, after its text, and is not anchored to the block's edge. */
-    expect(block.contains(controls[0]!)).toBe(true);
-    expect(block.lastElementChild).toBe(controls[0]);
-    expect(host.querySelector("[data-command-copy]")).toBeNull();
-    expect(classOf(controls[0]!)).not.toContain("absolute");
-    expect(resolveControlPx(controls[0]!)).toBe(coarse ? ACTION_SIZE_COARSE_PX : ACTION_SIZE_FINE_PX);
-    /* The output's control is the only one anchored at the block's right edge. */
-    const anchored = Array.from(host.querySelectorAll("button")).filter((button) => classOf(button).includes("absolute"));
-    expect(anchored).toHaveLength(1);
-    expect(anchored[0]!.getAttribute("aria-label")).toBe(en("tools.copyOutput"));
-    /* The command block is the height of its text: no reserved band, no gutter. */
-    expect(classOf(block.parentElement!)).not.toMatch(/min-h-/);
-    expect(classOf(block)).not.toMatch(/(?:^|\s|:)pr-/);
-    click(controls[0]!);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(copied.at(-1)).toBe("rg --files src");
-    click(anchored[0]!);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(copied.at(-1)).toBe("src/index.ts");
-    flushSync(() => root!.unmount());
-    root = null;
-    dom.document.body.replaceChildren();
-  }
-});
 
 test("the 44px tap target is spent exactly where the input is a finger", () => {
   const sizes = new Map<boolean, number>();

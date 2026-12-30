@@ -4,8 +4,8 @@ import type { AccountLimits } from "@/hooks/useEngineAccounts";
 import type { TFunction } from "@/lib/i18n";
 import { quotaReadingFromAccountLimits, reconcileQuotaReadings, weeklyQuota } from "@/lib/rateLimit";
 
-import { barColor } from "./LimitRow";
-import { ReserveBar } from "./railFooterDensity";
+import { barColor } from "./limitColor";
+import { ReserveBar } from "./meters";
 import { formatResetClock, formatResetEta, windowLabel } from "./rateLimit";
 
 /**

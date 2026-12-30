@@ -231,6 +231,7 @@ async function answerPermissionRequest(
       conversationId,
       attentionId: requestId,
       resolution: decision === "allow" ? { behavior: "allow" } : { behavior: "deny", message: OPERATOR_DENY_MESSAGE },
+      ...(request.controlOrigin ? { origin: request.controlOrigin } : {}),
     });
     (dependencies.kick ?? kickStructuredDeliveryQueue)();
     return {
@@ -282,6 +283,7 @@ async function answerNativeRequest(
       conversationId,
       attentionId: bound.id,
       resolution: request.resolution,
+      ...(request.controlOrigin ? { origin: request.controlOrigin } : {}),
     });
     (dependencies.kick ?? kickStructuredDeliveryQueue)();
     return {

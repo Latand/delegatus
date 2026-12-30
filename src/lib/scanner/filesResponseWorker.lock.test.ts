@@ -15,7 +15,9 @@ test("a cold projection worker yields to a registry writer before building its r
   const state = fs.mkdtempSync(path.join(os.tmpdir(), "projection-lock-"));
   const env = { ...process.env, NODE_ENV: "production" as const, HOME: path.join(state, "home"),
     XDG_CONFIG_HOME: path.join(state, "config"), TMPDIR: state, LLV_STATE_DIR: state,
-    LLV_AGENT_REGISTRY_SQLITE: "sqlite", LLV_FILES_RESPONSE_WORKER: "1" };
+    LLV_AGENT_REGISTRY_SQLITE: "sqlite", LLV_FILES_RESPONSE_WORKER: "1",
+    // No Viewer reads these answers, so they stay in the state this test removes.
+    LLV_FILES_RESPONSE_MEMORY_DIR: "" };
   let peer: Database | undefined;
   let child: ChildProcess | undefined;
   let deadline: ReturnType<typeof setTimeout> | undefined;

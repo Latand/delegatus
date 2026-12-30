@@ -1,3 +1,4 @@
+import { DEFAULT_CPU_PRESSURE_POLICY } from "@/lib/runtime/cpuPressure";
 import { seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
 import { afterAll, expect, spyOn, test } from "bun:test";
@@ -354,7 +355,7 @@ function finishReported(h: ReturnType<typeof harness>, pathname: string, verdict
   return finished;
 }
 
-async function realWorktreeLane(name: string, stages: unknown[], publication?: "remote-branch", legacyReview = false, defaultOwner = false, { launchError, ...brief }: { task?: string; spec?: string; launchError?: string } = {}) {
+async function realWorktreeLane(name: string, stages: unknown[], publication?: "remote-branch", legacyReview = false, defaultOwner = false, { launchError, ...brief }: { task?: string; spec?: string; launchError?: string; mergeHold?: boolean } = {}) {
   savePipelines([]);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `llv-${name}-`));
   const origin = path.join(root, "origin.git");
@@ -452,6 +453,14 @@ async function successorOnPullRequestBranch(name: string, previousState: Pipelin
   (await git(worktree, "add", "build.txt"));
   (await git(worktree, "commit", "-m", "successor stage work"));
   return { ...fixture, lane, previous, prBranch, head: (await git(worktree, "rev-parse", "HEAD")) };
+}
+
+// Provisioning can dispatch the first stage in the same pass. Hold just
+// that dispatch while the fixture installs its launch hooks or creates the cwd.
+export async function provisionBeforeLaunch(ports: PipelinePorts) {
+  await tickPipelines([], { ...ports, cpuPressureHold: () => ({
+    since: 0, avg10: 90, deferred: false, policy: DEFAULT_CPU_PRESSURE_POLICY,
+  }) });
 }
 
 /** A review-loop stage in these fixtures stands for a lane stored before
@@ -1501,7 +1510,6 @@ function interruptedSpawnAttempt(h: ReturnType<typeof harness>, startedAt: strin
    which parks the stage. */
 async function legacySpawnAttempt(h: ReturnType<typeof harness>) {
   const created = await create(h.ports);
-  await tickPipelines([], h.ports);
   const advance = frozenWallClock(h);
   const baseSpawn = h.ports.spawnAgent;
   const scheduled: number[] = [];
@@ -1598,7 +1606,7 @@ async function parkedReviewStage(h: ReturnType<typeof harness>): Promise<void> {
 
 async function stagedRecoveryHarness(
   mode: "timeout" | "reset" | "busy" | "503" | "uncertain" | "turn-started" | "absent" | "permanent" | "held" = "timeout",
-  options: { hostProcess?: { pid: number; startIdentity: string | null }; nativeTranscript?: boolean; startedAt?: number } = {},
+  options: { hostProcess?: { pid: number; startIdentity: string | null }; hostScope?: { unit: string; bootEpoch: string }; nativeTranscript?: boolean; startedAt?: number } = {},
 ) {
   const h = harness();
   let clock = options.startedAt ?? Date.now();
@@ -1606,7 +1614,6 @@ async function stagedRecoveryHarness(
   await create(h.ports, [
     { id: "build", kind: "run", role: { roleId: "builder" }, engine: "codex", access: "read-write", prompt: "Build {{task}}", next: null },
   ] as never);
-  await tickPipelines([], h.ports);
   const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
   const { spawnStructuredConversation, recoverStagedStructuredLaunch } = await import("@/lib/runtime/structuredSpawn");
   const { RuntimeHostUnavailableError, isRuntimeHostTransportFailure } = await import("@/lib/runtime/client");
@@ -1672,7 +1679,8 @@ async function stagedRecoveryHarness(
       now: () => clock,
       bindHost: async (store, key, _host, owner, epoch) => {
         const entry = store.readOnlySnapshot().entries[`codex:${key.sessionId}`]!;
-        store.setStructuredHostClaimed(key, { ...entry.structuredHost!, process: options.hostProcess ?? { pid: process.pid, startIdentity: "fixture" } }, "live", owner, epoch);
+        store.setStructuredHostClaimed(key, { ...entry.structuredHost!, process: options.hostProcess ?? { pid: process.pid, startIdentity: "fixture" },
+          ...(options.hostScope ? { scope: options.hostScope } : {}) }, "live", owner, epoch);
         return () => {};
       },
       publishHost: async () => { await client.producerCursor("codex-app-server", "test:"); return async () => {}; },
@@ -1822,13 +1830,14 @@ function expectPipelineLeaseFree() {
 async function reserveActivationOnly(stages = RUN_STAGES as never) {
   const h = harness();
   const lane = await create(h.ports, stages);
+  // Provisioning can reserve and dispatch in the first tick. Hold delivery
+  // as soon as the real reservation is persisted, including on that tick.
   const reservation = () => findPipelineRecord(lane.id)?.runs[0]?.attempts[0]?.activation;
-  // Let admission persist its intent, then hold dispatch at that exact boundary.
   h.ports.structuredDeliveryPublication = () => reservation() ? "unbound" : "ready";
-  await tickPipelines([], h.ports);
-  if (!reservation()) await tickPipelines([], h.ports);
-  expect(reservation()?.phase).toBe("reserved");
+  for (let tick = 0; tick < 2 && !reservation(); tick++) await tickPipelines([], h.ports);
   h.ports.structuredDeliveryPublication = () => "ready";
+  expect(reservation()?.phase).toBe("reserved");
+  expect(h.spawnInputs).toHaveLength(0);
   return h;
 }
 

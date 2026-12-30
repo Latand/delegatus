@@ -27,24 +27,41 @@ const WINDOW_MS = 12_000;
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-candidate-browser-"));
 afterAll(() => fs.rmSync(directory, { recursive: true, force: true }));
 
-type Fault = "none" | "stalled-targets" | "late-targets" | "snapshot-503" | "held-server";
+type Fault = "none" | "stalled-targets" | "late-targets" | "snapshot-503" | "held-server" | "attention-errors" | "attention-429" | "endless-success" | "endless-300";
 const HELD_MS = 800;
 
 const PAGE = `<!doctype html><html><body>
 <div data-kanban-board><div data-kanban-card>Synthetic conversation 1</div></div>
 <script>
-  const files = () => fetch("/api/files?view=summary").catch(() => {});
+  const files = async () => {
+    const url = "/api/files?view=summary";
+    const response = await fetch(url);
+    await response.json();
+    const etag = response.headers.get("ETag");
+    if (!etag) return;
+    const poll = await fetch(url, { headers: { "If-None-Match": etag } });
+    if (poll.status === 304) return;
+    await poll.json();
+  };
   files();
   setInterval(files, 2000);
   fetch("/api/tmux/targets", { method: "POST", headers: { "content-type": "application/json" }, body: "{\\"reqs\\":[]}" }).catch(() => {});
   fetch("/api/runtime/snapshot").catch(() => {});
+  if (window.attentionFault) {
+    // Keep an unread answer alive and cancel a second one after headers.
+    window.unread = fetch("/api/attention");
+    if (window.attentionFault === "attention-errors") {
+      fetch("/api/attention?cancel").then(response => response.body.cancel());
+    }
+  }
   new EventSource("/api/streams");
 </script></body></html>`;
 
 /* The board's server, written out and run as a process of its own. */
 const board = path.join(directory, "board.ts");
 fs.writeFileSync(board, `const fault = process.argv[2];
-const page = ${JSON.stringify(PAGE)};
+const page = ${JSON.stringify(PAGE)}.replace("<script>", "<script>window.attentionFault=" +
+  JSON.stringify(["attention-errors", "attention-429", "endless-success", "endless-300"].includes(fault) ? fault : null) + ";");
 const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
@@ -53,7 +70,13 @@ const server = Bun.serve({
   fetch(request) {
     const route = new URL(request.url).pathname;
     if (route === "/") return new Response(page, { headers: { "content-type": "text/html" } });
-    if (route === "/api/files") return Response.json({ files: [] });
+    if (route === "/api/files") {
+      const headers = fault === "none" ? { ETag: '"board"' } : {};
+      if (headers.ETag && request.headers.get("If-None-Match") === headers.ETag) {
+        return new Response(null, { status: 304, headers });
+      }
+      return Response.json({ files: [] }, { headers });
+    }
     if (route === "/hold") {
       const from = Date.now();
       const until = performance.now() + 800;
@@ -66,6 +89,12 @@ const server = Bun.serve({
       return Response.json({ targets: {} });
     }
     if (route === "/api/runtime/snapshot") return fault === "snapshot-503" ? Response.json({ error: "runtime host is unavailable" }, { status: 503 }) : Response.json({ sessions: [] });
+    if (route === "/api/attention") {
+      const status = { "endless-success": 200, "endless-300": 300, "attention-429": 429 }[fault] ?? 503;
+      return new Response(new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(8192)); } }), {
+        status, headers: { "content-type": "application/json", "cache-control": "no-store" },
+      });
+    }
     if (route === "/api/streams") {
       return new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(": open\\n\\n")); } }), {
         headers: { "content-type": "text/event-stream", "cache-control": "no-store" },
@@ -170,13 +199,25 @@ async function throughCoordinator(measurements: NonNullable<CandidatePerformance
   }
 }
 
-test.skipIf(!browser)("a board fast in every way passes the browser bounds", async () => {
+test.skipIf(!browser)("a board with 304 file polls in every view passes the browser bounds", async () => {
   const result = await measure("none");
+  expect(result.diagnostics).toHaveLength(8);
+  for (const view of result.diagnostics) {
+    expect(view.opening.some(row => row.route === "/api/files" && row.status === 304)).toBe(true);
+    expect(view.failures).toEqual([]);
+  }
+  expect(result.measurements).toMatchObject({ filesErrors: 0, apiErrors: 0, apiFirstError: null, apiUnfinished: 0 });
   expect(candidateBrowserBreaches(result.measurements)).toEqual([]);
   expect(result.operatingWindow.fromUtcMs).toBeGreaterThan(0);
   expect(result.operatingWindow.durationMs).toBeGreaterThanOrEqual(WINDOW_MS - Math.min(5000, WINDOW_MS / 3) - 100);
   expect(result.operatingWindow.toUtcMs).toBeGreaterThan(result.operatingWindow.fromUtcMs);
-  expect(result.measurements).toMatchObject({ apiErrors: 0, apiFirstError: null, apiUnfinished: 0 });
+  for (const view of result.diagnostics) {
+    expect(view.inputs.map(input => input.totalMs)).toEqual(result.views[view.view]!.inputMs);
+    for (const input of view.inputs) {
+      expect(input.atUtcMs).toBeGreaterThan(0);
+      expect(input.wheelMs).toBeLessThanOrEqual(input.totalMs);
+    }
+  }
   /* The server's own loop was read over the views' window, a sample every 10 ms. */
   expect(result.measurements.server!.samples).toBeGreaterThan(WINDOW_MS / 40);
   expect(result.measurements.server!.maxMs).toBeLessThan(500);
@@ -240,3 +281,40 @@ test.skipIf(!browser)("a side request answered 503 refuses the candidate and kee
   expect(outcome.status?.error).toContain("8 other browser API request(s) failed, first /api/runtime/snapshot HTTP 503");
   expect(outcome).toMatchObject({ promoted: [], retired: true, servingKept: true });
 }, 120_000);
+
+test.skipIf(!browser)("unread and cancelled attention errors keep their status and refuse promotion", async () => {
+  const result = await measure("attention-errors");
+  const error = "16 other browser API request(s) failed, first /api/attention HTTP 503";
+  expect(result.measurements).toMatchObject({ apiErrors: 16, apiUnfinished: 0, apiFirstError: "/api/attention HTTP 503" });
+  expect(candidateBrowserBreaches(result.measurements)).toContain(error);
+  for (const view of result.diagnostics) {
+    expect(view.nonSuccess).toHaveLength(1);
+    expect(view.nonSuccess).toContainEqual({ route: "/api/attention", status: 503, count: 2 });
+    const attention = view.opening.filter(row => row.route === "/api/attention");
+    expect(attention.map(row => row.status).sort()).toEqual([503, 503]);
+    expect(attention.some(row => row.status === 503 && row.error === "net::ERR_ABORTED")).toBe(true);
+    expect(view.failures.filter(row => row.error === "HTTP 503")).toHaveLength(2);
+  }
+  const outcome = await throughCoordinator({ ...passingCandidatePerformanceMeasurements(), browser: result.measurements });
+  expect(outcome.status?.error).toContain(error);
+  expect(outcome).toMatchObject({ promoted: [], retired: true, servingKept: true });
+}, 120_000);
+
+test.skipIf(!browser)("an unread 429 counts as a failed HTTP answer", async () => {
+  const result = await measure("attention-429");
+  expect(result.measurements).toMatchObject({ apiErrors: 8, apiUnfinished: 0, apiFirstError: "/api/attention HTTP 429" });
+  expect(candidateBrowserBreaches(result.measurements)).toContain("8 other browser API request(s) failed, first /api/attention HTTP 429");
+  for (const view of result.diagnostics) {
+    expect(view.nonSuccess).toEqual([{ route: "/api/attention", status: 429, count: 1 }]);
+    expect(view.failures).toEqual([{ route: "/api/attention", error: "HTTP 429" }]);
+  }
+}, 120_000);
+
+for (const [fault, status] of [["endless-success", 200], ["endless-300", 300]] as const) {
+  test.skipIf(!browser)(`HTTP ${status} headers with an endless body still refuse promotion`, async () => {
+    const result = await measure(fault);
+    expect(result.measurements).toMatchObject({ apiErrors: 0, apiUnfinished: 8 });
+    expect(candidateBrowserBreaches(result.measurements)).toContain("8 browser API request(s) did not finish");
+    for (const view of result.diagnostics) expect(view.unfinished).toMatchObject([{ route: "/api/attention" }]);
+  }, 120_000);
+}

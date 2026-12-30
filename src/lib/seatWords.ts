@@ -15,6 +15,7 @@ export const SEAT_WORDS_WITH_FORMS = [
   "composer.askInParallelHint",
   "composer.parallelIdleHint",
   "composer.parallelSentDirectly",
+  "composer.placeholderOrchestrator",
   "dash.emptyStartHere",
   "deputy.chipAria",
   "deputy.participant",

@@ -4,12 +4,13 @@ import { FileText, Images } from "lucide-react";
 import { useState } from "react";
 
 import { ChevronRight } from "@/components/icons";
+import { TaskAlbum } from "@/components/onDemand/dialogs";
 import { useLocale } from "@/lib/i18n";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
 
 import { useTaskAlbumSummary } from "./albumSummaries";
-import { TaskAlbum, type AlbumView } from "./TaskAlbum";
+import type { AlbumView } from "./TaskAlbum";
 
 interface AlbumEntryProps {
   taskId: string;

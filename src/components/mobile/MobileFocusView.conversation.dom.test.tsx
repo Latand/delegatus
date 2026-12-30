@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, mock, test } from "bun:test";
 import { Window } from "happy-dom";
+import { act } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
@@ -50,7 +51,7 @@ mock.module("@/hooks/useLogTail", () => ({
   }),
 }));
 
-const { MobileFocusView, BUMP_MS } = await import("./MobileFocusView");
+const { MobileFocusView, ChatBarTitle, BUMP_MS } = await import("./MobileFocusView");
 const { resetOrchestratorSeatCacheForTests } = await import("../orchestrator/useOrchestratorSeat");
 const { resetOrchestratorIncumbentCacheForTests } = await import("../orchestrator/useOrchestratorIncumbent");
 import type { MobileNav, MobileNavHost } from "./mobileNav";
@@ -223,8 +224,20 @@ test("the bar carries the title on one line and a meta line under it, with `stag
   const { host } = browser();
   const nav = createMobileNav(host);
   detach = nav.attach();
-  mount(nav, [stageConversation], stageConversation.path, [pipeline]);
-  await settle();
+  const pane = () => dom.document.querySelector('[data-testid="mobile-focused-pane"]');
+  const previous = G.IS_REACT_ACT_ENVIRONMENT;
+  G.IS_REACT_ACT_ENVIRONMENT = true;
+  try {
+    await act(async () => {
+      mount(nav, [stageConversation], stageConversation.path, [pipeline]);
+      // The title is in the first commit, before the reader and composer.
+      expect(barTitle()).toBe("Rebuild the board status projection");
+      expect(pane()).toBeNull();
+    });
+  } finally {
+    G.IS_REACT_ACT_ENVIRONMENT = previous;
+  }
+  expect(pane()).not.toBeNull();
 
   expect(barTitle()).toBe("Rebuild the board status projection");
   /* The state phrase leads the meta line and is the one thing on it that survives any width, its
@@ -263,6 +276,57 @@ test("the bar carries the title on one line and a meta line under it, with `stag
   expect(mark?.getAttribute("data-mobile2-engine")).toBe("claude");
   expect(mark!.getAttribute("aria-hidden")).toBe("true");
   expect(dom.document.querySelector("[data-mobile2-chat-title]")?.textContent).not.toContain("Claude");
+});
+
+test("a cloud agent wears only the cloud glyph, on the meta line, and the header keeps a local agent's lines", async () => {
+  const long = {
+    title: "Rebuild the board status projection and every surface that reads it, on the phone and on the desktop",
+    model: "claude-sonnet-with-a-very-long-preview-model-name",
+  };
+  const local = entry({ path: "/long.jsonl", conversationId: "conv-long", activity: "live", mtime: 9_000, ...long });
+  const cloud = entry({
+    path: "cloud:p1:implement:1", conversationId: "conv-cloud", activity: "live", mtime: 9_000, ...long,
+    cloudAttempt: { pipelineId: "p1", stageId: "implement", attempt: 1, runtime: "claude-cloud", accountId: null, taskUrl: null },
+  } as unknown as FileEntry);
+  const header = () => dom.document.querySelector("[data-mobile2-chat-title]") as unknown as HTMLElement;
+  const lines = async (file: FileEntry) => {
+    dom.document.body.replaceChildren();
+    const nav = createMobileNav(browser().host);
+    detach?.();
+    detach = nav.attach();
+    mount(nav, [file], file.path);
+    await settle();
+    return header().children.length;
+  };
+  try {
+    for (const lang of ["en", "uk"] as const) {
+      setLocale(lang);
+      const name = translate(lang, "kanban.identity.inCloud");
+      const localLines = await lines(local);
+      expect(header().querySelector("[data-cloud-label]")).toBeNull();
+      expect(await lines(cloud)).toBe(localLines);
+      const glyph = header().querySelector("[data-cloud-label]") as unknown as HTMLElement;
+      expect(glyph.textContent).toBe("");
+      expect(glyph.querySelector("svg")).not.toBeNull();
+      expect([glyph.getAttribute("role"), glyph.getAttribute("aria-label"), glyph.getAttribute("title")]).toEqual(["img", name, name]);
+      /* Beside the run that wraps and truncates, on its row, and it never gives width away. */
+      const run = header().querySelector("[data-mobile2-chat-state]")!.parentElement as unknown as HTMLElement;
+      expect(glyph.parentElement === run.parentElement).toBe(true);
+      expect(glyph.className).toContain("shrink-0");
+      /* The model gives up the glyph's width, so the stage does not wrap away sooner than a local agent's. */
+      expect(header().querySelector("[data-mobile2-chat-identity]")!.className).toContain("min-w-[calc(14px_-_0.5rem_+_6.5ch)]");
+
+      /* A line that takes the meta line's place keeps the glyph beside it. */
+      const host = dom.document.createElement("div");
+      dom.document.body.appendChild(host);
+      const root = createRoot(host as unknown as Element);
+      roots.push(root);
+      flushSync(() => root.render(<ChatBarTitle file={cloud} offline={false} stage={null} bump={null} taskChange="Another task" />));
+      const change = host.querySelector("[data-mobile2-chat-task-change]")!;
+      expect(change.parentElement!.querySelector("[data-cloud-label]")?.getAttribute("aria-label")).toBe(name);
+      expect(change.parentElement!.parentElement!.hasAttribute("data-mobile2-chat-title")).toBe(true);
+    }
+  } finally { setLocale("en"); }
 });
 
 /* #1795: the phone had no card header to carry the account badge, so nothing
@@ -792,8 +856,8 @@ for (const locale of ["en", "uk"] as const) {
     setLocale(locale);
     try {
       const row = await openSeatMenu("legatus:install-1");
-      /* The composer asks what to do in Legatus («що зробити в Легат?»), never in the raw project key. */
-      expect(composerPlaceholder()).toBe(translate(locale, "composer.placeholderOrchestrator", { project: translate(locale, "legatus.title") }));
+      /* The composer asks what Legatus should do, never what to do «in» it or in the raw project key. */
+      expect(composerPlaceholder()).toBe(locale === "uk" ? "що має зробити Легат?" : "what should Legatus get done?");
       expect(dom.document.querySelector('[data-mobile2-sheet="menu"] h2')!.textContent).toBe(translate(locale, "legatus.title"));
       expect(row.textContent).toBe(locale === "uk" ? "Місце Легата" : "Legatus seat");
       expect(row.querySelector("img[data-role-avatar]")!.getAttribute("data-role-avatar")).toBe("legatus");
@@ -950,4 +1014,58 @@ test("a tasks or pinned sheet with nothing behind it closes instead of standing 
   flushSync(() => nav.openSheet("pinned"));
   await settle();
   expect(nav.getState().sheet).toBeNull();
+});
+
+test("two taps from the chat open the first request, read from the start of the transcript", async () => {
+  const words = "Rebuild the board status projection.\nKeep the old one until the new one is proven.";
+  const data = `${JSON.stringify({ type: "user", uuid: "first", timestamp: "2026-12-20T09:00:00Z", message: { role: "user", content: words } })}\n`;
+  const answered = globalThis.fetch;
+  const read: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (!String(input).startsWith("/api/log?")) return answered(input, init);
+    const query = new URL(String(input), "http://localhost").searchParams;
+    if (query.has("lineage")) return Response.json({ paths: ["/repo/archived-predecessor.jsonl", query.get("path")], complete: true });
+    read.push(query.get("path")!);
+    return Response.json({ start: 0, offset: 0, size: Buffer.byteLength(data), data });
+  }) as typeof fetch;
+  try {
+    const { host } = browser();
+    const nav = createMobileNav(host);
+    detach = nav.attach();
+    mount(nav, [stageConversation], stageConversation.path);
+    await settle();
+    expect(read).toEqual([]);
+    flushSync(() => (dom.document.querySelector('[data-mobile2-open="menu"]') as unknown as HTMLButtonElement).click());
+    await settle();
+    flushSync(() => (dom.document.querySelector('[data-mobile2-menu-row="first-request"]') as unknown as HTMLButtonElement).click());
+    await settle();
+    await settle();
+    expect(nav.getState().sheet).toBe("first-request");
+    expect(dom.document.querySelector("[data-mobile2-first-request] p")?.textContent).toBe(words);
+    /* The file an account switch left behind, which the loaded feed does not hold. */
+    expect(read).toEqual(["/repo/archived-predecessor.jsonl"]);
+  } finally {
+    globalThis.fetch = answered;
+  }
+});
+
+test("a conversation with no transcript of its own offers no first request, and a sheet left open closes", async () => {
+  for (const file of [
+    entry({ path: "spawn:launch-1", title: "Starting" }),
+    { ...stageConversation, cloudAttempt: { pipelineId: "p1", stageId: "implement", attempt: 1, runtime: "claude-cloud" as const, accountId: null, taskUrl: null } },
+  ]) {
+    dom.document.body.replaceChildren();
+    const { host } = browser();
+    const nav = createMobileNav(host);
+    detach?.();
+    detach = nav.attach();
+    mount(nav, [file], file.path);
+    await settle();
+    flushSync(() => (dom.document.querySelector('[data-mobile2-open="menu"]') as unknown as HTMLButtonElement).click());
+    await settle();
+    expect(menuRows()).not.toContain("first-request");
+    flushSync(() => nav.openSheet("first-request"));
+    await settle();
+    expect(nav.getState().sheet).toBeNull();
+  }
 });

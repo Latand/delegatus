@@ -5,16 +5,17 @@ import { RefreshCw, RotateCcw } from "lucide-react";
 import { UserMessageRow } from "@/components/feed/UserMessageRow";
 import { useMessageProvenance } from "@/components/feed/messageProvenance";
 import { Trash2 } from "@/components/icons";
-import { MessageDeliveryPresentation } from "@/hooks/useDeliveryProgress";
+import { operatorMessageCopy } from "./operatorMessageCopy";
+import { MessageDeliveryPresentation, useOperatorMessage } from "@/hooks/useDeliveryProgress";
 import { useFullDeliveryText } from "@/hooks/useFullDeliveryText";
 import { useLocale } from "@/lib/i18n";
 
-import { MessageDeliveryMenu, type MessageMenuAction } from "./MessageDeliveryMenu";
-import { usePaintUnconfirmedDeliveries, useReportUnconfirmedRow, type UnconfirmedDelivery } from "./unconfirmedDeliveries";
+import { MessageDeliveryMenu, UnconfirmedDot, type MessageMenuAction } from "./MessageDeliveryMenu";
+import { usePaintUnconfirmedDeliveries, useReportDeliveryIssue, type UnconfirmedDelivery } from "./unconfirmedDeliveries";
 
 /**
  * The operator's messages whose delivery nobody could confirm and that have
- * no feed row of their own, painted at the end of the conversation (variant
+ * no local submission, painted at their admission time in the conversation (variant
  * 1, chosen 2026-12-19). Each is the operator's own message in the one shape
  * it always has (`UserMessageRow`), its full words shown, with the same status
  * line (the time and the state in words) and menu every
@@ -32,24 +33,32 @@ export function UnconfirmedMessageRows({ conversation }: { conversation: string 
     || left.operationId.localeCompare(right.operationId));
   return (
     <>
-      {ordered.map((item) => (
-        <div key={item.operationId} data-feed-kind="user" data-own-message="" data-feed-key={`unconfirmed:${item.key}`}
-          data-unconfirmed-message={item.operationId}>
-          <UnconfirmedMessageRow conversation={conversation} item={item} />
-        </div>
-      ))}
+      {ordered.map((item) => <UnconfirmedMessage key={item.operationId} conversation={conversation} item={item} />)}
     </>
   );
 }
 
+export function UnconfirmedMessage({ conversation, item }: { conversation: string; item: UnconfirmedDelivery }) {
+  return (
+    <div data-feed-kind="user" data-own-message="" data-feed-key={`unconfirmed:${item.key}`} data-unconfirmed-message={item.operationId}>
+      <UnconfirmedMessageRow conversation={conversation} item={item} />
+    </div>
+  );
+}
+
 function UnconfirmedMessageRow({ conversation, item }: { conversation: string; item: UnconfirmedDelivery }) {
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
+  const { delivery } = useOperatorMessage(item.retryLost ? conversation : undefined, item.key, item.status, item.operationId);
+  const lost = delivery.state === "lost" && delivery.proof !== "reservation-fence";
+  const copy = operatorMessageCopy(locale, delivery);
   // A team member's send is drawn under their name, as `OperatorMessageRow` draws it.
   const sender = useMessageProvenance().senderForSubmission(item.key);
   const at = Date.parse(item.at);
   const { text, whole } = useFullDeliveryText(item.operationId, item.text);
-  useReportUnconfirmedRow(conversation, item.key, Number.isFinite(at) ? at : 0);
-  const actions: MessageMenuAction[] = [
+  useReportDeliveryIssue(conversation, item.key, Number.isFinite(at) ? at : 0, lost);
+  const actions: MessageMenuAction[] = lost && item.retryLost ? [
+    { id: "retry", label: t("outbox.action.retry"), icon: RotateCcw, disabled: item.retry?.disabled, onSelect: item.retryLost },
+  ] : [
     ...(item.retry ? [{
       id: item.retry.kind, label: item.retry.label, icon: item.retry.kind === "retry" ? RotateCcw : RefreshCw,
       disabled: item.retry.disabled, onSelect: item.retry.run,
@@ -63,11 +72,13 @@ function UnconfirmedMessageRow({ conversation, item }: { conversation: string; i
   ];
   return (
     <MessageDeliveryPresentation.Provider value={{
-      state: "unknown", local: false, sender,
+      state: lost ? "lost" : "unknown", local: false, sender,
       controls: (text) => (
         <MessageDeliveryMenu scope={conversation} messageKey={item.key} text={text}
-          at={Number.isFinite(at) ? at : null} tone={item.failure ? "danger" : "warning"}
-          state="unknown" label={item.status} detail={item.failure ?? undefined} actions={actions}
+          at={Number.isFinite(at) ? at : null} tone={lost || item.failure ? "danger" : "warning"}
+          dot={lost ? undefined : <UnconfirmedDot failed={Boolean(item.failure)} />}
+          inlineRetry={lost} state={lost ? "lost" : "unknown"} label={lost ? copy.label : item.status}
+          detail={lost ? copy.detail : item.failure ?? undefined} actions={actions}
           indicatorAttrs={{ "data-unconfirmed-indicator": item.operationId }} />
       ),
     }}>

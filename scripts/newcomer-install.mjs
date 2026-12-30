@@ -21,6 +21,14 @@ export function promptCommand(prompt, prefix) {
   return command;
 }
 
+/** The prompt downloads an installer to a file and runs it, so its URL sits
+ * inside the command instead of at the start. */
+export function promptInstaller(prompt, url) {
+  const command = [...prompt.matchAll(/`([^`\n]+)`/g)].map((match) => match[1]).find((value) => value.includes(`curl -fsSL ${url} `));
+  if (!command) throw new Error(`Install prompt has no installer for ${url}`);
+  return command;
+}
+
 /** Startup can read account status and registered MCPs without signing in. */
 export function safeStubCall(call) {
   return ["--version", "auth status --json", "login status", "-c features.plugins=false mcp list --json",
@@ -280,7 +288,7 @@ async function main() {
   const report = { platform: process.platform, arch: process.arch, source: target.endsWith(".tgz") ? "checkout tarball" : "npm release", rows, passed: false };
   try {
     const prompt = readInstallPrompt("claude", "en", promptRoot);
-    shell(promptCommand(prompt, "curl -fsSL https://bun.com/install"), env);
+    shell(promptInstaller(prompt, "https://bun.com/install"), env);
     env.PATH = `${home}/.bun/bin:${home}/.local/bin:${env.PATH}`;
     const bunVersion = shell(promptCommand(prompt, "bun --version"), env);
     report.bunVersion = bunVersion;

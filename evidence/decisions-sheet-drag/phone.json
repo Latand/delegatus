@@ -1,0 +1,195 @@
+[
+  {
+    "lang": "en",
+    "scheme": "light",
+    "width": 390,
+    "height": 844,
+    "count": 18,
+    "review": "pr_form_26",
+    "sheetTop": 101.28125,
+    "top": 163.28125,
+    "bottom": 838,
+    "max": 690,
+    "listMax": 0,
+    "drags": [
+      {
+        "row": "pr_form_25",
+        "x": 195,
+        "y": 809.78125,
+        "dy": -160,
+        "before": 0,
+        "mid": 65,
+        "after": 145
+      },
+      {
+        "row": "pr_form_31",
+        "x": 195,
+        "y": 768.78125,
+        "dy": -160,
+        "before": 145,
+        "mid": 210,
+        "after": 290
+      },
+      {
+        "row": "pr_form_15",
+        "x": 195,
+        "y": 779.78125,
+        "dy": -160,
+        "before": 290,
+        "mid": 355,
+        "after": 435
+      },
+      {
+        "row": "pr_form_19",
+        "x": 195,
+        "y": 790.78125,
+        "dy": -160,
+        "before": 435,
+        "mid": 500,
+        "after": 580
+      },
+      {
+        "row": "pr_form_2",
+        "x": 195,
+        "y": 801.78125,
+        "dy": -160,
+        "before": 580,
+        "mid": 645,
+        "after": 690
+      },
+      {
+        "row": "pr_form_31",
+        "x": 195,
+        "y": 223.78125,
+        "dy": 160,
+        "before": 690,
+        "mid": 625,
+        "after": 545
+      },
+      {
+        "row": "pr_form_17",
+        "x": 195,
+        "y": 212.78125,
+        "dy": 160,
+        "before": 545,
+        "mid": 480,
+        "after": 400
+      },
+      {
+        "row": "pr_form_8",
+        "x": 195,
+        "y": 253.78125,
+        "dy": 160,
+        "before": 400,
+        "mid": 335,
+        "after": 255
+      }
+    ],
+    "sendBottomAtEnd": -129.21875,
+    "sendTop": 261.78125,
+    "sendBottom": 305.78125,
+    "hits": 9,
+    "shift": 40
+  },
+  {
+    "lang": "uk",
+    "scheme": "dark",
+    "width": 390,
+    "height": 844,
+    "count": 18,
+    "review": "pr_form_26",
+    "sheetTop": 101.28125,
+    "top": 163.28125,
+    "bottom": 838,
+    "max": 731,
+    "listMax": 0,
+    "drags": [
+      {
+        "row": "pr_form_17",
+        "x": 195,
+        "y": 798.78125,
+        "dy": -160,
+        "before": 0,
+        "mid": 65,
+        "after": 145
+      },
+      {
+        "row": "pr_form_31",
+        "x": 195,
+        "y": 809.78125,
+        "dy": -160,
+        "before": 145,
+        "mid": 210,
+        "after": 290
+      },
+      {
+        "row": "pr_form_33",
+        "x": 195,
+        "y": 768.78125,
+        "dy": -160,
+        "before": 290,
+        "mid": 355,
+        "after": 435
+      },
+      {
+        "row": "pr_form_10",
+        "x": 195,
+        "y": 779.78125,
+        "dy": -160,
+        "before": 435,
+        "mid": 500,
+        "after": 580
+      },
+      {
+        "row": "pr_form_20",
+        "x": 195,
+        "y": 790.78125,
+        "dy": -160,
+        "before": 580,
+        "mid": 645,
+        "after": 725
+      },
+      {
+        "row": "pr_form_4",
+        "x": 195,
+        "y": 801.78125,
+        "dy": -160,
+        "before": 725,
+        "mid": 731,
+        "after": 731
+      },
+      {
+        "row": "pr_form_31",
+        "x": 195,
+        "y": 223.78125,
+        "dy": 160,
+        "before": 731,
+        "mid": 666,
+        "after": 586
+      },
+      {
+        "row": "pr_form_17",
+        "x": 195,
+        "y": 212.78125,
+        "dy": 160,
+        "before": 586,
+        "mid": 521,
+        "after": 441
+      },
+      {
+        "row": "pr_form_8",
+        "x": 195,
+        "y": 253.78125,
+        "dy": 160,
+        "before": 441,
+        "mid": 376,
+        "after": 296
+      }
+    ],
+    "sendBottomAtEnd": -129.21875,
+    "sendTop": 261.78125,
+    "sendBottom": 305.78125,
+    "hits": 9,
+    "shift": 40
+  }
+]

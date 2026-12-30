@@ -291,7 +291,11 @@ export function useAttentionOffers({
     if (!deviceId || !call) return null;
     try {
       const response = await call(`/api/attention?deviceId=${encodeURIComponent(deviceId)}${echoQuery(appliedRecords.current)}`);
-      if (!response.ok) return null;
+      if (!response.ok) {
+        // Chromium can leave an unread refusal open for the life of the tab.
+        await response.text();
+        return null;
+      }
       return await response.json() as DeviceAttentionView;
     } catch {
       /* A poll that cannot reach the server leaves the last known offer on
@@ -351,7 +355,10 @@ export function useAttentionOffers({
       if (!recordsOnly || !call) return;
       try {
         const response = await call(`/api/attention?records=only${echoQuery(appliedRecords.current)}`);
-        if (!response.ok) return;
+        if (!response.ok) {
+          await response.text();
+          return;
+        }
         const body = await response.json() as Pick<DeviceAttentionView, "records"> & { notices?: AttentionNotice[] };
         noteWithdrawals(applyPushedRecords(body.records ?? null, appliedRecords.current));
         /* The root agent's recent requests, as the phone's quiet notices

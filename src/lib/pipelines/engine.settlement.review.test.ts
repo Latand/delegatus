@@ -1,5 +1,7 @@
 import { expect, test, tickPipelines, createPipelineFromRequest, loadPipelines, savePipelines, pipelineRevision, FAIL_EDGE_BUDGET_SPENT_DETAIL, failEdgeRoundsUsed, pipelineCompletedUnreviewed, patchPipeline, entry, harness, create, CYCLE_STAGES, BUDGET_STAGES, failEveryCritique, STOP_AFTER_FIX, REVIEW_HEADS, movingHeadHarness, critiqueRound, buildRound, continueReview, movingHead, acceptHead, driveWithController, seedLegacyTerminalRecheck, BUILD_ONLY } from "./engine.fixture";
 import type { PipelineStageAttempt } from "./types";
+import { fixture as pullRequestFixture, fixSummary } from "./stagePullRequest.fixture";
+import { lanePullRequest, mergeAdmission } from "@/lib/forge/autoMerge";
 
 test("a rejected structured fail verdict parks before fail-edge traversal (#429)", async () => {
   const h = harness();
@@ -525,6 +527,56 @@ test("another gate's fail loop gives a spent gate a fresh bounded check cycle (#
   expect(pipeline.runs.find((run) => run.stageId === "review")!.attempts).toHaveLength(2);
   expect(pipeline.runs.find((run) => run.stageId === "fix")!.attempts).toHaveLength(4);
   expect(pipeline.runs.find((run) => run.stageId === "ui-check")!.attempts.map((attempt) => attempt.verdict!.status)).toEqual(["fail", "fail"]);
+});
+
+test.each(["lookup", "readback", "changed base"] as const)("first PR recovery for a terminal budget fix (%s)", async outage => {
+  const f = await pullRequestFixture(undefined, true);
+  try {
+    // The first pass has no changes. The final fix owns the first publishable commit.
+    expect((await f.finish()).cursor?.stageId).toBe("review");
+    await tickPipelines([], f.h.ports);
+    expect((await f.finish("Update the checks.", 2, "fail")).cursor?.activatedBy?.budgetSpent).toBe(true);
+    await tickPipelines([], f.h.ports);
+    await f.commit();
+    const head = await f.git(f.worktree, "rev-parse", "HEAD");
+    f.setExpectedBody(`<!-- delegatus:latest-pipeline-result -->\n## Latest pipeline result\n\nHead: \`${head}\`\n\n`
+      + `**Last fix was not re-reviewed: review budget spent.**\n\nFix result: ${fixSummary}\n<!-- /delegatus:latest-pipeline-result -->\n\n`);
+    const exec = f.h.ports.exec;
+    const creates = () => f.calls.filter(args => args[1] === "create").length;
+    f.h.ports.exec = async (command, args, ...rest) => {
+      if (command === "gh" && args[1] === "list" && (outage === "lookup" || creates() > 0))
+        return { code: 1, stdout: "", stderr: "temporary forge outage" };
+      return exec(command, args, ...rest);
+    };
+    const waiting = await f.finish(fixSummary, 3);
+    expect(waiting.publishedCommit).toBe(head);
+    expect(creates()).toBe(outage === "lookup" ? 0 : 1);
+    expect(waiting.state).toBe("running");
+    expect(waiting.cursor?.state).toBe("committing");
+    expect(waiting.delivery?.active).toBe(true);
+    expect(waiting.delivery?.target.pr).toBeUndefined();
+    const fix = waiting.runs.find(run => run.stageId === "build")!.attempts.at(-1)!;
+    expect(fix.pullRequestInspection).toMatchObject({ sha: head, failures: 1 });
+    if (outage === "changed base") f.setPrBase("other");
+    f.h.ports.exec = exec;
+    await tickPipelines([], f.h.ports);
+    const completed = loadPipelines().find(lane => lane.id === f.id)!;
+    expect(completed.runs.find(run => run.stageId === "review")!.attempts).toHaveLength(1);
+    expect(creates()).toBe(1);
+    if (outage === "changed base") {
+      expect(completed.state).toBe("needs_decision");
+      expect(completed.stateDetail).toContain("baseRefName");
+      expect(completed.delivery?.target.pr).toBeUndefined();
+      return;
+    }
+    expect(completed.state, completed.stateDetail ?? undefined).toBe("completed");
+    expect(completed.stateDetail).toBe(FAIL_EDGE_BUDGET_SPENT_DETAIL);
+    expect(completed.publishedCommit).toBe(head);
+    expect(completed.delivery?.target.pr).toBe(17);
+    expect(mergeAdmission(completed, Date.parse(completed.closedAt!), {
+      setting: () => ({ enabled: true, changedAt: completed.createdAt, changedBy: null }), pullRequestOf: lanePullRequest,
+    })).toMatchObject({ merge: { state: "queued", reviewedHead: head, prNumber: 17 } });
+  } finally { f.close(); }
 });
 
 test.each([1, 3, 5])("terminal advance budget %s completes on the final fix and retains the last review", async (reviews) => {

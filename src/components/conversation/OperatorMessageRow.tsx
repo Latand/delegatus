@@ -9,8 +9,8 @@ import { useLocale } from "@/lib/i18n";
 import { messageRowModel, messageRowOperationId, UNCONFIRMED_RECEIPT_PREFIX } from "./messageRow";
 import { operatorMessageCopy } from "./operatorMessageCopy";
 import { FeedMessageRow } from "./OutboxBubbles";
-import { MessageDeliveryMenu, type MessageMenuAction } from "./MessageDeliveryMenu";
-import { isWaitingHead, useReportUnconfirmedRow, useWaitingHead } from "./unconfirmedDeliveries";
+import { MessageDeliveryMenu, UnconfirmedDot, type MessageMenuAction } from "./MessageDeliveryMenu";
+import { isWaitingHead, useReportDeliveryIssue, useWaitingHead } from "./unconfirmedDeliveries";
 
 /** Keep the same feed renderer from draft through adoption. Only the
  * delivery controls and their evidence change when custody passes to the
@@ -42,8 +42,9 @@ export function OperatorMessageRow({ conversationId, submissionId, menuScope, ..
     : null;
   const [interrupting, setInterrupting] = useState(false);
   const waiting = delivery.state === "accepted" && delivery.wait === "awaiting-turn";
-  // The composer's counter counts exactly the bubbles that read unconfirmed.
-  useReportUnconfirmedRow(menuScope, key, (projected || localRetry) && !readOnly && delivery.state === "unknown" ? entry?.at ?? 0 : null);
+  const provenLoss = projected && !canonical && delivery.state === "lost" && entry?.intent !== "context";
+  useReportDeliveryIssue(menuScope, key, projected && !readOnly && (delivery.state === "unknown" || provenLoss)
+    ? entry?.at ?? 0 : null, provenLoss);
   /* Only the oldest waiting message is the one the next turn takes; the
      interrupt is offered there and nowhere else. A message with no local
      send time cannot be placed in that order and is never offered it. */
@@ -69,10 +70,13 @@ export function OperatorMessageRow({ conversationId, submissionId, menuScope, ..
         } finally { setInterrupting(false); check(); }
       })();
     } });
+  const proof = provenLoss && expected ? { operationId: expected, unclaimed: delivery.proof === "reservation-fence" } : undefined;
   if (!readOnly && entry && delivery.state === "lost" && actions) {
-    if (row?.failure?.action === "retry-operation" && actions.onRetryOperation) actionsList.push({ id: "retry", label: t("outbox.action.retry"),
+    if ((proof || row?.failure?.action === "retry-operation") && actions.onRetryOperation
+      && (!proof?.unclaimed || (entry.deliveryReceipt?.resend === "safe" && !entry.deliveryUncertain
+        && !entry.images && !entry.files && !entry.selectedContext && entry.state === "failed"))) actionsList.push({ id: "retry", label: t("outbox.action.retry"),
       icon: RotateCcw, disabled: !!actions.sendBlockedReason, attrs: { "data-outbox-operation-retry": key },
-      onSelect: () => actions.onRetryOperation?.(entry) });
+      onSelect: () => actions.onRetryOperation?.(entry, proof) });
     else if (row?.failure?.action === "retry") actionsList.push({ id: "retry", label: t("outbox.action.retry"), icon: RotateCcw,
       disabled: !!actions.sendBlockedReason, attrs: { "data-outbox-retry": key }, onSelect: () => actions.onRetry(entry.id) });
     else if (row?.failure?.action === "edit" && actions.onEdit) actionsList.push({ id: "edit", label: t("outbox.action.edit"),
@@ -87,26 +91,29 @@ export function OperatorMessageRow({ conversationId, submissionId, menuScope, ..
       attrs: { "data-outbox-cancel": key }, onSelect: () => actions.onCancel(entry.id) });
   }
   /* A proven failure says its reason in the interface language; the
-     runtime's own sentence is one tap behind it, in the menu. */
+     runtime's own sentence is behind "Details" in the menu. */
   const failure = delivery.state === "lost" ? row?.failure ?? null : null;
-  const label = failure ? failure.reason : copy.label;
-  const detail = failure ? (failure.selfExplaining ? undefined : failure.detail ?? undefined) : copy.detail || undefined;
+  const label = failure && !provenLoss ? failure.reason : copy.label;
+  const detail = failure && !provenLoss ? undefined : copy.detail || undefined;
+  const technical = failure && !failure.selfExplaining ? failure.detail ?? undefined : undefined;
   if (!readOnly && entry && actions?.onDiscard && row?.discardable && delivery.state === "accepted") actionsList.push({
     id: "discard", label: t("runtime.receipt.discard"), icon: Trash2, danger: true, disabled: handover,
     note: handover ? t("composer.deliveryDiscardHandover") : undefined,
     attrs: { "data-outbox-discard": key }, onSelect: () => actions.onDiscard?.(entry) });
   /* A delivered message is drawn like every other delivered row (see
      `UserMessageRow`): no status line, and its state only for a screen reader. */
-  const controls = (text: string) => delivery.state === "confirmed" ? (
+  const controls = (text: string, at: number | null) => delivery.state === "confirmed" ? (
     <span data-operator-delivery="confirmed" role="status" className="sr-only">
       <strong data-outbox-status>{label}</strong>{detail && <span data-delivery-evidence> · {detail}</span>}
     </span>
   ) : (
-    <MessageDeliveryMenu scope={menuScope} messageKey={key} text={text} state={delivery.state} at={entry?.at ?? null}
+    <MessageDeliveryMenu scope={menuScope} messageKey={key} text={text} state={delivery.state} at={entry?.at ?? at}
+      dot={delivery.state === "unknown" ? <UnconfirmedDot /> : undefined}
       tone={delivery.state === "lost" ? "danger" : delivery.state === "unknown" ? "warning" : undefined}
-      words={waiting ? copy.detail : undefined}
+      words={delivery.state === "accepted" && delivery.wait ? copy.detail : undefined}
+      inlineRetry={provenLoss}
       indicatorAttrs={{ "data-waiting-turn": waiting ? "" : undefined }}
-      label={label} detail={detail} actions={actionsList} />
+      label={label} detail={detail} technical={technical} actions={actionsList} />
   );
   const presentation = projected || localRetry ? {
     controls, state: delivery.state, sender: provenance.senderForSubmission(key),

@@ -19,7 +19,7 @@ import { SEAT_QUOTA_RECOVERY_ROLE } from "@/lib/runtime/recoveryNotices";
 import { RegistryTransactionError } from "@/lib/agent/registryTransaction";
 import { SeatTickWork } from "./seatTickWork";
 import { bindAccountToProject, unbindAccountFromProject } from "@/lib/accounts/projectBindings";
-import { createManagedClaudeAccount } from "@/lib/accounts/claude";
+import { createManagedClaudeAccount, setClaudeAccountInactive } from "@/lib/accounts/claude";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import { readClaudeAccountDecisions } from "@/lib/accounts/claudeAccountDecisions";
 
@@ -822,7 +822,7 @@ test.each([false, true])("a stale control page preserves newer completed verific
 
 /* 851/852: a launch that already ran was failed at activation on a stale
    reading of a free account. Only affirmative evidence may end it. */
-test.each(["fresh", "stale", "stale-with-fallback", "spent", "threshold", "unbound"] as const)(
+test.each(["fresh", "stale", "stale-with-fallback", "spent", "threshold", "unbound", "disabled", "fallback-only"] as const)(
   "replacement capacity at activation is affirmative only for a decided %s target", async evidence => {
     const directory = path.join(root, `capacity-${++ordinal}`);
     fs.mkdirSync(directory, { recursive: true });
@@ -837,7 +837,7 @@ test.each(["fresh", "stale", "stale-with-fallback", "spent", "threshold", "unbou
       const [target, fallback] = ["capacity-primary", "capacity-fallback"].map(id => {
         const account = createManagedClaudeAccount(id, undefined, { id });
         fs.writeFileSync(path.join(account.home, ".credentials.json"), claudeSignIn(), { mode: 0o600 });
-        expect(bindAccountToProject("claude", account.id, project, () => at, id === "capacity-fallback").ok).toBe(true);
+        expect(bindAccountToProject("claude", account.id, project, () => at).ok).toBe(true);
         return account.id;
       });
       const sample = (accountId: string, weekly: number, session: number, observed = CUT): DurableQuotaObservation => ({
@@ -875,6 +875,8 @@ test.each(["fresh", "stale", "stale-with-fallback", "spent", "threshold", "unbou
       expect(pending.intent.clientRequestId).toBe(key);
       const check = await prepareSeatReplacementCapacityCheck(pending,
         { conversationId: reservation.receipt.conversationId, launchId: reservation.receipt.launchId });
+      if (evidence === "disabled") setClaudeAccountInactive(target!, true);
+      if (evidence === "fallback-only") expect(bindAccountToProject("claude", target!, project, () => at, true).ok).toBe(true);
       if (evidence === "unbound") expect(unbindAccountFromProject("claude", target!, project).ok).toBe(true);
       expect(check!(CUT)).toEqual({ eligible: evidence === "fresh", launchId: reservation.receipt.launchId, terminal: true,
         affirmative: evidence !== "fresh" && evidence !== "stale" });

@@ -1,3 +1,4 @@
+import { laneHasUnpublishedChanges } from "@/lib/pipelines/taskFinish";
 import { DEFAULT_FAIL_EDGE_ROUNDS, MAX_PIPELINE_STAGES } from "@/lib/pipelines/limits";
 import { roleNameById } from "@/components/builderCopy";
 import { reviewerBindingTargetsForRound } from "@/components/flows/flowModel";
@@ -9,7 +10,7 @@ import type { BoardTask } from "@/lib/tasks/types";
 import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
 import type { FlowEngine } from "@/lib/flows/types";
 import { PIPELINE_DISALLOWED_ROLE_IDS } from "@/lib/pipelines/types";
-import { stageExecution, validCloudTaskReference } from "@/lib/pipelines/cloudStage";
+import { cloudConversationPath, isCloudRuntime, stageExecution, validCloudTaskReference, type CloudAttemptRef } from "@/lib/pipelines/cloudStage";
 import type {
   CreatePipelineRequest,
   EffectivePipelineRole,
@@ -141,8 +142,9 @@ export function pipelinesForProjects(pipelines: Pipeline[], projects: ReadonlySe
     return pipeline.runs.some((run) => run.attempts.some((attempt) => Boolean(attempt.agentPath && paths.has(attempt.agentPath))));
   });
 }
-export function pipelineStateLabel(t: TFunction, state: PipelineState): string {
-  return t(`pipelineState.${state}`);
+export function pipelineStateLabel(t: TFunction, source: PipelineState | Pipeline): string {
+  if (typeof source === "string") return t(`pipelineState.${source}`);
+  return laneHasUnpublishedChanges(source) ? t("taskHistory.unpublished") : t(`pipelineState.${source.state}`);
 }
 
 /** A lane that asks the operator for something. A paused lane is not one:
@@ -199,14 +201,7 @@ export const STAGE_GLYPH: Record<StageChipState, string> = {
 
 
 
-/** Whether a stage is still open to configuration: it never ran, in a pipeline
-    that is not over. The engine snapshots a stage's config at its first
-    attempt, so the desktop's placeholder pane, the strip's configure chip and
-    the phone's stage row all ask this one predicate rather than each keeping
-    its own copy of the rule. */
-export function stageConfigurable(pipeline: Pipeline, stageId: string): boolean {
-  return stageAttempts(pipeline, stageId).length === 0 && pipeline.state !== "completed" && pipeline.state !== "closed";
-}
+export { stageConfigurable } from "@/lib/pipelines/stageChip";
 
 /** Pipeline lifecycle states that still project planned-stage placeholders on the
     board: a draft/provisioning/running/blocked pipeline shows its yet-to-launch
@@ -575,15 +570,43 @@ export function attemptNavTarget(attempt: PipelineStageAttempt | null): StageNav
   return { conversationId: attempt.conversationId, agentPath: attempt.agentPath };
 }
 
+/** The cloud task a stage attempt ran in, when it is a conversation the board
+    can show: it really ran in the cloud (a task id was received, no move to
+    this machine), it has no transcript here, and the provider bound a session
+    to it or gave a page the engine itself would accept. A record with the page
+    and no session still opens, so the page stays reachable; its feed says that
+    the session cannot be read. */
+export function cloudAttemptRef(pipeline: Pipeline, stageId: string, attempt: PipelineStageAttempt | null): CloudAttemptRef | null {
+  const stage = pipeline.stages.find((candidate) => candidate.id === stageId);
+  if (!stage || !attempt?.cloud?.taskId || attemptNavTarget(attempt) || stageExecution(stage, attempt).executionRuntime !== "cloud") return null;
+  const { cloud } = attempt;
+  const taskUrl = validCloudTaskReference(cloud.taskId, cloud.taskUrl) ? cloud.taskUrl : null;
+  if (!cloud.thread && !taskUrl) return null;
+  const declared = attempt.definition?.runtime ?? stage.runtime;
+  return {
+    pipelineId: pipeline.id, stageId, attempt: attempt.n, runtime: isCloudRuntime(declared) ? declared : "codex-cloud",
+    accountId: cloud.accountId ?? attempt.accountId ?? null, taskUrl,
+  };
+}
+
+/** What opens an attempt's conversation: its transcript here, or, for one that
+    ran in the cloud, the cloud conversation. Every way into a stage's
+    conversation asks this. */
+export function attemptConversation(pipeline: Pipeline, stageId: string, attempt: PipelineStageAttempt | null): StageNavTarget | null {
+  const local = attemptNavTarget(attempt);
+  if (local) return local;
+  return cloudAttemptRef(pipeline, stageId, attempt) ? { conversationId: null, agentPath: cloudConversationPath(pipeline.id, stageId, attempt!.n) } : null;
+}
+
 /** The stage's own conversations and parked question, independent of scan timing. */
 export function stageAgentRowModel(pipeline: Pipeline, stageId: string) {
   const attempts = stageAttempts(pipeline, stageId).filter((attempt) => !attempt.historical);
   const latest = attempts.at(-1) ?? null;
   return {
-    target: attemptNavTarget(latest),
+    target: attemptConversation(pipeline, stageId, latest),
     question: latest?.state === "needs_decision" ? latest.report?.summary?.trim() || null : null,
     earlier: attempts.slice(0, -1).flatMap((attempt, index) => {
-      const target = attemptNavTarget(attempt);
+      const target = attemptConversation(pipeline, stageId, attempt);
       return target ? [{ n: attempt.n, position: index + 1, state: attempt.state, target }] : [];
     }),
   };
@@ -592,21 +615,6 @@ export function stageAgentRowModel(pipeline: Pipeline, stageId: string) {
 /** Whether the lane stands on a stage whose agent asked the operator a question: its conversation's composer is where the answer goes. */
 export function stageAsksOperator(pipeline: Pipeline, stageId: string): boolean {
   return pipeline.state === "needs_decision" && Boolean(stageAgentRowModel(pipeline, stageId).question);
-}
-
-/** The cloud task a stage's latest attempt ran in, for the card's open control.
-    A cloud attempt has no transcript of its own, so `attemptNavTarget` is null
-    for it and the card showed no way in. Only an attempt that really ran in the
-    cloud counts (a task id was received, no move to this machine) and only a
-    task link the engine itself would accept; anything else, and every attempt
-    that has a conversation, stays with the conversation control. */
-export function stageCloudTaskUrl(pipeline: Pipeline, stageId: string): string | null {
-  const stage = pipeline.stages.find((candidate) => candidate.id === stageId);
-  const latest = stageAttempts(pipeline, stageId).filter((attempt) => !attempt.historical).at(-1) ?? null;
-  if (!stage || !latest?.cloud || attemptNavTarget(latest)) return null;
-  const { taskId, taskUrl } = latest.cloud;
-  if (stageExecution(stage, latest).executionRuntime !== "cloud") return null;
-  return validCloudTaskReference(taskId, taskUrl) ? taskUrl : null;
 }
 
 /** Resolve a stage-graph navigation target to the file its card should open.
@@ -792,6 +800,7 @@ export function stageAttemptPlace(
   const own = stageAttempts(pipeline, stageId).filter((attempt) => !attempt.historical);
   const index = conversation
     ? own.findIndex((attempt) => attempt.agentPath === conversation.path
+      || conversation.path === cloudConversationPath(pipeline.id, stageId, attempt.n)
       || (!!conversation.conversationId && attempt.conversationId === conversation.conversationId))
     : -1;
   return { attempt: index < 0 ? null : index + 1, attempts: own.length };
@@ -1028,7 +1037,7 @@ export function pipelineAnnouncement(t: TFunction, pipeline: Pipeline): string {
   const stageLabel = stage ? stageChipLabel(t, stage) : "";
   return t("pipelineStrip.announce", {
     task: pipeline.task,
-    state: pipelineStateLabel(t, pipeline.state),
+    state: pipelineStateLabel(t, pipeline),
     stage: stageLabel,
     k,
     n,

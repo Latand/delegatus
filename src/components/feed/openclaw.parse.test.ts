@@ -205,7 +205,7 @@ test("a sliding window renders the same rows as a fresh parse of that window", (
       start += window.length - cap;
       window = window.slice(-cap);
     }
-    const incremental = session.feed(window, start, false);
+    const incremental = session.feed(window, start);
     const oneShot = buildFeed(openclawFile, window, true, "");
     expect(normalize(incremental.items.map((row) => row.item))).toEqual(normalize(oneShot.items));
     expect(incremental.hiddenServiceCount).toBe(oneShot.hiddenServiceCount);

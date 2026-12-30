@@ -1,3 +1,4 @@
+import { parseStartContext, type StartContext } from "@/lib/agent/startContext";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 /** Maximum automatic claims of one admitted message across recovery and migration. */
 export const DELIVERY_ATTEMPT_LIMIT = 12;
@@ -81,9 +82,11 @@ export interface LaunchProfile {
   /** Legacy launches use this as their engine restriction. Pipeline launches
       with an explicit sandbox use it as durable repository-policy metadata. */
   readOnly: boolean | null;
-  /** Explicit tool/network boundary. Null/absent preserves legacy readOnly
-      interpretation for durable generations created before the axis split. */
-  sandbox?: "full" | "restricted" | null;
+  /** Explicit tool/network boundary. "read-only" is a read-only role held by
+      its engine (src/lib/agent/readOnlyRole.ts). Null/absent preserves legacy
+      readOnly interpretation for durable generations created before the axis
+      split. */
+  sandbox?: "full" | "restricted" | "read-only" | null;
   /** A verified owner relay may use only its request-bound seat handoff. */
   ownerRelayHandoffOnly?: boolean;
   allowSubagents: boolean;
@@ -92,6 +95,8 @@ export interface LaunchProfile {
       clean role or review gate (src/lib/memory/eligibility.ts) and kept on
       every resume. Absent means memory is allowed. */
   cleanMemory?: boolean;
+  /** Explicit window choices. cleanMemory disables automatic sources independently of the selected costume. */
+  startContext?: StartContext;
   /** Delegated Codex launches omit the machine skills catalogue on every resume. */
   omitSkillsInstructions?: boolean;
   /** Text-free selector, replayed from SQLite at every engine process start.
@@ -113,14 +118,15 @@ export interface LaunchProfile {
 
 type DurableLaunchAccess = Partial<Pick<LaunchProfile, "readOnly" | "sandbox" | "ownerRelayHandoffOnly">> | null | undefined;
 
-export function explicitLaunchProfileSandbox(profile: DurableLaunchAccess): "full" | "restricted" | null {
-  return profile?.sandbox === "full" || profile?.sandbox === "restricted"
+export function explicitLaunchProfileSandbox(profile: DurableLaunchAccess): NonNullable<LaunchProfile["sandbox"]> | null {
+  return profile?.sandbox === "full" || profile?.sandbox === "restricted" || profile?.sandbox === "read-only"
     ? profile.sandbox
     : null;
 }
 
 export function launchProfileEngineReadOnly(profile: DurableLaunchAccess): boolean {
-  return profile?.ownerRelayHandoffOnly === true || explicitLaunchProfileSandbox(profile) === null && profile?.readOnly === true;
+  const sandbox = explicitLaunchProfileSandbox(profile);
+  return profile?.ownerRelayHandoffOnly === true || sandbox === "read-only" || sandbox === null && profile?.readOnly === true;
 }
 
 export function launchProfileCodexSandbox(profile: DurableLaunchAccess): string | null {
@@ -128,6 +134,7 @@ export function launchProfileCodexSandbox(profile: DurableLaunchAccess): string 
   const sandbox = explicitLaunchProfileSandbox(profile);
   if (sandbox === "full") return "danger-full-access";
   if (sandbox === "restricted") return "workspace-write";
+  if (sandbox === "read-only") return "read-only";
   return profile?.readOnly === true ? "read-only" : null;
 }
 
@@ -139,6 +146,7 @@ export function emptyLaunchProfile(
   policy?: McpGrantPolicy,
 ): LaunchProfile {
   assertAgentMemoryMax(overrides.agentMemoryMaxBytes);
+  const startContext = overrides.startContext === undefined ? undefined : parseStartContext(overrides.startContext);
   return {
     cwd: "",
     model: null,
@@ -155,11 +163,12 @@ export function emptyLaunchProfile(
     goal: null,
     plan: null,
     ...overrides,
+    ...(startContext ? { startContext } : {}),
+    ...(startContext?.clean ? { cleanMemory: true, omitSkillsInstructions: true } : {}),
     accountSelection: normalizedAccountSelection(overrides.accountSelection),
-    /* Same bound, enforced again on the durable profile: an allowlist can only
-       ever carry servers the Viewer is allowed to grant, and always carries
-       `viewer` (issue #739). */
-    mcpServers: grantedMcpServers(overrides.mcpServers, policy),
+    // Workspace-bound launches keep only Viewer, including queued and
+    // successor profiles copied outside registry admission.
+    mcpServers: grantedMcpServers(overrides.workspace ? null : overrides.mcpServers, policy),
     /* The grant bound is enforced again here: a durable profile can only ever
        carry plugins the Viewer is allowed to grant (issue #687). */
     plugins: grantedPlugins(overrides.plugins),
@@ -216,6 +225,11 @@ export interface NativeGeneration {
 
 export interface ConversationMigration {
   intentId: string;
+  /** Who requested this move. The engine intent can outlive a manual switch
+      and be reused for a different conversation on the same route. */
+  enrollmentOrigin?: MigrationOrigin;
+  /** The delivery drain released this unstarted move onto its source generation. */
+  releasedToSource?: true;
   /** Automatic paid-credit recovery keeps its project/capacity fence on replay. */
   creditGuard?: true;
   /** This conversation's migration start, preserved through phase transitions.

@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { createHmac, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -49,6 +49,12 @@ function ensureSigningKey(): Buffer {
   const key = signingKey();
   if (!key) throw new Error("solo browser session signing key is unavailable");
   return key;
+}
+
+/** A key of this installation for one other use, named by its label. It outlives a
+ * restart and is the same for successive releases; the signing key itself never leaves. */
+export function installationKey(label: string): Buffer {
+  return Buffer.from(hkdfSync("sha256", ensureSigningKey(), Buffer.alloc(0), `delegatus:${label}`, 32));
 }
 
 function signature(key: Buffer, expires: number): string {

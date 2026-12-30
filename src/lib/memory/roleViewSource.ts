@@ -2,8 +2,10 @@ import { createHash } from "node:crypto";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { statePath } from "@/lib/configDir";
 import { databaseFileIdentity, openCurrentDatabase } from "@/lib/state/currentDatabase";
+import { inRowOrder } from "@/lib/state/sqliteStateStore";
 import { observeSqlite } from "@/lib/sqliteReadAttribution";
 import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
+import { pendingRoleViewQuery, roleViewQueries } from "./roleViewQueries";
 import { canonicalScope, roleMemoryCollection } from "./roleStore";
 import { isCrossProjectRoleScope, scopeProject, scopeRole } from "./roleScopes";
 import type { RoleMemoryRow, RoleMemoryRule, RoleMemoryScopeRow, ScopeHistoryEntry } from "./roleTypes";
@@ -26,6 +28,7 @@ const owner = globalThis as typeof globalThis & {
     rows: Map<string, { stamp: string; row: CurationScopeInput; calls: ScopeCalls; bytes: number }> };
   __llvScopeHistoryDigests?: { file: string; identity: string | null; bytes: number;
     rows: Map<string, { revision: number; digest: ScopeHistoryDigest; bytes: number }> };
+  __llvActiveRuleTexts?: { file: string; identity: string | null; rows: Map<string, { clock: number; revision: number; row: StoredRuleText }> };
   __llvCurationScopeProjection?: { file: string; identity: string | null; bytes: number;
     rows: Map<string, { revision: number; row: RoleMemoryScopeRow; bytes: number }> };
 };
@@ -78,11 +81,13 @@ function readVersion(slot: "__llvRoleViewReader" | "__llvCurationVersionReader")
   const schema = db.query<{ schema_version: number }, []>("PRAGMA schema_version").get()!.schema_version;
   return `${owner[slot]!.generation}:${databaseFileIdentity(file)}:${version}:${schema}`;
 }
-function keys(prefix: string, predicate = "1", bindings: SQLQueryBindings[] = [], slot: ReaderSlot = "__llvRoleViewReader"): string[] {
-  return reader(slot).query<{ row_key: string }, SQLQueryBindings[]>(`
-    SELECT row_key FROM state_rows WHERE collection = 'role_memory'
-    AND row_key > ? AND row_key < ? AND (${predicate}) ORDER BY row_order, row_key
-  `).all(prefix, `${prefix}\uffff`, ...bindings).map(row => row.row_key);
+function keys(query: keyof typeof roleViewQueries, bindings: string[] = [], slot: ReaderSlot = "__llvRoleViewReader"): string[] {
+  const db = reader(slot);
+  const read = (sql: string) => db.query<{ row_key: string }, string[]>(sql).all(...bindings);
+  let rows;
+  try { rows = read(roleViewQueries[query]); }
+  catch (error) { rows = read(pendingRoleViewQuery(query, error)); }
+  return rows.map(row => row.row_key);
 }
 
 type HistoryRows = NonNullable<RoleMemoryScopeRow["historyRows"]>;
@@ -327,12 +332,12 @@ export function projectViewUnaffectedByChanges(project: string, from: number | u
 
 /** Inspect scope identities without decoding their potentially large histories. */
 export function roleScopeKeys(): string[] {
-  return roleMemoryCollection() ? keys("s:").map(key => key.slice(2)) : [];
+  return roleMemoryCollection() ? keys("scopes").map(key => key.slice(2)) : [];
 }
 
 /** Profile reads cannot inherit a cooperative history cursor's old snapshot. */
 export function profileScopeKeys(): string[] {
-  return roleMemoryCollection() ? keys("s:", "1", [], "__llvProfileBasisReader").map(key => key.slice(2)) : [];
+  return roleMemoryCollection() ? keys("scopes", [], "__llvProfileBasisReader").map(key => key.slice(2)) : [];
 }
 
 /** Curation selects one scope family in key order. This covered key lookup
@@ -601,28 +606,35 @@ export function* curationScopeInputs(rowKeys: readonly string[], claim: Curation
         cache.rows.delete(rowKey); cache.rows.set(rowKey, cached);
         result.push({ ...cached.row, active: [...cached.row.active], calls: yield* passCalls(cached.calls, pass) }); settled = true; yield null; continue;
       }
-      // json_each parses the scope once. CASE never materializes the history
-      // value; its type still validates the same persisted boundary.
-      const fields = reader("__llvCurationVersionReader").query<{ key: string; type: string; value: string | number | null }, [string]>(
-        "SELECT h.key,h.type,CASE WHEN h.key='history' THEN NULL ELSE h.value END AS value " +
-        "FROM state_rows s,json_each(s.value_json) h WHERE s.collection='role_memory' AND s.row_key=? " +
-        "AND h.key IN ('kind','scope','revision','revisionScope','active','curatedAt','history','historyRows')"
-      ).all(rowKey);
-      if (!fields.length) continue;
-      const header = new Map(fields.map(field => [field.key, field]));
-      const scope = header.get("scope")?.value as string;
-      const activeField = header.get("active");
-      if (header.get("kind")?.value !== "scope" || activeField?.type !== "array" || header.get("history")?.type !== "array") throw Error("invalid projected memory scope");
-      const active = JSON.parse(activeField.value as string) as string[];
-      const rev = header.get("revision")?.value as number;
-      const revisionScope = header.get("revisionScope")?.value as string | null | undefined;
-      const curatedAt = header.get("curatedAt")?.value as string | null | undefined;
-      const stored = header.get("historyRows")?.type === "object" ? JSON.parse(header.get("historyRows")!.value as string) as HistoryRows : null;
-      yield null;
-      const curated = new Map<string, number>(), facts: LessonFact[] = [], calls: ScopeCalls = new Map();
-      let callBytes = 0, changed = false;
-      const db = curationHistoryReader();
+      const db = curationHistoryReader(), calls: ScopeCalls = new Map();
+      let row: CurationScopeInput, read = version, callBytes = 0;
       try {
+        // The header and the history rows come from one snapshot of this scope,
+        // so writes that land while the caller yields cannot tear them apart.
+        db.exec("BEGIN");
+        // json_each parses the scope once. CASE never materializes the history
+        // value; its type still validates the same persisted boundary.
+        const headerRows = db.prepare<{ row_revision: number; key: string; type: string; value: string | number | null }, [string]>(
+          "SELECT s.row_revision,h.key,h.type,CASE WHEN h.key='history' THEN NULL ELSE h.value END AS value " +
+          "FROM state_rows s,json_each(s.value_json) h WHERE s.collection='role_memory' AND s.row_key=? " +
+          "AND h.key IN ('kind','scope','revision','revisionScope','active','curatedAt','history','historyRows')"
+        );
+        let fields: ReturnType<typeof headerRows.all>;
+        try { fields = headerRows.all(rowKey); } finally { headerRows.finalize(); }
+        if (!fields.length) continue;
+        read = fields[0]!.row_revision;
+        const header = new Map(fields.map(field => [field.key, field]));
+        const scope = header.get("scope")?.value as string;
+        const activeField = header.get("active");
+        if (header.get("kind")?.value !== "scope" || activeField?.type !== "array" || header.get("history")?.type !== "array") throw Error("invalid projected memory scope");
+        const active = JSON.parse(activeField.value as string) as string[];
+        const rev = header.get("revision")?.value as number;
+        const revisionScope = header.get("revisionScope")?.value as string | null | undefined;
+        const curatedAt = header.get("curatedAt")?.value as string | null | undefined;
+        const stored = header.get("historyRows")?.type === "object" ? JSON.parse(header.get("historyRows")!.value as string) as HistoryRows : null;
+        yield null;
+        const curated = new Map<string, number>(), facts: LessonFact[] = [];
+        let changed = false;
         const note = (fields: string | null) => {
           if (!fields) throw Error("invalid projected memory history");
           const [revision, revisionScope, at, by, added, merged, rewritten, passId, counts] = JSON.parse(fields);
@@ -661,19 +673,22 @@ export function* curationScopeInputs(rowKeys: readonly string[], claim: Curation
         try {
           if (!changed) for (const item of history.iterate(rowKey)) { note(item.fields); yield null; }
         } finally { history.finalize(); }
+        if (changed) continue;
+        const since = [curatedAt, claim.lastClaimAt].filter((at): at is string => !!at).sort().at(-1) ?? "";
+        row = { scope, revision: rev, ...(revisionScope == null ? {} : { revisionScope }), active,
+          reviewedRevision: curated.get(revisionScope ?? scope) ?? 0, newLessons: yield* countLessons(facts, curated, since, claim) };
       } finally { db.close(); }
-      if (changed) continue;
-      const since = [curatedAt, claim.lastClaimAt].filter((at): at is string => !!at).sort().at(-1) ?? "";
-      const row: CurationScopeInput = { scope, revision: rev, ...(revisionScope == null ? {} : { revisionScope }), active,
-        reviewedRevision: curated.get(revisionScope ?? scope) ?? 0, newLessons: yield* countLessons(facts, curated, since, claim) };
-      if (revision() !== version || databaseFileIdentity(file) !== identity) continue;
-      result.push({ ...row, active: [...active], calls: yield* passCalls(calls, pass) }); settled = true;
-      const bytes = Buffer.byteLength(rowKey + stamp + JSON.stringify(row)) + callBytes;
+      // A caller that observes rows wants the scope as it is now. Without an
+      // observer the snapshot is the answer, however often writers move on.
+      if (databaseFileIdentity(file) !== identity || observe && revision() !== version) continue;
+      const readStamp = `${read}:${boundary}`;
+      result.push({ ...row, active: [...row.active], calls: yield* passCalls(calls, pass) }); settled = true;
+      const bytes = Buffer.byteLength(rowKey + readStamp + JSON.stringify(row)) + callBytes;
       if (bytes <= 128 * 1024) {
         // Another independent reader may have completed while this one yielded.
         const previous = cache.rows.get(rowKey);
         if (previous) { cache.rows.delete(rowKey); cache.bytes -= previous.bytes; }
-        cache.rows.set(rowKey, { stamp, row, calls, bytes }); cache.bytes += bytes;
+        cache.rows.set(rowKey, { stamp: readStamp, row, calls, bytes }); cache.bytes += bytes;
         while (cache.rows.size > 64 || cache.bytes > 1024 * 1024) {
           const oldest = cache.rows.keys().next().value!;
           cache.bytes -= cache.rows.get(oldest)!.bytes; cache.rows.delete(oldest);
@@ -866,7 +881,7 @@ type ScopeReadMetadata = { revision: number; curatedAt: string | null; hasPass: 
  * which passes wrote to it and when each last did. */
 type ScopeHistoryDigest = { revision: number; curatedAt: string | null; stored: boolean;
   /** The row's own kind and active membership, as stored. */
-  kind: unknown; active: unknown[];
+  kind: unknown; active: string[];
   /** Latest entry time of every pass, as Math.max over Date.parse leaves it. */
   passAt: Map<string, number>;
   /** Latest curator entry per pass; `unnamed` holds curator entries without one. */
@@ -925,7 +940,7 @@ function scopeHistoryDigest(scope: string, slot: ReaderSlot = "__llvRoleViewRead
       if (entry.header !== null) {
         const [revision, curatedAt, kind, active, historyRows] = JSON.parse(entry.header) as [number | null, string | null, unknown, unknown, HistoryRows | null];
         digest.stored = true; digest.revision = revision ?? 0; digest.curatedAt = curatedAt; digest.kind = kind; rows = historyRows;
-        if (Array.isArray(active)) { digest.active = active; bytes += JSON.stringify(active).length * 2; }
+        if (Array.isArray(active)) { digest.active = active.filter((id): id is string => typeof id === "string"); bytes += JSON.stringify(digest.active).length * 2; }
       }
       if (entry.entry !== null) note(entry);
     }
@@ -990,7 +1005,7 @@ export function projectViewRows(project: string): RoleMemoryRow[] {
   };
   for (const scope of scopes) take(`s:${scope}`);
   for (const row of [...selected.values()]) if (row.kind === "scope") for (const id of row.active) take(`r:${id}`);
-  for (const key of keys("r:", "json_extract(value_json, '$.scope') IN (SELECT value FROM json_each(?))", [JSON.stringify([...rawScopes])])) take(key);
+  for (const key of keys("rules", [JSON.stringify([...rawScopes])])) take(key);
   let frontier = [...selected.values()].flatMap(row => row.kind === "rule" ? [row] : []);
   while (frontier.length) {
     const before = new Set(selected.keys());
@@ -999,13 +1014,11 @@ export function projectViewRows(project: string): RoleMemoryRow[] {
       take(`s:${row.scope}`);
       take(`s:${canonicalScope(row.scope)}`);
     }
-    for (const key of keys("r:", `json_extract(value_json, '$.versionOf') IS NULL AND
-      json_extract(value_json, '$.mergedInto') IN (SELECT value FROM json_each(?))`, [JSON.stringify(frontier.map(row => row.id))])) take(key);
+    for (const key of keys("parents", [JSON.stringify(frontier.map(row => row.id))])) take(key);
     frontier = [...selected].flatMap(([key, row]) => !before.has(key) && row.kind === "rule" ? [row] : []);
   }
   const ids = JSON.stringify([...selected.values()].flatMap(row => row.kind === "rule" ? [row.id] : []));
-  for (const key of keys("q:", `json_extract(value_json, '$.rewrote') IN (SELECT value FROM json_each(?)) OR
-    EXISTS (SELECT 1 FROM json_each(value_json, '$.ruleIds') WHERE value IN (SELECT value FROM json_each(?)))`, [ids, ids])) take(key);
+  for (const key of keys("requests", [ids])) take(key);
   return [...selected.values()];
 }
 
@@ -1034,8 +1047,7 @@ export async function projectViewRowsCooperatively(project: string, scope?: stri
     take(`r:${id}`); sliceRows++;
     if (sliceRows >= 32 || performance.now() - sliceStarted >= 12) { await yieldToRuntime(signal); sliceRows = 0; sliceStarted = performance.now(); }
   }
-  const ruleKeys = keys("r:", "json_extract(value_json, '$.scope') IN (SELECT value FROM json_each(?))"
-    + (scope === null ? " AND json_extract(value_json, '$.versionOf') IS NULL" : ""), [JSON.stringify([...rawScopes])]);
+  const ruleKeys = keys(scope === null ? "inventory" : "rules", [JSON.stringify([...rawScopes])]);
   for (const key of ruleKeys) {
     take(key); sliceRows++;
     if (sliceRows >= 32 || performance.now() - sliceStarted >= 12) { await yieldToRuntime(signal); sliceRows = 0; sliceStarted = performance.now(); }
@@ -1050,16 +1062,14 @@ export async function projectViewRowsCooperatively(project: string, scope?: stri
       for (const id of [...(row.versions ?? []), ...(row.mergedFrom ?? []), ...(row.versionOf ? [row.versionOf] : []), ...(row.splitFrom ? [row.splitFrom] : [])]) take(`r:${id}`);
       take(`s:${row.scope}`); take(`s:${canonicalScope(row.scope)}`);
     }
-    const parents = keys("r:", `json_extract(value_json, '$.versionOf') IS NULL AND
-      json_extract(value_json, '$.mergedInto') IN (SELECT value FROM json_each(?))`, [JSON.stringify(frontier.map(row => row.id))]);
+    const parents = keys("parents", [JSON.stringify(frontier.map(row => row.id))]);
     for (const key of parents) { take(key); sliceRows++; if (sliceRows >= 32) { await yieldToRuntime(signal); sliceRows = 0; } }
     frontier = [...selected].flatMap(([key, row]) => !before.has(key) && row.kind === "rule" ? [row] : []);
   }
   const lineageScopeKeys = [...selected.values()].flatMap(row => row.kind === "rule" ? [`s:${row.scope}`, `s:${canonicalScope(row.scope)}`] : []);
   for (const row of await projectedScopeRowsCooperatively([...new Set(lineageScopeKeys)].filter(key => !selected.has(key)), signal)) selected.set(`s:${row.scope}`, row);
   const ids = JSON.stringify([...selected.values()].flatMap(row => row.kind === "rule" ? [row.id] : []));
-  const requestKeys = keys("q:", `json_extract(value_json, '$.rewrote') IN (SELECT value FROM json_each(?)) OR
-    EXISTS (SELECT 1 FROM json_each(value_json, '$.ruleIds') WHERE value IN (SELECT value FROM json_each(?)))`, [ids, ids]);
+  const requestKeys = keys("requests", [ids]);
   for (const key of requestKeys) { take(key); sliceRows++; if (sliceRows >= 32) { await yieldToRuntime(signal); sliceRows = 0; } }
   signal?.throwIfAborted();
   return [...selected.values()];
@@ -1070,9 +1080,7 @@ export async function projectViewRowsCooperatively(project: string, scope?: stri
 export function otherProjectRoleRules(scope: string): RoleMemoryRule[] {
   const held = roleMemoryCollection(), role = scopeRole(scope);
   if (!held || !role || isCrossProjectRoleScope(scope)) return [];
-  return keys("r:", `json_extract(value_json, '$.state') = 'active' AND
-    json_extract(value_json, '$.versionOf') IS NULL AND
-    json_extract(value_json, '$.scope') LIKE ?`, [`role:%:${role}`]).flatMap(key => {
+  return keys("active", [role]).flatMap(key => {
     const row = held.get(key);
     return row?.kind === "rule" && scopeRole(row.scope) === role && canonicalScope(row.scope) !== scope && !isCrossProjectRoleScope(row.scope) ? [row] : [];
   });
@@ -1110,18 +1118,62 @@ export function retainedRuleWording(owner: RoleMemoryRule, hash: string): string
 
 export const ruleWordingHash = (text: string) => createHash("sha256").update(text).digest("hex");
 
-/** Search only active membership, projecting rule text before decoding. CROSS
- * JOIN keeps scopes and active ids ahead of rule lookups; otherwise SQLite can
- * start from every historical rule. Histories and versions stay out of recall. */
-export function activeRoleRuleRows(input: { project?: string; reader?: "legatus"; terms?: string[]; id?: string; limit: number }): Pick<RoleMemoryRule, "id" | "scope" | "rule" | "changedAt">[] {
-  if (!roleMemoryCollection()) return [];
+type ActiveRuleRow = Pick<RoleMemoryRule, "id" | "scope" | "rule" | "changedAt">;
+type StoredRuleText = ActiveRuleRow & { active: boolean; /** Its id and lowercase text. */ words: string };
+/** Searches rank whole rule texts, so the decoded ones stay in memory. Triggers
+ * advance the rule clock with every rule write: at the same clock a held text
+ * is current, after it moved the row revision tells. Past this many the longest
+ * unused texts leave. */
+const RULE_TEXTS_KEPT = 6_000;
+function searchableRuleTexts(ids: readonly string[]): StoredRuleText[] {
+  const file = statePath("state.sqlite"), db = reader(), identity = databaseFileIdentity(file);
+  let held = owner.__llvActiveRuleTexts;
+  if (!held || held.file !== file || held.identity !== identity) held = owner.__llvActiveRuleTexts = { file, identity, rows: new Map() };
+  const { rows } = held;
+  const wanted = [...new Set(ids)];
+  // Read before the rows: a write in between leaves an older clock, and the next search checks again.
+  const clock = db.query<{ revision: number }, []>("SELECT revision FROM role_memory_privacy_revision WHERE singleton=1").get()?.revision ?? 0;
+  const unsure = wanted.filter(id => rows.get(id)?.clock !== clock);
+  if (unsure.length) {
+    const stored = new Map(db.query<{ id: string; revision: number }, [string]>(`SELECT a.value AS id, r.row_revision AS revision
+      FROM json_each(?) a CROSS JOIN state_rows r WHERE r.collection='role_memory' AND r.row_key='r:' || a.value`).all(JSON.stringify(unsure)).map(row => [row.id, row.revision]));
+    const changed: string[] = [];
+    for (const id of unsure) {
+      const entry = rows.get(id), revision = stored.get(id);
+      if (entry && entry.revision === revision) { entry.clock = clock; continue; }
+      rows.delete(id);
+      if (revision !== undefined) changed.push(id);
+    }
+    if (changed.length) for (const { key, revision, active, ...row } of db.query<Omit<StoredRuleText, "active" | "words"> & { key: string; revision: number; active: number }, [string]>(`
+      SELECT a.value AS key, r.row_revision AS revision, json_extract(r.value_json, '$.id') AS id,
+        json_extract(r.value_json, '$.scope') AS scope, json_extract(r.value_json, '$.rule') AS rule, json_extract(r.value_json, '$.changedAt') AS changedAt,
+        json_extract(r.value_json, '$.kind')='rule' AND json_extract(r.value_json, '$.state')='active' AND json_extract(r.value_json, '$.versionOf') IS NULL AS active
+      FROM json_each(?) a CROSS JOIN state_rows r WHERE r.collection='role_memory' AND r.row_key='r:' || a.value
+    `).all(JSON.stringify(changed))) rows.set(key, { clock, revision, row: { ...row, active: active === 1, words: `${row.id} ${row.rule?.toLowerCase()}` } });
+  }
+  const found = wanted.flatMap(id => {
+    const entry = rows.get(id);
+    if (!entry) return [];
+    rows.delete(id); rows.set(id, entry);
+    return [entry.row];
+  });
+  for (const key of rows.keys()) { if (rows.size <= RULE_TEXTS_KEPT) break; rows.delete(key); }
+  return found;
+}
+
+/** Search only active membership: scopes name the active ids, and only those
+ * rows are read. Histories and versions stay out of recall. `terms` keeps the
+ * rules that hold any of them, for the caller to rank; `readable` counts the
+ * rules they were picked from. */
+export function activeRoleRules(input: { project?: string; reader?: "legatus"; terms?: string[]; id?: string; limit: number }): { rows: ActiveRuleRow[]; readable: number } {
+  if (!roleMemoryCollection()) return { rows: [], readable: 0 };
   const project = input.project ? canonicalProject(input.project) : null;
   const scopes = roleScopeKeys().filter(scope => {
     const resolved = canonicalScope(scope);
     if (input.reader && scopeRole(resolved) && scopeRole(resolved) !== input.reader) return false;
     return !project || resolved === "machine" || isCrossProjectRoleScope(resolved) || scopeProject(resolved) === project;
   });
-  if (!scopes.length) return [];
+  if (!scopes.length) return { rows: [], readable: 0 };
   // Succession can leave a rule's original scope on the row after its active
   // membership has joined the canonical scope. Admit that recorded alias family.
   const ruleScopes = new Set(scopes.flatMap(scope => [scope, canonicalScope(scope)]));
@@ -1130,38 +1182,18 @@ export function activeRoleRuleRows(input: { project?: string; reader?: "legatus"
     const owner = scopeProject(scope);
     if (owner) for (const alias of aliases) if (canonicalProject(alias) === canonicalProject(owner)) ruleScopes.add(scope.replace(`:${owner}`, `:${alias}`));
   }
-  const terms = input.terms ?? [];
-  // SQLite lower() folds ASCII only. For non-ASCII queries, fetch the active
-  // rows in the already narrowed readable scopes and apply the same JavaScript
-  // lowercase matching to stored text and terms. ASCII queries keep filtering
-  // and limiting in SQLite.
-  const unicodeTerms = terms.some(term => /[^\x00-\x7f]/u.test(term));
-  const conditions = unicodeTerms ? [] : terms.map(() => `(instr(lower(json_extract(r.value_json, '$.rule')), lower(?)) > 0 OR instr(json_extract(r.value_json, '$.id'), ?) > 0)`);
   // Active membership comes from each scope's per-row digest. Joining the
   // scope rows here parsed every retained history on each search.
   const active = scopes.flatMap(scope => { const digest = scopeHistoryDigest(scope); return digest.kind === "scope" ? digest.active : []; });
-  const rows = reader().query<Pick<RoleMemoryRule, "id" | "scope" | "rule" | "changedAt">, SQLQueryBindings[]>(`
-    SELECT DISTINCT json_extract(r.value_json, '$.id') AS id,
-      json_extract(r.value_json, '$.scope') AS scope,
-      json_extract(r.value_json, '$.rule') AS rule,
-      json_extract(r.value_json, '$.changedAt') AS changedAt
-    FROM json_each(?) a CROSS JOIN state_rows r
-    WHERE r.collection='role_memory' AND r.row_key='r:' || a.value
-      AND json_extract(r.value_json, '$.kind')='rule'
-      AND json_extract(r.value_json, '$.scope') IN (SELECT value FROM json_each(?))
-      AND json_extract(r.value_json, '$.state')='active'
-      AND json_extract(r.value_json, '$.versionOf') IS NULL
-      ${input.id ? "AND r.row_key=?" : ""}
-      ${conditions.length ? `AND ${conditions.join(" AND ")}` : ""}
-    ORDER BY changedAt DESC, id ${unicodeTerms ? "" : "LIMIT ?"}
-  `).all(JSON.stringify(active), JSON.stringify([...ruleScopes]), ...(input.id ? [`r:${input.id}`] : []), ...(unicodeTerms ? [] : terms.flatMap(term => [term, term])), ...(unicodeTerms ? [] : [input.limit]));
-  if (!unicodeTerms) return rows;
-  const normalizedTerms = terms.map(term => term.toLowerCase());
-  return rows.filter(row => {
-    const text = row.rule.toLowerCase();
-    return normalizedTerms.every(term => text.includes(term) || row.id.includes(term));
-  }).slice(0, input.limit);
+  const terms = input.terms?.map(term => term.toLowerCase());
+  const readable = searchableRuleTexts(input.id ? active.filter(id => id === input.id) : active)
+    .filter(row => row.active && ruleScopes.has(row.scope));
+  const rows = readable.filter(row => !terms || terms.some(term => row.words.includes(term)))
+    .sort((a, b) => (a.changedAt < b.changedAt ? 1 : a.changedAt > b.changedAt ? -1 : a.id < b.id ? -1 : 1))
+    .slice(0, input.limit).map(({ id, scope, rule, changedAt }) => ({ id, scope, rule, changedAt }));
+  return { rows, readable: readable.length };
 }
+export const activeRoleRuleRows = (input: Parameters<typeof activeRoleRules>[0]) => activeRoleRules(input).rows;
 
 
 export type ProfileRule = Pick<RoleMemoryRule, "id" | "changedAt" | "rule" | "why">;
@@ -1196,10 +1228,10 @@ export function activeProfileBasis(scopes: readonly string[]): Map<string, Array
  * decoding a row. A rule row that cannot be read fails the whole read: the
  * privacy check it feeds refuses when it cannot name every lesson. */
 export function storedRuleTexts(): { rule: string; why: unknown }[] {
-  return reader("__llvCurationVersionReader").query<{ fields: string | null }, []>(`
-    SELECT json_extract(value_json, '$.kind', '$.id', '$.rule', '$.why') AS fields FROM state_rows
-    WHERE collection='role_memory' AND row_key > 'r:' AND row_key < 'r;' ORDER BY row_order, row_key
-  `).all().map(row => {
+  return inRowOrder(reader("__llvCurationVersionReader").query<{ fields: string | null; row_order: number }, []>(`
+    SELECT json_extract(value_json, '$.kind', '$.id', '$.rule', '$.why') AS fields, row_order FROM state_rows
+    WHERE collection='role_memory' AND row_key > 'r:' AND row_key < 'r;' ORDER BY row_key
+  `).all()).map(row => {
     const [kind, id, rule, why] = JSON.parse(row.fields ?? "[]") as unknown[];
     // The same shape the collection's decoder requires of a rule row.
     if (kind !== "rule" || typeof id !== "string" || typeof rule !== "string") throw new Error("role_memory SQLite row is malformed");
@@ -1238,6 +1270,5 @@ export function scopeMembershipRows(scopes: readonly string[]): Pick<RoleMemoryS
 /** Keys of the rule and request rows that carry a reported problem. */
 export function roleProblemRowKeys(): string[] {
   if (!roleMemoryCollection()) return [];
-  const reported = "json_type(value_json, '$.problem') IS NOT NULL";
-  return [...keys("q:", reported, [], "__llvCurationVersionReader"), ...keys("r:", reported, [], "__llvCurationVersionReader")];
+  return keys("problems", [], "__llvCurationVersionReader");
 }

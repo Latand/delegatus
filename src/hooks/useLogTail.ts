@@ -109,6 +109,8 @@ export interface LogTailState {
   loadOlder: () => Promise<number>;
   /** Increments on every prepend, for scroll anchoring. */
   prependGen: number;
+  /** For supplied lines: changes when lines already given say something else at the same place, so the feed parses them anew. */
+  wording?: string;
 }
 
 /** What the hook renders for one transcript, tagged with that transcript's

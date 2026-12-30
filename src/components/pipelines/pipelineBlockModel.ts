@@ -1,11 +1,14 @@
-import type { TFunction } from "@/lib/i18n";
+import type { Locale, TFunction } from "@/lib/i18n";
 import { failEdgeBudgetSpent, failEdgeExhaustion, failEdgeRoundsUsed, pipelineReviewSummary, terminalReviewPark } from "@/lib/pipelines/failEdgeBudget";
 import { draftDetail, LEGACY_MERGE_REASONS, MERGE_REASON_PATTERNS, MERGE_REASONS, timedOutChecks, type MergeReasonKey } from "@/lib/forge/mergeReasons";
 import type { Pipeline, PipelineStage, StageFinding } from "@/lib/pipelines/types";
 
 import type { KanbanPipeline, KanbanStageChip } from "@/components/kanban/kanbanModel";
 import { pipelineActionOptions } from "@/components/kanban/stagesModel";
-import { stageAccess, type StageChipState } from "./pipelineModel";
+import { attemptStateLabel, pipelineReviewHeads, pipelineStateLabel, stageAccess, type StageChipState } from "./pipelineModel";
+import { humanizeDuration } from "@/components/turnDuration";
+import { ordinal, parseCpuQueueDetail } from "@/lib/runtime/cpuQueueText";
+import { laneHasUnpublishedChanges } from "@/lib/pipelines/taskFinish";
 import { currentProviderWait, latestAttempt, stageAttempts } from "@/lib/pipelines/stageChip";
 import { pipelineMovedAtMs, stageFindings } from "@/lib/pipelines/laneReads";
 
@@ -33,7 +36,8 @@ export { pipelineMovedAtMs, stageFindings };
 export type PipelineBlockDensity = "card" | "task" | "screen";
 
 const NEEDS_YOU: ReadonlySet<Pipeline["state"]> = new Set(["needs_decision", "needs_review"]);
-const LIVE: ReadonlySet<StageChipState> = new Set(["running", "reviewing", "committing"]);
+/** Stage states that mean an agent is at work in it. */
+export const LIVE_CHIP_STATES: ReadonlySet<StageChipState> = new Set(["running", "reviewing", "committing"]);
 const ENDED: ReadonlySet<Pipeline["state"]> = new Set(["completed", "closed"]);
 
 /** A pipeline that waits on the operator: its whole block takes the warning tone. */
@@ -78,7 +82,7 @@ export function currentChipIndex(chips: readonly KanbanStageChip[], waitingStage
   const find = (test: (chip: KanbanStageChip) => boolean) => chips.findIndex(test);
   for (const index of [
     find((chip) => chip.state === "needs_decision"),
-    find((chip) => LIVE.has(chip.state)),
+    find((chip) => LIVE_CHIP_STATES.has(chip.state)),
     find((chip) => chip.state === "failed"),
     find((chip) => chip.state !== "passed" && chip.state !== "skipped"),
   ]) {
@@ -91,7 +95,7 @@ export function currentChipIndex(chips: readonly KanbanStageChip[], waitingStage
     while it holds the work — that is where the lane stands. */
 export function cardChain(summary: KanbanPipeline): KanbanStageChip[] {
   const waitingStageId = currentProviderWait(summary.pipeline) ? summary.pipeline.cursor?.stageId : null;
-  return summary.chips.filter((chip) => !chip.branch || chip.state === "needs_decision" || LIVE.has(chip.state)
+  return summary.chips.filter((chip) => !chip.branch || chip.state === "needs_decision" || LIVE_CHIP_STATES.has(chip.state)
     || waitingStageId === chip.stage.id);
 }
 
@@ -390,11 +394,17 @@ export function pipelineReason(t: TFunction, pipeline: Pipeline, nameOf: (stage:
 
 /* ── The merge runner's record on a completed lane (#2187 §6) ─────────── */
 
-/** The word a completed lane's merge adds after "done", or null when the lane
-    has no merge to speak of (none taken, or cancelled by the setting). */
-export type LaneMergeWord = "waiting" | "updating" | "merging" | "stopped" | "merged";
+/** The existing progress and merge text share the same localized role. */
+export function mergeHoldText(t: TFunction, holder: Pipeline["mergeHeldBy"]): string | null {
+  if (!holder) return null;
+  return t(holder === "project seat" ? "pipelineBlock.merge.heldSeat"
+    : holder === "creator" ? "pipelineBlock.merge.heldCreator" : "pipelineBlock.merge.heldOperator");
+}
 
-export function laneMergeWord(pipeline: Pick<Pipeline, "state" | "merge">): LaneMergeWord | null {
+export type LaneMergeWord = "held" | "waiting" | "updating" | "merging" | "stopped" | "merged";
+
+export function laneMergeWord(pipeline: Pick<Pipeline, "state" | "merge" | "mergeHeldBy">): LaneMergeWord | null {
+  if (pipeline.mergeHeldBy) return "held";
   const merge = pipeline.merge;
   if (pipeline.state !== "completed" || !merge) return null;
   switch (merge.state) {
@@ -432,9 +442,9 @@ export function mergeNeedsYou(pipeline: Pick<Pipeline, "state" | "merge" | "dism
 /** A completed lane whose merge is still moving or stopped on the operator is
     not finished business: the boards keep it out of the fold of finished
     lanes, so "waiting for checks" and a stopped merge's answers stay in view. */
-export function laneMergeUnsettled(pipeline: Pick<Pipeline, "state" | "merge" | "dismissedAt">): boolean {
+export function laneMergeUnsettled(pipeline: Pipeline): boolean {
   const word = laneMergeWord(pipeline);
-  return word === "waiting" || word === "updating" || word === "merging" || mergeNeedsYou(pipeline);
+  return word === "held" || word === "waiting" || word === "updating" || word === "merging" || mergeNeedsYou(pipeline) || laneHasUnpublishedChanges(pipeline);
 }
 
 export { pendingCheckNames } from "@/lib/forge/mergeReasons";
@@ -469,4 +479,100 @@ function mergeReasonDetail(t: TFunction, reason: string): string {
   const update = MERGE_REASON_PATTERNS.refusedUpdate.exec(reason);
   if (update) return t("pipelineBlock.mergeReason.refusedUpdate", { message: update[1]! });
   return reason;
+}
+
+/* ── What a card says about its lanes, for the drawn card and the title stage alike ── */
+
+/** Keep real agent work visible when only another lane is queued. */
+export function cardWaitsForCpu(pipelines: readonly KanbanPipeline[], working: number): boolean {
+  const active = pipelines.filter(({ pipeline }) => pipeline.state === "running" || pipeline.state === "provisioning");
+  return working === 0 && active.length > 0 && active.every(({ pipeline }) => !!parseCpuQueueDetail(pipeline.stateDetail));
+}
+
+/** The title a pipeline carries on a card: the first line of the task it was
+    created with. An empty one falls back to the generic word. */
+export function pipelineTitle(t: TFunction, pipeline: Pipeline): string {
+  const first = (pipeline.task ?? "").split("\n").map((line) => line.trim()).find(Boolean);
+  return first || t("kanban.pipeline");
+}
+
+export function pipelineProgress(t: TFunction, summary: KanbanPipeline, nameOf: (stage: PipelineStage) => string): string {
+  const stage = stageProgress(t, summary, nameOf);
+  const hold = mergeHoldText(t, summary.pipeline.mergeHeldBy);
+  return hold ? `${stage} · ${hold}` : stage;
+}
+
+function stageProgress(t: TFunction, summary: KanbanPipeline, nameOf: (stage: PipelineStage) => string): string {
+  const { pipeline, chips } = summary;
+  if (currentProviderWait(pipeline)) return pipelineReason(t, pipeline, nameOf) ?? t("pipelinePresentation.waiting");
+  const cpuWait = parseCpuQueueDetail(pipeline.stateDetail);
+  if (cpuWait) return t(cpuWait.stalled ? "kanban.progress.cpuQueueStalled" : cpuWait.heldBy === "pressure" ? "kanban.progress.cpuPressure" : "kanban.progress.cpuQueue", { position: cpuWait.position, ordinal: ordinal(cpuWait.position), minutes: cpuWait.minutes, priority: t(`kanban.priority.${cpuWait.priority ?? "normal"}`) });
+  if (pipeline.state === "provisioning") return t("kanban.progress.provisioning");
+  /* #1938: the spent review budget, with its verdict and both heads. */
+  const review = pipelineReviewHeads(t, pipeline);
+  if (review) return `${pipelineStateLabel(t, pipeline.state)} · ${review}`;
+  const needs = chips.find((chip) => chip.state === "needs_decision");
+  if (needs) return t("kanban.progress.needs", { stage: nameOf(needs.stage) });
+  const live = chips.find((chip) => LIVE_CHIP_STATES.has(chip.state));
+  if (live) {
+    /* One attempt caption (#1892): «Review · 2 running». */
+    const attempts = summary.views.get(live.stage.id)?.attempts ?? 0;
+    const stage = attempts > 1 ? t("kanban.stageAttempt", { stage: nameOf(live.stage), n: attempts }) : nameOf(live.stage);
+    return t("kanban.progress.live", { stage, state: attemptStateLabel(t, live.state) });
+  }
+  if (pipeline.state === "completed") return pipelineStateLabel(t, pipeline);
+  const failed = chips.find((chip) => chip.state === "failed");
+  if (failed) return t("kanban.progress.failed", { stage: nameOf(failed.stage) });
+  return pipelineStateLabel(t, pipeline.state);
+}
+
+/** What the arc says at a glance: nothing, a count, or a spent budget. */
+export type ArcState = "rest" | "fired" | "exhausted";
+
+export interface LoopArc {
+  loop: KanbanPipeline["loops"][number];
+  /** The graph's own edge id, so the two surfaces name one edge alike. */
+  id: string;
+  state: ArcState;
+  /** The target is running right now because this edge sent the work back. */
+  live: boolean;
+  /** The lane STOPPED on this edge: the budget was gone when the source failed
+      again, so the pipeline is standing there waiting for the operator. The
+      spent arc says what happened rather than what a further failure costs. */
+  parked: boolean;
+}
+
+/** Every fail edge of a pipeline with the state its arc draws, from the data
+    graph slice 5 already records (#1743) — nothing here is a new reading. */
+export function loopArcs(summary: KanbanPipeline): LoopArc[] {
+  return summary.loops.map((loop) => {
+    const attempt = latestAttempt(summary.pipeline, loop.to.id);
+    const returned = attempt?.activatedBy?.stageId === loop.from.id && attempt.activatedBy.edge === "fail";
+    /* The engine parks the lane on the failing stage and leaves the cursor
+       there, so a pipeline waiting for a decision AT the source of a spent
+       edge is a lane that stopped on this edge — which is the state a red arc
+       is most often read in. */
+    return {
+      loop,
+      id: `${loop.from.id}:fail:${loop.to.id}`,
+      state: loop.fired === 0 ? "rest" : loop.fired >= loop.max ? "exhausted" : "fired",
+      live: Boolean(returned) && LIVE_CHIP_STATES.has(summary.views.get(loop.to.id)?.state ?? "pending"),
+      parked: loop.fired >= loop.max
+        && summary.pipeline.state === "needs_decision"
+        && summary.pipeline.cursor?.stageId === loop.from.id,
+    };
+  });
+}
+
+/** What a completed lane's merge adds after "done" (#2187 §6), in its ink:
+    waiting for checks with how long, updating from main, merging, merge
+    stopped, merged. Null when the lane has no merge to speak of. */
+export function laneMergeText(t: TFunction, pipeline: Pipeline, nowMs: number, locale?: Locale): string | null {
+  const word = laneMergeWord(pipeline);
+  if (!word) return null;
+  if (word === "held") return mergeHoldText(t, pipeline.mergeHeldBy);
+  if (word !== "waiting") return t(`pipelineBlock.merge.${word}`);
+  const since = Date.parse(pipeline.merge?.requestedAt ?? "");
+  const age = Number.isFinite(since) ? humanizeDuration(blockAgeSeconds((nowMs - since) / 1000), locale) : "";
+  return t("pipelineBlock.merge.waiting", { age }).replace(/ · $/, "");
 }

@@ -1,4 +1,6 @@
+import type { LaunchProfile } from "@/lib/accounts/migration/contracts";
 import { operatorDecisionFormsRequired } from "@/lib/orchestrator/operatorDecisionForms";
+import { launchedWorker, type LaunchedWorker } from "./launchedWorker";
 import { sessionOriginFor } from "./pluginAllowlist";
 /**
  * Composition of the "attach in your terminal" command (issue #247 item 2).
@@ -67,12 +69,19 @@ export type AttachResolution =
   | { ok: true; value: AttachCommand }
   | { ok: false; error: string; status: number };
 
+// A pasted command has no owner for credential relinking or private role
+// selection. Never offer an ordinary CLI resume for a clean conversation.
+function cleanAttachRefusal(): AttachResolution {
+  return { ok: false, status: 409, error: "Resume this clean conversation in Delegatus to preserve its settings and rules." };
+}
+
 /** The registry facts a composed command must agree with. */
 export interface AttachLaunchProfile {
+  startContext?: { clean: boolean };
   omitSkillsInstructions?: boolean;
   readOnly?: boolean | null;
   permissionMode?: string | null;
-  sandbox?: "full" | "restricted" | null;
+  sandbox?: LaunchProfile["sandbox"];
   cwd?: string | null;
   model?: string | null;
   effort?: string | null;
@@ -96,6 +105,9 @@ export interface AttachResolverDeps {
   launchProfileForPath?: (path: string) => AttachLaunchProfile | null | undefined;
   allowSubagentsForPath?: (path: string) => boolean | undefined;
   mcpServersForPath?: (path: string) => readonly string[] | undefined;
+  /** The registry's answer to who launched the conversation: the scan entry
+      records no launcher. */
+  launchedWorkerForPath?: (path: string) => LaunchedWorker | null;
 }
 
 /**
@@ -121,6 +133,7 @@ export function resolveAttachCommand(path: string, deps: AttachResolverDeps): At
      Claude session at all (#663); when neither is recorded, `resumeSpecFor`
      falls back to the sniff, exactly as before. */
   const profile = deps.launchProfileForPath?.(target.entry.path) ?? null;
+  if (profile?.startContext?.clean) return cleanAttachRefusal();
   const effectiveCwd = profile?.cwd || target.entry.cwd || entry.cwd || null;
   const accountId = deps.accountIdForPath(target.entry.path);
   const spec = deps.resumeSpecFor(target.entry.root, target.entry.path, {
@@ -139,6 +152,7 @@ export function resolveAttachCommand(path: string, deps: AttachResolverDeps): At
     permissionMode: profile?.permissionMode,
     sandbox: profile?.sandbox,
     allowSubagents: profile?.allowSubagents ?? deps.allowSubagentsForPath?.(target.entry.path),
+    launchedWorker: deps.launchedWorkerForPath?.(target.entry.path),
     mcpServers: profile?.mcpServers ?? deps.mcpServersForPath?.(target.entry.path),
     cwd: effectiveCwd,
     /* Recorded ownership decides which account home the pasted command runs
@@ -167,8 +181,11 @@ export interface LaunchAttachReceipt {
   cwd: string;
   accountId: string | null;
   agentRole?: string | null;
+  delegationDepth?: number | null;
+  launcher?: { conversationId: string } | null;
+  parentConversationId?: string | null;
   key: { engine: AgentEngine; sessionId: string } | null;
-  launchProfile: { omitSkillsInstructions?: boolean; readOnly?: boolean | null; permissionMode?: string | null; sandbox?: "full" | "restricted" | null; model: string | null; effort: string | null; fast: boolean | null; serviceTier?: string | null; allowSubagents?: boolean; mcpServers?: readonly string[] };
+  launchProfile: { startContext?: { clean: boolean }; omitSkillsInstructions?: boolean; readOnly?: boolean | null; permissionMode?: string | null; sandbox?: LaunchProfile["sandbox"]; model: string | null; effort: string | null; fast: boolean | null; serviceTier?: string | null; allowSubagents?: boolean; mcpServers?: readonly string[] };
   transport: SpawnReceipt["transport"];
   state: SpawnReceipt["state"];
   purpose: SpawnReceipt["purpose"];
@@ -204,6 +221,7 @@ export function resolveLaunchAttachCommand(deps: LaunchAttachDeps): AttachResolu
   if (!deps.materializationFence.allowsReceipt(receipt)) {
     return { ok: false, error: "the attach command is not available until the transcript materializes", status: 409 };
   }
+  if (receipt.launchProfile.startContext?.clean) return cleanAttachRefusal();
   if (deps.materializedPath) {
     const byPath = deps.resolveByPath(deps.materializedPath);
     if (byPath.ok) return byPath;
@@ -227,6 +245,7 @@ export function resolveLaunchAttachCommand(deps: LaunchAttachDeps): AttachResolu
     serviceTier: receipt.launchProfile.serviceTier,
     allowSubagents: receipt.launchProfile.allowSubagents,
     operatorDecisionForms: operatorDecisionFormsRequired(receipt.agentRole, receipt.artifactPath),
+    launchedWorker: launchedWorker(receipt, receipt.artifactPath),
     /* Re-apply the launch's recorded MCP allowlist (PR #610) so the resumed
        command enforces the same server scope the launch ran under. */
     mcpServers: receipt.launchProfile.mcpServers,

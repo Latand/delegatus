@@ -173,7 +173,7 @@ export function KanbanMenu({ anchor, label, items, onClose }: KanbanMenuProps) {
   );
 }
 
-export function KanbanPopover({ anchor, label, onClose, children, initialFocus = "button", className, within, reflow }: {
+export function KanbanPopover({ anchor, label, onClose, children, initialFocus = "button", className, within, reflow, holdsFocus = false }: {
   anchor: HTMLElement;
   /** The surface the anchor sits in; the popover does not hang past its left edge. */
   within?: HTMLElement | null;
@@ -186,19 +186,24 @@ export function KanbanPopover({ anchor, label, onClose, children, initialFocus =
   /** Content that arrives after opening changes the popover's size: each new
       value places it again, without moving focus. */
   reflow?: string;
+  /** A popover whose rows arrive after it opens: with nothing inside to focus
+      yet, it takes focus itself, so what arrives is one Tab away instead of
+      behind the rest of the page. Read once, at open. */
+  holdsFocus?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const [focusable] = useState(holdsFocus);
   useMenuDismiss(ref, anchor, onClose);
   useLayoutEffect(() => {
     if (!ref.current) return;
     place(ref.current, anchor, within);
-    ref.current.querySelector<HTMLElement>(initialFocus)?.focus();
-  }, [anchor, initialFocus, within]);
+    (ref.current.querySelector<HTMLElement>(initialFocus) ?? (focusable ? ref.current : null))?.focus();
+  }, [anchor, initialFocus, within, focusable]);
   useLayoutEffect(() => {
     if (ref.current && reflow !== undefined) place(ref.current, anchor, within);
   }, [reflow, anchor, within]);
   return (
-    <div ref={ref} className={`popover${className ? ` ${className}` : ""}`} role="dialog" aria-label={label}>
+    <div ref={ref} className={`popover${className ? ` ${className}` : ""}`} role="dialog" aria-label={label} tabIndex={focusable ? -1 : undefined}>
       {children}
     </div>
   );

@@ -1,11 +1,11 @@
 export type MemoryTurnReason = "projectOff" | "memorySource" | "noKey" | "notOwner" | "capped" | "unprovenOrigin" | "invalidTurn"
-  | "cancelled" | "timeout" | "candidateTimeout" | "ledgerPending" | "failed"
+  | "cancelled" | "late" | "timeout" | "candidateTimeout" | "ledgerPending" | "failed"
   | "noCandidates" | "noMatches" | "prepared" | "unconfirmed" | "delivered";
 /** Browser-safe, numeric status. Counts cover the whole installation. */
 export interface MemorySettingView {
   provider?: "openrouter" | "openai";
   enabled: boolean;
-  reasons: Array<"projectOff" | "noKey" | "capped" | "notOwner">;
+  reasons: Array<"projectOff" | "memorySource" | "noKey" | "capped" | "notOwner">;
   lastTurn?: MemoryTurnReason | null;
   keySource: "env" | "file" | null;
   staging?: boolean;
@@ -13,6 +13,11 @@ export interface MemorySettingView {
   spentUsd: number;
   month: string;
   counts: { decisions: number; delivered: number; skipped: number; failed: number; noCandidates: number; noMatches: number; prepared: number };
+}
+
+/** While the installation's own memory is what agents remember through, nothing is picked for a message. */
+export function memorySourcePausesPicking({ choice, phase }: { choice: "delegatus" | "engines" | null; phase: "importing" | "draining" | "active" | null }): boolean {
+  return choice === "delegatus" && (phase === "draining" || phase === "active");
 }
 
 export type MemoryImportReason = "integrity" | "backup_refused" | "source_changed" | "interrupted" | "failed";

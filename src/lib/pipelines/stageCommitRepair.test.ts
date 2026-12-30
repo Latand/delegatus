@@ -273,9 +273,12 @@ test.each(["read-only", "read-write"] as const)("a %s staging refusal parks and 
   await runningStage(h, access);
   const execute = h.ports.exec;
   let refuseStaging = true;
-  h.ports.exec = (command, args, ...rest) => args[0] === "add" && refuseStaging
-    ? refusal(`cannot stage ${OUTPUT}: permission denied`)
-    : execute(command, args, ...rest);
+  h.ports.exec = (command, args, ...rest) => {
+    // Read-only settlement adds only outputs Git still lists as modified.
+    if (args[0] === "ls-files" && args.includes("--modified")) return { code: 0, stdout: OUTPUT + "\0", stderr: "" };
+    if (args[0] === "add" && refuseStaging) return refusal(`cannot stage ${OUTPUT}: permission denied`);
+    return execute(command, args, ...rest);
+  };
   h.advance(1_000); h.endTurn(PASS);
   await tickPipelines([], h.ports);
   const parked = loadPipelines()[0]!;

@@ -1,19 +1,20 @@
 # Inbound album budgets
 
-The client accepts ten media descriptors on a message, and ten descriptors
-across the request combined, including admitted history photos. Repeated descriptors
-still count toward the request count; distinct refs count toward the byte
-budget. An eleventh descriptor retains `too_large` (413) at media validation.
+The client accepts ten declared media descriptors on a message and ten across
+`request.input`, including admitted history photos. Repeated descriptors
+still count toward the declared limit. Distinct refs count toward the byte
+budget. An eleventh declared descriptor retains `too_large` (413) at media validation.
 The negotiated message schema also refuses it. MIME checks,
 lease authorization, expiration and cleanup retain their existing rules.
 
 | Budget | Before | After | Reason |
 |---|---|---|---|
 | Message descriptors | 4 | 10 | A complete photo album fits one message. |
-| Request descriptors/downloads | 4 | 10 | The whole album fits the request; downloads remain sequential and distinct refs download once. |
+| Declared request descriptors | 4 | 10 | The whole album fits the request. Downloads remain sequential and distinct refs download once. |
+| Read-tool media refs | shared with declared media | 10 per request | A full album leaves room for avatars and other tool images. |
 | Original bytes per file | 20 MiB | 20 MiB | Keeps existing document support and covers a Telegram photo. |
 | Distinct original bytes per request | 200 MiB | 200 MiB | Covers ten files at the 20 MiB file ceiling. Metadata, response lengths and streamed bytes enforce the same constants. |
-| Download deadline | min(30 seconds, remaining lease, ref lifetime) | unchanged | Ten transfers share the existing request deadline; there is no extra request lifetime. |
+| Download deadline | min(30 seconds, remaining lease, ref lifetime) | unchanged | All transfers share the existing request deadline. |
 | Image decode | 20 million pixels, 3 seconds per decode | unchanged | Originals are validated one at a time. Claude preview decoding uses the same limits. |
 | Claude image bytes | original, up to 20 MiB | at most 1 MiB per image | Small images at most 1568 pixels on either side stay byte-identical; larger images become JPEG previews at 1568 pixels, quality 80, falling back to 768 pixels, quality 70 when needed. |
 | Claude text block | no separate cap | shares the frame's remaining bytes | The full frame counts UTF-8, JSON escaping, wrappers and actual preview bytes together. Valid claim context can exceed 1 MiB after a second JSON encoding. |
@@ -60,11 +61,31 @@ Owner service-tool answers use the same request collector, downloader, validator
 and preview encoder as the hosted loop. MCP returns image blocks beside metadata,
 without structured content when images are present. Each result maps refs to the
 zero-based image block index in media_images. Each answer allows ten images
-and at most 14 MiB serialized, each preview at most 1 MiB. Its request-local cache
+and at most 14 MiB serialized, each preview at most 1 MiB. When an answer
+reaches ten previews, MCP explains each omission in that answer's notes.
+This leaves seed eligibility and later previews unchanged. The request-local cache
 holds at most ten encoded previews (10 MiB before base64, about 13.34 MiB
-after encoding) and is cleared on disposal. Initial and returned
-originals share ten distinct attempts and 200 MiB reserved bytes, including failed
-downloads. Downloads end after the earliest of 30 seconds, lease deadline and ref
+after encoding) and is cleared on disposal. When a native turn replays an album,
+tool images reserve space in the ten previews. The first inbound images fill the
+remaining places. All eligible originals remain available as seeds.
+
+Read tools can supply ten distinct ready image refs across all rounds.
+Each well-formed ready image ref takes a place even if it expires in the queue
+or exceeds the local file limit. Reusing an inbound or previously returned ref
+costs no additional place. A fresh ref for the same image takes another place.
+Negotiated video originals leave the image allowance intact. Declared and
+returned originals share the 200 MiB byte budget. A failed download keeps
+its place and reserved bytes.
+Each result limits downloads and individual notes to the first ten candidates
+and reports excess candidates by count. Ready photo refs beyond that cutoff
+still take a place. A later result can download them without a second charge.
+The service signals a count refusal with `availability: "missing"` and
+`reason: "request_image_limit"`. A size refusal uses `availability: "too_large"`.
+Neither descriptor has a ref or uses a place. A missing image without a reason
+on an older service stays unavailable. When a cached preview expires, MCP
+omits that image and updates only its note, preserving other refusal reasons.
+
+Downloads end after the earliest of 30 seconds, lease deadline and ref
 expiry. Invalid, unavailable and unsupported media retain bounded cause text.
 Small JPEG/PNG originals remain byte-identical; the pixel/decoder limits above
 apply to every image. The collector is request-local and clears files and caches

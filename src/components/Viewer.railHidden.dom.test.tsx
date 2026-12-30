@@ -67,7 +67,7 @@ mock.module("@/hooks/runtimeBus", () => ({
 }));
 
 const { Viewer } = await import("./Viewer");
-const { RAIL_FOOTER_STORAGE_KEY, RAIL_HIDDEN_STORAGE_KEY } = await import("./ProjectRail");
+const { SIDEBAR_HIDDEN_STORAGE_KEY, SYSTEM_FOLDED_STORAGE_KEY } = await import("./navigation/storedChoice");
 const { translate } = await import("@/lib/i18n");
 const { consumePendingAccountPanel, requestAccountPanel } = await import("@/lib/accounts/openPanel");
 const { resetFilesClientCacheForTests } = await import("@/hooks/useFiles");
@@ -134,27 +134,32 @@ test("the hide control leaves no rail content on screen, and the restore control
   await act(async () => { hideIn(host)!.click(); });
 
   /* Unmounted, not hidden: no rail subtree is left in the document to poll, and
-     nothing of the rail's copy — its title, its filter, its project list — is
+     nothing of the rail's copy — its title, its rows, its project list — is
      readable. (The board's own header still names the project the operator has
      open; that is the board, not the rail.) */
   expect(railIn(host)).toBeNull();
   const hidden = host.textContent ?? "";
   expect(hidden).not.toContain(PRODUCT_NAME);
-  expect(hidden).not.toContain(translate("en", "rail.overview"));
-  expect(hidden).not.toContain(translate("en", "rail.filter"));
-  expect(dom.localStorage.getItem(RAIL_HIDDEN_STORAGE_KEY)).toBe("hidden");
+  expect(hidden).not.toContain(translate("en", "nav.overview"));
+  expect(hidden).not.toContain(translate("en", "nav.newAgent"));
+  expect(dom.localStorage.getItem(SIDEBAR_HIDDEN_STORAGE_KEY)).toBe("hidden");
 
-  /* The restore control is the only thing left, and it names its shortcut. */
+  /* The restore control is the only thing left; it stands in the page's own bar and names its shortcut. */
   const restore = restoreIn(host)!;
   expect(restore).not.toBeNull();
-  expect(restore.getAttribute("title")).toBe(translate("en", "rail.show"));
+  expect(restore.getAttribute("title")).toBe(translate("en", "nav.restore"));
   expect(restore.getAttribute("title")).toContain("B");
 
-  await act(async () => { restore.click(); });
+  /* The focus is on the control that undoes the last press, both ways. */
+  await act(async () => { await Bun.sleep(20); });
+  expect(dom.document.activeElement === (restore as unknown)).toBe(true);
+
+  await act(async () => { restore.click(); await Bun.sleep(20); });
+  expect(dom.document.activeElement === (hideIn(host) as unknown)).toBe(true);
   expect(railIn(host)).not.toBeNull();
   expect(host.textContent ?? "").toContain(PRODUCT_NAME);
   expect(restoreIn(host)).toBeNull();
-  expect(dom.localStorage.getItem(RAIL_HIDDEN_STORAGE_KEY)).toBe("shown");
+  expect(dom.localStorage.getItem(SIDEBAR_HIDDEN_STORAGE_KEY)).toBe("shown");
 });
 
 test("the choice is remembered for this browser across a remount", async () => {
@@ -175,7 +180,7 @@ test("the choice is remembered for this browser across a remount", async () => {
 
 test("a corrupt stored value means shown", async () => {
   dom.localStorage.setItem("llvProject", PROJECT);
-  dom.localStorage.setItem(RAIL_HIDDEN_STORAGE_KEY, "{not-json");
+  dom.localStorage.setItem(SIDEBAR_HIDDEN_STORAGE_KEY, "{not-json");
   const host = await mountViewer();
   expect(railIn(host)).not.toBeNull();
 });
@@ -190,9 +195,10 @@ test("the B key toggles the whole rail, and stays quiet inside a field", async (
     });
   };
 
-  /* A field owns its own keystrokes: the filter input must still accept a «b». */
-  const filter = host.querySelector("input") as HTMLInputElement;
-  await press(filter);
+  /* A field owns its own keystrokes: it must still accept a «b». */
+  const field = dom.document.createElement("input");
+  dom.document.body.append(field);
+  await press(field as unknown as EventTarget);
   expect(railIn(host)).not.toBeNull();
 
   await press(dom.document.body as unknown as EventTarget);
@@ -202,7 +208,7 @@ test("the B key toggles the whole rail, and stays quiet inside a field", async (
   expect(railIn(host)).not.toBeNull();
 });
 
-test("a request for the accounts screen brings a hidden rail back, whose footer answers it", async () => {
+test("a request for the accounts screen brings a hidden rail back, whose account lines answer it", async () => {
   dom.localStorage.setItem("llvProject", PROJECT);
   const host = await mountViewer();
   await act(async () => { requestAccountPanel("claude", "main"); });
@@ -219,13 +225,13 @@ const accountsDialogIn = (host: HTMLElement) =>
 
 test.each([["shown", "open"], ["shown", "folded"], ["hidden", "open"], ["hidden", "folded"]])("a request opens the accounts screen with the rail %s and its system block %s", async (rail, block) => {
   dom.localStorage.setItem("llvProject", PROJECT);
-  dom.localStorage.setItem(RAIL_HIDDEN_STORAGE_KEY, rail);
-  dom.localStorage.setItem(RAIL_FOOTER_STORAGE_KEY, block);
+  dom.localStorage.setItem(SIDEBAR_HIDDEN_STORAGE_KEY, rail);
+  dom.localStorage.setItem(SYSTEM_FOLDED_STORAGE_KEY, block);
   const host = await mountViewer();
   expect(accountsDialogIn(host)).toBeNull();
   await act(async () => { requestAccountPanel("claude", "main"); });
   await act(async () => { await Bun.sleep(20); });
-  expect(host.querySelector("[data-rail-footer]")?.getAttribute("data-rail-footer")).toBe("open");
+  expect(host.querySelector("[data-system]")?.getAttribute("data-system")).toBe("open");
   expect(accountsDialogIn(host)).not.toBeNull();
   expect(consumePendingAccountPanel("claude")).toBeNull();
 });
@@ -234,9 +240,9 @@ test("an answered request does not unfold a block that is folded afterwards", as
   dom.localStorage.setItem("llvProject", PROJECT);
   const host = await mountViewer();
   await act(async () => { requestAccountPanel("claude", "main"); });
-  await act(async () => { (host.querySelector("[data-rail-footer-toggle]") as HTMLButtonElement).click(); });
+  await act(async () => { (host.querySelector("[data-system-toggle]") as HTMLButtonElement).click(); });
   await act(async () => { hideIn(host)!.click(); });
   await act(async () => { restoreIn(host)!.click(); });
-  expect(host.querySelector("[data-rail-footer]")?.getAttribute("data-rail-footer")).toBe("folded");
+  expect(host.querySelector("[data-system]")?.getAttribute("data-system")).toBe("folded");
   expect(accountsDialogIn(host)).toBeNull();
 });

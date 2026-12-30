@@ -25,7 +25,7 @@ const { POST: legacyPOST } = await import("@/app/api/tmux/route");
 const { POST: orchestratorPOST } = await import("@/app/api/orchestrator/message/route");
 const { POST: seatPOST } = await import("@/app/api/orchestrator/seat/route");
 const { setConversationHostDependenciesForTests } = await import("@/app/api/conversation-host/dependencies");
-const { callerAttributionFrom, viewerMcpBindings, viewerMcpRecoverableTools } = await import("@/lib/mcp/bindings");
+const { callerAttributionFrom, viewerMcpBindings, viewerMcpRecoverableTools, viewerMcpToolPolicy } = await import("@/lib/mcp/bindings");
 const { createMcpToolService, MemoryMcpReceiptStore, SqliteMcpReceiptStore, McpDispatchUncertainError } = await import("@/lib/mcp/server");
 const { enqueueStructuredMessage } = await import("@/lib/runtime/structuredMessageDelivery");
 const { deliverConversationMessage } = await import("@/lib/delivery");
@@ -385,7 +385,9 @@ function toolsFor(sender: ReturnType<typeof actor> | null, control?: ViewerContr
     },
   };
   const bindings = viewerMcpBindings(undefined, transport, domain as ViewerMcpDomainDependencies);
-  return { bindings, posts, service: createMcpToolService(bindings, new MemoryMcpReceiptStore(), undefined, { recovery: viewerMcpRecoverableTools(domain as ViewerMcpDomainDependencies) }) };
+  const serviceWith = (policy?: ReturnType<typeof viewerMcpToolPolicy>) =>
+    createMcpToolService(bindings, new MemoryMcpReceiptStore(), policy, { recovery: viewerMcpRecoverableTools(domain as ViewerMcpDomainDependencies) });
+  return { bindings, posts, service: serviceWith(), guarded: serviceWith(viewerMcpToolPolicy(domain as ViewerMcpDomainDependencies)) };
 }
 
 test("seat-to-seat MCP relay reaches the real HTTP handler with visible project attribution and agent origin", async () => {
@@ -622,6 +624,52 @@ test("a rotated former seat loses relay authority immediately", async () => {
   expect((await POST(request(sender.capability, relayBody(recipient.id)))).status).toBe(403);
   await expect(toolsFor(sender).bindings.send_message_to_orchestrator({ clientRequestId: "former-seat", project: "project-b", text: "hello" })).rejects.toThrow();
   expect(delivered).toEqual([]);
+});
+
+/* #5490: the policy admitted this handoff while the binding behind it refused
+   the same sender, so what a replaced seat still owed never reached anyone. */
+test("a replaced seat hands off to its successor through the real binding and route, and to no other seat", async () => {
+  const sender = actor("project-a", "orchestrator");
+  const elsewhere = actor("project-b", "orchestrator");
+  const successor = actor("project-a", "orchestrator");
+  const tools = toolsFor(sender);
+  expect(await tools.guarded.callTool("send_message_to_orchestrator", { clientRequestId: "former-handoff", project: "project-a", text: "Lane 7 still waits for review." }))
+    .toMatchObject({ ok: true, conversationId: successor.id, created: false });
+  expect(delivered).toHaveLength(1);
+  expect(delivered[0]).toMatchObject({ conversationId: successor.id, origin: { kind: "agent", role: "orchestrator", project: "project-a", conversationId: sender.id } });
+  const direct = (project: string, text: string) => orchestratorPOST(request(sender.capability, { project, text, clientMessageId: `former-http-${project}` }));
+  expect((await direct("project-a", "The same handoff over HTTP.")).status).toBe(200);
+  expect(delivered[1]).toMatchObject({ conversationId: successor.id });
+
+  expect(await tools.guarded.callTool("send_message_to_orchestrator", { clientRequestId: "former-elsewhere", project: "project-b", text: "hello" }))
+    .toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
+  await expect(tools.bindings.send_message_to_orchestrator({ clientRequestId: "former-elsewhere-bound", project: "project-b", text: "hello" })).rejects.toThrow();
+  expect((await direct("project-b", "hello")).status).toBe(403);
+  // A handoff is a message: it gives the sender no way back into its own project's other conversations.
+  expect((await POST(request(sender.capability, { orchestratorRelayProject: "project-a", conversationId: elsewhere.id, clientMessageId: "former-bystander", text: "hello" }))).status).toBe(403);
+  expect(delivered).toHaveLength(2);
+});
+
+test("a handoff whose recipient is replaced before delivery is refused there", async () => {
+  const { DeliveryAdmissionRefusedError } = await import("@/lib/deliveryAdmission");
+  const sender = actor("project-a");
+  actor("project-a");
+  setConversationHostDependenciesForTests({
+    collectImagePayloads: () => ({ images: [], error: null }),
+    enqueueStructuredMessage: async (message) => {
+      actor("project-a");
+      try { message.admissionGuard?.(); }
+      catch (error) {
+        if (!(error instanceof DeliveryAdmissionRefusedError)) throw error;
+        return { ok: false, structured: true, outcome: "failed", error: error.message, code: error.code, status: 409, admission: "refused" };
+      }
+      throw new Error("the guard admitted a handoff to a replaced successor");
+    },
+    recordOperatorRequest: () => null,
+  });
+  const response = await orchestratorPOST(request(sender.capability, { project: "project-a", text: "Handoff.", clientMessageId: "former-late" }));
+  expect(response.status).toBe(409);
+  expect(await response.json()).toMatchObject({ code: "orchestrator_relay_refused", admission: "refused" });
 });
 
 test("seat relays refuse operator markers and bridge trailers without changing the message", async () => {

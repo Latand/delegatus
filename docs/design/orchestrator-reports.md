@@ -328,7 +328,7 @@ seed the language through storage and will keep working.
   `src/hooks/useTelegramBot.ts` and the operator-only route
   `src/app/api/telegram/bot/route.ts` (`connect`, `refresh`, `chat`,
   `remove`). It is drawn inside the Telegram panel
-  (`src/components/TelegramConnect.tsx`).
+  (`src/components/TelegramPanel.tsx`).
 - A project's catalog name is its local folder name (for this repository,
   the checkout's directory name), so it cannot head a public post. The
   public repository's name can.
@@ -994,6 +994,10 @@ Both answers are tested at the tool; the ask line is tested at the tick.
     `#2233`. Any other `#N` (an issue, or a PR the cache has not seen) stays
     `#N` as plain text; Telegram gives it no preview either. With no link or
     URL in the text, Telegram shows no preview.
+  - One exception since 26 December 2026: when the report chat is the paired
+    owner's own private chat, the copy adds one line linking the pull request (or
+    the task page) and the checked revision. A chat with any other reader keeps
+    the link-free copy (`relay-decision-handoff.md`).
   - `<blockquote expandable>` is in the Bot API's HTML formatting list, and
     `TelegramBotService.send` passes HTML through to Telegram with no local tag
     list, so the existing service carries it unchanged.
@@ -1139,8 +1143,14 @@ program owns its updates through a webhook, and Delegatus must not read chats.
   `mobileNav`), whose × returns to the seat sheet. Both draw one body: a
   "Also to Telegram" switch, the line saying where reports go, the group
   picker over the chats the bot may post in, the add-by-id form, "Name in
-  reports", the public-group warning, and Save. It writes the project's
-  `reportTelegram` through `PUT /api/projects/settings`.
+  reports" and the public-group warning. Every edit writes the project's
+  `reportTelegram` through `PUT /api/projects/settings` as it is made: a group
+  when it is pressed, the name and a pasted link on blur, on Enter and when the
+  section closes. One writer per project sends the choices in order, one at a
+  time; only the latest waits, and a refusal shows for that latest choice and
+  brings the stored one back. A choice sent as the whole surface closes stays
+  with that writer: the next open shows it, and a refusal waits until a section
+  has shown it.
 - **Chat avatars** (operator request, 2026-12-15). Each group row shows a
   round avatar between its radio mark and its name: the chat's Telegram photo
   (`src/components/telegram/ChatAvatar.tsx`), or, without one, the chat's
@@ -1157,7 +1167,7 @@ program owns its updates through a webhook, and Delegatus must not read chats.
   `x-delegatus-avatar: placeholder`, and the row keeps its letter, so a
   missing photo never shows a broken image and the fixed-size box never moves.
 - **The opt-in stays explicit.** A project that never chose reads off.
-  Switching on writes nothing until a group is picked and saved; switching off
+  Switching on writes nothing until a group is picked; switching off
   on a project that posts stores "Log only"; switching off a draft writes
   nothing, so a never-set project stays never-set.
 - **Chats added by id** (telegram-bot-account.md, "Chats added by id"): the
@@ -1217,7 +1227,7 @@ mandates.
 | Language | ✓ | named in the wake lines | warning on mismatch (reports and task text) | headings in the interface language |
 | No private information | ✓ | a refused empty report leaves its key owed | warning per class; refusal when nothing is left | items with a hit dropped from both copies |
 | Telegram destination | ✓ | | destinations in the answer | posted by the Viewer to the operator's chosen chat, idempotently and silently, in the compact form |
-| No link previews | ✓ | | | no `<a>`, no URLs; known PRs as "PR N" |
+| No link previews | ✓ | | | no `<a>`, no URLs outside the owner's own chat; known PRs as "PR N" |
 | Skipped step | | | | bridge-only, header name from the fallback |
 
 ### 5.9 Files, one owner

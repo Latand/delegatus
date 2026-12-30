@@ -169,7 +169,7 @@ esac
     for (const unit of ["expanded.service", "relative.service"]) {
       const run = helper(unit, fixture.checkout);
       expect(run.status).toBe(1);
-      expect(run.stderr).toContain("Service recovery was refused");
+      expect(run.stderr).toContain("The user service manager did not accept the launcher action");
       expect(restarts().at(-1)).toBe(`--user restart ${unit}`);
     }
     // The bootstrap is the parent of the recorded launcher, and of nothing else.
@@ -179,7 +179,7 @@ esac
     expect(restarts()).toHaveLength(2);
     const run = helper("bootstrap.service", bootRoot);
     expect(run.status).toBe(1);
-    expect(run.stderr).toContain("Service recovery was refused");
+    expect(run.stderr).toContain("The user service manager did not accept the launcher action");
     expect(restarts()).toEqual(["--user restart expanded.service", "--user restart relative.service", "--user restart bootstrap.service"]);
     expect(JSON.parse(readFileSync(path.join(control, "apply.json"), "utf8")).state).toBe("switching");
     expect(git(fixture.checkout, "rev-parse", "HEAD")).toBe(fixture.first);

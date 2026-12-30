@@ -26,13 +26,13 @@ function replaceRecord(temporary: string, record: string) {
   }
 }
 
-/** Heartbeats end stale intervals even if a waiting process is hard-killed. */
-export function reportCpuWait(env = process.env) {
+/** One interval per writer. A follower can mirror only the part of an
+ * observed wait it shared, without starting a second independent clock. */
+export function cpuWaitWriter(env: NodeJS.ProcessEnv) {
   const requiredRoots = cpuWaitRoots(env);
   const directories = [...new Set([...requiredRoots, ...(env.LLV_RECORDED_CHECK_WAIT_ROOT ? [env.LLV_RECORDED_CHECK_WAIT_ROOT] : [])])];
   const files = directories.map(dir => path.join(dir, `${randomUUID()}.json`));
-  const start = Date.now();
-  const write = (end: number, closed = false) => {
+  return (start: number, end: number, closed = false) => {
     for (const file of files) {
       try { fs.writeFileSync(`${file}.next`, JSON.stringify({ start, end, closed }), { mode: 0o600 }); replaceRecord(`${file}.next`, file); }
       catch (error) {
@@ -41,7 +41,13 @@ export function reportCpuWait(env = process.env) {
       }
     }
   };
-  write(start);
-  const timer = setInterval(() => write(Date.now()), 25);
-  return () => { clearInterval(timer); write(Date.now(), true); };
+}
+
+/** Heartbeats end stale intervals even if a waiting process is hard-killed. */
+export function reportCpuWait(env = process.env) {
+  const write = cpuWaitWriter(env);
+  const start = Date.now();
+  write(start, start);
+  const timer = setInterval(() => write(start, Date.now()), 25);
+  return () => { clearInterval(timer); write(start, Date.now(), true); };
 }

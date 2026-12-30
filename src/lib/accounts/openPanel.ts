@@ -1,13 +1,13 @@
 /**
  * Cross-surface request to open the existing Accounts panel focused on one
- * account (issue #229). A header account badge dispatches it; the limits
- * footer's per-engine block answers by opening its panel scrolled to that
+ * account (issue #229). A header account badge dispatches it; the sidebar's
+ * account lines of that engine answer by opening the panel scrolled to that
  * account. No new menu is introduced — this only steers the existing surface.
  *
- * Desktop: the limits footer is mounted unless the rail is hidden or its system
- * block is folded; a request brings both back. Mobile: the block mounts with the
- * accounts screen. So the most recent request is also retained briefly and
- * claimed by a late-mounting block on mount.
+ * Desktop: the account lines are mounted unless the sidebar is hidden or its
+ * system block is folded; a request brings both back. Mobile: the panel mounts
+ * with the accounts screen. So the most recent request is also retained briefly
+ * and claimed by a late-mounting listener on mount.
  */
 
 export type AccountPanelEngine = "claude" | "codex" | "copilot" | "antigravity";

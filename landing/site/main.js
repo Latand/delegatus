@@ -674,7 +674,9 @@
     .then((pkg) => {
       const latest = pkg && pkg["dist-tags"] && pkg["dist-tags"].latest;
       if (!latest) return;
-      document.querySelector("[data-version]").textContent = latest;
+      const version = document.querySelector("[data-version]");
+      version.textContent = latest;
+      version.parentElement.hidden = false;
       if (!pkg.time || !pkg.time[latest]) return;
       // 0.0.0 held the name before the first release under it.
       const times = Object.entries(pkg.time)

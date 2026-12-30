@@ -1,4 +1,5 @@
 import { afterAll, afterEach, expect, test } from "bun:test";
+import { setTestAccountHomes } from "@/lib/testing/accountHome.fixture";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,12 +13,10 @@ function storedCatalogText(catalogPath: string): string {
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-files-real-scan-"));
 const previousStateDir = process.env.LLV_STATE_DIR;
-const previousCodexHome = process.env.LLV_CODEX_HOME;
-const previousClaudeHome = process.env.LLV_CLAUDE_HOME;
 const previousTmpdir = process.env.TMPDIR;
 process.env.LLV_STATE_DIR = path.join(sandbox, "state");
-process.env.LLV_CODEX_HOME = path.join(sandbox, "codex");
-process.env.LLV_CLAUDE_HOME = path.join(sandbox, "claude");
+const codexHome = path.join(sandbox, "codex");
+const restoreHomes = setTestAccountHomes({ codex: codexHome, claude: path.join(sandbox, "claude") });
 process.env.TMPDIR = path.join(sandbox, "tmp");
 /* The claude-tasks root falls back to the legacy /tmp/claude-<uid> directory
    whenever the $TMPDIR candidate does not exist. On a workstation running live
@@ -26,7 +25,7 @@ process.env.TMPDIR = path.join(sandbox, "tmp");
    window. Creating the sandbox candidate keeps the scan hermetic. */
 fs.mkdirSync(path.join(sandbox, "tmp", `claude-${process.getuid?.() ?? 1000}`), { recursive: true });
 
-const sessions = path.join(process.env.LLV_CODEX_HOME, "sessions");
+const sessions = path.join(codexHome, "sessions");
 fs.mkdirSync(sessions, { recursive: true });
 
 const { listFilesWithProjectCatalog } = await import("@/lib/scanner");
@@ -65,12 +64,9 @@ async function waitForGeneration(targetGeneration: number, expectedPath: string)
 
 afterAll(() => {
   resetFilesRouteCacheForTests();
+  restoreHomes();
   if (previousStateDir === undefined) delete process.env.LLV_STATE_DIR;
   else process.env.LLV_STATE_DIR = previousStateDir;
-  if (previousCodexHome === undefined) delete process.env.LLV_CODEX_HOME;
-  else process.env.LLV_CODEX_HOME = previousCodexHome;
-  if (previousClaudeHome === undefined) delete process.env.LLV_CLAUDE_HOME;
-  else process.env.LLV_CLAUDE_HOME = previousClaudeHome;
   if (previousTmpdir === undefined) delete process.env.TMPDIR;
   else process.env.TMPDIR = previousTmpdir;
   closeAgentRegistryForTests();

@@ -1,12 +1,16 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, readFileSync, readlinkSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readlinkSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test } from "bun:test";
+import { captureProcessIdentity, processIdentityStatus } from "../src/lib/processIdentity";
 import { ownFixtureTree } from "../src/lib/testing/fixtureProcess";
+import { loginServiceHost, renderLoginService, runServiceCommand } from "./login-service.mjs";
+import { managerOutcomeUnknown, restartIntentFile, writeRestartIntent } from "./restart-intent.mjs";
+import { serviceCommand } from "./service-manager.mjs";
 import {
-  BROKEN_HOST, RECORD_LINUX_FIXTURE_PROCESS, STUB_HOST, STUB_NEXT, availablePort, children, git, install, readRecord, registerSelfUpdateCleanup, release, request, served, socketAnswers, start, stateText, stopFixtureLauncher, trackFixtureProcesses, until,
+  BROKEN_HOST, RECORD_LINUX_FIXTURE_PROCESS, STUB_HOST, STUB_NEXT, availablePort, children, git, install, readRecord, recordFixtureAgent, registerSelfUpdateCleanup, release, request, served, socketAnswers, start, stateText, stopFixtureLauncher, trackFixtureProcesses, until,
 } from "./__fixtures__/cli-self-update";
 
 /*
@@ -376,6 +380,7 @@ writeFileSync(join(state, "generation-" + process.pid + ".json"), JSON.stringify
 
 test.if(process.platform === "linux")("every Viewer generation's non-agent processes end before the next one starts, forks made after it stopped included", async () => {
   const fixture = install();
+  fixture.env.LLV_LANG = fixture.env.DELEGATUS_LANG = "en";
   trackFixtureProcesses(fixture.state);
   writeFileSync(path.join(fixture.state, "generation-stuck.mjs"), GENERATION_STUCK);
   writeFileSync(path.join(fixture.state, "generation-helper.mjs"), GENERATION_HELPER);
@@ -391,6 +396,11 @@ test.if(process.platform === "linux")("every Viewer generation's non-agent proce
       return JSON.parse(readFileSync(path.join(fixture.state, `generation-${webPid}.json`), "utf8")) as { helper: string; agent: string };
     } catch { return null; }
   });
+  const recordAgent = (recorded: string) => {
+    const identity = captureProcessIdentity(Number(recorded.split(":")[0]));
+    expect(identity.startIdentity).toBe(recorded);
+    recordFixtureAgent(fixture.state, "codex", identity);
+  };
   /* What the generation of `webPid` left: its helper, the child that helper
      forked after the Viewer was gone, and its agent. */
   const leftovers = (webPid: number, report: { helper: string; agent: string }) => {
@@ -398,9 +408,10 @@ test.if(process.platform === "linux")("every Viewer generation's non-agent proce
     try { late = readFileSync(path.join(fixture.state, `generation-late-${webPid}`), "utf8"); } catch { /* never forked */ }
     return { helper: live(report.helper), late: late === null ? null : live(late), agent: live(report.agent) };
   };
-  const { child } = await start(fixture);
+  const { child, output } = await start(fixture);
   const first = await until(() => { const record = readRecord(fixture.state); return record.web.state === "healthy" ? record : null; });
   const firstReport = await generation(first.web.pid!);
+  recordAgent(firstReport.agent);
 
   /* Replaced by a web restart: retired before its successor is started. */
   request(first, "web", "generation-restart");
@@ -410,6 +421,7 @@ test.if(process.platform === "linux")("every Viewer generation's non-agent proce
   }, 30_000);
   expect(leftovers(first.web.pid!, firstReport)).toEqual({ helper: false, late: false, agent: true });
   const secondReport = await generation(second.web.pid!);
+  recordAgent(secondReport.agent);
 
   /* Crashed: no shutdown of its own ran, and recovery starts the next one
      only once this generation is retired. */
@@ -420,15 +432,213 @@ test.if(process.platform === "linux")("every Viewer generation's non-agent proce
   }, 30_000);
   expect(leftovers(second.web.pid!, secondReport)).toEqual({ helper: false, late: false, agent: true });
   const thirdReport = await generation(third.web.pid!);
+  recordAgent(thirdReport.agent);
+
+  request(third, "runtime-host", "generation-host-restart");
+  await until(() => {
+    const record = readRecord(fixture.state);
+    return record.runtimeHost.requestId === "generation-host-restart" && record.runtimeHost.state === "healthy"
+      && record.runtimeHost.pid !== third.runtimeHost.pid;
+  });
+  expect(leftovers(third.web.pid!, thirdReport).agent).toBe(true);
 
   /* Stopped with the service: retired before the launcher exits. */
   const exited = once(child, "exit");
   await stopFixtureLauncher(child);
   const [exitCode] = await exited;
   expect(exitCode).toBe(0);
-  expect(leftovers(third.web.pid!, thirdReport)).toEqual({ helper: false, late: false, agent: true });
+  expect(leftovers(third.web.pid!, thirdReport)).toEqual({ helper: false, late: false, agent: false });
+  expect(live(firstReport.agent)).toBe(false);
+  expect(live(secondReport.agent)).toBe(false);
+  expect(output().match(/\[delegatus\] Stopped 3 agents\./g)).toHaveLength(1);
   expect(third.launcher.pid).toBe(first.launcher.pid);
 }, 90_000);
+
+test.skipIf(!["darwin", "linux"].includes(process.platform))("Ctrl-C gives the recorded Claude and Codex trees time to flush and leaves another installation's agent running", async () => {
+  const fixture = install();
+  fixture.env.LLV_LANG = fixture.env.DELEGATUS_LANG = "en";
+  const running = await start(fixture);
+  const installId = path.basename(readRecord(fixture.state).socket).slice("runtime-host-".length, -".sock".length);
+  const engine = async (label: string) => {
+    const ready = path.join(fixture.root, label + ".ready");
+    const flushed = path.join(fixture.root, label + ".flushed");
+    const child = spawn(process.execPath, ["-e", `
+      const { writeFileSync } = require("node:fs");
+      process.once("SIGTERM", () => setTimeout(() => { writeFileSync(process.argv[2], "flushed"); process.exit(0); }, 100));
+      writeFileSync(process.argv[1], "ready");
+      setInterval(() => {}, 1_000);
+    `, ready, flushed], { detached: true, stdio: "ignore" });
+    children.add(child);
+    const identity = captureProcessIdentity(child.pid!);
+    await until(() => existsSync(ready));
+    return { identity, flushed };
+  };
+  const codex = await engine("codex");
+  const claude = await engine("claude");
+  const helper = await engine("waiter");
+  const foreign = await engine("foreign");
+  recordFixtureAgent(fixture.state, "codex", codex.identity, installId, [helper.identity]);
+  recordFixtureAgent(fixture.state, "claude", claude.identity, installId);
+  recordFixtureAgent(fixture.state, "codex", foreign.identity, "bbbbbbbbbbbbbbbb");
+  const settled = once(running.child, "close");
+  running.child.kill("SIGINT");
+  expect(await settled).toEqual([0, null]);
+  for (const agent of [claude, codex]) {
+    expect(readFileSync(agent.flushed, "utf8")).toBe("flushed");
+    expect(processIdentityStatus(agent.identity)).toBe("dead");
+  }
+  expect(processIdentityStatus(helper.identity)).toBe("dead");
+  expect(processIdentityStatus(foreign.identity)).toBe("alive");
+  expect(running.output().match(/\[delegatus\] Stopped 2 agents\./g)).toHaveLength(1);
+}, 25_000);
+
+test.skipIf(!["darwin", "linux"].includes(process.platform))("a service restart Delegatus declares keeps the recorded agent, and a plain SIGTERM after it stops the agent", async () => {
+  const fixture = install();
+  fixture.env.LLV_LANG = fixture.env.DELEGATUS_LANG = "en";
+  let running = await start(fixture);
+  const installId = path.basename(readRecord(fixture.state).socket).slice("runtime-host-".length, -".sock".length);
+  const ready = path.join(fixture.root, "agent.ready");
+  const flushed = path.join(fixture.root, "agent.flushed");
+  const agent = spawn(process.execPath, ["-e", `
+    const { writeFileSync } = require("node:fs");
+    process.once("SIGTERM", () => { writeFileSync(process.argv[2], "flushed"); process.exit(0); });
+    writeFileSync(process.argv[1], "ready");
+    setInterval(() => {}, 1_000);
+  `, ready, flushed], { detached: true, stdio: "ignore" });
+  children.add(agent);
+  const identity = captureProcessIdentity(agent.pid!);
+  await until(() => existsSync(ready));
+  recordFixtureAgent(fixture.state, "codex", identity, installId);
+
+  /* The deploy's slice relocation: `systemctl stop` then `start`, declared
+     for the exact launcher it stops. */
+  const intent = restartIntentFile(path.join(fixture.state, "self-update", `launcher-${installId}.json`));
+  writeRestartIntent(intent, readRecord(fixture.state).launcher, "deploy-relocation", 60_000);
+  let settled = once(running.child, "close");
+  running.child.kill("SIGTERM");
+  expect(await settled).toEqual([0, null]);
+  expect(running.output()).toContain("[delegatus] Service restart (deploy-relocation): agents keep running.");
+  expect(running.output()).not.toContain("Stopped");
+  expect(existsSync(intent)).toBe(false);
+  expect(processIdentityStatus(identity)).toBe("alive");
+  expect(existsSync(flushed)).toBe(false);
+
+  // Use the packaged command with each manager protocol. Only the fixture
+  // manager sends TERM, and only to the launcher this test just started.
+  for (const platform of ["linux", "darwin"] as const) {
+    running = await start(fixture);
+    const home = fixture.env.HOME!;
+    const file = platform === "linux" ? path.join(home, ".config/systemd/user/delegatus.service")
+      : path.join(home, "Library/LaunchAgents/org.delegatus.server.plist");
+    mkdirSync(path.dirname(file), { recursive: true });
+    mkdirSync(path.join(fixture.checkout, "dist/standalone"), { recursive: true });
+    const standalone = path.join(fixture.checkout, "dist/standalone/server.js");
+    writeFileSync(standalone, STUB_NEXT(false));
+    writeFileSync(file, renderLoginService({ platform, root: fixture.checkout, bun: process.execPath,
+      port: 9123, env: {}, home }));
+    const managerPid = readRecord(fixture.state).launcher.pid;
+    const mutations: string[] = [];
+    const host: ReturnType<typeof loginServiceHost> = {
+      ...loginServiceHost(), platform, home, accountHome: home, uid: 501, temp: fixture.env.TMPDIR!,
+      wsl: () => null, container: false, env: fixture.env,
+      run: async (command, args) => {
+        const action = command === "systemctl" ? args[1]! : args[0]!;
+        let stdout = "";
+        if (action === "show") stdout = `LoadState=loaded\nFragmentPath=${file}\nActiveState=active\nMainPID=${managerPid}\n`;
+        if (action === "list") stdout = `{ "PID" = ${managerPid}; }`;
+        if (["restart", "bootout", "bootstrap"].includes(action)) {
+          mutations.push(action);
+          if (action !== "bootstrap") {
+            expect(existsSync(intent)).toBeTrue();
+            running.child.kill("SIGTERM");
+            expect(await settled).toEqual([0, null]);
+          }
+        }
+        return { code: 0, stdout, stderr: "" };
+      },
+    };
+    settled = once(running.child, "close");
+    const dotGit = path.join(fixture.checkout, ".git");
+    const hidden = path.join(fixture.root, "fixture-git");
+    renameSync(dotGit, hidden);
+    try {
+      expect(await runServiceCommand(["restart"], { root: fixture.checkout, host })).toBe(0);
+    } finally {
+      // The next checkout launch must select its original server.
+      unlinkSync(standalone);
+      renameSync(hidden, dotGit);
+    }
+    expect(mutations).toEqual(platform === "linux" ? ["restart"] : ["bootout", "bootstrap"]);
+    expect(running.output()).toContain("Service restart (configuration)");
+    expect(existsSync(intent)).toBeFalse();
+    expect(processIdentityStatus(identity)).toBe("alive");
+    expect(existsSync(flushed)).toBeFalse();
+  }
+
+  /* `service stop`: the same signal with no intent is a full stop. */
+  running = await start(fixture);
+  settled = once(running.child, "close");
+  running.child.kill("SIGTERM");
+  expect(await settled).toEqual([0, null]);
+  expect(running.output().match(/\[delegatus\] Stopped 1 agent\./g)).toHaveLength(1);
+  expect(readFileSync(flushed, "utf8")).toBe("flushed");
+  expect(processIdentityStatus(identity)).toBe("dead");
+}, 60_000);
+
+test.if(process.platform === "linux")("a plain systemctl restart keeps the recorded agent, as does one whose client died, and systemctl stop ends it", async () => {
+  const fixture = install();
+  fixture.env.LLV_LANG = fixture.env.DELEGATUS_LANG = "en";
+  const jobs = path.join(fixture.root, "manager.jobs"), units = path.join(fixture.root, "manager.units");
+  const bin = path.join(fixture.root, "manager-bin");
+  mkdirSync(bin);
+  writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh
+case "$2" in
+  list-jobs) cat '${jobs}' ;;
+  show) case "$*" in *property=MainPID*) cat '${units}' ;; *) exit 1 ;; esac ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  Object.assign(fixture.env, { PATH: `${bin}:${fixture.env.PATH}`, INVOCATION_ID: "fixture", MANAGERPID: "2" });
+  let running = await start(fixture);
+  const installId = path.basename(readRecord(fixture.state).socket).slice("runtime-host-".length, -".sock".length);
+  const ready = path.join(fixture.root, "agent.ready");
+  const agent = spawn(process.execPath, ["-e", `
+    require("node:fs").writeFileSync(process.argv[1], "ready");
+    setInterval(() => {}, 1_000);
+  `, ready], { detached: true, stdio: "ignore" });
+  children.add(agent);
+  const identity = captureProcessIdentity(agent.pid!);
+  await until(() => existsSync(ready));
+  recordFixtureAgent(fixture.state, "codex", identity, installId);
+  /* systemd sends its TERM while the job is listed under its own type. */
+  const terminate = async (type: "restart" | "stop" | null) => {
+    writeFileSync(jobs, type ? `7 delegatus.service ${type} running\n` : "");
+    writeFileSync(units, `MainPID=${running.child.pid}\nId=delegatus.service\n`);
+    const settled = once(running.child, "close");
+    running.child.kill("SIGTERM");
+    expect(await settled).toEqual([0, null]);
+    return running.output();
+  };
+  const restarted = await terminate("restart");
+  expect(restarted).toContain("[delegatus] Service restart (systemd): agents keep running.");
+  expect(restarted).not.toContain("Stopped");
+  expect(processIdentityStatus(identity)).toBe("alive");
+
+  /* `delegatus service restart` whose systemctl submitted the job and died:
+     the TERM comes later, and nothing but the intent explains it. */
+  running = await start(fixture);
+  const intent = restartIntentFile(path.join(fixture.state, "self-update", `launcher-${installId}.json`));
+  writeRestartIntent(intent, readRecord(fixture.state).launcher, "configuration", 60_000);
+  const lost = await serviceCommand("/bin/sh", ["-c", "echo submitted; kill -TERM $$"]).then(() => null, error => error);
+  expect(lost).toMatchObject({ signal: "SIGTERM" });
+  if (!managerOutcomeUnknown(lost)) unlinkSync(intent);
+  expect(await terminate(null)).toContain("Service restart (configuration): agents keep running.");
+  expect(processIdentityStatus(identity)).toBe("alive");
+
+  running = await start(fixture);
+  expect(await terminate("stop")).toContain("[delegatus] Stopped 1 agent.");
+  expect(processIdentityStatus(identity)).toBe("dead");
+}, 60_000);
 
 for (const intervening of ["none", "runtime-host", "relaunch"] as const) {
 test(`a foreign port owner is left alone and recovery survives ${intervening}`, async () => {

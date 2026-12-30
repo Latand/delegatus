@@ -15,6 +15,8 @@ import { conversationWorkspacePrincipal, MEMBER_WORKSPACE_SET, workspacePrincipa
 import { agentRegistry } from "@/lib/agent/registry";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { currentLegatusSeat, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { agentSeatWriteRefusal } from "@/lib/orchestrator/seatAuthority";
+import { seatMutationRefusal } from "@/lib/orchestrator/seatMutationGate";
 import { openCodeSessionId } from "@/lib/scanner/opencodeNative";
 
 type Scope = ReturnType<typeof workspaceScope>;
@@ -337,7 +339,7 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
   const params = await ctx?.params;
   if (params?.id && route.startsWith("/api/tasks/")) projects.push(await taskProject(params.id));
   if (params?.id && route.startsWith("/api/pipelines/")) projects.push(await (
-    route === "/api/pipelines/[id]" && ["GET", "HEAD"].includes(request.method)
+    ["/api/pipelines/[id]", "/api/pipelines/[id]/transcript"].includes(route) && ["GET", "HEAD"].includes(request.method)
       ? pipelineReadProject(params.id) : pipelineProject(params.id)));
   if (params?.conversationId) projects.push(await workspaceConversationProject(params.conversationId));
   return projects;
@@ -353,6 +355,8 @@ export function filterWorkspaceRows<T extends { project?: string | null }>(scope
 export function workspaceRoute<F extends (...args: never[]) => unknown>(route: string, handler: F, collection = false): F {
   const invoke = handler as unknown as (...args: unknown[]) => Response | Promise<Response>;
   const wrapped = (request: Request, ...args: unknown[]): Response | Promise<Response> => {
+    const replaced = seatMutationRefusal(request, route, agentSeatWriteRefusal);
+    if (replaced) return replaced;
     let scope: Scope | null;
     try { scope = requestWorkspaceScope(request); }
     catch { return unavailable(); }
@@ -387,7 +391,7 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
         || ["/api/projects/cloud-environments", "/api/projects/claude-cloud-tasks"].includes(route) && request.method === "POST";
       const legatusProject = route === "/api/orchestrator/seat" && request.method === "POST"
         ? localLegatusProject() : null;
-      const rawTranscript = ["/api/log", "/api/logs", "/api/logs/stream", "/api/session"].includes(route);
+      const rawTranscript = ["/api/log", "/api/logs", "/api/logs/stream", "/api/session", "/api/pipelines/[id]/transcript"].includes(route);
       const permitted = (project: string | null) => read ? scope!.access(project) !== "none" && (!rawTranscript || memberTranscriptProject(project))
         : (scope!.canAct(project) || route === "/api/orchestrator/seat" && request.method === "POST"
           && !!legatusProject && project === legatusProject && scope!.workspaces.length > 0 && scope!.projectFilter.allowed.length > 0)

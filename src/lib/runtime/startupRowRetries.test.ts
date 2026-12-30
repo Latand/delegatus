@@ -172,6 +172,29 @@ test("a quarantined orphan raises an assigned card naming its conversation, and 
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
+test("a full board keeps one assigned orphan alarm off the board through retries and closure", async () => {
+  const { orphanedHostNotice } = await import("./startupRowRetries");
+  const { BOARD_TASKS_PER_PROJECT_LIMIT } = await import("@/lib/tasks/commands");
+  const { projectInfoFromCwd } = await import("@/lib/scanner/describe");
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "full-board-"));
+  const project = projectInfoFromCwd(cwd)!.project;
+  const entry = { key: { engine: "claude" as const, sessionId: "orphan-full-board" }, cwd };
+  const file = statePath("tasks.json");
+  const at = "2026-12-01T00:00:00Z";
+  try {
+    mutateTasks(tasks => ({ tasks: [...tasks, ...Array.from({ length: BOARD_TASKS_PER_PROJECT_LIMIT }, (_, i) => ({
+      id: `band-${i}`, project, text: `Task ${i}`, status: "assigned" as const, placement: "unplaced" as const,
+      assignments: [], createdAt: at, updatedAt: at,
+    }))], result: undefined }), file);
+    const alarms = () => loadTasks(file).filter(task => task.text.includes(entry.key.sessionId));
+    await orphanedHostNotice(entry, []);
+    await orphanedHostNotice(entry, [], () => {}, "stop refused");
+    expect(alarms()).toMatchObject([{ board: "hidden", status: "assigned", text: expect.stringContaining("stop refused") }]);
+    await startupRowNotice(entry, null);
+    expect(alarms()).toMatchObject([{ board: "hidden", status: "done" }]);
+  } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+});
+
 test("retry discovery loads only durable records and forgets a cleared row on restart", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "startup-retry-discovery-"));
   try {

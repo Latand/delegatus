@@ -1,4 +1,4 @@
-import type { Pipeline } from "@/lib/pipelines/types";
+import type { ListLane } from "@/lib/pipelines/archiveList";
 import type { PrototypeRoundRead } from "@/lib/prototypeReview/types";
 
 import type { DoneFrame } from "./types";
@@ -26,7 +26,7 @@ export interface DoneFramePorts {
   rounds(taskId: string): readonly PrototypeRoundRead[];
   /** The album tier for one task of the lane; `settled: false` while the
       album is still indexing. */
-  album(taskId: string, pipeline: Pipeline): Promise<{ frame: DoneFrame | null; settled: boolean }>;
+  album(taskId: string, pipeline: ListLane): Promise<{ frame: DoneFrame | null; settled: boolean }>;
 }
 
 export interface DoneFrameAnswer {
@@ -47,7 +47,7 @@ function frameOf(frame: Frame | undefined, caption: string): DoneFrame | null {
 
 const newestFirst = (left: PrototypeRoundRead, right: PrototypeRoundRead) => Date.parse(right.createdAt) - Date.parse(left.createdAt);
 
-export async function lookupDoneFrame(subject: { pipeline: Pipeline | null; taskIds: readonly string[] }, ports: DoneFramePorts): Promise<DoneFrameAnswer> {
+export async function lookupDoneFrame(subject: { pipeline: ListLane | null; taskIds: readonly string[] }, ports: DoneFramePorts): Promise<DoneFrameAnswer> {
   const rounds = subject.taskIds.flatMap((taskId) => ports.rounds(taskId)).sort(newestFirst);
   const lane = subject.pipeline;
   if (lane) {

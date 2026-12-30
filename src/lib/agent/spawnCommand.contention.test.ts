@@ -106,7 +106,6 @@ test.each(["released", "refused", "revoked"] as const)("a reserved maintenance l
   loadTasks();
   const peer = new Database(legacyDatabasePath(TASKS_FILE));
   let locked = false;
-  let release: ReturnType<typeof setImmediate> | undefined;
   let calls = 0;
   dependencies.assertAccountAdmission = () => {
     if (calls > 0 && outcome === "revoked") throw new AccountAdmissionChangedError();
@@ -125,7 +124,9 @@ test.each(["released", "refused", "revoked"] as const)("a reserved maintenance l
       // before its membership prerequisite can take the task-store writer.
       peer.exec("BEGIN IMMEDIATE");
       locked = true;
-      release = setImmediate(() => { if (locked) { peer.exec("ROLLBACK"); locked = false; } });
+      // Release after the synchronous attempt and before the retry timer.
+      // Under load a timer can run before a queued setImmediate callback.
+      queueMicrotask(() => { if (locked) { peer.exec("ROLLBACK"); locked = false; } });
       return commit(input);
     }
     if (outcome === "refused") return { ok: false, error: "fixture task membership refused", status: 409 };
@@ -154,7 +155,6 @@ test.each(["released", "refused", "revoked"] as const)("a reserved maintenance l
     }
   } finally {
     membership.mockRestore();
-    if (release) clearImmediate(release);
     if (locked) { peer.exec("ROLLBACK"); locked = false; }
     peer.close();
   }

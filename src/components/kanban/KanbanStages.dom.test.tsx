@@ -9,7 +9,7 @@ import type { FileEntry } from "@/lib/types";
 
 import { laneRouteKey } from "@/lib/attention/routeTypes";
 import { stageDigest, stageDigests } from "@/lib/pipelines/stageDigest";
-import { translate } from "@/lib/i18n";
+import { setLocale, translate } from "@/lib/i18n";
 
 import type { PipelinePorts, PipelineWriteResult } from "./pipelinePorts";
 import type { TaskMutationPorts } from "./useTaskMutations";
@@ -719,6 +719,62 @@ test("a waiting node opens its first message in the agent window, never on the c
   same(document.activeElement, panel.querySelector("[data-draft-edit]"));
 });
 
+/* A board row carries no stage prompt: the words come with the lane's full record. */
+const boardRow = (pipeline: Pipeline) => ({ ...pipeline, spec: undefined, stages: pipeline.stages.map((entry) => ({ ...entry, prompt: "" })), boardRevision: "row", omitted: { texts: true } }) as unknown as Pipeline;
+
+test("a waiting stage opened from a board row says it is loading, never shows an empty first message, and keeps the words once read", async () => {
+  const { host, update } = mount(boardRow(searchPipeline()));
+  await tick();
+  click(card(host).querySelector('.pb-pills [data-stage="merge"]'));
+  await tick();
+  const panel = () => draftPanel(host)!;
+  expect(panel().querySelector("[data-lane-read]")).toBeTruthy();
+  expect(panel().querySelector("[data-draft-message]")).toBeNull();
+  update(searchPipeline());
+  expect(panel().querySelector("[data-lane-read]")).toBeNull();
+  expect(panel().querySelector("[data-draft-message] .btext")?.textContent).toBe("Merge once the alias swap is verified.");
+  /* The lane moved and its new row is partial until it is read again. */
+  update({ ...boardRow(searchPipeline()), boardRevision: "row-2" } as Pipeline);
+  expect(panel().querySelector("[data-draft-message] .btext")?.textContent).toBe("Merge once the alias swap is verified.");
+});
+
+test("Edit the first message on a board row reads the lane first and opens on the stored words; a read that fails says so and offers Retry", async () => {
+  const { host, route } = mount(boardRow(searchPipeline()));
+  route.state.record = searchPipeline();
+  const read = route.ports.read;
+  route.ports.read = async () => null;
+  await tick();
+  click(card(host).querySelector("[data-open-stages]"));
+  await tick();
+  click(pick(host, "merge").querySelector("[data-pane-menu]"));
+  click(menuItem(host, "Edit the first message"));
+  await tick();
+  expect(host.querySelector("textarea.draft-edit")).toBeNull();
+  expect(receiptTexts(host)).toContain("The pipeline could not be read.");
+  route.ports.read = read;
+  click([...host.querySelectorAll<HTMLElement>("[data-kanban-receipt] button")].find((button) => button.textContent === "Retry"));
+  await tick();
+  expect(pane(host, "merge")!.querySelector<HTMLTextAreaElement>("textarea.draft-edit")?.value).toBe("Merge once the alias swap is verified.");
+});
+
+test("an edit its stage overtook is judged by the full lane, never by a board row", async () => {
+  const { host, update } = mount(searchPipeline());
+  await tick();
+  click(card(host).querySelector('.pb-pills [data-stage="merge"]'));
+  await tick();
+  click(draftPanel(host)!.querySelector("[data-draft-edit]"));
+  type(draftPanel(host)!.querySelector<HTMLTextAreaElement>("textarea.draft-edit")!, "Merge after one warm query.");
+  const started = searchPipeline();
+  started.runs = [...started.runs.filter((run) => run.stageId !== "merge"), { stageId: "merge", attempts: [{ ...started.runs[0]!.attempts[0]!, n: 1, state: "running", completedAt: null, conversationId: "conversation_unlisted", agentPath: null, launchId: "launch-unlisted" }] }];
+  update(boardRow(started));
+  await tick();
+  expect(host.querySelector("[data-draft-undelivered]")).toBeNull();
+  expect(draftPanel(host)!.querySelector<HTMLTextAreaElement>("textarea.draft-edit")?.value).toBe("Merge after one warm query.");
+  update(started);
+  await tick();
+  expect(draftPanel(host)!.querySelector("[data-draft-undelivered] .kept")?.textContent).toBe("Merge after one warm query.");
+});
+
 /* Audit B10: Save closes the editor at once and shows the new words; a refusal reopens it with the reason. */
 test("a save closes the editor at once and shows the new words while the write is held; a refusal reopens it with the words and the reason", async () => {
   const { host, route } = mount(searchPipeline());
@@ -1280,41 +1336,73 @@ test.each(["running", "passed", "failed", "needs_decision"] as const)("desktop s
   expect(reader!.closest('[data-stages-sheet]')).toBeNull();
 });
 
-test("a cloud stage's pane opens its stored cloud task through the conversation control's place, a local stage keeps its button", async () => {
-  const taskUrl = "https://example.com/cloud/tasks/task_abc123";
-  const cloudOf = (cloud: Record<string, unknown>) => {
-    const p = searchPipeline();
-    const run = p.runs.find((entry) => entry.stageId === "verify")!;
-    run.attempts = [{ ...run.attempts.at(-1)!, n: 1, conversationId: null, agentPath: null, definition: { runtime: "codex-cloud" }, cloud } as unknown as typeof run.attempts[number]];
-    return p;
-  };
-  const cleanup = () => {
-    for (const root of roots.splice(0)) flushSync(() => root.unmount());
-    document.body.replaceChildren();
-    localStorage.clear();
-  };
-  const openPane = async (p: Pipeline) => {
-    const { host } = mount(p);
+/** The provider's read, scripted: which attempts were asked for, kept beside the board's other requests. */
+function cloudReads(): { asked: string[]; restore: () => void } {
+  const asked: string[] = [], kept = globalThis.fetch;
+  globalThis.fetch = (async (target: string | URL | Request, init?: RequestInit) => {
+    const url = String(target instanceof Request ? target.url : target);
+    if (!url.includes("/transcript?")) return kept(target, init);
+    asked.push(new URL(url, "http://localhost").searchParams.get("attempt")!);
+    return Response.json({ steps: [], before: null, live: false });
+  }) as typeof fetch;
+  return { asked, restore: () => { globalThis.fetch = kept; } };
+}
+const cloudStagePipeline = (runtime: string, attempts: Record<string, unknown>[]) => {
+  const p = searchPipeline();
+  const run = p.runs.find((entry) => entry.stageId === "verify")!;
+  run.attempts = attempts.map((over, index) => ({ ...run.attempts.at(-1)!, n: index + 1, conversationId: null, agentPath: null, definition: { runtime }, ...over })) as unknown as typeof run.attempts;
+  return p;
+};
+const openVerifyPane = async (p: Pipeline) => {
+  const { host } = mount(p);
+  await tick();
+  click(card(host).querySelector("[data-open-stages]"));
+  await tick();
+  return { host, verify: () => pane(host, "verify")! };
+};
+const cloudPath = (n: number) => `cloud:p-search:verify:${n}`;
+const held = { phase: "polling", taskId: "cse_1", taskUrl: "https://claude.ai/code/session_1", thread: { threadId: "cse_1", turnId: "t" } };
+
+for (const lang of ["en", "uk"] as const) test.each([
+  ["a running Claude stage", "claude-cloud", "running", held, true],
+  ["a finished Codex stage", "codex-cloud", "passed", { ...held, taskUrl: null }, true],
+  ["a failed Claude stage", "claude-cloud", "failed", held, true],
+  // A task with a page and no session opens too: the page stays reachable from its menu.
+  ["a Codex stage with no session", "codex-cloud", "failed", { ...held, thread: undefined }, true],
+  ["a task still being submitted", "codex-cloud", "running", { phase: "submitting", taskId: null, taskUrl: null, submissionUnresolved: true }, false],
+  ["a stage of this machine", "local", "failed", undefined, false],
+] as const)(`a pane holds the conversation of a cloud stage itself, under the local stage's control: %s (${lang})`, async (_name, runtime, state, cloud, opens) => {
+  setLocale(lang);
+  const reads = cloudReads();
+  try {
+    const { verify } = await openVerifyPane(cloudStagePipeline(runtime, [{ state, cloud }]));
     await tick();
-    click(card(host).querySelector("[data-open-stages]"));
+    expect(readerIn(verify())).toBe(opens ? cloudPath(1) : null);
+    expect(verify().querySelector('[data-open-conversation="verify"]')?.textContent ?? null).toBe(opens ? translate(lang, "pipelineStage.openAgent") : null);
+    // The provider's page is in the conversation's menu; the pane has no control of its own for it.
+    expect(verify().querySelector("a[href^='https://claude.ai/code/']")).toBeNull();
+    if (opens) expect(verify().querySelector("[data-cloud-label]")!.textContent).toBe(translate(lang, "kanban.identity.inCloud"));
+    if (opens) expect(verify().querySelector("textarea")).toBeNull();
+  } finally { reads.restore(); setLocale("en"); }
+});
+
+test("each attempt the pane shows is its own conversation, read by its own number, and a local one keeps its transcript", async () => {
+  const own = (n: number) => ({ state: n === 3 ? "passed" : "failed", cloud: { phase: "completed", taskId: `cse_${n}`, taskUrl: `https://claude.ai/code/session_${n}`, thread: { threadId: `cse_${n}`, turnId: "t" } } });
+  const p = cloudStagePipeline("claude-cloud", [own(1), own(2), { state: "passed", conversationId: idOf(verify1), agentPath: verify1.path, definition: { runtime: "local" }, cloud: undefined }]);
+  const reads = cloudReads();
+  try {
+    const { verify } = await openVerifyPane(p);
+    for (const n of [1, 2, 1]) {
+      click(verify().querySelector(`[data-attempt="${n}"]`));
+      await tick();
+      expect(readerIn(verify())).toBe(cloudPath(n));
+      expect(reads.asked.at(-1)).toBe(String(n));
+    }
+    click(verify().querySelector('[data-attempt="3"]'));
     await tick();
-    return pane(host, "verify")!;
-  };
-  const withUrl = await openPane(cloudOf({ phase: "completed", taskId: "task_abc123", taskUrl }));
-  const link = withUrl.querySelector<HTMLAnchorElement>('[data-open-cloud="verify"]');
-  expect(link?.getAttribute("href")).toBe(taskUrl);
-  expect(link?.getAttribute("target")).toBe("_blank");
-  expect(link?.getAttribute("rel")).toBe("noopener noreferrer");
-  expect(link?.textContent).toBe("Open cloud task");
-  expect(withUrl.querySelector('[data-open-conversation="verify"]')).toBeNull();
-  cleanup();
-  const without = await openPane(cloudOf({ phase: "submitting", taskId: null, taskUrl: null, submissionUnresolved: true }));
-  expect(without.querySelector("[data-open-cloud]")).toBeNull();
-  expect(without.querySelector("[data-open-conversation]")).toBeNull();
-  cleanup();
-  const local = await openPane(searchPipeline());
-  expect(local.querySelector('[data-open-conversation="verify"]')?.textContent).toBe("Open agent");
-  expect(local.querySelector("[data-open-cloud]")).toBeNull();
+    expect(readerIn(verify())).toBe(idOf(verify1));
+    expect(verify().querySelector("[data-cloud-label]")).toBeNull();
+  } finally { reads.restore(); }
 });
 
 test("stage memory follows the displayed attempt and stays absent for legacy attempts", async () => {
