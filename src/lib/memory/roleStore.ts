@@ -894,6 +894,11 @@ function reverseReplacement(tx: RuleTransaction, saved: RoleMemoryRule, restored
     throw new RoleMemoryRefusal("RULE_REPLACEMENT_CHAIN", "the rules changed during restore, refresh the list and try again");
   }
   const lookup = (id: string) => tx.get(`r:${id}`);
+  // Ordinary curator archives, including older rows, use "against" to cite
+  // evidence. Only an explicit reverse link authorizes displacing a rule.
+  // With a one-way reference restore the archived rule as on earlier builds.
+  const direct = mergeSurvivor(saved.against, lookup);
+  if (!direct?.replaces?.includes(saved.id)) return;
   const { replaced, current } = replacementChain(saved.id, lookup);
   const ambiguous = () => new RoleMemoryRefusal("RULE_REPLACEMENT_CHAIN", "review the active replacement and its other instructions before restoring this rule");
   if (!current) throw ambiguous();

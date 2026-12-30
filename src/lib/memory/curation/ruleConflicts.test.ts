@@ -1,3 +1,6 @@
+import { seatTickSignalVersion } from "@/lib/monitor/seatTick";
+import { memoryProblemSignals } from "../roleProblems";
+import { chooseSource } from "../fixtures/source";
 import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { ROLLOUT_FILE } from "../rollout";
@@ -5,11 +8,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { retainRules, scopeChars } from "../roleConsolidate";
-import { leaveLessonForSeat } from "../roleStage";
+import { leaveLessonForOperator, leaveLessonForSeat } from "../roleStage";
 import { joinMovedScopes, learnedRulesSnapshot, projectScope, roleMemoryCollection, roleScope } from "../roleStore";
 import { ROLE_MEMORY_BOUNDS, type RoleMemoryRule } from "../roleTypes";
-import { applyCuration, type CurationApply } from "./apply";
-import { claimPass, curationCollection, readPass } from "./store";
+import { applyCuration, revertCuratorPass, type CurationApply } from "./apply";
+import { claimPass, curationCollection, patchPass, readPass } from "./store";
 
 const PROJECT = "conflict-project", OTHER = "other-project", SCOPE = projectScope(PROJECT);
 const ROLE_MEMORY_BOUND = ROLE_MEMORY_BOUNDS.project;
@@ -281,4 +284,85 @@ test("a rule leaves as a duplicate only of one that all its readers also read", 
   const before = rule(odd);
   applyCuration(p, review(odd, foreign), at(6));
   expect(rule(odd)).toMatchObject({ state: "archived", reason: "duplicate", against: before.against! });
+});
+
+const signals = () => memoryProblemSignals(PROJECT, []);
+
+function restoredPair(loose: string, strict: string) {
+  roleMemoryCollection()!.boundedPatch(2, tx => {
+    tx.put({ ...rule(strict), problem: report, conflictsWith: [loose], holdsOver: [loose], problemEpisode: "existing-episode" });
+    tx.put({ ...rule(loose), conflictsWith: [strict] });
+  });
+}
+
+test("a reported conflict stays pending without automatic delivery or credit during the emergency switch", () => {
+  const loose = decided(ALWAYS, 0), strict = decided(NEVER, 1);
+  restoredPair(loose, strict);
+  const pending = signals(), before = roleMemoryCollection()!.revision();
+  expect(pending).toHaveLength(1);
+  const shown = pending.map(signal => seatTickSignalVersion(signal, null));
+  const previous = process.env.LLV_ROLE_MEMORY;
+  try {
+    process.env.LLV_ROLE_MEMORY = "off";
+    expect(memoryProblemSignals(PROJECT, shown)).toEqual([]);
+    expect(roleMemoryCollection()!.revision()).toBe(before);
+    expect(signals()).toEqual([]);
+  } finally {
+    if (previous === undefined) delete process.env.LLV_ROLE_MEMORY;
+    else process.env.LLV_ROLE_MEMORY = previous;
+  }
+  expect(signals()).toEqual(pending);
+  expect(memoryProblemSignals(PROJECT, shown)).toEqual([]);
+  expect(signals()).toEqual([]);
+});
+
+test.each(["role first", "project first"])("an incoming cross-level conflict follows the project survivor (%s)", order => {
+  const role = roleScope(OTHER, "builder"), old = projectScope(OTHER);
+  const kept = lesson(ALWAYS, 0);
+  const target = lesson(ALWAYS, 2, old);
+  const source = put(NEVER, 3, { conflictsWith: [target], problem: report, problemEpisode: "fixture-event", operatorWord: { at: day(3) } }, role);
+  roleMemoryCollection()!.boundedPatch(1, tx => tx.put({ ...rule(target), conflictsWith: [source] }));
+  expect(persistProjectAliases([{ source: OTHER, target: PROJECT, displayName: "Project after rename" }])).toBe(true);
+  expect(signals()).toHaveLength(1);
+  joinMovedScopes(at(1), () => order === "role first" ? [role, old] : [old, role]);
+  expect(rule(target).mergedInto).toBe(kept);
+  expect(signals()).toHaveLength(1);
+  expect(signals()[0].label).toContain(source);
+  expect(signals()[0].label).toContain(kept);
+  expect(signals()[0].label).not.toContain(target);
+  expect(rule(kept).conflictsWith).toEqual([source]);
+  expect(rule(source).conflictsWith).toEqual([kept]);
+});
+
+test.each([2, 3])("undo cannot revive a hold after its peer was clarified at minute %i", minute => {
+  chooseSource("active");
+  const loose = decided(ALWAYS, 0), strict = decided(NEVER, 1), p = pass();
+  restoredPair(loose, strict);
+  applyCuration(p, plan({}, [strict, loose]), at(1));
+  patchPass(p.id, { state: "succeeded", endedAt: at(1) });
+  const later = claimPass({ project: PROJECT, repoDir: root, now: Date.parse(day(11)) })!;
+  const laterAt = (n: number) => new Date(Date.parse(day(11)) + n * 60_000).toISOString();
+  applyCuration(later, plan({}, [strict, loose]), laterAt(2));
+  patchPass(later.id, { state: "succeeded", endedAt: laterAt(2) });
+  leaveLessonForOperator({ project: PROJECT, conversationId: "fixture-operator" }, { rewrite: { id: loose, rule: RELEASE, why } }, laterAt(minute));
+  expect(given(day(12))).toEqual([loose, strict].sort());
+  const undo = revertCuratorPass(later.id, laterAt(4));
+  expect(undo.skipped).toContain(strict);
+  expect(given(day(12))).toEqual([loose, strict].sort());
+  expect(signals()).toEqual([]);
+  expect(rule(strict).holdsOver).toBeUndefined();
+  expect(rule(loose).operatorWord?.at).toBe(laterAt(minute));
+});
+
+
+test.each(["source", "peer"])("a retained question blocks a merge from either side (%s)", side => {
+  const loose = decided(ALWAYS, 0), strict = decided(NEVER, 1), extra = lesson(RELEASE, 3), p = pass();
+  restoredPair(loose, strict);
+  const before = signals();
+  const id = side === "source" ? strict : loose;
+  const rest = side === "source" ? loose : strict;
+  const blocked = unchanged(() => applyCuration(p, plan({ merge: [{ into: extra, from: [id], rule: rule(id).rule, note }] }, [rest, extra]), at(2)));
+  expect(blocked.code).toMatch(/^(CURATE_CONFLICT|CURATE_TEMPORARY)$/);
+  expect(signals()).toEqual(before);
+  expect(given()).toEqual([strict, extra].sort());
 });

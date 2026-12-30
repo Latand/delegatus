@@ -181,4 +181,7 @@ test("a curator can still archive a contradicted lesson without creating a repla
   applyCuration(p, { scopes: [{ scope, revision: 1, order: [second, loose, strict] }], archive: [archive(first, second)] });
   expect(roleMemoryCollection()!.get("r:" + first)).toMatchObject({ state: "archived", against: second });
   expect(roleMemoryCollection()!.get("r:" + second)).not.toHaveProperty("replaces");
+  restoreRule(first, at(3));
+  expect(visible()).toEqual([first, second, strict, loose].sort());
+  expect(roleMemoryCollection()!.get("r:" + first)).toMatchObject({ state: "active", keptByOperatorAt: at(3) });
 });
