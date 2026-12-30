@@ -1,4 +1,4 @@
-import { cloneDirectory, isCloneOwnerChat, type CloneRoute, type CloneRouteOptions, type DiscoveredCloneChat } from "@/lib/externalRelay/cloneDirectory";
+import { cloneChoice, cloneSenderIdentity, cloneDirectory, isCloneOwnerChat, type CloneRoute, type CloneRouteOptions, type DiscoveredCloneChat } from "@/lib/externalRelay/cloneDirectory";
 import { cloneClientKey, clonePayloadSupported, sendAsClone, type CloneMethodInput, type CloneSendInput, type CloneSendOptions, type CloneSendResult } from "@/lib/externalRelay/cloneSend";
 import type { ClonePublicationKind } from "@/lib/externalRelay/clonePublication";
 import type { TelegramChatBot } from "./contracts";
@@ -10,6 +10,7 @@ import { cloneHasFileMethod, cloneMethodAdmission, cloneMethodPayload, cloneMult
 export interface ClonePostingPort {
   discoverChats?(): Promise<DiscoveredCloneChat[]>;
   route(chatId: string, options?: CloneRouteOptions): Promise<CloneRoute | null>;
+  groupRoutes?(chatId: string): CloneRoute[];
   peek(chatId: string): CloneRoute | null;
   privateRefusal?(): string | null;
   hasPairing?(): boolean;
@@ -20,6 +21,7 @@ export interface ClonePostingPort {
   send(route: CloneRoute, input: CloneSendInput, options: CloneSendOptions): Promise<CloneSendResult>;
 }
 export const productionClonePosting: ClonePostingPort = {
+  groupRoutes: chat => cloneDirectory().groupRoutes(chat),
   discoverChats: () => cloneDirectory().discoverChats(),
   route: (chat, options) => cloneDirectory().route(chat, options), peek: chat => cloneDirectory().peek(chat),
   privateRefusal: () => cloneDirectory().privateRefusal(),
@@ -29,18 +31,21 @@ export const productionClonePosting: ClonePostingPort = {
   valid: (route, chat) => cloneDirectory().valid(route, chat), invalidate: (route, kind) => cloneDirectory().invalidate(route, kind),
   send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, options),
 };
-export function cloneChatView(route: CloneRoute): TelegramChatBot {
+export function cloneChatView(route: CloneRoute, assignment?: string | null): TelegramChatBot {
+  const choice = route.privateChat ? undefined : cloneChoice(cloneSenderIdentity(route));
+  const clone = { relay: route.relay.name, choice };
+  const assigned = !!choice && choice === assignment;
   if (route.methodsFeature) {
     const rights = route.send?.rights;
     const member = rights ? !["left", "kicked"].includes(rights.status) : true;
-    return { name: route.name, username: null, clone: { relay: route.relay.name }, assigned: false, member, status: rights?.status ?? null,
-      canPost: rights?.can_send_messages ?? (route.send?.limits.methods.includes("sendMessage") ? true : null),
+    return { name: route.name, username: null, clone, assigned, member, status: rights?.status ?? null,
+      canPost: !member ? false : route.send?.limits.methods.includes("sendMessage") ? rights?.can_send_messages ?? true : null,
       canSendPhotos: rights?.can_send_photos ?? (route.privateChat && route.send ? route.send.limits.methods.includes("sendPhoto") : null),
       canSendDocuments: rights?.can_send_documents ?? (route.privateChat && route.send ? route.send.limits.methods.includes("sendDocument") : null), canManageTopics: false,
       reason: member === false ? "bot_not_in_chat" : rights?.can_send_messages === false ? "not_enough_rights" : null,
       checkedAt: rights?.read_at ?? null };
   }
-  return { name: route.name, username: null, clone: { relay: route.relay.name }, assigned: false, member: true, status: null, canPost: true,
+  return { name: route.name, username: null, clone, assigned, member: true, status: null, canPost: true,
     canSendPhotos: false, canSendDocuments: false, canManageTopics: false, reason: null, checkedAt: null };
 }
 export function cloneInput(route: CloneRoute, caller: string, key: string, params: Record<string, unknown>, part: number,

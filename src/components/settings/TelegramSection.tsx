@@ -382,9 +382,17 @@ function ChatPage({ chat, state, failure, here }: { chat: TelegramBotChatView; s
   const lastPostBy = chat.lastPostBy
     ? "unidentified" in chat.lastPostBy ? t("telegram.bot.unidentified") : chat.lastPostBy.title ?? chat.lastPostBy.conversationId
     : null;
-  const posters = chat.bots?.filter((bot) => bot.canPost === true) ?? [];
+  const posters = chat.bots?.flatMap((bot) => {
+    const value = bot.clone?.choice ?? bot.username;
+    return value && bot.canPost === true ? [{ value, label: bot.name, disabled: false }] : [];
+  }) ?? [];
+  const chosenClone = chat.assignedBot?.startsWith("clone:") ? chat.assignedBot : null;
+  if (chosenClone && !posters.some(option => option.value === chosenClone)) {
+    const name = chat.bots?.find(bot => bot.clone?.choice === chosenClone)?.name;
+    posters.push({ value: chosenClone, label: name ?? t("telegram.bot.mayNotPost"), disabled: true });
+  }
   const who = senderLine(t, sender(chat));
-  const choosesSender = chat.type !== "private" && posters.length >= 2;
+  const choosesSender = chat.type !== "private" && (posters.length >= 2 || !!chosenClone);
   const refused = chat.lastDelivery?.state === "refused" ? chat.lastDelivery : null;
   /* Offered in a group a paired clone is in; kept visible while on, so it can be switched off. */
   const intake = chat.intake && (chat.intake.enabled || chat.bots?.some((bot) => bot.clone)) ? chat.intake : null;
@@ -459,11 +467,11 @@ function ChatPage({ chat, state, failure, here }: { chat: TelegramBotChatView; s
           value={chat.assignedBot ?? AUTOMATIC}
           disabled={busy}
           onChange={(next) => here(() => state.assignBot?.(chat.chatId, next || null))}
-          options={[{ value: AUTOMATIC, label: t("telegram.bot.automatic") }, ...posters.filter((bot) => bot.username).map((bot) => ({ value: bot.username!, label: bot.name }))]}
+          options={[{ value: AUTOMATIC, label: t("telegram.bot.automatic") }, ...posters]}
           selectAttrs={{ "data-telegram-posts-as": "" }}
         />
       ) : null}
-      {(chat.bots?.length ?? 0) > 1 ? chat.bots!.map((bot) => <ChatBotRow key={bot.username ?? bot.name} bot={bot} />) : null}
+      {(chat.bots?.length ?? 0) > 1 ? chat.bots!.map((bot) => <ChatBotRow key={bot.clone?.choice ?? bot.username ?? bot.name} bot={bot} />) : null}
       {failure}
       {posting && chat.alias ? (
         <ActionsRow>
