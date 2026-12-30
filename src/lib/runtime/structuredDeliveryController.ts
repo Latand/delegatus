@@ -1192,8 +1192,11 @@ export async function bindStructuredDeliveryQueue(
         const entry = registry.hostEntry({ engine: "codex", sessionId: generation.id });
         if (entry?.managedListenerClaim && entry.managedListenerClaim.epoch === entry.claimEpoch) {
           const phase = pipelineQueueState(registry, entry, conversation.id);
-          if (entry.pendingManagedListenerEpoch === entry.claimEpoch || phase === "paused") {
+          if (entry.pendingManagedListenerEpoch === entry.claimEpoch) {
             throw new StructuredDispatchDeferredError("managed listener is waiting for pipeline dispatch authority");
+          }
+          if (phase === "paused") {
+            throw new StructuredSendRefusedError("pipeline attempt is suspended; its controller owns recovery");
           }
           // Settlement ends a pending start, releasing its mutation. New
           // deliveries (including a publication repair to a passed producer)

@@ -51,7 +51,7 @@ test.skipIf(process.platform === "win32").each([
   "accepted-delete-race", "accepted-update-race",
   "replaced-queued", "namespace-queued", "direct-switch-hold", "direct-switch-hold-incoming",
   "direct-drain-active", "direct-drain-paused", "direct-drain-paused-path",
-  "direct-drain-settled", "direct-drain-repair", "direct-drain-unreadable",
+  "direct-drain-settled", "direct-drain-repair", "direct-drain-unreadable", "direct-drain-paused-passed",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -149,7 +149,7 @@ test.skipIf(process.platform === "win32").each([
           if (!scenario.includes("path")) attempt.sessionId = sessionId;
           else attempt.agentPath = artifactPath;
         }
-        if (scenario === "direct-drain-repair" || scenario === "direct-drain-settled") attempt.state = "passed";
+        if (scenario === "direct-drain-repair" || scenario === "direct-drain-settled" || scenario === "direct-drain-paused-passed") attempt.state = "passed";
         if (parked) {
           pipeline.state = "needs_decision";
           attempt.state = scenario === "direct-parked-decision" ? "needs_decision" : "failed";
@@ -351,6 +351,7 @@ test.skipIf(process.platform === "win32").each([
         }
       }
       const afterRegistration: string[] = [];
+      const deletions: unknown[] = [];
       const additionId = "stage-publication-repair-paused-build-1";
       if (drain) {
         const input = [{ type: "text" as const, text: "repair the rejected publication" }];
@@ -359,6 +360,10 @@ test.skipIf(process.platform === "win32").each([
         Object.assign(host, { nativeQueue: {
           queue: new NativeCodexQueue({ rpc: async (method, params) => {
             if (method === "thread/queue/list") return { data: [], nextCursor: null };
+            if (method === "thread/queue/delete") {
+              deletions.push(params.queuedSubmissionId);
+              return { deleted: true };
+            }
             if (method === "thread/queue/add") {
               afterRegistration.push(String(params.clientUserMessageId));
               return { queuedSubmission: { id: "repair", clientUserMessageId: params.clientUserMessageId, input } };
@@ -636,10 +641,20 @@ test.skipIf(process.platform === "win32").each([
         expect(afterRegistration).toEqual(active ? ["waiting"] : []);
         if (!active) {
           expect(journal.nativeQueueRead(conversation.id)[0]).toMatchObject({ state: "queued", nativeSubmissionId: "waiting" });
-          if (scenario === "direct-drain-settled") {
-            expect(journal.operationResult("resume-head")?.receipt.status).toBe("failed");
-            expect(journal.nativeQueueRead(conversation.id)[0]?.mutationOperationId).toBeNull();
-          } else expect(loadPipelines()[0]?.state).toBe("paused");
+          if (scenario !== "direct-drain-settled") expect(loadPipelines()[0]?.state).toBe("paused");
+          expect(journal.operationResult("resume-head")?.receipt.status).toBe("failed");
+          expect(journal.nativeQueueRead(conversation.id)[0]?.mutationOperationId).toBeNull();
+          const settled = transitions.slice();
+          await kickStructuredDeliveryQueue();
+          expect(transitions).toEqual(settled);
+          const deletion = journal.executeOperation({ kind: "native-queue", action: "delete", operationId: "remove-head",
+            idempotencyKey: "remove-head", conversationId: conversation.id, binding: { threadId: sessionId, accountId },
+            entryId: "original", expectedRevision: 1 });
+          expect(deletion.receipt.status).not.toBe("rejected");
+          await kickStructuredDeliveryQueue();
+          expect(deletions).toEqual(["waiting"]);
+          expect(afterRegistration).toEqual([]);
+          expect(journal.nativeQueueRead(conversation.id).find(row => row.entryId === "original")?.state).toBe("removed");
         }
         return;
       }
