@@ -15,7 +15,7 @@ import { hasOpenStartupOperation, readStartupPendingOperationSet, startupPending
 import { StructuredSendRefusedError } from "./engineHost";
 import { startupRowRetries, startupRowReason, startupRowNotice, type StartupRowReason } from "./startupRowRetries";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
-import { listenerForStartupClaim, managedListenerEligible, managedListenerHandoff, matchesManagedListener, pendingListenerPublication, rememberManagedClaim, SETTLED_STAGE_ATTEMPT_STATES, type ManagedListeners } from "./managedListenerHandoff";
+import { assertManagedListenerWriter, confirmedLocalExit, listenerForStartupClaim, managedListenerEligible, managedListenerHandoff, matchesManagedListener, pendingListenerPublication, rememberManagedClaim, SETTLED_STAGE_ATTEMPT_STATES, type ManagedListeners } from "./managedListenerHandoff";
 import { orphanedHostNoticeContext, unreachableOrphanedHost } from "./orphanedHost";
 import { ORPHAN_FOLLOW_UP_DELAYS_MS, surfaceOrphanedHosts, orphanedHostAlarmKeys } from "./orphanedHostAlarm";
 import { waitForStateLock } from "@/lib/state/lockWait";
@@ -2759,17 +2759,18 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
     const independent = eligible(entry, "independent");
     const delivery = pendingDeliveryConversationIds.has(id);
     const runtime = signals.pendingOperationConversationIds.has(id);
-    return () => {
+    return (nativeHead?: string) => {
       try { assertPipelineTurnAllowed(id, registry); }
       catch (error) {
         if (error instanceof StructuredSendRefusedError) return false;
         throw error;
       }
-      if (independent) return true;
-      // A discard settles the journal before projecting the delivery row.
-      if (!runtime) return delivery && registry.hasOpenStartupDelivery(id);
+      if (independent && eligible(entry, "independent")) return true;
+      // An assigned delivery can outlive its discard in the journal.
+      // Recheck the observed native head even on a registry-only wakeup.
+      if (!runtime && !delivery) return false;
       const aliases = conversationIdsResolvingTo(registry.startupHostSnapshot(entry.key), id);
-      const open = hasOpenStartupOperation(path.dirname(registry.filename), aliases);
+      const open = hasOpenStartupOperation(path.dirname(registry.filename), aliases, undefined, nativeHead);
       if (open.state === "unreadable") throw new RuntimeHostUnavailableError(open.error);
       return open.value;
     };
@@ -2781,7 +2782,7 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
     it: a held delivery, a pending runtime operation, a handoff. */
 type StartupAdoptionFilter = StructuredHostAdoptionFilter & {
   pendingWork(entry: AgentRegistryEntry): boolean;
-  managedQueueGuard(entry: AgentRegistryEntry): () => boolean;
+  managedQueueGuard(entry: AgentRegistryEntry): (nativeHead?: string) => boolean;
   requiredDelivery(entry: AgentRegistryEntry, requirePending: boolean): ViewerConversationId | undefined;
 };
 
@@ -3773,9 +3774,18 @@ async function adoptStructuredHostsPass(
   }
   const initialSnapshot = await preparedStartupSnapshot(registry);
   const passState = startupPassState(registry);
-  const managedListeners = managedListenerHandoff(path.dirname(registry.filename), initialSnapshot, passState.managedListeners);
+  const managedListeners = new Map(managedListenerHandoff(path.dirname(registry.filename), initialSnapshot, passState.managedListeners));
+  const exitedListeners = new Set<string>();
+  for (const [key, listener] of managedListeners) {
+    work.add(key);
+    // Only a surviving process needs a socket. An independently selected
+    // turn can use normal recovery once the precise native identity is gone.
+    if (confirmedLocalExit(listener.process)) {
+      exitedListeners.add(key);
+      managedListeners.delete(key);
+    }
+  }
   passState.managedListeners = managedListeners;
-  for (const key of managedListeners.keys()) work.add(key);
   const orchestratorSeats = dependencies.orchestratorSeats ?? activeOrchestratorSeats;
   /* Capture hosted seat ownership before any awaited startup work can refresh
      a terminal transcript or reconcile away the predecessor host wrapper. */
@@ -4333,6 +4343,14 @@ async function adoptStructuredHostsPass(
         }
         const conversation = registry.conversationForPath(entry.artifactPath);
         const id = conversation && registry.canonicalConversationId(conversation.id);
+        if (exitedListeners.has(sessionKeyId(entry.key))) {
+          if (!id || evidence.settled.has(id) || evidence.deferred.has(id)) return null;
+          try { assertPipelineTurnAllowed(id, registry); }
+          catch (error) {
+            if (error instanceof StructuredSendRefusedError) return null;
+            throw error;
+          }
+        }
         // Selection deliberately admits owed work on already-settled stages.
         // Only a new settlement invalidates that selection. A new survivor or
         // unreadable authority always defers it, including owed work.
@@ -4363,7 +4381,10 @@ async function adoptStructuredHostsPass(
           if (!latest || !shouldAdopt(latest)) return null;
           const requiredDelivery = eligible.requiredDelivery(latest, evidenceMoved(latest));
           const decision: StructuredHostClaimDecision = { refusal: null };
-          if (!socketOwner && managedListeners.has(sessionKeyId(entry.key))) return null;
+          if (!socketOwner && managedListeners.has(sessionKeyId(entry.key))) {
+            onFailure(latest, new Error("managed listener socket unavailable during claim"));
+            return null;
+          }
           const listener = listenerForStartupClaim(path.dirname(registry.filename), snapshot, latest, managedListeners);
           if (listener && selection) {
             // Capture the same recipient rows while pipeline admission
@@ -4479,12 +4500,14 @@ async function adoptStructuredHostsPass(
         if (listener && !reconnect) throw new Error("managed listener unavailable during startup");
         const workPending = reconnect ? eligible.managedQueueGuard(entry) : undefined;
         const currentAuthority = managedQueueAuthorities.get(sessionKeyId(entry.key));
-        const queueGuard = workPending && (() => {
-          if (!workPending()) return false;
+        const assertCurrent = reconnect ? () => { assertActive(); assertManagedListenerWriter(registry, entry); } : undefined;
+        const queueGuard = workPending && ((nativeHead?: string) => {
+          if (!workPending(nativeHead)) return false;
           // A revision can change for a work link as well as a verdict.
           // Release this provisional claim and retry just this row with
           // current evidence. Silently skipping would strand a live queue.
           if (currentAuthority && !currentAuthority()) throw new Error("pipeline authority changed during managed reconnect");
+          assertCurrent?.();
           return true;
         });
         const passive = queueGuard ? !queueGuard() : false;
@@ -4501,7 +4524,7 @@ async function adoptStructuredHostsPass(
         // policy. Rotating its token would strand every tool call after adoption.
         if (entry.structuredHost?.process && verifiedCodexSocketOwner({ endpoint: entry.structuredHost.endpoint, process: entry.structuredHost.process })) {
           return { cwd: entry.cwd, codexHome: owner?.home, memoryCell, omitSkillsInstructions,
-            preserveIdleQueue: passive, canRecoverIdleQueue: queueGuard,
+            preserveIdleQueue: passive, canRecoverIdleQueue: queueGuard, assertCurrent,
             startContext: launchProfile?.startContext, cleanMemory: launchProfile?.cleanMemory === true, ...(launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}), env: stageEnvironment,
             mcpServers: launchProfile?.mcpServers ?? ["viewer"], validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id), plugins: launchProfile?.plugins ?? [] };
         }

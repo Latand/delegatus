@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import type { AgentRegistryEntry, RegistryFile } from "@/lib/agent/registry";
+import type { AgentRegistry, AgentRegistryEntry, RegistryFile } from "@/lib/agent/registry";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { structuredClaimIdentity } from "@/lib/agent/structuredClaimIdentity";
 import { captureProcessIdentity, processIdentityStatus, sameRecordedProcessIdentity, systemBootEpoch, type ProcessIdentity } from "@/lib/processIdentity";
@@ -23,11 +23,15 @@ type Listener = {
 export type ManagedListeners = ReadonlyMap<string, Listener>;
 export const SETTLED_STAGE_ATTEMPT_STATES: ReadonlySet<string> = new Set(["passed", "failed", "needs_decision", "skipped"]);
 
-function deadWriter(claim: string): boolean {
-  const writer = structuredClaimIdentity(claim);
-  if (!writer?.startIdentity || !Number.isSafeInteger(writer.pid) || !writer.bootEpoch || writer.bootEpoch !== systemBootEpoch()) return false;
+export function confirmedLocalExit(writer: ProcessIdentity | null): boolean {
+  if (!writer?.startIdentity || !Number.isSafeInteger(writer.pid) || writer.pid <= 0
+    || !writer.bootEpoch || writer.bootEpoch !== systemBootEpoch()) return false;
   if (process.platform === "linux" && (!writer.startIdentity.startsWith(`${writer.pid}:`) || !/^\d+:\d+$/.test(writer.startIdentity))) return false;
   return processIdentityStatus(writer) === "dead";
+}
+
+function deadWriter(claim: string): boolean {
+  return confirmedLocalExit(structuredClaimIdentity(claim));
 }
 
 function recordedListenerClaim(entry: AgentRegistryEntry, activation: string, fenceClaim: number): boolean {
@@ -39,27 +43,44 @@ function recordedListenerClaim(entry: AgentRegistryEntry, activation: string, fe
     && sameRecordedProcessIdentity(host.process, saved.process);
 }
 
-/** A deployment requests a writer for each live process it fenced. An idle
- * listener may have no pending turn to select it during normal startup.
- * Capture just its socket identity, never the registry snapshot. */
-export function managedListenerHandoff(directory: string, snapshot: RegistryFile, previous?: ManagedListeners): ManagedListeners {
-  const listeners = new Map<string, Listener>();
+function managedActivation(directory: string) {
   const target = readHotStateReleaseTarget(directory);
   if (target?.hotStateBackend !== HOT_STATE_BACKEND || !("container" in target) || typeof target.container !== "string"
-    || !("artifactEvidence" in target) || target.artifactEvidence !== true || hotStateWriterRevision(directory) !== target.revision) return listeners;
+    || !("artifactEvidence" in target) || target.artifactEvidence !== true || hotStateWriterRevision(directory) !== target.revision) return null;
   const authority = readHotStateAuthority(directory);
   // HTTP readiness can be published while structured startup reads its
   // snapshot. Bind to the active writer and epoch throughout that window.
   if (authority?.mode !== "sqlite" || authority.releaseRevision !== target.revision
     || !authority.activationOwner?.bootEpoch || !authority.activationOwner.startIdentity
-    || !sameRecordedProcessIdentity(captureProcessIdentity(process.pid), authority.activationOwner)) return listeners;
+    || !sameRecordedProcessIdentity(captureProcessIdentity(process.pid), authority.activationOwner)) return null;
+  return { target, container: target.container, authority, activation: JSON.stringify([target.container, target.revision, authority.epoch]) };
+}
+
+/** A provisional reconnect can reach native dispatch before persistence
+ * installs the ordinary writer fence. Both authorities must still hold. */
+export function assertManagedListenerWriter(registry: AgentRegistry, entry: AgentRegistryEntry): void {
+  if (!entry.claimOwner || entry.managedListenerClaim?.epoch !== entry.claimEpoch
+    || managedActivation(path.dirname(registry.filename))?.activation !== entry.managedListenerClaim.activation
+    || !registry.ownsStructuredHostClaim(entry.key, entry.claimOwner, entry.claimEpoch)) {
+    throw new RuntimeHostUnavailableError("managed listener lost release or writer authority");
+  }
+}
+
+/** A deployment requests a writer for each live process it fenced. An idle
+ * listener may have no pending turn to select it during normal startup.
+ * Capture just its socket identity, never the registry snapshot. */
+export function managedListenerHandoff(directory: string, snapshot: RegistryFile, previous?: ManagedListeners): ManagedListeners {
+  const listeners = new Map<string, Listener>();
+  const current = managedActivation(directory);
+  if (!current) return listeners;
+  const { target, container, authority, activation } = current;
   const active = activePromotion(directory);
   if (active.state === "ok") {
     const candidate = active.value?.candidate;
     if (active.value?.revision !== target.revision || candidate?.revision !== target.revision || candidate.container !== target.container
       || candidate.endpoint !== target.endpoint || !("image" in target) || candidate.image !== target.image) return listeners;
   }
-  const file = path.join(directory, "deployments", "artifact-evidence", artifactKey(target.container) + ".handoff.json");
+  const file = path.join(directory, "deployments", "artifact-evidence", artifactKey(container) + ".handoff.json");
   let record;
   try { record = JSON.parse(fs.readFileSync(file, "utf8")); }
   catch (error) {
@@ -67,7 +88,6 @@ export function managedListenerHandoff(directory: string, snapshot: RegistryFile
     throw error;
   }
   if (record?.fenced !== true || record.revision !== target.revision || record.fenceEpoch !== authority.epoch - 1) return listeners;
-  const activation = JSON.stringify([target.container, target.revision, authority.epoch]);
   for (const [key, epoch] of Object.entries(record.census?.hosts ?? {})) {
     if (!key.startsWith("codex:") || typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) continue;
     const entry = snapshot.entries[key];

@@ -38,6 +38,7 @@ test.skipIf(process.platform === "win32").each([
   "paused-backoff", "paused-resolved", "claim-backoff", "claim-resolved", "paused-resolved-failure",
   "socket-returns", "socket-returns-on-retry", "settled-during-bind", "running-during-bind", "incoming-settled",
   "incoming-missing-socket", "link-during-bind",
+  "native-exited", "paused-native-exited", "seat-revoked", "writer-revoked", "release-revoked", "discard-before-boot",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -50,12 +51,15 @@ test.skipIf(process.platform === "win32").each([
     const becameLive = scenario === "active-interrupted-claim" || scenario === "passive-interrupted-claim";
     const interrupted = becameLive || scenario.startsWith("claim-") || ["interrupted-claim", "replaced-socket", "completed-promotion"].includes(scenario);
     const intervening = scenario === "intervening-reconnect" || scenario === "passive-reconnect";
-    const seat = scenario === "active-seat" || scenario === "active-seat-retry" || scenario === "intervening-reconnect"
+    const revoked = scenario === "seat-revoked" || scenario === "writer-revoked" || scenario === "release-revoked";
+    const staleDelivery = scenario === "discard-before-boot";
+    const exited = scenario === "native-exited" || scenario === "paused-native-exited";
+    const seat = revoked || scenario === "active-seat" || scenario === "active-seat-retry" || scenario === "intervening-reconnect"
       || scenario === "active-interrupted-claim";
     const pipelineChanged = scenario === "settled-during-bind" || scenario === "link-during-bind";
-    const runningStage = pipelineChanged || scenario === "running-during-bind";
+    const runningStage = pipelineChanged || scenario === "running-during-bind" || scenario === "native-exited";
     const socketRetry = scenario === "socket-returns-on-retry";
-    const queued = scenario === "paused-queued" || scenario === "guarded-queued" || scenario === "socket-returns" || socketRetry || runningStage;
+    const queued = exited || scenario === "paused-queued" || scenario === "guarded-queued" || scenario === "socket-returns" || socketRetry || runningStage;
     const interruptPublication = scenario === "interrupted-publication" || scenario === "active-seat-retry";
     const earlier = scenario === "incoming-earlier" || scenario === "incoming-other-head";
     const incomingDiscard = earlier || scenario === "incoming-discard" || scenario === "incoming-seat";
@@ -64,7 +68,7 @@ test.skipIf(process.platform === "win32").each([
     const incoming = scenario === "incoming" || scenario === "incoming-retry" || incomingDiscard || incomingSettled || incomingMissing;
     const overlap = scenario === "overlapping-claim" || scenario === "overlapping-release";
     const settleAtClaim = scenario === "settled-at-claim";
-    const useSqlite = retry || interrupted || interruptPublication || incoming || intervening || overlap || settleAtClaim || queued;
+    const useSqlite = revoked || staleDelivery || retry || interrupted || interruptPublication || incoming || intervening || overlap || settleAtClaim || queued;
     const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: useSqlite ? "sqlite" : "off" });
     const customJournal = scenario === "custom-journal";
     const defaultPath = path.join(directory, "runtime-events.sqlite");
@@ -91,14 +95,17 @@ test.skipIf(process.platform === "win32").each([
     }), { setWriterFence: () => {}, onStateChange: () => () => {}, release: async () => { releases++; }, detachForViewerRestart: () => true });
     try {
       const { conversation, artifactPath } = addStructuredRestartConversation(registry, directory, {
-        sessionId, status: "idle", turn: "terminal", endpoint,
-        transcriptRecords: [{ type: "event_msg", timestamp: new Date().toISOString(), payload: { type: "task_complete", turn_id: "turn" } }],
+        sessionId, endpoint, ...(scenario === "native-exited"
+          ? { status: "live" as const, turn: "busy" as const, activeTurnRef: "unfinished" }
+          : { status: "idle" as const, turn: "terminal" as const, transcriptRecords: [
+              { type: "event_msg", timestamp: new Date().toISOString(), payload: { type: "task_complete", turn_id: "turn" } },
+            ] }),
       });
       if (!seat && (!incoming || incomingSettled)) registry.rememberMembership(conversation.id, { kind: "pipeline", containerId: "paused", role: "builder",
         slot: "build:1", stageId: "build", stageOrder: 0, round: 1, parentConversationId: null });
       const guarded = settleAtClaim || scenario === "guarded-pause" || scenario === "settled-send" || scenario === "missing-launch"
         || scenario === "interrupted-publication" || scenario === "guarded-queued";
-      const discard = scenario === "discarded-operation" || scenario === "discard-during-bind";
+      const discard = staleDelivery || scenario === "discarded-operation" || scenario === "discard-during-bind";
       const paused = scenario === "paused" || oldRetry || customJournal || queued || scenario === "discarded-operation" || guarded || (interrupted && !seat);
       const worktree = path.join(directory, "repo-pipeline-paused");
       if (paused || incomingSettled) {
@@ -148,6 +155,16 @@ test.skipIf(process.platform === "win32").each([
           fenced: scenario !== "unfenced", fenceEpoch: authority.epoch - (scenario === "other-epoch" ? 3 : 1),
           census: scenario === "other-writer" ? { ...census, hosts: { [id]: 2 } } : census }));
       if (scenario === "missing-socket") fs.unlinkSync(socket);
+      if (exited) {
+        // The row still records the native identity captured by the old
+        // Viewer. Only independently owed work can request a new process.
+        registry.holdDelivery(conversation.id, "queued", "original", "text", [], null,
+          { operationId: "original", kind: "send", policy: "queue", turnId: null });
+        const current = read();
+        registry.upsert({ ...current, structuredHost: { ...current.structuredHost!,
+          process: { ...identity, pid: 2_147_483_647, startIdentity: "2147483647:1" } } });
+        fs.unlinkSync(socket);
+      }
       if (interrupted) {
         // A separate Viewer takes the SQLite writer and exits before it
         // publishes the connection. Only its durable evidence can survive.
@@ -191,7 +208,7 @@ test.skipIf(process.platform === "win32").each([
       }
       const openNative = CodexAppServerHost.adopt.bind(CodexAppServerHost);
       const exerciseQueue = async (preserveIdleQueue?: boolean, canRecoverIdleQueue?: () => boolean) => {
-        const active = seat || incomingMissing || scenario === "incoming-seat" || scenario === "incoming-earlier"
+        const active = (seat && !revoked) || incomingMissing || scenario === "incoming-seat" || scenario === "incoming-earlier"
           || scenario === "running-during-bind" || scenario === "link-during-bind";
         const native = new FakeAppServer(sessionId, sessionId, false, [], { type: "idle" });
         native.userAgent = "codex_desktop_app/0.159.0 (Linux)";
@@ -225,6 +242,12 @@ test.skipIf(process.platform === "win32").each([
         projectHostedRestart(journal, "codex", conversation.id, sessionId, directory, artifactPath);
         expect(journal.executeOperation({ kind: "send", operationId: "discard", idempotencyKey: "discard",
           conversationId: conversation.id, text: "cancelled", policy: "queue", turnId: null }).receipt.status).toBe("queued");
+      }
+      if (staleDelivery) {
+        const pending = registry.holdDelivery(conversation.id, "cancelled", "discard", "text", [], null,
+          { operationId: "discard", kind: "send", policy: "queue", turnId: null });
+        expect(pending.state).toBe("assigned");
+        discardOperation();
       }
       if (incoming) {
         const client = runtimeJournalClient(journal);
@@ -333,10 +356,15 @@ test.skipIf(process.platform === "win32").each([
       const send = scenario === "settled-send" ? registry.holdDelivery(conversation.id, "in flight", "settled-at-claim") : null;
       let canRecoverIdleQueue: (() => boolean) | undefined;
       let queueRefusal: unknown;
+      let seatActive = seat;
+      let retired = false;
+      let dispatchAllowed: boolean | undefined;
+      let socketReused: boolean | undefined;
       if (scenario === "socket-returns" || socketRetry) fs.renameSync(socket, socket + ".held");
       const start = () => adoptStructuredHostsAtStartup({
         registry, client: runtimeJournalClient(journal), resolveCodexOwner: () => null,
-        orchestratorSeats: () => seat ? [activeSeat("current", 1, conversation.id, artifactPath)] : [],
+        orchestratorSeats: () => seatActive ? [activeSeat("current", 1, conversation.id, artifactPath)] : [],
+        assertActive: () => { if (retired) throw new Error("release retired"); },
         pipelineEvidence: paused ? undefined : () => ({
           settled: new Set<string>(), deferred: new Set<string>(scenario === "deferred" ? [conversation.id] : deferred && defer ? [deferred] : []),
         }),
@@ -363,13 +391,23 @@ test.skipIf(process.platform === "win32").each([
             expect(await hooks!.claimHost!(read(), identity)).toBeNull();
             return [];
           }
-          return adoptCodexRegistryHosts(received, optionsFor, env, shouldAdopt, progress, {
+          return adoptCodexRegistryHosts(received, exited ? () => ({ cwd: directory }) : optionsFor, env, shouldAdopt, progress, {
             ...hooks, admit: () => null,
             adoptHost: async (_thread, options) => {
               claims++;
+              socketReused = !!options.socketOwner;
               const { completed } = candidateHandoffAdopted(census.hosts, readRows(), () => true);
               observed.push({ completed, preserveQueue: options.preserveIdleQueue, samePid: options.socketOwner?.process.pid === identity.pid });
               canRecoverIdleQueue = options.canRecoverIdleQueue;
+              if (revoked) {
+                expect(canRecoverIdleQueue?.()).toBeTrue();
+                if (scenario === "seat-revoked") seatActive = false;
+                if (scenario === "release-revoked") retired = true;
+                const writer = scenario === "writer-revoked" ? spyOn(registry, "ownsStructuredHostClaim").mockReturnValue(false) : null;
+                try { dispatchAllowed = canRecoverIdleQueue?.(); }
+                catch (error) { queueRefusal = error; }
+                finally { writer?.mockRestore(); retired = false; }
+              }
               if (pipelineChanged && claims === 1) {
                 expect(canRecoverIdleQueue?.()).toBeTrue();
                 const pipeline = loadPipelines()[0]!;
@@ -429,6 +467,24 @@ test.skipIf(process.platform === "win32").each([
         }
       }
       const adopted = await start();
+      if (exited) {
+        expect(claims).toBe(Number(runningStage));
+        expect(socketReused).toBe(runningStage ? false : undefined);
+        expect(journal.operationResult("original")?.receipt.status).toBe("queued");
+        expect(hasStructuredDeliveryHost(key)).toBe(runningStage);
+        return;
+      }
+      if (revoked) {
+        expect(claims).toBe(1);
+        if (scenario === "seat-revoked") {
+          expect(dispatchAllowed).toBeFalse();
+          await exerciseQueue(false, canRecoverIdleQueue);
+        } else {
+          expect(dispatchAllowed).toBeUndefined();
+          expect(queueRefusal).toBeInstanceOf(Error);
+        }
+        return;
+      }
       if (pipelineChanged) {
         expect(String(queueRefusal)).toContain("pipeline authority changed");
         expect(claims).toBe(1);
@@ -521,7 +577,8 @@ test.skipIf(process.platform === "win32").each([
       expect(hasStructuredDeliveryHost(key)).toBe(expected);
       expect(registry.conversation(conversation.id)?.turn.state).toBe("terminal");
       expect(ledger.writes).toEqual([]);
-      expect(registry.pendingDeliveries(conversation.id)).toEqual([]);
+      if (staleDelivery) expect(journal.operationResult("discard")?.receipt.status).toBe("failed");
+      else expect(registry.pendingDeliveries(conversation.id)).toEqual([]);
       if (guarded) expect(fs.readFileSync(path.join(worktree, ".git", "delegatus-stage-owner"), "utf8")).toBe("settled");
       if (paused && !runningStage) expect(loadPipelines()[0]).toMatchObject({
         state: "paused", cursor: { stageId: "build", state: "committing" }, runs: [{ attempts: [{ state: "passed" }] }],

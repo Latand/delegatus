@@ -1708,7 +1708,10 @@ export async function adoptCodexRegistryHosts(
             signalDomain: current.structuredHost.signalDomain, signalBoundary: current.structuredHost.signalBoundary,
             supportProcesses: current.structuredHost.supportProcesses,
           } : undefined;
-        if (!socketOwner && dependencies.reconnectOnly?.has(sessionKeyId(entry.key))) return;
+        if (!socketOwner && dependencies.reconnectOnly?.has(sessionKeyId(entry.key))) {
+          dependencies.onFailure?.(current, new Error("managed listener socket unavailable during adoption"));
+          return;
+        }
         if (!socketOwner && current.structuredHost.process && processIdentityStatus(current.structuredHost.process) === "alive") {
           if (!settledOrphanWithPendingDelivery(registry, current)
             || !await stopSettledOrphanForPendingDelivery(registry, current, dependencies.orphanStop,

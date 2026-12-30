@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { dirname } from "node:path";
-import { managedListenerHandoff, matchesManagedListener, SETTLED_STAGE_ATTEMPT_STATES } from "./managedListenerHandoff";
+import { assertManagedListenerWriter, managedListenerHandoff, matchesManagedListener, SETTLED_STAGE_ATTEMPT_STATES } from "./managedListenerHandoff";
 import { withHostStopOrigin } from "./hostExit";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
 import { AccountMutationBusyError } from "@/lib/accounts/accountMutation";
@@ -765,12 +765,17 @@ async function recoverCandidate(
               // initialization. A current seat or an earlier acknowledged
               // submission at the observed native head can still resume.
               const operationId = request.operationId;
-              const canRecoverIdleQueue = claim.pendingManagedListenerEpoch === claim.claimEpoch
+              const managed = claim.pendingManagedListenerEpoch === claim.claimEpoch;
+              const assertCurrent = () => {
+                authorize();
+                if (managed) assertManagedListenerWriter(registry, claim);
+              };
+              const canRecoverIdleQueue = managed
                 ? (nativeHead?: string) => {
                     // The final native dispatch occurs after initialization.
                     // Keep the recipient's lease evidence current here too.
                     if (settledAttempt) return false;
-                    authorize();
+                    assertCurrent();
                     if (!operationId) return true;
                     const ids = conversationIdsResolvingTo(registry.startupHostSnapshot(claim.key), current!.conversationId);
                     if (activeOrchestratorSeats().some(seat => seat.state === "active"
@@ -793,7 +798,7 @@ async function recoverCandidate(
                 plugins: current.spec.launchProfile?.plugins ?? [],
                 env: { ...withoutUnsupportedApiCredentials(account.env),
                   ...await stageGitEnvironment(registry, current.conversationId, entry.structuredHostOperationId, current.spec.cwd) }, socketOwner,
-                assertCurrent: authorize,
+                assertCurrent,
                 initialEventCursor: claim.structuredHost.eventCursor,
                 readProtocolVersion: () => retainedProtocolVersion ?? "unknown",
                 memoryCell: structuredHostCell(registry, "codex", sessionKeyId(current.key), current.conversationId),

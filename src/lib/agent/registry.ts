@@ -15235,10 +15235,6 @@ export class AgentRegistry {
     return { outcome: "not-executed" };
   }
 
-  hasOpenStartupDelivery(conversationId: ViewerConversationId): boolean {
-    return this.readKeyed(file => hasOpenStartupDelivery(file, conversationId), { skipColdKeyInitialization: true });
-  }
-
   pendingDeliveries(conversationId: ViewerConversationId): HeldDelivery[] {
     const snapshot = this.conversationDeliverySnapshot({ conversationId });
     const canonicalId = resolveConversationAlias(snapshot, conversationId);

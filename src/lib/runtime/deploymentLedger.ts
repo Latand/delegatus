@@ -71,7 +71,7 @@ export function hasOpenStartupOperation(
     const row = db.query<{ present: number }, [string, string | null, string | null]>(`
       SELECT 1 AS present FROM operations
       WHERE conversation_id IN (SELECT value FROM json_each(?))
-        AND (?2 IS NULL OR operation_id = ?2 OR (
+        AND ((?2 IS NULL AND ?3 IS NULL) OR operation_id = ?2 OR (
           json_extract(receipt_json, '$.status') = 'queued'
           AND json_extract(receipt_json, '$.nativeQueue.nativeSubmissionId') = ?3))
         AND ${activeStartupOperation()}
