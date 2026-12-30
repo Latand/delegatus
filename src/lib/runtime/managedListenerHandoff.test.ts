@@ -5,6 +5,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { AgentRegistry } from "@/lib/agent/registry";
+import * as seats from "@/lib/orchestrator/seats";
 import { loadPipelines, savePipelines } from "@/lib/pipelines/store";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { procBackend } from "@/lib/proc";
@@ -28,7 +29,7 @@ test.skipIf(process.platform === "win32").each([
   "deferred", "missing-socket", "lost-socket", "normal-boot", "retry", "second-pass", "retry-failed",
   "dead-owner", "unknown-owner", "live-owner", "other-namespace", "guarded-pause", "settled-send", "missing-launch",
   "interrupted-claim", "interrupted-publication", "replaced-socket", "completed-promotion", "different-candidate", "ledger-retry", "late-pass", "active-seat",
-  "incoming", "incoming-retry", "discarded-operation", "discard-during-bind",
+  "incoming", "incoming-retry", "incoming-discard", "incoming-seat", "discarded-operation", "discard-during-bind",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -39,7 +40,8 @@ test.skipIf(process.platform === "win32").each([
     const retry = scenario === "retry" || scenario === "retry-failed";
     const interrupted = ["interrupted-claim", "replaced-socket", "completed-promotion"].includes(scenario);
     const interruptPublication = scenario === "interrupted-publication";
-    const incoming = scenario === "incoming" || scenario === "incoming-retry";
+    const incomingDiscard = scenario === "incoming-discard" || scenario === "incoming-seat";
+    const incoming = scenario === "incoming" || scenario === "incoming-retry" || incomingDiscard;
     const useSqlite = retry || interrupted || interruptPublication || incoming;
     const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: useSqlite ? "sqlite" : "off" });
     const journal = new RuntimeJournal(path.join(directory, "runtime-events.sqlite"), { structuredHosts: true });
@@ -154,6 +156,30 @@ test.skipIf(process.platform === "win32").each([
           registry.upsert({ ...current, structuredHost: { ...current.structuredHost!, endpoint: "codex-unix:" + next } });
         }
       }
+      const openNative = CodexAppServerHost.adopt.bind(CodexAppServerHost);
+      const exerciseQueue = async (preserveIdleQueue?: boolean, canRecoverIdleQueue?: () => boolean) => {
+        const active = scenario === "active-seat" || scenario === "incoming-seat";
+        const native = new FakeAppServer(sessionId, sessionId, false, [], { type: "idle" });
+        native.userAgent = "codex_desktop_app/0.159.0 (Linux)";
+        native.paginatedHistory = true;
+        native.nativeQueueItems = [{ id: "waiting", clientUserMessageId: "original", input: [{ type: "text", text: "queued" }] }];
+        const connection = await openNative(sessionId, {
+          cwd: directory, eventStore: new MemoryEventStore(), spawnProcess: fakeSpawn(native),
+          readProtocolVersion: () => "0.162.1", preserveIdleQueue, canRecoverIdleQueue,
+        });
+        try {
+          const starts = native.requests.filter(request => request.method === "thread/queue/start");
+          expect(starts.map(request => request.params)).toEqual(active ? [{ threadId: sessionId, queuedSubmissionId: "waiting" }] : []);
+          expect(native.nativeQueueItems.map(item => item.id)).toEqual(active ? [] : ["waiting"]);
+        } finally { await connection.release(); }
+      };
+      const discardOperation = () => journal.transitionOperation("discard", "failed",
+        { reason: RUNTIME_DELIVERY_DISCARDED_REASON }, { fromStatuses: ["queued"] });
+      if (discard || incomingDiscard) {
+        projectHostedRestart(journal, "codex", conversation.id, sessionId, directory, artifactPath);
+        expect(journal.executeOperation({ kind: "send", operationId: "discard", idempotencyKey: "discard",
+          conversationId: conversation.id, text: "cancelled", policy: "queue", turnId: null }).receipt.status).toBe("queued");
+      }
       if (incoming) {
         const client = runtimeJournalClient(journal);
         loadPipelines();
@@ -165,14 +191,25 @@ test.skipIf(process.platform === "win32").each([
         });
         const completed = () => candidateHandoffAdopted(census.hosts, readRows(), () => true).completed;
         const beforePublication: number[] = [];
-        const adopt = spyOn(CodexAppServerHost, "adopt").mockImplementation(async () => {
+        const currentSeats = spyOn(seats, "activeOrchestratorSeats").mockReturnValue(scenario === "incoming-seat"
+          ? [activeSeat("current", 1, conversation.id, artifactPath)] : []);
+        let recoverQueue: (() => boolean) | undefined;
+        let preserveQueue: boolean | undefined;
+        const adopt = spyOn(CodexAppServerHost, "adopt").mockImplementation(async (_thread, options) => {
           beforePublication.push(completed());
+          if (incomingDiscard) {
+            recoverQueue = options.canRecoverIdleQueue;
+            preserveQueue = options.preserveIdleQueue;
+            expect(recoverQueue?.()).toBeTrue();
+            discardOperation();
+          }
           return host as never;
         });
         const publish = spyOn(registry, "publishManagedListener");
         if (scenario === "incoming-retry") publish.mockReturnValueOnce(false);
         const recover = () => recoverDeadStructuredConversation({
           path: artifactPath, conversationId: conversation.id, reconnectLiveHost: true,
+          operationId: incomingDiscard ? "discard" : undefined,
         }, {
           registry, client, transportAvailable: () => true, park: () => null,
           resolveAccount: () => ({ engine: "codex", accountId: "default", kind: "legacy", home: directory, transcriptRoot: directory, env: { NODE_ENV: "test" } }),
@@ -191,10 +228,12 @@ test.skipIf(process.platform === "win32").each([
           expect(read().pendingManagedListenerEpoch).toBeUndefined();
           expect(hasStructuredDeliveryHost(key)).toBeTrue();
           expect(releases).toBe(0);
+          if (incomingDiscard) await exerciseQueue(preserveQueue, recoverQueue);
         } finally {
           publish.mockRestore();
           adopt.mockRestore();
           memory.mockRestore();
+          currentSeats.mockRestore();
         }
         return;
       }
@@ -207,13 +246,6 @@ test.skipIf(process.platform === "win32").each([
       let interrupt = interruptPublication;
       const send = scenario === "settled-send" ? registry.holdDelivery(conversation.id, "in flight", "settled-at-claim") : null;
       let canRecoverIdleQueue: (() => boolean) | undefined;
-      const discardOperation = () => journal.transitionOperation("discard", "failed",
-        { reason: RUNTIME_DELIVERY_DISCARDED_REASON }, { fromStatuses: ["queued"] });
-      if (discard) {
-        projectHostedRestart(journal, "codex", conversation.id, sessionId, directory, artifactPath);
-        expect(journal.executeOperation({ kind: "send", operationId: "discard", idempotencyKey: "discard",
-          conversationId: conversation.id, text: "cancelled", policy: "queue", turnId: null }).receipt.status).toBe("queued");
-      }
       const start = () => adoptStructuredHostsAtStartup({
         registry, client: runtimeJournalClient(journal), resolveCodexOwner: () => null,
         orchestratorSeats: () => scenario === "active-seat" ? [activeSeat("current", 1, conversation.id, artifactPath)] : [],
@@ -308,21 +340,7 @@ test.skipIf(process.platform === "win32").each([
       expect(observed).toEqual(Array.from({ length: retry ? 2 : Number(expected) },
         () => ({ completed: 0, preserveQueue: scenario !== "active-seat" && scenario !== "discard-during-bind", samePid: true })));
       if (scenario === "active-seat" || scenario === "guarded-pause" || discard) {
-        // Exercise the selected policy against the same retained head.
-        const native = new FakeAppServer(sessionId, sessionId, false, [], { type: "idle" });
-        native.userAgent = "codex_desktop_app/0.159.0 (Linux)";
-        native.paginatedHistory = true;
-        native.nativeQueueItems = [{ id: "waiting", clientUserMessageId: "original", input: [{ type: "text", text: "queued" }] }];
-        const connection = await CodexAppServerHost.adopt(sessionId, {
-          cwd: directory, eventStore: new MemoryEventStore(), spawnProcess: fakeSpawn(native),
-          readProtocolVersion: () => "0.162.1", preserveIdleQueue: observed[0]!.preserveQueue, canRecoverIdleQueue,
-        });
-        try {
-          const starts = native.requests.filter(request => request.method === "thread/queue/start");
-          expect(starts.map(request => request.params)).toEqual(scenario === "active-seat"
-            ? [{ threadId: sessionId, queuedSubmissionId: "waiting" }] : []);
-          expect(native.nativeQueueItems.map(item => item.id)).toEqual(scenario === "active-seat" ? [] : ["waiting"]);
-        } finally { await connection.release(); }
+        await exerciseQueue(observed[0]!.preserveQueue, canRecoverIdleQueue);
       }
       if (!retry) expect(adopted.filter(item => item.key.sessionId === sessionId)).toHaveLength(Number(expected));
       expect(hasStructuredDeliveryHost(key)).toBe(expected);

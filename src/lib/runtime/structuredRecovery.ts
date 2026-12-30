@@ -6,6 +6,7 @@ import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
 import { AccountMutationBusyError } from "@/lib/accounts/accountMutation";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
+import { activeOrchestratorSeats } from "@/lib/orchestrator/seats";
 import { resolveContinuityAccount } from "@/lib/accounts/manager";
 import { emptyLaunchProfile, type ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { telegramWithheld } from "./telegramAuthority";
@@ -27,7 +28,8 @@ import { DeliveryAdmissionRefusedError, type DeliveryAdmissionGuard } from "@/li
 import type { MessageOrigin } from "./messageOrigin";
 
 import { accountPark, type AccountPark } from "./accountPark";
-import { runtimeHostClient, type RuntimeHostClient } from "./client";
+import { RuntimeHostUnavailableError, runtimeHostClient, type RuntimeHostClient } from "./client";
+import { hasOpenStartupOperation } from "./deploymentLedger";
 import { CHECKOUT_MERGER_OPERATION_PREFIX, checkoutMergerCustody, checkoutMergerCutForOperation, currentCheckoutMerger } from "./checkoutMergerRecovery";
 import { hasRuntimeSwitchKill } from "@/lib/pipelines/runtimeSwitch";
 import { bindCodexHostPersistence, matchesStructuredHostCustody, reconcileDeadStructuredRegistryHostOffLoop, stopOrphanedStructuredHost, type StructuredOrphanStopDependencies } from "./registry";
@@ -753,7 +755,20 @@ async function recoverCandidate(
               request.admissionGuard?.(current.key);
               authorize();
               const retainedProtocolVersion = claim.structuredHost.protocolVersion;
+              // The send requesting this socket can be discarded during
+              // initialization. A current seat has its own reason to drain.
+              const operationId = request.operationId;
+              const canRecoverIdleQueue = claim.pendingManagedListenerEpoch === claim.claimEpoch && operationId
+                ? () => {
+                    const ids = conversationIdsResolvingTo(registry.startupHostSnapshot(claim.key), current!.conversationId);
+                    if (activeOrchestratorSeats().some(seat => seat.state === "active"
+                      && ids.some(id => id === seat.conversationId))) return true;
+                    const open = hasOpenStartupOperation(dirname(registry.filename), ids, operationId);
+                    if (open.state === "unreadable") throw new RuntimeHostUnavailableError(open.error);
+                    return open.value;
+                  } : undefined;
               host = await CodexAppServerHost.adopt(current.key.sessionId, {
+                canRecoverIdleQueue,
                 startContext: current.spec.launchProfile?.startContext,
                 omitSkillsInstructions: current.spec.launchProfile?.omitSkillsInstructions === true
                   || sessionOriginFor(registry.conversation(current.conversationId) ?? {}) === "delegated",

@@ -2719,7 +2719,7 @@ test.each([
           if (scenario === "pending-promotion-stop") {
             const store = path.join(directory, "deployments", "artifact-evidence");
             fs.mkdirSync(store, { recursive: true });
-            fs.writeFileSync(path.join(store, artifactKey(candidate.container) + ".promote-stop.json"), JSON.stringify({ id, refused: false }));
+            fs.writeFileSync(path.join(store, artifactKey(candidate.container) + ".promote-stop.json"), JSON.stringify({ id, deadlineMs: Date.now() + 30_000, refused: false }));
           }
           const seeded = Bun.spawnSync([process.execPath, fixture, "seed"], {
             env: { LLV_STATE_DIR: directory }, stdout: "pipe", stderr: "pipe",
@@ -3429,7 +3429,7 @@ test.each(["matched", "replaced", "restarted"] as const)(
       setupState: directory => {
         const store = path.join(directory, "deployments", "artifact-evidence");
         fs.mkdirSync(store, { recursive: true });
-        fs.writeFileSync(path.join(store, artifactKey(candidate.container) + ".rollback-stop.json"), JSON.stringify({ id, refused: false }));
+        fs.writeFileSync(path.join(store, artifactKey(candidate.container) + ".rollback-stop.json"), JSON.stringify({ id, deadlineMs: Date.now() + 30_000, refused: false }));
       },
       dockerScript: `#!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_LOG"
@@ -3494,7 +3494,42 @@ exit 1
   },
 );
 
-test.skipIf(process.platform !== "linux").each(["refused", "lost", "spawn-failed"] as const)(
+test("managed Viewer stop confirmation inherits the first adapter's deadline", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "stop-deadline-"));
+  mirrorSandboxes.push(directory);
+  const receipt = path.join(directory, "stop.json");
+  const id = "d".repeat(64);
+  const before = Date.now();
+  const calls: string[] = [];
+  await expect(stopManagedViewer(id, ms => ms, async argv => {
+    calls.push(argv[2]!);
+    throw new Error("reply lost");
+  }, receipt)).rejects.toThrow("reply lost");
+  expect(calls).toEqual(["stop"]);
+  const { deadlineMs } = JSON.parse(fs.readFileSync(receipt, "utf8"));
+  expect(deadlineMs).toBeGreaterThanOrEqual(before + 30_000);
+  expect(deadlineMs).toBeLessThanOrEqual(Date.now() + 30_000);
+  const child = Bun.spawnSync([process.execPath, "-e", `
+    import { stopManagedViewer } from "./scripts/runtime-host-viewer-adapter";
+    const run = async (argv, options) => {
+      console.log(argv[2], options.timeoutMs);
+      return { code: 0, timedOut: false, stdout: "137", stderr: "" };
+    };
+    for (const remaining of [1000, 0]) {
+      Date.now = () => ${deadlineMs} - remaining;
+      try {
+        await stopManagedViewer(${JSON.stringify(id)}, ms => ms, run, ${JSON.stringify(receipt)});
+      } catch (error) {
+        if (remaining || !error.message.includes("timed out waiting")) throw error;
+        console.log("expired");
+      }
+    }
+  `], { stdout: "pipe", stderr: "pipe" });
+  expect(child.exitCode, child.stderr.toString()).toBe(0);
+  expect(child.stdout.toString().trim().split("\n")).toEqual(["wait 1000", "expired"]);
+});
+
+test.skipIf(process.platform !== "linux").each(["refused", "lost", "spawn-failed", "sync-failed"] as const)(
   "managed retirement resumes a held writer only after a definitive refusal (%s)", async fault => {
     const { retireFencedManagedViewer } = await import("../src/runtime-host/managedRetirement");
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "retirement-stop-"));
@@ -3516,6 +3551,17 @@ test.skipIf(process.platform !== "linux").each(["refused", "lost", "spawn-failed
         },
         recordBoundary: async () => {},
         stop: async selected => {
+          if (fault === "sync-failed") {
+            const sync = fs.fsyncSync;
+            const flush = spyOn(fs, "fsyncSync").mockImplementation(fd => {
+              if (fs.existsSync(receipt) && fs.fstatSync(fd).isDirectory()) throw new Error("stop did not complete");
+              sync(fd);
+            });
+            const run = async () => { throw new Error("Docker must not start after a failed sync"); };
+            try { await stopManagedViewer(selected, limit => limit, run, receipt); }
+            finally { flush.mockRestore(); }
+            return;
+          }
           if (fault !== "spawn-failed") throw new Error("stop did not complete");
           const spawn = spyOn(Bun, "spawn").mockImplementation(() => { throw new Error("cannot spawn Docker"); });
           try { await stopManagedViewer(selected, limit => limit, undefined, receipt); }

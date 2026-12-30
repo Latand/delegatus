@@ -2754,8 +2754,8 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
     const delivery = pendingDeliveryConversationIds.has(id);
     const runtime = signals.pendingOperationConversationIds.has(id);
     return () => {
-      if (delivery && registry.hasOpenStartupDelivery(id)) return true;
-      if (!runtime) return false;
+      // A discard settles the journal before projecting the delivery row.
+      if (!runtime) return delivery && registry.hasOpenStartupDelivery(id);
       const aliases = conversationIdsResolvingTo(registry.startupHostSnapshot(entry.key), id);
       const open = hasOpenStartupOperation(path.dirname(registry.filename), aliases);
       if (open.state === "unreadable") throw new RuntimeHostUnavailableError(open.error);
