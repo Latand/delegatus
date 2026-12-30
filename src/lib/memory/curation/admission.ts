@@ -1,4 +1,4 @@
-import type { SpawnedTurnObservation } from "@/lib/agent/autonomousConversation";
+import type { SpawnedTurnObservation } from "@/lib/agent/observeSpawnedTurn";
 import { LAUNCH_GRACE_MS } from "./launchState";
 import { defaultSeatTickAdmissionSources, type SeatTickAdmissionSources } from "@/lib/monitor/seatTickAdmissionSources";
 import { archiveConversationPaths } from "@/lib/board/archivePlacement";
@@ -146,7 +146,7 @@ export async function hostAdmission(project: string, ports: CurationAdmissionPor
 /** Only the intended conversation may supply terminal evidence. Defer
  * loading the turn observer on the scanner's ordinary admission path. */
 export async function observeCuratorTurn(pass: CuratorPass, sources: SeatTickAdmissionSources) {
-  const { observeSpawnedTurn } = await import("@/lib/agent/autonomousConversation");
+  const { observeSpawnedTurn } = await import("@/lib/agent/observeSpawnedTurn");
   return observeSpawnedTurn(pass, {
     registry: sources.registry, now: sources.now,
     liveness: async query => (await sources.liveness(query)).filter(row => row.conversationId === query?.conversationId),

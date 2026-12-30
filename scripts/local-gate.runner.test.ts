@@ -671,6 +671,18 @@ test("a routed step's copy holds the scanned tree and leaves the checkout's file
 });
 
 // remote-gate-runner.md §8.16: the runtime and native steps.
+test("the PR test shard resolves its Codex pin for selected injection tests only", async () => {
+  const { injectionTestPin } = await import("./local-gate");
+  const { SUPPORTED_CODEX_VERSIONS } = await import("../src/lib/accounts/codexVersions");
+  const { engineInjectionFiles } = await import("./verify-native-codex-runtime");
+  for (const file of engineInjectionFiles) {
+    expect(injectionTestPin([file])).toBe(SUPPORTED_CODEX_VERSIONS[0]!);
+    expect(injectionTestPin(["./" + file])).toBe(SUPPORTED_CODEX_VERSIONS[0]!);
+  }
+  expect(injectionTestPin(["src/lib/runtime/codexAppServerHost.inject.test.ts"])).toBeUndefined();
+  expect(injectionTestPin([])).toBeUndefined();
+});
+
 test("the remote comparator supplies the pinned Codex program only for native injection fixtures", async () => {
   const { SUPPORTED_CODEX_VERSIONS } = await import("../src/lib/accounts/codexVersions");
   const route = { runner: "", setting: { prefix: "gate" }, branch: "lane", dgRun: "/bin/dg-run", report: "/sandbox/report.json" };
