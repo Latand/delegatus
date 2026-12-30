@@ -155,6 +155,7 @@ const mirrorDir = path.join(deploymentDir, "canonical.git");
 const targetFile = process.env.LLV_VIEWER_DEPLOY_TARGET || path.join(stateDir, "viewer-release.json");
 const canonicalRemote = process.env.LLV_VIEWER_CANONICAL_REMOTE || "https://github.com/Latand/delegatus.git";
 const runtimeSocket = process.env.LLV_RUNTIME_HOST_SOCKET || path.join(stateDir, "runtime-host.sock");
+const runtimeJournal = process.env.LLV_RUNTIME_JOURNAL || path.join(stateDir, "runtime-events.sqlite");
 const stableEndpoint = `http://127.0.0.1:${Number(process.env.LLV_VIEWER_PORT || 8898)}`;
 const runtimeHostImageTag = process.env.LLV_RUNTIME_HOST_IMAGE_TAG || runtimeHostServiceImageTag();
 const mcpRuntimeRoot = stableMcpRuntimeRoot();
@@ -579,6 +580,12 @@ async function bindCandidateContainer(candidate: ViewerReleaseIdentity, recordIf
 async function createCandidateContainer(candidate: ViewerReleaseIdentity, beforeStart?: () => void): Promise<void> {
   if (!await isCandidatePortAvailable(Number(new URL(candidate.endpoint).port))) throw new Error("candidate Viewer port is unavailable before start");
   const composeService = viewerComposeServiceFromConfig(fs.readFileSync(composeConfigFile(candidate.container), "utf8"));
+  // The host owns both paths. A Viewer-only Compose snapshot can omit the
+  // host's journal override or include stale aliases from the env file.
+  Object.assign(composeService.environment, {
+    LLV_RUNTIME_JOURNAL: runtimeJournal, DELEGATUS_RUNTIME_JOURNAL: runtimeJournal,
+    DELEGATUS_RUNTIME_HOST_SOCKET: runtimeSocket,
+  });
   const args = viewerCandidateDockerArgs(candidate, composeService, { runtimeSocket });
   // Docker writes this ID at creation, before starting the entrypoint.
   // A failed start can leave a container even if run returns no stdout.
@@ -871,7 +878,8 @@ async function retireRelease(candidate: Omit<ViewerReleaseIdentity, "endpoint">,
   // artifact cleanup only after Docker has confirmed the name is absent.
   const id = prior ? prior.id : candidate.artifactEvidence ? artifactId ?? null : stop?.id ?? container?.id ?? null;
   if ((id !== null && (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id)))
-    || (stop && id !== stop.id) || (container && container.id !== id)) {
+    || (stop && id !== stop.id) || (container && container.id !== id)
+    || (!prior && !container && id && await containerExists(id))) {
     throw new Error("candidate retirement does not match its original container");
   }
   if (stop && container) assertStoppedContainer(container, stop.id);
@@ -2180,9 +2188,21 @@ export async function stopManagedViewer(
   let stopDiagnostic: string | undefined;
   if (timeoutMs !== null) {
     // A held Viewer spends its full TERM grace before Docker reaps the shim.
-    const stop = await run(["docker", "container", "stop", "--time", String(graceSeconds), id], {
-      timeoutMs, onSpawnFailure: receipt ? () => removeDurableFile(receipt) : undefined,
-    });
+    let launchFailed = false;
+    let stop;
+    try {
+      stop = await run(["docker", "container", "stop", "--time", String(graceSeconds), id], {
+        timeoutMs, onSpawnFailure: () => {
+          launchFailed = true;
+          if (receipt) removeDurableFile(receipt);
+        },
+      });
+    } catch (error) {
+      if (launchFailed) throw error;
+      // A rejected pipe read after spawn is an uncertain reply, just like
+      // a nonzero transport exit. Observe it in the same adapter attempt.
+      stop = { code: -1, stdout: "", stderr: error instanceof Error ? error.message : "lost Docker stop response", timedOut: false };
+    }
     if (!stop.timedOut && stop.code === 0) return;
     // A wrapper that could not exec the next command never reached Docker.
     // A Docker error with the same exit code alone is still ambiguous.

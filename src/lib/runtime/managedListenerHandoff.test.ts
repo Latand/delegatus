@@ -32,7 +32,7 @@ test.skipIf(process.platform === "win32").each([
   "interrupted-claim", "interrupted-publication", "replaced-socket", "completed-promotion", "different-candidate", "ledger-retry", "late-pass", "active-seat",
   "incoming", "incoming-retry", "incoming-discard", "incoming-seat", "discarded-operation", "discard-during-bind",
   "paused-queued", "guarded-queued", "active-seat-retry", "intervening-reconnect", "passive-reconnect",
-  "overlapping-claim", "overlapping-release",
+  "overlapping-claim", "overlapping-release", "custom-journal",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -51,7 +51,11 @@ test.skipIf(process.platform === "win32").each([
     const overlap = scenario === "overlapping-claim" || scenario === "overlapping-release";
     const useSqlite = retry || interrupted || interruptPublication || incoming || intervening || overlap;
     const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: useSqlite ? "sqlite" : "off" });
-    const journal = new RuntimeJournal(path.join(directory, "runtime-events.sqlite"), { structuredHosts: true });
+    const customJournal = scenario === "custom-journal";
+    const defaultPath = path.join(directory, "runtime-events.sqlite");
+    const journalPath = customJournal ? path.join(directory, "other.sqlite") : defaultPath;
+    if (customJournal) new RuntimeJournal(defaultPath, { structuredHosts: true }).close();
+    const journal = new RuntimeJournal(journalPath, { structuredHosts: true });
     const sessionId = randomUUID();
     const key = { engine: "codex" as const, sessionId };
     const id = `codex:${sessionId}`;
@@ -60,6 +64,9 @@ test.skipIf(process.platform === "win32").each([
     const ledger = createFakeDeliveryLedger();
     const previousRevision = process.env[HOT_STATE_RELEASE_REVISION_ENV];
     const previousState = process.env.LLV_STATE_DIR;
+    const previousJournal = process.env.LLV_RUNTIME_JOURNAL;
+    if (customJournal) process.env.LLV_RUNTIME_JOURNAL = journalPath;
+    else delete process.env.LLV_RUNTIME_JOURNAL;
     process.env.LLV_STATE_DIR = directory;
     let releases = 0;
     const host = Object.assign(new FakeEngineHost(ledger, {
@@ -77,7 +84,7 @@ test.skipIf(process.platform === "win32").each([
       const guarded = scenario === "guarded-pause" || scenario === "settled-send" || scenario === "missing-launch"
         || scenario === "interrupted-publication" || scenario === "guarded-queued";
       const discard = scenario === "discarded-operation" || scenario === "discard-during-bind";
-      const paused = scenario === "paused" || queued || scenario === "discarded-operation" || guarded || interrupted;
+      const paused = scenario === "paused" || customJournal || queued || scenario === "discarded-operation" || guarded || interrupted;
       const worktree = path.join(directory, "repo-pipeline-paused");
       if (paused) {
         const pipeline = recipientDispatchPipeline(conversation.id, "paused");
@@ -381,7 +388,7 @@ test.skipIf(process.platform === "win32").each([
           expect(read().claimEpoch).toBe(4);
         }
       }
-      const expected = overlap || intervening || interruptPublication || discard || queued || ["current", "already-ready", "paused", "guarded-pause",
+      const expected = customJournal || overlap || intervening || interruptPublication || discard || queued || ["current", "already-ready", "paused", "guarded-pause",
         "settled-send", "dead-owner", "retry", "second-pass", "interrupted-claim", "ledger-retry", "late-pass", "active-seat"].includes(scenario);
       if (scenario === "interrupted-claim" || intervening || overlap) expect(read().claimEpoch).toBe(5);
       expect(candidateHandoffAdopted(census.hosts, readRows(), (owner, native) =>
@@ -411,6 +418,8 @@ test.skipIf(process.platform === "win32").each([
       registry.close();
       if (previousRevision === undefined) delete process.env[HOT_STATE_RELEASE_REVISION_ENV];
       else process.env[HOT_STATE_RELEASE_REVISION_ENV] = previousRevision;
+      if (previousJournal === undefined) delete process.env.LLV_RUNTIME_JOURNAL;
+      else process.env.LLV_RUNTIME_JOURNAL = previousJournal;
       if (previousState === undefined) delete process.env.LLV_STATE_DIR;
       else process.env.LLV_STATE_DIR = previousState;
       fs.rmSync(directory, { recursive: true, force: true });

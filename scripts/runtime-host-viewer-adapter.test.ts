@@ -3488,6 +3488,20 @@ test("managed Viewer stop reports a lost response and the failed observation tog
   expect(calls).toEqual(["stop", "wait"]);
 });
 
+test("managed Viewer stop confirms exit in the same attempt after reading the reply throws", async () => {
+  const calls: string[] = [];
+  const id = "b".repeat(64);
+  await stopManagedViewer(id, limit => limit, async (argv, options) => {
+    expect(argv.at(-1)).toBe(id);
+    calls.push(argv[2]!);
+    if (argv[2] === "stop") throw new Error("response stream closed");
+    expect(options?.timeoutMs).toBeGreaterThan(0);
+    expect(options?.timeoutMs).toBeLessThanOrEqual(30_000);
+    return { code: 0, stdout: "137", stderr: "", timedOut: false };
+  });
+  expect(calls).toEqual(["stop", "wait"]);
+});
+
 test.each(["unexpected EOF", "net/http: timeout awaiting response headers", "failed to read the server response",
   "unexpected EOF\nError response from daemon: permission denied"])(
   "an early disconnect leaves time to observe a thirteen second managed stop (%#)", async detail => {
@@ -3534,7 +3548,7 @@ test.each(["refused", "uncertain", "lost-response"] as const)(
     if (fault === "refused") await expect(attempt()).rejects.toThrow("refused");
     else await attempt();
     expect(calls.filter(args => args[2] === "stop")).toHaveLength(1);
-    expect(calls.filter(args => args[2] === "wait")).toHaveLength(fault === "uncertain" ? 2 : fault === "refused" ? 0 : 1);
+    expect(calls.filter(args => args[2] === "wait")).toHaveLength(fault === "refused" ? 0 : 2);
     expect(calls.every(args => args.at(-1) === id)).toBe(true);
     await expect(stopManagedViewer("e".repeat(64), ceiling => ceiling, async () => {
       throw new Error("a replacement must never reach Docker");
@@ -3667,7 +3681,7 @@ esac
   expect(second.dockerCalls.filter(call => call.startsWith("container rm"))).toEqual([`container rm -f ${id}`]);
 });
 
-test.each(["late", "lost", "resume"] as const)("retirement cleanup confirms a missing ID after a %s removal reply", async mode => {
+test.each(["late", "lost", "resume", "present"] as const)("retirement cleanup reconciles the original ID after a %s removal reply", async mode => {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "removed-candidate-"));
   mirrorSandboxes.push(sandbox);
   const id = "f".repeat(64);
@@ -3680,14 +3694,19 @@ case "$1 $2" in
   "container ls") exit 0 ;;
   "container inspect")
     for last do :; done
+    if [ -e "$FAKE_DOCKER_LOG.removed" ] && [ "${mode}" = "late" ] && [ ! -e "$FAKE_DOCKER_LOG.seen" ]; then
+      touch "$FAKE_DOCKER_LOG.seen"
+      echo '${JSON.stringify(old)}'
+      exit 0
+    fi
     if [ -e "$FAKE_DOCKER_LOG.removed" ] || [ "$last" = "viewer-backup" ]; then
       echo "Error: No such container: $last" >&2
       exit 1
     fi
     echo '${JSON.stringify(old)}' ;;
   "container rm")
-    touch "$FAKE_DOCKER_LOG.removed"
-    ${mode === "late" ? "sleep 6" : "echo 'unexpected EOF' >&2; exit 1"} ;;
+    if [ "${mode}" != "present" ]; then touch "$FAKE_DOCKER_LOG.removed"; fi
+    ${mode === "late" || mode === "present" ? "exec sleep 60" : "echo 'unexpected EOF' >&2; exit 1"} ;;
   "image rm") exit 0 ;;
   *) exit 1 ;;
 esac
@@ -3702,13 +3721,22 @@ esac
   };
   const result = await runAction({
     sandbox, preserveSandbox: true, dockerScript, setupState,
+    environment: { LLV_DEPLOYMENT_ADAPTER_ACTION_DEADLINE_MS: "12500" },
     action: mode === "resume" ? "retain-only" : "retire",
     input: mode === "resume" ? { releases: [
       { ...release, container: "viewer-serving", image: "viewer:other" }, { ...release, container: "viewer-backup", image: "viewer:old" },
     ] } : { release: candidate },
   });
-  expectAdapterSuccess(result);
   expect(result.dockerCalls.filter(line => line.startsWith("container rm"))).toEqual(mode === "resume" ? [] : [`container rm -f ${id}`]);
+  if (mode === "present") {
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("timed out");
+    expect(fs.existsSync(file + ".json")).toBeTrue();
+    expect(JSON.parse(fs.readFileSync(file + ".retirement.json", "utf8"))).toMatchObject({ id, retired: false });
+    return;
+  }
+  expectAdapterSuccess(result);
+  if (mode === "late") expect(fs.existsSync(path.join(sandbox, "docker.log.seen"))).toBeTrue();
   expect(fs.existsSync(file + ".json")).toBeFalse();
   expect(JSON.parse(fs.readFileSync(file + ".retirement.json", "utf8"))).toMatchObject({ id, retired: true });
 }, 20_000);
@@ -3778,6 +3806,7 @@ test.each(["created", "replacement"] as const)("retirement cleanup uses Docker's
   const artifact = path.join(store, artifactKey(candidate.container) + ".json");
   const created = await runAction({
     sandbox, preserveSandbox: true, action: "start-candidate", input: { candidate }, snapshots: [candidate.container],
+    environment: { LLV_RUNTIME_JOURNAL: path.join(sandbox, "custom.sqlite") },
     setupState: () => {
       fs.mkdirSync(store, { recursive: true });
       fs.writeFileSync(artifact, JSON.stringify({ candidateImage: "sha256:" + "a".repeat(64) }));
@@ -3785,6 +3814,11 @@ test.each(["created", "replacement"] as const)("retirement cleanup uses Docker's
     dockerScript: `#!/bin/sh
 if [ "$1 $2" = "container inspect" ]; then echo 'No such container' >&2; exit 1; fi
 if [ "$1" = "run" ]; then
+  for value do
+    case "$value" in
+      LLV_RUNTIME_JOURNAL=*) printf '%s' "$value" > "$FAKE_DOCKER_LOG.journal" ;;
+    esac
+  done
   while [ "$#" -gt 1 ]; do
     if [ "$1" = "--cidfile" ]; then printf '%s' '${id}' > "$2"; break; fi
     shift
@@ -3796,6 +3830,7 @@ exit 1
   });
   expect(created.code).toBe(1);
   expect(created.stderr).toContain("failed to start after creation");
+  expect(fs.readFileSync(path.join(sandbox, "docker.log.journal"), "utf8")).toBe("LLV_RUNTIME_JOURNAL=" + path.join(sandbox, "custom.sqlite"));
   const observation = { id: state === "created" ? id : "e".repeat(64), status: "created", managed: "1",
     image: candidate.image, revision: candidate.revision, startedAt: "0001-01-01T00:00:00Z" };
   const result = await runAction({
@@ -3811,6 +3846,32 @@ exit 0
     state === "created" ? [`container rm -f ${id}`] : [],
   );
   expect(fs.existsSync(artifact)).toBe(state !== "created");
+});
+
+test("retirement cleanup preserves a bound candidate that survived under another name", async () => {
+  const id = "f".repeat(64);
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "renamed-candidate-"));
+  mirrorSandboxes.push(sandbox);
+  const candidate = { ...release, hotStateBackend: HOT_STATE_BACKEND, artifactEvidence: true };
+  const key = path.join(sandbox, "state", "deployments", "artifact-evidence", artifactKey(candidate.container));
+  const result = await runAction({
+    sandbox, preserveSandbox: true, action: "retire", input: { release: candidate },
+    setupState: () => {
+      fs.mkdirSync(path.dirname(key), { recursive: true });
+      fs.writeFileSync(key + ".json", JSON.stringify({ containerId: id }));
+    },
+    dockerScript: `#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+for last do :; done
+if [ "$last" = "${candidate.container}" ]; then echo "No such container: $last" >&2; exit 1; fi
+if [ "$last" = "${id}" ]; then echo running; fi
+exit 0
+`,
+  });
+  expect(result.code).toBe(1);
+  expect(result.dockerCalls.some(line => /^(container|image) rm/.test(line))).toBeFalse();
+  expect(fs.existsSync(key + ".json")).toBeTrue();
+  expect(fs.existsSync(key + ".retirement.json")).toBeFalse();
 });
 
 test("retirement cleanup clears staged artifacts after candidate creation failed", async () => {
@@ -3929,7 +3990,10 @@ test.each(["exited", "late", "replacement", "running", "refused-exited", "refuse
         fs.mkdirSync(store, { recursive: true });
         // The first adapter loses its reply. The real promotion runs in a
         // fresh process, with only the on-disk request to identify the stop.
-        await expect(stopManagedViewer(id, ceiling => ceiling, async argv => {
+        await expect(stopManagedViewer(id, (ceiling, step) => {
+          if (step.includes("confirmation")) throw new Error("adapter interrupted");
+          return ceiling;
+        }, async argv => {
           fs.appendFileSync(path.join(directory, "..", "docker.log"), argv.slice(1).join(" ") + "\n");
           if (state.startsWith("refused")) return { stdout: "", stderr: "stop refused", code: 1, timedOut: false };
           throw new Error("reply lost");
@@ -3970,7 +4034,7 @@ test("managed Viewer stop confirmation inherits the first adapter's deadline", a
     calls.push(argv[2]!);
     throw new Error("reply lost");
   }, receipt)).rejects.toThrow("reply lost");
-  expect(calls).toEqual(["stop"]);
+  expect(calls).toEqual(["stop", "wait"]);
   const { deadlineMs } = JSON.parse(fs.readFileSync(receipt, "utf8"));
   expect(deadlineMs).toBeGreaterThanOrEqual(before + 30_000);
   expect(deadlineMs).toBeLessThanOrEqual(Date.now() + 30_000);
