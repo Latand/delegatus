@@ -6,12 +6,11 @@ import { cachedJsonFile } from "@/lib/state/cachedJsonFile";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { statePath } from "@/lib/configDir";
 import { FileTransactionBusyError, withFileTransaction, withFileTransactionSync } from "@/lib/state/fileTransaction";
-import { projectDisplayName, readableProjectName } from "@/lib/displayNames";
-import type { Locale } from "@/lib/i18n/core";
+import { isOpaqueProjectKey, projectSpelling, readableProjectName } from "@/lib/displayNames";
+import { translate, type Locale } from "@/lib/i18n/core";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { canonicalProject, projectAliasKeys, projectAliasSnapshot, recordedProjectRemote } from "@/lib/projects/aliases";
 import { projectNamer, type ProjectNamer } from "@/lib/projects/projectName";
-import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { assertAgentMemoryMax, validAgentMemoryMax } from "@/lib/runtime/agentMemoryConfig";
 
 /*
@@ -482,13 +481,20 @@ export function reportHeaderName(project: string, locale: Locale = "en", namer: 
   return repository && repository.toLowerCase() === name.toLowerCase() ? repository : name;
 }
 
-/** The spelling the name resolver accepts for a report destination: its own
- * name, else the repository's, else the stored one. Kept apart from the shown
- * name, so a new name source never changes which project a message selects. */
-export function reportNameSpelling(project: string): string {
+/** The spelling a request may select a project by, beside its directory label:
+ * the name set with the Telegram destination, else the repository's, else the
+ * stored one. Kept apart from the shown name (`reportHeaderName`), so a new
+ * name source never changes which project a message or a call selects. */
+export function reportNameSpelling(project: string, locale: Locale = "en"): string {
   const key = canonicalProject(project.trim());
-  return chosenReportName(key) ?? repositoryReportName(key)
-    ?? (isLegatusProject(key) ? key : projectDisplayName(key, projectAliasSnapshot().displayNames[key]));
+  const set = effectiveReportTelegram(key)?.name?.trim();
+  if (set && !isOpaqueProjectKey(set)) return set;
+  const repository = repositoryReportName(key);
+  if (repository) return repository;
+  let stored: string | undefined;
+  try { stored = projectAliasSnapshot().displayNames[key]; } catch { stored = undefined; }
+  const name = projectSpelling(key, stored);
+  return isOpaqueProjectKey(name) ? translate(locale, "dash.projectUnnamed") : name;
 }
 
 export function resetProjectSettingsForTests(): void {

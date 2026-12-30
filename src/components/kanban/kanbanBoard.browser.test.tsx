@@ -28394,7 +28394,7 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
     const until = new Date(Math.min(dayStart + 86_400_000 - 1_000, now + 2 * 3_600_000)).toISOString();
     const updatedAt = new Date(Math.max(dayStart, now - 45 * 60_000)).toISOString();
     const notice = seatTickSettingsCardText({
-      project: "atlas", detail: "wakes for this project are set to one every 30 minute(s)", reason: "a release afternoon, so the seat is woken on a schedule of its own", until,
+      project: "atlas", nameOf: () => "Atlas", detail: "wakes for this project are set to one every 30 minute(s)", reason: "a release afternoon, so the seat is woken on a schedule of its own", until,
       setBy: { kind: "gateway", conversationId: null, project: null }, updatedAt, schedule: { enabled: true, wakeIntervalMinutes: 30 }, locale, timeZone: "UTC",
     });
     return { notice, failed: maintenanceCardText(locale, failed, "UTC"), live: maintenanceCardText(locale, live, "UTC") };
@@ -42176,7 +42176,7 @@ describe("idle seat interval eligibility", () => {
     const readings: unknown[] = [];
     try {
       for (const lang of ["en", "uk"] as const) for (const width of [1440, 390]) {
-        const notice = seatTickSettingsCardText({ project: "atlas", detail: "wakes every five minutes",
+        const notice = seatTickSettingsCardText({ project: "atlas", nameOf: () => "Atlas", detail: "wakes every five minutes",
           reason: "check open work", until: null, updatedAt: "2026-10-09T00:00:00Z", setBy: null,
           schedule: { enabled: true, wakeIntervalMinutes: 5 }, locale: lang, timeZone: "UTC" });
         const texts = { notice, failed: "Maintenance finished", live: "Maintenance running" };
@@ -49507,6 +49507,44 @@ describe("a project row's menu in the rail, variant 2", () => {
       expect(failures).toEqual([]);
     } finally { await browser.close(); server.stop(); }
   }, 900_000);
+});
+
+/* Projects whose keys are hashes, in every list of the Workspaces pages: each row reads its name, two unnamed ones
+   stay apart, and no key is drawn. Frames go to `$LLV_EVIDENCE_DIR/project-names` (`.artifacts` without it). */
+describe("project names in the workspace lists", () => {
+  browserTest("a hash-keyed project reads its name on the page, in the tab and in the checklist", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "project-names");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(path.join(out, "bundle-root"));
+    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
+    const readings: unknown[] = [];
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [1440, 390]) {
+        const unnamed = translate(lang, "dash.projectUnnamed");
+        for (const [state, query, rows, expected] of [
+          ["page", "workspaces-page&page=client", "[data-workspace-project] span.truncate", ["Harbor Board", unnamed]],
+          ["tab", "workspaces-team", "[data-workspace-unassigned]", [`${unnamed} (2)`]],
+          ["checklist", "workspaces-team&create=1", "[data-workspace-check-name]", ["Harbor Board", unnamed, `${unnamed} (2)`]],
+        ] as const) {
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=${query}&rail=1&keyed=1`, { width, height: width === 390 ? 844 : 900 }, theme, lang, "reduce", width === 390);
+          try {
+            const last = page.locator(rows).filter({ hasText: expected.at(-1)! }).last();
+            await last.waitFor();
+            const texts = await page.locator(rows).allInnerTexts();
+            for (const name of expected) expect(texts.some((text) => text.split("\n").some((line) => line.trim() === name)), `${lang} ${width} ${state}: ${name} in ${JSON.stringify(texts)}`).toBe(true);
+            expect(await page.evaluate(() => document.body.innerText)).not.toMatch(/(?:repo|dir)-[0-9a-f]{8}|legatus:/);
+            if (state === "tab") await page.getByText(expected[0], { exact: true }).last().scrollIntoViewIfNeeded();
+            else await last.scrollIntoViewIfNeeded();
+            const file = `${lang}-${theme}-${width}-${state}.png`;
+            await page.screenshot({ path: path.join(out, file) });
+            readings.push({ lang, theme, width, state, file, texts });
+            expect(pageErrors).toEqual([]);
+          } finally { await context.close(); }
+        }
+      }
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", readings }, null, 2));
+    } finally { await browser.close(); server.stop(); }
+  }, 300_000);
 });
 
 // Slice (b): reach placement, role changes and scoped invitations through Team's controls.

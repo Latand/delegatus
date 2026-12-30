@@ -633,7 +633,7 @@ no-store` from `teamJson`. None of them is added to the gate's sign-in list
 
 | Route | Who | Body / query | Answer |
 |---|---|---|---|
-| `GET /api/team/workspaces` (`workspaces/route.ts`) | solo: anyone; team: `requireMember` | `?catalog=1` adds `catalog` | `WorkspacesView`; `reader` is the caller, whom the browser compares a saved board with, and `canManage` is true for the owner |
+| `GET /api/team/workspaces` (`workspaces/route.ts`) | solo: anyone; team: `requireMember` | `?catalog=1` adds `catalog`, named in `locale` (`en`, `uk`) | `WorkspacesView`; `reader` is the caller, whom the browser compares a saved board with, and `canManage` is true for the owner |
 | `POST /api/team/workspaces` | `requireOwner` | `{ id, name, color?, projects?: string[] }` | `201 { workspace }`. A replay with the same `id` and the same name answers `200` with the stored row, so a lost answer retried with its key does not create a second workspace (rule 15). The same `id` with another name is `409 id_taken` |
 | `PATCH /api/team/workspaces/[id]` (`workspaces/[id]/route.ts`) | `requireOwner` | `{ name?, color? }` | `{ workspace }` |
 | `DELETE /api/team/workspaces/[id]` | `requireOwner` | none | `{ ok: true, deleted: boolean }`; `409 workspace_not_empty`; deleting an id that is already gone answers `deleted: false` |
@@ -652,9 +652,12 @@ own writes. Nothing polls it. It is one pass over
 `conversationCatalogSnapshot()` (`src/lib/scanner/conversationCatalog.ts:80`,
 held on `globalThis`, so it is the Viewer's single shared instance): it
 reduces entries to one row per canonical key, taking the newest `mtime` as
-`smt` and the label from `projectName` or `projectDisplayName`. The manual
-projects of `projectCurationSnapshot()` (`src/lib/projects/curation.ts`) are
-added after that pass. `ready` is `conversationCatalogReady()`. Before the
+`smt`. The manual projects of `projectCurationSnapshot()`
+(`src/lib/projects/curation.ts`) are added after that pass, then the placed
+projects the catalog holds no conversation of. The rows the reader may see are
+named by the one server rule (`src/lib/projects/projectName.ts`), and equal
+names are told apart by folder place or number. A new project's name is checked
+against the catalog's own spelling (`knownProjectRows`). `ready` is `conversationCatalogReady()`. Before the
 first scan the list is empty, and the UI says the projects are still loading
 (§13.5). The pull request reports the time this read takes in a scratch
 export, against a synthetic catalog of 53,299 rows (the size the candidate

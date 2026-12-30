@@ -1,7 +1,7 @@
 import { isCanonicalProjectId } from "./identity";
 import { shortId, matchesShortId } from "@/lib/shortIds";
 import path from "node:path";
-import { projectDisplayName } from "@/lib/displayNames";
+import { projectSpelling, readableProjectName } from "@/lib/displayNames";
 import { canonicalProject, projectAliasSnapshot, recordedProjectRemotes } from "./aliases";
 import { projectCurationSnapshot } from "./curation";
 import { projectNamer } from "./projectName";
@@ -164,8 +164,8 @@ export function namedProjectDirectory(sources: Sources = {}, extraKeys: readonly
     if (added.has(signature)) return;
     added.add(signature);
     const project = canonical(key);
-    // The service seat's shown name is no spelling: `legatus` in a message selects nothing.
-    const label = isLegatusProject(project) ? project : presentationName(presentation[project], projectDisplayName(project, aliases.displayNames[project] ?? (name && !["Unnamed project", "Unresolved project"].includes(name) ? name : undefined) ?? labels.get(project)), projectRoots.get(project));
+    // A spelling, never the shown name: `legatus` in a message selects nothing.
+    const label = presentationName(presentation[project], projectSpelling(project, aliases.displayNames[project] ?? (name && !["Unnamed project", "Unresolved project"].includes(name) ? name : undefined) ?? labels.get(project)), projectRoots.get(project));
     labels.set(project, label);
     identify(key, project, key); identify(shortId(key), project, key);
     index(key, project, key); index(project, project, key); index(name, project, key); index(label, project, key);
@@ -214,8 +214,8 @@ export function namedProjectDirectory(sources: Sources = {}, extraKeys: readonly
   // it cannot change which project a message selects.
   const namer = projectNamer();
   const nameOf = (project: string) => {
-    const label = labels.get(project);
-    return label && label !== project && label !== projectDisplayName(project) ? label : namer.name(project);
+    const label = isLegatusProject(project) ? null : readableProjectName(labels.get(project));
+    return label && label !== project && label !== projectSpelling(project) ? label : namer.name(project);
   };
   const suggestions = new Set([...active, ...Object.keys(aliases.displayNames).map(canonical), ...Object.values(aliases.aliases).map(canonical)]);
   // The same lookups resolveProjectName performs: exact folded names and

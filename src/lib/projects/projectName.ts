@@ -2,10 +2,12 @@ import path from "node:path";
 
 import { distinctLabels, projectTitle, readableProjectName } from "@/lib/displayNames";
 import { translate, type Locale } from "@/lib/i18n/core";
+import { shortId } from "@/lib/shortIds";
 import { retainedProjectCatalog } from "@/lib/scanner/retainedProjectCatalog";
 import { projectAliasResolver, projectAliasSnapshot, recordedProjectRemotes } from "./aliases";
 import { projectCurationSnapshot } from "./curation";
 import { repositoryDisplayName, UNRESOLVED_PROJECT_NAME } from "./identity";
+import { isLegatusProject } from "./serviceProject";
 import { presentationName, projectPresentationSnapshot } from "./presentation";
 
 /*
@@ -67,6 +69,20 @@ export function projectNamer({ scan = true }: { scan?: boolean } = {}): ProjectN
 
 export function projectLabelOf(project: string, locale: Locale): string {
   return projectNamer().label(project, locale);
+}
+
+/** How an English refusal names a project: its name, then the short key an
+ * agent can use, which stays when the name changes. A key that is its own
+ * name, and the service seat's name, stand alone. */
+export function projectReference(project: string, namer: ProjectNamer = projectNamer()): string {
+  const label = namer.label(project, "en");
+  return label === project || isLegatusProject(project) ? label : `${label} (${shortId(project)})`;
+}
+
+/** Names the projects one text mentions, two that share a name told apart. */
+export function projectNamesIn(projects: readonly (string | null | undefined)[], locale: Locale): (project: string) => string {
+  const labels = distinctProjectLabels(projects.filter((project): project is string => Boolean(project)), locale);
+  return project => labels.get(project) ?? projectLabelOf(project, locale);
 }
 
 /** Labels for one list, each at most `max` characters, no two alike. */

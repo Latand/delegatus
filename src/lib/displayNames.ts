@@ -28,16 +28,24 @@ const CONTAINER_SLUG_PREFIXES = ["-agents-tools-"];
 /** The service seat's project has one name in every language. */
 const LEGATUS_NAME = "Legatus";
 
-/**
- * Human name of a canonical project key. A known container prefix is dropped
- * to leave the repo name; any other leading-dash slug at least loses the
- * dashes. Everything already readable (plain repo names, the home project,
- * "other") passes through untouched. Never returns an empty string.
- */
+/** The name to show: the stored one when a person can read it, else the
+    readable form of the key. */
 export function projectDisplayName(project: string, displayName?: string): string {
   if (isLegatusProject(project)) return LEGATUS_NAME;
-  const name = readableProjectName(displayName);
-  if (name) return name;
+  return readableProjectName(displayName) ?? projectSpelling(project);
+}
+
+/**
+ * The text a project is matched by: the stored name exactly as stored, even a
+ * key or a placeholder, else the readable form of the key. A known container
+ * prefix is dropped to leave the repo name; any other leading-dash slug at
+ * least loses the dashes. Everything already readable (plain repo names, the
+ * home project, "other") passes through untouched. Never returns an empty
+ * string. Selection reads this one, so a change to what is shown
+ * (`projectDisplayName`) never changes which project a name selects.
+ */
+export function projectSpelling(project: string, storedName?: string): string {
+  if (storedName?.trim()) return storedName.trim();
   if (project === "project_unresolved") return "Unresolved project";
   for (const prefix of CONTAINER_SLUG_PREFIXES) {
     if (project.startsWith(prefix) && project.length > prefix.length) {

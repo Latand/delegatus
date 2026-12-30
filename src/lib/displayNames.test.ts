@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { distinctLabels, overlayPromptDisplayTitles, projectDisplayName, projectLabel, projectMatchesQuery, projectNamesakePlaces, rolePromptDisplayTitle } from "./displayNames";
+import { distinctLabels, overlayPromptDisplayTitles, projectDisplayName, projectLabel, projectMatchesQuery, projectNamesakePlaces, projectSpelling, rolePromptDisplayTitle } from "./displayNames";
 import type { FileEntry } from "./types";
 
 /* Presentation names (issue #345): every case here mirrors an identity the
@@ -20,6 +20,12 @@ describe("projectLabel", () => {
   test("the service project is Legatus whatever a source calls it", () => {
     expect(projectLabel(uk, "legatus:fixture-install", "legatus:fixture-install")).toBe("Legatus");
     expect(projectDisplayName("legatus:fixture-install")).toBe("Legatus");
+  });
+
+  test("the text a project is matched by is the stored one, whatever is shown", () => {
+    for (const stored of ["Unnamed project", other, " Harbor "]) expect(projectSpelling(key, stored)).toBe(stored.trim());
+    expect(projectSpelling("legatus:fixture-install")).toBe("legatus:fixture-install");
+    expect(projectSpelling("-agents-tools-harbor")).toBe("harbor");
   });
 
   test("a taken label is never given twice, even when a project is called what a number would make", () => {

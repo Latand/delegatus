@@ -78,7 +78,7 @@ import type { ProposalIssue } from "./githubEvidence";
 import { forgeCacheView } from "@/lib/forge/cache";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { recordedProjectRemote, projectAliasSnapshot, withProjectAliasSnapshot } from "@/lib/projects/aliases";
-import { projectLabelOf } from "@/lib/projects/projectName";
+import { projectNamesIn } from "@/lib/projects/projectName";
 import { appendSeatTickRecord, readSeatTickAlarmRecords, readSeatTickRecords, SEAT_TICK_RUN_HISTORY } from "./journalStore";
 import { SeatTickPendingJournal } from "./seatTickPendingJournal";
 import { redactBounded, redactMonitorText } from "./redact";
@@ -249,7 +249,7 @@ const CARD_TEXT_LIMIT = 5_000;
  * owed, or a stalled one. The detail already names the condition and what it
  * means, so an operator reading the board knows which hand it calls for.
  */
-function seatTickChildrenGapCardText(project: string, detail: string, ref: string, at: string): string {
+function seatTickChildrenGapCardText(projectName: string, detail: string, ref: string, at: string): string {
   return redactBounded(
     [
       "Seat tick cannot fully account for the seat's spawned children",
@@ -259,7 +259,7 @@ function seatTickChildrenGapCardText(project: string, detail: string, ref: strin
         + " a finished worker whose outcome is owed, or a stalled one, is what cannot be named while this stands.",
       "The tick keeps asking on every check and reports nothing further until every child is accounted for"
         + " — this card is raised once per outage.",
-      `Project ${projectLabelOf(project, "en")}. Observed ${at.slice(0, 16).replace("T", " ")} UTC.`,
+      `Project ${projectName}. Observed ${at.slice(0, 16).replace("T", " ")} UTC.`,
       "",
       `${MONITOR_REF_PREFIX} ${ref}`,
     ].join("\n"),
@@ -277,7 +277,7 @@ function seatTickChildrenGapCardText(project: string, detail: string, ref: strin
  * project's wakes behind it. It carries no check instant, so a check that
  * changes nothing rewrites nothing.
  */
-function seatTickWakeUnresolvedCardText(project: string, detail: string, ref: string, attempts: number, key: string): string {
+function seatTickWakeUnresolvedCardText(projectName: string, detail: string, ref: string, attempts: number, key: string): string {
   return redactBounded(
     [
       "Seat tick wake unresolved under its original key",
@@ -285,7 +285,7 @@ function seatTickWakeUnresolvedCardText(project: string, detail: string, ref: st
       /* Above the detail, so the bound on the body can never cut the line the
          next write reads its count back from. */
       `${ATTEMPTS_LINE} ${attempts}; newest key: ${key}`,
-      `Project ${projectLabelOf(project, "en")}.`,
+      `Project ${projectName}.`,
       "",
       `${detail}.`,
       "Nothing the wake carried is acknowledged: every outcome and lane event it named stays owed until a wake that lands names it.",
@@ -310,7 +310,12 @@ function absorbedAttempts(existing: BoardTask | undefined, key: string): number 
   return match[2] === redactBounded(key, CARD_TEXT_LIMIT) ? count : count + 1;
 }
 
-function cardText(project: string, card: SeatTickCard, at: string, existing?: BoardTask): string {
+/** The names a card prints: the shared rule's. `keyed` answers the key, as
+    cards written before a card carried its fact did, to recognise one. */
+type CardNames = (projects: readonly (string | null | undefined)[], locale: "en" | "uk") => (project: string) => string;
+const keyed: CardNames = () => project => project;
+
+function cardText(project: string, card: SeatTickCard, at: string, existing?: BoardTask, names: CardNames = projectNamesIn): string {
   if (card.kind === "check-errors") {
     const marker = redactMonitorText(`${MONITOR_REF_PREFIX} ${card.ref}`);
     return `${redactBounded([
@@ -319,6 +324,7 @@ function cardText(project: string, card: SeatTickCard, at: string, existing?: Bo
       "This snapshot stays unchanged during this episode. Current failures are in the seat tick journal and diagnostics. The next check retries; recovery closes this card.",
     ].join("\n"), CARD_TEXT_LIMIT - marker.length - 2)}\n\n${marker}`;
   }
+  const named = () => names([project], "en")(project);
   if (card.kind === "auto-rotation" || card.kind === "host-recovery") return redactBounded(card.detail, CARD_TEXT_LIMIT);
   if (card.kind === "auth-failed" || card.kind === "disk-pressure" || card.kind === "memory-pressure") return redactBounded(`${card.detail}\n\n${MONITOR_REF_PREFIX} ${card.ref}`, CARD_TEXT_LIMIT);
   if (card.kind === "no-seat") return orchestratorAlertCardText(card.detail, at);
@@ -326,33 +332,35 @@ function cardText(project: string, card: SeatTickCard, at: string, existing?: Bo
     "Orchestrator seat cannot use its Viewer MCP",
     "",
     `${card.detail}. A proven dead host is recovered through ordinary delivery. Wakes to a live host with broken MCP remain withheld.`,
-    `Project ${projectLabelOf(project, "en")}.`,
+    `Project ${named()}.`,
     "",
     `${MONITOR_REF_PREFIX} ${card.ref}`,
   ].join("\n"), CARD_TEXT_LIMIT);
   if (card.kind === "source-unreadable") {
     return card.ref === seatTickSourceGapRef("children")
-      ? seatTickChildrenGapCardText(project, card.detail, card.ref, at)
-      : seatTickSourceGapCardText(project, card.detail, card.ref, at);
+      ? seatTickChildrenGapCardText(named(), card.detail, card.ref, at)
+      : seatTickSourceGapCardText(named(), card.detail, card.ref, at);
   }
   if (card.kind === "wake-unresolved") {
     const key = card.attempt ?? card.instance ?? "";
-    return seatTickWakeUnresolvedCardText(project, card.detail, card.ref, absorbedAttempts(existing, key), key);
+    return seatTickWakeUnresolvedCardText(named(), card.detail, card.ref, absorbedAttempts(existing, key), key);
   }
   if (card.kind === "tick-settings") {
+    const locale = operatorLocale() ?? "uk";
     return seatTickSettingsCardText({
       project,
+      nameOf: names([project, card.settings?.setBy?.project], locale),
       detail: card.detail,
       reason: card.settings?.reason ?? null,
       until: card.settings?.until ?? null,
       setBy: card.settings?.setBy ?? null,
       updatedAt: card.settings?.updatedAt ?? null,
       schedule: { enabled: card.settings?.enabled ?? true, wakeIntervalMinutes: Math.round((card.settings?.wakeIntervalMs ?? SEAT_TICK_WAKE_INTERVAL_MS) / 60_000) },
-      locale: operatorLocale() ?? "uk",
+      locale,
       timeZone: operatorTimeZone() ?? undefined,
     });
   }
-  return seatTickRetryGuardCardText(project, card.detail, card.ref, at);
+  return seatTickRetryGuardCardText(named(), card.detail, card.ref, at);
 }
 
 /** Durable fact identity alongside any agent-facing record. Rotation and
@@ -430,12 +438,12 @@ function completedSeatTickCard(tasks: readonly BoardTask[], project: string, car
       // distinguish revisions. Its rendered card is the only surviving
       // evidence of which settings were dismissed.
       if (card.kind === "tick-settings" && !legacyIdentity) {
-        return task.text === cardText(project, card, at);
+        return task.text === cardText(project, card, at, undefined, keyed);
       }
       return true;
     }
     // Some older card kinds kept their identity in the rendered body.
-    if (card.kind === "tick-settings") return task.text === cardText(project, card, at);
+    if (card.kind === "tick-settings") return task.text === cardText(project, card, at, undefined, keyed);
     if (card.kind === "wake-unresolved") return task.text.split("\n").some(line =>
       line.match(/^Attempts on this card: \d+; newest key: (.*)$/)?.[1] === redactBounded(card.attempt ?? card.instance ?? "", CARD_TEXT_LIMIT));
     if (card.kind === "source-unreadable" && card.instance) return task.text.includes(`since ${card.instance.slice(0, 16).replace("T", " ")} UTC`);
