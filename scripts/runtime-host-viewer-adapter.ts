@@ -189,7 +189,7 @@ function removeDurableFile(filename: string): void {
 let reportedAdapterPhase: string | null = null;
 let adapterAction = "unknown";
 let adapterActionStarted = 0;
-let rollbackStopReceipt: string | undefined;
+let deploymentCandidate: string | undefined;
 
 function reportAdapterPhase(action: string, phase: string): void {
   if (!adapterPhaseFile) return;
@@ -329,8 +329,13 @@ function handoffFile(container: string): string {
   return path.join(deploymentDir, "artifact-evidence", `${artifactKey(container)}.handoff.json`);
 }
 
-function rollbackStopFile(container: string): string {
-  return path.join(deploymentDir, "artifact-evidence", `${artifactKey(container)}.rollback-stop.json`);
+function stopFile(candidate: string, slot: "promote" | "rollback"): string {
+  return path.join(deploymentDir, "artifact-evidence", `${artifactKey(candidate)}.${slot}-stop.json`);
+}
+
+function removeStopReceipts(container: string): void {
+  fs.rmSync(stopFile(container, "promote"), { force: true });
+  fs.rmSync(stopFile(container, "rollback"), { force: true });
 }
 
 function candidateRehearsalDirectory(container: string): string {
@@ -571,10 +576,10 @@ interface RollbackIncumbent {
   status: "created" | "exited" | "restarting" | "running";
 }
 
-async function inspectRollbackIncumbent(previous: ViewerReleaseIdentity): Promise<RollbackIncumbent | null> {
+async function inspectRollbackIncumbent(previous: ViewerReleaseIdentity, timeoutMs = PROBE_TIMEOUT_MS): Promise<RollbackIncumbent | null> {
   const result = await commandResult(["docker", "container", "inspect", "--format",
     '{"id":{{json .Id}},"image":{{json .Config.Image}},"revision":{{json (index .Config.Labels "dev.live-log-viewer.revision")}},"managed":{{json (index .Config.Labels "dev.live-log-viewer.managed")}},"status":{{json .State.Status}},"startedAt":{{json .State.StartedAt}}}',
-    previous.container], { timeoutMs: PROBE_TIMEOUT_MS });
+    previous.container], { timeoutMs });
   if (result.code !== 0 && /No such (?:container|object)/.test(result.stderr)) return null;
   try {
     if (result.code !== 0) throw new Error("container inspection failed");
@@ -639,12 +644,21 @@ async function startRollbackIncumbent(previous: ViewerReleaseIdentity, assertRes
 }
 
 async function retireRelease(candidate: ViewerReleaseIdentity): Promise<void> {
-  if (await containerExists(candidate.container)) await command(["docker", "container", "rm", "-f", candidate.container]);
+  const stop = readManagedStop(stopFile(candidate.container, "rollback"));
+  if (stop) {
+    const container = await inspectRollbackIncumbent(candidate);
+    if (container) {
+      assertStoppedContainer(container, stop.id);
+      await command(["docker", "container", "rm", stop.id], { timeoutMs: PROBE_TIMEOUT_MS });
+    }
+  } else if (await containerExists(candidate.container)) {
+    await command(["docker", "container", "rm", "-f", candidate.container]);
+  }
   try { await command(["docker", "image", "rm", candidate.image]); } catch { /* another retained release may use this image */ }
   await removeCandidateGateImage(candidate.image);
   fs.rmSync(artifactFile(candidate.container), { force: true });
   fs.rmSync(handoffFile(candidate.container), { force: true });
-  fs.rmSync(rollbackStopFile(candidate.container), { force: true });
+  removeStopReceipts(candidate.container);
   fs.rmSync(candidateRehearsalDirectory(candidate.container), { recursive: true, force: true });
   fs.rmSync(composeConfigFile(candidate.container), { force: true });
   if (candidate.mcpRuntime) mcpRuntimeStore.retire(candidate.mcpRuntime);
@@ -661,7 +675,7 @@ async function retainOnly(releases: ViewerReleaseIdentity[]): Promise<void> {
     fs.rmSync(composeConfigFile(container), { force: true });
     fs.rmSync(artifactFile(container), { force: true });
     fs.rmSync(handoffFile(container), { force: true });
-    fs.rmSync(rollbackStopFile(container), { force: true });
+    removeStopReceipts(container);
     fs.rmSync(candidateRehearsalDirectory(container), { recursive: true, force: true });
     if (image && !retainedImages.has(image)) {
       try { await command(["docker", "image", "rm", image]); } catch { /* another container may use this image */ }
@@ -674,7 +688,9 @@ async function retainOnly(releases: ViewerReleaseIdentity[]): Promise<void> {
     if (rollback.hotStateBackend === HOT_STATE_BACKEND) {
       // A fenced retirement can already have stopped this rollback slot.
       const incumbent = await inspectRollbackIncumbent(rollback);
-      if (incumbent?.status === "running" || incumbent?.status === "restarting") {
+      const stop = rollback === releases[1] ? readManagedStop(stopFile(releases[0]!.container, "promote")) : null;
+      if (stop) assertStoppedContainer(incumbent, stop.id);
+      else if (incumbent?.status === "running" || incumbent?.status === "restarting") {
         await command(["docker", "container", "stop", "--time", "10", incumbent.id]);
       }
     } else if (await containerExists(rollback.container)) {
@@ -1755,21 +1771,24 @@ async function preflightCandidateRollback(): Promise<ViewerReleaseIdentity> {
   return previous;
 }
 
-// The coordinator can retry rollback in a new adapter process. The candidate
-// has a unique container name per deployment, retained across those retries.
-// Only the first attempt can issue a stop. Recovery can observe that same ID.
-function claimRollbackStop(file: string, id: string): boolean {
+// Each deployment has a unique candidate name. Promotion and rollback can
+// recover in fresh adapter processes, each with its own outgoing container.
+function readManagedStop(file: string): { id: string; refused: boolean } | null {
   let saved: string;
   try { saved = fs.readFileSync(file, "utf8"); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    writeDurableJson(file, { id, refused: false });
-    return true;
+    return null;
   }
   const prior = JSON.parse(saved);
-  if (prior?.id !== id || typeof prior.refused !== "boolean") throw new Error("rollback stop identity changed");
-  if (prior.refused) throw new Error("the managed Viewer stop was already refused for this rollback");
-  return false;
+  if (typeof prior?.id !== "string" || !/^[a-f0-9]{64}$/.test(prior.id) || typeof prior.refused !== "boolean") {
+    throw new Error("managed Viewer stop receipt is invalid");
+  }
+  return prior;
+}
+
+function assertStoppedContainer(container: RollbackIncumbent | null, id: string): void {
+  if (container?.id !== id || container.status !== "exited") throw new Error("managed Viewer stop has no matching exited container");
 }
 
 export async function stopManagedViewer(
@@ -1778,26 +1797,52 @@ export async function stopManagedViewer(
   run = commandResult,
   receipt?: string,
 ): Promise<void> {
-  const dispatch = !receipt || withFileTransactionAttempt(receipt, "rollback stop admission is busy",
-    () => claimRollbackStop(receipt, id));
-  if (dispatch) {
+  const budget = () => withinFence(20_000, "managed Viewer stop");
+  const timeoutMs = !receipt ? budget() : withFileTransactionAttempt(path.join(path.dirname(receipt), "managed-stop"), "managed Viewer stop admission is busy", () => {
+    const prior = readManagedStop(receipt);
+    if (prior) {
+      if (prior.id !== id) throw new Error("managed Viewer stop identity changed");
+      if (prior.refused) throw new Error("the managed Viewer stop was already refused");
+      return null;
+    }
+    budget();
+    writeJsonDurably(receipt, { id, refused: false });
+    // Recheck authority after fsync. A refusal here proves no command ran.
+    try { return budget(); }
+    catch (error) { removeDurableFile(receipt); throw error; }
+  });
+  if (timeoutMs !== null) {
     // Native preservation holds the Viewer with SIGSTOP. Docker can spend
     // all five seconds on TERM and several more reaping the container shim.
-    const stop = await run(["docker", "container", "stop", "--time", "5", id],
-      { timeoutMs: withinFence(20_000, "managed Viewer stop") });
+    const stop = await run(["docker", "container", "stop", "--time", "5", id], { timeoutMs });
     if (!stop.timedOut) {
       if (stop.code === 0) return;
-      if (receipt) writeDurableJson(receipt, { id, refused: true });
+      if (receipt) writeJsonDurably(receipt, { id, refused: true });
       throw new Error((stop.stderr || "docker container stop failed").slice(0, 1000));
     }
   }
-  // A CLI timeout or interrupted attempt leaves the Docker request uncertain.
-  // retireFencedManagedViewer still checks the fence, container and owner.
+  await waitForManagedStop(id, withinFence, run);
+}
+
+// A CLI timeout or interrupted attempt leaves the Docker request uncertain.
+// The caller still checks the fence, container and owner after this read.
+async function waitForManagedStop(
+  id: string, withinFence: (ceilingMs: number, step: string) => number, run = commandResult,
+): Promise<void> {
   reportAdapterPhase(adapterAction, "waiting for Docker to confirm the managed Viewer stop");
   const wait = await run(["docker", "container", "wait", id],
     { timeoutMs: withinFence(10_000, "managed Viewer stop confirmation") });
   if (wait.timedOut) throw new Error("timed out waiting for Docker to confirm the managed Viewer stop");
   if (wait.code !== 0) throw new Error((wait.stderr || "docker container wait failed").slice(0, 1000));
+}
+
+function managedStopPath(source: ViewerReleaseIdentity): string | undefined {
+  if (deploymentCandidate) return stopFile(deploymentCandidate, deploymentCandidate === source.container ? "rollback" : "promote");
+}
+
+function priorManagedStop(source: ViewerReleaseIdentity) {
+  const file = managedStopPath(source);
+  return file ? readManagedStop(file) : null;
 }
 
 async function retireProvisioningSource(
@@ -1813,16 +1858,33 @@ async function retireProvisioningSource(
       && current?.mode === "fencing" && current.epoch === request.epoch && current.releaseRevision === source.revision
       && JSON.stringify(current.activationOwner) === JSON.stringify(owner);
   };
+  const stopWithinFence = (limit: number, step: string) => {
+    if (!fenceStands()) throw new Error("managed Viewer stop lost its retirement fence");
+    return withinFence(limit, step);
+  };
+  const prior = priorManagedStop(source);
+  if (prior) {
+    // A dead owner alone cannot settle an interrupted Docker request. The
+    // name must still resolve to the original container after Docker settles.
+    const inspect = () => inspectRollbackIncumbent(source, stopWithinFence(PROBE_TIMEOUT_MS, "managed Viewer recovery"));
+    let container = await inspect();
+    if (container?.id !== prior.id) throw new Error("managed Viewer stop identity changed");
+    if (container.status !== "exited") {
+      if (prior.refused) throw new Error("the managed Viewer stop was already refused");
+      await waitForManagedStop(prior.id, stopWithinFence);
+      container = await inspect();
+    }
+    assertStoppedContainer(container, prior.id);
+    if (!fenceStands() || processIdentityStatus(owner) !== "dead") throw new Error("the fenced provisioning controller has no verified exit");
+    return;
+  }
   await retireFencedManagedViewer(source, owner, {
     inspect: async container => {
       const result = await command(["docker", "container", "inspect", "--format",
         '{"id":{{json .Id}},"image":{{json .Config.Image}},"revision":{{json (index .Config.Labels "dev.live-log-viewer.revision")}},"managed":{{json (index .Config.Labels "dev.live-log-viewer.managed")}},"running":{{json .State.Running}}}', container], { timeoutMs: withinFence(2_000, "container inspection") });
       return JSON.parse(result) as ManagedContainerIdentity;
     },
-    stop: id => stopManagedViewer(id, (limit, step) => {
-      if (!fenceStands()) throw new Error("managed Viewer stop lost its retirement fence");
-      return withinFence(limit, step);
-    }, commandResult, rollbackStopReceipt),
+    stop: id => stopManagedViewer(id, stopWithinFence, commandResult, managedStopPath(source)),
     preserveNativeProcesses: async (owner, id) => {
       await command(["docker", "exec", "--user", "0", id, ...managedNativePreservationArgs(owner)], { timeoutMs: withinFence(5_000, "native process preservation") });
     },
@@ -1852,11 +1914,12 @@ async function retireProvisioningSource(
 /** An older Viewer can checkpoint SQLite while its inline controller is
  * awaiting an install. Its activation owner must exit under the same fence. */
 async function requireProvisioningQuiescence(source: ViewerReleaseIdentity, fence: HotStateAuthority): Promise<void> {
-  if (fence.checkpoint?.provisioningStopped === true) return;
-  // Provisioning starts only after activation records this process's identity.
-  // An adapter checkpoint can also cover a release fenced before activation.
-  if (!fence.activationOwner && !fence.activationReadyAt) return;
-  if (fence.activationOwner && processIdentityStatus(fence.activationOwner) === "dead") return;
+  if (!priorManagedStop(source)) {
+    if (fence.checkpoint?.provisioningStopped === true) return;
+    // Provisioning starts only after activation records this process's identity.
+    if (!fence.activationOwner && !fence.activationReadyAt) return;
+    if (fence.activationOwner && processIdentityStatus(fence.activationOwner) === "dead") return;
+  }
   const deadline = checkpointFenceDeadline();
   await retireProvisioningSource(source, fence, (ceilingMs, step) => {
     const remaining = Math.floor(deadline - performance.now());
@@ -1884,7 +1947,10 @@ async function checkpointHotStateFence(
     if (remaining <= 0) throw new Error(`hot-state fence deadline exhausted during ${step}`);
     return Math.min(ceilingMs, remaining);
   };
-  if (request.activationOwner) {
+  if (candidate && priorManagedStop(candidate)) {
+    await retireProvisioningSource(candidate, request, withinFence);
+    retired?.();
+  } else if (request.activationOwner) {
     const started = performance.now();
     for (;;) {
       const current = readFence();
@@ -2323,6 +2389,7 @@ async function main(): Promise<unknown> {
   const witness = adapterMarkerWitness(input.markerWitness);
   if (action === "promote") {
     const candidate = release(input.candidate);
+    deploymentCandidate = candidate.container;
     if (candidate.mcpRuntime?.source !== "managed") throw new Error("candidate MCP runtime identity is missing");
     return promoteTarget(candidate, (phase) => reportAdapterPhase(action, phase), witness);
   }
@@ -2399,7 +2466,7 @@ async function main(): Promise<unknown> {
     const previous = release(input.previous);
     const previousMcpRuntime = mcpRuntime(input.previousMcpRuntime);
     const candidate = release(input.candidate);
-    rollbackStopReceipt = rollbackStopFile(candidate.container);
+    deploymentCandidate = candidate.container;
     const currentTarget = readCurrentRelease();
     if (!currentTarget || (!targetMatches(currentTarget, candidate) && !targetMatches(currentTarget, previous))) {
       throw new Error("rollback target belongs to a different release");

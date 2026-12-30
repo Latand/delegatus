@@ -923,7 +923,7 @@ test("bounded promoted verification retains the real 503 startup phase and categ
 });
 
 async function runAction(options: {
-  action: "start-candidate" | "promote" | "retain-only" | "rollback" | "complete-host-handoff" | "reconcile-mcp-runtime" | "verify-candidate" | "candidate-log";
+  action: "start-candidate" | "promote" | "retain-only" | "retire" | "rollback" | "complete-host-handoff" | "reconcile-mcp-runtime" | "verify-candidate" | "candidate-log";
   input: unknown;
   dockerScript: string;
   snapshots?: string[];
@@ -3319,7 +3319,100 @@ test.each(["refused", "uncertain", "lost-response"] as const)(
     expect(calls.every(args => args.at(-1) === id)).toBe(true);
     await expect(stopManagedViewer("e".repeat(64), ceiling => ceiling, async () => {
       throw new Error("a replacement must never reach Docker");
-    }, receipt)).rejects.toThrow("rollback stop identity changed");
+    }, receipt)).rejects.toThrow("managed Viewer stop identity changed");
+  },
+);
+
+test.each([1, 2])("a stop refused before dispatch leaves admission open for a renewed fence (check %d)", async refusal => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "stop-admission-"));
+  mirrorSandboxes.push(dir);
+  const receipt = path.join(dir, "attempt.json");
+  const id = "e".repeat(64);
+  const calls: string[] = [];
+  const run = async (argv: string[]) => {
+    calls.push(argv[2]!);
+    return { stdout: id, stderr: "", timedOut: false, code: 0 };
+  };
+  let checks = 0;
+  await expect(stopManagedViewer(id, ceiling => {
+    if (++checks === refusal) throw new Error("expired");
+    return ceiling;
+  }, run, receipt)).rejects.toThrow("expired");
+  expect(fs.existsSync(receipt)).toBe(false);
+  await stopManagedViewer(id, ceiling => ceiling, run, receipt);
+  expect(calls).toEqual(["stop"]);
+});
+
+test.each(["matched", "replaced", "restarted"] as const)(
+  "retirement cleanup checks the exact stopped candidate (%s)", async state => {
+    const id = "a".repeat(64);
+    const candidate = { ...release, hotStateBackend: HOT_STATE_BACKEND };
+    const observation = { id: state === "replaced" ? "b".repeat(64) : id, revision: candidate.revision,
+      managed: "1", image: candidate.image, startedAt: "2026-01-01T00:00:00Z", status: state === "restarted" ? "running" : "exited" };
+    const result = await runAction({
+      action: "retire", input: { release: candidate },
+      setupState: directory => {
+        const store = path.join(directory, "deployments", "artifact-evidence");
+        fs.mkdirSync(store, { recursive: true });
+        fs.writeFileSync(path.join(store, artifactKey(candidate.container) + ".rollback-stop.json"), JSON.stringify({ id, refused: false }));
+      },
+      dockerScript: `#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+if [ "$1 $2" = "container inspect" ]; then echo '${JSON.stringify(observation)}'; fi
+exit 0
+`,
+    });
+    expect(result.code).toBe(state === "matched" ? 0 : 1);
+    expect(result.dockerCalls.filter(line => line.startsWith("container rm"))).toEqual(
+      state === "matched" ? [`container rm ${id}`] : [],
+    );
+  },
+);
+
+test.each(["exited", "late", "replacement", "running"] as const)(
+  "promotion recovery reconciles a prior stop even after activation owner death (%s)", async state => {
+    const from = { ...release, hotStateBackend: HOT_STATE_BACKEND };
+    const revision = "2".repeat(40);
+    const candidate = { ...release, container: "viewer-incoming", image: "viewer:incoming", revision,
+      mcpRuntime: { source: "managed", revision, releaseId: "deploy-incoming", artifactDigest: "2".repeat(64),
+        stagedAt: "2026-01-01T00:00:00Z" } };
+    const id = "a".repeat(64);
+    const observation = { id: state === "replacement" ? "b".repeat(64) : id, revision: from.revision,
+      managed: "1", image: from.image, startedAt: "2026-01-01T00:00:00Z", status: state === "running" || state === "late" ? "running" : "exited" };
+    const result = await runAction({
+      action: "promote", input: { candidate },
+      setupState: async directory => {
+        initializeHotStateFixture(directory, from);
+        publishHotStateAuthority(directory, "sqlite", from.revision, {
+          activationOwner: { pid: 2_147_483_647, startIdentity: null, bootEpoch: null },
+        });
+        const store = path.join(directory, "deployments", "artifact-evidence");
+        fs.mkdirSync(store, { recursive: true });
+        // The first adapter loses its reply. The real promotion runs in a
+        // fresh process, with only the on-disk request to identify the stop.
+        await expect(stopManagedViewer(id, ceiling => ceiling, async argv => {
+          fs.appendFileSync(path.join(directory, "..", "docker.log"), argv.slice(1).join(" ") + "\n");
+          throw new Error("reply lost");
+        }, path.join(store, artifactKey(candidate.container) + ".promote-stop.json"))).rejects.toThrow("reply lost");
+      },
+      dockerScript: `#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+if [ "$1 $2" = "container inspect" ] && [ -f "$FAKE_DOCKER_LOG.done" ]; then
+  echo '${JSON.stringify({ ...observation, status: state === "late" ? "exited" : observation.status })}'; exit 0
+fi
+if [ "$1 $2" = "container inspect" ]; then echo '${JSON.stringify(observation)}'; exit 0; fi
+if [ "$1 $2" = "container wait" ]; then touch "$FAKE_DOCKER_LOG.done"; echo 137; exit 0; fi
+exit 1
+`,
+    });
+    const completed = state === "exited" || state === "late";
+    expect(result.code).toBe(completed ? 0 : 1);
+    expect(result.target).toEqual(completed ? candidate : from);
+    expect(result.dockerCalls.some(line => line.startsWith("container inspect"))).toBe(true);
+    expect(result.dockerCalls.filter(line => line.startsWith("container stop"))).toEqual([`container stop --time 5 ${id}`]);
+    expect(result.dockerCalls.filter(line => line.startsWith("container wait"))).toEqual(
+      state === "running" || state === "late" ? [`container wait ${id}`] : [],
+    );
   },
 );
 
