@@ -3482,6 +3482,84 @@ exit 1
   },
 );
 
+test.each(["interrupted", "replaced", "stopped"] as const)("retention revisits only an unfinished retirement of the same container (%s)", async state => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "failed-retirement-"));
+  mirrorSandboxes.push(sandbox);
+  const id = "c".repeat(64);
+  const candidate = { ...release, container: "viewer-retiring", image: "viewer:retiring", hotStateBackend: HOT_STATE_BACKEND, artifactEvidence: true };
+  const observation = { id, image: candidate.image, revision: candidate.revision, managed: "1",
+    startedAt: "2026-01-01T00:00:00Z", status: state === "stopped" ? "exited" : "running" };
+  const failed = await runAction({
+    action: "retire", sandbox, preserveSandbox: true, input: { release: candidate },
+    setupState: directory => {
+      const store = path.join(directory, "deployments", "artifact-evidence");
+      fs.mkdirSync(store, { recursive: true });
+      const key = path.join(store, artifactKey(candidate.container));
+      fs.writeFileSync(key + ".json", JSON.stringify({ containerId: id }));
+      if (state === "stopped") fs.writeFileSync(key + ".rollback-stop.json", JSON.stringify({ id, deadlineMs: Date.now(), refused: false }));
+    },
+    dockerScript: `#!/bin/sh
+if [ "$1 $2" = "container inspect" ]; then echo '${JSON.stringify(observation)}'; exit 0; fi
+echo "cannot remove container" >&2
+exit 1
+`,
+  });
+  expect(failed.code).toBe(1);
+  expect(failed.stderr).toContain("cannot remove container");
+  const actual = state === "replaced" ? "b".repeat(64) : id;
+  const sweep = () => runAction({
+    action: "retain-only", sandbox, preserveSandbox: true,
+    input: { releases: [release, { ...release, container: "viewer-backup" }] },
+    dockerScript: `#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+case "$1 $2" in
+  "container ls") echo ${candidate.container} ;;
+  "container inspect")
+    for last do :; done
+    if [ "$last" = "viewer-backup" ]; then echo "No such container" >&2; exit 1; fi
+    case "$4" in
+      "{{.Id}}") echo ${actual} ;;
+      "{{.Config.Image}}") echo ${candidate.image} ;;
+      *) echo '${JSON.stringify({ ...observation, id: actual })}' ;;
+    esac ;;
+  "container rm"|"image rm") exit 0 ;;
+  *) exit 1 ;;
+esac
+`,
+  });
+  const completed = await sweep();
+  expectAdapterSuccess(completed);
+  const expected = state === "replaced" ? [] : [`container rm ${state === "stopped" ? "" : "-f "}${id}`];
+  expect(completed.dockerCalls.filter(line => line.startsWith("container rm"))).toEqual(expected);
+  const repeated = await sweep();
+  expectAdapterSuccess(repeated);
+  expect(repeated.dockerCalls.filter(line => line.startsWith("container rm"))).toEqual(expected);
+});
+
+test("retirement cleanup clears staged artifacts after candidate creation failed", async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "unstarted-candidate-"));
+  mirrorSandboxes.push(sandbox);
+  const candidate = { ...release, hotStateBackend: HOT_STATE_BACKEND, artifactEvidence: true };
+  const artifact = path.join(sandbox, "state", "deployments", "artifact-evidence", artifactKey(candidate.container) + ".json");
+  const result = await runAction({
+    sandbox, preserveSandbox: true, action: "retire", input: { release: candidate }, snapshots: [candidate.container],
+    setupState: () => {
+      fs.mkdirSync(path.dirname(artifact), { recursive: true });
+      fs.writeFileSync(artifact, JSON.stringify({ candidateImage: "sha256:" + "f".repeat(64) }));
+    },
+    dockerScript: `#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+if [ "$1 $2" = "container inspect" ]; then echo "No such container: ${candidate.container}" >&2; exit 1; fi
+exit 0
+`,
+  });
+  expectAdapterSuccess(result);
+  expect(result.dockerCalls.some(call => call.startsWith("container rm"))).toBeFalse();
+  expect(result.dockerCalls).toContain(`image rm ${candidate.image}`);
+  expect(fs.existsSync(artifact)).toBeFalse();
+  expect(fs.existsSync(path.join(sandbox, "state", "deployments", "compose", viewerComposeSnapshotName(candidate.container)))).toBeFalse();
+});
+
 test("retirement cleanup resumes from the original ID after losing the artifact file", async () => {
   const id = "c".repeat(64);
   const candidate = { ...release, hotStateBackend: HOT_STATE_BACKEND, artifactEvidence: true };

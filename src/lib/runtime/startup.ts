@@ -15,7 +15,7 @@ import { hasOpenStartupOperation, readStartupPendingOperationSet, startupPending
 import { StructuredSendRefusedError } from "./engineHost";
 import { startupRowRetries, startupRowReason, startupRowNotice, type StartupRowReason } from "./startupRowRetries";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
-import { listenerForStartupClaim, managedListenerEligible, managedListenerHandoff, matchesManagedListener, rememberManagedClaim, type ManagedListeners } from "./managedListenerHandoff";
+import { listenerForStartupClaim, managedListenerEligible, managedListenerHandoff, matchesManagedListener, pendingListenerPublication, rememberManagedClaim, type ManagedListeners } from "./managedListenerHandoff";
 import { orphanedHostNoticeContext, unreachableOrphanedHost } from "./orphanedHost";
 import { ORPHAN_FOLLOW_UP_DELAYS_MS, surfaceOrphanedHosts, orphanedHostAlarmKeys } from "./orphanedHostAlarm";
 import { waitForStateLock } from "@/lib/state/lockWait";
@@ -4934,6 +4934,15 @@ async function adoptStructuredHostsPass(
     const schedule = scheduleOutsidePass(dependencies);
     for (const entry of retryEntries) {
       const key = sessionKeyId(entry.key);
+      // Another reconnect may still own this row after the adoption sweep.
+      // Its registration is provisional until publication commits.
+      const listener = managedListeners.get(key);
+      const current = heldEntries[key];
+      if (listener && current && !delayedRows.has(key)
+        && (pendingListenerPublication(current, listener)
+          || (current.claimOwner === null && managedListenerEligible(current, listener) && shouldAdopt(current)))) {
+        blockedRows.add(key);
+      }
       const retired = codexBootAdoptionRetired(heldEntries[key] ?? entry);
       if (blockedRows.has(key) && !retired) {
         await rowRetries.failed(key, failures.get(key) ?? "incumbent-owned", Date.now(), assertActive);

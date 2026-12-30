@@ -86,9 +86,16 @@ export function managedListenerHandoff(directory: string, snapshot: RegistryFile
     // A replacement Viewer can see a later writer epoch even before
     // publication. Only this activation's recorded socket can carry it.
     if (entry.claimEpoch !== epoch && !recordedListenerClaim(entry, activation, epoch)) continue;
+    const listener = { endpoint: host.endpoint, process: host.process, epoch: entry.claimEpoch, activation, fenceClaim: epoch, predecessor: entry.claimOwner };
+    // A local addressed reconnect can already hold the operation lock.
+    // Remember its obligation in case it releases before publication. Only
+    // the normal operation lock and atomic writer claim can grant custody.
+    if (awaitingPublication(entry, listener)) {
+      listeners.set(key, { ...listener, predecessor: null });
+      continue;
+    }
     // Forced retirement can leave the exact former writer in the row.
     if (entry.claimOwner !== null && !deadWriter(entry.claimOwner)) continue;
-    const listener = { endpoint: host.endpoint, process: host.process, epoch: entry.claimEpoch, activation, fenceClaim: epoch, predecessor: entry.claimOwner };
     if (matchesManagedListener(entry, listener)) listeners.set(key, listener);
   }
   // Retry an unavailable journal only when a socket needs an admission
@@ -108,6 +115,10 @@ function awaitingPublication(entry: AgentRegistryEntry, listener: Listener): boo
     && recordedListenerClaim(entry, listener.activation, listener.fenceClaim)
     && host?.writerClaimEpoch === listener.epoch && host.endpoint === listener.endpoint && !!host.process
     && sameRecordedProcessIdentity(host.process, listener.process) && verifiedCodexSocketOwner(listener);
+}
+
+export function pendingListenerPublication(entry: AgentRegistryEntry, listener: Listener): boolean {
+  return entry.claimEpoch >= listener.epoch && awaitingPublication(entry, { ...listener, epoch: entry.claimEpoch });
 }
 
 /** The adoption filter runs on both sides of claiming the same native

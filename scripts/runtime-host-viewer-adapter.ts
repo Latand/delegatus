@@ -583,7 +583,7 @@ interface RollbackIncumbent {
   status: "created" | "exited" | "restarting" | "running";
 }
 
-async function inspectRollbackIncumbent(previous: ViewerReleaseIdentity, timeoutMs = PROBE_TIMEOUT_MS): Promise<RollbackIncumbent | null> {
+async function inspectRollbackIncumbent(previous: Pick<ViewerReleaseIdentity, "container" | "image" | "revision">, timeoutMs = PROBE_TIMEOUT_MS): Promise<RollbackIncumbent | null> {
   const result = await commandResult(["docker", "container", "inspect", "--format",
     '{"id":{{json .Id}},"image":{{json .Config.Image}},"revision":{{json (index .Config.Labels "dev.live-log-viewer.revision")}},"managed":{{json (index .Config.Labels "dev.live-log-viewer.managed")}},"status":{{json .State.Status}},"startedAt":{{json .State.StartedAt}}}',
     previous.container], { timeoutMs });
@@ -673,23 +673,26 @@ async function startRollbackIncumbent(previous: ViewerReleaseIdentity, assertRes
     { timeoutMs: restart ? 12_000 : PROBE_TIMEOUT_MS });
 }
 
-function readRetirement(candidate: ViewerReleaseIdentity): { id: string | null; retired: boolean } | null {
+function readRetirement(container: string): { id: string | null; image: string; revision: string; retired: boolean } | null {
   let raw: string;
-  try { raw = fs.readFileSync(retirementFile(candidate.container), "utf8"); }
+  try { raw = fs.readFileSync(retirementFile(container), "utf8"); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   }
   const saved = JSON.parse(raw);
-  if (saved?.image !== candidate.image || saved.revision !== candidate.revision || typeof saved.retired !== "boolean"
+  if (typeof saved?.image !== "string" || !saved.image || typeof saved.revision !== "string" || !saved.revision || typeof saved.retired !== "boolean"
     || (saved.id !== null && (typeof saved.id !== "string" || !/^[a-f0-9]{64}$/.test(saved.id)))) {
     throw new Error("candidate retirement identity is invalid");
   }
   return saved;
 }
 
-async function retireRelease(candidate: ViewerReleaseIdentity): Promise<void> {
-  const prior = readRetirement(candidate);
+async function retireRelease(candidate: Omit<ViewerReleaseIdentity, "endpoint">, retainedImages?: ReadonlySet<string>): Promise<void> {
+  const prior = readRetirement(candidate.container);
+  if (prior && (prior.image !== candidate.image || prior.revision !== candidate.revision)) {
+    throw new Error("candidate retirement belongs to another release");
+  }
   if (prior?.retired) return;
   const stop = readManagedStop(stopFile(candidate.container, "rollback"));
   // Cooperative rollback has no forced stop. Use the container ID bound
@@ -699,8 +702,10 @@ async function retireRelease(candidate: ViewerReleaseIdentity): Promise<void> {
   const container = prior?.id === null ? null : await inspectRollbackIncumbent(
     prior?.id ? { ...candidate, container: prior.id } : candidate,
   );
-  const id = prior ? prior.id : candidate.artifactEvidence ? artifact?.containerId : stop?.id ?? container?.id ?? null;
-  if ((!prior && candidate.artifactEvidence && !id) || (id !== null && (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id)))
+  // A build can fail before creating any container. An absent ID permits
+  // artifact cleanup only after Docker has confirmed the name is absent.
+  const id = prior ? prior.id : candidate.artifactEvidence ? artifact?.containerId ?? null : stop?.id ?? container?.id ?? null;
+  if ((id !== null && (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id)))
     || (stop && id !== stop.id) || (container && container.id !== id)) {
     throw new Error("candidate retirement does not match its original container");
   }
@@ -711,8 +716,10 @@ async function retireRelease(candidate: ViewerReleaseIdentity): Promise<void> {
   if (container) {
     await command(["docker", "container", "rm", ...(stop ? [] : ["-f"]), container.id], { timeoutMs: PROBE_TIMEOUT_MS });
   }
-  try { await command(["docker", "image", "rm", candidate.image]); } catch { /* another retained release may use this image */ }
-  await removeCandidateGateImage(candidate.image);
+  if (!retainedImages?.has(candidate.image)) {
+    try { await command(["docker", "image", "rm", candidate.image]); } catch { /* another retained release may use this image */ }
+    await removeCandidateGateImage(candidate.image);
+  }
   fs.rmSync(artifactFile(candidate.container), { force: true });
   fs.rmSync(handoffFile(candidate.container), { force: true });
   fs.rmSync(stopFile(candidate.container, "promote"), { force: true });
@@ -731,9 +738,16 @@ async function retainOnly(releases: ViewerReleaseIdentity[]): Promise<void> {
   const containers = output.split("\n").map((item) => item.trim()).filter(Boolean);
   const retainedImages = new Set(releases.map((item) => item.image));
   for (const container of obsoleteManagedViewerContainers(containers, releases.map((item) => item.container))) {
-    // A reused candidate name belongs to a different container. Never
-    // force-remove it during a later sweep of retired deployments.
-    if (fs.statSync(retirementFile(container), { throwIfNoEntry: false })) continue;
+    // A health refusal may have reached its terminal write even though
+    // Docker removal failed. Only resume cleanup for the original ID.
+    const retirement = readRetirement(container);
+    if (retirement) {
+      if (!retirement.retired && retirement.id
+        && (await command(["docker", "container", "inspect", "--format", "{{.Id}}", container])) === retirement.id) {
+        await retireRelease({ container, image: retirement.image, revision: retirement.revision }, retainedImages);
+      }
+      continue;
+    }
     const stop = readManagedStop(stopFile(container, "rollback"));
     if (stop && (await command(["docker", "container", "inspect", "--format", "{{.Id}}", container])) !== stop.id) continue;
     const image = await command(["docker", "container", "inspect", "--format", "{{.Config.Image}}", container]);
