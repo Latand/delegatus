@@ -6,6 +6,7 @@ import { checkExecutionSettings } from "./cloud-check-settings";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { procBackend } from "../src/lib/proc";
+import { SUPPORTED_CODEX_VERSIONS } from "../src/lib/accounts/codexVersions";
 import { captureProcessIdentity, processIdentityMayOwn, processIdentityMayRun, type ProcessIdentity } from "../src/lib/processIdentity";
 import { closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -618,6 +619,12 @@ export function dgRunRoute(step: string, command: readonly string[], stepEnv: Re
   delete env.LLV_GATE_PLAN_HANDOFF;
   // The machine gives the command its own private directories.
   const forwarded = [...FORWARDED, ...(step === "Viewer build" ? BUILD_FORWARDED : [])].flatMap(name => stepEnv[name] ? [`${name}=${stepEnv[name]}`] : []);
+  // The ordinary comparator also selects the native injection tests when
+  // their host changes. Give both sides the same pinned binary in the job.
+  const nativeFixture = (step === "touched tests" || step === "Linux tests")
+    && command.some(arg => /^(?:\.\/)?src\/lib\/runtime\/codexAppServerHost\.inject(?:Cli|Responses)\.test\.ts$/.test(arg));
+  const codex = needs.codex ?? (nativeFixture ? SUPPORTED_CODEX_VERSIONS[0] : undefined);
+  if (nativeFixture) forwarded.push(`LLV_CODEX_BINARY=${REMOTE_CODEX}`);
   const toolRoot = route.root && path.resolve(route.root) !== TOOL_ROOT ? TOOL_ROOT : undefined;
   const sent = command.map(arg => toolRoot && arg.startsWith(`${toolRoot}${path.sep}`) && route.root && existsSync(path.join(route.root, path.relative(toolRoot, arg)))
     ? path.relative(toolRoot, arg) : arg);
@@ -631,7 +638,7 @@ export function dgRunRoute(step: string, command: readonly string[], stepEnv: Re
     ...(light ? ["--light"] : []),
     // Only a command that names the base gets it rebuilt there.
     ...(route.base && final.some(arg => arg.includes(route.base!)) ? ["--base", route.base] : []),
-    ...(needs.bun ? ["--bun", needs.bun] : []), ...(needs.codex ? ["--codex", needs.codex] : []),
+    ...(needs.bun ? ["--bun", needs.bun] : []), ...(codex ? ["--codex", codex] : []),
     ...(needs.build ? ["--build", `${needs.build.mode}:${needs.build.token}`] : []),
     // The step's own deadline bounds dg-run's queue and execution budgets.
     ...(route.deadline !== undefined && Number.isFinite(route.deadline) ? ["--deadline", String(Math.floor(route.deadline)), "--reserve", String(EXECUTION_RESERVE_MS[step] ?? (native ? NATIVE_RESERVE_MS : 0))] : []),
