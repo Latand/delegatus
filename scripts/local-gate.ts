@@ -607,6 +607,13 @@ export function dgRunProject(prefix: string, branch: string, step: string): stri
  * receives only the checkout. */
 const TOOL_ROOT = path.resolve(import.meta.dir, "..");
 
+/** The hosted PR comparator and the remote gate both run these engine
+ * fixtures with their ordinary file selections. Resolve the same version. */
+export function injectionTestPin(files: readonly string[]): string | undefined {
+  const selected = files.some(file => /^(?:\.\/)?src\/lib\/runtime\/codexAppServerHost\.inject(?:Cli|Responses)\.test\.ts$/.test(file));
+  return selected ? SUPPORTED_CODEX_VERSIONS[0] : undefined;
+}
+
 /** The dg-run invocation for one step, or undefined when it stays here. The
  * wrapper runs in the caller's environment, which holds dg-run's SSH settings;
  * only its scratch and the CPU wait ledger come from the step. */
@@ -621,10 +628,9 @@ export function dgRunRoute(step: string, command: readonly string[], stepEnv: Re
   const forwarded = [...FORWARDED, ...(step === "Viewer build" ? BUILD_FORWARDED : [])].flatMap(name => stepEnv[name] ? [`${name}=${stepEnv[name]}`] : []);
   // The ordinary comparator also selects the native injection tests when
   // their host changes. Give both sides the same pinned binary in the job.
-  const nativeFixture = (step === "touched tests" || step === "Linux tests")
-    && command.some(arg => /^(?:\.\/)?src\/lib\/runtime\/codexAppServerHost\.inject(?:Cli|Responses)\.test\.ts$/.test(arg));
-  const codex = needs.codex ?? (nativeFixture ? SUPPORTED_CODEX_VERSIONS[0] : undefined);
-  if (nativeFixture) forwarded.push(`LLV_CODEX_BINARY=${REMOTE_CODEX}`);
+  const pin = step === "touched tests" || step === "Linux tests" ? injectionTestPin(command) : undefined;
+  const codex = needs.codex ?? pin;
+  if (pin) forwarded.push(`LLV_CODEX_BINARY=${REMOTE_CODEX}`);
   const toolRoot = route.root && path.resolve(route.root) !== TOOL_ROOT ? TOOL_ROOT : undefined;
   const sent = command.map(arg => toolRoot && arg.startsWith(`${toolRoot}${path.sep}`) && route.root && existsSync(path.join(route.root, path.relative(toolRoot, arg)))
     ? path.relative(toolRoot, arg) : arg);
