@@ -6,7 +6,7 @@ import type { Database } from "bun:sqlite";
 import { statePath } from "@/lib/configDir";
 
 import type { RuntimeOperationReceipt, RuntimeStartupOperationCursor, ViewerDeploymentStatus } from "./contracts";
-import type { NativeQueueBinding } from "./nativeQueueContracts";
+import type { NativeQueueBinding, NativeQueueRecord } from "./nativeQueueContracts";
 import { activeStartupOperation, startupPendingOperationPage } from "./startupOperationLedger";
 
 export type DeploymentLedgerRead<T> =
@@ -61,6 +61,18 @@ function openViewerLedger(directory: string): Database | null {
   });
 }
 
+/** Fetch one observed identity, without paging unrelated queue payloads. */
+export function startupQueueEntry(directory: string, entryId: string): DeploymentLedgerRead<NativeQueueRecord | null> {
+  const db = openViewerLedger(directory);
+  if (!db) return unreadable();
+  try {
+    const row = db.query<{ state_json: string }, [string]>(
+      "SELECT state_json FROM native_queue_entries WHERE entry_id = ?").get(entryId);
+    return { state: "ok", value: row ? parseSqliteJson(row.state_json, db) as NativeQueueRecord : null };
+  } catch { return unreadable(); }
+  finally { db.close(); }
+}
+
 /** A send can be discarded while a managed socket reconnects. Recheck the
     recipient's receipts immediately before starting the retained queue. */
 export function hasOpenStartupOperation(
@@ -80,16 +92,18 @@ export function hasOpenStartupOperation(
         AND json_extract(q.state_json, '$.binding.threadId') = ?2
         AND json_type(q.state_json, '$.binding.accountId') IN ('null', 'text')
         AND json_extract(q.state_json, '$.binding.accountId') IS ?3
-        AND json_extract(q.state_json, '$.state') = 'queued'
-        AND json_extract(q.state_json, '$.mutationOperationId') IS NULL
         AND json_extract(q.state_json, '$.proof') IS NULL
+        AND ((?4 IS NULL AND json_extract(q.state_json, '$.mutationOperationId') IS NOT NULL
+          AND json_extract(q.state_json, '$.state') IN ('admitted', 'uncertain', 'queued'))
+        OR (json_extract(q.state_json, '$.state') = 'queued'
+        AND json_extract(q.state_json, '$.mutationOperationId') IS NULL
         AND json_extract(q.state_json, '$.nativeSubmissionId') IS NOT NULL
         AND (?4 IS NULL OR json_extract(q.state_json, '$.nativeSubmissionId') = ?4)
         AND ((json_extract(o.request_json, '$.kind') = 'native-queue'
           AND json_extract(o.request_json, '$.action') = 'add'
           AND json_extract(o.receipt_json, '$.status') = 'applied')
           OR (json_extract(o.request_json, '$.kind') = 'send'
-          AND json_extract(o.receipt_json, '$.status') = 'queued'))
+          AND json_extract(o.receipt_json, '$.status') = 'queued'))))
       LIMIT 1`).get(ids, binding.threadId, binding.accountId, nativeHead ?? null);
     if (nativeHead !== undefined || queued) return { state: "ok", value: !!queued };
     const row = db.query<{ present: number }, [string, string | null]>(`

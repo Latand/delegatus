@@ -17,7 +17,7 @@ import type { AgentMemoryCell } from "./agentMemory";
 import { normalizeNativeQueueObservation } from "./nativeQueueContent";
 import { agentCodexPublicationPolicy } from "@/lib/git/agentPublicationIdentity";
 import { CodexRealtimeTranscript } from "./codexRealtimeTranscript";
-import type { NativeQueueInput } from "./nativeCodexQueue";
+import type { NativeQueuedSubmission, NativeQueueInput } from "./nativeCodexQueue";
 import { StructuredAnswerError, StructuredSendRefusedError } from "./engineHost";
 import type { DeliveryTimingMark, DeliveryTimingObserver, FirstDispatchEvidence } from "./engineHost";
 import { basename } from "node:path";
@@ -244,6 +244,8 @@ export interface CodexAppServerHostOptions {
   preserveIdleQueue?: boolean;
   /** Work that selected the socket can settle during connection setup. */
   canRecoverIdleQueue?: (nativeHead?: string) => boolean;
+  /** Resolve a prepared add against a complete native observation first. */
+  observeIdleQueue?: (items: readonly NativeQueuedSubmission[]) => Promise<boolean>;
   /** Test seam; production uses the reviewed native socket on current Codex. */
   persistentCallbacks?: boolean;
   serviceTier?: string;
@@ -1943,7 +1945,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       if (noticeIntoHistory) await provisional.injectRunNotice(TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE);
       options.assertCurrent?.();
       if (threadId && !options.preserveIdleQueue && !deliberatelyPaused && threadStatus(result)?.type === "idle") {
-        await provisional.recoverIdleNativeQueue(options.canRecoverIdleQueue);
+        await provisional.recoverIdleNativeQueue(options.canRecoverIdleQueue, options.observeIdleQueue);
       }
       options.assertCurrent?.();
       await provisional.eventSync.through();
@@ -2156,11 +2158,17 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       its observed head through Codex's atomic idle start; never re-add input.
       Naming the observed submission also prevents a concurrent auto-dispatch
       from making this request consume the next entry instead. */
-  private async recoverIdleNativeQueue(canRecover?: CodexAppServerHostOptions["canRecoverIdleQueue"]): Promise<void> {
+  private async recoverIdleNativeQueue(canRecover?: CodexAppServerHostOptions["canRecoverIdleQueue"],
+    observe?: CodexAppServerHostOptions["observeIdleQueue"]): Promise<void> {
     const queue = this.nativeQueue?.queue;
     const snapshot = queue?.read();
     const head = snapshot && !snapshot.stale ? snapshot.items?.[0] : null;
     if (!queue || !head || !this.idleQueueRecoveryAllowed()) return;
+    if (observe) {
+      if (!await observe(snapshot!.items!)) return;
+      const current = queue.read();
+      if (current.stale || current.items?.[0]?.id !== head.id || current.items[0].clientUserMessageId !== head.clientUserMessageId) return;
+    }
     try {
       await queue.start(head.id, () => {
         /* NativeCodexQueue invokes this synchronously in its final microtask,

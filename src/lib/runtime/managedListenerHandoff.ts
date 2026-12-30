@@ -2,14 +2,20 @@ import fs from "node:fs";
 import path from "node:path";
 
 import type { AgentRegistry, AgentRegistryEntry, RegistryFile } from "@/lib/agent/registry";
+import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
+import { conversationIdsResolvingTo } from "@/lib/agent/registry";
+import { orchestratorSeatWriteStanding } from "@/lib/orchestrator/seats";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { structuredClaimIdentity } from "@/lib/agent/structuredClaimIdentity";
 import { captureProcessIdentity, processIdentityStatus, sameRecordedProcessIdentity, systemBootEpoch, type ProcessIdentity } from "@/lib/processIdentity";
 import { HOT_STATE_BACKEND, hotStateWriterRevision, readHotStateAuthority, readHotStateReleaseTarget } from "@/lib/state/hotStateAuthority";
 import { artifactKey } from "@/runtime-host/deploymentArtifacts";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
-import { RuntimeHostUnavailableError } from "./client";
-import { activePromotion } from "./deploymentLedger";
+import { RuntimeHostUnavailableError, type RuntimeHostClient } from "./client";
+import { activePromotion, startupQueueEntry } from "./deploymentLedger";
+import type { NativeQueuedSubmission } from "./nativeCodexQueue";
+import { nativeQueueInputMatches } from "./nativeQueueContent";
+import { sameNativeQueueBinding } from "./nativeQueueContracts";
 
 type Listener = {
   endpoint: string;
@@ -64,6 +70,47 @@ export function assertManagedListenerWriter(registry: AgentRegistry, entry: Agen
     || !registry.ownsStructuredHostClaim(entry.key, entry.claimOwner, entry.claimEpoch)) {
     throw new RuntimeHostUnavailableError("managed listener lost release or writer authority");
   }
+}
+
+/** A seat can be revoked while its previously accepted input is awaiting
+ * withdrawal. Check its current standing even if the journal still owes work. */
+export function managedQueueRecovery(
+  registry: AgentRegistry, entry: AgentRegistryEntry, id: ViewerConversationId, client: RuntimeHostClient | null,
+  allowed: (head?: string) => boolean,
+) {
+  const recipients = () => conversationIdsResolvingTo(registry.startupHostSnapshot(entry.key), id);
+  const canRecoverIdleQueue = (head?: string) => {
+    const standing = orchestratorSeatWriteStanding(recipients());
+    if (standing.kind === "unknown") throw new RuntimeHostUnavailableError("managed recipient authority is unavailable");
+    return standing.kind === "clear" && allowed(head);
+  };
+  const observeIdleQueue = async (items: readonly NativeQueuedSubmission[]) => {
+    const head = items[0];
+    if (!head || !canRecoverIdleQueue()) return false;
+    const row = startupQueueEntry(path.dirname(registry.filename), head.clientUserMessageId);
+    if (row.state === "unreadable") throw new RuntimeHostUnavailableError(row.error);
+    const record = row.value;
+    // Non-Viewer input still needs independent authority at dispatch.
+    if (!record) return true;
+    const generation = registry.conversation(id)?.generations.at(-1);
+    if (!generation || generation.id !== entry.key.sessionId || !recipients().includes(record.conversationId as ViewerConversationId)
+      || !sameNativeQueueBinding(record.binding, { threadId: generation.id, accountId: generation.accountId })
+      || record.entryId !== head.clientUserMessageId || record.clientUserMessageId !== head.clientUserMessageId
+      || record.proof || (record.nativeSubmissionId && record.nativeSubmissionId !== head.id)
+      || items.filter(item => item.clientUserMessageId === head.clientUserMessageId).length !== 1) return false;
+    const version = record.versions.find(item => item.revision === record.revision);
+    if (!version?.input || !nativeQueueInputMatches(version, head.input)) return false;
+    if (!record.mutationOperationId) return record.state === "queued" && record.nativeSubmissionId === head.id;
+    // The predecessor may have lost the acknowledgement of an add or
+    // update. Record exactly what Codex returned using the normal journal
+    // transition. Never replay the mutation or start through a pending delete.
+    if (record.mutationOperationId !== version.operationId || !["admitted", "queued", "uncertain"].includes(record.state)) return false;
+    if (!client?.nativeQueueTransition) throw new RuntimeHostUnavailableError("native queue journal is unavailable");
+    if (!canRecoverIdleQueue()) return false;
+    await client.nativeQueueTransition(record.mutationOperationId, { phase: "observed-queued", submission: head });
+    return true;
+  };
+  return { canRecoverIdleQueue, observeIdleQueue };
 }
 
 /** A deployment requests a writer for each live process it fenced. An idle

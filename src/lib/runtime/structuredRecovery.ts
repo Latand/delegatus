@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { dirname } from "node:path";
-import { assertManagedListenerWriter, managedListenerHandoff, matchesManagedListener, SETTLED_STAGE_ATTEMPT_STATES } from "./managedListenerHandoff";
+import { assertManagedListenerWriter, managedListenerHandoff, managedQueueRecovery, matchesManagedListener, SETTLED_STAGE_ATTEMPT_STATES } from "./managedListenerHandoff";
 import { withHostStopOrigin } from "./hostExit";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
 import { AccountMutationBusyError } from "@/lib/accounts/accountMutation";
@@ -787,7 +787,7 @@ async function recoverCandidate(
                     return open.value;
                   } : undefined;
               host = await CodexAppServerHost.adopt(current.key.sessionId, {
-                canRecoverIdleQueue,
+                ...(canRecoverIdleQueue && managedQueueRecovery(registry, claim, current.conversationId, client, canRecoverIdleQueue)),
                 startContext: current.spec.launchProfile?.startContext,
                 omitSkillsInstructions: current.spec.launchProfile?.omitSkillsInstructions === true
                   || sessionOriginFor(registry.conversation(current.conversationId) ?? {}) === "delegated",

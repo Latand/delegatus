@@ -15,7 +15,7 @@ import { hasOpenStartupOperation, readStartupPendingOperationSet, startupPending
 import { StructuredSendRefusedError } from "./engineHost";
 import { startupRowRetries, startupRowReason, startupRowNotice, type StartupRowReason } from "./startupRowRetries";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
-import { assertManagedListenerWriter, confirmedLocalExit, listenerForStartupClaim, managedListenerEligible, managedListenerHandoff, matchesManagedListener, pendingListenerPublication, rememberManagedClaim, SETTLED_STAGE_ATTEMPT_STATES, type ManagedListeners } from "./managedListenerHandoff";
+import { assertManagedListenerWriter, confirmedLocalExit, listenerForStartupClaim, managedListenerEligible, managedListenerHandoff, managedQueueRecovery, matchesManagedListener, pendingListenerPublication, rememberManagedClaim, SETTLED_STAGE_ATTEMPT_STATES, type ManagedListeners } from "./managedListenerHandoff";
 import { orphanedHostNoticeContext, unreachableOrphanedHost } from "./orphanedHost";
 import { ORPHAN_FOLLOW_UP_DELAYS_MS, surfaceOrphanedHosts, orphanedHostAlarmKeys } from "./orphanedHostAlarm";
 import { waitForStateLock } from "@/lib/state/lockWait";
@@ -4511,7 +4511,8 @@ async function adoptStructuredHostsPass(
           assertCurrent?.();
           return true;
         });
-        const passive = queueGuard ? !queueGuard() : false;
+        const recovery = queueGuard && managedQueueRecovery(registry, entry, conversation.id, client, queueGuard);
+        const passive = recovery ? !recovery.canRecoverIdleQueue() : false;
         if (queueGuard) passiveListeners.add(sessionKeyId(entry.key));
         const guard = await stageGitEnvironment(registry, conversation.id, entry.structuredHostOperationId, entry.cwd)
           .catch((error: unknown) => {
@@ -4525,7 +4526,7 @@ async function adoptStructuredHostsPass(
         // policy. Rotating its token would strand every tool call after adoption.
         if (entry.structuredHost?.process && verifiedCodexSocketOwner({ endpoint: entry.structuredHost.endpoint, process: entry.structuredHost.process })) {
           return { cwd: entry.cwd, codexHome: owner?.home, memoryCell, omitSkillsInstructions,
-            preserveIdleQueue: passive, canRecoverIdleQueue: queueGuard, assertCurrent,
+            preserveIdleQueue: passive, ...recovery, assertCurrent,
             startContext: launchProfile?.startContext, cleanMemory: launchProfile?.cleanMemory === true, ...(launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}), env: stageEnvironment,
             mcpServers: launchProfile?.mcpServers ?? ["viewer"], validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id), plugins: launchProfile?.plugins ?? [] };
         }
