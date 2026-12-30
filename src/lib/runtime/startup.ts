@@ -157,6 +157,7 @@ type StartupPassState = {
   checkpoint?: StartupPassCheckpoint;
   replacedHosts?: Map<string, SessionKey>;
   managedListeners?: ManagedListeners;
+  managedRetryActivations?: Map<string, string>;
   retained?: AdoptedStructuredHost[];
   recoveries?: OrchestratorRestartRecoveryTarget[];
   pending?: Promise<AdoptedStructuredHost[]>;
@@ -3842,9 +3843,20 @@ async function adoptStructuredHostsPass(
   }
   const retryEntries = (await startupStructuredHostEntries(initialSnapshot, assertActive)).filter(entry => inSelection(sessionKeyId(entry.key)));
   assertActive();
+  const inheritedRetries = new Set<string>();
   const delayedRows = new Set(retryEntries.filter(entry => {
     const key = sessionKeyId(entry.key);
-    return !codexBootAdoptionRetired(entry) && (rowRetries.get(key)?.resolved || !rowRetries.due(key));
+    const retry = rowRetries.get(key);
+    if (!retry || codexBootAdoptionRetired(entry)) return false;
+    const listener = managedListeners.get(key);
+    // The new activation needs its own attachment, including when the last
+    // Viewer had only a pending notice to close. Give it one fresh attempt.
+    if (!rowRetry && listener && passState.managedRetryActivations?.get(key) !== listener.activation
+      && managedListenerEligible(entry, listener)) {
+      inheritedRetries.add(key);
+      return false;
+    }
+    return retry.resolved || !rowRetries.due(key);
   }).map(entry => sessionKeyId(entry.key)));
   const failures = new Map<string, StartupRowReason>();
   const onFailure = (entry: AgentRegistryEntry, error: unknown) => failures.set(sessionKeyId(entry.key), startupRowReason(error));
@@ -4948,12 +4960,16 @@ async function adoptStructuredHostsPass(
       }
       const retired = codexBootAdoptionRetired(heldEntries[key] ?? entry);
       if (blockedRows.has(key) && !retired) {
-        await rowRetries.failed(key, failures.get(key) ?? "incumbent-owned", Date.now(), assertActive);
-      } else if ((!delayedRows.has(key) && rowRetries.get(key))
+        const fresh = inheritedRetries.has(key);
+        await rowRetries.failed(key, failures.get(key) ?? "incumbent-owned", Date.now(), assertActive, false, fresh);
+        if (fresh && listener) (passState.managedRetryActivations ??= new Map()).set(key, listener.activation);
+      } else if ((!delayedRows.has(key) && rowRetries.get(key)
+        && (!inheritedRetries.has(key) || (current && hasCurrentRegistration(current))))
         || retired) {
         try {
           await startupRowNotice(entry, null, assertActive);
           await rowRetries.clear(key, assertActive);
+          passState.managedRetryActivations?.delete(key);
         } catch {
           await rowRetries.failed(key, rowRetries.get(key)?.reason ?? "missing-rollout", Date.now(), assertActive, true);
           console.error("[structured hosts] quarantine card resolution deferred", { key });
