@@ -734,9 +734,10 @@ async function recoverCandidate(
               }
               // An addressed send can reach a fenced socket ahead of the
               // startup sweep. Its writer must pass the same publication check.
-              const listener = managedListenerHandoff(dirname(registry.filename), snapshot)
-                .get(sessionKeyId(current!.key));
-              if (listener && !matchesManagedListener(snapshot.entries[sessionKeyId(current!.key)]!, listener)) {
+              const handoff = managedListenerHandoff(dirname(registry.filename), snapshot);
+              const key = sessionKeyId(current!.key);
+              const listener = handoff.get(key);
+              if (handoff.unverified.has(key) || (listener && !matchesManagedListener(snapshot.entries[key]!, listener))) {
                 throw new StructuredRecoveryHeldForUpdateError("managed socket could not be verified for reconnect");
               }
               return registry.claimStructuredHost(current!.key, owner, {

@@ -819,6 +819,13 @@ const RECONFIGURE_WITHDRAWAL_LIMIT = 20;
 /** Phases in which a migration fences deliveries. */
 const IN_FLIGHT_MIGRATION_PHASES: ReadonlySet<ConversationMigration["phase"]> = new Set(["waiting-turn", "requested", "preparing", "successor-starting", "verifying"]);
 
+/** A generation can stay the same throughout a failed account switch.
+ * Its retained input remains subject to the same hold as a newly arriving send. */
+export function accountSwitchHoldsDelivery(conversation: RegistryConversation): boolean {
+  return !!conversation.switchHold || !!(conversation.migration && IN_FLIGHT_MIGRATION_PHASES.has(conversation.migration.phase))
+    || (conversation.reconfigure?.status === "applying" && !!conversation.reconfigure.accountId);
+}
+
 /** Phases a claimed switch may still be cancelled in: nothing has been created for the successor yet. */
 const CANCELLABLE_SWITCH_PHASES: ReadonlySet<ConversationMigration["phase"]> = new Set(["requested", "waiting-turn"]);
 

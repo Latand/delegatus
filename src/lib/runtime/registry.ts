@@ -1393,7 +1393,8 @@ export async function stopOrphanedStructuredHost(
   // A send or the pipeline controller can enter orphan recovery while the
   // successor is still reconnecting the old writer's socket. A transient
   // socket failure cannot authorize terminating a fenced native process.
-  if (key.engine === "codex" && managedListenerHandoff(dirname(registry.filename), snapshot).has(rowKey)) {
+  const handoff = key.engine === "codex" ? managedListenerHandoff(dirname(registry.filename), snapshot) : null;
+  if (handoff?.has(rowKey) || handoff?.unverified.has(rowKey)) {
     return { state: "grace", protectedSeat: seat.protectedSeat, until: null,
       detail: "the managed update is reconnecting this Codex host" };
   }

@@ -46,6 +46,7 @@ test.skipIf(process.platform === "win32").each([
   "direct-paused-session", "direct-paused-path-incoming", "direct-parked-failed", "direct-parked-decision",
   "direct-parked-answered", "direct-parked-failed-incoming", "direct-cutoff", "direct-cutoff-incoming",
   "accepted-delete-race", "accepted-update-race",
+  "replaced-queued", "namespace-queued", "direct-switch-hold", "direct-switch-hold-incoming",
 ] as const)(
   "managed update reconnects an idle pipeline socket without resuming the turn (%s)", async scenario => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "listener-"));
@@ -56,7 +57,9 @@ test.skipIf(process.platform === "win32").each([
     const oldRetry = scenario.includes("backoff") || scenario.includes("resolved");
     const retry = scenario === "retry" || scenario === "retry-failed" || scenario === "paused-resolved-failure";
     const becameLive = scenario === "active-interrupted-claim" || scenario === "passive-interrupted-claim";
-    const interrupted = becameLive || scenario.startsWith("claim-") || ["interrupted-claim", "replaced-socket", "completed-promotion"].includes(scenario);
+    const rejected = scenario === "replaced-queued" || scenario === "namespace-queued";
+    const switchHold = scenario.startsWith("direct-switch-hold");
+    const interrupted = becameLive || scenario.startsWith("claim-") || ["interrupted-claim", "replaced-socket", "replaced-queued", "completed-promotion"].includes(scenario);
     const intervening = scenario === "intervening-reconnect" || scenario === "passive-reconnect";
     const revoked = scenario === "seat-revoked" || scenario === "writer-revoked" || scenario === "release-revoked";
     const staleDelivery = scenario === "discard-before-boot";
@@ -76,7 +79,7 @@ test.skipIf(process.platform === "win32").each([
     const runningStage = pipelineChanged || scenario === "running-during-bind" || scenario === "native-exited"
       || (direct && scenario !== "direct-paused" && scenario !== "accepted-paused");
     const socketRetry = scenario === "socket-returns-on-retry";
-    const queued = direct || exited || scenario === "paused-queued" || scenario === "guarded-queued" || scenario === "socket-returns" || socketRetry || runningStage;
+    const queued = rejected || direct || exited || scenario === "paused-queued" || scenario === "guarded-queued" || scenario === "socket-returns" || socketRetry || runningStage;
     const interruptPublication = scenario === "interrupted-publication" || scenario === "active-seat-retry";
     const earlier = scenario === "incoming-earlier" || scenario === "incoming-other-head" || (direct && scenario.endsWith("-incoming"))
       || scenario === "accepted-incoming" || scenario === "incoming-revocation";
@@ -160,7 +163,7 @@ test.skipIf(process.platform === "win32").each([
       const entry = read();
       const owner = scenario === "dead-owner" || incomingMissing ? { ...identity, pid: 2_147_483_647, startIdentity: "2147483647:1" }
         : scenario === "unknown-owner" ? { ...identity, startIdentity: null }
-          : scenario === "other-namespace" ? { ...identity, pid: 2_147_483_647, startIdentity: "2147483647:1", bootEpoch: "different-namespace" }
+          : scenario === "other-namespace" || scenario === "namespace-queued" ? { ...identity, pid: 2_147_483_647, startIdentity: "2147483647:1", bootEpoch: "different-namespace" }
           : scenario === "live-owner" ? identity : null;
       registry.upsert({ ...entry, cwd: guarded ? worktree : entry.cwd,
         claimOwner: owner ? "structured-host:" + JSON.stringify(owner) : null,
@@ -231,7 +234,7 @@ test.skipIf(process.platform === "win32").each([
         } else expect(read().pendingManagedListenerEpoch).toBe(4);
         if (becameLive) expect(read().structuredHost?.activeTurnRef).toBe("native-work");
         markHotStateActivationReady(directory, readHotStateAuthority(directory)!);
-        if (scenario === "replaced-socket") {
+        if (scenario === "replaced-socket" || scenario === "replaced-queued") {
           const other = path.join(directory, "other");
           fs.mkdirSync(other, { mode: 0o700 });
           const next = path.join(other, "rpc.sock");
@@ -261,7 +264,7 @@ test.skipIf(process.platform === "win32").each([
       const exerciseQueue = async (preserveIdleQueue?: boolean, canRecoverIdleQueue?: () => boolean) => {
         const active = (seat && !revoked && !rotation && !changingHead) || incomingMissing || scenario === "incoming-seat" || scenario === "incoming-earlier"
           || scenario === "running-during-bind" || scenario === "link-during-bind"
-          || (direct && runningStage && !changingHead && !passiveAttempt && !cutoff && scenario !== "direct-other-head" && scenario !== "accepted-mismatch");
+          || (direct && runningStage && !changingHead && !switchHold && !passiveAttempt && !cutoff && scenario !== "direct-other-head" && scenario !== "accepted-mismatch");
         const native = new FakeAppServer(sessionId, sessionId, false, [], { type: "idle" });
         if (changingHead) {
           // The lightweight host used for the registration assertion has
@@ -274,6 +277,7 @@ test.skipIf(process.platform === "win32").each([
         native.userAgent = "codex_desktop_app/0.159.0 (Linux)";
         native.paginatedHistory = true;
         native.nativeQueueItems = [{ id: "waiting", clientUserMessageId: "original", input: [{ type: "text", text: "queued" }] }];
+        if (switchHold) registry.holdForFailedSwitch(conversation.id, { operationId: "switch", accountId: "other", reason: "failed" });
         if (accountId) {
           expect(registry.conversation(conversation.id)?.generations.at(-1)?.accountId).toBe(accountId);
           expect(canRecoverIdleQueue?.()).toBeTrue();
@@ -298,6 +302,13 @@ test.skipIf(process.platform === "win32").each([
           if (accepted) expect(transitions).toEqual(active || changingHead ? ["observed-queued"] : []);
           if (changingHead) expect(journal.nativeQueueRead(conversation.id)[0]).toMatchObject({ mutationOperationId: "mutation" });
           if (rotation) expect(journal.nativeQueueRead(conversation.id)[0]).toMatchObject({ state: "queued", nativeSubmissionId: "waiting" });
+          if (switchHold) {
+            expect(registry.switchHold(conversation.id)?.operationId).toBe("switch");
+            expect(journal.nativeQueueRead(conversation.id)[0]?.state).toBe("queued");
+            expect(canRecoverIdleQueue?.()).toBeFalse();
+            registry.releaseSwitchHold(conversation.id);
+            expect(canRecoverIdleQueue?.()).toBeTrue();
+          }
         } finally { await connection.release(); }
       };
       const discardOperation = () => journal.transitionOperation("discard", "failed",
@@ -563,6 +574,15 @@ test.skipIf(process.platform === "win32").each([
         }
       }
       const adopted = await start();
+      if (rejected) {
+        expect(claims).toBe(0);
+        expect(hasStructuredDeliveryHost(key)).toBeFalse();
+        expect(journal.nativeQueueRead(conversation.id)[0]?.state).toBe("queued");
+        expect(read().claimEpoch).toBe(interrupted ? 4 : 3);
+        expect(candidateHandoffAdopted(census.hosts, readRows(), claim =>
+          claim === "structured-host:" + JSON.stringify(identity))).toEqual({ completed: 0, total: 1 });
+        return;
+      }
       if (exited) {
         expect(claims).toBe(Number(runningStage));
         expect(socketReused).toBe(runningStage ? false : undefined);

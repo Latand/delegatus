@@ -4398,9 +4398,26 @@ test("managed Viewer stop carries an outstanding request across deployment IDs f
   await expect(stopManagedViewer(id, ms => ms, run, first, 5, { activation, clock })).rejects.toThrow("timed out waiting");
   const original = JSON.parse(fs.readFileSync(first, "utf8"));
   const deadlineMs = original.deadlineMs;
-  await clock.sleep(30_100);
-  await expect(stopManagedViewer(id, ms => ms, run, second, 5, { activation, clock })).rejects.toThrow("timed out waiting");
   expect(calls).toEqual(["stop", "wait", "inspect"]);
+  const child = Bun.spawnSync([process.execPath, "-e", `
+    import { stopManagedViewer } from "./scripts/runtime-host-viewer-adapter";
+    const run = async (args, options) => {
+      console.log(args[2], options.timeoutMs);
+      return { code: 0, timedOut: false, stderr: "", stdout: "137" };
+    };
+    for (const remaining of [4000, -100]) {
+      const clock = { wall: () => ${deadlineMs} - remaining, now: () => 0, sleep: async () => {} };
+      try {
+        await stopManagedViewer(${JSON.stringify(id)}, ms => ms, run, ${JSON.stringify(second)}, 5,
+          { activation: ${JSON.stringify(activation)}, clock });
+      } catch (error) {
+        if (remaining > 0 || !error.message.includes("timed out waiting")) throw error;
+        console.log("expired");
+      }
+    }
+  `], { stdout: "pipe", stderr: "pipe" });
+  expect(child.exitCode, child.stderr.toString()).toBe(0);
+  expect(child.stdout.toString().trim().split("\n")).toEqual(["wait 2000", "expired"]);
   expect(JSON.parse(fs.readFileSync(second, "utf8"))).toMatchObject({ id, deadlineMs });
 });
 

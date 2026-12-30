@@ -3,7 +3,7 @@ import path from "node:path";
 
 import type { AgentRegistry, AgentRegistryEntry, RegistryFile } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
-import { conversationIdsResolvingTo } from "@/lib/agent/registry";
+import { accountSwitchHoldsDelivery, conversationIdsResolvingTo } from "@/lib/agent/registry";
 import { orchestratorSeatWriteStanding } from "@/lib/orchestrator/seats";
 import { stageGitGuardIsRetired } from "@/lib/git/stageAttemptGuard";
 import { attemptAwaitsAnswer } from "@/lib/pipelines/parkedAttempt";
@@ -117,6 +117,8 @@ export async function managedQueueRecovery(
   let observed: { id: string; entryId: string; revision: number | null } | undefined;
   const canRecoverIdleQueue = (head?: string) => {
     if (!activeAttempt) return false;
+    const conversation = registry.conversation(id);
+    if (!conversation || conversation.supersededBy || accountSwitchHoldsDelivery(conversation)) return false;
     const standing = orchestratorSeatWriteStanding(recipients());
     if (standing.kind === "unknown") throw new RuntimeHostUnavailableError("managed recipient authority is unavailable");
     if (standing.kind !== "clear" || !allowed(head)) return false;
@@ -175,8 +177,9 @@ export async function managedQueueRecovery(
 /** A deployment requests a writer for each live process it fenced. An idle
  * listener may have no pending turn to select it during normal startup.
  * Capture just its socket identity, never the registry snapshot. */
-export function managedListenerHandoff(directory: string, snapshot: RegistryFile, previous?: ManagedListeners): ManagedListeners {
-  const listeners = new Map<string, Listener>();
+export function managedListenerHandoff(directory: string, snapshot: RegistryFile, previous?: ManagedListeners) {
+  const unverified = new Set<string>();
+  const listeners = Object.assign(new Map<string, Listener>(), { unverified });
   const current = managedActivation(directory);
   if (!current) return listeners;
   const { target, container, authority, activation } = current;
@@ -198,6 +201,16 @@ export function managedListenerHandoff(directory: string, snapshot: RegistryFile
     if (!key.startsWith("codex:") || typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) continue;
     const entry = snapshot.entries[key];
     const retained = previous?.get(key);
+    // A rejected identity is still fenced. Pending input must not select
+    // it through ordinary adoption or an addressed reconnect instead.
+    if (entry?.structuredHost?.kind === "codex-app-server" && entry.pendingAction === null
+      && (entry.status === "idle" || entry.status === "live")
+      && (retained || entry.structuredHost.endpoint.startsWith("codex-unix:") || entry.managedListenerClaim?.activation === activation)) {
+      const owner = entry.claimOwner && structuredClaimIdentity(entry.claimOwner);
+      const published = owner && sameRecordedProcessIdentity(authority.activationOwner!, owner)
+        && entry.pendingManagedListenerEpoch === undefined && recordedListenerClaim(entry, activation, epoch);
+      if (!published) unverified.add(key);
+    }
     if (retained?.activation === activation && retained.fenceClaim === epoch) {
       // A retry scoped to a different row has no snapshot of this key.
       if (!entry || matchesListenerRecord(entry, retained) || awaitingPublication(entry, retained)) {
@@ -229,7 +242,8 @@ export function managedListenerHandoff(directory: string, snapshot: RegistryFile
   }
   // Retry an unavailable journal only when a socket needs an admission
   // decision. A definitive miss above also skips old census files on disk.
-  if (listeners.size && active.state === "unreadable") throw new RuntimeHostUnavailableError(active.error);
+  for (const key of listeners.keys()) unverified.delete(key);
+  if ((listeners.size || unverified.size) && active.state === "unreadable") throw new RuntimeHostUnavailableError(active.error);
   return listeners;
 }
 

@@ -3768,7 +3768,8 @@ async function adoptStructuredHostsPass(
   }
   const initialSnapshot = await preparedStartupSnapshot(registry);
   const passState = startupPassState(registry);
-  const managedListeners = new Map(managedListenerHandoff(path.dirname(registry.filename), initialSnapshot, passState.managedListeners));
+  const managedListeners = managedListenerHandoff(path.dirname(registry.filename), initialSnapshot, passState.managedListeners);
+  for (const key of managedListeners.unverified) work.add(key);
   const exitedListeners = new Set<string>();
   for (const [key, listener] of managedListeners) {
     work.add(key);
@@ -3861,6 +3862,8 @@ async function adoptStructuredHostsPass(
     }
     return retry.resolved || !rowRetries.due(key);
   }).map(entry => sessionKeyId(entry.key)));
+  const unverified = [...managedListeners.unverified].filter(key => inSelection(key) && !delayedRows.has(key));
+  for (const key of unverified) delayedRows.add(key);
   const failures = new Map<string, StartupRowReason>();
   const onFailure = (entry: AgentRegistryEntry, error: unknown) => failures.set(sessionKeyId(entry.key), startupRowReason(error));
   const capturedOrchestratorRecoveries = await orchestratorRestartRecoveryTargets(
@@ -4823,7 +4826,8 @@ async function adoptStructuredHostsPass(
         /* A row whose retry is not yet due, quarantined as incumbent-owned
            before its owner was known dead, is no less an orphan: its sends
            go to recovery now rather than when the retry comes due. */
-        if (entry && delayedRows.has(key) && entry.pendingAction !== "handoff" && unreachableOrphanedHost(entry)) return [];
+        if (entry && delayedRows.has(key) && !managedListeners.unverified.has(key)
+          && entry.pendingAction !== "handoff" && unreachableOrphanedHost(entry)) return [];
         const conversation = entry && registry.conversationForPath(entry.artifactPath);
         return conversation ? [registry.canonicalConversationId(conversation.id)] : [];
       }));
@@ -4987,7 +4991,7 @@ async function adoptStructuredHostsPass(
       const entry = heldEntries[key];
       return entry?.key.engine === "codex" && !codexBootAdoptionRetired(entry);
     });
-    const blockedRows = new Set([...contestedHostKeys, ...failedRows, ...(rowRetry ? [...deferredHostKeys, ...held.keys(), ...waitingContinuationHostKeys] : [])]);
+    const blockedRows = new Set([...unverified, ...contestedHostKeys, ...failedRows, ...(rowRetry ? [...deferredHostKeys, ...held.keys(), ...waitingContinuationHostKeys] : [])]);
     const schedule = scheduleOutsidePass(dependencies);
     for (const entry of retryEntries) {
       const key = sessionKeyId(entry.key);
